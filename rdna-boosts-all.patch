@@ -52650,7 +52650,7 @@ index 000000000..697cb99ca
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6e21eab0e..c239a4491 100644
+index 6e21eab0e..06502cd54 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,8 +1,10 @@
@@ -52817,7 +52817,7 @@ index 6e21eab0e..c239a4491 100644
      static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
      return disabled;
  }
-@@ -195,8 +265,206 @@ static int ggml_cuda_op_offload_min_batch() {
+@@ -195,8 +265,223 @@ static int ggml_cuda_op_offload_min_batch() {
      return min_batch;
  }
  
@@ -53018,7 +53018,24 @@ index 6e21eab0e..c239a4491 100644
 +    }
 +}
 +
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// Mechanism-level Windows WDDM spin-barrier guard: before any host-blocking HIP call
++// (pool malloc/VMM growth, synchronous copy/wait, cold cublas handle creation), flush
++// every active multi-GPU AR comm domain so no peer's queued AR kernels stay buffered in
++// its user-mode WDDM command queue while this rank blocks.
++// GGML_CUDA_WIN32_SITE_FLUSH=0 disables this guard for A/B bisection.
++static void ggml_cuda_win32_comm_register(void * comm_ctx_v);
++static void ggml_cuda_win32_comm_unregister(void * comm_ctx_v);
++static void ggml_cuda_win32_flush_active_comm(int kind);
++// Defined further down (with the graph-capture bookkeeping).  Each site below guards a host block;
++// a capture must never be queried, so the flush itself tests this before it queries a stream.
++static bool ggml_cuda_graph_capture_active();
++#endif
++
 +cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
 +    ggml_cuda_set_device(device);   // the floor reads the free VRAM of the CURRENT device
 +    if (ggml_cuda_min_free_refuses(size, device)) {
 +        return cudaErrorMemoryAllocation;
@@ -53026,7 +53043,7 @@ index 6e21eab0e..c239a4491 100644
      cudaError_t err;
      if (ggml_cuda_unified_memory_enabled()) {
          err = cudaMallocManaged(ptr, size);
-@@ -204,7 +472,7 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+@@ -204,7 +489,7 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
          if (err == hipSuccess) {
              // hipMemAdviseSetCoarseGrain is an optional performance hint;
              // ignore errors (e.g. hipErrorInvalidValue on some APU/iGPU configs).
@@ -53035,7 +53052,7 @@ index 6e21eab0e..c239a4491 100644
              (void)hipGetLastError(); // clear any error
          }
  
-@@ -222,6 +490,81 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
+@@ -222,6 +507,81 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
      } else {
          err = cudaMalloc(ptr, size);
      }
@@ -53117,7 +53134,7 @@ index 6e21eab0e..c239a4491 100644
      return err;
  }
  
-@@ -257,11 +600,51 @@ static int ggml_cuda_parse_id(const char * devName) {
+@@ -257,11 +617,51 @@ static int ggml_cuda_parse_id(const char * devName) {
  
      return GGML_CUDA_CC_OFFSET_AMD + cc;
  }
@@ -53169,7 +53186,7 @@ index 6e21eab0e..c239a4491 100644
      cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
      if (err != cudaSuccess) {
          GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
-@@ -270,6 +653,44 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -270,6 +670,44 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
      GGML_ASSERT(info.physical_device_count <= GGML_CUDA_MAX_DEVICES);
  
@@ -53214,7 +53231,7 @@ index 6e21eab0e..c239a4491 100644
      // by default expose exactly the physical devices; GGML_CUDA_DEVICES can request a different
      // number of (virtual) devices to emulate multi-GPU systems on a machine with fewer GPUs
      info.device_count = info.physical_device_count;
-@@ -295,18 +716,38 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -295,18 +733,38 @@ static ggml_cuda_device_info ggml_cuda_init() {
      int physical_share_count[GGML_CUDA_MAX_DEVICES] = {};
      GGML_ASSERT(info.device_count == 0 || info.physical_device_count > 0);
      for (int id = 0; id < info.device_count; ++id) {
@@ -53257,7 +53274,7 @@ index 6e21eab0e..c239a4491 100644
      if (info.device_count != info.physical_device_count) {
          GGML_LOG_INFO("%s: emulating %d virtual device(s) on %d physical device(s) (GGML_CUDA_DEVICES)\n",
                        __func__, info.device_count, info.physical_device_count);
-@@ -377,7 +818,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -377,7 +835,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
          int device_vmm = 0;
  
@@ -53271,7 +53288,7 @@ index 6e21eab0e..c239a4491 100644
          CUdevice device;
          CU_CHECK(cuDeviceGet(&device, physical_id));
          CU_CHECK(cuDeviceGetAttribute(&device_vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, device));
-@@ -389,7 +835,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -389,7 +852,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
              alloc_prop.location.id = physical_id;
              CU_CHECK(cuMemGetAllocationGranularity(&info.devices[id].vmm_granularity, &alloc_prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED));
          }
@@ -53280,7 +53297,7 @@ index 6e21eab0e..c239a4491 100644
          info.devices[id].vmm = !!device_vmm;
  
          cudaDeviceProp prop;
-@@ -404,8 +850,27 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -404,8 +867,27 @@ static ggml_cuda_device_info ggml_cuda_init() {
  
          info.default_tensor_split[id] = total_vram;
          total_vram += device_vram;
@@ -53309,7 +53326,7 @@ index 6e21eab0e..c239a4491 100644
          info.devices[id].nsm        = prop.multiProcessorCount;
          info.devices[id].smpb       = prop.sharedMemPerBlock;
          info.devices[id].warp_size  = prop.warpSize;
-@@ -428,8 +893,14 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -428,8 +910,14 @@ static ggml_cuda_device_info ggml_cuda_init() {
                  info.devices[id].cc += prop.minor * 0x10;
              }
          }
@@ -53326,7 +53343,7 @@ index 6e21eab0e..c239a4491 100644
                        device_vmm ? "yes" : "no", prop.warpSize,
                        device_vram_mib);
  #elif defined(GGML_USE_MUSA)
-@@ -502,10 +973,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -502,10 +990,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
      // CUBLAS_CHECK(cublasLoggerConfigure(1, 1, 0, nullptr));
  
      if (ggml_cuda_p2p_enabled()) {
@@ -53347,7 +53364,7 @@ index 6e21eab0e..c239a4491 100644
                      continue;
                  }
                  int can_access_peer;
-@@ -525,11 +1003,131 @@ const ggml_cuda_device_info & ggml_cuda_info() {
+@@ -525,11 +1020,131 @@ const ggml_cuda_device_info & ggml_cuda_info() {
      return info;
  }
  
@@ -53479,7 +53496,7 @@ index 6e21eab0e..c239a4491 100644
  
      ggml_backend_cuda_context & ctx;
      int device;
-@@ -540,28 +1138,88 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -540,28 +1155,88 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
  
      ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
      size_t pool_size = 0;
@@ -53568,7 +53585,7 @@ index 6e21eab0e..c239a4491 100644
      }
  
      // captured CUDA graphs can still use freed buffers, so they must be captured again
-@@ -583,6 +1241,55 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -583,6 +1258,55 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          int nnz = 0;
          size_t max_size = 0;
  #endif
@@ -53624,7 +53641,7 @@ index 6e21eab0e..c239a4491 100644
          size_t best_diff = 1ull << 36;
          int ibest = -1;
          for (int i = 0; i < MAX_BUFFERS; ++i) {
-@@ -600,6 +1307,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -600,6 +1324,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                          if (!best_diff) {
                              void * ptr = b.ptr;
                              *actual_size = b.size;
@@ -53632,7 +53649,7 @@ index 6e21eab0e..c239a4491 100644
                              b.ptr = nullptr;
                              b.size = 0;
                              return ptr;
-@@ -612,6 +1320,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -612,6 +1337,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
              ggml_cuda_buffer& b = buffer_pool[ibest];
              void * ptr = b.ptr;
              *actual_size = b.size;
@@ -53640,7 +53657,7 @@ index 6e21eab0e..c239a4491 100644
              b.ptr = nullptr;
              b.size = 0;
              return ptr;
-@@ -620,8 +1329,42 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -620,15 +1346,56 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          size_t look_ahead_size = (size_t) (1.05 * size);
          look_ahead_size = 256 * ((look_ahead_size + 255)/256);
          ggml_cuda_set_device(device);
@@ -53651,6 +53668,9 @@ index 6e21eab0e..c239a4491 100644
 +        if (cache_cap && cached_size > cache_cap && !ggml_cuda_graph_capture_active()) {
 +            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: %.2f MiB cached exceeds GGML_CUDA_POOL_CACHE_MB, flushing\n",
 +                           device, cached_size/1024.0/1024.0);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
 +            CUDA_CHECK(cudaDeviceSynchronize());
 +            clear_pool();
 +        }
@@ -53685,7 +53705,10 @@ index 6e21eab0e..c239a4491 100644
              (void)cudaGetLastError();
              const size_t cached_bytes = pool_size;
              GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
-@@ -629,6 +1372,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
              CUDA_CHECK(cudaDeviceSynchronize());
              clear_pool();
              invalidate_cuda_graphs();
@@ -53693,7 +53716,7 @@ index 6e21eab0e..c239a4491 100644
              err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
              if (err == cudaSuccess) {
                  GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
-@@ -637,6 +1381,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -637,6 +1404,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          CUDA_CHECK(err);
          *actual_size = look_ahead_size;
          pool_size += look_ahead_size;
@@ -53703,7 +53726,7 @@ index 6e21eab0e..c239a4491 100644
  #ifdef DEBUG_CUDA_MALLOC
          GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                             (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
-@@ -645,24 +1392,90 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -645,24 +1415,90 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
      }
  
      void free(void * ptr, size_t size) override {
@@ -53794,7 +53817,7 @@ index 6e21eab0e..c239a4491 100644
  struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
      static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
  
-@@ -671,11 +1484,84 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -671,11 +1507,84 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
      CUdeviceptr pool_addr = 0;
      size_t pool_used = 0;
      size_t pool_size = 0;
@@ -53880,7 +53903,7 @@ index 6e21eab0e..c239a4491 100644
  
      explicit ggml_cuda_pool_vmm(int device) :
          device(device),
-@@ -685,6 +1571,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -685,6 +1594,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
      ~ggml_cuda_pool_vmm() {
          if (pool_addr != 0) {
@@ -53890,7 +53913,7 @@ index 6e21eab0e..c239a4491 100644
  #if defined(GGML_USE_HIP)
              // Workaround for https://github.com/ROCm/ROCR-Runtime/issues/285
              for (std::pair<CUdeviceptr, size_t> & mapping : mappings) {
-@@ -693,7 +1582,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -693,7 +1605,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  #else
              CU_CHECK(cuMemUnmap(pool_addr, pool_size));
  #endif
@@ -53899,7 +53922,14 @@ index 6e21eab0e..c239a4491 100644
          }
      }
  
-@@ -709,21 +1598,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -705,25 +1617,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+         size_t avail = pool_size - pool_used;
+ 
+         if (size > avail) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+             // round up to the next multiple of the granularity
              size_t reserve_size = size - avail;
              reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
  
@@ -53922,7 +53952,7 @@ index 6e21eab0e..c239a4491 100644
  
              // allocate more physical memory
              CUmemAllocationProp prop = {};
-@@ -731,7 +1606,40 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -731,7 +1632,40 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
              prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
              prop.location.id = physical_device;
              CUmemGenericAllocationHandle handle;
@@ -53964,7 +53994,7 @@ index 6e21eab0e..c239a4491 100644
  
              // map at the end of the pool
              CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
-@@ -790,6 +1698,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -790,6 +1724,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
              // add to the pool
              pool_size += reserve_size;
@@ -53974,7 +54004,7 @@ index 6e21eab0e..c239a4491 100644
  
              //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
              //       device, (unsigned long long) (pool_size/1024/1024),
-@@ -800,8 +1711,24 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -800,8 +1737,24 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
  
          void * ptr = (void *) ((CUdeviceptr)((char *)(pool_addr) + pool_used));
          *actual_size = size;
@@ -53999,7 +54029,7 @@ index 6e21eab0e..c239a4491 100644
  #ifdef DEBUG_CUDA_MALLOC
          printf("cuda pool[%d]: allocated %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
  #endif
-@@ -809,14 +1736,93 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -809,15 +1762,94 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          return ptr;
      }
  
@@ -54022,6 +54052,10 @@ index 6e21eab0e..c239a4491 100644
          printf("cuda pool[%d]: freed %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
  #endif
  
+-        pool_used -= size;
+-
+-        // all deallocations must be in reverse order of the allocations
+-        GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
 +        // wip/flash-next-prefill: a wide-band block was never part of the bump stack, so it must be
 +        // recognised BEFORE `pool_used` moves -- the same rule `ggml_cuda_pool_leg::free` follows.
 +        for (int i = 0; i < n_wide; i++) {
@@ -54053,9 +54087,8 @@ index 6e21eab0e..c239a4491 100644
 +            return;
 +        }
 +
-         pool_used -= size;
- 
--        // all deallocations must be in reverse order of the allocations
++        pool_used -= size;
++
 +        // all deallocations must be in reverse order of the allocations.
 +        //
 +        // Diagnose BEFORE the assert: `pool_used` alone says "wrong", not "what".  stderr (not the log) because
@@ -54091,10 +54124,11 @@ index 6e21eab0e..c239a4491 100644
 +            ggml_cuda_pool_trace().m.erase(ptr);
 +        }
 +#endif
-         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
++        GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
      }
  };
-@@ -874,7 +1880,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+ #endif // defined(GGML_USE_VMM)
+@@ -874,7 +1906,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
  }
  
  #ifdef USE_CUDA_GRAPH
@@ -54107,7 +54141,7 @@ index 6e21eab0e..c239a4491 100644
      // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
      if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
          next_graph_eviction_time = time_now + 10'000'000;
-@@ -885,7 +1895,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+@@ -885,7 +1921,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
      if (time_now >= next_graph_eviction_time) {
          next_graph_eviction_time = time_now + 5'000'000;
          for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
@@ -54116,7 +54150,7 @@ index 6e21eab0e..c239a4491 100644
                  it = cuda_graphs.erase(it);
              } else {
                  ++it;
-@@ -893,9 +1903,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+@@ -893,9 +1929,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
          }
      }
  
@@ -54128,7 +54162,7 @@ index 6e21eab0e..c239a4491 100644
      }
      it->second->last_used_time = time_now;
      return it->second.get();
-@@ -992,13 +2002,98 @@ static std::mutex ggml_cuda_lock;
+@@ -992,13 +2028,98 @@ static std::mutex ggml_cuda_lock;
  static std::condition_variable ggml_cuda_lock_cv;
  static std::atomic<int> ggml_cuda_lock_counter;
  
@@ -54227,7 +54261,7 @@ index 6e21eab0e..c239a4491 100644
      for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
          for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
              if (streams[i][j] != nullptr) {
-@@ -1022,9 +2117,61 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1022,9 +2143,61 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  
  // cuda buffer
  
@@ -54289,7 +54323,7 @@ index 6e21eab0e..c239a4491 100644
      std::string name;
  
      ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
-@@ -1033,12 +2180,37 @@ struct ggml_backend_cuda_buffer_context {
+@@ -1033,12 +2206,37 @@ struct ggml_backend_cuda_buffer_context {
      }
  
      ~ggml_backend_cuda_buffer_context() {
@@ -54327,11 +54361,14 @@ index 6e21eab0e..c239a4491 100644
      delete ctx;
  }
  
-@@ -1077,14 +2249,531 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+@@ -1077,14 +2275,540 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
  
      ggml_cuda_set_device(ctx->device);
 +    ggml_cuda_async_input_drain(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
      CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
@@ -54633,6 +54670,9 @@ index 6e21eab0e..c239a4491 100644
 +                ggml_cuda_async_input_drain_locked(d, e);
 +            }
 +        }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +        CUDA_CHECK(cudaDeviceSynchronize());
 +        for (auto & kv : d.origins) {
 +            kv.second.pending   = false;
@@ -54836,6 +54876,9 @@ index 6e21eab0e..c239a4491 100644
 +        return;
 +    }
 +    ggml_cuda_async_input_drain(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    // see ggml_cuda_bounce_min (the context checkpoint restore).  A model weight is NOT special: a
 +    // WEIGHTS buffer is just a destination.  The exemption here used to keep the loader's mmap/pinned
 +    // uploads on the direct path, but it also let a genuinely pageable source reach the bare
@@ -54859,11 +54902,14 @@ index 6e21eab0e..c239a4491 100644
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
-@@ -1093,17 +2782,104 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -1093,17 +2817,110 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
  
      ggml_cuda_set_device(ctx->device);
 +    ggml_cuda_async_input_drain(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    // see ggml_cuda_bounce_min (the server's context checkpoint save)
 +    std::unique_lock<std::mutex> lock;
 +    char * pin = nullptr;
@@ -54924,6 +54970,9 @@ index 6e21eab0e..c239a4491 100644
 -    CUDA_CHECK(cudaMemcpy2DAsync(
 -        (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
 +    ggml_cuda_async_input_drain(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    // NEVER H2D straight from a (potentially pageable) host pointer with a 2-D copy: on ROCm a
 +    // pageable-source `hipMemcpy2DAsync` is pathologically slow AND can fault ("Page not present").
 +    // It crashed the `-sm tensor` + host-expert load, whose master is the pageable `CPU_REPACK`
@@ -54966,7 +55015,7 @@ index 6e21eab0e..c239a4491 100644
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
  
-@@ -1112,9 +2888,15 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
+@@ -1112,15 +2929,24 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
  
      ggml_cuda_set_device(ctx->device);
@@ -54985,7 +55034,26 @@ index 6e21eab0e..c239a4491 100644
  }
  
  static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
-@@ -1167,10 +2949,75 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+ 
+     if (!ggml_cuda_pinned_memory_disabled() &&
+             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+@@ -1146,6 +2972,9 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+ 
+     if (!ggml_cuda_pinned_memory_disabled() &&
+             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+@@ -1167,10 +2996,78 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
  
@@ -55034,6 +55102,9 @@ index 6e21eab0e..c239a4491 100644
 +            return false;
 +        }
 +        ggml_cuda_async_input_drain(dst_ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +        const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
 +        if (src_physical == dst_physical) {
 +            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
@@ -55061,7 +55132,7 @@ index 6e21eab0e..c239a4491 100644
          // compare the backing physical devices: distinct virtual devices may share one physical GPU,
          // in which case a same-device copy (not a peer copy) is required
          const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
-@@ -1181,7 +3028,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+@@ -1181,7 +3078,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
  #ifdef GGML_CUDA_NO_PEER_COPY
              return false;
  #else
@@ -55076,15 +55147,18 @@ index 6e21eab0e..c239a4491 100644
  #endif
          }
          CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-@@ -1244,6 +3097,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
+@@ -1244,6 +3147,10 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
  
      ggml_cuda_set_device(ctx->device);
 +    ggml_cuda_async_input_drain(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
      CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
      CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
  }
-@@ -1263,14 +3117,26 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
+@@ -1263,14 +3170,26 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
      /* .set_tensor_n    = */ ggml_backend_cuda_buffer_set_tensor_n,
      /* .get_tensor_n    = */ ggml_backend_cuda_buffer_get_tensor_n,
      /* .cpy_tensor_n    = */ ggml_backend_cuda_buffer_cpy_tensor_n,
@@ -55111,7 +55185,7 @@ index 6e21eab0e..c239a4491 100644
  static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
      ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
  
-@@ -1287,9 +3153,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1287,9 +3206,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
      ggml_cuda_set_device(buft_ctx->device);
  
      void * dev_ptr;
@@ -55124,7 +55198,7 @@ index 6e21eab0e..c239a4491 100644
          (void)cudaGetLastError();
          GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
          return nullptr;
-@@ -1300,6 +3168,95 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -1300,6 +3221,95 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
      return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
  }
  
@@ -55220,7 +55294,7 @@ index 6e21eab0e..c239a4491 100644
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
      return 128;
  
-@@ -1325,8 +3282,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
+@@ -1325,8 +3335,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
      return size;
  }
  
@@ -55231,7 +55305,7 @@ index 6e21eab0e..c239a4491 100644
      /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
      /* .alloc_buffer_n      = */ NULL,
      /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
-@@ -1334,6 +3291,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -1334,6 +3344,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
      /* .get_alloc_size_n    = */ NULL,
      /* .is_host             = */ NULL,
@@ -55241,7 +55315,7 @@ index 6e21eab0e..c239a4491 100644
  };
  
  ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
-@@ -1350,10 +3310,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1350,10 +3363,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
  
      if (!ggml_backend_cuda_buffer_type_initialized) {
          for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
@@ -55272,7 +55346,7 @@ index 6e21eab0e..c239a4491 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -1362,1270 +3340,8236 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1362,1257 +3393,8359 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -55286,6 +55360,9 @@ index 6e21eab0e..c239a4491 100644
 -// than mid-run.
 -struct ggml_backend_cuda_comm_context {
 -    using try_allreduce_fn = bool(*)(ggml_backend_cuda_comm_context *, struct ggml_tensor **);
+-
+-    std::vector<ggml_backend_t> backends;
+-    std::vector<int>            dev_ids;
 +// The KV is a plain `cudaMalloc` today, sized for the WHOLE context a user asked for and made BEFORE the
 +// movable-boundary slab exists, so `SLAB_INIT` maps `free VRAM - reserve` and every token of context is
 +// taken out of the MoE expert arena 1:1 (measured on 35B-A3B: +3840 MiB of `-c` = -3.75 GiB of arena).
@@ -55312,8 +55389,12 @@ index 6e21eab0e..c239a4491 100644
 +    return v > 0 ? (size_t) v : def_mib;
 +}
  
--    std::vector<ggml_backend_t> backends;
--    std::vector<int>            dev_ids;
+-    // Set by the init chain (comm_init_{nccl, internal, none}) to one of
+-    // try_allreduce_{nccl, internal, butterfly}.  nccl needs `comms`,
+-    // internal needs `ar_pipeline`, butterfly needs nothing.  Per-call
+-    // failures return false; the meta backend's generic implementation then
+-    // handles that call.
+-    try_allreduce_fn            try_allreduce = nullptr;
 +// The map unit.  Small enough that the floor `n_tensors * unit` stays a rounding error (a 27B KV buffer
 +// holds 32 tensors, so 4 MiB is 128 MiB of a 4 GiB context), large enough that a full 16 GiB region stays
 +// well inside the 5900 mappings VMM-PROBE T6 exercised (4096).  `LLAMA_KV_REGION_UNIT_MIB` overrides it;
@@ -55322,35 +55403,16 @@ index 6e21eab0e..c239a4491 100644
 +    return ggml_cuda_kv_region_env_mib("LLAMA_KV_REGION_UNIT_MIB", 4) << 20;
 +}
  
--    // Set by the init chain (comm_init_{nccl, internal, none}) to one of
--    // try_allreduce_{nccl, internal, butterfly}.  nccl needs `comms`,
--    // internal needs `ar_pipeline`, butterfly needs nothing.  Per-call
--    // failures return false; the meta backend's generic implementation then
--    // handles that call.
--    try_allreduce_fn            try_allreduce = nullptr;
+-    ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
 +// A hard cap on what may be MAPPED, for the negative test (and for a config that must not eat the arena).
 +// 0 = the whole reservation.  Exceeding it refuses the grow loudly instead of faulting the GPU.
 +static size_t ggml_cuda_kv_region_map_cap(void) {
 +    return ggml_cuda_kv_region_env_mib("LLAMA_KV_REGION_MAP_MAX_MIB", 0) << 20;
 +}
  
--    ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
--
 -    // Number of ranks in the communicator when each rank is a separate process. Zero unless
 -    // comm_init_rank created this context.
 -    int                         world_size = 0;
--
--    // Number of ranks taking part in the reduction. For a communicator from comm_init_rank this is
--    // world_size. Otherwise it is the number of backends this process holds. The NCCL reduction
--    // uses it to choose the tensor size below which it reduces in F32 rather than converting to
--    // BF16 first.
--    size_t n_ranks() const {
--        return world_size > 0 ? (size_t) world_size : backends.size();
--    }
--
--#ifdef GGML_USE_NCCL
--    std::vector<ncclComm_t>     comms;
--#endif // GGML_USE_NCCL
 +// LLAMA_KV_REGION_DEBUG=1: one line per growth step (the instrument for "how much physical did this run
 +// actually take", which is the whole claim of the slice).
 +static bool ggml_cuda_kv_region_debug(void) {
@@ -55358,13 +55420,12 @@ index 6e21eab0e..c239a4491 100644
 +    return on;
 +}
  
--    ~ggml_backend_cuda_comm_context() {
--#ifdef GGML_USE_NCCL
--        for (ncclComm_t comm : comms) {
--            NCCL_CHECK(ncclCommDestroy(comm));
--        }
--#endif // GGML_USE_NCCL
--        ggml_cuda_ar_pipeline_free(ar_pipeline);
+-    // Number of ranks taking part in the reduction. For a communicator from comm_init_rank this is
+-    // world_size. Otherwise it is the number of backends this process holds. The NCCL reduction
+-    // uses it to choose the tensor size below which it reduces in F32 rather than converting to
+-    // BF16 first.
+-    size_t n_ranks() const {
+-        return world_size > 0 ? (size_t) world_size : backends.size();
 +// ---------------------------------------------------------------------------------------------
 +// wip/kv-residency (TODO #118) A3: the RAM budget on the windowed KV's spill, plus the two facts the
 +// callers need (`--fit`'s sizing/report and the KV cache's own warning line).
@@ -55420,6 +55481,42 @@ index 6e21eab0e..c239a4491 100644
 +        const uint4 v = p[i];
 +        acc ^= v.x ^ v.y ^ v.z ^ v.w;
      }
++    if (acc == 0x9e3779b9u) {   // never true in practice: keeps the loads from being optimized out
++        *sink = acc;
++    }
++}
+ 
+-#ifdef GGML_USE_NCCL
+-    std::vector<ncclComm_t>     comms;
+-#endif // GGML_USE_NCCL
++static float ggml_cuda_kv_region_spill_read_gbps(int device) {
++    static float bw[GGML_CUDA_MAX_DEVICES];
++    static bool  done[GGML_CUDA_MAX_DEVICES] = {};
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return 0.0f;
++    }
++    if (done[device]) {
++        return bw[device];
++    }
++    done[device] = true;
++    bw[device] = 0.0f;
+ 
+-    ~ggml_backend_cuda_comm_context() {
+-#ifdef GGML_USE_NCCL
+-        for (ncclComm_t comm : comms) {
+-            NCCL_CHECK(ncclCommDestroy(comm));
++    ggml_cuda_set_device(device);
++    size_t l2 = 0;
++    {
++        cudaDeviceProp prop;
++        if (cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(device)) == cudaSuccess) {
++            l2 = (size_t) prop.l2CacheSize;
++        } else {
++            (void) cudaGetLastError();
+         }
+-#endif // GGML_USE_NCCL
+-        ggml_cuda_ar_pipeline_free(ar_pipeline);
+     }
 -};
 -
 -#ifdef GGML_USE_NCCL
@@ -55432,78 +55529,6 @@ index 6e21eab0e..c239a4491 100644
 -    // This then causes a crash in this function
 -    if (ne == 0) {
 -        return true;
-+    if (acc == 0x9e3779b9u) {   // never true in practice: keeps the loads from being optimized out
-+        *sink = acc;
-     }
-+}
- 
--    const size_t n_backends = comm_ctx->backends.size();
--    const size_t n_ranks    = comm_ctx->n_ranks();
--
--    for (size_t i = 0; i < n_backends; ++i) {
--        GGML_ASSERT(tensors[i] != nullptr);
--        GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
--        GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
-+static float ggml_cuda_kv_region_spill_read_gbps(int device) {
-+    static float bw[GGML_CUDA_MAX_DEVICES];
-+    static bool  done[GGML_CUDA_MAX_DEVICES] = {};
-+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-+        return 0.0f;
-     }
--
--    // For small tensors, simply reduce them as FP32.
--    // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
--    if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
--        for (size_t i = 0; i < n_backends; ++i) {
--            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
--                ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
--                ggml_cuda_set_device(cuda_ctx->device);
--                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, ggml_nbytes(tensors[i]), cuda_ctx->stream()));
--            }
--        }
--        NCCL_CHECK(ncclGroupStart());
--        for (size_t i = 0; i < n_backends; ++i) {
--            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
--            NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, ncclFloat, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
--        }
--        NCCL_CHECK(ncclGroupEnd());
--        return true;
-+    if (done[device]) {
-+        return bw[device];
-     }
-+    done[device] = true;
-+    bw[device] = 0.0f;
- 
--    // For large tensors it's faster to compress them to BF16 for the reduction:
--    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
--    to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
--
--    ggml_cuda_pool_alloc<nv_bfloat16> tmp[GGML_CUDA_MAX_DEVICES];
--    for (size_t i = 0; i < n_backends; ++i) {
--        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
--        tmp[i].pool = &cuda_ctx->pool();
--        tmp[i].alloc(ne);
--
--        ggml_cuda_set_device(cuda_ctx->device);
--        if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
--            to_bf16(tensors[i]->data, tmp[i].get(), ne, cuda_ctx->stream());
-+    ggml_cuda_set_device(device);
-+    size_t l2 = 0;
-+    {
-+        cudaDeviceProp prop;
-+        if (cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(device)) == cudaSuccess) {
-+            l2 = (size_t) prop.l2CacheSize;
-         } else {
--            CUDA_CHECK(cudaMemsetAsync(tmp[i].get(), 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
-+            (void) cudaGetLastError();
-         }
--        CUDA_CHECK(cudaGetLastError());
-     }
--
--    NCCL_CHECK(ncclGroupStart());
--    for (size_t i = 0; i < n_backends; ++i) {
--        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
--        NCCL_CHECK(ncclAllReduce(tmp[i].get(), tmp[i].get(), ne, ncclBfloat16, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
 +    size_t sz = l2 > 0 ? l2 * 4 : (size_t) (256u << 20);
 +    sz = std::max(sz, (size_t) (128u << 20));
 +    sz = std::min(sz, (size_t) (256u << 20));
@@ -55512,8 +55537,7 @@ index 6e21eab0e..c239a4491 100644
 +    if (cudaHostAlloc(&h, sz, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
 +        (void) cudaGetLastError();
 +        return 0.0f;
-     }
--    NCCL_CHECK(ncclGroupEnd());
++    }
 +    memset(h, 0x5a, sz);
 +    void * hd = nullptr;
 +    unsigned * sink = nullptr;
@@ -55529,7 +55553,7 @@ index 6e21eab0e..c239a4491 100644
 +        (void) cudaFree(sink);
 +        (void) cudaFreeHost(h);
 +        return 0.0f;
-+    }
+     }
 +    const int64_t t0 = ggml_time_us();
 +    ggml_cuda_kv_spill_read_probe<<<2048, 256, 0, 0>>>((const uint4 *) hd, sz/16, sink);
 +    const bool ok = cudaDeviceSynchronize() == cudaSuccess;
@@ -55547,8 +55571,8 @@ index 6e21eab0e..c239a4491 100644
 +    return bw[device];
 +}
  
--    for (size_t i = 0; i < n_backends; ++i) {
--        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+-    const size_t n_backends = comm_ctx->backends.size();
+-    const size_t n_ranks    = comm_ctx->n_ranks();
 +static float ggml_backend_cuda_kv_region_spill_read_gbps(ggml_backend_dev_t dev) {
 +    if (dev == nullptr) {
 +        return 0.0f;
@@ -55563,25 +55587,39 @@ index 6e21eab0e..c239a4491 100644
 +    return ggml_cuda_kv_region_spill_read_gbps(device);
 +}
  
--        ggml_cuda_set_device(cuda_ctx->device);
--        to_fp32(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
--        CUDA_CHECK(cudaGetLastError());
+-    for (size_t i = 0; i < n_backends; ++i) {
+-        GGML_ASSERT(tensors[i] != nullptr);
+-        GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
+-        GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
 +// The PCIe link constant the spill's cost model uses: the backend's own one-off H2D calibration (it is
 +// what the MoE staging already measures), in GB/s, 0 if it could not be measured.
 +static float ggml_backend_cuda_kv_region_link_gbps(ggml_backend_dev_t dev) {
 +    if (dev == nullptr) {
 +        return 0.0f;
-     }
++    }
 +    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
 +    if (backend == nullptr) {
 +        return 0.0f;
-+    }
+     }
 +    const float gbps = backend->iface.stage_h2d_gbps != nullptr ? backend->iface.stage_h2d_gbps(backend) : 0.0f;
 +    ggml_backend_free(backend);
 +    return gbps;
 +}
  
--    return true;
+-    // For small tensors, simply reduce them as FP32.
+-    // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
+-    if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
+-        for (size_t i = 0; i < n_backends; ++i) {
+-            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+-                ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+-                ggml_cuda_set_device(cuda_ctx->device);
+-                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, ggml_nbytes(tensors[i]), cuda_ctx->stream()));
+-            }
+-        }
+-        NCCL_CHECK(ncclGroupStart());
+-        for (size_t i = 0; i < n_backends; ++i) {
+-            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+-            NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, ncclFloat, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
 +#if defined(__linux__)
 +// MemAvailable in bytes, or -1 (non-Linux, or unreadable: the ceiling is then disabled).
 +static int64_t ggml_cuda_kv_available_ram_bytes() {
@@ -55596,12 +55634,13 @@ index 6e21eab0e..c239a4491 100644
 +        if (sscanf(line, "MemAvailable: %lld kB", &v) == 1) {
 +            kb = (int64_t) v;
 +            break;
-+        }
-+    }
+         }
+-        NCCL_CHECK(ncclGroupEnd());
+-        return true;
+     }
 +    fclose(f);
 +    return kb > 0 ? kb * 1024 : -1;
- }
--#endif // GGML_USE_NCCL
++}
 +#elif defined(GGML_USE_HIP) && defined(_WIN32)
 +int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.cu)
 +static int64_t ggml_cuda_kv_available_ram_bytes() {
@@ -55613,25 +55652,28 @@ index 6e21eab0e..c239a4491 100644
 +}
 +#endif
  
--// Run the internal AR pipeline.  Returns false on unsupported / failed input
--// -- the caller decides whether to abort (env-forced) or fall back silently.
--static bool ggml_backend_cuda_comm_allreduce_internal(
--        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
--    GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+-    // For large tensors it's faster to compress them to BF16 for the reduction:
+-    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+-    to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
 +// Is this buffer type the KV region's?  `--fit` uses it to tell the KV's own bytes (the only part of the
 +// context tier that scales with `-c`) from the rest.
 +static ggml_backend_buffer_t ggml_backend_cuda_kv_region_buffer_type_alloc_buffer(
 +        ggml_backend_buffer_type_t buft, size_t size);   // defined with the buffer type, below
  
--    const size_t n_backends = comm_ctx->backends.size();
--    GGML_ASSERT(n_backends == 2);
--    GGML_ASSERT(tensors[0] != nullptr);
+-    ggml_cuda_pool_alloc<nv_bfloat16> tmp[GGML_CUDA_MAX_DEVICES];
+-    for (size_t i = 0; i < n_backends; ++i) {
+-        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+-        tmp[i].pool = &cuda_ctx->pool();
+-        tmp[i].alloc(ne);
 +static int ggml_backend_cuda_kv_region_is_kv_buft(ggml_backend_buffer_type_t buft) {
 +    return buft != nullptr && buft->iface.alloc_buffer == ggml_backend_cuda_kv_region_buffer_type_alloc_buffer;
 +}
  
--    const int64_t   ne   = ggml_nelements(tensors[0]);
--    const ggml_type type = tensors[0]->type;
+-        ggml_cuda_set_device(cuda_ctx->device);
+-        if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
+-            to_bf16(tensors[i]->data, tmp[i].get(), ne, cuda_ctx->stream());
+-        } else {
+-            CUDA_CHECK(cudaMemsetAsync(tmp[i].get(), 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
 +// wip/kv-residency (TODO #118) DIAGNOSTIC: `LLAMA_KV_REGION_SPILL_SKIP=<i,j,...>` keeps the listed TENSORS
 +// (indices into a buffer's tensor list, in creation order -- `LLAMA_KV_REGION_DEBUG=1` prints the growth per
 +// tensor) fully resident, so one tensor's spill can be isolated.  It exists to bisect the open finding in
@@ -55662,24 +55704,32 @@ index 6e21eab0e..c239a4491 100644
 +    for (int x : skip) {
 +        if (x == tensor_index) {
 +            return true;
-+        }
-+    }
+         }
+-        CUDA_CHECK(cudaGetLastError());
+     }
 +    return false;
 +}
  
--    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
--        GGML_LOG_DEBUG("%s: internal unsupported: type=%d\n", __func__, (int) type);
--        return false;
+-    NCCL_CHECK(ncclGroupStart());
+-    for (size_t i = 0; i < n_backends; ++i) {
+-        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+-        NCCL_CHECK(ncclAllReduce(tmp[i].get(), tmp[i].get(), ne, ncclBfloat16, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
 +static int ggml_cuda_kv_spill_ram_pct(void) {
 +    const char * e = getenv("LLAMA_KV_SPILL_RAM_PCT");
 +    if (e == nullptr || e[0] == '\0') {
 +        return 85;
      }
+-    NCCL_CHECK(ncclGroupEnd());
+-
+-    for (size_t i = 0; i < n_backends; ++i) {
+-        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
 +    const int v = atoi(e);
 +    return v < 0 ? 85 : v;
 +}
  
--    if (ne == 0) {
+-        ggml_cuda_set_device(cuda_ctx->device);
+-        to_fp32(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
+-        CUDA_CHECK(cudaGetLastError());
 +// Process-wide pinned-spill accounting, so two caches (Flash-Next has two) share one ceiling rather than
 +// each taking the whole of it.
 +static std::mutex g_kv_spill_mutex;
@@ -55691,18 +55741,9 @@ index 6e21eab0e..c239a4491 100644
 +static bool ggml_cuda_kv_spill_allow(size_t bytes) {
 +    const int pct = ggml_cuda_kv_spill_ram_pct();
 +    if (pct <= 0) {
-         return true;
++        return true;
      }
 -
--    for (size_t i = 0; i < n_backends; ++i) {
--        if (tensors[i] == nullptr) {
--            GGML_LOG_ERROR("%s: internal failed: tensor[%zu] is null\n", __func__, i);
--            return false;
--        }
--        if (ggml_nelements(tensors[i]) != ne || tensors[i]->type != type) {
--            GGML_LOG_ERROR("%s: internal failed: tensor[%zu] ne=%" PRId64 " type=%d expected ne=%" PRId64 " type=%d\n",
--                           __func__, i, ggml_nelements(tensors[i]), (int) tensors[i]->type, ne, (int) type);
--            return false;
 +    std::lock_guard<std::mutex> lock(g_kv_spill_mutex);
 +    if (g_kv_spill_cap == -2) {
 +        const int64_t avail = ggml_cuda_kv_available_ram_bytes();
@@ -55711,12 +55752,7 @@ index 6e21eab0e..c239a4491 100644
 +            GGML_LOG_INFO("%s: windowed KV spill ceiling: %d%% of MemAvailable = %.1f MiB "
 +                          "(LLAMA_KV_SPILL_RAM_PCT)\n", __func__, pct,
 +                          (double) g_kv_spill_cap / (1024.0 * 1024.0));
-         }
--        if (!ggml_is_contiguously_allocated(tensors[i])) {
--            GGML_LOG_DEBUG("%s: internal unsupported: tensor[%zu] is not contiguously allocated: ne=%" PRId64 " nbytes=%zu packed=%zu type=%d\n",
--                           __func__, i, ne, ggml_nbytes(tensors[i]),
--                           (size_t) ne * ggml_type_size(type) / ggml_blck_size(type), (int) type);
--            return false;
++        }
 +    }
 +    if (g_kv_spill_cap <= 0) {
 +        return true;   // no MemAvailable: keep the configured window
@@ -55731,17 +55767,30 @@ index 6e21eab0e..c239a4491 100644
 +                           "raise LLAMA_KV_SPILL_RAM_PCT.\n", __func__,
 +                           (double) bytes / (1024.0 * 1024.0), (double) g_kv_spill_used / (1024.0 * 1024.0),
 +                           (double) g_kv_spill_cap / (1024.0 * 1024.0), pct);
-         }
--        if (((uintptr_t) tensors[i]->data & 0xF) != 0) {
--            GGML_LOG_DEBUG("%s: internal unsupported: tensor[%zu] data pointer is not 16-byte aligned: %p type=%d ne=%" PRId64 "\n",
--                           __func__, i, tensors[i]->data, (int) type, ne);
--            return false;
++        }
 +        return false;
 +    }
 +    g_kv_spill_used += (int64_t) bytes;
-+    return true;
-+}
-+
+     return true;
+ }
+-#endif // GGML_USE_NCCL
+-
+-// Run the internal AR pipeline.  Returns false on unsupported / failed input
+-// -- the caller decides whether to abort (env-forced) or fall back silently.
+-static bool ggml_backend_cuda_comm_allreduce_internal(
+-        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+-    GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+-
+-    const size_t n_backends = comm_ctx->backends.size();
+-    GGML_ASSERT(n_backends == 2);
+-    GGML_ASSERT(tensors[0] != nullptr);
+-
+-    const int64_t   ne   = ggml_nelements(tensors[0]);
+-    const ggml_type type = tensors[0]->type;
+ 
+-    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
+-        GGML_LOG_DEBUG("%s: internal unsupported: type=%d\n", __func__, (int) type);
+-        return false;
 +// What is LEFT for a new cache to PLAN, in bytes (SIZE_MAX = no ceiling / unknown).  `reserved` is the sum
 +// of the worst-case spills the caches created so far have planned, so two caches (Flash-Next has two) cannot
 +// each plan the whole ceiling and then trip the run-time check.
@@ -55749,7 +55798,10 @@ index 6e21eab0e..c239a4491 100644
 +    const int pct = ggml_cuda_kv_spill_ram_pct();
 +    if (pct <= 0) {
 +        return SIZE_MAX;
-+    }
+     }
+-
+-    if (ne == 0) {
+-        return true;
 +    std::lock_guard<std::mutex> lock(g_kv_spill_mutex);
 +    if (g_kv_spill_cap == -2) {
 +        const int64_t avail = ggml_cuda_kv_available_ram_bytes();
@@ -55758,36 +55810,48 @@ index 6e21eab0e..c239a4491 100644
 +            GGML_LOG_INFO("%s: windowed KV spill ceiling: %d%% of MemAvailable = %.1f MiB "
 +                          "(LLAMA_KV_SPILL_RAM_PCT)\n", __func__, pct,
 +                          (double) g_kv_spill_cap / (1024.0 * 1024.0));
-         }
--        GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
-     }
++        }
++    }
 +    if (g_kv_spill_cap <= 0) {
 +        return SIZE_MAX;
-+    }
+     }
 +    const int64_t left = g_kv_spill_cap - g_kv_spill_reserved;
 +    return left > 0 ? (size_t) left : 0;
 +}
  
--    return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
+-    for (size_t i = 0; i < n_backends; ++i) {
+-        if (tensors[i] == nullptr) {
+-            GGML_LOG_ERROR("%s: internal failed: tensor[%zu] is null\n", __func__, i);
+-            return false;
+-        }
+-        if (ggml_nelements(tensors[i]) != ne || tensors[i]->type != type) {
+-            GGML_LOG_ERROR("%s: internal failed: tensor[%zu] ne=%" PRId64 " type=%d expected ne=%" PRId64 " type=%d\n",
+-                           __func__, i, ggml_nelements(tensors[i]), (int) tensors[i]->type, ne, (int) type);
+-            return false;
+-        }
+-        if (!ggml_is_contiguously_allocated(tensors[i])) {
+-            GGML_LOG_DEBUG("%s: internal unsupported: tensor[%zu] is not contiguously allocated: ne=%" PRId64 " nbytes=%zu packed=%zu type=%d\n",
+-                           __func__, i, ne, ggml_nbytes(tensors[i]),
+-                           (size_t) ne * ggml_type_size(type) / ggml_blck_size(type), (int) type);
+-            return false;
+-        }
+-        if (((uintptr_t) tensors[i]->data & 0xF) != 0) {
+-            GGML_LOG_DEBUG("%s: internal unsupported: tensor[%zu] data pointer is not 16-byte aligned: %p type=%d ne=%" PRId64 "\n",
+-                           __func__, i, tensors[i]->data, (int) type, ne);
+-            return false;
+-        }
+-        GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
 +// Account a cache's PLANNED worst-case spill (its clamped window), so the next cache sees what is left.
 +static void ggml_backend_cuda_kv_region_spill_ram_reserve(size_t bytes) {
 +    if (bytes == 0) {
 +        return;
-+    }
+     }
 +    std::lock_guard<std::mutex> lock(g_kv_spill_mutex);
 +    g_kv_spill_reserved += (int64_t) bytes;
- }
++}
  
--// ---------------------------------------------------------------------------
--// Per-call dispatch -- three variants, one per backend.  Each is set as
--// comm_ctx->try_allreduce by the matching init step.  Per-call failure
--// returns false; the meta backend's generic implementation handles that call.
--// ---------------------------------------------------------------------------
- 
--#ifdef GGML_USE_NCCL
--static bool ggml_backend_cuda_comm_try_allreduce_nccl(
--        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
--    return ggml_backend_cuda_comm_allreduce_nccl(comm_ctx, tensors);
+-    return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
++
 +// What is LEFT of the pinned-spill ceiling, in bytes (SIZE_MAX = no ceiling / unknown).  `llama_kv_cache`
 +// clamps the window against this at creation and then RESERVES its plan; `ggml_cuda_kv_spill_allow` enforces
 +// the ceiling as the spill is actually mapped.
@@ -55810,18 +55874,19 @@ index 6e21eab0e..c239a4491 100644
 +                   (need_off >> 20), ((need_off + need_bytes) >> 20), reason,
 +                   ggml_cuda_kv_region_map_cap() != 0 ? ", raise LLAMA_KV_REGION_MAP_MAX_MIB" : "");
  }
--#endif // GGML_USE_NCCL
  
--static bool ggml_backend_cuda_comm_try_allreduce_internal(
--        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
--    return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors);
--}
+-// ---------------------------------------------------------------------------
+-// Per-call dispatch -- three variants, one per backend.  Each is set as
+-// comm_ctx->try_allreduce by the matching init step.  Per-call failure
+-// returns false; the meta backend's generic implementation handles that call.
+-// ---------------------------------------------------------------------------
 +// wip/kv-residency: the diagnostic skip list (defined with the spill ceiling, below).
 +static bool ggml_cuda_kv_spill_skip(int tensor_index);
  
--static bool ggml_backend_cuda_comm_try_allreduce_butterfly(
--        ggml_backend_cuda_comm_context *, struct ggml_tensor **) {
--    return false;
+-#ifdef GGML_USE_NCCL
+-static bool ggml_backend_cuda_comm_try_allreduce_nccl(
+-        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+-    return ggml_backend_cuda_comm_allreduce_nccl(comm_ctx, tensors);
 +// ---------------------------------------------------------------------------------------------
 +// wip/adaptive-kv-stream-comparison: the overlapped KV stage (DESIGN-overlapped-kv.md §2.5).
 +//
@@ -55877,14 +55942,33 @@ index 6e21eab0e..c239a4491 100644
 +    }();
 +    return on;
  }
+-#endif // GGML_USE_NCCL
+ 
+-static bool ggml_backend_cuda_comm_try_allreduce_internal(
+-        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+-    return ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors);
++static bool ggml_cuda_kv_stage_debug() {
++    static const bool on = getenv("LLAMA_KV_STAGE_DEBUG") != nullptr && atoi(getenv("LLAMA_KV_STAGE_DEBUG")) != 0;
++    return on;
+ }
+ 
+-static bool ggml_backend_cuda_comm_try_allreduce_butterfly(
+-        ggml_backend_cuda_comm_context *, struct ggml_tensor **) {
+-    return false;
++static bool ggml_cuda_kv_stage_verify() {
++    static const bool on = getenv("LLAMA_KV_STAGE_VERIFY") != nullptr && atoi(getenv("LLAMA_KV_STAGE_VERIFY")) != 0;
++    return on;
+ }
  
 -static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
 -    if (comm_ctx_v == nullptr) {
 -        return;
 -    }
 -    delete static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
-+static bool ggml_cuda_kv_stage_debug() {
-+    static const bool on = getenv("LLAMA_KV_STAGE_DEBUG") != nullptr && atoi(getenv("LLAMA_KV_STAGE_DEBUG")) != 0;
++// A test hook, not a knob: every mirror fill is refused, so S2 can prove a refused fill DECLINES the stage
++// (one WARN, today's path, the run completes) instead of serving a hole.
++static bool ggml_cuda_kv_stage_mirror_fault() {
++    static const bool on = getenv("LLAMA_KV_STAGE_MIRROR_FAULT") != nullptr && atoi(getenv("LLAMA_KV_STAGE_MIRROR_FAULT")) != 0;
 +    return on;
  }
  
@@ -55894,29 +55978,6 @@ index 6e21eab0e..c239a4491 100644
 -// ---------------------------------------------------------------------------
 -static void ggml_backend_cuda_comm_init_none(ggml_backend_cuda_comm_context * ret) {
 -    ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_butterfly;
-+static bool ggml_cuda_kv_stage_verify() {
-+    static const bool on = getenv("LLAMA_KV_STAGE_VERIFY") != nullptr && atoi(getenv("LLAMA_KV_STAGE_VERIFY")) != 0;
-+    return on;
- }
- 
--static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context * ret) {
--    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
--    if (ret->ar_pipeline) {
--        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
--        return;
--    }
-+// A test hook, not a knob: every mirror fill is refused, so S2 can prove a refused fill DECLINES the stage
-+// (one WARN, today's path, the run completes) instead of serving a hole.
-+static bool ggml_cuda_kv_stage_mirror_fault() {
-+    static const bool on = getenv("LLAMA_KV_STAGE_MIRROR_FAULT") != nullptr && atoi(getenv("LLAMA_KV_STAGE_MIRROR_FAULT")) != 0;
-+    return on;
-+}
- 
--    // Clear sticky CUDA error from the failed init.
--    (void) cudaGetLastError();
--    GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
--                  "falling back to meta-backend butterfly\n");
--    ggml_backend_cuda_comm_init_none(ret);
 +// An A/B arm, never a knob: allocate the mirror from the DRIVER's host pool (`hipHostMalloc`) instead of an
 +// anonymous `mmap` + `MADV_HUGEPAGE` + `hipHostRegister`.  Both are "pinned" to us and both measured 55.7-55.8
 +// GB/s concurrent with compute (DESIGN 1.2), but on ROCm they are NOT the same object: a registered range is a
@@ -55931,46 +55992,29 @@ index 6e21eab0e..c239a4491 100644
 +    return on;
  }
  
--static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
--#ifdef GGML_USE_NCCL
--    // Disabling NCCL path when CUDA virtual devices are in use since NCCL requires one distinct physical GPU per rank.
--    const ggml_cuda_device_info & info = ggml_cuda_info();
--    if (info.device_count > info.physical_device_count) {
--        GGML_LOG_WARN("NCCL disabled: virtual devices in use; "
--                      "falling back to internal AllReduce\n");
--        ggml_backend_cuda_comm_init_internal(ret);
+-static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context * ret) {
+-    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
+-    if (ret->ar_pipeline) {
+-        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
 +static void ggml_cuda_kv_stage_seg_release(ggml_cuda_kv_stage_seg & s) {
 +    if (s.base == nullptr) {
          return;
      }
 -
--    const size_t n = ret->dev_ids.size();
--    ret->comms.resize(n);
--    ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
--    if (rc == ncclSuccess) {
--        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+-    // Clear sticky CUDA error from the failed init.
 +    if (ggml_cuda_kv_stage_hostalloc()) {
 +        (void) cudaFreeHost(s.base);
 +        (void) cudaGetLastError();
 +        s.base = s.base_dev = nullptr;
 +        s.bytes = s.stride = s.valid = 0;
-         return;
-     }
--
--    ret->comms.clear();
--    GGML_LOG_WARN("NCCL init failed (%s); falling back to internal AllReduce\n",
--                  ncclGetErrorString(rc));
--#else // GGML_USE_NCCL
--#ifndef GGML_USE_HIP
--    GGML_LOG_WARN("NCCL not compiled in; falling back to internal AllReduce.  "
--                  "Recompile with -DGGML_CUDA_NCCL=ON for best multi-GPU performance.\n");
--#endif // !GGML_USE_HIP
--#endif // GGML_USE_NCCL
--
--    ggml_backend_cuda_comm_init_internal(ret);
++        return;
++    }
 +#if defined(__linux__)
 +    (void) cudaHostUnregister(s.base);
-+    (void) cudaGetLastError();
+     (void) cudaGetLastError();
+-    GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
+-                  "falling back to meta-backend butterfly\n");
+-    ggml_backend_cuda_comm_init_none(ret);
 +    (void) munlock(s.base, s.bytes);   // S3: undo the explicit mlock taken in seg_grow (ROCm #14771)
 +    munmap(s.base, s.bytes);
 +#else
@@ -55980,15 +56024,15 @@ index 6e21eab0e..c239a4491 100644
 +    s.bytes = s.stride = s.valid = 0;
  }
  
--// Top-level init.  Picks one of the three init paths based on
--// GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
--// any fallback.  Unrecognised env values warn and fall through to the
--// platform default.
--static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_backends) {
--    for (size_t i = 0; i < n_backends; i++) {
--        if (!ggml_backend_is_cuda(backends[i])) {
--            return nullptr;
--        }
+-static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
+-#ifdef GGML_USE_NCCL
+-    // Disabling NCCL path when CUDA virtual devices are in use since NCCL requires one distinct physical GPU per rank.
+-    const ggml_cuda_device_info & info = ggml_cuda_info();
+-    if (info.device_count > info.physical_device_count) {
+-        GGML_LOG_WARN("NCCL disabled: virtual devices in use; "
+-                      "falling back to internal AllReduce\n");
+-        ggml_backend_cuda_comm_init_internal(ret);
+-        return;
 +// Grow one segment to `need` bytes per stream (kept: the bytes already valid).  A growth REPLACES the
 +// registration, so it moves the device alias: the next capture must be re-made
 +// (`ggml_cuda_graph_mem_freed`), exactly as a slide invalidates a capture that baked `n_stage`.
@@ -55998,11 +56042,12 @@ index 6e21eab0e..c239a4491 100644
 +        return true;
      }
 -
--    auto * ret = new ggml_backend_cuda_comm_context;
--    ret->backends.assign(backends, backends + n_backends);
--    ret->dev_ids.reserve(n_backends);
--    for (size_t i = 0; i < n_backends; i++) {
--        ret->dev_ids.push_back(static_cast<ggml_backend_cuda_context *>(backends[i]->context)->device);
+-    const size_t n = ret->dev_ids.size();
+-    ret->comms.resize(n);
+-    ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
+-    if (rc == ncclSuccess) {
+-        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+-        return;
 +    // Geometric, so a run pays O(log) registrations rather than one per slide: +50% and at least 8 MiB.
 +    size_t want = need + std::max(need/2, (size_t) 8 << 20);
 +    want = ((want + (2u << 20) - 1) / (2u << 20)) * (2u << 20);
@@ -56018,44 +56063,61 @@ index 6e21eab0e..c239a4491 100644
      }
 +    ggml_cuda_set_device(device);
  
--    const char * env = getenv("GGML_CUDA_ALLREDUCE");
--    if (!env) {
--        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
+-    ret->comms.clear();
+-    GGML_LOG_WARN("NCCL init failed (%s); falling back to internal AllReduce\n",
+-                  ncclGetErrorString(rc));
+-#else // GGML_USE_NCCL
+-#ifndef GGML_USE_HIP
+-    GGML_LOG_WARN("NCCL not compiled in; falling back to internal AllReduce.  "
+-                  "Recompile with -DGGML_CUDA_NCCL=ON for best multi-GPU performance.\n");
+-#endif // !GGML_USE_HIP
+-#endif // GGML_USE_NCCL
+-
+-    ggml_backend_cuda_comm_init_internal(ret);
+-}
+-
+-// Top-level init.  Picks one of the three init paths based on
+-// GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
+-// any fallback.  Unrecognised env values warn and fall through to the
+-// platform default.
+-static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_backends) {
+-    for (size_t i = 0; i < n_backends; i++) {
+-        if (!ggml_backend_is_cuda(backends[i])) {
+-            return nullptr;
 +    char * base = nullptr;
 +    const bool hostalloc = ggml_cuda_kv_stage_hostalloc();
 +    if (hostalloc) {
 +        if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
 +            (void) cudaGetLastError();
 +            return false;
-+        }
+         }
 +    } else
- #if defined(__linux__)
--        ggml_backend_cuda_comm_init_nccl(ret);
++#if defined(__linux__)
 +    {
 +    base = (char *) mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +    if (base == MAP_FAILED) {
 +        (void) cudaGetLastError();
 +        return false;
-+    }
+     }
+-
+-    auto * ret = new ggml_backend_cuda_comm_context;
+-    ret->backends.assign(backends, backends + n_backends);
+-    ret->dev_ids.reserve(n_backends);
+-    for (size_t i = 0; i < n_backends; i++) {
+-        ret->dev_ids.push_back(static_cast<ggml_backend_cuda_context *>(backends[i]->context)->device);
 +    (void) madvise(base, total, MADV_HUGEPAGE);   // best effort; no THP is only the historical pin cost
 +    // NOT memset here, on purpose: a host touch (added to pre-fault huge pages, hoping for the probes' 55.8 GB/s)
 +    // measured NO change in either the fill rate or the decode rate -- the DMA reaches 55.3 GB/s from a mapping
 +    // whose pages were first written by the copy engine -- and it costs host memory bandwidth at every growth.
-+    }
+     }
+-
+-    const char * env = getenv("GGML_CUDA_ALLREDUCE");
+-    if (!env) {
+-        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
+-#if defined(__linux__)
+-        ggml_backend_cuda_comm_init_nccl(ret);
  #else
 -        ggml_backend_cuda_comm_init_internal(ret);
--#endif // defined(__linux__)
--    } else {
--        std::string env_str(env);
--        if (env_str == "nccl") {
--            ggml_backend_cuda_comm_init_nccl(ret);
--        } else if (env_str == "internal") {
--            ggml_backend_cuda_comm_init_internal(ret);
--        } else if (env_str == "none") {
--            ggml_backend_cuda_comm_init_none(ret);
--        } else {
--            GGML_LOG_WARN("unknown GGML_CUDA_ALLREDUCE value: %s\n", env);
--            ggml_backend_cuda_comm_init_none(ret);
 +    {
 +    if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
 +        (void) cudaGetLastError();
@@ -56085,17 +56147,26 @@ index 6e21eab0e..c239a4491 100644
 +            GGML_LOG_WARN("%s: device %d: the stage mirror could not lock %.2f MiB (mlock: %s); it stays a "
 +                          "reclaimable registered range, which ROCm may evict mid-fill (rocm-systems #14771)\n",
 +                          __func__, device, (double) total / 1048576.0, strerror(errno));
-         }
-     }
--
--    return ret;
++        }
++    }
 +    if (cudaHostRegister(base, total, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
 +        (void) cudaGetLastError();
 +        munmap(base, total);
 +        return false;
 +    }
 +    }   // !hostalloc: an anonymous Linux mapping -- the pin and the registration are what make it DMA-able
-+#endif // defined(__linux__)
+ #endif // defined(__linux__)
+-    } else {
+-        std::string env_str(env);
+-        if (env_str == "nccl") {
+-            ggml_backend_cuda_comm_init_nccl(ret);
+-        } else if (env_str == "internal") {
+-            ggml_backend_cuda_comm_init_internal(ret);
+-        } else if (env_str == "none") {
+-            ggml_backend_cuda_comm_init_none(ret);
+-        } else {
+-            GGML_LOG_WARN("unknown GGML_CUDA_ALLREDUCE value: %s\n", env);
+-            ggml_backend_cuda_comm_init_none(ret);
 +    void * dev = nullptr;
 +    if (cudaHostGetDevicePointer(&dev, base, 0) != cudaSuccess) {
 +        // UVA: the host pointer IS the device address.  An unavailable alias is not a failure.
@@ -56108,10 +56179,12 @@ index 6e21eab0e..c239a4491 100644
 +            if (s.valid != 0) {
 +                memcpy(base + st*want, s.base + st*s.stride, s.valid);
 +            }
-+        }
+         }
 +        *pinned -= s.bytes;
 +        ggml_cuda_kv_stage_seg_release(s);
-+    }
+     }
+-
+-    return ret;
 +    s.base     = base;
 +    s.base_dev = (char *) dev;
 +    s.bytes    = total;
@@ -56724,6 +56797,9 @@ index 6e21eab0e..c239a4491 100644
 -        int64_t r2,   int64_t r3) {
 -    const int64_t i13 = blockIdx.x * blockDim.x + threadIdx.x;
 -    const int64_t i12 = blockIdx.y * blockDim.y + threadIdx.y;
+-
+-    if (i13 >= ne13 || i12 >= ne12) {
+-        return;
 +    // 1. the slot's previous READER must be done before it is overwritten.  Inside a capture that is only
 +    //    expressible for a reader the capture itself recorded (`capture_begin` has already drained the rest).
 +    if (r->consumed_used[slot] && (!cuda_ctx.capturing || r->consumed_in_cap[slot])) {
@@ -56785,10 +56861,14 @@ index 6e21eab0e..c239a4491 100644
 +    if (r->ev_t1 != nullptr) {
 +        CUDA_CHECK(cudaEventRecord(r->ev_t1, s));
 +        r->last_fill_bytes = rows*(tk.nb1 + tv.nb1);
-+    }
+     }
  
--    if (i13 >= ne13 || i12 >= ne12) {
--        return;
+-    const int64_t i03 = i13 / r3;
+-    const int64_t i02 = i12 / r2;
+-
+-    ptrs_src[0*ne23 + i12 + i13*ne12] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
+-    ptrs_src[1*ne23 + i12 + i13*ne12] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
+-    ptrs_dst[0*ne23 + i12 + i13*ne12] = (      char *)         dst + i12*nbd2 + i13*nbd3;
 +    r->ready_layer[slot] = layer;
 +    r->ready_rows [slot] = rows;
 +    r->ready_gen  [slot] = m->gen;
@@ -56799,21 +56879,13 @@ index 6e21eab0e..c239a4491 100644
 +        GGML_LOG_INFO("%s: device %d: stage fill: layer %d -> slot %d, %zu rows, %.2f MiB (K %.0f B + V %.0f B/row)\n",
 +                      __func__, bctx->device, layer, slot, rows,
 +                      (double) rows*(tk.nb1 + tv.nb1) / 1048576.0, (double) tk.nb1, (double) tv.nb1);
-     }
++    }
 +    r->fills++;
 +    if (cuda_ctx.capturing) {
 +        r->capture_filled = true;   // the capture has FORKED: it must be re-joined before it may end
 +    }
-+}
+ }
  
--    const int64_t i03 = i13 / r3;
--    const int64_t i02 = i12 / r2;
--
--    ptrs_src[0*ne23 + i12 + i13*ne12] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
--    ptrs_src[1*ne23 + i12 + i13*ne12] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
--    ptrs_dst[0*ne23 + i12 + i13*ne12] = (      char *)         dst + i12*nbd2 + i13*nbd3;
--}
--
 -// Type traits for mapping ggml types to CUDA/cuBLAS types
 -template<ggml_type T>
 -struct batched_mul_mat_traits;
@@ -57267,44 +57339,18 @@ index 6e21eab0e..c239a4491 100644
 -    cudaDataType_t cu_data_type_b = traits::data_type;
 -    const void * alpha = traits::get_alpha();
 -    const void * beta = traits::get_beta();
-+void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx) {
-+    if (cuda_ctx.device < 0 || cuda_ctx.device >= GGML_CUDA_MAX_DEVICES) {
-+        return;
-+    }
-+    ggml_cuda_kv_stage_pending & p = g_kv_stage_pending[cuda_ctx.device];
-+    if (!p.active) {
-+        return;
-+    }
-+    p.active = false;
- 
+-
 -    const int cc = ggml_cuda_info().devices[ctx.device].cc;
 -    bool prefer_f32_output = false;
 -    if (compute_type == GGML_TYPE_F16) {
 -        prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
 -    } else if (compute_type == GGML_TYPE_BF16) {
 -        prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_RDNA4_M(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
-+    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
-+    ggml_cuda_kv_stage_ring * r = p.bctx->kv_ring;
-+    if (r == nullptr || r->disabled) {
-+        return;
-+    }
-+    ggml_cuda_set_device(cuda_ctx.device);
-+    if (!ggml_cuda_kv_stage_ring_init(r, cuda_ctx.device)) {
-+        r->disabled = true;   // no events: nothing to record, nothing to fill
++void ggml_cuda_kv_stage_end(ggml_backend_cuda_context & cuda_ctx) {
++    if (cuda_ctx.device < 0 || cuda_ctx.device >= GGML_CUDA_MAX_DEVICES) {
 +        return;
      }
-+    // The kernel that reads the slot is now ENQUEUED on the compute stream: record that, so the copy stream can
-+    // wait on it before it overwrites the slot.  With two slots the next fill targets the OTHER one, whose last
-+    // reader was the previous FA layer -- so the fill has two layers of slack, and nothing waits on the copy
-+    // engine from inside a kernel (no cycle, no ROCr/SDMA work; DESIGN §2.2).  A launch that DECLINED the slot
-+    // still records it: the slot was not read, so "free as of now" is the safe (conservative) statement.
-+    CUDA_CHECK(cudaEventRecord(r->ev_consumed[p.slot], cuda_ctx.stream()));
-+    r->consumed_used   [p.slot] = true;
-+    r->consumed_in_cap [p.slot] = cuda_ctx.capturing;
-+
-+    ggml_cuda_kv_stage_fill(cuda_ctx, p.bctx, p.jn % r->n_slots, p.jn, p.it_k, p.it_v);
-+}
- 
+-
 -    if (prefer_f32_output) {
 -        dst_ptr = (char *) dst_ddf;
 -        cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
@@ -57318,6 +57364,82 @@ index 6e21eab0e..c239a4491 100644
 -            dst_ptr = (char *) dst_temp.alloc(ne_dst);
 -            nbd2 /= sizeof(float) / sizeof(cuda_t);
 -            nbd3 /= sizeof(float) / sizeof(cuda_t);
+-        }
++    ggml_cuda_kv_stage_pending & p = g_kv_stage_pending[cuda_ctx.device];
++    if (!p.active) {
++        return;
+     }
++    p.active = false;
+ 
+-    GGML_ASSERT(ne12 % ne02 == 0);
+-    GGML_ASSERT(ne13 % ne03 == 0);
++    std::lock_guard<std::mutex> lock(g_kv_stage_mutex);
++    ggml_cuda_kv_stage_ring * r = p.bctx->kv_ring;
++    if (r == nullptr || r->disabled) {
++        return;
++    }
++    ggml_cuda_set_device(cuda_ctx.device);
++    if (!ggml_cuda_kv_stage_ring_init(r, cuda_ctx.device)) {
++        r->disabled = true;   // no events: nothing to record, nothing to fill
++        return;
++    }
++    // The kernel that reads the slot is now ENQUEUED on the compute stream: record that, so the copy stream can
++    // wait on it before it overwrites the slot.  With two slots the next fill targets the OTHER one, whose last
++    // reader was the previous FA layer -- so the fill has two layers of slack, and nothing waits on the copy
++    // engine from inside a kernel (no cycle, no ROCr/SDMA work; DESIGN §2.2).  A launch that DECLINED the slot
++    // still records it: the slot was not read, so "free as of now" is the safe (conservative) statement.
++    CUDA_CHECK(cudaEventRecord(r->ev_consumed[p.slot], cuda_ctx.stream()));
++    r->consumed_used   [p.slot] = true;
++    r->consumed_in_cap [p.slot] = cuda_ctx.capturing;
++
++    ggml_cuda_kv_stage_fill(cuda_ctx, p.bctx, p.jn % r->n_slots, p.jn, p.it_k, p.it_v);
++}
+ 
+-    // broadcast factors
+-    const int64_t r2 = ne12/ne02;
+-    const int64_t r3 = ne13/ne03;
+-
+-    // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+-    // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+-    //     probably because the internal kernel selection logic is suboptimal.
+-    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+-        CUBLAS_CHECK(
+-            cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+-                    ne01, ne11, ne10,
+-                    (const float *) alpha, (const float *) src0_ptr, s01,
+-                                           (const float *) src1_ptr, s11,
+-                    (const float *) beta,  (float       *)  dst_ptr, ldc));
+-    } else if (ne12 == 1 && ne13 == 1) {
+-        CUBLAS_CHECK(
+-            cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+-                    ne01, ne11, ne10,
+-                    alpha, src0_ptr, cu_data_type_a, s01,
+-                           src1_ptr, cu_data_type_b, s11,
+-                    beta,   dst_ptr, cu_data_type,   ldc,
+-                    cu_compute_type,
+-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+-    } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
+-        // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
+-        const int64_t sma = ne02 == 1 ? s03 : s02;
+-        const int64_t smb = ne12 == 1 ? s13 : s12;
+-
+-        // there is no broadcast and src0, src1 are contiguous across dims 2, 3
+-        // use cublasGemmStridedBatchedEx
+-        CUBLAS_CHECK(
+-        cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+-                ne01, ne11, ne10,
+-                alpha, src0_ptr, cu_data_type_a, s01, sma,     // strideA
+-                       src1_ptr, cu_data_type_b, s11, smb,     // strideB
+-                beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
+-                ne12*ne13,
+-                cu_compute_type,
+-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+-    } else {
+-        // use cublasGemmBatchedEx
+-        const int64_t ne23 = ne12*ne13;
+-
+-        ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
+-        ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
 +// The mechanism census, once, from the teardown (DESIGN §7.1 C3: two arms that both silently declined read
 +// identical text, so the numbers are not optional).
 +static void ggml_cuda_kv_stage_mirror_census(ggml_backend_cuda_buffer_context * ctx) {
@@ -57409,12 +57531,11 @@ index 6e21eab0e..c239a4491 100644
 +            } else {
 +                (void) cudaGetLastError();
 +            }
-         }
-     }
++        }
++    }
 +}
  
--    GGML_ASSERT(ne12 % ne02 == 0);
--    GGML_ASSERT(ne13 % ne03 == 0);
+-        const size_t src_type_size = sizeof(cuda_t);
 +// Called immediately BEFORE `cudaStreamBeginCapture`: drain the copy stream into the compute stream OUTSIDE the
 +// capture, and forget which events were recorded in the previous one.  Without the drain, the capture's first
 +// fill/consume would have to wait on a copy-stream write it cannot name (ROCm: "dependency created on uncaptured
@@ -57428,9 +57549,9 @@ index 6e21eab0e..c239a4491 100644
 +    return g_kv_stage_staged.load(std::memory_order_relaxed);
 +}
  
--    // broadcast factors
--    const int64_t r2 = ne12/ne02;
--    const int64_t r3 = ne13/ne03;
+-        const int threads_x = 16;
+-        const int threads_y = 16;
+-        const dim3 block_dims(threads_x, threads_y);
 +void ggml_cuda_kv_stage_capture_begin(ggml_backend_cuda_context * cuda_ctx) {
 +    if (cuda_ctx == nullptr || !g_kv_stage_any.load(std::memory_order_relaxed) ||
 +            cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
@@ -57453,29 +57574,19 @@ index 6e21eab0e..c239a4491 100644
 +    }
 +}
  
--    // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
--    // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
--    //     probably because the internal kernel selection logic is suboptimal.
--    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
--        CUBLAS_CHECK(
--            cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
--                    ne01, ne11, ne10,
--                    (const float *) alpha, (const float *) src0_ptr, s01,
--                                           (const float *) src1_ptr, s11,
--                    (const float *) beta,  (float       *)  dst_ptr, ldc));
--    } else if (ne12 == 1 && ne13 == 1) {
--        CUBLAS_CHECK(
--            cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
--                    ne01, ne11, ne10,
--                    alpha, src0_ptr, cu_data_type_a, s01,
--                           src1_ptr, cu_data_type_b, s11,
--                    beta,   dst_ptr, cu_data_type,   ldc,
--                    cu_compute_type,
--                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
--    } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
--        // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
--        const int64_t sma = ne02 == 1 ? s03 : s02;
--        const int64_t smb = ne12 == 1 ? s13 : s12;
+-        const dim3 grid_dims(
+-            (ne13 + threads_x - 1) / threads_x,
+-            (ne12 + threads_y - 1) / threads_y
+-        );
+-        k_compute_batched_ptrs<<<grid_dims, block_dims, 0, main_stream>>>(
+-                src0_ptr, src1_ptr, dst_ptr,
+-                ptrs_src.get(), ptrs_dst.get(),
+-                ne12, ne13,
+-                ne23,
+-                s02*src_type_size, s03*src_type_size,
+-                s12*src_type_size, s13*src_type_size,
+-                nbd2, nbd3,
+-                r2, r3);
 +void ggml_cuda_kv_stage_capture_close(ggml_backend_cuda_context * cuda_ctx) {
 +    if (cuda_ctx == nullptr || cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
 +        return;
@@ -57501,20 +57612,7 @@ index 6e21eab0e..c239a4491 100644
 +    }
 +}
  
--        // there is no broadcast and src0, src1 are contiguous across dims 2, 3
--        // use cublasGemmStridedBatchedEx
--        CUBLAS_CHECK(
--        cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
--                ne01, ne11, ne10,
--                alpha, src0_ptr, cu_data_type_a, s01, sma,     // strideA
--                       src1_ptr, cu_data_type_b, s11, smb,     // strideB
--                beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
--                ne12*ne13,
--                cu_compute_type,
--                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
--    } else {
--        // use cublasGemmBatchedEx
--        const int64_t ne23 = ne12*ne13;
+-        CUDA_CHECK(cudaGetLastError());
 +// The registry entry point the backend exports through its reg (DESIGN §2.5), resolved by proc address from the
 +// cache exactly like `llama_kv_region_grow_hook`.
 +extern "C" bool ggml_backend_cuda_kv_stage_declare(ggml_backend_buffer_t buf, const void * cache, int32_t il,
@@ -57522,8 +57620,15 @@ index 6e21eab0e..c239a4491 100644
 +    return ggml_cuda_kv_stage_declare(buf, cache, il, k_data, v_data, k, v);
 +}
  
--        ggml_cuda_pool_alloc<const void *> ptrs_src(ctx.pool(), 2*ne23);
--        ggml_cuda_pool_alloc<      void *> ptrs_dst(ctx.pool(), 1*ne23);
+-        CUBLAS_CHECK(
+-        cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+-                ne01, ne11, ne10,
+-                alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
+-                       (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
+-                beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
+-                ne23,
+-                cu_compute_type,
+-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 +// Grow the region so the first `n_cells` cells of every tensor it holds are mapped.  This is the extent the
 +// graph views read and write: `llama_kv_cache` sizes its views by the PADDED n_kv (`get_n_kv`), so growing
 +// to the used cells instead would leave a kernel reading unmapped VA.
@@ -57540,14 +57645,27 @@ index 6e21eab0e..c239a4491 100644
 +static int ggml_backend_cuda_kv_region_grow_cells(ggml_backend_buffer_t buffer, uint32_t n_cells, uint32_t n_used) {
 +    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_cuda_buffer_free_buffer) {
 +        return 0;
-+    }
+     }
+-
+-    // Convert output back to F32 if needed
+-    if (cu_data_type != CUDA_R_32F) {
+-        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
+-        to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
 +    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 +    if (ctx->vmm_region == nullptr) {
 +        return 0;
-+    }
+     }
+-}
 +    ggml_cuda_set_device(ctx->device);
  
--        const size_t src_type_size = sizeof(cuda_t);
+-static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    const ggml_prec prec = ggml_prec_get_acc(dst);
+-    ggml_type compute_type = src0->type;
+-    if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
+-        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+-            compute_type = GGML_TYPE_BF16;
 +    const size_t cap = ggml_cuda_kv_region_map_cap();
 +    const size_t unit = ggml_cuda_vmm_region_unit(ctx->vmm_region);
 +    const size_t rsize = ggml_cuda_vmm_region_size(ctx->vmm_region);
@@ -57678,10 +57796,17 @@ index 6e21eab0e..c239a4491 100644
 +                }
 +                slid = true;
 +            }
-+        }
+         }
+-    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
+-        compute_type = GGML_TYPE_F32;
+-    } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
+-        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
+-            compute_type = GGML_TYPE_F32;
 +        if (slid && ctx->kv_stage != nullptr) {
 +            ctx->kv_stage->slides++;
-+        }
+         }
+-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
+-            compute_type = GGML_TYPE_F32;
 +        ctx->kv_lead_bytes = lead_max;
 +        ctx->kv_dev_bytes  = dev_max;
 +        if (ggml_cuda_kv_region_debug()) {
@@ -57697,7 +57822,20 @@ index 6e21eab0e..c239a4491 100644
 +                                  (double) t.lead_bytes / 1048576.0, (double) t.dev_bytes / 1048576.0);
 +                }
 +            }
-+        }
+         }
+-    }
+-    // F16 is the only compute type that can not satisfy a request for BF16
+-    if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
+-        compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+-    } else if (prec == GGML_PREC_F32) {
+-        compute_type = GGML_TYPE_F32;
+-    }
+-
+-    const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+-    if (env_c != nullptr) {
+-        std::string env_cpp = env_c;
+-        for (char & c : env_cpp) {
+-            c = std::tolower(c);
 +    } else {
 +        for (const auto & t : ctx->vmm_tensors) {
 +            const size_t bytes = std::min((size_t) n_cells, (size_t) t.cells) * t.nb1;
@@ -57719,7 +57857,15 @@ index 6e21eab0e..c239a4491 100644
 +                    return -1;
 +                }
 +            }
-+        }
+         }
+-        if (env_cpp == "f32" || env_cpp == "fp32") {
+-            compute_type = GGML_TYPE_F32;
+-        } else if (env_cpp == "f16" || env_cpp == "fp16") {
+-            compute_type = GGML_TYPE_F16;
+-        } else if (env_cpp == "bf16") {
+-            compute_type = GGML_TYPE_BF16;
+-        } else if (env_cpp != "auto") {
+-            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
 +    }
 +    if (ggml_cuda_kv_region_debug()) {
 +        const size_t mapped_after = ggml_cuda_vmm_region_mapped(ctx->vmm_region);
@@ -57738,14 +57884,19 @@ index 6e21eab0e..c239a4491 100644
 +                          (mapped_after - mapped_before) / 1024.0 / 1024.0,
 +                          ggml_cuda_vmm_region_mapped_host(ctx->vmm_region) / 1024.0 / 1024.0,
 +                          ctx->kv_resident_cells, ctx->kv_lead_bytes / 1048576.0, ctx->kv_dev_bytes / 1048576.0);   // LLAMA_KV_REGION_DEBUG: the window's own state, next to what it mapped
-+        }
-+    }
+         }
+     }
 +    return 1;
 +}
  
--        const int threads_x = 16;
--        const int threads_y = 16;
--        const dim3 block_dims(threads_x, threads_y);
+-    constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
+-    const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
+-
+-    if (compute_type == GGML_TYPE_F32 &&
+-            (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+-            src0_f32_size > max_src0_convert_size) {
+-        const size_t f32_row_size = src0_f32_size / src0->ne[1];
+-        const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_src0_convert_size / f32_row_size));
 +// Bound check for the tensor data paths.  `tensor->data` is absolute (a view already carries its offset), so
 +// this works for the plain tensors and for the per-stream views `llama_kv_cache` actually reads/writes.
 +static bool ggml_cuda_kv_region_range_ok(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
@@ -57760,19 +57911,9 @@ index 6e21eab0e..c239a4491 100644
 +    return ggml_cuda_vmm_region_is_mapped(ctx->vmm_region, off, size);
 +}
  
--        const dim3 grid_dims(
--            (ne13 + threads_x - 1) / threads_x,
--            (ne12 + threads_y - 1) / threads_y
--        );
--        k_compute_batched_ptrs<<<grid_dims, block_dims, 0, main_stream>>>(
--                src0_ptr, src1_ptr, dst_ptr,
--                ptrs_src.get(), ptrs_dst.get(),
--                ne12, ne13,
--                ne23,
--                s02*src_type_size, s03*src_type_size,
--                s12*src_type_size, s13*src_type_size,
--                nbd2, nbd3,
--                r2, r3);
+-        if (rows_per_chunk < src0->ne[1]) {
+-            ggml_tensor src0_chunk = *src0;
+-            ggml_tensor dst_chunk = *dst;
 +static void ggml_backend_cuda_kv_region_warn_range(const char * what) {
 +    static bool warned[GGML_CUDA_MAX_DEVICES] = {};
 +    GGML_UNUSED(warned);
@@ -57781,28 +57922,20 @@ index 6e21eab0e..c239a4491 100644
 +                   "https://github.com/stew675/llama-cpp-rdna-boosts/issues\n", __func__, what);
 +}
  
--        CUDA_CHECK(cudaGetLastError());
+-            for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
+-                src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
+-                src0_chunk.data = (char *) src0->data + i01*src0->nb[1];
 +static enum ggml_status ggml_backend_cuda_kv_region_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
 +    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
  
--        CUBLAS_CHECK(
--        cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
--                ne01, ne11, ne10,
--                alpha, (const void **) (ptrs_src.get() + 0*ne23), cu_data_type_a, s01,
--                       (const void **) (ptrs_src.get() + 1*ne23), cu_data_type_b, s11,
--                beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
--                ne23,
--                cu_compute_type,
--                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+-                dst_chunk.ne[0] = src0_chunk.ne[1];
+-                dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
 +    if (tensor->view_src != nullptr) {
 +        assert(tensor->view_src->buffer->buft == buffer->buft);
 +        return GGML_STATUS_SUCCESS;
-     }
++    }
  
--    // Convert output back to F32 if needed
--    if (cu_data_type != CUDA_R_32F) {
--        const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
--        to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
+-                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
 +    // A2 the windowed KV: commit the RESIDENT WINDOW's VRAM here, at buffer creation, and nothing else.
 +    //
 +    // This is not an optimisation, it is the ordering rule (`O2-PLAN.md` §6.2): the slab maps
@@ -57846,19 +57979,23 @@ index 6e21eab0e..c239a4491 100644
 +            if (!ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off, window, /*host=*/ false)) {
 +                GGML_LOG_ERROR("%s: the KV window (%.2f MiB) could not be committed in VRAM on device %d; the "
 +                               "windowed KV needs that room at SLAB_INIT\n", __func__, window / 1048576.0, ctx->device);
-+            }
-+        }
+             }
+-            return;
+         }
      }
--}
  
--static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
--    const int cc = ggml_cuda_info().devices[ctx.device].cc;
--    const ggml_prec prec = ggml_prec_get_acc(dst);
--    ggml_type compute_type = src0->type;
--    if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
--        compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
--        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
--            compute_type = GGML_TYPE_BF16;
+-    switch (compute_type) {
+-        case GGML_TYPE_F32:
+-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
+-            break;
+-        case GGML_TYPE_BF16:
+-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
+-            break;
+-        case GGML_TYPE_F16:
+-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
+-            break;
+-        default:
+-            GGML_ABORT("fatal error");
 +    // The byte watermark (`grow_cells`) maps the rest; the padding memset below is skipped at this point and
 +    // clear-on-map covers it (see `map_span`).
 +    // remember the layout: `nb[1]` is one cell, `nb[2]` one stream, `off` the tensor's place in the region
@@ -57883,16 +58020,15 @@ index 6e21eab0e..c239a4491 100644
 +                ggml_cuda_kv_region_range_ok(ctx, tensor, original_size, padded_size - original_size)) {
 +            ggml_cuda_set_device(ctx->device);
 +            CUDA_CHECK(cudaMemset((char *) tensor->data + original_size, 0, padded_size - original_size));
-         }
--    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
--        compute_type = GGML_TYPE_F32;
--    } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
--        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
--            compute_type = GGML_TYPE_F32;
-+    }
++        }
+     }
 +    return GGML_STATUS_SUCCESS;
-+}
-+
+ }
+ 
+-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+-// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+-static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+-    GGML_TENSOR_BINARY_OP_LOCALS
 +// A write is where the extent actually becomes known, so a write GROWS the region on demand.  That covers
 +// every host-driven path that bypasses the batch-time grow: a prompt-cache / checkpoint restore
 +// (`state_read_data` writes at whatever cell indices the saved state used), a cache-reuse copy, a defrag.
@@ -57917,9 +58053,7 @@ index 6e21eab0e..c239a4491 100644
 +        if (!ggml_cuda_vmm_region_grow_span(ctx->vmm_region, off, size)) {
 +            ggml_backend_cuda_kv_region_log("a write", ctx, ctx->vmm_region, off, size,
 +                    "the VRAM mapping could not be grown (free device memory)");
-         }
--        if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
--            compute_type = GGML_TYPE_F32;
++        }
 +        return;
 +    }
 +    // windowed KV: the kind is decided by where the bytes sit relative to the CURRENT spill boundary inside
@@ -57936,13 +58070,8 @@ index 6e21eab0e..c239a4491 100644
 +        if (tensor_off >= t.off && tensor_off < t_end) {
 +            lead = t.lead_bytes;
 +            break;
-         }
-     }
--    // F16 is the only compute type that can not satisfy a request for BF16
--    if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
--        compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
--    } else if (prec == GGML_PREC_F32) {
--        compute_type = GGML_TYPE_F32;
++        }
++    }
 +    const size_t host_end   = rel < lead ? (lead - rel < size ? lead - rel : size) : 0;
 +    if (host_end != 0 && ggml_cuda_kv_spill_allow(host_end) &&
 +            !ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off, host_end, /*host=*/ true)) {
@@ -57954,24 +58083,11 @@ index 6e21eab0e..c239a4491 100644
 +            !ggml_cuda_vmm_region_ensure_span(ctx->vmm_region, off + host_end, size - host_end, /*host=*/ false)) {
 +        ggml_backend_cuda_kv_region_log("a write", ctx, ctx->vmm_region, off + host_end, size - host_end,
 +                "the VRAM mapping could not be committed (free device memory)");
-     }
++    }
 +}
  
--    const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
--    if (env_c != nullptr) {
--        std::string env_cpp = env_c;
--        for (char & c : env_cpp) {
--            c = std::tolower(c);
--        }
--        if (env_cpp == "f32" || env_cpp == "fp32") {
--            compute_type = GGML_TYPE_F32;
--        } else if (env_cpp == "f16" || env_cpp == "fp16") {
--            compute_type = GGML_TYPE_F16;
--        } else if (env_cpp == "bf16") {
--            compute_type = GGML_TYPE_BF16;
--        } else if (env_cpp != "auto") {
--            GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
--        }
+-    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+-        return false;
 +static void ggml_backend_cuda_kv_region_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
 +        uint8_t value, size_t offset, size_t size) {
 +    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -57983,8 +58099,13 @@ index 6e21eab0e..c239a4491 100644
 +    ggml_backend_cuda_buffer_memset_tensor(buffer, tensor, value, offset, size);
 +}
  
--    constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
--    const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
+-    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+-        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+-    ggml_cuda_mm_fusion_args_host fusion = {};
+-    if (scale_fold) {
+-        fusion.x_scale   = ggml_get_src_scale(dst, 0);
+-        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
 +static void ggml_backend_cuda_kv_region_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
 +        const void * data, size_t offset, size_t size) {
 +    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -57992,15 +58113,19 @@ index 6e21eab0e..c239a4491 100644
 +    if (!ggml_cuda_kv_region_range_ok(ctx, tensor, offset, size)) {
 +        ggml_backend_cuda_kv_region_warn_range("a write");
 +        return;
-+    }
+     }
 +    ggml_backend_cuda_buffer_set_tensor(buffer, tensor, data, offset, size);
 +}
  
--    if (compute_type == GGML_TYPE_F32 &&
--            (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
--            src0_f32_size > max_src0_convert_size) {
--        const size_t f32_row_size = src0_f32_size / src0->ne[1];
--        const int64_t rows_per_chunk = std::max<int64_t>(1, (int64_t) (max_src0_convert_size / f32_row_size));
+-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+-    // Therefore, in such cases use cuBLAS.
+-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+-    // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
+-    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+-        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+-        return false;
 +// A READ above the mapped extent cannot grow (a read is not a promise that the cells are live), and silently
 +// returning stale bytes would be a wrong answer, so the unreadable tail is zeroed and the event is loud.
 +static void ggml_backend_cuda_kv_region_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
@@ -58009,14 +58134,22 @@ index 6e21eab0e..c239a4491 100644
 +    if (ggml_cuda_kv_region_range_ok(ctx, tensor, offset, size)) {
 +        ggml_backend_cuda_buffer_get_tensor(buffer, tensor, data, offset, size);
 +        return;
-+    }
+     }
 +    ggml_backend_cuda_kv_region_warn_range("a read");
 +    memset(data, 0, size);
 +}
  
--        if (rows_per_chunk < src0->ne[1]) {
--            ggml_tensor src0_chunk = *src0;
--            ggml_tensor dst_chunk = *dst;
+-    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+-    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+-
+-    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
+-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+-
+-    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
+-        // The custom vector kernel can be used over batched cuBLAS GEMM.
+-        // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
+-        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+-        return false;
 +// A region-backed VA is NEVER the source or the destination of a 2-D device copy.  Its backing is mixed by
 +// design (device VRAM units and pinned host units inside ONE reservation) and the driver refuses
 +// `hipMemcpy2DAsync` on it on some stacks: issue #313, a `-sm tensor` server's prompt-cache save on a mixed
@@ -58047,24 +58180,41 @@ index 6e21eab0e..c239a4491 100644
 +    lock = std::unique_lock<std::mutex>(mutex[device]);
 +    if (cap[device] >= need) {
 +        return (char *) buf[device];
-+    }
+     }
+-    // A transposed vector can still use MMVF (i.e. ne01 == 1)
+-    if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
+-            && src0->type == GGML_TYPE_F32
+-            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
+-            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
+-        ggml_tensor dst_vec = *dst;
+-        dst_vec.ne[0] = ne11;
+-        dst_vec.ne[1] = 1;
+-        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
+-        dst_vec.nb[2] = dst_vec.nb[1];
+-        dst_vec.nb[3] = dst_vec.nb[1];
+-        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+-        return false;
 +    if (buf[device] != nullptr) {
 +        (void) cudaFree(buf[device]);
 +        buf[device] = nullptr;
 +        cap[device] = 0;
-+    }
+     }
+-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+-        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+-        return false;
 +    if (cudaMalloc(&buf[device], need) != cudaSuccess) {
 +        (void) cudaGetLastError();
 +        buf[device] = nullptr;
 +        return nullptr;
-+    }
+     }
+-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
+-        return fold;
 +    cap[device] = need;
 +    return (char *) buf[device];
 +}
- 
--            for (int64_t i01 = 0; i01 < src0->ne[1]; i01 += rows_per_chunk) {
--                src0_chunk.ne[1] = std::min(rows_per_chunk, src0->ne[1] - i01);
--                src0_chunk.data = (char *) src0->data + i01*src0->nb[1];
++
 +// A row-block DEVICE->HOST read is never a 2-D copy on this backend.
 +//
 +// WHY (r364): on ROCm a `hipMemcpy2DAsync` D2H into host memory asks the runtime for a peer grant of the
@@ -58116,7 +58266,10 @@ index 6e21eab0e..c239a4491 100644
 +    static const bool on = getenv("LLAMA_STATE_TIMING") != nullptr;
 +    if (!on) {
 +        return;
-+    }
+     }
+-    if (use_mmq_few) {
+-        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+-        return scale_fold;
 +    const size_t span = n_copies > 0 ? (n_copies - 1) * stride_data + size : 0;
 +    // The TENSOR is named because the same call serves every host read of a split tensor: the state stage's windows,
 +    // the output/logits read and the layer-input extraction all arrive here, and a row count alone does not say which
@@ -58125,14 +58278,25 @@ index 6e21eab0e..c239a4491 100644
 +            name != nullptr ? name : "(unnamed)", arm, size, n_copies, stride_tensor, stride_data,
 +            (double) span / 1048576.0, (int) sync);
 +}
- 
--                dst_chunk.ne[0] = src0_chunk.ne[1];
--                dst_chunk.data = (char *) dst->data + i01*dst->nb[0];
++
 +static void ggml_cuda_rows_to_host(int device, const char * name, const char * src, void * data, size_t size,
 +        size_t n_copies, size_t stride_tensor, size_t stride_data, cudaStream_t stream, bool sync) {
 +    if (n_copies == 0 || size == 0) {
 +        return;
-+    }
+     }
+-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
+-        return scale_fold;
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (sync) {
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
+     }
+-    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
+-        const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
+-        const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
+-        if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
+-            return weight_scale != nullptr;
++#endif
 +    // a bare CUDA_CHECK names the API and the error, never the block that was refused
 +    auto check = [&](cudaError_t err) {
 +        if (err == cudaSuccess) {
@@ -58144,16 +58308,17 @@ index 6e21eab0e..c239a4491 100644
 +                       stride_tensor, stride_data, sync ? "staged" : "async");
 +        GGML_ABORT("%s: row-block read failed", __func__);
 +    };
- 
--                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, &src0_chunk, src1, &dst_chunk);
++
 +    if (stride_tensor == size && stride_data == size) {   // a tight block is ONE 1-D copy
 +        check(cudaMemcpyAsync(data, src, (n_copies - 1) * stride_tensor + size, cudaMemcpyDeviceToHost, stream));
 +        if (sync) {
 +            check(cudaStreamSynchronize(stream));
-+        }
+         }
 +        ggml_cuda_d2h_census(name, "tight", device, size, n_copies, stride_tensor, stride_data, sync);
 +        return;
-+    }
+     }
+-    ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+-    return false;
 +    // `size <= ggml_cuda_pin_chunk_bytes`: a row bigger than the staging pair cannot be staged at all (the chunk
 +    // is capped, so the gather would overflow it) -- such a block is read one 1-D copy per row instead.
 +    if (sync && size <= ggml_cuda_pin_chunk_bytes && size * n_copies >= ggml_cuda_bounce_min()) {   // GGML_CUDA_BOUNCE_MIN=0 keeps the per-row arm selectable
@@ -58173,45 +58338,34 @@ index 6e21eab0e..c239a4491 100644
 +                for (size_t e = 0; e < n; ++e) {
 +                    memcpy((char *) data + (e0 + e) * stride_data, pin + e * size, size);
 +                }
-             }
++            }
 +            ggml_cuda_d2h_census(name, "staged", device, size, n_copies, stride_tensor, stride_data, sync);
-             return;
-         }
-     }
--
--    switch (compute_type) {
--        case GGML_TYPE_F32:
--            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
--            break;
--        case GGML_TYPE_BF16:
--            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
--            break;
--        case GGML_TYPE_F16:
--            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
--            break;
--        default:
--            GGML_ABORT("fatal error");
++            return;
++        }
++    }
 +    for (size_t e = 0; e < n_copies; ++e) {
 +        check(cudaMemcpyAsync((char *) data + e * stride_data, src + e * stride_tensor, size, cudaMemcpyDeviceToHost, stream));
-     }
++    }
 +    if (sync) {
 +        check(cudaStreamSynchronize(stream));
 +    }
 +    ggml_cuda_d2h_census(name, "per-row", device, size, n_copies, stride_tensor, stride_data, sync);
  }
  
--// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
--// so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
--static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
--    GGML_TENSOR_BINARY_OP_LOCALS
+-// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+-// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+-static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+-    const ggml_tensor * src0 = dst->src[0];
+-    const ggml_tensor * src1 = dst->src[1];
+-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 +static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_context * ctx, const char * name,
 +        const char * src, void * data, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
 +    ggml_cuda_rows_to_host(ctx->device, name, src, data, size, n_copies, stride_tensor, stride_data,
 +            cudaStreamPerThread, /*sync =*/ true);
 +}
  
--    if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
--        return false;
+-    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
+-        return true;
 +// the write direction is the mirror image: pack the host rows into the pinned chunk, one 1-D H2D per chunk, then
 +// scatter on the device.  A pageable source must NOT be copied row by row with a queued H2D (the runtime stages
 +// it through a shared internal bounce, which tears under back-to-back use -- see ggml_backend_cuda_set_tensor_async),
@@ -58226,13 +58380,10 @@ index 6e21eab0e..c239a4491 100644
 +        return;
      }
 -
--    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
--    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
--        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
--    ggml_cuda_mm_fusion_args_host fusion = {};
--    if (scale_fold) {
--        fusion.x_scale   = ggml_get_src_scale(dst, 0);
--        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+-    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+-        if (ggml_is_quantized(src0->type)) {
+-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+-                return false;
 +    if (size * n_copies >= ggml_cuda_bounce_min() && ggml_cuda_stage_pin_on) {
 +        std::unique_lock<std::mutex> pin_lock;
 +        std::unique_lock<std::mutex> stg_lock;
@@ -58251,19 +58402,14 @@ index 6e21eab0e..c239a4491 100644
 +                ggml_cuda_cpy_2d_rows((char *) tensor->data + offset + e0 * stride_tensor, stage, size, n, size,
 +                        stride_tensor, cudaStreamPerThread);
 +                CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-+            }
+             }
+-        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+-            return false;
 +            return;
-+        }
+         }
      }
 -
--    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
--    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
--    // Therefore, in such cases use cuBLAS.
--    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
--        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
--    // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
--    if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
--        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+-    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
 -        return false;
 +    if (ggml_cuda_host_ptr_pageable(data)) {
 +        for (size_t e = 0; e < n_copies; ++e) {
@@ -58273,37 +58419,17 @@ index 6e21eab0e..c239a4491 100644
 +        return;
      }
 -
--    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
--    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
--
--    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
--    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
--
--    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
--        // The custom vector kernel can be used over batched cuBLAS GEMM.
--        // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
--        ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+-    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
 -        return false;
 +    for (size_t e = 0; e < n_copies; ++e) {
 +        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset + e * stride_tensor, (const char *) data + e * stride_data,
 +                size, cudaMemcpyHostToDevice, cudaStreamPerThread));
      }
--    // A transposed vector can still use MMVF (i.e. ne01 == 1)
--    if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
--            && src0->type == GGML_TYPE_F32
--            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
--            && ggml_cuda_should_use_mmvf(src1, src0->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
--        ggml_tensor dst_vec = *dst;
--        dst_vec.ne[0] = ne11;
--        dst_vec.ne[1] = 1;
--        dst_vec.nb[1] = dst_vec.nb[0]*ne11;
--        dst_vec.nb[2] = dst_vec.nb[1];
--        dst_vec.nb[3] = dst_vec.nb[1];
--        ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
--        return false;
 +    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 +}
-+
+ 
+-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+-        return false;
 +static void ggml_backend_cuda_kv_region_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
 +        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
 +    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -58312,17 +58438,10 @@ index 6e21eab0e..c239a4491 100644
 +    if (!ggml_cuda_kv_region_range_ok(ctx, tensor, offset, span)) {
 +        ggml_backend_cuda_kv_region_warn_range("a 2-D write");
 +        return;
-     }
--    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
--        ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
--        return false;
++    }
 +    if (n_copies == 0 || size == 0) {
 +        return;
-     }
--    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
--        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
--        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
--        return fold;
++    }
 +    ggml_cuda_set_device(ctx->device);
 +    ggml_cuda_async_input_drain(ctx->device);
 +    if (ggml_cuda_kv_region_debug()) {
@@ -58332,12 +58451,10 @@ index 6e21eab0e..c239a4491 100644
 +                    __func__, ctx->device, n_copies, size);
 +        }
      }
--    if (use_mmq_few) {
--        ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
--        return scale_fold;
 +    ggml_backend_cuda_kv_region_rows_from_host(ctx, buffer, tensor, data, size, n_copies, stride_tensor, stride_data, offset);
 +}
-+
+ 
+-    return true;
 +static void ggml_backend_cuda_kv_region_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
 +        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
 +    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -58346,18 +58463,10 @@ index 6e21eab0e..c239a4491 100644
 +        ggml_backend_cuda_kv_region_warn_range("a 2-D read");
 +        memset(data, 0, n_copies > 0 ? (n_copies - 1) * stride_data + size : 0);
 +        return;
-     }
--    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
--        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
--        return scale_fold;
++    }
 +    if (n_copies == 0 || size == 0) {
 +        return;
-     }
--    if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
--        const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
--        const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
--        if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
--            return weight_scale != nullptr;
++    }
 +    ggml_cuda_set_device(ctx->device);
 +    ggml_cuda_async_input_drain(ctx->device);
 +    if (ggml_cuda_kv_region_debug()) {
@@ -58365,19 +58474,16 @@ index 6e21eab0e..c239a4491 100644
 +        if (n_dbg++ < 8) {
 +            GGML_LOG_INFO("%s: device %d: 2-D read of %zu rows x %zu B as 1-D copies (region-backed, no 2-D copy)\n",
 +                    __func__, ctx->device, n_copies, size);
-         }
-     }
--    ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
--    return false;
++        }
++    }
 +    ggml_backend_cuda_kv_region_rows_to_host(ctx, tensor->name, (const char *) tensor->data + offset, data, size, n_copies, stride_tensor, stride_data);
  }
  
--// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
--// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
--static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
+-static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 -    const ggml_tensor * src0 = dst->src[0];
 -    const ggml_tensor * src1 = dst->src[1];
--    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+-    const ggml_tensor * ids  = dst->src[2];
 +// `clear` must not memset the VA reservation: only the mapped units exist.  Every mapped unit is already zero
 +// at the moment it is mapped (`grow_span` clears what it maps), so this is normally a no-op on the KV's own
 +// construction-time clear and the real thing on a mid-run `llama_kv_cache::clear(true)`.
@@ -58389,9 +58495,8 @@ index 6e21eab0e..c239a4491 100644
 +    ggml_cuda_vmm_region_verify_host(ctx->vmm_region, "kv clear");
 +}
  
--    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
--        return true;
--    }
+-    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+-    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 +static const ggml_backend_buffer_i ggml_backend_cuda_kv_region_buffer_interface = {
 +    /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,   // frees the region via the context's dtor
 +    /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
@@ -58406,25 +58511,22 @@ index 6e21eab0e..c239a4491 100644
 +    /* .reset           = */ NULL,
 +};
  
--    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
--        if (ggml_is_quantized(src0->type)) {
--            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
--                return false;
--            }
--        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
--            return false;
--        }
--    }
+-    GGML_TENSOR_BINARY_OP_LOCALS
 +static ggml_backend_buffer_t ggml_backend_cuda_kv_region_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
 +    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
  
--    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
--        return false;
--    }
+-    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 +    ggml_cuda_set_device(buft_ctx->device);
  
--    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
--        return false;
+-    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
+-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+-        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
+-        ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+-    ggml_cuda_mm_fusion_args_host fusion = {};
+-    if (scale_fold) {
+-        fusion.x_scale   = ggml_get_src_scale(dst, 0);
+-        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
 +    // Issue #275: this is where the region's REAL capability is decided -- the device is bound, we are about to
 +    // allocate, and a refusal here still falls back to the plain device buffer (one step later than the old
 +    // construction-time probe, with exactly the same outcome).  `ggml_cuda_vmm_region_capable` (the flag pair)
@@ -58438,7 +58540,36 @@ index 6e21eab0e..c239a4491 100644
 +        snprintf(err, sizeof(err), "the one-unit VMM probe was refused");
 +    } else {
 +        region = ggml_cuda_vmm_region_create(buft_ctx->device, size, ggml_cuda_kv_region_unit(), err, sizeof(err));
-+    }
+     }
+-
+-    // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+-        // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
+-        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+-
+-        static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+-        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
+-            if (ggml_is_quantized(src0->type)) {
+-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+-                if (ne2 <= mmvq_mmid_max) {
+-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+-                    return fold;
+-                }
+-            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+-                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+-                return false;
+-            }
+-        }
+-
+-        if (use_mmq_few) {
+-            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+-            return false;
+-        }
+-
+-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+-            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
+-            return scale_fold;
 +    if (region == nullptr) {
 +        // The provider must not be the only one: fall back to the plain device buffer, with the same
 +        // allocation and the same numbers as without this campaign (the `ROCm_Host` buft's own fallback
@@ -58449,12 +58580,14 @@ index 6e21eab0e..c239a4491 100644
 +            GGML_LOG_WARN("%s: device %d: no KV region for %.2f MiB (%s); using the plain device buffer, so the "
 +                          "KV is fully resident (the arena does not get the difference)\n", __func__, buft_ctx->device,
 +                          size / 1024.0 / 1024.0, err);
-+        }
+         }
 +        return ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_cuda_buffer_type(buft_ctx->device), size);
-     }
++    }
  
--    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
--        return false;
+-        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+-            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+-            return false;
+-        }
 +    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device,
 +            ggml_cuda_vmm_region_base(region));
 +    ctx->vmm_region = region;
@@ -58466,22 +58599,26 @@ index 6e21eab0e..c239a4491 100644
 +        ggml_cuda_kv_stage_register_ctx(ctx, true);
      }
  
--    return true;
+-    // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+-    GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+-    cudaStream_t stream = ctx.stream();
 +    GGML_LOG_INFO("%s: device %d: KV region reserved %.2f MiB (VA only, nothing mapped; %zu MiB map unit%s)\n",
 +                  __func__, buft_ctx->device, (ggml_cuda_vmm_region_size(region) / 1024.0 / 1024.0),
 +                  (ggml_cuda_vmm_region_unit(region) >> 20),
 +                  ggml_cuda_kv_region_map_cap() != 0 ? ", LLAMA_KV_REGION_MAP_MAX_MIB caps the mapping" : "");
-+
+ 
+-    GGML_ASSERT(nb12 % nb11 == 0);
+-    GGML_ASSERT(nb2  % nb1  == 0);
 +    // REPORT the requested size, not the unit-rounded reservation: the tallocr, `--fit` and
 +    // `memory_breakdown()` all bound themselves by this number, and the reservation is >= it.
 +    return ggml_backend_buffer_init(buft, ggml_backend_cuda_kv_region_buffer_interface, ctx, size);
- }
++}
  
--// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
--static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
--    const ggml_tensor * src0 = dst->src[0];
--    const ggml_tensor * src1 = dst->src[1];
--    const ggml_tensor * ids  = dst->src[2];
+-    const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
+-        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
+-    const ggml_type type_dst_sorted  = GGML_TYPE_F32;
+-    const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
+-    const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
 +// wip/kv-residency (TODO #118): the alloc size of a tensor in a WINDOWED region.
 +//
 +// A windowed region's mappings can only start on the driver's MINIMUM map granularity (`gran`), and a slide
@@ -58511,8 +58648,8 @@ index 6e21eab0e..c239a4491 100644
 +    return size;
 +}
  
--    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
--    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+-    const int64_t n_expert_used = ids->ne[0];
+-    const int64_t ne_get_rows = ne12 * n_expert_used;
 +// `cells` > 0 = A2 the windowed KV: the newest `cells` cells of the USED extent are backed by VRAM and
 +// everything older by pinned system RAM (see ggml_cuda_vmm_region_ensure_span).  0 = the whole tensor in VRAM
 +// (O1).  One buft instance per (device, cells).
@@ -58532,12 +58669,13 @@ index 6e21eab0e..c239a4491 100644
 +        return nullptr;
 +    }
  
--    GGML_TENSOR_BINARY_OP_LOCALS
+-    std::vector<int32_t> ids_to_sorted_host;
+-    ids_to_sorted_host.reserve(2*ne_get_rows);
+-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
 +    static std::mutex mutex;
 +    std::lock_guard<std::mutex> lock(mutex);
  
--    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
--    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+-    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 +    // unique_ptr keeps the objects' addresses stable across later instantiations
 +    static std::vector<std::unique_ptr<ggml_backend_buffer_type>> extra;
 +    static std::mutex extra_mutex;
@@ -58548,14 +58686,7 @@ index 6e21eab0e..c239a4491 100644
 +        }
 +    }
  
--    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
--    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
--        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
--        ggml_is_contiguous(ggml_get_src_scale(dst, 0));
--    ggml_cuda_mm_fusion_args_host fusion = {};
--    if (scale_fold) {
--        fusion.x_scale   = ggml_get_src_scale(dst, 0);
--        fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+-    std::vector<int32_t> tokens_per_expert(ne02);
 +    static ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
 +    static bool init[GGML_CUDA_MAX_DEVICES] = {};
 +
@@ -58580,12 +58711,11 @@ index 6e21eab0e..c239a4491 100644
 +    }
 +    if (cells == 0) {
 +        return &bufts[device];
-     }
++    }
  
--    // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
--    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
--        // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
--        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
+-    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
+-    // one more row than slots, the zero row of the skipped slots (id -1)
+-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted);
 +    {
 +        std::lock_guard<std::mutex> lock_extra(extra_mutex);
 +        auto bt = std::make_unique<ggml_backend_buffer_type>();
@@ -58610,27 +58740,25 @@ index 6e21eab0e..c239a4491 100644
 +    }
 +}
  
--        static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
--        if (!use_mmq_few && ne2 <= MMVQ_MAX_BATCH_SIZE) {
--            if (ggml_is_quantized(src0->type)) {
--                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
--                if (ne2 <= mmvq_mmid_max) {
--                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
--                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
--                    return fold;
--                }
--            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
--                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
--                return false;
--            }
--        }
+-    std::vector<char> ids_host(ggml_nbytes(ids));
+-    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
 +ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buffer_type(int device) {
 +    return ggml_backend_cuda_kv_region_buffer_type_split(device, 0);
 +}
  
--        if (use_mmq_few) {
--            ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
--            return false;
+-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+-                assert(expert_to_use >= -1 && expert_to_use < ne02);
+-                if (expert_to_use == i02) {
+-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
+-                    tokens_per_expert[i02]++;
+-                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
+-                    // break;
+-                }
 +// Communication context for multi-GPU AllReduce during tensor parallelism.
 +//
 +// Created once per meta backend instance.  Resources for the selected mode
@@ -58654,41 +58782,36 @@ index 6e21eab0e..c239a4491 100644
 +        if (cudaDeviceGetPCIBusId(id, sizeof(id), i) != cudaSuccess) {
 +            (void) cudaGetLastError();
 +            continue;
-         }
--
--        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
--            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, scale_fold ? &fusion : nullptr);
--            return scale_fold;
++        }
 +        for (char * c = id; *c != '\0'; ++c) {
 +            if (*c >= 'A' && *c <= 'Z') {
 +                *c = (char) (*c - 'A' + 'a');
-+            }
+             }
          }
--
--        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
--            ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
--            return false;
+-    }
+-    // the skipped slots have no sorted row, they take the zero row after the sorted rows
+-    const int64_t ne_sorted = ids_to_sorted_host.size();
+-    GGML_ASSERT(ne_sorted <= ne_get_rows);
+-    ids_to_sorted_host.resize(ne_get_rows);
+-    for (int32_t & id : ids_from_sorted_host) {
+-        if (id < 0) {
+-            id = ne_sorted;
 +        if (strcmp(id, bus_id) == 0) {
 +            return i;
          }
      }
+-    if (ne_sorted < ne_get_rows) {
+-        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+-    }
 +    return -1;
 +}
  
--    // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
--    GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
--    cudaStream_t stream = ctx.stream();
--
--    GGML_ASSERT(nb12 % nb11 == 0);
--    GGML_ASSERT(nb2  % nb1  == 0);
+-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 +struct ggml_backend_cuda_comm_context {
 +    using try_allreduce_fn = bool(*)(ggml_backend_cuda_comm_context *, struct ggml_tensor **);
  
--    const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
--        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
--    const ggml_type type_dst_sorted  = GGML_TYPE_F32;
--    const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
--    const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
+-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
 +    std::vector<ggml_backend_t> backends;
 +    std::vector<int>            dev_ids;   // THIS library's table position, -1 for a rank another library owns
 +
@@ -58777,8 +58900,17 @@ index 6e21eab0e..c239a4491 100644
 +    uint64_t                           mar_slice_calls = 0;   // of those, the sequence-parallel slice forms (TODO #464)
 +    bool                               mar_failed = false;    // latched: mixedce serves the rest of the run
  
--    const int64_t n_expert_used = ids->ne[0];
--    const int64_t ne_get_rows = ne12 * n_expert_used;
+-    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
+-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+-
+-    // only the slots that are not skipped have a sorted row
+-    if (ne_sorted > 0) {
+-        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+-            ne10, nb11, nb12, nb13,
+-            ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+-            ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+-        CUDA_CHECK(cudaGetLastError());
+-    }
 +    // Set by the init chain (comm_init_{nccl, internal, none}) to one of
 +    // try_allreduce_{nccl, internal, butterfly}.  nccl needs `comms`,
 +    // internal needs `ar_pipeline`, butterfly needs nothing.  Per-call
@@ -58786,17 +58918,37 @@ index 6e21eab0e..c239a4491 100644
 +    // handles that call.
 +    try_allreduce_fn            try_allreduce = nullptr;
  
--    std::vector<int32_t> ids_to_sorted_host;
--    ids_to_sorted_host.reserve(2*ne_get_rows);
--    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
+-    char * src1_data_cur = (char *) src1_sorted.ptr;
+-    char *  dst_data_cur = (char *)  dst_sorted.ptr;
+-    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+-        if (tokens_per_expert[i02] == 0) {
+-            continue;
+-        }
 +    ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
  
--    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
+-        ggml_tensor src0_slice = *src0;
+-        src0_slice.ne[2]    = 1;
+-        src0_slice.nb[3]    = src0_slice.nb[2];
+-        src0_slice.op       = GGML_OP_VIEW;
+-        src0_slice.view_src = dst->src[0]; // non-const pointer to src0
+-        src0_slice.data     = (char *) src0->data + i02*nb02;
 +    // Number of ranks in the communicator when each rank is a separate process. Zero unless
 +    // comm_init_rank created this context.
 +    int                         world_size = 0;
  
--    std::vector<int32_t> tokens_per_expert(ne02);
+-        ggml_tensor src1_slice;
+-        memset(&src1_slice, 0, sizeof(src1_slice));
+-        src1_slice.buffer = src1->buffer;
+-        src1_slice.type   = type_src1_sorted;
+-        src1_slice.ne[0]  = ne10;
+-        src1_slice.ne[1]  = tokens_per_expert[i02];
+-        src1_slice.ne[2]  = 1;
+-        src1_slice.ne[3]  = 1;
+-        src1_slice.nb[0]  = ts_src1_sorted;
+-        src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
+-        src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
+-        src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
+-        src1_slice.data   = src1_data_cur;
 +    // Number of ranks taking part in the reduction. For a communicator from comm_init_rank this is
 +    // world_size. Otherwise it is the number of backends this process holds. The NCCL reduction
 +    // uses it to choose the tensor size below which it reduces in F32 rather than converting to
@@ -58805,9 +58957,21 @@ index 6e21eab0e..c239a4491 100644
 +        return world_size > 0 ? (size_t) world_size : backends.size();
 +    }
  
--    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
--    // one more row than slots, the zero row of the skipped slots (id -1)
--    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted);
+-        ggml_tensor dst_slice;
+-        memset(&dst_slice, 0, sizeof(dst_slice));
+-        memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
+-        dst_slice.op     = GGML_OP_MUL_MAT; // ggml_prec_get_acc/ggml_prec_get_src check the op
+-        dst_slice.buffer = dst->buffer;
+-        dst_slice.type   = type_dst_sorted;
+-        dst_slice.ne[0]  = ne0;
+-        dst_slice.ne[1]  = tokens_per_expert[i02];
+-        dst_slice.ne[2]  = 1;
+-        dst_slice.ne[3]  = 1;
+-        dst_slice.nb[0]  = ts_dst_sorted;
+-        dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
+-        dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
+-        dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
+-        dst_slice.data   = dst_data_cur;
 +    // --- copy-engine (SDMA) P2P AllReduce scratch (GGML_CUDA_ALLREDUCE=ce; opt-in) ---
 +    // Lazily grown bf16 staging per rank + four events per rank for cross-device ordering:
 +    //   ce_ev_send : phase-1 (reduce-scatter) sends drained
@@ -58852,25 +59016,14 @@ index 6e21eab0e..c239a4491 100644
 +    bool                        auto_select = false;  // the large arm has not been chosen yet
 +    try_allreduce_fn            nccl_arm    = nullptr; // the NCCL/RCCL large arm, kept for the selection
  
--    std::vector<char> ids_host(ggml_nbytes(ids));
--    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
--    CUDA_CHECK(cudaStreamSynchronize(stream));
+-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+-        CUDA_CHECK(cudaGetLastError());
 +#ifdef GGML_USE_NCCL
 +    std::vector<ncclComm_t>     comms;
 +#endif // GGML_USE_NCCL
  
--    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
--        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
--            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
--                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
--                assert(expert_to_use >= -1 && expert_to_use < ne02);
--                if (expert_to_use == i02) {
--                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
--                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
--                    tokens_per_expert[i02]++;
--                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
--                    // break;
--                }
+-        src1_data_cur += src1_slice.nb[2];
+-        dst_data_cur  +=  dst_slice.nb[2];
 +    ~ggml_backend_cuda_comm_context() {
 +        // The module owns its own staging and its own streams, so it is torn down before the ranks' backends are:
 +        // its pipeline drains and frees them in its own `free`.  The library is then closed -- it is opened for
@@ -58896,23 +59049,15 @@ index 6e21eab0e..c239a4491 100644
 +                if (mce_acc[i]  != nullptr) { ggml_backend_buffer_free(mce_acc[i]); }
 +                if (mce_recv[i] != nullptr) { ggml_backend_buffer_free(mce_recv[i]); }
 +                (void) cudaGetLastError();
-             }
-         }
--    }
--    // the skipped slots have no sorted row, they take the zero row after the sorted rows
--    const int64_t ne_sorted = ids_to_sorted_host.size();
--    GGML_ASSERT(ne_sorted <= ne_get_rows);
--    ids_to_sorted_host.resize(ne_get_rows);
--    for (int32_t & id : ids_from_sorted_host) {
--        if (id < 0) {
--            id = ne_sorted;
++            }
++        }
 +        for (size_t i = 0; i < mce_stream.size(); ++i) {
 +            if (mce_stream[i] == nullptr) {
 +                continue;
 +            }
 +            if (i < rank_physical.size()) { (void) cudaSetDevice(rank_physical[i]); }
 +            (void) cudaStreamDestroy(mce_stream[i]);
-         }
++        }
 +        for (size_t i = 0; i < mce_ev_kern.size(); ++i) {
 +            if (i < rank_physical.size()) { (void) cudaSetDevice(rank_physical[i]); }
 +            if (mce_ev_kern[i] != nullptr) { (void) cudaEventDestroy(mce_ev_kern[i]); }
@@ -58955,14 +59100,18 @@ index 6e21eab0e..c239a4491 100644
 +            }
 +        }
 +#endif // GGML_USE_NCCL
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_comm_unregister(this);
++#endif
 +        ggml_cuda_ar_pipeline_free(ar_pipeline);
      }
--    if (ne_sorted < ne_get_rows) {
--        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
--    }
 +};
  
--    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
+-    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
+-        ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
+-        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+-        nb1, nb2, nb3, stream);
+-    return false;
 +// Shared size heuristic: tensors below these element counts are latency-bound
 +// (token generation), above them bandwidth-bound (prefill).  The internal
 +// host-staged pipeline wins on latency; NCCL/RCCL P2P wins on bandwidth.
@@ -58988,10 +59137,17 @@ index 6e21eab0e..c239a4491 100644
 +    return (n_ranks <= 2 && ne < 131072) ||
 +           (n_ranks == 3 && ne < 131072) ||
 +           (n_ranks >= 4 && ne < 262144);
-+}
+ }
  
--    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
--    CUDA_CHECK(cudaStreamSynchronize(stream));
+-// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
+-#define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
+-static __global__ void mul_mat_scale_dense(float * dst, const float * scale,
+-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+-        int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
+-        size_t snb0, size_t snb1, size_t snb2, size_t snb3) {
+-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= ne0*ne1*ne2*ne3) {
+-        return;
 +// Make rank `i`'s GPU current, and name its queue.  For a rank this library owns these are the context's own
 +// (translated) device and compute stream; for a foreign rank they are the runtime ordinal resolved at init and
 +// the stream this context created, which is why the caller brackets a mixed call with a device synchronise.
@@ -58999,21 +59155,24 @@ index 6e21eab0e..c239a4491 100644
 +    if (cudaSetDevice(comm_ctx->rank_physical[i]) != cudaSuccess) {
 +        (void) cudaGetLastError();
 +        GGML_ABORT("%s: cudaSetDevice(%d) failed for comm rank %zu\n", __func__, comm_ctx->rank_physical[i], i);
-+    }
-+}
+     }
+-    const int64_t i0 = i % ne0;
+-    const int64_t i1 = (i / ne0) % ne1;
+-    const int64_t i2 = (i / (ne0*ne1)) % ne2;
+-    const int64_t i3 = i / (ne0*ne1*ne2);
+-    const size_t si = (i0 % sne0)*snb0 + (i1 % sne1)*snb1 + (i2 % sne2)*snb2 + (i3 % sne3)*snb3;
+-    dst[i] *= *(const float *) ((const char *) scale + si);
+ }
  
--    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
--    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+-// strides are in bytes; channel_stride is zero for per-expert scalar scales
+-static __global__ void mul_mat_scale_id(float * dst, const float * scale, const int32_t * ids,
+-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ids_s0, int64_t ids_s1,
+-        size_t channel_stride, size_t expert_stride) {
+-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= ne0*ne1*ne2) {
 +#ifdef GGML_USE_NCCL
 +static bool ggml_backend_cuda_comm_try_allreduce_internal(ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors);
- 
--    // only the slots that are not skipped have a sorted row
--    if (ne_sorted > 0) {
--        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
--            ne10, nb11, nb12, nb13,
--            ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
--            ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
--        CUDA_CHECK(cudaGetLastError());
++
 +// NCCL failed at runtime.  The communicators are in an unknown state, so
 +// never retry them: clear the sticky HIP errors the failed dispatch left on
 +// each AR device, re-route subsequent AllReduce to the internal pipeline
@@ -59030,13 +59189,20 @@ index 6e21eab0e..c239a4491 100644
 +// ROCm/ROCm#6520.
 +static void ggml_backend_cuda_comm_nccl_failed(ggml_backend_cuda_comm_context * comm_ctx, const char * err) {
 +    if (comm_ctx->nccl_failed) {
-+        return;
-+    }
+         return;
+     }
+-    const int64_t i0 = i % ne0;
+-    const int64_t i1 = (i / ne0) % ne1;
+-    const int64_t i2 = i / (ne0*ne1);
+-    const int64_t expert = ids[i1*ids_s0 + i2*ids_s1];
+-    if (expert < 0) {
+-        return;
 +    comm_ctx->nccl_failed = true;
 +    for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
 +        ggml_cuda_comm_rank_set_device(comm_ctx, i);
 +        (void) cudaGetLastError(); // clear the sticky error from the failed dispatch
      }
+-    dst[i] *= *(const float *) ((const char *) scale + i0*channel_stride + expert*expert_stride);
 +    if (comm_ctx->ar_pipeline != nullptr) {
 +        comm_ctx->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
 +    }
@@ -59044,13 +59210,13 @@ index 6e21eab0e..c239a4491 100644
 +                  "If the error is hipErrorIllegalState, the PCIe root port most likely lacks AtomicOp completer "
 +                  "support (check: dmesg | grep -i atomic; see ROCm/ROCm#6520). Run with NCCL_DEBUG=INFO for details.\n",
 +                  err, comm_ctx->ar_pipeline != nullptr ? "the internal AllReduce pipeline" : "butterfly AllReduce");
-+}
+ }
  
--    char * src1_data_cur = (char *) src1_sorted.ptr;
--    char *  dst_data_cur = (char *)  dst_sorted.ptr;
--    for (int64_t i02 = 0; i02 < ne02; ++i02) {
--        if (tokens_per_expert[i02] == 0) {
--            continue;
+-static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
+-    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+-    GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
+-    GGML_ASSERT(ggml_is_contiguous(dst));
 +// AllReduce via NCCL. Reduces as FP32 for small tensors and BF16 for large
 +// tensors (bandwidth-bound), then converts back to FP32.
 +static bool ggml_backend_cuda_comm_allreduce_nccl(
@@ -59061,16 +59227,24 @@ index 6e21eab0e..c239a4491 100644
 +    if (ne == 0) {
 +        return true;
 +    }
-+
+ 
+-    float       * dst_d   = (float       *) dst->data;
+-    const float * scale_d = (const float *) scale->data;
+-    cudaStream_t  stream  = ctx.stream();
 +    const size_t n_backends = comm_ctx->backends.size();
 +    const size_t n_ranks    = comm_ctx->n_ranks();
-+
+ 
+-    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
 +    for (size_t i = 0; i < n_backends; ++i) {
 +        GGML_ASSERT(tensors[i] != nullptr);
 +        GGML_ASSERT(ggml_nelements(tensors[i]) == ne);
 +        GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
 +    }
-+
+ 
+-    // per-expert scale is indexed through ids (scalar [n_expert] or 2D per-channel [n_out, n_expert]);
+-    // per-tensor / dense scale is a plain broadcast, for MUL_MAT_ID it also goes through ids to leave the skipped slots (id -1) at zero
+-    const bool per_channel_expert = is_id && scale->ne[0] == ne0 && scale->ne[1] == dst->src[0]->ne[2];
+-    const bool per_expert = is_id && (ggml_nelements(scale) == dst->src[0]->ne[2] || per_channel_expert);
 +    // A failure here is terminal for NCCL but not for the run: see
 +    // ggml_backend_cuda_comm_nccl_failed().
 +    const auto nccl_try = [&](ncclResult_t rc) {
@@ -59080,7 +59254,22 @@ index 6e21eab0e..c239a4491 100644
 +        }
 +        return true;
 +    };
-+
+ 
+-    if (is_id) {
+-        const ggml_tensor * ids = dst->src[2];
+-        const int64_t total  = ne0*ne1*ne2;
+-        const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
+-        mul_mat_scale_id<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
+-            dst_d, scale_d, (const int32_t *) ids->data, ne0, ne1, ne2,
+-            ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t),
+-            per_channel_expert ? scale->nb[0] : 0, per_channel_expert ? scale->nb[1] : per_expert ? scale->nb[0] : 0);
+-    } else {
+-        const int64_t total  = ne0*ne1*ne2*ne3;
+-        const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
+-        mul_mat_scale_dense<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
+-            dst_d, scale_d, ne0, ne1, ne2, ne3,
+-            scale->ne[0], scale->ne[1], scale->ne[2], scale->ne[3],
+-            scale->nb[0], scale->nb[1], scale->nb[2], scale->nb[3]);
 +    // For small tensors, simply reduce them as FP32.
 +    // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
 +    if (ggml_backend_cuda_comm_is_small(ne, n_ranks)) {
@@ -59102,52 +59291,19 @@ index 6e21eab0e..c239a4491 100644
 +        }
 +        if (!nccl_try(ncclGroupEnd())) {
 +            return false;
-         }
++        }
 +        return true;
-+    }
- 
--        ggml_tensor src0_slice = *src0;
--        src0_slice.ne[2]    = 1;
--        src0_slice.nb[3]    = src0_slice.nb[2];
--        src0_slice.op       = GGML_OP_VIEW;
--        src0_slice.view_src = dst->src[0]; // non-const pointer to src0
--        src0_slice.data     = (char *) src0->data + i02*nb02;
+     }
+-    CUDA_CHECK(cudaGetLastError());
++
 +    // a mixed set is served by `mixedce`, which never reaches this arm (and could not: the staging below is
 +    // THIS library's kernels)
 +    GGML_ASSERT(!comm_ctx->mixed_ranks);
- 
--        ggml_tensor src1_slice;
--        memset(&src1_slice, 0, sizeof(src1_slice));
--        src1_slice.buffer = src1->buffer;
--        src1_slice.type   = type_src1_sorted;
--        src1_slice.ne[0]  = ne10;
--        src1_slice.ne[1]  = tokens_per_expert[i02];
--        src1_slice.ne[2]  = 1;
--        src1_slice.ne[3]  = 1;
--        src1_slice.nb[0]  = ts_src1_sorted;
--        src1_slice.nb[1]  = src1_slice.ne[0] * src1_slice.nb[0];
--        src1_slice.nb[2]  = src1_slice.ne[1] * src1_slice.nb[1];
--        src1_slice.nb[3]  = src1_slice.ne[2] * src1_slice.nb[2];
--        src1_slice.data   = src1_data_cur;
++
 +    // For large tensors it's faster to compress them to BF16 for the reduction:
 +    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
 +    to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_BF16);
- 
--        ggml_tensor dst_slice;
--        memset(&dst_slice, 0, sizeof(dst_slice));
--        memcpy(dst_slice.op_params, dst->op_params, sizeof(dst_slice.op_params));
--        dst_slice.op     = GGML_OP_MUL_MAT; // ggml_prec_get_acc/ggml_prec_get_src check the op
--        dst_slice.buffer = dst->buffer;
--        dst_slice.type   = type_dst_sorted;
--        dst_slice.ne[0]  = ne0;
--        dst_slice.ne[1]  = tokens_per_expert[i02];
--        dst_slice.ne[2]  = 1;
--        dst_slice.ne[3]  = 1;
--        dst_slice.nb[0]  = ts_dst_sorted;
--        dst_slice.nb[1]  = dst_slice.ne[0] * dst_slice.nb[0];
--        dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
--        dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
--        dst_slice.data   = dst_data_cur;
++
 +    ggml_cuda_pool_alloc<nv_bfloat16> tmp[GGML_CUDA_MAX_DEVICES];
 +    for (size_t i = 0; i < n_backends; ++i) {
 +        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
@@ -59155,19 +59311,16 @@ index 6e21eab0e..c239a4491 100644
 +        ggml_cuda_pool_wide_pin wide_pin(cuda_ctx->pool());
 +        tmp[i].pool = &cuda_ctx->pool();
 +        tmp[i].alloc(ne);
- 
--        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
++
 +        ggml_cuda_set_device(cuda_ctx->device);
 +        if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
 +            to_bf16(tensors[i]->data, tmp[i].get(), ne, cuda_ctx->stream());
 +        } else {
 +            CUDA_CHECK(cudaMemsetAsync(tmp[i].get(), 0, ne * sizeof(nv_bfloat16), cuda_ctx->stream()));
 +        }
-         CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(cudaGetLastError());
 +    }
- 
--        src1_data_cur += src1_slice.nb[2];
--        dst_data_cur  +=  dst_slice.nb[2];
++
 +    if (!nccl_try(ncclGroupStart())) {
 +        return false;
 +    }
@@ -59179,109 +59332,19 @@ index 6e21eab0e..c239a4491 100644
 +    }
 +    if (!nccl_try(ncclGroupEnd())) {
 +        return false;
-     }
- 
--    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
--        ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
--        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
--        nb1, nb2, nb3, stream);
--    return false;
--}
++    }
++
 +    for (size_t i = 0; i < n_backends; ++i) {
 +        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
- 
--// epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
--#define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
--static __global__ void mul_mat_scale_dense(float * dst, const float * scale,
--        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
--        int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
--        size_t snb0, size_t snb1, size_t snb2, size_t snb3) {
--    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
--    if (i >= ne0*ne1*ne2*ne3) {
--        return;
++
 +        ggml_cuda_set_device(cuda_ctx->device);
 +        to_fp32(tmp[i].get(), (float *) tensors[i]->data, ne, cuda_ctx->stream());
 +        CUDA_CHECK(cudaGetLastError());
-     }
--    const int64_t i0 = i % ne0;
--    const int64_t i1 = (i / ne0) % ne1;
--    const int64_t i2 = (i / (ne0*ne1)) % ne2;
--    const int64_t i3 = i / (ne0*ne1*ne2);
--    const size_t si = (i0 % sne0)*snb0 + (i1 % sne1)*snb1 + (i2 % sne2)*snb2 + (i3 % sne3)*snb3;
--    dst[i] *= *(const float *) ((const char *) scale + si);
--}
- 
--// strides are in bytes; channel_stride is zero for per-expert scalar scales
--static __global__ void mul_mat_scale_id(float * dst, const float * scale, const int32_t * ids,
--        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ids_s0, int64_t ids_s1,
--        size_t channel_stride, size_t expert_stride) {
--    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
--    if (i >= ne0*ne1*ne2) {
--        return;
--    }
--    const int64_t i0 = i % ne0;
--    const int64_t i1 = (i / ne0) % ne1;
--    const int64_t i2 = i / (ne0*ne1);
--    const int64_t expert = ids[i1*ids_s0 + i2*ids_s1];
--    if (expert < 0) {
--        return;
--    }
--    dst[i] *= *(const float *) ((const char *) scale + i0*channel_stride + expert*expert_stride);
++    }
++
 +    return true;
  }
 +#endif // GGML_USE_NCCL
- 
--static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
--    const bool is_id = dst->op == GGML_OP_MUL_MAT_ID;
--    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
--    GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
--    GGML_ASSERT(ggml_is_contiguous(dst));
-+// Run the internal AR pipeline.  Returns false on unsupported / failed input
-+// -- the caller decides whether to abort (env-forced) or fall back silently.
-+static bool ggml_backend_cuda_comm_allreduce_internal(
-+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
-+    GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
- 
--    float       * dst_d   = (float       *) dst->data;
--    const float * scale_d = (const float *) scale->data;
--    cudaStream_t  stream  = ctx.stream();
-+    const size_t n_backends = comm_ctx->backends.size();
-+    GGML_ASSERT(n_backends >= 2);
-+    GGML_ASSERT(tensors[0] != nullptr);
- 
--    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
-+    const int64_t   ne   = ggml_nelements(tensors[0]);
-+    const ggml_type type = tensors[0]->type;
- 
--    // per-expert scale is indexed through ids (scalar [n_expert] or 2D per-channel [n_out, n_expert]);
--    // per-tensor / dense scale is a plain broadcast, for MUL_MAT_ID it also goes through ids to leave the skipped slots (id -1) at zero
--    const bool per_channel_expert = is_id && scale->ne[0] == ne0 && scale->ne[1] == dst->src[0]->ne[2];
--    const bool per_expert = is_id && (ggml_nelements(scale) == dst->src[0]->ne[2] || per_channel_expert);
-+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
-+        GGML_LOG_DEBUG("%s: internal unsupported: type=%d\n", __func__, (int) type);
-+        return false;
-+    }
- 
--    if (is_id) {
--        const ggml_tensor * ids = dst->src[2];
--        const int64_t total  = ne0*ne1*ne2;
--        const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
--        mul_mat_scale_id<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
--            dst_d, scale_d, (const int32_t *) ids->data, ne0, ne1, ne2,
--            ids->nb[0]/sizeof(int32_t), ids->nb[1]/sizeof(int32_t),
--            per_channel_expert ? scale->nb[0] : 0, per_channel_expert ? scale->nb[1] : per_expert ? scale->nb[0] : 0);
--    } else {
--        const int64_t total  = ne0*ne1*ne2*ne3;
--        const int64_t blocks = (total + CUDA_MUL_MAT_SCALE_BLOCK_SIZE - 1) / CUDA_MUL_MAT_SCALE_BLOCK_SIZE;
--        mul_mat_scale_dense<<<blocks, CUDA_MUL_MAT_SCALE_BLOCK_SIZE, 0, stream>>>(
--            dst_d, scale_d, ne0, ne1, ne2, ne3,
--            scale->ne[0], scale->ne[1], scale->ne[2], scale->ne[3],
--            scale->nb[0], scale->nb[1], scale->nb[2], scale->nb[3]);
-+    if (ne == 0) {
-+        return true;
-     }
--    CUDA_CHECK(cudaGetLastError());
--}
  
 -static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
 -    switch (dst->op) {
@@ -59299,15 +59362,28 @@ index 6e21eab0e..c239a4491 100644
 -            break;
 -        case GGML_OP_GET_ROWS:
 -            ggml_cuda_op_get_rows(ctx, dst);
--            break;
--        case GGML_OP_GET_ROWS_BACK:
--            ggml_cuda_op_get_rows_back(ctx, dst);
--            break;
--        case GGML_OP_SET_ROWS:
--            ggml_cuda_op_set_rows(ctx, dst);
--            break;
--        case GGML_OP_SET:
--            ggml_cuda_op_set(ctx, dst);
++// Run the internal AR pipeline.  Returns false on unsupported / failed input
++// -- the caller decides whether to abort (env-forced) or fall back silently.
++static bool ggml_backend_cuda_comm_allreduce_internal(
++        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
++    GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
++
++    const size_t n_backends = comm_ctx->backends.size();
++    GGML_ASSERT(n_backends >= 2);
++    GGML_ASSERT(tensors[0] != nullptr);
++
++    const int64_t   ne   = ggml_nelements(tensors[0]);
++    const ggml_type type = tensors[0]->type;
++
++    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
++        GGML_LOG_DEBUG("%s: internal unsupported: type=%d\n", __func__, (int) type);
++        return false;
++    }
++
++    if (ne == 0) {
++        return true;
++    }
++
 +    for (size_t i = 0; i < n_backends; ++i) {
 +        if (tensors[i] == nullptr) {
 +            GGML_LOG_ERROR("%s: internal failed: tensor[%zu] is null\n", __func__, i);
@@ -59400,6 +59476,9 @@ index 6e21eab0e..c239a4491 100644
 +    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size());
 +    if (ret->ar_pipeline) {
 +        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_comm_register(ret);
++#endif
 +        return true;
 +    }
 +
@@ -62315,6 +62394,9 @@ index 6e21eab0e..c239a4491 100644
 +    if (!comm_ctx->mixed_ranks || ggml_backend_cuda_comm_arm_orders_itself(comm_ctx)) {
 +        return;
 +    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
 +        if (!comm_ctx->rank_owned[i]) {
 +            ggml_cuda_comm_rank_set_device(comm_ctx, i);
@@ -62394,6 +62476,132 @@ index 6e21eab0e..c239a4491 100644
 +            CUDA_CHECK(qerr);
 +        }
 +    }
++}
++
++static constexpr int GGML_CUDA_WIN32_COMM_MAX = 8;
++static std::mutex    g_win32_comm_mtx;
++static void *        g_win32_comms[GGML_CUDA_WIN32_COMM_MAX] = {};
++static std::atomic<int>      g_win32_comm_count{0};
++static std::atomic<uint64_t> g_win32_site_flushes[3] = {};
++
++static bool ggml_cuda_win32_site_flush_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_WIN32_SITE_FLUSH");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
++static void ggml_cuda_win32_comm_register(void * comm_ctx_v) {
++    if (comm_ctx_v == nullptr) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_win32_comm_mtx);
++    for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
++        if (g_win32_comms[i] == comm_ctx_v) {
++            return;
++        }
++    }
++    for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
++        if (g_win32_comms[i] == nullptr) {
++            g_win32_comms[i] = comm_ctx_v;
++            g_win32_comm_count.fetch_add(1, std::memory_order_release);
++            const bool site_on = ggml_cuda_win32_site_flush_enabled();
++            const char * ar_env = getenv("GGML_CUDA_AR_WIN32_FLUSH");
++            const bool heur_on = ar_env == nullptr || atoi(ar_env) != 0;
++            GGML_LOG_INFO("%s: Windows WDDM blocking-site comm_flush: %s "
++                          "(GGML_CUDA_WIN32_SITE_FLUSH=0 disables)\n",
++                          __func__, site_on ? "ON (default)" : "OFF");
++            if (!site_on && !heur_on) {
++                GGML_LOG_WARN("%s: Windows WDDM queueing: BOTH GGML_CUDA_WIN32_SITE_FLUSH=0 and "
++                              "GGML_CUDA_AR_WIN32_FLUSH=0 -- single-chunk AR reverts to bare r466 "
++                              "multi-chunk-only rule and may hit spin_hard_ms on mid-graph host blocks\n",
++                              __func__);
++            }
++            return;
++        }
++    }
++    static bool overflow_warned = false;
++    if (!overflow_warned) {
++        overflow_warned = true;
++        GGML_LOG_WARN("%s: Windows WDDM blocking-site comm_flush table full (%d active domains); "
++                      "domain will not be flushed at blocking sites\n",
++                      __func__, GGML_CUDA_WIN32_COMM_MAX);
++    }
++}
++
++static void ggml_cuda_win32_comm_unregister(void * comm_ctx_v) {
++    if (comm_ctx_v == nullptr) {
++        return;
++    }
++    bool removed = false;
++    int remaining = -1;
++    {
++        std::lock_guard<std::mutex> lock(g_win32_comm_mtx);
++        for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
++            if (g_win32_comms[i] == comm_ctx_v) {
++                g_win32_comms[i] = nullptr;
++                remaining = g_win32_comm_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
++                removed = true;
++                break;
++            }
++        }
++    }
++    // Print process-global counters once when the last active domain tears down.
++    if (removed && remaining == 0) {
++        const uint64_t n_alloc  = g_win32_site_flushes[0].exchange(0, std::memory_order_relaxed);
++        const uint64_t n_sync   = g_win32_site_flushes[1].exchange(0, std::memory_order_relaxed);
++        const uint64_t n_cublas = g_win32_site_flushes[2].exchange(0, std::memory_order_relaxed);
++        const uint64_t total    = n_alloc + n_sync + n_cublas;
++        GGML_LOG_INFO("%s: Windows WDDM blocking-site comm_flush census: enabled=%d, %llu flush(es) "
++                      "(alloc=%llu, sync=%llu, cublas=%llu)\n",
++                      __func__, ggml_cuda_win32_site_flush_enabled() ? 1 : 0,
++                      (unsigned long long) total, (unsigned long long) n_alloc,
++                      (unsigned long long) n_sync, (unsigned long long) n_cublas);
++    }
++}
++
++static void ggml_cuda_win32_flush_active_comm(int kind) {
++    // NEVER inside a graph capture.  hipStreamQuery on a capturing stream returns
++    // hipErrorStreamCaptureUnsupported and INVALIDATES the capture (measured on ROCm 10.2 in
++    // hipStreamCaptureModeRelaxed, the mode this backend captures with; EndCapture then answers
++    // hipErrorStreamCaptureInvalidated and yields no graph), and ggml_backend_cuda_comm_flush
++    // funnels anything that is not hipSuccess/hipErrorNotReady into CUDA_CHECK.  This is reachable:
++    // ggml_cuda_pool_leg::alloc's `capturing` branch calls ggml_cuda_device_malloc, which is the
++    // first site below.  The pool's own cache flush carries the same guard 20 lines up, for the
++    // same reason; this is the one place that has to hold it for every site.
++    if (!ggml_cuda_win32_site_flush_enabled() || ggml_cuda_graph_capture_active() ||
++        g_win32_comm_count.load(std::memory_order_acquire) == 0) {
++        return;
++    }
++    thread_local bool in_flush = false;
++    if (in_flush) {
++        return;
++    }
++    in_flush = true;
++    // Hold g_win32_comm_mtx across the flush so a concurrent comm_unregister cannot destroy
++    // a comm_ctx while we are querying its streams.  Keep device save/restore strictly in the
++    // physical HIP ordinal space (hipGetDevice / hipSetDevice) to remain safe under per-arch
++    // device-table remapping.
++    std::lock_guard<std::mutex> lock(g_win32_comm_mtx);
++    int prev_phys = -1;
++    (void) hipGetDevice(&prev_phys);
++    bool flushed = false;
++    for (int i = 0; i < GGML_CUDA_WIN32_COMM_MAX; ++i) {
++        if (g_win32_comms[i] != nullptr) {
++            ggml_backend_cuda_comm_flush(g_win32_comms[i]);
++            flushed = true;
++        }
++    }
++    if (flushed) {
++        if (prev_phys >= 0) {
++            (void) hipSetDevice(prev_phys);
++        }
++        if (kind >= 0 && kind < 3) {
++            g_win32_site_flushes[kind].fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    in_flush = false;
 +}
 +#endif // defined(_WIN32) && defined(GGML_USE_HIP)
 +
@@ -63359,6 +63567,11 @@ index 6e21eab0e..c239a4491 100644
 +    const int64_t ldc = nb1 / sizeof(float);
 +    const int64_t ne_dst = ggml_nelements(dst);
 +    cudaStream_t main_stream = ctx.stream();
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (ctx.cublas_handles[ctx.device][ctx.curr_stream_no] == nullptr) {
++        ggml_cuda_win32_flush_active_comm(/*cublas=*/2);
++    }
++#endif
 +    cublasHandle_t cublas_h = ctx.cublas_handle();
 +
 +    const size_t src0_ts = ggml_type_size(src0->type);
@@ -64287,6 +64500,9 @@ index 6e21eab0e..c239a4491 100644
 +
 +    std::vector<char> ids_host(ggml_nbytes(ids));
 +    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    CUDA_CHECK(cudaStreamSynchronize(stream));
 +
 +    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
@@ -64321,6 +64537,9 @@ index 6e21eab0e..c239a4491 100644
 +    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 +
 +    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    CUDA_CHECK(cudaStreamSynchronize(stream));
 +
 +    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
@@ -64497,16 +64716,10 @@ index 6e21eab0e..c239a4491 100644
 +            break;
 +        case GGML_OP_GET_ROWS:
 +            ggml_cuda_op_get_rows(ctx, dst);
-+            break;
-+        case GGML_OP_GET_ROWS_BACK:
-+            ggml_cuda_op_get_rows_back(ctx, dst);
-+            break;
-+        case GGML_OP_SET_ROWS:
-+            ggml_cuda_op_set_rows(ctx, dst);
-+            break;
-+        case GGML_OP_SET:
-+            ggml_cuda_op_set(ctx, dst);
              break;
+         case GGML_OP_GET_ROWS_BACK:
+             ggml_cuda_op_get_rows_back(ctx, dst);
+@@ -2626,6 +11759,21 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_DUP:
              ggml_cuda_dup(ctx, dst);
              break;
@@ -64528,7 +64741,7 @@ index 6e21eab0e..c239a4491 100644
          case GGML_OP_CPY:
              ggml_cuda_cpy(ctx, dst->src[0], dst->src[1]);
              break;
-@@ -2722,933 +11666,2821 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2722,933 +11870,2836 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                      return false;
              }
              break;
@@ -64856,6 +65069,9 @@ index 6e21eab0e..c239a4491 100644
 +// the mirror while a graph is still writing it.  (The pool's own read path never goes through here.)
 +static void ggml_cuda_kv_pool_mirror_sync(ggml_backend_cuda_context * cuda_ctx) {
 +    ggml_cuda_async_input_drain(cuda_ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 +}
 +
@@ -65172,6 +65388,12 @@ index 6e21eab0e..c239a4491 100644
 +    ggml_cuda_peer_stage & st = g_peer_stage[src_device][dst_device];
 +
 +    if (st.buf == nullptr || st.size < nbytes) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // LOCK ORDER: g_peer_stage_mtx is held here and the flush takes g_win32_comm_mtx.  Nothing
++        // takes them the other way round (the flush never touches the staging mutex), so the
++        // nesting is safe -- keep it that way if either lock grows a caller.
++        ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
 +        if (st.buf != nullptr) {
 +            // the previous read of the staging buffer must have completed before it is handed back
 +            if (st.have_done) {
@@ -65313,6 +65535,9 @@ index 6e21eab0e..c239a4491 100644
 +static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 +    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 +    ggml_cuda_async_input_drain(cuda_ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +
 +    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 +
@@ -66486,6 +66711,9 @@ index 6e21eab0e..c239a4491 100644
 -#ifdef GGML_CUDA_NO_PEER_COPY
 -            return false;
 +    if (op_timing) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 +        static std::map<std::string, double> op_ms_total;
 +        static std::map<std::string, int>    op_cnt_total;
@@ -66743,8 +66971,8 @@ index 6e21eab0e..c239a4491 100644
 +                    static const bool mem_gen_check = [] { const char * e = getenv("GGML_CUDA_GRAPH_MEM_GEN"); return !e || atoi(e) != 0; }();
 +                    cuda_graph_update_required = graph->instances.empty() ||
 +                        (mem_gen_check && graph->mem_gen != ggml_cuda_graph_mem_gen(cuda_ctx->device));
-                 }
-             }
++                }
++            }
 +
 +            if (use_cuda_graph && cuda_graph_update_required && band_armed) {
 +                // Defer the capture (or recapture): run directly this time.  Do NOT leave a stale instance
@@ -66752,7 +66980,7 @@ index 6e21eab0e..c239a4491 100644
 +                GGML_LOG_DEBUG("%s: capture deferred, the slab wide band is armed\n", __func__);
 +                if (ggml_cuda_graph_trace()) {
 +                    GGML_LOG_WARN("%s: device %d: capture deferred, the slab wide band is armed\n", __func__, cuda_ctx->device);
-+                }
+                 }
 +                use_cuda_graph = false;
 +                cuda_graph_update_required = false;
 +                graph->warmup_complete = false;
@@ -66765,7 +66993,7 @@ index 6e21eab0e..c239a4491 100644
 +                // warmup was already complete) and the very next run would otherwise capture immediately.
 +                graph->warmup_complete = false;
 +                graph->capture_deferred = true;
-+            }
+             }
 +            } // else: not prefill
          }
 +    }
@@ -67249,11 +67477,11 @@ index 6e21eab0e..c239a4491 100644
 -    CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 -}
 -#endif // USE_CUDA_GRAPH
--
--static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
--    bool graph_evaluated_or_captured = false;
 +    }   // !allocs_only (marking passes)
  
+-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+-    bool graph_evaluated_or_captured = false;
+-
 -    // flag used to determine whether it is an integrated_gpu
 -    const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
 +    if (marks_only) {
@@ -67731,26 +67959,26 @@ index 6e21eab0e..c239a4491 100644
              }
 -        } else {
 -            graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
-+            i += 7;
-         }
+-        }
 -    }
 -
 -    if (use_cuda_graph && !cuda_graph_update_required) {
 -        // the chunks were launched during capture, otherwise launch them here
 -        for (cudaGraphExec_t instance : graph->instances) {
 -            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
--        }
++            i += 7;
+         }
 -#else
 -        GGML_UNUSED(graph_key);
 -        graph_evaluated_or_captured = true;
 -#endif  // USE_CUDA_GRAPH
 -    }
 -}
- 
+-
 -#ifdef USE_CUDA_GRAPH
 -static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
 -    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
--
+ 
 -    if (graph->instances.empty()) {
 -        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
 -            if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
@@ -68135,7 +68363,7 @@ index 6e21eab0e..c239a4491 100644
  
      static bool enable_graph_optimization = [] {
          const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-@@ -3659,6 +14491,19 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3659,6 +14710,19 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
          return;
      }
  
@@ -68155,7 +68383,7 @@ index 6e21eab0e..c239a4491 100644
      ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
      stream_context.reset();
  
-@@ -3754,6 +14599,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3754,6 +14818,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
  
              GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
@@ -68164,7 +68392,7 @@ index 6e21eab0e..c239a4491 100644
  
              //find the join point
              const ggml_tensor * join_node = nullptr;
-@@ -3807,11 +14654,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3807,11 +14873,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  concurrent_event.join_node = join_node;
  
                  for (size_t branch_idx = 0; branch_idx < nodes_per_branch.size(); branch_idx++) {
@@ -68199,7 +68427,7 @@ index 6e21eab0e..c239a4491 100644
                  int fork_node_idx = node_indices[root_node];
                  int join_node_idx = node_indices[join_node];
  
-@@ -3884,6 +14753,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3884,6 +14972,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -68211,7 +68439,7 @@ index 6e21eab0e..c239a4491 100644
  static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .get_name                = */ ggml_backend_cuda_get_name,
      /* .free                    = */ ggml_backend_cuda_free,
-@@ -3900,12 +14774,61 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3900,12 +14993,61 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -68275,7 +68503,7 @@ index 6e21eab0e..c239a4491 100644
  }
  
  bool ggml_backend_is_cuda(ggml_backend_t backend) {
-@@ -3926,6 +14849,14 @@ static std::string ggml_cuda_device_description(int device) {
+@@ -3926,6 +15068,14 @@ static std::string ggml_cuda_device_description(int device) {
          description += " (dev p" + std::to_string(info.devices[device].physical_device) +
                         "/v" + std::to_string(info.devices[device].virtual_index) + ")";
      }
@@ -68290,7 +68518,7 @@ index 6e21eab0e..c239a4491 100644
      return description;
  }
  
-@@ -4166,11 +15097,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
+@@ -4166,11 +15316,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -68311,7 +68539,7 @@ index 6e21eab0e..c239a4491 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -4245,6 +15183,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4245,6 +15402,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
@@ -68322,7 +68550,7 @@ index 6e21eab0e..c239a4491 100644
                  if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                      return false;
                  }
-@@ -4315,6 +15257,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4315,6 +15476,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
          case GGML_OP_GET_ROWS:
              {
@@ -68332,7 +68560,7 @@ index 6e21eab0e..c239a4491 100644
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
                      case GGML_TYPE_F32:
-@@ -4343,6 +15288,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4343,6 +15507,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_IQ4_XS:
                          return true;
                      case GGML_TYPE_IQ4_NL:
@@ -68342,7 +68570,7 @@ index 6e21eab0e..c239a4491 100644
                      case GGML_TYPE_MXFP4:
                          // 32-value sub-blocks, the row size does not guarantee
                          // the QK_K super-blocks the get_rows kernel iterates on
-@@ -4442,6 +15390,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4442,6 +15609,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              }
          case GGML_OP_DUP:
                  return true;
@@ -68353,7 +68581,7 @@ index 6e21eab0e..c239a4491 100644
          case GGML_OP_ARGMAX:
              return op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_COUNT_EQUAL:
-@@ -4677,9 +15629,49 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4677,9 +15848,49 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                  op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                  op->type == GGML_TYPE_F32;
@@ -68403,7 +68631,7 @@ index 6e21eab0e..c239a4491 100644
          case GGML_OP_FILL:
          case GGML_OP_CUMSUM:
          case GGML_OP_TRI:
-@@ -4701,67 +15693,896 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4701,67 +15912,899 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
  
@@ -68541,6 +68769,9 @@ index 6e21eab0e..c239a4491 100644
 +
 +static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
 +    GGML_UNUSED(dev);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
 +    CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 +}
 +
@@ -69337,7 +69568,7 @@ index 6e21eab0e..c239a4491 100644
  }
  
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-@@ -4780,6 +16601,39 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4780,6 +16823,39 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -69377,7 +69608,7 @@ index 6e21eab0e..c239a4491 100644
  };
  
  // backend reg
-@@ -4870,22 +16724,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4870,22 +16946,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -69533,7 +69764,7 @@ index 6e21eab0e..c239a4491 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4921,11 +16908,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4921,11 +17130,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -69571,7 +69802,7 @@ index 6e21eab0e..c239a4491 100644
                  dev_ctx->description = ggml_cuda_device_description(i);
  
                  char pci_bus_id[32] = {};
-@@ -4973,6 +16985,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4973,6 +17207,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -69596,7 +69827,7 @@ index 6e21eab0e..c239a4491 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4983,4 +17013,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4983,4 +17235,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  

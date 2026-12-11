@@ -1,3 +1,5 @@
+**the r484 re-cut** (default tree `ae106da30`, tip `fe9b742e5`, base `8e821c729`, PR #479 in block `0016`): re-cut against the new default tree, `git am` strict on it; the applied tree is `468d2a16f1804395b1929f68e5fdb573d78dbe92` and the sha256 is `20521f39d3f939495959e64d7ff3d7e6ea98206ccd55efeff6448fb3f4d339f1`.
+
 # `mixed-kv` — optional block `0101`: a q8_0 K cache with a smaller V cache, read natively
 
 **the r483 re-cut** (default tree `87c926bc0`, tip `f2e37882d`, base `8e821c729`, PR #476 in block `0003`): the

@@ -1,3 +1,5 @@
+**the r484 re-cut** (default tree `ae106da30`, tip `fe9b742e5`, base `8e821c729`, PR #479 in block `0016`): re-cut against the new default tree, `git am` strict on it; the applied tree is `f7af280b2a694f19df66a8dec476b72801dc6776` and the sha256 is `f6540c3f10201c681594fc4242e9739090ec2c25c5bff078eaa85fc9d8b76f19`.
+
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
 **the r483 re-cut** (default tree `87c926bc0`, tip `f2e37882d`, base `8e821c729`, PR #476 in block `0003`): the

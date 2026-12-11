@@ -4658,3 +4658,37 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    `Q4_K` at −24 / −15 / −9 / −5 % at 128 / 256 / 512 / 1024 and ±0 at 1536, and `Q6_K` at −7 % at 512, +4.5 % at 1024
    and +21 % at 1536.  A shared floor of 1536 is therefore the conservative choice; a per-type 1024 for Q6_K would buy
    ~4.5 % at one width only, which does not justify a second threshold.
+
+## r484 (2026-12-11, contributor PR #479) -- a host-blocking site is only safe to poke if the capture guard is part of it, and a Windows-only default is judged by numbers that reconcile
+
+1. **A hook that queries a stream must not run inside a graph capture, and the guard belongs in the hook, not at
+   the sites.**  `pool_leg::alloc`'s `capturing` branch calls `ggml_cuda_device_malloc` (r484's first hooked
+   site), and the delivery's own comment 20 lines above the pool's cache flush states the rule: a capture must
+   never reach the driver's synchronize/query path.  Measured on ROCm 10.2: `hipStreamQuery` on a stream being
+   captured returns `hipErrorStreamCaptureUnsupported`, and `hipStreamEndCapture` then returns
+   `hipErrorStreamCaptureInvalidated` with `graph == nullptr`; querying a *different* stream while a capture is
+   active in the thread reads the same error in `hipStreamCaptureModeThreadLocal`.  The delivery captures with
+   `hipStreamCaptureModeRelaxed` and got the identical result.  `ggml_backend_cuda_comm_flush` forwards anything
+   that is not `hipSuccess`/`hipErrorNotReady` to `CUDA_CHECK`, i.e. an abort, so a hook reached from a capture is
+   a hard crash on Windows and nowhere else.  **Rule: a wrapper that several call sites share carries the guard
+   once** (`ggml_cuda_graph_capture_active()`), because a per-site guard is the one that gets forgotten -- the
+   release build here does not reach that path (two 2-device arms, `graphs reused` 95 and 26, no pool miss during
+   a capture), which is exactly why the guard is cheap insurance and a review item rather than a bug report.
+2. **A `-7 %`-vs-`+7 %` pair of tables on the same configuration is a measurement defect, not a tie.**  The
+   submission's 3-rep `llama-bench` table reads the both-on default as free-to-better (pp2048 1985.2 vs 1853.4,
+   tg64 57.3 vs 56.6) and its single-run 2K+MTP torture arm reads the same pair as -7.3 % / -8.1 % -- with the
+   *third* arm (site-only) winning both.  For a change that provably moves no token (the flush is a query), the
+   timing arms are the oracle (`r479` item 5), so a single unrepeated point cannot decide a shipped default in
+   either direction; it is recorded as the contributor's platform and owed a repeated arm.
+3. **A per-token flush count is a cost model that has to reconcile.**  The contributor's own teardown census reads
+   3 134 site flushes on tg64 = ~49 per token x 2 ranks of `hipStreamQuery`, which at r479's measured ~95 us per
+   WDDM query would be ~9 ms of a ~17 ms token and is plainly not what their arm shows.  The two numbers are
+   consistent only if the 95 us is the cost of a query that must *submit* and a query on an already-submitted
+   queue is nearly free -- which is the mechanism the design assumes, so the record states it as the explanation
+   and not as a measurement.  **A cost claim that rests on another entry's constant must reuse that constant
+   honestly or name the difference.**
+4. **The mechanism is 2-rank, and the record must say so.**  `ggml_cuda_ar_pipeline_init` serves exactly two
+   devices, so both the r479 boundary flush and this site flush are inert on 3+ ranks and on every non-Windows
+   platform; a green Linux arm over an `#ifdef _WIN32` block is coverage of nothing (`r479` item 4), and the
+   behavioural evidence stays the contributor's.
+

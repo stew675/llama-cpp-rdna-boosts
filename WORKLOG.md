@@ -16,6 +16,61 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.010 (r484) -- PR #479 folded into block `0016`: the Windows WDDM blocking-site `comm_flush`, landed ADDITIVELY (the r479 heuristic stays on) and with the review's capture guard
+
+**What the submission is.**  Contributor PR #479 (`@zhq445078388`, the seventh of their series), a `wip/` artifact
+re-cut on r482, and the follow-up the r479 review asked for: instead of guessing when a single-chunk AR might
+precede a host block from a 16-slot shape history, flush every active internal-AR comm domain **at the host-blocking
+site** -- 26 sites (pool `alloc` and VMM growth, cold `cublas_handle`, `set_tensor*` / `get_tensor*` / `memset` /
+`clear` / `cpy_tensor`, `rows_to_host`, `mul_mat_id`'s two syncs, the KV mirror, `ggml_backend_cuda_synchronize`,
+the device event wait, the staged peer copy, the mixed-rank bracket, `GGML_CUDA_OP_TIMING`) -- behind
+`GGML_CUDA_WIN32_SITE_FLUSH` (default on), 100 % inside `#if defined(_WIN32) && defined(GGML_USE_HIP)`.
+
+**Assessment: the mechanism is right and the six returned items are all genuinely fixed; two of the review's own
+new findings were fixed here, and the rest is owed measurement, not code.**  Verified against this tree
+(`v19-8e821c729-r483`): 26 hunks / `+208/-0` / one file at zero offset on r482 and at +8 lines on the current
+tree; **Linux neutrality proved with the r479 instrument** -- `clang -E` host and `-Xclang -fcuda-is-device`
+streams are **byte-identical** after masking only `__LINE__` (615 886 / 615 980 tokens), so nothing in it reaches
+a Linux compiler; the fake-Windows `-fsyntax-only` pass reads the **same** 1 error + 693 warnings before and after
+(a pre-existing `_putenv_s` and three format warnings from the pass itself), i.e. no new diagnostic.  Item 1 was a
+real bug and is fixed correctly (`hipGetDevice`/`hipSetDevice` save-restore, never a physical ordinal through
+logical `ggml_cuda_set_device`; it also repairs r479's flush, which left the caller on the last rank's device).
+Items 3/5/6 are in (additive default, overflow WARN, mutex held across the flush, census once at the last
+unregister) and the `DIAGNOSTIC.md` §6 row is accurate.
+
+**Two findings of this review, both fixed in the fold.**  (1) **The capture-path violation (the blocker)**:
+`ggml_cuda_device_malloc` is called *during a graph capture* (`pool_leg::alloc`'s `capturing` branch) and was
+hooked unconditionally; measured on ROCm 10.2 in `hipStreamCaptureModeRelaxed` (the mode this backend captures
+with), `hipStreamQuery` on a capturing stream returns `hipErrorStreamCaptureUnsupported` and `EndCapture` answers
+`hipErrorStreamCaptureInvalidated` with no graph -- and `ggml_backend_cuda_comm_flush` funnels that into
+`CUDA_CHECK`.  Not reachable in two 2-device arms here (4B Q8_0 and 27B Q4_K_M, `graphs reused` 95 / 26, no miss),
+so latent rather than reproduced; the guard is one clause (`ggml_cuda_graph_capture_active()`, with the forward
+declaration the file lacks at that line) and the neighbouring cache-flush hook already carries it.  (2) **The
+nested global lock** at the staged peer copy (`g_peer_stage_mtx` -> `g_win32_comm_mtx`, no inversion today) is now
+stated at the site instead of being silently assumed.
+
+**What was not accepted: the retirement.**  The submission's first revision retired `GGML_CUDA_AR_WIN32_FLUSH` to
+opt-in; revision 2 lands additively and `allreduce-hip.cu` is byte-untouched.  That is the right shape -- ~13 of
+the ~39 host-blocking sites are still unhooked (the loader/server `*_n` paths, `init_tensor`, the KV region/stage
+paths, `graphInstantiate`) and nothing keeps a future blocking call from arriving unhooked, so the shape heuristic
+stays as the backstop.  Two claims are recorded as **theirs, not ours**: their `llama-bench` table reads the
+both-on default as free (pp2048 1985.2 vs 1853.4 t/s, tg64 57.3 vs 56.6, 3 reps) while their own 2K+MTP torture
+arm reads it **-7.3 % / -8.1 %** against the heuristic alone in a single unrepeated run -- the two tables cannot
+both be right, and per r479 a flush that moves no text still moves t/s, so timing is the oracle for this class.
+Owed, and asked for in the PR reply: a repeated (>= 3 reps, interleaved) 2K+MTP A/B of `SITE=1,HEUR=1` vs
+`SITE=0,HEUR=1` on their box.  Likewise their 3 134-flush tg64 census (~49 flushes per token, 2 ranks each) is not
+reconciled with r479's ~95 us per WDDM `hipStreamQuery`: the likely answer (a query on an already-submitted queue
+is nearly free; the 95 us is the cost of a query that must submit) is stated in the record, not measured here.
+Both mechanisms are **inert above 2 ranks** (the internal AR pipeline is 2-GPU only), and the census is the
+non-vacuity check because an arm that silently stopped flushing reads the same text.
+
+**Fold and gates.**  Block `0016` (the anchors the other candidate layers lack) carries the whole change with the
+three review edits; the folded tree is `ae106da30` and the apply-derived tip is `fe9b742e5`; the optional `0100` /
+`0101` were re-cut onto it (`f7af280b2` / `468d2a16f`, cumulative `97dc66cf`).  `validate-set.sh` green (strict
+apply, closure 10 within the ratchet, `check-credit` 0 debt), the whole set builds, `check-shlib-symbols` and
+`check-gpu-faults` clean.  No Linux gate can see a `#ifdef _WIN32` line, so the behavioural arms are the
+contributor's -- the r466 item-5 evidence model, used deliberately.
+
 ## 261211.009 (r483 record) -- the release actions: tag, fork re-cut, CI, and the container images (built by the watcher on `radiance` and VERIFIED, not assumed)
 
 Tag `v19-8e821c729-r483` on the release commit; the fork branch re-cut by `scripts/fork-refresh.sh --push` from the
