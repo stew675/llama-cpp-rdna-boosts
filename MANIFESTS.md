@@ -845,16 +845,18 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     **logit** compare, not a text hash (r340, `TODO` #359): `llama-perplexity --kl-divergence` at the same
     shape (base recorded **in-run** from the `GGML_CUDA_DISABLE_FUSION=1` chain, both legs pinned
     `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) must read mean KLD <= **0.001** and same-top-p
-    >= **99.9 %**.  **This arm is RED and stays RED (`TODO` #464, re-opened 2026-12-11):** it reads
-    **0.002778 / 95.276 %** -- 12 top-1 flips in 255 scored tokens -- identically on r464/r465/r485/r486, and the
-    cause is NOT identified.  It is NOT the fold machinery (a dense 27B GDN applies 12 fold kinds / 2000+ accepts
-    at `0.000001 / 100.000 %`; a non-GDN MoE at `0.000008 / 99.213 %`), NOT any single fold on the failing shape
-    (each of 7 declined individually leaves 0.002778 to 5e-6, so their sum cannot be 0.0028), and NOT placement,
-    allocation or the MoE band (`-ncmoe 0`, `FORCE_MMQ=1`, a slab-reserve change and `-ub 1`/`512` all say the
-    same).  The r486 attempt to widen the bound to `0.005 / 94.0` was reverted: the shape's own controls
-    (same-graph `-ub 8` 0.003318, band-off 0.003644) are printed every run as CONTEXT and are **not** a licence to
-    widen -- a control that matches the arm's magnitude is evidence about the shape, never about the mechanism.  The
-    next reader starts at the two surviving discriminators in the item (expert selection; a Q8_1 operand's form).  A text hash cannot be the oracle there: the unfused
+    >= **99.9 %**.  **This arm is RED, and r486 found WHY (`TODO` #464):** it reads
+    **0.002778 / 95.276 %** -- 12 top-1 flips in 255 scored tokens -- identically on r464/r465/r485/r486, and
+    **`GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` takes the same comparison to 0.000040 / 100.000 %**, so the entire
+    deviation is ONE fold: the **fused top-k MoE router** (block `0006`).  Dumped where the routed op consumes the
+    ids (`-ub 1`, 10 147 calls, both arms, graphs off because the readback's sync is illegal in a capture): 5 576
+    identical, 2 942 the same set in a different ORDER (benign -- the weights travel with the ids), and **1 629
+    (16 %) a DIFFERENT EXPERT SET**.  The kernel's header claims bit-identity including the argsort tie-break; that
+    claim is false, and a router that picks a different expert is not a rounding difference.  The other fourteen
+    folds together are 4e-5 / 100 %.  Nothing else was it: not placement/allocation/band (`-ncmoe 0`, `FORCE_MMQ`,
+    a slab change, `-ub 1`/512), and the r486 attempt to widen the bound to `0.005 / 94.0` was reverted.  The arm
+    goes green when the fused router matches the chain; until then it is the delivery's one known logit-level
+    non-bit-identity.  A text hash cannot be the oracle there: the unfused
     chain moved at the r328 re-base (block 09's host-offload relaxation changes the graph's partitioning and
     with it the per-op kernel path) and the two arms are one near-tie apart (194 vs 193 chars).  Plus >= 1
     `FUSE_TRACE ALIAS .../copy@` line with `GGML_CUDA_FUSE_TRACE=1` (without it the arm never reached the shape

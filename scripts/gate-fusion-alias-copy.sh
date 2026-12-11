@@ -74,15 +74,20 @@
 #       it is width-INDEPENDENT (`-ub 1`: 0.0039 / 98.4 %, `-ub 14`: 0.0028 / 95.3 %, `-ub 512`: 0.0046 / 95.3 %)
 #       -- so it is not the 9..16 MMVQ band and not a prefill-only fold.
 #
-#   Next discriminators (the two that survived, neither tested): whether the two arms SELECT DIFFERENT EXPERTS
-#   for the same token (a router near-tie flip is the only mechanism that is per-token, width-independent,
-#   dense-exact and insensitive to every fold switch -- dump the `ids` and diff), and whether one arm hands the
-#   next matmul a Q8_1 operand the other does not (a family choice made by the tensor's FORM, which no pin here
-#   reaches).  Until one of those is measured, A.2 keeps the r340 limits and stays RED: a green number with no
-#   mechanism would be the relabel this arm exists to prevent.  The shape's own controls are printed every run
-#   as the envelope -- the SAME graph at `-ub 8` (0.003318 / 95.276 %) and the band-off kernel-set arm
-#   (0.003644 / 96.063 %) -- because they say the SHAPE is near-tie sensitive, which is context for the next
-#   reader, NOT a licence to widen the bound.  See `WORKLOG.md` 261121.020 and 261211.012, `TODO` #464.
+#   **THE CAUSE (same day, `WORKLOG.md` 261211.014): the fused top-k MoE router.**  `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1`
+#   takes this same comparison to **0.000040 / 100.000 %** (two clean-build runs) -- so the other fourteen folds
+#   together are rounding level and THIS ONE fold is the rest.  Dumped where the routed op consumes the ids
+#   (`ggml_cuda_mul_mat_id`'s `src[2]`; the fold SKIPS the ARGSORT nodes, so the router's own node shows nothing in
+#   the fused arm), `-ub 1`, 10 147 routed calls: 5 576 identical, 2 942 the same set in a different ORDER (benign --
+#   the weights travel with the ids) and **1 629 = 16 % a DIFFERENT EXPERT SET** (layer 32: chain
+#   `{31,67,104,204,216,236,241,255}` vs fused `{31,67,104,204,233,236,241,255}`).  The kernel's header claims
+#   bit-identity *including* the argsort tie-break; the ORDER differences alone falsify that, and the SET differences
+#   mean the model runs a different expert -- a GEMM fold one ULP off is rounding, a ROUTER fold one ULP off is a
+#   different model.  A.2 therefore stays RED at the r340 limits until the fused router is made bit-identical (or the
+#   claim is re-scoped and the fold is gated on this comparison).  The shape's own controls are still printed every
+#   run -- the SAME graph at `-ub 8` (0.003318 / 95.276 %) and the band-off kernel-set arm (0.003644 / 96.063 %) --
+#   as CONTEXT: they say the shape is near-tie sensitive, which is exactly why it is a good place to catch this and
+#   NOT a licence to widen the bound.  See `WORKLOG.md` 261121.020 / 261211.012 / 261211.013 / 261211.014, `TODO` #464.
 #
 #   GLU IN PLACE (r323, block 00).  `ggml_op_can_inplace(GGML_OP_GLU)` hands an FFN's GLU the memory of its
 #   gate, which is exactly the block the allocator used to give the fused window's output here.  The two
@@ -360,7 +365,7 @@ kld_self_test() {
     fi
     note "fused vs chain: mean KLD = $kld   same-top-p = $topp %"
     if ! le "$kld" "$KLD_MAX"; then
-        fail "the fused arm diverges from the unfused chain: mean KLD $kld > $KLD_MAX (not rounding level; 12 top-1 flips in 255 tokens -- TODO #464, cause NOT yet identified, do not widen the bound)"
+        fail "the fused arm diverges from the unfused chain: mean KLD $kld > $KLD_MAX (not rounding level; 12 top-1 flips in 255 tokens). CAUSE: the fused top-k MoE router (TODO #464, WORKLOG.md 261211.014) -- GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1 reads 0.000040/100.000 % here. Do not widen the bound"
         return 1
     fi
     if ! ge "$topp" "$KLD_MIN_TOPP"; then

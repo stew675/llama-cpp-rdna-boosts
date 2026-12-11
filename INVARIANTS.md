@@ -4773,6 +4773,20 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    slab-reserve change leave it identical, and it is width-independent (`-ub 1` 0.0039, `-ub 14` 0.0028, `-ub 512`
    0.0046).  **A control that matches the arm's magnitude is evidence about the SHAPE; it is never evidence about
    the mechanism -- and a gate verdict needs the mechanism.**
+   **THE CAUSE IS FOUND (the same day): the fused top-k MoE router (`ggml_cuda_topk_moe_fusion`, block `0006`).**
+   `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` takes the same comparison from `0.002778 / 95.276 %` to
+   `0.000040 / 100.000 %` (reproduced on two clean-build runs), i.e. **all the other 14 folds together are rounding
+   level and this ONE fold is the whole deviation.**  Dumping the ids at the point the routed op consumes them
+   (`-ub 1`, 10 147 routed calls, both arms, `GGML_CUDA_DISABLE_GRAPHS=1`): **5 576 identical, 2 942 the same set in
+   a different ORDER, 1 629 (16 %) a DIFFERENT EXPERT SET** -- e.g. layer 32, chain `{31,67,104,204,216,236,241,255}`
+   vs fused `{31,67,104,204,233,236,241,255}`: one expert swapped at the top-k boundary.  The kernel's own header
+   claims "bit-identical to the generic softmax -> block_reduce chain ... both the softmax reduction/normalization and
+   the argsort tie-break are matched" -- that claim is FALSE at this shape: the ordering differs everywhere (a
+   tie/ordering difference, benign in itself because the weights travel with the ids) and the SELECTION differs at
+   near-ties, which is NOT benign (a different expert's contribution enters the sum).  The fold had no logit oracle
+   (its switch was catalogued as a diagnostic, not as an A/B with a comparison), which is how a router that changes
+   the selected experts shipped unnoticed.  It owes: match the chain's score computation and argsort order exactly,
+   or re-scope the claim and gate the fold on this comparison.
 4. **An assert that depends on the SCHEDULER's placement is a latent crash, and its reachability is the finding.**
    `gemma4.cpp`'s prune `copy_mask` is the one host-side reader of the packed kq mask that does not guard on
    `->buffer` (upstream's own unified-attention `set_input` does), and the delivery's derived-kq-mask arm can leave

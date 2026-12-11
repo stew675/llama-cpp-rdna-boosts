@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.014 (r486) -- #464's cause FOUND: the fused top-k MoE router selects a different expert for 16 % of routed calls, and it is the delivery's only logit-level non-bit-identity
+
+**Follows `261211.013` (which re-opened `TODO` #464 after the widened bound was reverted) and answers it.**  The gate's
+fused-vs-chain point read `0.002778 / 95.276 %` at its own shape and no individual fold explained it.  **One fold does:
+the fused top-k MoE router** (`ggml_cuda_topk_moe_fusion`, `ggml/src/ggml-cuda/topk-moe.cu`, block `0006`).
+
+| arm, same shape/pins, clean build | mean KLD | same top-p |
+|---|---|---|
+| default (all folds on) | 0.002778 | 95.276 % |
+| `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` (twice) | **0.000040** | **100.000 %** |
+
+So the other fourteen folds together are rounding level (4e-5) and this one fold IS the rest.
+
+**How it was confirmed, and the trap that hid it.**  The router's own node cannot be dumped: the fold matches the whole
+`RESHAPE/RESHAPE/ARGSORT/VIEW/GET_ROWS/RESHAPE/SUM_ROWS/RESHAPE/ARGSORT/VIEW/GET_ROWS/FILL/SET_ROWS/RESHAPE` group and
+*skips* those nodes, so in the fused arm the `ARGSORT` never reaches `ggml_cuda_compute_forward` (my first dump found
+791 routing lines in the chain arm and **zero** in the fused one).  The view that exists in both arms is the ids tensor
+the routed op **consumes** (`ggml_cuda_mul_mat_id`'s `src[2]`), so the instrument went there, with
+`GGML_CUDA_DISABLE_GRAPHS=1` because the readback's stream sync is illegal during graph capture (that is the
+`ROCm error: operation not permitted when stream is capturing` the first attempt hit).  At `-ub 1`, 10 147 routed calls
+per arm:
+
+* **5 576 identical**;
+* **2 942 the same expert SET in a different ORDER** -- benign in itself, because the gating weights travel with the
+  ids, so permuting both is the same arithmetic;
+* **1 629 (16 %) a DIFFERENT EXPERT SET** -- not benign.  Layer 32: chain `{31,67,104,204,216,236,241,255}` vs fused
+  `{31,67,104,204,233,236,241,255}`, i.e. one expert swapped at the top-k boundary.
+
+**Why this is the answer to every negative result in `261211.013`.**  A router near-tie is the only mechanism that is
+per-token, present at every ubatch width, absent on a dense model (`Qwen3.8-27B` is exact), absent on a model whose
+router does not match the fold's group pattern (`gpt-oss-20B` is exact), and insensitive to every other fold's switch.
+
+**Two things the repo has wrong and now records.**  (1) The kernel's own comment claims "bit-identical to the generic
+softmax -> argsort -> get_rows -> norm chain (both the softmax reduction/normalization and the argsort tie-break are
+matched)"; the ORDER differences alone falsify the tie-break half, and the SET differences falsify the claim outright.
+(2) The fold had **no logit oracle**: its switch was catalogued as a diagnostic (`DIAGNOSTIC.md` §...), never as an A/B
+with a comparison, so a transformation of the ROUTING DECISION was never compared against the chain.  For a numerics
+delivery that is the gap that mattered most: a GEMM fold that is one ULP off is a rounding difference, a router fold
+that is one ULP off runs a different expert.
+
+**Owed** (recorded in `TODO` #464): match the chain's score computation and argsort order exactly -- the suspects are
+the `delayed_softmax` path and `softmax_warp_inplace`'s warp reduction versus the chain's `block_reduce` -- then the
+`0.001 / 99.9 %` limit is satisfiable and arm A.2 goes green.  Alternatively re-scope the fold's claim and gate it on
+this comparison, and decide at the delivery level whether a router that picks a different expert for 16 % of calls is
+acceptable (it should not be).  Until then the arm stays RED, and the gate's header carries this table.
+
+**Process note.**  Every instrument used here was temporary and is fully reverted (`git status` clean in both repos,
+the delivery set is untouched: tree `75fc8e78`).  One trap worth remembering: a whole-graph readback after
+`graph_compute` reads RECYCLED memory -- it produced confident-looking, meaningless hashes for both arms; the dump has
+to happen where and when the tensor is live.
+
 ## 261211.013 (r486 CORRECTION) -- #464 is NOT resolved: the fused-vs-chain divergence is real, 0.0028 KLD / 95.3 %, and the cause is NOT any fusion
 
 **This entry corrects `261211.012`.**  That entry closed `TODO` #464 by widening `gate-fusion-alias-copy.sh`'s A.2
