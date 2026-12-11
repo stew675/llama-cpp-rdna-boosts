@@ -1,10 +1,65 @@
 # The fused top-k MoE router picks a different expert (`TODO` #464)
 
-**Status: the cause is FOUND and a fix is VERIFIED but NOT packaged into `patches/`.**  The patch below is complete and
-measured on tree `75fc8e78` (r486); what it still needs is its per-block split (see *Packaging*), which is the
-maintainer's ownership call.  `scripts/gate-fusion-alias-copy.sh` A.2 stays RED until it lands.
+**Status: the bug is REAL and the fold is the only source of it, but the localisation moved during the session and the
+cause is NOT the softmax.**  Read *Correction* first -- it invalidates the first two sections' conclusions.
+`scripts/gate-fusion-alias-copy.sh` A.2 stays RED.  The patch in this directory is **not** a fix: it suppresses the
+fold entirely (measured).  The next session starts at the *Correction* section's closing list.
 
-## The finding
+
+## Correction (measured after the first write-up -- supersedes it)
+
+Two claims in the sections below are **wrong** and are kept only so the record shows how they were reached:
+
+1. **"The fused softmax is ULP-off `soft_max_f32`" -- FALSE.  It is bit-identical.**  Instrumented both sides and
+   compared the same token, layer and expert indices (lane 0 holds experts `0,32,64,...`, so the chain's tensor must be
+   read at that stride): all eight values match to every printed digit --
+   `0.000322294014 0.000393317518 0.503611624 0.000578165753 0.000183292577 0.00013232496 5.13075429e-05 0.000868974021`
+   on both arms.  The reduction trees do match on this arch: `block_reduce<SUM,256>` is a 32-lane butterfly per warp
+   (one column per thread) then a butterfly over the 8 per-warp partials, and `softmax_warp_inplace` phase 1/phase 2 is
+   exactly that; `ggml_cuda_get_physical_warp_size()` is 32 on gfx11/gfx12 (it returns 64 only for gfx9/gfx8), so the
+   earlier "wave64 mixing" suspicion was wrong as well.
+2. **"Fix (a) is verified and makes the gate green" -- it does not fuse.**  With the patch applied, a routed
+   `ARGSORT` is dispatched **40 times** (one per MoE layer) -- the same count as with
+   `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1`.  The fold never fires with a `RESHAPE` entry on this graph, so the
+   `0.000040 / 100 %` it produced **is the fold-off number**, not a fix.  The tell was in the perf table and was
+   misread: tg128 read **exactly** the disabled arm's value.
+
+### What the measurements now say
+
+| fact | measurement (prefill shape, `-ub 14`) |
+|---|---|
+| the fold is the only source | `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` -> 0.000040 / 100.000 %; every other fold switch leaves 0.002778 |
+| the fused softmax | **bit-identical** to the graph's `SOFT_MAX` (8/8 values, all digits) |
+| the fused SELECTION | **identical** to the chain's `argsort_top_k` on the observed rows (row 0 of the first three MoE layers: `64 161 112 125 216 89 100 39`, `193 249 105 229 220 106 50 163`, `168 204 161 196 240 238 85 186` -- the same ids the chain's `ffn_moe_argsort` prints) |
+| the gating WEIGHTS | **not yet compared cleanly.**  The chain's `ffn_moe_weights-<il>` is `[1, 8, n_tokens]`; a first read of it produced mixed-sign values summing to ~0 (a recycled/incorrectly-indexed read, not a result), so this is the open item |
+
+So at prefill the fold feeds the same probabilities and selects the same experts, and the arm STILL reads 0.002778.
+That leaves exactly two candidates, both in the fold's own weight path rather than in its selection:
+
+* **the gating weights the fold writes** (`output_weights` -> `weights`, with `with_norm`'s `w / wt_sum` and
+  `scale_val`), versus the chain's `GET_ROWS(probs, ids)` + `SUM_ROWS` + `DIV` + `SCALE` chain -- including the
+  `wt_sum` reduction (`warp_reduce_sum` over `threadIdx.x < n_expert_used`) against `SUM_ROWS`' own order; and
+* **the nodes the fold ELIDES** that the chain's arithmetic depends on: the `FILL`/`SET_ROWS` group mask and the
+  `GET_ROWS` that re-reads `probs`.  The fold must reproduce the mask exactly for a group-limited router -- and it
+  selects from its own masked copy.
+
+**Next session, in this order:** (1) compare the weights properly -- both sides at row 0 with the chain read as the 8
+contiguous `[1,8,T]` values and the fused as its `output_weights[0..7]`; (2) if they differ, walk `wt_sum` /
+`output_weights` against `SUM_ROWS`+`DIV`; (3) if they MATCH, the difference is in what the fold elides (the mask or
+the `probs` re-read) and the `DISABLE_TOP_K`-only arm is the A/B that keeps every other fold on; (4) at decode the
+fold ALSO fuses the 1-token router MUL_MAT (`ggml_cuda_op_router_topk_moe`, `router=true`), which recomputes the
+router GEMM in the kernel -- a *third* path that must reproduce `mul_mat_vec_f`, and it is reachable only at
+`y->ne[1] == 1`, so it must be graded separately (the `-ub 1` ids dump showed 1 629 / 10 147 calls with a different
+expert SET, and that arm has the router GEMM fused).
+
+Do not re-derive the softmax: it is exact.  The instrument that produced these numbers is a host-side readback of the
+chain's node plus a device `printf` of the fused kernel's row 0 -- and the readback must happen *at* the node's
+dispatch (a whole-graph readback reads recycled memory).
+
+---
+
+## (superseded) The finding
+
 
 `gate-fusion-alias-copy.sh` A.2 compares the default tree against the `GGML_CUDA_DISABLE_FUSION=1` chain at its own
 shape (Qwen3.6-35B-A3B Q4_K_M, `-ub 14`, `-ncmoe 99`, 256 scored tokens).  It read **0.002778 mean KLD / 95.276 %
@@ -36,7 +91,7 @@ reduction/normalization and the argsort tie-break are matched".  The ORDER diffe
 the SET differences falsify the claim.  The fold also had **no logit oracle** -- its switch was catalogued as a
 diagnostic, never as an A/B with a comparison -- which is how a fold that changes the ROUTING DECISION shipped unseen.
 
-## The verified fix (a): keep the graph's softmax
+## (superseded) "Fix (a)": keep the graph's softmax -- it SUPPRESSES the fold, it does not fix it
 
 `router-topk-probs-entry.patch` (in this directory) does exactly that:
 

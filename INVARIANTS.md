@@ -4773,7 +4773,8 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    slab-reserve change leave it identical, and it is width-independent (`-ub 1` 0.0039, `-ub 14` 0.0028, `-ub 512`
    0.0046).  **A control that matches the arm's magnitude is evidence about the SHAPE; it is never evidence about
    the mechanism -- and a gate verdict needs the mechanism.**
-   **THE CAUSE IS FOUND (the same day): the fused top-k MoE router (`ggml_cuda_topk_moe_fusion`, block `0006`).**
+   **THE SOURCE IS FOUND (the same day): the fused top-k MoE router (`ggml_cuda_topk_moe_fusion`, block `0006`) -- and
+   NOT its softmax, and NOT its selection (both measured bit-identical, see item 5).**
    `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` takes the same comparison from `0.002778 / 95.276 %` to
    `0.000040 / 100.000 %` (reproduced on two clean-build runs), i.e. **all the other 14 folds together are rounding
    level and this ONE fold is the whole deviation.**  Dumping the ids at the point the routed op consumes them
@@ -4796,3 +4797,23 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    in upstream's file would have bought a re-base surface for a bug that no longer fires, so the record is the
    re-entry condition instead.  **A file no block owns is a re-base surface: adding a hunk to it is a cost, and "the
    assert is wrong" is not on its own a reason to pay it.**
+5. **A fold's SCORES and its SELECTION can both be exact and it can still change the answer -- and an "entry-point"
+   change that silences a fold is not a fix.**  Item 3's cause was localised further the same day, and the first
+   localisation was wrong in two ways worth recording:
+   * **The fused softmax is bit-identical to `soft_max_f32`** on this arch (8/8 values equal to every printed digit at
+     lane 0's expert indices `0,32,64,...` -- lane 0 holds `lane + i*32`, so a naive `[0..7]` read compares DIFFERENT
+     experts, which is how a first pass mis-read it).  The trees match because `block_reduce<SUM,256>` is a 32-lane
+     butterfly per warp then a butterfly over the 8 per-warp partials, and `softmax_warp_inplace` phase 1/phase 2 is
+     that sequence; `ggml_cuda_get_physical_warp_size()` is **32** on gfx11/gfx12 (64 is gfx9/gfx8 only), so a
+     wave64/wave32 mismatch does not exist here.
+   * **The routers SELECT the same experts at prefill** (the kernel's row-0 ids equal the chain's `ffn_moe_argsort`
+     ids on the first three MoE layers).  With identical scores and identical selection still reading 0.002778, the
+     remaining candidates are the fold's gating WEIGHTS (`output_weights` -> `weights`, `w / wt_sum`, `scale_val`
+     versus the chain's `GET_ROWS`+`SUM_ROWS`+`DIV`+`SCALE`) and the nodes it elides (the `FILL`/`SET_ROWS` group
+     mask, the `probs` re-read).  At decode there is a THIRD path: `ggml_cuda_op_router_topk_moe` fuses the 1-token
+     router MUL_MAT and recomputes it in-kernel, so it must reproduce `mat_vec_f` -- reachable only at `ne[1] == 1`.
+   * **The lesson that cost the most:** entering the fold at the probs' `RESHAPE` instead of `SOFT_MAX` made the gate
+     green at 0.000040 / 100 % -- and a routed `ARGSORT` was then dispatched 40 times, i.e. **the fold had stopped
+     firing**.  That is a disable with extra steps.  The perf row said so and was misread: tg128 equalled the
+     disabled arm to 0.2 t/s.  **When a "fix" makes a difference disappear, prove the mechanism still runs before
+     believing the number.**

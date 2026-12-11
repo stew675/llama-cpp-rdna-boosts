@@ -16,6 +16,52 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.015 (r486) -- #464's localisation MOVED: the fused softmax is bit-identical, and the "probs entry" patch suppresses the fold instead of fixing it
+
+**Corrects `261211.014`** (which named the fused softmax as the cause) and the `wip/router-topk-probs-entry/` notes (now
+amended in place, with the superseded claims kept and marked).  Work done on request, tree `75fc8e78` + instruments.
+
+**Three measurements, each of which moves the conclusion:**
+
+1. **The fused softmax is BIT-IDENTICAL to the graph's `SOFT_MAX`.**  Comparing the same token/layer at lane 0's expert
+   indices (`0,32,64,...` -- lane 0 holds `lane + i*32`, so a naive `[0..7]` read compares different experts) gives
+   8/8 values equal to every printed digit on both arms:
+   `0.000322294014 0.000393317518 0.503611624 0.000578165753 0.000183292577 0.00013232496 5.13075429e-05 0.000868974021`.
+   The reduction trees match on this arch: the chain's `block_reduce<SUM,256>` is a 32-lane butterfly per warp (one
+   column per thread) then a butterfly over the 8 per-warp partials, and `softmax_warp_inplace`'s phase 1/phase 2 is
+   exactly that sequence; `ggml_cuda_get_physical_warp_size()` returns **32** on gfx11/gfx12 (64 only for gfx9/gfx8), so
+   the wave64 suspicion (and the "wave32/wave64 mixing" note in `261211.014`) is wrong too.
+2. **The routers SELECT the same experts at prefill.**  The fused kernel's chosen ids for row 0 of the first three MoE
+   layers are `64 161 112 125 216 89 100 39`, `193 249 105 229 220 106 50 163`, `168 204 161 196 240 238 85 186` -- the
+   same ids the chain's `ffn_moe_argsort` prints for those layers.
+3. **The "probs entry" patch (called fix (a)) does not fuse at all.**  With it applied, a routed `ARGSORT` is dispatched
+   **40 times** (one per MoE layer) -- exactly the count with `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1`.  So its
+   `0.000040 / 100.000 %` and its "gate green" are the **fold-off** numbers, not a fix.  The perf table already said so
+   and was misread: tg128 read *exactly* the disabled arm's value (112.0 vs 111.8).
+
+**Where that leaves it.**  The fold is still the only source (disabling it alone gives 0.000040 / 100 %), and at
+prefill it feeds identical probabilities and picks identical experts -- yet the arm reads 0.002778.  So the difference
+is in the fold's **weight path or what it elides**, not in its scores or its selection: the gating weights the kernel
+writes (`output_weights` -> `weights`, `with_norm`'s `w / wt_sum`, `scale_val`) versus the chain's
+`GET_ROWS(probs, ids)` + `SUM_ROWS` + `DIV` + `SCALE`, and/or the `FILL`/`SET_ROWS` group mask and the `probs` re-read
+the fold replaces.  **A third path exists at decode only**: `ggml_cuda_op_router_topk_moe` (`router=true`) fuses the
+1-token router MUL_MAT itself and recomputes it inside the kernel, so it must reproduce `mul_mat_vec_f`; the `-ub 1`
+ids dump (1 629 of 10 147 calls with a different expert SET) is the arm that reaches it.
+
+**Instruments, so the next session does not rebuild them** (both are temporary and were reverted): a host readback of
+the chain's node *at its dispatch* (a whole-graph readback reads recycled memory -- it produced confident nonsense in
+this session), a device `printf` of the fused kernel's row 0 gated by a `debug` field threaded through
+`topk_moe_make_config`, and a `GGML_OP_ARGSORT` dispatch probe that answers "does the fold still fire" in one grep.
+
+**Open item, explicitly:** the chain's gating weights have not been compared cleanly yet.  Its `ffn_moe_weights-<il>`
+is `[1, 8, n_tokens]` (so `ne[0]` is 1 and the 8 weights of a token are contiguous), and the first read produced
+mixed-sign values summing to ~0 -- a recycled/incorrectly-indexed read, not a result.  That comparison is the next
+step and it is one build away.
+
+**State:** no delivery code changed (tree `75fc8e78` untouched, both repos clean, the build restored to the release
+tree); `TODO` #464 stays open and A.2 stays RED; `wip/router-topk-probs-entry/README.md` carries the corrected
+localisation, the instruments and the ordering for the next session.
+
 ## 261211.014 (r486) -- #464's cause FOUND: the fused top-k MoE router selects a different expert for 16 % of routed calls, and it is the delivery's only logit-level non-bit-identity
 
 **Follows `261211.013` (which re-opened `TODO` #464 after the widened bound was reverted) and answers it.**  The gate's
