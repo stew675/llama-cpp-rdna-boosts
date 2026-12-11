@@ -1,5 +1,13 @@
 # `mixed-kv` — optional block `0101`: a q8_0 K cache with a smaller V cache, read natively
 
+**the r483 re-cut** (default tree `87c926bc0`, tip `f2e37882d`, base `8e821c729`, PR #476 in block `0003`): the
+artifact's own diff is unchanged (it touches none of the three files the route amendment moves), so this cut moves the
+exported commit id, the `@@` line numbers of its `ggml-cuda.cu` / `llama-context.cpp` hunks and the sha256
+(`62fd66a0367ceae708a293ed8190fac07c337a531c04c379dd5bba9f1eaacd40`) only.  Its producing trees are
+`4288071de59e2e03b3938ce54bdaf5feeffe94b6` alone on the new default tree and
+`0f4a43410c7142c82c39ec2c50e47c6fcc435bd6` cumulative with `0100`.  `scripts/gate-optional-build.sh` (gate 47)
+**PASSES** on that cumulative tree (all target, 16 shared libraries resolve).
+
 **the r481 re-cut** (default tree `cd3b1d08`, tip `572be494c`, base `8e821c729`, issue #478 in block `0018`): the
 artifact's own diff is unchanged (it touches neither `common/chat.cpp` nor the model-scan test), so this cut moves the
 producing trees only: `70646c55c018e80894e59282168845db6ddd30b6` alone on the new default tree and

@@ -1238,3 +1238,10 @@ exists only to disable it for an A/B, a bisect or a report.
 The RDNA4 routed-expert GEMMs for Q4_K / Q5_K experts are bit-identical to the MMQ dispatch they replace and are on
 by default.  Their kill switch, the bit-for-bit checker, the census and the opt-in f16 variant are documented in
 `DIAGNOSTIC.md` §53.  Nothing in this section is needed to run the delivery.
+
+## 54. (pointer) the RDNA4 dense K-quant large-batch route — a diagnostic, not an end-user variable
+
+From `ne11 >= 1536` a dense `Q4_K` / `Q6_K` prefill GEMM on RDNA4 dequantizes its weight once into BF16 and runs it on
+hipBLASLt instead of MMQ (block `0003`, r483).  It is on by default and there is nothing to set: its only switch,
+`GGML_CUDA_RDNA4_CUBLAS_KQUANT=0`, exists to disable it for an A/B or a bisect, and `ROCBLAS_USE_HIPBLASLT=0` (the
+§44 determinism pin) already does the same.  See `DIAGNOSTIC.md` §54.

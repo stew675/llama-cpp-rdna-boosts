@@ -1,5 +1,13 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**the r483 re-cut** (default tree `87c926bc0`, tip `f2e37882d`, base `8e821c729`, PR #476 in block `0003`): the
+artifact's own diff is unchanged (it touches none of the three files the route amendment moves), so this cut moves the
+exported commit id, the `@@` line numbers of its `ggml-cuda.cu` hunks and the sha256
+(`f7a61e15c1118c83b8e9f4f3cd4491b0fdebe1c9c128719e12251471a90f9682`) only.  Its producing trees are
+`06cbfef8cd8d6a41d3fff11bdd42107af4b2b2ea` alone on the new default tree and
+`0f4a43410c7142c82c39ec2c50e47c6fcc435bd6` cumulative with `0101`.  `scripts/gate-optional-build.sh` (gate 47)
+**PASSES** on that cumulative tree (all target, 16 shared libraries resolve).
+
 **the r481 re-cut** (default tree `cd3b1d08`, tip `572be494c`, base `8e821c729`, issue #478 in block `0018`): the
 artifact's own diff is unchanged (it touches neither `common/chat.cpp` nor the model-scan test), so this cut moves the
 producing trees only: `b5ed9036b45e5ae30ec4b0371c2307076f293e87` alone on the new default tree and

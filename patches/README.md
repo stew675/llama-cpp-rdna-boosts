@@ -871,7 +871,7 @@ no Windows host exists in this repo's validation set.  `DIAGNOSTIC.md` §6; `INV
 
 **Knobs** `GGML_CUDA_MMQ_J_MAX`, `GGML_CUDA_MMVQ_*` (rows, bands, concat), `GGML_CUDA_MMF32[_LOG]`,
 `GGML_CUDA_Q6K_MMQ`, `GGML_CUDA_WMMA_MMVQ`, `GGML_CUDA_BF16_SRC1_CACHE`/`_PRODUCER`, `GGML_CUDA_MMID_512`,
-`GGML_Q6_COMPACT_J`, `GGML_PAIR_*`.
+`GGML_Q6_COMPACT_J`, `GGML_PAIR_*`, `GGML_CUDA_RDNA4_CUBLAS_KQUANT`.
 
 **Notes** the decode/dispatch surface is where a numerics change is cheapest to make and hardest to see: every VDR
 dot is subject to `GREEDY-PURITY.md` §2/§9 (same-seed greedy text, then an op-level oracle).  The MMVQ parameter
@@ -936,12 +936,35 @@ row was also a pessimisation on this tree — MUL_MAT `q8_0 m=4096 k=14336 n=8` 
 `draft-mtp n7` arm 75.9 -> 77.5 t/s.  Upstream's premise does not transfer: this block's `MMVQ_PARAMETERS_RDNA3_5`
 policy is `nwarps = 2` for the whole band, a different launch from the one the row was tuned against.
 
+**r483 (PR #476, register @zhq445078388): the RDNA4 dense K-quant large-batch route — the Q6_K half is the value.**
+`ggml_cuda_should_use_mmq()` returned true unconditionally on RDNA4 (upstream #18537, measured at ub 512), so a **dense**
+`Q4_K` / `Q6_K` prefill GEMM ran MMQ's per-32-element 6-bit subblock unpack.  At `ne11 >= 1536` the weight is now
+dequantized **once** into BF16 and the GEMM handed to hipBLASLt, with the compute type chosen BF16 rather than the
+default F16 (+4.0 % over F16 here: the BF16 arm fills `ctx.bf16_src1_cache` for a shared RMSNorm src1).  The routing
+decision and the compute-type choice share ONE predicate (`ggml_cuda_rdna4_kquant_cublas()`, `mmq.cuh`), because the
+submission gated only the routing and a GEMM that reached cuBLAS by another door then silently changed arithmetic with
+the kill switch set; `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` and the §44 pin `ROCBLAS_USE_HIPBLASLT=0` now both restore the
+pre-r483 arithmetic at both sites.  Untouched by construction and by measurement: `Q8_0` and every other type, the whole
+decode/verify band (`ne11 >= 1536`), routed experts (`n_experts == 0`) and the rocBLAS Tensile fallback.  Measured on
+this line (gfx1201, ROCm 10.2, interleaved rounds): 27B Q6_K **+21 % pp1536, +29 % pp2048, +30 % pp3072/4096**, and
+**+29.6 % / +20.3 %** at 2 and 3 devices `-sm tensor` pp2048; 27B UD-Q4_K_M **+2.4 % pp2048, +2.2 % pp4096, +0.4 %
+pp1536**; 35B-A3B Q4_K_M −0.5..−0.3 % (neutral); Gemma4-12B Q4_K_XL neutral; decode flat everywhere.  **The
+submission's Windows / ROCm 10.0 figures (+17.1 % Q4_K, +40.5 % Q6_K) do not transfer**: hipBLASLt's BF16 GEMM on this
+line tops out where the delivery's `Q4_K` MMQ already is, so the `Q4_K` half is a small win and `Q6_K` is the value.
+The crossover was measured (threshold lowered to 128 for the probe, not shipped): `Q4_K` loses at 128/256/512/1024
+(−24/−15/−9/−5 %) and is even at 1536; `Q6_K` loses at 512 (−7 %), +4.5 % at 1024, +21 % at 1536 — a shared floor of
+1536 is the right conservative choice.  KLD **0.000486 / 99.02 % top-p** against the MMQ arm at ctx 2048 `-ub 2048`
+(same-kernel ub 2048 vs 256 control 0.000392), digit-identical over fresh processes; greedy text identical route-on vs
+off at `-ub 512` AND `-ub 2048`; `test-logits-width-probe RS=0` worst maxdiff 0 at P = 1024/4096 with the route
+engaged; `test-backend-ops -o MUL_MAT` 159/159 (q4_K) and 86/86 (q6_K).
+
 **Gate** `gate-prefill-logits.sh` (a dispatch change is not bit-neutral), `test-backend-ops -o MUL_MAT` across the
 quant types, `gate-fast-topk-penalties.sh` where the sampler surface is touched.
 
 **Credit** @burnoutIA (the verify-band WMMA `iu8` matvec), @mjohanning99 (the dense Q5_K VDR-4 dot, the RDNA3 Q6_K
 MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot), @tazmaniax (the issue-#403 isolation: the integer exactness and the
-one-block rounding difference that the r405 VDR-2 escape answers).
+one-block rounding difference that the r405 VDR-2 escape answers), @zhq445078388 (the RDNA4 dense K-quant large-batch
+route to hipBLASLt BF16, PR #476).
 
 ### `0004` — F3 · the FA family
 *+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*

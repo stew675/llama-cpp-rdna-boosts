@@ -3863,3 +3863,40 @@ absolute limits (0.005 / 98 %) missed, candidate no worse than the control.  At 
 standard error; a 294k-token needle retrieves its code on both arms.  Throughput: 294k prefill 4238.3 vs 3725.8 t/s
 (+13.8 %), 16k `-sm tensor` 4099.5 -> 4541.1 (+10.7 %).  Record: `benchmarks/2026-12-08-pr457-review.md`,
 `WORKLOG.md` 261208.006, `TODO` #458.
+
+## 121 (r483, block `0003`; contributor PR #476) — a ROUTE into another library is a family switch that depends on the LIBRARY's line, so its win is a measurement of that line and its A/B must reach the route's own width
+
+**Claim.**  Routing a quantized GEMM away from the delivery's own kernel (here: dense `Q4_K`/`Q6_K` at `ne11 >= 1536`
+from MMQ to a one-shot BF16 dequantize + hipBLASLt) is a **family switch**: the reduction order changes and so does the
+input precision, so the prefill logits move and a text hash is the wrong oracle.  Two further properties make it
+unlike the switches in §120.  (a) Its size belongs to the *external library's* line, not to the delivery: the same
+patch measures **+29..30 %** on this box for `Q6_K` and **+2.2..2.4 %** for `Q4_K`, against the submitter's +40.5 % and
++17.1 % on Windows / ROCm 10.0, because hipBLASLt's BF16 GEMM on this line tops out where the delivery's own `Q4_K`
+MMQ already is.  A route claim is therefore never carried over from the reporter's platform, and "the same patch" is
+not "the same win".  (b) It has a **width**, so a KLD point run at the tool's default ubatch reads `0.000000` on both
+arms: the route was never executed.
+
+**Rule.**  A route into another library ships with (1) the win measured **on the delivery's own line, per weight
+type** (a type-gated route can be a large win on one type and a wash on the next — say which is which, never the
+best number alone); (2) a **kill switch that reaches every site** the route touches: where the routing decision and a
+secondary decision (the cuBLAS compute type) must agree, they read ONE predicate, or the switch restores the old
+kernel while the other site keeps the new precision and the A/B is not the old arithmetic; (3) the **crossovers** that
+justify the width floor, measured by lowering the floor (below it the route must LOSE, or the floor is arbitrary);
+(4) `gate-prefill-logits.sh --family-switch --ab <kill switch>` at a point whose ubatch **reaches** the route; and
+(5) a decode-band pass (`test-logits-width-probe RS=0`) even though the route is width-gated, because "it cannot be
+reached" is exactly the claim a routing change puts at risk.
+
+**Numbers.**  gfx1201 / ROCm 10.2, one R9700, interleaved rounds, `-fa 1`, `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` as the
+fallback arm.  Win: 27B Q6_K **+21 % pp1536, +29 % pp2048, +30 % pp3072/4096**, and **+29.6 % / +20.3 %** at 2 and 3
+devices `-sm tensor` pp2048; 27B UD-Q4_K_M **+2.4 % pp2048, +2.2 % pp4096, +0.4 % pp1536**; 35B-A3B Q4_K_M
+−0.5..−0.3 % (neutral); Gemma4-12B Q4_K_XL neutral; decode flat everywhere (tg64 within ±0.1 % on every split).  The
+BF16 compute type alone (the route's second half) is **+4.0 %** over F16 (1460/1444 vs 1401/1392 t/s at pp2048).
+Crossover, floor lowered to 128 for the probe and not shipped: `Q4_K` `-24 / -15 / -9 / -5 %` at 128 / 256 / 512 /
+1024 and ±0 at 1536; `Q6_K` `-7 %` at 512, `+4.5 %` at 1024, `+21 %` at 1536 → a shared 1536 floor.  KLD at
+`--ctx 2048 --chunks 3 --ub 2048` (wikitext, base PPL 6.2215): candidate **0.000486 / 99.022 %** against the MMQ
+base, same-kernel ubatch control **0.000392 / 99.316 %** — inside the absolute limits (0.005 / 98 %), i.e. this
+switch's divergence is the *point's* noise, not a defect; digit-identical over three fresh processes, so no hipBLASLt
+solution lottery on this line for these shapes.  Greedy text identical route-on vs route-off at `-ub 512` **and**
+`-ub 2048` (193 chars, `b98cbc2b089e`), `test-logits-width-probe RS=0` worst maxdiff **0** at P = 1024 / 4096 with the
+route engaged, `test-backend-ops -o MUL_MAT` **159/159** (q4_K) and **86/86** (q6_K).  Record: `WORKLOG.md` 261211.008,
+`archive/work/rdna4-cublas-kquant-r476/README.md`, switch `DIAGNOSTIC.md` §54.

@@ -16,6 +16,64 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.008 (r483) -- PR #476 folded into block `0003`: the RDNA4 dense K-quant large-batch route to hipBLASLt BF16, shipped with ONE predicate for both sites and this line's numbers (Q6_K +21..30 %, Q4_K +2..3 %)
+
+**What the submission is.**  Contributor PR #476 (`@zhq445078388`, the fifth of their series), a `wip/` artifact cut on
+r476: `ggml_cuda_should_use_mmq()` returns `true` unconditionally on RDNA4 (upstream #18537 was measured at ub 512), so a
+**dense** `Q4_K` / `Q6_K` prefill GEMM ran MMQ's per-32-element 6-bit subblock unpack; from `ne11 >= 1536` the weight is
+now dequantized **once** into BF16 and the GEMM handed to hipBLASLt, with `compute_type = BF16` instead of the default
+F16 so the BF16 arm also fills `ctx.bf16_src1_cache` for a shared RMSNorm src1.  Kill switch
+`GGML_CUDA_RDNA4_CUBLAS_KQUANT=0`; `ROCBLAS_USE_HIPBLASLT=0` keeps MMQ rather than dropping to rocBLAS Tensile.
+
+**Assessment: the mechanism is right, the Q6_K half is a large win, and two claims do not transfer to this line.**
+Applied to the r482 tip with offsets (+11/+16; "zero offset" is true at its own r476 base), and both hunk sites exist
+verbatim as early as block `0003`'s tree, so the fold point is clean.  Re-measured here (gfx1201, Linux, **ROCm 10.2**,
+one R9700, interleaved rounds, `-fa 1`): 27B **Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096**, and **+29.6 % /
++20.3 %** at 2 and 3 devices `-sm tensor` pp2048 — the submission's headline mechanism reproduces, and its 2-device
+figure (+19.5 %) is conservative.  (1) The **Q4_K +17.1 %** does not: this box reads **+2.4 % pp2048, +2.2 % pp4096 and
++0.4 % pp1536**, because the Q4_K_M MMQ baseline here is the same ~1400 t/s the submitter measured while hipBLASLt's
+BF16 GEMM on this line tops out at ~1435-1455 t/s (the Q6_K arm reaches exactly that ceiling) where their Windows /
+ROCm 10.0 arm reached 1686 t/s.  So the Q4_K half is a small honest win and **the Q6_K half is the value**, and their
+numbers are recorded as that platform's, not this one's.  (2) Their "numerics are **better** than the same-kernel
+control" is not a general property: at a point that reaches the route the candidate reads **0.000486 / 99.022 %**
+against the same-kernel ubatch control's **0.000392 / 99.316 %** — the same class, marginally worse, and 10x inside the
+limit.  No gate change follows from it (`--family-switch` already supplies that calibration, and the limit is an upper
+bound on divergence, not a quality score).  The untouched set was verified by code and by measurement: Q8_0 and every
+other type, `ub <= 1024`, `T <= 16`, routed `n_experts > 0`, `ROCBLAS_USE_HIPBLASLT=0`; decode is flat on every split
+(tg64 within ±0.1 %).  35B-A3B Q4_K_M (−0.5..−0.3 %, mostly routed experts) and Gemma4-12B Q4_K_XL are neutral — no
+regression found on any model measured.
+
+**The amendment that was not optional: two sites that must agree now read ONE predicate.**  The submission gated the
+routing decision in `ggml_cuda_should_use_mmq()` on the kill switch and `ROCBLAS_USE_HIPBLASLT`, and changed the cuBLAS
+compute type in `ggml_cuda_mul_mat_cublas()` **unconditionally**, so `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` restored MMQ for
+the routed shapes but left BF16 selected for a `Q4_K`/`Q6_K` GEMM that reached cuBLAS by another door
+(`bad_padding_clear`, a non-F32 src1/dst) — the A/B would not have been the pre-change arithmetic.  Both sites now call
+`ggml_cuda_rdna4_kquant_cublas()` (`mmq.cuh`).  The comment's Windows figures were replaced with this line's,
+platform-tagged, and the switch is documented.
+
+**The crossover, measured so nobody re-tunes it blind** (floor lowered to 128 for the probe, NOT shipped): `Q4_K`
+−24 / −15 / −9 / −5 % at 128 / 256 / 512 / 1024 and ±0 at 1536; `Q6_K` −7 % at 512, **+4.5 % at 1024**, +21 % at 1536.
+A shared floor of **1536** is therefore the conservative choice; a per-type 1024 for Q6_K would buy ~4.5 % at one width
+only.
+
+**What shipped.**  Block `0003` (the quantize / dispatch layer, which owns the `should_use_mmq` policy and the cuBLAS
+compute-type selection) grew by 53 lines over three files (`mmq.cu`, `mmq.cuh`, `ggml-cuda.cu`).  Docs: `patches/README.md`
+§`0003` (the note names PR #476 and its handle), `CONTRIBUTORS.md` (`register`, 114 rows, 0 debt), `DIAGNOSTIC.md` §54 +
+`ENVIRONMENT.md` §54, `INVARIANTS.md` r483, `GREEDY-PURITY.md` §121, and the AGENTS gate table's new **route** row (a
+width-gated route needs a KLD point whose ubatch reaches it — at the tool's default ubatch, or on a Q8_0 model, both
+arms read 0.000000 vacuously), which the gate's header now states too.  Campaign record:
+`archive/work/rdna4-cublas-kquant-r476/README.md`.
+
+**Release:** `v19-8e821c729-r483`, tree `87c926bc01739de9533107eab4a5379424718b3e`, tip `f2e37882d`, optional tree
+`0f4a43410c7142c82c39ec2c50e47c6fcc435bd6`.  Gates: `gate-prefill-logits.sh --family-switch` at `--ctx 2048 --chunks 3
+--ub 2048` on 27B Q6_K → **PASS 0.000486 / 99.022 %**, control 0.000392 / 99.316 %, digit-identical over three fresh
+processes; greedy text identical route-on vs off at `-ub 512` **and** `-ub 2048` (`sha=b98cbc2b089e`);
+`test-logits-width-probe RS=0` worst maxdiff **0** at P = 1024/4096 with the route engaged; `test-backend-ops -o MUL_MAT`
+159/159 (q4_K) and 86/86 (q6_K); `validate-set.sh` green (closure 10 ≤ ratchet 32, unchanged); `gate-optional-build.sh`
+(47) **PASS** on the re-cut optional tree; `check-shlib-symbols.sh` green and `check-gpu-faults.sh` clean over every arm.
+The gfx1151 arm was skipped deliberately: the route is `GGML_CUDA_CC_IS_RDNA4`-gated, so it is inert there by
+construction, and a halo arm would only prove that.
+
 ## 261211.007 (r482) -- PR #475 promoted into block `0010`: `LLAMA_SEQPAR` defaults off on Windows WDDM and nowhere else, decided by a Linux counter-measurement (+13.5 % / +13.2 % for keeping the split here)
 
 **What the submission is.**  Contributor PR #475 (`@zhq445078388`, the fourth of their WDDM series after #465, #466

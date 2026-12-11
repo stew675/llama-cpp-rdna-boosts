@@ -1,7 +1,10 @@
-From e9057c99722426ed9f3558f935ed915d4e25d533 Mon Sep 17 00:00:00 2001
+From 5e5ae757f20334f0e11891daa3e1e640722626f5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/19] rdna-boosts: block 0003: the quantize/dispatch API:
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 Dense Q5_K mmvq on RDNA3_0 keeps the 32-element (VDR 4) kernel as the default: it is 29-36 % cheaper per call than the 16-element form at the model's own shapes (gfx1100, m 4096 k 14336, n = 1/2/3/4/5/8, us/call: 22.18/26.98/33.97/41.42/50.72/70.02 against 32.52/41.98/51.75/61.40/ 74.91/99.22).  GGML_HIP_RDNA3_Q5K_DENSE_VDR2 restores the 16-element kernel, i.e. the arithmetic every gfx1100 build before r368 used, because the 32-element form merges each sub-block's two half-chains into ONE rounded product-and-accumulate: the integers are exact in both, the rounding order is not, so it moves that arch's greedy text once (issues #403 and #374).  The comment claiming the merge "changes no arithmetic" is corrected, not deleted: the merge is a K-partition rounding change, and the escape is the documented way back.
 
@@ -38,6 +41,8 @@ at ne11 2..8.  GGML_MMVQ_RDNA3_TWO_ROWS_TRACE=1 now also prints MMVQ_RDNA3_WEIGH
 that stopped firing reads the same text.
 
 Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
+
+r483 (contributor PR #476, @zhq445078388): the RDNA4 dense K-quant large-batch route.  `ggml_cuda_should_use_mmq()` returned true unconditionally on RDNA4 (upstream #18537, measured at ub 512), so a dense Q4_K / Q6_K prefill GEMM ran MMQ's per-32-element 6-bit subblock unpack.  At ne11 >= 1536 the weight is now dequantized ONCE into BF16 and the GEMM handed to hipBLASLt, with the compute type chosen BF16 rather than the default F16 -- +4.0 % over F16 here, because the BF16 arm fills `ctx.bf16_src1_cache` for a shared RMSNorm src1.  The routing decision and the compute-type choice share ONE predicate (`ggml_cuda_rdna4_kquant_cublas()`), so `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` and `ROCBLAS_USE_HIPBLASLT=0` restore the pre-r483 arithmetic at both sites; the submitter's two-site version gated only the routing.  Untouched by construction and by measurement: Q8_0 and every other weight type, the decode/verify band (`ne11 >= 1536`), routed experts (`n_experts == 0`), and the ROCm Tensile fallback.  Measured on this delivery's line (gfx1201, ROCm 10.2, interleaved rounds): 27B Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096, +29.8 % / +19.7 % on 2- and 3-GPU `-sm tensor` pp2048; 27B UD-Q4_K_M +2.4..3.3 % from pp2048 and ~0 at pp1536; 35B-A3B Q4_K_M +0.5 %; Gemma4-12B neutral; decode flat.  The submission's Windows / ROCm 10.0 numbers (+17.1 % Q4_K, +40.5 % Q6_K) do not transfer: on this line the hipBLASLt BF16 GEMM tops out where the delivery's Q4_K MMQ already is, which is why the Q4_K half is a small win and the Q6_K half is the value.  Gate: prefill-logit KLD 0.000486 / 99.02 % top-p against the MMQ arm at ctx 2048 -ub 2048 (same-kernel ub 2048 vs 256 control 0.000392), digit-identical over fresh processes; greedy text identical route-on vs off at -ub 512 AND -ub 2048; test-logits-width-probe RS=0 worst maxdiff 0 at P = 1024/4096 with the route engaged; test-backend-ops -o MUL_MAT 159/159 and 86/86 for q4_K / q6_K; the crossover probe (threshold lowered, not shipped) puts Q4_K's loss at 128..1024 (-24/-15/-9/-5 %) and Q6_K's at 512 (-7 %), +4.5 % at 1024 -> a shared 1536 floor is the right one.  `GGML_CUDA_RDNA4_CUBLAS_KQUANT` is a kill switch only (DIAGNOSTIC.md §54).
 ---
  ggml/include/ggml.h                           |   11 +
  ggml/src/ggml-backend-impl.h                  |   12 +
@@ -57,7 +62,7 @@ Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
  ggml/src/ggml-cuda/fwht.cuh                   |    8 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |    5 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    1 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |  133 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  143 +-
  ggml/src/ggml-cuda/hyperconn.cu               |    4 +
  ggml/src/ggml-cuda/mmb.cu                     |   28 +
  ggml/src/ggml-cuda/mmf.cu                     |    6 +-
@@ -69,8 +74,8 @@ Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
  ggml/src/ggml-cuda/mmq-few.cu                 |    2 +
  ggml/src/ggml-cuda/mmq-load-tiles.cuh         |   54 +-
  ggml/src/ggml-cuda/mmq-vec-dot.cuh            |   71 +-
- ggml/src/ggml-cuda/mmq.cu                     |  636 +++++-
- ggml/src/ggml-cuda/mmq.cuh                    |  472 ++++-
+ ggml/src/ggml-cuda/mmq.cu                     |  674 ++++++-
+ ggml/src/ggml-cuda/mmq.cuh                    |  478 ++++-
  ggml/src/ggml-cuda/mmvf.cu                    |  631 +++++-
  ggml/src/ggml-cuda/mmvf.cuh                   |    8 +-
  ggml/src/ggml-cuda/mmvq-rdna-params.cuh       |  155 ++
@@ -97,7 +102,7 @@ Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
  tests/test-backend-meta-plan.cpp              |    7 +
  tests/test-fp8.cpp                            |    5 +-
  tools/server/server-common.h                  |    5 +
- 58 files changed, 6052 insertions(+), 544 deletions(-)
+ 58 files changed, 6105 insertions(+), 545 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -1067,7 +1072,7 @@ index 678bc6e80..4f7bf03e4 100644
  static bool ggml_cuda_should_fuse_mul_q8_1(const ggml_tensor * mul,
                                             const ggml_tensor * mm) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index ebce48295..43d264099 100644
+index ebce48295..a8f9c607b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -40,6 +40,8 @@
@@ -1283,7 +1288,24 @@ index ebce48295..43d264099 100644
  #endif
          CUBLAS_CHECK(
              cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-@@ -4866,6 +4923,20 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+@@ -4747,7 +4804,15 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     ggml_type compute_type = src0->type;
+     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
+         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
++        // r483: the dense Q4_K/Q6_K large-batch route of ggml_cuda_should_use_mmq() hands these GEMMs to this
++        // path, and BF16 is the compute type that route is measured with -- +4.0 % over F16 on gfx1201 / ROCm
++        // 10.2, because the BF16 arm fills ctx.bf16_src1_cache for a shared RMSNorm src1 (gate/up, Q/K/V) and
++        // BF16 keeps the F32 exponent range.  Gated on the ROUTE's own predicate so the kill switch and the
++        // ROCBLAS_USE_HIPBLASLT=0 control restore the pre-r483 arithmetic here as well (mmq.cuh).
++        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc ||
++                (GGML_CUDA_CC_IS_RDNA4(cc) && fast_bf16_hardware_available(cc) &&
++                 (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
++                 ggml_is_contiguously_allocated(src0) && ggml_cuda_rdna4_kquant_cublas())) {
+             compute_type = GGML_TYPE_BF16;
+         }
+         // FP8 weights without the native FP8 GEMM (all of HIP): the per-tensor weight scale is applied after this
+@@ -4866,6 +4931,20 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
      }
  
      // The fused kernel is only compiled for weights whose rows fill whole tiles (no fallback).
@@ -1304,7 +1326,7 @@ index ebce48295..43d264099 100644
      if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI && (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
          return false;
      }
-@@ -4876,6 +4947,29 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+@@ -4876,6 +4955,29 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
  
  bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
      // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
@@ -1334,7 +1356,7 @@ index ebce48295..43d264099 100644
      return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
  }
  
-@@ -4893,15 +4987,18 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -4893,15 +4995,18 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t ne11 = src1->ne[1];
@@ -1354,7 +1376,7 @@ index ebce48295..43d264099 100644
      return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
  }
  
-@@ -4944,7 +5041,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -4944,7 +5049,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
      const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
  
@@ -1374,7 +1396,7 @@ index ebce48295..43d264099 100644
          // The custom vector kernel can be used over batched cuBLAS GEMM.
          // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
          ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
-@@ -4980,7 +5088,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -4980,7 +5096,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      // `ggml_cuda_should_use_mmq_few()` declines; the delivery-vs-upstream few-row ordering is D5's
      // deferred `llama-bench` arm at R18.
      static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
@@ -1384,7 +1406,7 @@ index ebce48295..43d264099 100644
          const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
          return fold;
      }
-@@ -5002,6 +5112,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5002,6 +5120,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
      return false;
  static inline bool mmvf_src1_ok(const ggml_tensor * src0, const ggml_tensor * src1) {
@@ -1393,7 +1415,7 @@ index ebce48295..43d264099 100644
  }
  
  // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
-@@ -5021,8 +5133,14 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+@@ -5021,8 +5141,14 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
                  return false;
              }
          } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
@@ -1408,7 +1430,7 @@ index ebce48295..43d264099 100644
      }
  
      if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
-@@ -5128,12 +5246,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -5128,12 +5254,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
          // R11 re-base: upstream's FP8 MMVF arm is kept between the two.  A BF16 src1 is admitted by
          // upstream 09c141064 for BF16/FP8 experts (MMF cannot read it), which the type-aware MMVF
          // predicate below decides.
@@ -1424,7 +1446,7 @@ index ebce48295..43d264099 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -6841,6 +6962,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -6841,6 +6970,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
              if (cgraph->n_nodes > 0 && cgraph->nodes[cgraph->n_nodes-1] != nullptr) {
                  const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes-1];
                  ggml_cuda_ar_stage_hook_run(cuda_ctx->device, cuda_ctx->stream(),
@@ -1432,7 +1454,7 @@ index ebce48295..43d264099 100644
                                              ggml_nelements(last));
              }
  
-@@ -6881,6 +7003,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -6881,6 +7011,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          std::map<std::string, double> op_ms;
          std::map<std::string, int>    op_cnt;
          for (const auto & [node, idx, fused] : op_nodes) {
@@ -1440,7 +1462,7 @@ index ebce48295..43d264099 100644
  #ifdef GGML_USE_HIP
              CUDA_CHECK(hipEventElapsedTime(&ms, (hipEvent_t) op_ev0[idx], (hipEvent_t) op_ev1[idx]));
  #else
-@@ -8269,8 +8392,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
+@@ -8269,8 +8400,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
  // The floor, in GB/s.  `GGML_SCHED_STAGE_FILL_GBPS` overrides; `GGML_SCHED_STAGE_FILL_KEEPUP=0` removes the test
  // (restores the pre-r381 rule: carve whenever staging could be chosen).
  static float slab_transport_fill_floor_gbps(void) {
@@ -1452,7 +1474,7 @@ index ebce48295..43d264099 100644
      return v;
  }
  
-@@ -8289,10 +8415,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
+@@ -8289,10 +8423,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
          g_transport_fill_verdict = 1;
          return true;
      }
@@ -2429,7 +2451,7 @@ index c2e8935d8..c8b706f63 100644
              }
          }
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 526c3c014..e0ddacc4e 100644
+index 526c3c014..ebf4b1151 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -1,5 +1,6 @@
@@ -2964,7 +2986,7 @@ index 526c3c014..e0ddacc4e 100644
          }
          CUDA_CHECK(cudaGetLastError());
      }
-@@ -391,15 +759,41 @@ void ggml_cuda_mul_mat_q(
+@@ -391,15 +759,71 @@ void ggml_cuda_mul_mat_q(
      // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
      const mmq_args args = {
          src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
@@ -3004,10 +3026,40 @@ index 526c3c014..e0ddacc4e 100644
 +    ggml_cuda_mul_mat_q(ctx, src0, swiglu, nullptr, dst, nullptr, swiglu, /*swiglu_dense=*/true);
 +}
 +
++// The RDNA4 dense K-quant large-batch route (r483, contributor PR #476): dequantize the weight ONCE into BF16
++// and let hipBLASLt run the GEMM instead of MMQ's per-32-element 6-bit subblock unpacking.
++//
++// Measured on gfx1201 / ROCm 10.2 (this delivery's line; the submitter's Windows / ROCm 10.0 numbers do NOT
++// transfer -- do not re-quote them as this line's): 27B Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096, and
++// +29.8 % / +19.7 % on 2- and 3-GPU `-sm tensor` at pp2048; 27B UD-Q4_K_M +2.4..3.3 % from pp2048 and ~0 at
++// pp1536 (on this line the hipBLASLt BF16 GEMM tops out where the delivery's Q4_K MMQ already is); 35B-A3B
++// Q4_K_M +0.5 %; Gemma4-12B neutral; decode flat.  Prefill-logit KLD 0.000486 / 99.02 % top-p against the MMQ
++// arm at ctx 2048 -ub 2048, i.e. the same class as a benign ubatch reordering (0.000392), and identical over
++// fresh processes on this line (no hipBLASLt solution lottery here).
++//
++// What it must NOT reach, and does not: Q8_0 and every type but Q4_K/Q6_K (the type list below), the whole
++// decode/verify band (ne11 >= 1536), routed experts (n_experts == 0), and the determinism control
++// `ROCBLAS_USE_HIPBLASLT=0`, which restores MMQ rather than falling back to rocBLAS Tensile.
++//
++// ONE predicate, TWO call sites: `ggml_cuda_mul_mat_cublas` reads this to pick BF16 for the compute type, and
++// `ggml_cuda_should_use_mmq` reads it to route the GEMM there.  Keep them together: a route that sent a Q4_K/Q6_K
++// GEMM to cublas while the compute type stayed F16 would pay the dequant and give back the BF16 gain.
++bool ggml_cuda_rdna4_kquant_cublas() {
++    static const bool on = [] {
++        const char * lt = getenv("ROCBLAS_USE_HIPBLASLT");
++        if (lt != nullptr && atoi(lt) == 0) {
++            return false;
++        }
++        const char * e = getenv("GGML_CUDA_RDNA4_CUBLAS_KQUANT");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
  bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
  #ifdef GGML_CUDA_FORCE_CUBLAS
      return false;
-@@ -505,6 +899,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -505,6 +929,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                  case GGML_TYPE_Q2_K:
                      return ne11 <= 128;
                  case GGML_TYPE_Q6_K:
@@ -3031,7 +3083,22 @@ index 526c3c014..e0ddacc4e 100644
                      return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                  case GGML_TYPE_IQ2_XS:
                  case GGML_TYPE_IQ2_S:
-@@ -554,3 +965,188 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+@@ -514,6 +955,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+             }
+         }
+ 
++        // MMQ is faster at small/medium batches and always for Q8_0 (native INT8 WMMA, minimal unpack), so the
++        // route is dense Q4_K/Q6_K only and only above the width its dequant amortizes over; see
++        // `ggml_cuda_rdna4_kquant_cublas()` for the measurements and for what it must not touch.
++        if (GGML_CUDA_CC_IS_RDNA4(cc) && n_experts == 0 && ggml_cuda_rdna4_kquant_cublas() &&
++                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne11 >= 1536) {
++            return false;
++        }
++
+         // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:
+         // https://github.com/ggml-org/llama.cpp/pull/18537#issuecomment-3706422301
+         return true;
+@@ -554,3 +1003,188 @@ bool ggml_cuda_mmq_fusion_is_efficient(
      const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
      return tiles_efficiency_percent >= 90;
  }
@@ -3221,7 +3288,7 @@ index 526c3c014..e0ddacc4e 100644
 +    return 0;
 +}
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index 0da0decc7..6761d03b9 100644
+index 0da0decc7..e7eeeaffa 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -522,10 +522,17 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
@@ -3866,7 +3933,7 @@ index 0da0decc7..6761d03b9 100644
  // -----------------------------------------
  extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
  extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
-@@ -1726,7 +2085,21 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
+@@ -1726,10 +2085,30 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
  
  void ggml_cuda_mul_mat_q(
          ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -3889,7 +3956,16 @@ index 0da0decc7..6761d03b9 100644
  
  bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
  
-@@ -1739,3 +2112,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
++// The RDNA4 dense K-quant large-batch route's switch (PR #476): OFF when `ROCBLAS_USE_HIPBLASLT=0` (the
++// determinism control, and rocBLAS Tensile is not a win here) or `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` (the kill
++// switch).  Read by BOTH the routing decision in ggml_cuda_should_use_mmq() and the BF16 compute-type choice in
++// ggml_cuda_mul_mat_cublas(), so the A/B arm restores the pre-r483 arithmetic at both sites.
++bool ggml_cuda_rdna4_kquant_cublas();
++
+ // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
+ // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
+ ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);
+@@ -1739,3 +2118,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
  
  // prec_requested: the src1 precision requested by the fused MUL_MATs.
  bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

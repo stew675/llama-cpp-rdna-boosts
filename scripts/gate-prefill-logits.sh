@@ -48,6 +48,15 @@
 #   Usage:  --record --ab "<fallback env>" --family-switch ...  (records both bases)
 #           --family-switch ...                                  (compares)
 #
+#   THE POINT MUST REACH THE SWITCH (r483, GREEDY-PURITY.md §121).  The canonical point uses the
+#   tool's own ubatch, and the canonical model is a Q8_0 one -- so a switch that is gated on a BATCH
+#   WIDTH, or on a weight type, can be out of reach on BOTH arms, which reads 0.000000 / 100.000 %
+#   and decides nothing (the same trap as a dispatch with a context-depth shortcut, §120).  A route
+#   with a width floor needs `--ub` at or above that floor and a `--model` whose weights it takes:
+#   r483's RDNA4 dense Q4_K/Q6_K route used `--model <27B Q6_K> --ctx 2048 --chunks 3 --ub 2048
+#   --family-switch --ab "GGML_CUDA_RDNA4_CUBLAS_KQUANT=0"`, and read 0.000486 / 99.022 % against a
+#   same-kernel ubatch control of 0.000392 / 99.316 %.
+#
 # Usage:
 #   ./gate-prefill-logits.sh [options]
 #

@@ -1924,3 +1924,36 @@ variant measured 2.27-2.37x **slower** than MMQ's routed kernel on every launch 
 and on a model that mixes enough Q6_K experts it turned the change's net prefill effect negative (-3.9 % on the Qwen4
 shape, `WORKLOG.md` 261211.005).  The f16 kernel does handle Q6_K.  The int8 kernel also declines an in-place expert
 source, more than one sample, a non-RDNA4 device and a CUDA (non-HIP) pass of a hybrid build, where the TU is a stub.
+
+---
+
+## 54. The RDNA4 dense K-quant large-batch route (`GGML_CUDA_RDNA4_CUBLAS_KQUANT`) — block `0003`, r483
+
+On RDNA4 `ggml_cuda_should_use_mmq()` returned true unconditionally (upstream #18537, measured at ub 512), so a dense
+`Q4_K` / `Q6_K` prefill GEMM ran MMQ's per-32-element 6-bit subblock unpack.  From `ne11 >= 1536` the weight is now
+dequantized **once** into BF16 and the GEMM handed to hipBLASLt, with the compute type chosen BF16 rather than the
+default F16.  It is a **prefill-with-numerics** change, not a bit-identical one: the route moves the prefill logits
+(mean KLD 0.000486 / 99.02 % top-p against the MMQ arm on 27B Q6_K at ctx 2048 `-ub 2048`), which is the same class as
+a benign ubatch reordering (0.000392).  It is on by default because it is a measured win, and everything below exists
+only to disable it, to bisect it or to reproduce a fault.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_RDNA4_CUBLAS_KQUANT` | unset (= on) | `=0` keeps every dense `Q4_K` / `Q6_K` GEMM on MMQ, i.e. the pre-r483 path — **and** restores the F16 compute type at the other cuBLAS entry points, because the routing decision and the compute-type choice read the same predicate (`ggml_cuda_rdna4_kquant_cublas()`, `mmq.cuh`).  This is the A/B arm for `scripts/gate-prefill-logits.sh --ab`. |
+| `ROCBLAS_USE_HIPBLASLT` | unset (= hipBLASLt) | **Not the delivery's**: RoCBLAS's own backend selector.  `=0` already restores MMQ here (the route declines rather than falling back to rocBLAS Tensile, which loses on these shapes), so the `GREEDY-PURITY.md` §44 determinism pin doubles as this feature's off switch.  Any other value, or unset, leaves the route on. |
+
+**What it must not reach, and does not.** `Q8_0` and every weight type other than `Q4_K` / `Q6_K` (the type list);
+the whole decode/verify band (`ne11 >= 1536`, so `T <= 16` and every speculator verify batch stay on MMQ); routed
+experts (`n_experts == 0`); and a non-contiguous or compute-buffer-view weight, which keeps the conversion path it had.
+
+**The numbers it is on for** (gfx1201, ROCm 10.2, one R9700, interleaved rounds, `-fa 1`; `WORKLOG.md` 261211.008):
+27B Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096, +29.6 % / +20.3 % on 2- and 3-GPU `-sm tensor` pp2048; 27B
+UD-Q4_K_M +2.4 % pp2048, +2.2 % pp4096, +0.4 % pp1536; 35B-A3B Q4_K_M -0.5 .. -0.3 % (neutral); Gemma4-12B Q4_K_XL
+neutral; decode flat everywhere.  **The Q6_K half is the value; the Q4_K half is small on this ROCm line** — the
+submission's Windows / ROCm 10.0 figures (+17.1 % Q4_K, +40.5 % Q6_K) do not transfer, because hipBLASLt's BF16 GEMM
+here tops out where the delivery's `Q4_K` MMQ already is.
+
+**Crossover, so nobody re-tunes it blind** (threshold lowered to 128 for the probe, not shipped): `Q4_K` loses at every
+width below 1536 (−24 % / −15 % / −9 % / −5 % at 128 / 256 / 512 / 1024) and is even at 1536; `Q6_K` loses at 512
+(−7 %), gains +4.5 % at 1024 and +21 % at 1536.  A shared floor of 1536 is therefore the right conservative choice; a
+per-type 1024 for `Q6_K` would buy ~4.5 % at one width only.

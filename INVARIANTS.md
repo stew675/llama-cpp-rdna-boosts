@@ -4629,3 +4629,32 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
 5. **The QSA derived-visibility census printed its token count with `%d` against an `int64_t`** (a latent truncation
    above 2^31 tokens, and a `-Wformat` warning on every platform, not only Windows).  It reads `tokens %lld` with the
    cast now; the warning disappearing from the build log is the confirmation that the fix compiled.
+
+## r483 (2026-12-11, contributor PR #476) -- a ROUTE into another library is measured on THIS line and per weight type, and a kill switch has to reach every site the route touches (block `0003`)
+
+1. **The route is a real win, but the win is the LIBRARY's line and the weight TYPE, not the patch.**  Dense `Q4_K` /
+   `Q6_K` at `ne11 >= 1536` now dequantizes once into BF16 and runs on hipBLASLt instead of MMQ (RDNA4 returned true
+   unconditionally, upstream #18537 having been measured at ub 512).  Re-measured here (gfx1201, Linux, ROCm 10.2, one
+   R9700, interleaved, `-fa 1`): 27B **Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096, +29.6 % / +20.3 %** at 2 and
+   3 devices `-sm tensor`; 27B **UD-Q4_K_M +2.4 % pp2048, +2.2 % pp4096, +0.4 % pp1536**; 35B-A3B Q4_K_M −0.5..−0.3 %;
+   Gemma4-12B neutral; decode flat.  The submitter's Windows / ROCm 10.0 arms read **+17.1 % (Q4_K) / +40.5 %
+   (Q6_K)**: hipBLASLt's BF16 GEMM tops out at ~1435-1455 t/s on this line, which is where the delivery's Q4_K MMQ
+   already is, so the Q4_K half has no headroom here and the Q6_K half is the value.  Never carry a route's number
+   across a ROCm line, and never quote the best type's number for the whole change.
+2. **Two sites that must agree must read ONE predicate.**  The submission gated the routing decision in
+   `ggml_cuda_should_use_mmq()` on the kill switch and `ROCBLAS_USE_HIPBLASLT`, and changed the cuBLAS compute type in
+   `ggml_cuda_mul_mat_cublas()` unconditionally, so `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` restored MMQ for the routed
+   shapes but left BF16 selected for any `Q4_K`/`Q6_K` GEMM that reached cuBLAS by another door (`bad_padding_clear`,
+   a non-F32 src1/dst).  Both now call `ggml_cuda_rdna4_kquant_cublas()` (`mmq.cuh`), so the A/B really is the
+   pre-change arithmetic.  The compute type is worth its own arm: BF16 over F16 is **+4.0 %** at these shapes, because
+   only the BF16 arm fills `ctx.bf16_src1_cache` for a shared RMSNorm src1.
+3. **A width-gated route needs a KLD point that reaches its width.**  `gate-prefill-logits.sh`'s default ubatch never
+   reaches `ne11 >= 1536`, and the canonical model is Q8_0, which the route excludes — both arms would read 0.000000
+   vacuously.  The point of record is `--model <Q6_K model> --ctx 2048 --chunks 3 --ub 2048 --family-switch --ab
+   "GGML_CUDA_RDNA4_CUBLAS_KQUANT=0"`: **0.000486 / 99.022 %** against the MMQ base, with the same-kernel ubatch
+   control at **0.000392 / 99.316 %**, digit-identical over three fresh processes (no hipBLASLt solution lottery on
+   this line for these shapes — consistent with `check-hipblaslt-lottery.sh`'s `NO-CHOICE` verdict for 10.2).
+4. **The floor is a measurement, not a round number.**  Lowering the threshold to 128 for the probe (not shipped) puts
+   `Q4_K` at −24 / −15 / −9 / −5 % at 128 / 256 / 512 / 1024 and ±0 at 1536, and `Q6_K` at −7 % at 512, +4.5 % at 1024
+   and +21 % at 1536.  A shared floor of 1536 is therefore the conservative choice; a per-type 1024 for Q6_K would buy
+   ~4.5 % at one width only, which does not justify a second threshold.
