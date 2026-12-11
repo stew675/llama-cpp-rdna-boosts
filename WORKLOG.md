@@ -25,7 +25,18 @@ r485.  Both optional artifacts re-cut onto the new tree: `0100` **conflicted** i
 `decode`'s readback into an `extract_outputs()` lambda, which is exactly the code #394 touches) and was resolved by
 keeping the release tree's inline loop and mirroring the two row-width edits inside the lambda; `0101` rebased clean.
 `scripts/validate-set.sh` green (applied tree == `75fc8e78`), `scripts/gate-optional-build.sh` (gate 47) green on the
-cumulative optional tree.
+cumulative optional tree.  **Gates run on tree `75fc8e78` (all recorded in `scripts/gate-evidence.sh`):**
+`validate-set.sh`, `gate-optional-build.sh` (gate 47, the `all` target of the optional tree -- i.e. the whole set's
+`all` build), `gate-embeddings.sh` (gate 61, 4/4 + the negative control), `gate-fusion-alias-copy.sh` A/A.2
+(B/C skipped this run), `check-shlib-symbols.sh` (16/16, the new export included), `check-credit.sh`.
+`scripts/fork-refresh.sh` re-cut the branch at `.base` and confirmed tree `75fc8e78` / tip `ec7374630`, and the fork's
+`rdna-boosts` now carries it (`gh api` reads `ec7374630`); the delivery repo and the tag are pushed.
+**The container images are PENDING on the worker, and `--verify-only` says so** (3/6: the `r486` tags are
+`manifest unknown` and the moving tags still carry `sha256:351602b4f84c`): the watcher on `radiance` began building
+**r485** at 12:51 and is still running ("another watcher/build is running" every 10 min since), so it will reach r486
+after that finishes -- the tag is in its queue, nothing on the primary box may build them (AGENTS.md).  Re-check with
+`scripts/build-containers.sh --verify-only` once the watcher's log reports r486: the `module coverage` row is the one
+that caught r463/r467 shipping a one-architecture `libggml-multi-ar.so`.
 
 **#394 CLOSED -- the per-token embeddings read asked `n_embd_out()` floats of a tensor that is `n_embd` wide.**
 Reproduced on this box before touching code: `llama-embedding` on **Qwen4-35B-A3B** (a qwen4exp/hc model, `n_embd`
