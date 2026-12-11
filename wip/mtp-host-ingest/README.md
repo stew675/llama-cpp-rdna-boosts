@@ -20,6 +20,15 @@ ENV    HIP_VISIBLE_DEVICES=0 MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0
 
 `LLAMA_MTP_DEV_ROWS=0`: 4-8 distinct texts in 4-8 runs. Default (device): 16/16 one text.
 
+**Re-baselined on r474** (tree `bf528172`, tip `548c5ed12`, rebuilt in the same `~/llama-scratch` path): device arm
+**6/6 `1182 chars sha=92021e56ee6e`** -- unchanged -- host arm **6 distinct in 6**, and the oracle
+`gate-moe-residency-repro.sh --quick` **PASSes** on the default with a census **digit-identical to r473**
+(`h=0.9211 (213267/231528 reaches), fills=16752 evictions=9048`, acceptance `0.67340`) and **FAILs 4/4** with
+`LLAMA_MTP_DEV_ROWS=0` (one of the four also landing on `92021e56ee6e`, which is why N=4 can only ever be a
+quick check and the gate's N=8 is the real one).  So r474's blocks `0008`+`0012` (the expert cache's type pinning,
+issue #471) are **inert for this all-Q8_0 set** and are not a confounder for any arm in this campaign -- which is
+what its own commit claims ("Q8_0 control census identical to the digit"), now measured here rather than assumed.
+
 ## What the r473 pass ruled out (each with its arm)
 
 * **The expert cache.** `MOE_EXPERT_CACHE_MIB=0` spreads (9 distinct/10 at `-ncmoe 24`, 8/8 at `-ncmoe 48`);

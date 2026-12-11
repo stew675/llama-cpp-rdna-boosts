@@ -111,7 +111,15 @@ below; device arm 6/6 one text.
    input" instead of on the size, and A-vs-B is the experiment that decides whether the CPU-split *producer* or the
    *unsnapshotted copy* is operative (the stable `-ot` arm keeps `mtp_h_input` unsnapshotted).  If neither fixes
    it, the model is wrong at K.7 and the next instrument is a `fwrite` byte comparison, never a hash (F).
-11. **Heisenbug, recorded so it is not re-learned:** a whole-region hash per ubatch (~30 ms of host work) makes
+11. **Re-baselined on r474** (tree `bf528172`, tip `548c5ed12`, same `~/llama-scratch` path re-cut with
+   `scripts/scratch-tree.sh blocks`, built in 9 s): device arm **6/6 `92021e56ee6e`** (unchanged), host arm
+   **6 distinct in 6**, oracle **PASS** on the default with a census **digit-identical to r473**
+   (`h=0.9211 (213267/231528 reaches), fills=16752 evictions=9048`, acceptance `0.67340`) and **FAIL 4/4** with
+   `LLAMA_MTP_DEV_ROWS=0`.  r474's blocks `0008`+`0012` (expert-cache type pinning, issue #471) are therefore
+   inert for this all-Q8_0 set and are not a confounder for this campaign's arms -- measured, not assumed (its
+   own commit says "Q8_0 control census identical to the digit").  One of the four kill-switch runs read
+   `92021e56ee6e`, so N=4 can only ever be a quick check; the gate's N=8 is the real one.
+12. **Heisenbug, recorded so it is not re-learned:** a whole-region hash per ubatch (~30 ms of host work) makes
    the host arm stable and identical to the device arm; a per-row `fflush` trace does not. "It got stable" is
    never evidence, and an instrument is only valid if the arm it measures still spreads.
 
