@@ -4759,19 +4759,20 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    **nothing in the repo ever asked for an embedding** (no gate, no arm, no `--embd`/`/embedding` grep).  A missing
    arm is a finding in its own right: when a class is reported and cannot be gated cheaply, the arm comes with the
    fix (`gate-embeddings.sh` is ~90 s on one model plus a control), not later.
-3. **A gate limit goes stale when the reference arm's KERNELS move, and the way to see that is to measure the shape's
-   own controls -- not to raise the number.**  `gate-fusion-alias-copy.sh` A.2 was red on three trees (r464, r465,
-   r485) at 0.002778 / 95.276 % against the r340 chain's 0.001 / 99.9 %.  Three measurements at the gate's own shape
-   separate "two graphs at one shape" from "a stale oracle": fused-vs-chain **0.002778**, the SAME graph at `-ub 8`
-   vs `-ub 14` **0.003318**, and a kernel-set arm **0.003644** -- i.e. a mere ubatch-width change in one graph moves
-   more than enabling every fusion, so the r340 bound asserted something false.  The value is stable to the digit
-   across those trees AND across eight independent pins (`FORCE_MMQ`, `-ncmoe 0`, `DISABLE_MWR`,
-   `DISABLE_MOE_MMQ_FUSION`, `DISABLE_CONV_FUSION`, `DISABLE_RMS_NORM_MUL_ROPE`, `FUSE_GET_ROWS_BATCH=0`,
-   `DISABLE_MMVQ_MOE_BAND`), which rules out a single fold's drift, the MoE family and the host-expert placement.
-   The limit is now the shape's envelope (0.005 / 94.0) **plus a relational leg against the run's own `-ub 8`
-   control**, so a future kernel-set drift is measured on every run instead of argued from a number in a commit
-   message.  The corruption scale is unchanged (tens of KLD), which is what makes the looser bound still an
-   instrument.
+3. **A bound anchored to a control is only as good as the claim that the arm and the control differ in nothing
+   else -- and 4.7 % top-1 flips is NOT rounding level.**  `gate-fusion-alias-copy.sh` A.2 reads **0.002778 mean KLD
+   / 95.276 % same-top-p** on Qwen3.6-35B-A3B at `-ub 14` (12 of 255 tokens with a different top-1, max KLD 0.0227),
+   identical on r464/r465/r485/r486.  At r486 the limit was first widened to `0.005 / 94.0` on the argument that the
+   shape is near-tie sensitive (its own same-graph `-ub 8` control 0.003318, its band-off arm 0.003644) -- and that
+   was WRONG: the controls say the shape is noisy for EVERY comparison, which is what makes it a bad place to
+   certify a fusion, not a licence to accept 4.7 % flips.  The limits are restored, the arm is RED, and `TODO` #464
+   is re-opened.  What the investigation established is in the item and in the gate's header: the instrument is
+   symmetric (chain-vs-fused-base 0.002777), the machinery is exact on a DENSE 27B GDN (12 fold kinds, 2000+
+   accepts, `0.000001 / 100.000 %`) and on a non-GDN MoE (gpt-oss `0.000008 / 99.213 %`), EVERY single fold declined
+   on the failing shape leaves 0.002778 to 5e-6 (so the 14 folds' sum cannot be 0.0028), `-ncmoe 0`/`FORCE_MMQ`/a
+   slab-reserve change leave it identical, and it is width-independent (`-ub 1` 0.0039, `-ub 14` 0.0028, `-ub 512`
+   0.0046).  **A control that matches the arm's magnitude is evidence about the SHAPE; it is never evidence about
+   the mechanism -- and a gate verdict needs the mechanism.**
 4. **An assert that depends on the SCHEDULER's placement is a latent crash, and its reachability is the finding.**
    `gemma4.cpp`'s prune `copy_mask` is the one host-side reader of the packed kq mask that does not guard on
    `->buffer` (upstream's own unified-attention `set_input` does), and the delivery's derived-kq-mask arm can leave

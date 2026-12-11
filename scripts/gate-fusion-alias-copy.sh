@@ -53,25 +53,36 @@
 #   hash is the wrong instrument here: the oracle is the logit compare, and the exact-bytes claim moved to the
 #   ANCHOR (the fused launch's own text, asserted in A and in C).
 #
-#   THE LIMIT WAS RE-DERIVED AT r486 (TODO #464) -- read this before tightening it again.  The r340 record
-#   (`0.000002 / 100.000 %`, limit `0.001 / 99.9 %`) described a chain that no longer exists: every default-on
-#   fold landed since then changes which kernels `GGML_CUDA_DISABLE_FUSION=1` reaches, so the unfused arm is
-#   not the r340 unfused arm.  The value at this shape is **0.002778 / 95.276 %** and it is STABLE: identical
-#   to the digit on the r464 and r465 trees and on r485, and identical under eight independent pins of the
-#   families it could plausibly be (GGML_CUDA_FORCE_MMQ, `-ncmoe 0`, DISABLE_MWR, DISABLE_MOE_MMQ_FUSION,
-#   DISABLE_CONV_FUSION, DISABLE_RMS_NORM_MUL_ROPE, FUSE_GET_ROWS_BATCH=0, DISABLE_MMVQ_MOE_BAND) -- so it is
-#   a property of the two graphs, not one fold's drift, not the MoE family and not the host-expert placement.
-#   It is also the SMALLEST of the three points measured at this shape (256 scored tokens, `-ub 14`, the pins
-#   below, all recorded in `WORKLOG.md` 261211.012):
-#       fused vs chain                    0.002778 / 95.276 %
-#       the SAME graph, -ub 8 vs -ub 14   0.003318 / 95.276 %   <- `a_kld_ub8`, measured every run
-#       band off vs fused (kernel set)    0.003644 / 96.063 %   <- `a_kld_noband`, measured every run
-#   A ubatch-width change in ONE graph moves more KLD than enabling every fusion, so a bound tighter than
-#   those controls asserts something false about this shape.  KLD_MAX/KLD_MIN_TOPP are therefore the shape's
-#   own envelope (above all three, with margin), the arm must ALSO not exceed the run's own `a_kld_ub8`
-#   control (a relational bound, so a future kernel-set drift is measured rather than argued), and the
-#   materiality claim is unchanged: the issue's corruption is TENS of KLD away.  See `WORKLOG.md` 261121.020
-#   and 261211.012, `TODO` #464.
+#   A.2 IS RED AND STAYS RED (r486 investigation, `TODO` #464 RE-OPENED).  Read this before touching the limit.
+#   The r340 record (`0.000002 / 100.000 %`, limit `0.001 / 99.9 %`) was measured on a chain of that era; today
+#   this shape reads **0.002778 / 95.276 %** -- identical to the digit on r464, r465, r485 and r486 -- which is
+#   12 top-1 flips in 255 scored tokens and a max KLD of 0.0227.  That is NOT rounding level, and the r486
+#   investigation did NOT find its cause.  What it did establish, so the next session does not repeat it:
+#
+#     * the comparison is sound and SYMMETRIC: chain-vs-chain reads -0.000001 / 100.000 %, fused-vs-fused
+#       0.000002 / 100.000 %, and chain-vs-FUSED-BASE 0.002777 / 95.276 % (the mirror of fused-vs-chain-base).
+#     * it is NOT the fold machinery as such.  At the same shape the DENSE `Qwen3.8-27B Q4_K_M` (a GDN hybrid
+#       too) runs 12 fold kinds / 2000+ accepts and reads **0.000001 / 100.000 %**; `gpt-oss-20B MXFP4`
+#       (MoE, non-GDN) runs 4 kinds and reads **0.000008 / 99.213 %**.
+#     * it is NOT any single fold ON THE FAILING SHAPE.  Declining each of these individually leaves
+#       0.002778 / 95.276 % (to 5e-6): GDN conv (300 accepts), NORM_Q8_1 (82), MWR, MOE_DOWN_FOLD (202),
+#       SHEXP_DOWN_GATE (80 -- the only one that moves at all, 0.002778 -> 0.002783), GATE_BETA_BF16 (60),
+#       SIGMOID_MUL_ADD (123), plus the MoE band, MMB_ROUTED, MOE_MMQ_FUSION (inert here), the GDN state gather,
+#       ADD_RMS_Q8 and GET_ROWS_BATCH.  The fold total is 14 x <=5e-6, which cannot be 0.0028.
+#     * it is NOT placement, the host tier or a family pin: `-ncmoe 0`, `GGML_CUDA_FORCE_MMQ=1`,
+#       `GGML_CUDA_SLAB_RESERVE_MIB=1024|64` (allocation only, chain vs chain) all leave it identical, and
+#       it is width-INDEPENDENT (`-ub 1`: 0.0039 / 98.4 %, `-ub 14`: 0.0028 / 95.3 %, `-ub 512`: 0.0046 / 95.3 %)
+#       -- so it is not the 9..16 MMVQ band and not a prefill-only fold.
+#
+#   Next discriminators (the two that survived, neither tested): whether the two arms SELECT DIFFERENT EXPERTS
+#   for the same token (a router near-tie flip is the only mechanism that is per-token, width-independent,
+#   dense-exact and insensitive to every fold switch -- dump the `ids` and diff), and whether one arm hands the
+#   next matmul a Q8_1 operand the other does not (a family choice made by the tensor's FORM, which no pin here
+#   reaches).  Until one of those is measured, A.2 keeps the r340 limits and stays RED: a green number with no
+#   mechanism would be the relabel this arm exists to prevent.  The shape's own controls are printed every run
+#   as the envelope -- the SAME graph at `-ub 8` (0.003318 / 95.276 %) and the band-off kernel-set arm
+#   (0.003644 / 96.063 %) -- because they say the SHAPE is near-tie sensitive, which is context for the next
+#   reader, NOT a licence to widen the bound.  See `WORKLOG.md` 261121.020 and 261211.012, `TODO` #464.
 #
 #   GLU IN PLACE (r323, block 00).  `ggml_op_can_inplace(GGML_OP_GLU)` hands an FFN's GLU the memory of its
 #   gate, which is exactly the block the allocator used to give the fused window's output here.  The two
@@ -148,11 +159,11 @@ LLAMA_PPL="${LLAMA_PPL:-$BUILD_DIR/bin/llama-perplexity}"
 KLD_CORPUS="${KLD_CORPUS:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
 KLD_CTX="${KLD_CTX:-256}"
 KLD_CHUNKS="${KLD_CHUNKS:-1}"
-# Re-derived at r486 (TODO #464): the shape's own reordering envelope, not the r340 chain's rounding level.
-# Measured at this shape: fused-vs-chain 0.002778/95.276, same-graph ub8-vs-ub14 0.003318/95.276, band-off
-# 0.003644/96.063.  Corruption is tens of KLD, so the bound still separates the classes by ~3 orders.
-KLD_MAX="${KLD_MAX:-0.005}"
-KLD_MIN_TOPP="${KLD_MIN_TOPP:-94.0}"
+# The r340 (rounding-level) limits, RESTORED at r486 after the investigation: the arm reads 0.002778/95.276 %
+# at this shape on every tree since r464 and the cause is not identified (TODO #464, re-opened), so a widened
+# bound would be a relabel with no mechanism behind it.  RED is the honest verdict here.
+KLD_MAX="${KLD_MAX:-0.001}"
+KLD_MIN_TOPP="${KLD_MIN_TOPP:-99.9}"
 # The band-off control is a KERNEL-SET arm (it changes which family the 14-token MoE matmuls run), so its
 # envelope is the gate's materiality scale, not the rounding-level pair: the measured value is 0.0036 / 96 %,
 # this gate's own -ub 8 same-kernel reordering control is 0.003746 / 93.7 %, and the issue's corruption is
@@ -349,7 +360,7 @@ kld_self_test() {
     fi
     note "fused vs chain: mean KLD = $kld   same-top-p = $topp %"
     if ! le "$kld" "$KLD_MAX"; then
-        fail "the fused arm diverges from the unfused chain: mean KLD $kld > $KLD_MAX (not rounding level)"
+        fail "the fused arm diverges from the unfused chain: mean KLD $kld > $KLD_MAX (not rounding level; 12 top-1 flips in 255 tokens -- TODO #464, cause NOT yet identified, do not widen the bound)"
         return 1
     fi
     if ! ge "$topp" "$KLD_MIN_TOPP"; then
@@ -358,10 +369,11 @@ kld_self_test() {
     fi
     note "the two chains are one class at this shape (a text hash is not: the 193/194 char difference is one near-tie)"
     if [ -n "${kld_ub8:-}" ]; then
-        note "same-graph control (-ub $ub8 vs -ub $UB, chain both): mean KLD = $kld_ub8 (the bound's anchor)"
+        # REPORTED, not a pass criterion: a same-graph ubatch change reading the same order of magnitude says the
+        # SHAPE is near-tie sensitive.  It is context for the reader and it must not become the bound (r486).
+        note "same-graph control (-ub $ub8 vs -ub $UB, chain both): mean KLD = $kld_ub8 -- the shape's reordering scale"
         if ! le "$kld" "$kld_ub8"; then
-            fail "the fused arm diverges more than the SAME graph does at a different ubatch (mean KLD $kld > $kld_ub8): that is no longer a kernel-set reordering, look at the chain"
-            return 1
+            note "  NOTE: the fused-vs-chain point is LARGER than the same-graph control ($kld > $kld_ub8)"
         fi
     fi
     if [ -z "${kld2:-}" ] || [ -z "${topp2:-}" ]; then

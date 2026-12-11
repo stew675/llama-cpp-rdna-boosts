@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.013 (r486 CORRECTION) -- #464 is NOT resolved: the fused-vs-chain divergence is real, 0.0028 KLD / 95.3 %, and the cause is NOT any fusion
+
+**This entry corrects `261211.012`.**  That entry closed `TODO` #464 by widening `gate-fusion-alias-copy.sh`'s A.2
+limit from the r340 `0.001 / 99.9 %` to `0.005 / 94.0` on the argument that the shape is near-tie sensitive (its own
+same-graph `-ub 8` control reads 0.003318, its band-off arm 0.003644).  The maintainer pushed back on 95.276 %
+same-top-p being rounding level, and was right: 12 of 255 scored tokens flipping top-1 is not rounding, and **my
+re-derivation was a BOUND, not a MECHANISM**.  The limits are RESTORED and the arm is RED again.  `#464` is
+re-opened.  **The delivery's patch set is not implicated** -- the same value reads on r464/r465/r485, before any
+r486 change, and the r486 change itself touched only `scripts/` and docs -- so release r486 itself stands; what was
+wrong was the *verdict on the gate*, and that is corrected here.
+
+**What the investigation established** (tree `75fc8e78`, r486 build; every arm below is on Qwen3.6-35B-A3B
+UD-Q4_K_M at `-ub 14`, `-ncmoe 99`, 256 scored tokens, unless named otherwise):
+
+* **The instrument is sound and symmetric.**  chain-vs-chain `-0.000001 / 100.000 %`; fused-vs-fused
+  `0.000002 / 100.000 %`; and the mirror, chain compared against a base recorded by the FUSED arm, `0.002777 /
+  95.276 %`.  So this is a real difference between the two graphs, not a base/compare artifact or run noise.
+* **It is not the fusion machinery as such.**  A DENSE `Qwen3.8-27B Q4_K_M` (also a GDN hybrid) applies **12 fold
+  kinds, 2000+ accepts** (conv 768, swiglu_mmq_dense 381, gdn_gate 288, gdn_beta_sig 288, mm_q_pair 276,
+  add_rms_q8 255, ...) and reads **0.000001 / 100.000 %**.  `gpt-oss-20B MXFP4` (MoE, non-GDN) applies 4 kinds and
+  reads **0.000008 / 99.213 %**.
+* **It is not any single fold on the failing shape.**  I instrumented `ggml_cuda_try_fuse` to name every accepted
+  fold (the 35B takes 14 kinds: gdn_conv 300, moe_down_fold 202, gdn_beta_sig 150, swiglu_mmq_dense 123,
+  sig_mul_add 123, mm_q_pair 123, gdn_gate 90, norm_q8_1 82, shexp_down 80, gdn_norm_skip/gate 60,
+  gate_beta_bf16 60, cont_gate 20, mwr 1, gr_batch 1) and then declined each in turn through its own kill switch:
+  conv, NORM_Q8_1, MWR, MOE_DOWN_FOLD, SHEXP_DOWN_GATE, GATE_BETA_BF16, SIGMOID_MUL_ADD -- **every one leaves
+  0.002778** to 5e-6 (SHEXP_DOWN_GATE alone moves it to 0.002783).  The band, MMB_ROUTED, MOE_MMQ_FUSION (inert on
+  this graph), the GDN state gather, ADD_RMS_Q8 and GET_ROWS_BATCH change nothing.  **The 14 folds' individual
+  contributions are each <= 5e-6, so their sum cannot be 0.0028** -- the divergence is not in the fold set.
+* **It is not placement, the host tier, allocation or the MoE band.**  `-ncmoe 0` and `GGML_CUDA_FORCE_MMQ=1` leave
+  it identical; a pure allocation change in the SAME graph (chain + `GGML_CUDA_SLAB_RESERVE_MIB=1024|64` vs the
+  chain base) reads `-0.000001 / 100.000 %`; and it is width-INDEPENDENT (`-ub 1` 0.0039 / 98.4 %, `-ub 14`
+  0.0028 / 95.3 %, `-ub 512` 0.0046 / 95.3 %), so it is not the 9..16 MMVQ band and not a prefill-only fold.
+
+**What the item now carries.**  Two discriminators survived, neither tested: (a) whether the two arms **select
+different experts** for the same token -- a router near-tie flip is the only mechanism consistent with every row
+above (per-token, width-independent, absent on a dense model, insensitive to which fold is on) -- dump the routed
+`ids` and diff; and (b) whether one arm hands the next matmul a **Q8_1 operand** the other does not (a family choice
+made by the tensor's FORM, which no kernel pin reaches, which is why `FORCE_MMQ` and the band switches are silent).
+The next reader should start there, and the gate's header now carries the whole table so the investigation is not
+repeated.
+
+**Process lesson, recorded because it is the one that nearly shipped a wrong verdict.**  Every control I measured
+agreed with the shape being near-tie sensitive, and that made a widened bound look *derived*.  What it actually
+established was that the shape is noisy for EVERY comparison -- which is exactly what makes it a bad place to
+certify a fusion, and not a reason to accept 4.7 % top-1 flips.  A bound anchored to a control is only as good as
+the claim that the control and the arm differ in nothing else; I never tested that claim, and it is false.
+
 ## 261211.012 (r486) -- the embeddings read sized its row from the model's declared output width (#394), and the fusion gate's fused-vs-chain oracle was re-derived against the shape's own controls (#464)
 
 **Release r486** (`v19-8e821c729-r486`), tip `ec7374630`, tree `75fc8e78f6748bba3ad4954dd54bb00b42d00076`, optional
