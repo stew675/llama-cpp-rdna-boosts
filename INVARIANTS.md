@@ -4192,11 +4192,22 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
    `--spec-type ngram-simple` (verify width > 1, same host experts) is stable — so the arena size is only the timing
    knob.  The carrier is the **MTP draft's catch-up ingest state on the default HOST h-rows path**
    (`common/speculative.cpp`, `!dev_rows`): `LLAMA_MTP_DEV_ROWS=1` reads ONE text (16/16 at the 8192 arm, 8/8 with
-   the cache off at `-ncmoe 48`).  Reading the target rows from the device but still feeding host rows did NOT fix
-   it, so it is the host feed, not the target readback.  **Fixed in r473 by defaulting to the device h-rows ingest**
+   the cache off at `-ncmoe 48`).  **Fixed in r473 by defaulting to the device h-rows ingest**
    and keeping `LLAMA_MTP_DEV_ROWS=0` as the restore/bisect arm.  The cache/pool/bounce/device-remap instruments
    above remain the correct record of what was ruled out; the text measurement of record is
-   `benchmarks/2026-12-10-mtp-host-rows-repro.md`.
+   `benchmarks/2026-12-10-mtp-host-rows-repro.md`.  **CORRECTED 261210.018: the host feed is TWO defects, and the
+   "device readback but host feed did not fix it" partition above is void** (that probe left the host rows
+   unfilled, so it could not partition anything).  Measured on the r473 tree: in the pure-host arm the target's
+   h-rows host readback is WRONG for every prompt ubatch after the first (round 0 2048/2048 rows match the device
+   path, round 1 1/1160, round 2 0/2044; the values are h-like but match no prompt position, and the copy itself is
+   faithful — a second copy of the same tensor is byte-identical), **and enabling the target's device nextn buffer is
+   what makes that readback correct** (device rows + a forced host readback: 100 % of 5641 non-pending rows match),
+   which is why the earlier comparison instrument read "zero mismatches" — it measured the device configuration. With
+   the rows then correct and the ingest still on host rows the arm STILL spreads (5 distinct in 6), so the draft's
+   host `mtp_h_input` graph input is a second, independent carrier; `wip/mtp-host-ingest/README.md` has the arms,
+   including the two partition rules a session on this class needs: the trigger requires a prompt that spans more
+   than one ubatch, and an instrument that adds enough host work (a whole-region hash per ubatch) silently stabilises
+   the arm.
   
 5. **The measured effect is a policy-invariance win, not a throughput win.**  On the delivery's own arms the change is
    neutral-to-slightly-negative: Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device,

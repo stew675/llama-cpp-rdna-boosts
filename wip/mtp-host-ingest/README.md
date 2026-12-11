@@ -25,40 +25,340 @@ ENV    HIP_VISIBLE_DEVICES=0 MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0
 * **The expert cache.** `MOE_EXPERT_CACHE_MIB=0` spreads (9 distinct/10 at `-ncmoe 24`, 8/8 at `-ncmoe 48`);
   `-ncmoe 8` is stable; `--spec-type none` is stable at 8192; `--spec-type ngram-simple` (verify width > 1,
   the same host experts) is stable.
-* **Wrong or stale rows.** An instrument made the target's `h_nextn` device buffer and the host readback
-  coexist, then compared every row the host feed uses against the device row the working path uses
-  (including `pending_h`, with a mirrored upload). **Zero mismatches.** A wrong/stale row would show
-  regardless of timing.
+* **Wrong or stale rows — RETRACTED, see 261210.018 below.** An instrument made the target's `h_nextn`
+  device buffer and the host readback coexist, then compared every row the host feed uses against the device
+  row the working path uses (including `pending_h`, with a mirrored upload) and read **zero mismatches**.
+  That measurement is invalid as evidence about the shipped host arm: enabling the target's device buffer is
+  itself what makes the host readback correct (261210.018, partition C). The shipped host arm reads
+  different rows for every prompt ubatch after the first.
 * **The upload.** The state input is written by `ggml_backend_tensor_set` (synchronous) in
-  `llm_graph_input_embd_h::set_input` (`src/llama-graph.cpp`), not by an async copy.
+  `llm_graph_input_embd_h::set_input` (`src/llama-graph.cpp`), not by an async copy.  (The CALL is synchronous;
+  what the CUDA buffer does inside it — the async ring below 1 MiB, the pinned bounce above it — is a separate
+  question, and 261210.018 leaves it open: partition D.)
 * **The async input ring.** `GGML_CUDA_ASYNC_INPUT=0` and `GGML_CUDA_ASYNC_INPUT_BATCH=0` both still spread.
 * **The nextn readback skip.** `LLAMA_MTP_TAIL_READBACK=0` still spreads.
 
 **Invalid probe to not repeat:** enabling `llama_set_embeddings_nextn_dev` sets `write_h_nextn`, which
 suppresses the host readback in `process_ubatch` (`if (nextn_rows && !write_h_nextn)`), so an arm that enables
 the device buffer and still tries to use host rows feeds an unfilled buffer. Any A/B that needs both must
-also force the host readback (`LLAMA_MTP_BOTH_ROWS` in the r473 probe branch, not shipped).
+also force the host readback (`LLAMA_MTP_BOTH_ROWS` in the r473 probe branch, not shipped; 261210.018 used
+it, and it is a DIFFERENT configuration from the shipped host arm — see partition C).
 
-## Remaining hypotheses (next instrument)
+## 261210.018: the post-r473 instrument pass — TWO carriers, and the row comparison that "cleared" them was measured in the wrong configuration
 
-With the values and the upload cleared, the difference is the **draft graph's host-input lifecycle**, not the
-data:
+Arm and tree: the `## Reproduce` block above, r473 tree `857a9298` (`~/llama-scratch`, ccache build), 3 x
+R9700 gfx1201, ROCm 10.2.  **Every measurement in this campaign is on r473.**  r474 shipped tree `bf528172`
+(tip `548c5ed12`, blocks `0008`+`0012`, issue #471 -- the expert cache's type pinning), so a session continuing
+this work must re-establish the baselines on `bf528172` first: the fault model in K is a copy-ordering one and
+touches neither block, but "the arms were measured on another tree" is never good enough for a repair. Every arm is a fresh process, `-n 300`, greedy, no `-lv`. Baseline reconfirmed:
+default (device) **6/6 one text `92021e56ee6e`**; `LLAMA_MTP_DEV_ROWS=0` **5 distinct in 6** (and 6 distinct in
+6 in each of the five further arms below); the oracle `scripts/gate-moe-residency-repro.sh --quick` **PASSes** on the default and
+**FAILs** with the kill switch (4 distinct in 4).
 
-1. The `mtp_h_input` graph input is a compute-buffer tensor written by a blocking `ggml_backend_tensor_set`.
-   That is a default-stream copy, not ordered with the non-blocking compute stream. If the previous graph is
-   still reading the same compute-buffer tensor when the next graph's `set_input` writes it, the input tears
-   (the r473 `set_tensor_async` fixes exist for the same class). The device path reads `h_nextn_src` with
-   `get_rows` and has no host input to tear.
-2. The target graph's `write_h_nextn`-off path itself (the host readback changes the target's execution)
-   rather than the draft state.
+### A. Cheap no-rebuild arms that do NOT fix it (6 runs each, host arm)
 
-Cheap next tests, in order:
-* After the ingest, read back the draft graph's `mtp_h_input` and compare it with the source rows. If it
-  differs, (1) is confirmed.
-* Add a `llama_synchronize(ctx_dft)` immediately before the next draft graph build (or a compute-stream
-  synchronize in `set_input`) and re-run the host arm. If it stabilises, (1) is confirmed and the fix is an
-  ordering fix, not a data fix.
-* `GGML_CUDA_DISABLE_GRAPHS=1` already diverges (r471), so graph capture is not required to reach it.
+`LLAMA_DRAFT_SCHED2=0` (one scheduler for both draft graphs), `GGML_SCHED_SYNC_GRAPH_INPUTS=0`,
+`LLAMA_OUTPUT_PINNED=0`, `GGML_CUDA_ASYNC_INPUT_LAZY_DONE=0`: **all spread, 6/6.**
+
+### B. The trigger is prompt ubatches AFTER THE FIRST
+
+Shortening the prompt to 2400 bytes (one prompt ubatch, then decode rounds) makes the host arm **stable 4/4
+and byte-identical to the device arm** (`918 chars sha=8306371aabd9`). So the defect needs a prompt that
+spans more than one ubatch; every decode-only arm is a false negative.
+
+### C. Partition: in the pure-host configuration the target h-rows the ingest reads are not the ones the
+device path reads for prompt ubatches after the first — and enabling the device buffer is what HIDES it
+
+**Revised 261210.018 (see §H): this is a statement about the VALUES, not about the readback being broken.**
+The in-run comparison (host rows vs the same run's device rows) matches 100 %, so the copy delivers whatever
+the graph computed; the cross-run/cross-arm difference is a race whose window is host pacing (§H), and
+`-t 1` only narrows the window rather than fixing anything.  The discriminating re-run is written down in §H.
+
+
+A trace of the ingest's own source rows (`llama_get_embeddings_nextn()` → `h_tgt + (k-1)*n_embd`, i.e. exactly
+what is fed), against a device-arm trace of the rows its `get_rows` path reads, same round, same
+`pos`/`id`: round 0 (pos 0..2047) **2048/2048 identical**; round 1 (pos 2048..3207, n = 1160)
+**1/1160** (only the `k=0` pending row, which is a host upload in both arms); round 2 (n = 2044)
+**0/2044**; decode rounds **0/4**. A byte dump of round 1 confirms it is not a shift or a permutation: the
+host rows are h-like (`|h| ~ 1.7`, row norm ~ 100) but no host row matches any of the 5252 device prompt rows
+(nearest-neighbour distance 42-129), and they differ run to run.
+
+It is not a tear of the copy: hashing the destination immediately and again after a `llama_synchronize(ctx_tgt)`
+is identical, and a second independent async copy of the same tensor into a scratch host buffer is
+**byte-identical on every one of 411 readbacks** (`same=1`, `same=0` never) — the tensor region really holds that data.
+
+**The correction to the r473 record.** Enabling the target's device nextn buffer
+(`llama_set_embeddings_nextn_dev`, which is what the device arm does and what the 261210.015 instrument did)
+makes the host readback **correct**: with both the device rows and a forced host readback the host rows equal
+the device rows for **100 % of the non-pending rows** (5641 rows; the only mismatches are the
+`n_batch_tgt+seq` pending row, which the host path never uploads). That instrument therefore measured a
+configuration in which the readback works, not the shipped host arm. Do not cite it as "the rows are right".
+
+### D. Partition (pivotal): the row values are NOT the only carrier
+
+With the device rows enabled (so the readback is right, per C) and the ingest still on **host** rows, the arm
+**still spreads: 5 distinct in 6** (2 of the 6 read the reference `92021e56ee6e`). Same rows as the working
+path, same text duty — so a second, independent nondeterminism sits downstream of the readback, in the draft's
+host `mtp_h_input` graph input (32 KB per decode round, `ggml_backend_tensor_set` → the async input ring)
+against the device path's 4-index `h_rows` + `get_rows`.
+
+### E. The ordering probe does not fix it
+
+* `llama_synchronize` of **both** draft schedulers immediately before every `set_inputs` on the MTP context
+  (so no previous draft graph can still be reading a compute-buffer input): **6/6 distinct**.
+* Completing the readbacks of the **last** ubatch of a decode call (today `readback_sync` runs only for
+  multi-ubatch calls, `if (!mctx->next()) break;` precedes it): **6/6 distinct**.
+
+So "the previous graph is still reading the input when the next `set_input` writes it" is **not sufficient**,
+and neither is a stale readback destination.
+
+### F. The Heisenbug, stated so the next session does not lose a day to it
+
+An instrument that adds a *whole-region* hash (~30 ms of host work per ubatch, `.h` dumps, `H` lines) makes the
+host arm **stable and identical to the device arm**; a per-row trace with `fflush` does not. So "it got stable"
+is never evidence about the arm — and an instrument must be judged by whether the arm it measures still spreads
+(C's trace runs did: the host run read 1139 chars, not the reference).
+
+### G. Not the heatmap — checked, because it is the one pinned input that could move
+
+`MOE_EXPERT_HEATMAP=load` is a hard freeze in the code (`moe-expert-cache.cu`: `g_heat_frozen = true`,
+`g_heat_write_ok = false`, path = the sidecar; "load + seed, never write"), and it is frozen in fact: the map's
+sha256 is identical before and after a batch of runs (`25fd80461d84…`, mtime Dec 4). Three measurements say it
+is not a run-to-run variable either:
+
+* **Round 0 does not move.** The target's first prompt ubatch is 2048/2048 rows byte-identical across runs AND
+  across arms. A different prior would move the target's forward, and round 0 with it.
+* **The device arm's residency census is digit-identical twice**: `h=0.9211 (213267/231528 reaches),
+  fills=16752 evictions=9048` in both runs. The pinned state (prior + arena + access stream) is reproduced
+  exactly, so no policy input is drifting.
+* **The host arm's census DOES differ (fills 16575 vs 16500, evictions 8871 vs 8796, reaches 236136 vs 224616) —
+  downstream, not upstream.** The reach count moves because a different draft changes the verify width, i.e. the
+  expert access stream; residency is a closed loop with that stream (`heat_rank_vec()` returns the live
+  `heat_dec` decode tally whenever it is non-zero, so eviction ranking follows the run's own accesses). The
+  census is therefore an OUTPUT of the divergence and can never be used as an invariant across arms.
+
+**The trap this closes.** `MOE_EXPERT_HEATMAP` defaults to `1`, which *writes the prior at exit* (60 s
+debounce). An arm that forgets `=load` therefore changes the input to the next run, and a "spread" measured
+that way is heatmap learning, not a defect — and the curated sidecar gets overwritten. Every arm in this
+campaign pins `=load`; a re-runner should `sha256sum` the map before and after the batch.
+
+### H. NOT the CPU/GPU width placement, and NOT host compute — `-t` is a RATE knob on the race
+
+* **Forcing every host-resident op onto the GPU does NOT fix it.** `GGML_OP_OFFLOAD_MIN_BATCH=1` (that is
+  the width rule the question is about: below `MIN_BATCH` — default 32 — an op whose `src0` is in a host
+  buffer is computed on the host; `GGML_MOE_HOST_OFFLOAD=1` only rescues routed `MUL_MAT_ID`): host arm
+  **6 distinct in 6**, unchanged.
+* **Fewer host threads SHRINK the spread monotonically — it is a rate knob, not a determinism knob.**
+  `-t 8` 5 distinct/6 · `-t 4` 3/4 · `-t 2` 2/4 (3 of the 4 read the reference `92021e56ee6e`) · `-t 1` **1/5,
+  and every one of the five is the device arm's own text** (`1182 chars sha=92021e56ee6e`). A window that
+  closes as the host slows is the TIMING signature (the same one §F records for the hashes and the dump), not
+  a value-determinism bug: `-t 1` reads the device arm's exact text because the values were always right, and
+  the race was being won by the host.
+
+**So do not read `-t 1` as a fix or as a partition that clears anything.** It costs the host its parallelism
+on every other arm and it hides the defect instead of removing it.  What it does say is *where* to look: with
+`MIN_BATCH=1` there is no host-placed op to blame, and `-t` does **not** size the delivery's own host-side
+pools (`pf_read_pool` is sized by `g_pf_readers`, not `n_threads`), so `-t` can only be acting on host PACING.
+The candidates that pacing exposes are the handshakes that are not ordered by stream semantics:
+`ggml_cuda_async_input_*`'s per-thread origin / `done_ev` / `flush_ev` chain, the `ggml_threadpool_pause`
+that `graph_compute` issues after the async compute when `n_splits > 1` (the target's decode graph is 26
+splits, the draft's small graph 2), and the target readback D2H that `readback_sync` does **not** complete for
+a single-ubatch decode (`if (!mctx->next()) break;` precedes it).
+
+**Discriminating re-run owed for §C:** repeat the §C row dump at `-t 1`. If the host rows then match the
+device arm's, the readback is fine and §C becomes "the values the ingest reads differ across runs, not the
+copy"; if they still differ at `-t 1`, §C's readback defect stands on its own.
+
+### I. The H2D delivery: the transport is the GATHER, and neither transport is the carrier
+
+Census (`-lv 4`) of the arm under test: `transport: no H2D staging region is carved on this run, so every host
+table gathers (2048 tok) -- the transport declined at load`, and `the host expert master is pageable
+(pool-backed); the in-place cold read is disabled and misses are served from the pinned host pool`.  So the
+active host-expert delivery is the **gather** (whole-table H2D fills through the pinned pool), not the staged
+pipeline and not the in-place cold read.  Forcing the other side:
+
+| arm | result |
+|---|---|
+| default (gather; `GGML_SCHED_DEVGATHER` mode 1) | 5 distinct / 6 |
+| `GGML_SCHED_DEVGATHER=2` (gather forced for every pool-backed table) | 4 / 4 |
+| **staged forced** (`GGML_SCHED_STAGE_FILL_KEEPUP=0 GGML_SCHED_DEVGATHER=0 GGML_SCHED_STAGE_MIN_TOKENS=0`) | **6 / 6** — `host read transport ... reads 347` against `6428`, i.e. the transport really changed |
+| the same forced staging on the **device** arm | 4/4 one text (`92021e56ee6e`) |
+
+So the spread is **transport-agnostic**: forcing either side does not change it, and the staged transport does
+not poison the device arm.  Two knobs that do NOT do what their names suggest, worth recording: the transport
+declines when *no staging region is carved*, and `GGML_SCHED_STAGE_FILL_GBPS` is the **floor** the measured fill
+must beat (`fill < floor` → decline), so raising it declines harder; `GGML_SCHED_STAGE_FILL_KEEPUP=0` is what
+forces the carve.
+
+### J. The trigger is the host-resident TOKEN EMBEDDING, not the transport — measured by removing it
+
+With `GGML_OP_OFFLOAD_MIN_BATCH=1` there is still host compute: the placement dump (`GGML_SCHED_DEBUG=2 -lv 5`)
+shows **88 nodes on the CPU**, all `GET_ROWS` over host-resident embedding tables (`model.input_embed` and
+`node_1` = the target's, and the draft's own `mtp_tok_embd-40`).  They stay on the CPU because the *table* is
+host-resident, which the width rule cannot move.  Forcing the table to the device (`-ot token_embd=ROCm0`)
+removes them entirely (1229/1229 splits on ROCm0) and the host arm becomes **6/6 stable at the device arm's
+text** (`1182 chars sha=92021e56ee6e`), at the default `-t 8`.
+
+**But a gather cannot produce different bytes from a thread count**, and the evidence says its values are
+right (every host-arm run agrees for the first ~600 generated characters, and round 0's 2048 h-rows are
+byte-identical across runs).  So the CPU nodes are a *trigger*, not a *computation* — and what they add is a
+**split boundary plus a 16 MB host->device copy per ubatch** (`model.input_embed`, `n_embd x n_tokens x 4 B`).
+
+**What that copy actually is** (`GGML_SCHED_FASTPATH_TRACE`, 60 probes): the scheduler's *fast async host-input
+path* (`ggml_backend_sched_copy_input`, upstream D103) is evaluated **before** both of the delivery's guards for
+this input class — `sched_sync_graph_inputs()` (r35, "a split input that is a view of a user graph input is
+written by the host on every ubatch, so the async H2D path can read the next ubatch's value, or a torn/racing
+one") and `host_large` (r235, "above the limit no backend snapshots it").  It has **no size test at all**, and
+
+  * `model.input_embed` **16,777,216 B**, `graph_input=0` — a CPU split's output;
+  * `mtp_h_input` **4,194,304 B**, `graph_input=1` — the draft's ingest input is itself a *split input* (a host
+    tensor copied per split, not just the `set_input` write the campaign assumed);
+  * `inp_pos` / `attn_inp_kq_mask` / `..._idxs` — graph inputs, small enough for the ring;
+
+all take `ggml_backend_cuda_set_tensor_async`, which snapshots through the pinned ring **only at or below
+`GGML_CUDA_ASYNC_INPUT_MAX` = 1 MiB** and otherwise issues a bare `cudaMemcpyAsync` from the caller's LIVE host
+pointer.  So the two biggest host inputs on this arm are exactly the two the snapshot does not cover, and their
+correctness rests on one `ggml_backend_synchronize(split_backend)` after the input pass.  The gather makes that
+synchronize a *producer-side* dependency: the pool writes the 16 MB source, the copy engine reads it later, and
+the only thing that orders them today is that the CPU backend's graph compute happens to be host-synchronous.
+
+### K. WHERE THE FAULT LIES (the model this session reached)
+
+**One sentence.** The MTP draft's catch-up ingest is fed from a **host compute buffer produced by the ggml CPU
+thread pool** (the host-resident token-embedding `GET_ROWS`: `model.input_embed` / `node_1` for the target and
+`mtp_tok_embd-40` for the draft), and that buffer reaches the draft's graph through a **copy path with no
+producer-side ordering and no snapshot above 1 MiB**, so whether the ingest sees the intended rows depends on
+host thread pacing.  The device h-rows path (`LLAMA_MTP_DEV_ROWS` default) has no such buffer, which is why it
+is reproducible.
+
+**The evidence chain, each link measured:**
+
+1. The spread needs a prompt that spans **more than one ubatch** (a 2400-byte prompt is stable 4/4 and identical
+   to the device arm).  Decode-only arms are false negatives.
+2. The spread is **transport-agnostic**: gather (default) 5/6, gather forced (`GGML_SCHED_DEVGATHER=2`) 4/4,
+   staged forced (`GGML_SCHED_STAGE_FILL_KEEPUP=0 GGML_SCHED_DEVGATHER=0 GGML_SCHED_STAGE_MIN_TOKENS=0`) 6/6 --
+   with the transport demonstrably changed (`host read transport ... reads 347` against `6428`) -- and the device
+   arm stays 4/4 stable under forced staging.  See I.
+3. The spread is **not** the CPU/GPU width placement (`GGML_OP_OFFLOAD_MIN_BATCH=1`: 6/6) and the remaining
+   host nodes at that setting are **88 `GET_ROWS`** over host-resident embedding tables (see J).
+4. **Removing those nodes removes the defect**: `-ot token_embd=ROCm0` -> 1229/1229 splits on ROCm0, host arm
+   6/6 stable at the device arm's text, at the default `-t 8` (see J).
+5. Their **values are right** (identical generated prefix in every host-arm run; round 0's 2048 h-rows
+   byte-identical across runs) -- so they are a trigger, not a computation.
+6. What they add is a **CPU split whose 16 MB output is consumed by an H2D copy**, and the measured copy path is
+   `ggml_backend_sched_copy_input`'s *fast async host-input path*, which is evaluated **before**
+   `sched_sync_graph_inputs()` (r35) and before the `host_large` test (r235), has **no size test**, and reaches
+   `ggml_backend_cuda_set_tensor_async`, which snapshots through the pinned ring **only at or below
+   `GGML_CUDA_ASYNC_INPUT_MAX` = 1 MiB**.  Measured (60 probes): `model.input_embed` **16,777,216 B,
+   `graph_input=0`** (a CPU split's output) and `mtp_h_input` **4,194,304 B, `graph_input=1`** (the draft's
+   ingest input is itself a *split input*, not only a `set_input` write) -- both above the limit, so both are a
+   bare live-pointer `cudaMemcpyAsync`.
+7. **The producer is the differentiating factor, and it is the un-serialised part.**  `mtp_h_input` is written by
+   the *same host thread* that issues the copy (program order); `model.input_embed` is written by the **thread
+   pool**.  Nothing in the scheduler contract makes "the CPU split that produces this buffer has finished" a
+   precondition of the copy: ordering today rests only on (a) `ggml_backend_cpu_graph_compute` being
+   host-synchronous and (b) one **destination-side** `if (host_read_pending) ggml_backend_synchronize
+   (split_backend)` after the input pass, which waits for the *copy*, not for the producer -- and on the ring path
+   the copy is not even on that stream.  This is the delivery's own r235 hazard class ("a copy still queued
+   behind earlier work then reads the next ubatch's bytes"), still open on the fast path.
+8. **Why three unrelated knobs "fix" it**: `-t 1` (5/5 at the device text), a whole-region hash instrument
+   (~30 ms/ubatch), and `-ot token_embd=ROCm0` all change how long the host takes to reach that copy and how
+   much is in flight (the last also deletes the 16 MB buffer).  `-t 2` 2 distinct/4, `-t 4` 3/4, `-t 8` 5/6 is a
+   window closing monotonically as the host slows -- a *pacing* signature, not a value-determinism one (see H).
+
+**What is NOT established.**  No tear has been *observed*; the model above is a down-selection, and the one link
+that is inference rather than measurement is (7) -- that the pool-produced buffer is read by the copy before the
+producer is finished (or before an *earlier* copy of it has drained).  The rule that follows: **the next step is
+the guard in L, and if the guard does not fix it, the model is wrong at (7)** -- not at (1)-(6), which are
+measured.
+
+### L. THE FIX CANDIDATE, in detail
+
+**A. The guard (primary, ~5 lines, one condition).**  Extend the delivery's own r235 rule into the fast path so a
+host input above the snapshot limit can never take the unsnapshotted live-pointer copy.  In
+`ggml_backend_sched_copy_input` (`ggml/src/ggml-backend.cpp`), the fast path today is:
+
+```cpp
+    ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        return true;
+    }
+```
+
+and the candidate is one added condition:
+
+```cpp
+            ggml_nbytes(input) <= GGML_BACKEND_ASYNC_SNAPSHOT_MAX &&     // the ring's snapshot limit (1 MiB)
+```
+
+so a larger host input falls through to the branches below it, which are already the delivery's two guards: the
+`GGML_TENSOR_FLAG_INPUT` / `sched_sync_graph_inputs()` branch (`ggml_backend_tensor_copy`, synchronous) and the
+`host_large` branch of the else-arm (also synchronous).  Keep `GGML_SCHED_ASYNC_LARGE_HOST_INPUT=1` as the A/B
+that restores today's behaviour (it exists for the r235 rule; the guard should honour it too, so the arm stays
+bisectable).
+
+**B. Its narrow variant,** if A proves too broad (A also makes `mtp_h_input` synchronous, which costs the draft
+one blocking 4 MB copy per round): condition the guard on the producer instead of the size -- apply it only when
+the input is **not** a graph input (`!(input->flags & GGML_TENSOR_FLAG_INPUT)`), i.e. only for a CPU split's
+output.  A and B differ only in whether `mtp_h_input` keeps its live-pointer copy, and **comparing A against B is
+the experiment that says whether the CPU-split producer or the unsnapshotted copy is the operative part**, because
+the stable `-ot token_embd=ROCm0` arm keeps `mtp_h_input` unsnapshotted (K.7).
+
+**C. If A and B both fail**, the model is wrong at K.7 and the instrument that decides it is a **byte
+comparison, not a hash**: dump `ubatch->embd_state` / the host `model.input_embed` rows with `fwrite` (a
+whole-region FNV hash is ~30 ms/ubatch and stabilises this arm -- see F) for two `-t 8` runs and diff; then read
+`input_cpy` back from the device after `host_read_pending`'s synchronize and diff against the host source.  Same
+bytes => the copy is faithful and the defect is elsewhere in the ingest (re-open C/D); different bytes => torn
+copy, and the guard's *placement* is what to fix next.
+
+**What the fix must NOT do**, in order of importance: move the **device** arm's text (`92021e56ee6e` at `-n 300`,
+and the four-axis acceptance at depth); regress r235's arm (`GGML_SCHED_ASYNC_LARGE_HOST_INPUT=1` must still
+reproduce today's behaviour); cost the common path (the guard fires only above 1 MiB: one copy per ubatch for the
+embedding, one per draft ingest round).  Note that A also removes a *performance* asymmetry nobody has measured:
+today a 16 MB host input per ubatch is copied asynchronously from a live pointer, which is only "fast" because it
+is unsafe.
+
+**Test plan, in the order that fails fastest:**
+
+```bash
+cd ~/llama-scratch && cmake --build build-rocm --target llama-cli -j 24      # ~15 s (ccache)
+~/mtp-arm.sh 6 fixA LLAMA_MTP_DEV_ROWS=0        # expect 6/6 ONE text == 92021e56ee6e  (the host arm)
+~/mtp-arm.sh 6 fixA-dev                         # the device arm unchanged: 6/6 92021e56ee6e
+~/mtp-arm.sh 4 fixA-off LLAMA_MTP_DEV_ROWS=0 GGML_SCHED_ASYNC_LARGE_HOST_INPUT=1   # non-vacuity: spreads again
+LLAMA_CLI=~/llama-scratch/build-rocm/bin/llama-cli ./scripts/gate-moe-residency-repro.sh                       # PASS
+LLAMA_CLI=~/llama-scratch/build-rocm/bin/llama-cli LLAMA_MTP_DEV_ROWS=0 ./scripts/gate-moe-residency-repro.sh  # PASS = the point
+./scripts/gate-mtp-dev-rows.sh; ./scripts/gate-spec-purity.sh; ./scripts/gate-prefill-logits.sh; ./scripts/check-gpu-faults.sh
+./scripts/gate-evidence.sh record --tree <new tree> --gate moe-residency-repro --verdict PASS --note "..."
+```
+
+**Then, and only then**, a delivery cut.  The change is in the scheduler, so it is an *amendment to the block that
+owns `ggml/src/ggml-backend.cpp`* -- a maintainer decision (AGENTS: never cut, renumber or promote without
+asking).  It owes `patches/README.md`'s block note, an `INVARIANTS` entry for the fault model, the `TODO` #318
+thread (the Windows/HIP user whose -1.3...-1.6 % is why the host path exists at all), and
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` if the guard gets its own switch.
+
+### Next instruments, in order -- SUPERSEDED by K/L (the guard is the next step; this list is the fallback)
+
+1. **The draft's upload (the surviving carrier).** With the device rows enabled (C), read the draft graph's
+   `mtp_h_input` back from the device after the ingest compute and compare it with `ubatch->embd_state` per
+   round. A mismatch names the carrier; then check `ggml_cuda_async_input_wait`'s ordering for the ingest graph
+   (`ggml_backend_cuda_graph_compute`), the ring's `done_ev`/`flush_ev` pair and the >1 MiB bounce branch in
+   `ggml_backend_cuda_buffer_set_tensor` (the prompt ingest is 16 MB, so it never takes the ring).
+2. **The readback defect (C) on its own**, because it is real and must be fixed too: print per round
+   `t_h_nextn->data`, its buffer base/size, `GGML_TENSOR_FLAG_OUTPUT`, `cur_copy` and the node count, and
+   compare the tensor's data pointer with the region the graph actually writes (a debug fill on the norm
+   output identifies the producer). Round 0 is always right, which points at the graph RE-ALLOCATION path
+   (`ggml_backend_sched_alloc_graph` / `ggml_gallocr_alloc_graph`), not at the copy.
+3. Only then a fix. **Do not flip a default and do not ship a host-path change until
+   `scripts/gate-moe-residency-repro.sh` passes with `LLAMA_MTP_DEV_ROWS=0`** — and remember that C means a
+   `BOTH_ROWS` arm is not that arm.
+
+Probe env vars used here and **not shipped** (all reverted; the r473 tree in `~/llama-scratch` is clean):
+`LLAMA_MTP_TRACE`, `LLAMA_MTP_DUMP`, `LLAMA_MTP_RB_TRACE`, `LLAMA_MTP_BOTH_ROWS`, `LLAMA_MTP_INPUT_SYNC`,
+`LLAMA_RB_SYNC_LAST`.
 
 Do not change the r473 default until the host path passes `scripts/gate-moe-residency-repro.sh` with
 `LLAMA_MTP_DEV_ROWS=0`.

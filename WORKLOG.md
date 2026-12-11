@@ -16,6 +16,113 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.018 -- the MTP host-ingest campaign gets a second carrier: the readback is wrong for every prompt ubatch after the first, and the arm still spreads when the rows are right; the r473 "zero mismatches" instrument measured the wrong configuration
+
+**Not a release; no code shipped.**  Measured on the **r473** tree `857a9298` (`~/llama-scratch` at
+`903a62b6a`); r474 has since shipped tree `bf528172` (blocks `0008`+`0012`), so every arm here must be
+re-baselined on that tree before a repair is cut -- the fault model is transport/placement shaped and touches
+neither of those blocks, but a re-measure is the rule, not a guess.  The r473 default (device h-rows ingest) is
+unchanged and re-verified:
+`scripts/gate-moe-residency-repro.sh --quick` **PASSes** on it (4/4 `92021e56ee6e`, controls agree, census
+`evictions=9048`, acceptance `0.67340`) and **FAILs** with `LLAMA_MTP_DEV_ROWS=0` (4 distinct in 4). Host arm,
+r473 tree `857a9298`, `~/llama-scratch`: 5 distinct in 6, and 6 distinct in 6 in each of the five further arms
+below; device arm 6/6 one text.
+
+**New partitions** (each with its arm; all recorded in `wip/mtp-host-ingest/README.md`):
+
+1. **The trigger is a prompt that spans more than one ubatch.** A 2400-byte prompt (one prompt ubatch) is
+   stable 4/4 **and byte-identical to the device arm** (`918 chars sha=8306371aabd9`) — every decode-only arm
+   is a false negative, which is what a session hunting this class must check first.
+2. **In the pure-host configuration the target h-rows host readback is WRONG for prompt ubatches after the
+   first.** The ingest's own source rows vs the rows the device path reads, same round and same
+   `pos`/`id`: round 0 **2048/2048**, round 1 **1/1160** (only the pending row, which is a host upload in both
+   arms), round 2 **0/2044**, decode rounds **0/4**. The values are h-like but match no prompt position
+   anywhere (nearest neighbour over all 5252 device prompt rows: 42-129), they differ run to run, and the copy
+   is faithful and settled (destination hash identical before/after a `llama_synchronize`; a second
+   independent copy of the same tensor is byte-identical, 386 readbacks).
+3. **The r473 record's "zero mismatches" is retracted as evidence about the shipped arm.** Enabling the
+   target's device nextn buffer is itself what makes the host readback correct: with device rows plus a forced
+   host readback, host == device for **100 %** of the non-pending rows (5641 rows). That instrument measured
+   the device configuration, not `LLAMA_MTP_DEV_ROWS=0`.
+4. **The row values are not the only carrier.** With the device rows enabled (readback right, per 3) and the
+   ingest still on host rows, the arm **still spreads: 5 distinct in 6** (2 of 6 read the reference text). So a
+   second nondeterminism lives downstream, in the draft's host `mtp_h_input` graph input against the device
+   path's 4-index `h_rows` + `get_rows`.
+5. **The ordering hypothesis is not sufficient.** Both of these still spread 6/6: a `llama_synchronize` of
+   **both** draft schedulers immediately before every `set_inputs` on the MTP context, and completing the
+   readback of the **last** ubatch of a decode call (`readback_sync` today precedes `if (!mctx->next()) break;`
+   and so never runs for a single-ubatch decode). Cheap no-rebuild arms that also do not fix it:
+   `LLAMA_DRAFT_SCHED2=0`, `GGML_SCHED_SYNC_GRAPH_INPUTS=0`, `LLAMA_OUTPUT_PINNED=0`,
+   `GGML_CUDA_ASYNC_INPUT_LAZY_DONE=0`.
+6. **Not the heatmap** (the one pinned input that could move, so it was checked): `MOE_EXPERT_HEATMAP=load`
+   freezes it in the code (`g_heat_write_ok = false`) and in fact (sha256 of the sidecar identical before/after
+   a batch), round 0's 2048 rows are byte-identical across runs and arms, and the **device arm's residency
+   census is digit-identical twice** (`h=0.9211 (213267/231528 reaches), fills=16752 evictions=9048`). The host
+   arm's census does differ, but as an output: a different draft changes the verify width, hence the access
+   stream, and residency is a closed loop with it (`heat_rank_vec()` reads the live `heat_dec` tally). Note for
+   re-runners: the default `MOE_EXPERT_HEATMAP=1` writes the prior at exit, so an arm that forgets `=load`
+   changes the next run's input (and overwrites the curated sidecar) — a "spread" measured that way is learning,
+   not a defect.
+7. **NOT the CPU/GPU width placement, and NOT host compute.** Forcing every host-resident op onto the GPU
+   (`GGML_OP_OFFLOAD_MIN_BATCH=1`, the rule that keeps an op whose `src0` is in a host buffer on the host below
+   32 rows; `GGML_MOE_HOST_OFFLOAD=1` only rescues routed `MUL_MAT_ID`) leaves the host arm spread **6/6** — and
+   with that rule in force there is no host-placed op to blame, so a host-*compute* explanation is not
+   available. `-t` turns out to be a RATE knob: `-t 8` 5 distinct/6, `-t 4` 3/4, `-t 2` 2/4 (3 of 4 read the
+   reference), `-t 1` **1/5 with all five reading the device arm's own text** (`92021e56ee6e`). A window that
+   closes as the host slows is the same timing signature as item 8, so `-t 1` is a hider, not a fix, and it is
+   not a partition that clears anything. It does localise: `-t` does not size the delivery's own host pools
+   (`pf_read_pool` uses `g_pf_readers`), so the suspects are the host-PACED handshakes — the
+   `ggml_cuda_async_input_*` per-thread origin/`done_ev`/`flush_ev` chain, the `ggml_threadpool_pause` after the
+   async compute when `n_splits > 1` (26 splits on the target's decode graph, 2 on the draft's), and the target
+   readback D2H that `readback_sync` never completes for a single-ubatch decode. It also **revises item 2**:
+   the in-run comparison showed the readback delivers exactly what the graph computed, so "the host readback is
+   wrong" is a claim about the VALUES, not about a broken copy, and the same row dump at `-t 1` is the owed
+   discriminator.
+8. **The H2D host-expert delivery is the GATHER, and no transport is the carrier.** The `-lv 4` census says
+   `no H2D staging region is carved on this run, so every host table gathers` and that the in-place cold read is
+   disabled (pageable/pool-backed master), so the active mechanism is the gather through the pinned pool.
+   Forcing the other side changes the transport for real (`host read transport ... reads 347` against `6428`)
+   and leaves the spread untouched: 6/6 with staging forced, 4/4 with the gather forced
+   (`GGML_SCHED_DEVGATHER=2`), while the *device* arm stays 4/4 stable under forced staging. `GGML_SCHED_STAGE_FILL_GBPS`
+   is a FLOOR (fill < floor declines), and `GGML_SCHED_STAGE_FILL_KEEPUP=0` is what forces the carve.
+9. **The trigger is the host-resident TOKEN EMBEDDING.** `GGML_OP_OFFLOAD_MIN_BATCH=1` still leaves 88 CPU
+   nodes (`GGML_SCHED_DEBUG=2 -lv 5`), all `GET_ROWS` over host-resident embedding tables — the target's
+   `model.input_embed`/`node_1` and the draft's `mtp_tok_embd-40` — because the TABLE is host-resident, which the
+   width rule cannot move. `-ot token_embd=ROCm0` removes them (1229/1229 splits on ROCm0) and the host arm is
+   then **6/6 stable at the device arm's text at the default `-t 8`**. A gather cannot differ by thread count and
+   its values are demonstrably right (identical text prefix, identical round-0 rows), so this is a *trigger*, not
+   a computation: it adds a split boundary and a 16 MB host->device copy per ubatch. `GGML_SCHED_FASTPATH_TRACE`
+   shows what that copy is — the scheduler's fast async host-input path is taken BEFORE `sched_sync_graph_inputs()`
+   (r35) and the `host_large` guard (r235), has no size test, and `model.input_embed` (16 MB, a CPU-split output)
+   and `mtp_h_input` (4 MB, `graph_input=1` — the draft's ingest input is itself a *split input*) both exceed
+   `GGML_CUDA_ASYNC_INPUT_MAX` (1 MiB), so they take a bare live-pointer `cudaMemcpyAsync` that the snapshot does
+   not cover. That is the class to instrument next; the pool writing the 16 MB source and the copy engine reading
+   it later are ordered today only by the CPU backend's host-synchronous compute.
+10. **The fault model and the fix candidate are written down** (`wip/mtp-host-ingest/README.md` K and L), because
+   this session ends before the guard could be built.  K: the ingest is fed from a **host compute buffer produced
+   by the ggml CPU thread pool** (the host-resident token-embedding `GET_ROWS`), which reaches the draft through a
+   copy path with **no producer-side ordering and no snapshot above 1 MiB**, so the rows depend on host thread
+   pacing; the device h-rows path has no such buffer.  The one link that is inference rather than measurement is
+   that the pool-produced buffer is read by the copy before the producer is finished (or before an earlier copy of
+   it drained) — everything else in the chain is measured.  L: the guard is ONE condition added to
+   `ggml_backend_sched_copy_input`'s fast async host-input path (`ggml_nbytes(input) <=
+   GGML_BACKEND_ASYNC_SNAPSHOT_MAX`), so a >1 MiB host input falls through to the delivery's existing
+   `sched_sync_graph_inputs()`/`host_large` synchronous branches; its narrow variant conditions on "not a graph
+   input" instead of on the size, and A-vs-B is the experiment that decides whether the CPU-split *producer* or the
+   *unsnapshotted copy* is operative (the stable `-ot` arm keeps `mtp_h_input` unsnapshotted).  If neither fixes
+   it, the model is wrong at K.7 and the next instrument is a `fwrite` byte comparison, never a hash (F).
+11. **Heisenbug, recorded so it is not re-learned:** a whole-region hash per ubatch (~30 ms of host work) makes
+   the host arm stable and identical to the device arm; a per-row `fflush` trace does not. "It got stable" is
+   never evidence, and an instrument is only valid if the arm it measures still spreads.
+
+**Record.** `wip/mtp-host-ingest/README.md` (campaign, OPEN) carries the arms, the dumps' conclusions, the two
+next instruments and the probe env vars that were used and reverted (`LLAMA_MTP_TRACE`, `LLAMA_MTP_DUMP`,
+`LLAMA_MTP_RB_TRACE`, `LLAMA_MTP_BOTH_ROWS`, `LLAMA_MTP_INPUT_SYNC`, `LLAMA_RB_SYNC_LAST` — the r473 tree in
+`~/llama-scratch` is clean, `git status` empty). `INVARIANTS.md` r471 item 4 is corrected where it recorded the
+invalid "device readback but host feed did not fix it" partition. No default, block, tag, issue or `TODO.md`
+item changes; a host-path repair is the maintainer's call and stays unstarted until the oracle passes with
+`LLAMA_MTP_DEV_ROWS=0`. Docs-only, so no gate is owed beyond the oracle run above.
+
 ## 261210.017 (r474) -- issue #471: the expert cache served a remap to a table whose TYPE the routed MMVQ kernel does not cover, so a mixed-precision expert set read garbage; a type-pinned table is IDENTITY or UNCACHED (blocks `0008` + `0012`)
 
 **The report** (`@geekyjackson`, RX 7900 XTX / gfx1100, image `rocm-10.2-v19-8e821c729-r472`): Gemma-4 26B-A4B
