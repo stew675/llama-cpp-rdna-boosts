@@ -864,10 +864,13 @@ paths" -- the ORDER differences alone falsify that.  And the fold had no logit o
 was catalogued as a diagnostic switch (`DIAGNOSTIC.md`), never as an A/B with a comparison, which is how a fold that
 changes the selected experts shipped without any gate seeing it.
 
-**What it owes.**  Either (a) make the fused router's score computation and argsort order match the chain's exactly
-(the chain's tie-break is `argsort` over the same values; the fused kernel's `delayed_softmax` path and its warp
-`softmax_warp_inplace` are where the ULP differences enter), after which the 0.001 limit is satisfiable and this arm
-goes green; or (b) re-scope the claim -- document the fold as a near-tie-changing transformation, gate it on this
+**What it owes.**  Either (a) make the fused router's score computation and argsort order match the chain's exactly,
+after which the 0.001 limit is satisfiable and this arm goes green.  The three places the ULP differences can enter,
+in order of suspicion: **the GROUP score** (`SUM_ROWS` over the top-2 of each group in the chain vs the fused kernel's
+warp reduction -- a group choice flipping changes the whole candidate set, which is the only explanation for a *set*
+difference bigger than one boundary tie), the `delayed_softmax` path (top-k on logits then softmax over the selected,
+vs the chain's softmax-then-top-k: identical in exact arithmetic because softmax is monotone, different at a tie within
+one ULP), and `softmax_warp_inplace`'s warp reduction vs the chain's `block_reduce`; or (b) re-scope the claim -- document the fold as a near-tie-changing transformation, gate it on this
 comparison, and decide at the delivery level whether a router that picks a different expert for 16 % of calls is
 acceptable (the honest answer is that it should not be for a numerics-focused delivery).
 
