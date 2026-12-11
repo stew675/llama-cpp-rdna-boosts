@@ -16,6 +16,74 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.004 (r479) -- PR #473 promoted into block `0002`: the SINGLE-chunk half of the WDDM all-reduce stall, shipped as a heuristic with a kill switch and a census, and proved neutral with the preprocessor instead of a gate
+
+**What the submission is.**  Contributor PR #473 (`@zhq445078388`, the same submitter as r466's #465), a `wip/`
+artifact: under `_WIN32`, the chunked all-reduce's queueing site stops being multi-chunk-only and also queues every
+rank at a prefill-sized shape (`ne > 65536`), at a shape transition, and at the first 256 AR calls of each small
+shape.  Their report: with r466's fix in place a 64-layer dense 2-device `-sm tensor` run on Windows STILL stalled on
+the very first short prompt, because r466 deliberately left the single-chunk AR queueing nothing; one mid-graph
+synchronous op on rank 0 (a cold `hipMalloc`, a hipBLASLt/Tensile workspace grow) submitted rank 0's AR kernels
+while rank 1's single-chunk launches were still buffered, and rank 0 spun to the hard cap -- `call 134` with MTP,
+`call 262` without, 30.36 s at `GGML_CUDA_AR_SPIN_HARD_MS=3000` and ~200 s at the 20000 ms default.  Promoting it
+completes the fix we already ship: r466's condition is a strict subset of the new one, so the multi-chunk case
+cannot regress.
+
+**Assessment: every checkable claim was accurate.**  It applies **zero-offset at the r477 tip**, not only at the
+r474 base it names (`allreduce-hip.cu` has not moved since r473); `1 file, 2 hunks, +49/-8` is exact; 100 % of the
+change is inside `#ifdef _WIN32`; and the `ne` arithmetic in the README checks out against the model it names --
+`Qwen3.8-27B` is arch `qwen35`, `embedding_length 5120`, `block_count 65`, so 1 token is 5120, 13 is 66560, 17 is
+87040, and a 1 GiB `GGML_CUDA_AR_COPY_THRESHOLD` puts `max_chunk_elems` at 536 870 912, i.e. single-chunk exactly as
+claimed.  Its mechanism story is the delivery's own documented fact (`INVARIANTS.md` r466 items 1-3).
+
+**Four findings, and what was done with each.**  (1) "Deadlock elimination" is really "the reported cold-start
+windows are closed": the invariant a spin barrier needs is *every rank submitted before the host can block*, and the
+patch establishes it at shape boundaries, not at the blocking site -- so a mid-graph block in flush-free steady state
+is still uncovered.  Recorded as the invariant rather than a TODO item (`INVARIANTS.md` r479 item 2), and the block
+note says it.  (2) The `65536`/`256`/`16` constants are model-tuned for `n_embd = 5120`.  (3) More than 16 distinct
+small shapes reverts to flushing *every* call for the shapes the table cannot track -- the safe direction, silently
+costing the same ~36 % flushing everything costs.  (4) There was no diagnostic and no A/B arm on the only platform
+that compiles it.  **This repo's additions close (4) and make (2) and (3) observable**: `GGML_CUDA_AR_WIN32_FLUSH=0`
+restores the r466 rule exactly (the kill switch and the A/B arm), and `-lv 4` names the policy once at init plus
+`Windows WDDM queueing: policy=heuristic, N flush(es) over M AR call(s), K small shape(s) tracked` at teardown --
+the non-vacuity check, because two arms that both silently stopped flushing read the same text.  Both additions are
+inside the same `#ifdef _WIN32`, and both are syntax-checked (below) because they cannot be built here either.
+
+**The release tag: `v19-8e821c729-r479`** -- r478 (the `.tip` derivation) rides with it, as its entry said it would.
+
+**Verification, and what a Linux box can honestly claim about an `#ifdef`-only change.**  Nothing here compiles the
+change, so the instrument is the preprocessor, not a gate:
+
+* the TU's **preprocessed token stream is identical** before and after, in **both** the host pass and the device
+  pass (`clang -E`, and `+ -Xclang -fcuda-is-device`): masking the file name and the integer in
+  `ggml_abort(...)`/`ggml_cuda_error(...)` makes the two outputs **byte equal**.  The only thing that reaches the
+  compiler differently is `__LINE__` -- the line number this TU's 102 assert sites print;
+* the object confirms it: every `.text` difference between the two builds is a `movl $0xNNN, %ecx/%esi` immediate;
+* `clang -D_WIN32 -U__linux__ -fsyntax-only` on the patched TU: **0 errors, 0 diagnostics from this file** -- the
+  only compile check available for the Windows branch without an MSVC/Windows-HIP host.
+
+Gates, all PASS and recorded against tree `2c87a4d0b` (`gate-evidence.sh show --tree 2c87a4d0b`): `validate-set`
+(fresh-tarball strict apply, per-artifact sha256, file-set reconciliation 0 unexplained, closure 10/32 ratchet,
+credit, the Windows lints, both optional artifacts re-applied), the whole set's `all` build at the tip,
+`check-gen-docs`, `check-shlib-symbols` (16/16 libraries), `gate-optional-build` (gate 47, cumulative optional tree
+`7f96db962f72`, matching `release.json.optional_tree`), `gate-prefill-logits` (mean KLD **0.000000**, same-top-p
+**100.000 %** -- exactly what a compiled-out change must read, and **not** evidence about the change),
+`check-gpu-faults`, and `build-containers.sh --check-module` (11 arches, the module covers the image's list).  The
+coherence arms are byte-identical across the two trees: 4B Q8_0 `-sm tensor` 2-device and 3-device
+`254 chars sha=057ea27b1009`, 27B Q4_K_M 2-device `-sm tensor` `154 chars sha=6c847ce06d5e`, the `-lv 4` census
+confirming those arms reach block `0002`'s pipeline and the copy-engine form.  The Windows behavioural arms are the
+contributor's and are recorded as theirs -- this box has no Windows host, which is the r466 item-5 evidence model
+repeated deliberately, not a gap discovered late.
+
+**Records.**  The campaign moved WHOLE out of `wip/` to
+`archive/work/win32-wddm-ar-single-chunk-flush-r474/` (README + a new `RESOLUTION.md`); block `0002`'s commit
+carries the change and its message states the heuristic's window; `patches/README.md` block `0002` gains the r479
+note; `INVARIANTS.md` r479 has the four facts (the half r466 left, the invariant vs the heuristic, the model-tuned
+constants and the table cliff, and the rule that a `#ifdef`-only change is proved neutral with the preprocessor
+because no Linux gate can see it); `DIAGNOSTIC.md` §6 gains `GGML_CUDA_AR_WIN32_FLUSH`; `CONTRIBUTORS.md` gains the
+row (co-author); `wip/CAMPAIGNS.md` records the promotion.  PR #473 is merged as its own commit (`9c930bcd`, author
+`yikuaier`) and answered on the PR.
+
 ## 261211.003 (r478) -- the `.tip` trap is closed by DERIVING the field: `make-release.sh` applies the series at `.base` in the fork checkout and writes `.tip`/`.tree` from the result, so a working-chain tip can no longer be recorded
 
 **No new tag: no patch block changed** (the maintainer's instruction).  This rides with the next release.

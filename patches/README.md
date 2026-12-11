@@ -821,6 +821,38 @@ chunked path issues one non-blocking `hipStreamQuery` per rank at the end of a m
 WDDM submit launches a rank could otherwise still hold on the host while its peer spins at the barrier.  A
 single-chunk AR keeps the code it had, and nothing here compiles into a Linux or CUDA build.  261209.009 amendment.
 
+**r479 (contributor PR #473, @zhq445078388): the single-chunk half, and it is a HEURISTIC.**  A rank's launches are
+only submitted when its command buffer fills or is queried, so one mid-graph synchronous op on one rank (a cold
+`hipMalloc`, a hipBLASLt/Tensile workspace grow) submitted THAT rank's AR kernels while its peer's single-chunk
+launches were still buffered: the submitted rank spun to `GGML_CUDA_AR_SPIN_HARD_MS`, 10 x the cap per fault (30.36 s
+at 3000 ms, ~200 s at the 20000 ms default on a 64-layer dense 2-device WDDM run).  The `_WIN32` queueing site now
+also queues every rank at a **prefill-sized** shape (`ne > 65536`), at a **shape transition**, and at the **first
+256 AR calls of each small shape** — so steady-state decode and `<=` 6-token MTP verify batches stay flush-free (a
+per-AR flush is ~95 us per query on WDDM and measured ~36 % of steady-state decode).  The r466 condition is a strict
+subset, so the multi-chunk case cannot regress.
+
+**It closes the cold-start and shape-transition windows, not the class.**  The invariant a spin barrier needs is
+*every rank submitted before the host can block*; this change establishes it at the shape boundaries above, so a
+mid-graph block on one rank in flush-free steady state is still uncovered.  The mechanism-level answer is to flush at
+the blocking site (the compute pool's allocation path, the synchronous copies) — a follow-up, tracked as an invariant
+rather than a TODO item (`INVARIANTS.md` r479 item 2).  The `65536`/`256`/`16` constants are sized for
+`n_embd = 5120`; a run with more than 16 distinct small shapes reverts to flushing every call for the shapes it
+cannot track (the safe direction, at the ~36 % that flushing everything costs).
+
+**Two additions of this repo's**, both inside the same `#ifdef _WIN32` regions: `GGML_CUDA_AR_WIN32_FLUSH=0` restores
+the r466 rule exactly (the A/B arm, and the only way to grade the policy on the platform that compiles it), and the
+`-lv 4` flush census names the policy once at init plus `N flush(es) over M AR call(s), K small shape(s) tracked` at
+teardown — the non-vacuity check, because two arms that both silently stopped flushing read the same text.
+
+**Verification is neutrality plus a compile of the Windows branch, and that is all this box can do.**  Nothing here
+compiles the change: the TU's preprocessed token stream is **identical** before and after in both the host and the
+device pass (only the `__LINE__` numbers the asserts print move), the object's `.text` differs solely in those
+line-number immediates, `clang -D_WIN32 -U__linux__ -fsyntax-only` reads 0 errors and 0 diagnostics from this file,
+and the whole set builds at the tip.  The contributor's Windows arms (76.9x on the reported stall, 0 AR warnings,
+bit-identical greedy `sha256` against a copy-engine reference, neutrality on 1 GPU / `-sm layer` / `-np 2`) are theirs;
+no Windows host exists in this repo's validation set.  `DIAGNOSTIC.md` §6; `INVARIANTS.md` r479; `WORKLOG.md`
+261211.004; the campaign moved whole to `archive/work/win32-wddm-ar-single-chunk-flush-r474/`.
+
 ### `0003` — F2 · the quantize / dispatch API
 *+5684 / −665 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
 

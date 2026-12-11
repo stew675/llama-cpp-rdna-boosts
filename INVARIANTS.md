@@ -4480,3 +4480,48 @@ matrix, the refuted probes); `archive/work/mtp-host-ingest/0001-mtp-ingest-sync.
 Record: `WORKLOG.md` 261211.001/261211.002; `archive/work/mtp-dev-rows-sync-overhead/README.md` (the four changes,
 the code fact behind each, the corrections to the submission's account, the arms) and its
 `0001-mtp-dev-rows-sync-overhead.patch`; `patches/README.md` block `0013` r477.
+
+## r479 (2026-12-11, contributor PR #473) -- the single-chunk half of the WDDM all-reduce stall, and the rule that a `#ifdef`-only change is PROVED neutral with the preprocessor rather than with a gate
+
+1. **The r466 fix had a half, and the half is the interesting case.**  r466 queues every rank at the end of a
+   *multi-chunk* AR.  A *single-chunk* AR — which is every decode and every `draft-mtp` verify on 2 devices at the
+   default `GGML_CUDA_AR_COPY_THRESHOLD`, and every shape at a raised one — queues nothing, so one mid-graph
+   synchronous op on one rank (a cold `hipMalloc`, a hipBLASLt/Tensile workspace grow) submits THAT rank's AR
+   kernels while its peer's launches are still in the host's WDDM queue, and the submitted rank spins to
+   `GGML_CUDA_AR_SPIN_HARD_MS` (10 x the cap per fault: 30.36 s at 3000 ms, ~200 s at the 20000 ms default on a
+   64-layer dense 2-device `-sm tensor` run on the contributor's box; `call 134` with MTP, `call 262` without).
+   Two facts follow, and both are load-bearing: the stall is **bounded by the cap and healed by the poison/butterfly
+   retry**, not a permanent hang (what makes it a defect is the duration and, on Windows, a possible TDR), and it
+   needs a host block *and* an unsubmitted peer, so a run with no mid-graph block cannot produce it whatever the
+   queueing policy.
+2. **The fix ships as a HEURISTIC, and the record must name the window it closes.**  Under `_WIN32` the chunked path
+   now also queues every rank at a prefill-sized shape (`ne > 65536`), at a shape transition, and at the first 256
+   AR calls of each small shape — chosen because a per-AR `hipStreamQuery` costs ~95 us on WDDM and measured ~36 %
+   of steady-state decode.  The invariant a spin barrier actually needs is **every rank submitted before the host
+   can block** (r466 item 2); this establishes it at the shape boundaries above, so the reported cold-start class is
+   closed and a mid-graph block on one rank in flush-free steady state is **not**.  The mechanism-level answer is to
+   flush *at the blocking site* — the compute pool's allocation path and the synchronous copies — and that is a
+   follow-up, recorded here rather than filed as an item.  `GGML_CUDA_AR_WIN32_FLUSH=0` restores the r466 rule
+   exactly and is the A/B arm; the `-lv 4` flush census is the non-vacuity check, because two arms that both
+   silently stopped flushing read the same text.
+3. **The constants are model-tuned, and the table has a cliff.**  `65536` is 13 tokens at `n_embd = 5120`
+   (verified: `Qwen3.8-27B` is arch `qwen35`, `embedding_length 5120`, `block_count 65`; 1 token = 5120, 13 = 66560,
+   17 = 87040, and a 1-GiB `GGML_CUDA_AR_COPY_THRESHOLD` puts `max_chunk_elems` at 536 870 912, so those are
+   single-chunk exactly as the submission says).  On a smaller-`n_embd` model a 13-token prompt is "small" and gets
+   only the transition flush; more than **16** distinct small shapes (a small-`n_embd` server with varying
+   prompt-chunk lengths) reverts to flushing every call for the shapes it cannot track.  That is the safe direction,
+   it is visible in the census, and its cost is the same ~36 % that flushing everything pays — so the shipped
+   default cannot be slower than the r466 rule by more than that, and cannot be less safe.
+4. **A change wholly inside `#ifdef _WIN32` is neutral on Linux BY CONSTRUCTION, and the instrument is the
+   preprocessor, not a gate.**  The proof is one command per pass: preprocess the TU before and after
+   (`clang -E` for the host pass, `+ -Xclang -fcuda-is-device` for the device pass), mask the file name and the
+   integer in `ggml_abort(...)`/`ggml_cuda_error(...)`, and the two outputs are **byte equal** — the only thing that
+   reaches the compiler differently is `__LINE__`, i.e. the line number this TU's asserts print.  The object
+   confirms it (every `.text` difference is a `movl $0xNNN` immediate).  So a Linux gate, `test-backend-ops` arm or
+   text hash **cannot** see this class at all: it is coverage of nothing, and quoting a green one as evidence is the
+   error.  What can be checked here is that the Windows branch parses (`clang -D_WIN32 -U__linux__ -fsyntax-only`,
+   0 diagnostics from the file) and that the whole set builds; the behavioural arms are the contributor's, which is
+   the r466 item-5 evidence model repeated deliberately.
+
+Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-r474/` (README + RESOLUTION);
+`patches/README.md` block `0002`; `DIAGNOSTIC.md` §6; `CONTRIBUTORS.md` (PR #473).

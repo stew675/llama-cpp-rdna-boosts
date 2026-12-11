@@ -16,6 +16,20 @@
 > `utilities/` analyser first (a tool needs no approval), the load-time default only after it reproduces the measured
 > optimum here.  Doc: [`mtp-vocab-oracle/README.md`](mtp-vocab-oracle/README.md); `TODO` #461.
 
+> **PROMOTED (r479, 2026-12-11): contributor PR #473 (`@zhq445078388`) became an amendment to block `0002`** -- the
+> *second half* of the same class: the SINGLE-chunk all-reduce, which r466 left queueing nothing.  The `_WIN32`
+> queueing site now also queues every rank at a prefill-sized (`ne > 65536`) or transitioned shape and at the first
+> 256 AR calls of each small shape, so steady-state decode and `<=` 6-token MTP verify stay flush-free (`~95 us` per
+> per-AR query on WDDM, `~36 %` of steady-state decode).  It is a **heuristic**: the invariant the barrier needs is
+> "every rank submitted before the host can block", which this establishes at shape boundaries only, so a mid-graph
+> block in flush-free steady state is still uncovered (`INVARIANTS.md` r479 item 2).  The delivery added
+> `GGML_CUDA_AR_WIN32_FLUSH=0` (restores the r466 rule exactly) and the `-lv 4` flush census.  Verification here is
+> neutrality **by construction** -- the TU's preprocessed token stream is identical in both passes, so no Linux gate
+> can see the change at all -- plus a `-D_WIN32` syntax check of the branch; the behavioural arms are the
+> contributor's.  The PR's record moved WHOLE to
+> [`../archive/work/win32-wddm-ar-single-chunk-flush-r474/`](../archive/work/win32-wddm-ar-single-chunk-flush-r474/README.md)
+> (with a `RESOLUTION.md`); it is not kept here as a stub.
+
 > **PROMOTED (r466, 2026-12-09): contributor PR #465 (`@zhq445078388`) became amendments to blocks `0000`, `0002`
 > and `0007`** -- the Windows WDDM multi-GPU `-sm tensor` all-reduce deadlock: an optional `ggml_backend_comm_flush`
 > comm proc (one non-blocking `hipStreamQuery` per rank, `_WIN32 && GGML_USE_HIP` only) called at the end of the Meta
