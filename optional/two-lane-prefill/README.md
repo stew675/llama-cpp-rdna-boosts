@@ -1,5 +1,13 @@
 # `two-lane-prefill` — `LLAMA_PREFILL_LANES`: consecutive-ubatch prefill overlap
 
+**the r481 re-cut** (default tree `cd3b1d08`, tip `572be494c`, base `8e821c729`, issue #478 in block `0018`): the
+artifact's own diff is unchanged (it touches neither `common/chat.cpp` nor the model-scan test), so this cut moves the
+producing trees only: `b5ed9036b45e5ae30ec4b0371c2307076f293e87` alone on the new default tree and
+`863af9102a3d5f196d69e9452e29687274d6b573` cumulative with `0101`, both re-derived by `scripts/validate-set.sh` check
+8 on that tree.  The sha256 is unchanged at `f011c931e37ec78680f78210ca632c186997befdede30f2ff64da4bdaa6e7d21` (it
+also survived the r480 re-cut onto default tree `37a29d175`, which the entry below predates).
+`scripts/gate-optional-build.sh` (gate 47) is owed on the new cumulative tree.
+
 **the r470 re-cut** (default tree `55ccee2a5`, tip `cd5c831f4`, base `8e821c729`, PR #466 in block `0012`):
 re-cut onto the new default tree.  The artifact's own diff is unchanged, but it touches `ggml-backend-meta.cpp`, so
 its `index` lines, exported commit id and sha256 move with the tree

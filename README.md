@@ -38,7 +38,7 @@ kill-switches, A/B arms and diagnostics, which you only reach for when something
 
 It ships as **20 default patches** for a clean llama.cpp checkout at the fork point named in
 [`release.json`](release.json) — **`8e821c729`** at the time of writing (upstream master, the 2026-12-06
-re-base; release `v19-8e821c729-r473`).  `release.json` is authoritative; the number here is a convenience.
+re-base; release `v19-8e821c729-r481`).  `release.json` is authoritative; the number here is a convenience.
 
 > **r400 is the break release.** Two things changed at once and no earlier number describes them: the block set was
 > **restructured into layers** at r383 (a block now names the highest feature it carries and may hand hunks from one
@@ -270,7 +270,7 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 
 > **Or skip steps 1-3.**  The release's prebuilt ROCm **10.2** image already carries the applied
 > tree (`ghcr.io/stew675/llama-cpp-rdna-boosts`: `full-rocm-<ver>` / `rocm-<ver>` / `latest`, plus the immutable
-> `-<fork-point>` and `-<release>` tags, e.g. `full-rocm-10.2-v19-8e821c729-r473`).  Tags, provenance labels,
+> `-<fork-point>` and `-<release>` tags, e.g. `full-rocm-10.2-v19-8e821c729-r481`).  Tags, provenance labels,
 > the RDNA2/`gfx1150` caveats and the off-host build: [`CONTAINERS.md`](CONTAINERS.md).
 >
 > **KV-cache quantisation:** a **source build** compiles native flash-attention K/V pairs for `f16`, `bf16`,

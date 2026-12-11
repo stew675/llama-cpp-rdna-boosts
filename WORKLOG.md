@@ -80,14 +80,27 @@ prefetch rule it violates) and the maintainer's call on whether it is an item.  
 
 **Release: `v19-8e821c729-r481`**, tree `cd3b1d0838a2adc3b53e2775818fd7f848afdd0e`, derived tip `572be494c`.  The
 optional artifacts were re-derived on the new default tree and re-recorded: `0100` alone `b5ed9036b`, `0101` alone
-`70646c55c`, cumulative `863af9102`.  Gates: `validate-set.sh` green (0 unexplained rung rows -- 0 loss, 0 gone, 0
-shrunk, 5 new files; 1216 rows from another transition not applied; credit register 112 rows / 0 debt; both optional
-artifacts strict on the new tree and matching the recorded trees), `check-shlib-symbols.sh` green on all 16 libraries,
-`check-gpu-faults.sh` clean, and the whole-set `all` build at the tip.  `check-gen-docs.sh` and `check-offline-tests.sh`
-are not owed (no option, no `common/arg.cpp` line and no upstream policy replaced), and neither is the prefill-logit
-gate (no prefill kernel moved; the scan is a load-time path and is opt-in).  The corpus arms did not need re-running
-either, by construction: no rule, cap or pattern changed, and no local template set has a tool-use slot for the new
-per-template path to behave differently on.
+`70646c55c`, cumulative `863af9102`.  Gates, all PASS: `validate-set.sh` (strict apply from a fresh tarball, 0
+unexplained rung rows -- 0 loss, 0 gone, 0 shrunk, 5 new; 1216 rows from another transition not applied; credit
+register 112 rows / 0 debt; both optional artifacts strict on the new tree and matching their recorded trees),
+`check-shlib-symbols.sh` (16/16), `check-gpu-faults.sh` clean, the whole-set `all` build at the tip, `gate-model-scan.sh`
+(gate 64) 19/19 with arm H negative-tested against the pre-fix build, and `gate-optional-build.sh` (gate 47) on the new
+cumulative optional tree `863af9102` -- 2 artifacts, `all` target, and `check-shlib-symbols.sh` 16/16 on that build as
+well.  `check-gen-docs.sh` and `check-offline-tests.sh` are not owed (no option, no `common/arg.cpp` line and no upstream
+policy replaced), and neither is the prefill-logit gate (no prefill kernel moved; the scan is a load-time path and is
+opt-in).  The corpus arms did not need re-running either, by construction: no rule, cap or pattern changed, and no local
+template set has a tool-use slot for the new per-template path to behave differently on.
+
+**Release actions.**  Delivery repo `main` at `9b5e7b32` (`ea76953d` records this entry), tag `v19-8e821c729-r481`
+annotated and pushed, the GitHub release published with its four assets (`patches.tar.gz`, `rdna-boosts-all.patch`,
+`release.json`, `SHA256SUMS`) and both CI runs green on the tag (`Validate delivery set`, `Release patch set`).  The
+personal fork's `rdna-boosts` branch was re-cut by `scripts/fork-refresh.sh` and force-pushed to `572be494c`, verified
+back through the API (`.commit.sha` `572be494c2beec084df853a7182a7efc1a4ce278`, tree
+`cd3b1d0838a2adc3b53e2775818fd7f848afdd0e`).  **The container images are NOT verified for this release**: when the
+session ended the off-host watcher on `radiance` was still on r480's build (started 14:30Z, the r481 tag was pushed at
+14:47Z, and the watcher builds the newest tag on its next free poll), so `build-containers.sh --verify-only` has not been
+run against `v19-8e821c729-r481`.  That check is owed before this release is announced anywhere, and it is the only
+release step still outstanding.
 
 ## 261211.005 (r480) -- PR #477 folded into block `0006`: the routed-expert k-quant GEMMs, shipped as the bit-identical Q4_K / Q5_K kernel with Q6_K declined, the single-device restriction lifted, and the opt-in f16 variant
 

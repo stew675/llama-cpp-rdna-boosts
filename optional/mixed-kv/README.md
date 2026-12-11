@@ -1,5 +1,13 @@
 # `mixed-kv` — optional block `0101`: a q8_0 K cache with a smaller V cache, read natively
 
+**the r481 re-cut** (default tree `cd3b1d08`, tip `572be494c`, base `8e821c729`, issue #478 in block `0018`): the
+artifact's own diff is unchanged (it touches neither `common/chat.cpp` nor the model-scan test), so this cut moves the
+producing trees only: `70646c55c018e80894e59282168845db6ddd30b6` alone on the new default tree and
+`863af9102a3d5f196d69e9452e29687274d6b573` cumulative with `0100`, both re-derived by `scripts/validate-set.sh` check
+8 on that tree.  The sha256 is unchanged at `82e27c1aaf4825af556fb4bf4a66c4bfa89739901ced071e8d6cb506bd1a0d66` (it
+also survived the r480 re-cut onto default tree `37a29d175`, which the entry below predates).
+`scripts/gate-optional-build.sh` (gate 47) is owed on the new cumulative tree.
+
 **the r470 re-cut** (default tree `55ccee2a5`, tip `cd5c831f4`, base `8e821c729`, PR #466 in block `0012`):
 re-cut onto the new default tree; the artifact's own diff is unchanged, so this cut moves the exported commit id, the
 `index` lines and the sha256 (`84fb513d596378fb966728c112b89080bcfb6c42f8140690fb95b5788c25ca4b`) only.  Its producing
