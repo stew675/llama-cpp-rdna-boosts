@@ -4207,7 +4207,19 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
    host `mtp_h_input` graph input is a second, independent carrier; `wip/mtp-host-ingest/README.md` has the arms,
    including the two partition rules a session on this class needs: the trigger requires a prompt that spans more
    than one ubatch, and an instrument that adds enough host work (a whole-region hash per ubatch) silently stabilises
-   the arm.
+   the arm.  **CORRECTED 261210.019: the copy paths are NOT the carrier and the draft's `mtp_h_input` is not a second
+   carrier.**  Measured on the pristine r474 tree `bf528172`: the L.A guard on the scheduler's fast async host-input
+   path was built and proven to fire (`model.input_embed`, `mtp_tok_embd-40` and `mtp_h_input` all take the
+   synchronous branches) and the host arm still spreads 6/6 with the device arm unchanged; the readback rows are
+   byte-identical before and after a `llama_synchronize` in every round and `t_h_nextn->ne[1] == n_rows`, so nothing
+   is torn or over-read; the target's own inputs are byte-identical across runs (43 MB of `model.input_embed`) while
+   its h rows are not (ubatch 0 identical, ubatch 1 mean per-row cosine 0.17, ubatch 2 0.96) — identical input, moved
+   output, i.e. the compute.  **The carrier is the expert-cache ARENA shared by the target and the in-model MTP draft,
+   at PREFILL width:** `MOE_EXPERT_CACHE_MIB=0` makes host and device arms read one text (4/4 and 2/2, `af1ee942d413`,
+   every dumped block byte-identical) and `-devd ROCm1` restores 2/2 `92021e56ee6e`; the device-rows arm's h is
+   byte-identical across runs.  So r474's own blocks `0008`+`0012` are in this defect's path, not beside it (cache-off
+   flipped from "diverges 9/10" to "stable 4/4", and `-t 1` from 5/5 stable to 3/3 distinct), and "the census matched"
+   is not evidence about text.  `wip/mtp-host-ingest/README.md` K/L are superseded by its M.
   
 5. **The measured effect is a policy-invariance win, not a throughput win.**  On the delivery's own arms the change is
    neutral-to-slightly-negative: Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device,

@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.019 -- the MTP host-ingest guard is REFUTED (the copy is not the carrier): the target's input is identical across runs while its h is not, and the carrier is the expert-cache ARENA -- `MOE_EXPERT_CACHE_MIB=0` or a draft on a second GPU both remove it; r474's blocks 0008+0012 are NOT inert
+
+**Not a release; no code shipped.**  Every arm is the campaign arm (`~/mtp-arm.sh`, `-t 8`, `-ncmoe 24
+--limit-host-experts 8`, `MOE_EXPERT_CACHE_MIB=8192`, `MOE_EXPERT_HEATMAP=load`, host ingest =
+`LLAMA_MTP_DEV_ROWS=0`) on the **pristine r474 tree `bf528172`**, `~/llama-scratch` clean at `548c5ed12` after the
+probes were reverted.  Arms and dumps: `wip/mtp-host-ingest/README.md` **M**.
+
+1. **The L.A guard was built, proven to fire, and does not fix the arm.**  One condition on the fast async
+   host-input path of `ggml_backend_sched_copy_input` (`ggml_nbytes(input) <= GGML_BACKEND_ASYNC_SNAPSHOT_MAX ||
+   sched_async_large_host_input()`), with a probe trace showing `model.input_embed` (16 MB), `mtp_tok_embd-40`
+   (4 MB) and `mtp_h_input` (4 MB) all leaving that path for the synchronous branches (the last through r35's
+   graph-input branch).  Host arm **6 distinct in 6**, device arm **6/6 `92021e56ee6e`** -- so the unsnapshotted
+   live-pointer H2D copy is not the carrier and K.7 is refuted.  **L.B is moot, not failed:** it syncs a subset of
+   what A syncs, so A's failure decides it, and the A-vs-B discriminator is gone.
+2. **The readback is not torn and never over-reads.**  The rows `llama_get_embeddings_nextn()` hands over and the
+   same rows after `llama_synchronize(ctx_tgt)` were byte-identical in every round (103/103, 99/99, 100/100 blocks
+   over three run pairs), and `t_h_nextn->ne[1] == n_rows` every round (2048/1160/2044/4/1), so the D2H never reads
+   past the h tensor.  The old "complete the last ubatch's readback" probe was therefore chasing a tear that is not
+   there at these sizes; it does not clear the ordering question in general, only this arm.
+3. **The target's INPUT is identical across runs; its h is not.**  43 MB of `model.input_embed` (all three prompt
+   ubatches) byte-identical across two runs, and the draft's ingest indices too -- while the h rows differ: prompt
+   ubatch 0 byte-identical, ubatch 1 uncorrelated (mean per-row cosine 0.17 vs the device arm; no row of it appears
+   in any other block of either run), ubatch 2 same-index cosine 0.96.  Identical input with a moved output is the
+   compute, not a copy -- which is why (1) could not have worked.
+4. **The device-rows arm's h is byte-identical across runs** (46 MB, every round) -- the nondeterminism is specific
+   to the host-ingest arm, and that is why the shipped default is reproducible.
+5. **The carrier is the expert-cache ARENA.**  `MOE_EXPERT_CACHE_MIB=0`: host arm **4/4** and device arm **2/2**
+   both read `af1ee942d413` with every dumped block byte-identical (two arms that normally read different texts now
+   agree).  `-devd ROCm1` (the in-model MTP draft on a second GPU, so the contexts no longer share an arena):
+   **2/2 `92021e56ee6e`** unchanged at the default `-t 8` and the default arena.  No copy-path change moves it.
+   The magnitude (cosine 0.17 on h) is a wrong-result magnitude, so this is issue #471's class -- the cache serving
+   experts to an op that reads them differently -- reached at **prefill** width, not GREEDY-PURITY §89 numerics.
+6. **r474's blocks `0008`+`0012` are NOT inert, and 261210.018 item 11's re-baseline note is wrong.**  Two campaign
+   perturbations changed sign across r474: cache-off now *fixes* the arm (r473: 9/10 diverged at `-ncmoe 24`) and
+   `-t 1` no longer hides it (**3/3 distinct**, r473: 5/5 at the device text).  A change that flips both is in the
+   defect's path.  Its commit's "Q8_0 control census identical to the digit" is about the **census**, and the
+   census is not the text -- `-t 1` at r473 is the proof that a live defect can be hidable.  The re-baseline re-ran
+   the default, the host arm and the oracle, and no cache or `-t` partition; that is the gap this entry closes.
+
+**Not done, deliberately:** the two owed experiments need a decision first -- re-cut `0008`/`0012` at r473's content
+on the current base (one build) to attribute the sign change, and the code question whether one cache-served table
+can be served by `mul_mat_q` at prefill width and `mul_mat_vq` at decode width *within one run* (a pin to the MMVQ
+type set is legal for MMQ, so a live residency-dependent IDENTITY/UNCACHED resolution is the suspect).  No default,
+block, tag, issue or `TODO.md` item changed.  Docs-only, so no gate is owed; the shipped default (device ingest) is
+untouched and still 6/6.
+
+**Record.** `wip/mtp-host-ingest/README.md` (campaign, OPEN) gains section **M** and marks K.7 and L.A/L.B
+superseded.  `INVARIANTS.md` r471 item 4 is corrected in place with this entry's localisation.
+
 ## 261210.018 -- the MTP host-ingest campaign gets a second carrier: the readback is wrong for every prompt ubatch after the first, and the arm still spreads when the rows are right; the r473 "zero mismatches" instrument measured the wrong configuration
 
 **Not a release; no code shipped.**  Measured on the **r473** tree `857a9298` (`~/llama-scratch` at
