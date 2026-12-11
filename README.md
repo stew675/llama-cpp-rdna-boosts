@@ -36,13 +36,15 @@ support, and an attention-memory campaign that frees several GiB of VRAM.
 the tuning values and the options, with their defaults — and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) holds the
 kill-switches, A/B arms and diagnostics, which you only reach for when something is wrong or you are bisecting.
 
-It ships as **20 default patches** for a clean llama.cpp checkout at the fork point **`81a22ceb7`**
-(upstream master, the 2026-12-01 re-base; release `v18-81a22ceb7-r400`).
+It ships as **20 default patches** for a clean llama.cpp checkout at the fork point named in
+[`release.json`](release.json) — **`8e821c729`** at the time of writing (upstream master, the 2026-12-06
+re-base; release `v19-8e821c729-r473`).  `release.json` is authoritative; the number here is a convenience.
 
 > **r400 is the break release.** Two things changed at once and no earlier number describes them: the block set was
 > **restructured into layers** at r383 (a block now names the highest feature it carries and may hand hunks from one
 > file to several blocks, so per-block notes are layer notes), and r400 re-bases the whole set onto upstream's
-> `81a22ceb7` — 190 commits, taking the delivery from `d35dc4d9e` to a snapshot five weeks newer.  Files, block
+> `81a22ceb7` — 190 commits, taking the delivery from `d35dc4d9e` to a snapshot five weeks newer (a later
+> re-base, `v18-8e821c729-r450`, moved the live fork point to `8e821c729`; take it from `release.json`).  Files, block
 > numbering (19 official + the temporary `0300`) and the optional artifacts are unchanged, and every `-n 20`
 > coherence anchor still reproduces exactly; the release record is the top of [`WORKLOG.md`](WORKLOG.md), the MTP gate
 > is [`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md), and the two obligations the
@@ -67,7 +69,7 @@ is applied whole.
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
-git checkout 81a22ceb7
+git checkout 8e821c729   # release.json .base is authoritative
 bash <path-to-this-repo>/scripts/apply-all.sh .   # creates branch rdna-boosts (19 commits)
 
 # OPT-IN, not part of the delivery: optional artifacts on top (NOT the release tree)
@@ -268,7 +270,7 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 
 > **Or skip steps 1-3.**  The release's prebuilt ROCm **10.2** image already carries the applied
 > tree (`ghcr.io/stew675/llama-cpp-rdna-boosts`: `full-rocm-<ver>` / `rocm-<ver>` / `latest`, plus the immutable
-> `-<fork-point>` and `-<release>` tags, e.g. `full-rocm-10.2-v18-81a22ceb7-r401`).  Tags, provenance labels,
+> `-<fork-point>` and `-<release>` tags, e.g. `full-rocm-10.2-v19-8e821c729-r473`).  Tags, provenance labels,
 > the RDNA2/`gfx1150` caveats and the off-host build: [`CONTAINERS.md`](CONTAINERS.md).
 >
 > **KV-cache quantisation:** a **source build** compiles native flash-attention K/V pairs for `f16`, `bf16`,

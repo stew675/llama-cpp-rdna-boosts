@@ -1833,10 +1833,15 @@ at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `
 tensor now** (a file that carries the table), not a CLI option (retired 2026-12-07, D207).
 
 **Notes** a speculator must not choose the prefill split (`gate-spec-gdn-split.sh` exists because it once did), and
-the MTP target's h-rows default to the host readback — the device path is opt-in.
+the MTP target's h-rows default to the **device** ingest path since r473.  It was the host readback from r293, and
+that default was not reproducible under host-expert offload: a `draft-mtp` run with `-ncmoe 24 --limit-host-experts 8
+MOE_EXPERT_CACHE_MIB=8192` read a different greedy text per fresh process (8/8 at `-n 300`), while the device ingest
+reads one (`INVARIANTS.md` r471 item 4, `benchmarks/2026-12-10-mtp-host-rows-repro.md`).  `LLAMA_MTP_DEV_ROWS=0`
+restores the host rows as the bisect arm.
 
-**Gate** `gate-mtp-dev-rows.sh`, `gate-spec-align.sh`, `gate-spec-width-band.sh`, `gate-spec-gdn-split.sh`,
-`gate-spec-reuse-window.sh`, `gate-mtp-purity` via the MTP four-axis protocol.
+**Gate** `gate-moe-residency-repro.sh` (the reproducibility defect), `gate-mtp-dev-rows.sh`,
+`gate-spec-align.sh`, `gate-spec-width-band.sh`, `gate-spec-gdn-split.sh`, `gate-spec-reuse-window.sh`,
+`gate-mtp-purity` via the MTP four-axis protocol.
 
 **Credit** Laurent Zuijdwijk, @hermeticvm (the drafter's KV realignment, issue #272).  Simon Teixidor's draft
 vocabulary subset **retired from this block on 2026-12-07** (`DECISIONS.md` D207): he also sent it upstream, upstream

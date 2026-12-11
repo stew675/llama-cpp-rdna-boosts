@@ -59,7 +59,8 @@ build**: three stock runs on the same config read `5e60f2032aa8`, `ea7eda70796a`
 chars).  A pressure sweep on the **stock r470** build, MTP, no `-lv`, two runs each, pins the class: `8192` reads
 `e8a81d5f6f52` / `9e4d95dad60c`; `12288` and the auto arena (both ~59 %) read `92021e56ee6e` twice; and **plain decode
 (`--spec-type none`) is stable even at 8192** (3/3 `92021e56ee6e`).  So it is a *speculator* effect at high fill
-pressure, pre-existing and independent of this change (`INVARIANTS.md` r471 item 4, `TODO` #472) — the delivery's
+pressure, pre-existing and independent of this change (`INVARIANTS.md` r471 item 4 — corrected in r473: the cause is the MTP host h-rows ingest, see
+`benchmarks/2026-12-10-mtp-host-rows-repro.md`) — the delivery's
 independence test was: the eager policy arm (`GGML_MOE_DEVREMAP=0`) made the same residency decisions to the digit and
 still diverged, so the policy is not the carrier.  A residency policy at that pressure makes the greedy text state-dependent (the device-remap policy runs one
 call late and skips a call whose routing is not back yet), so the PR's 8 GiB hit-rate dip (77.3 -> 76.9 %) can neither

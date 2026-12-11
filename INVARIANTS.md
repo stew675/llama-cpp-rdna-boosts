@@ -4186,8 +4186,17 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
    **plain decode is stable even at 8192** (3/3 `92021e56ee6e`).  It is not placement-by-policy (the eager
    `GGML_MOE_DEVREMAP=0` arm made the same residency decisions to the digit — `hits=356122 fills=8733 colds=15857` — and
    still diverged), not the lagged remap, not graph capture (`GGML_CUDA_DISABLE_GRAPHS=1` diverges too), and not the CPU:
-   the `ROCm_Host` compute backend is present at EVERY arena (64 MiB, deterministic there).  With the census and the
-   acceptance counts identical and the tokens different, the leading class is a value-path race under high fill pressure
+   the `ROCm_Host` compute backend is present at EVERY arena (64 MiB, deterministic there).  **CORRECTED r473: it is
+   NOT the expert cache and NOT a value path.**  `MOE_EXPERT_CACHE_MIB=0` (cache entirely off) diverges identically
+   (9/10 runs at `-ncmoe 24`, 8/8 at `-ncmoe 48`), `-ncmoe 8` is stable, `--spec-type none` is stable at 8192, and
+   `--spec-type ngram-simple` (verify width > 1, same host experts) is stable — so the arena size is only the timing
+   knob.  The carrier is the **MTP draft's catch-up ingest state on the default HOST h-rows path**
+   (`common/speculative.cpp`, `!dev_rows`): `LLAMA_MTP_DEV_ROWS=1` reads ONE text (16/16 at the 8192 arm, 8/8 with
+   the cache off at `-ncmoe 48`).  Reading the target rows from the device but still feeding host rows did NOT fix
+   it, so it is the host feed, not the target readback.  **Fixed in r473 by defaulting to the device h-rows ingest**
+   and keeping `LLAMA_MTP_DEV_ROWS=0` as the restore/bisect arm.  The cache/pool/bounce/device-remap instruments
+   above remain the correct record of what was ruled out; the text measurement of record is
+   `benchmarks/2026-12-10-mtp-host-rows-repro.md`.
   
 5. **The measured effect is a policy-invariance win, not a throughput win.**  On the delivery's own arms the change is
    neutral-to-slightly-negative: Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device,

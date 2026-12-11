@@ -3,18 +3,19 @@
 #
 # WHY THIS EXISTS
 #   Upstream #31927 keeps the MTP target's hidden rows (`h_nextn`) in a device buffer and lets the drafter read
-#   them in place instead of copying each target batch's rows back to the host.  The delivery shipped that path
-#   on (r281, when the base gained #31927) until r293, when a Windows/HIP user measured it as a -1.3 to -1.6 %
-#   DECODE LOSS at every depth from 63k to 161k (issue #318) with identical text and identical acceptance, and
-#   this box then measured it NEUTRAL: the ordering handshake (one host-blocking event wait plus two blocking
-#   row copies per decode round) replaces the single async readback the host path had already paid for.  So the
-#   delivery DEFAULTS TO THE HOST ROWS (the pre-#31927 behaviour) and keeps the device path behind
-#   `LLAMA_MTP_DEV_ROWS=1`.
+#   them in place instead of copying each target batch's rows back to the host.  The delivery shipped the device
+#   path (r281) until r293, then defaulted to the HOST rows because a Windows/HIP user measured the device path
+#   as a -1.3 to -1.6 % decode loss at depth (issue #318), with identical text and acceptance; this box measured
+#   it neutral.  **r473 REVERSES that default, for correctness:** under host-expert offload (`-ncmoe` + a
+#   partial expert arena) a `draft-mtp` run on the host-row ingest path is NOT reproducible run-to-run -- the
+#   target's greedy text takes a different near-tie from one process to the next -- while `LLAMA_MTP_DEV_ROWS=1`
+#   reads ONE text (measured 16/16, and the arena size is only the timing knob; see `INVARIANTS.md` r471 item 4
+#   and `benchmarks/2026-12-11-mtp-host-rows-repro.md`).  So the delivery now DEFAULTS TO THE DEVICE ROWS and
+#   `LLAMA_MTP_DEV_ROWS=0` restores the host rows as the bisect switch.
 #
 #   What must stay true, and what nothing else in this directory checks:
-#     * the DEFAULT run is the host-row arm (a release that silently turns the device path back on is exactly
-#       the state issue #318 was filed against);
-#     * the opt-in arm really takes the device path (otherwise the opt-in is dead code);
+#     * the DEFAULT run is the device-row arm, with the h_nextn device buffer really allocated;
+#     * `LLAMA_MTP_DEV_ROWS=0` really restores the host rows (otherwise the kill switch is dead code);
 #     * the two arms produce the SAME greedy text and the SAME draft acceptance, because the arms only move
 #       where the target's hidden rows are read from.  A drafter fed different rows can only lose acceptance
 #       (the target verifies every draft), but a wrong row is invisible to a text-only check, so the acceptance
@@ -23,10 +24,10 @@
 # WHAT IT CHECKS
 #   HARD  * no arm aborts (GGML_ASSERT / terminate / segfault) and scripts/check-gpu-faults.sh reads the kernel
 #           journal clean over this gate's own window (skipped with --no-faults)
-#   HARD  * the default arm's census is `target h rows on the device: no` AND its log has no `h_nextn buffer
-#           size` line: the device buffer must not even be allocated on a default run
-#   HARD  * the `device` arm's census is `target h rows on the device: yes` and its log DOES carry the
-#           `h_nextn buffer size` line (the buffer was allocated, so the arm is not vacuous)
+#   HARD  * the default arm's census is `target h rows on the device: yes` and its log carries the
+#           `h_nextn buffer size` line (the device buffer was allocated, so the arm is not vacuous)
+#   HARD  * the `host` arm (`LLAMA_MTP_DEV_ROWS=0`) census is `target h rows on the device: no` and its log has
+#           no `h_nextn buffer size` line: the device buffer must not even be allocated on the restore arm
 #   HARD  * the two arms' greedy text is byte-identical (no `-lv` on a text arm, see AGENTS.md's `-lv` table)
 #   HARD  * the two arms' draft acceptance counts (accepted / generated) are identical
 #   INFO  generation t/s per arm, so the arm's cost on this platform is visible in every record (NOT gated: on
@@ -36,8 +37,7 @@
 #   multi-head chained MTP (step35) never takes the device path at all (`is_mem_shared` / `chain_heads` keep the
 #   host rows), so the gate SKIPs on such a model instead of passing vacuously: point MODEL at a single-head
 #   non-shared MTP model.  A multi-sequence server arm is NOT covered (the device path keeps one carry row per
-#   sequence, `n_batch + seq_id`); the arm is opt-in, off by default, and the single-sequence arms above are
-#   what makes the default safe.
+#   sequence, `n_batch + seq_id`); the single-sequence arms above are what makes the default safe.
 #
 # Usage:
 #   ./gate-mtp-dev-rows.sh [--keep] [--no-faults]
@@ -92,13 +92,13 @@ fi
 SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 
 # arms: label -> LLAMA_MTP_DEV_ROWS value (empty = the shipped default, i.e. no env at all)
-ARM_NAMES=(default device)
+ARM_NAMES=(default host)
 
 FAIL=0
 fail() { echo "FAIL: $*" >&2; FAIL=1; }
 pass() { echo "PASS: $*"; }
 
-echo "==> MTP device h-rows gate (LLAMA_MTP_DEV_ROWS, issue #318)"
+echo "==> MTP device h-rows gate (LLAMA_MTP_DEV_ROWS; default device rows since r473, issue #318)"
 echo "    cli=$LLAMA_CLI"
 echo "    model=$MODEL"
 echo "    devices=$DEV ${SM[*]:-}  ctx=$CTX  ngen=$NGEN  kv=$KV  prompt=$(basename "$PROMPT")"
@@ -109,7 +109,7 @@ run_arm() { # arm tag n lv
     local arm="$1" tag="$2" n="$3" lv="$4"
     local log="$TMP/$tag.log"
     local env_val=""
-    [ "$arm" = device ] && env_val=1
+    [ "$arm" = host ] && env_val=0
     # shellcheck disable=SC2086
     env HIP_VISIBLE_DEVICES="$DEV" LLAMA_MTP_DEV_ROWS="$env_val" timeout 3600 "$LLAMA_CLI" \
         -m "$MODEL" -ngl 99 "${SM[@]}" -c "$CTX" -f "$PROMPT" -n "$n" -ctk "$KV" -ctv "$KV" \
@@ -158,45 +158,45 @@ bufs_of()   { local kv; for kv in "${bufs[@]}";   do [ "${kv%%=*}" = "$1" ] && {
 acc_of()    { local kv; for kv in "${acc[@]}";    do [ "${kv%%=*}" = "$1" ] && { echo "${kv#*=}"; return; }; done; echo "missing"; }
 text_of()   { local kv; for kv in "${texts[@]}";  do [ "${kv%%=*}" = "$1" ] && { echo "${kv#*=}"; return; }; done; echo "missing"; }
 
-# the default arm: host rows, and the device buffer is not even allocated
-if [ "$(census_of default)" = "no" ] && [ "$(bufs_of default)" = "none" ]; then
-    pass "default: host rows (no h_nextn device buffer allocated)"
+# the default arm: device rows, with the buffer really allocated
+if [ "$(census_of default)" = "yes" ] && [ "$(bufs_of default)" = "allocated" ]; then
+    pass "default: device rows (h_nextn device buffer allocated)"
 elif [ "$(census_of default)" = "missing" ]; then
     fail "default: no census line (the MTP drafter never started)"
 else
-    fail "default is the DEVICE path (census '$(census_of default)', buffer '$(bufs_of default)'): the shipped default must be the host rows (issue #318)"
+    fail "default is the HOST path (census '$(census_of default)', buffer '$(bufs_of default)'): the shipped default must be the device rows (r473)"
 fi
 
-# the opt-in arm: the device path, with the buffer really allocated
-if [ "$(census_of device)" = "yes" ] && [ "$(bufs_of device)" = "allocated" ]; then
-    pass "LLAMA_MTP_DEV_ROWS=1: device rows (h_nextn device buffer allocated)"
-elif [ "$(census_of device)" = "missing" ]; then
-    fail "device arm: no census line (the MTP drafter never started)"
+# the restore arm: the host rows, and the device buffer is not even allocated
+if [ "$(census_of host)" = "no" ] && [ "$(bufs_of host)" = "none" ]; then
+    pass "LLAMA_MTP_DEV_ROWS=0: host rows (no h_nextn device buffer allocated)"
+elif [ "$(census_of host)" = "missing" ]; then
+    fail "host arm: no census line (the MTP drafter never started)"
 else
-    fail "LLAMA_MTP_DEV_ROWS=1 did not reach the device path (census '$(census_of device)', buffer '$(bufs_of device)') -- this model keeps the host rows by design (shared memory / chained heads); point MODEL at a single-head non-shared MTP model"
+    fail "LLAMA_MTP_DEV_ROWS=0 did not reach the host path (census '$(census_of host)', buffer '$(bufs_of host)') -- this model keeps the host rows by design (shared memory / chained heads); point MODEL at a single-head non-shared MTP model"
 fi
 
 # the two arms must agree on the text and on the acceptance
-if [ "$(text_of default)" = "missing" ] || [ "$(text_of device)" = "missing" ]; then
+if [ "$(text_of default)" = "missing" ] || [ "$(text_of host)" = "missing" ]; then
     fail "one of the arms produced no text hash"
-elif [ "$(text_of default)" = "$(text_of device)" ]; then
+elif [ "$(text_of default)" = "$(text_of host)" ]; then
     pass "greedy text byte-identical in both arms (sha=$(text_of default))"
 else
-    fail "greedy text differs: default=$(text_of default) device=$(text_of device)"
+    fail "greedy text differs: default=$(text_of default) host=$(text_of host)"
 fi
 
-if [ "$(acc_of default)" = "missing" ] || [ "$(acc_of device)" = "missing" ]; then
+if [ "$(acc_of default)" = "missing" ] || [ "$(acc_of host)" = "missing" ]; then
     fail "one of the arms reported no draft acceptance"
-elif [ "$(acc_of default)" = "$(acc_of device)" ]; then
+elif [ "$(acc_of default)" = "$(acc_of host)" ]; then
     pass "draft acceptance identical in both arms ($(acc_of default) accepted/generated)"
 else
-    fail "draft acceptance differs: default=$(acc_of default) device=$(acc_of device) -- the drafter is not being fed the same hidden rows"
+    fail "draft acceptance differs: default=$(acc_of default) host=$(acc_of host) -- the drafter is not being fed the same hidden rows"
 fi
 
 # real GPU faults only (the echoed prompt lines are filtered by that script, never grep the log by hand)
 if [ "$FAULTS" = 1 ]; then
     if [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
-        if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$SINCE" --log "$TMP/text-default.log" --log "$TMP/text-device.log" > "$TMP/faults.log" 2>&1; then
+        if "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$SINCE" --log "$TMP/text-default.log" --log "$TMP/text-host.log" > "$TMP/faults.log" 2>&1; then
             pass "no GPU faults in the kernel journal over this gate's window"
         else
             fail "GPU faults reported (see $TMP/faults.log)"

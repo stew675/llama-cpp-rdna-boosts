@@ -98,7 +98,7 @@ Each tag also has an immutable `<tag>-<fork-point>` variant pinned to the fork
 point (currently `<tag>-6050b467c`; earlier releases used `<tag>-a55e952b8`,
 `<tag>-84e76d8a2`, `<tag>-ebbb18522`, `<tag>-d1d3c3396` and `<tag>-790cf51aa`)
 and a `<tag>-<release>` variant pinned to the RELEASE (e.g.
-`ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-v18-81a22ceb7-r401`; older releases used the `server-rocm-*`
+`ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-v19-8e821c729-r473`; older releases used the `server-rocm-*`
   names, which are no longer published).
 `rocm-<version>` is an alias of `full-rocm-<version>` (the published image, server entrypoint, with
 its own `-<release>` variant); `latest` points at the newest ROCm (10.2) server

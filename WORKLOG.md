@@ -16,6 +16,61 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.014 (release `v19-8e821c729-r473`) -- the `draft-mtp` non-reproducibility is the MTP HOST h-rows ingest, not the expert cache: the default flips to the device ingest (block `0013`); issue #472's stale README base is corrected
+
+**The r471 finding, corrected.**  r471 item 4 recorded that a `draft-mtp` run at `MOE_EXPERT_CACHE_MIB=8192`
+reads different greedy texts per process and left the leading class as a value-path race.  The bisect here
+closes it: it is **not the expert cache**.  `MOE_EXPERT_CACHE_MIB=0` (cache entirely off) diverges identically
+(9 distinct/10 at `-ncmoe 24`, 8/8 at `-ncmoe 48`), `-ncmoe 8` is stable, `--spec-type none` is stable at 8192,
+and `--spec-type ngram-simple` (verify width > 1, the same host experts) is stable -- the arena size is only the
+timing knob.  The carrier is the MTP draft's **catch-up ingest state** in `common/speculative.cpp`: the default
+HOST h-rows feed (`llama_get_embeddings_nextn()` + `batch.set_embd_state`) is not reproducible under host-expert
+offload, while the device ingest (`LLAMA_MTP_DEV_ROWS=1`, upstream #31927) reads ONE text.  Reading the target
+rows from the device but still feeding host rows did NOT fix it, so it is the host feed, not the target readback.
+Measured on stock r472 and on the r473 tree: host path 8/8 distinct at 8192 (and the kill switch still 8/8 after
+the fix); device path **16/16** one text (`92021e56ee6e`), 8/8 with the cache off at `-ncmoe 48`, and at
+`-n 3000` `none == draft-mtp` (`8d60e638538f`) while the host kill switch reads `ed9c3e30e85e`.  The full table and
+the ruled-out arms are `benchmarks/2026-12-10-mtp-host-rows-repro.md`; `INVARIANTS.md` r471 item 4 is corrected in
+place.
+
+**What ships.**  The one-line default flip in `mtp_dev_rows_enabled()` (an unset **or empty** value = the device
+ingest; `LLAMA_MTP_DEV_ROWS=0` restores the pre-r473 host path).  The empty-value case is load-bearing: the new
+gate's default arm passes `LLAMA_MTP_DEV_ROWS=""`, and `atoi("")` is 0 -- the first cut of the flip failed its own
+gate for exactly that reason, so the shipped predicate treats an empty value as unset.  The cost is the ordering
+handshake (one blocking event wait plus two blocking row copies per round): neutral here, a measured -1.3..-1.6 %
+decode loss on a Windows/HIP box when it was the opt-in (issue #318) -- correctness outranks it.  The new oracle
+`scripts/gate-moe-residency-repro.sh` (gate 65) runs N=8 fresh processes of one build at the pressure arm, with the
+12288 pressure control, the `--spec-type none` trigger control and a census non-vacuity check (`evictions=9048`,
+acceptance `0.67340`); it FAILS on the pre-fix tree and on the r473 tree under `LLAMA_MTP_DEV_ROWS=0`, and PASSes
+on the default.  `gate-mtp-dev-rows.sh` is inverted (default = device rows + buffer allocated; the `=0` arm = host
+rows + no buffer), and both arms read `bbb051e2aeab` with acceptance 87/119.
+
+**Issue #472 (@darksylinc).**  The README's live consumer instructions still named `81a22ceb7`/r400 while
+`release.json` names `8e821c729`, so a reader who followed the README checked out the wrong base.  The live base
+lines now say `8e821c729` and that `release.json` is authoritative, and the same stale current-state references in
+`MANIFESTS.md`, `BASELINE.md` and `CONTAINERS.md` are corrected.  A delivery-level docs change, so the register row
+is `register` (reported via the issue; no patch commit to trailer).
+
+**Release metadata.**  `v19-8e821c729-r473`, base `8e821c729` (tree `746e9b3cf`), 19 official + 1 temporary = 20
+default blocks, 2 optional; canonical tip **`903a62b6a`**, tree **`857a9298`**, optional trees `04141ea9` (0100) /
+`9fcbe281` (0101), cumulative `386c03a3`.
+
+**Gates on the release tree `857a9298`.**  `validate-set.sh` **GREEN** (strict 20-patch apply -> tree `857a9298`,
+checksums, optional strict and cumulative trees, block closure 10 vs the ratchet of 32, credit OK, both Windows
+lints clean); `gate-moe-residency-repro.sh` **FAIL on the pre-fix tree / PASS on the fix** (8/8 one text; kill
+switch 4/4 distinct); `gate-mtp-dev-rows.sh` **PASS** (default device/allocated, `=0` host/none, same text and
+acceptance); `gate-spec-purity.sh` **PASS** (A q8_0 `112b3f5bf155`, B bf16 `9fde951db8b9`, all eight four-axis arms
+and both width probes flat at 3 devices `-sm tensor`); `gate-host-pool.sh` **61/61 at both `GGML_MOE_DEVREMAP`
+arms** (`MOE_EXPERT_CACHE_MIB=8192`; ref `83d058e8af9c`, tsplit `e8e834bc572a`); `gate-prefill-logits.sh`
+**0.000000 / 100.000 %** against the recorded 10.2 base; `gate-optional-build.sh` (gate 47) **PASS** at cumulative
+`386c03a3` with `check-shlib-symbols` clean; `check-shlib-symbols.sh` **OK** (16 libs); `check-gpu-faults.sh` clean
+over every gate's window.  The full R/P/C/K at `-n 3000` was not re-run as a throughput measurement: the change is
+the ingest SOURCE only, `gate-mtp-dev-rows.sh` requires identical text and acceptance on both arms, and the depth
+arm reads `none == draft-mtp` at 3000 tokens.
+
+**Release actions.**  Tag `v19-8e821c729-r473` pushed with the delivery commit; the fork's `rdna-boosts` branch
+re-cut and pushed to `stew675/llama.cpp` at `.tip`; the ROCm 10.2 images are the worker watcher's (built off-host).
+
 ## 261210.013 (release `v19-8e821c729-r472`) -- issue #468: the model scan is OPT-IN with a switch per half, its template findings are graded, a trusted template can be pinned by sha256, and a scan refusal stops borrowing the parse advice
 
 **The report.**  `@DanoPTT`'s issue #468: r469 would not start their production `llama-server`, which runs froggeric's
