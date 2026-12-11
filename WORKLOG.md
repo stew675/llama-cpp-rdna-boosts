@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.017 (r488) -- issue #482 CLOSED: `--cache-ram` now bounds what the prompt cache RESERVES, and the footprint is finally printed
+
+**The report.**  With `LLAMA_SERVER_CACHE_REUSE` (default on) the prompt cache's spare pool reused a restored or
+evicted state's buffer for the next save by `resize()`ing it down, and a `std::vector` resized down keeps its
+CAPACITY.  The `--cache-ram` limit was enforced on `size()` -- the LENGTHS -- and `recycle()`'s cap summed the cached
+states' lengths against the pool's capacities, so a ~35 MiB state could live in the ~6.9 GiB buffer a ~195k-token
+context left behind.  The reporter (DanoPTT, Qwen3.8-27B Q5_K_XL, two ~195k-token slots on a 262144-cell unified
+cache, `--cache-ram 24576`) read **32.3 GiB of anonymous memory in 36 large mmap'd regions** (11 of them >= 1 GiB,
+every large one carrying `take()`'s `MADV_HUGEPAGE` flag) and OOMed at 77.6 GiB.  His workaround
+(`LLAMA_SERVER_CACHE_REUSE=0`) is exactly the arm that makes `size()` equal the resident bytes, which is the
+diagnosis.
+
+**The fix (block `0016`, `tools/server/server-slot-sched.{cpp,h}`).**  Capacity, not length, everywhere the limit is
+enforced: `server_prompt_data::capacity()`, `server_prompt_cache_state::capacity()` and
+`server_prompt_cache::{capacity, spare_size, reserved}`; the make-room loop in `alloc()`, `recycle()`'s trim and
+`update()` are all enforced on `reserved()` (states **and** pool), while the per-token estimate stays on `size()`
+because it is about tokens.  `take()` hands out a spare only when its capacity is at most **2x** the state it will
+hold -- the pool exists for the next state of the SAME size, so every reuse the pool was measured for is kept -- and
+trims the pool rather than evicting a cached state when a fresh buffer needs room.  And `recycle()` no longer counts
+a buffer twice: it used to run while the entry was still in `states`, so the cap dropped exactly the multi-GiB
+buffers the pool exists to keep (which is also why the pre-fix pinning was *bounded* on this box's test shape -- the
+two defects partly cancelled).  No new variable; the census is new, at `-lv 4`: `cache footprint: X MiB reserved =
+Y MiB in N state(s) + Z MiB spare in M buffer(s), limit L MiB`, plus a per-entry `S MiB of state, R MiB reserved`.
+**Nothing showed the cache before, at any verbosity**, which is why the understatement went unseen.
+
+**The gate: `scripts/gate-cache-ram.sh` (gate 62).**  Three arms on the dense 4B shape, 2 slots, `--kv-unified`,
+`LLAMA_SERVER_LAZY_IDLE_SLOTS=0` (the only mode in which every idle slot is published to the cache, which makes the
+pool's history deterministic), long prompts pinned to slot 1 and shorts to slot 0: `limit` (`--cache-ram 2048`),
+`evict` (`--cache-ram 1024`, the make-room path must fire), `reuseoff` (`LLAMA_SERVER_CACHE_REUSE=0`, the reporter's
+workaround).  HARD: the census exists, every update reads `reserved <= limit`, every entry reserves at most 2x its
+state + 32 MiB, the pool and the eviction path really ran, and no arm aborts.  Measured (gfx1201, 1 R9700):
+`limit` worst reserved **1423.2 of 2048 MiB**, 128 entry lines, **0** excess over 2x; `evict` **987.1 of 1024 MiB**
+with **13** evictions; `reuseoff` **979.1 of 2048 MiB** with no spare buffer at all.  **Negative control**: the r487
+build FAILS the gate -- it has no capacity census to be bounded by, and the same traffic there grows RSS by
+**1137 MiB while the cache accounts ~831 MiB** (the pre-fix understatement; on this dense shape the pinning is
+bounded by the `recycle()` over-count above, so RSS alone would not have caught it -- which is why the gate's oracle
+is the accounting plus the pool's non-vacuity, not RSS).
+
+**Nothing else moved.**  One-slot non-unified traffic with the cache on reads the **same six 24-token responses byte
+for byte** before and after the change (a `--kv-unified` arm cannot be compared across builds: the cache history
+places cells differently, `GREEDY-PURITY.md` §38).  `madvise` is still an imported symbol of
+`libllama-server-impl.so` (gate 12's huge-page check, `#348`), `scripts/check-system-headers.py` is clean, the whole
+set builds, and `scripts/validate-set.sh` is green at base `8e821c729`, applied tree
+`02f42d4a5f9637e4b41bd6dc4170d089fb09ea17`, tip `2878b5da2` (derived by `make-release.sh`, not typed).  The optional
+artifacts were re-applied on the moved default tree (their own bytes unchanged): `0100` ->
+`5561ae68fa7cb2985ab357f3b0a01238279eb997`, `0101` -> `a6b47e4672d6acc2f62f61b0269aa7dddfa3eb6f`, cumulative ->
+`981193677a6e5c1aeb92c7390db81d3bf62244b0`.
+
+Docs in the same change: `MANIFESTS.md` gate 62 + the block-`0016` gate row, `scripts/README.md` (the index and the
+row), `patches/README.md` (the `0016` amendment and the per-file line counts), `DIAGNOSTIC.md` §15
+(`LLAMA_SERVER_CACHE_REUSE` now describes the fit rule, the capacity accounting and the census), `INVARIANTS.md`
+r488 (a memory limit is enforced on RESERVED bytes; a bookkeeping total must not count a moved buffer twice),
+`AGENTS.md`'s gate table.
+
 ## 261211.016 (r487) -- #464 CLOSED with a named mechanism: the fused router's gating-weight sum had the wrong ASSOCIATION ORDER, and `topk-moe.cu` now matches `sum_rows`
 
 **Follows `261211.015` (which had localised the divergence to the fold's weight path but could not see it) and closes

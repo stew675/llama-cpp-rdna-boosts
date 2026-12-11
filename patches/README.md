@@ -93,6 +93,32 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261211.017 amendment: `--cache-ram` now bounds what the prompt cache RESERVES (issue #482, `0016`)
+
+* **`0016`** -- `server_prompt_cache`'s spare pool (`LLAMA_SERVER_CACHE_REUSE`, block `0016`'s own) reused a restored or
+  evicted state's buffer for the next save by **resizing it down**, and a `std::vector` resized down keeps its
+  CAPACITY.  The `--cache-ram` limit was enforced on `size()` -- the LENGTHS -- and `recycle()`'s own cap summed the
+  states' lengths against the pool's capacities, so a 35 MiB state could live in the multi-GiB buffer a
+  ~195k-token context left behind and the cache could reserve a multiple of its limit (the reporter's numbers:
+  two ~195k-token slots, `--cache-ram 24576`, **32.3 GiB of anonymous memory in 36 large mmap'd regions**, all
+  carrying `take()`'s `hg` flag, then OOM).
+* The change: `server_prompt_data::capacity()`, `server_prompt_cache_state::capacity()` and
+  `server_prompt_cache::{capacity, spare_size, reserved}` account the **reserved** bytes; the make-room loop in
+  `alloc()`, `recycle()`'s trim and `update()` are all enforced on `reserved()` (the states **and** the pool), while
+  the per-token estimate stays on `size()` because it is about tokens; `take()` hands out a spare only when its
+  capacity is at most **2x** the state it will hold (the pool exists for the next state of the SAME size, so that
+  keeps all the reuse `LLAMA_SERVER_CACHE_HUGEPAGE`/`CACHE_REUSE` were measured for) and trims the pool rather than
+  evicting a cached state when a fresh buffer needs room; and `recycle()` no longer counts a buffer twice -- it used
+  to run while the entry was still in `states`, which made the pool drop big buffers it could have kept (the reason
+  the pre-fix pinning was bounded on the box's test shape).
+* The census, at `-lv 4`: `cache footprint: X MiB reserved = Y MiB in N state(s) + Z MiB spare in M buffer(s), limit
+  L MiB` plus a per-entry `S MiB of state, R MiB reserved`.  **Nothing showed the cache before**, at any verbosity,
+  which is why the understatement went unseen.
+* Gate **62** `scripts/gate-cache-ram.sh` (three arms: `limit`, `evict`, the `LLAMA_SERVER_CACHE_REUSE=0`
+  reference).  No new variable; `LLAMA_SERVER_CACHE_REUSE`'s `0` is still the arm that makes `size()` equal the
+  resident bytes.  Byte-identical single-slot response text against the r487 build; `INVARIANTS.md` r488,
+  `WORKLOG.md` 261211.017, `MANIFESTS.md` gate 62.
+
 ### 261211.016 amendment: the fused router's gating-weight sum matches `sum_rows`' sequential tree (`0006`)
 
 * **`0006`** — `topk-moe.cu`'s gating-weight normalization summed the selected weights with a warp butterfly where the
@@ -2312,7 +2338,7 @@ any extraction.  A same-width model is unchanged; `scripts/gate-embeddings.sh` g
 | 1028 | `tools/server/server-context.cpp` | the slot loop: the prompt admission pass, the KV full stop, the fair share/duty cycle, the idle-slot parking, the deferred-task wake |
 | 352 | `tools/server/server-common.cpp` | the server's shared helpers (the KV accounting, the reply reserve) |
 | 128 | `ggml/src/ggml-cuda/moe-expert-cache.cu` | the server's expert-cache seams (the admission's budget read) |
-| 122+36 | `tools/server/server-slot-sched.cpp`, `.h` | the slot scheduler: `admit`/`select`, the KV admission replies |
+| 202+62 | `tools/server/server-slot-sched.cpp`, `.h` | the slot scheduler: `admit`/`select`, the KV admission replies, and `server_prompt_cache`'s buffer pool with the accounting `--cache-ram` is enforced on (r488) |
 | 48 | `tools/server/tests/unit/test_kv_keep_only_active.py` | the keep-only-active unit test |
 
 … plus 85 smaller edits (the server's other TUs, the CLI/README, the unit tests).

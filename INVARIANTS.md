@@ -4847,3 +4847,31 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    ever shown by comparing a layer whose INPUT has already diverged -- layer 0 is the only honest venue; and a greedy
    text hash on a fused-router MoE model MOVES with this class of fix (`-n 256`, temp 0, Qwen3.6-35B-A3B: two
    different token sequences for the same answer), so a moved MoE anchor is a re-record with a `WORKLOG.md` note.
+## r488 (2026-12-11, issue #482 fixed, release r488, `WORKLOG.md` 261211.017) — a memory LIMIT must be enforced on RESERVED bytes, and a buffer pool that resizes down keeps everything
+
+1. **`std::vector::resize()` down keeps the CAPACITY, so a length-based limit cannot bound memory.**  r488, GitHub
+   issue #482.  The delivery's prompt-cache spare pool (`LLAMA_SERVER_CACHE_REUSE`, block `0016`) put a restored or
+   evicted state's buffer back in a pool and `take(n)` reused the smallest one that was **at least** `n` bytes,
+   resizing it down: a ~35 MiB state then lived in the ~6.9 GiB buffer a ~195k-token context left behind, and
+   `--cache-ram` was enforced on `size()` -- the LENGTHS -- while `recycle()`'s own cap summed the cached states'
+   lengths against the pool's capacities.  The reporter (two ~195k-token slots on a 262144-cell unified cache,
+   `--cache-ram 24576`) read **32.3 GiB of anonymous memory in 36 large mmap'd regions**, 11 of them >= 1 GiB and
+   every large one carrying `take()`'s `MADV_HUGEPAGE` flag, and OOMed at 77.6 GiB.  **The rule:** every limit that
+   stands for memory is enforced on `capacity()` (the bytes the allocator holds), never on `size()`, and a pool hands
+   out a buffer only when it is a *reasonable fit* -- at most 2x the request here, because the pool exists for the
+   next state of the SAME size and a bigger ratio only buys pinning.  The length-based figure stays where the
+   question is about CONTENT (the token estimate `bytes/token`).
+2. **A bookkeeping total must not count a moved buffer twice.**  Same issue, same file: `recycle()` ran while the
+   entry it came from was still in `states`, so `size()` + the pool counted that buffer twice and the cap DROPPED it
+   -- an over-count that made the pool throw away exactly the multi-GiB buffers it exists to keep (and, on the box's
+   4B test shape, that accidental over-count is what bounded the pinning, so the pre-fix RSS divergence there is
+   small: 1137 MiB of growth against ~831 MiB accounted).  **Move-then-recycle**, and enforce the budget on the
+   post-move figure.  Measured r488 (gfx1201, 1 R9700, dense 4B Q8_0, 8 cycles): `limit` arm worst reserved
+   **1423.2 of 2048 MiB** with 128 entry lines and 0 excess over 2x, `evict` **987.1 of 1024 MiB** with 13
+   evictions, the `LLAMA_SERVER_CACHE_REUSE=0` reference **979.1 of 2048 MiB** and no spare buffer at all; the same
+   traffic on the r487 build has no capacity census to fail (it prints `cache state: ... MiB` in LENGTHS), and one
+   slot with the cache on reads the **same six 24-token responses byte for byte** before and after.  Gate 62
+   (`scripts/gate-cache-ram.sh`); the census is
+   `cache footprint: X MiB reserved = Y MiB in N state(s) + Z MiB spare in M buffer(s), limit L MiB` at `-lv 4`.
+   Corollary for the next cache-like pool: a footprint that is not PRINTED is not measured -- the reporter's own
+   `smaps` walk was the only instrument, and `cache state:` was `SRV_TRC`.

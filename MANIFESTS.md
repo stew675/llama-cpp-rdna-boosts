@@ -75,7 +75,7 @@ with `BLOCK_CLOSURE_STRICT=1` -- the acceptance form: **0 rows** at r383, allowl
 | `0013` | **F5/F6** | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | gates `gate-moe-residency-repro.sh`, `gate-mtp-dev-rows.sh`, `gate-spec-*` |
 | `0014` | **F6** | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring | all three placements **opt-in, default OFF** since r247; `gate-kv-residency.sh` |
 | `0015` | **F6** | the UMA GTT expert store and the `-lme` host-expert budget | `gate-uma-experts.sh` (APU; since r434 its `lazyon`/`lazyoff` arms grade the fit arithmetic against the FILE, and its `off` arm the kill switch's ordering), `gate-host-pool.sh` (discrete) |
-| `0016` | **F6** | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking | `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-kv-admit.sh`, `gate-park-idle-slots.sh` |
+| `0016` | **F6** | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the prompt-cache buffer pool | `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-kv-admit.sh`, `gate-park-idle-slots.sh`, `gate-cache-ram.sh` |
 | `0017` | **F6/F7** | the CLI/args surface, the two catalogues and the three generated docs | `check-gen-docs.sh` + `check-offline-tests.sh` |
 | `0300` | **F0/F1** | `-sm relaxed-tensor` (TEMPORARY, **in the default apply but not an official block**) | a local relaxation of upstream #31081; **not a supported feature** -- delete this patch to return to the r136 tree |
 
@@ -1523,6 +1523,37 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     `llama_get_embeddings_n_embd()`, or to a model's `n_embd_out_impl`; every release (no other gate reaches it).
     Record: `WORKLOG.md` 261208.011, `INVARIANTS.md` r458, `DIAGNOSTIC.md` §2,
     `benchmarks/2026-12-08-sched-prefetch.md`, `patches/README.md` block `0000`.
+
+62. **`--cache-ram` must bound what the prompt cache RESERVES, not only the lengths it holds** (r488, GitHub
+    issue #482, block `0016`) -- `scripts/gate-cache-ram.sh`.  The class: with `LLAMA_SERVER_CACHE_REUSE` (default
+    on) a restored or evicted state's buffer goes back to a spare pool and `take()` resized it down for the next
+    state, and a `std::vector` resized down keeps its CAPACITY -- so a 35 MiB state could live in the multi-GiB
+    buffer a long context left behind.  The limit was enforced on `size()` (lengths) and the pool's own cap summed
+    lengths against capacities, so the cache could hold a multiple of `--cache-ram` in resident buffers (the
+    reporter: two ~195k-token slots on `--cache-ram 24576`, **32.3 GiB of anonymous memory in 36 large mmap'd
+    regions**, all carrying `take()`'s `hg` flag, then OOM).  The fix accounts CAPACITY everywhere the limit is
+    enforced (`server_prompt_cache::{capacity,spare_size,reserved}`, `server_prompt_data::capacity`,
+    `server_prompt_cache_state::capacity`), refuses a spare more than 2x the state it would hold, trims the pool
+    instead of evicting a state when a fresh buffer needs room, and stops `recycle()` counting a buffer twice (it
+    used to run while the entry was still in `states`, which made the pool drop big buffers it could have kept).
+    It also prints the figure at `-lv 4`: `cache footprint: X MiB reserved = Y MiB in N state(s) + Z MiB spare in M
+    buffer(s), limit L MiB`, plus a per-entry `S MiB of state, R MiB reserved` -- **neither line existed before, so
+    the cache was invisible at every verbosity**.  The gate drives three arms on the dense 4B shape (2 slots,
+    `--kv-unified`, `LLAMA_SERVER_LAZY_IDLE_SLOTS=0` so every idle slot is published to the cache): `limit`
+    (`--cache-ram 2048`), `evict` (`--cache-ram 1024`, the make-room path must fire) and `reuseoff`
+    (`LLAMA_SERVER_CACHE_REUSE=0`, the reporter's workaround, no pool at all).  HARD: the census exists, every
+    update reads `reserved <= limit`, every entry reserves at most 2x its state + 32 MiB, the pool and the
+    eviction path really ran, and no arm aborts.  A build without capacity accounting cannot pass: it has no
+    census to bound, which is exactly the pre-fix state.  Measured r488 (gfx1201, 1 R9700): `limit` worst
+    reserved **1423.2 of 2048 MiB** with 128 entry lines and 0 excess over 2x, `evict` **987.1 of 1024 MiB** with
+    13 evictions, `reuseoff` **979.1 of 2048 MiB** with no spare buffer at all; the same traffic on the r487 build
+    holds **1137 MiB of RSS growth that the cache accounts as ~831 MiB**, i.e. the understatement this gate is
+    about (on this dense shape the pinning is bounded by the pre-fix `recycle()` over-count, which is why the
+    r487 build was not caught by RSS alone).  The text is unchanged build to build: one-slot non-unified traffic
+    with the cache on reads the **same 24-token responses, byte for byte** (six hashes identical).  Owed by any
+    change to `take()`/`recycle()`/`alloc()`'s make-room loop/`update()`, the spare pool, or the accounting;
+    every release (no other gate reaches the pool).  Record: `WORKLOG.md` 261211.017, `INVARIANTS.md` r488,
+    `DIAGNOSTIC.md` §6, `patches/README.md` block `0016`.
 
 ## Release cycle: order, concurrency and cost
 
