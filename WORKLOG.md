@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.025 (r476) -- the release actions: `main` 83b1e8ba, tag `v19-8e821c729-r476`, the fork branch re-cut to `.tip`, images verified, and the `.tip` trap caught once
+
+* **Delivery repo.** `main` carries the promotion commit `4d109dee` (block `0013` amended + the gate arm + the docs +
+  the re-cut artifacts), then `7ab4bb87` (the `.tip` correction, below) and `83b1e8ba` (block `0013`'s measured size).
+  `release.json` = `v19-8e821c729-r476`, base `8e821c729`, tip `b4a3c9384`, tree `edbcd8d8b`, optional trees
+  `058cd5b3f` / `302f4bafc`, optional-all `24e16c46f`.  CI on the final commit: "Release patch set" **success**
+  (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS` published), "Validate delivery set"
+  **success** on the tag and on `main`.
+* **The `.tip` trap fired and is recorded.** `release.json.tip` was first written as `1da074fcb` -- the *working
+  chain* tip in `~/llama.cpp` after the amend-and-rebase of block `0013`.  Its tree is `edbcd8d8b`, the same tree the
+  re-cut produces, but a rebased chain's committer stamps are not reproducible, so `scripts/fork-refresh.sh --push`
+  printed **`b4a3c9384`** for the branch.  The rule held exactly as `AGENTS.md` states it (compare trees, never SHAs;
+  the branch tip is the only value to record): `release.json` was corrected with `make-release.sh --tip b4a3c9384`, the
+  tag was moved to the corrected commit, and the tag re-pushed.  A consumer sees one tag; the record keeps the
+  correction rather than pretending the first push was right.
+* **Fork.** `scripts/fork-refresh.sh --push --yes` re-cut `rdna-boosts` from `patches/` at `8e821c729` in the clean
+  `~/llama.cpp`: 20 patches applied strict, applied tree `edbcd8d8b` (== `.tree`), applied tip `b4a3c9384` (== `.tip`),
+  force-with-lease to **the personal fork only**.  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+  reads `b4a3c9384f12…928f` == `.tip`.
+* **Images (off-host, worker).**  The `radiance` watcher picked the tag up inside its 10-minute cron window and ran that
+  tag's `scripts/build-containers.sh --push --prune --force` -- nothing was built on this box.  `--verify-only` after it
+  finished: **all 6 tags for `v19-8e821c729-r476` resolve** at `sha256:b92ca4959d00`, every moving tag (`latest`,
+  `rocm-10.2`, `full-rocm-10.2`, `rocm-10.2-8e821c729`, `full-rocm-10.2-8e821c729`) carries this release, and the
+  collective module **covers all 11 architectures** (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152
+  gfx1153 gfx1200 gfx1201`).
+* **Record.** `WORKLOG.md` 261210.024 (the change), `patches/README.md` block `0013`, `DIAGNOSTIC.md` /
+  `ENVIRONMENT.md` §3, `INVARIANTS.md` 261210.023, `wip/CAMPAIGNS.md` (PROMOTED), the campaign in
+  `archive/work/mtp-host-ingest/`, and the evidence ledger rows against tree `edbcd8d8b`.
+
 ## 261210.024 (r476) -- the MTP host h-rows ingest is FIXED and shipped: the drafter's catch-up ingest is now ordered against the target (one barrier, host path only, block `0013`), and the reproducibility gate gains the `rows-host` arm it never had
 
 **Landing.**  Block `0013` amended (the fix is IN the layer, not a new block): `common/speculative.cpp` gains
