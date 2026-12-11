@@ -4523,5 +4523,19 @@ the code fact behind each, the corrections to the submission's account, the arms
    0 diagnostics from the file) and that the whole set builds; the behavioural arms are the contributor's, which is
    the r466 item-5 evidence model repeated deliberately.
 
+5. **The guard is `_WIN32` because the REMEDY is platform-specific: un-gating the flush would have been a straight
+   loss, and it is measured.**  Forced on EVERY AR end in a throwaway Linux build (the most aggressive un-gated
+   form): decode **50.53 ± 0.13 -> 49.62 ± 0.07 t/s (-1.80 %)** on 27B Q4_K_M, 2x R9700, `-sm tensor`,
+   `ROCBLAS_USE_HIPBLASLT=0`, `llama-bench -r 5`; pp512 1908.67 ± 5.22 -> 1915.13 ± 3.51 (+0.3 %, inside noise),
+   and the text is **identical** (3/3 `302d5692ccef` in both arms) -- so the flush is semantically neutral and
+   still not free.  The op-level instrument agrees with the end-to-end one: `GGML_CUDA_AR_PROFILE=1` reads an AR
+   call p50 of **13.3 -> 17.1 us** (avg 25.7 -> 29.8), i.e. **+3.8 us per call**, and at ~95 AR calls per decode
+   token that is ~360 us of a 20 ms token -- the measured 1.80 %.  WDDM's query is ~95 us, **25x more**, which is
+   why a warmup table and a shape heuristic exist there and why they buy nothing here: a Linux driver submits at
+   launch, so the query submits nothing new.  **Two instrument notes**: `GGML_CUDA_AR_PROFILE=1` is **not** a text
+   arm (the same binary produced 1639-char text under it where the non-profiled arm reads 921, and two profiled
+   runs differed in hash while the non-profiled arms were 3/3 identical), and a flush that changes no text can
+   still move t/s -- for this class the timing and op-level arms are the oracle, never a hash.
+
 Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-r474/` (README + RESOLUTION);
 `patches/README.md` block `0002`; `DIAGNOSTIC.md` §6; `CONTRIBUTORS.md` (PR #473).
