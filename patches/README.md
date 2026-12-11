@@ -291,6 +291,51 @@ measurement and the neutrality arms above are ours.
 then `check-windows-portability.sh`, `check-shlib-symbols.sh`, `test-backend-ops`, `gate-optional-build.sh` (both
 optional trees re-cut on the new default tree) and `validate-set.sh`.  `WORKLOG.md` 261209.009.
 
+### 261210.017 amendment: the expert cache may only remap a table whose type the routed MMVQ kernel serves (issue #471), blocks `0008`, `0012`
+
+**The defect.**  The cache's slot remap hands the routed op an id space of `0 .. slots-1` (arena slots) plus a
+**cold** space `slots + e` (an expert with no slot, read in place from the pinned master / pool).  That cold seam is
+implemented by exactly one kernel - the routed-expert MMVQ (`mmvq-moe.cu`) - and `moe-expert-cache.h` says so in its
+band paragraph.  Every other kernel the routed `MUL_MAT_ID` can dispatch to (MMVF, MMB, MMQ, and the sorted
+per-expert fallback) indexes the compact arena with whatever id it is handed, so a cold id there reads **past** the
+arena: silent garbage, no fault.  The cache nevertheless took over any host expert table, including one whose type
+is not quantized at all.
+
+**What surfaced it.**  Unsloth's "UD" quants keep the **last layer at higher precision**: `gemma-4-26B-A4B-it`
+UD-Q8_K_XL carries 8 BF16 tensors in `blk.29` (`ffn_gate_up_exps`, `ffn_down_exps`, the dense four, 2 attention
+projections) where the plain Q8_0 file of the same snapshot carries Q8_0.  So 2 of its 60 expert tables are BF16,
+the cache sized 44 slots/table from the 8192 MiB budget, and the two BF16 tables were served through a remap whose
+cold ids no kernel could resolve.  The plain Q8_0 file - same tensor names, same shapes, same per-expert bytes, no
+BF16 - is coherent on the same build and config.
+
+**The fix: a table's type decides whether the remap may serve it, and a non-servable table is IDENTITY or UNCACHED.**
+`0008` carries the predicate (`moe_cache_type_remap_servable`, kept identical to `mmvq-moe.cu`'s
+`GGML_CUDA_MMVQ_MOE_INSTANTIATE` list), the `table_t::need_full` latch set at both registration sites with its own
+census line, the placement (`layer_slots` pins such a layer at its FULL count, the alloc descent drops it to 0 slots
+instead of halving it, and the identity mirror bypasses `heat_seed_above_floor`, which is a placement preference and
+not an option here), and the three guards (the eager hook declines before it makes the take-over promise, the device
+remap refuses the table, and `moe_cache_get_table` refuses anything but identity as the final backstop).  Identity is
+safe for **any** type: the redirect only moves `src0.data`, and a byte-for-byte mirror is indexed by the raw routing
+ids.
+
+`0012` carries the one hunk that belongs to its own text: the per-device budget block, where a type-pinned table's
+full mirror is held back from the uniform `slots = budget / per_expert_bytes` arithmetic (an over-committed plan
+spends the alloc descent on tables that would otherwise fit).
+
+**Measured (gfx1201 + gfx1100, `--fit off`, `--cpu-moe -lme mirror`, `MOE_EXPERT_CACHE_MIB=8192`).**  Six
+configurations that failed on r473 (`--cpu-moe`, `-ncmoe 4/6/8`, a 2048 MiB arena, `GGML_MOE_DEVREMAP=0`) now read
+the **same** greedy text as the all-in-VRAM reference (one sha, `1335522b02d7`), and the mechanism is visible in the
+census: the two BF16 tables are `FULLY RESIDENT (128/128 slots): identity fast path ON` while the 58 Q8_0 tables keep
+`38 slots/table` and `takeover=696`, `colds=447` (the quantized cold path, unchanged and correct).  For an
+all-quantized file the change is **inert**: the pre/post census of the Q8_0 model is identical to the digit (45
+slots, `takeover=716`, `colds=238`, same text).  Decode on the reporter's card, `-ncmoe 30`: UD 35.5 t/s against 37.5
+pre-fix (which read garbage) and 37.1 for the all-Q8_0 control, i.e. the pin costs ~4 % against a coherent model and
+~4.3x against the cache-off 8.2 t/s.
+
+**Gates** `gate-host-pool.sh` (both `GGML_MOE_DEVREMAP` arms), `gate-moe-promise.sh` (the guards move where a promise
+is made), `gate-uma-experts.sh` (the same sizing function serves the GTT tier), `gate-prefill-logits.sh`,
+`gate-optional-build.sh`, `validate-set.sh` and the rung reconciliation.  `WORKLOG.md` 261210.017, `INVARIANTS.md` r474.
+
 ### What the layer column means (`F0`-`F7`)
 
 A **layer** here is a **dependency rank**, not a subsystem grouping: layer `F(k)` may reference only `F(0..k-1)`,
@@ -1261,6 +1306,14 @@ are `0012`'s text) — `INVARIANTS.md` r471.  Kill switch `MOE_EXPERT_CACHE_DECA
 exactly.  Measured neutral on this box (see the benchmark record); `gate-host-pool.sh` 61/61 at both
 `GGML_MOE_DEVREMAP` arms.
 
+**r474 (issue #471): the remap may only serve a table whose TYPE the routed-expert MMVQ kernel is instantiated
+for.**  The cold id space (`slots + e`) exists in one kernel, so a host expert table of any other type (BF16/F16/F32,
+and the TQ types `mmvq.cu` does not instantiate - an unsloth "UD" quant keeps its last layer at higher precision, which
+is how it surfaced) is pinned at its FULL slot count and served as **identity**, or it runs uncached; never at a
+partial count, which is the arena-plus-remap state its type cannot resolve.  `moe_cache_type_remap_servable`, the
+`table_t::need_full` latch, the placement in `alloc_all_locked` and the three guards (eager hook, device remap,
+`moe_cache_get_table`) are here; block `0012` carries the budget holdback hunk.  See the 261210.017 amendment.
+
 **r440 (issue #440): the priming sizing says how much of the slab's reserve it is NOT handing to the arena.**  The
 `MOE_EXPERT_CACHE_SIZE_AT_PRIME=1` default cannot run `slab_extend` (r74: the extension would map the reserve before
 the first wide prefill's graph exists), so whatever the reserve did not need stays unmapped for the whole run and
@@ -1523,6 +1576,13 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
 `tests/` additions and the four delivery tests.
+
+**r474 (issue #471): the arena budget block holds back a type-pinned table's full mirror.**  `alloc_all_locked`'s
+per-device budget (`size_t budget`, this block's own sizing text) subtracts `dev_full_bytes[d]` - the bytes of the
+tables whose TYPE the slot remap cannot serve, which block `0008` pins at their full slot count - before the uniform
+`slots = budget / per_expert_bytes` count is derived, so the remaining tables are not sized as if that memory were
+free.  The one-line placement rule follows `dev_head_bytes`'s (the MTP head's, which this block also owns the readers
+of).  See the 261210.017 amendment.
 
 **r471 (contributor PR #443, `@briansp2020`): the LFRU decay clock counts policy calls of one token's routed ids.**  `decay_call_locked(t, n_used)` runs once per
 decode policy call before its accesses — in the eager hook here (`moe_cache_update_host`'s pass-1 loop) and in the

@@ -4294,3 +4294,61 @@ here) -- 1.26x and 2.07x, the reporter's signature.
 Record: `WORKLOG.md` 261210.016; issue #469 (the report and the reply); the forensics (the four experiment variants,
 the op-output dump/`cmp` bit-identity harness with its must-diverge control, the matched-shape A/B harness and the
 recorded baseline) at `~/.cache/rdna-boosts/rdna2-fa-band/`; `patches/README.md` block `0004` owns the launcher.
+
+## r474 (2026-12-10, issue #471) — the expert cache's slot remap is only sound for a table whose type the routed-expert MMVQ kernel serves; a non-quantized expert table is IDENTITY or UNCACHED, never a partial arena
+
+**The defect.**  The cache hands a routed `MUL_MAT_ID` an id space of `0 .. slots-1` (arena slots) plus a **COLD** space
+`slots + e`, an expert with no slot that the kernel reads in place from the pinned master / pool.  That seam is
+implemented by **one** kernel: `mul_mat_vec_q_moe_launch` (`mmvq-moe.cu`).  Every other kernel the routed op can
+dispatch to -- MMVF, MMB, MMQ, and the sorted per-expert fallback in `ggml_cuda_mul_mat_id` -- indexes the compact
+arena with the id it is given, so a cold id there is an out-of-bounds read **inside the arena's slab**: garbage
+text, no fault, no assertion.  `moe-expert-cache.h`'s band paragraph already stated the rule ("it reads the arena
+through the slot remap; MMQ/MMF do not"); the registration path did not enforce it, so **any** host expert table could
+be taken over, including one whose type is not quantized at all.
+
+1. **The trigger is a mixed-precision expert set, which is what a "UD" quant produces.**  `gemma-4-26B-A4B-it`
+   `UD-Q8_K_XL` carries 8 **BF16** tensors in `blk.29` (`ffn_gate_up_exps`, `ffn_down_exps`, the four dense, two
+   attention projections) where the plain Q8_0 file of the same snapshot carries Q8_0 -- same names, same shapes, same
+   per-expert bytes.  So 2 of its 60 expert tables are BF16, the cache sized **44 slots/table** from an 8192 MiB
+   budget (exactly the reporter's log line), and those two tables were served through the remap.  The **plain Q8_0
+   file is coherent on the same build and config**, which is the control that makes this a type question and not a
+   size/placement one.  Reported as `<unused49>` repeated from the first token on r472 (gfx1100, `--cpu-moe
+   --limit-host-experts mirror`); reproduced here on both gfx1100 and gfx1201 and with `-ncmoe` as well.
+2. **The state that breaks is "arena plus remap", and it is reached by every partial residency, not only by a miss.**
+   Failing arms on r473, all with the UD file: `--cpu-moe -lme mirror` (44/128 slots), `-ncmoe 6` and `-ncmoe 8`
+   (128 slots but **not identity** -- `heat_seed_above_floor` withholds the mirror from the tables below the wide work
+   layout), a 2048 MiB arena (82 slots), and `-ncmoe 4` at both budgets.  Coherent arms: the same model all-in-VRAM,
+   any config with `MOE_EXPERT_CACHE_MIB=0`, the plain Q8_0 file at every one of those configs, and `-ncmoe 1`
+   (one BF16 layer only, which the arena holds at **identity**).  So the census that names the class is *identity vs
+   remap*, and `takeover=0` is the tell for a healthy small arena.
+3. **The fix is a placement rule, not a kernel.**  `moe_cache_type_remap_servable()` mirrors `mmvq-moe.cu`'s
+   `GGML_CUDA_MMVQ_MOE_INSTANTIATE` list (the 23 quantized types; TQ1_0/TQ2_0 are **not** in it and are therefore
+   covered by the same rule).  A table of any other type gets `table_t::need_full`, which (a) pins its LAYER at the
+   full slot count, (b) drops that layer to 0 slots instead of halving it when the mirror does not fit, (c) bypasses
+   `heat_seed_above_floor` for the identity fill (a placement preference, not an option, when the remap cannot serve
+   the table), and (d) is declined by the eager hook (before the take-over promise is made), by the device remap
+   (`devremap_ok_locked`, whose map encodes cold ids unconditionally) and by `moe_cache_get_table` (the final
+   backstop).  **Identity is safe for ANY type** because the redirect only moves `src0.data`: a byte-for-byte mirror
+   is indexed by the raw routing ids, so MMVQ, MMVF, MMB and MMQ are all valid there (r258's contract).  The
+   settle/re-arm path is NOT special-cased for a pinned layer: if the slab takes its arena back, a re-arm at a partial
+   count is **declined by the guards** (the op then reads the scheduler's copy -- correct, not garbage) until the
+   layer's full count is restored.  The GUARD is the invariant; the placement is the optimisation.
+4. **The budget arithmetic has to hold the pin back, or the plan over-commits.**  A pinned table is all-or-nothing, so
+   its bytes come out of the per-device budget before `slots = budget / per_expert_bytes` (the same shape as the MTP
+   head's `dev_head_bytes`, which block `0012` owns).  On the reporter's config that is 1452 MiB of layer-29 mirror
+   against 8192: the 58 Q8_0 tables come out at 38 slots instead of 44, the arena at 8093 of 8192 MiB, and the cost
+   is a hit rate of 68.6 % against 74.8 % (all of it on the quantized cold path, which is correct by construction).
+5. **The change is INERT for an all-quantized set, and that is checkable to the digit.**  The Q8_0 file's pre/post
+   exit census is identical (45 slots/table, `takeover=716`, `colds=238`, same text), because `need_full` is false
+   everywhere and `dev_full_bytes` is 0.  Decode on gfx1100 (`-ncmoe 30`, `llama-bench tg64`): UD **35.5** t/s with
+   the fix against **37.5** pre-fix (which read garbage) and **37.1** for the Q8_0 control, with the cache-off arm at
+   **8.2** -- i.e. the pin costs ~4 % and the alternative costs 4.3x.
+6. **Do not "fix" this by teaching MMVF the cold seam.**  The dispatch for a non-quantized routed `MUL_MAT_ID` is not
+   one kernel: it is MMVF inside `MMVQ_MAX_BATCH_SIZE`, then `use_mmq_few` (NVIDIA), then MMB, then MMQ, then the
+   sorted per-expert fallback -- and the fallback slices `src0->data + i02*nb02` per expert with the **ids it was
+   given**, so it would need the seam too.  The invariant is therefore about the TABLE's eligibility, not about
+   making every kernel aware of a compact arena.
+
+Record: `WORKLOG.md` 261210.017 (the exact commands: the failing/reference arm matrix on both cards, the pre/post
+census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (the report and the reply);
+`patches/README.md`'s 261210.017 amendment (blocks `0008` + `0012`).

@@ -89414,10 +89414,10 @@ index 5605bf7a4..b09ccddca 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..f60b105d8
+index 000000000..e6922dcbb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,14630 @@
+@@ -0,0 +1,14747 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -89540,6 +89540,36 @@ index 000000000..f60b105d8
 +// becomes ambiguous).
 +static void heat_map_open_locked(const char * model_path);
 +
++// issue #471: can this table's weight TYPE be served through the slot remap at all?
++//
++// The remap hands the op an id space of `0 .. slots-1` (arena slots) plus a COLD space `slots + e` (an expert
++// with no slot, read in place from the pinned master / pool).  That cold seam is implemented by ONE kernel:
++// the routed-expert MMVQ (`mul_mat_vec_q_moe_launch`, mmvq-moe.cu).  Every other kernel the routed op can
++// dispatch to -- MMVF, MMB, MMQ, and the sorted per-expert fallback -- indexes the compact arena with
++// whatever id it is handed, so a cold id there reads PAST the arena: silent garbage, not a fault.
++//
++// So a table is remap-servable only when its type is a type that kernel is instantiated for.  Anything else
++// (BF16 / F16 / F32, and the TQ types mmvq.cu does not instantiate) must be served as IDENTITY -- its FULL
++// slot count, raw routing ids over a byte-for-byte mirror -- or not served at all.  This is not academic:
++// an unsloth "UD" quant keeps its LAST layer at higher precision, so a `--cpu-moe` Q8_K_XL Gemma-4 carries
++// two BF16 expert tables among sixty Q8_0 ones, and the cache took those two over and emitted `<unused*>`.  Keep
++// this list identical to the `GGML_CUDA_MMVQ_MOE_INSTANTIATE` block in mmvq-moe.cu.
++static bool moe_cache_type_remap_servable(ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_Q1_0:    case GGML_TYPE_Q2_0:
++        case GGML_TYPE_Q4_0:    case GGML_TYPE_Q4_1:   case GGML_TYPE_Q5_0:   case GGML_TYPE_Q5_1:
++        case GGML_TYPE_Q8_0:    case GGML_TYPE_MXFP4:  case GGML_TYPE_NVFP4:
++        case GGML_TYPE_Q2_K:    case GGML_TYPE_Q3_K:   case GGML_TYPE_Q4_K:   case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q6_K:
++        case GGML_TYPE_IQ1_S:   case GGML_TYPE_IQ1_M:  case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ2_S:   case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:  case GGML_TYPE_IQ4_NL:
++        case GGML_TYPE_IQ4_XS:
++            return true;
++        default:
++            return false;
++    }
++}
++
 +// wip/host-expert-master-drop (TODO #55): one pinned, one-host-expert staging entry for a PAGEABLE master
 +// (see `expert_host_src`).  `busy` means a device copy is reading it, so it must not be rewritten until
 +// `ev` signals.
@@ -89560,6 +89590,11 @@ index 000000000..f60b105d8
 +    size_t      host_pitch  = 0;    // host row pitch (nb[1]) for a strided axis-0 slice; 0 => contiguous 1-D fill
 +    int         split_axis  = -1;   // -1 = whole expert; 0/1 = the master axis this slice was split on
 +    bool        cold_safe   = true; // false: the host geometry is not representable by a single UVA read
++    // issue #471: this table's weight type is not one the routed-expert MMVQ kernel serves, so its remap can
++    // carry no cold id (`moe_cache_type_remap_servable`).  Such a table is placed at its FULL slot count so
++    // the identity fast path serves it from a byte-for-byte mirror, or it runs uncached -- never at a partial
++    // count, which is the arena-plus-remap state its type cannot resolve.
++    bool        need_full   = false;
 +    // wip/fix-gemma-4 (TODO #77/C): a FUSED table under `-sm tensor` (gemma4 `ffn_gate_up_exps`, whose
 +    // device slot is `[gate_slice | up_slice]`).  The slot is assembled by concatenating these host
 +    // ranges in order; `n_slices == 0` means the historical single slice (`src_off`/`host_pitch`).
@@ -89787,6 +89822,28 @@ index 000000000..f60b105d8
 +// per-device simple tensor a hook saw may be a different pointer than the one the op reads after a meta
 +// graph rebuild: the consumer falls back to this when the pointer alias misses.
 +std::map<std::tuple<int, std::string, int>, int> g_sem_to_id;
++
++// issue #471: latch `need_full` on a table whose type the slot remap cannot serve (see
++// `moe_cache_type_remap_servable`).  Called once per registration, so it also states the consequence: the
++// table is placed at its FULL slot count and served as identity, or it runs uncached (the scheduler's
++// whole-table copy, exactly as with the cache off).  Without the line the placement is the only evidence,
++// and it looks like an ordinary shortfall.
++static void mark_type_pinned_locked(int table, ggml_type type) {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (table < 0 || table >= (int) g_tables.size()) {
++        return;
++    }
++    table_t & t = g_tables[table];
++    if (t.need_full) {
++        return;
++    }
++    t.need_full = true;
++    GGML_LOG_INFO("%s: layer=%d role=%s: %s expert tables are not served by the routed-expert MMVQ kernel, so "
++                  "the slot remap can never name a cold expert of them (issue #471): the table is pinned at its "
++                  "FULL slot count (identity) and runs uncached if that does not fit\n",
++                  __func__, t.layer, t.role.c_str(), ggml_type_name(type));
++}
++
 +// wip/host-expert-dio-cache Phase 1: host tensor data pointer -> on-disk source.  Populated by the
 +// loader only when `MOE_HOST_POOL_MIB > 0`; later phases open the file lazily and fill the pool from it.
 +struct host_src_t {
@@ -96186,7 +96243,11 @@ index 000000000..f60b105d8
 +    // Arena mode is for the set that does NOT fit (slots < n_experts, so this path is not reached); when it is
 +    // forced on a fitting set the per-table remap path serves it instead.
 +    const bool identity_ok = !(g_gtt_arena && table_master_pageable(t));
-+    if (identity_ok && slots == t.n_experts && t.host != nullptr && t.expert_bytes > 0 && heat_seed_above_floor(t)) {
++    // issue #471: `heat_seed_above_floor` asks whether this table's arena starts above the wide work layout,
++    // and refuses to seed one that does not.  A type-pinned table cannot take the remap path at all, so the
++    // answer is not a preference for it: mirror it regardless, or it must not be served (the guards below).
++    if (identity_ok && slots == t.n_experts && t.host != nullptr && t.expert_bytes > 0 &&
++        (t.need_full || heat_seed_above_floor(t))) {
 +        bool ok = true;
 +        for (int e = 0; e < t.n_experts && ok; ++e) {
 +            void * dst = (char *) t.arena + (size_t) e * t.expert_bytes;
@@ -96429,6 +96490,10 @@ index 000000000..f60b105d8
 +    int64_t dev_max_experts[GGML_CUDA_MAX_DEVICES] = {0};
 +    int     dev_n_tables [GGML_CUDA_MAX_DEVICES] = {0};
 +    int64_t dev_head_bytes[GGML_CUDA_MAX_DEVICES] = {0};
++    // issue #471: the bytes of tables pinned at their FULL slot count because their TYPE cannot carry a cold
++    // id through the slot remap (`t.need_full`).  Inside the budget (unlike the head's), but held back from
++    // the uniform `slots = budget / per_expert_bytes` arithmetic, because a full mirror is all-or-nothing.
++    int64_t dev_full_bytes[GGML_CUDA_MAX_DEVICES] = {0};
 +    int     max_dev = -1;
 +    // wip/apu-expert-gtt P3c: the MTP/nextn HEAD's tables are pinned (full slot count) and their bytes are NOT
 +    // part of the budget the trunk's residency is computed from -- they are metadata overhead read on every
@@ -96441,6 +96506,13 @@ index 000000000..f60b105d8
 +        }
 +        if (table_pinned_head(t)) {
 +            dev_head_bytes[t.device] += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
++            if (t.device > max_dev) {
++                max_dev = t.device;
++            }
++            continue;
++        }
++        if (t.need_full) {
++            dev_full_bytes[t.device] += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
 +            if (t.device > max_dev) {
 +                max_dev = t.device;
 +            }
@@ -96487,6 +96559,12 @@ index 000000000..f60b105d8
 +            // P3c: `-lme` buys TRUNK residency; the head's bytes sit on top of it, inside the same store.
 +            const int64_t trunk_budget = (int64_t) g_budget - dev_head_bytes[d];
 +            budget = trunk_budget > 0 ? (size_t) trunk_budget : 0;
++        }
++        // issue #471: the type-pinned tables need their FULL mirror or nothing, so their bytes come out of the
++        // budget before the uniform count is derived -- the remaining tables must not be sized as if that
++        // memory were free (an over-committed plan spends the descent on tables that would otherwise fit).
++        if (dev_full_bytes[d] > 0) {
++            budget = (size_t) dev_full_bytes[d] < budget ? budget - (size_t) dev_full_bytes[d] : 0;
 +        }
 +        // wip/apu-expert-gtt P3: the GTT store's extent IS this tier's budget, and it is bounded TWICE by
 +        // construction -- the loader sized it from `-lme` under the `MOE_HOST_LIMIT_FRAC` / `MemAvailable`
@@ -96614,8 +96692,10 @@ index 000000000..f60b105d8
 +    // same remap id names different experts.  Take the minimum over the devices that own a layer;
 +    // for `-sm layer` every layer has one device, so this is exactly the old per-device count.
 +    int layer_slots[512];
++    bool layer_need_full[512];
 +    for (int i = 0; i < 512; i++) {
 +        layer_slots[i] = -1;
++        layer_need_full[i] = false;
 +    }
 +    for (const table_t & t : g_tables) {
 +        if (t.allocated || t.layer < 0 || t.layer >= 512 || t.device < 0 || t.device >= GGML_CUDA_MAX_DEVICES) {
@@ -96624,6 +96704,14 @@ index 000000000..f60b105d8
 +        // P3c: a head layer is pinned at its FULL slot count, whatever the trunk's budget came out as.
 +        if (table_pinned_head(t)) {
 +            layer_slots[t.layer] = (int) t.n_experts;
++            continue;
++        }
++        // issue #471: a layer holding a table whose type the slot remap cannot serve is pinned at its FULL slot
++        // count -- it is served as identity or not at all.  The alloc descent below drops such a layer to 0
++        // slots rather than halving it, so a shortfall can never build the partial arena that reads garbage.
++        if (t.need_full) {
++            layer_slots[t.layer] = (int) t.n_experts;
++            layer_need_full[t.layer] = true;
 +            continue;
 +        }
 +        const int s = slots_d[t.device];
@@ -96665,7 +96753,9 @@ index 000000000..f60b105d8
 +        bool any_short = false;
 +        int  n_layers  = 0;
 +        for (int i = 0; i < 512; i++) {
-+            if (layer_full[i] < 0) {
++            if (layer_full[i] < 0 || layer_need_full[i]) {
++                // issue #471: a type-pinned layer is already full-or-nothing and its bytes are already out of
++                // `budget_d`, so it takes no part in this pass (charging it again would drop trunk layers).
 +                continue;
 +            }
 +            n_layers++;
@@ -96694,7 +96784,7 @@ index 000000000..f60b105d8
 +            std::vector<int> order;
 +            order.reserve((size_t) n_layers);
 +            for (int i = 0; i < 512; i++) {
-+                if (layer_full[i] < 0) {
++                if (layer_full[i] < 0 || layer_need_full[i]) {
 +                    continue;
 +                }
 +                // P3c: a pinned head layer is already FULL and its bytes are already outside the budget, so
@@ -96843,10 +96933,12 @@ index 000000000..f60b105d8
 +                if (mn == target) {
 +                    break;   // uniform
 +                }
-+                if (identity_mode && requested > 0) {
++                if ((identity_mode || layer_need_full[layer]) && requested > 0) {
 +                    // this layer was placed at its FULL slot count: if the full count does not fit, run the
 +                    // layer uncached (0 slots) and leave every other layer at identity -- do NOT spread a
-+                    // smaller uniform count, which costs the identity fast path for all of them
++                    // smaller uniform count, which costs the identity fast path for all of them.  A layer
++                    // pinned by issue #471 (a type the slot remap cannot serve) has no other choice: a partial
++                    // count there is the state that reads garbage, so it goes to 0 slots as well.
 +                    target = 0;
 +                    break;
 +                }
@@ -100012,6 +100104,11 @@ index 000000000..f60b105d8
 +        if (layer >= 0) {
 +            const int table = moe_cache_table(weight, layer, name_role(weight).c_str(), n_experts, expert_bytes,
 +                                              host_bytes, slice_off, host_pitch, split_axis, weight->data, device);
++            // issue #471: a type the routed-expert MMVQ kernel does not serve is placed at its full slot count
++            // or not served by the cache at all (see `moe_cache_type_remap_servable`).
++            if (table >= 0 && !moe_cache_type_remap_servable(weight->type)) {
++                mark_type_pinned_locked(table, weight->type);
++            }
 +            // The gather kernel reads the host master IN PLACE (`weight->data` below).  That is only
 +            // safe when the master has a device mapping; for a pageable model mapping the kernel read
 +            // is a fatal page-not-present fault (issue #116).  Decline and let the scheduler's host
@@ -102032,6 +102129,11 @@ index 000000000..f60b105d8
 +    if (table < 0) {
 +        return -1;
 +    }
++    // issue #471: a table whose type the routed-expert MMVQ kernel does not serve is pinned at its FULL slot
++    // count (identity) or run uncached -- never at a partial count (see `moe_cache_type_remap_servable`).
++    if (!moe_cache_type_remap_servable(weight->type)) {
++        mark_type_pinned_locked(table, weight->type);
++    }
 +    // Prime and arm.  Registering supersedes `moe_cache_update_host`'s priming pass (`t.primed`), and the
 +    // moment the table set is complete the arena sizes -- arming HERE means the first ubatch of this very
 +    // pass is already served from the arena, not the second pass onwards.  A warmup-first workload is
@@ -102099,6 +102201,14 @@ index 000000000..f60b105d8
 +    }
 +    std::lock_guard<std::mutex> lock(g_mutex);
 +    table_t & t = g_tables[table];
++    // issue #471: this table's type is not served by the routed-expert MMVQ kernel, so a cold id in its remap
++    // would be read as an arena slot by whichever kernel does run -- past the compact arena.  Identity (the
++    // full mirror, raw ids) is the only remap-free way to serve it; anything else declines HERE, before the
++    // take-over promise is made, so the scheduler's own copy serves the op.
++    if (t.need_full && !(t.identity && t.arena != nullptr && t.slots >= t.n_experts)) {
++        g_decline_all++;
++        return false;
++    }
 +    // issue #294: this is the one path that issues DEVICE copies from a scheduler callback, so it owns the
 +    // device the copies run on.  `cudaMemcpyAsync`/`cudaMemcpy2DAsync` -- and the `cudaHostAlloc` bounce
 +    // allocation a pageable master needs -- resolve against the CURRENT device, while the table, its arena
@@ -102571,6 +102681,7 @@ index 000000000..f60b105d8
 +// Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 +static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
 +    return g_sized && !t.dr_failed && !t.fill_failed && devremap_cold_ok_locked(t) && t.n_slices == 0 && !t.identity &&
++           !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
 +           t.arena != nullptr && t.slots > 0 && t.device == device && t.n_experts > 0 &&
 +           n_used < t.n_experts && t.remap_dev != nullptr && n_used * n_tok <= t.remap_cap &&
 +           (t.dr_device < 0 || (t.dr_device == device && t.dr_cap == t.remap_cap));
@@ -102904,6 +103015,12 @@ index 000000000..f60b105d8
 +    table_t & t = g_tables[id];
 +    if (t.fill_failed) {
 +        return false;   // issue #274: never hand out the arena of a table whose fills have failed
++    }
++    // issue #471: a table whose type the routed-expert MMVQ kernel does not serve can only be read from a
++    // byte-for-byte mirror of itself (the identity branch below).  Anything else -- a slot remap, a cold id, a
++    // prefill landing remap -- would be indexed by a kernel that does not know the id space.
++    if (t.need_full && !(t.identity && t.arena != nullptr && t.slots >= t.n_experts)) {
++        return false;
 +    }
 +    // Identity fast path: slot == expert, the whole table is resident, so the arena is indexed by the
 +    // raw routing ids and no remap (and no per-token host routing readback) is needed.  AT ANY WIDTH

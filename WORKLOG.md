@@ -16,11 +16,124 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.017 (r474) -- issue #471: the expert cache served a remap to a table whose TYPE the routed MMVQ kernel does not cover, so a mixed-precision expert set read garbage; a type-pinned table is IDENTITY or UNCACHED (blocks `0008` + `0012`)
+
+**The report** (`@geekyjackson`, RX 7900 XTX / gfx1100, image `rocm-10.2-v19-8e821c729-r472`): Gemma-4 26B-A4B
+`UD-Q8_K_XL` at `--cpu-moe --limit-host-experts mirror` with `MOE_EXPERT_CACHE_MIB=8192` emits `<unused49>` repeated
+from the first token, while upstream ROCm on the same file is coherent and r472's `UD-Q4_K_XL` run is coherent too.
+Their log also names the two facts that decide it: the cache sized **44 slots/table**, and there is no H2D staging
+region (every host table gathers).
+
+**Reproduced here, first try, on both of this box's cards.**  The reporter's own GGUF is at
+`/llm/models/Gemma4/26B-A4B/Q8_K_XL/`: `--cpu-moe -lme mirror MOE_EXPERT_CACHE_MIB=8192`, `--fit off`, greedy
+`-n 40`, on gfx1100 **and** on gfx1201 (so not an arch matter) reads the same garbage class.  The matrix that
+localised it (`HIP_VISIBLE_DEVICES=1` for gfx1100, `0` for gfx1201, `MOE_EXPERT_HEATMAP=load` with an empty dir so
+the prior is not a variable - the first run of this session wrote a sidecar next to the GGUF, which is exactly the
+"residency selects the kernel set" trap of `GREEDY-PURITY.md` §89):
+
+| arm | r473 (pre-fix) | r474 |
+|---|---|---|
+| UD file, all in VRAM (`-ngl 99`, no expert offload) | coherent | coherent (reference) |
+| UD file, `--cpu-moe -lme mirror`, MIB 8192 (44 slots/table) | **garbage** | coherent |
+| UD file, `-ncmoe 4` / `-ncmoe 8`, MIB 8192 | coherent / **garbage** | coherent / coherent |
+| UD file, `-ncmoe 4`, MIB 2048 (82 slots) | **garbage** | coherent |
+| UD file, `--cpu-moe -lme mirror`, `GGML_MOE_DEVREMAP=0` | **garbage** | coherent |
+| UD file, any of the above with `MOE_EXPERT_CACHE_MIB=0` | coherent | coherent |
+| **plain Q8_0 file**, `--cpu-moe -lme mirror`, MIB 8192 (45 slots) | coherent | coherent |
+
+Every r474 arm reads ONE text, byte-identical to the all-in-VRAM reference (`1335522b02d7`).
+
+**What the two files differ in, and it is one thing.**  Same snapshot, same 658 tensor names, same shapes, same
+per-expert bytes - the UD recipe keeps the **last layer at higher precision**: `blk.29.ffn_gate_up_exps.weight`,
+`blk.29.ffn_down_exps.weight` and six dense/attention tensors are **BF16** in `UD-Q8_K_XL` and Q8_0 in the plain
+file (8 type diffs, nothing else).  So 2 of the 60 expert tables are BF16, and the cache took those over.
+
+**The mechanism.**  The cache's slot remap hands the routed op `0 .. slots-1` (arena slots) plus a **cold** id space
+`slots + e` (an expert with no slot, read in place from the pinned master / pool).  That seam exists in exactly one
+kernel - the routed-expert MMVQ (`mmvq-moe.cu`) - which `moe-expert-cache.h`'s band paragraph already states.  Every
+other kernel the routed `MUL_MAT_ID` dispatches to (MMVF, MMB, MMQ, and the sorted per-expert fallback) indexes the
+compact arena with whatever id it is handed, so a cold id there reads past the arena **inside the slab**: garbage
+text, no fault, no assert.  The reporter's census shows the cold path is reached (`colds=118` here, `447` on my
+re-cut config) and that the two BF16 tables were the ones with no resolvable id.  `-ncmoe 4` was coherent
+pre-fix only because that arena is *fully resident and identity* (`takeover=0`); `-ncmoe 6` is the first size where
+`heat_seed_above_floor` withholds the mirror and the remap serves instead - which is why the comment in the thread
+about `-ncmoe`/ubatch sizes pointed at the right subsystem and the wrong trigger.
+
+**The fix.**  A table's type decides whether the remap may serve it (`moe_cache_type_remap_servable`, kept identical
+to `mmvq-moe.cu`'s `GGML_CUDA_MMVQ_MOE_INSTANTIATE` list: the 23 quantized types; TQ1_0/TQ2_0 are not in it and are
+covered by the same rule).  A table of any other type gets `table_t::need_full` ("type-pinned") and is served as
+**identity** - its full slot count, a byte-for-byte mirror indexed by the raw ids, which is type-agnostic because the
+redirect only moves `src0.data` (r258's contract) - or it runs **uncached**.  Never at a partial count.  Placement:
+the layer is pinned at its full count, the alloc descent drops it to 0 slots instead of halving it, the identity
+mirror bypasses `heat_seed_above_floor` (a placement preference has no standing when the remap cannot serve the
+table), and the budget block holds the mirror's bytes back from the uniform `slots = budget / per_expert_bytes`
+arithmetic (block `0012`'s text, so that hunk lands there).  Guards, three deep, so no path can serve the bad state:
+the eager hook declines *before* it makes the take-over promise, `devremap_ok_locked` refuses the table outright,
+and `moe_cache_get_table` refuses anything but identity as the final backstop.  The settle/re-arm path is deliberately
+not special-cased: a slab-evicted pinned layer that re-arms at a partial count is declined by the guards (the op
+reads the scheduler's copy - correct, just slow) rather than served wrongly.
+
+**Measured cost, and non-vacuity.**  The pinned mirror is 1452 MiB of layer-29 BF16 against the 8192 MiB budget, so
+the 58 Q8_0 tables come out at 38 slots/table instead of 44 and the arena at 8093 MiB; `takeover=696`, `colds=447`,
+hit 68.6 % against 74.8 %.  For an **all-quantized** file the change is inert to the digit: the Q8_0 model's pre/post
+census is identical (45 slots, `takeover=716`, `colds=238`, same text).  Decode on the reporter's card (gfx1100,
+`-ncmoe 30`, `llama-bench -p 0 -n 64 -r 3`): UD **35.5** t/s with the fix against **37.5** pre-fix (which read
+garbage) and **37.1** for the all-Q8_0 control, with the cache off at **8.2** - the pin costs ~4 % and the
+alternative costs 4.3x.
+
+**Gates on the release tree `bf528172`** (built at `~/bin/build-llama-rocm`, `all` profile; the working chain
+`440b47f14` carries the same tree).
+
+* `validate-set.sh` **GREEN**: strict 20-patch apply on a fresh base tarball -> tree `bf528172`, every checksum, both
+  optional artifacts (`0100` alone `fdcebced4`, `0101` alone `437a8d567`, cumulative `d4c8ffd15`), the Windows
+  portability scan (1364 files), the system-header check, tree hygiene, block closure, the per-block parse, the
+  credit register, and the file-set reconciliation (`check-rung-file-sets.py`: 0 unexplained against r473).
+* `gate-optional-build.sh` (gate 47) **PASS** at cumulative tree `d4c8ffd15` (`all` target; 16 shared libraries
+  resolve every symbol).
+* `gate-host-pool.sh` **60/60 PASS at BOTH `GGML_MOE_DEVREMAP` arms** (default and `=0`), every arm 172 chars
+  `de61b9b1bed7`, `--keep` logs kept; the exit census names the form (`device remap: 0 tables served, 4893 of 4893
+  offers declined` - this pool config serves its tables as identity, which is the documented reason a remap arm
+  declines).
+* `gate-moe-promise.sh` **PASS**: the `seq` arms byte-identical, and the `fault` arm's broken promises
+  `216 == repaired 216`, `stale=0`, text identical to the no-fault arm (`c0e7e91d84c4`) - the guards move where a
+  promise is made, so this is the gate that had to be re-run.
+* `gate-moe-residency-repro.sh` **PASS**: one build, 8 fresh processes at `MOE_EXPERT_CACHE_MIB=8192` with
+  `--spec-type draft-mtp` all read `92021e56ee6e`, the 12288 pressure control and the `--spec-type none` trigger
+  control agree, the census is non-vacuous (h=0.9185, fills 17492, evictions 9788, draft acceptance `0.67340`).
+  This is the host-expert + cache + MTP shape, i.e. the closest neighbour of this change.
+* `gate-prefill-logits.sh` **0.000000 / 100.000 %** against the recorded 10.2 base
+  (`prefill-logit-gfx1201-Qwen3.8-27B-Q8_0.kld`).
+* `check-gen-docs.sh` clean, `check-shlib-symbols.sh` clean (16 libraries, 8 stale sonames skipped),
+  `check-gpu-faults.sh` **clean** over the whole window (19:20 onward, every gate included).
+* `gate-uma-experts.sh` **BLOCKED by this box**, not by the change: its lazy arms need a PLE model whose default
+  context fits one card, and the Qwen4 UD files here carry `n_ctx_train` 262144, i.e. a **20 480 MiB** KV allocation
+  against 10 750 MiB free (the arm fails at `create_context`, before any lazy-mode grading).  The discrete-box
+  obligation from `MANIFESTS.md` was run instead and holds: with `MOE_EXPERT_GTT_ARENA=1` forced on the Qwen3.6
+  35B-A3B UD-Q4_K_M, the tier is **inert** - same text as `MOE_EXPERT_GTT=0` (575 chars `4f29f1e4a4d6`, the r439
+  figure) and **zero** GTT census lines.
+* The MTP four-axis protocol was **not** re-run as a throughput measurement, for r473's reason and one more: the
+  change is inert for an all-quantized expert set (census identical to the digit) and does not touch the draft ingest;
+  `gate-moe-residency-repro.sh` above is the arm that actually walks this code with an MTP draft.
+
+**The reply** to `@geekyjackson` states the cause in their own terms (the mixed-precision last layer, the 44
+slots/table), thanks them for the comparison table and the log details that made it decidable, and gives the
+work-around for r473 and earlier (`MOE_EXPERT_CACHE_MIB=0`, or a fully-quantized file).  `@kapitalmouse`'s comment
+in the thread is acknowledged for pointing at the `-ncmoe`/ubatch neighbourhood; the trigger turned out to be the
+layer's TYPE rather than its size.
+
+**Release metadata.**  `v19-8e821c729-r474`, base `8e821c729` (tree `746e9b3cf`), 19 official + 1 temporary = 20
+default blocks, 2 optional; default tree `bf528172` (was `857a9298`), canonical tip `548c5ed12` (was `2ba2063cc`),
+optional tree `d4c8ffd15`.  Blocks `0008` (`moe-expert-cache.cu`: the predicate, the latch, the placement, the three
+guards) and `0012` (the budget holdback) carry the change; every patch's sha256 moved with the re-cut.  `CONTRIBUTORS.md`
+gains the report row, `patches/README.md` the 261210.017 amendment plus per-block notes, `INVARIANTS.md` r474.
+
 ## 261210.016 (r474) -- issue #469: on RDNA2 the f16 verify band's cost IS the decode/verify bit-identity invariant, and the wide blocking that buys 2.6x moves every output; closed not-a-bug / wontfix with a work-around
 
-**No delivery change, and no patch, block or artifact moved.**  The report is a performance regression and the honest
-answer turned out to be "by design", so this entry is the record of the finding (the fact itself is `INVARIANTS.md`
-r474) and of the issue close.
+**No delivery change in THIS entry, and no patch, block or artifact moved by it.**  The report is a performance
+regression and the honest answer turned out to be "by design", so this entry is the record of the finding (the fact
+itself is `INVARIANTS.md` r474) and of the issue close.  **Amendment:** the `r474` tag carries one delivery change
+after all - 261210.017 (issue #471, blocks `0008` + `0012`), which was cut in the same release - so read "no delivery
+change" as scoped to the #469 work, not to the tag.
 
 **Reported** (`@noctrex`, Radeon Pro V620 / gfx1030, delivery `d81e1fa4e` against vanilla `9aeaa889c`): f16-KV,
 nb 4..8, kv >= 16K is 1.5-2.7x slower than vanilla (one 8.2x outlier at nb=7 kv=32K permuted), while the quantized-KV
