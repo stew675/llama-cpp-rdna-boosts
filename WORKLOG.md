@@ -222,6 +222,14 @@ alternative costs 4.3x.
   change is inert for an all-quantized expert set (census identical to the digit) and does not touch the draft ingest;
   `gate-moe-residency-repro.sh` above is the arm that actually walks this code with an MTP draft.
 
+**Ours, not inherited.**  Upstream's own MoE cache (`--moe-cache-mib`, `src/llama-moe-cache.cpp`) also remaps experts to
+slots, but it compacts them into a **bank tensor of the table's own type** and lets the experts it does not cache read
+zero slots in that bank, so every id it emits is a device-backed same-type row; it also keeps a CPU-buffer
+`MUL_MAT_ID` on the CPU.  The opaque id space (a raw arena plus `slots + e` cold ids over a host read) is this
+delivery's engine, and block `0009`'s `GGML_MOE_HOST_OFFLOAD` is what puts a host-resident routed op on the GPU at all
+- which is why the reporter's upstream arm is coherent on the same file.  `INVARIANTS.md` r474 item 7 keeps the
+distinction, because "is this ours?" is the first question a future reader will ask.
+
 **The reply** to `@geekyjackson` states the cause in their own terms (the mixed-precision last layer, the 44
 slots/table), thanks them for the comparison table and the log details that made it decidable, and gives the
 work-around for r473 and earlier (`MOE_EXPERT_CACHE_MIB=0`, or a fully-quantized file).  `@kapitalmouse`'s comment

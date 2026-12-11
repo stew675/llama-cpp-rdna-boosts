@@ -4359,6 +4359,17 @@ be taken over, including one whose type is not quantized at all.
    sorted per-expert fallback -- and the fallback slices `src0->data + i02*nb02` per expert with the **ids it was
    given**, so it would need the seam too.  The invariant is therefore about the TABLE's eligibility, not about
    making every kernel aware of a compact arena.
+7. **The defect is DELIVERY-ONLY, and the distinction is worth keeping straight.**  Upstream (`8e821c729`) has its own
+   MoE cache (`src/llama-moe-cache.cpp`, `--moe-cache-mib`) and it also remaps experts to slots, but it compacts the
+   cached experts into a **bank tensor of the table's own type** (`ggml_new_tensor_3d(ctx, t->type, ne0, ne1,
+   n_slots + n_zero + 1)`) and has the experts it does *not* cache **read zero slots** in that bank -- so every id it
+   emits is a real, device-backed, same-type row and no kernel needs to know anything about the id space.  It also
+   keeps a CPU-buffer `MUL_MAT_ID` on the CPU (the base `ggml_backend_cuda_device_offload_op` is just
+   `batch >= op_offload_min_batch_size`).  This delivery's engine instead aliases a **raw cudaMalloc arena** and
+   encodes an uncached expert as an id **beyond** it (`slots + e`, a host read), which only block `0008`'s routed
+   MMVQ-MoE kernel resolves, and block `0009`'s `GGML_MOE_HOST_OFFLOAD` is what puts a host-resident routed op on the
+   GPU at all.  So the class cannot exist upstream, and it must not be "fixed" by changing the inherited dispatch:
+   the eligibility gate belongs at our registration, which is where r474 put it.
 
 Record: `WORKLOG.md` 261210.017 (the exact commands: the failing/reference arm matrix on both cards, the pre/post
 census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (the report and the reply);
