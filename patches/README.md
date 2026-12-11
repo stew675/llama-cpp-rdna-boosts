@@ -93,6 +93,23 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261211.011 amendment: the seqpar split-mode predicate (`0010`), three `-of` tag rows (`0014`), and the norm+rope ladder NOT landed (`0007` documented only)
+
+* **`0010`** — `qwen4exp_seqpar_enabled()`'s split-mode test is `llm_split_mode_is_tensor_like(model.split_mode())`
+  (`src/llama-impl.h`), not `!= LLAMA_SPLIT_MODE_TENSOR`, so block `0300`'s `-sm relaxed-tensor` — which places the
+  weights identically — runs the sequence-parallel prefill instead of declining with a census line.  Measured: mean KLD
+  **0.000000** / same-top-p **100.000 %** against the `-sm tensor` arm with the feature state fixed, same greedy text,
+  census engaged on both (`INVARIANTS.md` r485 item 1-2; `TODO` #410 retired).
+* **`0014`** — the `-of` table (`common_optional_features()`, which this layer owns) gains three rows:
+  `ar-p2p`, `rdna35-single-token-fuse` and `fa-kq-blocks-reuse`, each carrying the census its grading needs
+  (`INVARIANTS.md` r485 item 4).  `GGML_CUDA_AR_P2P_LARGE` was deliberately **not** tagged (silent, bit-identical, and
+  its two-phase copy-engine arm was unreachable), and `ENVIRONMENT.md` §4.1 now carries the "why it is not a tag" table
+  that closes the migration question the other way (`TODO` #363 retired).
+* **`0007`** — **no change**: the block-size ladder for the fused `RMS_NORM + MUL + ROPE` kernel was implemented and
+  measured (`test-backend-ops perf -o RMS_NORM_MUL_ROPE`, gfx1201 **and** gfx1151) and reads a wash at every shape the
+  ladder changes, so the 256-lane launch stays.  `benchmarks/2026-12-11-norm-rope-block-width.md`, `TODO` #417 retired.
+  This note exists so a later re-base does not "restore" the ladder as an unmeasured port.
+
 ### 261208.015 amendment: `nvcc` portability (issue #451), blocks `0001`, `0004`, `0006`, `0007`, `0010`
 
 Two construct classes that are wrong for **any** second compiler, not just for an NVIDIA card.  Both backend targets

@@ -16,6 +16,86 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.011 (r485) -- seqpar reads the tensor-like split (#410), three `-of` tags with oracles (#363), the norm+rope launch ladder MEASURED and refuted (#417), and #460 retired: this repo does not carry work it can never validate
+
+**Release r485** (`v19-8e821c729-r485`), tip `d8cf9a0ad`, tree `19822963aa4fee671cf9cb1da24d5825c38e9b82`, optional
+cumulative tree `2cdf72e29aac5b5c8802666ef06c690cc64881ba`.  Two blocks amended and **every other block's patch is
+byte-identical to r484**: `0010` (`src/models/qwen4exp.cpp`) and `0014` (the `-of` table in `common/common.cpp`), folded
+by amending the owning commits and rebasing the rest — *not* by a fresh ownership pass, which re-attributed 4 000+
+lines of `tools/server/server-context.cpp` away from `0016` on the first attempt (`check-rung-file-sets.py` caught it:
+block `0016` read 5 054 → 967 added lines with the tip tree unchanged; a re-cut must preserve the shipped rungs'
+ownership, and the reconciliation is what says so).
+
+**#410 `LLAMA_SEQPAR` under `-sm relaxed-tensor` — ENABLED, and the item's own acceptance arm was wrong.**  The fix is
+the one line the item named (`qwen4exp_seqpar_enabled()` reads `llm_split_mode_is_tensor_like()`, not
+`!= LLAMA_SPLIT_MODE_TENSOR`).  Evidence, Qwen4-35B-A3B Q8_0 on 3 devices: `-sm relaxed-tensor` with seqpar ON reads
+**mean KLD 0.000000 / same-top-p 100.000 %** against the `-sm tensor` seqpar-ON base, the same greedy text
+(`6f8ff3d2e087`), and the census engages (`T = 1024`, 80 scatter + 80 all_gather nodes); the pre-fix rebuild declines
+with `split mode is not -sm tensor`.  **The correction:** the item prescribed `gate-prefill-logits.sh --ab
+"LLAMA_SEQPAR=0"`, and that arm reads **0.025067 KLD / 94.216 %** — identically on **both** split modes, and
+**0.022348 / 93.725 %** with the F32 gather wire pinned — because seqpar is a rounding-level change of the whole
+per-token chain, not because of the split mode.  A split-mode change is judged **split mode against split mode with the
+feature state fixed**, which is exact.  `scripts/gate-seqpar.sh` gains **arm 7** (relaxed-tensor must ENGAGE, read the
+`-sm tensor` ON text and not print the not-a-tensor-split reason) and arm 5's expected census string follows the new
+predicate text; the whole gate is green.
+
+**#363 `-of` tags — three added, each with the instrument that certifies it, and the rest documented as not-tags.**
+`ar-p2p` (`GGML_CUDA_AR_P2P`), `rdna35-single-token-fuse` (`GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS`) and
+`fa-kq-blocks-reuse` (`GGML_CUDA_FA_KQ_BLOCKS_REUSE`).  Graded as **tag == env == the mechanism's own census**:
+`ar-p2p` prints its `P2P push all-reduce (GGML_CUDA_AR_P2P=1)` WARN in both spellings and is silent by default (text
+`b065f37593b3` across all five arms, 2 devices, Qwen3.5-4B); `fa-kq-blocks-reuse` reads
+`FA_KQ_BLOCKS_CENSUS ... reuse=on calls=40 built=5 reused=35` **to the digit** in both spellings (Qwen3.5-9B, one
+device, `llama-batched-bench -npl 4`, which is the multi-sequence ubatch the packed bitmap needs) against `reuse=off
+calls=40 built=0` by default, with the text unchanged (`e2dde701fc04`); `rdna35-single-token-fuse` on **gfx1151**
+(`ssh halo`) is the documented numeric arm — tag == env `de61b9b1bed7` against the default `8c39335bbceb`, which is
+`GREEDY-PURITY.md` §25's non-bit-identity (the mechanism moved the text, so the tag is not vacuous).  **`GGML_CUDA_AR_P2P_LARGE` was dropped from the
+tag list** after it failed its own grading: it is silent and bit-identical, its arm is the copy-engine two-phase form
+(`GGML_CUDA_AR_CE_SINGLE=0`), and no arm here reached it (the CE single-exchange form logs instead), so a tag for it
+could not be certified.  `ENVIRONMENT.md` §4.1 now carries the tag table **and a "why it is not a tag" table** (a value
+switch, a tuning budget, an experimental arm, a kill switch, or a silent-and-exact switch), which is the honest end of
+this item: discoverability is now complete for everything the repo can grade.
+
+**#417 the norm+MUL+rope block-size ladder — MEASURED, and REFUTED at this kernel's shapes.**  The ladder was
+implemented (the delivery's kernel already uses `block_reduce<_, block_size>`, so `WARP_SIZE`/`2*WARP` rungs compile
+and run) and read with the instrument the item said was missing and that the repo already had:
+`test-backend-ops perf -o RMS_NORM_MUL_ROPE`.  256 → 64 lanes at `ncols=128` reads **3.05 → 3.01**, **57.50 → 57.55**,
+**9.65 → 9.64** µs on gfx1201 and **2.43 → 2.43**, **102.07 → 102.03**, **15.54 → 15.54** on gfx1151, with the
+wide-row controls unchanged — a wash on both arches, so **the ladder was reverted, not landed** (`AGENTS.md` rule 13:
+a re-expression needs the measurement that says it helps).  The narrow rows are launch-bound at the top and
+bandwidth-bound at the bottom, and neither bound is a function of lane count; upstream's `ncols <= 64` rung is
+unreachable by the heads these models present.  Record: `benchmarks/2026-12-11-norm-rope-block-width.md`.
+
+**#460 (nvcc portability) RETIRED, by the maintainer's ruling: this is an RDNA/AMD-focused delivery and will not carry
+a forward-looking item it can never validate.**  The two construct classes it fixed (the non-temporal builtin pair, the
+pass-dependent `assert`) stay in `INVARIANTS.md` 261208.015 and the scope policy keeps its two obligations; `AGENTS.md`
+now says a hybrid-build PR from someone with the compiler is welcome and reviewed (build + `validate-set.sh` + the AMD
+gates) but never gates a release here.  **Three TODO housekeeping fixes in the same pass:** `#418`'s section is gone
+(its tiling prune was measured away at `INVARIANTS.md` r438 item 5 — the head-size rules in `generate_cu_files.py` ARE
+the reachable set), `#457`'s section is gone (retired at r463, a misconfiguration), and `#273` had a section but no
+table row — added, because the table is the only list.
+
+**One defect of the previous cut, fixed by this one.**  The r484 tag shipped a `release.json` whose `.release` still read
+`v19-8e821c729-r483` (its `.tip`/`.tree` moved, the string did not), so every r484 image's
+`org.opencontainers.image.version` label named r483.  This cut passes `--release` explicitly and the field reads
+`v19-8e821c729-r485`.
+
+**Gates.**  `validate-set.sh` green on base `8e821c729` (strict apply, tree `19822963`; file-set reconciliation **0
+unexplained, 2 new**; closure and the rung syntax scan within their ratchets; credit 0 debt; Windows/system-header
+scans clean; both optional artifacts apply strictly on the new tree and their produced trees are re-recorded).
+`gate-seqpar.sh` **PASS** (7 arms, including the new relaxed-tensor arm; arms 2/3 against their recorded bases:
+0.000000 / 100.000 %, and 3a/3b inside the same-kernel control as designed).  `gate-ffn-even-split.sh` **PASS after the
+repair described below**.  `gate-prefill-logits.sh` at the four points this cut needed (see #410 above), each with its
+logs.  `check-gpu-faults.sh` clean over every arm's window.  The whole-set build at the tip is the working tree that
+ran all of it.
+
+**A second stale gate found and repaired (not in any TODO):** `scripts/gate-ffn-even-split.sh` was red on the shipped
+tree for two reasons — r338-era reference hashes, and **no `MOE_EXPERT_HEATMAP=load` / `ROCBLAS_USE_HIPBLASLT=0` pins on
+a host-expert text arm** (its own default arm moved `63e371e354f1` → `26b5705fa653` the moment the pins were added,
+each stable across repeats).  Both are fixed (pins exported for every arm, the pair re-recorded as
+`26b5705fa653` / `499b43e3d185`), and `scripts/README.md` now says so.
+
+**Retired TODO handles: #410, #417, #363, #460.**  Also closed by cleanup: `#418` and `#457`'s orphaned sections.
+
 ## 261211.010 (r484) -- PR #479 folded into block `0016`: the Windows WDDM blocking-site `comm_flush`, landed ADDITIVELY (the r479 heuristic stays on) and with the review's capture guard
 
 **What the submission is.**  Contributor PR #479 (`@zhq445078388`, the seventh of their series), a `wip/` artifact

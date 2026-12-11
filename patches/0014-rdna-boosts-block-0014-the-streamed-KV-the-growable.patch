@@ -1,4 +1,4 @@
-From 85649424b6bbc5172ecb139a0fedd6b1b06fcd12 Mon Sep 17 00:00:00 2001
+From 35a7711e30f9aca5e23c9c9faa090ed2f2298959 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/19] rdna-boosts: block 0014: the streamed KV: the growable
@@ -29,7 +29,7 @@ will actually draft, and each cost the target real work for a drafter that was n
 Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
 ---
  common/CMakeLists.txt                         |    2 +
- common/common.cpp                             |  511 ++-
+ common/common.cpp                             |  532 ++-
  common/common.h                               |  177 +-
  common/fit.cpp                                | 1102 +++++-
  common/fit.h                                  |    7 +
@@ -63,7 +63,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7051 insertions(+), 88 deletions(-)
+ 35 files changed, 7072 insertions(+), 88 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -79,7 +79,7 @@ index c454f6bb3..e71880dbb 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index ef493732c..b254efc38 100644
+index ef493732c..e2df8ff90 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -90,7 +90,7 @@ index ef493732c..b254efc38 100644
  #include "fit.h"
  #include "log.h"
  #include "llama.h"
-@@ -963,6 +964,85 @@ void common_set_env(const std::string & name, const std::string & value) {
+@@ -963,6 +964,106 @@ void common_set_env(const std::string & name, const std::string & value) {
  #endif
  }
  
@@ -111,6 +111,27 @@ index ef493732c..b254efc38 100644
 +          "recorded base, GREEDY-PURITY.md §104), and a non-128 gate/up slice loses the fused MMQ gate/up kernel in "
 +          "prefill.  Inert below 2 devices, with an uneven -ts, and where no even split at 64 exists (Flash-Next at "
 +          "3 and 4 devices; every 3-GPU shape the delivery validates)" },
++        { "ar-p2p", "GGML_CUDA_AR_P2P", "1",
++          "2-device, not-fused P2P push all-reduce: each device writes its wire data and arrival token into the "
++          "peer's fine-grained VRAM and reads locally, replacing the host ring and three all-thread "
++          "__threadfence_system() calls.  Bit-identical (same bytes, same add), and it falls back to the host ring "
++          "by itself when peer access or the fine-grained allocation fails, or when there are not exactly 2 "
++          "devices.  Off by default because the delivery's default chain (GGML_CUDA_ALLREDUCE=auto) never enables "
++          "peer access on a replaying decode (TODO #109) and its 2-device arm is the internal pipeline; reach it "
++          "when a topology's peer copy is genuinely cheaper than the host ring" },
++        { "rdna35-single-token-fuse", "GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS", "1",
++          "the qwen4exp weighted-down single-token MoE tail fused into one decode launch, RDNA3.5 (gfx115x) only and "
++          "only at exactly 10 used experts of 640x2560x512 (the gated matcher also declines everywhere else, so it is "
++          "inert on another arch).  Off by default because it is a PURITY deviation, not a shortcut: with it on, a "
++          "1-token decode and an n-token verify of the same MoE layer are not bit-identical, which is why the arch's "
++          "single-token-only fusions are opt-in (GREEDY-PURITY.md §25) -- enable it per arm, never in "
++          "a comparison that reads both widths" },
++        { "fa-kq-blocks-reuse", "GGML_CUDA_FA_KQ_BLOCKS_REUSE", "1",
++          "build the packed Flash-Attention KV-group bitmap ONCE per graph evaluation and share it across the "
++          "graph's attention layers (the first layer builds it into a context-owned 64 KiB buffer, later layers "
++          "reuse it when the mask tensor, its `data` pointer, the stream and the producer's whole argument list "
++          "match).  Bit-identical by construction.  Off by default because it buys nothing on this repo's boxes: "
++          "its case is launch cost on Windows/WDDM.  Reach: a multi-sequence ubatch, or the RDNA4 band at depth" },
 +    };
 +    return table;
 +}
@@ -176,7 +197,7 @@ index ef493732c..b254efc38 100644
  #if !defined(_WIN32)
  static std::filesystem::path get_home_directory() {
      std::filesystem::path home = common_get_env("HOME");
-@@ -1145,6 +1225,7 @@ struct common_init_result::impl {
+@@ -1145,6 +1246,7 @@ struct common_init_result::impl {
      common_threadpools threadpools;
  
      llama_model_ptr   model;
@@ -184,7 +205,7 @@ index ef493732c..b254efc38 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1236,6 +1317,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+@@ -1236,6 +1338,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
      return info;
  }
  
@@ -252,7 +273,7 @@ index ef493732c..b254efc38 100644
  void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
      if (!params.fit_params) {
          return;
-@@ -1244,17 +1386,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1244,17 +1407,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
      COM_TRC("%s", "fitting params to device memory ...\n");
      COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
  
@@ -276,7 +297,7 @@ index ef493732c..b254efc38 100644
      }
      cparams_dft.n_rs_seq = 0;
  
-@@ -1263,6 +1407,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1263,6 +1428,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          /*.mparams      =*/ &mparams_dft,
          /*.cparams      =*/ &cparams_dft,
          /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
@@ -284,7 +305,7 @@ index ef493732c..b254efc38 100644
      };
  
      common_fit_params(params.model.get_paths(), &mparams, &cparams,
-@@ -1274,7 +1419,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1274,7 +1440,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
  }
  
@@ -293,7 +314,7 @@ index ef493732c..b254efc38 100644
      pimpl(new impl{}) {
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
-@@ -1389,7 +1534,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1389,7 +1555,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -447,7 +468,7 @@ index ef493732c..b254efc38 100644
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1397,6 +1688,27 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1397,6 +1709,27 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  
      pimpl->context.reset(lctx);
  
@@ -475,7 +496,7 @@ index ef493732c..b254efc38 100644
  
      set_process_priority(params.cpuparams.priority);
  
-@@ -1407,7 +1719,12 @@ llama_model * common_init_result::model() {
+@@ -1407,7 +1740,12 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -488,7 +509,7 @@ index ef493732c..b254efc38 100644
  }
  
  llama_context * common_init_result::context() {
-@@ -1439,8 +1756,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1439,8 +1777,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -498,7 +519,7 @@ index ef493732c..b254efc38 100644
      // A WINDOWED KV run gets the loader's anon+mlock staging path BY DEFAULT (wip/adaptive-kv-stream-comparison,
      // PROGRESS.md §S3.9).  The staged transport's win is measured AWAY under a non-mapped --load-mode: `-lm
      // dio`/`mlock`/`none` read 16.5 t/s where the mapped family reads 24.7 on the x16 box, and 9.4 against 14.3
-@@ -1452,6 +1768,128 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1452,6 +1789,128 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
      // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
      // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
      // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
@@ -627,7 +648,7 @@ index ef493732c..b254efc38 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -1686,9 +2124,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -1686,9 +2145,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
  }
  
  bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
@@ -642,7 +663,7 @@ index ef493732c..b254efc38 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -1708,9 +2151,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1708,9 +2172,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -680,7 +701,7 @@ index ef493732c..b254efc38 100644
  
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
-@@ -1721,6 +2192,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1721,6 +2213,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -700,7 +721,7 @@ index ef493732c..b254efc38 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -1744,6 +2228,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1744,6 +2249,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -709,7 +730,7 @@ index ef493732c..b254efc38 100644
  
      return mparams;
  }
-@@ -1793,6 +2279,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1793,6 +2300,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -8508,7 +8529,7 @@ index f862021c0..3a5f7c48f 100644
          vram = 0;
          ram  = 0;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 35d04e9f1..002210ddb 100644
+index 67e6f2b18..e2a8a7327 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -116,6 +116,7 @@ static int qsa_arch_gfx() {

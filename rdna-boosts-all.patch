@@ -1446,7 +1446,7 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 9ea6b51ee..e149c60d4 100644
+index 9ea6b51ee..b76ebbf23 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -1457,7 +1457,7 @@ index 9ea6b51ee..e149c60d4 100644
  #include "fit.h"
  #include "log.h"
  #include "llama.h"
-@@ -963,6 +964,85 @@ void common_set_env(const std::string & name, const std::string & value) {
+@@ -963,6 +964,106 @@ void common_set_env(const std::string & name, const std::string & value) {
  #endif
  }
  
@@ -1478,6 +1478,27 @@ index 9ea6b51ee..e149c60d4 100644
 +          "recorded base, GREEDY-PURITY.md §104), and a non-128 gate/up slice loses the fused MMQ gate/up kernel in "
 +          "prefill.  Inert below 2 devices, with an uneven -ts, and where no even split at 64 exists (Flash-Next at "
 +          "3 and 4 devices; every 3-GPU shape the delivery validates)" },
++        { "ar-p2p", "GGML_CUDA_AR_P2P", "1",
++          "2-device, not-fused P2P push all-reduce: each device writes its wire data and arrival token into the "
++          "peer's fine-grained VRAM and reads locally, replacing the host ring and three all-thread "
++          "__threadfence_system() calls.  Bit-identical (same bytes, same add), and it falls back to the host ring "
++          "by itself when peer access or the fine-grained allocation fails, or when there are not exactly 2 "
++          "devices.  Off by default because the delivery's default chain (GGML_CUDA_ALLREDUCE=auto) never enables "
++          "peer access on a replaying decode (TODO #109) and its 2-device arm is the internal pipeline; reach it "
++          "when a topology's peer copy is genuinely cheaper than the host ring" },
++        { "rdna35-single-token-fuse", "GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS", "1",
++          "the qwen4exp weighted-down single-token MoE tail fused into one decode launch, RDNA3.5 (gfx115x) only and "
++          "only at exactly 10 used experts of 640x2560x512 (the gated matcher also declines everywhere else, so it is "
++          "inert on another arch).  Off by default because it is a PURITY deviation, not a shortcut: with it on, a "
++          "1-token decode and an n-token verify of the same MoE layer are not bit-identical, which is why the arch's "
++          "single-token-only fusions are opt-in (GREEDY-PURITY.md §25) -- enable it per arm, never in "
++          "a comparison that reads both widths" },
++        { "fa-kq-blocks-reuse", "GGML_CUDA_FA_KQ_BLOCKS_REUSE", "1",
++          "build the packed Flash-Attention KV-group bitmap ONCE per graph evaluation and share it across the "
++          "graph's attention layers (the first layer builds it into a context-owned 64 KiB buffer, later layers "
++          "reuse it when the mask tensor, its `data` pointer, the stream and the producer's whole argument list "
++          "match).  Bit-identical by construction.  Off by default because it buys nothing on this repo's boxes: "
++          "its case is launch cost on Windows/WDDM.  Reach: a multi-sequence ubatch, or the RDNA4 band at depth" },
 +    };
 +    return table;
 +}
@@ -1543,7 +1564,7 @@ index 9ea6b51ee..e149c60d4 100644
  #if !defined(_WIN32)
  static std::filesystem::path get_home_directory() {
      std::filesystem::path home = common_get_env("HOME");
-@@ -1145,6 +1225,7 @@ struct common_init_result::impl {
+@@ -1145,6 +1246,7 @@ struct common_init_result::impl {
      common_threadpools threadpools;
  
      llama_model_ptr   model;
@@ -1551,7 +1572,7 @@ index 9ea6b51ee..e149c60d4 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1236,6 +1317,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
+@@ -1236,6 +1338,67 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
      return info;
  }
  
@@ -1619,7 +1640,7 @@ index 9ea6b51ee..e149c60d4 100644
  void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
      if (!params.fit_params) {
          return;
-@@ -1244,17 +1386,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1244,17 +1407,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
      COM_TRC("%s", "fitting params to device memory ...\n");
      COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
  
@@ -1643,7 +1664,7 @@ index 9ea6b51ee..e149c60d4 100644
      }
      cparams_dft.n_rs_seq = 0;
  
-@@ -1263,6 +1407,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1263,6 +1428,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          /*.mparams      =*/ &mparams_dft,
          /*.cparams      =*/ &cparams_dft,
          /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
@@ -1651,7 +1672,7 @@ index 9ea6b51ee..e149c60d4 100644
      };
  
      common_fit_params(params.model.get_paths(), &mparams, &cparams,
-@@ -1274,7 +1419,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1274,7 +1440,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
  }
  
@@ -1660,7 +1681,7 @@ index 9ea6b51ee..e149c60d4 100644
      pimpl(new impl{}) {
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
-@@ -1287,7 +1432,6 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1287,7 +1453,6 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      }
  
      pimpl->model.reset(model);
@@ -1668,7 +1689,7 @@ index 9ea6b51ee..e149c60d4 100644
      if (model_only) {
          return;
      }
-@@ -1390,7 +1534,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1390,7 +1555,153 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
@@ -1822,7 +1843,7 @@ index 9ea6b51ee..e149c60d4 100644
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
-@@ -1398,6 +1688,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1398,6 +1709,28 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  
      pimpl->context.reset(lctx);
  
@@ -1851,7 +1872,7 @@ index 9ea6b51ee..e149c60d4 100644
      set_process_priority(params.cpuparams.priority);
  
      pimpl->threadpools.init(lctx, params);
-@@ -1407,6 +1719,14 @@ llama_model * common_init_result::model() {
+@@ -1407,6 +1740,14 @@ llama_model * common_init_result::model() {
      return pimpl->model.get();
  }
  
@@ -1866,7 +1887,7 @@ index 9ea6b51ee..e149c60d4 100644
  llama_context * common_init_result::context() {
      return pimpl->context.get();
  }
-@@ -1436,8 +1756,140 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1436,8 +1777,140 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -2009,7 +2030,7 @@ index 9ea6b51ee..e149c60d4 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -1671,6 +2123,15 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -1671,6 +2144,15 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
      }
  }
  
@@ -2025,7 +2046,7 @@ index 9ea6b51ee..e149c60d4 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -1690,9 +2151,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1690,9 +2172,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -2064,7 +2085,7 @@ index 9ea6b51ee..e149c60d4 100644
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
      }
-@@ -1702,8 +2192,22 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1702,8 +2213,22 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -2087,7 +2108,7 @@ index 9ea6b51ee..e149c60d4 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -1724,7 +2228,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1724,7 +2249,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -2097,7 +2118,7 @@ index 9ea6b51ee..e149c60d4 100644
  
      return mparams;
  }
-@@ -1774,6 +2279,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1774,6 +2300,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -155843,7 +155864,7 @@ index 86fbc7ee2..20ec6d27f 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 215b78acb..7ea9ba7ef 100644
+index 215b78acb..331b520bd 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,7 +4,556 @@
@@ -156098,8 +156119,8 @@ index 215b78acb..7ea9ba7ef 100644
 +#endif
 +        });
 +    }
-+    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
-+        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
++    if (!llm_split_mode_is_tensor_like(model.split_mode())) {
++        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not a tensor split (-sm tensor / relaxed-tensor)"); });
 +    }
 +    // checked before the per-layer walk below: decode and verify graphs stop here
 +    if (n_tokens < std::max<int64_t>(min_tokens, 2) || (!odd_ok && n_tokens % 2 != 0)) {

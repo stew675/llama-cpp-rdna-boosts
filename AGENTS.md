@@ -303,8 +303,10 @@ no tuning, no validation, no waiting on hardware there.
   two things and no more: a clang-only construct lives behind a macro or a `GGML_USE_HIP` guard rather than
   bare in shared source (the `GGML_CUDA_NT_LOAD`/`_STORE` pair in `common.cuh` is the pattern; `INVARIANTS.md`
   261208.015), and a compile-time assert never decides an arch question in a host pass.  Nothing here has an
-  `nvcc` or an NVIDIA device, so the remaining portability work is `TODO` #460 and is finished by whoever has
-  the compiler, as a PR that this repo reviews and gates on its own hardware.
+  `nvcc` or an NVIDIA device, so the rest of that work is **not tracked**: this repo is RDNA/AMD-focused and will
+  not carry a forward-looking item it can never validate (`TODO` #460 retired, 2026-12-11).  A hybrid-build PR from
+  someone with the compiler is still welcome and is reviewed as a build plus `scripts/validate-set.sh` plus the AMD
+  gates -- it just never gates a release here.
 ## Default-on policy — beneficial features are ON; env vars only disable
 
 A feature that improves performance (or correctness) and has passed the relevant QA gates is

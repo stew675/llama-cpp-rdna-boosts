@@ -56,9 +56,16 @@
 #                 --load-mode dio; a host-expert arm needs all of them)
 #   INERT_EXTRA   the 3-device arm's model args (default -ngl 99 -sm tensor -ncmoe 40)
 #   EXPECT_DEFAULT / EXPECT_TAG  the two reference hashes.  They are a PER-DEVICE-COUNT reference
-#                 (GREEDY-PURITY.md §3): recorded at r338 on 2 devices with the prose prompt, -n 128, seed 42,
-#                 temp 0, EXTRA_ARGS as above.  A deliberate change to the 2-device Flash-Next text owes a
-#                 re-record here.
+#                 (GREEDY-PURITY.md §3): recorded on 2 devices with the prose prompt, -n 128, seed 42, temp 0,
+#                 EXTRA_ARGS as above, and with the two PINS below exported (re-recorded at r485; the r338 pair
+#                 had gone stale because this gate is not in the release ladder, and an unpinned host-expert text
+#                 is not reproducible across processes -- GREEDY-PURITY.md §89).  A deliberate change to the
+#                 2-device Flash-Next text owes a re-record here.
+#
+# PINS (both arms, every spelling).  This arm is a HOST-EXPERT text comparison across fresh processes, and two
+# things move such a text on their own: the expert-cache residency prior (§89: `MOE_EXPERT_HEATMAP=load` freezes
+# it) and the per-start hipBLASLt solution choice (`ROCBLAS_USE_HIPBLASLT=0`, INVARIANTS §44).  Without them a
+# reference hash describes one process's luck, not the tree.
 #   TIME_LIMIT    per-run seconds (default 1800)
 #   KEEPOUT       log dir (default a mktemp -d)
 #
@@ -77,8 +84,8 @@ INERT_GPU="${INERT_GPU:-0,1,2}"
 NGEN="${NGEN:-128}"
 EXTRA_ARGS="${EXTRA_ARGS:--ngl 99 -sm tensor -ncmoe 47 -lme 47 -ub 4096 --load-mode dio}"
 INERT_EXTRA="${INERT_EXTRA:--ngl 99 -sm tensor -ncmoe 40}"
-EXPECT_DEFAULT="${EXPECT_DEFAULT:-c420dfe04c42}"
-EXPECT_TAG="${EXPECT_TAG:-cbdb63954bbb}"
+EXPECT_DEFAULT="${EXPECT_DEFAULT:-26b5705fa653}"
+EXPECT_TAG="${EXPECT_TAG:-499b43e3d185}"
 TIME_LIMIT="${TIME_LIMIT:-1800}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 
@@ -100,6 +107,10 @@ fails=0
 fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 note() { echo "    $*"; }
 ok()   { echo "    ok: $*"; }
+
+# The two pins this gate's reference depends on (see PINS above): residency prior and hipBLASLt choice.
+export MOE_EXPERT_HEATMAP="${MOE_EXPERT_HEATMAP:-load}"
+export ROCBLAS_USE_HIPBLASLT=0
 
 GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
 mkdir -p "$KEEPOUT"

@@ -4692,3 +4692,48 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    platform; a green Linux arm over an `#ifdef _WIN32` block is coverage of nothing (`r479` item 4), and the
    behavioural evidence stays the contributor's.
 
+
+## r485 (2026-12-11, `TODO` #410/#417/#363 closed, release r485, `WORKLOG.md` 261211.011) — a split mode is a PREDICATE not an enum, a launch width is measured at the op and never inherited, and a tag is only for a switch that can be certified
+
+1. **`-sm relaxed-tensor` is the tensor path for every placement question; the ONE thing it relaxes is a replicated
+   tensor's VALUE.**  Block `0300`'s mode places the weights exactly as `-sm tensor` (one Meta device over the
+   sub-devices) and admits a per-device scalar whose value cancels exactly on a linear src1 rescale, so *every*
+   "is this the tensor path?" test must read `llm_split_mode_is_tensor_like()` (`src/llama-impl.h`) and never compare
+   against `LLAMA_SPLIT_MODE_TENSOR`.  `qwen4exp_seqpar_enabled()` was the last straggler: with the enum compare the
+   delivery's sequence-parallel prefill silently declined on the mode the temporary block adds, printing a census line
+   that said so.  Converted at r485; measured on Qwen4-35B-A3B Q8_0 (3 devices, `--ctx 512 --chunks 8`):
+   **`-sm relaxed-tensor` with seqpar ON reads mean KLD 0.000000 / same-top-p 100.000 % against the `-sm tensor` base
+   with seqpar ON**, the same greedy text (`6f8ff3d2e087`, `-n 32`), and the `-lv 4` census engages on both.  The
+   pre-fix control declines with `split mode is not -sm tensor` (rebuilt tree, same command).
+2. **A seqpar prefill point cannot be judged against `LLAMA_SEQPAR=0`.**  The feature splits the ubatch's token axis, so
+   it is a *rounding-level* change of the whole per-token chain and of which prefill dispatch runs — measured at the
+   same point as 0.025067 KLD / 94.216 % (both split modes, identical to the digit), and **0.022348 / 93.725 % with the
+   F32 gather wire pinned** (`LLAMA_SEQPAR_GATHER_BF16=0`), i.e. the wire is not the carrier.  `scripts/gate-seqpar.sh`
+   already knew this (its arm 3a/3b judge the mechanism against a same-kernel family-switch control, never against the
+   unsplit arm); what r485 adds is the *positive* oracle for a split-mode change: **compare split mode against split
+   mode with the feature state fixed**, which reads 0.000000 exactly.
+3. **A narrow launch width is not free performance: measure it at the op.**  The delivery's fused `RMS_NORM + MUL +
+   ROPE` kernel launches 256 lanes for every `ncols < 1024` where upstream's ladder narrows to `2*WARP` at 128 columns;
+   the ladder was implemented, measured with `test-backend-ops perf -o RMS_NORM_MUL_ROPE` on **both** arches and reads
+   identical within 1 % (`benchmarks/2026-12-11-norm-rope-block-width.md`), so it was **not landed**.  The narrow rows
+   are launch-bound (2.3-3.1 µs) at the top and bandwidth-bound (271 / 153 GB/s) at the bottom, and neither bound
+   depends on the lane count.  Upstream's last rung (`ncols <= 64` → 32 lanes) is unreachable by the heads the
+   delivery's models present, so it stays unlanded rather than unmeasured.
+4. **An `-of` tag owes a NON-VACUITY instrument, not just a row.**  The tag mechanism (`common_set_env`) is shared and
+   already gated, so the marginal risk of a row is small — but a bit-identical feature and its off arm read the same
+   text by construction, which makes "tag == env" unobservable without a census.  r485 added three rows, each with its
+   own oracle: `ar-p2p` (a `P2P push all-reduce (GGML_CUDA_AR_P2P=1)` WARN at init; text `b065f37593b3` × 5 arms),
+   `fa-kq-blocks-reuse` (`GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1` reading `reuse=on calls=40 built=5 reused=35` on a
+   dense 9B at `-npl 4`, identical to the digit between the tag and the env spelling), and `rdna35-single-token-fuse`
+   (RDNA3.5 only, so its oracle is the documented numeric move: tag == env `de61b9b1bed7` != default `8c39335bbceb`
+   on gfx1151, `GREEDY-PURITY.md` §25).  **`GGML_CUDA_AR_P2P_LARGE` was deliberately NOT tagged**: silent,
+   bit-identical, and its arm is the copy-engine two-phase form (`GGML_CUDA_AR_CE_SINGLE=0`) which no arm on either box
+   reached — a tag nothing can certify is worse than no tag.
+5. **A gate outside the release ladder drifts, and an unpinned host-expert text gate drifts FASTER.**
+   `scripts/gate-ffn-even-split.sh` was RED on the shipped r484 tree for two independent reasons: its reference hashes
+   were the r338 pair, and its arms are `-sm tensor` HOST-EXPERT text comparisons with **no residency pin and no
+   hipBLASLt pin** (`GREEDY-PURITY.md` §89, `INVARIANTS.md` §44) — its own default-vs-default text moved when the pins
+   were added (`63e371e354f1` unpinned → `26b5705fa653` pinned, each stable across repeats).  Fixed at r485 by
+   exporting `MOE_EXPERT_HEATMAP=load` + `ROCBLAS_USE_HIPBLASLT=0` for every arm and re-recording the pair
+   (`26b5705fa653` / `499b43e3d185`); the gate is green.  The lesson generalises: a reference hash on a *host-expert*
+   shape is a statement about a pinned configuration, so the pin belongs in the gate, not in the operator's head.

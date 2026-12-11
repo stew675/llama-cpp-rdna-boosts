@@ -1,4 +1,4 @@
-From b355b3b2fbb9bf6a35c2ea088d0c80e1801e9ce5 Mon Sep 17 00:00:00 2001
+From 2cfece6f1e073d01191245f601957b8874e4950c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/19] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -106,10 +106,10 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmvf.cuh                   |    2 +
  .../template-instances/generate_cu_files.py   |    4 +
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
- src/models/qwen4exp.cpp                       |  198 +-
+ src/models/qwen4exp.cpp                       |  202 +-
  tests/test-backend-ops.cpp                    |  204 ++
  tools/llama-bench/llama-bench.cpp             |    1 +
- 32 files changed, 7163 insertions(+), 63 deletions(-)
+ 32 files changed, 7165 insertions(+), 65 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index eaa4d2350..4cb320505 100644
@@ -7570,7 +7570,7 @@ index 3d564da61..4aa87d7e3 100644
  # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
  file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3b0da0a5b..b61c67d54 100644
+index 3b0da0a5b..bb5386dfa 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -47,11 +47,79 @@ static constexpr int64_t HC_BF16_MAX_TOKENS = 16;
@@ -7671,7 +7671,7 @@ index 3b0da0a5b..b61c67d54 100644
      }();
      static const int64_t min_tokens_req = [] {
          const char * env = getenv("LLAMA_SEQPAR_MIN");
-@@ -105,7 +183,18 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
+@@ -105,10 +183,21 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
      // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
      static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
      if (!on) {
@@ -7689,8 +7689,13 @@ index 3b0da0a5b..b61c67d54 100644
 +#endif
 +        });
      }
-     if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
-         return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
+-    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+-        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
++    if (!llm_split_mode_is_tensor_like(model.split_mode())) {
++        return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not a tensor split (-sm tensor / relaxed-tensor)"); });
+     }
+     // checked before the per-layer walk below: decode and verify graphs stop here
+     if (n_tokens < std::max<int64_t>(min_tokens, 2) || (!odd_ok && n_tokens % 2 != 0)) {
 @@ -147,6 +236,7 @@ static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hpa
  // Both arms still store the indexer keys when they attend dense, so the cache stays complete.
  // LLAMA_MTP_SPARSE_MIN_KV overrides the prefill depth; LLAMA_MTP_SPARSE_DECODE=1 opts the decode/

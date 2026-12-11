@@ -57,6 +57,13 @@
 #                               cannot be stranded by a version switch mid-walk, so the recursion that used to
 #                               overflow the stack below 128 tokens is bounded; the floor is the graph's own
 #                               limitation, not a workaround.
+#   7  the RELAXED-TENSOR arm: `-sm relaxed-tensor` (temporary block `0300`) places the weights exactly as
+#                               `-sm tensor` (one Meta device over the sub-devices), so the seqpar predicate must
+#                               read it as the tensor path (`llm_split_mode_is_tensor_like()`, never `== TENSOR`):
+#                               the arm must ENGAGE and produce the `-sm tensor` ON text, and must not print the
+#                               not-a-tensor-split reason.  The two modes read mean KLD 0.000000 / 100.000 % on the
+#                               gate-prefill-logits point (r485, `TODO` #410), which is why the text oracle is
+#                               exact here rather than a basin question.
 #   every arm: exit 0, non-empty text, and a GPU-fault scan of this gate's own window
 #
 # NOT covered (do not "simplify" the gate to these): the throughput claim (that is
@@ -177,7 +184,7 @@ sha() { python3 "$REPO_DIR/scripts/extract-generated.py" "$1" 2>/dev/null | sed 
 
 # ---------------------------------------------------------------- arm 1: the OFF text anchor
 echo
-echo "==> 1/6 OFF identity (text): LLAMA_SEQPAR=0"
+echo "==> 1/7 OFF identity (text): LLAMA_SEQPAR=0"
 cli off "$TMP/off.log" "$GPU" LLAMA_SEQPAR=0 || true
 OFF_SHA="$(sha "$TMP/off.log")"
 note "sha=$OFF_SHA"
@@ -185,7 +192,7 @@ note "sha=$OFF_SHA"
 
 # ---------------------------------------------------------------- arm 2: the OFF logits
 echo
-echo "==> 2/6 OFF identity (prefill logits) vs the recorded base"
+echo "==> 2/7 OFF identity (prefill logits) vs the recorded base"
 if [ "$RECORD" = 1 ]; then
     # record the base FROM the off arm (`--ab`), then compare the off arm against it: a harness self-test here,
     # because the meaningful comparison is against the PREVIOUS release's recording (which the release process
@@ -211,7 +218,7 @@ fi
 
 # ---------------------------------------------------------------- arm 3: the ON calibration
 echo
-echo "==> 3/6 ON calibration (3a: the F32-wire mechanism against the same-kernel control)"
+echo "==> 3a/7 ON calibration (3a: the F32-wire mechanism against the same-kernel control)"
 if [ "$RECORD" = 1 ]; then
     "$SCRIPTS/gate-prefill-logits.sh" --ppl "$BUILD_BIN/llama-perplexity" --model "$MODEL" \
         --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" --family-switch --record \
@@ -234,7 +241,7 @@ if [ $rc -ne 0 ]; then
 fi
 
 echo
-echo "==> 3b/6 the shipped bf16 wire against its own round-only control (no link saving, same values)"
+echo "==> 3b/7 the shipped bf16 wire against its own round-only control (no link saving, same values)"
 kld_arm() {   # $1 tag, $2 extra env (may be empty)
     env $2 "$SCRIPTS/gate-prefill-logits.sh" --ppl "$BUILD_BIN/llama-perplexity" --model "$MODEL" \
         --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" --family-switch \
@@ -269,7 +276,7 @@ fi
 
 # ---------------------------------------------------------------- arm 4: the ON text + census
 echo
-echo "==> 4/6 ON text + executed-form census (2 devices, GGML_CUDA_ALLREDUCE=$CHAIN)"
+echo "==> 4/7 ON text + executed-form census (2 devices, GGML_CUDA_ALLREDUCE=$CHAIN)"
 cli on "$TMP/on.log" "$GPU" || true
 ON_SHA="$(sha "$TMP/on.log")"
 note "sha=$ON_SHA  (the OFF anchor is $OFF_SHA)"
@@ -296,7 +303,7 @@ grep -E "sequence parallelism engaged|executed so far|not on the copy engine|scr
 
 # ---------------------------------------------------------------- arm 5: inertness
 echo
-echo "==> 5/6 inertness: a layout that cannot split must give the OFF text, in that layout"
+echo "==> 5/7 inertness: a layout that cannot split must give the OFF text, in that layout"
 # ON vs OFF in the *same* layout: identical iff it did not split (no cross-layout anchor -- a layer split and a
 # tensor split do not produce the same text even with the feature off).  Hash runs carry NO -lv; the diagnostic
 # lines come from a separate -lv 4 run, because -lv 4 interleaves log lines into llama-cli's generated stream.
@@ -324,12 +331,12 @@ inert_arm() {   # $1 tag  $2 split mode  $3 env for the ON arm  $4 expected not-
     grep -q "$why" "$TMP/$tag-lv4.log" || bad "arm 5: $tag printed no '$why' not-engaged reason"
     grep -q "sequence parallelism engaged" "$TMP/$tag-lv4.log" && bad "arm 5: $tag reported an engaged census"
 }
-inert_arm layer layer "" "split mode is not -sm tensor"
+inert_arm layer layer "" "split mode is not a tensor split"
 inert_arm belowmin tensor "LLAMA_SEQPAR_MIN=100000" "below LLAMA_SEQPAR_MIN"
 
 # ---------------------------------------------------------------- arm 6: the floor guard
 echo
-echo "==> 6/6 the floor guard: LLAMA_SEQPAR_MIN is clamped to the fused-HC band's floor (17)"
+echo "==> 6/7 the floor guard: LLAMA_SEQPAR_MIN is clamped to the fused-HC band's floor (17)"
 # 6a: the clamp itself, at a ubatch that is now INSIDE the supported band (32 >= 17): it must engage and run
 env GGML_CUDA_ALLREDUCE="$CHAIN" HIP_VISIBLE_DEVICES="$GPU" LLAMA_SEQPAR_MIN=2 \
     timeout 1800 "$BUILD_BIN/llama-cli" -m "$MODEL" -sm tensor $EXTRA_ARGS \
@@ -377,6 +384,30 @@ grep -q "sequence parallelism (LLAMA_SEQPAR) on: T = 128" "$TMP/min128.log" \
 
 # ---------------------------------------------------------------- faults
 echo
+# ---------------------------------------------------------------- arm 7: relaxed-tensor is the tensor path
+echo
+echo "==> 7/7 -sm relaxed-tensor: the tensor-like split must ENGAGE and read the -sm tensor text"
+# The predicate is llm_split_mode_is_tensor_like(), not `== LLAMA_SPLIT_MODE_TENSOR` (TODO #410): the two modes
+# place the weights identically, so a decline here is the feature silently absent on a supported layout.
+env GGML_CUDA_ALLREDUCE="$CHAIN" HIP_VISIBLE_DEVICES="$GPU" \
+    timeout 1800 "$BUILD_BIN/llama-cli" -m "$MODEL" -sm relaxed-tensor $EXTRA_ARGS \
+    -c "$CTX" -b "$UB" -ub "$UB" -n "$N_PREDICT" -p "$(cat "$PROMPT")" \
+    --seed 42 --temp 0 --no-display-prompt --single-turn > "$TMP/relaxed.log" 2>&1 \
+    || bad "arm 7: the -sm relaxed-tensor arm exited non-zero"
+RELAXED_SHA="$(sha "$TMP/relaxed.log")"
+note "relaxed-tensor ON $RELAXED_SHA  (the -sm tensor ON anchor is $ON_SHA)"
+[ -n "$RELAXED_SHA" ] || bad "arm 7: no generated text"
+[ "$RELAXED_SHA" = "$ON_SHA" ] || bad "arm 7: -sm relaxed-tensor did not read the -sm tensor text"
+env GGML_CUDA_ALLREDUCE="$CHAIN" HIP_VISIBLE_DEVICES="$GPU" \
+    timeout 1800 "$BUILD_BIN/llama-cli" -m "$MODEL" -sm relaxed-tensor $EXTRA_ARGS \
+    -c "$CTX" -b "$UB" -ub "$UB" -n 8 -p "$(cat "$PROMPT")" \
+    --seed 42 --temp 0 --no-display-prompt --single-turn -lv 4 > "$TMP/relaxed-lv4.log" 2>&1 \
+    || bad "arm 7: the -sm relaxed-tensor diagnostic arm exited non-zero"
+grep -qF "split mode is not a tensor split" "$TMP/relaxed-lv4.log" \
+    && bad "arm 7: -sm relaxed-tensor was declined as a non-tensor split"
+grep -q "sequence parallelism engaged: T = $UB" "$TMP/relaxed-lv4.log" \
+    || bad "arm 7: no 'engaged' line at T=$UB under -sm relaxed-tensor"
+
 if [ "${FAULTS:-1}" != 0 ]; then
     fault_args=(--since "$t_start")
     for l in "$TMP"/*.log; do [ "$l" = "$TMP/faults.log" ] || fault_args+=(--log "$l"); done
@@ -393,8 +424,8 @@ fi
 echo
 if [ $fails -eq 0 ]; then
     echo "==> PASS: sequence parallelism (off inert, the mechanism within the same-kernel calibration, the shipped"
-    echo "          wire its own round-only control, never splits a non-prefill graph, and MIN is clamped to the"
-    echo "          fused-HC band's floor of 17)"
+    echo "          wire its own round-only control, never splits a non-prefill graph, MIN is clamped to the"
+    echo "          fused-HC band's floor of 17, and -sm relaxed-tensor engages with the -sm tensor text)"
     exit 0
 fi
 echo "==> FAIL: $fails check(s) failed"

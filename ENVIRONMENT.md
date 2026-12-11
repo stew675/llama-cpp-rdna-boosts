@@ -253,6 +253,29 @@ tag and its switch are given together, the tag wins.  The table lives in `common
 | tag | switch | what |
 |---|---|---|
 | `tp-ffn-even` | `LLAMA_TP_FFN_EVEN=1` | the even FFN / shared-expert `-sm tensor` split (§4) |
+| `ar-p2p` | `GGML_CUDA_AR_P2P=1` | 2-device not-fused P2P push all-reduce (§6); bit-identical, falls back to the host ring by itself.  Census: one `P2P push all-reduce (GGML_CUDA_AR_P2P=1)` WARN at init |
+| `rdna35-single-token-fuse` | `GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS=1` | the qwen4exp weighted-down single-token MoE tail, RDNA3.5 only and shape-gated (§7.4).  **Not** decode/verify bit-identical (`GREEDY-PURITY.md` §25), so its oracle is that the greedy text MOVES against the default |
+| `fa-kq-blocks-reuse` | `GGML_CUDA_FA_KQ_BLOCKS_REUSE=1` | build the packed FA KV-group bitmap once per graph and share it across the attention layers (§7.4); bit-identical.  Census: `GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1` prints `reuse=on ... reused=N` at teardown |
+
+**A tag row is only for a switch that can be GRADED.**  The mechanism (the row sets the variable, nothing else) is
+shared and gated by `scripts/gate-ffn-even-split.sh`; what a row still owes is a non-vacuity instrument, because a
+bit-identical feature and its off arm read the same text by construction.  So a switch gets a row when it has a
+census of its own (`ar-p2p`, `fa-kq-blocks-reuse`) or a documented numeric move it cannot hide
+(`rdna35-single-token-fuse`), and **not** when it is silent and exact.  The default-off switches that are
+deliberately NOT tags, and why:
+
+| switch | why it is not a tag |
+|---|---|
+| `GGML_CUDA_AR_P2P_LARGE` | silent and bit-identical, and its arm is the copy-engine TWO-PHASE form (`GGML_CUDA_AR_CE_SINGLE=0`), which no arm on this repo's boxes reached — a tag nothing can certify is worse than no tag.  It stays a documented opt-in (§6) |
+| `GGML_CUDA_AR_CE_PEER` | the same: measured to buy nothing, silent, and CE-only |
+| `MOE_EXPERT_CACHE_UNIFIED`, `MOE_EXPERT_SEED`, `MOE_HOST_POOL_SIZING` | a **value** switch (an arena policy / a seed policy / a sizing policy), not an on/off feature: a tag would pin one value and hide the others.  Tuning rows |
+| `GGML_CUDA_MIN_FREE_MIB`, `GGML_CUDA_POOL_CACHE_MB`, `GGML_CUDA_AR_CE_SCRATCH_MIB`, `LLAMA_KV_N_PAD_MIN`, `GGML_CUDA_FA_STAGE_CHUNK`, `GGML_CUDA_FA_STAGE_PREALLOC`, `LLAMA_KV_SPILL_RAM_PCT`, `LLAMA_MTP_INGEST_TAIL` | a tuning **budget/geometry** whose default is already the useful value; the documented row is the right place |
+| `GGML_CUDA_GRAPH_OPT`, `GGML_CUDA_DEVICE_INPUT`, `LLAMA_QSA_PREFILL_POOL` | an experimental/A-B arm rather than a shipped feature: each is graded by its own gate (`gate-graph-opt-streams.sh`) or prefill-logit point, and "off because it is not a product" is not a discovery problem |
+| every `GGML_CUDA_DISABLE_*`, `LLAMA_*=0` stand-down, `FEATURE=0` kill switch | a kill switch is never a tag (§7.3): there is nothing to enable |
+
+A tag is only for a feature that is **off by default**; a kill-switch (a `GGML_CUDA_DISABLE_*`, a `LLAMA_*=0`
+stand-down, a `FEATURE=0` for a default-on fold) is never a tag, and neither is a tuning value whose default is
+already the useful one.
 
 ---
 
@@ -280,7 +303,7 @@ leave the GPU IRQ cores free (`AGENTS.md`).
 | `GGML_CUDA_AR_CE_SCRATCH_MIB` | `0` = unlimited | **opt-in tuning** | Budget for the copy-engine scratch (three per-rank staging buffers of `n_rank * ceil(ne/n_rank) * 2 B`).  Above it, CE returns `false` **before** any collective phase and the dispatcher falls back to the internal pipeline; the fallback is sticky after the first failed grow. |
 | `GGML_CUDA_P2P` | off | tuning | Enables peer access.  VMM allocations need explicit `cuMemSetAccess` for P2P. |
 | `GGML_CUDA_AR_SMALL_BYTES` | `65536` | tuning | The small-message threshold in bytes for the knob above. |
-| `GGML_CUDA_AR_P2P` | off | **opt-in** | 2-device, not-fused P2P push all-reduce: each device writes its wire data and arrival token into the peer's fine-grained VRAM and reads locally, replacing the host ring and three all-thread `__threadfence_system()` calls.  Falls back to the host ring if peer access or the allocation fails, or there are not exactly 2 devices.  Bit-identical. |
+| `GGML_CUDA_AR_P2P` | off | **opt-in** (`-of ar-p2p`) | 2-device, not-fused P2P push all-reduce: each device writes its wire data and arrival token into the peer's fine-grained VRAM and reads locally, replacing the host ring and three all-thread `__threadfence_system()` calls.  Falls back to the host ring if peer access or the allocation fails, or there are not exactly 2 devices.  Bit-identical. |
 | `GGML_CUDA_AR_P2P_LARGE` | off | **opt-in** | 2-device copy-engine path: each device pulls the peer's contribution straight into `dev_tmp` (one PCIe crossing) instead of bouncing both halves through pinned host memory (two).  Same add kernel on the same bytes, so bit-identical.  Unset/`0` keeps the host-bounce path. |
 
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §6.*
@@ -307,9 +330,9 @@ leave the GPU IRQ cores free (`AGENTS.md`).
 |---|---|---|---|
 | `GGML_CUDA_MMQ_J_MAX` | tuning | tuning | MMQ `J` tile width cap. |
 | `GGML_Q6_COMPACT_J` | tuning | tuning | Q6 compact-`J` variant. |
-| `GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS` | off | **opt-in**, RDNA3.5 only | The qwen4exp weighted-down single-token chain. |
+| `GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS` | off | **opt-in** (`-of rdna35-single-token-fuse`), RDNA3.5 only | The qwen4exp weighted-down single-token chain. |
 | `GGML_CUDA_SPLICE_GATHER`, `GGML_CUDA_SCALE_UNARY`, `GGML_CUDA_HC_MIX_BAND`, `GGML_CUDA_HC_MIX_PREQ`, `GGML_CUDA_DISABLE_HC_COMB`, `GGML_CUDA_DISABLE_HC_MIX`, `LLAMA_FUSED_HC_MIX`, `LLAMA_FUSED_HC_COMBINE`, `LLAMA_FUSED_DSV4_HC_PRE`/`POST`, `LLAMA_HC_MIX_BF16`, `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100`/`GFX1201`, `LLAMA_INDEXER_NOBLOCK`, `LLAMA_INDEXER_NOGROUP` | off / default-on | tuning | Model-specific fused chains; A/B only.  `DSV4_HC_POST` has a **split-mode-dependent default**: the fused op whenever a Meta (tensor-split) device is in play, the plain chain otherwise (the chain is faster on one device but not correct across a tensor split).  The qwen4exp `LLAMA_FUSED_HC_MIX` / `_HC_COMBINE` are two **independent** arms and each must reproduce its own chain **with the two DSV4 switches pinned OFF** — that is the oracle `scripts/gate-hc-fusions.sh` checks.  The fused mixer is a numeric arm (its inject half is the fused band dot, the chain's is the lora GEMM), so the gate anchors it per class and split state.  The three CUDA-side `GGML_CUDA_DISABLE_HC_*` knobs disable matchers over the unfused chain, so on a default qwen4exp build they are inert. |
-| `GGML_CUDA_FA_KQ_BLOCKS_REUSE` | **off** = opt-in `=1` | **opt-in** | The packed FA KV-group bitmap is built ONCE per graph evaluation and shared by its attention layers (the first layer builds it into a context-owned 64 KiB buffer, later layers reuse it when the mask tensor, its `data` pointer, the stream and the producer's whole argument list match).  **Bit-identical by construction.**  Off by default because it buys nothing here — its case is launch cost (Windows/WDDM), which this repo does not validate.  Reach: needs a multi-sequence ubatch or the RDNA4 band at depth.  **The key is the producer's ARGUMENTS, not a hash of its body: re-audit it whenever the band's tile/KV split moves.** |
+| `GGML_CUDA_FA_KQ_BLOCKS_REUSE` | **off** = opt-in `=1` | **opt-in** (`-of fa-kq-blocks-reuse`) | The packed FA KV-group bitmap is built ONCE per graph evaluation and shared by its attention layers (the first layer builds it into a context-owned 64 KiB buffer, later layers reuse it when the mask tensor, its `data` pointer, the stream and the producer's whole argument list match).  **Bit-identical by construction.**  Off by default because it buys nothing here — its case is launch cost (Windows/WDDM), which this repo does not validate.  Reach: needs a multi-sequence ubatch or the RDNA4 band at depth.  **The key is the producer's ARGUMENTS, not a hash of its body: re-audit it whenever the band's tile/KV split moves.** |
 | `GGML_CUDA_GRAPH_OPT` | off | **opt-in**, diagnostic/experimental | The concurrent fork/join scheduler: a decode graph whose `attn_norm` forks 3 ways runs the branches on their own streams and joins before attention.  The stream-number layout is a contract — `0` compute, `1..4` copy streams, `5..7` the branch streams, `static_assert`ed and printed by a `-lv 4` census.  Gate `scripts/gate-graph-opt-streams.sh` (**needs `--fit off`**, or no concurrent event is created and it fails rather than passing vacuously).  Measured effect is inside noise. |
 | `GGML_FORCE_NO_INTEGRATED` | off | tuning | Ignore integrated GPUs when picking devices. |
 
