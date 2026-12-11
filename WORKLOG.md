@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.018 (r488 follow-up) -- the optional artifacts were re-cut against the r488 tree, because their exported commits had outlived their parent
+
+**Found while cutting r488.**  `scripts/make-patches.sh --optional` refuses an artifact whose commit's parent is not the
+release tip, and both optional artifacts (`0100` two-lane-prefill, `0101` mixed-kv) named commits from the r481
+lineage whose parents no longer exist in the checkout at all, so the r488 cut had to re-apply the existing bytes and
+record the moved applied trees instead of re-exporting.  Their `From` headers therefore named commits nobody can
+resolve, which is exactly the drift the guard exists to prevent.
+
+**Done now.**  Each artifact was re-cut against the release tip: a worktree at `2878b5da2`, the old patch applied
+with the pinned committer identity and `--committer-date-is-author-date` (`apply-all.sh`'s stamp), exported from the
+resulting child commit (`0100` -> `91a5f5598b6cbb698f94ab8b0ec56ccdc323b674`, `0101` ->
+`57331386399cb3d9d20b6798fb024a781de56a48`), and written with the stable artifact names.  **Only the `From` header
+moved**: both artifacts' own diffs are byte-identical, so the applied trees are exactly the ones r488 already
+recorded (`0100` -> `5561ae68`, `0101` -> `a6b47e46`, cumulative -> `98119367`) and only the two sha256 values in
+`release.json` changed (`0100` -> `b90604d1`, `0101` -> `a06f193a`).
+
+**The r488 tag and the images are untouched**: the default delivery set, `.tree` and `.tip` did not move, nothing in
+the optional artifacts reaches the fork branch, `rdna-boosts-all.patch` or an image.  `scripts/validate-set.sh`
+re-derives all three optional trees on every run and is green, and gate 47 (`scripts/gate-optional-build.sh`) builds
+the cumulative optional tree.  `optional/*/README.md` carry the new cut line and sha256.
+
 ## 261211.017 (r488) -- issue #482 CLOSED: `--cache-ram` now bounds what the prompt cache RESERVES, and the footprint is finally printed
 
 **The report.**  With `LLAMA_SERVER_CACHE_REUSE` (default on) the prompt cache's spare pool reused a restored or
