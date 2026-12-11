@@ -458,9 +458,17 @@ Arms and numbers are `WORKLOG.md` 261210.020.  Short form, because this supersed
   that interleaves the draft's 2048-row prefill with the target's ubatches.  That is the only candidate left that
   explains cache-off fixing it, `-devd` fixing it (the key's `device` differs), `-t` moving it, identical inputs
   producing a moved h of wrong-expert magnitude, and both in-band switches being inert.
-* **Next probe:** tag the sem key / alias guard with the owning context (probe build) and re-run; a cheaper first
-  read is `-lv 4` on the host arm watching `g_alias_stale` and the table ids for one layer churned across the other
-  context's passes.  A repair is a per-context table entry or a per-context pass bracket, not a kernel change.
+* **The structure is measured, and it is one entry per (layer, role):** the cache's own census reads
+  `tables=72 slots=7704` for 24 host layers x 3 roles, with `takeover=7056`, `cold_reaches=8111` and one
+  `ignoring a stale MoE-cache alias` refusal.  So the two contexts share the SAME table entry (the "two entries,
+  the sem key keeps the first" variant is dead), and what is unpartitioned is the per-table state: one arena, one
+  residency, one `taken_cpy` PROMISE.
+* **The promise probe that was run is VACUOUS — do not quote it.**  `MOE_EXPERT_TAKEOVER_OFF=1` at the head of
+  `moe_cache_take_over` spreads 3/3, but the census shows `takeover=6984` vs `7056`, because there are three
+  take-over sites (scheduler hook, prefill take-over, fused redirect).  Disable ALL THREE before reading this arm.
+* **Next probe, in order:** (a) all three take-over sites declined at once -> if stable, the promise is the carrier
+  and the repair is per-context `taken_cpy` (or a per-context pass bracket); (b) if still spreading, make the table
+  entry per-context (owner tag in `g_sem_to_id` + the alias guard) and re-run; (c) only then touch a kernel.
 
 ### Next instruments, in order -- SUPERSEDED by K/L (the guard is the next step; this list is the fallback)
 

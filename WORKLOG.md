@@ -58,7 +58,23 @@ first read: `-lv 4` on the host arm and watch `g_alias_stale` / the table ids fo
 while the other context is between passes.  No default, block, tag, issue or `TODO.md` item changed; the shipped
 default (device ingest) is untouched.
 
-**Record.** `wip/mtp-host-ingest/README.md` section **N**.
+**AMENDED (same session, same day): the table count settles the structure, and the promise probe was VACUOUS.**
+
+* **Structure measured from the cache's own census** (`-lv 4`, host arm): `tables=72, slots=7704, resident=8185.5
+  MiB (budget 8192)`, `takeover=7056 decline_all=0 get_ok=475 cold=uva cold_reaches=8111`, and one
+  `alias_find_checked: ignoring a stale MoE-cache alias` refusal.  72 = 24 host layers x 3 roles, so there is ONE
+  table entry per (layer, role) and the target and the in-model draft share it -- the "two entries, the sem key
+  keeps the first" variant of the hypothesis is dead, and the shared-ENTRY reading is confirmed with a number.
+* **The promise is UNTESTED, not cleared.**  A probe that declines the scheduler hook's take-over
+  (`MOE_EXPERT_TAKEOVER_OFF=1`, 3 lines at the head of `moe_cache_take_over`) leaves the arm spreading (3/3 distinct)
+  -- but the non-vacuity check fails it: the census reads `takeover=6984` against `7056` baseline, because there are
+  THREE take-over sites (the scheduler hook, the prefill take-over and the fused redirect), so two thirds of the
+  promises are still made.  The arm therefore measured "one of three sites off", which is nothing.  A session
+  picking this up must disable all three (or make `t.taken_cpy` per-contEXT) before reading any result.
+* The probe was reverted: `~/llama-scratch` clean at `548c5ed12`, tree `bf528172`, rebuilt (the r473 tree it held
+  during the attribution run was switched back through `scripts/scratch-tree.sh`).  Nothing pushed.
+
+**Record.** `wip/mtp-host-ingest/README.md` section **N** (which carries the same amendment).
 ## 261210.021 (r475) -- the release actions: `main` 73022a8e, tag `v19-8e821c729-r475`, the fork branch re-cut to `.tip`, images off-host
 
 * **Delivery repo.** `main` carries the promotion commit `73022a8e` (block `0010` amended + the census, the gate arm,
