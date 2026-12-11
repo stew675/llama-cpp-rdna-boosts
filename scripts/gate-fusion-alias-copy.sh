@@ -62,7 +62,7 @@
 #   DISABLE_CONV_FUSION, DISABLE_RMS_NORM_MUL_ROPE, FUSE_GET_ROWS_BATCH=0, DISABLE_MMVQ_MOE_BAND) -- so it is
 #   a property of the two graphs, not one fold's drift, not the MoE family and not the host-expert placement.
 #   It is also the SMALLEST of the three points measured at this shape (256 scored tokens, `-ub 14`, the pins
-#   below, all recorded in `WORKLOG.md` 261212):
+#   below, all recorded in `WORKLOG.md` 261211.012):
 #       fused vs chain                    0.002778 / 95.276 %
 #       the SAME graph, -ub 8 vs -ub 14   0.003318 / 95.276 %   <- `a_kld_ub8`, measured every run
 #       band off vs fused (kernel set)    0.003644 / 96.063 %   <- `a_kld_noband`, measured every run
@@ -71,7 +71,7 @@
 #   own envelope (above all three, with margin), the arm must ALSO not exceed the run's own `a_kld_ub8`
 #   control (a relational bound, so a future kernel-set drift is measured rather than argued), and the
 #   materiality claim is unchanged: the issue's corruption is TENS of KLD away.  See `WORKLOG.md` 261121.020
-#   and 261212, `TODO` #464.
+#   and 261211.012, `TODO` #464.
 #
 #   GLU IN PLACE (r323, block 00).  `ggml_op_can_inplace(GGML_OP_GLU)` hands an FFN's GLU the memory of its
 #   gate, which is exactly the block the allocator used to give the fused window's output here.  The two

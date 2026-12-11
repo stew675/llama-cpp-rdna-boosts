@@ -16,7 +16,7 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261211.014 (r486) -- the embeddings read sized its row from the model's declared output width (#394), and the fusion gate's fused-vs-chain oracle was re-derived against the shape's own controls (#464)
+## 261211.012 (r486) -- the embeddings read sized its row from the model's declared output width (#394), and the fusion gate's fused-vs-chain oracle was re-derived against the shape's own controls (#464)
 
 **Release r486** (`v19-8e821c729-r486`), tip `ec7374630`, tree `75fc8e78f6748bba3ad4954dd54bb00b42d00076`, optional
 cumulative tree `6670aec986d1bd0487336449de1a1994024b10b7`.  Two blocks amended -- `0012` (`src/llama-context.cpp/.h`,

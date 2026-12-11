@@ -4738,7 +4738,7 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    (`26b5705fa653` / `499b43e3d185`); the gate is green.  The lesson generalises: a reference hash on a *host-expert*
    shape is a statement about a pinned configuration, so the pin belongs in the gate, not in the operator's head.
 
-## r486 (2026-12-11, `TODO` #394/#464/#384 closed, release r486, `WORKLOG.md` 261211.014) — an output width the model DECLARES is not the width its graph PRODUCED, and a gate limit is a measurement of its own shape, not of the tree that recorded it
+## r486 (2026-12-11, `TODO` #394/#464/#384 closed, release r486, `WORKLOG.md` 261211.012) — an output width the model DECLARES is not the width its graph PRODUCED, and a gate limit is a measurement of its own shape, not of the tree that recorded it
 
 1. **`hparams.n_embd_out()` is a DECLARATION; the embedding tensor's width is a FACT.  They differ on two archs, and
    the read must use the fact.**  `qwen4exp` and `deepseek4` set `n_embd_out_impl = hc_mult x n_embd` because their
