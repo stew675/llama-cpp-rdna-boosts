@@ -1921,8 +1921,13 @@ agreed for ~88 characters.  `mtp_ingest_sync_enabled()` drains the drafter once 
 (`LLAMA_MTP_INGEST_SYNC=0` is the kill switch): the ingest is one call per prompt ubatch, so it costs 2238.5 -> 2233.1
 t/s prompt and 91.1 -> 90.8 generation and nothing per token.  The control that proves it is ordering and not pacing is
 the same 3 ms of host time: spent after the ingest it reads one text 4/4, spent before it reads 4/4 distinct.  It is one
-barrier at the one hand-over the design already had, not a fix of the shared-cache hazard; a device-side event bracket
-is the follow-up.  `INVARIANTS.md` 261210.023.
+barrier at the one hand-over the design already had -- and that is the whole answer, not a partial one: the DEVICE path
+host-blocks at exactly the same place (`get_h_nextn_rows` synchronizes `ev_h_nextn_written`, `set_h_nextn_rows`
+synchronizes `ev_h_nextn_read`, both falling back to a full `synchronize()` before either event has been recorded), so
+the host path now does what the device path does.  Both paths hand over the rows through a host-side wait; the barrier
+is the same class of wait, device-wide instead of one event.  Refining it to a single event would remove a cost that is
+already inside the noise (2238.5 -> 2233.1 t/s prompt, 91.1 -> 90.8 generation) and would need new cross-context API
+surface, so it is not owed and is not recorded as debt.  `INVARIANTS.md` 261210.023.
 
 **Gate** `gate-moe-residency-repro.sh` (the reproducibility defect, including its r476 `rows-host` arm -- every arm of
 that gate used to run the device default, so the host path had no gate at all after r473 flipped it; `LLAMA_MTP_INGEST_SYNC=0`

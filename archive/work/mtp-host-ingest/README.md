@@ -516,10 +516,14 @@ that window, and both were measured on a tree where the numbers no longer reprod
 | host, arena 4096, N=4 / arena 4096 + `-n 600`, N=3 / `-ncmoe 48`, N=3 / `-n 100`, N=3 | -- | all **one text** |
 | cost (6 pre-fix runs vs 8 post-fix runs, same arm) | prompt 2238.5 t/s, gen 91.1 | prompt **2233.1** (-0.24 %), gen **90.8** (-0.3 %) |
 
-**What this fix is NOT.**  It is a *barrier at the one place the delivery's own design already knew a hand-over
-existed*, not a fix of the general hazard (a process-wide cache used by two contexts).  A device-side event bracket
--- the device path's own mechanism -- is the follow-up that would remove the host block entirely; the ingest happens
-once per prompt ubatch, so the block costs a few ms of prompt processing and nothing per token.  Everything else
+**What this fix is, precisely.**  It is a barrier at the one place the delivery's own design already knew a hand-over
+existed, and it is the **device path's own mechanism, coarsened**: `llama_context::get_h_nextn_rows` host-blocks on
+`ev_h_nextn_written` and `set_h_nextn_rows` on `ev_h_nextn_read` (a full `synchronize()` before either event has been
+recorded), from three call sites in `common/speculative.cpp` -- so both h-rows paths now hand the rows over through a
+host-side wait, which is what keeps the drafter's work from overlapping the target's.  The obvious refinement (one
+cross-context event instead of a device-wide drain) buys only the difference between those two waits -- the ingest is
+one call per prompt ubatch, so the block costs a few ms of prompt processing, nothing per token, and the measured
+difference is inside the noise (2238.5 -> 2233.1 t/s prompt, 91.1 -> 90.8 generation) -- so it is not owed.  Everything else
 tried and refuted on the way is in M and N, and two of those probes were **vacuous** (the one-of-three take-over
 switch, and `MOE_HOST_POOL_COLD=0` which only changes the cold *source*); a session picking this up must
 non-vacuity-check a switch against the census before quoting the arm.

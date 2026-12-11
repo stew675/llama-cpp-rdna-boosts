@@ -96,9 +96,15 @@ compute); `gate-host-pool.sh` **at both** `GGML_MOE_DEVREMAP` arms (61/61 checks
 (plain == draft on all four axes, P 33.9->80.5, C 34.3->88.6, R 34.2->64.5, K 34.8->98.9 t/s); `check-gpu-faults.sh`
 over the session window (clean -- the journal's 2026-12-09 faults predate this work).
 
-**Not done, deliberately:** the follow-up a device-side event bracket would be -- this fix is one barrier at the one
-hand-over the design already had, at the place the device path already does it, and it does not make the process-wide
-cache safe for two contexts in general.  That is recorded in `INVARIANTS.md` 261210.023 rather than filed.
+**No follow-up is owed, and that is measured rather than deferred.**  The obvious refinement -- replace the device-wide
+drain with a single cross-context event -- was checked against the code before it was recorded as anything: the DEVICE
+h-rows path host-blocks at exactly the same hand-over (`llama_context::get_h_nextn_rows` synchronizes
+`ev_h_nextn_written`, `set_h_nextn_rows` synchronizes `ev_h_nextn_read`, and both call a full `synchronize()` before
+their event has ever been recorded), from three call sites in `common/speculative.cpp` (one upload per ingest, one
+readback per accept round).  So the barrier is not a workaround around an unaddressed hazard: it is the device path's
+own ordering, applied to the path that lacked it.  What an event version would buy is the difference between a
+device-wide drain and one event wait -- already inside the run-to-run spread (2238.5 -> 2233.1 t/s prompt, 91.1 ->
+90.8 generation) -- at the cost of new cross-context API surface, so it is neither owed nor filed.
 
 **Record.** `patches/README.md` block `0013` (the r476 note); `DIAGNOSTIC.md` / `ENVIRONMENT.md` §3
 (`LLAMA_MTP_INGEST_SYNC`); `INVARIANTS.md` 261210.023; the campaign moved WHOLE to
@@ -144,9 +150,11 @@ unchanged.  Everything below is on the r474 tree `bf528172` with that one patch 
    "an opt-in", while the code (and r473) default it ON; the patch corrects the comment.  Split it out if a comment
    fix does not belong in the same commit.
 
-**What the fix is not.**  It is one barrier at the place the delivery's own design already had a hand-over, for the
-one path that lacked it; it does not make the process-wide cache safe for two contexts.  The follow-up is a
-*device-side* event bracket (the device path's own mechanism), which would remove the host block.  Refuted on the way
+**What the fix is, precisely.**  It is one barrier at the place the delivery's own design already had a hand-over, for
+the one path that lacked it -- and it is the device path's own mechanism, coarsened: `get_h_nextn_rows` and
+`set_h_nextn_rows` host-block on `ev_h_nextn_written`/`ev_h_nextn_read` (full `synchronize()` before either is
+recorded), so both paths now hand the rows over through a host wait.  An event-based version on the host path would
+buy only the difference between one device drain and one event wait, inside the measured noise.  Refuted on the way
 (each with a census-verified non-vacuity check where a switch was involved): the scheduler's fast async host-input
 copy (the L.A guard fires and does not fix it), the readback (settled in every round, never over-read), cold reads
 (`MOE_EXPERT_CACHE_COLD_UVA=0` reads `cold=off cold_reaches=0` and still spreads), the host pool

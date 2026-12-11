@@ -4423,8 +4423,9 @@ census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (
    context, false for a second one on the same device.  A fill/evict issued by the other context can therefore land
    between a remap's publication and the read that consumes it, and the reader gets ANOTHER EXPERT's bytes.
 3. **The two h-rows paths differ exactly there, and that is what made the defect look like a copy bug.**  The
-   DEVICE h-rows path orders the contexts with `ev_h_nextn_written` / `ev_h_nextn_read`
-   (`llama_context::get_h_nextn_rows` / `set_h_nextn_rows`) and is byte-reproducible.  The HOST path hands the rows
+   DEVICE h-rows path orders the contexts with `ev_h_nextn_written` / `ev_h_nextn_read` -- and it does so with a
+   HOST-side wait (`ggml_backend_event_synchronize`, or a full `synchronize()` before either event has been recorded),
+   from three call sites in `common/speculative.cpp` -- and it is byte-reproducible.  The HOST path hands the rows
    over as a plain D2H with no event, so the target's next ubatch runs concurrently with the drafter's catch-up
    ingest.  Measured on the host path: the target's h for prompt ubatch 1 has mean per-row cosine 0.17 against the
    device arm while ubatch 0 is byte-identical, and the target's logits move by max|d| 3.4-5.1 with the argmax
