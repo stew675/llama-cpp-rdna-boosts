@@ -16,6 +16,61 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.016 (r474) -- issue #469: on RDNA2 the f16 verify band's cost IS the decode/verify bit-identity invariant, and the wide blocking that buys 2.6x moves every output; closed not-a-bug / wontfix with a work-around
+
+**No delivery change, and no patch, block or artifact moved.**  The report is a performance regression and the honest
+answer turned out to be "by design", so this entry is the record of the finding (the fact itself is `INVARIANTS.md`
+r474) and of the issue close.
+
+**Reported** (`@noctrex`, Radeon Pro V620 / gfx1030, delivery `d81e1fa4e` against vanilla `9aeaa889c`): f16-KV,
+nb 4..8, kv >= 16K is 1.5-2.7x slower than vanilla (one 8.2x outlier at nb=7 kv=32K permuted), while the quantized-KV
+decode band is *faster* (0.61-0.87x), and end to end the delivery is ahead on both dense and MoE.  Their suggested
+direction was an RDNA2-gated row in block `0004`'s FA band/tile launch decision for the f16 4-8-row shapes.
+
+**Reproduced on real RDNA2 silicon, because this box has some.**  The gfx1036 iGPU is RDNA2 (`RDNA2` is `#define`d for
+`__gfx1036__`), so both trees were built `GPU_TARGETS=gfx1036` and the op matrix run there; the upstream arm is
+`8e821c729` plus the delivery's RDNA2 occupancy fallback, without which upstream aborts on this device.  Head 256,
+GQA 6, f16 K/V, `test-backend-ops perf`: kv=32K nb=5 **34050** and nb=8 **56320** us against **27183** / **27182**,
+i.e. 1.26x / 2.07x, which is their signature.
+
+**The cause is the delivery's own purity rule, not the band/tile config.**  The `Q->ne[1] <= 8` branch pins
+`cols_per_block` to the decode geometry, so one query row per launch and the whole KV cache re-read once per row, and
+RDNA2 is the only arch with no WMMA band to catch the band instead.  Ruled out by measurement: upstream's RDNA table
+values on RDNA2 are **slower** (41.8 ms at nb=5, 62.5 ms at nb=8), and `GGML_CUDA_FA_SPLIT_CONST=0` is inert
+(default 14.16/33.79/56.38 against 14.13/34.02/56.43).
+
+**What their change does, and what it costs.**  Blocking the band's eight rows into one launch with the decode row's KV
+grouping carried through a `cfg_ncols` config key: kv=32K nb=5 **34033 -> 19620**, nb=8 **56262 -> 21714** (1.74x /
+2.59x), decode 4146 and prefill 622000 unchanged, and ahead of the upstream-equivalent build at both widths.  But every
+output value moves by ~2e-4: fp16 accumulation reordering, both arms inside the op's own nMSE tolerance, i.e. an
+invariance break rather than an accuracy break.  That is the one property spec verify acceptance cannot lose (a
+near-tie flips between a plain run and a `draft-mtp` run), and the band is the one place the delivery does not license
+width-dependent arithmetic, unlike prefill.
+
+**Pinning the split is necessary and not sufficient.**  `P` comes from the kernel instance's own `max_blocks_per_sm`,
+which is 10 for the decode geometry and 8 for the wide one on RDNA2, so the wide arm accumulated a different number of
+partial sums.  Factoring that out (`ggml_cuda_fattn_max_blocks_per_sm`) and pinning the band's split to the DECODE
+instance equalises `P` at 10/10 and the bits still move: the residual coupling is `cpw = ncols/nwarps` -> `KQ_cs`, the
+shared-KQ chunk width, which sets the order a column's KQ values are written and re-read around the KV loop.
+
+**The pure forms exist and cannot pay for themselves.**  `nwarps == ncols` (16 warps, `cpw == 1`) reads BIT-IDENTICAL
+at nb=2/3/5/8 and runs 79 ms at kv=32K, worse than today; the half-width form (4 rows, 8 warps, `cpw == 1`, two blocks
+per verify tile) is also bit-identical at 43 ms, a 1.3x win at nb=8 and a loss at nb=5.  So inside this kernel the fast
+geometry and the invariant are mutually exclusive, and the real fix is a dedicated RDNA2 band kernel (one
+instantiation serving nb 1..8, Q-row blocking varied without moving a row's accumulation order, its own pinned split
+period, the way the WMMA band already works on RDNA3/4).  That is a campaign, and it is not funded: no `TODO` item was
+filed for it.
+
+**Caveat carried into the reply:** gfx1036 is a 12 CU iGPU reporting one SM with shared memory against a 72 CU / 512
+GB/s V620, so the direction transfers and the tuning constants do not.
+
+**Closed** as `not-a-bug` / `wontfix` / `has work-around` (label `regression` removed) with the reasoning above and the
+consumer advice that is right today: on RDNA2 the quantized tile path is where this delivery is ahead, i.e.
+`-ctk q8_0 -ctv q8_0`.  Their separate MoE `pp2048 @ d16384` -1.0% datum was acknowledged as a different signature and
+is not part of this close.  The forensics (four experiment variants, the op-output dump/`cmp` bit-identity harness with
+a must-diverge control, the matched-shape A/B harness and the recorded baseline) are kept at
+`~/.cache/rdna-boosts/rdna2-fa-band/`, and both investigation worktrees and the gfx1036 build directory were removed.
+
 ## 261210.015 -- post-r473: the MTP host h-rows ingest pass clears the data, the upload and the ring; the remaining suspect is the draft graph's host-input lifecycle
 
 **Not a release; the host arm under `LLAMA_MTP_DEV_ROWS=0`.**  A bounded pass after r473, recorded as

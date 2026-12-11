@@ -4239,3 +4239,58 @@ with no launcher change.  Three rules follow, and none of them is a taste call:
 
 Record: `WORKLOG.md` 261210.013; issue #468; `DIAGNOSTIC.md` §50; `MANIFESTS.md` gate row 0018; `patches/README.md`
 block `0018`.
+
+## r474 (2026-12-10, issue #469) — on RDNA2 the decode/verify band's cost IS the bit-identity invariant: the wide Q-row blocking buys 1.7-2.6x and moves every bit, and pinning the KV split is necessary but not sufficient
+
+**The fact.**  Issue #469 reported the f16-KV 4-8-row FA band at 1.5-2.7x slower than vanilla on a Radeon Pro V620
+(gfx1030).  It reproduces on the RDNA2 device this box does have, the gfx1036 iGPU: `RDNA2` is `#define`d for
+`__gfx1036__` in `vendors/hip.h`, so the arch's own `#if defined(RDNA2)` device code and the `GGML_CUDA_CC_IS_RDNA2`
+runtime paths are what was measured, not a proxy for them.  Head 256, GQA 6, f16 K/V, `test-backend-ops perf -o
+FLASH_ATTN_EXT`, us/run: kv=32K nb=5 **34050** and nb=8 **56320** for the delivery against **27183** / **27182** for an
+upstream-equivalent build (`8e821c729` plus the delivery's RDNA2 occupancy fallback, without which upstream aborts
+here) -- 1.26x and 2.07x, the reporter's signature.
+
+1. **The cause is a RULE, not a table row, and not `parallel_blocks`.**  `launch_fattn_tile_switch_ncols1`'s
+   `Q->ne[1] <= 8` branch pins `cols_per_block = max(ncols2, 2)` for every verify width, i.e. ONE query row per
+   launch, so a verify batch re-reads the whole KV cache once per query row.  That is the price of issue #25's rule
+   (decode and verify must not differ), and RDNA2 is the only arch the delivery supports with no WMMA band, so it is
+   the only arch where every decode/verify width pays it.  It is NOT the config table: swapping in upstream's RDNA
+   row values on RDNA2 is **slower** (62.5 ms at nb=8, and 41.8 ms at nb=5 against the delivery's 34.2), and
+   `GGML_CUDA_FA_SPLIT_CONST=0` changes nothing (default 14.16/33.79/56.38 against 14.13/34.02/56.43).  Do not re-open this as a
+   table row.
+2. **The reporter's suggested change (block the band's 8 rows into one launch) works and is a correctness trade.**
+   With the decode row's KV grouping carried through a `cfg_ncols` config key: kv=32K nb=5 **34033 -> 19620** and nb=8
+   **56262 -> 21714** (1.74x / 2.59x), decode (nb=1, 4146) and prefill (nb=512, 622000) unchanged, and it beats the
+   upstream-equivalent build at both widths.  But every output value moves by ~2e-4 (fp16 accumulation reordering;
+   both arms are inside the op's own 5e-4 nMSE tolerance against the CPU reference, so this is an INVARIANCE break and
+   not an accuracy break), which is exactly what spec verify acceptance cannot have: a near-tie flips between a plain
+   run and a `draft-mtp` run.  Width-dependent arithmetic is licensed at PREFILL (the ncols2 rule says so); the
+   decode/verify band is the one place it is not.
+3. **Pinning the KV split is necessary and NOT sufficient.**  The split period `P` is derived from the kernel
+   instance's own `max_blocks_per_sm`, and on RDNA2 that figure is instance-specific (10 for the decode geometry, 8
+   for the wide one -- VGPR/LDS differ), so the wide arm accumulated a different number of partial sums.  Factoring
+   that computation out (`ggml_cuda_fattn_max_blocks_per_sm`) and pinning the band's split to the DECODE instance
+   (`split_occupancy_kernel` + its own thread count) equalises `P` at 10/10 and the bits still move.  The residual
+   coupling is `cpw = ncols/nwarps`, which drives `KQ_cs` (the shared-KQ chunk width) and with it the order in which
+   a column's KQ values are written and re-read around the KV loop.
+4. **Matching `cpw` restores bit-identity exactly and destroys the win.**  Forcing `nwarps == ncols` (16 warps, 512
+   threads, `cpw == 1`) reads BIT-IDENTICAL to the shipped geometry at nb=2/3/5/8, and runs 79 ms at kv=32K, i.e.
+   worse than what ships today.  The half-width form (4 Q rows, 8 warps, `cpw == 1`, two blocks per verify tile) is
+   also bit-identical but reads 43 ms at kv=32K: a 1.3x win at nb=8 and a LOSS at nb=5.  Inside this kernel the fast
+   geometry and the invariant are therefore mutually exclusive, which is why issue #469's fix cannot be a launch
+   decision row.
+5. **The only path is a dedicated RDNA2 band kernel** -- one instantiation serving nb 1..8 that varies the Q-row
+   blocking without moving a row's accumulation order, with its own pinned split period, i.e. what the WMMA band
+   kernel already does on RDNA3/4 (r316/r322, and issue #224 is the same class on the other side of it).  That is a
+   campaign, not an amendment, and it is not funded.
+6. **Measurement caveat: directions transfer, constants do not.**  gfx1036 is a 12 CU iGPU that reports ONE SM to HIP
+   with shared memory, against a 72 CU / 512 GB/s V620, so "the band re-reads the KV per query row and the wide
+   blocking fixes it" transfers while every tuning figure (`nbatch_fa`, the split period, the occupancy figure) needs
+   the reporter's card.
+7. **What a consumer on RDNA2 should do** is use the quantized tile path, which is where this delivery is ahead there:
+   `-ctk q8_0 -ctv q8_0`.  The f16 verify band's cost is the invariant's price, and issue #469 was closed
+   `not-a-bug` / `wontfix` / `has work-around` with that stated.
+
+Record: `WORKLOG.md` 261210.016; issue #469 (the report and the reply); the forensics (the four experiment variants,
+the op-output dump/`cmp` bit-identity harness with its must-diverge control, the matched-shape A/B harness and the
+recorded baseline) at `~/.cache/rdna-boosts/rdna2-fa-band/`; `patches/README.md` block `0004` owns the launcher.
