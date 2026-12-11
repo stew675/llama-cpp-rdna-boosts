@@ -199,7 +199,10 @@ The tuned adaptive-MTP controller is `--spec-type draft-mtp-adaptive` (a CLI fla
 variable to use it: the qwen4exp MTP head's hidden-state norm takes the **grouped** per-stream form (one RMS per
 hyper-connection stream, then the `[hc_dim]` gamma), which is a draft-side choice -- it cannot change a generated token and
 only moves draft acceptance -- so its switch is the kill-switch `LLAMA_MTP_HNORM_GROUPED=0`, documented in
-[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3 with the measurement behind the default (GitHub issue #454).
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3 with the measurement behind the default (GitHub issue #454).  The same holds for the
+host h-rows path's ingest barrier (r476): it exists so the pre-r473 host arm is reproducible, it has no effect on the
+device path that ships by default, and its only switch is the kill-switch `LLAMA_MTP_INGEST_SYNC=0` -- also in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3.
 
 | variable | default | class | what it does |
 |---|---|---|---|

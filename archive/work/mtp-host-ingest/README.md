@@ -472,9 +472,10 @@ Arms and numbers are `WORKLOG.md` 261210.020.  Short form, because this supersed
 
 ### O. ROOT CAUSE AND FIX: the two contexts share one process-wide expert cache, and the host h-rows path had nothing to order them
 
-**The fix is `0001-mtp-ingest-sync.patch` in this directory** (sha256 `4d405fa7dee8c474...`, cut against the r474 tree
-`bf528172`, one file, +30 lines): `common/speculative.cpp` drains the drafter once per catch-up ingest, on the host
-h-rows path only, with `LLAMA_MTP_INGEST_SYNC=0` as the kill switch.
+**The fix is `0001-mtp-ingest-sync.patch` in this directory** (sha256 `4d405fa7dee8c474...`, one file, +30 lines).
+**IT LANDED IN r476 as an amendment to block `0013`** (`WORKLOG.md` 261210.024): `common/speculative.cpp` drains the
+drafter once per catch-up ingest, on the host h-rows path only, with `LLAMA_MTP_INGEST_SYNC=0` as the kill switch, and
+`0002` is the gate's `rows-host` arm that guards it.
 
 **The model.**  The target and the in-model MTP drafter are two contexts on one device, and the expert cache is
 **process-wide with no context identity** (`g_sem_to_id` keys `(layer, role, device)`; the census reads `tables=72`
@@ -534,7 +535,7 @@ patches land together**: `0002` makes the gate red on today's tree by design.
 
 **Owed before this can land** (it is a delivery change to `common/speculative.cpp`, i.e. block `0013`): the
 maintainer's block decision; a `DIAGNOSTIC.md` row for `LLAMA_MTP_INGEST_SYNC` (default 1, a kill switch, so
-DIAGNOSTIC and not ENVIRONMENT); the `INVARIANTS` entry (261210.021); the `patches/README.md` block note; a
+DIAGNOSTIC and not ENVIRONMENT); the `INVARIANTS` entry (261210.023); the `patches/README.md` block note; a
 `gate-evidence` record keyed to the new tree; the `TODO` #318 thread (issue #318 is the Windows/HIP user whose
 `LLAMA_MTP_DEV_ROWS=0` arm this repairs); and the gate's `rows-host` arm (`0002`) registered in `MANIFESTS.md` gate
 65, `scripts/README.md` and `AGENTS.md`'s gate-mapping row.

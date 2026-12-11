@@ -4204,7 +4204,7 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
    what makes that readback correct** (device rows + a forced host readback: 100 % of 5641 non-pending rows match),
    which is why the earlier comparison instrument read "zero mismatches" — it measured the device configuration. With
    the rows then correct and the ingest still on host rows the arm STILL spreads (5 distinct in 6), so the draft's
-   host `mtp_h_input` graph input is a second, independent carrier; `wip/mtp-host-ingest/README.md` has the arms,
+   host `mtp_h_input` graph input is a second, independent carrier; `archive/work/mtp-host-ingest/README.md` has the arms,
    including the two partition rules a session on this class needs: the trigger requires a prompt that spans more
    than one ubatch, and an instrument that adds enough host work (a whole-region hash per ubatch) silently stabilises
    the arm.  **CORRECTED 261210.019: the copy paths are NOT the carrier and the draft's `mtp_h_input` is not a second
@@ -4219,7 +4219,7 @@ Record: `WORKLOG.md` 261210.011; `MANIFESTS.md` gate row 09; `patches/README.md`
    every dumped block byte-identical) and `-devd ROCm1` restores 2/2 `92021e56ee6e`; the device-rows arm's h is
    byte-identical across runs.  So r474's own blocks `0008`+`0012` are in this defect's path, not beside it (cache-off
    flipped from "diverges 9/10" to "stable 4/4", and `-t 1` from 5/5 stable to 3/3 distinct), and "the census matched"
-   is not evidence about text.  `wip/mtp-host-ingest/README.md` K/L are superseded by its M.
+   is not evidence about text.  `archive/work/mtp-host-ingest/README.md` K/L are superseded by its M.
   
 5. **The measured effect is a policy-invariance win, not a throughput win.**  On the delivery's own arms the change is
    neutral-to-slightly-negative: Flash-Next GSQ-RCO-IQ3_S, 2 devices `-sm tensor`, `MOE_EXPERT_CACHE_MIB=12288`/device,
@@ -4411,7 +4411,7 @@ census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (
   +0.5-0.7 % MTP-3 on gfx1201; the kill-switch arm reproduces stock in text and in rate.  `gate-hc-fusions.sh` PASS on
   both cards, `HC_MIX`/`HC_COMBINE`/`HC_COMBINE_MIX` 18/18, 0 GPU faults.  `DIAGNOSTIC.md` §52, `patches/README.md`
   block `0010`, `WORKLOG.md` 261210.020.
-## 261210.021 (2026-12-10) — one process-wide expert cache, two contexts: without a cross-context barrier the SECOND context's fills corrupt the first context's MoE reads, and a text arm cannot see it (the MTP host h-rows arm)
+## 261210.023 (2026-12-10) — one process-wide expert cache, two contexts: without a cross-context barrier the SECOND context's fills corrupt the first context's MoE reads, and a text arm cannot see it (the MTP host h-rows arm)
 
 1. **The cache has no context identity, by construction.**  `g_sem_to_id` keys `(layer, sem_role, device)`,
    `g_alias_to_id` keys the weight copy's device pointer, and `alias_find_checked` guards on device + layer + role.
@@ -4440,5 +4440,5 @@ census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (
    gate at all after the default flipped -- the regression was invisible to the ladder by construction.  The arm the
    gate lacks is `LLAMA_MTP_DEV_ROWS=0`.
 
-Record: `WORKLOG.md` 261210.023; `wip/mtp-host-ingest/README.md` O (the model, the control arms, the validation
-matrix, the refuted probes); `wip/mtp-host-ingest/0001-mtp-ingest-sync.patch` (the fix, unlanded, block `0013`).
+Record: `WORKLOG.md` 261210.023; `archive/work/mtp-host-ingest/README.md` O (the model, the control arms, the validation
+matrix, the refuted probes); `archive/work/mtp-host-ingest/0001-mtp-ingest-sync.patch` (the fix, unlanded, block `0013`).

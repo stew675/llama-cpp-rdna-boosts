@@ -1904,7 +1904,24 @@ MOE_EXPERT_CACHE_MIB=8192` read a different greedy text per fresh process (8/8 a
 reads one (`INVARIANTS.md` r471 item 4, `benchmarks/2026-12-10-mtp-host-rows-repro.md`).  `LLAMA_MTP_DEV_ROWS=0`
 restores the host rows as the bisect arm.
 
-**Gate** `gate-moe-residency-repro.sh` (the reproducibility defect), `gate-mtp-dev-rows.sh`,
+**r476 — the host path is reproducible too, and the reason it was not is the shared cache.**  The two h-rows paths
+differ in exactly one relevant way: the DEVICE path orders the two contexts against each other with its own events
+(`ev_h_nextn_written` / `ev_h_nextn_read`), and the HOST path had no hand-over, so the target's next ubatch was issued
+while the drafter's catch-up ingest was still in flight.  Since the expert cache is process-wide with no context
+identity -- one table entry per `(layer, role)` (`tables=72` for 24 host layers x 3 roles: one arena, one residency
+decision, one remap buffer), because the in-model MTP head is the same model -- both contexts churn the same slots, and
+a slot the ingest refilled was read by the target's own MoE: the target's h moved (mean per-row cosine 0.17 at prompt
+ubatch 1, ubatch 0 byte-identical) and its logits moved by max|d| 3.4-5.1 at an unchanged argmax, which is why the text
+agreed for ~88 characters.  `mtp_ingest_sync_enabled()` drains the drafter once per catch-up ingest, host path only
+(`LLAMA_MTP_INGEST_SYNC=0` is the kill switch): the ingest is one call per prompt ubatch, so it costs 2238.5 -> 2233.1
+t/s prompt and 91.1 -> 90.8 generation and nothing per token.  The control that proves it is ordering and not pacing is
+the same 3 ms of host time: spent after the ingest it reads one text 4/4, spent before it reads 4/4 distinct.  It is one
+barrier at the one hand-over the design already had, not a fix of the shared-cache hazard; a device-side event bracket
+is the follow-up.  `INVARIANTS.md` 261210.023.
+
+**Gate** `gate-moe-residency-repro.sh` (the reproducibility defect, including its r476 `rows-host` arm -- every arm of
+that gate used to run the device default, so the host path had no gate at all after r473 flipped it; `LLAMA_MTP_INGEST_SYNC=0`
+must make the new arm FAIL), `gate-mtp-dev-rows.sh`,
 `gate-spec-align.sh`, `gate-spec-width-band.sh`, `gate-spec-gdn-split.sh`, `gate-spec-reuse-window.sh`,
 `gate-mtp-purity` via the MTP four-axis protocol.
 

@@ -16,10 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261210.023 -- the MTP host-rows nondeterminism is FOUND and FIXED: the target and the in-model drafter share one process-wide expert cache and the host path had no barrier between them; the fix is one barrier per catch-up ingest (+30 lines, block `0013`, UNLANDED)
+## 261210.024 (r476) -- the MTP host h-rows ingest is FIXED and shipped: the drafter's catch-up ingest is now ordered against the target (one barrier, host path only, block `0013`), and the reproducibility gate gains the `rows-host` arm it never had
 
-**No delivery change yet -- the unpushed wip patch is `wip/mtp-host-ingest/0001-mtp-ingest-sync.patch`, and the block
-decision is the maintainer's.**  Everything below is on the r474 tree `bf528172` with that one patch applied to
+**Landing.**  Block `0013` amended (the fix is IN the layer, not a new block): `common/speculative.cpp` gains
+`mtp_ingest_sync_enabled()` (default 1, `LLAMA_MTP_INGEST_SYNC=0` = the kill switch) and a single
+`llama_synchronize(ctx_dft)` after the catch-up ingest, host path only -- so the shipped default (the device ingest,
+r473) never reaches it.  The same commit corrects the stale comment above `mtp_dev_rows_enabled()`, which still said
+the device path was "NOT the default" and "an opt-in".  `release.json` = `v19-8e821c729-r476`, base `8e821c729`, tip
+`1da074fcb`, tree `edbcd8d8b`, optional trees `058cd5b3f` / `302f4bafc`, optional-all `24e16c46f`.
+
+**Why it was never a copy bug** (`INVARIANTS.md` 261210.023, campaign record
+[`archive/work/mtp-host-ingest/README.md`](archive/work/mtp-host-ingest/README.md) section O).  The target and the
+in-model drafter are two contexts over ONE process-wide expert cache -- the census settles it: `tables=72` for 24 host
+layers x 3 roles, i.e. one table entry per (layer, role), so one arena, one residency decision and one remap buffer
+for both.  The DEVICE h-rows path orders them with `ev_h_nextn_written`/`ev_h_nextn_read`; the HOST path had no
+hand-over at all, so the target's next ubatch ran while the drafter's ingest was still in flight, a slot the ingest
+refilled was read by the target's own MoE, and the target got another expert's bytes: its h moved (mean per-row
+cosine 0.17 at prompt ubatch 1, ubatch 0 byte-identical) and its logits by max|d| 3.4-5.1 at an UNCHANGED argmax --
+which is why the text agreed for ~88 characters and no text arm could localise it.
+
+**The control that makes this ordering and not pacing:** the same 3 ms of extra host time per ingest.  Spent AFTER
+the ingest (drafter drains) 4/4 `92021e56ee6e`; spent BEFORE it (drafter still in flight) 4/4 distinct.  Refuted on the
+way, each with a census-checked non-vacuity arm: the scheduler's fast async host-input copy (the L.A guard fires and
+does not fix it), the nextn readback (settled in every round, never over-read), cold reads (`COLD_UVA=0` reads
+`cold=off cold_reaches=0` and still spreads), the host pool (`MOE_HOST_POOL_MIB=0` still spreads), the device remap
+(`GGML_MOE_DEVREMAP=0` still spreads), prefill-in-place (inert: it needs the GTT tier) and a device drain before every
+cache pass.  Two probes were VACUOUS and are recorded as such rather than quoted: the take-over kill switch (only one
+of three sites; census `takeover=6984` against `7056`) and `MOE_HOST_POOL_COLD=0` (it switches the cold SOURCE).
+
+**Measured on the shipped tree** (`edbcd8d8b`, `~/llama-scratch` re-cut from the tag path): host arm 8/8
+`92021e56ee6e` (4/4 distinct without the fix); the delivery's main split (2 devices `-sm tensor`) 3/3 distinct
+without the barrier and 3/3 with it; arena 4096, `-n 600`, `-ncmoe 48` and `-n 100` all one text; cost over 6 pre-fix
+and 8 post-fix runs of one arm 2238.5 -> 2233.1 t/s prompt and 91.1 -> 90.8 generation (the ingest is one call per
+prompt ubatch).
+
+**The gate gap, closed.**  `gate-moe-residency-repro.sh` had NO host-rows arm -- every arm ran the device default -- so
+the path r473 replaced had no gate at all after the flip, which is exactly how this could sit undetected.  It now has
+`rows-host` (`HOST_REPEATS` = 4 fresh processes, every one on the claim text), `--rows-host-only`, and
+`LLAMA_MTP_INGEST_SYNC=0` must make that arm FAIL: measured PASS on the new tree and **FAIL 4/4 distinct** with the
+kill switch.  Registered in `MANIFESTS.md` gate 65, `scripts/README.md` and `AGENTS.md`'s gate-mapping row.
+
+**Gates (all PASS, recorded in the evidence ledger against tree `edbcd8d8b`):** `validate-set.sh` (base 8e821c729,
+20 default + 2 optional, applied tree `edbcd8d8b`); the whole-set `all` build at the tip; `check-rung-file-sets.py`
+(20 blocks, 1430 files, 620 envs -- one new, nothing lost); `gate-optional-build.sh` (2 artifacts, tree `24e16c46f`);
+`check-gen-docs.sh`; `check-shlib-symbols.sh` (16 libraries); `gate-mtp-dev-rows.sh` (both arms one text
+`bbb051e2aeab`, acceptance 87/119); `gate-moe-residency-repro.sh` full (claim 8/8, `rows-host` 4/4, both controls
+equal, census `evictions=9048` / acceptance `0.67340`); `gate-spec-purity.sh` (plain == draft-mtp on q8_0 and bf16 at
+3 devices); `gate-prefill-logits.sh` (mean KLD **0.000000**, same-top-p 100 % -- a host-path barrier changes no
+compute); `gate-host-pool.sh` **at both** `GGML_MOE_DEVREMAP` arms (61/61 checks each); the MTP four-axis protocol
+(plain == draft on all four axes, P 33.9->80.5, C 34.3->88.6, R 34.2->64.5, K 34.8->98.9 t/s); `check-gpu-faults.sh`
+over the session window (clean -- the journal's 2026-12-09 faults predate this work).
+
+**Not done, deliberately:** the follow-up a device-side event bracket would be -- this fix is one barrier at the one
+hand-over the design already had, at the place the device path already does it, and it does not make the process-wide
+cache safe for two contexts in general.  That is recorded in `INVARIANTS.md` 261210.023 rather than filed.
+
+**Record.** `patches/README.md` block `0013` (the r476 note); `DIAGNOSTIC.md` / `ENVIRONMENT.md` §3
+(`LLAMA_MTP_INGEST_SYNC`); `INVARIANTS.md` 261210.023; the campaign moved WHOLE to
+[`archive/work/mtp-host-ingest/`](archive/work/mtp-host-ingest/README.md) (sections M/N/O carry the refuted partitions
+and the fix); `wip/CAMPAIGNS.md` banner; `benchmarks/2026-12-10-mtp-host-rows-repro.md` unchanged (its r473 measurement
+stands).
+
+## 261210.023 -- the MTP host-rows nondeterminism is FOUND and FIXED: the target and the in-model drafter share one process-wide expert cache and the host path had no barrier between them; the fix is one barrier per catch-up ingest (+30 lines, block `0013`; LANDED in r476, see 261210.024)
+
+**LANDED IN r476** (261210.024): the maintainer approved landing the fix as an amendment to block `0013`, so this
+entry records how it was found and the archived patch
+`archive/work/mtp-host-ingest/0001-mtp-ingest-sync.patch` is what became that amendment.  The rest of this entry is
+unchanged.  Everything below is on the r474 tree `bf528172` with that one patch applied to
 `common/speculative.cpp`.
 
 1. **The carrier is two contexts on one process-wide cache.**  The census settles the structure: `tables=72` = 24
@@ -64,7 +127,7 @@ pass.  Two probes were **vacuous and must not be quoted**: the take-over kill sw
 `takeover=6984` against `7056`) and `MOE_HOST_POOL_COLD=0` (it switches the cold *source*, not the cold seam).
 
 6. **The gate had no host-rows arm, so the fix comes with one.**
-   `wip/mtp-host-ingest/0002-gate-moe-residency-repro-rows-host.patch` adds a `rows-host` arm to
+   `archive/work/mtp-host-ingest/0002-gate-moe-residency-repro-rows-host.patch` adds a `rows-host` arm to
    `gate-moe-residency-repro.sh` (`LLAMA_MTP_DEV_ROWS=0`, `HOST_REPEATS` = 4 fresh processes, every one of them on the
    claim text), a `--rows-host-only` shortcut and `HOST_REPEATS`.  Validated both ways: PASS on the patched build
    (exit 0; the full gate is also green with all arms) and **FAIL with `LLAMA_MTP_INGEST_SYNC=0`** (4 distinct
@@ -77,7 +140,7 @@ note; `validate-set.sh` once a patch artifact moves; `gate-evidence.sh record` k
 thread; and `gate-moe-residency-repro.sh` has **no host-rows arm** -- it only ever runs the default, which is why the
 host path's regression could ship and stay invisible to the gate ladder.
 
-**Record.** `wip/mtp-host-ingest/README.md` section **O**, patch `wip/mtp-host-ingest/0001-mtp-ingest-sync.patch`
+**Record.** `archive/work/mtp-host-ingest/README.md` section **O**, patch `archive/work/mtp-host-ingest/0001-mtp-ingest-sync.patch`
 (sha256 `4d405fa7dee8c474...`), `INVARIANTS.md` (261210.021).  `~/llama-scratch` holds ONLY the patch (probes reverted).
 
 ## 261210.022 -- the MTP host-ingest carrier is inside the CACHE's table identity, not the cold seam and not the prefill-in-place path; two campaign r473 exclusions do not reproduce, so r474 is not implicated
@@ -138,7 +201,7 @@ default (device ingest) is untouched.
 * The probe was reverted: `~/llama-scratch` clean at `548c5ed12`, tree `bf528172`, rebuilt (the r473 tree it held
   during the attribution run was switched back through `scripts/scratch-tree.sh`).  Nothing pushed.
 
-**Record.** `wip/mtp-host-ingest/README.md` section **N** (which carries the same amendment).
+**Record.** `archive/work/mtp-host-ingest/README.md` section **N** (which carries the same amendment).
 ## 261210.021 (r475) -- the release actions: `main` 73022a8e, tag `v19-8e821c729-r475`, the fork branch re-cut to `.tip`, images off-host
 
 * **Delivery repo.** `main` carries the promotion commit `73022a8e` (block `0010` amended + the census, the gate arm,
@@ -228,7 +291,7 @@ verified with `--verify-only`.
 **Not a release; no code shipped.**  Every arm is the campaign arm (`~/mtp-arm.sh`, `-t 8`, `-ncmoe 24
 --limit-host-experts 8`, `MOE_EXPERT_CACHE_MIB=8192`, `MOE_EXPERT_HEATMAP=load`, host ingest =
 `LLAMA_MTP_DEV_ROWS=0`) on the **pristine r474 tree `bf528172`**, `~/llama-scratch` clean at `548c5ed12` after the
-probes were reverted.  Arms and dumps: `wip/mtp-host-ingest/README.md` **M**.
+probes were reverted.  Arms and dumps: `archive/work/mtp-host-ingest/README.md` **M**.
 
 1. **The L.A guard was built, proven to fire, and does not fix the arm.**  One condition on the fast async
    host-input path of `ggml_backend_sched_copy_input` (`ggml_nbytes(input) <= GGML_BACKEND_ASYNC_SNAPSHOT_MAX ||
@@ -269,7 +332,7 @@ type set is legal for MMQ, so a live residency-dependent IDENTITY/UNCACHED resol
 block, tag, issue or `TODO.md` item changed.  Docs-only, so no gate is owed; the shipped default (device ingest) is
 untouched and still 6/6.
 
-**Record.** `wip/mtp-host-ingest/README.md` (campaign, OPEN) gains section **M** and marks K.7 and L.A/L.B
+**Record.** `archive/work/mtp-host-ingest/README.md` (campaign, OPEN) gains section **M** and marks K.7 and L.A/L.B
 superseded.  `INVARIANTS.md` r471 item 4 is corrected in place with this entry's localisation.
 
 **AMENDED by 261210.022:** this entry's claim that "r474 flipped the cache-off sign (9/10 diverging -> 4/4 stable)"
@@ -290,7 +353,7 @@ unchanged and re-verified:
 r473 tree `857a9298`, `~/llama-scratch`: 5 distinct in 6, and 6 distinct in 6 in each of the five further arms
 below; device arm 6/6 one text.
 
-**New partitions** (each with its arm; all recorded in `wip/mtp-host-ingest/README.md`):
+**New partitions** (each with its arm; all recorded in `archive/work/mtp-host-ingest/README.md`):
 
 1. **The trigger is a prompt that spans more than one ubatch.** A 2400-byte prompt (one prompt ubatch) is
    stable 4/4 **and byte-identical to the device arm** (`918 chars sha=8306371aabd9`) — every decode-only arm
@@ -360,7 +423,7 @@ below; device arm 6/6 one text.
    `GGML_CUDA_ASYNC_INPUT_MAX` (1 MiB), so they take a bare live-pointer `cudaMemcpyAsync` that the snapshot does
    not cover. That is the class to instrument next; the pool writing the 16 MB source and the copy engine reading
    it later are ordered today only by the CPU backend's host-synchronous compute.
-10. **The fault model and the fix candidate are written down** (`wip/mtp-host-ingest/README.md` K and L), because
+10. **The fault model and the fix candidate are written down** (`archive/work/mtp-host-ingest/README.md` K and L), because
    this session ends before the guard could be built.  K: the ingest is fed from a **host compute buffer produced
    by the ggml CPU thread pool** (the host-resident token-embedding `GET_ROWS`), which reaches the draft through a
    copy path with **no producer-side ordering and no snapshot above 1 MiB**, so the rows depend on host thread
@@ -385,7 +448,7 @@ below; device arm 6/6 one text.
    the host arm stable and identical to the device arm; a per-row `fflush` trace does not. "It got stable" is
    never evidence, and an instrument is only valid if the arm it measures still spreads.
 
-**Record.** `wip/mtp-host-ingest/README.md` (campaign, OPEN) carries the arms, the dumps' conclusions, the two
+**Record.** `archive/work/mtp-host-ingest/README.md` (campaign, OPEN) carries the arms, the dumps' conclusions, the two
 next instruments and the probe env vars that were used and reverted (`LLAMA_MTP_TRACE`, `LLAMA_MTP_DUMP`,
 `LLAMA_MTP_RB_TRACE`, `LLAMA_MTP_BOTH_ROWS`, `LLAMA_MTP_INPUT_SYNC`, `LLAMA_RB_SYNC_LAST` — the r473 tree in
 `~/llama-scratch` is clean, `git status` empty). `INVARIANTS.md` r471 item 4 is corrected where it recorded the
@@ -579,7 +642,7 @@ a must-diverge control, the matched-shape A/B harness and the recorded baseline)
 ## 261210.015 -- post-r473: the MTP host h-rows ingest pass clears the data, the upload and the ring; the remaining suspect is the draft graph's host-input lifecycle
 
 **Not a release; the host arm under `LLAMA_MTP_DEV_ROWS=0`.**  A bounded pass after r473, recorded as
-`wip/mtp-host-ingest/` (OPEN).  The r473 default (device ingest) is unchanged and this entry ships no code.
+`archive/work/mtp-host-ingest/` (OPEN).  The r473 default (device ingest) is unchanged and this entry ships no code.
 
 **Cleared.**  (a) The row values: an instrument made the target's `h_nextn` device buffer and the host
 readback coexist and compared every row the host feed uses, including `pending_h` with a mirrored upload,

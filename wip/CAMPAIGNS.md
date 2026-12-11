@@ -1,10 +1,14 @@
-> **OPEN (r473, 2026-12-10): `mtp-host-ingest/` -- repair the MTP host h-rows ingest so `LLAMA_MTP_DEV_ROWS=0` is
-> reproducible under host-expert offload.**  r473 already ships the device ingest by default because the host
-> feed spreads (4-8 texts in 4-8 runs at `-ncmoe 24 --limit-host-experts 8 MOE_EXPERT_CACHE_MIB=8192`).  The
-> post-release pass cleared the cache, the row values, the synchronous upload, the async input ring and the
-> nextn readback skip; the remaining suspect is the draft graph's host-input lifecycle (a compute-buffer input
-> written by a blocking `set` while a previous graph may still read it).  Doc:
-> [`mtp-host-ingest/README.md`](mtp-host-ingest/README.md); facts: `INVARIANTS.md` r471 item 4.
+> **PROMOTED (r476, 2026-12-11): `mtp-host-ingest/` became an amendment to block `0013`** -- the MTP host h-rows
+> ingest is reproducible.  The carrier was never the copy path: the target and the in-model drafter are two contexts
+> over ONE process-wide expert cache (one table entry per (layer, role)), the DEVICE h-rows path orders them with
+> `ev_h_nextn_written`/`ev_h_nextn_read` and the HOST path had no hand-over, so the target's next ubatch was issued
+> while the drafter's catch-up ingest was still in flight and a slot the ingest refilled was read by the target's own
+> MoE.  `mtp_ingest_sync_enabled()` drains the drafter once per ingest (host path only, `LLAMA_MTP_INGEST_SYNC=0` is
+> the kill switch): host arm 8/8 `92021e56ee6e`, `gate-moe-residency-repro.sh` PASSES on that path with a census
+> digit-identical to the device arm, the main 2-device `-sm tensor` split 3/3, and the cost is 2238.5 -> 2233.1 t/s
+> prompt / 91.1 -> 90.8 generation.  The gate also gained the `rows-host` arm it never had.  The campaign's record
+> moved WHOLE to [`../archive/work/mtp-host-ingest/`](../archive/work/mtp-host-ingest/README.md); it is not kept here
+> as a stub.  Facts: `INVARIANTS.md` 261210.023; notes: `patches/README.md` block `0013`; knob: `DIAGNOSTIC.md` §3.
 
 > **OPEN (r464, 2026-12-09): `mtp-vocab-oracle/` -- pick `--spec-draft-mtp-vocab N` from the MODEL at load time** instead
 > of the user's guess: the head's row count/type, the tokenizer's merge ranks, the scripts the covered ids decode to,
