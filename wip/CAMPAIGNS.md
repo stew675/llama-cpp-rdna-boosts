@@ -1,3 +1,11 @@
+> **OPEN (r473, 2026-12-10): `mtp-host-ingest/` -- repair the MTP host h-rows ingest so `LLAMA_MTP_DEV_ROWS=0` is
+> reproducible under host-expert offload.**  r473 already ships the device ingest by default because the host
+> feed spreads (4-8 texts in 4-8 runs at `-ncmoe 24 --limit-host-experts 8 MOE_EXPERT_CACHE_MIB=8192`).  The
+> post-release pass cleared the cache, the row values, the synchronous upload, the async input ring and the
+> nextn readback skip; the remaining suspect is the draft graph's host-input lifecycle (a compute-buffer input
+> written by a blocking `set` while a previous graph may still read it).  Doc:
+> [`mtp-host-ingest/README.md`](mtp-host-ingest/README.md); facts: `INVARIANTS.md` r471 item 4.
+
 > **OPEN (r464, 2026-12-09): `mtp-vocab-oracle/` -- pick `--spec-draft-mtp-vocab N` from the MODEL at load time** instead
 > of the user's guess: the head's row count/type, the tokenizer's merge ranks, the scripts the covered ids decode to,
 > and a `d2t` head's mapped ids, with a per-request fallback already covering the mistake at run time.  A

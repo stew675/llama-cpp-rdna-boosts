@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.015 -- post-r473: the MTP host h-rows ingest pass clears the data, the upload and the ring; the remaining suspect is the draft graph's host-input lifecycle
+
+**Not a release; the host arm under `LLAMA_MTP_DEV_ROWS=0`.**  A bounded pass after r473, recorded as
+`wip/mtp-host-ingest/` (OPEN).  The r473 default (device ingest) is unchanged and this entry ships no code.
+
+**Cleared.**  (a) The row values: an instrument made the target's `h_nextn` device buffer and the host
+readback coexist and compared every row the host feed uses, including `pending_h` with a mirrored upload,
+against the device row the working path uses, with **zero** mismatches.  (b) The upload: the state input is
+written by a synchronous `ggml_backend_tensor_set` in `llm_graph_input_embd_h::set_input`, not an async copy.
+(c) The async input ring: `GGML_CUDA_ASYNC_INPUT=0` and `GGML_CUDA_ASYNC_INPUT_BATCH=0` both still spread.
+(d) The readback skip: `LLAMA_MTP_TAIL_READBACK=0` still spreads.  The r471 partitions hold (cache off 9/10 and
+8/8, `-ncmoe 8`, `--spec-type none`, `ngram-simple` stable).  The earlier "device readback but host feed" probe
+was invalid: enabling `embeddings_nextn_dev` suppresses the host readback, so it fed an unfilled buffer.
+
+**Remaining suspect.**  With the data and the upload cleared, the difference is the draft graph's host-input
+lifecycle: `mtp_h_input` is a compute-buffer tensor written by a blocking `set`, which is not ordered with the
+non-blocking compute stream, and the previous graph may still be reading the same buffer when the next graph's
+`set_input` writes it.  The device path has no host input (it gathers `h_nextn_src` with `get_rows`).  Next
+instrument (documented in the campaign): read back `mtp_h_input` after the ingest, and a draft-context /
+compute-stream synchronize before the next build; if either stabilises the host arm, the fix is an ordering
+fix, not a data fix.  The default must not move until `gate-moe-residency-repro.sh` passes with
+`LLAMA_MTP_DEV_ROWS=0`.
+
 ## 261210.014 (release `v19-8e821c729-r473`) -- the `draft-mtp` non-reproducibility is the MTP HOST h-rows ingest, not the expert cache: the default flips to the device ingest (block `0013`); issue #472's stale README base is corrected
 
 **The r471 finding, corrected.**  r471 item 4 recorded that a `draft-mtp` run at `MOE_EXPERT_CACHE_MIB=8192`
