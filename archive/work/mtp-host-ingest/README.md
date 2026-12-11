@@ -1,9 +1,28 @@
-# MTP host h-rows ingest: why is `LLAMA_MTP_DEV_ROWS=0` not reproducible? (OPEN, post-r473)
+# MTP host h-rows ingest — PROMOTED at r476 (2026-12-11); this is the campaign record, not a live WIP
 
-**Status: OPEN, non-default arm.** r473 ships the device h-rows ingest by default (block `0013`) because the
-host feed is not reproducible under host-expert offload. This campaign is the follow-up: repair the host path
-so the kill switch is safe and Windows/HIP users can choose the faster arm without a correctness hazard.
-`INVARIANTS.md` r471 item 4 (corrected in r473), `benchmarks/2026-12-10-mtp-host-rows-repro.md`.
+> **PROMOTED (r476, 2026-12-11) as an amendment to block `0013`.**  `LLAMA_MTP_DEV_ROWS=0` is reproducible.  The
+> carrier was never the copy path: the target and the in-model drafter are two contexts over ONE process-wide expert
+> cache (one table entry per (layer, role) -- `tables=72` for 24 host layers x 3 roles), the DEVICE h-rows path orders
+> them with a host-side wait at the hand-over (`get_h_nextn_rows`/`set_h_nextn_rows`) and the HOST path had none, so
+> the target's next ubatch ran while the drafter's ingest was in flight and a slot the ingest refilled was read by the
+> target's own MoE.  `mtp_ingest_sync_enabled()` drains the drafter once per catch-up ingest, host path only
+> (`LLAMA_MTP_INGEST_SYNC=0` = kill switch).  Measured: host arm 8/8 `92021e56ee6e` (4/4 distinct before),
+> `gate-moe-residency-repro.sh` PASSES on that path with a census digit-identical to the device arm, the main 2-device
+> `-sm tensor` split 3/3, cost 2238.5 -> 2233.1 t/s prompt and 91.1 -> 90.8 generation, prefill KLD 0.000000.  The gate
+> also gained the `rows-host` arm it never had (it only ever ran the device default).  The two patches in this
+> directory are what became that amendment and that gate arm.  `WORKLOG.md` 261210.024/025, `INVARIANTS.md` 261210.023,
+> `patches/README.md` block `0013`, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §3, `wip/CAMPAIGNS.md`.
+>
+> **Section O is the closing record** (root cause, the control that proves ordering over pacing, the validation
+> matrix).  Sections K and L are the model the campaign held before the fix and are REFUTED -- read them for the
+> ruled-out partitions, not for the mechanism.  Sections M and N carry the two campaign r473 exclusions that do not
+> reproduce, which is why nothing could be attributed to r474.
+
+**Status when the campaign opened (r473): non-default arm.** r473 ships the device h-rows ingest by default (block
+`0013`) because the host feed was not reproducible under host-expert offload. This campaign was the follow-up: repair
+the host path so the kill switch is safe and Windows/HIP users can choose the faster arm without a correctness hazard
+-- which is what r476 did.  `INVARIANTS.md` r471 item 4 (corrected in r473, again in 261210.022, closed by
+261210.023), `benchmarks/2026-12-10-mtp-host-rows-repro.md`.
 
 ## Reproduce
 
