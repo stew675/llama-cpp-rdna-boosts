@@ -52,7 +52,7 @@ lines now say `8e821c729` and that `release.json` is authoritative, and the same
 is `register` (reported via the issue; no patch commit to trailer).
 
 **Release metadata.**  `v19-8e821c729-r473`, base `8e821c729` (tree `746e9b3cf`), 19 official + 1 temporary = 20
-default blocks, 2 optional; canonical tip **`903a62b6a`**, tree **`857a9298`**, optional trees `04141ea9` (0100) /
+default blocks, 2 optional; canonical tip **`2ba2063cc`**, tree **`857a9298`**, optional trees `04141ea9` (0100) /
 `9fcbe281` (0101), cumulative `386c03a3`.
 
 **Gates on the release tree `857a9298`.**  `validate-set.sh` **GREEN** (strict 20-patch apply -> tree `857a9298`,
