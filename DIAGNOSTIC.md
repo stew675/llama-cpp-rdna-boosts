@@ -1833,7 +1833,7 @@ stop a service from starting is not a "beneficial feature on by default".
 |---|---|---|
 | `LLAMA_ARG_MODEL_SCAN` / `--model-scan` / `--no-model-scan` | off | the **file** scan: the model, every split, an mmproj, caller-given metadata.  `llama-quantize` never scans. |
 | `LLAMA_ARG_CHAT_TEMPLATE_SCAN` / `--chat-template-scan` / `--no-chat-template-scan` | off | the **template** scan, on the model's template and on `--chat-template` / `--chat-template-file`.  Independent of the file scan: either half can be on alone. |
-| `LLAMA_ARG_CHAT_TEMPLATE_TRUST` / `--chat-template-trust SHA256[,...]` | unset | skip the template scan for a template whose exact bytes you have reviewed, by the sha256 the census prints (`sha256sum` of a `--chat-template-file`).  Repeatable or comma-separated, lower case hex, a `sha256:` prefix is accepted.  A changed template has a different sha and is scanned again. |
+| `LLAMA_ARG_CHAT_TEMPLATE_TRUST` / `--chat-template-trust SHA256[,...]` | unset | skip the template scan for a template whose exact bytes you have reviewed, by the sha256 the census prints (`sha256sum` of a `--chat-template-file`).  It skips **both halves** -- the source scan and the rendering probe -- and only for the template it names: an unpinned template in the same run is still scanned, and a pinned template's findings are never reported against its neighbour's shapes (r481, issue #478).  Repeatable or comma-separated, lower case hex, a `sha256:` prefix is accepted.  A changed template has a different sha and is scanned again. |
 
 **The findings are graded (r472).**  Two classes, and who supplied the template decides what refuses:
 
@@ -1883,7 +1883,7 @@ refuses them either way); **103 unique templates** (75 embedded + 86 files in `m
 once) clean through the six shapes.  r472 (opt-in, graded): gate **PASS 16/16** -- the default is silent, each switch
 has its own census, an agentic retry hint supplied by the user loads with its WARN, a forged directive is still
 refused, and `--chat-template-trust` pins exactly the bytes it names; the reporter's 28 234-character Qwen3.8
-production template starts the server on the default and warns (does not fail) under `--chat-template-scan`.  Gate:
+production template starts the server on the default and warns (does not fail) under `--chat-template-scan`.  r481 (issue #478): gate **PASS 19/19** -- arm H pins a template that states a command in its own rendered text with its own sha256 and it LOADS (the pin covers the rendering half too), while the unpinned control is still refused; the arm fails on the pre-r481 build.  Gate:
 `scripts/gate-model-scan.sh` (gate 64).
 
 ## 51. The Meta split-state pre-warm walk (`GGML_META_SS_SCRATCH`, `GGML_META_SS_VERIFY`) — block `0012`, r470

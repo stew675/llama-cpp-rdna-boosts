@@ -16,6 +16,65 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.006 (r481) -- issue #478: `--chat-template-trust` skips the rendering probe too, because the probe now runs per template instead of over the whole set
+
+**The report, and the reproduction.**  `common_chat_templates_init` returned early from `scan_one` for a template whose
+sha256 was pinned, which skipped the SOURCE scan, and then ran
+`common_chat_template_scan_render(tmpls, triggers)` over the whole template set whatever was pinned.  So a pinned
+template that states a command, a download, a decoder, a script URL or an encoded blob in its OWN rendered text was
+still refused -- and the refusal asked for the sha256 the user had just pinned, so the scan's own escape changed
+nothing; only `--no-chat-template-scan`, which turns the scan off for every template, worked.  Reproduced on stock r476
+with the reporter's one-line case in `test-model-scan` (`command` pinned by `common_chat_template_sha256(command)`):
+**1 failure**, `the rendering probe ignored the pin`, naming the pin the case had just made.
+
+**The fix takes the reason, not the submitted shape.**  The report proposed counting the templates that are scanned and
+not pinned and gating the probe on `n_untrusted > 0`.  That fixes the reported case and leaves the same loop open one
+configuration over: with a pinned default template and an unpinned tool-use template the probe still runs over both,
+and a finding from the pinned one still refuses (the shapes with tools render the tool-use template, so a single probe
+over the set cannot even say which template produced a finding).  So the probe is now **per template**:
+`common_chat_template_scan_render_one()` moves one `common_chat_template` into a one-template view, renders the shapes
+through it (tools or not) and hands it back, and `scan_one` runs it only for a template the scan did not skip, with
+that template's OWN trigger list rather than the union of the scanned ones.  Consequences: a finding is prefixed with
+the template that produced it (`the tool-use template, rendered with tools, ...`) while the default template's wording is
+byte-identical to before (`the template, rendered, ...`), the sha256 a refusal names is always one that is not pinned
+yet, and the TTS template keeps its source half only (it is not a chat template; the probe shapes never render it).  The
+reporter's unit case ships verbatim.
+
+**What could not be reached here, and is said out loud.**  The tool-use and TTS slots need a model file that carries
+`tokenizer.chat_template.tool_use` / `.tts`, and **0 of the 129 local GGUFs has one** (checked with the `gguf` reader,
+not with `strings`) -- so gate 64 measures the pin end to end on the DEFAULT template and its header states that the
+other two slots render through the same helper and are code-reviewed, instead of reporting a vacuous arm as coverage.  A
+crafted metadata rewrite of a model copy is the way to close it; it is not in this change.
+
+**The instruments.**  `tests/test-model-scan`: the reporter's case, plus every existing template check unchanged
+(`86` shipped templates clean, 1 failure before the fix and 0 after).  Gate 64 gains **arm H**, the same case through
+`llama-cli`: `command-instruction.jinja` (its command in its own text, so no trigger of the source gates it) is refused
+unpinned and **loads** with its own sha256 pinned, reading `trusted (--chat-template-trust)` with no rendered finding and
+no WARN in the log.  Gate: **PASS 19/19**, negative-tested against the pre-fix build (stashed `common/chat.cpp`, rebuilt
+`llama-cli`: the same template and the same pin are refused there, so the arm can fail).  The pinned arm's log legitimately
+contains the template's text -- the server prints it as `example_format` -- so the "not probed" assertion greps the
+scan's own finding prefix and the graded WARN, not the words.
+
+**What shipped.**  Block `0018` amended (`+1767 / −24` over 28 files, was `+1740 / −24`), authored by the reporter as
+before -- the commit is theirs, so `git commit --amend` kept `overdoingism`'s `From:` and added an `AMENDED AGAIN
+(r481, issue #478)` paragraph to its message; the same message's stale "83 templates in models/templates" now reads 86.
+`patches/README.md` block `0018` (the pin's two halves, the per-template probe, arm H, the diffstat), `CONTRIBUTORS.md`
+(a `register` row for issue #478 -- the report, the reproduction and the proposed fix are @overdoingism's, and the row
+says which shape of the fix did not survive review), `MANIFESTS.md` gate 64 (arm H, the r481 PASS), `INVARIANTS.md` r481.
+No env var, no option and no default changed: the scan is still opt-in, so nothing in `ENVIRONMENT.md` / `DIAGNOSTIC.md`
+moved.
+
+**Release: `v19-8e821c729-r481`**, tree `cd3b1d0838a2adc3b53e2775818fd7f848afdd0e`, derived tip `572be494c`.  The
+optional artifacts were re-derived on the new default tree and re-recorded: `0100` alone `b5ed9036b`, `0101` alone
+`70646c55c`, cumulative `863af9102`.  Gates: `validate-set.sh` green (0 unexplained rung rows -- 0 loss, 0 gone, 0
+shrunk, 5 new files; 1216 rows from another transition not applied; credit register 112 rows / 0 debt; both optional
+artifacts strict on the new tree and matching the recorded trees), `check-shlib-symbols.sh` green on all 16 libraries,
+`check-gpu-faults.sh` clean, and the whole-set `all` build at the tip.  `check-gen-docs.sh` and `check-offline-tests.sh`
+are not owed (no option, no `common/arg.cpp` line and no upstream policy replaced), and neither is the prefill-logit
+gate (no prefill kernel moved; the scan is a load-time path and is opt-in).  The corpus arms did not need re-running
+either, by construction: no rule, cap or pattern changed, and no local template set has a tool-use slot for the new
+per-template path to behave differently on.
+
 ## 261211.005 (r480) -- PR #477 folded into block `0006`: the routed-expert k-quant GEMMs, shipped as the bit-identical Q4_K / Q5_K kernel with Q6_K declined, the single-device restriction lifted, and the opt-in f16 variant
 
 **What was assessed.**  `wip/moe-kq-gemm-r475/` (two patches cut on r475, both applying cleanly to the r479 tip): `0001`

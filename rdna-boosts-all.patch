@@ -650,7 +650,7 @@ index 21c092449..41fc77cbc 100644
  //
  // CLI argument parsing
 diff --git a/common/chat.cpp b/common/chat.cpp
-index a315a5260..78dc7d576 100644
+index a315a5260..3f32d754d 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
 @@ -17,7 +17,12 @@
@@ -683,7 +683,7 @@ index a315a5260..78dc7d576 100644
  
              common_chat_templates_inputs inputs;
              inputs.messages = { msg };
-@@ -1000,10 +1006,548 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
+@@ -1000,10 +1006,568 @@ std::string common_chat_templates_source(const struct common_chat_templates * tm
      return tmpls->template_default->source();
  }
  
@@ -1215,6 +1215,26 @@ index a315a5260..78dc7d576 100644
 +    return out;
 +}
 +
++// the rendering half of the scan over ONE template: every probe shape renders the subject, tools or not, so a finding
++// names the template that rendered it -- and a template whose exact bytes are pinned is never judged by the probe at all
++// (issue #478: the probe used to run over the whole set whatever was pinned, so a pinned template that states a command in
++// its own text was still refused, and the refusal asked for the sha256 the user had already pinned).  The subject is moved
++// into a view for the probe and handed back, because `common_chat_templates_apply` takes a template SET and the probe must
++// not reach the subject's neighbour through it
++static common_chat_scan_findings common_chat_template_scan_render_one(common_chat_templates &                 tmpls,
++                                                                     std::unique_ptr<common_chat_template> & subject,
++                                                                     const std::vector<std::string> &        triggers) {
++    common_chat_templates one;
++    one.add_bos               = tmpls.add_bos;
++    one.add_eos               = tmpls.add_eos;
++    one.has_explicit_template = tmpls.has_explicit_template;
++    one.specials              = tmpls.specials;
++    one.template_default      = std::move(subject);
++    common_chat_scan_findings out = common_chat_template_scan_render(&one, triggers);
++    subject                       = std::move(one.template_default);
++    return out;
++}
++
 +common_chat_scan_findings common_chat_template_scan(const common_chat_templates * tmpls, const std::string & src) {
 +    common_chat_scan_findings out;
 +    out.refusing = common_chat_template_scan_source(src);
@@ -1233,7 +1253,7 @@ index a315a5260..78dc7d576 100644
      std::string default_template_src;
      std::string template_tool_use_src;
  
-@@ -1117,9 +1661,115 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
+@@ -1117,9 +1681,118 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model *
              }
          }
      }
@@ -1243,9 +1263,14 @@ index a315a5260..78dc7d576 100644
 +        // the sha256 of the template the user supplied: what --chat-template-trust would pin
 +        std::string                user_sha;
 +        std::string                default_sha; // of the default template, for the refusal message below
-+        std::vector<std::string>   triggers;
 +        common_chat_scan_findings  findings;
-+        const auto scan_one = [&](const char * name, const std::string & src, common_chat_template_origin src_origin) {
++        // scan ONE template: its source, and -- when `render` names it -- the text it renders around the probe
++        // conversations.  A template whose exact bytes the user pinned is skipped on BOTH halves (issue #478).  The
++        // rendering half runs per template so that a finding names the template that produced it: probing the whole set at
++        // once cannot tell which of them a finding came from (the shapes with tools render the tool-use template only when
++        // there is one), and it would judge a pinned template anyway
++        const auto scan_one = [&](const char * name, const std::string & src, common_chat_template_origin src_origin,
++                                  std::unique_ptr<common_chat_template> * render) {
 +            if (src.empty()) {
 +                return;
 +            }
@@ -1267,9 +1292,13 @@ index a315a5260..78dc7d576 100644
 +            for (const std::string & f : common_chat_template_scan_source(src)) {
 +                findings.refusing.push_back(string_format("%s template %s", name, f.c_str()));
 +            }
-+            for (const std::string & t : chat_scan_triggers(src)) {
-+                if (std::find(triggers.begin(), triggers.end(), t) == triggers.end()) {
-+                    triggers.push_back(t);
++            if (render) {
++                const common_chat_scan_findings rendered = common_chat_template_scan_render_one(*tmpls, *render, chat_scan_triggers(src));
++                for (const std::string & f : rendered.refusing) {
++                    findings.refusing.push_back(string_format("%s template, %s", name, f.c_str()));
++                }
++                for (const std::string & f : rendered.warning) {
++                    findings.warning.push_back(string_format("%s template, %s", name, f.c_str()));
 +                }
 +            }
 +            LOG_INF("%s: chat template scan: %s template (%zu chars, sha256 %s, %s): %s\n", "common_chat_templates_init", name, src.size(), sha.c_str(),
@@ -1279,19 +1308,13 @@ index a315a5260..78dc7d576 100644
 +        // sha256 of a --chat-template-file the user can reproduce with `sha256sum`: the lexer normalises the whitespace of the
 +        // source it keeps, so hashing `source()` would print a digest no user can reproduce from their own file
 +        scan_one("the", scan.origin == COMMON_CHAT_TEMPLATE_ORIGIN_USER && chat_template_override != "chatml"
-+            ? chat_template_override : default_template_src, scan.origin);
++            ? chat_template_override : default_template_src, scan.origin, &tmpls->template_default);
 +        if (tmpls->template_tool_use) {
-+            scan_one("the tool-use", template_tool_use_src, COMMON_CHAT_TEMPLATE_ORIGIN_MODEL);
++            scan_one("the tool-use", template_tool_use_src, COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, &tmpls->template_tool_use);
 +        }
 +        if (tmpls->template_tts) {
-+            scan_one("the tts", tmpls->template_tts->source(), COMMON_CHAT_TEMPLATE_ORIGIN_MODEL);
-+        }
-+        const common_chat_scan_findings rendered = common_chat_template_scan_render(tmpls.get(), triggers);
-+        for (const std::string & f : rendered.refusing) {
-+            findings.refusing.push_back(string_format("the template, %s", f.c_str()));
-+        }
-+        for (const std::string & f : rendered.warning) {
-+            findings.warning.push_back(string_format("the template, %s", f.c_str()));
++            // the source half only: a tts template is not a chat template, so the probe conversations never render it
++            scan_one("the tts", tmpls->template_tts->source(), COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, nullptr);
 +        }
 +        // a template from the model file is refused on either half: the user never chose it and cannot see it (PR #419's
 +        // threat model).  A template the user supplied refuses only on an unambiguous indicator: the heuristic half is logged,
@@ -162997,10 +163020,10 @@ index 000000000..5b1e3702c
 +}
 diff --git a/tests/test-model-scan.cpp b/tests/test-model-scan.cpp
 new file mode 100644
-index 000000000..86204680b
+index 000000000..994971109
 --- /dev/null
 +++ b/tests/test-model-scan.cpp
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,573 @@
 +// test-model-scan: the load-time scans for data a GGUF loader never reads (gguf_init_from_file_scan) and for commands and
 +// hidden instructions in chat templates (common_chat_templates_init with scan, common_chat_template_scan_source):
 +//   - hand-made GGUF files: a clean one passes; a program appended after the data (also after a run of zeros), a non-zero byte
@@ -163558,6 +163581,10 @@ index 000000000..86204680b
 +        "a template pinned by another sha is not refused");
 +    CHECK(refused(command, &why, COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, { sha }),
 +        "a pin for a different template let a command through (the pin is not tied to the bytes)");
++    // issue #478: the pin must also skip the RENDERING half.  `command` states its command in its own text, so the
++    // render probe finds it in every shape whatever the messages hold -- a finding no trigger of the source gates
++    CHECK(!refused(command, &why, COMMON_CHAT_TEMPLATE_ORIGIN_MODEL, { common_chat_template_sha256(command) }),
++        "a template pinned by its own sha is still refused (the rendering probe ignored the pin): %s", why.c_str());
 +}
 +
 +int main() {

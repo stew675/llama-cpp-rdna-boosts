@@ -4566,3 +4566,29 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    (`__builtin_amdgcn_mov_dpp`, `__builtin_amdgcn_perm`, `_Float16`, `ext_vector_type`, `half2`) and both backend
    targets glob the same directory, so each TU carries a top-level `#if defined(GGML_USE_HIP)` with a stub host API --
    the pattern `TODO` #460 asks of the other ~30 TUs, applied here rather than added to that debt.
+
+## r481 (2026-12-11, issue #478) -- a scan's "trust pin" must cover EVERY half of that scan, and a probe that renders a template SET cannot attribute its findings (block `0018`)
+
+1. **A pin that skips one half of a two-half scan is advice that can be circular.**  `--chat-template-trust` skipped
+   `common_chat_templates_init`'s SOURCE scan and returned early from `scan_one`, but the rendering probe
+   (`common_chat_template_scan_render`) still ran over the whole template set on every call.  So a pinned template
+   whose own rendered text states a command, a download, a decoder, a script URL or an encoded blob was STILL refused
+   (origin does not matter: `refusing` findings refuse either side), and the message told the user to pin the sha256
+   they had just pinned; only `--no-chat-template-scan` -- which turns the scan off for EVERY template -- got the load
+   through.  Reproduced on stock r476 with the reporter's one-line case in `test-model-scan` (a template pinned by its
+   own sha, `1 failure(s)`), fixed at r481.  **Rule: a documented escape must be checked against every finding the run
+   can produce, not only against the half it was written for.**
+2. **The probe must run PER TEMPLATE, because the render pick is implicit.**  `common_chat_templates_apply` chooses
+   `template_tool_use` when a request carries tools and `template_default` otherwise, and a `template_tts` is never
+   rendered by the probe shapes.  One probe over the set therefore (a) cannot say which template a finding came from,
+   and (b) judges a pinned template by its neighbour's shapes.  Each scanned template is now probed alone (moved into a
+   one-template view and handed back), with its OWN trigger list rather than the union of the scanned ones; the
+   refusal's advice then always names a sha256 that is not pinned yet.  The message prefix is unchanged for the default
+   template (`the template, rendered, ...`), so no existing arm or consumer grep moved.
+3. **The submitted gate (`n_untrusted > 0`) fixes the reported case and leaves the same loop open.**  With a pinned
+   default template and an unpinned tool-use template it still probes both and can refuse the pinned one.  The
+   reporter's *unit case* is right and ships verbatim; the shape of the fix did not.
+4. **No local GGUF carries `tokenizer.chat_template.tool_use` or `.tts`** (0 of the 129 local GGUFs the gguf reader opens), and a run needs a loadable
+   model, so the tool-use slot's arm cannot be built here.  Gate 64's header states that the pin is measured on the
+   default template and code-reviewed on the other two slots, rather than reporting a vacuous arm as coverage; a
+   crafted GGUF (metadata rewrite of a copy) is the way to close it.

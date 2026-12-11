@@ -87,7 +87,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +786 / −51 | 16 | old 12 6 %, 03 8 % |
-| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1740 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) |
+| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
@@ -2384,7 +2384,8 @@ now says that a request whose recent text is 1/8 or more outside the subset draf
 that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are regenerated in this block.
 
 ### `0018` — F7 · the load-time model scan
-*+1740 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author), amended r472 (issue #468)*
+*+1767 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author), amended r472 (issue #468),
+amended r481 (issue #478)*
 
 A load-time **policy** layer: two scans that refuse what no other gate can see, because the payload lives where the
 loader never looks and the template renders text the user never sees.  **Both are opt-in since r472, with a switch
@@ -2445,7 +2446,14 @@ user supplied it** with `--chat-template(-file)`, because agentic templates do e
 Qwen3.8 production template appends a retry hint to a failed tool result, and on r469 that stopped `llama-server` from
 starting for a consumer who had chosen the file.  `--chat-template-trust <sha256>` (repeatable / comma-separated) skips
 the scan of a template whose exact bytes were reviewed; the census prints the sha256, and for a `--chat-template-file`
-it is the sha of the file's bytes, so `sha256sum` reproduces it.
+it is the sha of the file's bytes, so `sha256sum` reproduces it.  **The pin skips BOTH halves since r481** (issue #478):
+the rendering probe used to run over the whole template set whatever was pinned, so a pinned template that states a
+command, a download, a decoder or an encoded blob in its own rendered text was still refused, with advice to pin the
+sha256 the user had just pinned.  The probe now runs **per template** and only for a template the scan did not skip,
+with that template's own trigger list, so a finding names the template that rendered it (`the tool-use template,
+rendered with tools, ...`) and the advice always names a sha256 that is not pinned yet.  No local GGUF carries a
+tool-use or TTS template, so gate 64 measures the pin on the default template and says so; both slots render through
+the same helper.
 
 **Cost / I/O** measured here (gfx1201): the file scan adds **6.8–9.7 ms** on an 18–23 ms header parse (4B / 27B /
 gpt-oss), the template scan 4–21 ms once per load, and the scan adds **no open** (it reads through the parser's
@@ -2463,12 +2471,14 @@ refused load is attempted twice when `--fit` is on (the fit trial, then the real
 
 **Gate** `scripts/gate-model-scan.sh` (gate 64): the fixtures, the DEFAULT silent and each switch's own census, one
 greedy hash across both scans off and both on, the crafted template refused with its escape working, the agentic
-template's WARN (and its load), `--chat-template-trust` pinning exactly the bytes it names, and an appended payload
-refused only under `--model-scan`.
+template's WARN (and its load), `--chat-template-trust` pinning exactly the bytes it names (and, since r481, skipping
+the RENDERING half too: a template whose command is in its own text loads when its own sha256 is pinned, arm H), and
+an appended payload refused only under `--model-scan`.
 
 **Credit** @overdoingism -- the rules, limits, pattern list and the GGUF/template fixtures are theirs (PR #419); the
 graded finding split, the two switches, `--chat-template-trust` and the server catch are the r472 amendment's, made for
-@DanoPTT's report (issue #468); see `CONTRIBUTORS.md`.  `utilities/model-scan/` keeps the pre-flight form (Python,
+@DanoPTT's report (issue #468); the per-template probe of the r481 amendment is @overdoingism's own report and
+proposed fix (issue #478).  See `CONTRIBUTORS.md`.  `utilities/model-scan/` keeps the pre-flight form (Python,
 whole-tree scanning) and the same rules.
 
 ### `0301` — RETIRED at r444, the Qwen4 model family
