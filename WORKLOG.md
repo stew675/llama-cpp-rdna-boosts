@@ -89,6 +89,10 @@ delta cannot come from this feature, the preprocessor as the instrument, the der
 `CONTRIBUTORS.md` gains the row (co-author); `scripts/README.md` documents `RDNA_ALLOW_NEW_TREE`.  PR #475 is answered
 on GitHub with the findings and the promotion.
 
+**261211.007 amendment -- the r482 container images are QUEUED, not published, and that is the one release step still owed.**  `scripts/build-containers.sh --verify-only` run after the tag read `3/6 present`: the three `v19-8e821c729-r482` tags are `MISSING` and the moving tags (`rocm-10.2`, `full-rocm-10.2`, `latest`) still carry the r479 image (`sha256:ac4ae5570124`), so the module-coverage grade had no image to read (`0/6` for that arm).  Cause: the off-host worker on `radiance` was still building **r480** when r481 and r482 were tagged (three releases pushed in a short window), and it builds one release at a time -- it skips its own 10-minute poll while a build is in flight.  Nothing is wrong with the release; the images are simply behind.  **Owed:** when the worker's `~/.cache/rdna-containers/watch.log` reports the r482 build done, re-run `scripts/build-containers.sh --verify-only` and expect `6/6 present` plus the module line `covers 'gfx1030;...;gfx1201'`.  Do **not** run the image build on the primary box to shortcut it (`AGENTS.md`, Build the release container images).
+
+**No gfx1151 arm was run and none is owed.**  100 % of this change is inside `#ifdef _WIN32`, so a `halo` (gfx1151) build would compile exactly the code it compiles today; for an `#ifdef`-only change the preprocessor IS the instrument (`INVARIANTS.md` r479 item 4, r482 item 3), and a green arm there would be coverage of nothing.  The r479 precedent is applied deliberately, not as a shortcut.
+
 ## 261211.006 (r481) -- issue #478: `--chat-template-trust` skips the rendering probe too, because the probe now runs per template instead of over the whole set
 
 **The report, and the reproduction.**  `common_chat_templates_init` returned early from `scan_one` for a template whose
