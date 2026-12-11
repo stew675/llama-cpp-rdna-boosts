@@ -1222,3 +1222,9 @@ stale entry means and the r470 bound they verify are
 mixer, and its census field set is documented with the other kill switches and censuses in `DIAGNOSTIC.md` §52.
 Nothing in this section is needed to run the delivery: the feature is on by default, bit-identical, and the switch
 exists only to disable it for an A/B, a bisect or a report.
+
+## 53. (pointer) the routed-expert k-quant GEMMs — diagnostics, not end-user variables
+
+The RDNA4 routed-expert GEMMs for Q4_K / Q5_K experts are bit-identical to the MMQ dispatch they replace and are on
+by default.  Their kill switch, the bit-for-bit checker, the census and the opt-in f16 variant are documented in
+`DIAGNOSTIC.md` §53.  Nothing in this section is needed to run the delivery.

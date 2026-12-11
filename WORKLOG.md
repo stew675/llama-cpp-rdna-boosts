@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.005 (r480) -- PR #477 folded into block `0006`: the routed-expert k-quant GEMMs, shipped as the bit-identical Q4_K / Q5_K kernel with Q6_K declined, the single-device restriction lifted, and the opt-in f16 variant
+
+**What was assessed.**  `wip/moe-kq-gemm-r475/` (two patches cut on r475, both applying cleanly to the r479 tip): `0001`
+replaces the routed-compact MMQ dispatch (`mul_mat_q_routed_compact`, J = 32) for Q4_K / Q5_K / Q6_K expert matrices with
+an int8 kernel claiming MMQ's output bit for bit; `0002` adds an f16 variant that changes values.  The maintainer's call:
+take `0001` with the amendments below, take `0002` as an **opt-in**, fold both into block `0006`, and lift the
+single-device restriction.
+
+**The claims, re-measured (one R9700, gfx1201, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`, interleaved rounds).**
+Bit-identity reproduces exactly: `test-backend-ops -o MUL_MAT_ID` 1515/1515 and the new `GGML_CUDA_MOE_KQ_GEMM_CHECK=1`
+found **0 differing values** across every launch of Qwen3.6-35B-A3B Q4_K_M and Qwen4-35B-A3B UD-Q4_K_XL, at `-ub 512`
+(468 launches) and `-ub 2048` (117), with `-ncmoe 20` host experts, with the in-place arm, and at 3 devices `-sm
+tensor` (78 per device); text identical in every arm.  `gate-prefill-logits.sh --ab GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`
+reads **KLD -0.000000 / top-p 100.0 %** on 1 device and **-0.000000 / 99.99 %** at `--device 0,1,2 --sm tensor`.  The
+prefill numbers on this box: Qwen3.6 **+10.0 %** (pp8192, 7 143 vs 6 491 t/s) — the PR claimed +5.5..6.3 %; Qwen4 **+3.6 %**
+(4 836 vs 4 666) against the PR's +4.1..5.0 %, and decode flat (tg128 116.86 → 116.84 and 103.02 → 103.08).
+
+**The one claim that does not reproduce, and why.**  As submitted, the Qwen4 arm is a **-3.9 % regression** (4 457 vs
+4 640 t/s), not a win.  `rocprofv3 --kernel-trace` on its 117 routed launches: Q4_K 35.0 → 27.6 ms (48 launches), Q5_K
+37.8 → 30.6 ms (46), **Q6_K 26.8 → 63.5 ms (23)** — the kernel's Q6_K workgroup shape (16 waves x 16 rows) is
+**2.37x slower** than MMQ's Q6_K on every launch it takes (2.76 ms against 1.16 ms; 2.27x on Qwen3.6, where only 2
+launches are Q6_K and the net stays a win).  It spills (Scratch 492 B, VGPR at the cap); `<8,2>` measured worse still
+(8.27 ms).  **Q6_K therefore declines** and MMQ keeps it: Qwen4 becomes +3.6 %, Qwen3.6 +10.0 %, and the routed GEMM on
+Qwen4 goes 99.6 ms (stock) → 87.3 ms.  The delivered kernel is Q4_K / Q5_K only.
+
+**The other amendments.**  The submission turned itself off with more than one device ("not run"); measured here, it is
+**bit-identical at 3 devices** and worth **+6.1 %** there (pp8192 `-sm tensor`: 8 043 vs 7 584 t/s), so the
+`device_count == 1` test is gone — the arch decision already lives where the launch is built, per device.  Both new TUs
+are AMD-only (clang/HIP builtins, `_Float16`, `ext_vector_type`) and were bare in shared source; each now carries a
+top-level `#if defined(GGML_USE_HIP)` with a stub host API, so a CUDA pass of a hybrid tree declines and keeps MMQ
+(`INVARIANTS.md` 261208.015, `TODO` #460's pattern rather than its debt).  `0002` ships as `GGML_CUDA_MOE_KQ_F16=1`
+(**off**): it changes values and no gate measures it, which the maintainer accepted because it is not a default.  Its
+value: a further +5.2 % (Qwen4) / +5.8 % (Qwen3.6) over the int8 path, i.e. +8.5 % / +15.9 % over stock, consistent with
+the submission's own +6.6..7.9 % / +8.9..10.7 %.
+
+**What shipped.**  Block `0006` (the MoE-family layer, which owns the routed-compact dispatch it replaces) grew by four
+files (+941 lines) and two hooks; the opt-in f16 hook sits in `mmq.cu`'s two `MUL_MAT_ID` paths.  Docs:
+`patches/README.md` §`0006` (the note names PR #477 and its author), `CONTRIBUTORS.md` (`register`), `DIAGNOSTIC.md` §53 +
+`ENVIRONMENT.md` §53 (the four switches; `GGML_CUDA_MOE_KQ_F16` is documented as an opt-in that changes values and is
+therefore **not** default-on under the default-on policy, which is about features that help), `INVARIANTS.md` r480.
+Release: `v19-8e821c729-r480`, tree `37a29d1759b746f431d763adb05f65c5f88777ee`.  Gates: `validate-set.sh` green (0
+unexplained rung rows, 5 new files, credit register 111 rows / 0 debt), `check-shlib-symbols.sh` green on all 16
+libraries, `check-gpu-faults.sh` clean over every arm log, and the two prefill-logit points above.
+
 ## 261211.004 (r479) -- PR #473 promoted into block `0002`: the SINGLE-chunk half of the WDDM all-reduce stall, shipped as a heuristic with a kill switch and a census, and proved neutral with the preprocessor instead of a gate
 
 **What the submission is.**  Contributor PR #473 (`@zhq445078388`, the same submitter as r466's #465), a `wip/`

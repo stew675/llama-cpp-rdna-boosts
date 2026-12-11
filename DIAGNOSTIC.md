@@ -1902,3 +1902,25 @@ verifier only recomputes what a hit returned.
 own bytes; a hit is only a hit when those bytes match.  `=1` therefore measures whether the version bookkeeping kept a
 *tensor's* state next to a *different* tensor's bytes -- a defect that no text arm can see on a single shape, and that
 the LRU's 8 versions can hide until a run crosses one.
+
+## 53. The routed-expert k-quant GEMMs (`GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`, `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16`) — block `0006`, r480
+
+The routed expert matrices of a k-quant MoE (`MUL_MAT_ID` over Q4_K / Q5_K experts) leave the routed-compact MMQ
+kernel on RDNA4 for a dedicated GEMM (`mmq-moe-kq.cu`, PR #477): the same arithmetic and the same roundings in the
+same order, so it is **bit-identical** to the MMQ dispatch it replaces, and it is on by default.  It is a dispatch
+decision, not a numerics decision, so nothing here is needed to run the delivery — these switches exist to turn it
+off for an A/B or a bisect, to prove it ran, and to check it against the kernel it replaces.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_DISABLE_MOE_KQ_GEMM` | unset (= on) | `=1` makes every routed-expert Q4_K / Q5_K launch keep `mul_mat_q_routed_compact`, i.e. the pre-r480 path.  The A/B arm for `scripts/gate-prefill-logits.sh --ab`.  Output is identical either way, so this is a **timing** arm: judge it with a prefill benchmark, never with text. |
+| `GGML_CUDA_MOE_KQ_GEMM_CHECK` | unset (= off) | `=1` runs MMQ, then the new kernel into a NaN-filled copy of `dst`, and counts the values that differ bit for bit, per launch.  A log line per call for the first 8 calls, for every call with a difference and for every 200th (`MOE_KQ_GEMM_CHECK: call N, type q4_K, rows R, nkb K: D of T values differ bit for bit`).  Only the columns an expert writes are compared; the slots no expert writes are counted and reported, not compared.  **Slow** — a gate/diagnostic arm only. |
+| `GGML_CUDA_MOE_KQ_CENSUS` | unset (= off) | `=1` logs one `MOE_KQ_CENSUS dev=N int8=… mmq_j=… mmq_q4=… mmq_in_place=… mmq_other=… f16=… f16_declined=…` line per device when the context is freed: the launches the int8 kernel took, and why it left the rest to MMQ (`J != 32`, Q4 activations, an in-place expert source, Q6_K, another arch, more than one sample).  Host-side counts, so a replayed graph adds nothing.  **This is the non-vacuity check for every arm above**: a switch that appears inert is usually a launch this line never counted. |
+| `GGML_CUDA_MOE_KQ_F16` | unset (= off) | `=1` takes the same expert matrices (Q4_K / Q5_K **and Q6_K**) with the f16 variant (`mmq-moe-kq-f16.cu`), before the q8_1 quantize: the weights dequantized to f16 in registers, f16 WMMA accumulating in f32, no integer per-sub-block scaling.  **It changes values** (its product is closer to f32 than MMQ's int8 one), so it changes the text and it is opt-in; the census gains `f16` (calls taken) and `f16_declined`.  No release gate measures it — it is not a default, and a value-changing path is never shipped on. |
+
+**What leaves the launch to MMQ, and why there is no switch for it.**  Q6_K always declines the int8 kernel: that
+variant measured 2.27-2.37x **slower** than MMQ's routed kernel on every launch it took (`rocprofv3
+--kernel-trace`: 2.76 ms against 1.16 ms on Qwen4-35B-A3B UD-Q4_K_XL, 2.85 against 1.26 on Qwen3.6-35B-A3B Q4_K_M),
+and on a model that mixes enough Q6_K experts it turned the change's net prefill effect negative (-3.9 % on the Qwen4
+shape, `WORKLOG.md` 261211.005).  The f16 kernel does handle Q6_K.  The int8 kernel also declines an in-place expert
+source, more than one sample, a non-RDNA4 device and a CUDA (non-HIP) pass of a hybrid build, where the TU is a stub.

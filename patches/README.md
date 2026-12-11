@@ -75,7 +75,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6004 / −535 | 58 | old 07 88 %, 08 37 % |
 | `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +19920 / −744 | 1151 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4104 / −19 | 19 | old 03 84 %, 12 6 % |
-| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family | +4119 / −70 | 18 | old 06 78 %, 08 9 % |
+| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +5171 / −71 | 23 | old 06 78 %, 08 9 % |
 | `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7432 / −400 | 91 | old 08 42 %, 10 12 % |
 | `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14574 / −24 | 28 | old 09 37 %, 12 37 %, 15 63 % |
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
@@ -1116,11 +1116,15 @@ live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOST
 **Credit** none outstanding (the family predates the register).
 
 ### `0006` — F3 · the MoE family
-*+4159 / −76 · 18 files · absorbed r382 06 (78 %), 08 (9 %)*
+*+5171 / −71 · 23 files · absorbed r382 06 (78 %), 08 (9 %)*
 
 | lines | file | what it is |
 |---:|---|---|
 | 2628 | `ggml/src/ggml-cuda/mmb.cu` | the MMB quantized prefill GEMM (dense and routed, the BF16/NVFP4 weight arms) |
+| 494 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the routed-expert k-quant GEMM in f16 (opt-in, changes values) |
+| 393 | `ggml/src/ggml-cuda/mmq-moe-kq.cu` | the routed-expert k-quant GEMM in int8 (Q4_K / Q5_K, bit-identical) |
+| 36 | `ggml/src/ggml-cuda/mmq-moe-kq.cuh` | its args, its switch and its bit-for-bit checker |
+| 18 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh` | the f16 variant's entry point |
 | 504 | `ggml/src/ggml-cuda/mmvq-moe.cu` | the routed decode family (the MoE mat-vec with ids) |
 | 376 | `ggml/src/ggml-cuda/moe-weighted-reduction.cu` | the weighted reduction and its fold (the down-fold's epilogue) |
 | 372 | `ggml/src/ggml-cuda/topk-moe.cu` | the top-k routing kernel |
@@ -1129,7 +1133,28 @@ live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOST
 
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
-`GGML_Q6_COMPACT_J`.
+`GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
+`GGML_CUDA_MOE_KQ_CENSUS` and `GGML_CUDA_MOE_KQ_F16` (`DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53).
+
+**Notes — the routed-expert k-quant GEMMs (r480, contributor PR #477, @overdoingism).**  Two kernels replace the
+routed-compact MMQ dispatch (`mul_mat_q_routed_compact` at J = 32) for a k-quant MoE's routed expert matrices, which is
+the launch a 256-expert, 8-per-token model takes at `-ub 512`/`2048`/`4096` (and not at 256 or 1024, where MMQ picks
+another J).  `mmq-moe-kq.cu` handles **Q4_K / Q5_K in int8 with MMQ's own arithmetic and roundings, so its output is
+BIT-IDENTICAL**: each wave reads its own weight rows straight into the WMMA A registers (no LDS for the weights or
+their scales; the scales move between lanes by DPP), 256 rows per workgroup, and a lane writes its 8 consecutive rows of
+a token with two 16-byte stores.  It is **on by default on RDNA4**, at any device count (r480 measured it bit-identical
+at 3 devices `-sm tensor` as well, so PR #477's single-device restriction is lifted); the checker
+(`GGML_CUDA_MOE_KQ_GEMM_CHECK=1`) compared every launch on real runs and found 0 differing values, `test-backend-ops
+MUL_MAT_ID` reads 1515/1515 and the prefill-logit gate 0.000000 at 1 and 3 devices (both 1-device and `-sm tensor`
+points).  Measured prefill pp8192, one R9700: **+10.0 %** Qwen3.6-35B-A3B Q4_K_M, **+3.6 %** Qwen4-35B-A3B UD-Q4_K_XL;
+decode flat.  **Q6_K always declines**: that variant of the kernel measured 2.27-2.37x SLOWER than MMQ's routed kernel
+(`rocprofv3`: 2.76 ms against 1.16 ms), and Qwen4 mixes enough Q6_K experts that it made the change a **-3.9 %** net
+regression there -- the reason this block carries the Q4_K / Q5_K kernel only, and the reason the PR's own Qwen4 row
+(+4.1..5.0 %) does not reproduce.  `mmq-moe-kq-f16.cu` is the opt-in f16 variant over all three types
+(`GGML_CUDA_MOE_KQ_F16=1`, taken before the q8_1 quantize; **it changes values** and no gate measures it, so it is off);
+with it on, the routed GEMM is a further +5.2 % (Qwen4) / +5.8 % (Qwen3.6).  Both TUs are AMD-only behind
+`defined(GGML_USE_HIP)` with a stub host API, so a CUDA pass of a hybrid tree keeps MMQ (the `nvcc` rule,
+`INVARIANTS.md` 261208.015).
 
 **Notes** `mmb_arch_defaults` is a per-arch table: a row is measured per weight class (the RDNA3_0 routed stand-down
 is a loss on IQ4_XS and neutral on IQ4_NL, so say which).  The weighted reduction's fold must equal the *fully

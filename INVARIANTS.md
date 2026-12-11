@@ -4539,3 +4539,30 @@ the code fact behind each, the corrections to the submission's account, the arms
 
 Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-r474/` (README + RESOLUTION);
 `patches/README.md` block `0002`; `DIAGNOSTIC.md` §6; `CONTRIBUTORS.md` (PR #473).
+
+## r480 (2026-12-11, contributor PR #477) -- the routed-expert k-quant GEMMs: a bit-identical kernel is judged by its CENSUS and its BIT-FOR-BIT CHECK, and one type's workgroup shape can invert the whole result
+
+1. **A "bit-identical" claim is worth exactly the checker behind it, and here the checker is the kernel's own.**
+   `GGML_CUDA_MOE_KQ_GEMM_CHECK=1` runs MMQ, then the new kernel into a NaN-filled copy of `dst`, and counts the values
+   that differ bit for bit (only the columns an expert writes; slots no expert writes are counted, not compared).  It
+   compared every launch of every arm and read 0 of millions on Qwen3.6-35B-A3B Q4_K_M and Qwen4-35B-A3B UD-Q4_K_XL,
+   with `-ncmoe` host experts (a full and a partial arena), at `-ub 512` and `-ub 2048`, and at 3 devices `-sm tensor`;
+   `test-backend-ops -o MUL_MAT_ID` reads 1515/1515 and `gate-prefill-logits.sh --ab GGML_CUDA_DISABLE_MOE_KQ_GEMM=1`
+   reads 0.000000 at both the 1-device and the `-sm tensor` point.  Text identity is a *weaker* oracle here and was
+   never the claim.
+2. **A per-type A/B is not a per-launch A/B.**  The Q4_K and Q5_K kernels are 20-21 % faster than the routed-compact
+   MMQ kernel, and the Q6_K variant of the *same* source is **2.27-2.37x slower** than MMQ's Q6_K (`rocprofv3
+   --kernel-trace`: 2.76 ms against 1.16 ms on Qwen4, 2.85 against 1.26 on Qwen3.6) -- it spills (Scratch 492 B, VGPR
+   at the cap).  Qwen3.6 mixes 2-3 Q6_K expert tensors, so the net was a win there (+8.9 %); Qwen4 mixes 23, so the net
+   was **-3.9 %** on the same build.  The routed GEMM time, not the end-to-end number, is what makes the two rows
+   readable: declining Q6_K moves Qwen4 from -3.9 % to +3.6 % and Qwen3.6 to +10.0 % (pp8192, one R9700).  **Never ship a
+   type the profiler has not been asked about.**
+3. **Declining a launch costs nothing; enabling one is a decision.**  PR #477 turned itself off with more than one
+   device because its author could only test one.  r480 measured it at 3 devices `-sm tensor`: 78 launches per device,
+   0 differing values, text identical, prefill +6.1 %.  The restriction was caution, not a workaround -- and a
+   per-process `device_count` test is never the right gate, because the device's `cc` is known where the launch is
+   built.
+4. **A `wip/` kernel reaches a delivery TU, so its construct class is the delivery's.**  Both new files are AMD-only
+   (`__builtin_amdgcn_mov_dpp`, `__builtin_amdgcn_perm`, `_Float16`, `ext_vector_type`, `half2`) and both backend
+   targets glob the same directory, so each TU carries a top-level `#if defined(GGML_USE_HIP)` with a stub host API --
+   the pattern `TODO` #460 asks of the other ~30 TUs, applied here rather than added to that debt.
