@@ -16,6 +16,21 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.009 (r483 record) -- the release actions: tag, fork re-cut, CI, and the container images (built by the watcher on `radiance` and VERIFIED, not assumed)
+
+Tag `v19-8e821c729-r483` on the release commit; the fork branch re-cut by `scripts/fork-refresh.sh --push` from the
+regenerated patch set and **verified against the ref, not the commit dates**: `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `f2e37882db59461ddcb96bd9567a6a25894e2b15` =
+`release.json.tip`, and the re-cut asserted the applied tree `87c926bc0` = `release.json.tree` over 20 strict `git am`
+commits.  CI: **Validate delivery set** green on both the `main` push and the tag, **Release patch set** green (assets
+written).  Container images: the 10-minute watcher on `radiance` (`~/.cache/rdna-containers/watch.log`) picked the tag
+up at 11:00 and pushed at 11:24; `scripts/build-containers.sh --verify-only` then read all six tags back
+(`full-rocm-10.2`, `-8e821c729`, `-v19-8e821c729-r483`, `rocm-10.2`, `rocm-10.2-v19-…`, `latest`, all at
+`sha256:9ca44b4a9705`) and the collective module covers `gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151
+gfx1152 gfx1153 gfx1200 gfx1201` — so unlike r354-r358 (#364) the push was confirmed rather than assumed.  PR #476 was
+commented with this line's numbers (what reproduces, what does not, and the three amendments) and closed; its content is
+in block `0003`, not in a `wip/` directory.
+
 ## 261211.008 (r483) -- PR #476 folded into block `0003`: the RDNA4 dense K-quant large-batch route to hipBLASLt BF16, shipped with ONE predicate for both sites and this line's numbers (Q6_K +21..30 %, Q4_K +2..3 %)
 
 **What the submission is.**  Contributor PR #476 (`@zhq445078388`, the fifth of their series), a `wip/` artifact cut on
