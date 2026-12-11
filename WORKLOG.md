@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.021 (r475) -- the release actions: `main` 73022a8e, tag `v19-8e821c729-r475`, the fork branch re-cut to `.tip`, images off-host
+
+* **Delivery repo.** `main` carries the promotion commit `73022a8e` (block `0010` amended + the census, the gate arm,
+  the prefill-gate arch probe, the docs and the re-cut artifacts).  `release.json` = `v19-8e821c729-r475`, base
+  `8e821c729`, tip `8a4601611`, tree `be75d2448`, optional trees `10cfc3777` / `a95d805c4` / `9ecd5632`.  Tag
+  `v19-8e821c729-r475` pushed; CI: "Release patch set" **success** (19 s), "Validate delivery set" on `main` and on
+  the tag.
+* **Fork.** `scripts/fork-refresh.sh --push --yes` re-cut `rdna-boosts` from `patches/` at `8e821c729` in the clean
+  `~/llama.cpp`: all 20 patches applied strict, the applied tree read `be75d2448` (== `release.json.tree`) and the
+  applied tip `8a4601611` (== `.tip`), then a force-with-lease push to **the personal fork only**.
+  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `8a4601611…982ff` == `.tip`.
+* **Images.** Off-host by the worker watcher on `radiance` (the tag's own `scripts/build-containers.sh --push
+  --prune`, ROCm 10.2 line only).  A push's exit status is not proof: `scripts/build-containers.sh --verify-only`
+  is the release's verification (a missing tag, or a moving tag still carrying the previous release, exits 1) and
+  its verdict is recorded below when the worker reports.
+* **Evidence.** `scripts/gate-evidence.sh` rows for tree `be75d2448`: `gate-hc-fusions` PASS on gfx1100 and gfx1201
+  (the new `pipe`/`pipe_off` pair included), `gate-prefill-logits` PASS (`0.000000` / `100 %`), `validate-set` PASS,
+  `check-shlib-symbols` PASS; and `gate-optional-build` PASS on the cumulative optional tree `9ecd5632`.
+
 ## 261210.020 (r475) -- PR #462 promoted: the Qwen4-35B-A3B hc mixer's launches pipeline the DRAM the next one reads (+3.6 % plain decode on gfx1100, +0.7 % MTP-3 on gfx1201, bit-identical), and the arch gate is widened to RDNA4 (block `0010`)
 
 **The candidate** (`@briansp2020`, PR #462, patch md5 `8b9f5fa0`): at the qwen4exp shapes (`n_embd` 2048, `hc` 4, low
