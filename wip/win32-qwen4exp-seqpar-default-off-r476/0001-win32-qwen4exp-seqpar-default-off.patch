@@ -1,0 +1,36 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 143943a29..7a0efb634 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -205,7 +205,14 @@ static bool qwen4exp_seqpar_not_engaged(const llama_cparams & cparams, int reaso
+ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cparams & cparams, int64_t n_tokens) {
+     static const bool on = [] {
+         const char * env = getenv("LLAMA_SEQPAR");
++#ifdef _WIN32
++        // Windows WDDM lacks direct GPU-to-GPU PCIe P2P: every seqpar all_gather bounces through
++        // host staging memory via hipMemcpyPeerAsync (~260 ms per 2048-token ubatch), costing
++        // 35%-53% of 2-GPU prefill throughput. Keep opt-in via LLAMA_SEQPAR=1 on Windows.
++        return env != nullptr && std::atoi(env) != 0;
++#else
+         return env == nullptr || std::atoi(env) != 0;
++#endif
+     }();
+     static const int64_t min_tokens_req = [] {
+         const char * env = getenv("LLAMA_SEQPAR_MIN");
+@@ -229,7 +236,15 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
+     // LLAMA_SEQPAR_ODD=0: even token counts only (the step-1 rule); default: odd counts split ceil/floor
+     static const bool odd_ok = [] { const char * e = getenv("LLAMA_SEQPAR_ODD"); return e == nullptr || atoi(e) != 0; }();
+     if (!on) {
+-        return qwen4exp_seqpar_not_engaged(cparams, 0, [] { return std::string("LLAMA_SEQPAR=0"); });
++        return qwen4exp_seqpar_not_engaged(cparams, 0, [] {
++#ifdef _WIN32
++            return std::string(getenv("LLAMA_SEQPAR") == nullptr
++                ? "disabled by default on Windows (LLAMA_SEQPAR=1 to force)"
++                : "LLAMA_SEQPAR=0");
++#else
++            return std::string("LLAMA_SEQPAR=0");
++#endif
++        });
+     }
+     if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+         return qwen4exp_seqpar_not_engaged(cparams, 1, [] { return std::string("split mode is not -sm tensor"); });
