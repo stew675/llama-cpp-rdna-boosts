@@ -23,7 +23,7 @@ otherwise look its day up in the index.
 `llama_synchronize(ctx_dft)` after the catch-up ingest, host path only -- so the shipped default (the device ingest,
 r473) never reaches it.  The same commit corrects the stale comment above `mtp_dev_rows_enabled()`, which still said
 the device path was "NOT the default" and "an opt-in".  `release.json` = `v19-8e821c729-r476`, base `8e821c729`, tip
-`1da074fcb`, tree `edbcd8d8b`, optional trees `058cd5b3f` / `302f4bafc`, optional-all `24e16c46f`.
+`b4a3c9384` (the RE-CUT tip -- a working chain's tip carries the same tree with a different id), tree `edbcd8d8b`, optional trees `058cd5b3f` / `302f4bafc`, optional-all `24e16c46f`.
 
 **Why it was never a copy bug** (`INVARIANTS.md` 261210.023, campaign record
 [`archive/work/mtp-host-ingest/README.md`](archive/work/mtp-host-ingest/README.md) section O).  The target and the
