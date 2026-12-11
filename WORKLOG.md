@@ -16,6 +16,68 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261210.020 (r475) -- PR #462 promoted: the Qwen4-35B-A3B hc mixer's launches pipeline the DRAM the next one reads (+3.6 % plain decode on gfx1100, +0.7 % MTP-3 on gfx1201, bit-identical), and the arch gate is widened to RDNA4 (block `0010`)
+
+**The candidate** (`@briansp2020`, PR #462, patch md5 `8b9f5fa0`): at the qwen4exp shapes (`n_embd` 2048, `hc` 4, low
+rank 256, `hc_dim` 8192) the fused mix/combine path runs four launches per layer and three were serialised against
+their own weight fetch.  The combine takes a loads-first instantiation (KN = 2: every input load at kernel entry,
+before the SHG gate dot, the comb stores and the block reduction) and its blocks past `hc` prefetch `w_down` into L2;
+the down dots' K loop takes `blocks_per_row` as a compile-time 256 so it unrolls with every thread's weight / Q8_1
+loads in flight, and that launch's leading blocks prefetch `w_up`; and `v = silu(lo/hc)` + its Q8_1 move from the down
+launch's finisher blocks (which end with a counter + reload tail) into the rows8 up launch.  It came in gated on
+`GGML_CUDA_CC_IS_RDNA3_0` only, claiming +1.6 % / +2.2 % MTP-3 on a 7900 XTX and a ~1 % **loss** on RDNA4.
+
+**Verified here; the patch applied to the r474 tree unchanged.**  Two findings changed it before promotion.
+
+1. **The RDNA3_0-only gate is not supported by the evidence the PR rests on.**  Its RDNA4 arm was 2 x R9700
+   `-sm tensor` and its own log shows the draft acceptance **moving** (2161/2514 vs 2163/2508) — a multi-device MTP
+   arm, i.e. the documented run-to-run instability (`GREEDY-PURITY.md` §107's class), so that arm cannot answer a
+   question about a target-side kernel.  On **one** R9700 the same build is a small **win** with acceptance identical
+   to the last digit, so the gate now takes `GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)` and the switch
+   is `GGML_CUDA_HC_MIX_PIPE` (a `..._RDNA3` name would be a lie).
+2. **It had no shipped non-vacuity oracle.**  Every value is bit-identical, so no text arm and no op matrix can see the
+   path stop matching (the contributor's `HCR4TRACE` print was private).  The `GGML_CUDA_HC_UP_CENSUS` line now ends
+   `pipe=… kn=… pfc=… bpr=… pf=… qv=…`, and `scripts/gate-hc-fusions.sh` grades that set in both directions.
+
+**Bit-identity, both arches** (`build-r475`; stock = the r474 build; `off` = the same build with
+`GGML_CUDA_HC_MIX_PIPE=0`):
+
+| arm | `test-logits-width-probe` P 2048 / ub 512 / w 1..8 | `llama-server` greedy |
+|---|---|---|
+| gfx1100 (7900 XTX) stock / +PR / `=0` | one 23-line md5 `0c6bc92a7095`, `maxdiff_vs_W8=0` on all 8 widths | `3802a402f6fe` / `11da020b2f8e` in all 9 loads |
+| gfx1201 (R9700) stock / +PR / `=0` | one 23-line md5 `c837ec8359b9`, zero maxdiff | `8e7e96b1c518` acc 150/314 and `9faaad422987` acc 136/353 — identical in every arm |
+
+**Speed, interleaved alternating loads** (two prompts x 6 replies x 256 tokens per load, 3 loads per arm, one card
+each, `-lzm on` for the 36 GB file):
+
+| arm | gfx1100 plain decode (t/s) | gfx1201 MTP-3 (t/s, prompt 1) |
+|---|---|---|
+| stock r474 | 136.62 | 143.00 |
+| +PR (default) | **141.51 (+3.6 %)** | **143.77 (+0.5 %)** |
+| +PR, `GGML_CUDA_HC_MIX_PIPE=0` | 136.64 | 142.77 |
+
+The gfx1201 effect is small and sits in that box's load-to-load drift, so it is quoted as +0.6-0.7 % from the
+kill-switch side (`fix` vs `off`) and confirmed by a second, quieter session (+0.6 % vs stock).  An MTP-3 arm on
+gfx1100 is not reachable here: a 24 GiB card cannot hold this file plus a 2 GiB Q8_0 MTP head, and the fleet has no
+Q4_K head of it.  0 GPU faults in either session.
+
+**What the delivery changed** (all in block `0010`, which owns `hc-mix.cu` — the four touched functions are its own):
+the arch gate, the switch name, the census field set, `scripts/gate-hc-fusions.sh`'s new `pipe`/`pipe_off` pair
+(full set on RDNA3_0/RDNA4 at a q8 lowrank-256 shape, all-zero plus the `defaults` text under the switch, `pipe=1`
+with every sub-path 0 on a shape the gates do not cover, `pipe=0` on any other arch), `DIAGNOSTIC.md` §52 +
+`ENVIRONMENT.md` §52, and the block note in `patches/README.md`.
+
+**Gates run for the promotion.**  `gate-hc-fusions.sh` PASS on **gfx1100 and gfx1201** (no 3-device arm: the cards
+are one of each arch; the `local` state's hard arms, the up census, the new pipe pair and the shexp section were all
+green, `446 6ec154d1b7b8` on gfx1100 / `467 d000fb2892db` on gfx1201); `test-backend-ops -o HC_MIX -o HC_COMBINE -o
+HC_COMBINE_MIX` 18/18; the whole-set `all` build; `validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`,
+`check-windows-portability.sh`, `check-windows-paths.sh`, `check-gen-docs.sh`, `check-shlib-symbols.sh`,
+`gate-prefill-logits.sh` (a decode-band change must be bit-identical there), `gate-optional-build.sh` (both optional
+trees re-derived on the new default tree), `gate-hc-base-copy.sh` and `check-gpu-faults.sh`.
+
+**Release.**  Tag `v19-8e821c729-r475`, fork branch re-cut to `.tip`, container images off-host (worker watcher) and
+verified with `--verify-only`.
+
 ## 261210.019 -- the MTP host-ingest guard is REFUTED (the copy is not the carrier): the target's input is identical across runs while its h is not, and the carrier is the expert-cache ARENA -- `MOE_EXPERT_CACHE_MIB=0` or a draft on a second GPU both remove it; r474's blocks 0008+0012 are NOT inert
 
 **Not a release; no code shipped.**  Every arm is the campaign arm (`~/mtp-arm.sh`, `-t 8`, `-ncmoe 24

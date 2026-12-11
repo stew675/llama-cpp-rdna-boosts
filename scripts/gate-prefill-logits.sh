@@ -255,7 +255,17 @@ fi
 [ -f "$CORPUS" ]    || die "corpus not found: $CORPUS"
 command -v awk >/dev/null || die "awk required"
 
-ARCH="$(rocminfo 2>/dev/null | grep -m1 -oE 'gfx[0-9a-f]+' || true)"
+# The arch of the device the arm actually runs on (r475).  `rocminfo` enumerates every agent on the
+# box, so on a MIXED-ARCH box it names whichever card is first: a base recorded on a gfx1100 arm
+# (`--device 1`) came out labelled gfx1201, i.e. the per-line refusal guarded the wrong line.  The
+# build's own device list honours HIP_VISIBLE_DEVICES, so probe through it first and keep rocminfo
+# only as the fallback for a box where the binary cannot enumerate.
+_PPL_CLI="$(dirname "$LLAMA_PPL")/llama-cli"
+ARCH=""
+if [ -x "$_PPL_CLI" ]; then
+    ARCH="$(HIP_VISIBLE_DEVICES="$DEVICE" "$_PPL_CLI" --list-devices 2>/dev/null | grep -m1 -oE 'gfx[0-9a-f]+' || true)"
+fi
+[ -n "$ARCH" ] || ARCH="$(rocminfo 2>/dev/null | grep -m1 -oE 'gfx[0-9a-f]+' || true)"
 ARCH="${ARCH:-gpu}"
 
 # The memory ONE device can address, in GiB.

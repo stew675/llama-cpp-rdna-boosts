@@ -573,6 +573,10 @@ done
 #   census      GGML_CUDA_HC_UP_CENSUS=1                   the class's own kernel must be named
 #   census_off  Q8_0: + GGML_CUDA_HC_UP_PRELOAD=0          the kill switch must stand it down
 #               BF16: + LLAMA_HC_MIX_BF16=0                the model builds the CHAIN instead -> no line at all
+#   pipe_off    (r475) + GGML_CUDA_HC_MIX_PIPE=0          the RDNA3_0/RDNA4 launch pipelining must stand
+#                                                        down (pipe/kn/pfc/bpr/pf/qv all 0) and keep the
+#                                                        shipping default's text; the `census` line above is
+#                                                        the ON side of the same pair
 # The second arm is the non-vacuity control (it proves the line tracks the decision, not a constant).
 # A model whose up rows are neither 256 nor 320 has no expectation here and reports instead.
 # The BF16 arm (ggml_cuda_op_hc_mix_bf16, r441) prints `bf16-lowrank256` / `bf16-band320`; its stand-down
@@ -646,6 +650,89 @@ for cname in census census_off; do
     case "$verdict" in FAIL*) fails=$((fails+1));; reported*) warns=$((warns+1));; esac
     printf '%-14s %-6s %8s  %s  %s\n' "$cname" "$crc" "-" "$verdict" "[${kinds% }]"
 done
+
+# ---- the launch-pipelining census (r475, PR #462) ------------------------------------------------
+# The combine's loads-first instantiation (kn) and its w_down L2 prefetch (pfc), the down dots' compile-time
+# K loop (bpr) and their w_up prefetch (pf), and v = silu(lo/hc) + its Q8_1 moved into the rows8 up launch
+# (qv) are all BIT-IDENTICAL to the kernels they replace -- so no text arm and no op matrix can see them, and
+# a shape gate that silently stops matching reads the same text.  The census line carries the decision set;
+# this section is its oracle.  On RDNA3_0/RDNA4 at a q8 lowrank-256 shape (n_embd 2048, hc 4, hc_dim 8192)
+# the shipping default must report the full set, and the kill switch must report every field stood down
+# WITH the shipping default's text.  Anywhere else the decision must not fire: another arch reads pipe=0, and
+# a qwen4exp class whose shape does not match (low rank 320, n_embd 2560) reads pipe=1 with every field 0.
+# Both directions fail, so the arm cannot pass by never running.
+pipe_fields() { # $1 = census log, $2 = the n_tokens whose line to read -> "pipe kn pfc bpr pf qv"
+    awk -v want="nt=$2 " 'index($0, "hc up: ") {
+        if (!index($0, want)) next
+        n = split($0, f, " "); p=kn=pfc=bpr=pf=qv="-"
+        for (i = 1; i <= n; ++i) {
+            if (f[i] ~ /^pipe=/) p   = substr(f[i], 6)
+            if (f[i] ~ /^kn=/)   kn  = substr(f[i], 4)
+            if (f[i] ~ /^pfc=/)  pfc = substr(f[i], 5)
+            if (f[i] ~ /^bpr=/)  bpr = substr(f[i], 5)
+            if (f[i] ~ /^pf=/)   pf  = substr(f[i], 4)
+            if (f[i] ~ /^qv=/)   qv  = substr(f[i], 4)
+        }
+        print p, kn, pfc, bpr, pf, qv; exit
+    }' "$1"
+}
+census_case pipe_off "GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_MIX_PIPE=0"
+pipe_off_text() { HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" \
+    -c "$CTX" $EXTRA_ARGS -p "$PROMPT" -n "$NGEN" --seed 42 --temp 0 --no-display-prompt --single-turn "$@"; }
+GGML_CUDA_HC_MIX_PIPE=0 pipe_off_text > "$KEEPOUT/pipe_off_text.log" 2>&1
+PIPE_TEXT_RC=$?
+read -r on_pipe  on_kn  on_pfc  on_bpr  on_pf  on_qv  < <(pipe_fields "$KEEPOUT/census.log" 1)
+read -r off_pipe off_kn off_pfc off_bpr off_pf off_qv < <(pipe_fields "$KEEPOUT/pipe_off.log" 1)
+pipe_arch_dev="$(HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" "$LLAMA_CLI" --list-devices 2>/dev/null | grep -o 'gfx[0-9]*' | head -1)"
+case "$pipe_arch_dev" in
+    gfx1100|gfx1101|gfx1102|gfx120[0-9]) pipe_arch=1 ;;
+    *)                                   pipe_arch=0 ;;
+esac
+echo
+echo "launch pipelining census (device ${pipe_arch_dev:-unknown}, mixer ${MIXER:-unknown}, lowrank ${LOWRANK:-unknown}):"
+on_set="${on_pipe:-?} ${on_kn:-?} ${on_pfc:-?} ${on_bpr:-?} ${on_pf:-?} ${on_qv:-?}"
+off_set="${off_pipe:-?} ${off_kn:-?} ${off_pfc:-?} ${off_bpr:-?} ${off_pf:-?} ${off_qv:-?}"
+if [ "$pipe_arch" = 1 ] && [ "$MIXER" = q8 ] && [ "$LOWRANK" = 256 ]; then
+    if [ "$on_set" = "1 2 1 256 1 1" ]; then
+        verdict="ok [pipe=$on_set]"
+    elif [ "$on_kn" = "-" ]; then
+        verdict="FAIL (no 'hc up:' line at nt=1 on a q8 lowrank-256 class: the census is not reachable)"
+    else
+        verdict="FAIL (pipe=$on_set, expected 1 2 1 256 1 1: the pipelining stopped matching its own shape)"
+    fi
+elif [ "$pipe_arch" = 1 ]; then
+    if [ "$on_set" = "1 0 0 0 0 0" ]; then
+        verdict="ok (no shape here matches: pipe=1, every sub-path 0)"
+    elif [ "$on_pipe" = "-" ]; then
+        verdict="reported (no 'hc up:' line: this class builds no GGML_OP_HC_MIX to census)"
+        warns=$((warns+1))
+    else
+        verdict="FAIL (pipe=$on_set on a shape the gates do not cover: nothing may fire here)"
+    fi
+elif [ "$on_set" = "0 0 0 0 0 0" ]; then
+    verdict="ok (not RDNA3_0/RDNA4: the decision is off)"
+elif [ "$on_pipe" = "-" ]; then
+    verdict="reported (no 'hc up:' line: this class builds no GGML_OP_HC_MIX to census)"
+    warns=$((warns+1))
+else
+    verdict="FAIL (pipe=$on_set off RDNA3_0/RDNA4: the arch gate is not holding)"
+fi
+case "$verdict" in FAIL*) fails=$((fails+1));; esac
+printf '%-14s %-6s %8s  %s\n' "pipe" "$(cat "$KEEPOUT/census.rc" 2>/dev/null || echo 1)" "-" "$verdict"
+if [ "$(cat "$KEEPOUT/pipe_off.rc" 2>/dev/null || echo 1)" -ne 0 ] || [ "$PIPE_TEXT_RC" -ne 0 ]; then
+    echo "FAIL: a pipelining arm exited $( [ "$(cat "$KEEPOUT/pipe_off.rc" 2>/dev/null || echo 1)" -ne 0 ] && cat "$KEEPOUT/pipe_off.rc" || echo "$PIPE_TEXT_RC" )"; fails=$((fails+1))
+elif [ "$off_set" != "0 0 0 0 0 0" ]; then
+    echo "FAIL: GGML_CUDA_HC_MIX_PIPE=0 reads pipe=$off_set -- the switch does not stand the decision down"; fails=$((fails+1))
+else
+    echo "  pipe_off: pipe=$off_set (the switch stands every sub-path down)"
+fi
+read -r pipe_off_chars pipe_off_sha < <(python3 "$REPO_DIR/scripts/extract-generated.py" "$KEEPOUT/pipe_off_text.log" 2>/dev/null |
+    sed -n 's/^\([0-9]*\) chars sha=\([0-9a-f]*\)$/\1 \2/p' | head -1)
+if [ -n "$pipe_off_sha" ] && { [ "$pipe_off_sha" != "${SHA_OF[defaults]:-}" ] || [ "$pipe_off_chars" != "${CHARS_OF[defaults]:-}" ]; }; then
+    echo "FAIL: GGML_CUDA_HC_MIX_PIPE=0 moved the text ($pipe_off_chars chars $pipe_off_sha) off the shipping default (${CHARS_OF[defaults]:-?} chars ${SHA_OF[defaults]:-?}) -- the pipelining is not bit-identical"; fails=$((fails+1))
+else
+    echo "  pipe off text: ${pipe_off_chars:-?} chars ${pipe_off_sha:-none} == the shipping default"
+fi
 
 # ---- the qwen4exp shared-expert gate fold (r441) ------------------------------------------------
 # `ggml_cuda_hc_shexp_fold_try_fuse` DELETES the shared-expert gate's `mul_mat_vec_f` launch and recomputes

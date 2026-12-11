@@ -1459,7 +1459,7 @@ fusion that only matches a qwen4exp shape, so the default path on every other mo
 | `GGML_CUDA_FUSE_HC_SHEXP_GATE` | unset / `1` = on | **kill-switch** | the shared-expert gate's own `mul_mat_vec_f` launch (the `sig_mul_add` arm), for the shapes this fold serves. |
 | `GGML_CUDA_HC_SHEXP_LOG` | unset | **census** | prints `hc_shexp_fold: <tensor> <type> tokens <n> K <k>` (INFO, so `-lv 4`) once per (band, type) when the fold runs. |
 | `GGML_CUDA_FUSE_GATE_BETA_MERGED` | unset / `1` = on | **kill-switch** | the plain `[K, 2H]` launch for a merged `ssm_beta_alpha` model. |
-| `GGML_CUDA_HC_UP_CENSUS` | unset | **census** | (pre-existing, r432) now also names the **BF16** arm: `up=bf16-lowrank256` / `up=bf16-band320` beside the Q8_0 `up=lowrank256-rows8` / `up=band320-fused` / `silu-dot-*` lines. |
+| `GGML_CUDA_HC_UP_CENSUS` | unset | **census** | (pre-existing, r432) now also names the **BF16** arm: `up=bf16-lowrank256` / `up=bf16-band320` beside the Q8_0 `up=lowrank256-rows8` / `up=band320-fused` / `silu-dot-*` lines, and (r475, `§52`) the launch-pipelining decision set `pipe=… kn=… pfc=… bpr=… pf=… qv=…`. |
 | `GGML_CUDA_GDN_EPI_LOG` | unset | **census** | (pre-existing, r304) now also prints `gdn_epi: gate_beta_merged decode\|verify <type> rows <2H> K <k> tokens <n>`, once per band. |
 
 **Why the censuses are the load-bearing half.**  Every item here reproduces the unfused chain, so **a fold that
@@ -1482,6 +1482,50 @@ gfx1201 76.1 -> 87.0 (+14.3 %); Flash-Next GSQ-IQ3_XXS (rank 320) flat (68.1 -> 
 (`--tensor-type hc_attn_down_inject=bf16 ...`) — an A/B on the code, not on the contributor's own GGUF.  (b) Text
 identity cannot see a uniform logit shift — `scripts/gate-prefill-logits.sh` is that instrument and is a release
 gate.
+
+## 52. The Q8_0 hc mixer's launch pipelining on RDNA3_0/RDNA4 (`GGML_CUDA_HC_MIX_PIPE`) — block `0010`, r475
+
+**What it is.**  At the qwen4exp shapes (`n_embd` 2048, `hc` 4, low rank 256, `hc_dim` 8192 — Qwen4-35B-A3B) the fused
+mix/combine path runs four launches per layer and three of them were serialised against their own weight fetch.  On
+RDNA3_0 and RDNA4 they are now overlapped, with every value kept and its arithmetic order unchanged:
+
+* **the combine** (`hc_mix_combine_rms_gamma_q8`, template `KN = 2`): all its input loads (inject, res, `bo` or the
+  SHG `r`/`x`, `w_norm`) are issued at kernel entry instead of behind the SHG gate dot, the comb stores and the
+  block reduction; its blocks past `hc` are extra blocks that prefetch `w_down` into L2 for the down launch;
+* **the down dots** (`hc_mix_down_dots_mt`, template `BPR = 256`): the K loop has a compile-time trip count, so it
+  unrolls and every thread's weight / Q8_1 loads are in flight together, and the leading blocks of the launch
+  prefetch `w_up` for the up launch;
+* **`v = silu(lo/hc)` and its Q8_1** move from the down launch's finisher blocks — which end with a counter + reload
+  tail, and with `y_v` unwritten the launch now ends without it — into the rows8 up launch
+  (`hc_mix_up_collapse_q8_rows8<NT, true>`), one warp per Q8_1 group, the finisher's arithmetic verbatim.
+
+Every gate is `GGML_CUDA_CC_IS_RDNA3_0` **or** `GGML_CUDA_CC_IS_RDNA4` plus the shape checks; every other arch, and
+the Flash-Next shapes (`n_embd` 2560, low rank 320), compile to and keep the previous instantiations.  Nothing here is
+end-user tunable: the switch only stands the pipelining down.
+
+| variable | default | class | what `=0` restores |
+|---|---|---|---|
+| `GGML_CUDA_HC_MIX_PIPE` | unset / `1` = on | **kill-switch** | the four pre-r475 kernels: the combine without its loads-first instantiation or the `w_down` prefetch, the down dots with a runtime `blocks_per_row` loop and no `w_up` prefetch, and `v`'s Q8_1 in the down launch's finisher blocks.  Same text, every time (measured: the kill-switch arm is stock to 0.03 % and one text). |
+| `GGML_CUDA_HC_UP_CENSUS=1` | unset | **census** | the `hc up:` line now ends `pipe=… kn=… pfc=… bpr=… pf=… qv=…`.  It is the ONLY oracle for this path: every value here is bit-identical to the kernels it replaces, so a shape gate that silently stops matching reads the same text. |
+
+**Why RDNA4 is in the gate (r475).**  The candidate (PR #462) came in gated on RDNA3_0 only, on a 2 x R9700
+`-sm tensor` arm that read ~1 % slower **with the draft acceptance moving** (2161/2514 vs 2163/2508).  Moving
+acceptance on a multi-device MTP arm is the documented instability, not an oracle about a target-side kernel
+(`GREEDY-PURITY.md` §107's class), and on **one** R9700 the same build reads +0.6-0.7 % MTP-3 with bit-identical text
+and acceptance (150/314 and 136/353 in every arm).  gfx1201 is the delivery's primary validated arch, so the arm is in
+the gate there rather than left on the table.
+
+**Measured (r475 promotion, this box).**  Text bit-identical to the pre-change build in every arm: the width probe
+(`test-logits-width-probe`, P 2048, ub 512, widths 1..8) reads one 32-line md5 with **zero** maxdiff on gfx1100 and on
+gfx1201, `llama-server` greedy reads one hash per prompt on both cards, and the draft acceptance is identical to the
+last digit.  Interleaved alternating loads, two prompts x 6 replies x 256 tokens per load, 3 loads per arm: **+3.6 %**
+plain decode on gfx1100 (7900 XTX, `UD-Q4_K_XL`, `-lzm on`; 141.51 vs 136.62 t/s, the `=0` arm 136.64) and **+0.6-0.7 %**
+MTP-3 on gfx1201 (one R9700; 143.8 vs 143.0 / 142.8).  0 GPU faults; `gate-hc-fusions.sh` PASS on both cards with the
+new `pipe` arm reading `1 2 1 256 1 1`; `test-backend-ops -o HC_MIX -o HC_COMBINE -o HC_COMBINE_MIX` 18/18.
+
+**What it cannot force.**  A gfx1200 (RX 9000, `GGML_CUDA_CC_IS_RDNA4`) card is in the gate by family and was not
+measured here — no such device on this box.  RDNA3_5 (gfx1151, Strix Halo) is deliberately NOT in the gate: it is an
+APU with a different DRAM/L2 balance and was not measured at all.
 
 ## 46. The mixed-architecture comm domain: the collective module, the per-rank fallback `mixedce`, and its switches (`GGML_CUDA_AR_MODULE`, `GGML_CUDA_AR_MIXED_CE`, `_WIRE`, `_VERIFY`), and `GGML_CUDA_AR_COMM_STREAM` — block `0016`
 

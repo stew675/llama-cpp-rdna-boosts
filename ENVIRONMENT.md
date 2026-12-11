@@ -1212,3 +1212,10 @@ The rules, the census lines, what a refusal says, what is **not** scanned and th
 stale entry; neither is needed to run the delivery and neither changes a result.  Their catalogue entries, what a
 stale entry means and the r470 bound they verify are
 [`DIAGNOSTIC.md` §51](DIAGNOSTIC.md#51-the-meta-split-state-pre-warm-walk-ggml_meta_ss_scratch-ggml_meta_ss_verify--block-0012-r470).
+
+## 52. (pointer) the Q8_0 hc mixer's launch pipelining (`GGML_CUDA_HC_MIX_PIPE`) — a diagnostic, not an end-user variable
+
+`GGML_CUDA_HC_MIX_PIPE=0` stands down the RDNA3_0/RDNA4 launch pipelining of the Qwen4-35B-A3B (qwen4exp) fused hc
+mixer, and its census field set is documented with the other kill switches and censuses in `DIAGNOSTIC.md` §52.
+Nothing in this section is needed to run the delivery: the feature is on by default, bit-identical, and the switch
+exists only to disable it for an A/B, a bisect or a report.

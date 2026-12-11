@@ -390,7 +390,12 @@ in CI.  The model-level gates are manual:
    the arms that happen to be self-consistent), and it silently degraded every non-Q8_0/BF16 qwen4exp quant
    for ten releases.  The r303 report that the IQ4_NL class "does not read byte-identical across the combine
    arms" was a **gate** defect, closed at r309 (`TODO` #341): it was DSV4_HC_POST vs HC_COMBINE, not the
-   combine op vs its chain.
+   combine op vs its chain.  **r475 adds the launch-pipelining pair** (PR #462, `DIAGNOSTIC.md` §52): the same
+   census line's `pipe/kn/pfc/bpr/pf/qv` fields are graded -- RDNA3_0/RDNA4 at a q8 lowrank-256 shape must read
+   `pipe=1 kn=2 pfc=1 bpr=256 pf=1 qv=1` at `nt=1`, `GGML_CUDA_HC_MIX_PIPE=0` must read all six as 0 **and**
+   reproduce the `defaults` arm's text, a qwen4exp class whose shape does not match must read `pipe=1` with every
+   sub-path 0, and any other arch must read `pipe=0`; both directions FAIL, so the arm cannot pass by never
+   running.  Every one of those kernels is bit-identical, so this census is the only oracle for the decision.
 
 10. **Batched state save / restore** — `scripts/gate-state-pipe.sh`: drives the server's **in-memory prompt
    cache** (`--cache-ram`), i.e. the path a real chat turn pays for, in four arms (`LLAMA_STATE_PIPE_GROUPS=8`,

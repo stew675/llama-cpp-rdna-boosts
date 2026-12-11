@@ -4386,3 +4386,28 @@ be taken over, including one whose type is not quantized at all.
 Record: `WORKLOG.md` 261210.017 (the exact commands: the failing/reference arm matrix on both cards, the pre/post
 census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (the report and the reply);
 `patches/README.md`'s 261210.017 amendment (blocks `0008` + `0012`).
+
+## r475 (2026-12-10, contributor PR #462) — a contributor's "arch X is slower" measured on a multi-device MTP arm is NOT evidence, and an arch-gated bit-identical kernel needs its own decision census
+
+* **The claim to distrust, and why.**  PR #462 came in gated `RDNA3_0`-only on the strength of a 2 x R9700
+  `-sm tensor` arm reading ~1 % slower — an arm whose own log shows the **draft acceptance moving** (2161/2514 vs
+  2163/2508).  Acceptance is a deterministic function of the target's and the draft's logits, so a moving count says
+  the two arms were not comparable (the documented multi-device MTP run-to-run instability, `GREEDY-PURITY.md` §107's
+  class), not that RDNA4 dislikes the change.  Re-measured on **one** R9700, the same change is a small win (+0.6-0.7 %
+  MTP-3, 143.77 vs 142.77 t/s kill-switch / 143.00 stock) with **identical** acceptance (150/314, 136/353) and
+  identical text, so the delivery ships it on `RDNA3_0 || RDNA4`.  Rule: before an arch gate is accepted as final
+  scope, the arch it excludes is re-measured **on a shape whose oracle can see the change** — one card, not a split,
+  and with the acceptance counts equal or the arm thrown away.
+* **Bit-identity is measured on the width band, not on one decode.**  `test-logits-width-probe` at P 2048 / ub 512 /
+  widths 1..8 reads one 32-line md5 with zero maxdiff on gfx1100 **and** gfx1201, and the greedy text and the draft
+  acceptance are identical in the default, the kill-switch and the stock arms.  The combine path is only taken at
+  nt=1 (`kn=0 pfc=0` at nt=2..8), which is why the census has to be read per width and not per run.
+* **A bit-identical arch-gated path is invisible to every text arm and every op matrix**, so its shape gate can stop
+  matching silently and read the same text for ever (the r411/r432 class).  The census line (`GGML_CUDA_HC_UP_CENSUS`)
+  now carries the decision set — `pipe/kn/pfc/bpr/pf/qv` — and `gate-hc-fusions.sh` grades it in **both** directions:
+  full on the arch+shape it should serve, every field 0 under the kill switch **with** the shipping default's text,
+  `pipe=1` with every sub-path 0 on a qwen4exp shape the gates do not cover, and `pipe=0` on any other arch.
+* **Measured (this box).**  +3.6 % plain decode on gfx1100 (141.51 vs 136.62 t/s, the switch-off arm 136.64) and
+  +0.5-0.7 % MTP-3 on gfx1201; the kill-switch arm reproduces stock in text and in rate.  `gate-hc-fusions.sh` PASS on
+  both cards, `HC_MIX`/`HC_COMBINE`/`HC_COMBINE_MIX` 18/18, 0 GPU faults.  `DIAGNOSTIC.md` §52, `patches/README.md`
+  block `0010`, `WORKLOG.md` 261210.020.
