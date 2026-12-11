@@ -4443,3 +4443,40 @@ census of the all-quantized control, the `llama-bench` decode A/B); issue #471 (
 
 Record: `WORKLOG.md` 261210.023; `archive/work/mtp-host-ingest/README.md` O (the model, the control arms, the validation
 matrix, the refuted probes); `archive/work/mtp-host-ingest/0001-mtp-ingest-sync.patch` (the fix, unlanded, block `0013`).
+## 261211.001 (r477) — the DEVICE h-rows path's host stalls come off the host, and one of them was the r473 reproducibility guard's *duplicate*: replacing it with a GPU-side wait does not weaken the interlock (PR #474)
+
+1. **What the device path was paying, per round.**  `buf_h_nextn_dev` was allocated with the default `ANY` usage, so
+   the carried-row write (`set_h_nextn_rows`, ~20 KiB) missed `ggml_cuda_async_input_set()`'s pinned ring and fell
+   through to `cudaMemcpyAsync(..., cudaStreamPerThread)` + `cudaStreamSynchronize(cudaStreamPerThread)`; the
+   hand-over in `decode()` host-blocked on `ggml_backend_event_synchronize()`; and NEITHER event flag was ever
+   cleared, so `get_h_nextn_rows()` re-synchronized a completed write and `set_h_nextn_rows()` a completed read in
+   every round.  Plus a second synchronous D2H in `accept()` on ~50-70 % of rounds.  On Windows/WDDM that trace reads
+   9 blocking synchronizations per round vs 1 for the host-rows arm, and it is where r473's default flip left a
+   -4 to -6 % decode cost (the submitter's measurement; no Windows box here).
+2. **A GPU-side wait is NOT a removed guard, and this class is where that has to be checked explicitly.**  261210.023
+   item 3 attributes the device arm's byte-reproducibility to its HOST-side waits.  `ggml_backend_event_wait()` is
+   safe here only because `state_backend = backend_from_dev(state_src->h_nextn_dev_dev)` resolves through the
+   READING context's backends: the wait lands on the draft's own stream behind the target's write event.  Passing
+   the writer's backend instead would be a self-wait on the stream that recorded the event -- a NO-OP, and exactly
+   the "the guard is gone" failure.  The r473/r476 oracle says the answer on this box: 8/8 at
+   `MOE_EXPERT_CACHE_MIB=8192` with `draft-mtp`, the `rows-host` arm 4/4, both controls equal, census non-vacuous.
+3. **The host-side stalls that 261210.023 names are the row COPIES, and they are kept** — `get_h_nextn_rows()`'s
+   host sync of the write event and `set_h_nextn_rows()`'s of the read event; only re-syncing an ALREADY-complete
+   event is skipped.  So the change does not move the hand-over off the host; it removes a duplicate wait on the
+   same event in the same round.
+4. **`set_h_nextn_rows` is now asynchronous, and two sites are what keep it correct.**  With the COMPUTE usage the
+   write is queued in the ring: the graph compute that reads the rows waits on the ring's flush event
+   (`ggml_cuda_async_input_wait()`), and `ggml_backend_cuda_buffer_get_tensor()` drains the ring before any D2H
+   read.  Either one changing re-opens this; the flag must be re-examined with it.  Placement is unaffected on the
+   Meta path because the leaf is `GGML_OP_NONE` (`policy_tensor` answers from the policy either way), and the
+   COMPUTE-usage kernel gates read `src0`/weights while this tensor is an F32 `src1` and a graph output.
+5. **A throughput claim from another platform is a mechanism claim here.**  Measured on this box the whole
+   combination is neutral (4B 1-GPU 180.8 -> 180.5 t/s, 35B-A3B host-experts 91.4 -> 91.5, 27B 3-dev tensor
+   99.6 -> 99.8; text identical in every arm) -- a first pass read +0.9 % on the 4B arm and did not reproduce, so a
+   one-session A/B in this class is not evidence.  It ships for the Windows cost it removes, not for a win here.
+6. **A two-slot server arm is still not an oracle.**  A cold first-request text outlier appeared on BOTH builds
+   (base 1/2 sessions, patched ~4/5, 0/8 with a warm-up request): `INVARIANTS.md` r377, not this change.
+
+Record: `WORKLOG.md` 261211.001/261211.002; `archive/work/mtp-dev-rows-sync-overhead/README.md` (the four changes,
+the code fact behind each, the corrections to the submission's account, the arms) and its
+`0001-mtp-dev-rows-sync-overhead.patch`; `patches/README.md` block `0013` r477.

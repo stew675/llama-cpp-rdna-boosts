@@ -82,7 +82,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +6532 / −61 | 29 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +5534 / −2641 | 19 | old 10 20 %, 12 8 % |
 | `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore | +19278 / −1555 | 154 | old 09 13 %, 12 30 %, 00 24 % |
-| `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2064 / −124 | 13 | old 02 43 %, 13 31 % |
+| `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7028 / −84 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, and the Meta backend's per-context view slot | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
@@ -1882,11 +1882,12 @@ at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `
 `GGML_META_SS_VERIFY=1` sweeps.
 
 ### `0013` — F5/F6 · the MTP draft family
-*+2064 / −124 · 13 files · absorbed r382 02 (43 %), 13 (31 %)*
+*+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*
 
-*(The counts above are the block commit's own `diff --shortstat` at r476: the earlier `+1517 / −77 · 9 files` and
-`+1519 / −81 · 9 files` this section and the summary table carried were an r383 snapshot that had drifted, and the
-per-file table below lists the block's largest files rather than all thirteen.)*
+*(The counts above are the block commit's own `diff --shortstat` at r477: the earlier `+1517 / −77 · 9 files` and
+`+1519 / −81 · 9 files` this section and the summary table carried were an r383 snapshot that had drifted, the
+r476 snapshot read `+2064 / −124 · 13 files`, and the per-file table below lists the block's largest files rather
+than all fourteen.)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1928,6 +1929,27 @@ the host path now does what the device path does.  Both paths hand over the rows
 is the same class of wait, device-wide instead of one event.  Refining it to a single event would remove a cost that is
 already inside the noise (2238.5 -> 2233.1 t/s prompt, 91.1 -> 90.8 generation) and would need new cross-context API
 surface, so it is not owed and is not recorded as debt.  `INVARIANTS.md` 261210.023.
+
+**r477 (contributor PR #474, `@zhq445078388`) — the DEVICE path's per-round host stall.**  The r476 barrier is the
+HOST path's; the DEVICE path had four host cost centres of its own, all removed or moved off the host here: (1)
+`buf_h_nextn_dev` is now `GGML_BACKEND_BUFFER_USAGE_COMPUTE`, so the carried-row write takes
+`ggml_cuda_async_input_set()`'s pinned ring instead of the `cudaStreamPerThread` `cudaMemcpyAsync` +
+`cudaStreamSynchronize` fallback -- **`llama_set_embeddings_nextn_rows()` is therefore ASYNCHRONOUS**, and it stays
+ordered only because the consuming graph compute waits on the ring's flush event and
+`ggml_backend_cuda_buffer_get_tensor()` drains the ring before a D2H read (change either and re-examine the flag);
+(2) the target->drafter hand-over in `decode()` is a GPU-side `ggml_backend_event_wait()` on the READER's stream
+(the `state_backend` is resolved through the reading context, so the interlock survives) with the host
+`event_synchronize()` kept on Metal for the command-buffer timeout; (3) the two h-rows events are cleared once
+consumed -- neither was ever cleared before, so a completed write and a completed read were re-synchronized every
+round; (4) a small verify batch (`h_rows <= 16`) is read in ONE D2H in `process()` and `accept()` is a host
+memcpy, instead of a second synchronous `get_h_nextn_rows()` in every round where `n_accepted < n_rows - 1`.  On
+this box the combination is **neutral** (4B 1-GPU 180.8 -> 180.5 t/s, 35B-A3B host-experts 91.4 -> 91.5, 27B
+3-dev tensor 99.6 -> 99.8) and text-identical everywhere -- **the win is Windows-only** (+2.1 to +5.5 % on a
+dense 27B, +2.1 to +6.2 % on a sidecar-MTP MoE arm, from 9 blocking WDDM synchronizations per round vs 1) and is
+the submitter's measurement, not this box's.  Verified: `gate-moe-residency-repro.sh` 8/8 at the 8192 arena with
+the `rows-host` arm and the controls, `gate-mtp-dev-rows.sh` at 1 and 3 devices, `gate-spec-purity.sh` (ten
+four-axis points on both caches), `llama-batched-bench -npl 1,4,8`.  Record `archive/work/mtp-dev-rows-sync-overhead/`,
+`INVARIANTS.md` 261211.001.
 
 **Gate** `gate-moe-residency-repro.sh` (the reproducibility defect, including its r476 `rows-host` arm -- every arm of
 that gate used to run the device default, so the host path had no gate at all after r473 flipped it; `LLAMA_MTP_INGEST_SYNC=0`
