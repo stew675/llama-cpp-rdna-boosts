@@ -203,6 +203,13 @@ arm was the WIP tree with only the MMB gates off, **not** the delivery base.
 
 ## Adaptive MTP — four-workload records
 
+**[2026-12-11-r487-mtp-4axis.md](2026-12-11-r487-mtp-4axis.md)** is the **r487 re-record** made when the fused MoE
+router was made bit-exact (`TODO` #464, `INVARIANTS.md` r487): the four axes on Qwen3.6-35B-A3B UD-Q4_K_M with a
+**same-session A/B against the pre-fix build**, because acceptance is a per-shape statement and cannot be compared
+across a change.  Result: acceptance moves by at most **-1.3 points** (R 0.76243, P 0.77074, C 0.87505, K 0.98148) and
+throughput by <= 1 %, so a routing fix does not disturb MTP.  These are the r487 baselines; do not compare them to the
+older tables (200 revisions of drafter tuning separate them).
+
 **[2026-09-15-adaptive-mtp-tuning.md](2026-09-15-adaptive-mtp-tuning.md)** is the **current**
 adaptive-MTP controller record: it replaced the mean-reverting table with the **credit bucket** and
 tuned it (the block-01 amendment).  Read this one for the delivery's controller numbers.
