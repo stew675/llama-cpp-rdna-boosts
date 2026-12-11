@@ -1,0 +1,306 @@
+From c83f0a071decbfa2b0a8765b971348833796301c Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:58:27 +0800
+Subject: [PATCH] cuda: GDN conv prefill -- the fused conv + q / k l2 norm pair
+ as one wave per 128-channel group, its outputs unchanged (bit-identical;
+ GGML_CUDA_GDN_CONV_NORM_WAVE=1)
+
+In a prefill ubatch the direct GDN conv folds the q / k l2 norm pair (gdn_conv_norm_match) and gdn_conv_direct_kernel writes
+the conv output and the two normalized SCALE outputs, one thread a channel, with two block barriers a token for the norm.
+gdn_conv_norm_wave_kernel does the same work one wave a 128-channel group (lane l holds channels 32g + l, g < 4), 64 tokens
+a block, with no block barrier:
+
+- the conv arithmetic is gdn_conv_direct_kernel's (the same taps in the same order, the same silu, the same expression) and a
+  q / k group's sums are the same butterflies and second stage as the fused norm, so every output is bit-identical;
+- the outputs are the fused kernel's: the conv output and the two SCALE outputs ([128, nk, T]), so the GATED_DELTA_NET reads
+  q / k as before and nothing outside gdn-conv.cu changes;
+- the conv output's q / k channels are not written when nothing but the folded norm pair reads them (the one
+  GATED_DELTA_NET reads q / k from the SCALE outputs and only its v from the conv output; gdn_conv_qk_consumer,
+  gdn_conv_v_only_gdn, decided by the match at execution); otherwise they are written as before;
+- x is read with its row stride, so a row view of a wider projection (Qwen4's merged qkv + z) takes it too.
+
+Taken in ggml_cuda_gdn_conv_direct, so for every graph shape the fold matches, when gdn_conv_norm_wave_ok holds: T > 16,
+C a multiple of 128, RDNA (a 32-lane wave a 128-channel group).  The fold's overlap checks are unchanged.  Off by default as
+a wip/ item: GGML_CUDA_GDN_CONV_NORM_WAVE=1 turns it on (on promotion the default flips and =0 turns it off).
+GGML_CUDA_GDN_CONV_NORM_WAVE_CENSUS=1 logs one INFO line (-lv 4) per shape it takes, with whether it wrote the q / k
+channels.  CUDA and MUSA never take it; the kernel is compiled for every target and its WARP_SIZE == 32 static_assert holds
+in all of them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/gdn-conv.cu | 223 +++++++++++++++++++++++++++++++++
+ 1 file changed, 223 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index e1edbea18..39ab2432f 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -5,6 +5,10 @@
+ #include "convert.cuh"             // ggml_cuda_cast (the gate / beta rows of gdn_conv_gate_beta_kernel, as mmvf.cu)
+ #include <cstdlib>
+ #include <algorithm>
++#include <mutex>
++#include <set>
++#include <utility>
++#include <vector>
+ 
+ // The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
+ // order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
+@@ -58,6 +62,7 @@ struct gdn_conv_norm_args {
+     int     nk = 0;
+     float   eps = 0.0f;
+     float   scale_out = 0.0f;
++    bool    qk_raw_unread = false;   // set by the match: only the folded norm pair reads the conv output's q / k channels
+ };
+ 
+ template <bool apply_silu, int TT, bool fuse_norm = false>
+@@ -74,6 +79,128 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
+ #undef GDN_CONV_BY
+ }
+ 
++// The wave form of the fused conv + q / k l2 norm (GGML_CUDA_GDN_CONV_NORM_WAVE=1: on), for prefill: one wave a 128-channel
++// group (lane l holds channels 32g + l, g < 4, of its group), TT tokens a block.  The conv arithmetic is
++// gdn_conv_direct_kernel's (the same taps in the same order, the same silu, the same expression and so the same contraction),
++// and a q / k group's sums are the same butterflies and second stage as the fused norm above (the head's 4 warp sums, 0 in
++// the other lanes; the run-time divisor; no contraction), so every output is bit-identical, with no block barrier.  The
++// outputs are the fused kernel's: the conv output and the two SCALE outputs (dq, dk, each [128, nk, T]), so the
++// GATED_DELTA_NET reads q / k as it always does; the conv output's q / k channels are skipped when nothing but the folded norm
++// pair reads them (write_raw_qk false).  x is read with its row stride xs, as the direct kernel reads it: one [C, T] tensor or
++// a row view of a wider projection (qwen4exp's merged qkv + z).  `state` is not __restrict__, for the reason the direct
++// kernel gives.  One wave holds 32 lanes (WARP_SIZE): taken only on RDNA (wave32), see gdn_conv_norm_wave_ok.
++template <int TT>
++static __global__ void __launch_bounds__(256) gdn_conv_norm_wave_kernel(const float * state, const float * __restrict__ x,
++        const float * __restrict__ w, float * __restrict__ y, float * __restrict__ dq, float * __restrict__ dk, const int C,
++        const int T, const gdn_conv_snap_args snap, const int nk, const int ncols, const float eps, const float scale_out,
++        const int64_t xs, const bool write_raw_qk) {
++    static_assert(WARP_SIZE == 32, "the wave form maps a 128-channel group onto one 32-lane wave");
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int grp  = blockIdx.x * (256 / WARP_SIZE) + threadIdx.x / WARP_SIZE;
++    if (grp * 128 >= C) return;   // a whole wave
++    const int  t0 = blockIdx.y * TT;
++    const int  cb = grp * 128 + lane;
++    const bool qk = grp < 2 * nk;   // wave-uniform
++    float * const dst = grp < nk ? dq : dk;
++    const int     h   = grp < nk ? grp : grp - nk;
++    float sr[4][3];
++#pragma unroll
++    for (int g = 0; g < 4; ++g) {
++#pragma unroll
++        for (int j = 0; j < 3; ++j) sr[g][j] = t0 < 3 ? state[(cb + 32*g) * 3 + j] : 0.0f;
++    }
++    if (blockIdx.y == 0) {
++        for (int s = 0; s < snap.n; ++s) {
++#pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                const int c = cb + 32*g;
++#pragma unroll
++                for (int j = 0; j < 3; ++j) {
++                    const int jp = snap.col[s] + j;
++                    snap.dst[s][c * 3 + j] = (jp < 3) ? sr[g][jp] : x[(size_t) (jp - 3) * xs + c];
++                }
++            }
++        }
++    }
++    float wr[4][4], xw[4][4];
++#pragma unroll
++    for (int g = 0; g < 4; ++g) {
++        const int c = cb + 32*g;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) wr[g][j] = w[c * 4 + j];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[g][k] = (jp < 3) ? sr[g][jp] : x[(size_t) (jp - 3) * xs + c]; }
++    }
++    const float b = 0.0f;
++    const int tend = min(T, t0 + TT);
++    for (int t = t0; t < tend; ++t) {
++        float yv[4];
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            float sumf = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) sumf += xw[g][j] * wr[g][j];
++            sumf += b;
++            yv[g] = ggml_cuda_op_silu_single(sumf);
++        }
++        if (qk) {
++#pragma clang fp contract(off)
++            float s[8];
++#pragma unroll
++            for (int g = 0; g < 8; ++g) {
++                float tmp = 0.0f;
++                if (g < 4) {
++                    tmp += yv[g] * yv[g];
++                    tmp = warp_reduce_sum(tmp);
++                }
++                s[g] = tmp;
++            }
++            const float sum   = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
++            const float mean  = sum / ncols;
++            const float scale = rsqrtf(mean + eps);
++#pragma unroll
++            for (int g = 0; g < 4; ++g) dst[((size_t) t * nk + h) * 128 + lane + 32*g] = scale_out * (scale * yv[g]);
++            if (write_raw_qk) {
++#pragma unroll
++                for (int g = 0; g < 4; ++g) y[(size_t) t * C + cb + 32*g] = yv[g];
++            }
++        } else {
++#pragma unroll
++            for (int g = 0; g < 4; ++g) y[(size_t) t * C + cb + 32*g] = yv[g];
++        }
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            const int c = cb + 32*g;
++            xw[g][0] = xw[g][1]; xw[g][1] = xw[g][2]; xw[g][2] = xw[g][3];
++            const int jp = t + 4; xw[g][3] = (jp < 3) ? sr[g][jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c] : 0.0f);
++        }
++    }
++}
++
++// whether ggml_cuda_gdn_conv_direct takes the wave form for a conv with the norm pair folded in: prefill (T > 16), whole
++// 128-channel groups, x read with its row stride, RDNA (wave32).  GGML_CUDA_GDN_CONV_NORM_WAVE=1: on; off by default while
++// this is a wip/ item (on promotion the default flips and =0 turns it off)
++static bool gdn_conv_norm_wave_ok(const ggml_cuda_gdn_conv_match & m) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_NORM_WAVE"); return e != nullptr && atoi(e) != 0; }();
++    return on && m.T > 16 && m.C % 128 == 0 && m.xs >= m.C && GGML_CUDA_CC_IS_RDNA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++}
++
++// GGML_CUDA_GDN_CONV_NORM_WAVE_CENSUS=1: one INFO line per process (so `-lv 4`) per shape the wave form takes, with whether
++// it writes the conv output's q / k channels; nothing is printed without the wave form.
++static void gdn_conv_wave_census(const char * what, const ggml_cuda_gdn_conv_match & m) {
++    static const bool census = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_NORM_WAVE_CENSUS"); return e != nullptr && atoi(e) != 0; }();
++    if (!census) {
++        return;
++    }
++    static std::mutex mu;
++    static std::set<std::pair<std::string, std::pair<int64_t, bool>>> seen;
++    std::lock_guard<std::mutex> lock(mu);
++    if (seen.insert({ what, { m.C, m.xs != m.C } }).second) {
++        GGML_LOG_INFO("GDN_CONV_NORM_WAVE %s C=%lld T=%lld x=%s\n", what, (long long) m.C, (long long) m.T,
++                      m.xs != m.C ? "row view" : "contiguous");
++    }
++}
++
+ // byte span of a (possibly strided) tensor
+ static void gdn_conv_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
+     lo = (uintptr_t) t->data;
+@@ -308,7 +435,30 @@ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_c
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++static void gdn_conv_norm_wave(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args & na) {
++    constexpr int TT = 64;
++    gdn_conv_snap_args snap{};
++    if (m.snap) {
++        snap.n = m.n_snap;
++        for (int a = 0; a < m.n_snap; ++a) { snap.dst[a] = (float *) m.snap_dst[a]->data; snap.col[a] = m.snap_col[a]; }
++    }
++    const int groups = (int) (m.C / 128);
++    const dim3 grid((unsigned) ((groups + 7) / 8), (unsigned) ((m.T + TT - 1) / TT));
++    gdn_conv_norm_wave_kernel<TT><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
++        (const float *) m.w->data, (float *) m.conv_out->data, na.dst0, na.dst1, (int) m.C, (int) m.T, snap, na.nk, 128, na.eps,
++        na.scale_out, m.xs, !na.qk_raw_unread);
++    CUDA_CHECK(cudaGetLastError());
++    gdn_conv_wave_census(na.qk_raw_unread ? "taken, the conv output's q / k channels not written (no other reader)"
++                                          : "taken, the conv output's q / k channels written (another reader)", m);
++}
++
+ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * norm) {
++    // the wave form of the fused conv + norm pair (prefill): every caller hands the matcher's args over here, so the form is
++    // taken in this one place, whichever graph shape matched
++    if (norm != nullptr && gdn_conv_norm_wave_ok(m)) {
++        gdn_conv_norm_wave(ctx, m, *norm);
++        return;
++    }
+     static bool dbg = getenv("GGML_CUDA_CONV_DEBUG") != nullptr;
+     if (dbg) { fprintf(stderr, "GDN_CONV_DIRECT C=%lld T=%lld tail_from=%lld silu=%d snap=%d n_snap=%d\n", (long long) m.C, (long long) m.T, (long long) m.tail_from, (int) m.silu, (int) m.snap, m.n_snap); dbg = false; }
+     constexpr int TT = 128;
+@@ -546,6 +696,72 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
+     return bias == 0.0f && eps >= 0.0f && (rn->flags & GGML_TENSOR_FLAG_COMPUTE) && (sc->flags & GGML_TENSOR_FLAG_COMPUTE);
+ }
+ 
++// The one GATED_DELTA_NET that reads the two SCALE outputs (nodes i0, i1; views followed), as its q and k, each contiguous
++// [128, nk, T, 1] at the SCALE output's address; nullptr when anything else reads them (then the wave form writes the conv
++// output's q / k channels, as the direct kernel does)
++static const ggml_tensor * gdn_conv_qk_consumer(const ggml_cgraph * cgraph, const int i0, const int i1, const int64_t nk, const int64_t T) {
++    const ggml_tensor * s0 = cgraph->nodes[i0], * s1 = cgraph->nodes[i1];
++    if ((s0->flags | s1->flags) & GGML_TENSOR_FLAG_OUTPUT) return nullptr;
++    std::vector<const ggml_tensor *> watch = { s0, s1 };
++    int need = ggml_node_get_use_count(cgraph, i0) + ggml_node_get_use_count(cgraph, i1), seen = 0;
++    const ggml_tensor * gdn = nullptr;
++    const auto watched = [&](const ggml_tensor * t) { return t != nullptr && std::find(watch.begin(), watch.end(), t) != watch.end(); };
++    for (int n = i1 + 1; n < std::min(cgraph->n_nodes, i1 + 64) && seen < need; ++n) {
++        const ggml_tensor * t = cgraph->nodes[n];
++        int uses = 0;
++        for (int s = 0; s < GGML_MAX_SRC; ++s) uses += watched(t->src[s]) ? 1 : 0;
++        if (uses == 0) continue;
++        seen += uses;
++        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
++            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) return nullptr;
++            watch.push_back(t);
++            need += ggml_node_get_use_count(cgraph, n);
++            continue;
++        }
++        if (t->op != GGML_OP_GATED_DELTA_NET || gdn != nullptr) return nullptr;
++        for (int s = 2; s < GGML_MAX_SRC; ++s) if (watched(t->src[s])) return nullptr;
++        gdn = t;
++    }
++    if (gdn == nullptr || seen != need) return nullptr;
++    const auto layout_ok = [&](const ggml_tensor * a, const ggml_tensor * sc) {
++        return watched(a) && a->data == sc->data && a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && a->ne[0] == 128 &&
++               a->ne[1] == nk && a->ne[2] == T && a->ne[3] == 1;
++    };
++    return layout_ok(gdn->src[0], s0) && layout_ok(gdn->src[1], s1) ? gdn : nullptr;
++}
++
++// Whether the conv output's only readers (views followed) are the two folded RMS_NORMs (nodes jq, jk) and this
++// GATED_DELTA_NET's v, v being the output's channels [nqk, C) as [128, H, T, 1] with the row stride C: then the wave form
++// need not write the q / k channels
++static bool gdn_conv_v_only_gdn(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, const int jq, const int jk,
++                                const ggml_tensor * gdn, const int64_t nqk) {
++    const int io = m.conv_idx + 1;
++    if (io >= cgraph->n_nodes || cgraph->nodes[io] != m.conv_out || (m.conv_out->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
++    const ggml_tensor * v = gdn->src[2];
++    if (v == nullptr || v->type != GGML_TYPE_F32 || (const char *) v->data != (const char *) m.conv_out->data + nqk * sizeof(float) ||
++        v->ne[0] != 128 || v->ne[0] * v->ne[1] != m.C - nqk || v->ne[2] != m.T || v->ne[3] != 1 ||
++        v->nb[0] != sizeof(float) || v->nb[1] != 128 * sizeof(float) || v->nb[2] != (size_t) m.C * sizeof(float)) return false;
++    std::vector<const ggml_tensor *> watch = { m.conv_out };
++    const auto watched = [&](const ggml_tensor * t) { return t != nullptr && std::find(watch.begin(), watch.end(), t) != watch.end(); };
++    int need = ggml_node_get_use_count(cgraph, io), seen = 0;
++    for (int n = io + 1; n < cgraph->n_nodes && n < io + 96 && seen < need; ++n) {
++        const ggml_tensor * t = cgraph->nodes[n];
++        int uses = 0;
++        for (int s = 0; s < GGML_MAX_SRC; ++s) uses += watched(t->src[s]) ? 1 : 0;
++        if (uses == 0) continue;
++        seen += uses;
++        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
++            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++            watch.push_back(t);
++            need += ggml_node_get_use_count(cgraph, n);
++            continue;
++        }
++        if (n == jq || n == jk) continue;
++        if (t != gdn || uses != 1 || !watched(t->src[2])) return false;
++    }
++    return seen == need;
++}
++
+ // The q / k l2 norm pair right after the conv (only no-op nodes between): the direct kernel also writes both normalized
+ // outputs.  Returns the index of the second SCALE, -1 when the pattern is not there.  GGML_CUDA_FUSE_GDN_CONV_NORM=0: off.
+ // The structural part of the match below, no data pointers (also used before allocation, see ggml_cuda_gdn_conv_norm_hold_until).
+@@ -610,6 +826,13 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+     na.dst0 = (float *) cgraph->nodes[j + 1]->data;
+     na.dst1 = (float *) cgraph->nodes[j2 + 1]->data;
+     na.nk = nk; na.eps = eps0; na.scale_out = sc0;
++    // the wave form (ggml_cuda_gdn_conv_direct) skips the conv output's q / k channels when nothing but this norm pair reads
++    // them: the one GATED_DELTA_NET reads q / k from the SCALE outputs and only its v from the conv output.  Decided here,
++    // where the graph is, at execution only (ctx set); otherwise the channels are written as the direct kernel writes them
++    if (ctx != nullptr && gdn_conv_norm_wave_ok(m)) {
++        const ggml_tensor * gdn = gdn_conv_qk_consumer(cgraph, j + 1, j2 + 1, nk, m.T);
++        na.qk_raw_unread = gdn != nullptr && gdn_conv_v_only_gdn(cgraph, m, j, j2, gdn, 2 * nk * 128);
++    }
+     return j2 + 1;
+ }
+ 
+-- 
+2.43.0
+
