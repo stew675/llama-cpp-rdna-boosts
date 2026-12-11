@@ -121,6 +121,13 @@ work-around for r473 and earlier (`MOE_EXPERT_CACHE_MIB=0`, or a fully-quantized
 in the thread is acknowledged for pointing at the `-ncmoe`/ubatch neighbourhood; the trigger turned out to be the
 layer's TYPE rather than its size.
 
+**Release actions.**  Tag `v19-8e821c729-r474` pushed with the delivery commit (`042cdf91`); the fork's
+`rdna-boosts` branch re-cut from `patches/` and force-pushed to the personal fork, read back as `548c5ed12` by
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts` (the REF, not the commit dates - the branch is dated by its
+AUTHOR, which is the reproducibility contract).  The ROCm 10.2 images are the worker watcher's job on `radiance`
+(off-host by policy); they are verified by `scripts/build-containers.sh --verify-only` once the worker reports the
+tag pushed, not here.
+
 **Release metadata.**  `v19-8e821c729-r474`, base `8e821c729` (tree `746e9b3cf`), 19 official + 1 temporary = 20
 default blocks, 2 optional; default tree `bf528172` (was `857a9298`), canonical tip `548c5ed12` (was `2ba2063cc`),
 optional tree `d4c8ffd15`.  Blocks `0008` (`moe-expert-cache.cu`: the predicate, the latch, the placement, the three
