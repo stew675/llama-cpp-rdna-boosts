@@ -1,0 +1,47 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7db82bfdf..fd01f7ed2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -10677,7 +10677,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+     ggml_type compute_type = src0->type;
+     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
+         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
++        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc ||
++                (GGML_CUDA_CC_IS_RDNA4(cc) && fast_bf16_hardware_available(cc) &&
++                 (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K) &&
++                 ggml_is_contiguously_allocated(src0))) {
+             compute_type = GGML_TYPE_BF16;
+         }
+         // FP8 weights without the native FP8 GEMM (all of HIP): the per-tensor weight scale is applied after this
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 45c3436d2..a5421279a 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -940,6 +940,26 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+             }
+         }
+ 
++        // For RDNA4 MMQ is faster at small/medium batches (ub <= 512..1024), and always faster for
++        // Q8_0 (native INT8 WMMA with minimal unpack). However, for dense K-quants (Q4_K / Q6_K) at
++        // large prefill batches with hipBLASLt enabled, dequantizing to BF16 once + hipBLASLt BF16
++        // WMMA amortizes the 6-bit subblock scale unpacking (+21.5% on 27B Q4_K_M at pp2048,
++        // +42.2% on 27B Q6_K at pp2048 on gfx1201). Keep MMQ when ROCBLAS_USE_HIPBLASLT=0 (Tensile
++        // fallback & determinism control) or GGML_CUDA_RDNA4_CUBLAS_KQUANT=0.
++        if (GGML_CUDA_CC_IS_RDNA4(cc) && n_experts == 0) {
++            static const bool rdna4_cublas_kquant = [] {
++                const char * lt = getenv("ROCBLAS_USE_HIPBLASLT");
++                if (lt != nullptr && atoi(lt) == 0) {
++                    return false;
++                }
++                const char * e = getenv("GGML_CUDA_RDNA4_CUBLAS_KQUANT");
++                return e == nullptr || atoi(e) != 0;
++            }();
++            if (rdna4_cublas_kquant && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne11 >= 1536) {
++                return false;
++            }
++        }
++
+         // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:
+         // https://github.com/ggml-org/llama.cpp/pull/18537#issuecomment-3706422301
+         return true;
