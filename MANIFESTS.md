@@ -845,20 +845,23 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     **logit** compare, not a text hash (r340, `TODO` #359): `llama-perplexity --kl-divergence` at the same
     shape (base recorded **in-run** from the `GGML_CUDA_DISABLE_FUSION=1` chain, both legs pinned
     `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) must read mean KLD <= **0.001** and same-top-p
-    >= **99.9 %**.  **This arm is RED, and r486 found WHY (`TODO` #464):** it reads
-    **0.002778 / 95.276 %** -- 12 top-1 flips in 255 scored tokens -- identically on r464/r465/r485/r486, and
-    **`GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` takes the same comparison to 0.000040 / 100.000 %**, so the entire
-    deviation is ONE fold: the **fused top-k MoE router** (block `0006`).  Dumped where the routed op consumes the
-    ids (`-ub 1`, 10 147 calls, both arms, graphs off because the readback's sync is illegal in a capture): 5 576
-    identical, 2 942 the same set in a different ORDER (benign -- the weights travel with the ids), and **1 629
-    (16 %) a DIFFERENT EXPERT SET**.  The kernel's header claims bit-identity including the argsort tie-break; that
-    claim is false, and a router that picks a different expert is not a rounding difference.  The other fourteen
-    folds together are 4e-5 / 100 %.  Nothing else was it: not placement/allocation/band (`-ncmoe 0`, `FORCE_MMQ`,
-    a slab change, `-ub 1`/512), and the r486 attempt to widen the bound to `0.005 / 94.0` was reverted.  The arm
-    goes green when the fused router matches the chain; until then it is the delivery's one known logit-level
-    non-bit-identity.  A text hash cannot be the oracle there: the unfused
-    chain moved at the r328 re-base (block 09's host-offload relaxation changes the graph's partitioning and
-    with it the per-op kernel path) and the two arms are one near-tie apart (194 vs 193 chars).  Plus >= 1
+    >= **99.9 %**.  **PASSES at `0.000040 / 100.000 %` since r487** (`TODO` #464 closed).  It read
+    **0.002778 / 95.276 %** (12 top-1 flips in 255 scored tokens) on r464-r486, and the whole deviation was ONE
+    fold -- the **fused top-k MoE router** (block `0006`): its gating-weight sum used a warp butterfly where the
+    chain's `sum_rows` takes `reduce_rows_f32_short` at `n_expert_used <= 8`, a SEQUENTIAL accumulation, so `wt_sum`
+    and every normalized gating weight was ~1 ULP off and a router near-tie turned that into a different expert
+    (`INVARIANTS.md` r487; the funnel was `ffn_moe_down` identical + `ffn_moe_weighted` differing, i.e. the WEIGHTS,
+    with the ids equal).  The fold still fires -- a routed `ARGSORT` dispatch count of **0**, against 40 with
+    `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` -- and the fix costs no measurable time.
+    **Since r487 the arm also proves the fold RAN** (`GGML_CUDA_FUSE_TRACE=1` on the fused leg; no
+    `FUSE_TRACE topk-moe FIRE` line is a FAIL, and the line appearing on the switch-off leg is a FAIL), runs
+    **A.2b** (`GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` against the same chain base must be the same class, so a
+    regression names the fold in one run), and **refuses a widened bound** -- the limit is not a knob; at r486
+    an attempt to relax it to `0.005 / 94.0` was reverted, and `ALLOW_RELAXED_KLD=1` is the only way to run one,
+    which then says in the summary that the run does not certify the claim.  A text hash still cannot be the
+    oracle here: the unfused chain moved at the r328 re-base (block 09's host-offload relaxation changes the graph's
+    partitioning and with it the per-op kernel path) and the two arms are one near-tie apart (194 vs 193 chars).
+    Plus >= 1
     `FUSE_TRACE ALIAS .../copy@` line with `GGML_CUDA_FUSE_TRACE=1` (without it the arm never reached the shape
     and the comparison is vacuous); the `GGML_CUDA_DISABLE_MMVQ_MOE_BAND=1` control is a KERNEL-SET switch (r402),
     so it must stay coherent and inside its own envelope: A.2 records a second base from the DEFAULT path and

@@ -16,6 +16,106 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.016 (r487) -- #464 CLOSED with a named mechanism: the fused router's gating-weight sum had the wrong ASSOCIATION ORDER, and `topk-moe.cu` now matches `sum_rows`
+
+**Follows `261211.015` (which had localised the divergence to the fold's weight path but could not see it) and closes
+`TODO` #464 for real.**  Work on the campaign handover `~/fused-softmax-fix.md`.
+
+**The mechanism, in one paragraph.**  When the routed MoE normalizes its gating weights, the chain does
+`weights_sum = sum_rows(weights)` over `n_expert_used` values and then `weights / weights_sum`.  At
+`n_expert_used <= 8` -- `CUDA_REDUCE_ROWS_SHORT_NCOLS` in `reduce_rows.cuh` -- `sum_rows` takes
+`reduce_rows_f32_short`, which is a **sequential** accumulation `sum = 0; for i < ncols: sum += x[i]`.  The fused
+router (`topk_moe_cuda`, block `0006`) reduced the same eight values with a **warp butterfly** instead, i.e.
+`((w0+w4)+(w2+w6)) + ((w1+w5)+(w3+w7))`.  A different tree is a different result in the last bits: `wt_sum` moved by
+~1 ULP, so every gating weight the fold wrote moved by ~1 ULP.  A ULP in a GEMM fold is rounding; **a ULP in a ROUTER
+fold is a different expert as soon as a near-tie follows it**, and this shape is near-tie rich (256 experts, top-8).
+The fix is 4 lines: read each lane's selection weight out of the warps in selection order (`ggml_cuda_shfl`) and
+accumulate them sequentially, which is the chain's own order.  Above the short width nothing changes -- at 9..32 used
+experts the chain's `reduce_rows_f32` IS a 32-lane butterfly with zeros above `n_expert_used`, which is what the
+kernel already did.
+
+**How it was found, in the order the measurements ruled things out** (every one of these is a readback AT the node's
+dispatch, with a stream sync, graphs off -- the handover's instrument discipline, which an earlier session had got
+wrong twice):
+
+1. The fold's **softmax, group mask, ids and weights are bit-exact on IDENTICAL input**: at layer 0 (whose router input
+   is the embedding, so the two arms agree there) all 20 ubatches of the gate's shape match -- **258/258 rows** of ids
+   identical, and the weights identical once the fix is in.  That is what "the fused softmax is bit-identical"
+   (`261211.015`) actually meant, and it is why comparing layer >= 1 (whose input has already diverged) produced a
+   false positive on the probs: with `-ub 14` the layer-1 logits already differ, 1123 of 1199 sampled rows, by ~1 ULP.
+2. The **funnel that localises a fold**: dump every layer-0 node.  `ffn_moe_logits`, `ffn_gate`, `ffn_up`,
+   `ffn_swiglu`, `shared_expert_gate`, `attn_residual`, `linear_attn_out` all identical; `ffn_moe_down` identical;
+   **`ffn_moe_weighted` (= down x weights) differs**.  Ids equal + weights unequal pins the NORMALIZATION, not the
+   selection, and `wt_sum` is the only place the two can separate.  (`GGML_CUDA_DISABLE_MWR=1`
+   `+ GGML_CUDA_DISABLE_MOE_DOWN_FOLD=1` is what makes the two nodes visible.)
+3. Three hypotheses were **killed by measurement** rather than by argument: a run-to-run race (the arm is
+   deterministic -- two fresh processes produce identical values; only the device-`printf` LINE ORDER varies, which is
+   what first looked like nondeterminism); a PDL read race (`GGML_CUDA_PDL=0` changes nothing); and allocator
+   layout/alignment (`GGML_CUDA_SLAB_RESERVE_MIB=64` vs `1024` moves neither arm's output, while the fold does).
+   The `GGML_CUDA_TOPK_SORTED=0` arm (the unsorted per-round scan) reproduces the sorted path exactly, so the key
+   packing/tie-break is not implicated either.
+4. Two INSTRUMENT traps, both of which produced confident nonsense first: the chain's `ids` tensor is a VIEW of the
+   argsort output, so its row stride is `n_expert` (256), not `ne[0]` (8) -- reading it as `[8, T]` compares
+   different tokens and reports "different expert set" for rows > 0; and `llama-perplexity`'s very first ubatch is a
+   2-token warm-up, so any cross-arm comparison must align on the LABEL (the host prints the tensor name at launch),
+   not on a dispatch index.
+
+**The numbers.**  `scripts/gate-fusion-alias-copy.sh` A.2 at its unchanged r340 limits (`0.001 / 99.9 %`):
+
+| arm, same shape and pins | mean KLD | same top-p |
+|---|---|---|
+| **default (router fold ON), r487** | **0.000040** | **100.000 %** |
+| default, r464-r486 | 0.002778 | 95.276 % |
+| `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` | 0.000040 | 100.000 % |
+| chain (`GGML_CUDA_DISABLE_FUSION=1`) | base | base |
+
+**The fold still fires, and from r487 the gate PROVES it instead of assuming it.**  Measured first with a temporary
+`ARGSORT` dispatch probe (0 routed dispatches against 40 with the fold off -- the handover's Instrument 3); then made
+permanent, because the arm cannot tell "the fused router ran" from "the matcher stopped firing" -- both read the
+same KLD on a comparison arm, which is how the r486 "probs entry" patch was nearly shipped as a fix.  `topk-moe.cu`
+now carries a presence-only census under `GGML_CUDA_FUSE_TRACE` (`FUSE_TRACE topk-moe FIRE router=0|1 experts=...
+n_rows=... norm=...`), and `gate-fusion-alias-copy.sh` asserts it: present on the fused leg, absent on
+`GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1`.  The gate also gained **A.2b** (the router fold's own switch must be
+logit-neutral against the same chain base -- 0.000040 / 100.000 % measured, the localisation that took a session at
+r486 now runs every time) and a **bound guard**: a limit looser than the r340 pair is refused outright
+(`ALLOW_RELAXED_KLD=1` runs it and states that the run does not certify), which is the mechanical answer to the
+r486 widening.
+
+**Performance: unchanged.** `-ncmoe 0`, R9700, 1 device, `-p 512 -n 128 -r 5 -t 8`, both builds in the same session:
+pp512 **5918-5962** (fixed) vs **5921-5936** (pre-fix), tg128 **124.10-124.53** vs **124.14-124.39** -- inside the
+session's own spread, and both above the handover's floors (5857 / 122.9).  The extra 8 shuffles per row are not
+measurable.
+
+**What this fix moves, and the re-record it owes.**  A router that now selects the chain's expert can pick a
+different expert than r486 did, so **recorded greedy text on a fused-router MoE model can move**, and this was
+measured, not assumed: `llama-cli -n 256 --temp 0 --seed 42` on Qwen3.6-35B-A3B UD-Q4_K_M at `-ncmoe 0` reads two
+different token sequences for the same answer (2152 vs 2155 bytes, diverging at token ~34).  What did NOT move:
+`gate-fusion-alias-copy.sh`'s anchors `3fab4da87774` (A) and `e52f27fb3492`-class C arms are short generations and the
+gate asserts them, and it passes.  So the rule stands unchanged -- **a text hash is not the oracle for a router claim;
+the logit point is** -- and any MoE anchor a later gate reports moved is a re-record WITH an entry like this one,
+never a silent one.  Dense models are untouched (they have no MoE router; `Qwen3.8-27B` reads 0.000001 / 100.000 %
+with 12 fold kinds, as before).
+
+**MTP / greedy purity.**  Both arms of every speculator comparison run the same router, so a purity equality is not
+at risk by construction; what changes is the *baseline* the equality is measured on.  Verified the same day:
+`scripts/gate-moe-residency-repro.sh` (Qwen3.6-35B-A3B Q8_0, `--spec-type draft-mtp`, 8 fresh processes at
+`MOE_EXPERT_CACHE_MIB=8192`) reads ONE greedy text, `86b796d314e3`, on every fresh process.  OWED, and named so it is
+not assumed: the four-axis MTP acceptance figures (`benchmarks/mtp-adaptive-methodology.md` -- acceptance is a
+per-shape statement about a pinned configuration, so it is re-recorded, never compared across the fix), the
+`gate-prefill-logits.sh` **MoE point** base (a routing change is not bit-neutral, so the base recorded before this
+fix must be re-recorded per ROCm line), and `gate-mwr-exact.sh` / `gate-host-pool.sh` / `gate-hc-base-copy.sh`
+re-runs, which sit on the MoE path the router feeds and carry recorded absolute anchors of their own.
+
+**Packaging.**  The fix is 4 lines of `topk-moe.cu` + the width constant in `topk-moe.cuh`, folded into the block
+that introduced the region -- **`0006`**, not `0011` as the handover guessed (`git log -S` on the butterfly line names
+`3f1e2c5e7`, block 0006).  Amended and the 13 later blocks rebased; the applied tip's tree was verified file-by-file
+against the patched files.  `release.json` is re-cut as **r487** (derived tip `ebea42712`, tree `263a7df1`), the two
+optional artifacts were re-cut onto the new default tree (0100 -> `ef136bb7`, 0101 -> `e8f072cb`, cumulative
+`5ff621ea`), and `scripts/validate-set.sh` is green.  Per-block note: `patches/README.md` block `0006`.  Records
+corrected in the same change: the gate's own header (A.2 is no longer "RED and stays red"), `MANIFESTS.md` gate 25,
+`scripts/README.md`, `INVARIANTS.md` r487, `TODO` #464 retired (row + detail section removed, the closure recorded in
+the "recent ones" bullet), and the campaign moved out of `wip/`.
+
 ## 261211.015 (r486) -- #464's localisation MOVED: the fused softmax is bit-identical, and the "probs entry" patch suppresses the fold instead of fixing it
 
 **Corrects `261211.014`** (which named the fused softmax as the cause) and the `wip/router-topk-probs-entry/` notes (now

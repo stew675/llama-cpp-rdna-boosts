@@ -4738,7 +4738,7 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    (`26b5705fa653` / `499b43e3d185`); the gate is green.  The lesson generalises: a reference hash on a *host-expert*
    shape is a statement about a pinned configuration, so the pin belongs in the gate, not in the operator's head.
 
-## r486 (2026-12-11, `TODO` #394/#464/#384 closed, release r486, `WORKLOG.md` 261211.012) — an output width the model DECLARES is not the width its graph PRODUCED, and a gate limit is a measurement of its own shape, not of the tree that recorded it
+## r486 (2026-12-11, `TODO` #394/#384 closed and #464 closed-then-RE-OPENED the same day -- see the r487 section, release r486, `WORKLOG.md` 261211.012) — an output width the model DECLARES is not the width its graph PRODUCED, and a gate limit is a measurement of its own shape, not of the tree that recorded it
 
 1. **`hparams.n_embd_out()` is a DECLARATION; the embedding tensor's width is a FACT.  They differ on two archs, and
    the read must use the fact.**  `qwen4exp` and `deepseek4` set `n_embd_out_impl = hc_mult x n_embd` because their
@@ -4766,7 +4766,9 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    shape is near-tie sensitive (its own same-graph `-ub 8` control 0.003318, its band-off arm 0.003644) -- and that
    was WRONG: the controls say the shape is noisy for EVERY comparison, which is what makes it a bad place to
    certify a fusion, not a licence to accept 4.7 % flips.  The limits are restored, the arm is RED, and `TODO` #464
-   is re-opened.  What the investigation established is in the item and in the gate's header: the instrument is
+   is re-opened.  **[SUPERSEDED at r487: the arm now reads 0.000040 / 100.000 % at the same limits and the cause is
+   named in the r487 section below -- the router fold's gating-weight sum tree.  The reasoning here (do not widen a
+   bound to make an arm green) stands and is what kept the item alive long enough to be found.]**  What the investigation established is in the item and in the gate's header: the instrument is
    symmetric (chain-vs-fused-base 0.002777), the machinery is exact on a DENSE 27B GDN (12 fold kinds, 2000+
    accepts, `0.000001 / 100.000 %`) and on a non-GDN MoE (gpt-oss `0.000008 / 99.213 %`), EVERY single fold declined
    on the failing shape leaves 0.002778 to 5e-6 (so the 14 folds' sum cannot be 0.0028), `-ncmoe 0`/`FORCE_MMQ`/a
@@ -4817,3 +4819,31 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
      firing**.  That is a disable with extra steps.  The perf row said so and was misread: tg128 equalled the
      disabled arm to 0.2 t/s.  **When a "fix" makes a difference disappear, prove the mechanism still runs before
      believing the number.**
+   * **[RESOLVED at r487]** the weights path was the answer and the elision was innocent: the gating-weight sum's
+     ASSOCIATION ORDER differed from the chain's `sum_rows` (`reduce_rows_f32_short` at `n_expert_used <= 8`, a
+     sequential accumulation, not a warp tree).  See the r487 section below for the measurement and the two rules it
+     leaves behind.
+## r487 (2026-12-11, `TODO` #464 closed, release r487, `WORKLOG.md` 261211.016) — a fold that feeds a DISCRETE decision is not judged by a KLD tolerance, and `sum_rows` has TWO reduction trees
+
+6. **A ROUTER fold is exact only if its REDUCTION TREES match the chain's, and `sum_rows` has TWO trees.**  r487,
+   `TODO` #464 closed.  The fused top-k MoE router summed the selected gating weights with a warp butterfly where
+   the chain's `sum_rows` takes `reduce_rows_f32_short` at `n_expert_used <= 8`
+   (`CUDA_REDUCE_ROWS_SHORT_NCOLS`, `reduce_rows.cuh`) -- a SEQUENTIAL `sum = 0; for i: sum += x[i]` -- so `wt_sum`,
+   and with it every normalized gating weight, was ~1 ULP off, and a ULP in a routing weight is a different expert at
+   the next near-tie: `gate-fusion-alias-copy.sh` A.2 read 0.002778 mean KLD / 95.276 % same-top-p (12 top-1 flips in
+   255 tokens) and reads **0.000040 / 100.000 %** after 4 lines in `topk-moe.cu` (block `0006`), with the fold still
+   firing (0 routed `ARGSORT` dispatches) and no measurable cost (5918-5962 pp512 / 124.10-124.53 tg128 vs 5921-5936 /
+   124.14-124.39 pre-fix, same session).  **Two rules for the next fold that computes a `sum_rows`-style denominator:**
+   (a) the width decides the tree -- <= 8 is sequential, 9..32 is a 32-lane butterfly with zeros above `ncols`, above
+   that `reduce_row_f32`'s `sum_temp[8]` partials + a block tree; (b) a fold that FEEDS A DISCRETE DECISION (a top-k,
+   an argsort, an expert pick) is not benchmarked by KLD tolerance -- the decision amplifies 1 ULP into a different
+   branch, so the claim must be bit-identity on the fold's own outputs at identical input, and the arm must prove the
+   fold still fires -- and "still fires" must be an ASSERTION, not an inference: `topk-moe.cu` carries a
+   presence-only `GGML_CUDA_FUSE_TRACE` census (`FUSE_TRACE topk-moe FIRE ...`) that
+   `gate-fusion-alias-copy.sh` requires on the fused leg and requires ABSENT on
+   `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1`, because a comparison arm reads the same number whether the fold ran or
+   its matcher stopped firing.  Corollaries measured the same day: the fold's softmax/group mask/ids/weights ARE bit-exact on
+   identical input (258/258 layer-0 rows over all 20 ubatches of the gate's shape), so "the fold is ULP-off" is only
+   ever shown by comparing a layer whose INPUT has already diverged -- layer 0 is the only honest venue; and a greedy
+   text hash on a fused-router MoE model MOVES with this class of fix (`-n 256`, temp 0, Qwen3.6-35B-A3B: two
+   different token sequences for the same answer), so a moved MoE anchor is a re-record with a `WORKLOG.md` note.

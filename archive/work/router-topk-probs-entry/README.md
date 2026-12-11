@@ -1,5 +1,34 @@
 # The fused top-k MoE router picks a different expert (`TODO` #464)
 
+**RESOLVED at r487 (`TODO` #464 CLOSED, `WORKLOG.md` 261211.016) -- read this section first; the rest of this file is
+the campaign's dated record and two of its conclusions are wrong (marked where they are).**
+
+**The cause was NOT the softmax and NOT the selection.**  The fold's softmax, group mask, ids and weights are
+BIT-EXACT to the chain on identical input (measured on layer 0, whose router input is the embedding, so the two arms
+agree there: 258/258 rows over all 20 ubatches of the gate's shape).  What was wrong was the **gating-weight sum's
+association order**: when the router normalizes, the chain's `sum_rows` takes `reduce_rows_f32_short` at
+`n_expert_used <= 8` -- a SEQUENTIAL `sum = 0; for i: sum += x[i]` -- while `topk-moe.cu` summed the same values with a
+warp butterfly.  Different tree, ~1 ULP in `wt_sum`, hence ~1 ULP in every gating weight; the top-k then turns that
+into a different expert at the next near-tie (those are the 16 % "different expert SET" numbers below -- they are real,
+but they are the AMPLIFIED symptom, not the fold mis-selecting).
+
+**The fix is 4 lines in block `0006`** (not `0011`): read each selection's weight out of its lane in selection order
+(`ggml_cuda_shfl`) and accumulate sequentially.  A.2 reads **0.000040 / 100.000 %** at the unchanged r340 limits, the
+fold still fires (0 routed `ARGSORT` dispatches), and the cost is not measurable (pp512 5918-5962 vs 5921-5936,
+tg128 124.10-124.53 vs 124.14-124.39, same session).  Above the short width nothing changed: at 9..32 used experts the
+chain's `reduce_rows_f32` IS a 32-lane butterfly with zeros above `n_expert_used`.
+
+**Two lessons this campaign paid for**, both in `INVARIANTS.md` r487: a fold that feeds a DISCRETE decision is not
+judged by a KLD tolerance (1 ULP is a different branch), so the claim must be bit-identity at IDENTICAL input -- layer
+0 is the only honest venue, because every layer >= 1 has already diverged; and "declining each fold individually leaves
+0.002778" was a true measurement with the wrong conclusion.  The funnel that found it is worth reusing: dump every
+layer-0 node and find the first that differs (`ffn_moe_logits`/`ffn_gate`/`ffn_up`/`ffn_swiglu`/`shared_expert_gate`
+identical, `ffn_moe_down` identical, **`ffn_moe_weighted` = down x weights differs** -> the WEIGHTS -> with the ids
+equal, only the normalization can separate them).
+
+**The `probs_input` patch in this directory is NOT a fix and is NOT applied** (it makes the fold stop firing: 40 routed
+`ARGSORT` dispatches, tg128 == the fold-off arm).  Kept only as the record of that false lead.
+
 **Status: the bug is REAL and the fold is the only source of it, but the localisation moved during the session and the
 cause is NOT the softmax.**  Read *Correction* first -- it invalidates the first two sections' conclusions.
 `scripts/gate-fusion-alias-copy.sh` A.2 stays RED.  The patch in this directory is **not** a fix: it suppresses the
@@ -117,7 +146,7 @@ decode / ~2.9 % prefill advantage of this fold is almost entirely the one kernel
 patch gives back.  So (a) is correct but pays the whole decode cost; it is ~equal to disabling the fold, and only
 marginally better on prefill.
 
-## What is left: fix (b), keep the win
+## (SUPERSEDED -- the softmax was never the problem) What is left: fix (b), keep the win
 
 Make `softmax_warp_inplace` produce the graph's `soft_max_f32` values **bit-for-bit** at the shapes this fold serves,
 then the fold can take the `SOFT_MAX` node again and keep the 10 %.

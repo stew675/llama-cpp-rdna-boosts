@@ -93,6 +93,22 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261211.016 amendment: the fused router's gating-weight sum matches `sum_rows`' sequential tree (`0006`)
+
+* **`0006`** — `topk-moe.cu`'s gating-weight normalization summed the selected weights with a warp butterfly where the
+  unfused chain's `sum_rows` takes `reduce_rows_f32_short` at `n_expert_used <= 8` (`CUDA_REDUCE_ROWS_SHORT_NCOLS`),
+  i.e. a SEQUENTIAL `sum = 0; for i: sum += x[i]`.  The trees differ, so `wt_sum` -- and with it every normalized
+  gating weight -- was ~1 ULP off, and a router near-tie turns a ULP into a DIFFERENT EXPERT: 12 top-1 flips in 255
+  scored tokens on the fusion gate's own shape.  The kernel now reads each selection's weight out of its lane in
+  selection order (`ggml_cuda_shfl`) and accumulates sequentially (block `0006`, no new env var, no new switch).
+  Measured: `scripts/gate-fusion-alias-copy.sh` A.2 **0.002778 / 95.276 % -> 0.000040 / 100.000 %** at the unchanged
+  r340 limits, with the fold still firing (0 routed `ARGSORT` dispatches vs 40 off) and no measurable cost
+  (pp512 5918-5962 vs 5921-5936, tg128 124.10-124.53 vs 124.14-124.39, both builds same session, `-ncmoe 0`).  At
+  9..32 used experts nothing changed: the chain's `reduce_rows_f32` IS a 32-lane butterfly with zeros above
+  `n_expert_used`, which is what the kernel already did.  A greedy text on a fused-router MoE model MOVES with this
+  class of fix (`-n 256`, temp 0, Qwen3.6-35B-A3B: two token sequences of the same answer), so a moved MoE anchor is a
+  re-record with a `WORKLOG.md` note.  `TODO` #464 closed, `INVARIANTS.md` r487, `WORKLOG.md` 261211.016.
+
 ### 261211.011 amendment: the seqpar split-mode predicate (`0010`), three `-of` tag rows (`0014`), and the norm+rope ladder NOT landed (`0007` documented only)
 
 * **`0010`** — `qwen4exp_seqpar_enabled()`'s split-mode test is `llm_split_mode_is_tensor_like(model.split_mode())`

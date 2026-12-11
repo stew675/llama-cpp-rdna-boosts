@@ -1,4 +1,4 @@
-From 87f5c717516a2f98a19ac6d551a0e7a84ec6084a Mon Sep 17 00:00:00 2001
+From 76538ce3c14afa2c1c621b228a2c8e0cc9dc1296 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -24,7 +24,7 @@ Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
  ggml/src/ggml-cuda/mmvq.cu                    |     5 +
  ggml/src/ggml-cuda/moe-expert-cache.cu        | 13154 ++++++++++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |   326 +
- ggml/src/ggml-cuda/topk-moe.cu                |    28 +-
+ ggml/src/ggml-cuda/topk-moe.cu                |    25 +-
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
  ggml/src/ggml-rpc/ggml-rpc.cpp                |     8 +
  src/llama-expert-gtt.cpp                      |     1 +
@@ -32,7 +32,7 @@ Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 14685 insertions(+), 24 deletions(-)
+ 28 files changed, 14682 insertions(+), 24 deletions(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -15662,10 +15662,10 @@ index e800e0487..b2cd1b7c9 100644
 +void moe_cache_selftest();         // synthetic arena fill/verify
 +void moe_cache_report();           // hit/miss/fill/eviction summary
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 959851654..a4506dad9 100644
+index f5822344c..4684c8280 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
-@@ -711,25 +711,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+@@ -738,25 +738,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
  
      const int n_expert_used = weights->ne[1];
  
@@ -15690,9 +15690,9 @@ index 959851654..a4506dad9 100644
 -    config.norm_bias         = norm_bias;
 +    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
  
+     topk_moe_trace(false, logits, denom, args);
      if (bias) {
-         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
-@@ -790,6 +773,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+@@ -818,6 +801,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
  
      return true;
  }
@@ -15705,16 +15705,6 @@ index 959851654..a4506dad9 100644
  bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
                                    const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
      static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
-@@ -843,6 +832,9 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
-     const int n_expert_used = weights->ne[1];
-     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
-     float clamp_val = -INFINITY;
-+    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
-+
-+    // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
-     int * cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;
-     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
-         dim3(n_experts, 1, 1), dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, ctx.stream());
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
 index 360cf0e61..3d564da61 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt

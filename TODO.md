@@ -50,7 +50,6 @@ left in this file.  The r236 re-base
 
 | # | subject | kind | status |
 |---|---|---|---|
-| **464** | `scripts/gate-fusion-alias-copy.sh` A.2 (fused vs `GGML_CUDA_DISABLE_FUSION=1` chain) reads **0.002778 mean KLD / 95.276 % same-top-p** at its own shape — 12 top-1 flips in 255 scored tokens, max KLD 0.0227 — against the r340 rounding-level limits `0.001 / 99.9 %`.  Identical to the digit on r464/r465/r485/r486, so it is not a recent regression.  **The r486 investigation ruled out the obvious mechanisms and found NO cause**, so the limits are restored and the arm is RED | correctness / gate oracle (delivery) | **OPEN (re-opened 2026-12-11 after the r486 investigation; `WORKLOG.md` 261211.013)** -- ruled OUT: the instrument (chain-vs-chain `-0.000001 / 100 %`, fused-vs-fused `0.000002 / 100 %`, chain-vs-fused-base `0.002777 / 95.276 %`, i.e. symmetric); the fold machinery as such (a DENSE `Qwen3.8-27B Q4_K_M` GDN hybrid runs 12 fold kinds / 2000+ accepts and reads `0.000001 / 100.000 %`; `gpt-oss-20B MXFP4` (MoE, non-GDN) runs 4 and reads `0.000008 / 99.213 %`); every SINGLE fold on the failing shape (declining GDN conv 300, NORM_Q8_1 82, MWR, MOE_DOWN_FOLD 202, SHEXP_DOWN_GATE 80, GATE_BETA_BF16 60, SIGMOID_MUL_ADD 123, the MoE band, MMB_ROUTED, MOE_MMQ_FUSION, the GDN state gather, ADD_RMS_Q8, GET_ROWS_BATCH each leaves `0.002778` to 5e-6 — the 14 folds' own contributions are <=5e-6 each and cannot sum to 0.0028); placement/host tier/family (`-ncmoe 0`, `FORCE_MMQ=1`, a slab-reserve change in the SAME graph all identical); and it is width-INDEPENDENT (`-ub 1` 0.0039/98.4 %, `-ub 14` 0.0028/95.3 %, `-ub 512` 0.0046/95.3 %), so not the 9..16 MMVQ band.  **Next two discriminators (the only ones left standing):** (a) do the two arms select DIFFERENT EXPERTS for the same token (a router near-tie flip is the only mechanism that is per-token, width-independent, dense-exact and insensitive to every fold switch — dump the routed `ids` from both arms and diff); (b) does one arm hand the next matmul a **Q8_1 operand** the other does not, i.e. a family choice made by the tensor's FORM, which no pin here reaches.  **SOURCE FOUND (same day, `WORKLOG.md` 261211.014/261211.015): the fused top-k MoE router** (`ggml_cuda_topk_moe_fusion`, block `0006`) -- and it is NOT its softmax (bit-identical, measured) and NOT its selection (same ids at prefill); the remaining candidates are its gating WEIGHT path and the nodes it elides, plus the decode-only `router=true` fused MUL_MAT (`WORKLOG.md` 261211.015, `wip/router-topk-probs-entry/README.md`).  `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` takes the comparison to **0.000040 / 100.000 %** (two clean-build runs), i.e. the other 14 folds together are rounding level and this ONE fold is the entire deviation.  Dumped where the routed op consumes the ids (`-ub 1`, 10 147 calls, both arms): 5 576 identical, 2 942 same set / different ORDER, **1 629 (16 %) a DIFFERENT EXPERT SET** (one expert swapped at the top-k boundary).  The kernel's header claims bit-identity incl. the argsort tie-break; that claim is FALSE at this shape.  **What it owes:** make the fused router's score computation and argsort order match the chain exactly (or re-scope the claim and gate the fold on this comparison), then the 0.001 limit is satisfiable and the arm goes green.  Do NOT widen the bound for a green number: that is the relabel this arm exists to prevent (`MANIFESTS.md` gate 25, `INVARIANTS.md` r486 item 3/5).  **A "probs entry" patch exists in `wip/router-topk-probs-entry/` and is NOT a fix: it makes the fold stop firing (40 argsort dispatches, tg128 == the disabled arm), so its 0.000040/100 % is the fold-off number.** |
 | **470** | the mixed pair's `-sm layer` decode gap is its clock state (`INVARIANTS.md` r467, `WORKLOG.md` 261210.008), and the state that produced the recorded -12 % cannot be re-entered with a sysfs write: it needs a driver reload/reboot | correctness of a measurement (mixed pair, `radix`) | **OPEN** (2026-12-10) -- at the start of that session the arm read tg128 **0.879** of one library's with the XTX's live sclk at 3286 MHz; after pinning the level to `high` for the control (94.83 against 96.32 = **0.984**) and restoring `manual`, it read **0.987**, and re-committing the OD table (`s 1 3000` + `c`) did not bring it back (95.1, then 90.1 t/s with the live clock at 1910, then 1624 MHz).  All three states read `performance_level=manual` and `OD_SCLK 1: 3000Mhz`.  Next: after a reboot (or a driver reload), re-take the interleaved `T L L T` tg128 pair and record the live sclk WITH each rate; if 0.879 comes back, decide whether the OD SCLK override (500..3000 MHz) is a criterion of the gap, because the stock-ceiling state reads 0.987 either way.  `scripts/tune-gpu.sh --watch SEC` is the readout.  Do not quote the -12 % as a software regression meanwhile |
 | **116** | native FP8 E4M3 for RDNA4: a `GGML_TYPE_F8_E4M3` weight type plus an aiter-style `mul_mat_fp8_wmma` GEMM | performance / new type (`wip/fp8-support/`) | **PARKED** (2026-09-26) — builds on gfx1201, gate 2 fails (0.69x Q8_0) — §116 |
 | **273** | **three prefill transports where one should do** for a host-resident expert table (device gather / staged fill / scheduler bulk upload, selected by `GGML_SCHED_DEVGATHER` x `GGML_MOE_CACHE_STAGE` and a tier test), each winning somewhere, so no single default is right | architecture / delivery (blocks `0012`/`0015`) | **OPEN** -- the host-set SIZE is the primary lever (+6.3 % from `-ncmoe 48` to `36`), arena residency second, transaction count third; the leading candidate is one column-contiguous static VRAM tier filled by two transactions, and the alternative framing is that what remains is an arena-SIZING policy (decode hits vs prefill bytes) rather than a transport rule.  `archive/work/expert-transfer-engine/`, `benchmarks/2026-11-08-host-expert-prefill-transport.md`, `WORKLOG.md` 261108.011 |
@@ -80,12 +79,17 @@ not to be done -- `archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`).
 embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's role-scoped limitation, `#382` its parked redesign, `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` was block 17's unverified CUDA build and is CLOSED at r400 (`WORKLOG.md` 261201.008: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit, so the item could never be validated, and the r383 layer restructure moved the ternary path to block `0009` anyway) `#379` is the whole-graph reader-count cache the matchers still owe, `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
 
-* **`#394`, `#464` and `#384` are CLOSED at r486** (2026-12-11, `WORKLOG.md` 261211.012) and are recorded here only
-  so a dated record that cites them still resolves.  `#394` (the embeddings read sized its row by `n_embd_out()`)
-  was fixed in blocks `0012`/`0016` with `scripts/gate-embeddings.sh` as the arm the delivery never had; `#464` (the
-  fusion gate's stale fused-vs-chain KLD) was re-derived against the shape's own same-graph control and the gate is
-  green; `#384` (a Gemma4 server abort on two co-batched sequences) did **not** reproduce at r485 -- the prune path
-  ran with a host, allocated mask -- and is recorded with that re-entry condition.  Also of note: `#384` had been
+* **`#394` and `#384` are CLOSED at r486** (2026-12-11, `WORKLOG.md` 261211.012) and **`#464` was CLOSED at r487**
+  (2026-12-11, `WORKLOG.md` 261211.016) -- all three are recorded here only so a dated record that cites them still
+  resolves.  `#394` (the embeddings read sized its row by `n_embd_out()`) was fixed in blocks `0012`/`0016` with
+  `scripts/gate-embeddings.sh` as the arm the delivery never had.  `#464` was closed at r486 on a derived BOUND and
+  correctly re-opened hours later (`WORKLOG.md` 261211.013); it is closed for real at r487 with a NAMED mechanism: the
+  fused top-k MoE router summed the selected gating weights with a warp butterfly where the chain's `sum_rows` takes
+  `reduce_rows_f32_short` (a SEQUENTIAL accumulation at `n_expert_used <= 8`), so `wt_sum` -- and every gating weight --
+  was a ULP off, which a router near-tie turns into a different expert.  Fixed in block `0006`; A.2 reads
+  `0.000040 / 100.000 %` at the unchanged r340 limits with the fold firing.  `#384` (a Gemma4 server abort on two
+  co-batched sequences) did **not** reproduce at r485 -- the prune path ran with a host, allocated mask -- and is
+  recorded with that re-entry condition.  Also of note: `#384` had been
   listed BOTH as an open row and as an accepted limitation, which the file's own rules forbid; that duplicate is
   gone, and the "one detail section per row" claim was corrected (a row carries one only when it needs one).
 * **`#449` was issued 2026-12-06 at HOP-7** and **CLOSED** (2026-12-07, `WORKLOG.md` 261207.013): the per-hop ladder's missing model-load arm for a `supports_op` narrowing is now an `AGENTS.md` -> *Pick the gate* row (a `supports_op`/`offload_op`/`supports_buft` narrowing is a CAPABILITY change whose oracle is a load / a graph placement, never `test-backend-ops`, which builds its own tensors) plus ladder step 5b in `archive/work/upstream-rebase-261206/PROCEDURE.md` §5.1 -- the HOP-6 Qwen4 load break it would have caught.  **handles `#441`-`#443` were issued 2026-12-06** (r443 and the 261206 re-base campaign): `#441` the
@@ -793,92 +797,3 @@ device.
 shape, and the iGPU is not an architecture this delivery validates (the 610M is not in the validated set).  The
 gate arm that covers the fixed defect (arm 8) SKIPs on a box whose ROCm has no kernel library for the second
 arch and PASSes on the one box this delivery can vouch for.
-
-## 464. A.2's fused-vs-chain divergence at its own shape: 0.0028 KLD / 95.3 % with no identified cause
-
-**The measurement.** `scripts/gate-fusion-alias-copy.sh` arm A.2 compares the default tree against the
-`GGML_CUDA_DISABLE_FUSION=1` chain at `-ub 14` on Qwen3.6-35B-A3B UD-Q4_K_M (`-ncmoe 99`, 256 scored tokens of
-`prompts/prose-rdna-boosts.txt`, `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`).  It reads **mean KLD
-0.002778 / same-top-p 95.276 % / max KLD 0.0227** -- 12 of 255 scored tokens have a different top-1 token -- and it
-is identical to the digit on r464, r465, r485 and r486.  The r340 record was 0.000002 / 100.000 % with limits
-0.001 / 99.9 %.
-
-**Why this item was re-opened.**  At r486 the limit was first widened to 0.005 / 94.0 on the argument that the
-*shape* is near-tie sensitive (its own same-graph `-ub 8` control reads 0.003318 and its band-off kernel-set arm
-0.003644).  That argument is a BOUND, not a mechanism: 4.7 % of tokens flipping top-1 is not rounding level, and a
-green number with no mechanism is exactly the relabel this arm exists to prevent.  The limits are restored and the
-arm is RED.  The delivery's patch set is NOT implicated: the same value is read on r464/r465/r485, before any r486
-change, and the r486 change itself touches only `scripts/` and docs.
-
-**What the investigation ruled out** (all measured on tree `75fc8e78`, r486 build):
-
-| axis | arm | result |
-|---|---|---|
-| the instrument | chain vs chain base | `-0.000001 / 100.000 %` |
-| | fused vs fused base | `0.000002 / 100.000 %` |
-| | chain vs FUSED base (mirror) | `0.002777 / 95.276 %` -- symmetric, so not a base/compare artifact |
-| the machinery | DENSE `Qwen3.8-27B Q4_K_M` (GDN hybrid), 12 fold kinds / 2000+ accepts | `0.000001 / 100.000 %` |
-| | `gpt-oss-20B MXFP4` (MoE, non-GDN), 4 fold kinds | `0.000008 / 99.213 %` |
-| each single fold | GDN conv 300, NORM_Q8_1 82, MWR, MOE_DOWN_FOLD 202, SHEXP_DOWN_GATE 80, GATE_BETA_BF16 60, SIGMOID_MUL_ADD 123 | every one leaves `0.002778` (SHEXP_DOWN_GATE alone moves it 5e-6, to 0.002783) |
-| | MoE band, MMB_ROUTED, MOE_MMQ_FUSION (inert on this graph), GDN state gather, ADD_RMS_Q8, GET_ROWS_BATCH | no change |
-| placement / tier | `-ncmoe 0`, `GGML_CUDA_FORCE_MMQ=1` | no change |
-| allocation alone | CHAIN + `GGML_CUDA_SLAB_RESERVE_MIB=1024` / `=64` vs the chain base | `-0.000001 / 100.000 %` |
-| ubatch width | `-ub 1` / `-ub 14` / `-ub 512` | `0.0039 / 98.4 %`, `0.0028 / 95.3 %`, `0.0046 / 95.3 %` |
-
-The arithmetic that matters: the 14 folds' individual contributions are each <= 5e-6, so **their sum cannot be
-0.0028** -- the divergence is not in the fold set at all.  It appears only on the MoE+GDN graph, at every width,
-and it is deterministic.
-
-**THE CAUSE, FOUND (same day).**  The fused top-k MoE router -- `ggml_cuda_topk_moe_fusion` in
-`ggml/src/ggml-cuda/topk-moe.cu`, block `0006` -- is the whole deviation:
-
-| arm on the same shape/pins | mean KLD | same top-p |
-|---|---|---|
-| default (all folds) | 0.002778 | 95.276 % |
-| `GGML_CUDA_DISABLE_TOPK_MOE_FUSION=1` (run twice, clean build) | **0.000040** | **100.000 %** |
-| chain (`GGML_CUDA_DISABLE_FUSION=1`) | base | base |
-
-So the OTHER fourteen folds together are rounding level (4e-5) and this one fold accounts for all of the rest.  How it
-was confirmed: the routing was dumped where the routed op actually consumes it (`ggml_cuda_mul_mat_id`'s `src[2]`,
-which exists even when the fold has produced it -- the fold *skips* the `ARGSORT` nodes entirely, which is why the
-first attempt to dump the router's own node found nothing in the fused arm), both arms, `-ub 1`, `GGML_CUDA_DISABLE_GRAPHS=1`
-(the readback's sync is illegal during graph capture), 10 147 routed calls:
-
-* **5 576 identical**
-* **2 942 the same expert SET in a different ORDER** -- a tie/ordering difference; benign in itself, because the
-  gating weights travel with the ids, so a permutation of both is the same arithmetic.
-* **1 629 (16 %) a DIFFERENT EXPERT SET** -- not benign.  Example, layer 32: chain
-  `{31,67,104,204,216,236,241,255}` vs fused `{31,67,104,204,233,236,241,255}`; one expert swapped at the top-k
-  boundary.
-
-That is the mechanism the item was missing: the router's near-ties resolve differently, so ~16 % of routed calls run a
-different expert, and the 0.0028 KLD / 95.3 % is its downstream signature.  It also explains every negative result
-above: the router's difference is present at every width (so no ubatch dependence), it is a *router* (so the dense
-model, which has none, is exact, and gpt-oss's router does not match the fold's group pattern so it is exact too), and
-no fold switch other than this one touches it.
-
-**The kernel's own header says the opposite.**  `ggml_cuda_topk_moe_fusion_disabled()`'s comment reads "The fused
-kernel is bit-identical to the generic softmax -> argsort -> get_rows -> norm chain (both the softmax
-reduction/normalization and the argsort tie-break are matched), so this only exists to compare the two execution
-paths" -- the ORDER differences alone falsify that.  And the fold had no logit oracle: `GGML_CUDA_DISABLE_TOPK_MOE_FUSION`
-was catalogued as a diagnostic switch (`DIAGNOSTIC.md`), never as an A/B with a comparison, which is how a fold that
-changes the selected experts shipped without any gate seeing it.
-
-**What it owes** (localised the same session).  **Disabling is not an option:** `-ncmoe 0`, 3 interleaved reps x 5
-runs, spread <= 0.6 % -- **pp512 -2.85 %** (5916 -> 5747 t/s) and **tg128 -10.0 %** (124.2 -> 111.8 t/s).  The fold
-**swallows the `SOFT_MAX` node** (`ggml_cuda_topk_moe_fusion`'s `args.softmax` branch) and computes the probabilities
-in `softmax_warp_inplace`: dumping `ffn_moe_probs` gives 10 152 lines in the chain arm and **zero** in the fused one,
-i.e. the graph's softmax never runs when the fold is on.  So the selection is made on the kernel's own warp-reduced
-probabilities, ~1e-7 off the graph's, which flips the boundary at a near-tie.  **Fix (a), preferred:** enter the fold at
-the RESHAPE instead of the `SOFT_MAX` (the matcher already supports it -- `args.softmax` is optional -- so the
-selection reads the graph's probs bit-for-bit and only the argsort/group/mask work stays fused; the softmax is one
-cheap kernel over 256 experts, where the 10 % decode win is NOT coming from).  **Fix (b):** make
-`softmax_warp_inplace` reproduce the chain's `SOFT_MAX` reduction order.  Either way, re-diff the ids afterwards: the
-2 942 order-only differences show the ordering already differs, so the comparator/tie-break is the next suspect if any
-set difference survives; or (b) re-scope the claim -- document the fold as a near-tie-changing transformation, gate it on this
-comparison, and decide at the delivery level whether a router that picks a different expert for 16 % of calls is
-acceptable (the honest answer is that it should not be for a numerics-focused delivery).
-
-**Re-entry / closure condition:** a named mechanism.  If it turns out to be a fold's rounding, the fold gets fixed
-and the 0.001 limit is restored with the arm green.  If it is a router near-tie (inherent), the arm is re-scoped to
-compare experts + text and the KLD point is retired WITH that measurement, not in place of it.

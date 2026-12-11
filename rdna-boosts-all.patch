@@ -130601,7 +130601,7 @@ index 2639a664d..c8b5fefd2 100644
          src += (size_t) ncols * iter_nrows;
          dst += (size_t) k     * iter_nrows;
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index 99e78e140..b78b8a8ad 100644
+index 99e78e140..fcc667417 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -1,22 +1,33 @@
@@ -130991,7 +130991,7 @@ index 99e78e140..b78b8a8ad 100644
  
              if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                  wt[max_expert / warp_size] = -INFINITY;
-@@ -334,13 +537,18 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -334,13 +537,29 @@ __global__ void topk_moe_cuda(const float *         logits,
      }
  
      if (config.with_norm) {
@@ -131001,10 +131001,21 @@ index 99e78e140..b78b8a8ad 100644
 -
 -        for (int i = 0; i < experts_per_thread; i++) {
 -            output_weights[i] *= inv_sum;
-+        if (n_expert_used <= WARP_SIZE) {
-+            // match the generic sum_rows -> reduce_rows_f32 order exactly: lane j holds the
-+            // weight of selection j in output_weights[0] (all k < WARP_SIZE rounds write index 0),
-+            // and the generic kernel reduces with a warp butterfly over lanes 0..k-1
++        if (n_expert_used <= TOPK_MOE_SUM_ROWS_SHORT_NCOLS) {
++            // The generic sum_rows takes reduce_rows_f32_short at this width: a SEQUENTIAL accumulation,
++            // `sum = 0; for i < ncols: sum += x[i]`.  A warp butterfly is a different association order and
++            // differs by ULPs -- and the top-k turns a ULP into a different expert at a near-tie, which is
++            // what made this fold change the model output (TODO #464).  Lane j holds the weight of selection j
++            // in output_weights[0] (every k < WARP_SIZE writes index 0), so reading the lanes in selection
++            // order reproduces the chain's accumulation order exactly.
++            float seq = 0.0f;
++            for (int j = 0; j < n_expert_used; j++) {
++                seq += ggml_cuda_shfl(output_weights[0], j, warp_size);
++            }
++            wt_sum = seq;
++        } else if (n_expert_used <= WARP_SIZE) {
++            // reduce_rows_f32 (above the short width): one element per lane, then block_reduce<SUM> -- over
++            // this width that is warp_reduce_sum over lanes 0..n_expert_used-1 with zeros above these
 +            wt_sum = warp_reduce_sum(threadIdx.x < n_expert_used ? output_weights[0] : 0.f);
 +        } else {
 +            wt_sum = warp_reduce_sum(wt_sum);
@@ -131016,7 +131027,7 @@ index 99e78e140..b78b8a8ad 100644
      }
  
      if (config.delayed_softmax) {
-@@ -351,7 +559,11 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -351,7 +570,11 @@ __global__ void topk_moe_cuda(const float *         logits,
      for (int i = 0; i < experts_per_thread; i++) {
          const int idx = i * warp_size + threadIdx.x;
          if (idx < n_expert_used) {
@@ -131029,7 +131040,7 @@ index 99e78e140..b78b8a8ad 100644
          }
      }
  }
-@@ -380,61 +592,102 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
+@@ -380,61 +603,118 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
      switch (n_expert) {
          case 1:
              ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
@@ -131114,6 +131125,22 @@ index 99e78e140..b78b8a8ad 100644
      }
  }
  
++// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per class when the fold LAUNCHES.  A gate has to be
++// able to tell "the fused router ran" from "the matcher stopped firing": both read the same logit number on a
++// comparison arm, which is how a change that silently disabled this fold was nearly shipped (WORKLOG.md 261211.015).
++static void topk_moe_trace(const bool router, const ggml_tensor * logits, const ggml_tensor * denom,
++                           const ggml_cuda_topk_moe_args & args) {
++    static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
++    static bool seen[2] = { false, false };
++    if (!on || seen[router ? 1 : 0]) {
++        return;
++    }
++    seen[router ? 1 : 0] = true;
++    GGML_LOG_WARN("FUSE_TRACE topk-moe FIRE router=%d experts=%d n_rows=%d norm=%d groups=%d used=%d\n",
++                  (int) router, (int) logits->ne[0], (int) logits->ne[1], (int) (denom != nullptr),
++                  args.n_groups, args.n_group_used);
++}
++
 +// denom is the node that turns the weight sum into the normalisation divisor: CLAMP (the sum clamped
 +// from below, op param 0) or, since upstream 51ab45e3c, SCALE with scale 1 whose bias is ADDED
 +// (DeepSeek-V4.1 / Inkling 2).  Both are read here, so the fused kernel's denominator is the unfused
@@ -131145,7 +131172,7 @@ index 99e78e140..b78b8a8ad 100644
  void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                             const ggml_tensor *             logits,
                             ggml_tensor *                   weights,
-@@ -461,25 +714,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+@@ -461,26 +741,10 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
  
      const int n_expert_used = weights->ne[1];
  
@@ -131170,9 +131197,11 @@ index 99e78e140..b78b8a8ad 100644
 -    config.norm_bias         = norm_bias;
 +    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
  
++    topk_moe_trace(false, logits, denom, args);
      if (bias) {
          launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
-@@ -540,3 +776,83 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+                              scale_val, config);
+@@ -540,3 +804,85 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
  
      return true;
  }
@@ -131237,6 +131266,8 @@ index 99e78e140..b78b8a8ad 100644
 +    float clamp_val = -INFINITY;
 +    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
 +
++    topk_moe_trace(true, router, denom, args);
++
 +    // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
 +    int * cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;
 +    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
@@ -131257,10 +131288,22 @@ index 99e78e140..b78b8a8ad 100644
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/topk-moe.cuh b/ggml/src/ggml-cuda/topk-moe.cuh
-index 082153e6e..029be83d1 100644
+index 082153e6e..04fb19716 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cuh
 +++ b/ggml/src/ggml-cuda/topk-moe.cuh
-@@ -32,3 +32,14 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+@@ -6,6 +6,11 @@
+ // Rows that one CUDA block handles.
+ #define TOPK_MOE_ROWS_PER_BLOCK 8
+ 
++// sum_rows' short path width (CUDA_REDUCE_ROWS_SHORT_NCOLS in reduce_rows.cuh): at or below it the generic
++// reduction is a sequential loop, above it a warp/block tree.  The gating-weight sum must match it -- see the
++// normalization in topk-moe.cu.
++#define TOPK_MOE_SUM_ROWS_SHORT_NCOLS 8
++
+ struct ggml_cuda_topk_moe_args {
+     bool sigmoid{};
+     bool sqrt_softplus{};
+@@ -32,3 +37,14 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                     const ggml_tensor * weights,
                                     const ggml_tensor * logits,
                                     const ggml_tensor * ids);
