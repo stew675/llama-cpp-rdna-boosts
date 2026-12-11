@@ -96,15 +96,37 @@ the logit point is** -- and any MoE anchor a later gate reports moved is a re-re
 never a silent one.  Dense models are untouched (they have no MoE router; `Qwen3.8-27B` reads 0.000001 / 100.000 %
 with 12 fold kinds, as before).
 
-**MTP / greedy purity.**  Both arms of every speculator comparison run the same router, so a purity equality is not
-at risk by construction; what changes is the *baseline* the equality is measured on.  Verified the same day:
-`scripts/gate-moe-residency-repro.sh` (Qwen3.6-35B-A3B Q8_0, `--spec-type draft-mtp`, 8 fresh processes at
-`MOE_EXPERT_CACHE_MIB=8192`) reads ONE greedy text, `86b796d314e3`, on every fresh process.  OWED, and named so it is
-not assumed: the four-axis MTP acceptance figures (`benchmarks/mtp-adaptive-methodology.md` -- acceptance is a
-per-shape statement about a pinned configuration, so it is re-recorded, never compared across the fix), the
-`gate-prefill-logits.sh` **MoE point** base (a routing change is not bit-neutral, so the base recorded before this
-fix must be re-recorded per ROCm line), and `gate-mwr-exact.sh` / `gate-host-pool.sh` / `gate-hc-base-copy.sh`
-re-runs, which sit on the MoE path the router feeds and carry recorded absolute anchors of their own.
+**MTP / greedy purity, re-evaluated the same day (the `TODO` #464 follow-up, handover §8).**  Both arms of every
+speculator comparison run the same router, so a *purity* equality is not at risk by construction; what changes is the
+**baseline** the equality is measured on.  Measured rather than assumed, each with the arm's own instrument:
+* `scripts/gate-moe-residency-repro.sh` (Qwen3.6-35B-A3B Q8_0, `--spec-type draft-mtp`, 8 fresh processes at
+  `MOE_EXPERT_CACHE_MIB=8192`): **PASS -- 8/8 reads ONE greedy text** (`86b796d314e3`), the `--spec-type none`
+  trigger control and the 12288 MiB pressure control read that same text, the census shows the arena churned
+  (`h=0.9181`) and the speculator drafted (acceptance 0.68836).  Purity on a host-expert MoE target: green.
+* **The four-axis acceptance protocol re-recorded with a same-session A/B** (`benchmarks/2026-12-11-r487-mtp-4axis.md`):
+  on Qwen3.6-35B-A3B UD-Q4_K_M 1 GPU, `--spec-draft-n-max 3`, `-n 3000`, acceptance moves by **at most -1.3 points**
+  (R 0.76243 vs 0.77033, P 0.77074 vs 0.77451, C 0.87505 vs 0.88762, K **0.98148 both**) and throughput by <= 1 %
+  -- so the fix does not disturb MTP, and the new table is the r487 baseline.
+* **The prefill-logit points**: the DENSE point (Qwen3.8-27B Q8_0, canonical) reads **0.000000 / 100.000 %** against
+  the base recorded *before* this fix -- the fix is bit-inert where there is no router.  The **MoE point**
+  (Qwen4-35B-A3B Q8_0, 3 devices `-sm tensor`, `-ncmoe 48`, ctx 4096, `ch2`) is NOT bit-neutral, and its recorded
+  base was already stale before this change (the PRE-fix build read 0.018464 against it), so it was re-baselined with a
+  same-session A/B as the evidence: pre-fix build vs a base recorded from the pre-fix build **0.000000 / 100.000 %**,
+  fixed build against that base **0.016109 / 94.553 %**; the base is now recorded from the shipped build and the gate
+  reads 0.000000 / 100.000 % against it.  (A 3-device `-sm tensor` arm also carries the all-reduce's own
+  non-bit-identity, which is why this point is the noisy one.)
+* `scripts/gate-mwr-exact.sh`: **PASS**, after its `BEFORE_HASH` anchor was re-baselined from `d6c6f8229956` (862 chars)
+  to `7bc800478d8e` (877 chars) -- and re-baselined the way that gate demands, by BISECT: the pre-fix build of the same
+  tree reads the OLD anchor again and passes the whole gate, so the mover is this fix reaching the unfused arithmetic
+  through the model's expert path.  The four claims of the gate (fold == unfused, dense unmoved, host-expert and
+  scaled-down arms) were green on both builds.
+* `TO DO, blocked on this box (recorded REPORTED in `scripts/gate-evidence.sh`, not PASSed):` `gate-host-pool.sh` and
+  `gate-hc-base-copy.sh` cannot be re-run here -- their recorded model artifact
+  (`/llm/models/Qwen3.8/Flash-Next/STEW675-IQ4_NL/...`) is gone, the available IQ4_NL file does not fit
+  `-sm layer -ts 33,34,33 -ngl 99` (cudaMalloc 34956 MiB on device 0 fails), and with the 78 GB page cache the
+  disk-tier placement reads that `gate-host-pool`'s census arms require never fire.  Every TEXT arm of
+  `gate-host-pool` that did run agrees (`d5bbb82bd350` for ref/dio/nodisk/fail/late/sink), so the fix moved no output
+  there either; the census arms are owed where the host tier really reads from disk.
 
 **Packaging.**  The fix is 4 lines of `topk-moe.cu` + the width constant in `topk-moe.cuh`, folded into the block
 that introduced the region -- **`0006`**, not `0011` as the handover guessed (`git log -S` on the butterfly line names

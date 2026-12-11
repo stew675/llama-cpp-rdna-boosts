@@ -92,13 +92,26 @@
 #   CTX            context size (>= the prompt + NGEN; the shipped prompt is ~5246 tokens)  (default: 8192)
 #   GPU            HIP_VISIBLE_DEVICES         (default: 0)
 #   NCMOE          --n-cpu-moe, host-expert arm(default: 40)
-#   BEFORE_HASH    the pre-fold-arithmetic text anchor (default: d6c6f8229956, see `record:` below)
+#   BEFORE_HASH    the pre-fold-arithmetic text anchor (default: 7bc800478d8e, see `record:` below)
 #   SCALED_MODEL   a MoE model whose down carries a weight scale (arm F; skipped when absent)
 #                                              (default: gemma4 26B-A4B QAT UD-Q4_K_XL)
 #   KEEPOUT        log dir                     (default: mktemp -d)
 #   TIME_LIMIT     per llama-cli timeout       (default: 1800)
 #
-# record: BEFORE_HASH d6c6f8229956 (862 chars) = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt,
+# record: BEFORE_HASH 7bc800478d8e (877 chars) = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt,
+#         -n 256, --seed 42 --temp 0, 1 GPU, ROCBLAS_USE_HIPBLASLT=0, **r487**.  RE-BASELINED 2026-12-11 from
+#         d6c6f8229956 (862 chars) by the r487 ROUTER fix, and BISECTED rather than assumed: the pre-fix build of
+#         the same tree (the `wt_sum` butterfly restored, nothing else) reads d6c6f8229956 again and the whole
+#         gate PASSES on it, so the mover is the fused top-k MoE router's gating-weight summation reaching this
+#         arm's arithmetic through the model's expert path -- a router fix legitimately moves a MoE text anchor
+#         (`WORKLOG.md` 261211.016).  The same evidence the r382 re-baseline required was re-checked here:
+#           * the arm's output is coherent text (877 chars), not degraded;
+#           * `default == unfused` (656524bf0387) still passes on the same runs, i.e. the fold is still
+#             bit-identical to the chain it replaces;
+#           * the dense model (18d8b09cd3d3) is unmoved, so the change is the MoE path and not the fold machinery;
+#           * arms E (host-expert, 656524bf0387) and F (scaled down, 8f02ded919ca) still read
+#             `default == unfused`.
+#         The older record, kept for the archive:
 #         -n 256, --seed 42 --temp 0, 1 GPU, ROCBLAS_USE_HIPBLASLT=0, **r382** (build a3ca9de0a).
 #         RE-BASELINED 2026-11-29 (patch-restructure, TODO #399) from bd111389f051, which was recorded at r323
 #         (build bdd7fc6ee).  Why: the arm read d6c6f8229956 on every build tested, INCLUDING the pristine r382
@@ -131,7 +144,7 @@ REPEATS="${REPEATS:-3}"   # the ORACLE arm's basin budget on a text mismatch (`T
 CTX="${CTX:-8192}"
 GPU="${GPU:-0}"
 NCMOE="${NCMOE:-40}"
-BEFORE_HASH="${BEFORE_HASH:-d6c6f8229956}"
+BEFORE_HASH="${BEFORE_HASH:-7bc800478d8e}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 TIME_LIMIT="${TIME_LIMIT:-1800}"
 DO_KLD=0
