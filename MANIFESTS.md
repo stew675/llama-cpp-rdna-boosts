@@ -1574,8 +1574,9 @@ abandoned for attribute churn).  This is the procedure that produced a tree-veri
    whose own rung refuses it is retried at each later rung and the landing rung is reported, never dropped.
 4. **Verify the tip tree** equals "the release tip with the same rebased diff applied" (`git apply` of
    `/tmp/promo.diff` on the release tip in another worktree).  A mismatch means a hunk landed at the wrong rung.
-5. `scripts/make-patches.sh <worktree> <base> <new-tip>` -> `scripts/make-release.sh --tip <new-tip> --tree
-   <new-tree> ...` (re-cut the optional artifacts in the same pass, before the first `validate-set.sh`) ->
+5. `scripts/make-patches.sh <worktree> <base> <new-tip>` -> `scripts/make-release.sh ...` (it DERIVES `.tip` and
+   `.tree` from an `apply-all.sh` at `.base` in the fork checkout since r478, so nothing is typed; re-cut the
+   optional artifacts in the same pass, before the first `validate-set.sh`) ->
    `scripts/validate-set.sh` -> `scripts/check-block-closure.py` (a promotion must not grow its reading) ->
    `scripts/check-rung-file-sets.py --old <previous tag>` (expect `0 unexplained`, N new).
 

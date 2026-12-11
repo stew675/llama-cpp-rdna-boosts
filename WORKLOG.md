@@ -16,6 +16,63 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.003 (r478) -- the `.tip` trap is closed by DERIVING the field: `make-release.sh` applies the series at `.base` in the fork checkout and writes `.tip`/`.tree` from the result, so a working-chain tip can no longer be recorded
+
+**No new tag: no patch block changed** (the maintainer's instruction).  This rides with the next release.
+
+* **The trap, stated once.**  The `.tip` rule (`AGENTS.md`, "`.tip` means the fork branch tip and it is the
+  only SHA to record") has been written down for a long time and was still broken at **r476** (recorded the
+  working chain's `1da074fcb`) and again at **r477** (recorded `dcaeca68f`).  Not carelessness: the correct
+  value is only knowable by *performing* an apply, and the apply happened in `fork-refresh.sh` **after**
+  `make-release.sh` had already written the field, because the tag needs `release.json` first.  Two
+  representations of one fact -- the patch series and the branch it expands to -- and only the series is
+  hand-editable, so every amend-plus-rebase re-derives the branch's ids and leaves the working chain with the
+  same tree and different commits.
+* **The fix (`make-release.sh`).**  `.tip` and `.tree` are now **derived**: the script adds a temporary
+  `git worktree` at `.base` in the fork checkout (`--fork`, default `../llama.cpp`), runs
+  `scripts/apply-all.sh` there -- the same code path the fork branch uses, with the same pinned committer
+  identity and the `committer-date := author-date` stamp -- and writes both fields from the result.  A
+  hand-passed `--tip`/`--tree` that disagrees is an **ERROR naming both values** (tested: `--tip dcaeca68f`
+  exits 1 and writes nothing).  `--no-derive` is the CI/no-checkout escape and it says so; a missing checkout
+  or a `.base` that is not in it warns rather than silently trusting a typed value.  Cost: one apply
+  (~20-30 s) per `make-release.sh` run, in a worktree removed on exit.
+* **Regression test that it is right:** re-running `make-release.sh` on the r477 release reproduces
+  `release.json` **byte for byte** (derived tip `7d2634a25`, tree `49d54521a`), and the same derivation is what
+  `fork-refresh.sh` prints for the branch.
+* **Docs aligned** so nothing instructs a human to type the field any more: `scripts/README.md` (release
+  order), `AGENTS.md` (the `.tip` rule, with trap (a) now naming r476/r477 and the derivation),
+  `scripts/fork-refresh.sh`'s mismatch NOTE (re-run `make-release.sh`; typing is only for a box with no
+  checkout), `MANIFESTS.md`, `BASELINE.md`, `README.md`.
+* **Not done, deliberately:** `fork-refresh.sh` still treats a `.tip` mismatch as a NOTE plus a prompt rather
+  than a hard failure (the (b) half of the analysis).  With the field derived it should not fire; making it
+  fatal is a behaviour change to the tool every release runs, so it stays a separate decision.
+
+## 261211.002 (r477) -- the release actions: `main` `f448eae5`, tag `v19-8e821c729-r477`, the fork branch at `.tip` `7d2634a25`, images verified over 11 arches, and the `.tip` trap caught again
+
+* **Delivery repo.** `main` carries `20824207` (the promotion: block `0013` amended + artifacts + records) and
+  `f448eae5` (the `.tip` correction below).  `release.json` = `v19-8e821c729-r477`, base `8e821c729`, tip
+  `7d2634a25`, tree `49d54521a`, optional trees `c465dec8e` / `0c5b06b11`, optional-all `8cdceea58`.  CI on the
+  tag and on `main`: *Validate delivery set* **success** (x2) and *Release patch set* **success**.
+* **The `.tip` trap fired again, and this time it was caught by the tool.**  `release.json.tip` was first
+  written as `dcaeca68f` -- the *working chain* tip after the block-`0013` amend-and-rebase, same tree
+  `49d54521a`, different commit ids.  `scripts/fork-refresh.sh` printed `7d2634a25` for the branch and said
+  `does NOT match`.  Corrected in `f448eae5`, the tag moved onto it (the r476 shape), the fork branch
+  force-pushed to `7d2634a25` (verified: `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+  .commit.sha`), and the trap is now closed by derivation -- 261211.003.
+* **Recorded before the tag:** `validate-set.sh` OK (strict `git am` from a fresh tarball to tree `49d54521a`,
+  both optional artifacts re-cut onto the new default tree and applied alone and cumulatively, Windows
+  portability scan, `check-credit.sh` 0 debt, rung reconciliation 0 loss / 0 gone / 0 shrunk, system-header
+  closure, tree hygiene, block closure 10 < ratchet 32); the whole set's `all` build at the tip;
+  `check-shlib-symbols.sh` 16/16; `check-gpu-faults.sh` clean; `llama-batched-bench -npl 1,4,8`; and the three
+  gate PASSes recorded with `gate-evidence.sh` on tree `49d54521a` (`gate-moe-residency-repro.sh`,
+  `gate-mtp-dev-rows.sh` on gfx1201 **and on gfx1151 via `ssh halo`**, `gate-spec-purity.sh`).
+* **Images.** The worker on `radiance` published ~10 min after the tag; `build-containers.sh --verify-only`
+  reads **all 6 tags present** for `v19-8e821c729-r477` at `sha256:76fa4b4175e2` (the moving tags
+  `full-rocm-10.2`, `rocm-10.2`, `latest` all carry this release) and the module covers all 11 architectures
+  (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).
+* **PR #474** is answered on the pull request with the promotion, the two corrected claims and the record's
+  location.
+
 ## 261211.001 (r477) -- PR #474 promoted: the DEVICE h-rows path's per-round host stall comes off the host (block `0013`), neutral here and a Windows win there; the submission's baseline claim was stale and its oracle was the wrong one
 
 **Promoted on the maintainer's decision** (the same shape as r476's: an amendment to block `0013`), after an

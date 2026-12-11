@@ -232,15 +232,20 @@ a contribution is owed credit — that is the review's job and the maintainer's 
   3. Build it and run the coherence + MTP gates and `scripts/gate-prefill-logits.sh`; `scripts/validate-set.sh` must be green.
   4. `git push --force-with-lease origin rdna-boosts` — the **personal fork only**, never upstream;
      never a bare `--force`.
-- **`.tip` means the fork branch tip, and it is the only SHA to record.**  `release.json.tip` names
+- **`.tip` means the fork branch tip, and it is the only SHA to record — and since r478 it is DERIVED, not typed.**  `release.json.tip` names
   the commit the personal fork's `rdna-boosts` branch carries.  `scripts/apply-all.sh` prints it
   (`Applied tip: <sha>`), `scripts/fork-refresh.sh` re-checks it against `.tip`, and since the
   deterministic re-cut (tooling change after r150: `apply-all.sh` pins the committer identity to the
   patch series' author and stamps each commit's committer date from its own author date) any checkout
-  of `.base` on any machine produces **the same commit ids**, so the value is reproducible.  Four
+  of `.base` on any machine produces **the same commit ids**, so the value is reproducible.  Since r478
+  `scripts/make-release.sh` **derives** it (and `.tree`): it adds a temporary worktree at `.base` in the
+  fork checkout and runs the same `apply-all.sh`, so the field is written from an apply, never from a
+  `git rev-parse HEAD`.  A hand-passed `--tip`/`--tree` that disagrees with the derivation is an ERROR;
+  `--no-derive` (CI, or no checkout) is the only way to type one, and it says so.  Four
   traps, all of which have bitten before:
   (a) the *working chain* tip in `~/llama.cpp` (the commits a release is developed on) is a
-  **different commit with the same tree** — never record it; (b) a re-cut made before that tooling
+  **different commit with the same tree** — never record it (this is what the derivation above removes: it
+  bit at r476 and r477 after the rule was already written down); (b) a re-cut made before that tooling
   change (r150 and earlier) was stamped with the re-cut's wall-clock time, so its recorded tip is the
   commit the branch carries but the current `apply-all.sh` cannot reproduce that id (its tree still
   matches, which is the contract); (c) `scripts/validate-set.sh` cannot check the tip — it

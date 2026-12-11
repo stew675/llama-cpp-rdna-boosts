@@ -337,7 +337,7 @@ Details and the measured numbers: [`BUILDING.md`](BUILDING.md) (*Verify the buil
 The patches are static against the fork point in `release.json.base`. When upstream
 drifts and hunks no longer apply, re-base the block commits (the fork checkout carries
 them), regenerate the whole set with `scripts/make-patches.sh`, then refresh
-`release.json` (`scripts/make-release.sh --base … --tip … --tree …`) and update the
+`release.json` (`scripts/make-release.sh --base …` -- `.tip`/`.tree` are derived, r478) and update the
 current-state headers. The old `baseline/<sha>`-branch-per-upstream-range workflow
 was retired when the delivery moved to the flat patch set on `main`.
 

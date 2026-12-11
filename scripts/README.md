@@ -229,11 +229,14 @@ runs), and pinned simultaneous firing (one flip in four).  All three arms' texts
   `apply-all.sh`, `fork-refresh.sh`, `validate-set.sh`, `make-patches.sh`, `make-release.sh`, `build-containers.sh`,
   `container-watch.sh` and CI all read it; if a script disagrees with the manifest, the manifest wins.
 * **Order matters on a release:** `make-patches.sh` → `fork-refresh.sh` (re-cut; it prints the tip to
-  record) → `make-release.sh --tip <printed>` (+ `--tree`, which `fork-refresh.sh` also prints) →
-  `validate-set.sh` → commit → tag.  A tag cut before `make-patches.sh`/`make-release.sh` ships a
+  record) → `make-release.sh` → `validate-set.sh` → commit → tag.  A tag cut before `make-patches.sh`/`make-release.sh` ships a
   manifest that does not match `patches/`, and a tag cut before the fork refresh ships a stale branch.
-  **`--tip` is always the fork branch tip that `fork-refresh.sh`/`apply-all.sh` printed, never the tip of
-  the working chain in `~/llama.cpp`** (same tree, different commit id); the rule is in `AGENTS.md`.
+  **`.tip` is DERIVED, never typed** (r478): `make-release.sh` applies the series at `.base` in the
+  fork checkout (`--fork`, default `../llama.cpp`) through `scripts/apply-all.sh` and writes `.tip` **and**
+  `.tree` from the result, so the working chain's tip -- which has the same tree and a different commit id --
+  can no longer be recorded by accident.  A hand-passed `--tip`/`--tree` that disagrees with the derivation
+  is an ERROR naming both values; `--no-derive` is for a box with no checkout (CI) and says so.  The rule is
+  in `AGENTS.md`.
 * **The gates are not interchangeable.**  Coherence (same-seed text) is blind to a uniform prefill shift;
   the prefill-logit gate is blind to decode drift; MTP is blind to both.  `MANIFESTS.md` lists which gate a
   given block needs.

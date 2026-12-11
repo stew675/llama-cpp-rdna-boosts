@@ -30,6 +30,7 @@
 #   ./make-release.sh [--base SHA] [--base-tree SHA] [--tip SHA]
 #                     [--tree SHA] [--release TAG] [--out FILE]
 #                     [--optional-tree NNNN=SHA]... [--optional-all-tree SHA]
+#                     [--fork DIR] [--no-derive]
 #
 # On a re-base all four metadata values change together:
 #   --base      <new fork point>          (upstream commit the set applies to;
@@ -52,6 +53,21 @@
 # is reproducible, so re-cut first (scripts/fork-refresh.sh), then record it here
 # and tag.  See the `.tip` rule in AGENTS.md.
 #
+# THE TIP IS DERIVED, NOT TYPED (r478).  That rule was written down and was still
+# violated at r476 and r477, because the correct value is only knowable by
+# PERFORMING the apply, and the apply used to happen after this script had already
+# written the field.  So this script now derives it: it adds a temporary worktree
+# at `.base` in the fork checkout, runs `scripts/apply-all.sh` there (same code
+# path as the fork branch, same pinned committer identity and the
+# committer-date:=author-date stamp) and takes BOTH `.tip` and `.tree` from the
+# result.  A hand-passed `--tip` / `--tree` that disagrees with the derivation is
+# an ERROR naming both values, so the working chain's tip cannot be recorded by
+# accident again.
+#
+#   --fork DIR      the fork checkout to derive from (default: ../llama.cpp)
+#   --no-derive     do not derive; keep the passed/inherited values (CI, or a box
+#                   with no llama.cpp checkout -- the run then says so loudly)
+#
 # The optional artifacts' trees are NOT derivable here (this repo does not carry
 # a llama.cpp base tree): pass `--optional-tree NNNN=<tree>` (the tree the
 # artifact produces ALONE on the default tree) and `--optional-all-tree <tree>`
@@ -73,13 +89,16 @@ PATCHES="$REPO_DIR/patches"
 OUT="$REPO_DIR/release.json"
 
 base=""; base_tree=""; tip=""; tree=""; release=""; optional_all_tree=""
+fork=""; derive=1; tip_given=0; tree_given=0
 declare -A optional_trees=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base)             base="$2"; shift 2 ;;
     --base-tree)        base_tree="$2"; shift 2 ;;
-    --tip)              tip="$2"; shift 2 ;;
-    --tree)             tree="$2"; shift 2 ;;
+    --tip)              tip="$2"; tip_given=1; shift 2 ;;
+    --tree)             tree="$2"; tree_given=1; shift 2 ;;
+    --fork)             fork="$2"; shift 2 ;;
+    --no-derive)        derive=0; shift ;;
     --release)          release="$2"; shift 2 ;;
     --out)              OUT="$2"; shift 2 ;;
     --optional-all-tree) optional_all_tree="$2"; shift 2 ;;
@@ -111,6 +130,56 @@ if [ -f "$OUT" ]; then
   [ -n "$release" ]   || release="$(jq -r '.release // empty' "$OUT")"
   if [ -z "$optional_all_tree" ]; then
     optional_all_tree="$(jq -r '.optional_tree // empty' "$OUT")"
+  fi
+fi
+
+# ---- .tip / .tree: DERIVE them from the series, do not trust a typed value ------
+# The `.tip` rule (AGENTS.md) says the field is the fork branch tip, never a working-chain tip.  It was
+# written down and still broken at r476 and r477, because the correct value exists only AFTER an apply and
+# this script used to write the field BEFORE one.  So derive it here from the same code path the fork branch
+# uses (`scripts/apply-all.sh`, which pins the committer identity and stamps each committer date from its own
+# author date), and refuse a hand-passed value that disagrees.  One apply (~20-30 s) per run; `--no-derive`
+# is for a box with no llama.cpp checkout (CI), and says so loudly.
+same_sha() { case "$1" in "$2"*) return 0 ;; esac; case "$2" in "$1"*) return 0 ;; esac; return 1; }
+if [ "$derive" -eq 1 ] && [ -n "$base" ]; then
+  [ -n "$fork" ] || fork="$REPO_DIR/../llama.cpp"
+  if [ ! -d "$fork/.git" ] && [ ! -f "$fork/.git" ]; then
+    echo "WARNING: no llama.cpp checkout at $fork -- .tip/.tree NOT derived (pass --fork, or --no-derive)." >&2
+  elif ! git -C "$fork" rev-parse --verify "$base^{commit}" >/dev/null 2>&1; then
+    echo "WARNING: base $base is not a commit in $fork -- .tip/.tree NOT derived (fetch it, or --no-derive)." >&2
+  else
+    work="$(mktemp -d "$(cd "$fork/.." && pwd)/.derive-tip.XXXXXX")"
+    dbranch="derive-tip-$$"
+    cleanup_derive() {
+      git -C "$fork" worktree remove --force "$work" >/dev/null 2>&1 || rm -rf "$work"
+      git -C "$fork" branch -D "$dbranch" >/dev/null 2>&1 || true
+    }
+    trap cleanup_derive EXIT
+    git -C "$fork" worktree add -q --detach "$work" "$base" \
+      || { echo "ERROR: cannot add a worktree at $base in $fork" >&2; exit 1; }
+    if ! derive_log="$(cd "$work" && RDNA_BRANCH="$dbranch" bash "$REPO_DIR/scripts/apply-all.sh" . 2>&1)"; then
+      printf '%s\n' "$derive_log" | tail -20 >&2
+      echo "ERROR: the series does not apply at base $base (derivation failed; nothing written)." >&2
+      exit 1
+    fi
+    d_tip="$( git -C "$work" rev-parse --short=9 HEAD )"   # the recorded form every release.json has used
+    d_tree="$(git -C "$work" rev-parse 'HEAD^{tree}')"
+    echo "==> derived from the series (apply-all.sh at $base in $fork):"
+    echo "      tip  $d_tip"
+    echo "      tree $d_tree"
+    if [ "$tip_given" -eq 1 ] && ! same_sha "$tip" "$d_tip"; then
+      echo "ERROR: --tip $tip disagrees with the derived tip $d_tip." >&2
+      echo "       The derived value is what scripts/apply-all.sh produces, i.e. the commit the fork's" >&2
+      echo "       rdna-boosts branch carries.  A working-chain tip in ~/llama.cpp has the SAME TREE and a" >&2
+      echo "       different id, which is the .tip trap this derivation exists to remove (AGENTS.md)." >&2
+      exit 1
+    fi
+    if [ "$tree_given" -eq 1 ] && ! same_sha "$tree" "$d_tree"; then
+      echo "ERROR: --tree $tree disagrees with the tree the series produces ($d_tree)." >&2
+      echo "       base + patches do not reproduce the recorded tree -- fix the set, not the field." >&2
+      exit 1
+    fi
+    tip="$d_tip"; tree="$d_tree"
   fi
 fi
 

@@ -168,8 +168,8 @@ The patches are static against the fork point.  When upstream master moves:
    re-base the failing hunks against current master by hand, in the block that owns them.
 3. **Do not hand-edit the committed patches as the permanent fix.**  When more than one block needs manual
    hunks, re-base the block commits on a clean checkout at the new base, regenerate the whole set
-   (`scripts/make-patches.sh`), refresh `release.json` (`scripts/make-release.sh --base … --tip …
-   --tree …`), and update the current-state headers (`README.md`, `MANIFESTS.md`, `patches/README.md`,
+   (`scripts/make-patches.sh`), refresh `release.json` (`scripts/make-release.sh --base …`; `.tip` and `.tree`
+   are DERIVED from an `apply-all.sh` at the base since r478), and update the current-state headers (`README.md`, `MANIFESTS.md`, `patches/README.md`,
    `ENVIRONMENT.md` where a default moved).
 4. Re-verify: `scripts/validate-set.sh` (strict apply on a fresh tarball, tree equality), a full build,
    the coherence gate, and the release gates in `MANIFESTS.md`.  Record the re-base in `WORKLOG.md` with

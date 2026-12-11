@@ -115,9 +115,13 @@ if [ "$tip_matches" -ne 1 ]; then
 
     NOTE: a mismatch is expected for a release recorded before the deterministic re-cut
     (r150 and earlier: that apply-all stamped the wall-clock committer time).  For a NEW
-    release, record this tip after the push:
+    release, re-run make-release.sh -- it DERIVES .tip/.tree from this very apply (r478),
+    so there is nothing to type:
 
-      ./scripts/make-release.sh --tip $got_tip --tree $got_tree --release <tag>
+      ./scripts/make-release.sh --release <tag>
+
+    (`--tip $got_tip --tree $got_tree` is only for a box with no llama.cpp checkout, where
+    the derivation cannot run.)
 
 EOF
 fi
