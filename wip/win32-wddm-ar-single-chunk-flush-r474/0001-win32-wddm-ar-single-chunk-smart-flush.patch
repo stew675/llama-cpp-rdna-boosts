@@ -1,0 +1,75 @@
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index 3cd9399..ee9dd6d 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -682,6 +682,18 @@ struct ggml_cuda_ar_pipeline {
+     uint32_t spin_hard_ms;            // GGML_CUDA_AR_SPIN_HARD_MS (hard); 0 = unbounded (never poison)
+     uint64_t spin_budget_cycles;      // soft budget in wall_clock64() ticks
+     uint64_t spin_hard_budget_cycles; // hard budget in wall_clock64() ticks
++#ifdef _WIN32
++    // Per-shape warmup tracker for WDDM submission flushing: small shapes (<= 65536 elems)
++    // flush during their first 256 AR calls (covering cold hipMalloc/workspace allocation in
++    // deep multi-layer graphs) and on shape transitions, then run flush-free in steady state.
++    struct win32_shape_warm {
++        int64_t  ne    = 0;
++        uint32_t calls = 0;
++    };
++    win32_shape_warm win32_warm[16] = {};
++    int              win32_warm_n   = 0;
++    int64_t          win32_last_ne  = 0;
++#endif
+ };
+ 
+ // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
+@@ -1799,14 +1811,43 @@ bool ggml_cuda_ar_allreduce_raw(
+                 }
+             }
+ #ifdef _WIN32
+-            // Windows WDDM holds a rank's launches until its command buffer fills or is queried, so a multi-chunk AR can reach one rank's barrier before its peer's launches are submitted.
+-            // Queue every rank here; a single-chunk AR needs nothing.
+-            if (last_chunk && ne > (int64_t) max_chunk_elems && !p->ker_events) {
+-                for (int i = 0; i < n; ++i) {
+-                    ggml_cuda_set_device(p->devices[i]);
+-                    const hipError_t qerr = hipStreamQuery(p->compute[i]);
+-                    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
+-                        CUDA_CHECK(qerr);
++            // Windows WDDM buffers launches in user-mode command queues until a queue fills or is
++            // explicitly queried.  A mid-graph synchronous op on rank 0 (e.g. cold Tensile/hipBLASLt
++            // workspace hipMalloc or an auto-flush on a deep 64-layer graph) can submit rank 0's AR
++            // kernels while rank 1's single-chunk AR launches are still buffered, deadlocking both
++            // ranks until spin_hard_ms.  Flush multi-chunk / prefill shapes (> 65536 elems), shape
++            // transitions, and the first 256 calls of each small shape (covering cold allocation);
++            // steady-state decode and small MTP verify batches remain flush-free.
++            if (last_chunk && !p->ker_events) {
++                bool need_flush = ne > (int64_t) max_chunk_elems || ne > 65536 || ne != p->win32_last_ne;
++                if (ne <= (int64_t) max_chunk_elems && ne <= 65536) {
++                    int idx = -1;
++                    for (int k = 0; k < p->win32_warm_n; ++k) {
++                        if (p->win32_warm[k].ne == ne) {
++                            idx = k;
++                            break;
++                        }
++                    }
++                    if (idx < 0 && p->win32_warm_n < 16) {
++                        idx = p->win32_warm_n++;
++                        p->win32_warm[idx].ne    = ne;
++                        p->win32_warm[idx].calls = 0;
++                    }
++                    if (idx < 0) {
++                        need_flush = true;
++                    } else if (p->win32_warm[idx].calls < 256) {
++                        ++p->win32_warm[idx].calls;
++                        need_flush = true;
++                    }
++                }
++                p->win32_last_ne = ne;
++                if (need_flush) {
++                    for (int i = 0; i < n; ++i) {
++                        ggml_cuda_set_device(p->devices[i]);
++                        const hipError_t qerr = hipStreamQuery(p->compute[i]);
++                        if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++                            CUDA_CHECK(qerr);
++                        }
+                     }
+                 }
+             }
