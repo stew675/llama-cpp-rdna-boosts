@@ -29,8 +29,11 @@ otherwise look its day up in the index.
   `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `8a4601611…982ff` == `.tip`.
 * **Images.** Off-host by the worker watcher on `radiance` (the tag's own `scripts/build-containers.sh --push
   --prune`, ROCm 10.2 line only).  A push's exit status is not proof: `scripts/build-containers.sh --verify-only`
-  is the release's verification (a missing tag, or a moving tag still carrying the previous release, exits 1) and
-  its verdict is recorded below when the worker reports.
+  is the release's verification (a missing tag, or a moving tag still carrying the previous release, exits 1).
+  **Verified**: the watcher logged `v19-8e821c729-r475 pushed` at 21:56:59 and `build-containers.sh --verify-only`
+  reads all **6 tags PRESENT** (moving and pinned) at `sha256:ff26521f22a2`, every moving tag carrying r475, with the
+  collective module covering `gfx1030 … gfx1201` (11 arches) -- the r462/r467 "module covers ONE architecture" class
+  is green on this release.
 * **Evidence.** `scripts/gate-evidence.sh` rows for tree `be75d2448`: `gate-hc-fusions` PASS on gfx1100 and gfx1201
   (the new `pipe`/`pipe_off` pair included), `gate-prefill-logits` PASS (`0.000000` / `100 %`), `validate-set` PASS,
   `check-shlib-symbols` PASS; and `gate-optional-build` PASS on the cumulative optional tree `9ecd5632`.
