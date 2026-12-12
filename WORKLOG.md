@@ -16,6 +16,84 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.009 (r496) -- PR #488 assessed and HELD with a split: the FP8 dense GEMM accepted in principle into block 0006 default-off behind a cost-record gate, the all-reduce wire re-aimed at `fp8ce`
+
+**No delivery change, no release, nothing in `patches/`.**  Contributor PR
+[#488](https://github.com/stew675/llama-cpp-rdna-boosts/pull/488) (`@zhq445078388`, `wip/rdna4-fp8-dense-and-ar-r493/`)
+proposes two opt-in patches cut at r493: **A**, a native RDNA4 FP8 E4M3 WMMA dense GEMM and fused dense
+`gate+up+SwiGLU` for Q4_K/Q6_K/Q8_0 weights (`mmb.cu`, `mmb.cuh`, one fusion hunk in `ggml-cuda-try-fuse.cu`), and
+**B**, a configurable chunk size and block count plus a wave32 FP8 wire on the internal chunked all-reduce kernel
+(`allreduce-hip.cu`).  It was assessed against the r495 tree and the applicability re-checked at the r496 tree
+`1de856c4e`: both patches apply with an 18-line offset in `mmb.cu` and **no fuzz**, and r496 moved **none** of the
+four files they touch.  Two review comments are on the PR (a `CHANGES_REQUESTED` review, then the split plan); this
+entry is the record so the next round starts from the numbers.
+
+**What is right with it.**  The GEMM is real work and the decode, needle and arithmetic claims are honest (decode
+flat, tg128 33.82 -> 33.85).  It stacks with what we ship: `GGML_CUDA_ALLREDUCE=q8ce` plus `GGML_CUDA_MMB_FP8=1`
+reads **2599 t/s** on a 2-device 27B Q4_K_M prefill with `-b 2048 -ub 2048`, against 2450 for the wire alone and
+2379 for the default.  The default arm is byte-identical to the release build (prose prompt, `d765fa744575` on
+both).  Both patches also **compile** for gfx1100 and gfx1151 (both changed TUs, compile-only), so the
+non-RDNA4 builds are not broken.
+
+`llama-bench pp2048 -fa 1 -b 2048 -ub 2048 -r 3`, Qwen3.8-27B, r495 + the arm (`89d300562`):
+
+| arm | default | patch A | delta | the PR's table |
+|---|---|---|---|---|
+| 1 GPU Q4_K_M | 1422.7 | 1532.3 | **+7.7 %** | +37.4 % |
+| 1 GPU Q6_K | 1390.1 | 1732.8 | **+24.7 %** | +21.1 % |
+| 1 GPU Q8_0 | 1478.1 | 2022.4 | **+36.8 %** | +39.5 % |
+| 2 GPU `0,2` Q4_K_M | 2379 | 2488 | +4.6 % | (part of +93.3 %) |
+| 3 GPU `0,1,2` Q4_K_M | 2367 | 2488 | +5.1 % | |
+
+**Why A cannot be default-on: it fails the purity limit, in both weight classes we measured, by a margin.**
+`gate-prefill-logits.sh --ab "GGML_CUDA_MMB_FP8=1"` at ctx 512 / 10 chunks, 1 device: Q8_0 **mean KLD 0.007256 /
+same-top-p 94.47 %** and Q4_K_M **0.005306 / 95.77 %**, against 0.005 / 98.0 %.  The contributor's own numbers agree
+(0.0076 / 95.3 % for Q8_0).  That is the cost of an E4M3 weight and activation path, not a defect, and it is also
+the proof that the arm ran: neither patch adds a census, so KLD movement is the only non-vacuity evidence that exists
+(finding: the census must go under the existing `GGML_CUDA_MMB_LOG=1`).  The **Q4_K_M speed row does not reproduce**
+(+7.7 % against +37.4 %) while the arm demonstrably engaged, and the contributor's Q4_K_M **baseline** (1641.9) sits
+15 % above our vanilla (1422.7) while their Q8_0/Q6_K baselines agree with ours, so that one row needs the full
+environment disclosed before it is believed.
+
+**Why B is not a Linux lever at all, and is weaker than the wire we ship.**  The switch sits on the internal
+chunked kernel.  The Linux/HIP default sends large tensors to the **copy-engine arm** (`all-reduce: no host-resident
+experts -- large tensors use the copy-engine arm`), so the internal kernel serves only decode-sized tensors and a
+1 MiB threshold never fires: 2- and 3-device perplexity is **identical to 4 decimal places** with and without
+`GGML_CUDA_AR_FP8_THRESHOLD`.  Forced onto the chain B was written for (`GGML_CUDA_ALLREDUCE=internal`, which is the
+**Windows** default), the claim does reproduce, and the win is the wire, not the buffer:
+
+| 2 devices `0,2`, Q4_K_M, pp2048 | t/s |
+|---|---|
+| default (copy engine, bf16 wire) | 2379 |
+| `GGML_CUDA_ALLREDUCE=internal` (bf16, 1 MiB, 8 blocks) | 1301 |
+| internal + `GGML_CUDA_AR_FP8_THRESHOLD=1048576` | 2354 (+81 %) |
+| internal + `AR_BUF_MIB=16` + `AR_BLOCKS=16` (bf16 wire) | 1277 (-1.8 %) |
+| internal + `AR_BUF_MIB=16` + `AR_BLOCKS=16` + FP8 wire | 2444 (+88 %) |
+
+At the same gate point (Q8_0, 2 devices, ctx 512, ch10) the wire we already ship is **better on both counts**:
+`GGML_CUDA_ALLREDUCE=q8ce` reads **mean KLD 0.000586 / same-top-p 98.196 %** at 1.0625 B/elem and passes, while B's
+E4M3 wire (no rotation, one scale per 512 values) reads **0.001403 / 97.647 %** at 1.008 B/elem and fails the 98 %
+floor.  The default chain is the reference itself: default vs `GGML_CUDA_ALLREDUCE=ce` reads **0.000000 / 100.000 %**.
+So B duplicates an existing lever on the wrong chain and loses the accuracy argument by 2.4x for 5 % of bytes.
+
+**The decision (the maintainer's ruling, 2026-12-12: split the PR).**  Two PRs.  **A** comes into `patches/` as part
+of block `0006` **default-off**, with the gate that enables it: a **cost-record** gate (default arm bit-identical, the
+enabled arm's KLD recorded) rather than a purity gate, because the arm cannot clear 0.005.  The contributor owns the
+work so only light adapting is left on re-submission: the census under `GGML_CUDA_MMB_LOG`, the kill-switch order
+(`GGML_CUDA_MMB=0` must stop the FP8 path, which it does **not** today because the FP8 test precedes `mmb_enabled()`
+in `ggml_cuda_mmb_supported_mm()`), `scripts/gate-mmb-fp8.sh` (default text identity, the recorded cost point, all
+three weight types, fused-versus-chain equivalence, sub-128-token inertness, 2 and 3 devices, other-architecture
+inertness plus a multi-architecture compile), the `ENVIRONMENT.md`/`DIAGNOSTIC.md` entries (`MMB_FP8_GLU` defaults to
+**1**, not 0), the `patches/README.md` note, the campaign record moving to `archive/work/`, the context device in
+the predicate instead of `ggml_cuda_get_device()` (the empty kernel branch writes nothing on a foreign device), and a
+lifetime rule for `g_mmb_fp8_wscale` (keyed on a raw data pointer today, freed only in the context destructor).  **B**
+returns as its own PR as `GGML_CUDA_ALLREDUCE=fp8ce` on the copy-engine chain **with the Hadamard rotation** and a
+head-to-head against `q8ce`, or is dropped to a Windows-only buffer-tuning note.
+
+**Next action.**  Await the re-submission.  On PR A: apply the arm to the current tip, run `scripts/validate-set.sh`,
+the whole-set build and the release ladder with the switch **off**, and grade the contributor's fault the way the
+table above does.  Full command record: the two comments on PR #488.
+
 ## 261212.008 (r496) -- the release actions: tag, delivery push, CI green, fork re-cut -- issue #485 answered and closed
 
 `v19-8e821c729-r496` tagged on `4d08a8ae` (the promotion commit) and pushed with the tag.  CI is **success on all
