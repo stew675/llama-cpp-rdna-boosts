@@ -4875,3 +4875,36 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    `cache footprint: X MiB reserved = Y MiB in N state(s) + Z MiB spare in M buffer(s), limit L MiB` at `-lv 4`.
    Corollary for the next cache-like pool: a footprint that is not PRINTED is not measured -- the reporter's own
    `smaps` walk was the only instrument, and `cache state:` was `SRV_TRC`.
+
+## r489 (2026-12-11, contributor PR #480 promoted into block `0005`, release r489, `WORKLOG.md` 261211.019) — "same arithmetic, different threading" is a claim a text hash cannot grade, and a graph walk that proves memory is unread is not worth 0.06 %
+
+1. **A GDN prefill conv can keep every bit of the direct kernel's arithmetic while changing the threading, and the
+   instrument that proves it is the census on both sides of the switch, not the text.**  The direct conv folds the q / k
+   l2 norm pair and writes three outputs with one thread per channel and two block barriers per token; the wave form
+   (`gdn_conv_norm_wave_kernel`) does it with one 32-lane wave per 128-channel group and no barrier.  Bit-identity holds
+   because a head's 4 warp sums sit in the same lanes and the second stage is the same tree: the fused form computes
+   `(v0+v2)+(v1+v3)` and the wave form computes `((s0+s4)+(s2+s6))+((s1+s5)+(s3+s7))` with `s[4..7] = 0`, which is the
+   same expression.  Measured: prefill logits mean KLD **0.000000 / 100.000 % top-p** on the canonical 27B Q8_0 point
+   (base recorded from the r488 build), and one greedy hash across `default == kill switch == r488` on 27B Q4_K_XL, 35B-A3B
+   UD-Q4_K_M, Qwen4 Q4_K_XL (the row-view `x`), on 3 GPU `-sm tensor`, and on gfx1100.  Gate 66
+   (`scripts/gate-gdn-conv-norm-wave.sh`) is the mechanism: it requires the census on the default arm (`C=`, `T>16`, and
+   the `x` shape), requires the census SILENT under `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0`, and then requires the two
+   arms' text to be one hash — because two arms that both took the same path read identical text and prove nothing.
+2. **A gate must be allowed to say SKIP, and a "no fold matched here" box is the case.**  On gfx1151 the *prefill* conv +
+   norm fold declines (the SCALE outputs overlap `x`; the allocator hold is `T < 256` only), so the direct kernel runs
+   without the norm and the wave form has no meaning there.  The gate names the `GDN_CONV_DIRECT` line it found, reports
+   SKIP and exits 2 — a PASS on that box would be a claim about a kernel that never launched.  (The same reading applies
+   to the contributor's own "the gate admits RDNA3/3.5": it does, and on RDNA3.5 it is inert.)
+3. **A rule that leaves allocated memory unwritten must earn its 65 lines of graph walking.**  The submission skipped the
+   conv output's q / k channels when a hand-written `use_count`/view walk (`gdn_conv_qk_consumer`, `gdn_conv_v_only_gdn`)
+   proved nothing else read them.  It is correct-looking and conservative (it falls back to writing on any doubt), and it
+   measured at **~6 % of the kernel's own gain** — 74.9 vs ~79.8 ms of an 8 K prefill over five profiles, i.e. under
+   0.1 % of a prefill once the conv's ~1.6 % share is applied.  Dropped: the class it introduces (memory the allocator
+   hands out unwritten; a reader the walk misses is silent garbage, not a wrong number) is not worth 0.06 %, and the
+   decision would also flip between "write" and "skip" as the allocator's layout moves.  The wave form's own 45 % of the
+   conv stands without it.
+4. **The direct kernel's deferred conv-state gather is `T <= 16` by *its matcher's* bound, and every other path must
+   assert that rather than inherit it.**  `gdn_conv_direct` already asserts `m.snap && m.T <= 16` when it finds the
+   state's `GET_ROWS` deferred; the wave path returns before that check, so it asserts the same invariant from the other
+   side.  Without it a future change to `ggml_cuda_gdn_conv_gather_deferrable` would make the wave kernel read a dead
+   gather output silently while the direct kernel aborted loudly.

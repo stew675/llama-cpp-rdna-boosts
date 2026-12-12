@@ -1,4 +1,4 @@
-From 1d682616e94d3aed75b4289321d1344864e2063f Mon Sep 17 00:00:00 2001
+From 79abd75a4ee9b1ee1f90b540bef452b4e4058834 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -6443,7 +6443,7 @@ index cc26a785a..e06484c12 100644
      gdn_conv_store_kernel<<<dim3((unsigned) (m.C / 256), (unsigned) m.S), 256, 0, ctx.stream()>>>(state, state_ids, state_row,
          (const float *) m.x->data, (const float *) m.w->data, (float *) m.y->data, (float *) m.q_out->data, (float *) m.k_out->data,
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index 7f5a92805..e1edbea18 100644
+index cdaad14d4..b662b8829 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
 @@ -2,6 +2,7 @@
@@ -6453,8 +6453,8 @@ index 7f5a92805..e1edbea18 100644
 +#include "convert.cuh"             // ggml_cuda_cast (the gate / beta rows of gdn_conv_gate_beta_kernel, as mmvf.cu)
  #include <cstdlib>
  #include <algorithm>
- 
-@@ -34,10 +35,15 @@ static bool gdn_conv_enabled() {
+ #include <mutex>
+@@ -37,10 +38,15 @@ static bool gdn_conv_enabled() {
  }
  
  // tail-only materialization of the concat: columns [tail_from, T+3) of every channel row
@@ -6470,7 +6470,7 @@ index 7f5a92805..e1edbea18 100644
  struct gdn_conv_snap_args {
      float * dst[ggml_cuda_gdn_conv_match::SNAP_MAX];
      int     col[ggml_cuda_gdn_conv_match::SNAP_MAX];
-@@ -58,70 +64,21 @@ template <bool apply_silu, int TT, bool fuse_norm = false>
+@@ -61,68 +67,16 @@ template <bool apply_silu, int TT, bool fuse_norm = false>
  // `state` is NOT __restrict__: a snapshot destination may be the state row itself (gdn_conv_dst_is_state), and this thread
  // reads its three taps out of `state` before the snapshot writes below may land on them.  The reads are ordered ahead of
  // the writes inside one thread, but __restrict__ licenses the compiler to sink the loads past the stores.
@@ -6545,6 +6545,13 @@ index 7f5a92805..e1edbea18 100644
 +#undef GDN_CONV_BY
 +}
 +
+ // The wave form of the fused conv + q / k l2 norm pair (GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0: off), for prefill: one wave a
+ // 128-channel group (lane l holds channels 32g + l, g < 4, of its group), TT tokens a block, and no block barrier.  The conv
+ // arithmetic is gdn_conv_direct_kernel's (the same taps in the same order, the same silu, the same expression and so the same
+@@ -260,8 +214,11 @@ static void gdn_conv_norm_wave(ggml_backend_cuda_context & ctx, const ggml_cuda_
+     gdn_conv_wave_census(m);
+ }
+ 
 +// byte span of a (possibly strided) tensor
  static void gdn_conv_span(const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
      lo = (uintptr_t) t->data;
@@ -6553,7 +6560,7 @@ index 7f5a92805..e1edbea18 100644
      hi = lo + last + ggml_type_size(t->type);
  }
  
-@@ -206,6 +163,10 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
+@@ -346,6 +303,10 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
      if (tr->op != GGML_OP_TRANSPOSE || !tr->view_src) return false;
      // x is the transposed tensor: a whole [C, T] tensor, or a row view at offset 0 of a wider projection (a merged
      // qkv + z GEMV, whose rows are qkv then z: Qwen4-35B-A3B).  The kernels read x with its row stride.
@@ -6564,7 +6571,7 @@ index 7f5a92805..e1edbea18 100644
      const int64_t C = x->ne[0], T = x->ne[1];
      if (st->ne[0] != 3 || st->ne[1] != C || st->ne[2] != 1 || st->ne[3] != 1 || !ggml_is_contiguous(st)) return false;
      if (tr->ne[0] != T || tr->ne[1] != C || tr->view_offs != 0) return false;
-@@ -222,6 +183,13 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
+@@ -362,6 +323,13 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
      // (build_conv_state_replay) builds the window as CONT(TRANSPOSE(GET_ROWS(history, rep_cols))), a contiguous [3, C] state,
      // and stores its committed columns from the window and x directly, so nothing else reads the CONCAT.
      // GGML_CUDA_GDN_CONV_REPLAY=0: the replay form keeps the unfused chain.
@@ -6578,7 +6585,7 @@ index 7f5a92805..e1edbea18 100644
      int64_t tail_from = T + 3; int conv = -1;
      for (int n = i + 1; n < cgraph->n_nodes && n < i + 64; ++n) {
          const ggml_tensor * t = cgraph->nodes[n];
-@@ -278,6 +246,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
+@@ -418,6 +386,7 @@ static bool gdn_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv
      if (su->op != GGML_OP_UNARY || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU || su->src[0] != cv || su->type != GGML_TYPE_F32 || !ggml_is_contiguous(su)) return false;
      for (int n = conv + 2; n < cgraph->n_nodes; ++n) { const ggml_tensor * t = cgraph->nodes[n];
          for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) if (t->src[s] == cv || t->src[s]->view_src == cv) return false; }
@@ -6586,7 +6593,7 @@ index 7f5a92805..e1edbea18 100644
      m.C = C; m.T = T; m.tail_from = tail_from; m.silu = true;
      m.n_snap = n_snap;
      m.snap = snap_ok && n_snap > 0 && gdn_conv_snap_safe(cgraph, m, live);
-@@ -334,6 +303,8 @@ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_c
+@@ -474,6 +443,8 @@ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_c
      const int ncols = (int) (m.T + 3 - m.tail_from);
      if (ncols <= 0) return;
      const int64_t n = m.C * ncols;
@@ -6595,7 +6602,7 @@ index 7f5a92805..e1edbea18 100644
      CUDA_CHECK(cudaGetLastError());
  }
  
-@@ -363,7 +334,190 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+@@ -519,9 +490,192 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
              state_row = root->src[0]->nb[1] / sizeof(float);
          }
      }
@@ -6606,9 +6613,9 @@ index 7f5a92805..e1edbea18 100644
 +        gdn_conv_direct_kernel<true, TT><<<grid, 256, 0, ctx.stream()>>>(state, (const float *) m.x->data,
 +            (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, gdn_conv_norm_args{}, state_ids, state_row, m.xs);
 +    }
-+    CUDA_CHECK(cudaGetLastError());
-+}
-+
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
 +// GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0: the conv + merged gate / beta one launch off (run time and graph_optimize alike)
 +static bool gdn_conv_gate_beta_on() {
 +    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_GATE_BETA"); return e == nullptr || atoi(e) != 0; }();
@@ -6772,7 +6779,7 @@ index 7f5a92805..e1edbea18 100644
 +    gdn_conv_gate_beta_kernel<TT><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
 +        (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, na, state_ids, state_row, m.xs,
 +        nconv, gb);
-     CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaGetLastError());
 +    {
 +        static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
 +        static bool seen = false;
@@ -6783,10 +6790,12 @@ index 7f5a92805..e1edbea18 100644
 +        }
 +    }
 +    return j + 7;
- }
- 
++}
++
  static bool gdn_conv_noop_op(const ggml_tensor * t) {
-@@ -381,6 +535,8 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
+     return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE ||
+            t->op == GGML_OP_NONE;
+@@ -537,6 +691,8 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
              sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc)) return false;
      const ggml_tensor * v = rn->src[0];
      if (!v || v->op != GGML_OP_VIEW || v->view_src != m.conv_out || v->type != GGML_TYPE_F32) return false;
@@ -6795,7 +6804,7 @@ index 7f5a92805..e1edbea18 100644
      if (sc->ne[0] != 128 || sc->ne[1] != nk || sc->ne[2] != m.T || sc->ne[3] != 1) return false;
      float bias;
      memcpy(&eps,   rn->op_params, sizeof(float));
-@@ -392,8 +548,9 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
+@@ -548,8 +704,9 @@ static bool gdn_conv_norm_one(const ggml_cgraph * cgraph, int j, const ggml_cuda
  
  // The q / k l2 norm pair right after the conv (only no-op nodes between): the direct kernel also writes both normalized
  // outputs.  Returns the index of the second SCALE, -1 when the pattern is not there.  GGML_CUDA_FUSE_GDN_CONV_NORM=0: off.
@@ -6807,7 +6816,7 @@ index 7f5a92805..e1edbea18 100644
      static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_NORM"); return e == nullptr || atoi(e) != 0; }();
      if (!fuse || !m.silu || m.C % 256 != 0) return -1;
      int j = m.conv_idx + 2;
-@@ -416,6 +573,15 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+@@ -572,6 +729,15 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
                      t->src[s]->view_src == cgraph->nodes[j] || t->src[s]->view_src == cgraph->nodes[j2]) return -1;
          }
      }
@@ -6823,7 +6832,7 @@ index 7f5a92805..e1edbea18 100644
      // the SCALE outputs are written while the conv still reads x / state / w straight from their buffers; the allocator
      // can place them over the state or x (both dead after the CONCAT in graph order), so the fold needs disjoint memory
      const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
-@@ -443,10 +609,37 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+@@ -599,10 +765,37 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
      }
      na.dst0 = (float *) cgraph->nodes[j + 1]->data;
      na.dst1 = (float *) cgraph->nodes[j2 + 1]->data;
@@ -6862,7 +6871,7 @@ index 7f5a92805..e1edbea18 100644
  // One token (decode; GGML_CUDA_FUSE_GDN_CONV_DECODE=0: off): the direct conv only where it also takes the q / k l2 norm pair (otherwise the ssm_conv_in epilogue,
  // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
  // take the conv.  Uses data pointers: compute time only.  Every compute-time caller (CONCAT, SSM_CONV, the ssm_conv_in
-@@ -463,6 +656,19 @@ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+@@ -619,6 +812,19 @@ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
      return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
  }
  
@@ -6882,7 +6891,7 @@ index 7f5a92805..e1edbea18 100644
  // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
  // when fused, 0 otherwise.  A/B / bisect kill switch: GGML_CUDA_DISABLE_CONV_FUSION=1.
  int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-@@ -487,6 +693,16 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+@@ -643,6 +849,16 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
      if (node->op == GGML_OP_CONCAT && ggml_cuda_gdn_conv_match_at_concat(cgraph, i, gm)) {
          // the rs_replay form: the SSM_CONV is the very next node, so the CONCAT cannot be skipped on its own (the count
          // returned here is the number of nodes skipped AFTER this one) -- the direct conv runs here, as at the SSM_CONV
@@ -6899,7 +6908,7 @@ index 7f5a92805..e1edbea18 100644
          if (!gm.snap) {
              ggml_cuda_gdn_conv_write_tail(ctx, gm);
          }
-@@ -496,6 +712,9 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+@@ -652,6 +868,9 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
          gdn_conv_norm_args na;
          const int last = gdn_conv_norm_match(cgraph, gm, na, &ctx);
          if (last > 0) {

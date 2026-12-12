@@ -41761,10 +41761,10 @@ index 000000000..d5721bf6f
 +bool ggml_cuda_gdn_store_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
 new file mode 100644
-index 000000000..e1edbea18
+index 000000000..b662b8829
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,899 @@
 +#include "gdn-conv.cuh"
 +#include "unary.cuh"
 +#include "mmvq.cuh"
@@ -41772,6 +41772,9 @@ index 000000000..e1edbea18
 +#include "convert.cuh"             // ggml_cuda_cast (the gate / beta rows of gdn_conv_gate_beta_kernel, as mmvf.cu)
 +#include <cstdlib>
 +#include <algorithm>
++#include <mutex>
++#include <set>
++#include <utility>
 +
 +// The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
 +// order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
@@ -41839,6 +41842,143 @@ index 000000000..e1edbea18
 +#include "gdn-conv-body.inc"
 +#undef GDN_CONV_BX
 +#undef GDN_CONV_BY
++}
++
++// The wave form of the fused conv + q / k l2 norm pair (GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0: off), for prefill: one wave a
++// 128-channel group (lane l holds channels 32g + l, g < 4, of its group), TT tokens a block, and no block barrier.  The conv
++// arithmetic is gdn_conv_direct_kernel's (the same taps in the same order, the same silu, the same expression and so the same
++// contraction), and a q / k group's sums are the same butterflies and second stage as the fused norm above (the head's 4 warp
++// sums, 0 in the other lanes; the run-time divisor; no contraction), so every output is bit-identical.  The outputs are the
++// fused kernel's: the conv output and the two SCALE outputs (dq, dk, each [128, nk, T]), so the GATED_DELTA_NET reads q / k
++// as it always does.  x is read with its row stride xs, as the direct kernel reads it: one [C, T] tensor or a row view of a
++// wider projection (qwen4exp's merged qkv + z).  `state` is not __restrict__, for the reason the direct kernel gives.  One
++// wave holds 32 lanes (WARP_SIZE): taken only on RDNA (wave32), see gdn_conv_norm_wave_ok.
++//
++// The conv output's q / k channels ARE written, as the direct kernel writes them.  Not writing them (nothing but the folded
++// norm pair reads them, which a graph walk can prove) was measured at ~6 % of this kernel's own gain on gfx1201 (74.9 vs
++// ~79.8 ms of an 8 K prefill, five profiles), which does not buy a rule that leaves allocated memory unwritten.
++template <int TT>
++static __global__ void __launch_bounds__(256) gdn_conv_norm_wave_kernel(const float * state, const float * __restrict__ x,
++        const float * __restrict__ w, float * __restrict__ y, float * __restrict__ dq, float * __restrict__ dk, const int C,
++        const int T, const gdn_conv_snap_args snap, const int nk, const int ncols, const float eps, const float scale_out,
++        const int64_t xs) {
++    static_assert(WARP_SIZE == 32, "the wave form maps a 128-channel group onto one 32-lane wave");
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int grp  = blockIdx.x * (256 / WARP_SIZE) + threadIdx.x / WARP_SIZE;
++    if (grp * 128 >= C) return;   // a whole wave
++    const int  t0 = blockIdx.y * TT;
++    const int  cb = grp * 128 + lane;
++    const bool qk = grp < 2 * nk;   // wave-uniform
++    float * const dst = grp < nk ? dq : dk;
++    const int     h   = grp < nk ? grp : grp - nk;
++    float sr[4][3];
++#pragma unroll
++    for (int g = 0; g < 4; ++g) {
++#pragma unroll
++        for (int j = 0; j < 3; ++j) sr[g][j] = t0 < 3 ? state[(cb + 32*g) * 3 + j] : 0.0f;
++    }
++    if (blockIdx.y == 0) {
++        for (int s = 0; s < snap.n; ++s) {
++#pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                const int c = cb + 32*g;
++#pragma unroll
++                for (int j = 0; j < 3; ++j) {
++                    const int jp = snap.col[s] + j;
++                    snap.dst[s][c * 3 + j] = (jp < 3) ? sr[g][jp] : x[(size_t) (jp - 3) * xs + c];
++                }
++            }
++        }
++    }
++    float wr[4][4], xw[4][4];
++#pragma unroll
++    for (int g = 0; g < 4; ++g) {
++        const int c = cb + 32*g;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) wr[g][j] = w[c * 4 + j];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[g][k] = (jp < 3) ? sr[g][jp] : x[(size_t) (jp - 3) * xs + c]; }
++    }
++    const float b = 0.0f;
++    const int tend = min(T, t0 + TT);
++    for (int t = t0; t < tend; ++t) {
++        float yv[4];
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            float sumf = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) sumf += xw[g][j] * wr[g][j];
++            sumf += b;
++            yv[g] = ggml_cuda_op_silu_single(sumf);
++        }
++        if (qk) {
++#pragma clang fp contract(off)
++            float s[8];
++#pragma unroll
++            for (int g = 0; g < 8; ++g) {
++                float tmp = 0.0f;
++                if (g < 4) {
++                    tmp += yv[g] * yv[g];
++                    tmp = warp_reduce_sum(tmp);
++                }
++                s[g] = tmp;
++            }
++            const float sum   = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
++            const float mean  = sum / ncols;
++            const float scale = rsqrtf(mean + eps);
++#pragma unroll
++            for (int g = 0; g < 4; ++g) dst[((size_t) t * nk + h) * 128 + lane + 32*g] = scale_out * (scale * yv[g]);
++        }
++#pragma unroll
++        for (int g = 0; g < 4; ++g) y[(size_t) t * C + cb + 32*g] = yv[g];
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            const int c = cb + 32*g;
++            xw[g][0] = xw[g][1]; xw[g][1] = xw[g][2]; xw[g][2] = xw[g][3];
++            const int jp = t + 4; xw[g][3] = (jp < 3) ? sr[g][jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * xs + c] : 0.0f);
++        }
++    }
++}
++
++// whether ggml_cuda_gdn_conv_direct takes the wave form for a conv with the norm pair folded in: prefill (T > 16), whole
++// 128-channel groups, x read with its row stride, RDNA (wave32).  GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0: off (the direct
++// kernel; the A/B and bisect arm).
++static bool gdn_conv_norm_wave_ok(const ggml_cuda_gdn_conv_match & m) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE"); return e == nullptr || atoi(e) != 0; }();
++    return on && m.T > 16 && m.C % 128 == 0 && m.xs >= m.C &&
++           GGML_CUDA_CC_IS_RDNA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++}
++
++// GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE_CENSUS=1: one INFO line (so `-lv 4`) per shape the wave form takes -- C, T and whether
++// x was read as a row view -- because a decision this shape-dependent needs an oracle; nothing is printed without it.
++static void gdn_conv_wave_census(const ggml_cuda_gdn_conv_match & m) {
++    static const bool census = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE_CENSUS"); return e != nullptr && atoi(e) != 0; }();
++    if (!census) {
++        return;
++    }
++    static std::mutex mu;
++    static std::set<std::pair<std::pair<int64_t, int64_t>, bool>> seen;
++    std::lock_guard<std::mutex> lock(mu);
++    if (seen.insert({ { m.C, m.T }, m.xs != m.C }).second) {
++        GGML_LOG_INFO("GDN_CONV_NORM_WAVE taken C=%lld T=%lld x=%s\n", (long long) m.C, (long long) m.T,
++                      m.xs != m.C ? "row view" : "contiguous");
++    }
++}
++
++static void gdn_conv_norm_wave(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args & na) {
++    constexpr int TT = 64;
++    gdn_conv_snap_args snap{};
++    if (m.snap) {
++        snap.n = m.n_snap;
++        for (int a = 0; a < m.n_snap; ++a) { snap.dst[a] = (float *) m.snap_dst[a]->data; snap.col[a] = m.snap_col[a]; }
++    }
++    const int groups = (int) (m.C / 128);
++    const dim3 grid((unsigned) ((groups + 7) / 8), (unsigned) ((m.T + TT - 1) / TT));
++    gdn_conv_norm_wave_kernel<TT><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
++        (const float *) m.w->data, (float *) m.conv_out->data, na.dst0, na.dst1, (int) m.C, (int) m.T, snap, na.nk, 128, na.eps,
++        na.scale_out, m.xs);
++    CUDA_CHECK(cudaGetLastError());
++    gdn_conv_wave_census(m);
 +}
 +
 +// byte span of a (possibly strided) tensor
@@ -42076,6 +42216,22 @@ index 000000000..e1edbea18
 +}
 +
 +void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * norm) {
++    // the wave form of the fused conv + norm pair (prefill): every caller hands the matcher's args over here, so the form is
++    // taken in this one place, whichever graph shape matched
++    if (norm != nullptr && gdn_conv_norm_wave_ok(m)) {
++        // A deferred conv-state gather (ggml_cuda_gdn_conv_gather_deferrable) leaves m.state holding a dead GET_ROWS output
++        // and the cache row to be read through the gather's row id, at T <= 16 only -- which is what gdn_conv_norm_wave_ok's
++        // T > 16 keeps off this path.  Assert that invariant rather than rely on it: the direct path below asserts the same
++        // one the other way round.
++        const ggml_tensor * root = m.state;
++        while (root->view_src != nullptr) {
++            root = root->view_src;
++        }
++        GGML_ASSERT(std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) == ctx.gdn_deferred_gathers.end() &&
++                    "a deferred conv-state gather must not take the prefill wave form");
++        gdn_conv_norm_wave(ctx, m, *norm);
++        return;
++    }
 +    static bool dbg = getenv("GGML_CUDA_CONV_DEBUG") != nullptr;
 +    if (dbg) { fprintf(stderr, "GDN_CONV_DIRECT C=%lld T=%lld tail_from=%lld silu=%d snap=%d n_snap=%d\n", (long long) m.C, (long long) m.T, (long long) m.tail_from, (int) m.silu, (int) m.snap, m.n_snap); dbg = false; }
 +    constexpr int TT = 128;

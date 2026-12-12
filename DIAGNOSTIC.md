@@ -1964,3 +1964,41 @@ here tops out where the delivery's `Q4_K` MMQ already is.
 width below 1536 (−24 % / −15 % / −9 % / −5 % at 128 / 256 / 512 / 1024) and is even at 1536; `Q6_K` loses at 512
 (−7 %), gains +4.5 % at 1024 and +21 % at 1536.  A shared floor of 1536 is therefore the right conservative choice; a
 per-type 1024 for `Q6_K` would buy ~4.5 % at one width only.
+
+## 55. The GDN prefill conv + q / k l2 norm wave form (`GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE`) — block `0005`, r489
+
+In a **prefill** ubatch the direct GDN conv folds the q / k l2 norm pair (`gdn_conv_norm_match`) and
+`gdn_conv_direct_kernel` writes the conv output plus the two normalized `SCALE` outputs with one thread per channel and
+**two block barriers per token** for the norm.  `gdn_conv_norm_wave_kernel` writes the same three outputs with one
+32-lane wave per 128-channel group and **no block barrier**: the same taps in the same order, the same silu, and the
+same warp butterfly + second stage for a head's sums, so every output is bit-identical (contributor PR #480,
+`@overdoingism`).  It is on by default because it is a measured, free win; everything below exists only to disable it,
+bisect it or census it.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE` | unset (= on) | `=0` keeps every conv on `gdn_conv_direct_kernel`, i.e. the pre-r489 path.  The A/B arm for `scripts/gate-prefill-logits.sh --ab` and for `scripts/gate-gdn-conv-norm-wave.sh` (gate 66). |
+| `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE_CENSUS` | unset | `=1` prints, at `-lv 4`, one INFO line per shape the form takes: `GDN_CONV_NORM_WAVE taken C=<C> T=<T> x=<contiguous\|row view>` (a threaded shape census, keyed on **C and T** — the PR's key dropped T, so its own README's `T=2048` lines never reproduced).  Nothing is printed without it. |
+
+**What it must not reach, and does not.** Every decode and verify ubatch (`T <= 16` — which is also what keeps the
+direct kernel's deferred conv-state gather off the path, and the wave path now **asserts** that invariant rather than
+inheriting it), a conv whose channel count is not a multiple of 128, an `x` whose row stride is narrower than `C`, and
+any non-RDNA target (the kernel maps a 128-channel group onto one 32-lane wave; CUDA/MUSA and CDNA/GCN keep the direct
+path — the kernel compiles everywhere and its `static_assert(WARP_SIZE == 32)` holds in every target).
+
+**Where it is inert.** On **gfx1151** the wave form is never reached: the *prefill* conv + norm fold itself declines
+there (the SCALE outputs overlap `x`; the allocator hold covers `T < 256` only), so `gdn_conv_direct_kernel` runs
+without the norm and there is no wave form to take.  Gate 66 reports that as **SKIP with its reason named, exit 2** —
+never a PASS — because an arm that never ran the kernel under test proves nothing.  gfx1201 and gfx1100 both fire it.
+
+**The numbers it is on for** (gfx1201, ROCm 10.2, `WORKLOG.md` 261211.019).  Kernel (`rocprofv3`, one 8 K prefill on
+27B UD-Q4_K_XL, identical launch counts): the conv **128.7 → 70.7 ms** at 512-token ubatches (−45 %) and 129.1 → 99.1 ms
+at 2048 (−23 %, which is the contributor's −25 %).  End to end (`llama-bench pp8192`, three interlaced rounds): 27B
+Q4_K_XL one card **+0.47 %** (1329.5 → 1335.7 t/s), 35B-A3B UD-Q4_K_M three cards `-sm tensor` **+0.74 %** (5364.9 →
+5404.7).  Decode is untouched by construction and the text is unmoved.
+
+**One thing the submission had and the delivery does not.**  The PR also *skipped* the conv output's q / k channels
+when a graph walk proved nothing but the folded norm pair reads them.  Measured here at **~6 % of this kernel's own
+gain** (74.9 vs ~79.8 ms of an 8 K prefill, five profiles) — under 0.1 % of a prefill end to end — for 65 lines of
+`use_count`/view walking and a rule that leaves allocated memory unwritten.  It was dropped: an unwritten-memory
+invariant is not worth 0.06 %.

@@ -1268,3 +1268,11 @@ From `ne11 >= 1536` a dense `Q4_K` / `Q6_K` prefill GEMM on RDNA4 dequantizes it
 hipBLASLt instead of MMQ (block `0003`, r483).  It is on by default and there is nothing to set: its only switch,
 `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0`, exists to disable it for an A/B or a bisect, and `ROCBLAS_USE_HIPBLASLT=0` (the
 §44 determinism pin) already does the same.  See `DIAGNOSTIC.md` §54.
+
+## 55. (pointer) the GDN prefill conv + norm wave form — a diagnostic, not an end-user variable
+
+In a prefill ubatch the GDN conv writes its output and the folded q / k l2 norm pair with one wave per 128-channel
+group and no block barrier instead of one thread per channel with two barriers per token (block `0005`, r489,
+contributor PR #480).  Every output is bit-identical, it is on by default on RDNA, and there is nothing to set: its only
+switch, `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0`, exists to disable it for an A/B or a bisect, and
+`GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE_CENSUS=1` prints the shapes it takes at `-lv 4`.  See `DIAGNOSTIC.md` §55.

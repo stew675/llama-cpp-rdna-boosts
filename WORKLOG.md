@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.019 (r489) -- contributor PR #480 PROMOTED into block `0005`: the GDN prefill conv + q / k l2 norm pair as one wave per 128-channel group (bit-identical, +0.47 % / +0.74 % prefill), with the submission's q / k channel-skip DROPPED as measured at ~0
+
+**The submission.**  `@overdoingism`'s `wip/gdn-conv-norm-wave-r484/`: in a prefill ubatch the direct GDN conv folds the
+q / k l2 norm pair and writes the conv output plus the two normalized `SCALE` outputs one thread per channel, with two
+block barriers per token for the norm; `gdn_conv_norm_wave_kernel` writes the same three outputs with one 32-lane wave
+per 128-channel group, 64 tokens a block, and **no block barrier**.  Their README claims bit-identity, a 25 % faster
+conv kernel and +0.2..+0.9 % end-to-end prefill, on gfx1201 only, off by default as a `wip/` item.
+
+**Bit-identity: confirmed, and the logit-level claim is stronger than theirs.**  The arithmetic re-derives against
+`gdn-conv-body.inc`: the same taps in the same order, the same silu, the same contraction, and a head's four 32-channel
+chunks hit the same lanes -- the fused second stage `(v0+v2)+(v1+v3)` is the wave form's
+`((s0+s4)+(s2+s6))+((s1+s5)+(s3+s7))` with `s[4..7] = 0`.  Measured: `gate-prefill-logits.sh` at the canonical point
+(27B Q8_0, ctx 512, chunks 40, f16, dev 0) against a base recorded from the **r488** build reads **mean KLD 0.000000 /
+same-top-p 100.000 %**; and one greedy hash across `default == GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0 == r488` on Qwen3.8-27B
+UD-Q4_K_XL (`6a4f4535a2d7`), Qwen3.6-35B-A3B UD-Q4_K_M (`e2dde701fc04`), Qwen4-35B-A3B UD-Q4_K_XL -- the merged-qkv
+**row-view `x`** (`f58836e8bb87`) -- 3 GPU `-sm tensor -mg 0` (`6d3d7b1cc2e0`), and gfx1100 27B UD-Q4_K_M
+(`d765fa744575`).
+
+**Performance: confirmed, and understated.**  `rocprofv3` with identical launch counts on one 8 K prefill (27B
+UD-Q4_K_XL): the conv **128.69 -> 70.71 ms at 512-token ubatches (−45 %)** and 129.09 -> 99.08 ms at 2048 (−23 %, which
+is their number; their absolute figures are a ub-2048 point).  End to end, `llama-bench pp8192`, three interlaced rounds,
+every wave round above every stock round: **+0.47 %** on one card (1329.5 -> 1335.7 t/s) and **+0.74 %** on three
+(5364.9 -> 5404.7, 35B-A3B `-sm tensor`).  Decode is untouched by construction (`T > 16`) and the text says so.
+
+**What the review changed.**  (1) **The q / k raw-channel skip is GONE**: the submission also skipped the conv output's
+q / k channels when a ~65-line `use_count`/view walk proved nothing but the folded norm pair read them.  Rebuilt with the
+skip disabled and profiled both -- **74.9 ms with it, ~79.8 ms without** over five runs -- so it is **~6 % of the
+kernel's own gain, under 0.1 % of a prefill**, for a rule that leaves allocated memory unwritten and a decision that flips
+with the allocator's layout.  (2) the deferred conv-state-gather invariant (`T <= 16`, which the direct path asserts) is
+now asserted on the wave path too, instead of inherited.  (3) the census keys on **`T`** as well as `C` and the `x`
+shape -- the submitted key dropped `T`, so it printed whichever shape came first (`T=42` here) and its own README's
+`T=2048` lines never reproduced.  (4) the default flipped on (`GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0` is the kill switch,
+named after its sibling `GGML_CUDA_FUSE_GDN_CONV_NORM`).
+
+**gfx1151 is INERT, and the gate says so rather than passing.**  On halo the wave form is never reached: the *prefill*
+conv + norm fold itself declines there (the SCALE outputs overlap `x`; the allocator hold covers `T < 256` only), so
+`gdn_conv_direct_kernel` runs without the norm at ub 128/512/2048 and there is no wave form to take.  The submission's
+"the gate admits RDNA3.5" is true and vacuous.  New **gate 66** (`scripts/gate-gdn-conv-norm-wave.sh`) therefore reports
+a box whose prefill fold does not match as **SKIP with the reason and exit 2** -- never a PASS.
+
+**Gates (tree `93cd91ecd`, r489).**  `validate-set.sh` PASS (fresh-tarball strict apply, tree matches; file-set
+reconciliation 0 unexplained / 2 new; credit OK; closure ratchet 11 of 32, unchanged); gate 66 PASS on gfx1201 (1 GPU
+`C=10240 T=512`, 3 GPU `-sm tensor` `C=3840`, 3 GPU `-sm layer` `C=10240`, one hash over 2 repeats each) and gfx1100
+(`C=10240 T=512`), SKIP on gfx1151; `gate-prefill-logits.sh` **0.000000 / 100.000 %** against an r488 base;
+`gate-optional-build.sh` PASS (cumulative optional tree `24eb7fea1`, `all`, 16 libraries resolve); `check-shlib-symbols.sh`
+PASS; `check-gen-docs.sh` PASS (no option moved); `check-gpu-faults.sh` clean inside gate 66.  The optional artifacts were
+re-cut against the new default tree (`0100` -> `babf0c78d`, `0101` -> `c2362cffb`).  Release `v19-8e821c729-r489`, tip
+`1b7916dcb`.  Records: `INVARIANTS.md` r489, `DIAGNOSTIC.md` / `ENVIRONMENT.md` §55, `patches/README.md` block `0005`,
+`CONTRIBUTORS.md` (`@overdoingism`, `register`), `archive/work/gdn-conv-norm-wave-r484/`.
+
 ## 261211.018 (r488 follow-up) -- the optional artifacts were re-cut against the r488 tree, because their exported commits had outlived their parent
 
 **Found while cutting r488.**  `scripts/make-patches.sh --optional` refuses an artifact whose commit's parent is not the

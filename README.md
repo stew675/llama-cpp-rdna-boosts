@@ -38,7 +38,7 @@ kill-switches, A/B arms and diagnostics, which you only reach for when something
 
 It ships as **20 default patches** for a clean llama.cpp checkout at the fork point named in
 [`release.json`](release.json) — **`8e821c729`** at the time of writing (upstream master, the 2026-12-06
-re-base; release `v19-8e821c729-r483`).  `release.json` is authoritative; the number here is a convenience.
+re-base; release `v19-8e821c729-r489`).  `release.json` is authoritative; the number here is a convenience.
 
 > **r400 is the break release.** Two things changed at once and no earlier number describes them: the block set was
 > **restructured into layers** at r383 (a block now names the highest feature it carries and may hand hunks from one

@@ -74,7 +74,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1659 / −9 | 5 | old 01 51 % |
 | `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6004 / −535 | 58 | old 07 88 %, 08 37 % |
 | `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +19920 / −744 | 1151 | old 05 80 %, 03 2 % |
-| `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv, conv-store, the gather deferral, its ssm/epi/prescan arms | +4104 / −19 | 19 | old 03 84 %, 12 6 % |
+| `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv (+ the r489 prefill conv/norm wave form), conv-store, the gather deferral, its ssm/epi/prescan arms | +4260 / −19 | 19 | old 03 84 %, 12 6 % |
 | `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +5171 / −71 | 23 | old 06 78 %, 08 9 % |
 | `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7432 / −400 | 91 | old 08 42 %, 10 12 % |
 | `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14574 / −24 | 28 | old 09 37 %, 12 37 %, 15 63 % |
@@ -1165,21 +1165,21 @@ at GQA 12 and GQA 8 (`n_tps` 128 and 192) plus a GQA=8 Q8_0 VEC control.  `-o FL
 and **25/25** under `GGML_CUDA_QSA3=0`, so the eight packed cases really ran.  `INVARIANTS.md` r462.
 
 ### `0005` — F3 · the GDN family
-*+4124 / −17 · 18 files · absorbed r382 03 (84 %), 12 (6 %)*
+*+4260 / −19 · 19 files · absorbed r382 03 (84 %), 12 (6 %)*
 
 | lines | file | what it is |
 |---:|---|---|
 | 994 | `gated_delta_net_chunked_bf16_gfx11.cu` | the gfx11 (RDNA3_5) bf16 chunked-prefill kernel |
 | 978 | `gated_delta_net_chunked_bf16.cu` | the generic bf16 chunked-prefill kernel |
 | 694 | `gated_delta_net_chunked.cu` | the f32 chunked-prefill kernel and its split-K body |
-| 467 | `ggml/src/ggml-cuda/gdn-conv.cu` | the direct conv kernel (it steps aside for the pre-scan) |
+| 623 | `ggml/src/ggml-cuda/gdn-conv.cu` | the direct conv kernel (it steps aside for the pre-scan) and, since r489, the prefill wave form of the conv + q / k norm pair |
 | 375 | `ggml/src/ggml-cuda/gdn-conv-store.cu` | the conv-state store/rollback and the conv-state gather's deferral check |
 | 425 | `ggml/src/ggml-cuda/gated_delta_net.cu` | the op entry, the per-arch dispatch, the replay engine's args and input-cpy capture, and the replay-capable chunked prefill (r417) |
 | 57 | `gated_delta_net_chunked.cuh` | the chunked kernel's declarations (the thresholds, the optional `state_in` a replay op passes) |
 | 46 | `ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu` | the arms' seam TU (the SSM conv-input fold, the pre-scan) — the rest of that TU is T4/T7 scaffolding |
 
 **Knobs** `GGML_CUDA_GDN_*` (chunked thresholds, the conv/store arms), `GGML_CUDA_FUSE_GDN_*` (the norm-gate,
-state-gather and epi fusors), `GGML_CUDA_CONV_*`, `GDN_DBG_*` (the debug arms).
+state-gather, epi and conv/norm-wave fusors), `GGML_CUDA_CONV_*`, `GDN_DBG_*` (the debug arms).
 
 **Notes** the two chunked-GDN headers carry the **Apache-2.0 attribution** for the libr4d-derived kernels
 (`third_party/radiance/`, `NOTICE`) — never edit them, replace them whole on a new radiance pin.  The prescan
@@ -1193,9 +1193,26 @@ lives in this TU because block `0010` moved `ggml_cuda_try_gdn_cache_fusion` her
 live path (`cparams.rs_replay` is off; the arm is `LLAMA_RS_REPLAY=1`, `DIAGNOSTIC.md` §35).
 
 **Gate** `gate-gdn-epi.sh` (+ `tests/test-fusion-gate-beta-multiseq`), `gate-spec-gdn-split.sh`,
-`gate-prefill-logits.sh`, `gate-glu-inplace.sh`.
+`gate-prefill-logits.sh`, `gate-glu-inplace.sh`, `gate-gdn-conv-norm-wave.sh` (gate 66).
 
-**Credit** none outstanding (the family predates the register).
+**r489 (contributor PR #480, register @overdoingism): the PREFILL conv + q / k l2 norm pair as one wave per
+128-channel group.**  `gdn_conv_direct_kernel` folds the pair and writes the conv output + the two `SCALE` outputs one
+thread per channel with two block barriers per token; `gdn_conv_norm_wave_kernel` writes the same three outputs with
+one 32-lane wave per 128-channel group, `TT = 64` tokens a block, and **no barrier**, and it is taken from
+`ggml_cuda_gdn_conv_direct` for every graph shape the fold matches when `gdn_conv_norm_wave_ok` holds (`T > 16`,
+`C % 128 == 0`, `xs >= C`, RDNA).  Bit-identical by construction (same taps, same silu, same contraction; a head's 4
+warp sums in the same lanes and the same second stage) and proven so: mean KLD **0.000000 / 100.000 % top-p** on the
+canonical 27B Q8_0 point against an r488 base, and one greedy hash across `default == kill switch == r488` on 27B
+Q4_K_XL, 35B-A3B UD-Q4_K_M and Qwen4 Q4_K_XL (the row-view `x`), on 3 GPU `-sm tensor`, and on gfx1100.  `T > 16` also
+keeps the direct kernel's deferred conv-state gather off the path — which the wave path now **asserts** rather than
+inherits.  The conv is **128.7 -> 70.7 ms** of an 8 K prefill (512-token ubatches, −45 %; 129.1 -> 99.1 at 2048,
+−23 %), i.e. **+0.47 %** pp8192 on one card (27B) and **+0.74 %** on three (`-sm tensor`, 35B-A3B).  Inert on gfx1151
+(the prefill fold itself declines there, gate 66 SKIPs and says so).  **The submission's q / k channel-skip was
+dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and buys an unwritten-memory rule
+(`INVARIANTS.md` r489 item 3).  `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0` is the kill switch,
+`GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE_CENSUS=1` (`-lv 4`) the shape census — `DIAGNOSTIC.md` §55.
+
+**Credit** [@overdoingism](https://github.com/overdoingism) — PR #480 (the wave-form prefill kernel), `register`.
 
 ### `0006` — F3 · the MoE family
 *+5171 / −71 · 23 files · absorbed r382 06 (78 %), 08 (9 %)*
