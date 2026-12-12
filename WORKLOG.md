@@ -16,6 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.005 (r495) -- PR #484's review fold-in, item 4: the `MOE_HOST_POOL_RAM_PCT=0` WARN could not fire (blocks `0008`/`0012`) -- and the seven `git am` blank-line-at-EOF warnings are gone
+
+**The report.**  `@zhq445078388` verified r493 on Windows (`tree 8a3d3ea70`, 2x R9700, Adrenalin 26.11.2 / ROCm 10.0)
+with the four-arm ablation the r493 entry asked for, and found one real defect among the review's own fold-ins: with
+`MOE_HOST_POOL_RAM_PCT=0` (and `MOE_HOST_POOL_WIN32_SHM_PCT` left at its default 70) the auto-sized pool went
+**uncapped to 365/512 slots (71.3 %)** and tripped a GPU TDR during pre-warm (`unspecified launch failure` in
+`cuda_h2d_gbps`, `0xC0000409`) **without printing the WARN the r493 review had added for exactly that arm**.  Their
+diagnosis is exact: `pool_clamp_slots_to_ram()` early-returned on `g_pool_ram_pct <= 0` (`moe-expert-cache.cu:3213`),
+which is upstream of both WARNs -- the one in `pool_ram_cap_locked()` that says the ceiling switch takes the Windows
+non-local reservation cap with it, and the explicit-budget one naming `AvailableForReservation`.  A diagnostic guarded
+by the condition it reports on.  Their suggested fix (`#484` comment 7652008558) is to drop `g_pool_ram_pct <= 0` from
+that early return, and their case trace is right: `pool_ram_cap_locked()` returns 0 for `RAM_PCT <= 0`, so every
+return value is unchanged and only the WARNs become reachable.
+
+**The fix, as shipped.**  `0008`: the early return is now only for there being nothing to size
+(`slots <= 0 || host_bytes == 0`), with a comment saying why the ceiling switch must NOT be part of it.  `0012`: the
+`pool_ram_cap_locked() <= 0` comment now names both reasons it can be non-positive.  Both WARNs are reachable from
+every path: no explicit budget (WARN + the ceiling off, exactly as documented), an explicit `-lme N`/`MOE_HOST_POOL_MIB`
+budget with `RAM_PCT=0` (the `AvailableForReservation` WARN, which the early return also hid), and `RAM_PCT > 0`
+(unchanged).  The alternative the reporter offered -- keep the Windows `MOE_HOST_POOL_WIN32_SHM_PCT` cap live when
+`RAM_PCT=0` -- is not taken: `RAM_PCT=0` means "no ceiling" and its WARN already says the platform cap goes with it,
+so the delivered arm is their primary fix, and the log-wording nit they noted (a Windows ceiling tighter than `RAM_PCT`
+still printing "scaled by ... by MOE_HOST_POOL_RAM_PCT") is left for the next Windows arm rather than changed blind
+from Linux.
+
+**The blank-line warnings, cleaned at the rung that introduced each.**  `git am` had been printing seven
+`new blank line at EOF` warnings on every apply of the set (`0000` x3, `0003`, `0004`, `0012`, `0015`) and six of the
+lines survived to the tip -- `src/llama-model.cpp` carried **four** trailing blank lines from rung `0012`,
+`src/llama-context-mask.cpp` and `src/llama-expert-gtt.cpp` one each.  The re-cut rebuilds the ladder so that every
+rung's version of the seven affected files is its previous content with the trailing blank lines removed; where a
+blank was serving as the SEAM between two blocks' content the later block's added block starts with it, so **the tip
+tree moves only by the six deleted lines** (`git diff` of the r494 and r495 tip trees = exactly those three files,
+4 + 1 + 1 lines) and every rung keeps its shape.  Verified per file and per rung (all seven files equal "old rung
+content minus trailing blanks" at all 20 rungs) and by applying the regenerated set: **0 blank-line warnings**.
+
+**Release.**  `v19-8e821c729-r495`, base `8e821c729`, tip `b5a1e088d`, tree `4ad82641053fd6501d25865e4a1606364facaf7c`,
+optional trees `c9c3ecf01` / `d2743256b`, optional-all `1c80dbd98`; both optional artifacts re-cut onto the new tree
+(their own diffs unchanged).  Blocks `0008` and `0012` carry the fix; `Co-authored-by: yikuaier <445078388@qq.com>`
+stays on both from r493.
+
+**Gates run.**  `validate-set.sh` **green**: strict apply from a fresh tarball to tree `4ad826410`, both optional
+artifacts alone and cumulatively, the Windows portability scan, `check-credit.sh` 0 debt, the rung reconciliation
+**0 unexplained / 0 moved / 0 new**, block closure **11** within the ratchet 32, the rung syntax scan at its 76
+baseline, system headers and tree hygiene clean.  The whole-set `all` build at the tip.  **Linux neutrality** (the
+only instrument that can see this change, since its whole behavioural delta is inside `#if defined(_WIN32)`):
+same-seed greedy text on the host-expert pool arm (Qwen3.6-35B-A3B UD-Q4_K_M, `-ncmoe 40 --host-experts pool -c 2048`,
+32 tokens, seed 42, temp 0, `HIP_VISIBLE_DEVICES=0`, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`) reads
+**`4ac3a523160f` in all four runs** -- ceiling on and `RAM_PCT=0`, on the r494 build and on this one -- and the `-lv 4`
+RESOLVED-layout census is the same line in both arms (`18662.0 MiB` derived budget, `256/256` slots, MIRROR), with no
+"host pool RAM ceiling" line under `RAM_PCT=0` exactly as before the change.
+
+`gate-host-pool.sh` **PASS 61/61** (Qwen3.6-35B-A3B Q8_0, `-ncmoe 48`, `MOE_EXPERT_CACHE_MIB=8192`, GPU 0 with the
+`tsplit` pair on `0,2`): every arm one text `4ac3a523160f` except the documented `pinlate` mixture, whose criterion is
+the arm's own KLD point (passed); `tsplit` builds its pool and matches `tsplitnosink`.  Because both optional artifacts
+were re-cut onto the new tree, **gate 47** (`gate-optional-build.sh`) is owed and **PASS**: the cumulative tree
+`1c80dbd98`, the `all` target, 16/16 shared libraries resolving every symbol — and `0101`'s own gate
+(`gate-mixed-kv.sh --build` on that build) **PASS 12/12** (`FLASH_ATTN_EXT` 7750/7750 default, 7734/7734 on both
+kill-switch arms, width purity, three texts, both refusals).  `check-shlib-symbols.sh` 16/16 on the default build; the
+GPU journal is clean across the whole session's arms.  Evidence rows are on the tree (`scripts/gate-evidence.sh`).
+
+**Not verified here, and whose it is.**  The WARN actually firing is a Windows-HIP line: no gate in this repo builds
+it, and the change is platform-neutral code, so the r479 preprocessor-equality instrument does not apply (the token
+stream legitimately moved).  The reporter offered to verify whatever ships, so that arm is theirs, recorded as theirs.
+
+**Records.**  `INVARIANTS.md` r495 (three items); `patches/README.md` the `261212.005` amendment; `ENVIRONMENT.md`
+§1.2.1 (the `RAM_PCT=0` sentence now holds); `optional/*/README.md` (both r495 re-cuts); `WORKLOG.md` this entry.
+
 ## 261212.004 (r494) -- the release actions: tag, delivery push, CI green, fork re-cut -- and the container images left to the worker
 
 `v19-8e821c729-r494` tagged on `0f7db799` (the promotion commit) and pushed to the delivery repo with the tag.  CI is

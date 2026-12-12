@@ -1,4 +1,4 @@
-From 0421ed925dc57c735e1e0a5e7be221ab578738ce Mon Sep 17 00:00:00 2001
+From aee783b3087d8ec6c71e78f3bea5c90a34a266ec Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -39,7 +39,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
  ggml/src/ggml-cuda/mmvq.cu                    |     5 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13258 +++++++++++++++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13265 +++++++++++++++-
  ggml/src/ggml-cuda/moe-expert-cache.h         |   326 +
  ggml/src/ggml-cuda/topk-moe.cu                |    25 +-
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
@@ -49,7 +49,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 14783 insertions(+), 27 deletions(-)
+ 28 files changed, 14790 insertions(+), 27 deletions(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -689,7 +689,7 @@ index f88876f62..dd88746fe 100644
      ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_cuda_set_device(ctx->device);   // issue #294: the scheduler leaves another split's device current
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 94c8debb8..ee483079c 100644
+index 3f36bb2db..12ffb92b5 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -29,7 +29,12 @@ bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_
@@ -2032,10 +2032,10 @@ index ae5412ad9..bdaa38748 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index dfdd6a33f..d07213d8e 100644
+index dfdd6a33f..2b3e162e4 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,52 +1,8805 @@
+@@ -1,52 +1,8812 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -5048,8 +5048,15 @@ index dfdd6a33f..d07213d8e 100644
 +}
 +
 +static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned_total, const table_t & t) {
-+    if (g_pool_ram_pct <= 0 || slots <= 0 || host_bytes == 0) {
-+        return slots;   // ceiling disabled
++    // Do NOT test `g_pool_ram_pct > 0` here (r495).  `MOE_HOST_POOL_RAM_PCT=0` means "no ceiling", and the two
++    // things that must still run for it are the ones that TELL the operator what that costs: `pool_ram_cap_locked()`
++    // (the Windows WDDM non-local reservation cap a pinned pool needs regardless -- crossing it is a TDR, not a
++    // refused allocation) and the explicit-budget check below.  Both are where the WARNs live, and gating the
++    // early return on the very switch those WARNs are about made them unreachable (r493 review, reported r495).
++    // `pool_ram_cap_locked()` returns 0 for `RAM_PCT <= 0`, so the sizing arithmetic below is unchanged: this
++    // return is only for there being nothing to size.
++    if (slots <= 0 || host_bytes == 0) {
++        return slots;
 +    }
 +    // AN EXPLICIT ABSOLUTE BUDGET IS A RESERVATION, NOT A GUESS.  `g_pool_total_bytes` is only ever set from a
 +    // number the operator typed -- `MOE_HOST_POOL_MIB=N`, or the loader's `-lme N` / the budget it resolves for
@@ -10844,7 +10851,7 @@ index dfdd6a33f..d07213d8e 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -58,13 +8811,4512 @@ void moe_cache_set_host_pool(bool on) {
+@@ -58,13 +8818,4512 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.

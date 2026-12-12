@@ -92231,10 +92231,10 @@ index 5605bf7a4..b09ccddca 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..283d429ce
+index 000000000..6a5acee7e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,14845 @@
+@@ -0,0 +1,14853 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -95447,8 +95447,15 @@ index 000000000..283d429ce
 +}
 +
 +static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned_total, const table_t & t) {
-+    if (g_pool_ram_pct <= 0 || slots <= 0 || host_bytes == 0) {
-+        return slots;   // ceiling disabled
++    // Do NOT test `g_pool_ram_pct > 0` here (r495).  `MOE_HOST_POOL_RAM_PCT=0` means "no ceiling", and the two
++    // things that must still run for it are the ones that TELL the operator what that costs: `pool_ram_cap_locked()`
++    // (the Windows WDDM non-local reservation cap a pinned pool needs regardless -- crossing it is a TDR, not a
++    // refused allocation) and the explicit-budget check below.  Both are where the WARNs live, and gating the
++    // early return on the very switch those WARNs are about made them unreachable (r493 review, reported r495).
++    // `pool_ram_cap_locked()` returns 0 for `RAM_PCT <= 0`, so the sizing arithmetic below is unchanged: this
++    // return is only for there being nothing to size.
++    if (slots <= 0 || host_bytes == 0) {
++        return slots;
 +    }
 +    // AN EXPLICIT ABSOLUTE BUDGET IS A RESERVATION, NOT A GUESS.  `g_pool_total_bytes` is only ever set from a
 +    // number the operator typed -- `MOE_HOST_POOL_MIB=N`, or the loader's `-lme N` / the budget it resolves for
@@ -95490,7 +95497,8 @@ index 000000000..283d429ce
 +        return slots;   // an explicit absolute budget: honoured in full
 +    }
 +    if (pool_ram_cap_locked() <= 0) {
-+        return slots;   // no MemAvailable (non-Linux, or unreadable): keep the configured size
++        return slots;   // the ceiling is disabled (`MOE_HOST_POOL_RAM_PCT=0`), or there is no MemAvailable
++                        // (non-Linux, or unreadable): keep the configured size either way
 +    }
 +    // Decide the proportional scale once, from the process-wide plan vs the process-wide ceiling.
 +    if (g_pool_ram_scale < 0.0) {
@@ -139009,10 +139017,10 @@ index f46bb65df..f39f7275e 100644
      void clear();
 diff --git a/src/llama-context-mask.cpp b/src/llama-context-mask.cpp
 new file mode 100644
-index 000000000..aaa6d50cd
+index 000000000..83ef78d3f
 --- /dev/null
 +++ b/src/llama-context-mask.cpp
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,72 @@
 +// `llama_context`'s DERIVED kq mask -- block 05's attention-shape work: which KV caches a batch's mask can be
 +// derived from, and whether the packed fallback is still reachable.
 +//
@@ -139085,7 +139093,6 @@ index 000000000..aaa6d50cd
 +
 +    return model.hparams.use_alibi;
 +}
-+
 diff --git a/src/llama-context-seams.cpp b/src/llama-context-seams.cpp
 new file mode 100644
 index 000000000..28232a4a2
@@ -143946,10 +143953,10 @@ index d1e7e1284..aa04f32c5 100644
      bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
 new file mode 100644
-index 000000000..74a900555
+index 000000000..6e3a5b933
 --- /dev/null
 +++ b/src/llama-expert-gtt.cpp
-@@ -0,0 +1,825 @@
+@@ -0,0 +1,824 @@
 +// The UMA GTT EXPERT STORE -- block 15's placement (`-lme` on an APU sizes a registered GTT region holding
 +// the expert set, with an arena fallback below the budget).
 +//
@@ -144774,7 +144781,6 @@ index 000000000..74a900555
 +    LLAMA_LOG_WARN("%s: %s\n", __func__, host_experts_policy.c_str());
 +    GGML_UNUSED(store_dev);
 +}
-+
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
 new file mode 100644
 index 000000000..4dc34c8bc
@@ -154255,7 +154261,7 @@ index e2db7395b..cfeb430c5 100644
      void unmap_weight(const llama_tensor_weight & w) const;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 83c9f9444..af0feac05 100644
+index 83c9f9444..33ba0cb78 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -23,6 +23,7 @@
@@ -154473,8 +154479,7 @@ index 83c9f9444..af0feac05 100644
 +    for (int ip = 0; ip <= n_layer_place; ++ip) {
 +        dev_place[ip] = get_place_buft_list(ip);
 +    }
- 
--    // assign the repeating layers to the devices according to the splits
++
 +    // assign the input layer.  Default: the upstream host placement.  On a discrete multi-GPU box
 +    // the input embedding then lives in host memory and the scheduler peels a CPU split off every
 +    // graph; the 0029 single-thread heuristic keeps that split from spinning the OpenMP pool, and
@@ -154490,7 +154495,8 @@ index 83c9f9444..af0feac05 100644
 +    } else {
 +        pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 +    }
-+
+ 
+-    // assign the repeating layers to the devices according to the splits
 +    // assign the repeating layers to the devices according to the splits, each cache slot with the
 +    // placement unit whose weights it reads (see `layer_weights()`)
      pimpl->dev_layer.resize(n_layer_all);
@@ -155548,7 +155554,7 @@ index 83c9f9444..af0feac05 100644
  uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
      if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
          return 0;
-@@ -4381,3 +5324,103 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4381,3 +5324,99 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }
@@ -155648,10 +155654,6 @@ index 83c9f9444..af0feac05 100644
 +                n_bad, n_seen, worst.c_str()));
 +    }
 +}
-+
-+
-+
-+
 diff --git a/src/llama-model.h b/src/llama-model.h
 index 99509395e..9048f0f27 100644
 --- a/src/llama-model.h

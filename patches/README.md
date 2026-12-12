@@ -93,6 +93,38 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261212.005 amendment: the `MOE_HOST_POOL_RAM_PCT=0` WARN was unreachable (PR #484's review, r495), blocks `0008`, `0012` — and the 7 `new blank line at EOF` warnings are gone
+
+* **`0008`** -- `pool_clamp_slots_to_ram()` early-returned on `g_pool_ram_pct <= 0`, i.e. on the very switch that the
+  two WARNs below it are about, so `MOE_HOST_POOL_RAM_PCT=0` could never print them: (a) `pool_ram_cap_locked()`'s
+  Windows WDDM WARN ("`RAM_PCT=0` disables this ceiling AND the Windows non-local reservation cap that goes with
+  it"), and (b) the explicit-budget WARN naming the adapter's `AvailableForReservation`.  Both were added by the
+  261212.001 amendment to make the arm honest, and the reporter measured the hole (`MOE_HOST_POOL_RAM_PCT=0` sized the
+  pool uncapped to 365/512 slots and TDR'd in `cuda_h2d_gbps` **without** the WARN).  The early return is now only for
+  there being nothing to size (`slots <= 0 || host_bytes == 0`); `pool_ram_cap_locked()` returns 0 for `RAM_PCT <= 0`,
+  so the sizing arithmetic and the returned slot count are unchanged on every path, and nothing changes on a
+  non-Windows build (the two WARN blocks are `#if defined(_WIN32) && defined(GGML_USE_HIP)`).
+* **`0012`** -- the `pool_ram_cap_locked() <= 0` comment now names **both** reasons it can be non-positive (the
+  ceiling disabled by the switch, or no `MemAvailable`), because the first one is now a live path.
+* **Whitespace: the 7 `new blank line at EOF` warnings are cleaned, at the rung that introduced each.**  `git am`
+  printed one per affected block (`0000` x3, `0003`, `0004`, `0012`, `0015`); six of the lines survived to the tip and
+  three of those were genuinely trailing (`src/llama-model.cpp` had **four** blank lines at EOF, from rung `0012`;
+  `src/llama-context-mask.cpp`, `src/llama-expert-gtt.cpp` one each).  Every rung's version of the seven affected files
+  is now its previous content with trailing blank lines removed, so no `git am` in the ladder emits the warning.  The
+  four that are interior at the tip (`gated_delta_net_chunked_bf16.cu`, `ggml-cuda-try-fuse.cu`, `llama-lazy-reader.h`,
+  `fattn-tile-gqa6-fold.cuh`) keep their seam line: it moves from the earlier block's trailing blank to the top of the
+  later block's added block, so the tip tree changes only by the six deleted lines (verified: `git diff` of the two tip
+  trees is exactly those three files).
+* No gate can see the WARN itself here: its only behavioural delta is inside `#if defined(_WIN32) && defined(GGML_USE_HIP)`,
+  and the change is platform-neutral code, so the r479 preprocessor-equality instrument does not apply.  What is owed and
+  run: `validate-set.sh` (strict apply from a fresh tarball, rung reconciliation, closure, Windows portability scan),
+  the whole-set `all` build, same-seed greedy text on a host-expert pool arm with `RAM_PCT` unset **and** `=0`
+  (`4ac3a523160f` in all four runs, before and after), the `-lv 4` RESOLVED-layout census in both arms (one line:
+  `18662.0 MiB` derived, `256/256` slots), `gate-host-pool.sh` (61/61, every arm `4ac3a523160f`), and — because both
+  optional artifacts were re-cut onto the new tree — gate 47 (cumulative tree `1c80dbd98`, `all` target, 16/16 shlibs)
+  and `0101`'s own `gate-mixed-kv.sh` (12/12 on that build).  The Windows arm (the WARN firing) is the
+  reporter's.  `WORKLOG.md` 261212.005, `INVARIANTS.md` r495.
+
 ### 261212.002 amendment: the routed-expert f16 GEMM takes the default, with its occupancy work and a fused gate+up+SwiGLU (contributor PR #486, @zhq445078388), blocks `0006`, `0012`, `0016`
 
 * **`0006`** -- the f16 routed-expert kernel (`mmq-moe-kq-f16.cu`) gets PR #486's occupancy work and becomes the

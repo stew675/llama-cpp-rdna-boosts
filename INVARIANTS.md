@@ -5120,3 +5120,37 @@ Record: `WORKLOG.md` 261212.001; `archive/work/win32-wddm-moe-cache-defaults-r49
 
 Record: `WORKLOG.md` 261212.003; `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`; `patches/README.md` blocks
 `0006`/`0012`/`0016` (261212.002 amendment); `DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53; `CONTRIBUTORS.md` (PR #486).
+
+## r495 (2026-12-12, PR #484's review fold-in checks, reported by @zhq445078388; release r495) — a WARN that explains what a switch costs cannot sit behind that switch, and a `git am` whitespace warning is a delivery fact to fix rather than noise to ignore
+
+1. **An early return on the switch a diagnostic is ABOUT makes the diagnostic unreachable, and no gate can see it.**
+   r493 added two WARNs to the `MOE_HOST_POOL_RAM_PCT` machinery: one in `pool_ram_cap_locked()` (the ceiling switch
+   also disables the Windows WDDM non-local reservation cap, whose failure mode is a TDR and not a refused allocation)
+   and one for an explicit budget above `AvailableForReservation`.  Both live **downstream** of
+   `pool_clamp_slots_to_ram()`'s `if (g_pool_ram_pct <= 0 || slots <= 0 || host_bytes == 0) return slots;`, so the one
+   value they exist to warn about — `RAM_PCT=0` — returned before reaching either.  The reporter walked straight into
+   it: `MOE_HOST_POOL_RAM_PCT=0` sized the pinned pool uncapped (365/512 slots, 71.3 %) and tripped a GPU TDR in
+   `cuda_h2d_gbps` **with no WARN printed**.  The rule is the general one: a diagnostic's guard is the condition it
+   reports on, never a filter over it — gate the early return on "nothing to do" (here `slots <= 0 || host_bytes == 0`)
+   and let the callee answer 0 for the disabled case, which is what `pool_ram_cap_locked()` already does.  A
+   `WARN`/`INFO` is invisible to every text hash, op matrix and KLD point in this repo, so the only instruments for
+   this class are reading the trace and a `-lv 4` census on the arm the WARN is about.
+2. **A platform-only *behavioural* delta can still be reached from platform-neutral code, so the r479 preprocessor
+   instrument does not apply — the neutrality proof is the Linux arm.**  The edit is two conditions and a comment in
+   shared code; everything it changes is inside `#if defined(_WIN32) && defined(GGML_USE_HIP)`.  `clang -E` equality
+   would therefore fail by design (the token stream DID change), and the honest proof is the opposite one: the Linux
+   build must be unmoved, measured — same-seed greedy text identical on a host-expert pool arm with the ceiling on
+   **and** off (`4ac3a523160f` in four runs, two builds), the `-lv 4` RESOLVED-layout line identical, and no new line
+   emitted with `RAM_PCT=0` (the callee returns 0 before it measures, exactly as the early return did).
+3. **`git am`'s `new blank line at EOF` is a defect to fix at the rung that introduced it, not apply noise.**  Seven
+   warnings were printed by every apply of the r494 set (they predate this re-cut), and six of the lines survived to
+   the tip — `src/llama-model.cpp` carried **four** trailing blank lines from rung `0012`.  The fix is per-rung because
+   the warning is per-rung: each rung's version of an affected file is its previous content with the trailing blank
+   lines removed, and where a blank was doing duty as the SEAM between two blocks' content the later block's added
+   block starts with it instead — so the tip tree moves only by the six deleted lines while every later rung keeps its
+   shape (verified per file and per rung, `git diff` of the two tip trees = those three files).  An
+   intermediate-rung-only warning is still worth fixing, because the apply log is the first thing a consumer sees and a
+   warning nobody has read for a hundred releases is one nobody reads on the day it means something.
+
+Record: `WORKLOG.md` 261212.005; `patches/README.md` blocks `0008`/`0012` (261212.005 amendment);
+`ENVIRONMENT.md` §1.2.1.
