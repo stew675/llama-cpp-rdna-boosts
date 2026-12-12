@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.012 (r497) -- the depth-4 experiment: a fourth staging buffer is worth nothing on either tier (no delivery change)
+
+Post-tag measurement of the depth question the #387 investigation raised (`GGML_SCHED_PIPE_MAX_BUFS` is 4, the env is
+clamped to 0..3, and a host MoE layer is three splits, so depth 3 never has a next-layer fill in flight).  A scratch
+build widened the clamps to 4 (4 lines, not shipped) and the arms were run at pinned depths, steady-state seconds per
+ubatch, Flash-Next 89k `-ub 8192`:
+
+* **One device (slot form, where the pipeline primes):** 39.9 % 2516/2519 (depth 3) against 2509/2518 (depth 4),
+  59.9 % 2548 against 2521, 79.9 % 2532 against 2548, and on the half-rate x4 card 2105 against 2130 -- i.e.
+  **-1.1 % .. +1.2 %**, run noise, for a region that grows 1350 -> 1800 MiB.
+* **Two cards `-sm tensor` (where `pipe_on` is OFF and the Meta form primes nothing):** 39.8 % 3210 against 3203,
+  79.9 % 3533 against 3533 -- **0.0 %**, for a region that grows 810 -> 1080 MiB.
+
+So the depth is not what limits the crossover: the slot form's fill-ahead is already saturated at three splits of
+lead, and the `stage_input` form has no fill-ahead to deepen.  The levers that would move it are `TODO` #388's
+per-split drain + `stage_prefilled` flag, or a layer-granular fill (which needs the layer-sized unit REVIEW #24
+removed) -- and each owes its own re-measurement of the 38/66 us/token crossovers.  Numbers in
+`benchmarks/2026-12-12-stage-select-per-form.md` §7; the scratch branch was deleted and the build restored to the
+release tree `a72fbbff9`.
+
 ## 261212.011 (r497) -- release actions: tag, delivery push, CI green, fork re-cut (tip `4382b1c4c`), images are the worker's backlog
 
 Tag **`v19-8e821c729-r497`** on `e2d7d2f4`, pushed with `main` to `origin`

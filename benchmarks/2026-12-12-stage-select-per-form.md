@@ -118,3 +118,37 @@ default/decline/kill-switch, layer-split depth 3 intact), `gate-host-pool` PASS 
 PASS (mean KLD 0.000000, same-top-p 100.000 %), and the gate's own text oracle reads one hash across its
 default / forced-decline / kill-switch arms -- the transport changes the rate, never the answer (the campaign's
 r371 measurement recorded the same over the 40/80/100 % arms).
+
+## 7. The depth-4 experiment (post-tag, `GGML_SCHED_PIPE_MAX_BUFS` 4 -> 5 in a scratch build only)
+
+`TODO` #387's investigation raised the depth question: `GGML_SCHED_PIPE_MAX_BUFS` is 4 with the env clamped to 0..3,
+and a host MoE layer is three splits, so depth 3 lands flush on a layer boundary and NO fill of the next layer is ever
+in flight.  The minimal change that would cross a layer boundary is depth 4.  Measured in a scratch build (a 4-line
+clamp change: `GGML_SCHED_PIPE_MAX_BUFS` 5, the scheduler's depth clamp 4, the CUDA backend's env and setter clamps
+4): nothing was shipped.
+
+One device (slot form, where the pipeline's priming loop actually runs), Flash-Next 89k, `-ub 8192`,
+`GGML_SCHED_PIPELINE_BUFS` pinned, steady-state seconds per ubatch:
+
+| coverage | depth 3 | depth 4 | delta | region carved |
+|---|---|---|---|---|
+| 39.9 % | 2516 / 2519 (repeat) | 2509 / 2518 (repeat) | **-0.3 % / -0.04 %** | 1350 -> 1800 MiB |
+| 59.9 % | 2548 | 2521 | **-1.1 %** | 1350 -> 1800 MiB |
+| 79.9 % | 2532 | 2548 | **+0.6 %** | 1350 -> 1800 MiB |
+| 59.9 %, x4 card (14.4 GB/s, fill 11.3) | 2105 | 2130 | **+1.2 %** | 1350 -> 1800 MiB |
+
+Two cards, `-sm tensor` (where `pipe_on` is OFF -- the Meta form primes nothing), Flash-Next, `-ub 8192`:
+
+| coverage | depth 3 | depth 4 | delta | region carved | buffers log |
+|---|---|---|---|---|---|
+| 39.8 % | 3210 | 3203 | **-0.2 %** | 810 -> 1080 MiB | `3 -> 3` / `4 -> 4` |
+| 79.9 % | 3533 | 3533 | **0.0 %** | 810 -> 1080 MiB | `3 -> 3` / `4 -> 4` |
+
+**Result: a fourth buffer is worth nothing measurable, on either tier.**  On the slot form the fill-ahead is already
+saturated at depth 3 (three splits of lead is more than the fill needs at these exposures, including on the half-rate
+card where a deeper lead should help most if anywhere); on the tensor split the depth only enlarges the carved region,
+because that form has no fill-ahead loop at all -- the extra slot can never hold a fill issued earlier.  So depth is
+not what limits the crossover: what would move it is giving the `stage_input` form a real fill-ahead (a per-split
+drain plus a `stage_prefilled` flag, `TODO` #388), or a layer-granular fill (one buffer per layer, which needs the
+layer-sized unit REVIEW #24 removed).  Either would raise the crossovers measured in §1-§3 and owes its own
+re-measurement; raising the cap alone does not.
