@@ -1,4 +1,4 @@
-From 9e780bcf1d5c6955ee2495e653855f1caf42662e Mon Sep 17 00:00:00 2001
+From 4bd2cb9e3a5cc40ca32909e7fa29fe69d807ac4b Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -173,6 +173,25 @@ Co-authored-by: yikuaier <445078388@qq.com>
 The QSA derived-visibility census printed its token count with %d against an int64_t (r482): it now reads
 `tokens %lld` with the cast, so a -lv 4 census line that scripts/gate-qsa-multiseq-purity.sh reads cannot
 truncate it.
+
+r497 (TODO #387): the transport selector's crossover is a property of the staging FORM, not one global number.
+
+* The measured ratio rule (#368) decided the transport on bytes alone once a gather sample existed, and on a
+  `-sm tensor` split that ratio is 1.10x-1.35x at EVERY coverage -- the fill and the gather move about the same
+  exposed set -- so the rule could only gather once the arena held the whole host set, which is not where the
+  crossover is.  Measured on this box (2 cards, 89k prompt, `-ub 8192`, steady-state seconds per ubatch):
+  staging wins at 60 % coverage (73.5 us/token exposure, +3.0 %) and the gather wins at 70/80/90 % coverage
+  (55/37/19 us/token, +0.8/+4.5/+8.7 %), so the shipped default staged for a 4-9 % loss above 70 %.
+* The Meta backend's `stage_input` form has no fill-ahead (its drain consumes every pending entry at the next
+  `graph_compute`) and pays one extra device-to-device copy, so its crossover sits higher than the slot form's
+  38 us/token: 62/67/70 us/token on Flash-Next IQ3_XXS (40.9 GiB host set), Qwen4-35B-A3B Q8_0 (28.7 GiB) and
+  Qwen4-35B-A3B UD-Q4_K_XL (19.9 GiB).  Because the exposure is fill BYTES/token over the link rate, it is
+  quant- and residency-independent and a smaller host set crosses at a HIGHER coverage (the Q4_K_XL at ~28 %
+  where the 40.9 GiB set needs ~70 %).  `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` (default 66) tunes it.
+* The rule is now three bands: `ratio <= 1.0` stages (the fill moves no more than the gather reads -- the
+  one-device pool tier, measured 0.13x-0.72x, where staging is +12.6 %/+18.7 % at 56 %/45 % coverage and the
+  exposure test alone would have gathered), `ratio > GGML_SCHED_STAGE_FILL_RATIO` gathers, and in between the
+  form-calibrated exposure decides.  One device and `-sm layer` keep the 38 us/token calibration unchanged.
 ---
  common/common.cpp                             |    4 +
  common/common.h                               |   14 +
@@ -185,7 +204,7 @@ truncate it.
  ggml/src/ggml-alloc.c                         |   11 +-
  ggml/src/ggml-backend-impl.h                  |  184 +
  ggml/src/ggml-backend-meta.cpp                |  767 ++++-
- ggml/src/ggml-backend.cpp                     |  163 +-
+ ggml/src/ggml-backend.cpp                     |  221 +-
  ggml/src/ggml-cpu/arch/x86/quants.c           |    4 +
  ggml/src/ggml-cpu/ggml-cpu.c                  |    1 +
  ggml/src/ggml-cpu/ggml-cpu.cpp                |    3 +
@@ -328,7 +347,7 @@ truncate it.
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 154 files changed, 19676 insertions(+), 1589 deletions(-)
+ 154 files changed, 19729 insertions(+), 1594 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -2882,7 +2901,7 @@ index 212c92d0e..eb1cefd0a 100644
  
  static const ggml_backend_i ggml_backend_meta_i = {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 420da94d7..c5534dcf9 100644
+index 420da94d7..792f05ea8 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -215,12 +215,19 @@ size_t ggml_backend_buft_get_compute_margin_pct(ggml_backend_buffer_type_t buft)
@@ -3172,10 +3191,45 @@ index 420da94d7..c5534dcf9 100644
      const bool below_gate = sched_stage_min_tokens(sched) > 0 &&
                              sched_stage_batch_tokens(split) < sched_stage_min_tokens(sched);
      const bool big_table  = ggml_nbytes(input_cpy) >= SCHED_GATHER_TABLE_MIN_BYTES;
-@@ -3225,6 +3333,16 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+@@ -3212,6 +3320,27 @@ static bool sched_input_gatherable(ggml_backend_sched_t sched, struct ggml_backe
+ // below it.  `GGML_SCHED_STAGE_EXPOSE_US` tunes the threshold; `GGML_SCHED_STAGE_SELECT=0` restores the
+ // gather-every-pool-backed-table rule.
+ //
++// THE STAGING FORM DECIDES THE CROSSOVER (issue #387, TODO #387).  The 38 us/token above is the SLOT form's
++// number: one backend owns the stage buffers, consumes them IN PLACE, and the pipeline fills one split ahead.
++// A backend that stages per DEVICE instead (`stage_input`, the Meta backend under a `-sm tensor` split) has no
++// fill-ahead -- its drain consumes every pending entry at the next `graph_compute`, so a scheduler-level
++// prefetch would serialize -- and it pays one extra device-to-device copy of the same bytes.  Its fill hides
++// less well, so its own crossover sits higher.  Measured at matched exposure on this box, 89k prompt,
++// `-ub 8192`, one arm per coverage point, steady-state seconds per ubatch (`benchmarks/2026-12-12-stage-select-per-form.md`):
++//
++//   form                     shape (host set)                          crossover
++//   slot (1 device)          Flash-Next IQ3_XXS                       ~38 us/token (the r375 calibration)
++//   `stage_input` (2-card)   Flash-Next IQ3_XXS        40.9 GiB        ~62 us/token
++//   `stage_input` (2-card)   Qwen4-35B-A3B Q8_0        28.7 GiB        ~67 us/token
++//   `stage_input` (2-card)   Qwen4-35B-A3B UD-Q4_K_XL  19.9 GiB        ~70 us/token
++//
++// The exposure is fill BYTES per token over the link rate, which is why it is quant- and residency-independent:
++// a smaller host set reaches the same microsecond figure at a HIGHER coverage -- the Q4_K_XL crosses at ~28 %
++// coverage where a 40.9 GiB host set needs ~70 %.  It is not *entirely* shape-free (how much compute a split
++// has to hide the fill behind moves with the VRAM:host split), which is why the three `stage_input` shapes are
++// measured rather than derived, and why both thresholds stay tunable: `GGML_SCHED_STAGE_EXPOSE_US` for the slot
++// form, `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` for the `stage_input` one.
++//
+ // Side effect: a wide graph that reaches the exposure test marks `pipe_wide_cur`, which is what lets the NEXT
+ // wide graph stage (see `pipe_wide_prev`).
+ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+@@ -3225,6 +3354,23 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
          const double v = e != nullptr ? atof(e) : 0.0;
          return v > 0.0 ? v : 38.0;
      }();
++    // The `stage_input` form's own crossover (see the measurement table above).  A mean of the three measured
++    // shapes: 62 / 67 / 70 us/token.
++    static const double thr_us_split = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_STAGE_EXPOSE_US_SPLIT");
++        const double v = e != nullptr ? atof(e) : 0.0;
++        return v > 0.0 ? v : 66.0;
++    }();
 +    if (!on || backend->iface.moe_cache_residency == nullptr) {
 +        return false;   // no selector, or the backend cannot say: keep the gather
 +    }
@@ -3189,7 +3243,7 @@ index 420da94d7..c5534dcf9 100644
      const int64_t tok_g = sched_stage_batch_tokens(split);
      {
          const int64_t gate = sched_stage_min_tokens(sched);
-@@ -3284,6 +3402,12 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+@@ -3284,6 +3430,12 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
      backend->iface.moe_cache_residency(backend, &covered, &host_bytes, &gather_read);
      GGML_UNUSED(gather_read);
      const int64_t tok = tok_g;
@@ -3202,7 +3256,57 @@ index 420da94d7..c5534dcf9 100644
      const double exposed = (double) (host_bytes - covered);
      // THE MEASURED RULE (issue #368).  Once any wide graph has let the gather take an offloaded expert table, this
      // scheduler knows what that gather actually reads per token on THIS box, shape and prompt -- so the transport is
-@@ -3541,10 +3665,17 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3312,7 +3464,24 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+     const double fill_bpt = exposed / (double) tok;
+     const double ratio    = measured ? fill_bpt / (double) sched->tr_gather_bpt : 0.0;
+     const double us_per_tok = bw > 0.0f ? fill_bpt / ((double) bw * 1.0e9) * 1.0e6 : 0.0;
+-    const bool stage = measured ? ratio <= fill_ratio : us_per_tok >= thr_us;
++    // Which FORM serves this backend decides the crossover (see the measurement table at the function head):
++    // the slot form's 38 us/token cannot be right for `stage_input`, which hides its fill less well.
++    const bool owned_form = has_owned && !has_slots;
++    const double thr_form = owned_form ? thr_us_split : thr_us;
++    // The measured RATIO is the byte comparison, the exposure says whether that volume can hide at all, and the
++    // two are used in their own domains (issue #387 -- the ratio alone cannot decide the tier where both the fill
++    // and the gather move about the exposed set, which is every `-sm tensor` arm measured: 1.10x-1.35x):
++    //
++    //   ratio <= 1            the fill moves no more than the gather reads, so it cannot lose on BYTES and it has
++    //                         the copy engine -- stage.  This is the one-device pool tier (measured 0.13x-0.72x,
++    //                         where staging is +12.6 %/+18.7 % at 56 %/45 % coverage and the exposure test alone
++    //                         would have gathered).
++    //   ratio >  fill_ratio   the fill moves more than twice what the gather reads: nothing left for the overlap
++    //                         to repay, and it still pays the carve and the arena refill -- gather (issue #368).
++    //   in between            both transports move comparable volumes, so the ratio has no discriminating power
++    //                         and the form-calibrated exposure decides.
++    const bool stage = measured ? (ratio <= fill_ratio && (ratio <= 1.0 || us_per_tok >= thr_form))
++                                : (us_per_tok >= thr_form);
+     // The decision is INFO, not gated on `GGML_SCHED_STAGE_SELECT_DEBUG` (issue #388: the reporter's first run
+     // could not read it because the line needed the debug variable, and a transport decision nobody can see is
+     // not auditable).  One line per wide graph, capped so a long prefill cannot flood the log.
+@@ -3321,16 +3490,19 @@ static bool sched_stage_exposure_decides(ggml_backend_sched_t sched, struct ggml
+         if (n_logged++ < 64) {
+             if (measured) {
+                 GGML_LOG_INFO("%s: transport: fill %.2f MB/tok (exposed %.1f MiB / %lld tok) against the gather's "
+-                              "MEASURED %.2f MB/tok = %.2fx vs %.1fx -> %s (cache band %lld tok, link %.1f GB/s)\n",
++                              "MEASURED %.2f MB/tok = %.2fx vs %.1fx, exposure %.1f us/tok vs %.1f (%s form) -> %s "
++                              "(cache band %lld tok, link %.1f GB/s)\n",
+                               __func__, fill_bpt / 1e6, exposed / (1024.0 * 1024.0), (long long) tok,
+-                              (double) sched->tr_gather_bpt / 1e6, ratio, fill_ratio,
++                              (double) sched->tr_gather_bpt / 1e6, ratio, fill_ratio, us_per_tok, thr_form,
++                              owned_form ? "stage_input" : "slot",
+                               stage ? "STAGE" : "gather", (long long) sched_moe_cache_band(backend),
+                               (double) bw);
+             } else {
+                 GGML_LOG_INFO("%s: transport: exposed %.1f MiB / %lld tok at %.1f GB/s = %.1f us/tok vs %.1f "
+-                              "(nothing measured yet) -> %s (cache band %lld tok)\n",
++                              "(nothing measured yet, %s form) -> %s (cache band %lld tok)\n",
+                               __func__, exposed / (1024.0 * 1024.0), (long long) tok, (double) bw, us_per_tok,
+-                              thr_us, stage ? "STAGE" : "gather", (long long) sched_moe_cache_band(backend));
++                              thr_form, owned_form ? "stage_input" : "slot",
++                              stage ? "STAGE" : "gather", (long long) sched_moe_cache_band(backend));
+             }
+         }
+     }
+@@ -3541,10 +3713,17 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          // for that buffer's fill, point the input at it, and consume it in place.  No lookup, no drain, and the
          // capture-safety width check below.
          if (sched->pipe_on) {
@@ -3220,7 +3324,7 @@ index 420da94d7..c5534dcf9 100644
          }
          // A backend that stages per DEVICE (the Meta backend, where the upload is spliced across devices) owns
          // its own transport: `stage_input` lands each device's chunk in that device's ring slot and takes over
-@@ -3651,6 +3782,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3651,6 +3830,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          if (host_expert_input && node_n_consumers == 1 && !ids_computed_here) {
  
              const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
@@ -3230,7 +3334,7 @@ index 420da94d7..c5534dcf9 100644
              ggml_tensor * ids_tensor = node->src[2];
              ggml_backend_t ids_backend = split_backend;
  
-@@ -3758,6 +3892,11 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -3758,6 +3940,11 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
  
              // group consecutive experts and copy them together
              auto copy_experts = [&](int32_t first_id, int32_t last_id) {
@@ -3242,7 +3346,7 @@ index 420da94d7..c5534dcf9 100644
                  ggml_backend_tensor_set_async(split_backend,
                      input_cpy,
                      (const uint8_t *)input->data + expert_offset, expert_offset,
-@@ -4089,7 +4228,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4089,7 +4276,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // not all the same size (gate/up and down of a layer land in different splits -- 231 MiB against 450 MiB on
          // the field shape), so filling from the first one would reallocate the buffer mid-graph.  One pass, one
          // size.
@@ -3252,7 +3356,7 @@ index 420da94d7..c5534dcf9 100644
              if (sched_pipe_split_set(sched, &splits[i], &need) > 0) {
                  pipe_host[pipe_n_host++] = i;
                  if (need > graph_max) {
-@@ -4216,12 +4357,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4216,12 +4405,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              for (int h = 0; h < pipe_n_host; h++) {
                  if (pipe_host[h] == split_id) { pipe_k = h; break; }
              }
@@ -3270,7 +3374,7 @@ index 420da94d7..c5534dcf9 100644
              split->stage_ok = sched_pipe_split_set(sched, split, &need) > 0;
          }
  
-@@ -4264,6 +4410,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4264,6 +4458,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          // (`sched_pipe_unrepoint` documents why that is enough); `pipe_cur` is the buffer this split consumes.
          if (!sched->callback_eval) {
              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -3280,7 +3384,7 @@ index 420da94d7..c5534dcf9 100644
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
              }
-@@ -4287,6 +4436,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4287,6 +4484,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                  if (ec != GGML_STATUS_SUCCESS) {
@@ -3290,7 +3394,7 @@ index 420da94d7..c5534dcf9 100644
                      return ec;
                  }
  
-@@ -4299,15 +4451,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4299,15 +4499,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  j0 = j1;
              }

@@ -93,6 +93,35 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261212.010 amendment: the stage-vs-gather crossover belongs to the staging FORM (`TODO` #387, r497), block `0012`
+
+`TODO` #387 named the exposure rule's single global crossover: 38 µs/token is right for a one-device host-expert
+shape and ~10 points late on a two-card `-sm tensor` split.  Two halves of that row closed at r381; the remaining
+half turned out to live in the r375 MEASURED rule rather than in the fallback.  On a `-sm tensor` split the ratio
+`fill bytes / gather bytes` is **1.10x-1.35x at every coverage** (both transports move about the exposed set), so the
+`> 2.0x` band that rule needs is never reached and the shipped default staged all the way to full residency: measured
+on the r496 tree, 2 cards, 89k prompt, `-ub 8192`, steady-state seconds per ubatch, staging wins at 60 % coverage
+(73.5 µs/token exposure, +3.0 %) and the **gather** wins at 70/80/90 % (55/37/19 µs, +0.8/+4.5/+8.7 %) -- a
+**4-9 % prefill loss** above ~70 % coverage.  The crossover is a property of the FORM because the Meta backend's
+`stage_input` has no fill-ahead and pays one extra device-to-device copy, so its fill hides less well: measured
+**62/67/70 µs/token** on Flash-Next IQ3_XXS (40.9 GiB host set), Qwen4-35B-A3B Q8_0 (28.7 GiB) and Qwen4-35B-A3B
+UD-Q4_K_XL (19.9 GiB) against the slot form's unchanged 38.
+
+`sched_stage_exposure_decides()` is now three bands: `fill <= gather read` **stages** (the fill cannot lose on bytes
+and it has the copy engine -- the one-device tier, measured 0.13x-0.72x, where staging is +12.6 %/+18.7 % at
+56 %/45 % coverage and an exposure-only rule would have gathered), `fill > GGML_SCHED_STAGE_FILL_RATIO` **gathers**
+(issue #368's reporter box), and in the degenerate band the **form-calibrated exposure** decides.
+`GGML_SCHED_STAGE_EXPOSE_US` (38) keeps the slot form; **`GGML_SCHED_STAGE_EXPOSE_US_SPLIT` (66, new)** is the
+`stage_input` form's own crossover.  The `-lv 4` decision line now prints both the ratio band and the exposure with
+the form and its threshold, so the choice is auditable without a debug variable.
+
+**Verify** `scripts/gate-stage-keepup.sh` (sections A-E: the probe, the forced decline, the kill switch, the
+non-vacuity of the carve, the layer-split slot events), `scripts/gate-host-pool.sh`, and
+`scripts/gate-prefill-logits.sh` -- a transport change is bit-identical by construction (the default's 100 %-arm text
+hash is unchanged and the gate's arms read one hash), so the KLD point is the attribution instrument and reads
+0.000000 / 100.000 %.  `ENVIRONMENT.md` §2/§31, `DIAGNOSTIC.md` §31, `INVARIANTS.md` r497,
+`benchmarks/2026-12-12-stage-select-per-form.md`.
+
 ### 261212.007 amendment: the per-context cuBLAS residency is bounded (issue #485, r496), block `0001`
 
 The reporter of issue #485 (`@sigmaSd`, a 16 GiB gfx1102 card carrying a 15 GiB model) measured a `hipMalloc` trace

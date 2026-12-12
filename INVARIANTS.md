@@ -5199,3 +5199,51 @@ Record: `WORKLOG.md` 261212.005; `patches/README.md` blocks `0008`/`0012` (26121
 Record: `WORKLOG.md` 261212.007; `patches/README.md` block `0001` (261212.007); `ENVIRONMENT.md` §58;
 `DIAGNOSTIC.md` §58; gate `scripts/gate-cublas-residency.sh` (gate 66); `benchmarks/` has no entry (the numbers are
 the gate's own, repeated above).
+
+## r497 (2026-12-12, `TODO` #387 retired) -- the stage-vs-gather crossover is a property of the staging FORM, and a byte RATIO cannot decide a tier where both transports move the same set
+
+1. **A measured ratio only discriminates when the two volumes differ.**  The r375 rule stages when
+   `fill bytes <= 2.0 x gather's counted read`.  On a `-sm tensor` split that ratio is **1.10x-1.35x at every
+   coverage** -- a staged fill moves `(host - covered)` per ubatch and the device gather, at prefill width, routes
+   through essentially the same set -- so the rule cannot reach its gather band and staged until the arena held the
+   whole host set.  Measured on the r496 tree (2 cards, 89k prompt, `-ub 8192`, steady-state per ubatch): staging wins
+   at 60 % coverage (73.5 µs/token, +3.0 %) and the gather wins at 70/80/90 % (55/37/19 µs, +0.8/+4.5/+8.7 %), i.e. the
+   shipped default paid **4-9 %** in the band where the gather is better.  Rule: a byte comparison needs the two
+   sides to be *different quantities*; when they are the same set measured twice, the tie-break must come from a
+   model with a calibrated crossover, not from the ratio.
+2. **The crossover belongs to the staging mechanism, not to the box, and the figure that transfers across quant
+   sizes is fill BYTES per token over the link rate.**  The Meta backend's `stage_input` form has no fill-ahead (its
+   drain consumes every pending entry at the next `graph_compute`, so a scheduler-level prefetch would serialize) and
+   pays one extra device-to-device copy, so its fill hides less well than the slot form's (which primes `pipe_n_buf`
+   fills before the first split and consumes in place): measured **62/67/70 µs/token** on host sets of 40.9 / 28.7 /
+   19.9 GiB, against the slot form's 38.  Expressed in µs/token the crossing is quant- and residency-independent, so a
+   *smaller* host set crosses at a *higher* coverage -- the Q4_K_XL at ~28 % where the 40.9 GiB set needs ~70 %.
+   Coverage percentages are not transferable; do not calibrate a transport on them (`benchmarks/2026-12-12-stage-select-per-form.md`).
+3. **A band boundary must not be cheaper to satisfy than the thing it replaced.**  The one-device tier measures ratios
+   of 0.13x-0.72x and staging is +12.6 %/+18.7 % there at 56 %/45 % coverage -- where the exposure test alone (34 µs
+   against 38) would gather.  So the measured ratio keeps its own domain (`<= 1.0` stages, `> GGML_SCHED_STAGE_FILL_RATIO`
+   gathers) and the exposure only decides inside the band; replacing the ratio with it outright would regress the
+   delivered one-device arms.
+4. **A mixed pair's link is the SLOWEST child, and that is the right model.**  `ggml_backend_meta_stage_h2d_gbps()`
+   returns the minimum over the children because every staged chunk must land before its split's consumer; measured on
+   a x16 + x4 pair the selector reads 14.4 GB/s (the x4 card) and staging wins **+14.4 %** at 39.8 % coverage, so the
+   form threshold needs no per-device term.  **The r381 fill-rate FLOOR is not covered by that rule**: its verdict is
+   latched per PROCESS (`g_transport_fill_verdict`, first device to ask wins), and in the mixed run the fill check
+   printed for device 0 only, so a pair whose slow card is below the floor still carves.  That is the follow-up, not
+   this change.
+5. **The exposure is "ceiling µs", so it embeds the box's fill:ceiling ratio.**  38/66 divide by the 512 MiB link
+   calibration, while the fill's own rate at one DMA's granularity is lower (~0.64 of the ceiling here, measured
+   18.4/28.6).  A latency-heavy box (a card behind a chipset: ceiling 12.5, fill 7.9) crosses at a proportionally
+   lower metric value; the class's guard is r381's floor (below 10 GB/s fill nothing is carved) and both constants stay
+   tunable.  State the ratio beside the constant whenever a threshold is quoted.
+6. **The pipeline's depth counts SPLITS, and a host MoE layer is three of them.**  `pipe_host[]` holds one entry per
+   stageable split (gate/up/down are separate splits: 206-231 MiB each, down 225-450 MiB on the field shape), each
+   buffer is sized from the graph's largest single set (450 MiB -> region 1350 MiB at depth 3) and filled with ONE
+   split.  Depth 3 therefore lands flush on a layer boundary -- the design's "compute layer L while L+1 and L+2
+   stream in" needs `splits_per_layer + 1` (4 on this shape) or a layer-granular fill, and `GGML_SCHED_PIPE_MAX_BUFS`
+   is 4 with the env clamped to 0..3, so that lead is not expressible today.  A deeper lead hides more of the fill
+   and would move these crossovers UP: re-measure before pairing a depth change with a threshold.
+
+Record: `WORKLOG.md` 261212.010; `patches/README.md` block `0012` (261212.010); `TODO` #387 retired;
+`benchmarks/2026-12-12-stage-select-per-form.md`; gates `gate-stage-keepup.sh`, `gate-host-pool.sh`,
+`gate-prefill-logits.sh` on tree `a72fbbff9`.

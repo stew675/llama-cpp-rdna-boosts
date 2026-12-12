@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.010 (r497) -- `TODO` #387 retired: the stage-vs-gather crossover is a property of the staging FORM, measured on three shapes
+
+**Release r497** (`v19-8e821c729-r497`, tip `4382b1c4c`, tree `a72fbbff9`): one block amendment (`0012`), no re-base,
+no file moved out of a block.  The row asked for a per-tier calibration of `GGML_SCHED_STAGE_EXPOSE_US`; the
+investigation found the remaining defect somewhere else, in the r375 MEASURED rule.
+
+**What was wrong.**  Above the expert-cache band on a `-sm tensor` split, `fill bytes / gather read` measures
+**1.10x-1.35x at every coverage** (the staged fill and the device gather move about the same exposed set), so the
+rule's `> 2.0x` gather band is never reached and the shipped default staged up to full residency.  Measured on the
+r496 tree (2 cards, 89k prompt, `-ub 8192`, steady-state seconds per ubatch, arms `GGML_SCHED_DEVGATHER=0|2`): staging
+wins at 60 % coverage (73.5 µs/token exposure, **+3.0 %**) and the gather wins at 70/80/90 % (55/37/19 µs,
+**+0.8/+4.8/+8.7 %**) -- the default paid 4-9 % in the band where the gather is better.  The crossover differs by FORM
+because the Meta backend's `stage_input` has no fill-ahead and pays one extra device-to-device copy: measured
+**62/67/70 µs/token** on Flash-Next IQ3_XXS (40.9 GiB host set), Qwen4-35B-A3B Q8_0 (28.7 GiB) and Qwen4-35B-A3B
+UD-Q4_K_XL (19.9 GiB), against the slot form's unchanged 38.
+
+**The fix** reads three bands: `fill <= gather read` stages (the one-device tier, 0.13x-0.72x, where staging is
++12.6 %/+18.7 % at 56 %/45 % and an exposure-only rule would have gathered), `fill > GGML_SCHED_STAGE_FILL_RATIO`
+gathers, and in the degenerate band the form-calibrated exposure decides.  `GGML_SCHED_STAGE_EXPOSE_US` (38) keeps the
+slot form; `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` (66, new) is the `stage_input` form's.  The `-lv 4` decision line now
+prints the ratio band and the exposure with the form and its threshold.
+
+**Measured effect of the shipped change** (2-card tensor split, steady-state): 80 % coverage **3376 -> 3552 t/s
+(+5.2 %)**, 90 % **3413 -> 3707 (+8.6 %)**, 70 % 3327 -> 3359 (+1 %), <= 60 % unchanged; Qwen4-35B-A3B Q8_0
++2.4 %/+5.3 % at 60/70 %; one device and `-sm layer` decisions unchanged (the three one-device points keep their
+staged verdict through the ratio band).  A transport change is bit-identical by construction: `gate-stage-keepup`
+reads one text hash across its default / forced-decline / kill-switch arms, and the prefill-logit point reads
+**KLD 0.000000 / 100.000 %**.
+
+**Evidence on tree `a72fbbff9`** (`scripts/gate-evidence.sh`): `gate-stage-keepup` PASS (sections A-E, the layer-split
+slot events intact at depth 3), `gate-host-pool` PASS (61/61), `gate-prefill-logits` PASS.  `scripts/validate-set.sh`
+OK (strict apply, tree equality, the 76-rung syntax ratchet unmoved, both optional artifacts still apply strictly and
+their re-derived trees are recorded).
+
+**Also recorded from the same investigation** (no code change): a mixed x16 + x4 pair selects its transport on the
+MINIMUM link (14.4 GB/s, the x4 card) and staging wins there by **+14.4 %** at 39.8 % coverage, which is the right
+model because every staged chunk must land before its split's consumer.  The r381 fill-rate FLOOR, by contrast, latches
+its verdict per PROCESS and in the mixed run probed device 0 only -- a pair whose slow card is below the floor would
+still carve; that is a follow-up, not this change.  And the pipeline's depth counts SPLITS (a host MoE layer is three
+of them, so depth 3 lands flush on a layer boundary and the "compute layer L while L+1/L+2 stream in" intent needs
+`splits_per_layer + 1` or a layer-granular fill, with `GGML_SCHED_PIPE_MAX_BUFS` = 4 and the env clamped to 0..3):
+reported for the maintainer's follow-up, deliberately not folded into a threshold fix calibrated for the shipped
+structure.
+
+`benchmarks/2026-12-12-stage-select-per-form.md` carries the curves and the memory hygiene (`pswpout +0` per arm);
+`INVARIANTS.md` r497; `ENVIRONMENT.md` §2/§31 and `DIAGNOSTIC.md` §31 for the new variable; `patches/README.md`
+block `0012` (261212.010).
+
 ## 261212.009 (r496) -- PR #488 assessed and HELD with a split: the FP8 dense GEMM accepted in principle into block 0006 default-off behind a cost-record gate, the all-reduce wire re-aimed at `fp8ce`
 
 **No delivery change, no release, nothing in `patches/`.**  Contributor PR
