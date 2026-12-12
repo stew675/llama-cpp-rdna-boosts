@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.004 (r494) -- the release actions: tag, delivery push, CI green, fork re-cut -- and the container images left to the worker
+
+`v19-8e821c729-r494` tagged on `0f7db799` (the promotion commit) and pushed to the delivery repo with the tag.  CI is
+**success on all three runs**: `Validate delivery set` on `main` (1 m 43 s) and on the tag (1 m 41 s), and `Release
+patch set` on the tag (24 s), which publishes `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json` and
+`SHA256SUMS`.
+
+`scripts/fork-refresh.sh --yes --push` re-cut the personal fork's `rdna-boosts` branch at `.base` from `patches/` and
+pushed it: the applied tree `a271f5457` **equals `release.json.tree`**, the applied tip is `2d4f1a90c`, and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `2d4f1a90cc476ebaf3ffeed0add52625cb46f931`
+-- `.tip` exactly.  The same tree was produced independently on three machines (this box, `fingon`, `halo`), which is
+the deterministic-apply contract holding.
+
+**The images are the worker's job and are in flight, not published.**  `radiance` picked the tag up and is building
+`rocm-10.2-v19-8e821c729-r494` (the ROCm 10.2 line is the only published one); the build takes about an hour, so
+`scripts/build-containers.sh --verify-only` is owed once the worker reports -- a push's exit status is not proof, and
+the r463/r467 module incident is why the verification reads inside the image rather than trusting the tag list.  r493's
+images landed at 10:52 UTC (its own `OWED` note is therefore cleared).
+
 ## 261212.003 (r494) -- contributor PR #486 promoted: the routed-expert f16 GEMM becomes the default (+12 % prefill, decode flat), with its occupancy work and a fused gate+up+SwiGLU
 
 **The PR.**  Four modular RDNA4 prefill patches (contributor `@zhq445078388`, submitted against r492 as plain
