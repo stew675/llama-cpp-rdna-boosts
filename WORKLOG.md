@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.002 (r493) -- the release actions: tag, delivery push, fork re-cut, CI green -- and the container images still owed, because the worker is on the previous release
+
+`v19-8e821c729-r493` tagged on `82150883` (the promotion commit) and pushed to the delivery repo with the tag; CI on both
+runs **success** (`Validate delivery set` on `main` and on the tag, `Release patch set` publishing `patches.tar.gz`,
+`rdna-boosts-all.patch`, `release.json` and `SHA256SUMS`).  `scripts/fork-refresh.sh --yes --push` re-cut the personal
+fork's `rdna-boosts` branch at `.base` from `patches/` and pushed it -- applied tree `8a3d3ea70` **equals
+`release.json.tree`**, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts` reads **`be4796182`**, i.e.
+`release.json.tip` exactly.  That is the whole fork contract: tree equality plus the recorded tip.
+
+**The images are OWED, not published.**  The off-host worker (`radiance`) is still building the previous release, so this
+release's tags do not exist yet and `scripts/build-containers.sh --verify-only` was not waited on (the maintainer's
+call, 2026-12-12).  The watcher polls by tag creation date, so r493 is queued behind it; **the obligation stands and is
+recorded here**: after the worker reports, `--verify-only` must read every expected tag resolving **and** grade the
+published `/app/libggml-multi-ar.so` against the image's own arch label (r463/r467 each shipped a one-architecture
+module under tags that resolved).  A push's exit status is not proof, and this entry does not claim the images.
+
 ## 261212.001 (r493) -- contributor PR #484 PROMOTED into blocks `0001`, `0007`, `0008`: the Windows WDDM single-GPU MoE expert cache (slab default, the `~0ULL` aperture sum, and the pinned pool's `AvailableForReservation` cap)
 
 **The submission.**  `@zhq445078388`'s `wip/win32-wddm-moe-cache-defaults-r491/` (the fifth of their WDDM series after
