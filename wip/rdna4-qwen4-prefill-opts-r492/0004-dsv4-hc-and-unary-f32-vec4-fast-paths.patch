@@ -1,0 +1,208 @@
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 298894f..abbb2ba 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -184,6 +184,74 @@ static __global__ void dsv4_hc_pre_f32(
+     }
+ }
+ 
++// Vectorized float4 fast path for contiguous inner dimension (sx0=sw0=sd0=1, n_embd%4==0, 16-byte aligned).
++// Eliminates 64-bit integer div/mod per element and uses 128-bit coalesced loads/stores; mathematically bit-exact.
++template <bool gated>
++static __global__ void dsv4_hc_pre_f32_vec4(
++        const float * __restrict__ x,
++        const float * __restrict__ weights,
++        float * __restrict__ dst,
++        int n_embd4,
++        int hc,
++        int64_t sx1_4,
++        int64_t sx2_4,
++        int64_t sw0,
++        int64_t sw1_4,
++        int64_t sw2_4,
++        int64_t sd1_4,
++        float   scale,
++        uint16_t * __restrict__ dst16,
++        bool    store_f32) {
++    ggml_cuda_pdl_lc();
++    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i4 >= n_embd4) {
++        return;
++    }
++    const int64_t it = blockIdx.y;
++    ggml_cuda_pdl_sync();
++
++    const float4 * x4 = (const float4 *) x + it * sx2_4 + i4;
++    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++    if constexpr (gated) {
++        const float4 * w4 = (const float4 *) weights + it * sw2_4 + i4;
++        for (int ih = 0; ih < hc; ++ih) {
++            const float4 xv = x4[ih * sx1_4];
++            const float4 wr = w4[ih * sw1_4];
++            s0 += xv.x * (1.0f / (1.0f + expf(-wr.x)));
++            s1 += xv.y * (1.0f / (1.0f + expf(-wr.y)));
++            s2 += xv.z * (1.0f / (1.0f + expf(-wr.z)));
++            s3 += xv.w * (1.0f / (1.0f + expf(-wr.w)));
++        }
++    } else {
++        for (int ih = 0; ih < hc; ++ih) {
++            const float4 xv = x4[ih * sx1_4];
++            const float wv = weights[ih * sw0 + it * sw1_4];
++            s0 += xv.x * wv;
++            s1 += xv.y * wv;
++            s2 += xv.z * wv;
++            s3 += xv.w * wv;
++        }
++    }
++    const float v0 = scale * s0;
++    const float v1 = scale * s1;
++    const float v2 = scale * s2;
++    const float v3 = scale * s3;
++    if (store_f32) {
++        float * dp = (float *) ((float4 *) dst + it * sd1_4 + i4);
++        GGML_CUDA_NT_STORE(v0, dp + 0);
++        GGML_CUDA_NT_STORE(v1, dp + 1);
++        GGML_CUDA_NT_STORE(v2, dp + 2);
++        GGML_CUDA_NT_STORE(v3, dp + 3);
++    }
++    if (dst16 != nullptr) {
++        uint16_t * hp = dst16 + (it * sd1_4 + i4) * 4;
++        GGML_CUDA_NT_STORE(dsv4_f2bf(v0), hp + 0);
++        GGML_CUDA_NT_STORE(dsv4_f2bf(v1), hp + 1);
++        GGML_CUDA_NT_STORE(dsv4_f2bf(v2), hp + 2);
++        GGML_CUDA_NT_STORE(dsv4_f2bf(v3), hp + 3);
++    }
++}
++
+ // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+ template <bool has_comb, bool gated>
+ static __global__ void dsv4_hc_post_f32(
+@@ -346,6 +414,31 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             nbd0 == sizeof(float) && nbd1 == (size_t) n_embd*sizeof(float)) {
+         dst16 = (uint16_t *) ctx.bf16_src1_cache_put(dst, ggml_nelements(dst));
+     }
++    const bool vec4_ok = !x16 && !w16 && n_embd > 0 && n_tokens > 0 && nbx0 == sizeof(float) && nbd0 == sizeof(float) &&
++        (n_embd % 4) == 0 && (nbx1 % 16) == 0 && (nbx2 % 16) == 0 && (nbd1 % 16) == 0 &&
++        (!gated || (nbw0 == sizeof(float) && (nbw1 % 16) == 0 && (nbw2 % 16) == 0)) &&
++        (((uintptr_t) xptr | (uintptr_t) dst->data) & 15) == 0 &&
++        (!gated || (((uintptr_t) wptr) & 15) == 0) &&
++        n_tokens <= 65535;
++    if (vec4_ok) {
++        const int n_embd4 = (int) (n_embd / 4);
++        const dim3 vgrid((n_embd4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
++        const ggml_cuda_kernel_launch_params vlp = ggml_cuda_kernel_launch_params(vgrid, block_dims, 0, ctx.stream());
++        if (gated) {
++            ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<true>, vlp,
++                xptr, wptr, (float *) dst->data, n_embd4, (int) hc,
++                (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
++                (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / 16), (int64_t) (nbw2 / 16),
++                (int64_t) (nbd1 / 16), scale, dst16, store_f32);
++        } else {
++            ggml_cuda_kernel_launch(dsv4_hc_pre_f32_vec4<false>, vlp,
++                xptr, wptr, (float *) dst->data, n_embd4, (int) hc,
++                (int64_t) (nbx1 / 16), (int64_t) (nbx2 / 16),
++                (int64_t) (nbw0 / sizeof(float)), (int64_t) (nbw1 / sizeof(float)), 0LL,
++                (int64_t) (nbd1 / 16), scale, dst16, store_f32);
++        }
++        return;
++    }
+     ggml_cuda_kernel_launch(kernel, launch_params,
+             xptr, wptr, (float *) dst->data,
+             n_embd, hc, n_tokens,
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index b1e785a..cb442e8 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -143,8 +143,65 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k, uint16
+     }
+ }
+ 
++template <float (*op)(float)>
++static __global__ void unary_op_kernel_f32_vec4(const float4 * __restrict__ x, float4 * __restrict__ dst, const int k4, uint16_t * __restrict__ dst16, bool store_f32) {
++    ggml_cuda_pdl_lc();
++    const int i = blockDim.x*blockIdx.x + threadIdx.x;
++    if (i >= k4) {
++        return;
++    }
++    ggml_cuda_pdl_sync();
++    const float4 xv = x[i];
++    const float4 rv = make_float4(op(xv.x), op(xv.y), op(xv.z), op(xv.w));
++    if (store_f32) {
++        dst[i] = rv;
++    }
++    if (dst16 != nullptr) {
++        uint16_t * hp = dst16 + i * 4;
++        hp[0] = unary_f2bf(rv.x);
++        hp[1] = unary_f2bf(rv.y);
++        hp[2] = unary_f2bf(rv.z);
++        hp[3] = unary_f2bf(rv.w);
++    }
++}
++
++template <float (*op)(float)>
++static __global__ void unary_op_kernel_strided_2d_f32_vec4(
++        const float * __restrict__ x, float * __restrict__ dst,
++        const int ne00_4, const int64_t sx1_4, const int64_t sd1_4,
++        uint16_t * __restrict__ dst16, bool store_f32) {
++    ggml_cuda_pdl_lc();
++    const int i4 = blockDim.x*blockIdx.x + threadIdx.x;
++    if (i4 >= ne00_4) {
++        return;
++    }
++    const int64_t r = blockIdx.y;
++    ggml_cuda_pdl_sync();
++    const float4 xv = ((const float4 *) x)[r * sx1_4 + i4];
++    const float4 rv = make_float4(op(xv.x), op(xv.y), op(xv.z), op(xv.w));
++    if (store_f32) {
++        ((float4 *) dst)[r * sd1_4 + i4] = rv;
++    }
++    if (dst16 != nullptr) {
++        uint16_t * hp = dst16 + (r * ne00_4 + i4) * 4;
++        hp[0] = unary_f2bf(rv.x);
++        hp[1] = unary_f2bf(rv.y);
++        hp[2] = unary_f2bf(rv.z);
++        hp[3] = unary_f2bf(rv.w);
++    }
++}
++
+ template <float (*op)(float), typename T>
+ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream, uint16_t * dst16 = nullptr, bool store_f32 = true) {
++    if constexpr (std::is_same_v<T, float>) {
++        if (k > 0 && (k & 3) == 0 && ((((uintptr_t) x) | ((uintptr_t) dst)) & 15) == 0) {
++            const int k4 = k >> 2;
++            const int num_blocks = (k4 + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
++            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
++            ggml_cuda_kernel_launch(unary_op_kernel_f32_vec4<op>, launch_params, (const float4 *) x, (float4 *) dst, k4, dst16, store_f32);
++            return;
++        }
++    }
+     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k, dst16, store_f32);
+@@ -256,10 +313,22 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+                 src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                 dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream, dst16_strided, store_f32);
+         } else {
+-            unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
+-                src0->ne[0], src0->ne[1], src0->ne[2],
+-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+-                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream, dst16_strided, store_f32);
++            if (src0->ne[0] > 0 && src0->ne[1] > 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[1] <= 65535 &&
++                    src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++                    (src0->ne[0] & 3) == 0 && (src0->nb[1] & 15) == 0 && (dst->nb[1] & 15) == 0 &&
++                    ((((uintptr_t) src0_d) | ((uintptr_t) dst_d)) & 15) == 0) {
++                const int ne00_4 = (int) (src0->ne[0] >> 2);
++                const dim3 grid((ne00_4 + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE, (unsigned int) src0->ne[1], 1);
++                const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, CUDA_NEG_BLOCK_SIZE, 0, stream);
++                ggml_cuda_kernel_launch(unary_op_kernel_strided_2d_f32_vec4<op>, lp,
++                    (const float *) src0_d, (float *) dst_d, ne00_4,
++                    (int64_t) (src0->nb[1] >> 4), (int64_t) (dst->nb[1] >> 4), dst16_strided, store_f32);
++            } else {
++                unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
++                    src0->ne[0], src0->ne[1], src0->ne[2],
++                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
++                    dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream, dst16_strided, store_f32);
++            }
+         }
+     }
+ }

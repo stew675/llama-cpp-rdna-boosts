@@ -1,0 +1,41 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index e9f41ff..63fd3a2 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -338,6 +338,19 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             ggml_cuda_mmq_select_J(src0_i->type, fallback, cc, smpbo, GGML_PREC_Q8, /*ncols_opt=*/ne11,
+                 /*has_ids=*/false, /*nchannels_y=*/1, /*ncols_dst=*/ne11, /*has_gate=*/false,
+                 J_best_i[i], nthreads_best_i[i]);
++            // On RDNA4 dense Q8_0, J=128 uses I=128; for small-M shapes (e.g. M=512, T=512..1024 -> 16..32 WGs on 64 CUs),
++            // dropping to J=64 (I=64 -> 64..128 WGs) fills all CUs without hurting large-M GEMMs.
++            // (On RDNA4 HIP, multiProcessorCount reports WGPs = CU/2, so nsm * 2 is the CU count.)
++            if (!fallback && GGML_CUDA_CC_IS_RDNA4(cc) && src0_i->type == GGML_TYPE_Q8_0 && J_best_i[i] == 128) {
++                const int ncu = ggml_cuda_info().devices[id].nsm * 2;
++                if (((src0_i->ne[1] + 127) / 128) * ((ne11 + 127) / 128) < ncu) {
++                    const ggml_cuda_mmq_config c64 = ggml_cuda_mmq_get_config(src0_i->type, 64, fallback, cc, GGML_PREC_Q8);
++                    if (c64.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c64, cc) <= smpbo) {
++                        J_best_i[i] = 64;
++                        nthreads_best_i[i] = c64.nthreads;
++                    }
++                }
++            }
+             GGML_ASSERT(J_best_i[i] > 0);
+             const size_t chunk = (size_t) nthreads_best_i[i] * sizeof(int);
+             const size_t pad   = ((size_t) J_best_i[i]*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
+@@ -633,6 +646,16 @@ void ggml_cuda_mul_mat_q(
+         ggml_cuda_mmq_select_J(src0->type, fallback, cc, smpbo, prec_src1, ncols_opt,
+             /*has_ids=*/ids != nullptr, /*nchannels_y=*/ids != nullptr ? ne02 : 1, ncols_dst,
+             /*has_gate=*/(fusion != nullptr && fusion->gate != nullptr), J_best, nthreads_best);
++        if (!ids && !fallback && GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_Q8_0 && prec_src1 == GGML_PREC_Q8 && J_best == 128) {
++            const int ncu = ggml_cuda_info().devices[id].nsm * 2;
++            if (((ne01 + 127) / 128) * ((ne11 + 127) / 128) < ncu) {
++                const ggml_cuda_mmq_config c64 = ggml_cuda_mmq_get_config(src0->type, 64, fallback, cc, prec_src1);
++                if (c64.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c64, cc) <= smpbo) {
++                    J_best = 64;
++                    nthreads_best = c64.nthreads;
++                }
++            }
++        }
+     }
+     GGML_ASSERT(J_best > 0);
+ 
