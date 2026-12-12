@@ -38,7 +38,7 @@ unlike the depth question).  Substance, which the row carries:
 
 Fix sketch (per-device verdict + a sticky process-wide `declined` that wins + a per-device keep memo; then the
 process-wide `ggml_cuda_slab_set_stage_region()` request has to become per device or the minimum) is in `TODO.md` §471.
-`#471` is the next handle after it.
+The next free handle is `#472`.
 
 ## 261212.012 (r497) -- the depth-4 experiment: a fourth staging buffer is worth nothing on either tier (no delivery change)
 
