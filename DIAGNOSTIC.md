@@ -1936,20 +1936,34 @@ own bytes; a hit is only a hit when those bytes match.  `=1` therefore measures 
 *tensor's* state next to a *different* tensor's bytes -- a defect that no text arm can see on a single shape, and that
 the LRU's 8 versions can hide until a run crosses one.
 
-## 53. The routed-expert k-quant GEMMs (`GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`, `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16`) — block `0006`, r480
+## 53. The routed-expert k-quant GEMMs (`GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`, `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16`, `GGML_CUDA_MOE_KQ_F16_GLU`) — blocks `0006`/`0012`/`0014`/`0016`, r480, r494
 
 The routed expert matrices of a k-quant MoE (`MUL_MAT_ID` over Q4_K / Q5_K experts) leave the routed-compact MMQ
-kernel on RDNA4 for a dedicated GEMM (`mmq-moe-kq.cu`, PR #477): the same arithmetic and the same roundings in the
-same order, so it is **bit-identical** to the MMQ dispatch it replaces, and it is on by default.  It is a dispatch
-decision, not a numerics decision, so nothing here is needed to run the delivery — these switches exist to turn it
-off for an A/B or a bisect, to prove it ran, and to check it against the kernel it replaces.
+kernel on RDNA4 for a dedicated GEMM.  **Two kernels live here, and they are different kinds of change**:
+
+* the **int8** kernel (`mmq-moe-kq.cu`, PR #477, r480) is the same arithmetic and the same roundings in the same order,
+  so it is **bit-identical** to the MMQ dispatch it replaces, and it has been on by default since r480.  It is a dispatch
+  decision, not a numerics decision.
+* the **f16** kernel (`mmq-moe-kq-f16.cu`, contributor PR #477's opt-in variant, promoted to default-on at r494 after
+  contributor PR #486's occupancy work — single-buffered `ytile` LDS, the `has_t1` skip, and the fused gate+up+SwiGLU)
+  takes all three types (Q4_K / Q5_K / Q6_K) **before** the q8_1 quantize: the weights dequantized to f16 in registers,
+  f16 WMMA accumulating in f32, no integer per-sub-block scaling.  **It changes values** — in the direction of f32: its
+  product is closer to the reference than MMQ's int8 dot product, and it measured PPL 6.4835 against 6.5028 on
+  Qwen4-35B-A3B UD-Q4_K_XL (wikitext, 40x512; `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`).  It is on by default
+  because it is a measured win (+8.4 % pp2048 at 2 devices, +3.6 % from the same tree with it off) and it does not
+  degrade fidelity, not because its numerics are free.  The `--ab` arm is the reference for the change: see
+  `gate-prefill-logits.sh --ab "GGML_CUDA_MOE_KQ_F16=0"` below.
+
+Everything here exists to turn a default on-behaviour off for an A/B or a bisect, to prove it ran, and to check it
+against the kernel it replaces.
 
 | variable | default | what it does |
 |---|---|---|
 | `GGML_CUDA_DISABLE_MOE_KQ_GEMM` | unset (= on) | `=1` makes every routed-expert Q4_K / Q5_K launch keep `mul_mat_q_routed_compact`, i.e. the pre-r480 path.  The A/B arm for `scripts/gate-prefill-logits.sh --ab`.  Output is identical either way, so this is a **timing** arm: judge it with a prefill benchmark, never with text. |
 | `GGML_CUDA_MOE_KQ_GEMM_CHECK` | unset (= off) | `=1` runs MMQ, then the new kernel into a NaN-filled copy of `dst`, and counts the values that differ bit for bit, per launch.  A log line per call for the first 8 calls, for every call with a difference and for every 200th (`MOE_KQ_GEMM_CHECK: call N, type q4_K, rows R, nkb K: D of T values differ bit for bit`).  Only the columns an expert writes are compared; the slots no expert writes are counted and reported, not compared.  **Slow** — a gate/diagnostic arm only. |
-| `GGML_CUDA_MOE_KQ_CENSUS` | unset (= off) | `=1` logs one `MOE_KQ_CENSUS dev=N int8=… mmq_j=… mmq_q4=… mmq_in_place=… mmq_other=… f16=… f16_declined=…` line per device when the context is freed: the launches the int8 kernel took, and why it left the rest to MMQ (`J != 32`, Q4 activations, an in-place expert source, Q6_K, another arch, more than one sample).  Host-side counts, so a replayed graph adds nothing.  **This is the non-vacuity check for every arm above**: a switch that appears inert is usually a launch this line never counted. |
-| `GGML_CUDA_MOE_KQ_F16` | unset (= off) | `=1` takes the same expert matrices (Q4_K / Q5_K **and Q6_K**) with the f16 variant (`mmq-moe-kq-f16.cu`), before the q8_1 quantize: the weights dequantized to f16 in registers, f16 WMMA accumulating in f32, no integer per-sub-block scaling.  **It changes values** (its product is closer to f32 than MMQ's int8 one), so it changes the text and it is opt-in; the census gains `f16` (calls taken) and `f16_declined`.  No release gate measures it — it is not a default, and a value-changing path is never shipped on. |
+| `GGML_CUDA_MOE_KQ_CENSUS` | unset (= off) | `=1` logs one `MOE_KQ_CENSUS dev=N int8=… mmq_j=… mmq_q4=… mmq_in_place=… mmq_other=… f16=… f16_declined=… f16_glu=…` line per device when the context is freed: the launches the int8 kernel took, and why it left the rest to MMQ (`J != 32`, Q4 activations, an in-place expert source, Q6_K, another arch, more than one sample), the f16 kernel's taken/declined counts, and `f16_glu` — the launches that took the fused `{gate, up, SwiGLU}` triple.  Host-side counts, so a replayed graph adds nothing.  **This is the non-vacuity check for every arm above, and `f16_glu` is the only oracle for the triple fusion**: the fusion is value-neutral, so a text or KLD arm cannot see whether it ran. |
+| `GGML_CUDA_MOE_KQ_F16` | unset (= **on** since r494) | `=0` restores the pre-r494 chain for every routed Q4_K / Q5_K / Q6_K launch: the q8_1 quantize plus routed-compact MMQ, i.e. the int8 kernel.  **This is the A/B and bisect arm, and it is the fallback side of the release gate** (`gate-prefill-logits.sh --ab "GGML_CUDA_MOE_KQ_F16=0"`): the two arms are NOT bit-identical (the f16 product is closer to f32), so the change is judged by the KLD limit on the point that reaches it, not by a text hash.  The census gains `f16` (calls taken) and `f16_declined`. |
+| `GGML_CUDA_MOE_KQ_F16_GLU` | unset (= on) | `=0` turns off the triple fusion `{MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU(SwiGLU)}`: the gate and up GEMMs still run on the f16 kernel, and the GLU node is left in the graph for the ordinary (or `swiglu->down` folded) path.  The fused kernel reads the activation rows into LDS once per K-block, overlaps the two weight fetches against each other's WMMA loops, and applies `silu(gate) * up` in registers at write-back using `ggml_cuda_op_silu_single`'s own formula, so it is **bit-identical** to the unfused chain (measured: one greedy text across `=1`/`=0` on Qwen4-35B-A3B, 2 devices).  Value-neutral, therefore the `f16_glu` census is its gate, not the text. |
 
 **What leaves the launch to MMQ, and why there is no switch for it.**  Q6_K always declines the int8 kernel: that
 variant measured 2.27-2.37x **slower** than MMQ's routed kernel on every launch it took (`rocprofv3

@@ -1261,7 +1261,8 @@ exists only to disable it for an A/B, a bisect or a report.
 ## 53. (pointer) the routed-expert k-quant GEMMs — diagnostics, not end-user variables
 
 The RDNA4 routed-expert GEMMs for Q4_K / Q5_K experts are bit-identical to the MMQ dispatch they replace and are on
-by default.  Their kill switch, the bit-for-bit checker, the census and the opt-in f16 variant are documented in
+by default.  The f16 variant that took over as the default at r494 is not bit-identical: its product is closer to f32 than
+the int8 one, which is why it is on.  Their kill switches, the bit-for-bit checker and the census are documented in
 `DIAGNOSTIC.md` §53.  Nothing in this section is needed to run the delivery.
 
 ## 54. (pointer) the RDNA4 dense K-quant large-batch route — a diagnostic, not an end-user variable

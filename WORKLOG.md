@@ -16,6 +16,70 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.003 (r494) -- contributor PR #486 promoted: the routed-expert f16 GEMM becomes the default (+12 % prefill, decode flat), with its occupancy work and a fused gate+up+SwiGLU
+
+**The PR.**  Four modular RDNA4 prefill patches (contributor `@zhq445078388`, submitted against r492 as plain
+diffs): an F32 `mmb_f32split` tile selection for a small grid (the 256-expert router GEMM launched 8 workgroups on
+64 CUs at T=512), an RDNA4 dense-Q8_0 small-M rule that drops the MMQ J tile to 64 when the 128x128 grid has fewer
+than `2*nsm` workgroups, the f16 routed-expert GEMM's occupancy work (single-buffered `ytile`, 33.9 -> 16.9 KiB LDS;
+a `has_t1` skip that keeps J=32) plus a fused `{MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU(SwiGLU)}` kernel, and `float4`
+fast paths for `dsv4_hc_pre_f32` and the unary op kernels.  **All four are bit-identical** in both configurations —
+one greedy text at `MOE_KQ_F16` unset (`dfb2ddc7488d`) and at `=1` (`77a9714f8e55`, `GLU=1` == `GLU=0`), and
+prefill-logits KLD `-0.000000 / 100.000 %`; the tile/J rules reorder nothing (the `f32split` K accumulation and
+MMQ's K reduction are untouched by a tile width), which is why they are neutral by construction and not by luck.
+
+**The decision that made it a release.**  `GGML_CUDA_MOE_KQ_F16` flips to **on** (`=0` is the kill switch).  It was
+opt-in only because nothing measured it, never because it was worse: the f16 kernel reads each Q4_K / Q5_K / Q6_K
+value as f16 and accumulates in f32 with no integer per-sub-block scaling, so its product is *closer to f32* than
+MMQ's int8 one.  Measured here (Qwen4-35B-A3B UD-Q4_K_XL, wikitext, 40x512): **PPL 6.4835 against 6.5028**, i.e.
+lower, and the delta sits inside that point's +-0.17 standard error, so what is established is "not worse" plus a
+construction argument in the better direction.  The maintainer's decision (2026-12-12) is to ship it on; the gate
+that now owns it is `gate-prefill-logits.sh --ab "GGML_CUDA_MOE_KQ_F16=0"`.
+
+**Numbers** (gfx1201, 2 devices `-sm layer -fa 1`, no `-ub`/`-lzm` tuning; `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`):
+pp512 3268.8 -> 3598.4 (**+10.1 %**), pp2048 3328.1 -> 3732.3 (**+12.1 %**), tg128 77.69 -> 77.83 (flat).
+`llama-batched-bench -npl 1,4,8`: pp2048 +10.0 / +11.2 / +10.8 %, tg flat at every batch.  Of the total, the four
+submitted hunks are worth **+3.6 %** pp2048 on their own (measured with the kill switch on) and the f16 default the
+rest; the triple fusion alone is +0.7 %, so the bulk is the LDS/`has_t1` occupancy work — the PR's own headline
+(+20.7 %) is one row moving `-ub 512 -> 768`, `-lzm off` and `MOE_KQ_F16=1` at once and does not transfer.
+
+**Cross-arch arms** (the `nsm` rule is a WGP count, so the thresholds land differently): r493 -> r494 text is
+byte-identical on **gfx1151** (`49e4925220a7`, 20 WGPs: pp512 +1.5 %, pp2048 +2.6 %, tg flat) and on **gfx1100**
+(`8e439c4467d8`, 48 WGPs: pp512 +8.6 %, pp2048 -0.4 % i.e. noise, tg flat); the census there reads
+`f16=0 f16_declined=156 f16_glu=0`, so the f16 kernel and the fusion — both `GGML_CUDA_CC_IS_RDNA4`-only — are
+correctly INERT on RDNA3/RDNA3_5 and the default flip cannot reach those boxes.
+
+**Where it landed, and why there.**  By the repo's last-toucher rule, not by feature block: `0006` (the
+`mmq-moe-kq-f16` kernel, its census increment and the default flip), `0012` (`mmq.cu`'s J rule and fuse site,
+`unary.cu`, `dsv4-hc.cu`), `0016` (`mmb.cu`'s tile rule, the census print).  Folding into `0006`/`0007`/`0010` was
+tried first and **does not apply**: the fused-GLU call site sits on the r491 `moe_cache_fusion_serve` shape, which
+does not exist at rung `0006`, so the fold would drag later-block infrastructure down the ladder — the exact
+closure violation `scripts/check-block-closure.py` exists for.
+
+**Three corrections made in flight** (review findings, fixed rather than filed): the value-neutral fusion had **no
+oracle**, so the census gains `f16_glu` (slot 7; `MOE_KQ_CENSUS` line); `moe_cache_fusion_serve` is handed the
+**gate node** rather than the GLU node, so the expert-cache layer is still derived from a `MUL_MAT_ID` name; and the
+plain-diff files were re-cut to `git format-patch` form so `git am`-based flows take them.
+
+**Gate ladder, all on tree `a271f5457`** (`gate-evidence.sh` rows): `validate-set.sh` **PASS** (20 default blocks
+applied at `8e821c729`, 2 optional artifacts re-cut, tree derived = tree built); the whole-set `all` build; gate 47
+`gate-optional-build.sh` **PASS**; `check-rung-file-sets.py` **PASS** (0 unexplained losses, 1 new env var);
+`check-credit.sh`; `check-shlib-symbols.sh` **PASS** (16 libraries); `check-gen-docs.sh` **PASS**; `test-backend-ops
+-o MUL_MAT_ID` **1515/1515** and `140/140` with `f16=36 f16_declined=30` (the f16 path is REACHED, so the op oracle
+really grades it), unary f32 ops green; `gate-prefill-logits.sh` **PASS** — 0.000000/100.000 % for the four hunks,
+and for the flip `--ab "GGML_CUDA_MOE_KQ_F16=0" --family-switch --allow-control-pass` reads **0.024373 / 94.941 %**
+against a same-kernel ubatch control of **0.028083 / 93.882 %** (§46: the excess is the point's, not the switch's —
+this wikitext point is at base PPL 8.04, an unconfident one).  Decode side: `--spec-type none` == `draft-mtp`
+(`3eecb420ca5e`, acceptance 0.75862, i.e. the speculator really ran), and `llama-batched-bench -npl 1,4,8` flat.
+**The prefill base was re-recorded at r494** (the canonical 35B point), because a value-changing default makes the
+r493 base the wrong reference; the old -> new divergence is the 0.024373 above.
+
+**Owed, and it is not hidden here.**  The r493-vs-r494 four-axis (`R`/`P`/`C`/`K` with `draft-mtp`) was run and its
+texts DIFFER at every axis — which is what a value-changing default does, and it means a *cross-build* four-axis
+comparison is **not decidable** after this change (acceptance is measured on a diverged stream); the arm that is
+decidable, the within-build purity plus the flat decode rate, passed.  The container images are the worker's
+(CONTAINERS.md), and `-sm tensor` was not part of these arms (all of them are the CLI's own `layer` split).
+
 ## 261212.002 (r493) -- the release actions: tag, delivery push, fork re-cut, CI green -- and the container images still owed, because the worker is on the previous release
 
 `v19-8e821c729-r493` tagged on `82150883` (the promotion commit) and pushed to the delivery repo with the tag; CI on both

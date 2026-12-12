@@ -5077,3 +5077,46 @@ Record: `WORKLOG.md` 261211.022; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §57; `scrip
 
 Record: `WORKLOG.md` 261212.001; `archive/work/win32-wddm-moe-cache-defaults-r493/` (SUBMISSION + RESOLUTION);
 `patches/README.md` blocks `0001`/`0007`/`0008`; `ENVIRONMENT.md` §1.2.1, `DIAGNOSTIC.md` §1.3.
+
+## r494 (2026-12-12, contributor PR #486 promoted; the maintainer's default-on decision) — the f16 routed-expert GEMM is the default because it is *more* accurate, not in spite of it; a tile/J selection change is bit-identical when it reorders nothing, and a value-neutral fusion needs a counter rather than a text arm
+
+1. **"Value-changing" is a question about DIRECTION, and this one answers better.**  `GGML_CUDA_MOE_KQ_F16` was opt-in for
+   one reason: no gate measured it, and the rule is that an ungated path is not shipped on.  The direction was never
+   measured, and it is the direction that decides: the f16 kernel dequantizes each Q4_K / Q5_K / Q6_K value into f16 and
+   accumulates in f32, with no integer per-sub-block scaling, so its product is closer to the f32 reference than MMQ's
+   int8 dot product.  Measured on Qwen4-35B-A3B UD-Q4_K_XL (wikitext, 40 x 512, gfx1201, 2 devices): **PPL 6.4835**
+   (`MOE_KQ_F16` on) against **6.5028** (off).  The delta (0.019) sits inside that point's ±0.17 standard error, so the
+   honest statement is *"not worse, and closer to f32 by construction"* — but it rules out the hypothesis that the
+   speedup is bought with fidelity, which is the only thing that would have blocked the flip.  The gate that now owns it
+   is `gate-prefill-logits.sh --ab "GGML_CUDA_MOE_KQ_F16=0"` on a point that reaches the routed GEMM: two configurable
+   arms of the same tree, judged by KLD, never by a text hash.
+2. **A tile-size or J-width change is bit-identical only when it reorders nothing, and here that is checkable by
+   reading.**  `mmb_f32split_kernel` accumulates over K in a fixed order (`k0` ascending in steps of 32, then `kk` 0/16)
+   and its template parameters only choose which output rows/columns each block covers, so `<64,32,16,16>`,
+   `<64,64,16,32>` and `<128,128,32,64>` are three grids over one arithmetic.  MMQ's `J` is a column tile; the K
+   reduction lives inside the kernel.  So the two heuristics are value-neutral **by construction**, and the measurement
+   confirms rather than establishes it: 0.000000 KLD / 100.000 % top-p on the 35B point, and one greedy text at every
+   arm.  This is the distinction to keep: `GREEDY-PURITY.md` §121's routing change was value-changing because it handed
+   the GEMM to a different library, not because it changed a tile number.
+3. **A fused kernel that is value-neutral has no oracle in the text, so it must count itself.**  The triple fusion
+   `{MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU}` reproduces the unfused chain byte for byte (it uses
+   `ggml_cuda_op_silu_single`'s own `x / (1.0f + expf(-x))` and multiplies in the same order, and a division cannot be
+   contracted into a fma), which means an arm that silently declined it reads *identical* output.  The submission had no
+   census for it; the re-cut adds `f16_glu` to the `MOE_KQ_CENSUS` line, and that counter is the only evidence a gate
+   can quote.  A default-on kernel with no non-vacuity oracle is not gate-able, and this is the second time the rule has
+   paid (the first was the `mmq_j` / `mmq_in_place` columns of the same line).
+4. **A cross-block patch belongs in the last block that touches each file, and the rebase says so loudly.**  PR #486's
+   four patches span seven files whose last touchers are five different blocks (`0006` `0012` `0014` `0016`).  Folding
+   them into the *feature* blocks (`0006`/`0007`/`0010`) was the first plan and it does not apply: the fused-GLU call
+   site sits on the r491 `moe_cache_fusion_serve(op, src0, gate, ids, ...)` shape, which does not exist at rung `0006`,
+   so the fold would drag later-block infrastructure backwards down the ladder — a closure violation, and an
+   unbuildable rung.  The applied mapping is the repo's own recorded rule (`patches/README.md`, the r445/r450 fold): the
+   last block that touches the file.  Re-cut by `git commit --fixup` + `rebase --autosquash`, it applied with one
+   conflict, in `mmq.cu`, exactly where the two rules disagree.
+5. **A default flip owes the *decode* arms too, not only the prefill gate.**  The f16 kernel serves the routed
+   `MUL_MAT_ID` at verify width as well as at prefill width, so the flip moves the speculative verify batch's routed
+   GEMM: the four-axis MTP protocol and `llama-batched-bench -npl 1,4,8` are owed beside `gate-prefill-logits.sh`, and
+   the decode rate itself must be shown flat (measured: 77.40 -> 77.15 t/s, inside the arm's own noise).
+
+Record: `WORKLOG.md` 261212.003; `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`; `patches/README.md` blocks
+`0006`/`0012`/`0016` (261212.002 amendment); `DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53; `CONTRIBUTORS.md` (PR #486).

@@ -75,23 +75,71 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6004 / −535 | 58 | old 07 88 %, 08 37 % |
 | `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +19920 / −744 | 1151 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv (+ the r489 prefill conv/norm wave form), conv-store, the gather deferral, its ssm/epi/prescan arms | +4260 / −19 | 19 | old 03 84 %, 12 6 % |
-| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +5171 / −71 | 23 | old 06 78 %, 08 9 % |
+| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +5397 / −70 | 23 | old 06 78 %, 08 9 % |
 | `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7432 / −400 | 91 | old 08 42 %, 10 12 % |
 | `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14574 / −24 | 28 | old 09 37 %, 12 37 %, 15 63 % |
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +6532 / −61 | 29 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +5940 / −2682 | 22 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)** | +19427 / −1575 | 154 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)** | +18459 / −1500 | 154 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7028 / −84 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
-| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +8361 / −420 | 47 | old 16 91 %, 00 2 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +15336 / −4549 | 55 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +786 / −51 | 16 | old 12 6 %, 03 8 % |
 | `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261212.002 amendment: the routed-expert f16 GEMM takes the default, with its occupancy work and a fused gate+up+SwiGLU (contributor PR #486, @zhq445078388), blocks `0006`, `0012`, `0016`
+
+* **`0006`** -- the f16 routed-expert kernel (`mmq-moe-kq-f16.cu`) gets PR #486's occupancy work and becomes the
+  **default** path: (a) the `ytile` activation buffer is **single-buffered**, 33.9 -> 16.9 KiB of LDS, so RDNA4 runs
+  2 WGs/CU instead of 1 (`__launch_bounds__(..., 2)`, no scratch spill); (b) a scalar `has_t1` skip drops the second
+  16-column activation load, LDS store and WMMA when an expert tile holds <= 16 tokens, **keeping J = 32** so a 17..32
+  token tile still reads its Q4_K/Q5_K/Q6_K weights once; (c) a triple fusion `{MUL_MAT_ID(gate), MUL_MAT_ID(up),
+  GLU(SwiGLU)}` (`mkqf_moe_glu_kernel`) loads the activation rows into LDS once per K-block, overlaps the two weight
+  fetches against each other's WMMA loops and applies `silu(gate) * up` in registers at write-back, with
+  `GGML_CUDA_MOE_KQ_F16_GLU=0` as its switch.  `GGML_CUDA_MOE_KQ_F16` now defaults **on** (`=0` restores the q8_1
+  quantize + routed-compact MMQ chain, i.e. the int8 kernel) -- the maintainer's decision, 2026-12-12, on the
+  measurement that the f16 product is the closer-to-f32 one (PPL 6.4835 against 6.5028) and the faster one.  The census
+  gains **`f16_glu`** (slot 7): the fusion is value-neutral, so this counter is its only oracle ("the census is the
+  oracle, not the text").  The array is resized in this block so no rung reads past it; the print itself is `0016`'s.
+* **`0012`** -- `mmq.cu`: an RDNA4 **dense Q8_0 small-M** rule in the J selector (when the 128x128 grid has fewer than
+  `2*nsm` workgroups, `J = 64` quadruples them; e.g. the shared-expert gate/up at M=512, T=512..1024 launched 16..32
+  WGs across 64 CUs), and the triple-fusion match in `ggml_cuda_mul_mat_q_pair_try_fuse` (it consumes three nodes,
+  hence `return 2`; the `op` handed to `moe_cache_fusion_serve` stays the gate node, so the expert-cache layer is still
+  derived from a `MUL_MAT_ID`).  `unary.cu`: `float4` contiguous and 2-D-strided fast paths, guarded on `ne[0] % 4`,
+  16-byte alignment, contiguous inner dim and `grid.y <= 65535`, keeping the HC16 `dst16` side-copy and
+  `GGML_CUDA_NT_STORE` semantics.  `dsv4-hc.cu`: the same `float4` treatment for `dsv4_hc_pre_f32` (only on the
+  `!x16 && !w16` branch, so the HC16 producer slot is untouched).
+* **`0016`** -- `mmb.cu`: the **F32 `mmb_f32split` tile selection** for a small grid (below `nsm` workgroups 64x32,
+  below `2*nsm` 64x64, else the 128x128 it always used -- `nsm` is the WGP count under HIP, so `2*nsm` is the CU
+  count).  The 256-expert router GEMM (`ffn_moe_logits`, M=256, K=2048) launched 8 workgroups on 64 CUs at T=512.  It
+  is in `0016` and not `0006` because `0016` is the last block that touches `mmb.cu` -- the same placement rule as the
+  r445/r450 pool-lifetime repair.  `ggml-cuda.cu`: the `MOE_KQ_CENSUS` line gains `f16_glu`.
+* **Value-neutrality of the four submitted hunks, as measured here** (they are the whole reason the re-cut could land
+  as a default): one greedy text across the pre-r486 and re-cut builds at `MOE_KQ_F16` unset (`dfb2ddc7488d`) **and**
+  at `=1` (`77a9714f8e55`, identical for `GLU=1` and `GLU=0`), and prefill-logits KLD **-0.000000 / 100.000 %** on
+  Qwen4-35B-A3B UD-Q4_K_XL at 2 devices.  The tile/J-rule changes reorder nothing (`mmb_f32split` accumulates over K in
+  the same order at every tile size; MMQ's J is a column tile), so they are bit-identical by construction, not by luck.
+* **The value change is the f16 default itself**, and it is the direction that decided it: PPL 6.5028 -> 6.4835
+  (wikitext, 40x512, same box), i.e. closer to f32, which is the documented character of the f16 kernel.  The release
+  gate for it is therefore `gate-prefill-logits.sh --ab "GGML_CUDA_MOE_KQ_F16=0"` on a point that reaches the routed
+  GEMM, not a text hash.
+* **What did not transfer from the submission.**  Its headline **+20.7 % pp2048** is one row that moves three variables
+  at once (`-ub 512 -> 768`, `-lzm auto -> off`, `GGML_CUDA_MOE_KQ_F16=1`).  Measured here at the delivery's own
+  defaults: **+3.6 %** pp2048 from the tree as a whole with `MOE_KQ_F16=0`, **+8.4 %** with the new default on, the
+  triple fusion alone worth +0.7 %.  Its `-sm tensor` rows also depend on `GGML_CUDA_AR_MODULE=1G`, which is not what
+  the delivery runs by default.  `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`.
+* **Gates**: `validate-set.sh`, the whole-set `all` build, `check-rung-file-sets.py`, `check-credit.sh`,
+  `gate-prefill-logits.sh` (default point and the `--ab` arm), the MTP four-axis protocol and `llama-batched-bench
+  -npl 1,4,8` (the f16 default moves the *verify* batch's routed GEMM, so it is a decode-side change too),
+  `test-logits-width-probe RS=0`, `test-backend-ops` `MUL_MAT_ID` / `UNARY`, and the gfx1100/gfx1151 arms of the
+  `nsm` rule (48/20 WGPs, where the threshold means something different).  `WORKLOG.md` 261212.003,
+  `INVARIANTS.md` r494.
 
 ### 261212.001 amendment: the Windows WDDM single-GPU MoE expert cache (contributor PR #484, @zhq445078388), blocks `0001`, `0007`, `0008`
 
@@ -1252,7 +1300,7 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 | lines | file | what it is |
 |---:|---|---|
 | 2628 | `ggml/src/ggml-cuda/mmb.cu` | the MMB quantized prefill GEMM (dense and routed, the BF16/NVFP4 weight arms) |
-| 494 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the routed-expert k-quant GEMM in f16 (opt-in, changes values) |
+| 494 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the routed-expert k-quant GEMM in f16 (default-on since r494, changes values toward f32) |
 | 393 | `ggml/src/ggml-cuda/mmq-moe-kq.cu` | the routed-expert k-quant GEMM in int8 (Q4_K / Q5_K, bit-identical) |
 | 36 | `ggml/src/ggml-cuda/mmq-moe-kq.cuh` | its args, its switch and its bit-for-bit checker |
 | 18 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh` | the f16 variant's entry point |
@@ -1265,7 +1313,8 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
-`GGML_CUDA_MOE_KQ_CENSUS` and `GGML_CUDA_MOE_KQ_F16` (`DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53).
+`GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`) and `GGML_CUDA_MOE_KQ_F16_GLU`
+(`DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53).
 
 **Notes — the routed-expert k-quant GEMMs (r480, contributor PR #477, @overdoingism).**  Two kernels replace the
 routed-compact MMQ dispatch (`mul_mat_q_routed_compact` at J = 32) for a k-quant MoE's routed expert matrices, which is
@@ -1281,9 +1330,12 @@ points).  Measured prefill pp8192, one R9700: **+10.0 %** Qwen3.6-35B-A3B Q4_K_M
 decode flat.  **Q6_K always declines**: that variant of the kernel measured 2.27-2.37x SLOWER than MMQ's routed kernel
 (`rocprofv3`: 2.76 ms against 1.16 ms), and Qwen4 mixes enough Q6_K experts that it made the change a **-3.9 %** net
 regression there -- the reason this block carries the Q4_K / Q5_K kernel only, and the reason the PR's own Qwen4 row
-(+4.1..5.0 %) does not reproduce.  `mmq-moe-kq-f16.cu` is the opt-in f16 variant over all three types
-(`GGML_CUDA_MOE_KQ_F16=1`, taken before the q8_1 quantize; **it changes values** and no gate measures it, so it is off);
-with it on, the routed GEMM is a further +5.2 % (Qwen4) / +5.8 % (Qwen3.6).  Both TUs are AMD-only behind
+(+4.1..5.0 %) does not reproduce.  `mmq-moe-kq-f16.cu` is the f16 variant over all three types, taken before the q8_1
+quantize; **it changes values** toward f32 (PPL 6.4835 against 6.5028) and since r494 it is the **default**
+(`GGML_CUDA_MOE_KQ_F16=0` is the kill switch and restores the int8 chain), with r494's occupancy work and the fused
+`{gate, up, SwiGLU}` triple on top (`GGML_CUDA_MOE_KQ_F16_GLU=0`; `f16_glu` in the census is its oracle).  The f16 default
+is a further +8.4 % pp2048 over the int8 tree on Qwen4 (261212.002, `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`).
+Both TUs are AMD-only behind
 `defined(GGML_USE_HIP)` with a stub host API, so a CUDA pass of a hybrid tree keeps MMQ (the `nvcc` rule,
 `INVARIANTS.md` 261208.015).
 
