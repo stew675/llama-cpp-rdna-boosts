@@ -1007,6 +1007,10 @@ Record: `WORKLOG.md` 261124.012, `GREEDY-PURITY.md` §109, `scripts/gate-tq.sh`,
 
 ## r357 — the server flattened what the renderer marks as INPUT, so a tool result's special-token strings became tokens (block 12 amendment, contributor PR #360)
 
+> **SUPERSEDED at r499** (`TODO` #382): the mark / piecewise-re-tokenization mechanism this entry describes is
+> deleted -- the renderer's `is_input` parts now give the tokenizer byte spans (see r499).  The facts below about
+> WHY the flattening was a defect, and what the space fallback costs, still hold and are what r499 builds on.
+
 1. **`parse_special = false` does not stop a USER_DEFINED token, so "turn it off at the call site" is not a fix.**  `llama_vocab::impl::tokenizer_st_partition` skips only `CONTROL | UNKNOWN` when `parse_special` is false and **still pre-tokenizes USER_DEFINED ones** (Qwen's `<think>`, `<tool_call>`, `<tool_response>`) — deliberate (the HF regex-split behaviour).  A tool result's forgeable strings are closed only by *preventing the match*: the fix cuts each protected string after its first character and tokenizes the pieces with `parse_special = false`.
 2. **The renderer already says which span is data and the server throws it away.**  `common/jinja` marks every interpolated value `is_input` (`common/jinja/string.cpp`; propagated by `mark_input_based_on` through `lower`/`replace`/`format`), `common_chat.h` documents it as "from user input, special tokens inside must not be parsed", and `common_chat_prompt` carries it as `parts` — and **no tokenizer call site reads it**: `oaicompat_chat_params_parse()` flattens with `prompt().str()` and `handle_completions_impl()` tokenizes that string with `parse_special = true`.  That flattening is the defect; the mark scheme is the workaround (`TODO` #382).
 3. **A hand-rolled piecewise tokenization must be verified, not trusted.**  The fix re-derives `llama_vocab::tokenize`'s BOS/EOS and per-fragment behaviour; several pre-types change a fragment (`metaspace_prepend_scheme "first"` prepends U+2581 to the *first* fragment of each call; SOPRANO lower-cases and collapses whitespace; NEMOTRON_3_5_EMBD rewrites `[`+ZWNJ; MMBERT/GEMMA4 have their own metaspace rules; `<mask>` carries LSTRIP).  `common/chat.cpp`'s `common_chat_input_tokenize()` is the house pattern — tokenize, detokenize, compare, fall back — and the fix does the same (`tool_text_tokenize_ok()`), dropping to the space fallback on a mismatch.  Measured: tokens detokenize to the prompt byte-for-byte on Qwen3.8-27B, Gemma4-12B (GEMMA4 pre-type) and a Llama-3 vocab; a deliberate one-character change reads `mode=space (the tokenizer changed the text)` and still protects.
@@ -5259,3 +5263,53 @@ Record: `WORKLOG.md` 261212.010; `patches/README.md` block `0012` (261212.010); 
 5. **The deletion is graded against the SYNCHRONOUS arm, because the control it replaced is gone.**  `gate-state-pipe.sh` (f) used to require `LLAMA_STATE_STAGE_PER_DEVICE=0` to reproduce the previous release's slow shape; the post-deletion control is the arm SET (2-device split, `-sm layer`, 1 device — every shape the packed path must not decline) graded on the gate's existing synchronous bound: measured **0.38x** canonical (was 0.36x at r497), **0.43x** with `KV_WINDOW=4096`, and `-sm layer` 1.01-1.28x.  A gate that loses its kill switch must move the claim to the reference the switch was only ever a proxy for.
 
 Record: `WORKLOG.md` 261212.014; `patches/README.md` block `0012` (261212.014 amendment); `DIAGNOSTIC.md` §4 (the `LLAMA_STATE_TIMING` census, the switch's row deleted); `ENVIRONMENT.md` §4; gates `gate-state-pipe.sh` (split / `KV_WINDOW` / `-sm layer` / 1 GPU / DFlash2 census), `gate-ckpt-reuse.sh` on the old and the new build, `gate-prefill-logits.sh` **0.000000 / 100.000 %** on tree `f107e8af2`, `tests/test-llama-context` (`cp_d`/`cp_d_s`, 2-device `-sm tensor`) and `tests/test-backend-meta-plan` (26/26).
+
+## r499 (2026-12-12, `TODO` #382 retired) -- the prompt's input spans are what keeps a special-token string text; a per-PART tokenize across separate calls cannot (a tokenizer call is not a fragment), and the census was not measuring the prompt the model read
+
+r357 shipped the tool-text protection as a workaround: wrap each protected string in two noncharacter marks before the
+template, then re-tokenize the marked regions by hand (`archive/work/tool-text/`).  #382 parked the real fix -- the
+renderer already carries `common_chat_prompt_part::is_input` and nothing consumed it -- and r499 takes it.
+
+1. **A span, not a fourth `parse_special` state, and not a per-part `tokenize` call.**  `parse_special = false` skips
+   only CONTROL / UNKNOWN and still matches USER_DEFINED (`tokenizer_st_partition`), so "turn special tokens off" does
+   not exist today.  The obvious fix -- call `tokenize()` once per `is_input` part -- is WRONG for every vocab with
+   `add_space_prefix`: each call re-runs the SPM/Gemma4 prefix logic and inserts a space the client never sent.  So the
+   suppression is a set of byte spans passed INTO the one call (`llama_tokenize_text_spans`, block `0012`), where the
+   tokenizer already splits at special tokens and already carries `prepend_space` across those fragments.  A match that
+   overlaps a span is skipped and the search resumes past it, so the characters are untouched and only what becomes a
+   token changes.  Measured on a `gemma4` vocab (not byte-level BPE) with a `<mask>` in user text (`LSTRIP`): the
+   span arm keeps the `/apply-template` text byte-identical at the template's own 7 special tokens, while the
+   switch-off arm reads 9 and its `LSTRIP` drops the whitespace before each one out of the token stream (37 prompt
+   tokens with the spans, 35 without) -- the class r357 had to break with a space, i.e. by altering the text.
+2. **The census can describe a prompt the model never read, and nothing in the old gate could see it.**  On a server
+   with an mmproj, `handle_completions_impl` took the mtmd branch FIRST (`chat_session.has_template()`), which
+   re-tokenized the session's prompt string and ignored the token array `oaicompat_chat_params_parse` had produced.  So
+   a TEXT-ONLY request on a vision server ran the *unprotected* prompt: measured on the r498 build with the r357 marks,
+   the census reported 383 tokens and `/apply-template` reported the protected text, while the model actually received
+   **390** (stock: 360) -- the forged strings as real tokens *plus* the mark characters as text, i.e. worse than the
+   kill switch.  Both of the gate's oracles were computed inside the parse function, so both were green.  The fix is
+   one condition (`prompt.is_array()` takes the generic path) plus the instrument that would have found it:
+   `usage.prompt_tokens` must equal the census's `prompt_tokens` (gate 43 arm 4) -- an oracle that reads what the
+   MODEL was given, not what the parse function decided.
+3. **`is_input` is not role-scoped, so user and system text is covered for free** -- and that is the intended
+   strengthening, not a side effect: a client that returns tool output in a `user` message, an environment dump, a
+   sub-agent summary.  Measured (gate 43): a forged turn in a `user` message keeps the template's own 10 special tokens
+   instead of 15, and the text the model reads is byte-identical.  `TODO` #383 is amended accordingly; the remaining
+   limits are meaning-level injection (unchanged, no tokenizer can stop it), the realtime endpoint, and a request that
+   carries media (the prompt must stay a string for mtmd, so it keeps the space fallback).
+4. **The marks' defensive cost disappears with the marks.**  r357 had to strip a client's copy of U+FDD0/U+FDD1 from
+   every message and tool, so `LLAMA_SERVER_TOOL_TEXT=0` was the only arm whose request was byte-identical to stock.
+   With no mark space to defend, the default arm no longer rewrites anything: the client's noncharacters survive in
+   both arms (gate 43 arm 7), the prompt string is stock for every request, and the second template render -- the +1 ms
+   `/apply-template` cost and the `tool_text_marks_intact` intactness heuristic with it -- is gone.  The fallback
+   survives for the two paths the spans cannot reach (media, the legacy `--jinja`-off route) and is still keyed on the
+   REQUEST's media, never on the server's mmproj capability.
+5. **`--special` no longer changes assistant text.**  r357 left an assistant's USER_DEFINED strings alone (a real
+   generated `<tool_response>` echoed back should round-trip) and, with `--special`, its CONTROL ones too.  The spans
+   are uniform -- the request body's characters are text -- so an echoed control-token string is now text pieces under
+   `--special` as well.  The characters are identical; the token ids are not, so a prompt cache stops matching that
+   tail.  That is the price of the uniform rule, and it is the rule #382 asked for.
+
+Record: `WORKLOG.md` 261212.015; `patches/README.md` block `0016` (261212.015 amendment) and block `0012` (the
+tokenizer); `DIAGNOSTIC.md` §26 / `ENVIRONMENT.md` §26; `MANIFESTS.md` gate 43; gate `gate-tool-text.sh` on tree
+`b195df052` (**56/56 PASS, 0 skipped**); `TODO` #382 retired.

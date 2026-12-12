@@ -845,13 +845,14 @@ is `patches/README.md` (block `0009`, block 17 before the r383 restructure) and 
 
 ---
 
-## 26. The server's tool-text protection (block 12, r357)
+## 26. The server's tool-text protection (block `0016`, r499)
 
-A tool result, a tool call's arguments or an assistant's text can carry a special-token string (`<|im_end|>`,
-`</tool_call>`); the server keeps it as TEXT instead of letting it become the real token in the rendered
-prompt.  The feature is **on with nothing set**, and it adds **no end-user variable**: both of its variables are
-diagnostics — a kill switch and a census line — so they live in `DIAGNOSTIC.md` §26.  Nothing is configured per
-model: the strings come from the vocab and the chat template at load.
+A tool result, a tool call's arguments, an assistant's own text or user / system text can carry a special-token string
+(`<|im_end|>`, `</tool_call>`, `<mask>`); the server keeps it as TEXT instead of letting it become the real token in the
+rendered prompt, by tokenizing the prompt's request-sourced parts with no special-token matching inside them.  The
+feature is **on with nothing set**, and it adds **no end-user variable**: both of its variables are diagnostics — a
+kill switch and a census line — so they live in `DIAGNOSTIC.md` §26.  Nothing is configured per model: the strings come
+from the vocab and the chat template, and the spans come from the renderer.
 
 *The kill switch and the census for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §26.*
 

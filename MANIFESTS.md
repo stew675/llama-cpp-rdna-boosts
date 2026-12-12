@@ -1200,41 +1200,47 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     at a pre-fix binary, which must FAIL.  Required for every release and for any change to `tq.cu`, the
     fusor, the `graph_optimize` reorder or the `supports_op` predicate.
 
-43. **The server's prompt tokens are not the template's to forge** (r357, block 12 amendment, contributor PR #360)
-    -- `scripts/gate-tool-text.sh`.  A tool result, a tool call's arguments and an assistant's own text are DATA,
-    and the server rendered the template and tokenized it with `parse_special`, so a `<|im_end|>` in that data
-    became the real token and forged a turn.  Three parts of the claim fail **silently** -- no abort, no moved
-    hash, a fluent answer -- so none of them can be checked by looking at a reply:
+43. **The server's prompt tokens are not the template's to forge** (block `0016`; the mechanism is the r499 redesign of
+    `TODO` #382, whose r357 form was contributor PR #360, @overdoingism) -- `scripts/gate-tool-text.sh`.  A tool
+    result, a tool call's arguments, an assistant's own text, and **user or system text** are DATA, and the server
+    rendered the template and tokenized it with `parse_special`, so a `<|im_end|>` in that data became the real
+    token and forged a turn.  Since r499 the renderer's own input marks drive it: every `common_chat_prompt_part`
+    with `is_input` gives the tokenizer a byte span in which **no** special token is matched -- CONTROL or
+    USER_DEFINED (`llama_tokenize_text_spans`, block `0012`).  Three parts of the claim fail **silently** -- no
+    abort, no moved hash, a fluent answer -- so none of them can be checked by looking at a reply:
     (1) **the mechanism** (census `LLAMA_SERVER_TOOL_TEXT_CENSUS=1`): a forged turn in a tool result, in an
-    earlier call's arguments and in an earlier assistant reply must each read `mode=text strings>0` and a
-    special-token count **equal to the same conversation without the forged text**, and a clean request must read
-    `mode=none`; the forged characters must still be in the prompt as text (the request did not change, only what
-    became a token);
+    earlier call's arguments, in an earlier assistant reply and in a **user** message must each read
+    `mode=parts strings>0` and a special-token count **equal to the same conversation without the forged text**,
+    and a clean request must read `mode=none`; the forged characters must still be in the prompt as text (the
+    request did not change, only what became a token);
     (2) **the kill switch is not vacuous**: the same probes with `LLAMA_SERVER_TOOL_TEXT=0` read `mode=off` and a
     **higher** special-token count -- a switch that leaves the mechanism live, or a census of zeros either way,
     fails;
     (3) **the text the model reads**: `/apply-template` on every probe must be **byte-identical** to the
     switch-off arm.  The default arm's prompt is a token array detokenized back for that endpoint, so this is the
-    end-to-end form of `tool_text_tokenize_ok()` -- the piecewise re-tokenization re-derives
-    `llama_vocab::tokenize`'s BOS/EOS and per-fragment behaviour, and a vocab whose pre-tokenizer adds a prefix or
-    normalizes a fragment (a `metaspace_prepend_scheme "first"`, a SOPRANO / NEMOTRON_3_5_EMBD / MMBERT pre-type,
-    a `<mask>` LSTRIP) would move a character with nothing to see in a reply;
-    (4) **the fallback is per REQUEST**: on a server started **with an mmproj**, a TEXT-ONLY forged request must
-    still read `mode=text` and its prompt must equal that server's own switch-off arm.  The submitted patch keyed
-    the fallback on the mmproj *capability* and inserted a space into the tool data on a text-only request
-    ("< /tool_response>"); a `mode=space` there is a FAIL;
-    (5) **a request that really carries media** takes the fallback and is still protected (`mode=space*`, the
-    template's own count);
+    end-to-end form of the tokenizer check (`tool_text_tokens_ok`): a span that moved a character shows up here
+    and nowhere else;
+    (4) **the prompt the model READ is the one the census describes**: on a server started **with an mmproj**, a
+    TEXT-ONLY forged request must read `mode=parts` (not the media fallback) **and** its own
+    `usage.prompt_tokens` must equal the census's `prompt_tokens`.  r499 found the vision branch taking
+    precedence and re-tokenizing the session string: the census and `/apply-template` both reported the protected
+    prompt while the model got the forged tokens (and, under r357, the mark characters too -- measured 390 prompt
+    tokens against the census's 383 and stock's 360);
+    (5) **a request that really carries media** takes the space fallback and is still protected (`mode=space*`,
+    the template's own count) -- the fallback is keyed on the REQUEST's media, never on the server having an
+    mmproj;
     (6) **default-path neutrality**: a request with no protected string reads `mode=none` and its prompt token
     count and greedy text are identical to the switch-off arm;
-    (7) **the strip is armed with the feature**: a client's own U+FDD0/U+FDD1 is dropped by the default arm and
-    KEPT by the switch-off arm, so the kill switch really restores the previous request;
-    (8) `check-gpu-faults.sh` clean, no arm aborted.
-    Non-vacuity is proved on the build, not in a comment: on the submitted (pre-fix) build the script FAILS (4)
-    and (7) -- 29 passed / 3 failed there against 33/33 on the delivery build.  Required for every release (it is
-    cheap and it is the only arm that reads the census) and for any change to the protection, the marks, the
-    fallback predicate, the mtmd routing in `handle_completions_impl` / `handle_count_tokens`, or the chat-parse
-    path in `server-common.cpp`.
+    (7) **the request's own text is not rewritten**: a client's U+FDD0/U+FDD1 (the marks r357 reserved) are
+    preserved in **both** arms -- r499 has no mark space to defend, so nothing is stripped;
+    (8) **a vocab that is not byte-level BPE is covered, not broken**: on a `gemma4` vocab a `<mask>` in user text
+    reads `mode=parts` at the template's own count, the switch-off arm reads more special tokens (non-vacuity),
+    and the `/apply-template` text is byte-identical -- r357 had to break such a prompt with a space, which moved
+    the text;
+    (9) `check-gpu-faults.sh` clean, no arm aborted.
+    Required for every release (it is cheap and it is the only arm that reads the census) and for any change to
+    the tokenizer's span handling, the input-part spans, the fallback predicate, the mtmd routing in
+    `handle_completions_impl` / `handle_count_tokens`, or the chat-parse path in `server-common.cpp`.
 
 44. **`--fit` must not reserve a staging arena the kernels never fill** (r360, blocks 09+10, GitHub issue #367)
     -- `scripts/gate-fit-staging.sh`.  The FA prefill staging arena is a raw device allocation outside the
@@ -1696,7 +1702,7 @@ base; `MMB_GLU` 2 lines / 0 lines -- `WORKLOG.md` 261128.001, `INVARIANTS.md` r3
 | 05 | **(r319, issue #330) the decode/verify KV split is a run constant**: `scripts/gate-spec-purity.sh` (`plain == draft-mtp` on q8_0 and bf16 at 3-device `-sm tensor`, the non-vacuity draft-rate check, `--control` on `GGML_CUDA_FA_SPLIT_CONST=0` must diverge, and the width probe's flat + 256-cell-boundary arms for both KV types); the four-axis MTP protocol on 1 GPU and on 3 GPU `-sm tensor` on BOTH cache types; the same-seed text of the arms the change cannot reach (4B 1 GPU, 27B 2 GPU tensor, 27B 3 GPU `-sm layer`) against the previous build; `llama-bench tg128` at d0..131k and `pp512` (flat); `test-backend-ops -o FLASH_ATTN_EXT`; `gate-prefill-logits.sh` | gate **PASS** (A `c1f9d0b3f5b6`, B `2fbc183348a8`, plain == draft; control diverges; probe flat + boundary maxdiff **0** for q8_0 AND bf16 where the pre-fix boundary arm reads 0.232868 / 0.196008); four-axis plain == draft on all four at `-n 3000` 1 GPU (acceptance 0.53656 / 0.80437 / 0.86819 / 0.99200) and all four at `-n 1000` on both caches 3 GPU tensor (0.57755 / 0.81776 / 0.86555 / 0.99200); unchanged `be6407e421c8` / `b1c84ba23a2c` / `f59aa0be6536`; tg128 46.6 / 45.6 / 42.3 / 39.3 / 36.8 / 34.6 at d0/8k/32k/65k/98k/131k both arms; 7381/7381; KLD 0.000000 / 100.000 % canonical and 0.000000 / 99.990 % 3-device tensor -- `WORKLOG.md` 261119.003 |
 | 10 | **(r319, issue #330) the width probe must straddle a 256-cell padding boundary**: `test-logits-width-probe MODEL prompts/prose-rdna-boosts.txt 4096 512` on `KV=q8_0` and `KV=bf16` at `SPLIT=tensor` (the flat arm plus the new boundary arm at `P=4348`), with the pre-fix arm as the control (`GGML_CUDA_FA_SPLIT_CONST=0` must FAIL the boundary arm) | flat PASS in both arms (maxdiff 0); boundary **PASS maxdiff 0** post-fix and **FAIL 0.232868 (q8_0) / 0.196008 (bf16)** pre-fix -- `benchmarks/2026-11-19-fa-split-boundary-purity.md` |
 | 00 | `test-backend-ops -o FLASH_ATTN_EXT`; `test-logits-width-probe` W=1..8 | pass; one hash across the band |
-| 12 | **(r357, contributor PR #360) the server's tool-text protection**: `scripts/gate-tool-text.sh` (the mechanism census on a text model, its kill-switch non-vacuity, the `/apply-template` byte-identity to the switch-off arm, the vision-server *request-scoped* fallback arm, the media arm, neutrality and the mark-strip arm, plus `check-gpu-faults.sh`), then the ordinary release ladder the amendment owes because it edits `tools/server/server-common.cpp` and the chat-parse path in `server-context.cpp`: the whole-set `all` build, `scripts/validate-set.sh`, `check-shlib-symbols.sh`, `check-gen-docs.sh` (no option is added) and the same-seed greedy text against the previous build on a dense and a MoE model | r357: gate **33/33 PASS, 0 skipped** (clean 20 special tokens, the three forged probes 20 / 20 / 26 = the same conversations without the forged text, the switch-off arms 25 / 25 / 30 = `mode=off`; `/apply-template` byte-identical on six probes; the vision server's text-only request `mode=text` and identical to its switch-off arm, its image request `mode=space` at the template's own 20; a client's U+FDD0 dropped when armed and kept when off; `/apply-template` 5 ms vs 4 ms) and the **pre-fix build FAILS arms 4 and 7** (29/3). Neutrality: normal requests' text and prompt token count identical to the switch-off arm, cache reuse 328 -> 324, streaming and tool-call parsing unchanged; Gemma4-12B (a GEMMA4 pre-type) and Llama-3 (256 protected strings) arms byte-identical too -- `WORKLOG.md` 261124.016, `INVARIANTS.md` r357, `archive/work/tool-text/` |
+| 12 | **the server's tool-text protection** (block `0016`; the r499 redesign of `TODO` #382, the r357 form being contributor PR #360): `scripts/gate-tool-text.sh` (the mechanism census on a text model over a forged turn in a tool result / in a tool call's arguments / in an assistant reply / in a **user** message, its kill-switch non-vacuity, the prompt-the-model-read check (`usage.prompt_tokens == census`), the `/apply-template` byte-identity on every probe, the vision-server *request-scoped* fallback arm, the media arm, default-path neutrality, the no-rewrite arm and the non-BPE (`gemma4`) arm, plus `check-gpu-faults.sh`), then the ordinary release ladder the change owes because it edits `src/llama-vocab.{h,cpp}` (the tokenizer), `common/common.{h,cpp}` and the chat-parse path in `server-common.cpp` / `server-context.cpp`: the whole-set `all` build, `scripts/validate-set.sh`, `check-shlib-symbols.sh`, `check-windows-portability.sh`, `check-gen-docs.sh` (no option is added) and the same-seed greedy text against the previous build on a dense and a MoE model | r499: gate **56/56 PASS, 0 skipped** (clean 20 special tokens; the four forged probes 20 / 20 / 26 / 10 = the same conversations without the forged text; the switch-off arms 25 / 25 / 30 / 15 = `mode=off`; every probe's `usage.prompt_tokens` equal to its census; `/apply-template` byte-identical on all nine probes; the vision server's text-only request `mode=parts` at 381 tokens = its census, its image request `mode=space` at the template's own 20; a client's U+FDD0 kept in both arms; the gemma4 `<mask>` arm `mode=parts` 7 special tokens against 9 with the switch off) -- `WORKLOG.md` 261212.015, `INVARIANTS.md` r499.  The r357 evidence stands for the mechanism it shipped (33/33) and its pre-fix build failed arms 4 and 7 (29/3) -- `WORKLOG.md` 261124.016, `INVARIANTS.md` r357, `archive/work/tool-text/` |
 
 | 00 | **(r323, contributor PR #334 item 1) a GLU may take the memory of its GATE (`GGML_GLU_INPLACE`, on unless `0`)**: `scripts/gate-glu-inplace.sh` -- `test-alloc`'s `test_glu_inplace` must hold AND must FAIL with `GGML_GLU_INPLACE=0` (the unit leg is otherwise vacuous: `test-backend-ops` cannot see a memory-layout decision), the `-lv 4` ROCm0 compute buffer at `-ub 2048` on the dense 27B must be SMALLER with the rule on, and same-seed greedy text must be identical ON vs OFF on a dense 1-device arm and on a host-expert 2-device `-sm tensor -ncmoe 40 --host-experts pool` arm (pinned `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0`); `--kld` adds the prefill point. The op may take only `src[0]` -- CANN's gated GLU is `aclnn Silu` + `aclnnInplaceMul(dst, src1)`, so an output on the up would square a destroyed operand | r323: PASS -- `test-alloc` 33/33 and FAILS the same case with the switch off (line 704), compute buffer **624.97 -> 475.37 MiB (-149.60, -23.9 %)**, text identical ON/OFF on all four shapes and equal to the r322 build (`b065f37593b3` 4B, `707c7bec1465` 27B 3-GPU tensor+MTP, `5d485275db6d` 35B-A3B host-expert, `54e07e5a163c` 27B Q6_K CPU, `1acb04bd9104` 27B 1 GPU), MoE decode **121.6 -> 130.5 t/s (+7.0 %, 3 pairs)**, prefill KLD **0.000000 / 100.000 %** at 1 device and at 3 devices `-sm tensor`, `gate-fusion-alias-copy.sh` PASS with its trace arms pinned to `GGML_GLU_INPLACE=0` (`GLU<-NONE/copy@268435456` still declined), `gate-lora-fusion.sh` PASS, `test-backend-ops -o FLASH_ATTN_EXT` OK, per-block **18/18**, `validate-set.sh` GREEN (tree `4f94e92a0`) -- `benchmarks/2026-11-19-glu-inplace.md`, `DIAGNOSTIC.md` §1.1b |
 | 10 | **(r324, contributor PR #335) the MoE weighted reduction is EXACT, and its fold outranks the MUL-only down fold (`GGML_CUDA_MWR_EXACT`, `GGML_CUDA_MWR_FOLD_FIRST`, census `GGML_CUDA_MWR_DEBUG`)**: `scripts/gate-mwr-exact.sh` -- the census must read `exact`, `MWR FOLD >= 1` with `MWR FOLD ASIDE == MWR FOLD` (every served site has the MUL-only fold step back for it) and `MWR FOLD DECLINE == 0`, and `GGML_CUDA_MWR_FOLD_FIRST=0` must read `ASIDE == 0` with FEWER folds (the old precedence, proven not assumed); same-seed greedy text must reach the fully unfused chain (byte-identical, or one of its basins -- spread-aware

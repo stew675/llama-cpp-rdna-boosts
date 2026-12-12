@@ -9,7 +9,11 @@ Not part of any delivery block.
 > does** (the space fallback keyed on the request rather than the server capability, the mark strip armed with the
 > feature so the kill switch restores stock, and a detokenize-and-compare check on the piecewise re-tokenization).
 > See `archive/work/tool-text/README.md` for what each one is and `scripts/gate-tool-text.sh` for the arms that catch
-> them.  **Re-cut this form from the delivery's own change before filing it**, then re-run the Validation table.
+> them.  **Re-cut this form from the delivery's own change before filing it**, then re-run the Validation table.  Note that
+> the delivery's form is no longer the submission's shape at all: r499 (`TODO` #382) replaced the mark-and-re-tokenize
+> mechanism with per-INPUT-PART byte spans handed to the tokenizer (`llama_tokenize_text_spans`, matching no special
+> token inside them), which also covers `user` / `system` text and every vocab type.  That is the form to cut from
+> `patches/README.md` block `0016` (261212.015 amendment), not the code in the patch below.
 
 ## What it is
 

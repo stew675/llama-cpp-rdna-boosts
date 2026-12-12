@@ -16,6 +16,68 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.015 (r499) -- `TODO` #382 retired: the tool-text protection tokenizes the prompt's INPUT PARTS, and the vision server was not reading the prompt the census described
+
+`TODO` #382 was the design debt behind block `0016`'s r357 tool-text protection: the chat renderer already marks every
+span of the prompt that came from the request (`common_chat_prompt_part::is_input`, from `jinja::MARK_INPUT`) and
+nothing consumed it, so a tool result's special-token strings had to be wrapped in two noncharacters (U+FDD0/U+FDD1)
+before the template and re-tokenized by hand.  r499 takes the redesign, in two halves.
+
+**The tokenizer half (block `0012`).**  `llama_vocab::tokenize` gains an overload carrying a set of byte spans
+(`text_spans`, `std::vector<std::pair<size_t,size_t>>`), exposed as `llama_tokenize_text_spans` in the staging header
+`src/llama-ext.h` (upstream's `include/llama.h` does not move) and as a `common_tokenize(...)` overload beside the
+existing one.  Inside `tokenizer_st_partition` a match that **overlaps** a span is not a match and the search resumes
+past it: everything outside the spans is tokenized exactly as before, the characters are untouched, and only what
+becomes a token changes.  The two designs #382 named both fail on contact: `parse_special = false` still matches
+USER_DEFINED tokens (a `<think>`, a `</tool_call>`), and per-PART `tokenize()` calls re-run the SPM / Gemma4
+`add_space_prefix` logic and insert a space the client never sent -- which is exactly why r357's workaround had to
+require byte-level BPE.
+
+**The server half (block `0016`).**  `oaicompat_chat_params_parse()` computes the byte spans of the prompt's input
+parts and tokenizes the whole prompt once with them; the token array is the prompt.  Deleted with the marks: the
+insertion, the intactness heuristic (`tool_text_marks_intact`), the hand-rolled `tool_text_tokenize*` pair, the
+client-mark strip, and the **second template render** (`/apply-template` 4 ms default vs 4 ms switch-off with a forged
+118-byte tool result).  The space fallback survives only where the spans cannot reach -- a request that **carries
+media** (the prompt stays a string for mtmd) and the legacy `--jinja`-off route (it renders its own prompt and marks
+nothing) -- and is still keyed on the request's media, never on the server having an mmproj.
+
+**Coverage, measured on the gate (56/56 PASS, 0 skipped, tree `b195df052`):** the five probes that used to be
+forgeable now read the template's own special-token count -- tool result 20 (switch off 25), tool-call arguments 20
+(25), an assistant reply 26 (30), a USER message **10** (15: `#383`'s "by design" case, covered for free), a
+USER_DEFINED `<tool_response>` in an assistant reply 26 (28).  Every probe's `/apply-template` text is byte-identical to
+the switch-off arm, every probe's `usage.prompt_tokens` equals its census `prompt_tokens`, and a `gemma4` vocab (not
+byte-level BPE) keeps a `<mask>` in user text at the template's own 7 special tokens against 9 with the switch off, the
+text unchanged -- the class r357 had to break with a space, which moved the text.  A client's own U+FDD0/U+FDD1 are now
+kept in BOTH arms, because there is no mark space to defend.
+
+**A defect found on the way, and the instrument that would have caught it at r357.**  On a server started with an
+mmproj, `handle_completions_impl()` took the mtmd branch FIRST (`chat_session.has_template()`), which re-tokenized the
+session's prompt string and **ignored the token array** the parse function had produced.  A TEXT-ONLY request on a
+vision server therefore ran the unprotected prompt: measured on the r498 build, the census said 383 tokens and
+`/apply-template` showed the protected text while the model received **390** (stock 360) -- the forged strings as real
+tokens *plus* the mark characters as text, i.e. worse than the kill switch.  Both of the gate's r357 oracles were
+computed inside the parse function, so both were green.  The fix is one condition (`prompt.is_array()` takes the
+generic path); the instrument is the new gate arm that compares the server's own `usage.prompt_tokens` with the census
+(381 == 381 on the vision server now, and every text-arm probe too).  This is `INVARIANTS.md` r499 item 2.
+
+**One behaviour change to state**: an assistant's control-token string echoed back by a client is now kept as text
+under `--special` as well (r357 exempted assistant text there).  The characters are identical; the token ids are not, so
+a prompt cache stops matching that tail.  That is the uniform rule the redesign asks for, and `DIAGNOSTIC.md` §26 says
+so.
+
+**Records.**  `INVARIANTS.md` r499; `patches/README.md` blocks `0012` and `0016` (261212.015 amendment);
+`DIAGNOSTIC.md` / `ENVIRONMENT.md` §26; `MANIFESTS.md` gate 43 (rewritten: nine arms); `scripts/gate-tool-text.sh`
+(rewritten, 56 arms, plus a `gemma4` model option and a `--no-gemma` skip); `TODO.md` #382 retired, `#383` amended to
+the limitations that remain (meaning-level injection, the realtime endpoint, media and the legacy route).  `#382`'s
+credit is unchanged: the protected-string enumeration, the space fallback and the census are @overdoingism's (PR #360,
+`archive/work/tool-text/` keeps the r357 measurements and the submitter's record, with a header note that the mechanism
+is history).  Release: `v19-8e821c729-r499`, tree `b195df052a3a8b099103c6e36711f1211b9e6dd0`, tip `db4af87e0`;
+`scripts/validate-set.sh` green (checksums, fresh-tarball strict apply, file-set reconciliation 0 unexplained, credit),
+gate 47 (`gate-optional-build.sh`) PASS on the cumulative optional tree `6e46b4690` after both optional artifacts were
+rebased onto the new default tree, `gate-mixed-kv.sh` **12/12 PASS** on that build (0101's own gate), gate 49
+(`check-offline-tests.sh`, upstream's ctest on a CPU-only tree) PASS with its four documented environment exemptions,
+and `check-shlib-symbols.sh` / `check-windows-portability.sh` / `check-gen-docs.sh` green.
+
 ## 261212.014 (r498) -- `TODO` #395 retired: the batched state copy has ONE destination (block `0012`), and the shapes the deleted single region served are region 0 of the packed set
 
 `TODO` #395 scheduled this deletion one release after r379 flipped the per-device default, so the kill switch could

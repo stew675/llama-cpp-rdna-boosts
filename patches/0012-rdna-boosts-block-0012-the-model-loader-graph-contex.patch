@@ -1,4 +1,4 @@
-From 177e975ccb8704351d8fb01c6da66b54d9e835d7 Mon Sep 17 00:00:00 2001
+From 423fd9039bd5690302349d62a23931d7f600331e Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -193,8 +193,8 @@ r497 (TODO #387): the transport selector's crossover is a property of the stagin
   exposure test alone would have gathered), `ratio > GGML_SCHED_STAGE_FILL_RATIO` gathers, and in between the
   form-calibrated exposure decides.  One device and `-sm layer` keep the 38 us/token calibration unchanged.
 ---
- common/common.cpp                             |    4 +
- common/common.h                               |   14 +
+ common/common.cpp                             |   13 +
+ common/common.h                               |   24 +
  common/fit.cpp                                |    1 +
  ggml/cmake/common.cmake                       |    5 +
  ggml/include/ggml-alloc.h                     |    2 +
@@ -291,7 +291,7 @@ r497 (TODO #387): the transport selector's crossover is a property of the stagin
  src/llama-cparams.h                           |   19 +-
  src/llama-expert-gtt.cpp                      |    3 +
  src/llama-expert-tier.cpp                     |   35 +
- src/llama-ext.h                               |  164 +
+ src/llama-ext.h                               |  175 +
  src/llama-grammar.cpp                         |    6 +-
  src/llama-graph.cpp                           |  435 ++-
  src/llama-graph.h                             |  101 +-
@@ -327,7 +327,8 @@ r497 (TODO #387): the transport selector's crossover is a property of the stagin
  src/llama-quant.cpp                           |   22 +-
  src/llama-sampler.cpp                         |  108 +-
  src/llama-state-pipe.cpp                      |  319 ++
- src/llama-vocab.cpp                           |   20 +-
+ src/llama-vocab.cpp                           |   68 +-
+ src/llama-vocab.h                             |   11 +
  src/llama.cpp                                 |  148 +-
  src/models/delta-net-base.cpp                 |  101 +-
  src/models/dflash.cpp                         |  230 ++
@@ -347,13 +348,13 @@ r497 (TODO #387): the transport selector's crossover is a property of the stagin
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 154 files changed, 19560 insertions(+), 1594 deletions(-)
+ 155 files changed, 19644 insertions(+), 1599 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
 
 diff --git a/common/common.cpp b/common/common.cpp
-index 48bca8cdf..ef493732c 100644
+index 48bca8cdf..4d5c75a66 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1685,6 +1685,10 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
@@ -367,11 +368,35 @@ index 48bca8cdf..ef493732c 100644
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
+@@ -1907,6 +1911,15 @@ std::vector<llama_token> common_tokenize(
+     return result;
+ }
+ 
++std::vector<llama_token> common_tokenize(
++    const struct llama_vocab * vocab,
++           const std::string & text,
++                        bool   add_special,
++                        bool   parse_special,
++     const std::vector<std::pair<size_t, size_t>> & text_only) {
++    return llama_tokenize_text_spans(vocab, text, add_special, parse_special, text_only);
++}
++
+ std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {
+     const llama_model * model = llama_get_model(ctx);
+     const llama_vocab * vocab = llama_model_get_vocab(model);
 diff --git a/common/common.h b/common/common.h
-index cc23b8b15..c64fb73bd 100644
+index cc23b8b15..637b8cced 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -601,6 +601,8 @@ struct common_params {
+@@ -14,6 +14,7 @@
+ #include <sstream>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ #include <map>
+ #include <algorithm>
+@@ -601,6 +602,8 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -380,7 +405,7 @@ index cc23b8b15..c64fb73bd 100644
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
      bool verbose_prompt    = false; // print prompt tokens before generation
      bool display_prompt    = true;  // print prompt before generation
-@@ -617,6 +619,12 @@ struct common_params {
+@@ -617,6 +620,12 @@ struct common_params {
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
  
@@ -393,7 +418,7 @@ index cc23b8b15..c64fb73bd 100644
      size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
      float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
  
-@@ -1113,6 +1121,10 @@ struct common_memory {
+@@ -1113,6 +1122,10 @@ struct common_memory {
  
      // llama_memory_seq_park() on the target context (synchronized first).  The draft context is left as it is: the draft
      // does not decide the output, and a draft with a sliding window (DFlash2) has a small cache that reuses its cells
@@ -404,7 +429,23 @@ index cc23b8b15..c64fb73bd 100644
  };
  
  //
-@@ -1315,6 +1327,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
+@@ -1228,6 +1241,15 @@ std::vector<llama_token> common_tokenize(
+                         bool   add_special,
+                         bool   parse_special = false);
+ 
++// tokenizes a string with the given byte spans [first, second) kept as ordinary text: no special token is matched
++// inside a span, whatever parse_special says (see llama_tokenize_text_spans)
++std::vector<llama_token> common_tokenize(
++    const struct llama_vocab * vocab,
++           const std::string & text,
++                        bool   add_special,
++                        bool   parse_special,
++     const std::vector<std::pair<size_t, size_t>> & text_only);
++
+ // tokenizes a token into a piece, optionally renders special/control tokens
+ // should work similar to Python's `tokenizer.id_to_piece`
+ std::string common_token_to_piece(
+@@ -1315,6 +1337,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
  inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
      // keep strings alive and avoid leaking memory by storing them in a static list
      static std::list<std::string> buft_override_strings;
@@ -24325,10 +24366,35 @@ index 1e21be038..222eba4fc 100644
  void llama_model_loader::report_host_expert_placement() {
      // wip/apu-expert-gtt P2: the GTT expert store's census, once per load, through the device that owns it (the
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 59d157594..cd0c18f84 100644
+index 59d157594..bdc9c7e7f 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -112,21 +112,61 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
+@@ -10,6 +10,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ //
+@@ -45,6 +46,16 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+ // Get the default ggml_type for a given ftype.
+ LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
+ 
++// Tokenize a text with the given byte spans [first, second) kept as ordinary text: no special token is matched inside
++// a span, whether or not parse_special is set (a match that overlaps a span is not a match), and everything outside
++// the spans is tokenized exactly as llama_tokenize() would tokenize it.  Spans may not overlap each other.
++LLAMA_API std::vector<llama_token> llama_tokenize_text_spans(
++        const struct llama_vocab * vocab,
++                    const std::string & text,
++                               bool   add_special,
++                               bool   parse_special,
++         const std::vector<std::pair<size_t, size_t>> & text_only);
++
+ struct quantize_state_impl;
+ 
+ LLAMA_API quantize_state_impl * llama_quant_init(
+@@ -112,21 +123,61 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
  LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
@@ -24390,7 +24456,7 @@ index 59d157594..cd0c18f84 100644
  // span id of an entry, 0 (default) = no span
  // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
  // with mean, cls or last pooling, each span is pooled instead of each sequence
-@@ -152,6 +192,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
+@@ -152,6 +203,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
  // n_embd_out pooled values, or 1 score for an option span of a decision head
  LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
  
@@ -24404,7 +24470,7 @@ index 59d157594..cd0c18f84 100644
  // entries packed after a shared prefix in one sequence, contexts without memory only
  // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
  LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
-@@ -159,10 +206,49 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
+@@ -159,10 +217,49 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
  // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
  LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
  
@@ -24454,7 +24520,7 @@ index 59d157594..cd0c18f84 100644
  // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
  // returns total number of elements or 0 on error
  // if out is nullptr, returns the number of tokens without writing to out
-@@ -178,3 +264,81 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+@@ -178,3 +275,81 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
  // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
  LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
@@ -33587,10 +33653,38 @@ index 000000000..9e851dfb4
 +    return nullptr;
 +}
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 8b9356684..7d32241d1 100644
+index 8b9356684..66157053a 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -3488,11 +3488,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml.h"
+ #include "gguf.h"
++#include "llama-ext.h"
+ #include "llama-impl.h"
+ #include "llama-model-loader.h"
+ 
+@@ -2204,7 +2205,8 @@ struct llama_vocab::impl {
+ 
+     void init_tokenizer(enum llama_vocab_type type);
+ 
+-    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
++    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special,
++                               const llama_vocab::text_spans & text_only) const;
+ 
+     std::string token_to_piece_for_cache(
+                   llama_token   token,
+@@ -2214,7 +2216,8 @@ struct llama_vocab::impl {
+     std::vector<llama_token> tokenize(
+             const std::string & raw_text,
+                          bool   add_special,
+-                         bool   parse_special = false) const;
++                         bool   parse_special = false,
++             const text_spans &  text_only   = {}) const;
+ 
+     int32_t tokenize(
+                    const char * text,
+@@ -3488,11 +3491,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
          };
  
          std::string model_name;
@@ -33604,7 +33698,7 @@ index 8b9356684..7d32241d1 100644
          ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, general_arch, false);
  
          // model name to lowercase
-@@ -3504,7 +3504,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -3504,7 +3507,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
  
          // set attributes by model/tokenizer/architecture name
          if (false
@@ -33613,7 +33707,7 @@ index 8b9356684..7d32241d1 100644
                  || _contains_any(general_arch, {"nomic-bert-moe", "jina-bert-v3"})
             ) {
              if (token_to_id.count("<mask>") == 0) {
-@@ -3614,10 +3614,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
+@@ -3614,10 +3617,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
      return id_to_token.at(id).attr;
  }
  
@@ -33627,7 +33721,58 @@ index 8b9356684..7d32241d1 100644
          case LLAMA_VOCAB_TYPE_SPM:
              tokenizer = std::make_unique<llm_tokenizer_spm>(vocab);
              break;
-@@ -4090,19 +4090,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
+@@ -3653,7 +3656,18 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
+ 
+ // #define PRETOKENIZERDEBUG
+ 
+-void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
++void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special,
++                                               const llama_vocab::text_spans & text_only) const {
++    // a match that overlaps a span kept as text is not a match: issuing it as a token is what the span forbids
++    const auto kept_as_text = [&text_only](size_t pos, size_t len) {
++        for (const auto & span : text_only) {
++            if (pos < span.second && span.first < pos + len) {
++                return true;
++            }
++        }
++        return false;
++    };
++
+     // for each special token
+     for (const llama_token special_id : cache_special_tokens) {
+         const auto & data = vocab.get_token_data(special_id);
+@@ -3687,6 +3701,11 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+                     //  string_view begins at pos 0 for the same reason
+                     auto match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, raw_text_base_offset);
+ 
++                    // an occurrence inside a span kept as text is skipped, not matched, and the search goes on past it
++                    while (match != std::string::npos && !text_only.empty() && kept_as_text(match, text.size())) {
++                        match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, match + 1);
++                    }
++
+                     // no occurrences found, stop processing this fragment for a given special token
+                     if (match == std::string::npos) break;
+ 
+@@ -3820,7 +3839,8 @@ static std::string llama_decode_text(const std::string & text) {
+ std::vector<llama_token> llama_vocab::impl::tokenize(
+         const std::string & raw_text,
+         bool add_special,
+-        bool parse_special) const {
++        bool parse_special,
++        const text_spans & text_only) const {
+     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
+ 
+     std::vector<llama_token> output;
+@@ -3828,7 +3848,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
+ 
+     if (!raw_text.empty()) {
+         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
+-        tokenizer_st_partition(fragment_buffer, parse_special);
++        tokenizer_st_partition(fragment_buffer, parse_special, text_only);
+     }
+ 
+     switch (get_type()) {
+@@ -4090,19 +4110,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
  
      // copy piece chars to output text buffer
      // skip up to 'lstrip' leading spaces before copying
@@ -33651,6 +33796,65 @@ index 8b9356684..7d32241d1 100644
          return (int32_t) size;
      };
  
+@@ -4685,6 +4705,24 @@ std::vector<llama_token> llama_vocab::tokenize(
+     return pimpl->tokenize(raw_text, add_special, parse_special);
+ }
+ 
++std::vector<llama_token> llama_vocab::tokenize(
++        const std::string & raw_text,
++        bool add_special,
++        bool parse_special,
++        const text_spans & text_only) const {
++    return pimpl->tokenize(raw_text, add_special, parse_special, text_only);
++}
++
++std::vector<llama_token> llama_tokenize_text_spans(
++        const llama_vocab * vocab,
++        const std::string & text,
++        bool add_special,
++        bool parse_special,
++        const std::vector<std::pair<size_t, size_t>> & text_only) {
++    GGML_ASSERT(vocab != nullptr);
++    return vocab->tokenize(text, add_special, parse_special, text_only);
++}
++
+ const std::string & llama_vocab::token_to_piece(llama_token token) const {
+     return pimpl->token_to_piece(token);
+ }
+diff --git a/src/llama-vocab.h b/src/llama-vocab.h
+index b3e8cd7e1..f200d4050 100644
+--- a/src/llama-vocab.h
++++ b/src/llama-vocab.h
+@@ -4,6 +4,7 @@
+ 
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ #include <memory>
+ 
+@@ -190,11 +191,21 @@ struct llama_vocab {
+                          bool   add_special,
+                          bool   parse_special) const;
+ 
++    // byte spans [first, second) of a text that is ordinary text: no special token is matched inside them, whatever
++    // parse_special says (a match that overlaps a span is not a match).  Spans may not overlap each other.
++    using text_spans = std::vector<std::pair<size_t, size_t>>;
++
+     std::vector<llama_token> tokenize(
+             const std::string & raw_text,
+                          bool   add_special,
+                          bool   parse_special = false) const;
+ 
++    std::vector<llama_token> tokenize(
++            const std::string & raw_text,
++                         bool   add_special,
++                         bool   parse_special,
++             const text_spans &  text_only) const;
++
+     // does not write null-terminator to buf
+     int32_t token_to_piece(
+                   llama_token   token,
 diff --git a/src/llama.cpp b/src/llama.cpp
 index 4a33458d6..f9b6a30bf 100644
 --- a/src/llama.cpp

@@ -1984,7 +1984,19 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
-*+19278 / −1555 · 154 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+*+19644 / −1599 · 155 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+
+**261212.015 amendment (`TODO` #382) -- the tokenizer takes a set of byte spans in which no special token is matched.**
+`llama_vocab::tokenize` gains an overload carrying `text_spans` (`std::vector<std::pair<size_t, size_t>>`), exposed to
+`common/` as `llama_tokenize_text_spans` in `src/llama-ext.h` (the staging header, so upstream's `include/llama.h` does
+not move) with `common_tokenize(vocab, text, add_special, parse_special, text_only)` next to it.  The work is inside
+`tokenizer_st_partition`: a match that OVERLAPS a span is not a match, and the search resumes past it, so everything
+outside the spans is tokenized exactly as before and the characters are untouched -- only what becomes a token changes.
+`parse_special = false` could not serve this (it still matches USER_DEFINED tokens, which is what a `<think>` or a
+`</tool_call>` is), and a per-part `tokenize()` call could not either: each call re-runs the SPM / Gemma4
+`add_space_prefix` logic and inserts a space the client never sent, which is why r357's workaround required a
+byte-level-BPE vocab.  One call, one prefix decision, every vocab type.  Consumer: block `0016`'s tool-text path.
+Spans must not overlap; the call asserts they lie inside the text and are ordered.  `INVARIANTS.md` r499.
 
 **r490 amendment (`TODO` #455) -- an INTEGRATED device is refused as a SECONDARY rank of a row split.**
 `llama_tensor_split_igpu_rank_ok()` runs in `llama_prepare_model_devices` (both device paths: the explicit `-dev`
@@ -2601,7 +2613,35 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
-*+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*
+*+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
+
+**261212.015 amendment (`TODO` #382 retired) -- the tool-text protection tokenizes the prompt's INPUT PARTS instead of
+marking strings.**  The chat renderer already marks every span that came from the request (`common_chat_prompt_part`'s
+`is_input`, propagated from `jinja::MARK_INPUT`), and nothing consumed it: `oaicompat_chat_params_parse()` flattened the
+prompt with `prompt().str()` and the server tokenized that one string with `parse_special`, so a special-token string in
+a tool result, a tool call's arguments or an assistant reply became the real token.  r357 defended that with two
+noncharacter marks (U+FDD0/U+FDD1) inserted before the template plus a hand-rolled piecewise re-tokenization, a mark
+intactness heuristic, a space fallback and a client-mark strip; all of that is **deleted**.  The prompt's input parts
+now give `common_tokenize(..., text_only)` their byte spans (block `0012`'s tokenizer), which matches no special token
+there, and the resulting token array is the prompt.  What that buys, measured: user and system text is covered too (the
+r357 limitation `TODO` #383 named: a forged turn in a `user` message keeps the template's own 10 special tokens
+instead of 15), a non-byte-level-BPE vocab is covered instead of broken (a `gemma4` `<mask>` keeps the text
+byte-identical; r357 had to insert a space), the second template render and the `/apply-template` cost it carried are
+gone, and a client's own U+FDD0/U+FDD1 is no longer stripped from anything (no mark space exists to defend), so the
+default arm and the kill switch both send the request unchanged.  The space fallback survives for the two paths the
+spans cannot reach -- a request that carries media (the prompt stays a string for mtmd) and the legacy `--jinja`-off
+route (it renders its own prompt and marks nothing) -- and is still keyed on the request's media, never on the server
+having an mmproj.  **The same amendment fixes an r357 defect the gate could not see:** on a server with an mmproj,
+`handle_completions_impl()` took the mtmd branch first and re-tokenized the session's prompt string, ignoring the token
+array -- so a TEXT-ONLY request on a vision server ran the unprotected prompt (measured on the r498 tree: 390 prompt
+tokens against the census's 383 and stock's 360, i.e. the forged tokens *plus* the mark characters), while the census
+and `/apply-template` both reported the protected prompt because both are computed inside the parse function.  The
+branch now defers to the token array, and gate 43 arm 4 grades it (`usage.prompt_tokens` must equal the census's
+`prompt_tokens`).  One behaviour change to state: an assistant's control-token string echoed back by a client is now
+kept as text under `--special` too (the characters are identical, the token ids are not, so a prompt cache stops
+matching that tail) -- the uniform rule the redesign asks for.  `INVARIANTS.md` r499, `DIAGNOSTIC.md` /
+`ENVIRONMENT.md` §26, gate 43.  Credit is unchanged: the protected-string enumeration, the space fallback and the
+census are @overdoingism's (PR #360).
 
 **r492 note (`TODO` #379): the qwen4exp CONT/gate arm's reader count.**  This block is where
 `ggml_cuda_cont_gate_q8_1_try_fuse` gains its "the CONT's output has exactly one reader" check, so the call there

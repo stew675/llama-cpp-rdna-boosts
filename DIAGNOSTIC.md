@@ -764,23 +764,28 @@ that really cannot run is still refused (2026-10-19: 121 GiB resident + 13 GiB s
 
 ---
 
-## 26. The server's tool-text protection (block 12, r357)
+## 26. The server's tool-text protection (block `0016`, the r499 redesign of #382; r357)
 
-A tool result, a tool call's arguments and an assistant's own text are DATA: the server used to tokenize the
-rendered prompt with `parse_special`, so a `<|im_end|>` in a tool result became the real token and forged a turn.
-The block keeps those strings as TEXT (two noncharacter marks around each before the template, then a
-tokenize pass that treats a marked string as ordinary text).  Both variables are read once, on first use, and
-both are diagnostics: the feature itself is on with nothing set.  Contract: `patches/README.md` (block 12, r357)
-and `INVARIANTS.md` r357.  Gate: `scripts/gate-tool-text.sh`.
+A tool result, a tool call's arguments, an assistant's own text -- and user or system text -- are DATA.  The server
+renders the chat template and tokenizes the result with `parse_special`, so a `"<|im_end|>"` in that data would become
+the real token and forge a turn.  The chat renderer already marks every span of the prompt that came from the request
+(`common_chat_prompt_part::is_input`), and since r499 the server hands those byte spans to the tokenizer
+(`llama_tokenize_text_spans`), which matches **no** special token inside them -- not a CONTROL one and not a
+USER_DEFINED one.  r357 did the same job with two noncharacter marks and a hand-rolled piecewise re-tokenization; that
+machinery is gone, and so is the second template render it needed.  Both variables below are read once, on first use,
+and both are diagnostics: the feature itself is on with nothing set.  Contract: `patches/README.md` (block `0016`,
+r499) and `INVARIANTS.md` r499.  Gate: `scripts/gate-tool-text.sh` (gate 43).
+
+Two paths cannot use the spans and fall back to breaking each protected string with a space after its first character
+(`<|im_end|>` -> `< |im_end|>`): a request that **carries media** (the prompt stays a string for mtmd, which tokenizes
+it itself) and a route that renders its own prompt (the legacy template route, `--jinja` off).  The fallback is keyed
+on the request, never on the server having an mmproj.
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `LLAMA_SERVER_TOOL_TEXT` | **`1` (on)** | **kill switch** | `0` restores the previous behaviour exactly: no marks are inserted and a client's own copy of them is no longer stripped, so the prompt is byte-identical to the r356 build's (measured).  The census still counts, so the OFF arm reports `mode=off` with the forged strings as real tokens — that is the arm any A/B must use. |
-| `LLAMA_SERVER_TOOL_TEXT_CENSUS` | `0` (off) | **diagnostic** | One INFO line per chat request: `tool_text: mode=none|text|off|space[(...)] strings= tool_results= tool_args= replies= prompt_tokens= special_tokens=`.  `mode=none` = nothing to protect, `text` = the marks path ran, `off` = the kill switch, `space[(reason)]` = the fallback (a request that carries media, a vocab that is not byte-level BPE, a template that rewrote a mark, or a tokenization that did not reproduce the prompt).  `special_tokens` is the prompt's count of CONTROL/UNKNOWN/USER_DEFINED tokens: with the protection on it must equal the same conversation's count without the forged text, and with it off it is higher — that is the mechanism check in the gate. |
-
----
-
----
+| `LLAMA_SERVER_TOOL_TEXT` | **`1` (on)** | **kill switch** | `0` restores the previous behaviour exactly: the prompt is the flattened template output tokenized with `parse_special`, i.e. byte-identical to the r356 build's.  The census still counts, so the OFF arm reports `mode=off` with the forged strings as real tokens — that is the arm any A/B must use. |
+| `LLAMA_SERVER_TOOL_TEXT_CENSUS` | `0` (off) | **diagnostic** | One INFO line per chat request: `tool_text: mode=none\|parts\|off\|space[(...)] strings= tool_results= tool_args= replies= inputs= prompt_tokens= special_tokens=`.  `mode=none` = nothing to protect, `parts` = the input-part spans ran, `off` = the kill switch, `space[(reason)]` = the fallback (a request that carries media, no input part to mark, or a tokenization that did not reproduce the prompt).  `special_tokens` is the prompt's count of CONTROL/UNKNOWN/USER_DEFINED tokens: with the protection on it must equal the same conversation's count without the forged text, and with it off it is higher — that is the mechanism check in the gate; `prompt_tokens` must equal the server's own `usage.prompt_tokens` for the request, which is how a path that re-tokenizes the prompt instead of using the array (the mtmd branch, r499) is caught. |
+| `--special` | off | **option** | Unchanged as an option, but its r357 interaction went away: an assistant's control-token string is now kept as text whatever `--special` says (it always was *characters* in the request body).  A client that echoes a generated `<\|im_end\|>` back inside assistant `content` gets the same characters and slightly different token ids — the prompt cache no longer matches that tail.  Assistant text is still covered for CONTROL strings when the fallback runs, since a USER_DEFINED one there can be a token the model really generated. |
 
 ## 27. The exact top-k fast path and its penalty arm (block 12, r361)
 

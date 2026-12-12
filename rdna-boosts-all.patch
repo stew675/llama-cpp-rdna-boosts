@@ -1446,7 +1446,7 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 9ea6b51ee..b76ebbf23 100644
+index 9ea6b51ee..b9fc20c04 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -2136,11 +2136,34 @@ index 9ea6b51ee..b76ebbf23 100644
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
+@@ -1892,6 +2429,15 @@ std::vector<llama_token> common_tokenize(
+     return result;
+ }
+ 
++std::vector<llama_token> common_tokenize(
++    const struct llama_vocab * vocab,
++           const std::string & text,
++                        bool   add_special,
++                        bool   parse_special,
++     const std::vector<std::pair<size_t, size_t>> & text_only) {
++    return llama_tokenize_text_spans(vocab, text, add_special, parse_special, text_only);
++}
++
+ std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {
+     const llama_model * model = llama_get_model(ctx);
+     const llama_vocab * vocab = llama_model_get_vocab(model);
 diff --git a/common/common.h b/common/common.h
-index 7e2741c91..e2255d5e2 100644
+index 7e2741c91..35f5c505c 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -20,6 +20,7 @@
+@@ -14,12 +14,14 @@
+ #include <sstream>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ #include <map>
+ #include <algorithm>
  #include <filesystem>
  #include <fstream>
  #include <cstdio>
@@ -2148,7 +2171,7 @@ index 7e2741c91..e2255d5e2 100644
  
  #if defined(_WIN32) && !defined(_WIN32_WINNT)
  #define _WIN32_WINNT 0x0A00
-@@ -174,20 +175,21 @@ enum common_params_sampling_config : uint64_t {
+@@ -174,20 +176,21 @@ enum common_params_sampling_config : uint64_t {
  };
  
  enum common_speculative_type {
@@ -2183,7 +2206,7 @@ index 7e2741c91..e2255d5e2 100644
  };
  
  // Grammar type enumeration
-@@ -345,6 +347,8 @@ struct common_params_model {
+@@ -345,6 +348,8 @@ struct common_params_model {
  struct common_params_speculative_draft {
      int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
      int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
@@ -2192,7 +2215,7 @@ index 7e2741c91..e2255d5e2 100644
  
      float p_split = 0.1f; // speculative decoding split probability
      float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
-@@ -361,10 +365,29 @@ struct common_params_speculative_draft {
+@@ -361,10 +366,29 @@ struct common_params_speculative_draft {
      int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
  
      int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
@@ -2222,7 +2245,7 @@ index 7e2741c91..e2255d5e2 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -411,14 +434,67 @@ struct common_params_speculative {
+@@ -411,14 +435,67 @@ struct common_params_speculative {
          return !draft.mparams.empty();
      }
  
@@ -2293,7 +2316,7 @@ index 7e2741c91..e2255d5e2 100644
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-@@ -514,6 +590,21 @@ struct common_params {
+@@ -514,6 +591,21 @@ struct common_params {
  
      enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
  
@@ -2315,7 +2338,7 @@ index 7e2741c91..e2255d5e2 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -601,12 +692,25 @@ struct common_params {
+@@ -601,12 +693,25 @@ struct common_params {
      bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
      bool kv_unified        = false; // enable unified KV cache
  
@@ -2341,7 +2364,7 @@ index 7e2741c91..e2255d5e2 100644
      bool no_op_offload     = false; // globally disable offload host tensor operations to device
      bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
      bool no_host           = false; // bypass host buffer allowing extra buffers to be used
-@@ -617,9 +721,32 @@ struct common_params {
+@@ -617,9 +722,32 @@ struct common_params {
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
  
@@ -2374,7 +2397,7 @@ index 7e2741c91..e2255d5e2 100644
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
      // multimodal models (see tools/mtmd)
-@@ -665,6 +792,16 @@ struct common_params {
+@@ -665,6 +793,16 @@ struct common_params {
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
      bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
  
@@ -2391,7 +2414,7 @@ index 7e2741c91..e2255d5e2 100644
      // llama-connect params
      bool        server_connect      = false;
      std::string server_connect_code = "";
-@@ -944,6 +1081,33 @@ std::string wstring_to_utf8(const std::wstring & str);
+@@ -944,6 +1082,33 @@ std::string wstring_to_utf8(const std::wstring & str);
  std::string common_get_env(const std::string & name);
  void        common_set_env(const std::string & name, const std::string & value);
  
@@ -2425,7 +2448,7 @@ index 7e2741c91..e2255d5e2 100644
  //
  // Filesystem utils
  //
-@@ -1022,12 +1186,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1022,12 +1187,21 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -2448,7 +2471,7 @@ index 7e2741c91..e2255d5e2 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
  
-@@ -1040,7 +1213,7 @@ private:
+@@ -1040,7 +1214,7 @@ private:
  
  using common_init_result_ptr = std::unique_ptr<common_init_result>;
  
@@ -2457,7 +2480,7 @@ index 7e2741c91..e2255d5e2 100644
  
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
-@@ -1106,6 +1279,13 @@ struct common_memory {
+@@ -1106,6 +1280,13 @@ struct common_memory {
      void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
      void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
      void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
@@ -2471,7 +2494,23 @@ index 7e2741c91..e2255d5e2 100644
  };
  
  //
-@@ -1308,6 +1488,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
+@@ -1221,6 +1402,15 @@ std::vector<llama_token> common_tokenize(
+                         bool   add_special,
+                         bool   parse_special = false);
+ 
++// tokenizes a string with the given byte spans [first, second) kept as ordinary text: no special token is matched
++// inside a span, whatever parse_special says (see llama_tokenize_text_spans)
++std::vector<llama_token> common_tokenize(
++    const struct llama_vocab * vocab,
++           const std::string & text,
++                        bool   add_special,
++                        bool   parse_special,
++     const std::vector<std::pair<size_t, size_t>> & text_only);
++
+ // tokenizes a token into a piece, optionally renders special/control tokens
+ // should work similar to Python's `tokenizer.id_to_piece`
+ std::string common_token_to_piece(
+@@ -1308,6 +1498,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
  inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
      // keep strings alive and avoid leaking memory by storing them in a static list
      static std::list<std::string> buft_override_strings;
@@ -145501,10 +145540,35 @@ index 000000000..4dc34c8bc
 +                                               : "the pinned host master (ROCm_Host)");
 +}
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 2dbe9fa2d..cd0c18f84 100644
+index 2dbe9fa2d..bdc9c7e7f 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -112,19 +112,61 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
+@@ -10,6 +10,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ //
+@@ -45,6 +46,16 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+ // Get the default ggml_type for a given ftype.
+ LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
+ 
++// Tokenize a text with the given byte spans [first, second) kept as ordinary text: no special token is matched inside
++// a span, whether or not parse_special is set (a match that overlaps a span is not a match), and everything outside
++// the spans is tokenized exactly as llama_tokenize() would tokenize it.  Spans may not overlap each other.
++LLAMA_API std::vector<llama_token> llama_tokenize_text_spans(
++        const struct llama_vocab * vocab,
++                    const std::string & text,
++                               bool   add_special,
++                               bool   parse_special,
++         const std::vector<std::pair<size_t, size_t>> & text_only);
++
+ struct quantize_state_impl;
+ 
+ LLAMA_API quantize_state_impl * llama_quant_init(
+@@ -112,19 +123,61 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
  LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
@@ -145566,7 +145630,7 @@ index 2dbe9fa2d..cd0c18f84 100644
  // span id of an entry, 0 (default) = no span
  // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
  // with mean, cls or last pooling, each span is pooled instead of each sequence
-@@ -150,6 +192,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
+@@ -150,6 +203,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
  // n_embd_out pooled values, or 1 score for an option span of a decision head
  LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
  
@@ -145580,7 +145644,7 @@ index 2dbe9fa2d..cd0c18f84 100644
  // entries packed after a shared prefix in one sequence, contexts without memory only
  // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
  LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
-@@ -157,10 +206,49 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
+@@ -157,10 +217,49 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
  // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
  LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
  
@@ -145630,7 +145694,7 @@ index 2dbe9fa2d..cd0c18f84 100644
  // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
  // returns total number of elements or 0 on error
  // if out is nullptr, returns the number of tokens without writing to out
-@@ -176,3 +264,81 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+@@ -176,3 +275,81 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
  // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
  LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
@@ -156559,10 +156623,38 @@ index 000000000..9e851dfb4
 +    return nullptr;
 +}
 diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
-index 8b9356684..7d32241d1 100644
+index 8b9356684..66157053a 100644
 --- a/src/llama-vocab.cpp
 +++ b/src/llama-vocab.cpp
-@@ -3488,11 +3488,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -2,6 +2,7 @@
+ 
+ #include "ggml.h"
+ #include "gguf.h"
++#include "llama-ext.h"
+ #include "llama-impl.h"
+ #include "llama-model-loader.h"
+ 
+@@ -2204,7 +2205,8 @@ struct llama_vocab::impl {
+ 
+     void init_tokenizer(enum llama_vocab_type type);
+ 
+-    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
++    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special,
++                               const llama_vocab::text_spans & text_only) const;
+ 
+     std::string token_to_piece_for_cache(
+                   llama_token   token,
+@@ -2214,7 +2216,8 @@ struct llama_vocab::impl {
+     std::vector<llama_token> tokenize(
+             const std::string & raw_text,
+                          bool   add_special,
+-                         bool   parse_special = false) const;
++                         bool   parse_special = false,
++             const text_spans &  text_only   = {}) const;
+ 
+     int32_t tokenize(
+                    const char * text,
+@@ -3488,11 +3491,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
          };
  
          std::string model_name;
@@ -156576,7 +156668,7 @@ index 8b9356684..7d32241d1 100644
          ml.get_key(LLM_KV_GENERAL_ARCHITECTURE, general_arch, false);
  
          // model name to lowercase
-@@ -3504,7 +3504,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+@@ -3504,7 +3507,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
  
          // set attributes by model/tokenizer/architecture name
          if (false
@@ -156585,7 +156677,7 @@ index 8b9356684..7d32241d1 100644
                  || _contains_any(general_arch, {"nomic-bert-moe", "jina-bert-v3"})
             ) {
              if (token_to_id.count("<mask>") == 0) {
-@@ -3614,10 +3614,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
+@@ -3614,10 +3617,10 @@ llama_token_attr llama_vocab::impl::token_get_attr(llama_token id) const {
      return id_to_token.at(id).attr;
  }
  
@@ -156599,7 +156691,58 @@ index 8b9356684..7d32241d1 100644
          case LLAMA_VOCAB_TYPE_SPM:
              tokenizer = std::make_unique<llm_tokenizer_spm>(vocab);
              break;
-@@ -4090,19 +4090,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
+@@ -3653,7 +3656,18 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
+ 
+ // #define PRETOKENIZERDEBUG
+ 
+-void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
++void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special,
++                                               const llama_vocab::text_spans & text_only) const {
++    // a match that overlaps a span kept as text is not a match: issuing it as a token is what the span forbids
++    const auto kept_as_text = [&text_only](size_t pos, size_t len) {
++        for (const auto & span : text_only) {
++            if (pos < span.second && span.first < pos + len) {
++                return true;
++            }
++        }
++        return false;
++    };
++
+     // for each special token
+     for (const llama_token special_id : cache_special_tokens) {
+         const auto & data = vocab.get_token_data(special_id);
+@@ -3687,6 +3701,11 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+                     //  string_view begins at pos 0 for the same reason
+                     auto match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, raw_text_base_offset);
+ 
++                    // an occurrence inside a span kept as text is skipped, not matched, and the search goes on past it
++                    while (match != std::string::npos && !text_only.empty() && kept_as_text(match, text.size())) {
++                        match = std::string_view(raw_text.data(), raw_text_base_offset + raw_text_base_length).find(text, match + 1);
++                    }
++
+                     // no occurrences found, stop processing this fragment for a given special token
+                     if (match == std::string::npos) break;
+ 
+@@ -3820,7 +3839,8 @@ static std::string llama_decode_text(const std::string & text) {
+ std::vector<llama_token> llama_vocab::impl::tokenize(
+         const std::string & raw_text,
+         bool add_special,
+-        bool parse_special) const {
++        bool parse_special,
++        const text_spans & text_only) const {
+     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
+ 
+     std::vector<llama_token> output;
+@@ -3828,7 +3848,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
+ 
+     if (!raw_text.empty()) {
+         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
+-        tokenizer_st_partition(fragment_buffer, parse_special);
++        tokenizer_st_partition(fragment_buffer, parse_special, text_only);
+     }
+ 
+     switch (get_type()) {
+@@ -4090,19 +4110,19 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
  
      // copy piece chars to output text buffer
      // skip up to 'lstrip' leading spaces before copying
@@ -156623,6 +156766,65 @@ index 8b9356684..7d32241d1 100644
          return (int32_t) size;
      };
  
+@@ -4685,6 +4705,24 @@ std::vector<llama_token> llama_vocab::tokenize(
+     return pimpl->tokenize(raw_text, add_special, parse_special);
+ }
+ 
++std::vector<llama_token> llama_vocab::tokenize(
++        const std::string & raw_text,
++        bool add_special,
++        bool parse_special,
++        const text_spans & text_only) const {
++    return pimpl->tokenize(raw_text, add_special, parse_special, text_only);
++}
++
++std::vector<llama_token> llama_tokenize_text_spans(
++        const llama_vocab * vocab,
++        const std::string & text,
++        bool add_special,
++        bool parse_special,
++        const std::vector<std::pair<size_t, size_t>> & text_only) {
++    GGML_ASSERT(vocab != nullptr);
++    return vocab->tokenize(text, add_special, parse_special, text_only);
++}
++
+ const std::string & llama_vocab::token_to_piece(llama_token token) const {
+     return pimpl->token_to_piece(token);
+ }
+diff --git a/src/llama-vocab.h b/src/llama-vocab.h
+index b3e8cd7e1..f200d4050 100644
+--- a/src/llama-vocab.h
++++ b/src/llama-vocab.h
+@@ -4,6 +4,7 @@
+ 
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ #include <memory>
+ 
+@@ -190,11 +191,21 @@ struct llama_vocab {
+                          bool   add_special,
+                          bool   parse_special) const;
+ 
++    // byte spans [first, second) of a text that is ordinary text: no special token is matched inside them, whatever
++    // parse_special says (a match that overlaps a span is not a match).  Spans may not overlap each other.
++    using text_spans = std::vector<std::pair<size_t, size_t>>;
++
+     std::vector<llama_token> tokenize(
+             const std::string & raw_text,
+                          bool   add_special,
+                          bool   parse_special = false) const;
+ 
++    std::vector<llama_token> tokenize(
++            const std::string & raw_text,
++                         bool   add_special,
++                         bool   parse_special,
++             const text_spans &  text_only) const;
++
+     // does not write null-terminator to buf
+     int32_t token_to_piece(
+                   llama_token   token,
 diff --git a/src/llama.cpp b/src/llama.cpp
 index cee6a7dc4..0f8c8fa24 100644
 --- a/src/llama.cpp
@@ -168014,32 +168216,34 @@ index f43490ee2..f32d6adfb 100644
  ### Routing requests
  
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 37d73ff06..2d6a6829c 100644
+index 37d73ff06..6233ec108 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -1577,6 +1577,302 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
+@@ -1577,6 +1577,209 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
      return process_mtmd_prompt(mctx, prompt, files, init_opt);
  }
  
 +//
-+// Tool text: a tool result (a "tool" / "function" message) or the arguments of an assistant's tool call is data that
-+// came from outside -- a file, a web page, a database row, or text the model copied from one.  A special-token string
-+// in it ("<|im_end|>", "</tool_call>", "<think>", ...) must stay that text: as a token it would end the tool result and
-+// forge a turn, a tool call or a tool result of its own.  Before the template is applied every protected string there
-+// is wrapped in two marks; after it, the tokenizer takes the marked strings as ordinary text (split after their first
-+// character, so that no piece holds a whole one) and the rest of the prompt as before.  An assistant's own text (content
-+// and reasoning) can carry such a string too -- the model can copy one from a tool result as ordinary characters -- so
-+// there the control-token strings (the turn boundaries) stay text as well; a real control token never reaches the reply
-+// text unless --special is given, and then assistant text is left alone.  The model reads the same characters, and a
-+// request without such strings is tokenized exactly as before.  Where the marks cannot reach the
-+// tokenizer (a multimodal prompt, a vocab that is not byte-level BPE, a template that rewrote them) the strings are
-+// broken with a space after their first character instead.  LLAMA_SERVER_TOOL_TEXT=0: off.
++// Tool text: a special-token string that arrives as CHARACTERS in a request is data, not a token.  A tool result (a
++// "tool" / "function" message) or the arguments of an assistant's tool call is text that came from outside -- a file, a
++// web page, a database row, or text the model copied from one -- and a "<|im_end|>", "</tool_call>" or "<think>" in it as
++// a token would end the tool result and forge a turn, a tool call or a tool result of its own.  User and system text is
++// the same kind of data (a client that returns tool output in a `user` message, an environment dump, an MCP resource),
++// and so is an assistant's own reply echoed back by the client.
++//
++// The chat renderer already knows which span of the prompt is which: every part of common_chat_prompt that came from the
++// request carries is_input (jinja::MARK_INPUT, "from user input, special tokens inside must not be parsed").  Those
++// parts' byte spans go to the tokenizer (llama_tokenize_text_spans), which matches no special token inside a span -- not
++// a CONTROL one and not a USER_DEFINED one -- so the template's own special tokens are tokens and a string that came
++// from the request is the characters it is.  The model reads the same characters as before, and a request whose input
++// parts hold no special-token string is tokenized exactly as it was.
++//
++// Two cases cannot use the spans and fall back to breaking each protected string with a space after its first
++// character: a request that carries media (the prompt stays a string for mtmd, which tokenizes it itself) and a
++// tokenization that does not give the prompt back as text.  A route that renders its own prompt (the legacy template
++// route, --jinja off) marks nothing, so it takes the space fallback as well.  LLAMA_SERVER_TOOL_TEXT=0: off.
 +// LLAMA_SERVER_TOOL_TEXT_CENSUS=1: one line per request.
 +//
-+
-+// U+FDD0 / U+FDD1: Unicode noncharacters, never part of interchanged text (a client's copy is dropped)
-+static const std::string TOOL_TEXT_OPEN  = "\xEF\xB7\x90";
-+static const std::string TOOL_TEXT_CLOSE = "\xEF\xB7\x91";
 +
 +std::vector<std::string> server_tool_text_protected(const llama_vocab * vocab, const common_chat_templates * tmpls, bool control_only) {
 +    const std::string src = common_chat_templates_source(tmpls, "") + "\n" + common_chat_templates_source(tmpls, "tool_use");
@@ -168095,17 +168299,10 @@ index 37d73ff06..2d6a6829c 100644
 +    return b < 0x80 ? 1 : (b >> 5) == 0x6 ? 2 : (b >> 4) == 0xE ? 3 : (b >> 3) == 0x1E ? 4 : 1;
 +}
 +
-+static void tool_text_strip(std::string & s) {
-+    for (const std::string * mark : { &TOOL_TEXT_OPEN, &TOOL_TEXT_CLOSE }) {
-+        for (size_t pos = s.find(*mark); pos != std::string::npos; pos = s.find(*mark, pos)) {
-+            s.erase(pos, mark->size());
-+        }
-+    }
-+}
++enum tool_text_mode { TOOL_TEXT_COUNT, TOOL_TEXT_SPACE };
 +
-+enum tool_text_mode { TOOL_TEXT_COUNT, TOOL_TEXT_MARK, TOOL_TEXT_SPACE };
-+
-+// counts the protected strings in s and, unless counting, wraps each in the marks or breaks it with a space
++// counts the protected strings in s and, unless counting, breaks each with a space after its first character (so that no
++// piece holds a whole special-token string) -- the fallback for a prompt the spans cannot reach
 +static size_t tool_text_apply(std::string & s, const tool_text_matcher & m, const tool_text_mode mode) {
 +    size_t      n    = 0;
 +    size_t      last = 0;
@@ -168119,16 +168316,10 @@ index 37d73ff06..2d6a6829c 100644
 +        ++n;
 +        if (mode != TOOL_TEXT_COUNT) {
 +            out.append(s, last, i - last);
-+            if (mode == TOOL_TEXT_MARK) {
-+                out += TOOL_TEXT_OPEN;
-+                out.append(s, i, len);
-+                out += TOOL_TEXT_CLOSE;
-+            } else {
-+                const size_t c = std::min(tool_text_char_len(s[i]), len);
-+                out.append(s, i, c);
-+                out += ' ';
-+                out.append(s, i + c, len - c);
-+            }
++            const size_t c = std::min(tool_text_char_len(s[i]), len);
++            out.append(s, i, c);
++            out += ' ';
++            out.append(s, i + c, len - c);
 +            last = i + len;
 +        }
 +        i += len;
@@ -168141,45 +168332,24 @@ index 37d73ff06..2d6a6829c 100644
 +}
 +
 +struct tool_text_count {
-+    size_t strings = 0; // protected strings found
++    size_t strings = 0; // protected strings found in the request's text
 +    size_t results = 0; // tool results that hold one
 +    size_t args    = 0; // tool calls whose arguments hold one
-+    size_t replies = 0; // assistant messages whose text holds a control-token string
++    size_t replies = 0; // assistant messages whose text holds one
++    size_t inputs  = 0; // user / system messages whose text holds one
++    size_t broken  = 0; // the ones the space fallback can break (tool data, assistant text, tool-call arguments)
 +};
 +
-+// drops any client copy of the marks from every message and tool, so that a request cannot carry its own marks into the
-+// region the template sees (called only while the protection is armed: the kill switch sends the request unchanged)
-+static void tool_text_strip_inputs(common_chat_templates_inputs & inputs) {
-+    for (auto & tool : inputs.tools) {
-+        tool_text_strip(tool.name);
-+        tool_text_strip(tool.description);
-+        tool_text_strip(tool.parameters);
-+    }
-+    for (auto & msg : inputs.messages) {
-+        tool_text_strip(msg.content);
-+        tool_text_strip(msg.reasoning_content);
-+        tool_text_strip(msg.tool_name);
-+        tool_text_strip(msg.tool_call_id);
-+        tool_text_strip(msg.extra_json);
-+        for (auto & part : msg.content_parts) {
-+            tool_text_strip(part.text);
-+        }
-+        for (auto & tc : msg.tool_calls) {
-+            tool_text_strip(tc.name);
-+            tool_text_strip(tc.arguments);
-+            tool_text_strip(tc.id);
-+        }
-+    }
-+}
-+
-+// treats the tool results and tool-call arguments (m: all protected strings) and the assistant text (mc: the
-+// control-token strings); strip drops a client's own copy of the marks first, so the count sees what the template sees
++// counts the protected strings in the request (m: the CONTROL / UNKNOWN and template-USER_DEFINED strings, i.e. what a
++// token would make special; mc: the CONTROL / UNKNOWN ones) and, in TOOL_TEXT_SPACE, breaks them with a space.  The
++// space fallback only touches tool data and assistant text, and in assistant text only the CONTROL / UNKNOWN strings (a
++// USER_DEFINED one there can be a token the model really generated and a client echoed back): a user's own words are
++// never rewritten, and a request that carries media cannot use the spans, so its user text keeps whatever
++// special-token strings it holds
 +static tool_text_count tool_text_inputs(common_chat_templates_inputs & inputs, const tool_text_matcher & m,
-+                                        const tool_text_matcher & mc, const tool_text_mode mode, const bool strip) {
++                                        const tool_text_matcher & mc, const tool_text_mode mode) {
 +    tool_text_count c;
-+    if (strip) {
-+        tool_text_strip_inputs(inputs);
-+    }
++    const bool space = mode == TOOL_TEXT_SPACE;
 +    for (auto & msg : inputs.messages) {
 +        if (msg.role == "tool" || msg.role == "function") {
 +            size_t k = tool_text_apply(msg.content, m, mode);
@@ -168187,124 +168357,63 @@ index 37d73ff06..2d6a6829c 100644
 +                k += tool_text_apply(part.text, m, mode);
 +            }
 +            c.strings += k;
++            c.broken  += k;
 +            c.results += k > 0;
 +        } else if (msg.role == "assistant") {
-+            size_t k = tool_text_apply(msg.content, mc, mode) + tool_text_apply(msg.reasoning_content, mc, mode);
++            const tool_text_matcher & ma = space ? mc : m;
++            size_t k = tool_text_apply(msg.content, ma, mode) + tool_text_apply(msg.reasoning_content, ma, mode);
 +            for (auto & part : msg.content_parts) {
-+                k += tool_text_apply(part.text, mc, mode);
++                k += tool_text_apply(part.text, ma, mode);
 +            }
 +            c.strings += k;
 +            c.replies += k > 0;
-+            for (auto & tc : msg.tool_calls) {
-+                const size_t k = tool_text_apply(tc.arguments, m, mode);
-+                c.strings += k;
-+                c.args    += k > 0;
++            if (space) {
++                c.broken += k;
++            } else {
++                size_t kb = tool_text_apply(msg.content, mc, TOOL_TEXT_COUNT) + tool_text_apply(msg.reasoning_content, mc, TOOL_TEXT_COUNT);
++                for (auto & part : msg.content_parts) {
++                    kb += tool_text_apply(part.text, mc, TOOL_TEXT_COUNT);
++                }
++                c.broken += kb;
 +            }
++            for (auto & tc : msg.tool_calls) {
++                const size_t ka = tool_text_apply(tc.arguments, m, mode);
++                c.strings += ka;
++                c.broken  += ka;
++                c.args    += ka > 0;
++            }
++        } else {
++            // user / system: counted, never rewritten
++            size_t k = tool_text_apply(msg.content, m, TOOL_TEXT_COUNT);
++            for (auto & part : msg.content_parts) {
++                k += tool_text_apply(part.text, m, TOOL_TEXT_COUNT);
++            }
++            c.strings += k;
++            c.inputs  += k > 0;
 +        }
 +    }
 +    return c;
 +}
 +
-+// the protected strings in s
-+static size_t tool_text_count_in(const std::string & s, const tool_text_matcher & m) {
-+    size_t n = 0;
-+    for (size_t i = 0; i < s.size();) {
-+        const size_t len = m.at(s, i);
-+        n += len > 0;
-+        i += len > 0 ? len : 1;
++// the byte spans of the prompt's input parts: the text that came from the request, in which no special token is matched
++static std::vector<std::pair<size_t, size_t>> tool_text_input_spans(const common_chat_prompt & prompt) {
++    std::vector<std::pair<size_t, size_t>> spans;
++    size_t off = 0;
++    for (const auto & part : prompt.parts) {
++        if (part.is_input() && !part.text.empty()) {
++            spans.emplace_back(off, off + part.text.size());
++        }
++        off += part.text.size();
 +    }
-+    return n;
++    return spans;
 +}
 +
-+// whether the marks came through the template: every OPEN is closed before the next mark, and outside the marked strings
-+// the prompt holds as many protected strings as prompt_space, the same request rendered with the strings broken (that
-+// is, the template's own special tokens) -- a template that escaped, split or dropped a mark fails one of the two
-+static bool tool_text_marks_intact(const std::string & prompt, const tool_text_matcher & m, const std::string & prompt_space) {
-+    size_t outside = 0;
-+    for (size_t i = 0; i < prompt.size();) {
-+        if (prompt.compare(i, TOOL_TEXT_OPEN.size(), TOOL_TEXT_OPEN) == 0) {
-+            const size_t b = i + TOOL_TEXT_OPEN.size();
-+            const size_t e = prompt.find(TOOL_TEXT_CLOSE, b);
-+            if (e == std::string::npos || prompt.substr(b, e - b).find(TOOL_TEXT_OPEN) != std::string::npos) {
-+                return false;
-+            }
-+            i = e + TOOL_TEXT_CLOSE.size();
-+            continue;
-+        }
-+        if (prompt.compare(i, TOOL_TEXT_CLOSE.size(), TOOL_TEXT_CLOSE) == 0) {
-+            return false; // a CLOSE without its OPEN
-+        }
-+        const size_t len = m.at(prompt, i);
-+        outside += len > 0;
-+        i       += len > 0 ? len : 1;
-+    }
-+    return outside == tool_text_count_in(prompt_space, m);
-+}
-+
-+// s as ordinary text: cut after the first character of every protected string in it, so that no piece holds a whole
-+// one, and tokenize the pieces without special tokens (parse_special = false still matches USER_DEFINED ones)
-+static void tool_text_tokenize_plain(const llama_vocab * vocab, const std::string & s, const tool_text_matcher & m, llama_tokens & out) {
-+    size_t last = 0;
-+    for (size_t i = 0; i < s.size(); ++i) {
-+        if (m.at(s, i) > 0) {
-+            const size_t cut = i + tool_text_char_len(s[i]);
-+            const auto   t   = common_tokenize(vocab, s.substr(last, cut - last), false, false);
-+            out.insert(out.end(), t.begin(), t.end());
-+            last = cut;
-+            i    = cut - 1;
-+        }
-+    }
-+    const auto t = common_tokenize(vocab, s.substr(last), false, false);
-+    out.insert(out.end(), t.begin(), t.end());
-+}
-+
-+// the marked prompt with the marks taken out: the text the piecewise tokenization below has to give back
-+static std::string tool_text_unmark(const std::string & prompt) {
-+    std::string out;
-+    for (size_t i = 0; i < prompt.size();) {
-+        if (prompt.compare(i, TOOL_TEXT_OPEN.size(), TOOL_TEXT_OPEN) == 0) {
-+            const size_t b = i + TOOL_TEXT_OPEN.size();
-+            const size_t e = prompt.find(TOOL_TEXT_CLOSE, b);
-+            out.append(prompt, b, e - b);
-+            i = e + TOOL_TEXT_CLOSE.size();
-+            continue;
-+        }
-+        out += prompt[i++];
-+    }
-+    return out;
-+}
-+
-+// the marked prompt as common_tokenize(vocab, prompt, true, true) would tokenize it, except that each marked string is
-+// ordinary text (a byte-level BPE vocab: a piece adds no prefix, so the pieces decode to the same characters)
-+static llama_tokens tool_text_tokenize(const llama_vocab * vocab, const std::string & prompt, const tool_text_matcher & m) {
-+    llama_tokens out;
-+    if (llama_vocab_get_add_bos(vocab)) {
-+        out.push_back(llama_vocab_bos(vocab));
-+    }
-+    for (size_t i = 0; i < prompt.size();) {
-+        const size_t o = prompt.find(TOOL_TEXT_OPEN, i);
-+        const auto   t = common_tokenize(vocab, prompt.substr(i, o == std::string::npos ? std::string::npos : o - i), false, true);
-+        out.insert(out.end(), t.begin(), t.end());
-+        if (o == std::string::npos) {
-+            break;
-+        }
-+        const size_t b = o + TOOL_TEXT_OPEN.size();
-+        const size_t e = prompt.find(TOOL_TEXT_CLOSE, b); // tool_text_marks_intact() checked the pairs
-+        tool_text_tokenize_plain(vocab, prompt.substr(b, e - b), m, out);
-+        i = e + TOOL_TEXT_CLOSE.size();
-+    }
-+    if (llama_vocab_get_add_eos(vocab)) {
-+        out.push_back(llama_vocab_eos(vocab));
-+    }
-+    return out;
-+}
-+
-+// whether the tokens give the prompt back as text.  tool_text_tokenize() re-derives llama_vocab::tokenize's BOS/EOS and
-+// per-fragment behaviour, so a vocab whose pre-tokenizer adds a prefix, normalizes a fragment or strips one (a
-+// metaspace_prepend_scheme "first", a SOPRANO / NEMOTRON_3_5_EMBD / MMBERT pre-type, a <mask> LSTRIP) can move the text
-+// the model reads.  This is the check common_chat_input_tokenize() makes: on a mismatch the request keeps its strings
-+// BROKEN (the space fallback) instead of taking a token array that does not decode to the prompt.
-+static bool tool_text_tokenize_ok(const llama_vocab * vocab, const std::string & prompt, const llama_tokens & toks) {
++// whether the tokens give the prompt back as text: the spans change which text becomes a special token, never the
++// characters, so a vocab whose pre-tokenizer adds a prefix, normalizes a fragment or strips one (a metaspace
++// prepend_scheme "first", a SOPRANO / NEMOTRON_3_5_EMBD / MMBERT pre-type, a <mask> LSTRIP) shows up here and takes the
++// request to the space fallback instead of a token array that does not decode to the prompt.  (This is the check
++// common_chat_input_tokenize() makes.)
++static bool tool_text_tokens_ok(const llama_vocab * vocab, const std::string & prompt, const llama_tokens & toks) {
 +    size_t b = 0;
 +    size_t e = toks.size();
 +    if (llama_vocab_get_add_bos(vocab) && b < e && toks[b] == llama_vocab_bos(vocab)) {
@@ -168314,33 +168423,35 @@ index 37d73ff06..2d6a6829c 100644
 +        --e;
 +    }
 +    const llama_tokens body(toks.begin() + b, toks.begin() + e);
-+    return common_detokenize(vocab, body, true) == tool_text_unmark(prompt);
++    return common_detokenize(vocab, body, true) == prompt;
 +}
 +
  // used by /chat/completions endpoint
  json oaicompat_chat_params_parse(
      const llama_vocab * vocab,
-@@ -1767,13 +2063,68 @@ json oaicompat_chat_params_parse(
+@@ -1767,13 +1970,79 @@ json oaicompat_chat_params_parse(
  
      inputs.force_pure_content = opt.force_pure_content;
  
-+    // tool text (see above): count first, then mark (or break) only when there is something to protect
++    // tool text (see above): count first, then keep the input parts as text -- or, where the spans cannot reach the
++    // tokenizer, break the strings with a space -- only when there is something to protect
 +    static const bool tool_text_on     = [] { const char * e = getenv("LLAMA_SERVER_TOOL_TEXT"); return e == nullptr || atoi(e) != 0; }();
 +    static const bool tool_text_census = [] { const char * e = getenv("LLAMA_SERVER_TOOL_TEXT_CENSUS"); return e != nullptr && atoi(e) != 0; }();
 +    const tool_text_matcher tt_match(opt.tool_text_protected);
 +    const tool_text_matcher tt_control(opt.tool_text_control);
-+    const tool_text_count   tt_count = tool_text_inputs(inputs, tt_match, tt_control, TOOL_TEXT_COUNT, tool_text_on);
-+    // the marks reach the tokenizer only with a byte-level BPE vocab (a piece adds no prefix) and a TEXT prompt: a request
-+    // that carries media keeps its prompt a string for mtmd, so only that request takes the space fallback.  A
-+    // vision-capable server reading a text-only request is not a multimodal prompt and must not have its tool data broken.
-+    const bool tt_marks = vocab != nullptr && llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_BPE && out_files.empty();
-+    const char * tt_mode = tt_count.strings == 0 ? "none" : !tool_text_on ? "off" : tt_marks ? "text" : "space";
++    tool_text_count         tt_count = tool_text_inputs(inputs, tt_match, tt_control, TOOL_TEXT_COUNT);
++    // a request that carries media keeps its prompt a STRING for mtmd, which tokenizes it itself, so only that request
++    // takes the space fallback.  A vision-capable server reading a text-only request is not a multimodal prompt: it goes
++    // through the spans like any other, and its tool data is never broken by a space.
++    const bool   tt_space = !out_files.empty();
++    const char * tt_mode  = tt_count.strings == 0 ? "none" : !tool_text_on ? "off" : tt_space ? "space" : "parts";
 +    common_chat_templates_inputs inputs_plain;
-+    if (tt_count.strings > 0 && tool_text_on) {
-+        if (tt_marks) {
++    if (tool_text_on && tt_count.broken > 0) {
++        if (tt_space) {
++            tool_text_inputs(inputs, tt_match, tt_control, TOOL_TEXT_SPACE);
++        } else {
 +            inputs_plain = inputs; // for the fallback
 +        }
-+        tool_text_inputs(inputs, tt_match, tt_control, tt_marks ? TOOL_TEXT_MARK : TOOL_TEXT_SPACE, true);
 +    }
 +
      // Apply chat template to the list of messages
@@ -168351,31 +168462,40 @@ index 37d73ff06..2d6a6829c 100644
  
 -    llama_params["prompt"] = out_session.prompt().str();
 +    std::string prompt = out_session.prompt().str();
-+    if (tt_count.strings > 0 && tool_text_on && tt_marks) {
-+        // the same request with the strings broken: the template's own special tokens, and the fallback
-+        tool_text_inputs(inputs_plain, tt_match, tt_control, TOOL_TEXT_SPACE, false);
-+        common_chat_session session_space(opt.tmpls.get(), vocab, inputs_plain, session_params);
-+        const std::string   prompt_space = session_space.prompt().str();
-+        llama_tokens        tt_toks;
-+        if (!tool_text_marks_intact(prompt, tt_match, prompt_space)) {
-+            // the template rewrote a mark (e.g. a tojson that escapes it): keep the strings broken instead
-+            tt_mode = "space (the template changed the marks)";
-+        } else {
-+            tt_toks = tool_text_tokenize(vocab, prompt, tt_match);
-+            if (!tool_text_tokenize_ok(vocab, prompt, tt_toks)) {
++    llama_params["prompt"] = prompt;
++
++    bool tt_done = false;
++    if (tool_text_on && !tt_space && vocab != nullptr) {
++        // every part of the prompt that came from the request is ordinary text: no special token is matched there
++        const auto  spans = tool_text_input_spans(out_session.prompt());
++        llama_tokens tt_toks;
++        if (!spans.empty()) {
++            tt_toks = common_tokenize(vocab, prompt, true, true, spans);
++            if (!tool_text_tokens_ok(vocab, prompt, tt_toks)) {
 +                tt_toks.clear();
-+                tt_mode = "space (the tokenizer changed the text)";
++                tt_mode = "space (the tokenizer moved the text)";
 +            }
 +        }
 +        if (!tt_toks.empty()) {
 +            llama_params["prompt"] = std::move(tt_toks);
-+        } else {
++            tt_done = true;
++        } else if (tt_count.broken > 0) {
++            // a route that renders its own prompt (the legacy template route, --jinja off) marks nothing: it has no
++            // input parts, so the strings are broken with a space instead
++            if (spans.empty()) {
++                tt_mode = "space (no input parts)";
++            }
++            tool_text_inputs(inputs_plain, tt_match, tt_control, TOOL_TEXT_SPACE);
++            common_chat_session session_space(opt.tmpls.get(), vocab, inputs_plain, session_params);
 +            out_session = std::move(session_space);
-+            prompt      = prompt_space;
++            prompt      = out_session.prompt().str();
 +            llama_params["prompt"] = prompt;
++            tt_done = true;
 +        }
-+    } else {
-+        llama_params["prompt"] = prompt;
++    }
++    if (!tt_done && tool_text_on && !tt_space) {
++        // nothing reached the tokenizer (the prompt has no input part): the prompt is the stock one
++        tt_mode = "none";
 +    }
 +    if (tool_text_census && vocab != nullptr) {
 +        const llama_tokens toks = llama_params.at("prompt").is_array() ? llama_params.at("prompt").get<llama_tokens>()
@@ -168384,8 +168504,8 @@ index 37d73ff06..2d6a6829c 100644
 +        for (const llama_token t : toks) {
 +            n_special += (llama_vocab_get_attr(vocab, t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_USER_DEFINED)) != 0;
 +        }
-+        SRV_INF("tool_text: mode=%s strings=%zu tool_results=%zu tool_args=%zu replies=%zu prompt_tokens=%zu special_tokens=%zu\n",
-+                tt_mode, tt_count.strings, tt_count.results, tt_count.args, tt_count.replies, toks.size(), n_special);
++        SRV_INF("tool_text: mode=%s strings=%zu tool_results=%zu tool_args=%zu replies=%zu inputs=%zu prompt_tokens=%zu special_tokens=%zu\n",
++                tt_mode, tt_count.strings, tt_count.results, tt_count.args, tt_count.replies, tt_count.inputs, toks.size(), n_special);
 +    }
  
      // Reasoning budget: pass parameters through to sampling layer
@@ -168414,7 +168534,7 @@ index 6762730ec..129732f95 100644
  json oaicompat_completion_params_parse(const json & body);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 85eb49e13..e18ae1cfe 100644
+index 85eb49e13..6124b1f3a 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -311,6 +311,14 @@ struct server_slot {
@@ -169841,20 +169961,26 @@ index 85eb49e13..e18ae1cfe 100644
      impl->queue_results.terminate();
  }
  
-@@ -5339,8 +6343,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
-         if (ctx_server.mctx != nullptr && chat_session.has_template()) {
+@@ -5336,11 +6340,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         // process prompt
+         std::vector<server_tokens> inputs;
+ 
+-        if (ctx_server.mctx != nullptr && chat_session.has_template()) {
++        if (ctx_server.mctx != nullptr && chat_session.has_template() && !prompt.is_array()) {
              // chat path, only the media markers from the chat template are replaced by files
              inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
 -        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
 -            // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
 +        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr && prompt.is_string()) {
 +            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-+            // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): it carries
-+            // no media, so it takes the generic path below instead of the mtmd one.
++            // A chat prompt can also arrive as tokens (the tool-text protection of oaicompat_chat_params_parse): the
++            // token array is the prompt, and re-tokenizing the session here would ignore it (this branch used to come
++            // first, so a vision server read the protected text as real special tokens plus the marks that used to
++            // delimit it).  It carries no media, so it takes the generic path below instead of the mtmd one.
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -6411,7 +7417,20 @@ void server_routes::init_routes() {
+@@ -6411,7 +7419,20 @@ void server_routes::init_routes() {
              meta->chat_params,
              files,
              session);
@@ -169876,7 +170002,7 @@ index 85eb49e13..e18ae1cfe 100644
          return res;
      };
  
-@@ -7270,7 +8289,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -7270,7 +8291,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
  
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;

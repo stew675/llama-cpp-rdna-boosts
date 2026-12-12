@@ -51,7 +51,6 @@ left in this file.  The r236 re-base
 | # | subject | kind | status |
 |---|---|---|---|
 | **378** | the `wip/prefill-decode-arms/` two-arm server **corrupts output under heavy concurrent load**: the maintainer reproduced a corruption on 2026-11-24 by pushing it hard (pair ON, concurrent prefill + decode; the candidate otherwise passes its own crash/state/text/gate ladder).  No reproducer, no captured failing run and no localisation yet -- this is the campaign's last known open defect and it is why the artifact ships as BETA | beta candidate / correctness | **OPEN -- TWO SUSPECTS, one now fixed.**  **SUSPECT 1 (r363): block 14's attendance pool served STALE K/V after any batch that wrote the KV mirror without resolving through it (a prefill chunk, the QSA dense/shortcut arm) — i.e. exactly a slot re-prefilling cells another slot left resident, which is what a pair under concurrent prefill + decode does constantly.  The pool WAS ON in the corruption run: `LLAMA_KV_REGION_POOL=N` (`--kv-region-pool N`) is the same switch as `--kv-attendance-pool on` (the numeric size is IGNORED since r247, the placement is not), and this box's Flash-Next IQ4_NL `runme` sets `LLAMA_KV_REGION_POOL=32768`.  It is FIXED in block 14 (r363, `ggml_kv_pool_drop`, GitHub PR #369) and the pool ALONE is measured to corrupt an answer (225-228 M VERIFY mismatches on the r362 tree, 0 with the fix, gfx1201 and gfx1100) — see §378.**  SUSPECT 2 is the pair itself, still needing a REPRODUCER first (the shape, the request pattern and the symptom are not recorded beyond "pushed hard"); then the usual split: text/KLD oracles on the same shape, the gate that owns the mechanism, and `INVARIANTS.md` for the fact.  **AND AS OF THE r369 PORT (2026-11-27, `WORKLOG.md` 261127.023) THE PAIR NO LONGER SHARES THE STAGED TRANSPORT** -- `llama_context_disable_staged_transport()` puts both arms on the plain whole-table/gather transport because r369's pipeline slots, transport region and Meta ring are backend state booked per scheduler -- so the slot-aliasing and the release race are gone *by construction*, which removes a whole candidate mechanism for a two-arm-only corruption (a re-test should start from the ported artifact; nothing published was ever affected, and the port also measures 33 % faster prefill on the pair's host-expert arm).  Re-entry: any pair run that returns text differing from the single-context server at the same seed, or a `state-split`/`arms` gate failure that is not reproducible on the pair-off arm |
-| **382** | block 12's tool-text protection is a WORKAROUND for a missing piece: the renderer already carries `common_chat_prompt_part::is_input` ("from user input, special tokens inside must not be parsed") and nothing consumes it, so a tool result's special-token strings have to be marked and re-tokenized by hand | correctness / design (delivery) | **PARKED** -- the real fix is per-PART tokenization: one flag in `llama_vocab::tokenize`/`tokenizer_st_partition` meaning "no special-token matching at all" (today `parse_special=false` still matches USER_DEFINED ones), then tokenize `out_session.prompt().parts` with it on every `is_input` part.  That removes the marks, the second template render, the intactness heuristic and the space fallback, and covers `user`/`system` text too; take it at a re-base or when upstream offers a tokenizer-side switch -- `§382` |
 | **388** | the tensor split gets the staging transport's DEPTH/region/selector win but not its **fill-ahead** and **in-place consume**, and both are structural rather than shortcuts: the Meta drain consumes every pending entry per `graph_compute` (a prefetch is drained early and serializes), and the in-place redirect is measurably wrong for an offloaded expert table | architecture / performance (delivery) | **OPEN -- the follow-up campaign is `wip/tensor-split-stage-overlap/`** (scoped, not started: its `README.md` is the plan)  Prerequisites: a per-split drain plus a `stage_prefilled` split flag for the fill-ahead, then the in-place consume behind clean-text + tail checks.  Worth the +8.1 % the staged form already measures at 40 % coverage, extended to the shapes where the gather still wins |
 | **390** | `optional/two-lane-prefill` (`0100`) **LIVELOCKS on a host-expert tier**: a pair shares its backends between the two lanes while the staging transport's slots are per BACKEND, so the lanes alias one slot and the routed host-weight path's synchronous ids readback then waits behind the other lane's queued work.  Measured on the r369 port (3 x R9700, `-sm layer -ts 1,1,1 -ot blk\.0\.attn_q\.weight=ROCm0`, 35B-A3B Q8_0 `-ncmoe 40 -b 2048 -ub 2048`): lane 0 idles at **3 W** while lanes 1/2 spin at **100 % / ~90 W** with no progress | optional artifact (not the delivery) | **OPEN -- the pair is REFUSED on that tier since r369** (`LLAMA_PREFILL_LANES ignored (... host_experts = 1)`), which is honest: this artifact's record measures staging on that arm as a 14.6 % LOSS, so nothing is given up (the two-arm server measures the same trade on its own host-expert arm at r371-beta: 2888 vs 3855-4157 t/s prefill for staging vs the plain transport, `WORKLOG.md` 261127.023).  Re-entry: only if a host-expert pair is ever wanted -- then the slots must be partitioned per lane (a lane offset, depth <= 2 each) and the ids readback made lane-local, and the arm needs its own gate (the current one refuses it, so the defect cannot regress silently).  `optional/two-lane-prefill/README.md` ("Which layouts it reaches") |
 | **471** | the r381 fill-floor verdict is latched **PER PROCESS**, not per device: on a mixed-link `-sm tensor` pair the first device that asks decides for both, so a card whose fill is below `GGML_SCHED_STAGE_FILL_GBPS` never vetoes the carve when it is not the first one enumerated | correctness / mixed-link (delivery) | **OPEN -- measured and reproduced on this box (2026-12-12, r497 tree).** Two cards, `0,1` (x16 fill **18.7 GB/s** + x4 fill **11.5 GB/s**), floor raised between them (`GGML_SCHED_STAGE_FILL_GBPS=15`): the PAIR **carves** (`transport_req=0.40 GiB` on both, `transport buffers: 3 -> 2`) and **device 1 is never probed**, while the same card ALONE declines (`BELOW it`, `transport_req=0.00 GiB`) -- the answer follows enumeration order (`HIP_VISIBLE_DEVICES`, `-dev`), not the hardware.  The shipping floor is `10`, so this box's x4 card is above it and the defect is LATENT here; it becomes active whenever the slow member is under the floor (the r381 reporter's box: fill 7.9 at a 12.5-13.3 ceiling), and the cost is the r381 class on that half -- an un-hideable fill becomes the critical path of every split (the drain waits for the slowest device's chunk) and the region's VRAM is paid twice (eviction, then refill after the drop).  Fix: per-device verdict (`-1` unknown) + a sticky process-wide `declined` that WINS + a memo for a per-device keep (the probe is already cached per `(device, piece)`, so it is one 2 MiB probe per card at the preflight); the part that is more than a few lines is `ggml_cuda_slab_set_stage_region()` -- ONE process-wide request applied to every idle slab's `stage_region`, so a mixed carve/no-carve outcome needs it per device (or the minimum).  Detail: **§471**.  Gate: `scripts/gate-stage-keepup.sh` has no MIXED-link arm (its arm B forces every device to decline, so the latch never disagrees); the arm is two cards with different fills and a floor between them, asserting `transport_req=0.00` on both. |
@@ -68,7 +67,7 @@ r418 when its premise was refuted by measurement), so the D104 port's `q8_0` pre
 1.082x/1.101x on its two shapes and localised to codegen at the 256-VGPR cap, the dead-tile-instance removal decided
 not to be done -- `archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`).**
 **New handles append after the highest issued so far, so the next free handle was `#400` (`#399` was the aged `gate-mwr-exact.sh` pre-r324 text anchor: **issued and CLOSED the same day**, 2026-11-29 -- the maintainer ruled the anchor stale on the evidence in `WORKLOG.md` 261129.024, and the gate re-baselined and re-run green) (`#397` is the block-layer dependency / MMB-cache hoist follow-up, `#398` the few-row MMQ WMMA band-purity question) (`#395` was the old state path's deletion, CLOSED at r498 -- recorded below, `#396` the deferred FA instantiation-structure campaign, `#394` is the qwen4exp
-embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's role-scoped limitation, `#382` its parked redesign, `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` was block 17's unverified CUDA build and is CLOSED at r400 (`WORKLOG.md` 261201.008: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit, so the item could never be validated, and the r383 layer restructure moved the ternary path to block `0009` anyway) `#379` (the whole-graph reader-count cache) is CLOSED at r492 (`WORKLOG.md` 261211.022), `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
+embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` the `0100` host-expert pair livelock it refuses, `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388`/`#387`/`#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's remaining limitations (amended at r499, when `#382` shipped: user / system text is covered now), `#382` was its parked redesign and is CLOSED at r499 (`WORKLOG.md` 261212.015), `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` was block 17's unverified CUDA build and is CLOSED at r400 (`WORKLOG.md` 261201.008: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit, so the item could never be validated, and the r383 layer restructure moved the ternary path to block `0009` anyway) `#379` (the whole-graph reader-count cache) is CLOSED at r492 (`WORKLOG.md` 261211.022), `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
 subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
 
 * **`#394` and `#384` are CLOSED at r486** (2026-12-11, `WORKLOG.md` 261211.012) and **`#464` was CLOSED at r487**
@@ -181,38 +180,6 @@ with the run** (request pattern, `-np`, `-c`, `cache_prompt`): that record is wh
 The two-arm candidate is **not** blocked on this fix for testing (the fd work landed; this defect needs a drafter
 on a 3-device tensor split and a big prefill).  It **is** a blocker for folding the pair into the delivery: a
 promotion that swallowed a lower block's bug would be the wrong shape.
-
-## 382. block 12's tool-text protection is a WORKAROUND — the renderer's `is_input` parts are the real lever
-
-**Status: PARKED** (r357, `ARCHIVE/work/tool-text/`, `INVARIANTS.md` r357, `MANIFESTS.md` gate 43).  The shipped block is
-correct and gated; this row is the *design* debt behind it, recorded so the next session does not re-derive it.
-
-The chat renderer already knows which span is data: `common/jinja` marks every interpolated value with `is_input`
-(`common/jinja/string.cpp`, propagated through `lower`/`replace`/… by `mark_input_based_on`, and documented in
-`common/chat.h` as *"from user input, special tokens inside must not be parsed"*).  `common_chat_prompt` carries it as
-`parts`, and **nothing consumes it for tokenization**: `oaicompat_chat_params_parse()` flattens the prompt with
-`prompt().str()` and `handle_completions_impl()` tokenizes that one string with `parse_special = true`.  That
-flattening is the defect; the block the delivery ships is a workaround for it (mark the strings with U+FDD0/U+FDD1
-before the template, then tokenize each marked string as ordinary text — see `patches/README.md` block 12).
-
-**The real fix is two small changes:**
-
-* a flag in `llama_vocab::tokenize` / `tokenizer_st_partition` meaning *no special-token matching at all*.  Today
-  `parse_special = false` skips only CONTROL / UNKNOWN and **still matches USER_DEFINED tokens** (Qwen's `<think>`,
-  `<tool_call>`, `<tool_response>`), which is why "just turn parse_special off" does not close the forgery
-  (`INVARIANTS.md` r357 item 1);
-* tokenize `out_session.prompt().parts` with that flag on every `is_input` part, ordinary parsing otherwise.
-
-**What that buys:** the marks, the second template render (the +1 ms per request `/apply-template` shows), the
-`tool_text_marks_intact()` heuristic and the whole space fallback disappear; a request carrying media and a non-BPE
-vocab stop needing a fallback at all; and `user` / `system` text is covered too, which the shipped block leaves
-forgeable **by design** (`#383`) — a forged turn in a `user` message still returns `PWNED` (measured).
-
-**Why it did not ship now:** it is a tokenizer-API change (a fourth `parse_special` state, or a new argument) touching
-`src/llama-vocab.cpp` and the one consumer, with a much wider blast radius than the block — every tokenization call
-site is in scope for review — and the maintainer's r357 call was to take the submission's shape into the delivery and
-park the redesign.  **Re-entry:** upstream offering a tokenizer-side "no special tokens" switch (then the block
-becomes a 20-line call-site change), or a session that is already touching `llama_vocab::tokenize`.
 
 ## 471. The r381 fill-floor verdict is one bit for the whole PROCESS, so a mixed-link pair's slow card never votes
 
@@ -466,28 +433,30 @@ oracle itself does not exist there.  Re-entry: a TQ MoE GGUF (then `MUL_MAT_ID` 
 `test-backend-ops` TQ run can be compared.  `scripts/gate-tq.sh` reports the first two as not covered rather than
 skipping them silently, and `patches/README.md` block 17 names all three.
 
-### #383 — the tool-text protection does not cover `user` / `system` text, meaning-level injection, or the realtime endpoint (r357)
+### #383 — the tool-text protection does not cover meaning-level injection or the realtime endpoint (r357, AMENDED r499)
 
-**Accepted limitation** (r357, contributor PR #360; block 12's r357 amendment).  The block protects **by message role**:
-`tool` / `function` content, an assistant's `tool_calls[].arguments`, and an assistant's own content/reasoning (the
-CONTROL / UNKNOWN strings only there).  User and system text is deliberately untouched, so a *client* that returns tool
-output in a `user` message — the text tool protocols, a late result, a sub-agent's summary, an environment dump — is
-unprotected: measured on the delivery build, a forged turn placed in a `user` message still returns `PWNED`
-(`archive/work/tool-text/README.md`).  Also not stopped: **meaning-level injection** (with the protection on, a forged
-"second tool result" becomes plain words inside the one real tool result and the model still follows them), and
-`server-realtime.cpp`, which builds its own chat session and never reaches `oaicompat_chat_params_parse()`.
+**Accepted limitation** (r357, contributor PR #360; amended at r499 when `#382` shipped).  The protection keeps a
+special-token string that arrives as CHARACTERS in a request body as text, across every input span of the rendered
+prompt: a tool result, a tool call's arguments, an assistant's own content/reasoning, and -- since r499 -- `user` and
+`system` text (the r357 role-scoped limit is gone; measured on gate 43, the forged turn in a `user` message keeps the
+template's own 10 special tokens instead of 15).  What no tokenizer can stop, and this file records rather than tracks:
 
-A **request that carries media** and a **non-BPE vocab** take the space fallback, which keeps the strings from becoming
-tokens by breaking them (`< |im_end|>` — the model reads a space the client did not send); that is a documented
-degradation, now scoped to requests that really carry media (`INVARIANTS.md` r357 item 4).  A single-character
-protected string is also unsplittable by either mechanism — no vocab in fleet has one (checked with
-`llama_vocab_get_attr`: Qwen3.8 0/33, Gemma4 0/24, a Llama-3 vocab 0/256).
+* **meaning-level injection.**  With the protection on, a forged "second tool result" is plain words inside the one real
+  tool result, and the model can still choose to follow them (`archive/work/tool-text/`).  The defence is client-side:
+  tool permissions, confirmation before side effects, least privilege.
+* **`server-realtime.cpp`** builds its own chat session and never reaches `oaicompat_chat_params_parse()`.  Re-entry:
+  that endpoint gaining a chat-template path of its own.
 
-**Nothing is owed here**: the role-scoped rule is what the block claims, the gate asserts it, and the complete answer is
-the parked redesign (`#382`) — tokenizing the prompt's `is_input` parts — which covers `user`/`system` for free.  The
-re-entry for the *fallback* arms is a client-side escape on a media request, or a tokenizer-side switch; the re-entry for
-the realtime endpoint is that endpoint gaining a chat-template path of its own.  Record: `patches/README.md` block 12,
-`MANIFESTS.md` gate 43, `DIAGNOSTIC.md` §26, `archive/work/tool-text/`.
+Two documented degradations remain, both narrow: a **request that carries media** takes the space fallback (the prompt
+must stay a string for mtmd, which tokenizes it itself), so its tool data is broken with one inserted space
+(`< |im_end|>`); and the legacy `--jinja`-off route renders its own prompt, marks nothing, and takes the same fallback.
+A **non-BPE vocab is no longer degraded** (r499: the spans reach a `gemma4` vocab with the text byte-identical).  A
+single-character protected string is unsplittable by either mechanism -- no vocab in fleet has one (checked with
+`llama_vocab_get_attr`: Qwen3.8 0/33, Gemma4 0/24, a Llama-3 vocab 0/256).  Re-entry for the fallback: a client-side
+escape on a media request, or mtmd taking a per-part tokenization.
+
+Record: `patches/README.md` block `0016`, `MANIFESTS.md` gate 43, `DIAGNOSTIC.md` §26, `INVARIANTS.md` r499,
+`archive/work/tool-text/`.
 
 
 ### #413 — `gate-spec-purity.sh`'s negative control has no decisive shape at the r400 base (FOUND at r400, RETIRED r400)

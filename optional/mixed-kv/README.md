@@ -1,3 +1,5 @@
+**the r499 re-cut** (default tree `b195df052`, tip `db4af87e0`, base `8e821c729`, `TODO` #382, blocks `0012` + `0016`): re-cut against the new default tree (`git am` strict on it).  The artifact touches none of the files r499 edits (`ggml-cuda`'s tile instantiations and the mixed-instance list), so its own diff is unchanged, but the exported commit id and the `index` lines move with the default tree: sha256 `cf6b1f372b6cc8eec3e0fd3926f335662d0dc4c5f66c4e56fe885e017cfe6f3b`, applied tree `289d40bb4a10f204c294ac0c78ebe8fe68c1f335`, cumulative tree with `0100` on top `6e46b4690ba38d5418bc60f6d0cc9ee97d22aa53`.  `scripts/gate-optional-build.sh` (gate 47) PASSes on that tree and **this artifact's own gate, `scripts/gate-mixed-kv.sh`, passes 12/12 there** (FLASH_ATTN_EXT default/mixed0/native0, width purity at W=1..8 for q8_0/q8_0 and both mixed pairs, three text arms, both refusals, kernel journal clean).
+
 **the r497 re-cut** (default tree `a72fbbff9`, tip `4382b1c4c`, base `8e821c729`, `TODO` #387: the stage-vs-gather crossover is a property of the staging FORM, block `0012`): the artifact was NOT re-exported -- its own diff is unchanged and it applies STRICTLY (`git am`) on the new default tree (which touches `ggml-backend.cpp` only, a file this artifact does not patch), so the sha256 stays `555dd32c538951cd12784f940b8cf97a0d6195e53c04be77eb823380da8540b8`; only the applied tree moves with the default tree: `da5a118dc722025789d0141bdfc4381352a05357`, and the cumulative tree with `0100` on top is `ca66343db5b189f67f2b0fb25cc5be505e9af45a`.  `scripts/gate-optional-build.sh` (gate 47) is owed on that cumulative tree.
 
 **the r496 re-cut** (default tree `1de856c4e`, tip `276a757c6`, base `8e821c729`, issue #485 / r496: the per-context cuBLAS residency bounded in block `0001`, `common.cuh` + `ggml-cuda.cu`): re-cut against the new default tree, `git am` strict on it; the applied tree is `e129573a17b5587bbbcfc7b91267a576e9af39e8` and the cumulative tree with the other artifact on top is `5aeb600332efe975138a1a8a5b044ad6d77ffcbc`; the sha256 is `555dd32c538951cd12784f940b8cf97a0d6195e53c04be77eb823380da8540b8` (it patches neither file `0001` edits).
@@ -70,8 +72,8 @@ re-anchored: `6bf5b2f903cf076db9ddb09ae573ec76caeb2e61` alone and
 run on the cumulative build (`scripts/gate-optional-build.sh` gate 47, PASS at `524c59fd`).
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `d4883da1b2471db06b7ca35262896e2659dfa540da38a9679a18e443d88122cd` (the r444 re-base cut; every earlier cut is recorded below), producing tree
-  `0932589633e9ec1eff7a76a9a610c9a7b4aac945` alone and `1e4ea5aef73c584434b041c467272c822485010e` cumulative with
+  `cf6b1f372b6cc8eec3e0fd3926f335662d0dc4c5f66c4e56fe885e017cfe6f3b` (the r499 re-cut; every earlier cut is recorded below), producing tree
+  `289d40bb4a10f204c294ac0c78ebe8fe68c1f335` alone and `6e46b4690ba38d5418bc60f6d0cc9ee97d22aa53` cumulative with
   `0100`.  **r445** (default tree `78c2187e`, tip `5a982b991`): re-cut onto the re-based default tree, patch
   unchanged, producing trees `b96849a9882fefc725a9d23c390f3b9aca7c503b` alone and
   `a44159679b4763bb750e3e7090d7c8873b256e42` cumulative.  **r444**: re-cut onto the 261206 re-base's default tree (`e5fa872a`, 169 upstream commits) -- the

@@ -1,5 +1,14 @@
 # tool-text — a tool result's special-token strings stay TEXT (block 12 amendment, r357)
 
+> **REPLACED at r499 (`TODO` #382): the mechanism described below is HISTORY.**  The marks (U+FDD0/U+FDD1), the
+> hand-rolled piecewise re-tokenization, the `tool_text_marks_intact()` heuristic, the client-mark strip and the second
+> template render are deleted; the prompt's `is_input` parts now give the tokenizer byte spans in which no special token
+> is matched (`llama_tokenize_text_spans`, block `0012`), so a special-token string in ANY input text — tool data, a
+> tool call's arguments, an assistant reply, and now `user` / `system` text — stays the characters it is, on every vocab
+> type.  The space fallback survives only for a request that carries media and for the legacy `--jinja`-off route.  Read
+> `patches/README.md` block `0016` (261212.015 amendment) and `INVARIANTS.md` r499 for the shipped design; this file is
+> kept for the measurements, the three integration fixes and the submitter's own record, all of which still stand.
+
 Promoted to a **block-12 amendment** at `v18-919794500-r357` (contributor PR #360, `@overdoingism`; the campaign was
 submitted as `wip/tool-text/`).  The block reference is `patches/README.md` block 12 (the r357 amendment); the facts
 are `INVARIANTS.md` r357; the gate is `scripts/gate-tool-text.sh` (`MANIFESTS.md` gate 43); the knobs are
