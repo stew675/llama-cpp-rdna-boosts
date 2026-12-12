@@ -53,12 +53,13 @@ runbook: `--gate gate-stage-keepup,gate-host-pool,...` read as ONE gate name and
 PASSes -- it fails loud, never silently green, but it would have re-bought the ladder).  The `--gate` argument is now
 split on commas; repeated `--gate` still works.  Scripts-only, no patch artifact and no gate owed.
 
-**Container images: the worker's job, and it is long.**  `radiance`'s cron watcher picked the tag up on its next
-tick (`11:20:02 new release v19-8e821c729-r497 (last built: v19-8e821c729-r496); building (attempt 1/3)`, log
-`~/.cache/rdna-containers/build-v19-8e821c729-r497.log`).  It builds **11 architectures**, so the job runs well over
-90 minutes and nothing was attempted on this box, per the policy.  Verify once it reports the tag pushed:
-`scripts/build-containers.sh --verify-only` (a missing tag, or a moving tag still carrying r496, exits 1 --
-issue #364).
+**Container images: built off-host and VERIFIED.**  `radiance`'s cron watcher picked the tag up on its next tick
+(`11:20:02 new release v19-8e821c729-r497 (last built: v19-8e821c729-r496); building (attempt 1/3)`) and reported
+`11:40:02 up to date (v19-8e821c729-r497)` -- the 11-arch build finished in ~20 minutes, not the 90 the estimate
+allowed.  Verified on this box, because a push's exit status is not proof (issue #364):
+`scripts/build-containers.sh --verify-only` reads **6/6 tags PRESENT** (`full-rocm-10.2`, `rocm-10.2`, `latest` and
+the three pinned `-v19-8e821c729-r497` / `-8e821c729` forms, all `sha256:0a6857e2dec9`), every moving tag carries
+this release, and the `full-rocm-10.2` module covers all eleven architectures (gfx1030-gfx1201).
 
 ## 261212.010 (r497) -- `TODO` #387 retired: the stage-vs-gather crossover is a property of the staging FORM, measured on three shapes
 
