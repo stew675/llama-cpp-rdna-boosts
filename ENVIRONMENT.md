@@ -1287,3 +1287,11 @@ exposed it.  The refusal names its alternatives (`-sm layer`, the reorder) and i
 `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED` (set = run the shape anyway, with a load-time warning), which exists for an A/B
 arm and the gate, not for a supported configuration.  No end-user tuning lives here: an integrated device is not in
 this delivery's validated set.  See `DIAGNOSTIC.md` §56.
+
+## 57. (pointer) `GGML_CUDA_USE_COUNT_INDEX` — a bisect arm and an oracle, not an end-user variable
+
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §57: the r492 per-graph reader-count index the fusion matchers read
+instead of walking the graph per count (block `0011`), which cuts the dispatcher's host time on a 64-layer hybrid by a
+third and moves no number.  `=0` restores the walk (the A/B) and `=2` answers both ways and aborts on a disagreement
+(the decision-equivalence oracle).  A consumer never sets it.  This section exists only because the two catalogues
+share section numbers.

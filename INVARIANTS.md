@@ -5005,3 +5005,40 @@ Record: `WORKLOG.md` 261211.020; `gate-arch-variants.sh` arm 11 (`igpu-rank`), a
 
 Record: `WORKLOG.md` 261211.021; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §40; `scripts/gate-mwr-exact.sh` (arm F) and
 `test-backend-ops -o MUL_MAT_FUSION`; `patches/README.md` blocks `0011`/`0012`.
+
+## r492 (2026-12-11, `WORKLOG.md` 261211.022) — the dispatcher's reader counts are a per-graph INDEX, not a walk per count; and a host-time win is not a wall-clock win on a bandwidth-bound shape (`TODO` #379 retired, block `0011`)
+
+A fusion that elides a node's output counts that output's readers **through views**, and every such count used to walk
+every source of every node (`ggml_cuda_count_uses`, r318/issue #331; the r355 amendment collapsed the GDN gate's three
+into one walk).  One pass now fills every tensor's count for the whole graph (`ggml_cuda_use_counts`, built on the first
+count a `graph_compute` takes, dropped with it), and the walk stays as the reference behind
+`GGML_CUDA_USE_COUNT_INDEX=0|2`.
+
+1. **The counts were most of the dispatcher's host time, and the ratio is per graph.**  gfx1201, Qwen3.8-27B Q8_0,
+   one card, graphs off: `fuse` **104.3 → 70.1 ms** over the same 25 `graph_compute` (**4.17 → 2.80 ms each, −33 %**)
+   and the backend's whole per-`graph_compute` host time **10.2 → 8.85 ms (−13 %)**.  An index pays `k` walks against
+   one pass, so it pays **exactly where `k` is large and the graph is one big graph** — here `k ≈ 100` over 3 292
+   nodes.  On a shape the scheduler CHOPS, `k` falls with `n` and the two are the same order: a 3-card `-sm tensor`
+   split (48 nodes/`graph_compute`, Qwen4-35B-A3B) reads 205.3 vs 206.8 ms and the host-expert tier (591 nodes,
+   Flash-Next IQ4_NL) 90.2 vs 91.6 ms.  **So a count cache is not a general win: measure the graph geometry before
+   quoting one, and do not "finish the job" on a chopped shape.**
+2. **A host-time win can be invisible in wall clock, and tg128 is then the wrong instrument.**  The same build reads
+   **20.4 t/s at both arms** (pp512 1504 vs 1503) because a graphs-off 27B decode step hides ~9 ms of host behind
+   ~40 ms of bandwidth-bound GPU; the r355 contributor's slower CPU saw the identical code class as a +2.1 % decode
+   win.  The instrument for the claim is `GGML_CUDA_GCDBG=1`'s `fuse=` / per-call breakdown (and the graphs-ON
+   capture arm, 54.9 → 43.1 ms); reporting a green text hash or a flat rate as "no change" would have discarded a
+   real host-time half.
+3. **Where the count lives is a BLOCK question, not a convenience one.**  `ggml_cuda_shexp_gate_sigmoid_try_fuse`
+   (mmvf.cu) takes the same three counts, but that matcher is block `0003`'s and the index is `0011`'s: serving it from
+   the index would create a `0003 → 0011` `check-block-closure.py` edge (SYMBOL + FIELD).  Since the folded shape
+   measures neutral anyway (item 1), it keeps its walk — the closure rule decided a performance question, and that is
+   the correct outcome, not a missed optimisation.
+4. **The reader count is an ORACLE question, and `=2` answers it at every site.**  A count that moved would silently
+   change which kernels run, so the walk is kept and `GGML_CUDA_USE_COUNT_INDEX=2` takes both and aborts on the first
+   disagreement — `0` mismatches over eight model classes in both graphs modes (the r355 campaign's "re-run the
+   pre-change matcher at every accept site" instrument, taken at every count instead).  Text identity is the weaker
+   arm and it reads identical on all nine arms; `gate-lora-fusion.sh` is the arm that owns the count's MEANING and it
+   still declines the LoRA shape (`readers=2 want=1`, `readers=3 want=2`) and fires without an adapter.
+
+Record: `WORKLOG.md` 261211.022; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §57; `scripts/gate-lora-fusion.sh`,
+`scripts/gate-prefill-logits.sh` (0.000000 / 100.000 %); `patches/README.md` blocks `0011`/`0016`.

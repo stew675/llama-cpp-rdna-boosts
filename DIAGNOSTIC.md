@@ -2059,3 +2059,48 @@ naming the rank, `-sm layer` and this variable; this override must LOAD (exit 0)
 layer` control over the same two devices must load with no guard line.  Every arm 11 run is load-only (`-n 0
 --no-warmup`) — the faulting shape is never executed by a release gate.  The arm SKIPs (never PASSes) on a box with
 no integrated device to place at rank 1.
+
+## 57. The fusion matchers' reader counts (`GGML_CUDA_USE_COUNT_INDEX`) — block `0011`, r492
+
+**What it is.**  A fusion that elides a node's output (the Q8_1 MUL chain, the GDN norm-gate skip, the qwen4exp
+CONT/gate arm) must know how many nodes read that output — **through views** as well as directly — before it may stop
+writing it (`ggml_cuda_use_count`; `GREEDY-PURITY.md` §1's rule, issue #331).  Every such count walked every source of
+every node, and a graphs-off 64-layer hybrid takes ~100 of them per `graph_compute`: three per GDN layer in
+`ggml_cuda_gdn_norm_gate_match` and one per gated MUL in `ggml_cuda_find_mul_q8_1_matmul`.  A per-graph index
+(`ggml_cuda_use_counts`) is now filled by ONE pass on the first count a `graph_compute` takes and dropped with that
+graph, so every count is a lookup.  The two are the same number by construction: a source slot counts once for `src`
+and once for `src->view_src`, which is exactly what the walk counts.
+
+**Why a switch.**  It is a matcher INPUT, and a wrong one silently changes which kernels run (a fusion that should
+decline would elide a buffer its readers still need).  So the walk stays in the tree as the reference, and `=2` is a
+per-count oracle: it answers both ways and aborts on the first disagreement — the r355 instrument the campaign asked
+for, taken at every count instead of at selected accept sites.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_USE_COUNT_INDEX` | unset / `1` = the index | `=0` walks the graph per count, i.e. the pre-r492 behaviour and the A/B arm for the host time.  `=2` runs BOTH and `GGML_ABORT`s on a mismatch, naming the tensor and both counts. |
+| `GGML_CUDA_GCDBG` | unset | (pre-existing, block `0001`) `=1` prints the backend's per-`graph_compute` host time and the `fuse=` share of it at exit — the instrument this change is measured with. |
+
+**The numbers it is on for** (gfx1201, ROCm 10.2, Qwen3.8-27B Q8_0, one card `-sm layer`, `GGML_CUDA_DISABLE_GRAPHS=1`
+so the node loop runs every token, 64 generated tokens = 25 `graph_compute`, two rounds per arm, same binary):
+`fuse` **104.0–106.3 → 70.0–70.2 ms** = **4.17 → 2.80 ms per `graph_compute` (−33 %)**, and the backend's whole
+per-`graph_compute` host time **10.2 → 8.85 ms (−13 %)**.  Graphs ON (capture path, 25 captures): `fuse`
+54.9 → 43.1 ms.  The 4B reads 111.0 vs 146.1 ms over 131 calls (−24 %).  **Wall clock is flat on this box** —
+tg128 20.4 t/s in both arms, pp512 1504 vs 1503 — because the model is bandwidth-bound and the host time was already
+hidden behind the GPU (a graphs-off 27B step is ~9 ms of host over ~40 ms of GPU).  The win is host time, which is what
+a slower CPU (the r355 contributor: 14.4 → 7.5 ms per `graph_compute`) and a host-expert/verify shape pay in wall clock.
+
+**Where it is neutral, and why the shared-expert gate still walks.**  On a `-sm tensor` 3-device split and on the
+host-expert tier the scheduler chops the graph (48–591 nodes per `graph_compute`), so a walk was already cheap and the
+index's one pass costs the same: Qwen4-35B-A3B 3-card tensor `fuse` 205.3 vs 206.8 ms, Flash-Next IQ4_NL host-expert
+90.2 vs 91.6 ms.  `ggml_cuda_shexp_gate_sigmoid_try_fuse` (mmvf.cu) therefore keeps its walk: that matcher is block
+`0003`'s, and making it call a `0011` symbol would be a block-closure edge for a shape that measures no win
+(`scripts/check-block-closure.py`).
+
+**Where it is proved.**  `GGML_CUDA_USE_COUNT_INDEX=2` over eight model classes in both graphs modes (27B Q8_0,
+Qwen3.5-4B Q8_0, Qwen3.6-35B-A3B 3-card `-sm layer`, Qwen4-35B-A3B 3-card `-sm tensor`, Qwen3.8-Flash-Next IQ4_NL
+host-expert, Gemma4-E4B, Inkling-2-Mini, Llama3-8B TQ1_0): **0 mismatches**.  Same-seed greedy text is identical
+between `=0` and the default on all nine arms, and `scripts/gate-prefill-logits.sh` reads **0.000000 / 100.000 %**
+(no decision moved, so no kernel moved).  `scripts/gate-lora-fusion.sh` is the arm that owns the count's MEANING: its
+`FUSE_TRACE MUL_Q8_1 DECLINE ne=4096 readers=2 want=1` / `readers=3 want=2` lines still fire on the LoRA arm and never
+without an adapter.

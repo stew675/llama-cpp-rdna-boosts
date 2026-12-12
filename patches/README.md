@@ -1670,6 +1670,22 @@ turned `test-backend-ops -o MUL_MAT_FUSION` from `1954/1955` (a NaN) into `1955/
 The pair-arm predicates are the reference for a new fused epilogue: a fused arm that elides a matmul node inherits its
 weight-scale obligation, and "the form is not foldable" is a decline, never a silent drop.
 
+**r492 (`TODO` #379 retired): the matchers' reader counts are a per-graph INDEX, not one graph walk per count.**  A
+fusion that elides a node's output counts that output's readers through views (`ggml_cuda_use_count`), and a graphs-off
+64-layer hybrid takes ~100 of those counts per `graph_compute` — three per GDN layer in
+`ggml_cuda_gdn_norm_gate_match`, one per gated MUL in `ggml_cuda_find_mul_q8_1_matmul`.  One pass now fills every
+tensor's count for the graph (`ggml_cuda_use_counts`, built on the first count a `graph_compute` takes and dropped with
+it), and the walk stays as the reference: `GGML_CUDA_USE_COUNT_INDEX=0` walks it (the A/B arm) and `=2` answers both
+ways and aborts on a disagreement (the decision-equivalence oracle — 0 mismatches over eight model classes in both
+graphs modes).  `ggml_cuda_gdn_norm_gate_match` takes the index as an argument, so every caller passes the loop's own
+(`ggml_backend_cuda_context::use_counts_cur`).  Measured (gfx1201, 27B Q8_0, one card, graphs off): `fuse`
+**104.3 → 70.1 ms** over 25 `graph_compute` (**4.17 → 2.80 ms each, −33 %**), per-`graph_compute` host time
+**10.2 → 8.85 ms**; rates flat (bandwidth-bound), text identical on nine arms, `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**.  It is a win on ONE BIG GRAPH only — a 3-card `-sm tensor` split (48 nodes/`graph_compute`)
+and the host-expert tier (591) read neutral, which is why `ggml_cuda_shexp_gate_sigmoid_try_fuse` (block `0003`'s
+matcher, in `mmvf.cu`) keeps its walk rather than take a `0003 → 0011` closure edge for no measured gain.
+`DIAGNOSTIC.md` §57, `INVARIANTS.md` r492.
+
 **Notes — the gemma4 decode fusions (r411, contributor PR #396).**  Two matchers, both bit-identical, both
 of the "silently dead" class: `ggml_cuda_qk_pair_k_at()` and the QK rotation now look **past a plain `RMS_NORM`** (gemma4
 normalizes V that way between the Q chain and the K chain, and the unextended matcher took it for K, so the pair armed on
@@ -2369,6 +2385,12 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 *+2381 / −68 · 108 files · absorbed r382 16 (91 %), 00 (2 %)*
+
+**r492 note (`TODO` #379): the qwen4exp CONT/gate arm's reader count.**  This block is where
+`ggml_cuda_cont_gate_q8_1_try_fuse` gains its "the CONT's output has exactly one reader" check, so the call there
+(`ggml_cuda_use_count(cgraph, c, <the loop's index>)`, and the same index into its
+`ggml_cuda_find_mul_q8_1_matmul()` call) is this block's line, not `0011`'s — the index itself is `0011`'s, and a
+later block reading an earlier one's symbol is the legal direction.  `DIAGNOSTIC.md` §57.
 
 **r486 amendment (`TODO` #394) -- `/embedding` sizes its response row by what the context FILLED.**  The server took
 the row width from `llama_model_n_embd_out()`, i.e. the model's DECLARED output width, which is the wide nextn width

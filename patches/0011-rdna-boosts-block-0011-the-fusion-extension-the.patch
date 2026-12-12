@@ -1,4 +1,4 @@
-From bc6e3e009075eeecc49408252e82b6e0a83beabe Mon Sep 17 00:00:00 2001
+From 69d834b8bf7f7f16656d24150c35b9a4263c7d40 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/19] rdna-boosts: block 0011: the fusion extension: the
@@ -24,14 +24,14 @@ items off.
 
 Co-authored-by: bsp2020 <bsp2020@gmail.com>
 ---
- ggml/src/ggml-cuda/common.cuh             |   85 +-
- ggml/src/ggml-cuda/fusion.cu              | 2603 -------------
+ ggml/src/ggml-cuda/common.cuh             |   96 +-
+ ggml/src/ggml-cuda/fusion.cu              | 2603 ------------
  ggml/src/ggml-cuda/fusion.cuh             |   13 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 4308 ++++++++++++++++++++-
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   11 +
- ggml/src/ggml-cuda/ggml-cuda.cu           |   66 +-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 4342 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   25 +
+ ggml/src/ggml-cuda/ggml-cuda.cu           |   74 +-
  ggml/src/ggml-cuda/inkling2.cu            |  250 +-
  ggml/src/ggml-cuda/inkling2.cuh           |   11 +-
  ggml/src/ggml-cuda/mmid.cu                |   72 +-
@@ -46,15 +46,27 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  src/llama-model.cpp                       |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 22 files changed, 5940 insertions(+), 2682 deletions(-)
+ 22 files changed, 6007 insertions(+), 2682 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cu
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index dc74eff1a..a5f1c3c05 100644
+index dc74eff1a..503e75a74 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1957,6 +1957,20 @@ bool ggml_cuda_fusion_disabled();
+@@ -1953,10 +1953,32 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
+ // the fusion dispatcher lives in its own TU (ggml-cuda-try-fuse.cu).
+ bool ggml_cuda_fusion_disabled();
+ 
++// The per-graph READER COUNTS (TODO #379, defined in ggml-cuda-try-fuse.cuh): one pass over a graph that fills
++// every tensor's reader count, so a fusion matcher's whole-graph count is a lookup.
++struct ggml_cuda_use_counts;
++// The number of node sources that read `t` in `cgraph` -- directly, or through a view (`src->view_src`).  `uc` is
++// the node loop's per-graph index; when it is null (a caller outside the loop) the count walks the graph.
++// GGML_CUDA_USE_COUNT_INDEX=0 selects the walk, =2 runs both and aborts on a different answer (the oracle).
++int ggml_cuda_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t, const ggml_cuda_use_counts * uc);
++
+ #define GGML_CUDA_HC_Q8_CNT 1024
  #define GGML_CUDA_HC_DOWN_DONE 1024   // >= n_tokens * (hc_lr/32) of the Q8_0 hc_mix band
  #define GGML_CUDA_MOE_GLU_Q8_CNT 4096
  #define GGML_CUDA_MOE_RED_CNT 4096
@@ -75,7 +87,17 @@ index dc74eff1a..a5f1c3c05 100644
  
  struct ggml_backend_cuda_context {
      int device;
-@@ -2103,10 +2117,13 @@ struct ggml_backend_cuda_context {
+@@ -1993,6 +2015,9 @@ struct ggml_backend_cuda_context {
+     // the per-graph index (ggml_cuda_gdn_gather_index *), its mode, -1 when the deferral is off
+     void * gdn_gather_index_cur = nullptr;
+     int    gdn_gather_mode_cur  = -1;
++    // the graph loop's per-graph reader counts (ggml_cuda_use_counts *), so that a fusion matcher's reader
++    // count is a lookup instead of a whole-graph walk; null outside the node loop
++    const void * use_counts_cur = nullptr;
+ 
+ #ifdef USE_CUDA_GRAPH
+     // Map from (first_node_ptr, token count) to cuda_graph - allows multiple graphs per context
+@@ -2103,10 +2128,13 @@ struct ggml_backend_cuda_context {
      const ggml_cgraph * mwr_done_graph   = nullptr;
      int                 mwr_done_idx     = -1;
      // Q norm+rope deferred to its layer's K norm+rope node (one rms_norm_mul_rope_f32_qk_pair launch): the Q chain at
@@ -89,7 +111,7 @@ index dc74eff1a..a5f1c3c05 100644
      int * moe_red_counters() {
          if (moe_red_cnt == nullptr) {
              CUDA_CHECK(ggml_cuda_device_malloc((void **) &moe_red_cnt, GGML_CUDA_MAX_STREAMS*GGML_CUDA_MOE_RED_CNT*sizeof(int), device));
-@@ -2131,6 +2148,17 @@ struct ggml_backend_cuda_context {
+@@ -2131,6 +2159,17 @@ struct ggml_backend_cuda_context {
          return hc_q8_cnt + curr_stream_no*GGML_CUDA_HC_Q8_CNT;
      }
  
@@ -107,7 +129,7 @@ index dc74eff1a..a5f1c3c05 100644
      unsigned int * hc_down_done_counters() {
          if (hc_down_done == nullptr) {
              CUDA_CHECK(ggml_cuda_device_malloc((void **) &hc_down_done, GGML_CUDA_MAX_STREAMS*GGML_CUDA_HC_DOWN_DONE*sizeof(unsigned int), device));
-@@ -2147,6 +2175,13 @@ struct ggml_backend_cuda_context {
+@@ -2147,6 +2186,13 @@ struct ggml_backend_cuda_context {
      // GDN output norm (RMS_NORM + MUL) skipped at its node; the gate -> Q8_1 kernel computes it (ggml_cuda_gdn_norm_gate_*)
      const ggml_tensor * gdn_norm_pending = nullptr;
      int                 gdn_norm_gate_at = -1;   // the gate node that computes it
@@ -121,7 +143,7 @@ index dc74eff1a..a5f1c3c05 100644
      // census (GGML_CUDA_FUSE_GDN_NORM_GATE_CENSUS=1, logged when the context is freed): [0] SIGMOID and [1] SILU gates
      // the gate -> Q8_1 kernel took with the norm, and [2] SILU gates it would have taken but
      // GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0 declined.  All three are counted AT THE GATE NODE, i.e. where the host walks
-@@ -3093,21 +3128,57 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+@@ -3093,21 +3139,57 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
  bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
  
  // Upstream a38695013 moved the weight scale onto the matmul (ggml_mul_mat_ext; ggml_get_src_scale() is
@@ -185,7 +207,7 @@ index dc74eff1a..a5f1c3c05 100644
  
  struct ggml_cuda_mm_fusion_args_host {
      const ggml_tensor * x_bias = nullptr;
-@@ -3198,6 +3269,8 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -3198,6 +3280,8 @@ struct ggml_cuda_mm_fusion_args_device {
      const float * gb_dt = nullptr;
      const float * gb_a = nullptr;
      int gb_nrows = 0;
@@ -2853,10 +2875,10 @@ index 31cc00b4e..56702b935 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index ae29a442f..330b13b2f 100644
+index ae29a442f..af3bde13e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,43 +1,4345 @@
+@@ -1,43 +1,4379 @@
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// collides with the single ggml_cuda_try_fuse() call, not with every arm body.
 +#include "ggml-cuda.h"
@@ -3113,7 +3135,7 @@ index ae29a442f..330b13b2f 100644
      return true;
  }
  
-+static int ggml_cuda_count_uses(const ggml_cgraph * cgraph, const ggml_tensor * t);
++static int ggml_cuda_count_uses_walk(const ggml_cgraph * cgraph, const ggml_tensor * t);
 +
 +// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per (elements, readers) whose Q8_1 MUL fusion was
 +// declined because the MUL has more readers than the fused chain accounts for (issue #331 -- a LoRA matmul reading
@@ -3133,9 +3155,10 @@ index ae29a442f..330b13b2f 100644
 +
 +// If the MUL output feeds a single mmvq matmul (directly or via a no-op
 +// reshape at the next node), return that matmul; otherwise return nullptr.
-+// uses_known >= 0: ggml_cuda_count_uses(cgraph, mul), already counted by the caller.
-+static const ggml_tensor * ggml_cuda_find_mul_q8_1_matmul(const ggml_cgraph * cgraph,
-+                                                          int mul_idx, const ggml_tensor * mul, int uses_known = -1) {
++// uses_known >= 0: ggml_cuda_use_count(cgraph, mul, uc), already counted by the caller.
++static const ggml_tensor * ggml_cuda_find_mul_q8_1_matmul(const ggml_cgraph * cgraph, int mul_idx,
++                                                          const ggml_tensor * mul, int uses_known,
++                                                          const ggml_cuda_use_counts * uc) {
 +    const int n = cgraph->n_nodes;
 +    const ggml_tensor * n1 = (mul_idx + 1 < n) ? cgraph->nodes[mul_idx + 1] : nullptr;
 +    if (n1 == nullptr) {
@@ -3147,15 +3170,15 @@ index ae29a442f..330b13b2f 100644
 +        mm = cgraph->nodes[mul_idx + 2];
 +        return nullptr;
 +
-+    // The MUL output must have exactly the readers the fused chain accounts for: the matmul itself when it reads
++    // the MUL output must have exactly the readers the fused chain accounts for: the matmul itself when it reads
 +    // the MUL directly, or the no-op reshape plus the matmul when it reads a view of it.  Count readers THROUGH
-+    // VIEWS (ggml_cuda_count_uses), not just direct `src` pointers: the fused kernel writes only the Q8_1 activation
++    // VIEWS (ggml_cuda_use_count), not just direct `src` pointers: the fused kernel writes only the Q8_1 activation
 +    // and never the F32 output, so any other reader of the MUL -- or of a reshape of it, e.g. the LoRA A matmul
 +    // llama_graph_apply_lora appends for a down/out projection -- would read an F32 buffer nobody wrote (issue #331).
 +    // A LoRA-free graph reads exactly `want` (it did before this check: the reshape counts directly and the matmul
 +    // through it), so the fusion still fires there.
 +    const int want = n1 == mm ? 1 : 2;
-+    const int uses = uses_known >= 0 ? uses_known : ggml_cuda_count_uses(cgraph, mul);
++    const int uses = uses_known >= 0 ? uses_known : ggml_cuda_use_count(cgraph, mul, uc);
 +    if (uses != want) {
 +        mul_q8_1_trace_decline(mul, uses, want);
 +        return nullptr;
@@ -4659,7 +4682,8 @@ index ae29a442f..330b13b2f 100644
 +    return true;
 +}
 +
-+static int ggml_cuda_count_uses(const ggml_cgraph * cgraph, const ggml_tensor * t) {
++// The pre-#379 count: every source slot of every node, one graph walk per tensor.
++static int ggml_cuda_count_uses_walk(const ggml_cgraph * cgraph, const ggml_tensor * t) {
 +    int uses = 0;
 +    for (int j = 0; j < cgraph->n_nodes; ++j) {
 +        const ggml_tensor * n = cgraph->nodes[j];
@@ -4672,10 +4696,11 @@ index ae29a442f..330b13b2f 100644
 +    return uses;
 +}
 +
-+// ggml_cuda_count_uses for three tensors in one walk of the graph: uses[k] is what ggml_cuda_count_uses(cgraph, t[k])
-+// returns.  Each walk visits every source of every node, so a matcher that needs several counts pays once.
-+static void ggml_cuda_count_uses3(const ggml_cgraph * cgraph, const ggml_tensor * const t[3], int uses[3]) {
-+    uses[0] = uses[1] = uses[2] = 0;
++// The per-graph index (ggml_cuda_use_counts): one pass for every tensor's count.  A slot whose source is a view
++// counts for the view and for its view_src, which is exactly what ggml_cuda_count_uses_walk counts.
++static void ggml_cuda_use_counts_build(const ggml_cgraph * cgraph, ggml_cuda_use_counts & uc) {
++    uc.uses.clear();
++    uc.uses.reserve((size_t) cgraph->n_nodes * 4);
 +    for (int j = 0; j < cgraph->n_nodes; ++j) {
 +        const ggml_tensor * n = cgraph->nodes[j];
 +        for (int s = 0; s < GGML_MAX_SRC; ++s) {
@@ -4683,13 +4708,42 @@ index ae29a442f..330b13b2f 100644
 +            if (src == nullptr) {
 +                continue;
 +            }
-+            for (int k = 0; k < 3; ++k) {
-+                if (src == t[k] || src->view_src == t[k]) {
-+                    uses[k]++;
-+                }
++            uc.uses[src]++;
++            if (src->view_src != nullptr) {
++                uc.uses[src->view_src]++;
 +            }
 +        }
 +    }
++    uc.built = true;
++}
++
++int ggml_cuda_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t, const ggml_cuda_use_counts * uc) {
++    // GGML_CUDA_USE_COUNT_INDEX=0: the per-count walk (the A/B arm); =2: both, abort on a different answer
++    static const int mode = [] { const char * e = getenv("GGML_CUDA_USE_COUNT_INDEX"); return e ? atoi(e) : 1; }();
++    if (mode == 0 || uc == nullptr) {
++        return ggml_cuda_count_uses_walk(cgraph, t);
++    }
++    ggml_cuda_use_counts * idx = const_cast<ggml_cuda_use_counts *>(uc);
++    if (!idx->built) {
++        ggml_cuda_use_counts_build(cgraph, *idx);
++    }
++    const auto it = idx->uses.find(t);
++    const int uses = it == idx->uses.end() ? 0 : it->second;
++    if (mode == 2) {
++        const int walked = ggml_cuda_count_uses_walk(cgraph, t);
++        if (walked != uses) {
++            GGML_ABORT("use count mismatch for %s: index %d, walk %d", t->name, uses, walked);
++        }
++    }
++    return uses;
++}
++
++// The three reader counts a matcher needs, from the per-graph index (one walk for the whole graph, ggml_cuda_use_count).
++static void ggml_cuda_count_uses3(const ggml_cgraph * cgraph, const ggml_tensor * const t[3], int uses[3],
++                                 const ggml_cuda_use_counts * uc) {
++    uses[0] = ggml_cuda_use_count(cgraph, t[0], uc);
++    uses[1] = ggml_cuda_use_count(cgraph, t[1], uc);
++    uses[2] = ggml_cuda_use_count(cgraph, t[2], uc);
 +}
 +
 +// CONT(view) -> UNARY -> MUL -> decode matmul (the qwen4exp attention output gate: the gate half of each Q head):
@@ -4762,7 +4816,7 @@ index ae29a442f..330b13b2f 100644
 +           !ggml_is_contiguous_1(un->src[0]) && ggml_cuda_gdn_norm_gate_z_ok(un);
 +}
 +
-+static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool silu) {
++static int ggml_cuda_gdn_norm_gate_match(const ggml_cgraph * cgraph, int s, bool silu, const ggml_cuda_use_counts * uc) {
 +    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_NORM_GATE"); return e == nullptr || atoi(e) != 0; }();
 +    if (!fuse || s < 2 || s + 1 >= cgraph->n_nodes) {
 +        return -1;
@@ -4807,15 +4861,15 @@ index ae29a442f..330b13b2f 100644
 +            return -1;
 +        }
 +    }
-+    // The norm, its MUL and the gate MUL each need a reader count over the whole graph: one walk for the three
-+    // (the counts and the decision are the same as three separate ggml_cuda_count_uses calls).
++    // The norm, its MUL and the gate MUL each need a reader count (ggml_cuda_use_count: a lookup in the per-graph
++    // index, which fills every tensor's count in one pass, TODO #379 -- it used to be one graph walk per count).
 +    const ggml_tensor * const counted[3] = { rn, nm, mul };
 +    int uses[3];
-+    ggml_cuda_count_uses3(cgraph, counted, uses);
++    ggml_cuda_count_uses3(cgraph, counted, uses, uc);
 +    if (uses[0] != 1 || uses[1] != 1) {
 +        return -1;
 +    }
-+    if (ggml_cuda_find_mul_q8_1_matmul(cgraph, s + 1, mul, uses[2]) == nullptr) {
++    if (ggml_cuda_find_mul_q8_1_matmul(cgraph, s + 1, mul, uses[2], uc) == nullptr) {
 +        return -1;
 +    }
 +    return m - 1;
@@ -4857,7 +4911,7 @@ index ae29a442f..330b13b2f 100644
 +        if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID) {
 +            continue;
 +        }
-+        if (ggml_cuda_gdn_norm_gate_match(cgraph, s, false) != rn_idx) {
++        if (ggml_cuda_gdn_norm_gate_match(cgraph, s, false, (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur) != rn_idx) {
 +            return;
 +        }
 +        // the gate operand must be computed before this GDN launch (a leaf, or a node ahead of it)
@@ -4917,7 +4971,8 @@ index ae29a442f..330b13b2f 100644
 +    const bool silu = ggml_cuda_gdn_norm_gate_silu_on();
 +    for (int s = i + 2; s < cgraph->n_nodes && s <= i + 32; ++s) {
 +        const ggml_tensor * t = cgraph->nodes[s];
-+        if (ggml_cuda_gdn_norm_gate_op(t, silu) && ggml_cuda_gdn_norm_gate_match(cgraph, s, silu) == i) {
++        if (ggml_cuda_gdn_norm_gate_op(t, silu) && ggml_cuda_gdn_norm_gate_match(cgraph, s, silu,
++                (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur) == i) {
 +            if (cuda_ctx->gdn_norm_pending != nullptr) {
 +                GGML_ABORT("GDN norm %s was skipped but never computed", cuda_ctx->gdn_norm_pending->name);
 +            }
@@ -4955,7 +5010,7 @@ index ae29a442f..330b13b2f 100644
 +    }
 +    const ggml_tensor * un = cgraph->nodes[s];
 +    if (un->op == GGML_OP_UNARY && ggml_get_unary_op(un) == GGML_UNARY_OP_SILU &&
-+            ggml_cuda_gdn_norm_gate_match(cgraph, s, true) >= 0) {
++            ggml_cuda_gdn_norm_gate_match(cgraph, s, true, (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur) >= 0) {
 +        cuda_ctx->gdn_norm_gate_census[2]++;
 +    }
 +}
@@ -7166,7 +7221,8 @@ index ae29a442f..330b13b2f 100644
 +        // If the product feeds a single decode matmul (directly or via a
 +        // no-op reshape), write its Q8_1 quantized value instead of the F32
 +        // output; the matmul launcher finds it via the quantize cache.
-+        const ggml_tensor * mm = ggml_cuda_find_mul_q8_1_matmul(cgraph, i + 1, mul_node);
++        const ggml_tensor * mm = ggml_cuda_find_mul_q8_1_matmul(cgraph, i + 1, mul_node, -1,
++                (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur);
 +        if (mm != nullptr) {
 +            ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul_node, mm);
 +            return cgraph->nodes[i + 2] == mm ? 1 : 2;
@@ -7206,7 +7262,7 @@ index ae29a442f..330b13b2f 100644
 +    return 0;
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
-index 8277c02c2..5e47bcd60 100644
+index 8277c02c2..1187e04a4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
 @@ -1,3 +1,9 @@
@@ -7219,7 +7275,7 @@ index 8277c02c2..5e47bcd60 100644
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
  
  // Upstream #29948's dense fused gate/up/GLU MMQ predicate (defined in ggml-cuda.cu, next to the matcher the
-@@ -24,8 +30,13 @@ struct ggml_cuda_gdn_gather_index {
+@@ -24,8 +30,27 @@ struct ggml_cuda_gdn_gather_index {
          int  concat       = -1;    // index of the GDN conv CONCAT whose state (src[0]) roots at the gather
          int  n_concat     = 0;
      };
@@ -7228,13 +7284,27 @@ index 8277c02c2..5e47bcd60 100644
 +    bool built = false;
  };
  void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_gather_index & idx);
++
++// Per-graph READER COUNTS (TODO #379).  A fusion matcher that elides a node's output must know how many nodes
++// read that output THROUGH VIEWS as well as directly, and every such count walked every source of every node.
++// On a 64-layer hybrid a graphs-off decode step takes ~100 of those counts per graph_compute (three per GDN layer
++// in ggml_cuda_gdn_norm_gate_match, one per gated MUL in ggml_cuda_find_mul_q8_1_matmul), which is most of the
++// dispatcher's host time.  One pass fills every tensor's count instead -- the same numbers the walk returns, by
++// construction: a source slot counts once for `src` and once for `src->view_src`.  Built on the first count taken
++// inside one graph_compute and dropped with it (ggml_backend_cuda_context::use_counts_cur).
++// GGML_CUDA_USE_COUNT_INDEX=0 walks (the pre-#379 behaviour); =2 runs both and aborts on a different answer, which
++// is the decision-equivalence oracle.
++struct ggml_cuda_use_counts {
++    std::unordered_map<const ggml_tensor *, int> uses;   // tensor -> number of node source slots reading it
++    bool built = false;
++};
  bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
  // the conv-state gather of a GDN layer whose direct conv reads the cache row itself (ggml_cuda_gdn_conv_direct)
  bool ggml_cuda_gdn_conv_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 +struct ggml_cuda_topk_moe_args;
 +bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6511ebb2b..482df895b 100644
+index 6511ebb2b..f38ad2210 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -122,6 +122,7 @@
@@ -7318,9 +7388,18 @@ index 6511ebb2b..482df895b 100644
  static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
      const ggml_tensor * x_up = up->src[0];
      const ggml_tensor * y    = up->src[1];
-@@ -7199,6 +7234,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7198,7 +7233,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 return e ? atoi(e) : 1;
              }();
              ggml_cuda_gdn_gather_index gdn_gather_index;
++            // the per-graph reader counts (TODO #379): built on the first count a matcher takes, so ~100 counts
++            // per graph_compute cost one pass over the graph instead of ~100 walks
++            ggml_cuda_use_counts use_counts;
++            cuda_ctx->use_counts_cur = &use_counts;
++            struct use_counts_reset_t {
++                ggml_backend_cuda_context * c;
++                ~use_counts_reset_t() { c->use_counts_cur = nullptr; }
++            } use_counts_reset{cuda_ctx};
              cuda_ctx->gdn_deferred_gathers.clear();
 +            cuda_ctx->gdn_gather_index_cur = &gdn_gather_index;
 +            cuda_ctx->gdn_gather_mode_cur  = fuse_gdn_state_gather ? gdn_gather_index_mode : -1;
@@ -7331,7 +7410,7 @@ index 6511ebb2b..482df895b 100644
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
  #ifdef USE_CUDA_GRAPH
-@@ -7253,9 +7294,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7253,9 +7302,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                      continue;
                  }
  
@@ -7357,7 +7436,7 @@ index 6511ebb2b..482df895b 100644
                      if (!deferrable && gdn_gather_index_mode != 0) {
                          deferrable = ggml_cuda_gdn_store_gather_deferrable(cgraph, i, gdn_gather_index);
                      }
-@@ -7263,6 +7320,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7263,6 +7328,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                          cuda_ctx->gdn_deferred_gathers.push_back(node);
                          continue;
                      }

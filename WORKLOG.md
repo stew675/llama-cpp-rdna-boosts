@@ -16,6 +16,67 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.022 (r492) -- TODO #379 CLOSED: the fusion dispatcher's reader counts are taken ONCE per graph (a per-graph index), which cuts a third of its host time on a 64-layer hybrid
+
+**The item.**  #379 was the follow-up the r355 amendment (contributor PR #361) left open: the GDN norm-gate match no
+longer paid its three reader counts twice, but *other* matchers also counted readers over the whole graph, and every
+count walked every source of every node.  A graphs-off decode of a 64-layer hybrid takes **~100 such counts per
+`graph_compute`** — three per GDN layer in `ggml_cuda_gdn_norm_gate_match` and one per gated MUL in
+`ggml_cuda_find_mul_q8_1_matmul` (the silu/sigmoid/softplus → MUL → matmul chain fires in every FFN layer) — because
+a fusion may not elide a node's output until it knows every reader of that output **through views** (r318, issue #331).
+
+**What lands (block `0011`, one line of it in `0016`).**  `ggml_cuda_use_count()` reads a per-graph index
+(`ggml_cuda_use_counts`): one pass over the graph fills every tensor's count — a source slot counts once for `src` and
+once for `src->view_src`, which is exactly what the walk counted — built on the first count a `graph_compute` takes and
+dropped with it (`ggml_backend_cuda_context::use_counts_cur` — the same per-graph lifetime the GDN gather index
+(`gdn_gather_index_cur`) already uses).
+`ggml_cuda_gdn_norm_gate_match()` takes the index as an argument, `ggml_cuda_count_uses3()` became three lookups, and
+`GGML_CUDA_USE_COUNT_INDEX=0` keeps the walk as the A/B arm while `=2` answers both ways and **aborts on a
+disagreement** — the r355 campaign's "re-run the pre-change matcher at every accept site" oracle, taken at every count
+instead.  The walk stays in the tree as the reference; nothing was deleted to make this fit.
+
+**Measured (gfx1201, ROCm 10.2, Qwen3.8-27B Q8_0, one card, `GGML_CUDA_DISABLE_GRAPHS=1` so the node loop runs every
+token; 64 tokens = 25 `graph_compute`; two rounds per arm, one binary, the switch as the only difference).**
+`fuse` **104.0–106.3 → 70.0–70.2 ms** = **4.17 → 2.80 ms per `graph_compute` (−33 %)**, and the backend's whole
+per-`graph_compute` host time **10.2 → 8.85 ms (−13 %)**; the graphs-ON capture path reads 54.9 → 43.1 ms, and Qwen3.5-4B
+146.1 → 111.0 ms over 131 calls.  **tg128 and pp512 are flat** (20.4 t/s both arms; 1504 vs 1503 t/s) because this box
+is bandwidth-bound: ~9 ms of host is hidden behind ~40 ms of GPU, so the win is host time — the same class the r355
+contributor measured as a **+2.1 % decode** win on a slower CPU.  `INVARIANTS.md` r492 item 2 records the instrument
+lesson (`GGML_CUDA_GCDBG=1`'s `fuse=`, never tg128, for a host-time claim).
+
+**Where it is NEUTRAL, and that decided a code question.**  An index pays `k` walks against one pass, so it pays where
+`k` is large on one BIG graph.  A 3-card `-sm tensor` split and the host-expert tier chop the graph (48–591 nodes per
+`graph_compute`), and both read neutral (Qwen4-35B-A3B tensor: 205.3 vs 206.8 ms; Flash-Next IQ4_NL host-expert:
+90.2 vs 91.6 ms).  `ggml_cuda_shexp_gate_sigmoid_try_fuse` (mmvf.cu) takes the same three counts, but that matcher is
+block `0003`'s: serving it from a `0011` symbol would be a `check-block-closure.py` edge (SYMBOL + FIELD) bought for no
+measured win, so it keeps its walk.  A performance question was answered by the block-closure rule, and that is the
+right answer rather than a missed optimisation.
+
+**Decisions identical, measured not argued.**  `GGML_CUDA_USE_COUNT_INDEX=2` ran the index and the walk at every count
+over **eight model classes in both graphs modes** (27B Q8_0, Qwen3.5-4B Q8_0, Qwen3.6-35B-A3B 3-card `-sm layer`,
+Qwen4-35B-A3B 3-card `-sm tensor`, Qwen3.8-Flash-Next IQ4_NL `-ncmoe 47` host-expert, Gemma4-E4B, Inkling-2-Mini,
+Llama3-8B TQ1_0): **0 mismatches**.  Same-seed greedy text is **identical between the walk and the index on all nine
+arms** (27B both graphs modes `da2e2d192e21`, 4B `6ff72e08d38b`, TQ `22ff6174ef85`, Gemma4 `5dd272b4f316`, Inkling-2
+`4f62f5ee0fa9`, 35B-A3B 3-card `cf7f8b23f404`, Qwen4 3-card tensor `51c2fa2b7338`, Flash-Next host-expert
+`0584eff2ada6`).
+
+**Gates.**  `validate-set.sh` GREEN (20 default + 2 optional, applied tree `a8d7ad6b`, every file/define/env/option of
+r491 reconciled, closure 11 — unchanged, within the ratchet — syntax 76 — unchanged — credit 51 handles / 0 debt);
+`gate-lora-fusion.sh` **PASS** (A/B/C/E hashes `faad90258a16` / `fe967e92321a` / `984e0da01c40` / `942ef687096b`, the
+declines `ne=4096 readers=2 want=1` and `readers=3 want=2` still firing on the LoRA arm and **never** without an
+adapter — the arm that owns what a reader count MEANS); `gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p
+100.000 %** (no decision moved, so no kernel moved); the whole set builds `all`; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` ok; `check-gpu-faults.sh` clean in every arm.
+
+**Re-cut.**  Block `0011` carries the index, the accessor and the four converted call sites; block `0016` carries the
+one line of the qwen4exp CONT/gate arm that reads the count (that line is `0016`'s own, and a later block may read an
+earlier block's symbol).  Both optional artifacts were re-cut onto the new default tree and apply strictly
+(`f03be39d` / `96d0ed92`, cumulative `4fdbe518`); `release.json` is `v19-8e821c729-r492`, tip `2a719b2c4`, tree
+`a8d7ad6b`, optional tree `4fdbe518`.  No block was created, renumbered or moved.
+
+Record: `INVARIANTS.md` r492; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §57; `patches/README.md` blocks `0011`/`0016`;
+`TODO` #379 retired.
+
 ## 261211.021 (r491) -- TODO #405 CLOSED: the gate+up pair folds THREAD a matmul's NVFP4 weight scale (one launch per scaled FFN layer), and the routed pair fusion's `-1` slot is zeroed in both destinations
 
 **The item.**  #405 was narrowed twice (r402 closed the sites that were *wrong*, r415 restored the plain fold) and
