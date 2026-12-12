@@ -5042,3 +5042,38 @@ count a `graph_compute` takes, dropped with it), and the walk stays as the refer
 
 Record: `WORKLOG.md` 261211.022; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §57; `scripts/gate-lora-fusion.sh`,
 `scripts/gate-prefill-logits.sh` (0.000000 / 100.000 %); `patches/README.md` blocks `0011`/`0016`.
+
+## r493 (2026-12-12, contributor PR #484) -- the Windows WDDM single-GPU MoE expert cache: a pinned host allocation's ceiling is `AvailableForReservation`, not `MemAvailable`, and the figure the census printed for it was a WRAPPED sum
+
+1. **The Windows pinned ceiling has a real, queryable figure, and it took a `D3DKMTQueryVideoMemoryInfo` call to
+   get it.**  `D3DKMT_QUERYSTATISTICS_SEGMENT` is not one: on WDDM 3.x the implicit system-memory aperture segment
+   (`SegType == SYSMEM`, where `hipHostMalloc` actually lands) reports `CommitLimit == ~0ULL`, so summing the
+   aperture `CommitLimit`s wrapped unsigned 64-bit arithmetic by −1 byte and left `~100 %` of physical RAM (measured:
+   `seg[1] 8190 + seg[2] 56710` MiB on a 64 GiB box; `68 883 MiB > TotalPhys` on an Intel iGPU).  The figure the
+   pinned tier is charged against is the NON_LOCAL segment group's **`AvailableForReservation`** (24 002 MiB on that
+   box, with a 47 748 MiB budget), and it moves byte-for-byte with every `hipHostMalloc`/`hipHostFree`.  A sentinel
+   guard on the new figures is the same rule one layer down: `~0ULL` from the driver means "unknown", never a number.
+2. **On WDDM a pinned allocation past that reservation does not fail cleanly, so the latch is not the guard.**  The
+   delivery's mechanism-independent guard is "the first refused `cudaHostAlloc` latches the pinned tier off"
+   (r227/r233); on Windows ROCm `hipHostMalloc(portable|mapped)` instead **stalls ~19 s and trips a GPU TDR**
+   (`hipErrorLaunchFailure`, `current device: -1`), poisoning the context before any refusal reaches the latch.  The
+   reporter's knife-edge sweep (a cap-vs-peak sweep at `GGML_CUDA_SLAB=0`) passed at **22.15 GiB** of shared use and
+   TDR'd at **22.26 GiB**, i.e. the cliff is `AvailableForReservation − ~1.85 GiB` of ROCm pinned caches/ring, and
+   it is sharp: 50 % of `MemAvailable` passed, 52 % crashed.  So the auto-sized pool is now capped on Windows HIP at
+   `MOE_HOST_POOL_WIN32_SHM_PCT` (70 %) of `(AvailableForReservation − shared use)` — 70 % is a **measured margin**,
+   not an optimum: at the reporter's own overhead (~1.95 GiB beyond the pool) it leaves ~4.1 GiB below the cliff
+   where 85 % would leave ~0.4 GiB.  An explicit budget stays honoured in full (r278's rule) and only WARNs.
+3. **The slab's Windows default is a platform fact, and defaulting it off costs nothing else.**  Arming the
+   movable-boundary slab on Windows HIP access-violates inside `amdhip64_7.dll` (`hipMemSetAccess() + 0x3F`,
+   `0xC0000005`, 11.8 s into a host-offloaded load).  `GGML_CUDA_SLAB` therefore defaults to 0 on Windows HIP.  The
+   scope is exactly the failing configuration because `g_slab_armed` is set **only** from
+   `ggml_backend_cuda_device_moe_cache_preflight` -- a dense model and the GTT tier never arm it -- so no other
+   Windows run loses the slab, and `GGML_CUDA_SLAB=1` still overrides for a future driver.
+4. **A `#ifdef _WIN32`-only change is PROVED neutral here with the preprocessor, and the compile is the
+   contributor's.**  Both passes (`clang -E` and `+ -Xclang -fcuda-is-device`) are byte-equal on all three TUs; the
+   only difference that reaches the compiler is `__LINE__` (1756 → 1758, one `ggml_abort`).  A Linux gate, text hash
+   or `test-backend-ops` arm cannot see this class at all, so none was quoted as evidence (the r479 instrument and
+   evidence model, repeated deliberately); the Windows behavioural arms are the reporter's, recorded as theirs.
+
+Record: `WORKLOG.md` 261212.001; `archive/work/win32-wddm-moe-cache-defaults-r493/` (SUBMISSION + RESOLUTION);
+`patches/README.md` blocks `0001`/`0007`/`0008`; `ENVIRONMENT.md` §1.2.1, `DIAGNOSTIC.md` §1.3.

@@ -93,6 +93,36 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261212.001 amendment: the Windows WDDM single-GPU MoE expert cache (contributor PR #484, @zhq445078388), blocks `0001`, `0007`, `0008`
+
+* **`0001`** -- the movable-boundary slab is armed **only** for a host-resident-expert model, and on Windows HIP arming it
+  access-violates inside `amdhip64_7.dll` (`hipMemSetAccess() + 0x3F`, `0xC0000005`, 11.8 s into a host-offloaded load on
+  the reporter's box).  `GGML_CUDA_SLAB` therefore defaults to **0 on Windows HIP** (`GGML_CUDA_SLAB=1` still overrides,
+  and the init line says which arm ran); no other Windows configuration reaches the slab, so nothing else loses it.
+* **`0007`** -- `ggml_hip_win_shared_mem_info()` becomes `ggml_hip_win_shared_mem_budget()`: the aperture `CommitLimit`
+  sum it reported was a **wrapped** figure, because on WDDM 3.x the implicit system-memory aperture segment reports
+  `CommitLimit == ~0ULL`, so the sum read `~100 %` of physical RAM minus one byte (measured 8190 + 56710 MiB on a 64 GiB
+  box; 68 883 MiB on an Intel iGPU, above `TotalPhys`).  The query a pinned host pool is actually charged against is the
+  segment group's `AvailableForReservation`, so the function now asks
+  `D3DKMTQueryVideoMemoryInfo(D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL)` (gdi32, resolved at run time like the statistics
+  call, nothing new linked) for budget / reservation / shared use, keeps the segment walk for the all-process RESIDENT
+  figure and as a pre-WDDM-2.0 fallback, and guards the `~0ULL` sentinels on the new figures (the same class of bug one
+  layer down).
+* **`0008`** -- the auto-sized pinned host pool is clamped to `MOE_HOST_POOL_WIN32_SHM_PCT` (default **70 %**, `0`
+  disables) of `(AvailableForReservation - shared use)`.  On WDDM a `hipHostMalloc` past that reservation does not fail
+  cleanly for `g_pinned_off` to latch: it stalls ~19 s and trips a GPU TDR (`hipErrorLaunchFailure`, current device -1),
+  poisoning the context.  The reporter's knife-edge sweep (a 64 GiB box, `AvailableForReservation` 24002 MiB) passed at
+  22.15 GiB of shared use and TDR'd at 22.26 GiB, with ~1.95 GiB of ROCm pinned-cache/ring overhead beyond the pool
+  itself, which is why 70 % (≈18.1 GiB peak) and not a value near the cliff.  An explicit budget (`-lme N`,
+  `MOE_HOST_POOL_MIB=N`) is still honoured in full and gets one WARN naming the figure it must stay under;
+  `MOE_HOST_POOL_RAM_PCT=0` disables this cap with the ceiling it hangs off and WARNs once.  The exit census prints the
+  group's budget / available-for-reservation / shared-use figures instead of the wrapped aperture sum.
+* No gate can see this class here (`AGENTS.md`, the platform-guard row): the whole change is inside
+  `#if defined(_WIN32) && defined(GGML_USE_HIP)`, and both preprocessor passes are byte-equal apart from `__LINE__`.  The
+  owed work was `validate-set.sh`, the whole-set `all` build, and the contributor's own WDDM arms, which are theirs
+  (`INVARIANTS.md` r493).  `ENVIRONMENT.md` §1.2.1 (`MOE_HOST_POOL_WIN32_SHM_PCT`), `DIAGNOSTIC.md` §1.3 (the slab's
+  Windows default), `WORKLOG.md` 261212.001.
+
 ### 261211.017 amendment: `--cache-ram` now bounds what the prompt cache RESERVES (issue #482, `0016`)
 
 * **`0016`** -- `server_prompt_cache`'s spare pool (`LLAMA_SERVER_CACHE_REUSE`, block `0016`'s own) reused a restored or

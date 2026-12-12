@@ -1,0 +1,263 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+index 064178fd6..ac5087383 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+@@ -841,7 +841,19 @@ static int ggml_cuda_slab_env() {
+         // with, so it is a kill switch, not an opt-in: GGML_CUDA_SLAB=0 restores the plain allocation path
+         // (and the abort).  The slab declines per device where VMM is unavailable, and falls back cleanly.
+         const char * env = getenv("GGML_CUDA_SLAB");
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // Windows ROCm/WDDM hipMemSetAccess() access-violates (0xC0000005) inside amdhip64_7.dll
++        // when mapping the movable-boundary VMM slab. Default off on Windows HIP so the expert cache
++        // uses its static hipMalloc arena fallback cleanly (GGML_CUDA_SLAB=1 still overrides).
++        enabled = env != NULL ? atoi(env) : 0;
++        if (env == NULL) {
++            GGML_LOG_INFO("%s: Windows WDDM/HIP: movable-boundary VMM slab default OFF "
++                          "(hipMemSetAccess crashes on WDDM; GGML_CUDA_SLAB=1 overrides)\n",
++                          __func__);
++        }
++#else
+         enabled = env != NULL ? atoi(env) : 1;
++#endif
+     }
+     return enabled;
+ }
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index e6922dcbb..ac29594e3 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -97,6 +97,7 @@ int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.
+ // The adapter's SHARED (aperture) segments, all processes: what a pinned host allocation is charged
+ // against on Windows, and NOT the same figure as `ggml_hip_win_available_ram_bytes()` (issue #274).
+ bool    ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib);
++bool    ggml_hip_win_shared_mem_budget(int64_t * budget_mib, int64_t * avail_res_mib, int64_t * resident_mib);
+ // The loaded HIP runtime module (`amdhip64_7.dll`) and whether it is the Windows driver's System32 copy
+ // rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
+ bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
+@@ -3134,6 +3135,47 @@ static int64_t pool_ram_cap_locked() {
+             GGML_LOG_INFO("%s: host pool RAM ceiling: %d%% of MemAvailable = %.1f MiB (MOE_HOST_POOL_RAM_PCT)\n",
+                           __func__, g_pool_ram_pct, (double) g_pool_ram_cap / (1024.0 * 1024.0));
+         }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // On Windows WDDM ROCm (measured on 64 GiB host, 2x R9700, ROCm 10.0), hipHostMalloc(portable|mapped)
++        // pins non-evictable pages in the WDDM NON_LOCAL (SYSMEM) segment and does not always fail cleanly for
++        // g_pinned_off to latch: pushing pinned usage past D3DKMT NON_LOCAL AvailableForReservation (~24.0 GiB on
++        // 64 GiB / 47.7 GiB shared budget; empirical pass at 22.15 GiB, TDR at 22.26 GiB) stalls ~19 s and trips
++        // GPU TDR (hipErrorLaunchFailure, poisoning the HIP context). Clamp the pinned host pool to a safe
++        // fraction (default 70%) of (AvailableForReservation - resident), leaving headroom for ROCm's pinned
++        // staging/ring buffers and other processes (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables).
++        const int shm_pct = env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70);
++        if (shm_pct > 0) {
++            const int pct_clamped = shm_pct > 100 ? 100 : shm_pct;
++            int64_t shm_budget_mib = -1, shm_avail_res_mib = -1, shm_resident_mib = -1;
++            if (ggml_hip_win_shared_mem_budget(&shm_budget_mib, &shm_avail_res_mib, &shm_resident_mib)) {
++                const int64_t ceiling_mib = shm_avail_res_mib > 0
++                    ? shm_avail_res_mib
++                    : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
++                const int64_t res_mib  = shm_resident_mib > 0 ? shm_resident_mib : 0;
++                const int64_t free_mib = ceiling_mib > res_mib ? (ceiling_mib - res_mib) : 0;
++                const int64_t raw_cap  = (int64_t) ((double) free_mib * (double) pct_clamped / 100.0) * 1024 * 1024;
++                // Keep >= 1 byte when ceiling_mib > 0 so pool_ram_cap_locked() > 0 stays armed even if
++                // external shared usage has already exhausted AvailableForReservation (0 means disabled).
++                const int64_t shm_cap  = ceiling_mib > 0 ? (raw_cap > 0 ? raw_cap : 1) : 0;
++                if (shm_cap > 0 && (g_pool_ram_cap <= 0 || shm_cap < g_pool_ram_cap)) {
++                    g_pool_ram_cap = shm_cap;
++                    GGML_LOG_INFO("%s: Windows WDDM non-local reservation cap: %d%% of (%lld - %lld) MiB = %.1f MiB "
++                                  "(shared budget %lld MiB; MOE_HOST_POOL_WIN32_SHM_PCT; 0 disables)\n",
++                                  __func__, pct_clamped, (long long) ceiling_mib, (long long) res_mib,
++                                  (double) g_pool_ram_cap / (1024.0 * 1024.0), (long long) shm_budget_mib);
++                }
++            } else if (avail > 0) {
++                // Fallback when D3DKMT query is unavailable: cap at 30% of MemAvailable.
++                const int64_t fb_cap = (int64_t) ((double) avail * 0.30);
++                if (fb_cap > 0 && (g_pool_ram_cap <= 0 || fb_cap < g_pool_ram_cap)) {
++                    g_pool_ram_cap = fb_cap;
++                    GGML_LOG_INFO("%s: Windows WDDM non-local query unavailable; fallback cap 30%% of "
++                                  "MemAvailable = %.1f MiB (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                                  __func__, (double) g_pool_ram_cap / (1024.0 * 1024.0));
++                }
++            }
++        }
++#endif
+     }
+     return g_pool_ram_cap;
+ }
+diff --git a/ggml/src/ggml-cuda/wddm-mem.cu b/ggml/src/ggml-cuda/wddm-mem.cu
+index 45674cf51..b4619427e 100644
+--- a/ggml/src/ggml-cuda/wddm-mem.cu
++++ b/ggml/src/ggml-cuda/wddm-mem.cu
+@@ -29,18 +29,63 @@
+ 
+ namespace {
+ 
+-using wddm_query_fn = NTSTATUS (APIENTRY *)(const D3DKMT_QUERYSTATISTICS *);
++using wddm_query_fn     = NTSTATUS (APIENTRY *)(const D3DKMT_QUERYSTATISTICS *);
++using wddm_open_luid_fn = NTSTATUS (APIENTRY *)(D3DKMT_OPENADAPTERFROMLUID *);
++using wddm_close_adp_fn = NTSTATUS (APIENTRY *)(const D3DKMT_CLOSEADAPTER *);
++using wddm_query_vmi_fn = NTSTATUS (APIENTRY *)(D3DKMT_QUERYVIDEOMEMORYINFO *);
+ 
+ constexpr int WDDM_MAX_DEVICES = 64;
+ 
++HMODULE wddm_gdi() {
++    static const HMODULE gdi = LoadLibraryA("gdi32.dll");
++    return gdi;
++}
++
+ wddm_query_fn wddm_query() {
+     static const wddm_query_fn fn = [] {
+-        HMODULE gdi = LoadLibraryA("gdi32.dll");
++        HMODULE gdi = wddm_gdi();
+         return gdi ? (wddm_query_fn) GetProcAddress(gdi, "D3DKMTQueryStatistics") : nullptr;
+     }();
+     return fn;
+ }
+ 
++bool wddm_query_nonlocal_vmi(const LUID & luid, D3DKMT_QUERYVIDEOMEMORYINFO & out) {
++    static const auto open_luid = [] {
++        HMODULE gdi = wddm_gdi();
++        return gdi ? (wddm_open_luid_fn) GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : nullptr;
++    }();
++    static const auto close_adp = [] {
++        HMODULE gdi = wddm_gdi();
++        return gdi ? (wddm_close_adp_fn) GetProcAddress(gdi, "D3DKMTCloseAdapter") : nullptr;
++    }();
++    static const auto query_vmi = [] {
++        HMODULE gdi = wddm_gdi();
++        return gdi ? (wddm_query_vmi_fn) GetProcAddress(gdi, "D3DKMTQueryVideoMemoryInfo") : nullptr;
++    }();
++    if (open_luid == nullptr || close_adp == nullptr || query_vmi == nullptr) {
++        return false;
++    }
++    D3DKMT_OPENADAPTERFROMLUID open = {};
++    open.AdapterLuid = luid;
++    if (open_luid(&open) != 0) {
++        return false;
++    }
++    D3DKMT_QUERYVIDEOMEMORYINFO vmi = {};
++    vmi.hProcess             = GetCurrentProcess();
++    vmi.hAdapter             = open.hAdapter;
++    vmi.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL;
++    vmi.PhysicalAdapterIndex = 0;
++    const NTSTATUS st = query_vmi(&vmi);
++    D3DKMT_CLOSEADAPTER close = {};
++    close.hAdapter = open.hAdapter;
++    (void) close_adp(&close);
++    if (st != 0) {
++        return false;
++    }
++    out = vmi;
++    return true;
++}
++
+ bool wddm_enabled() {
+     static const bool on = [] {
+         const char * v = getenv("GGML_CUDA_WDDM_FREE");
+@@ -239,12 +284,12 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
+     return true;
+ }
+ 
+-bool ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib) {
+-    if (limit_mib    != nullptr) { *limit_mib    = -1; }
+-    if (resident_mib != nullptr) { *resident_mib = -1; }
+-    const wddm_query_fn query = wddm_query();
++bool ggml_hip_win_shared_mem_budget(int64_t * budget_mib, int64_t * avail_res_mib, int64_t * resident_mib) {
++    if (budget_mib    != nullptr) { *budget_mib    = -1; }
++    if (avail_res_mib != nullptr) { *avail_res_mib = -1; }
++    if (resident_mib  != nullptr) { *resident_mib  = -1; }
+     int device = 0;   // the runtime ORDINAL (not a table position)
+-    if (query == nullptr || hipGetDevice(&device) != hipSuccess) {
++    if (hipGetDevice(&device) != hipSuccess) {
+         (void) hipGetLastError();
+         return false;
+     }
+@@ -255,35 +300,67 @@ bool ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib) {
+     if (!wddm_luid(device, luid)) {
+         return false;
+     }
+-    D3DKMT_QUERYSTATISTICS q = {};
+-    q.Type        = D3DKMT_QUERYSTATISTICS_ADAPTER;
+-    q.AdapterLuid = luid;
+-    if (query(&q) != 0) {
+-        return false;
+-    }
+-    unsigned long long limit = 0;
+-    unsigned long long resident = 0;
+-    for (ULONG i = 0; i < q.QueryResult.AdapterInformation.NbSegments; ++i) {
+-        D3DKMT_QUERYSTATISTICS s = {};
+-        s.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
+-        s.AdapterLuid            = luid;
+-        s.QuerySegment.SegmentId = i;
+-        if (query(&s) != 0) {
+-            return false;
++
++    // All-process resident shared bytes from D3DKMT_QUERYSTATISTICS_SEGMENT (aperture segments).
++    // Note: on WDDM 3.x (e.g. Win11 + RDNA 4), the implicit system-memory aperture segment
++    // (`SegType == D3DKMT_QUERYSTATISTICS_SEGMENT_TYPE_SYSMEM`, where hipHostMalloc actually lives)
++    // reports `CommitLimit == ~0ULL` (UINT64_MAX sentinel).  Blindly summing `seg.CommitLimit`
++    // overflows unsigned 64-bit arithmetic by -1 byte and leaves the sum of the remaining aperture
++    // segments (~100% of physical RAM) rather than the WDDM shared GPU memory budget.  Skip the
++    // sentinel and prefer `D3DKMTQueryVideoMemoryInfo(NON_LOCAL)` below for Budget / AvailableForReservation.
++    unsigned long long seg_limit = 0;
++    unsigned long long resident  = 0;
++    const wddm_query_fn query = wddm_query();
++    if (query != nullptr) {
++        D3DKMT_QUERYSTATISTICS q = {};
++        q.Type        = D3DKMT_QUERYSTATISTICS_ADAPTER;
++        q.AdapterLuid = luid;
++        if (query(&q) == 0) {
++            for (ULONG i = 0; i < q.QueryResult.AdapterInformation.NbSegments; ++i) {
++                D3DKMT_QUERYSTATISTICS s = {};
++                s.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
++                s.AdapterLuid            = luid;
++                s.QuerySegment.SegmentId = i;
++                if (query(&s) != 0) {
++                    break;
++                }
++                const D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION & seg = s.QueryResult.SegmentInformation;
++                if (!seg.Aperture) {
++                    continue;   // the local VRAM segments are `wddm_free`'s half
++                }
++                if (seg.CommitLimit != ~0ULL) {
++                    seg_limit += seg.CommitLimit;
++                }
++                resident += seg.BytesResident;
++            }
+         }
+-        const D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION & seg = s.QueryResult.SegmentInformation;
+-        if (!seg.Aperture) {
+-            continue;   // the local VRAM segments are `wddm_free`'s half
++    }
++
++    unsigned long long budget    = 0;
++    unsigned long long avail_res = 0;
++    D3DKMT_QUERYVIDEOMEMORYINFO vmi = {};
++    if (wddm_query_nonlocal_vmi(luid, vmi) && vmi.Budget > 0) {
++        budget    = vmi.Budget;
++        avail_res = vmi.AvailableForReservation;
++        if (vmi.CurrentUsage > resident) {
++            resident = vmi.CurrentUsage;
+         }
+-        limit    += seg.CommitLimit;
+-        resident += seg.BytesResident;
++    } else if (seg_limit > 0) {
++        budget    = seg_limit;
++        avail_res = seg_limit / 2;
+     }
+-    if (limit == 0) {
++
++    if (budget == 0) {
+         return false;
+     }
+-    if (limit_mib    != nullptr) { *limit_mib    = (int64_t) (limit >> 20); }
+-    if (resident_mib != nullptr) { *resident_mib = (int64_t) (resident >> 20); }
++    if (budget_mib    != nullptr) { *budget_mib    = (int64_t) (budget >> 20); }
++    if (avail_res_mib != nullptr) { *avail_res_mib = (int64_t) (avail_res >> 20); }
++    if (resident_mib  != nullptr) { *resident_mib  = (int64_t) (resident >> 20); }
+     return true;
+ }
+ 
++bool ggml_hip_win_shared_mem_info(int64_t * limit_mib, int64_t * resident_mib) {
++    return ggml_hip_win_shared_mem_budget(limit_mib, nullptr, resident_mib);
++}
++
+ #endif // defined(GGML_USE_HIP) && defined(_WIN32)

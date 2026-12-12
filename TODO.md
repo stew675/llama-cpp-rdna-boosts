@@ -329,19 +329,6 @@ setting for a deployment whose traffic is parallel slots.  The demote itself is 
 (+5.3 % single-stream, +1.8 / -0.9 / +0.3 % at npl 1/4/8).  Record: `WORKLOG.md` 261106.012 + the r224 entry,
 `archive/work/host-expert-split/HANDOVER.md` §4.3, `ENVIRONMENT.md` (`MOE_HOST_POOL_RANK`).
 
-### No handle — the Windows pinned-host ceiling has no cap, only a measurement (r223)
-
-`hipHostAlloc` there is budgeted by WDDM against the adapter's shared (aperture) segment, and the published model
-for it — roughly `(total RAM / 2) / visible HIP devices` (ROCM-33542 / rocm-systems#14578, ROCm/TheRock#9339) — is
-**refuted as a predictor by the reporter's own numbers**: GPU shared usage stops at 9.32-9.35 GiB on a 47 GB box
-and again on the same box at 64 GB, with one visible adapter and ~60 GB of commit headroom (`WORKLOG.md`
-261106.016).  A ceiling derived from the model was implemented and **deliberately withdrawn**; r227 ships the
-measurement instead — the exit census prints the pinned tier's realized total, and on Windows the aperture
-segments' `CommitLimit`/`BytesResident` for every process (`ggml_hip_win_shared_mem_info`) — plus a loud, latching
-refusal for a pool allocation the driver will not give.  The shipped guard is mechanism-independent: the first
-refused `cudaHostAlloc` logs once and latches the pinned tier off, and no new pool is attempted after it.  The old
-`TODO` #95 pointer (the reporter's r227 log) has left this file; **re-entry is that log.**
-
 ### No handle — block 15's GTT tier does not reach a multi-device split, or Windows, or a discrete box
 
 Three limits of the same tier, recorded together because they are one hardware story:

@@ -1,4 +1,4 @@
-From 81f906b2c0346bdc70f99444a5a4f26fb43a5c68 Mon Sep 17 00:00:00 2001
+From 04be9c425c5cfb0aebfa2db3867f4d9d1e71cb48 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/19] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -16,6 +16,24 @@ decision prints under the same `GGML_CUDA_GRID_STALL_PAD_DEBUG` switch as the gf
 that stopped firing would read identical text -- the census is the only observation.
 
 Co-authored-by: bsp2020 <bsp2020@gmail.com>
+
+r493 (contributor PR #484, @zhq445078388): the Windows WDDM single-GPU expert-cache crashes.  (1) The
+movable-boundary slab is armed only for a host-resident-expert model, and arming it on Windows HIP access-violates
+inside amdhip64_7.dll (hipMemSetAccess() + 0x3F, 0xC0000005, 11.8 s into the load on the reporter's box), so
+GGML_CUDA_SLAB now defaults to 0 there (GGML_CUDA_SLAB=1 still overrides); no other Windows path reaches the
+slab.  (2) ggml_hip_win_shared_mem_budget() replaces ggml_hip_win_shared_mem_info(): the aperture CommitLimit
+sum it reported was a wrapped figure -- on WDDM 3.x the implicit system-memory aperture segment reports
+CommitLimit == ~0ULL, so the sum read ~100 % of physical RAM minus one byte (8190 + 56710 MiB on a 64 GiB box)
+-- and the figure a pinned host pool is charged against is the segment group's AvailableForReservation.
+D3DKMTQueryVideoMemoryInfo(D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL) is resolved from gdi32 at run time like the
+statistics call (nothing new linked), the ~0ULL sentinels are guarded, and the segment walk is kept for the
+all-process RESIDENT figure and as a pre-WDDM-2.0 fallback whose budget is the published model, i.e. a guess.
+The expert cache caps its pinned pool against that figure (block 0008).
+
+Nothing here compiles into a Linux or CUDA build: the change is wholly inside `#if defined(_WIN32) &&
+defined(GGML_USE_HIP)`, and the TU's preprocessed token stream is identical in BOTH passes except `__LINE__`.
+
+Co-authored-by: yikuaier <445078388@qq.com>
 ---
  common/sampling.cpp                           |    3 +
  ggml/cmake/common.cmake                       |    1 +
@@ -57,7 +75,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  ggml/src/ggml-cuda/ggml-cuda-arena.cuh        |   15 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |  423 ++
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |   95 +
- ggml/src/ggml-cuda/ggml-cuda-slab.cu          | 1913 +++++++
+ ggml/src/ggml-cuda/ggml-cuda-slab.cu          | 1925 +++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    8 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh     |   15 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  981 ++++
@@ -113,7 +131,7 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
  src/llama-model-loader.h                      |    8 +
  src/llama-model.h                             |    5 +
  tests/test-backend-ops.cpp                    |   36 +-
- 96 files changed, 12850 insertions(+), 303 deletions(-)
+ 96 files changed, 12862 insertions(+), 303 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
@@ -4895,10 +4913,10 @@ index 2baa54d59..5f317143b 100644
 +// the entry, not the pointer.  Setters run before `main`, so a reader needs no synchronisation.
 +const struct ggml_cuda_moe_cache_ops * ggml_cuda_moe_cache_ops(void);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-index 570085979..2bd2eba1e 100644
+index 570085979..b44e9410c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -1,2 +1,1915 @@
+@@ -1,2 +1,1927 @@
 +// Movable-boundary slab (OPEN 2 / r42): the per-device VMM reserve + work/arena boundary move.
 +// Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
 +
@@ -5563,7 +5581,19 @@ index 570085979..2bd2eba1e 100644
 +        // with, so it is a kill switch, not an opt-in: GGML_CUDA_SLAB=0 restores the plain allocation path
 +        // (and the abort).  The slab declines per device where VMM is unavailable, and falls back cleanly.
 +        const char * env = getenv("GGML_CUDA_SLAB");
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // Windows ROCm/WDDM hipMemSetAccess() access-violates (0xC0000005) inside amdhip64_7.dll
++        // when mapping the movable-boundary VMM slab. Default off on Windows HIP so the expert cache
++        // uses its static hipMalloc arena fallback cleanly (GGML_CUDA_SLAB=1 still overrides).
++        enabled = env != NULL ? atoi(env) : 0;
++        if (env == NULL) {
++            GGML_LOG_INFO("%s: Windows WDDM/HIP: movable-boundary VMM slab default OFF "
++                          "(hipMemSetAccess crashes on WDDM; GGML_CUDA_SLAB=1 overrides)\n",
++                          __func__);
++        }
++#else
 +        enabled = env != NULL ? atoi(env) : 1;
++#endif
 +    }
 +    return enabled;
 +}
