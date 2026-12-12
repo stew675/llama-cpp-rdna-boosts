@@ -93,6 +93,34 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261212.007 amendment: the per-context cuBLAS residency is bounded (issue #485, r496), block `0001`
+
+The reporter of issue #485 (`@sigmaSd`, a 16 GiB gfx1102 card carrying a 15 GiB model) measured a `hipMalloc` trace
+and named the handle: `cublas_handle()` is created once in the mtmd encode and once in the text graph, "32 MiB of
+workspace each, plus rocBLAS's kernel library".  Reproduced here with the same instrument
+(`wip/vram-headroom-audit/hipalloc-trace.so`, gfx1201): **each** context's first GEMM allocates, for the life of that
+context, `32 MiB` inside `librocblas` (rocBLAS's own device memory), `25 + 8 MiB` inside `libhipblaslt`, and `32 MiB`
+for llama.cpp's own `cublasSetWorkspace` buffer -- **97 MiB per context**, `180 MiB` measured for a vision + text run.
+`GGML_CUDA_CUBLAS_WS_MIB` (default 8, was a flat 32) and `GGML_CUDA_ROCBLAS_DEVMEM_MIB` (default 8, exported as
+`ROCBLAS_DEVICE_MEMORY_SIZE` from `ggml_cuda_init()`; rocBLAS's own default is 32) bound the two the delivery owns to
+**49 MiB per context**: 48 MiB back, measured identically on gfx1201 and on the gfx1151 APU, with one greedy text
+across the default / pre-r496 / kill-switch arms and a cublas-heavy encode that does not move.  Nothing is ours in the
+hipBLASLt third, and it **scales with the device count** (a handle and its workspace are per context, device and
+stream), which is why the note lives in this block's list of things to check on a split.
+
+The two blocks of code are `common.cuh`'s `cublas_handle()` (the workspace size, its `=0` "hand it none" form, and the
+`-lv 4` census line that prints what the two bounds resolved to) and `ggml-cuda.cu` (the two accessors, the
+`ROCBLAS_DEVICE_MEMORY_SIZE` export at the top of `ggml_cuda_init()`, and `GGML_CUDA_CUBLAS_MEM_LOG`'s per-context
+before/after free-VRAM probe).  Windows: `setenv` is POSIX-only, so the export uses `_putenv_s` behind
+`#if defined(_WIN32)` (`check-windows-portability.sh`).  Both functions are declared in `common.cuh` for every
+configuration, so the second-configuration build (`GGML_HIP_NO_VMM=ON GGML_HIP_RCCL=OFF`) and
+`check-shlib-symbols.sh` are owed as well as the `all` build.
+
+**Verify** `scripts/gate-cublas-residency.sh` (gate 66) on a discrete **and** an APU box, plus
+`gate-prefill-logits.sh --ab "GGML_CUDA_CUBLAS_WS_MIB=32 GGML_CUDA_ROCBLAS_DEVMEM_MIB=32"` at a point that reaches
+the library (`--ub 2048`, a Q4_K/Q6_K model on RDNA4 -- the r483 route; it read KLD 0.000000 / 100.000 %).
+`ENVIRONMENT.md` §58, `DIAGNOSTIC.md` §58, `INVARIANTS.md` r496.
+
 ### 261212.005 amendment: the `MOE_HOST_POOL_RAM_PCT=0` WARN was unreachable (PR #484's review, r495), blocks `0008`, `0012` — and the 7 `new blank line at EOF` warnings are gone
 
 * **`0008`** -- `pool_clamp_slots_to_ram()` early-returned on `g_pool_ram_pct <= 0`, i.e. on the very switch that the

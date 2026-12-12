@@ -2118,3 +2118,39 @@ between `=0` and the default on all nine arms, and `scripts/gate-prefill-logits.
 (no decision moved, so no kernel moved).  `scripts/gate-lora-fusion.sh` is the arm that owns the count's MEANING: its
 `FUSE_TRACE MUL_Q8_1 DECLINE ne=4096 readers=2 want=1` / `readers=3 want=2` lines still fire on the LoRA arm and never
 without an adapter.
+
+## 58. The cuBLAS residency — the two bounds' kill switches and the before/after probe (`GGML_CUDA_CUBLAS_WS_MIB`, `GGML_CUDA_ROCBLAS_DEVMEM_MIB`, `GGML_CUDA_CUBLAS_MEM_LOG`) — block `0001`, r496
+
+**What it is.**  A cuBLAS handle's first GEMM allocates device memory that lives for the life of that CUDA context:
+rocBLAS's own device memory, hipBLASLt's internal buffers, and llama.cpp's `cublasSetWorkspace` buffer.  Measured with
+`wip/vram-headroom-audit/hipalloc-trace.so` on gfx1201 in issue #485's shape, per context: 32 (librocblas) + 25 + 8
+(libhipblaslt) + 32 (llama.cpp) = **97 MiB**, and a multimodal run has two contexts.  r496 bounds the two the delivery
+owns to 8 MiB each (49 MiB per context, 132 for the pair instead of 180-194), which is worth **48 MiB** measured on
+both validation boxes and scales with the device count.
+
+**Why the switches exist.**  A GEMM's workspace size is not purely a memory knob: a ROCm line whose Tensile
+heuristics pick a split-K kernel when scratch is available would select a **different kernel** at 32 MiB than at 8,
+and that is a numerics change.  On ROCm 10.2 it does not (the gate's KLD arm and the text arms read identical), so the
+bounds are default-on -- but the pre-r496 values stay one environment variable away, in both directions.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_CUBLAS_WS_MIB` | `8` | llama.cpp's own workspace, per (device, stream).  `32` = the pre-r496 value (the A/B and the gate's control arm); `0` = hand rocBLAS no workspace at all |
+| `GGML_CUDA_ROCBLAS_DEVMEM_MIB` | `8` | what `ROCBLAS_DEVICE_MEMORY_SIZE` is exported as.  `32` = rocBLAS's own default (the control arm); `0` = leave rocBLAS alone, i.e. do not export it at all.  An explicit `ROCBLAS_DEVICE_MEMORY_SIZE` in the environment always wins over this |
+| `GGML_CUDA_CUBLAS_MEM_LOG` | unset | `=1` brackets the FIRST cuBLAS GEMM of every context with `free <x> MiB before` / `free <y> MiB after` at `-lv 4`, so the per-context residency is attributable instead of guessed.  The `cuBLAS residency:` line (what the two bounds resolved to) prints at `-lv 4` without it.  It synchronises the stream once per context -- a diagnostic, never a benchmark arm |
+
+**The numbers it is on for** (gfx1201, the gate's shape: Qwen4-35B-A3B IQ3_XXS + a BF16 mmproj, `-c 4096 -b 512
+-ub 256`, one card): per-context first-GEMM drops **110 + 70 = 180 MiB before, 86 + 46 = 132 MiB after** (48 MiB), the
+same greedy text in all three arms (`ba15f3f0692a`), the vision encode 396 ms against 398 ms.  On **gfx1151 (APU)**:
+**43.1 + 32.1 = 75.2 MiB before, 19.1 + 8.1 = 27.2 MiB after** (the same 48 MiB), text `f0c0aad09d78` in all three
+arms, encode 162 ms against 161 ms, and the slab census unmoved (`slab=0`, `mapped=0.0`, `outside_max=0.0` in both
+arms -- an APU's GTT path never enters the slab machinery, and these allocations never did).  The prefill-logit arm
+that reaches the RDNA4 dense `Q4_K`/`Q6_K` hipBLASLt route (`--ub 2048`, Qwen4-35B-A3B UD-Q4_K_XL) reads mean KLD
+`0.000000` / same-top-p `100.000 %` between 32/32 and 8/8.
+
+**Gate.**  `scripts/gate-cublas-residency.sh` (gate 66) -- the default arm's census must read the bounded values, the
+pre-r496 control arm must really cost `>= 40 MiB` more (non-vacuity), the kill-switch arm must report `0.0`/`0` and
+take at least the control's bytes, the greedy text must be identical across all three, and the cublas-heavy encode
+must not lose more than 5 %.  A build with no census line at all is the pre-change binary and **fails** (verified by
+rebuilding without the change); a build with the census whose arm never reaches cuBLAS is a SKIP, never a vacuous
+pass.

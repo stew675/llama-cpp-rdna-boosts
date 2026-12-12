@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.007 (r496) -- issue #485: the cuBLAS handle's 97 MiB per context is bounded to 49 (`GGML_CUDA_CUBLAS_WS_MIB`, `GGML_CUDA_ROCBLAS_DEVMEM_MIB`), which is 48 MiB back on a vision + text run
+
+**The report** (@sigmaSd, RX 7600 XT 16 GiB, gfx1102, Qwen4-35B-A3B IQ3_XXS + a Q8_0 mmproj, `-ub 256`): 15 806 MiB
+resident after load, peak 16 328 of 16 368 MiB -- 40 MiB of headroom on a request with a 2k-token image and a 9.3k-token
+prompt.  He attributed ~300 MiB to rocBLAS (a handle created twice, "32 MiB of workspace each, plus rocBLAS's kernel
+library"), the mmproj's f16 FFN (4304 wide, so it cannot be Q8_0 and goes to rocBLAS), and `HSA_SCRATCH_SINGLE_LIMIT`,
+and offered his own fork's patches.  Reproduced here with his instrument: `wip/vram-headroom-audit/hipalloc-trace.so`
+under the same shape on gfx1201.
+
+**What the trace says** (one card, BF16 mmproj + Qwen4-35B-A3B IQ3_XXS, `-c 4096 -b 512 -ub 256`, image + prompt).  Two
+contexts reach cuBLAS -- the mtmd clip context (the vision tower's f16/bf16 GEMMs at `T` = the whole image, 4256
+tokens, `M` = 4304: exactly the FFN he padded) and the text context -- and each one's FIRST GEMM allocates, for the
+life of that context: **32 MiB inside librocblas** (rocBLAS's own device memory), **25 + 8 MiB inside libhipblaslt**,
+**32 MiB for llama.cpp's own `cublasSetWorkspace` buffer**.  97 MiB per context, **180 MiB measured for the pair**
+(110 + 70), inside a 522 MiB request transient on a card with 40 MiB to spare.  A text-only arm of the same model
+reaches cuBLAS **zero** times, so the vision path is what pulls the libraries in for this workload.
+
+**The change.**  The two members the delivery owns are bounded, both default-on with a `=0` kill switch:
+`GGML_CUDA_CUBLAS_WS_MIB` (llama.cpp's workspace, 32 -> **8**) and `GGML_CUDA_ROCBLAS_DEVMEM_MIB` (exported as
+`ROCBLAS_DEVICE_MEMORY_SIZE` from the backend's init, rocBLAS's own 32 -> **8**; a user's own export always wins).
+Both were measured value-neutral before the default moved.  Nothing else in the 97 MiB is ours (hipBLASLt's 33 is not
+controllable).
+
+**Measured** (the gate's arms, `scripts/gate-cublas-residency.sh`): per-context first-GEMM drops **110 + 70 = 180 MiB
+-> 86 + 46 = 132 MiB** on gfx1201, **43.1 + 32.1 = 75.2 -> 19.1 + 8.1 = 27.2 MiB** on gfx1151 -- **48 MiB either way**,
+which is the saving the issue's arithmetic needed.  One greedy text in all three arms on both boxes (`ba15f3f0692a` /
+`f0c0aad09d78`), the cublas-heavy vision encode flat (396 vs 398 ms; 162 vs 161 ms on the APU), and the prefill-logit
+point that reaches the RDNA4 dense `Q4_K`/`Q6_K` hipBLASLt route (`--ub 2048`, UD-Q4_K_XL) reads **KLD 0.000000 /
+100.000 %** between 32/32 and 8/8 -- the smaller workspace did not change a kernel on this ROCm line, which is the
+purity question a workspace size really poses.  The kill-switch arm (`=0`, `=0`) reports `0.0` / `0` and takes exactly
+the pre-r496 bytes, so both directions are recoverable.
+
+**The APU arm is the one that had to be checked**, because an APU does not run the slab/cache sequence on GTT: gfx1151
+reads `slab=0 mapped=0.0 outside_max=0.0` in **both** arms and its context-exit `free` moves by exactly the 48 MiB
+(64 315.9 -> 64 363.9 MiB).  The change allocates two plain `hipMalloc`s in the cublas path and exports one variable
+at init; it touches no slab, pool or GTT accounting.
+
+**Refuted on the way** (and worth the record): routing the vision tower's bf16 GEMMs to MMB
+(`GGML_CUDA_MMB_BF16_DENSE=1`) does remove the libraries -- and raises the peak by **869 MiB** (13 994 -> 14 863 MiB)
+through the bf16-only output marks and the activation cache.  A residency fix must be measured on the PEAK, not on the
+library's own line.  The reporter's third item (`HSA_SCRATCH_SINGLE_LIMIT`, a ROCr variable he saw a GPU hang next to)
+is not ours to default and is not shipped as one.
+
+**Where it landed.**  Block `0001` (the CUDA backend scaffolding layer: `common.cuh`'s `cublas_handle()` and
+`ggml_cuda_init()`), no later block's symbol in the hunks.  Gate 66 is the verification; `validate-set.sh`, the
+whole-set `all` build, `check-shlib-symbols.sh` on `all` and on `GGML_HIP_NO_VMM=ON GGML_HIP_RCCL=OFF` (a header
+declares both functions for every configuration), `check-windows-portability.sh` (`setenv` is POSIX-only: the Windows
+branch uses `_putenv_s` behind `#if defined(_WIN32)`), and `check-gen-docs.sh` (no option moves -- these are
+environment variables) are the ladder.
+
 ## 261212.006 (r495) -- the release actions: tag, delivery push, CI green, fork re-cut -- and the container images left to the worker's backlog
 
 `v19-8e821c729-r495` tagged on `bda45571` (the promotion commit) and pushed to the delivery repo with the tag.  CI is

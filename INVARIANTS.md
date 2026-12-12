@@ -5154,3 +5154,48 @@ Record: `WORKLOG.md` 261212.003; `benchmarks/r494-moe-kq-f16-and-prefill-tiles.m
 
 Record: `WORKLOG.md` 261212.005; `patches/README.md` blocks `0008`/`0012` (261212.005 amendment);
 `ENVIRONMENT.md` §1.2.1.
+
+## r496 — the cuBLAS handle's device memory is paid once per CONTEXT, and the delivery can bound 49 of its 97 MiB
+
+1. **Fact.**  A cuBLAS handle's first GEMM allocates, in that CUDA context and for the life of it: `32 MiB` inside
+   `librocblas` (rocBLAS's own device memory), `25 + 8 MiB` inside `libhipblaslt`, and `32 MiB` for llama.cpp's own
+   `cublasSetWorkspace` buffer -- **97 MiB per context**, measured on gfx1201 with
+   `wip/vram-headroom-audit/hipalloc-trace.so` in issue #485's shape (a BF16 mmproj + Qwen4-35B-A3B IQ3_XXS, one
+   card).  A multimodal run has **two** contexts (the mtmd clip context and the text context), so it paid 180 MiB
+   (110 + 70) at the first GEMM of each.  r496 bounds the two the delivery owns -- `GGML_CUDA_CUBLAS_WS_MIB` and
+   `ROCBLAS_DEVICE_MEMORY_SIZE` via `GGML_CUDA_ROCBLAS_DEVMEM_MIB`, both 8 MiB by default -- to **49 MiB per
+   context**: 132 MiB for the pair, i.e. **48 MiB** back, on gfx1201 and identically on gfx1151 (43.1 + 32.1 = 75.2
+   -> 19.1 + 8.1 = 27.2, the same 48).  The two bounds are `=0`-killable and the pre-r496 values are one variable
+   away in both directions (`DIAGNOSTIC.md` §58).
+2. **Rule: this cost scales with the DEVICE COUNT, not with the batch.**  The handle and its workspace are per
+   `(context, device, stream)`; on a `-sm tensor` or `-sm layer` split every device a GEMM lands on creates its own.
+   So the pre-r496 194 MiB is 194 per device that reaches cuBLAS (a two-card split paid 388), and a residency fix
+   must be judged per device.  It is also why a *text-only* run can be free of it entirely: a Qwen4-35B-A3B
+   Q8_0/IQ3_XXS text arm reaches cuBLAS **zero** times (logged with `GGML_CUDA_CUBLAS_MEM_LOG=1`), so the library is
+   only loaded when a vision tower, a declined weight type, or a width-gated route reaches it.
+3. **Rule: `ROCBLAS_DEVICE_MEMORY_SIZE` is read at handle CREATION, so exporting it from the backend's init bounds
+   every context of the process without an API call.**  Verified by the interposer: the `librocblas` allocation goes
+   32 -> 8 MiB with the variable set either way (delivery-set or shell-set), and a value the user exported wins
+   (overwrite = 0).  This is the version- and ABI-free form of `rocblas_set_device_memory_size`, which
+   `wip/vram-headroom-audit` F2 named as the programmatic alternative.
+4. **A workspace-size change is a NUMERICS question, not only a memory one -- so it is measured, not argued.**
+   Shrinking `cublasSetWorkspace` from 32 to 8 MiB can select a different (non-split-K) Tensile kernel on a ROCm line
+   whose heuristics want scratch.  On ROCm 10.2 it does not: the prefill-logit point that reaches the RDNA4 dense
+   `Q4_K`/`Q6_K` hipBLASLt route (`--ub 2048`, Qwen4-35B-A3B UD-Q4_K_XL, r483's route) reads mean KLD
+   **0.000000 / same-top-p 100.000 %** between the 32/32 and 8/8 arms -- bit-identical logits, so the same kernels ran
+   -- the multimodal greedy text is identical in all three arms on both boxes, and the cublas-heavy vision encode time
+   is flat (396 vs 398 ms on gfx1201, 162 vs 161 ms on gfx1151).  On another line, re-measure before trusting it.
+5. **Refuted as a memory fix: routing the vision tower's bf16 GEMMs to MMB.**  The mmproj FFN is the shape that
+   reaches cuBLAS (4304-wide, `T` = the whole image), which is what pulled the libraries in for issue #485, so
+   `GGML_CUDA_MMB_BF16_DENSE=1` looks like the fix that removes all 97 MiB.  Measured on the same arm it removes the
+   library cost **and raises the peak by 869 MiB** (13994 -> 14863 MiB): the bf16-only output marks and the activation
+   cache cost far more than the libraries do on a live-tensor-heavy graph.  Do not "fix" residency by moving a shape
+   onto MMB; measure the peak, not the library line.
+6. **An APU is unaffected structurally and gains the same 48 MiB.**  gfx1151 reads `slab=0 mapped=0.0
+   outside_max=0.0` in both arms -- the GTT path never enters the slab/pool machinery, and these are plain
+   `hipMalloc`s in the cublas path -- while the context-exit `free` moves by exactly the saving (64315.9 -> 64363.9
+   MiB).  A residency change owes a halo arm for exactly this reason.
+
+Record: `WORKLOG.md` 261212.007; `patches/README.md` block `0001` (261212.007); `ENVIRONMENT.md` §58;
+`DIAGNOSTIC.md` §58; gate `scripts/gate-cublas-residency.sh` (gate 66); `benchmarks/` has no entry (the numbers are
+the gate's own, repeated above).

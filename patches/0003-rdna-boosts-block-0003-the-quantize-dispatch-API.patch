@@ -1,4 +1,4 @@
-From 82948e3f911b0a94b7b9ea35fba8c2716f0072e4 Mon Sep 17 00:00:00 2001
+From 6364b4bdccc4d4ad718e2e3a73e838b8c913528e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/19] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -675,7 +675,7 @@ index 188367b4a..8362cb009 100644
 +void ggml_cuda_ar_stage_hook_run(int device, cudaStream_t stream,
 +                                 const float * data, int64_t count);
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 782b7f4a9..c33133996 100644
+index 767307f01..4c6d5decd 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -1080,13 +1080,54 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
@@ -747,7 +747,7 @@ index 782b7f4a9..c33133996 100644
      int physical_to_device[GGML_CUDA_MAX_DEVICES] = {};
  
      std::array<float, GGML_CUDA_MAX_DEVICES> default_tensor_split = {};
-@@ -2948,6 +2995,7 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
+@@ -2968,6 +3015,7 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
  
  // BF16 src1 cache (GGML_CUDA_BF16_SRC1_CACHE=0: off), shared by the MMB / HC producers.
  static inline bool ggml_cuda_bf16_src1_cache_on() {
@@ -755,7 +755,7 @@ index 782b7f4a9..c33133996 100644
      return on;
  }
  
-@@ -2955,6 +3003,13 @@ static inline bool ggml_cuda_bf16_src1_cache_on() {
+@@ -2975,6 +3023,13 @@ static inline bool ggml_cuda_bf16_src1_cache_on() {
  // conversion it replaces, debug only, slow): the qwen4exp prefill producers of the cuBLAS/rocBLAS BF16 GEMM
  // activations (dsv4_hc_post_rms's xn, dsv4_hc_pre's mixed stream) write the RNE BF16 copy in the same pass and leave
  // it in bf16_src1_cache, so the GEMM skips its F32 -> BF16 pass.  The F32 output is always written too.
@@ -1071,7 +1071,7 @@ index 90d36f9f7..5b11c1225 100644
  static bool ggml_cuda_should_fuse_mul_q8_1(const ggml_tensor * mul,
                                             const ggml_tensor * mm) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index ebce48295..a8f9c607b 100644
+index 9c47cabbb..f97e49c39 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -40,6 +40,8 @@
@@ -1083,7 +1083,7 @@ index ebce48295..a8f9c607b 100644
  #include "ggml-cuda/norm.cuh"
  #include "ggml-cuda/opt-step-adamw.cuh"
  #include "ggml-cuda/opt-step-sgd.cuh"
-@@ -2866,6 +2868,7 @@ static __device__ __forceinline__ float ggml_cuda_ce_xor(float v) {
+@@ -2928,6 +2930,7 @@ static __device__ __forceinline__ float ggml_cuda_ce_xor(float v) {
  
  template <int m>
  static __device__ __forceinline__ float ggml_cuda_ce_fwht_step(float v, int lane) {
@@ -1091,7 +1091,7 @@ index ebce48295..a8f9c607b 100644
      return (lane & m) ? (o - v) : (v + o);
  }
  
-@@ -2883,7 +2886,9 @@ static __device__ __forceinline__ float ggml_cuda_ce_fwht32(float v, int lane) {
+@@ -2945,7 +2948,9 @@ static __device__ __forceinline__ float ggml_cuda_ce_fwht32(float v, int lane) {
  // Quantize the 32 values held by one lane group into one q8_0 block, with the scale rounded to fp16
  // FIRST so that the dequantize side of the same block sees exactly the scale the quantize side used.
  static __device__ __forceinline__ void ggml_cuda_ce_q8_store(float v, block_q8_0 * __restrict__ dst, int lane) {
@@ -1101,7 +1101,7 @@ index ebce48295..a8f9c607b 100644
      dst->qs[lane] = d > 0.0f ? (int8_t) max(-127, min(127, __float2int_rn(v / d))) : (int8_t) 0;
      if (lane == 0) {
          dst->d = dh;
-@@ -2907,6 +2912,10 @@ struct ggml_cuda_ce_q8_peers {
+@@ -2969,6 +2974,10 @@ struct ggml_cuda_ce_q8_peers {
      const int lane = threadIdx.x % 32;
      for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
           b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
@@ -1112,7 +1112,7 @@ index ebce48295..a8f9c607b 100644
          if (own != nullptr) {
              v += ggml_cuda_ce_fwht32(own[b * QK8_0 + lane], lane);
          }
-@@ -2917,6 +2926,7 @@ struct ggml_cuda_ce_q8_peers {
+@@ -2979,6 +2988,7 @@ struct ggml_cuda_ce_q8_peers {
      const int lane = threadIdx.x % 32;
      for (int64_t b = (int64_t) blockIdx.x * GGML_CUDA_CE_Q8_GROUPS + threadIdx.x / 32; b < nblocks;
           b += (int64_t) gridDim.x * GGML_CUDA_CE_Q8_GROUPS) {
@@ -1120,7 +1120,7 @@ index ebce48295..a8f9c607b 100644
          y[b * QK8_0 + lane] = ggml_cuda_ce_fwht32(v, lane);
      }
  
-@@ -3103,6 +3113,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -3165,6 +3175,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
              }
                  ggml_cuda_set_device(cctx(i)->device);
                  cudaStream_t s = cctx(i)->stream();
@@ -1129,7 +1129,7 @@ index ebce48295..a8f9c607b 100644
                      CUDA_CHECK(cudaGetLastError());
              for (int i = 0; i < n; ++i) {
                  ggml_cuda_set_device(cctx(i)->device);
-@@ -3136,6 +3148,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -3198,6 +3210,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
                      GGML_ASSERT(npeers < GGML_CUDA_CE_Q8_RANKS);
                      peers.p[npeers++] = (const block_q8_0 *) (ctmp1(i) + treg(p));
                  }
@@ -1138,7 +1138,7 @@ index ebce48295..a8f9c607b 100644
                                          : nullptr;
                  ggml_cuda_ce_q8_sum_requant<<<ggml_cuda_ce_q8_grid(qblk[i]), 256, 0, s>>>(
                      own, peers, npeers, (block_q8_0 *) (cbuf(i) + qoff[i]), qblk[i]);
-@@ -3168,11 +3182,17 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -3230,11 +3244,17 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
                          CUDA_CHECK(cudaStreamWaitEvent(s, comm_ctx->ce_ev_recv[c], 0));
                      }
                  }
@@ -1156,7 +1156,7 @@ index ebce48295..a8f9c607b 100644
                  CUDA_CHECK(cudaGetLastError());
                  CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_out[i], s));
              }
-@@ -3211,6 +3231,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -3273,6 +3293,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
              ggml_cuda_set_device(cctx(i)->device);
              cudaStream_t s = cctx(i)->stream();
              CUDA_CHECK(cudaStreamWaitEvent(s, comm_ctx->ce_ev_send[p], 0));
@@ -1165,7 +1165,7 @@ index ebce48295..a8f9c607b 100644
              CUDA_CHECK(cudaGetLastError());
              CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_done[i], s));
          }
-@@ -3280,9 +3302,11 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -3342,9 +3364,11 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
                  CUDA_CHECK(cudaStreamWaitEvent(s, comm_ctx->ce_ev_recv[c], 0));
              }
          }
@@ -1177,7 +1177,7 @@ index ebce48295..a8f9c607b 100644
          CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_out[i], s));
          CUDA_CHECK(cudaGetLastError());
      }
-@@ -3389,6 +3413,9 @@ static void ggml_backend_cuda_comm_select_arm(ggml_backend_cuda_comm_context * c
+@@ -3451,6 +3475,9 @@ static void ggml_backend_cuda_comm_select_arm(ggml_backend_cuda_comm_context * c
          ggml_cuda_set_device(cctx(i)->device);
          cudaStream_t s = cctx(i)->stream();
          CUDA_CHECK(cudaStreamWaitEvent(s, comm_ctx->ce_ev_send[p], 0));
@@ -1187,7 +1187,7 @@ index ebce48295..a8f9c607b 100644
          CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_done[i], s));
      }
      return true;
-@@ -3418,16 +3445,24 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
+@@ -3480,16 +3507,24 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
      auto cbuf  = [&](int i) -> char * { return (char *) comm_ctx->ce_buf[i]; };
      auto ctmp2 = [&](int i) -> char * { return (char *) comm_ctx->ce_tmp2[i]; };
      for (int64_t c0 = 0; c0 < n_max; c0 += chunk) {
@@ -1212,7 +1212,7 @@ index ebce48295..a8f9c607b 100644
          for (int d = 0; d < n; ++d) {
              ggml_cuda_set_device(cctx(d)->device);
              cudaStream_t s = cctx(d)->stream();
-@@ -3436,10 +3471,13 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
+@@ -3498,10 +3533,13 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
                      CUDA_CHECK(cudaStreamWaitEvent(s, comm_ctx->ce_ev_recv[p], 0));
                  }
              }
@@ -1226,7 +1226,7 @@ index ebce48295..a8f9c607b 100644
              CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_out[d], s));
              CUDA_CHECK(cudaGetLastError());
          }
-@@ -3543,13 +3581,21 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
+@@ -3605,13 +3643,21 @@ static bool ggml_backend_cuda_comm_all_gather_bf16(ggml_backend_cuda_comm_contex
              CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev_out[d], s));
          }
      }
@@ -1248,7 +1248,7 @@ index ebce48295..a8f9c607b 100644
      return true;
  
  static bool ggml_backend_cuda_comm_init_ce(ggml_backend_cuda_comm_context * ret) {
-@@ -4519,6 +4565,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -4581,6 +4627,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
              root = root->view_src;
          }
          const int64_t n = ggml_nelements(src1);
@@ -1257,7 +1257,7 @@ index ebce48295..a8f9c607b 100644
              const auto & c = ctx.bf16_src1_cache;
              if (c.buf && c.src1 == root && c.data == root->data && c.stream_no == ctx.curr_stream_no && c.n == n) {
                  src1_bf16 = c.buf->get();
-@@ -4527,6 +4575,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -4589,6 +4637,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                  src1_bf16_new = true;
              }
              src1_bf16_n = n;
@@ -1265,7 +1265,7 @@ index ebce48295..a8f9c607b 100644
      }
  
      bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
-@@ -4565,6 +4614,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -4627,6 +4676,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      if constexpr (compute_type == GGML_TYPE_BF16) {
          // reserved (and, on a miss, converted) above -- see the pool-order note there
          if (src1_bf16 != nullptr) {
@@ -1274,7 +1274,7 @@ index ebce48295..a8f9c607b 100644
              if (src1_bf16_new) {
                  const auto convert_func = traits::convert(src1->type);
                  GGML_ASSERT(convert_func != nullptr);
-@@ -4658,6 +4709,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -4720,6 +4771,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
          // the prefill logits reproducible on 35B-A3B and gemma4 (GREEDY-PURITY.md §44/§47), and it is
          // faster, because the heuristic's solution for these shapes is the slowest in the pool.  The
          // guards are the layouts the kernel assumes; anything else keeps the rocBLAS call below.
@@ -1287,7 +1287,7 @@ index ebce48295..a8f9c607b 100644
  #endif
          CUBLAS_CHECK(
              cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-@@ -4747,7 +4804,15 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+@@ -4854,7 +4911,15 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
      ggml_type compute_type = src0->type;
      if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
          compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -1304,7 +1304,7 @@ index ebce48295..a8f9c607b 100644
              compute_type = GGML_TYPE_BF16;
          }
          // FP8 weights without the native FP8 GEMM (all of HIP): the per-tensor weight scale is applied after this
-@@ -4866,6 +4931,20 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+@@ -4976,6 +5041,20 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
      }
  
      // The fused kernel is only compiled for weights whose rows fill whole tiles (no fallback).
@@ -1325,7 +1325,7 @@ index ebce48295..a8f9c607b 100644
      if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI && (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
          return false;
      }
-@@ -4876,6 +4955,29 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+@@ -4986,6 +5065,29 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
  
  bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
      // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
@@ -1355,7 +1355,7 @@ index ebce48295..a8f9c607b 100644
      return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
  }
  
-@@ -4893,15 +4995,18 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -5003,15 +5105,18 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
      const int cc        = ggml_cuda_info().devices[ctx.device].cc;
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t ne11 = src1->ne[1];
@@ -1375,7 +1375,7 @@ index ebce48295..a8f9c607b 100644
      return !use_mmvq && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
  }
  
-@@ -4944,7 +5049,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5054,7 +5159,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
      const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
  
@@ -1395,7 +1395,7 @@ index ebce48295..a8f9c607b 100644
          // The custom vector kernel can be used over batched cuBLAS GEMM.
          // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
          ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
-@@ -4980,7 +5096,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5090,7 +5206,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      // `ggml_cuda_should_use_mmq_few()` declines; the delivery-vs-upstream few-row ordering is D5's
      // deferred `llama-bench` arm at R18.
      static const bool dense_band_off = getenv("GGML_CUDA_DISABLE_MMVQ_DENSE_BAND") != nullptr;
@@ -1405,7 +1405,7 @@ index ebce48295..a8f9c607b 100644
          const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
          return fold;
      }
-@@ -5002,6 +5120,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -5112,6 +5230,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
      ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
      return false;
  static inline bool mmvf_src1_ok(const ggml_tensor * src0, const ggml_tensor * src1) {
@@ -1414,7 +1414,7 @@ index ebce48295..a8f9c607b 100644
  }
  
  // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
-@@ -5021,8 +5141,14 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+@@ -5131,8 +5251,14 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
                  return false;
              }
          } else if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
@@ -1429,7 +1429,7 @@ index ebce48295..a8f9c607b 100644
      }
  
      if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
-@@ -5128,12 +5254,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -5238,12 +5364,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
          // R11 re-base: upstream's FP8 MMVF arm is kept between the two.  A BF16 src1 is admitted by
          // upstream 09c141064 for BF16/FP8 experts (MMF cannot read it), which the type-aware MMVF
          // predicate below decides.
@@ -1445,7 +1445,7 @@ index ebce48295..a8f9c607b 100644
                  ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                  return false;
              }
-@@ -6841,6 +6970,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -6951,6 +7080,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
              if (cgraph->n_nodes > 0 && cgraph->nodes[cgraph->n_nodes-1] != nullptr) {
                  const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes-1];
                  ggml_cuda_ar_stage_hook_run(cuda_ctx->device, cuda_ctx->stream(),
@@ -1453,7 +1453,7 @@ index ebce48295..a8f9c607b 100644
                                              ggml_nelements(last));
              }
  
-@@ -6881,6 +7011,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -6991,6 +7121,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          std::map<std::string, double> op_ms;
          std::map<std::string, int>    op_cnt;
          for (const auto & [node, idx, fused] : op_nodes) {
@@ -1461,7 +1461,7 @@ index ebce48295..a8f9c607b 100644
  #ifdef GGML_USE_HIP
              CUDA_CHECK(hipEventElapsedTime(&ms, (hipEvent_t) op_ev0[idx], (hipEvent_t) op_ev1[idx]));
  #else
-@@ -8269,8 +8400,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
+@@ -8379,8 +8510,11 @@ static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve),
  // The floor, in GB/s.  `GGML_SCHED_STAGE_FILL_GBPS` overrides; `GGML_SCHED_STAGE_FILL_KEEPUP=0` removes the test
  // (restores the pre-r381 rule: carve whenever staging could be chosen).
  static float slab_transport_fill_floor_gbps(void) {
@@ -1473,7 +1473,7 @@ index ebce48295..a8f9c607b 100644
      return v;
  }
  
-@@ -8289,10 +8423,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
+@@ -8399,10 +8533,13 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
          g_transport_fill_verdict = 1;
          return true;
      }

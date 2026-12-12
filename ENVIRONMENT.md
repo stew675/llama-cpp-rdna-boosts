@@ -1297,3 +1297,39 @@ instead of walking the graph per count (block `0011`), which cuts the dispatcher
 third and moves no number.  `=0` restores the walk (the A/B) and `=2` answers both ways and aborts on a disagreement
 (the decision-equivalence oracle).  A consumer never sets it.  This section exists only because the two catalogues
 share section numbers.
+
+## 58. The cuBLAS residency knobs — how much device memory the ROCm GEMM libraries may hold per context (block `0001`, r496)
+
+A cuBLAS handle is created lazily, per CUDA **context** (not per process), by the first GEMM that reaches the
+library, and everything it pulls in stays for the life of that context.  Measured on gfx1201 with
+`wip/vram-headroom-audit/hipalloc-trace.so` in the shape of GitHub issue #485 (a vision model plus a text model, i.e.
+the mtmd clip context and the text context), per context:
+
+| what | before r496 | default since r496 | who owns it |
+|---|---:|---:|---|
+| rocBLAS's own device memory | 32 MiB | **8 MiB** | `GGML_CUDA_ROCBLAS_DEVMEM_MIB` |
+| hipBLASLt's internal buffers (25 + 8) | 33 MiB | 33 MiB | not controllable |
+| llama.cpp's `cublasSetWorkspace` buffer | 32 MiB | **8 MiB** | `GGML_CUDA_CUBLAS_WS_MIB` |
+| **per context** | **97 MiB** | **49 MiB** | |
+
+Two contexts therefore cost 132 MiB instead of 194, and the **whole saving scales with the device count**: every
+device that reaches cuBLAS creates its own handle and its own workspace, so a 2-device split pays twice, a 3-device
+split three times (`-sm tensor` and `-sm layer` alike -- whichever device a GEMM lands on pays for it).  Nothing is
+paid at all on a run whose GEMMs all stay in the delivery's own kernels: a text-only Qwen4-35B-A3B Q8_0 / IQ3_XXS
+arm reaches cuBLAS zero times, and it is the vision tower's f16/bf16 GEMMs (and any weight type the in-house kernels
+decline) that pull the libraries in.
+
+Both values are **default-on tuning**, measured value-neutral: the same greedy text and the same cublas-heavy encode
+time at 8 MiB as at 32 (gfx1201 and gfx1151/GTT), and a prefill-logit point that reaches the RDNA4 dense
+`Q4_K`/`Q6_K` hipBLASLt route reads mean KLD `0.000000` / same-top-p `100.000 %` between the two -- i.e. the smaller
+workspace did not change a single GEMM's kernel on ROCm 10.2.
+
+| variable | default | what it does |
+|---|---|---|
+| `GGML_CUDA_CUBLAS_WS_MIB` | `8` | the `cublasSetWorkspace` buffer llama.cpp hands rocBLAS, per (device, stream).  `0` hands it none (rocBLAS then uses only its own device memory).  Raise it if a future ROCm line picks a workspace-hungry kernel at 8 (then A/B the text: a bigger workspace can select a **different** kernel, which is a numerics question, not only a memory one) |
+| `GGML_CUDA_ROCBLAS_DEVMEM_MIB` | `8` | exported as `ROCBLAS_DEVICE_MEMORY_SIZE` from the backend's init, for every context of the process.  A value **you** export yourself always wins; `0` leaves rocBLAS alone (its own default is 32 MiB).  This is the switch to raise if a large GEMM on another ROCm line prefers the split-K kernels that want the scratch |
+
+Both are read once, at the first GEMM of the process.  `ROCBLAS_DEVICE_MEMORY_SIZE` is rocBLAS's own variable --
+documented here only because the delivery sets its default.  The verification is
+`scripts/gate-cublas-residency.sh` (gate 66); the kill switches and the before/after census are
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §58.
