@@ -225,6 +225,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§115** | a device-built bitmap the next kernel TRUSTS is a correctness dependency: its memory type is an arm (fine-grained), the text hash cannot see its absence (so the census must be non-vacuous), and a platform variable belongs behind a kill switch with a loud fallback | doctrine + fix (r407, block `0012`, issue #398; `scripts/gate-gather-mask.sh`) |
 | **§117** | a "bit-identical" fold is a claim about the EMITTED per-launch arithmetic, so its instrument is a per-call byte compare against the launches it replaces -- not text, not perplexity, not the prefill logits -- and the portability of that claim is per ARCH (the contraction is decided per kernel and per device pass), which is what an arch-gated default set means: gfx1151 compared equal and is on, RDNA2/CDNA and the non-AMD backends are off with `=1` as the escape hatch.  Two corollaries: a reorder that exists to FEED a matcher belongs to that matcher's switch (a kill switch that leaves the reorder running is a different graph under a name that says it is stock), and the fold's value must pass an empty `asm` before an F16 cache cast or the compiler folds the product into the conversion and rounds once where the standalone path rounds twice | doctrine + fix (r428, block `0011`, contributor PR #402; `scripts/gate-gemma4-decode-fusions.sh`, `benchmarks/2026-12-04-gemma4-decode2-fusions.md`) |
 | **§116** | a graph-shape matcher is code that DIES SILENTLY: upstream re-expressing the same chain (a per-expert scale moved onto the matmul operand) makes the matcher dead code, a bit-identical fusion that stops matching reads the same text as one that runs -- so the census is the claim -- and a fusion that reuses its input's memory needs its OWN alias rule, because the general no-overlap checker does not protect it, it disables it | doctrine + fix (r411, block `0011`, contributor PR #396; `scripts/gate-gemma4-decode-fusions.sh`) |
+| **§122** | a fused TWO-DESTINATION arm owes the `-1` slot its zero in every destination it writes (an unwritten one reads back NaN), and "no test can select this arm" must be checked against the test matrix — `-o MUL_MAT_FUSION` selects the routed MMQ pair on its `skip=1, 17-token` row | doctrine + fix (r491, blocks `0011`/`0012`; `TODO` #405 retired) |
 
 ---
 
@@ -3900,3 +3901,31 @@ solution lottery on this line for these shapes.  Greedy text identical route-on 
 `-ub 2048` (193 chars, `b98cbc2b089e`), `test-logits-width-probe RS=0` worst maxdiff **0** at P = 1024 / 4096 with the
 route engaged, `test-backend-ops -o MUL_MAT` **159/159** (q4_K) and **86/86** (q6_K).  Record: `WORKLOG.md` 261211.008,
 `archive/work/rdna4-cublas-kquant-r476/README.md`, switch `DIAGNOSTIC.md` §54.
+
+## 122 (r491, blocks `0011`/`0012`) — a fused two-destination arm owes the `-1` slot its zero, and "no test can select this arm" is a claim about the TEST, not the arm
+
+**Claim.**  `ggml_mul_mat_id`'s contract is "an id of -1 skips the slot: `c[:,e,t]` is set to zero".  The helper that
+builds a routed matmul's compaction (`ggml_cuda_launch_mm_ids_helper`) is also where that zero is written — in
+"zeroing" blocks the launch already starts — and it writes ONE destination.  The delivery's routed pair fusion
+(`ggml_cuda_mul_mat_q_pair_try_fuse`: gate+up as one MMQ launch) has two, so it passed no dst at all, justified by two
+facts: no graph in this tree emits `-1`, and a test can never select the pair fusion.  The second was false.
+
+**Rule.**  (1) A fused arm that writes a routed matmul's destination owes the skipped-slot zero for **every**
+destination it writes.  One unwritten destination is uninitialised compute memory, which reads back as a **NaN** — not
+as a slightly wrong number — and it is the §116 class (a bit-identical-looking arm whose result depends on which
+fusion a layout allowed) with a crash-shaped face.  (2) An unreachability argument needs the instrument that would
+see it: `-o MUL_MAT_FUSION` builds its own graph and runs the whole graph through the dispatcher, so "no test can
+select it" is a claim to check against the test matrix, never to reason about from the model set.  (3) The companion
+half — a bit-identical fusion's census is its claim — is §116; here the census (`GGML_CUDA_FUSE_TRACE`, the
+`FUSE_TRACE PAIR_SCALE …` line from the launch, silent under `GGML_CUDA_MMVQ_SCALE_FOLD=0`) grades the scale threading
+that ships beside this fix.
+
+**Numbers.**  The r490 tree reads `test-backend-ops -o MUL_MAT_FUSION` **1954/1955**, one case failing with
+`[MUL] NaN at index 0`; `GGML_PAIR_ROUTED_OFF=1` (the arm off) reads **1955/1955**, and `GGML_CUDA_DISABLE_FUSION=1`
+reads 161/161 on the `q4_K` slice — i.e. the arm, not the plain path.  The row is
+`type=q4_K, use_id=1, n_used=8, b=1, skip=1` (17 tokens, above the MMVQ band, so the pair fusion is the arm it
+selects).  With the helper taking a second destination (`dst2`, zeroed in the same launch, nothing written when no
+`-1` is present): **1955/1955**, `MUL_MAT` 2998/2998, `MUL_MAT_ID` 1515/1515.
+
+Record: `WORKLOG.md` 261211.021, `INVARIANTS.md` r491 items 3-4, `DIAGNOSTIC.md` §40, `MANIFESTS.md` gate-table row
+`0011`.

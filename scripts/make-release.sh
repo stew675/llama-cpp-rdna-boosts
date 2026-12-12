@@ -128,14 +128,18 @@ done
 command -v jq >/dev/null || { echo "ERROR: jq is required" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "ERROR: sha256sum is required" >&2; exit 1; }
 
+prev_tree=""
+optional_all_tree_inherited=0
 if [ -f "$OUT" ]; then
   [ -n "$base" ]      || base="$(jq -r '.base // empty' "$OUT")"
   [ -n "$base_tree" ] || base_tree="$(jq -r '.base_tree // empty' "$OUT")"
   [ -n "$tip" ]       || tip="$(jq -r '.tip // empty' "$OUT")"
   [ -n "$tree" ]      || tree="$(jq -r '.tree // empty' "$OUT")"
   [ -n "$release" ]   || release="$(jq -r '.release // empty' "$OUT")"
+  prev_tree="$(jq -r '.tree // empty' "$OUT")"
   if [ -z "$optional_all_tree" ]; then
     optional_all_tree="$(jq -r '.optional_tree // empty' "$OUT")"
+    optional_all_tree_inherited=1
   fi
 fi
 
@@ -235,6 +239,18 @@ all_patch_name="rdna-boosts-all.patch"
 all_patch_sha=""
 if [ -f "$REPO_DIR/$all_patch_name" ]; then
   all_patch_sha="$(sha256sum "$REPO_DIR/$all_patch_name" | awk '{print $1}')"
+fi
+
+# An INHERITED cumulative optional tree is only valid while the DEFAULT tree is unchanged: the optional
+# artifacts are cut against the default tree, so a re-cut moves their output as well.  This was silently
+# inherited through the r491 re-cut (it wrote the previous release's value) -- the same class as the r478
+# typed-tip trap, so it is an error now, not a comment.
+if [ "$optional_all_tree_inherited" = 1 ] && [ -n "$prev_tree" ] && [ "$prev_tree" != "$tree" ] && \
+        [ -n "$(find "$REPO_DIR/optional" -mindepth 2 -maxdepth 2 -name '01[0-9][0-9]-*.patch' -print -quit)" ]; then
+    echo "ERROR: the default tree moved (${prev_tree:0:12} -> ${tree:0:12}) but optional_tree was inherited." >&2
+    echo "ERROR: optional artifacts are cut against the default tree, so the cumulative tree moved too." >&2
+    echo "ERROR: pass --optional-all-tree <tree> (strict 'git am' of every optional patch in numeric order)." >&2
+    exit 1
 fi
 
 # ---- optional artifacts: separate map, with their produced trees -----------

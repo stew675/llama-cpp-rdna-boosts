@@ -80,8 +80,8 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14574 / −24 | 28 | old 09 37 %, 12 37 %, 15 63 % |
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +6532 / −61 | 29 | old 11 43 %, 12 26 % |
-| `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the upstream anchors | +5534 / −2641 | 19 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)** | +19278 / −1555 | 154 | old 09 13 %, 12 30 %, 00 24 % |
+| `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +5940 / −2682 | 22 | old 10 20 %, 12 8 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)** | +19427 / −1575 | 154 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7028 / −84 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +963 | 4 | old 15 13 %, 09 5 % |
@@ -633,7 +633,9 @@ values (up to 448) times the activations overflow F16's range in the F16 *accumu
 BF16 is not fast, and `GGML_CUDA_CUBLAS_COMPUTE_TYPE` still overrides.  (b) `ggml_cuda_should_fuse_mul_mat_vec_q()`
 takes a `scale_arm` argument so the two PLAIN fold callers may fold an NVFP4 weight scale in the MMVQ epilogue again
 (the epilogue's `result *= x_scale[channel_x]` is the separate pass's multiply) while every gate/up/+bias/+MUL/MMB arm
-still declines it — `TODO` #405 narrowed, `DIAGNOSTIC.md` §40, `GGML_CUDA_MMVQ_SCALE_FOLD=0`.  The `MUL_MAT_ID`
+still declined it — `TODO` #405 narrowed, `DIAGNOSTIC.md` §40, `GGML_CUDA_MMVQ_SCALE_FOLD=0`.  **r491 amends that
+last half: the gate/up pair arms now thread the scale too** (block `0011`, see its note), so the +bias and +MUL/MMB
+arms are the ones that still decline.  The `MUL_MAT_ID`
 MMVQ fold *site* itself lives in block `0007`, which is why that block also carries one line of this change.
 
 **Notes** this is where 15 r382 blocks used to contend on one file; a family's *seam* line (the dispatcher's
@@ -1601,7 +1603,7 @@ this box, so it is a review read and an accepted limitation, not a test.
 **r462 (PR #458, register @zhq445078388): the fused indexer's rotation is bit-identical to `ggml_rope_multi` (`TODO` #459 closed).**  `indexer-score.cu` rotates `(x0, x1)` by `theta` in two places — `indexer_score_kernel`'s pass 3 and `indexer_fill_kernel` — and neither carried the `#pragma clang fp contract(off)` that `rope.cu` has carried since issue #67, so clang fused `x0*cos - x1*sin` into FMA and the fused score and the derived-pool fill sat **1 ULP** off the per-op chain's `ggml_rope_multi` output on ~15 % of the rotated channels.  Over the QSA layers' hard `top_k` selection that flips borderline blocks: measured against the chain, the opt-in prefill pool read +0.0040 (f16) / +0.0055 (bf16) / +0.0061 (q8_0) mean KLD, which is why `LLAMA_QSA_PREFILL_POOL` shipped OPT-IN at r456.  Both rotation sites and `indexer_score_rope_yarn()` now scope the same pragma (leaving pass 4's `mmvf` contraction alone), and `indexer_score_rope_yarn()` gains the YaRN term `mscale *= 1.0f + 0.1f*logf(1.0f/freq_scale)` that `rope.cu` applies.  The block also gains the op's **CPU reference** (`ggml_compute_forward_indexer_fill`, multi-threaded over the rows `rng[from, lim)` selects, rows outside the range untouched) and the `INDEXER_FILL` `test-backend-ops` cases: full and incremental (`[32, 96)`) sentinel checks over six K types, multi-stream, and YaRN, plus whole-graph `vs_chain` cases at a 5e-8 (sub-1-ULP) limit on ROCm/CUDA.  Measured on gfx1201: `-o INDEXER_FILL` **22/22** on ROCm (every `vs_chain` case `err = 0`) and **22/22** on CPU; `-o INDEXER_TOPK` 14/14 and `-o FLASH_ATTN_QSA` 33/33 unchanged; and `LLAMA_QSA_PREFILL_POOL=1` against the chain now reads **mean KLD -0.000000 / same-top-p 100.000 %** at f16 AND at q8_0 (ctx 4096, chunks 2, `-device 0,1,2 -sm tensor -ncmoe 48`, Qwen4-35B-A3B Q8_0), where it failed the 0.005 limit before.  `INVARIANTS.md` r462, `WORKLOG.md` 261209.001.
 
 ### `0011` — F4 · the fusion extension
-*+4031 / −0 · 17 files · absorbed r382 10 (20 %), 12 (8 %)*
+*+5940 / −2682 · 22 files · absorbed r382 10 (20 %), 12 (8 %)*
 
 | lines | file | what it is |
 |---:|---|---|
@@ -1649,8 +1651,24 @@ reader-count rule (`ggml_cuda_count_uses`).  The fusion window's range check is 
 expert table out of an aliasing fusion.  **r402: a SCALED matmul never enters a fused arm** — `ggml_cuda_try_fuse()`
 returns 0 for a node `ggml_cuda_mm_scaled()` answers yes for, because no arm it dispatches threads the weight scale and
 the node that would apply it is the one the arm elides (issue #408 showed what that costs: a 25 % decode PPL error that
-no text arm could see).  The arms that DO thread the scale are the matmul launchers, and the one fold that carries it
-(the MoE down + weighted reduction, block `0006`) is armed above this point.
+no text arm could see).  The arms that DO thread the scale are the matmul launchers, the gate+up pair folds below, and
+the one fold that carries it (the MoE down + weighted reduction, block `0006`) is armed above this point.
+
+**r491 (`TODO` #405 retired): the gate+up pair folds THREAD the matmul's weight scale.**  The pair loop now lives in
+`ggml_cuda_gate_up_pair_try_fuse()` (it is called twice: once for a scaled node, which may run nothing else, and once
+in its normal place).  A pair whose lanes carry a scale threads it into the fused MMVQ launch when
+`ggml_cuda_mm_scale_foldable()` accepts the form — NVFP4 weights, per-tensor (dense or routed) or per-expert (routed) —
+so a scaled NVFP4 FFN is ONE launch per layer instead of two MMVQ launches + the GLU + `ggml_cuda_op_mul_mat_scale`
+(gfx1201, Qwen3.8-27B-NVFP4-Q8_0: tg128 +1.2 %, text identical).  Everything else keeps the decline, with a reason:
+a dense per-channel scale (gemma4 QAT's router scale), a per-channel x per-expert scale, F8_E4M3 (the fused MMVF arms
+admit F32/F16/BF16 only), the MMQ gate arms (no scale epilogue), and a cache-served routed table under a PER-EXPERT
+scale (a served table hands over slot ids).  `GGML_CUDA_FUSE_TRACE=1` prints `FUSE_TRACE PAIR_SCALE up=… gate=…` from
+the launch (`DIAGNOSTIC.md` §40).  **The routed MMQ pair fusion also owed the `-1` slot its zero** — see
+`INVARIANTS.md` r491 item 3: `ggml_cuda_launch_mm_ids_helper` now takes a second destination and zeroes both, which
+turned `test-backend-ops -o MUL_MAT_FUSION` from `1954/1955` (a NaN) into `1955/1955`.
+
+The pair-arm predicates are the reference for a new fused epilogue: a fused arm that elides a matmul node inherits its
+weight-scale obligation, and "the form is not foldable" is a decline, never a silent drop.
 
 **Notes — the gemma4 decode fusions (r411, contributor PR #396).**  Two matchers, both bit-identical, both
 of the "silently dead" class: `ggml_cuda_qk_pair_k_at()` and the QK rotation now look **past a plain `RMS_NORM`** (gemma4

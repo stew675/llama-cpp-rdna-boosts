@@ -1139,10 +1139,11 @@ needs to set either.  This section exists only because the two catalogues share 
 
 ## 40. (pointer) `GGML_CUDA_MMVQ_SCALE_FOLD` — a kill switch, not an end-user variable
 
-Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §40: it turns **off** the r415 restore of the plain NVFP4 weight-scale
-fold into the MMVQ epilogue (block `0001`), which removes one `ggml_cuda_op_mul_mat_scale` launch per scaled
-one-token matmul and is bit-identical to the separate pass.  It exists only to disable a beneficial default, so a
-consumer never sets it.  This section exists only because the two catalogues share section numbers.
+Catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §40: it turns **off** the NVFP4 weight-scale fold — the r415 plain
+MMVQ epilogue (block `0001`), which removes one `ggml_cuda_op_mul_mat_scale` launch per scaled one-token matmul, and
+the r491 gate+up pair threading (block `0011`), which folds a scaled pair's two MMVQ launches, the GLU and the scale
+pass into one.  Both are bit-identical to the chain they replace.  It exists only to disable a beneficial default, so
+a consumer never sets it.  This section exists only because the two catalogues share section numbers.
 
 ## 41. (pointer) `GGML_CUDA_L2_CLIP_KV` — a kill switch, not an end-user variable
 

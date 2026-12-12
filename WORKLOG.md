@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.021 (r491) -- TODO #405 CLOSED: the gate+up pair folds THREAD a matmul's NVFP4 weight scale (one launch per scaled FFN layer), and the routed pair fusion's `-1` slot is zeroed in both destinations
+
+**The item.**  #405 was narrowed twice (r402 closed the sites that were *wrong*, r415 restored the plain fold) and
+what was left was performance only: a scaled matmul never entered a fused arm, because an arm that elides the matmul
+node elides the graph node that applies its weight scale (upstream `a38695013` moved the scale onto the operand).  On
+a scaled model that cost the FFN gate+up pair three launches per layer (two MMVQ + the GLU) plus the scale pass.
+
+**What lands (blocks `0011`/`0012`).**  The pair loop moved into `ggml_cuda_gate_up_pair_try_fuse()`, and a pair whose
+lanes carry a scale threads it into the fused MMVQ launch when `ggml_cuda_mm_scale_foldable()` accepts the form:
+NVFP4 weights, per-tensor (dense or routed) or per-expert (routed).  A scaled node now runs that arm family and
+nothing else (the class guard from r402 keeps every other arm off it), and the declines that remain each have a
+reason: a dense per-channel scale (gemma4 QAT's router scale has no index the epilogue can use), a per-channel x
+per-expert scale, F8_E4M3 (the fused MMVF arms admit F32/F16/BF16 only, so that scale form is unreachable here — the
+finding is recorded rather than "fixed" into a path nothing measures), the MMQ gate arms (no scale epilogue: the
+routed `has_gate` kernel passes `nullptr`, and the dense interleaved form is not instantiated), and a cache-served
+routed table under a PER-EXPERT scale (a served table hands over slot ids while the kernel indexes the scale by the
+ids it reads, so the per-op chain's outer call must apply it).
+
+**Measured (gfx1201, Qwen3.8-27B-NVFP4-Q8_0: per-tensor `ffn_gate/up/down.scale`).**  tg128 **28.06 +- 0.00 ->
+28.41 +- 0.03 t/s (+1.2 %)**, pp512 neutral (1168.81 / 1166.33 -> 1173.19 / 1161.68), and the greedy text is
+**identical** to the pre-r491 build (whole stdout except the rate footer).  The fusion is bit-identical by
+construction (the kernel's `result *= x_scale[channel]` on the reduced row is `ggml_cuda_op_mul_mat_scale`'s
+post-multiply), so the census is the proof it ran: `FUSE_TRACE PAIR_SCALE up=per-tensor gate=per-tensor` from the
+launch (`GGML_CUDA_FUSE_TRACE=1`), silent under `GGML_CUDA_MMVQ_SCALE_FOLD=0` — which is now the A/B for BOTH halves
+of the class.  Unscaled models are untouched (MoE 3-device text identical pre/post) and `gate-mwr-exact.sh` is green
+with its anchors unmoved (`7bc800478d8e`, dense `18d8b09cd3d3`, host-expert `656524bf0387`, scaled `8f02ded919ca`).
+
+**Found on the way, and fixed: the routed MMQ pair fusion left the `-1` slot UNWRITTEN.**  `test-backend-ops -o
+MUL_MAT_FUSION` had been reading `1954/1955` on this tree, and the failing row is `type=q4_K, use_id=1, n_used=8,
+b=1, skip=1, 17 tokens` — above the MMVQ band, so it selects `ggml_cuda_mul_mat_q_pair_try_fuse`.  The pair passed no
+dst to `ggml_cuda_launch_mm_ids_helper`, on the reasoning that "no graph in this tree emits an id of -1 ... and a test
+can never select the pair fusion"; the second half was false, and the un-written destination read back as **NaN**
+(`GGML_PAIR_ROUTED_OFF=1` read `1955/1955`).  The helper now takes a second destination and zeroes both skipped-slot
+rows in the blocks that launch already starts (no extra launch, nothing written when no `-1` is present):
+`MUL_MAT_FUSION 1955/1955`, `MUL_MAT 2998/2998`, `MUL_MAT_ID 1515/1515`.  This is the general lesson in
+`INVARIANTS.md` r491 item 3 — an unreachability argument needs the instrument that would see it.
+
+**Also fixed: `make-release.sh` inherited a stale cumulative optional tree.**  On a re-cut the default tree moves, and
+the optional artifacts are cut against it, so their cumulative tree moves too — the script carried the previous
+release's `optional_tree` silently (it wrote r490's `09150abf` for a tree that had changed).  It is now an ERROR when
+`optional_tree` was inherited and the default tree moved, with the `--optional-all-tree` remedy; r491's value
+(`32cdad5d`) was re-derived by a strict `git am` of 0100 then 0101 on the new default tree, and both artifacts were
+re-cut against it.
+
+**Gates.**  `validate-set.sh` OK (20 default + 2 optional, trees reconciled, closure, credit 51 handles, 0 debt);
+`gate-mwr-exact.sh` PASS (13 arms, no GPU faults); `gate-prefill-logits.sh` mean KLD 0.000000 / same-top-p 100.000 %;
+`test-backend-ops` `MUL_MAT_FUSION` 1955/1955 (was 1954/1955), `MUL_MAT` 2998/2998, `MUL_MAT_ID` 1515/1515; greedy text
+identical on the NVFP4 27B and on the 3-device 35B-A3B MoE.  Re-cut: block `0011` carries the pair folds and the
+`-1` zeroing (it is the fusion layer, and the zeroing exists because of its arm), block `0012` carries the
+`ggml_cuda_can_fuse` twin's `thread_scale` argument (that is where those two calls are added).
+
+Record: `INVARIANTS.md` r491; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §40; `patches/README.md` blocks `0011`/`0012`;
+`TODO` #405 retired.
+
 ## 261211.020 (r490) -- TODO #455 CLOSED: a `-sm tensor` split whose second rank is an INTEGRATED device is REFUSED at load, because the fault is the APU's rank and not any path this delivery owns
 
 **The item, re-entered on the r489 tree and closed with a guard.**  #455 asked for three discriminators on the

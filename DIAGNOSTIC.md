@@ -1277,10 +1277,36 @@ arm: `=0` restores the pre-r415 behaviour (the separate pass, one launch per mat
 
 | variable | default | class | what `=0` restores |
 |---|---|---|---|
-| `GGML_CUDA_MMVQ_SCALE_FOLD` | unset / `1` = on | diagnostic | the pre-r415 graph: every scaled matmul takes the separate `ggml_cuda_op_mul_mat_scale` launch.  Bit-identical either way — measured on gfx1201 (Qwen3.8-27B-NVFP4-Q8_0, greedy text `23da724c8bdc` in both arms; `mul_mat_scale_dense` 1 920 → 567 per run at `-n 8`, i.e. −1 353 launches), which is why the arm is a throughput/KLD question and never a text one. |
+| `GGML_CUDA_MMVQ_SCALE_FOLD` | unset / `1` = on | diagnostic | the pre-r415 graph for the PLAIN fold (every scaled matmul takes the separate `ggml_cuda_op_mul_mat_scale` launch) **and** the pre-r491 graph for the gate+up pairs (a scaled pair keeps the class decline).  Bit-identical either way — gfx1201, Qwen3.8-27B-NVFP4-Q8_0: greedy text `23da724c8bdc` in both arms for the plain fold, and identical text for the pair (read against the pre-r491 build, and against the switch off); `mul_mat_scale_dense` 1 920 → 567 per run at `-n 8` (plain fold, −1 353 launches) and tg128 **28.06 → 28.41 t/s (+1.2 %)** for the pair, which is why the arm is a throughput/KLD question and never a text one. |
 
 **Non-vacuity.**  An `rocprofv3` launch count of `mul_mat_scale_dense` / `mul_mat_scale_id`, or `llama-bench tg128`
-(NVFP4 27B on gfx1201: 27.65 → 28.12 t/s, +1.7 %).  There is no census line: the numbers are the switch's own A/B.
+(NVFP4 27B on gfx1201: 27.65 → 28.12 t/s, +1.7 %).  For the plain fold there is no census line: the numbers are the
+switch's own A/B.
+
+**r491 extends the switch to the fused GATE+UP pairs (the rest of `TODO` #405).**  The two gate+up+GLU arms
+(`ggml_cuda_gate_up_pair_try_fuse`, block `0011`, with and without a bias on both lanes) now thread a matmul's own
+weight scale into the fused MMVQ launch, so the pair is one launch where the graph used to run two MMVQ launches plus
+the GLU and the scale pass.  Only the forms the kernel applies are threaded, and `ggml_cuda_mm_scale_foldable()` is
+the one predicate for all of them:
+
+* **dense** `MUL_MAT`: per-tensor only.  The fused epilogue indexes the scale with the routed ids and falls back to
+  element 0 for a dense matmul, so a dense per-channel scale has no index it can use — `gemma-4-26B-A4B QAT`'s
+  `ffn_gate_inp.scale` (`[n_expert]`) stays on the plain chain + scale pass;
+* **routed** `MUL_MAT_ID`: per-tensor or per-expert (one contiguous F32 per expert of `src0`).  A per-channel x
+  per-expert scale is not threaded;
+* **NVFP4 weights only** — the fused MMVQ gate kernel is the one epilogue in this delivery that carries the scale.
+  The fused MMVF arms admit F32/F16/BF16 only (`ggml_cuda_should_fuse_mul_mat_vec_f`), so their F8_E4M3 scale form is
+  unreachable and an F8 pair keeps the plain chain; the MMQ gate arms apply no scale at all (the routed `has_gate`
+  kernel, and the dense interleaved form is not instantiated in this delivery), so a K-quant pair keeps the decline
+  even when it carries a per-expert scale.
+
+A routed pair served IN PLACE by the expert cache keeps the decline **when its scale is per-expert**: a served table
+hands over SLOT ids and the kernel indexes the scale by the ids it reads, so only a per-tensor scale may be threaded
+there (the per-op chain applies a per-expert one with the raw ids from its own outer call).
+
+`=0` now restores BOTH halves — the plain fold of r415 and the pair threading — so it is the single A/B arm for the
+class.  The census is `GGML_CUDA_FUSE_TRACE=1`, which prints `FUSE_TRACE PAIR_SCALE up=<form> gate=<form>` from the
+launch itself (once per process per form), and it must DISAPPEAR under `=0`.
 
 ## 41. The Inkling 2 K/V cache rows from the K clip (`GGML_CUDA_L2_CLIP_KV`) — blocks `0007` / `0011`, r415
 

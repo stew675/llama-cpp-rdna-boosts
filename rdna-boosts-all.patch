@@ -20599,7 +20599,7 @@ index 101afeba2..8ad5e807d 100644
              ggml_cuda_swap(dst_row[col], dst_row[ixj]);
          }
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 811a8b444..e0cc4bdfe 100644
+index 811a8b444..20fff3cea 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -40,6 +40,44 @@
@@ -22413,7 +22413,7 @@ index 811a8b444..e0cc4bdfe 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -1567,18 +3212,107 @@ struct ggml_backend_cuda_context {
+@@ -1567,18 +3212,143 @@ struct ggml_backend_cuda_context {
      }
  };
  
@@ -22466,21 +22466,57 @@ index 811a8b444..e0cc4bdfe 100644
 +bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 +
 +// Upstream a38695013 moved the weight scale onto the matmul (ggml_mul_mat_ext; ggml_get_src_scale() is
-+// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  The delivery's fused arms (mmvq/mmq/mvf/MMB gate+up,
-+// the +bias and +MUL folds) do not thread it into their kernels, so a SCALED matmul is not fused here: the
-+// plain matmul chain plus ggml_cuda_op_mul_mat_scale computes it exactly (it is a post-multiply of the output
-+// row).  Every validated model here is unscaled, so this costs the delivery nothing; threading the scale into
-+// the fused kernels is the fast path, TODO #405.
++// src[2+i] for MUL_MAT and src[3+i] for MUL_MAT_ID).  A fused arm that elides the matmul node elides the node
++// that would have applied it (ggml_cuda_op_mul_mat_scale runs as that node's own forward pass), so a SCALED
++// matmul may only enter an arm whose kernel applies the scale itself -- the matmul launchers (r415's plain
++// fold) or a gate+up pair arm that threads it (r491, TODO #405).  Everything else declines: the plain chain
++// plus the scale pass computes it exactly (it is a post-multiply of the output row).
 +static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
 +    return t != nullptr && (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(t, 0) != nullptr;
 +}
 +
++// Whether a matmul's weight scale is in a form the fused epilogues can APPLY (TODO #405), i.e. whether a gate+up
++// pair arm may thread it instead of declining.  True when there is nothing to apply.  The forms:
++//   * dense MUL_MAT: per-tensor (a scalar) only.  The fused epilogues index the scale with the routed ids and
++//     fall back to element 0 for a dense matmul, so a dense PER-CHANNEL scale (ggml_mul_mat_ext allows a vector
++//     of a->ne[1]) has no index they can use -- e.g. gemma-4-26B-A4B QAT's per-expert router scale [n_expert],
++//     which stays on the plain chain + scale pass;
++//   * routed MUL_MAT_ID: per-tensor, or per-expert (one contiguous F32 value per expert of src0).  A
++//     per-channel x per-expert scale is not threaded (mul_mat_scale_id can apply one; no kernel epilogue does);
++//   * and only for the weight types whose fused kernel HAS the epilogue.  That is NVFP4 in mmvq (the fused MMVQ
++//     gate kernel multiplies the reduced row, per-tensor or per-expert).  NOT F8_E4M3: the delivery's fused MMVF
++//     arms admit F32/F16/BF16 only (mmvf.cu's epilogue has the F8 form, the delivery's matcher does not reach it),
++//     and NOT the MMQ gate arms (the routed `has_gate` kernel applies no scale, and the dense interleaved form is
++//     not instantiated here) -- those pairs keep the class decline.
++// src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
++// only), so both the fused and the plain chain ignore it.
++static inline bool ggml_cuda_mm_scale_foldable(const struct ggml_tensor * t) {
++    const struct ggml_tensor * s = ggml_get_src_scale(t, 0);
++    if (s == nullptr) {
++        return true;
++    }
++    if (s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s)) {
++        return false;
++    }
++    if (t->src[0]->type != GGML_TYPE_NVFP4) {
++        return false;
++    }
++    if (ggml_is_scalar(s)) {
++        return true;
++    }
++    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
++           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
++}
++
 +// Upstream gate+up+GLU / shared-expert matcher predicate (defined in ggml-cuda.cu).
++// thread_scale: the caller's fused arm threads the pair's weight scales into its kernel, so a scaled pair may be
++// fused.  The caller that cannot (the shared-expert fusion, one launch over four lanes) leaves it false.
 +bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 +                                   const ggml_tensor * ffn_gate,
 +                                   const ggml_tensor * glu,
 +                                   const ggml_tensor * ffn_up_bias = nullptr,
-+                                   const ggml_tensor * ffn_gate_bias = nullptr);
++                                   const ggml_tensor * ffn_gate_bias = nullptr,
++                                   const bool          thread_scale = false);
 +
  struct ggml_cuda_mm_fusion_args_host {
      const ggml_tensor * x_bias = nullptr;
@@ -22521,7 +22557,7 @@ index 811a8b444..e0cc4bdfe 100644
  };
  struct ggml_cuda_mm_fusion_args_device {
      const void * x_bias = nullptr;
-@@ -1586,12 +3320,76 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -1586,12 +3356,76 @@ struct ggml_cuda_mm_fusion_args_device {
      const void * gate_bias = nullptr;
      const void * x_scale = nullptr;
      const void * gate_scale = nullptr;
@@ -22598,7 +22634,7 @@ index 811a8b444..e0cc4bdfe 100644
  };
  
  struct ggml_cuda_kernel_launch_params {
-@@ -1653,3 +3451,49 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
+@@ -1653,3 +3487,49 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
      kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
      CUDA_CHECK(cudaGetLastError());
  }
@@ -46321,10 +46357,10 @@ index 000000000..064178fd6
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 new file mode 100644
-index 000000000..f99d9b9bb
+index 000000000..06ed3cb77
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -0,0 +1,4845 @@
+@@ -0,0 +1,4924 @@
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
 +// collides with the single ggml_cuda_try_fuse() call, not with every arm body.
@@ -47884,7 +47920,8 @@ index 000000000..f99d9b9bb
 +        const ggml_tensor * ffn_up_bias   = cgraph->nodes[node_idx + 3];
 +        const ggml_tensor * glu           = cgraph->nodes[node_idx + 4];
 +
-+        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu, ffn_up_bias, ffn_gate_bias)) {
++        // thread_scale: the pair fold this mirrors (ggml_cuda_gate_up_pair_try_fuse) threads the weight scale
++        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu, ffn_up_bias, ffn_gate_bias, /*thread_scale=*/true)) {
 +            int out_nodes[] = { node_idx + 4 };
 +            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
 +        }
@@ -47896,7 +47933,7 @@ index 000000000..f99d9b9bb
 +        const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
 +        const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 +
-+        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
++        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu, nullptr, nullptr, /*thread_scale=*/true)) {
 +            int out_nodes[] = { node_idx + 2 };
 +            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
 +        }
@@ -49829,6 +49866,361 @@ index 000000000..f99d9b9bb
 +}
 +
 +
++// The weight-scale FORM helpers for the gate+up pair folds (TODO #405, r491).
++//
++// ggml_cuda_mm_scale_foldable() decides whether a matmul's scale is in a form a fused epilogue can apply; this pair
++// decides whether the two lanes may thread theirs at all (the fold switch, DIAGNOSTIC.md section 40), and whether a
++// per-expert scale is coupled to the routing ids the kernel reads.
++static bool ggml_cuda_pair_scale_thread_ok(const ggml_tensor * up, const ggml_tensor * gate) {
++    static const bool fold_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_SCALE_FOLD"); return e == nullptr || atoi(e) != 0; }();
++    return fold_on && ggml_cuda_mm_scale_foldable(up) && ggml_cuda_mm_scale_foldable(gate);
++}
++
++static bool ggml_cuda_pair_scale_needs_raw_ids(const ggml_tensor * up_scale, const ggml_tensor * gate_scale) {
++    const auto per_expert = [](const ggml_tensor * s) { return s != nullptr && !ggml_is_scalar(s); };
++    return per_expert(up_scale) || per_expert(gate_scale);
++}
++
++// GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per (up form, gate form) of a pair whose MMVQ launch
++// THREADED a weight scale.  The threaded arms are the same arithmetic as the plain chain, so a text hash cannot tell
++// them apart -- this census is the non-vacuity check that the fused launch really took the scale (and the
++// GGML_CUDA_MMVQ_SCALE_FOLD=0 arm is the control that must make it disappear).
++static void ggml_cuda_pair_scale_trace(const ggml_tensor * up_scale, const ggml_tensor * gate_scale) {
++    static const bool on = getenv("GGML_CUDA_FUSE_TRACE") != nullptr;
++    if (!on) {
++        return;
++    }
++    static std::map<std::string, int> seen;
++    const auto form = [](const ggml_tensor * s) {
++        return s == nullptr ? "none" : (ggml_is_scalar(s) ? "per-tensor" : "per-expert");
++    };
++    const std::string k = std::string(form(up_scale)) + "/" + form(gate_scale);
++    if (seen.emplace(k, 1).second) {
++        GGML_LOG_WARN("FUSE_TRACE PAIR_SCALE up=%s gate=%s\n", form(up_scale), form(gate_scale));
++    }
++}
++
++// bias_node (ADD dense / ADD_ID routed) reads mul_node plus this tensor; nullptr when it is not that pattern.
++static const ggml_tensor * ggml_cuda_get_bias_tensor(const ggml_tensor * bias_node, const ggml_tensor * mul_node,
++                                                    const ggml_op op_bias) {
++    if (op_bias == GGML_OP_ADD) {
++        if (bias_node->src[0] == mul_node) {
++            return bias_node->src[1];
++        }
++        if (bias_node->src[1] == mul_node) {
++            return bias_node->src[0];
++        }
++        return nullptr;
++    }
++    GGML_ASSERT(op_bias == GGML_OP_ADD_ID);
++    GGML_ASSERT(bias_node->src[0] == mul_node);
++    return bias_node->src[1];
++}
++
++// gate + up + GLU as ONE launch: the two matmuls with the GLU (and, when both lanes carry one, the bias) folded in.
++// Returns the index offset of the fused node (the GLU), or 0.  This is the ONE arm family that THREADS a matmul's
++// weight scale into its kernel (upstream a38695013 moved the scale onto the matmul; TODO #405), so the dispatcher runs
++// it for a scaled node before declining every other arm, and again in its normal place for the unscaled graph.
++// Where a kernel cannot apply the scale -- MMB, the MMQ gate arms, a dense per-channel or a per-channel x per-expert
++// scale -- the pair keeps the class decline and the per-op chain plus ggml_cuda_op_mul_mat_scale runs.
++static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    // fused gate+up+GLU MMQ (prefill): hard opt-out for A/B and regression testing
++    static const bool disable_moe_mmq = [] { const char * e = getenv("GGML_CUDA_DISABLE_MOE_MMQ_FUSION"); return e != nullptr && std::atoi(e); }();
++
++
++    // gate + up + GLU, with and without a bias on both lanes.  A scaled pair is threaded or declined lane by lane
++    // (see the preamble inside each branch).
++    for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
++        const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
++
++        if (ggml_cuda_can_fuse(cgraph, i, { op, bias_op, op, bias_op, GGML_OP_GLU }, {})) {
++            ggml_tensor * glu         = cgraph->nodes[i + 4];
++            ggml_tensor * gate_bias_n = glu->src[0];
++            ggml_tensor * up_bias_n   = glu->src[1];
++
++            //we don't assume the order for {gate, up}. Instead infer it from the bias tensor
++            ggml_tensor * gate_n = nullptr;
++            ggml_tensor * up_n   = nullptr;
++
++            if (gate_bias_n->src[0] == cgraph->nodes[i] || gate_bias_n->src[1] == cgraph->nodes[i]) {
++                gate_n = cgraph->nodes[i];
++                up_n   = cgraph->nodes[i + 2];
++            } else if (gate_bias_n->src[0] == cgraph->nodes[i + 2] || gate_bias_n->src[1] == cgraph->nodes[i + 2]) {
++                gate_n = cgraph->nodes[i + 2];
++                up_n   = cgraph->nodes[i];
++            } else {
++                continue;
++            }
++
++            const ggml_tensor * up_bias_tensor   = ggml_cuda_get_bias_tensor(up_bias_n, up_n, bias_op);
++            const ggml_tensor * gate_bias_tensor = ggml_cuda_get_bias_tensor(gate_bias_n, gate_n, bias_op);
++
++            if (!up_bias_tensor || !gate_bias_tensor) {
++                continue;
++            }
++
++            // we don't support repeating adds
++            if (bias_op == GGML_OP_ADD && (!ggml_are_same_shape(gate_bias_n->src[0], gate_bias_n->src[1]) ||
++                                           !ggml_are_same_shape(up_bias_n->src[0], up_bias_n->src[1]))) {
++                continue;
++            }
++            // The weight scale is a MUL_MAT operand since upstream a38695013 (src[2] dense / src[3] routed).  This
++            // arm THREADS it: each lane's row is multiplied before its bias and before the GLU, exactly the
++            // post-multiply ggml_cuda_op_mul_mat_scale would have applied (the fused MMVQ kernel multiplies the
++            // reduced row by x_scale[channel] / gate_scale[channel]).
++            // Only the forms a kernel can apply are threaded (ggml_cuda_mm_scale_foldable) and only while the fold
++            // switch is on (GGML_CUDA_MMVQ_SCALE_FOLD, DIAGNOSTIC.md section 40).  Every other scaled pair keeps the
++            // class decline -- the plain matmuls plus the scale pass are the same numbers.  TODO #405.
++            const ggml_tensor * up_scale     = ggml_get_src_scale(up_n,   0);
++            const ggml_tensor * gate_scale   = ggml_get_src_scale(gate_n, 0);
++            const bool          scaled_pair  = up_scale != nullptr || gate_scale != nullptr;
++            const bool          scale_thread = ggml_cuda_pair_scale_thread_ok(up_n, gate_n);
++            const bool          scale_raw_id = ggml_cuda_pair_scale_needs_raw_ids(up_scale, gate_scale);
++            if (scaled_pair && !scale_thread) {
++                continue;
++            }
++
++
++            const ggml_tensor * src0 = up_n->src[0];
++            const ggml_tensor * src1 = up_n->src[1];
++            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
++            const ggml_tensor * ids  = up_n->op == GGML_OP_MUL_MAT_ID ? up_n->src[2] : nullptr;
++
++            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
++                ggml_cuda_mm_fusion_args_host fusion_data{};
++                fusion_data.gate      = gate_n->src[0];
++                fusion_data.x_bias    = up_bias_tensor;
++                fusion_data.gate_bias = gate_bias_tensor;
++                fusion_data.glu_op    = ggml_get_glu_op(glu);
++                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
++
++                // issue #294: the per-lane scale/bias shapes are NOT recognised by the cache's fusion
++                // guard, so one lane can be served while the other is staged -- resolve both here.
++                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
++                ggml_tensor src0_c, ids_c, gate_c;
++                bool stand_down = false;
++                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 4,
++                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
++                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
++                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
++                if (stand_down || (arena && scale_raw_id)) {
++                    return 0;
++                }
++                ggml_cuda_mul_mat_vec_f(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
++                return 4;   // the GLU at i + 4 is the last node the launch writes
++            }
++
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, false, scale_thread) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
++                ggml_cuda_mm_fusion_args_host fusion_data{};
++                fusion_data.gate       = gate_n->src[0];
++                fusion_data.x_bias     = up_bias_tensor;
++                fusion_data.gate_bias  = gate_bias_tensor;
++                fusion_data.x_scale    = up_scale;
++                fusion_data.gate_scale = gate_scale;
++                fusion_data.glu_op     = ggml_get_glu_op(glu);
++                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
++
++                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
++                ggml_tensor src0_c, ids_c, gate_c;
++                bool stand_down = false;
++                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
++                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
++                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
++                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
++                if (stand_down || (arena && scale_raw_id)) {
++                    return 0;
++                }
++                if (scaled_pair) {
++                    ggml_cuda_pair_scale_trace(up_scale, gate_scale);
++                }
++                ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
++                return 4;   // the GLU at i + 4 is the last node the launch writes
++            }
++        } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
++            ggml_tensor * glu  = cgraph->nodes[i + 2];
++            ggml_tensor * gate = glu->src[0];
++            ggml_tensor * up   = glu->src[1];
++
++            bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
++                      (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
++
++            if (!ok) {
++                continue;
++            }
++
++            // the weight scale: threaded here, declined for the forms no kernel applies (see the bias block above).
++            const ggml_tensor * up_scale     = ggml_get_src_scale(up,   0);
++            const ggml_tensor * gate_scale   = ggml_get_src_scale(gate, 0);
++            const bool          scaled_pair  = up_scale != nullptr || gate_scale != nullptr;
++            const bool          scale_thread = ggml_cuda_pair_scale_thread_ok(up, gate);
++            const bool          scale_raw_id = ggml_cuda_pair_scale_needs_raw_ids(up_scale, gate_scale);
++            if (scaled_pair && !scale_thread) {
++                continue;
++            }
++
++            const ggml_tensor * src0 = up->src[0];
++            const ggml_tensor * src1 = up->src[1];
++            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
++            const ggml_tensor * ids  = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
++
++            // MMB fused MoE gate+up+swiglu (pwilkin port). Prefill-only by the shared predicate.
++            // MMB does not fold a weight scale, so a scaled pair keeps the per-op chain (declined above).
++            if (op == GGML_OP_MUL_MAT_ID && ids != nullptr && !scaled_pair &&
++                    ggml_cuda_mmb_supported_glu(gate->src[0], up->src[0], src1, ids, glu)) {
++                // TODO #327: the in-place contract.  A cache-served (in-place identity) table lives ONLY in the
++                // arena -- the scheduler skipped its copy -- so the fused kernel must read the same arena base
++                // the per-op chain would have.  Redirect BOTH lanes together; MIXED (one lane arena, one staged)
++                // means a lane's copy was never filled, so stand the fusion down and let the per-op chain, which
++                // resolves each table itself, run.
++                ggml_tensor src0_c, ids_c, gate_c;
++                const moe_cache_serve_status serve = moe_cache_fusion_serve(
++                    glu, up->src[0], gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
++                    &src0_c, &ids_c, &gate_c);
++                if (serve == MOE_CACHE_SERVE_MIXED) {
++                    moe_cache_fusion_launched(serve, 0);
++                    return 0;
++                }
++                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
++                    ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, &gate_c, &src0_c, src1, &ids_c, glu);
++                } else {
++                    ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, gate->src[0], up->src[0], src1, ids, glu);
++                }
++                moe_cache_fusion_launched(serve, 0);
++                return 2;   // the GLU at i + 2 is the last node the launch writes
++            }
++            if (ggml_cuda_should_fuse_mul_mat_vec_f(up) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
++                ggml_cuda_mm_fusion_args_host fusion_data{};
++                fusion_data.gate      = gate->src[0];
++                fusion_data.glu_op    = ggml_get_glu_op(glu);
++                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
++
++                // issue #294: this arm reads F32/F16/BF16 expert weights directly -- the reporter's
++                // corrupting path on a BF16-expert layer -- so it must resolve the cache the same way.
++                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
++                ggml_tensor src0_c, ids_c, gate_c;
++                bool stand_down = false;
++                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 4,
++                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
++                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
++                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
++                if (stand_down || (arena && scale_raw_id)) {
++                    return 0;
++                }
++                ggml_cuda_mul_mat_vec_f(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
++                return 2;   // the GLU at i + 2 is the last node the launch writes
++            }
++
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, false, scale_thread) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
++                ggml_cuda_mm_fusion_args_host fusion_data{};
++                fusion_data.gate       = gate->src[0];
++                fusion_data.x_scale    = up_scale;
++                fusion_data.gate_scale = gate_scale;
++                fusion_data.glu_op     = ggml_get_glu_op(glu);
++                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
++
++                // issue #294: the decode MoE may read a compact arena + slot-remapped ids instead of the
++                // full expert tables.  Resolve BOTH lanes together: a take-over skips the scheduler copy
++                // per TABLE, so a one-lane redirect would read a lane nobody filled.
++                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
++                ggml_tensor src0_c, ids_c, gate_c;
++                bool stand_down = false;
++                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
++                                                     &src0_c, &ids_c, &gate_c, &stand_down);
++                // a cache-served (in-place) table hands over SLOT ids: a PER-EXPERT scale is indexed by the ids
++                // the kernel reads, so it may only be applied when those are the graph's own (the per-op chain
++                // applies it with the raw ids from its outer call).  A per-tensor scale has no such coupling (#405).
++                if (stand_down || (arena && scale_raw_id)) {
++                    return 0;
++                }
++                if (scaled_pair) {
++                    ggml_cuda_pair_scale_trace(up_scale, gate_scale);
++                }
++                ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
++                return 2;   // the GLU at i + 2 is the last node the launch writes
++            }
++
++            // Dense fused gate/up/GLU MMQ (upstream #29948; the write-back relies on the MMA accumulator layout).
++            if (!scaled_pair && ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
++                ggml_cuda_mm_fusion_args_host fusion_data{};
++                fusion_data.gate      = gate->src[0];
++                fusion_data.glu_op    = ggml_get_glu_op(glu);
++                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
++
++                // TODO #327: this arm is NVIDIA-only (`ggml_cuda_should_fuse_mul_mat_q`'s turing-MMA gate), and
++                // the expert cache is not an AMD-only facility, so it carries the same in-place contract.
++                ggml_tensor src0_c, ids_c, gate_c;
++                const moe_cache_serve_status serve = ids == nullptr ? MOE_CACHE_SERVE_NONE : moe_cache_fusion_serve(
++                    glu, src0, gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
++                    &src0_c, &ids_c, &gate_c);
++                if (serve == MOE_CACHE_SERVE_MIXED) {
++                    moe_cache_fusion_launched(serve, 1);
++                    return 0;
++                }
++                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
++                    ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
++                    fusion_local.gate = &gate_c;
++                    ggml_cuda_mul_mat_q(*cuda_ctx, &src0_c, src1, &ids_c, glu, &fusion_local);
++                } else {
++                    ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
++                }
++                moe_cache_fusion_launched(serve, 1);
++                return 2;   // the GLU at i + 2 is the last node the launch writes
++            }
++
++            // Prefill MMQ path: the mmvq/mmvf fused kernels only handle decode
++            // (n_tokens <= MMVQ_MAX_BATCH_SIZE) or F32/F16 src0. For the batched
++            // quantized case the gate+up+GLU triple runs as separate ops; fuse it
++            // into one MMQ kernel that reads both weight streams and applies the
++            // GLU epilogue. The J tile-width caps in mul_mat_q_switch_J are tuned
++            // on RDNA4 (gfx1201). RDNA3_5 (Strix Halo, gfx1151) was added after
++            // validation 2026-09-05 (coherence IDENTICAL fused-on vs off, pp2048
++            // +5.3% / pp16384 +4.6% on Qwen3.6-35B-A3B Q3_K_M ub 2048; the
++            // RDNA4-tuned J caps transfer). RDNA3_0 (gfx1100, RX 7900XTX) was
++            // added after the 2026-09-05 validation on this box: coherence
++            // IDENTICAL, pp2048 +9.4% / pp16384 +7.8%, decode unchanged, and the
++            // RDNA4-tuned J caps transfer there too (uncapping regressed pp2048
++            // 5405->4819 / pp16384 4487->4070; a Q3_K@96 probe at 5094/4251 also
++            // lost to the cap 64).
++            const bool moe_mmq_type = src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q4_K ||
++                                      src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0 ||
++                                      src0->type == GGML_TYPE_Q6_K;
++            if (op == GGML_OP_MUL_MAT_ID && ids != nullptr && !scaled_pair && !disable_moe_mmq &&
++                    (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc)) && moe_mmq_type &&
++                    ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
++                ggml_cuda_mm_fusion_args_host fusion_data{};
++                fusion_data.gate      = gate->src[0];
++                fusion_data.glu_op    = ggml_get_glu_op(glu);
++                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
++
++                // TODO #327: same in-place contract as the MMB arm above -- the fused MMQ kernel reads both
++                // expert streams directly, so it takes the arena copies when the cache serves them in place.
++                ggml_tensor src0_c, ids_c, gate_c;
++                const moe_cache_serve_status serve = moe_cache_fusion_serve(
++                    glu, src0, gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
++                    &src0_c, &ids_c, &gate_c);
++                if (serve == MOE_CACHE_SERVE_MIXED) {
++                    moe_cache_fusion_launched(serve, 1);
++                    return 0;
++                }
++                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
++                    ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
++                    fusion_local.gate = &gate_c;
++                    ggml_cuda_mul_mat_q(*cuda_ctx, &src0_c, src1, &ids_c, glu, &fusion_local);
++                } else {
++                    ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
++                }
++                moe_cache_fusion_launched(serve, 1);
++                return 2;   // the GLU at i + 2 is the last node the launch writes
++            }
++        }
++    }
++    return 0;
++}
++
 +int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 +
 +    if (ggml_cuda_fusion_disabled()) {
@@ -49888,11 +50280,13 @@ index 000000000..f99d9b9bb
 +    // not enter a fused arm that does not thread that scale: the arm elides the graph node that would have applied it
 +    // (ggml_cuda_op_mul_mat_scale runs as that node's own forward pass), or reads the output in-register, and the
 +    // numbers come out wrong with no error anywhere -- output that depends on which folds a layout happened to allow
-+    // (issue #408, TODO #405, T-47).  The arms that DO thread it are the matmul launchers themselves, not this
-+    // dispatcher, and the one fusion that carries the scale (the MoE down + weighted-reduction fold) is armed ABOVE
-+    // this point and served from inside the MUL_MAT_ID launch.  A model without weight scales never reaches this.
++    // (issue #408, TODO #405, T-47).  The arms that DO thread it are the matmul launchers themselves, the one fusion
++    // that carries the MoE down scale (the down + weighted-reduction fold, armed ABOVE this point and served from
++    // inside the MUL_MAT_ID launch), and the gate+up pair folds.  So a scaled node runs the pair folds and NOTHING
++    // else: every other arm -- the ones between here and the pair folds in the normal flow, and everything after them
++    // -- is skipped for it.  A model without weight scales never reaches any of this.
 +    if (ggml_cuda_mm_scaled(cgraph->nodes[i])) {
-+        return 0;
++        return ggml_cuda_gate_up_pair_try_fuse(cuda_ctx, cgraph, i);
 +    }
 +
 +    // the Inkling 2 chain fusions (short conv, depth mix, loop controller, l2 clip, situ) -- re-homed from
@@ -49905,8 +50299,7 @@ index 000000000..f99d9b9bb
 +        return n_cont_gate;
 +    }
 +
-+    // fused gate+up+GLU MMQ (prefill): hard opt-out for A/B and regression testing
-+    static bool disable_moe_mmq = [] { const char * e = getenv("GGML_CUDA_DISABLE_MOE_MMQ_FUSION"); return e != nullptr && std::atoi(e); }();
++    // fused gate+up+GLU MMQ (prefill): the arm and its own opt-out live in ggml_cuda_gate_up_pair_try_fuse
 +
 +    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
 +
@@ -50199,287 +50592,9 @@ index 000000000..f99d9b9bb
 +        return scale;
 +    };
 +
-+    auto get_bias_tensor = [](const ggml_tensor * bias_node, const ggml_tensor * mul_node, ggml_op op_bias) -> const ggml_tensor * {
-+        if (op_bias == GGML_OP_ADD) {
-+            if (bias_node->src[0] == mul_node) {
-+                return bias_node->src[1];
-+            }
-+            if (bias_node->src[1] == mul_node) {
-+                return bias_node->src[0];
-+            }
-+            return nullptr;
-+        }
-+        GGML_ASSERT(op_bias == GGML_OP_ADD_ID);
-+        GGML_ASSERT(bias_node->src[0] == mul_node);
-+        return bias_node->src[1];
-+    };
-+
-+    // gate + up + GLU, with and without a bias on both lanes.  The weight-scale variants are gone: the scale
-+    // is a MUL_MAT operand since upstream a38695013 and a scaled pair is declined below.
-+    for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
-+        const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
-+
-+        if (ggml_cuda_can_fuse(cgraph, i, { op, bias_op, op, bias_op, GGML_OP_GLU }, {})) {
-+            ggml_tensor * glu         = cgraph->nodes[i + 4];
-+            ggml_tensor * gate_bias_n = glu->src[0];
-+            ggml_tensor * up_bias_n   = glu->src[1];
-+
-+            //we don't assume the order for {gate, up}. Instead infer it from the bias tensor
-+            ggml_tensor * gate_n = nullptr;
-+            ggml_tensor * up_n   = nullptr;
-+
-+            if (gate_bias_n->src[0] == cgraph->nodes[i] || gate_bias_n->src[1] == cgraph->nodes[i]) {
-+                gate_n = cgraph->nodes[i];
-+                up_n   = cgraph->nodes[i + 2];
-+            } else if (gate_bias_n->src[0] == cgraph->nodes[i + 2] || gate_bias_n->src[1] == cgraph->nodes[i + 2]) {
-+                gate_n = cgraph->nodes[i + 2];
-+                up_n   = cgraph->nodes[i];
-+            } else {
-+                continue;
-+            }
-+
-+            const ggml_tensor * up_bias_tensor   = get_bias_tensor(up_bias_n, up_n, bias_op);
-+            const ggml_tensor * gate_bias_tensor = get_bias_tensor(gate_bias_n, gate_n, bias_op);
-+
-+            if (!up_bias_tensor || !gate_bias_tensor) {
-+                continue;
-+            }
-+
-+            // we don't support repeating adds
-+            if (bias_op == GGML_OP_ADD && (!ggml_are_same_shape(gate_bias_n->src[0], gate_bias_n->src[1]) ||
-+                                           !ggml_are_same_shape(up_bias_n->src[0], up_bias_n->src[1]))) {
-+                continue;
-+            }
-+            // a scaled gate/up pair is NOT fused here: the weight scale is a MUL_MAT operand since upstream
-+            // a38695013 and these blocks do not thread it into fusion_data, so fusing would drop it.  The plain
-+            // matmuls plus ggml_cuda_op_mul_mat_scale compute it exactly (TODO #405: thread the scale here).
-+            if (ggml_get_src_scale(gate_n, 0) || ggml_get_src_scale(up_n, 0)) {
-+                continue;
-+            }
-+
-+
-+            const ggml_tensor * src0 = up_n->src[0];
-+            const ggml_tensor * src1 = up_n->src[1];
-+            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
-+            const ggml_tensor * ids  = up_n->op == GGML_OP_MUL_MAT_ID ? up_n->src[2] : nullptr;
-+
-+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
-+                ggml_cuda_mm_fusion_args_host fusion_data{};
-+                fusion_data.gate      = gate_n->src[0];
-+                fusion_data.x_bias    = up_bias_tensor;
-+                fusion_data.gate_bias = gate_bias_tensor;
-+                fusion_data.glu_op    = ggml_get_glu_op(glu);
-+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
-+
-+                // issue #294: the per-lane scale/bias shapes are NOT recognised by the cache's fusion
-+                // guard, so one lane can be served while the other is staged -- resolve both here.
-+                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                bool stand_down = false;
-+                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 4,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
-+                if (stand_down) {
-+                    break;
-+                }
-+                ggml_cuda_mul_mat_vec_f(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 5;
-+                break;
-+            }
-+
-+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
-+                ggml_cuda_mm_fusion_args_host fusion_data{};
-+                fusion_data.gate      = gate_n->src[0];
-+                fusion_data.x_bias    = up_bias_tensor;
-+                fusion_data.gate_bias = gate_bias_tensor;
-+                fusion_data.glu_op    = ggml_get_glu_op(glu);
-+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
-+
-+                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                bool stand_down = false;
-+                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
-+                if (stand_down) {
-+                    break;
-+                }
-+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 5;
-+                break;
-+            }
-+        } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
-+            ggml_tensor * glu  = cgraph->nodes[i + 2];
-+            ggml_tensor * gate = glu->src[0];
-+            ggml_tensor * up   = glu->src[1];
-+
-+            bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
-+                      (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-+
-+            if (!ok) {
-+                continue;
-+            }
-+
-+            // a scaled gate/up pair is NOT fused here (see the bias block above): the scale is a MUL_MAT
-+            // operand and this path does not thread it into fusion_data.  TODO #405.
-+            if (ggml_get_src_scale(gate, 0) || ggml_get_src_scale(up, 0)) {
-+                continue;
-+            }
-+
-+            const ggml_tensor * src0 = up->src[0];
-+            const ggml_tensor * src1 = up->src[1];
-+            // upstream a38695013: for a dense MUL_MAT src[2] is the weight scale, not ids
-+            const ggml_tensor * ids  = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
-+
-+            // MMB fused MoE gate+up+swiglu (pwilkin port). Prefill-only by the shared predicate.
-+            if (op == GGML_OP_MUL_MAT_ID && ids != nullptr &&
-+                    ggml_cuda_mmb_supported_glu(gate->src[0], up->src[0], src1, ids, glu)) {
-+                // TODO #327: the in-place contract.  A cache-served (in-place identity) table lives ONLY in the
-+                // arena -- the scheduler skipped its copy -- so the fused kernel must read the same arena base
-+                // the per-op chain would have.  Redirect BOTH lanes together; MIXED (one lane arena, one staged)
-+                // means a lane's copy was never filled, so stand the fusion down and let the per-op chain, which
-+                // resolves each table itself, run.
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                const moe_cache_serve_status serve = moe_cache_fusion_serve(
-+                    glu, up->src[0], gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
-+                    &src0_c, &ids_c, &gate_c);
-+                if (serve == MOE_CACHE_SERVE_MIXED) {
-+                    moe_cache_fusion_launched(serve, 0);
-+                    break;
-+                }
-+                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
-+                    ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, &gate_c, &src0_c, src1, &ids_c, glu);
-+                } else {
-+                    ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, gate->src[0], up->src[0], src1, ids, glu);
-+                }
-+                moe_cache_fusion_launched(serve, 0);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 3;
-+                break;
-+            }
-+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
-+                ggml_cuda_mm_fusion_args_host fusion_data{};
-+                fusion_data.gate      = gate->src[0];
-+                fusion_data.glu_op    = ggml_get_glu_op(glu);
-+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
-+
-+                // issue #294: this arm reads F32/F16/BF16 expert weights directly -- the reporter's
-+                // corrupting path on a BF16-expert layer -- so it must resolve the cache the same way.
-+                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                bool stand_down = false;
-+                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 4,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
-+                if (stand_down) {
-+                    break;
-+                }
-+                ggml_cuda_mul_mat_vec_f(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 3;
-+                break;
-+            }
-+
-+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) && (ids != nullptr || !ggml_cuda_rdna3_5_dense_glu_disabled())) {
-+                ggml_cuda_mm_fusion_args_host fusion_data{};
-+                fusion_data.gate      = gate->src[0];
-+                fusion_data.glu_op    = ggml_get_glu_op(glu);
-+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
-+
-+                // issue #294: the decode MoE may read a compact arena + slot-remapped ids instead of the
-+                // full expert tables.  Resolve BOTH lanes together: a take-over skips the scheduler copy
-+                // per TABLE, so a one-lane redirect would read a lane nobody filled.
-+                ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                bool stand_down = false;
-+                const bool arena = fuse_serve_routed(cuda_ctx, glu, src0, fusion_data.gate, ids, &fusion_local, 5,
-+                                                     &src0_c, &ids_c, &gate_c, &stand_down);
-+                if (stand_down) {
-+                    break;
-+                }
-+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, arena ? &src0_c : src0, src1, arena ? &ids_c : ids, glu, &fusion_local);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 3;
-+                break;
-+            }
-+
-+            // Dense fused gate/up/GLU MMQ (upstream #29948; the write-back relies on the MMA accumulator layout).
-+            if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
-+                ggml_cuda_mm_fusion_args_host fusion_data{};
-+                fusion_data.gate      = gate->src[0];
-+                fusion_data.glu_op    = ggml_get_glu_op(glu);
-+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
-+
-+                // TODO #327: this arm is NVIDIA-only (`ggml_cuda_should_fuse_mul_mat_q`'s turing-MMA gate), and
-+                // the expert cache is not an AMD-only facility, so it carries the same in-place contract.
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                const moe_cache_serve_status serve = ids == nullptr ? MOE_CACHE_SERVE_NONE : moe_cache_fusion_serve(
-+                    glu, src0, gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
-+                    &src0_c, &ids_c, &gate_c);
-+                if (serve == MOE_CACHE_SERVE_MIXED) {
-+                    moe_cache_fusion_launched(serve, 1);
-+                    break;
-+                }
-+                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
-+                    ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                    fusion_local.gate = &gate_c;
-+                    ggml_cuda_mul_mat_q(*cuda_ctx, &src0_c, src1, &ids_c, glu, &fusion_local);
-+                } else {
-+                    ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-+                }
-+                moe_cache_fusion_launched(serve, 1);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 3;
-+                break;
-+            }
-+
-+            // Prefill MMQ path: the mmvq/mmvf fused kernels only handle decode
-+            // (n_tokens <= MMVQ_MAX_BATCH_SIZE) or F32/F16 src0. For the batched
-+            // quantized case the gate+up+GLU triple runs as separate ops; fuse it
-+            // into one MMQ kernel that reads both weight streams and applies the
-+            // GLU epilogue. The J tile-width caps in mul_mat_q_switch_J are tuned
-+            // on RDNA4 (gfx1201). RDNA3_5 (Strix Halo, gfx1151) was added after
-+            // validation 2026-09-05 (coherence IDENTICAL fused-on vs off, pp2048
-+            // +5.3% / pp16384 +4.6% on Qwen3.6-35B-A3B Q3_K_M ub 2048; the
-+            // RDNA4-tuned J caps transfer). RDNA3_0 (gfx1100, RX 7900XTX) was
-+            // added after the 2026-09-05 validation on this box: coherence
-+            // IDENTICAL, pp2048 +9.4% / pp16384 +7.8%, decode unchanged, and the
-+            // RDNA4-tuned J caps transfer there too (uncapping regressed pp2048
-+            // 5405->4819 / pp16384 4487->4070; a Q3_K@96 probe at 5094/4251 also
-+            // lost to the cap 64).
-+            const bool moe_mmq_type = src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q4_K ||
-+                                      src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0 ||
-+                                      src0->type == GGML_TYPE_Q6_K;
-+            if (op == GGML_OP_MUL_MAT_ID && ids != nullptr && !disable_moe_mmq &&
-+                    (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA3_0(cc)) && moe_mmq_type &&
-+                    ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
-+                ggml_cuda_mm_fusion_args_host fusion_data{};
-+                fusion_data.gate      = gate->src[0];
-+                fusion_data.glu_op    = ggml_get_glu_op(glu);
-+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
-+
-+                // TODO #327: same in-place contract as the MMB arm above -- the fused MMQ kernel reads both
-+                // expert streams directly, so it takes the arena copies when the cache serves them in place.
-+                ggml_tensor src0_c, ids_c, gate_c;
-+                const moe_cache_serve_status serve = moe_cache_fusion_serve(
-+                    glu, src0, gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
-+                    &src0_c, &ids_c, &gate_c);
-+                if (serve == MOE_CACHE_SERVE_MIXED) {
-+                    moe_cache_fusion_launched(serve, 1);
-+                    break;
-+                }
-+                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
-+                    ggml_cuda_mm_fusion_args_host fusion_local = fusion_data;
-+                    fusion_local.gate = &gate_c;
-+                    ggml_cuda_mul_mat_q(*cuda_ctx, &src0_c, src1, &ids_c, glu, &fusion_local);
-+                } else {
-+                    ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-+                }
-+                moe_cache_fusion_launched(serve, 1);
-+                fused_mul_mat_vec = true;
-+                fused_node_count  = 3;
-+                break;
-+            }
-+        }
++    // the gate+up pair folds: the one arm family that THREADS a matmul's weight scale (r491, TODO #405)
++    if (const int n_pair = ggml_cuda_gate_up_pair_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_pair;
 +    }
 +
 +    if (fused_mul_mat_vec) {
@@ -50560,7 +50675,7 @@ index 000000000..f99d9b9bb
 +                continue;
 +            }
 +
-+            const ggml_tensor * bias = with_bias ? get_bias_tensor(out_node, scale_node, bias_op) : nullptr;
++            const ggml_tensor * bias = with_bias ? ggml_cuda_get_bias_tensor(out_node, scale_node, bias_op) : nullptr;
 +            if (with_bias && !bias) {
 +                continue;
 +            }
@@ -52827,7 +52942,7 @@ index 000000000..697cb99ca
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6e21eab0e..06502cd54 100644
+index 6e21eab0e..197478ff4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,8 +1,10 @@
@@ -55523,7 +55638,7 @@ index 6e21eab0e..06502cd54 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -1362,1257 +3393,8359 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -1362,1257 +3393,8361 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -64138,7 +64253,8 @@ index 6e21eab0e..06502cd54 100644
 +                                          const ggml_tensor * ffn_gate,
 +                                          const ggml_tensor * glu,
 +                                          const ggml_tensor * ffn_up_bias,
-+                                          const ggml_tensor * ffn_gate_bias) {
++                                          const ggml_tensor * ffn_gate_bias,
++                                          const bool          thread_scale) {
 +    const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
 +
 +    if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
@@ -64154,10 +64270,11 @@ index 6e21eab0e..06502cd54 100644
 +        return false;
 +    }
 +
-+    // a scaled pair is not fused by this delivery: none of its fused gate/up kernels applies the weight
-+    // scale that upstream a38695013 attached to the matmul (TODO #405 threads it).  Declining is exact --
-+    // the plain matmuls plus ggml_cuda_op_mul_mat_scale are the same numbers.
-+    if (ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) {
++    // A scaled pair is fused only by the callers whose arm THREADS the weight scale into its kernel (the gate+up
++    // epilogues, TODO #405), and only for the forms a kernel can apply.  Declining is exact -- the plain matmuls
++    // plus ggml_cuda_op_mul_mat_scale are the same numbers.
++    if ((ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) &&
++            !(thread_scale && ggml_cuda_mm_scale_foldable(ffn_up) && ggml_cuda_mm_scale_foldable(ffn_gate))) {
 +        return false;
 +    }
 +
@@ -64896,7 +65013,7 @@ index 6e21eab0e..06502cd54 100644
              break;
          case GGML_OP_GET_ROWS_BACK:
              ggml_cuda_op_get_rows_back(ctx, dst);
-@@ -2626,6 +11759,21 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2626,6 +11761,21 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_DUP:
              ggml_cuda_dup(ctx, dst);
              break;
@@ -64918,7 +65035,7 @@ index 6e21eab0e..06502cd54 100644
          case GGML_OP_CPY:
              ggml_cuda_cpy(ctx, dst->src[0], dst->src[1]);
              break;
-@@ -2722,933 +11870,2836 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2722,933 +11872,2836 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                      return false;
              }
              break;
@@ -68540,7 +68657,7 @@ index 6e21eab0e..06502cd54 100644
  
      static bool enable_graph_optimization = [] {
          const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-@@ -3659,6 +14710,19 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3659,6 +14712,19 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
          return;
      }
  
@@ -68560,7 +68677,7 @@ index 6e21eab0e..06502cd54 100644
      ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
      stream_context.reset();
  
-@@ -3754,6 +14818,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3754,6 +14820,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
  
              GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
@@ -68569,7 +68686,7 @@ index 6e21eab0e..06502cd54 100644
  
              //find the join point
              const ggml_tensor * join_node = nullptr;
-@@ -3807,11 +14873,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3807,11 +14875,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  concurrent_event.join_node = join_node;
  
                  for (size_t branch_idx = 0; branch_idx < nodes_per_branch.size(); branch_idx++) {
@@ -68604,7 +68721,7 @@ index 6e21eab0e..06502cd54 100644
                  int fork_node_idx = node_indices[root_node];
                  int join_node_idx = node_indices[join_node];
  
-@@ -3884,6 +14972,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3884,6 +14974,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -68616,7 +68733,7 @@ index 6e21eab0e..06502cd54 100644
  static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .get_name                = */ ggml_backend_cuda_get_name,
      /* .free                    = */ ggml_backend_cuda_free,
-@@ -3900,12 +14993,61 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3900,12 +14995,61 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -68680,7 +68797,7 @@ index 6e21eab0e..06502cd54 100644
  }
  
  bool ggml_backend_is_cuda(ggml_backend_t backend) {
-@@ -3926,6 +15068,14 @@ static std::string ggml_cuda_device_description(int device) {
+@@ -3926,6 +15070,14 @@ static std::string ggml_cuda_device_description(int device) {
          description += " (dev p" + std::to_string(info.devices[device].physical_device) +
                         "/v" + std::to_string(info.devices[device].virtual_index) + ")";
      }
@@ -68695,7 +68812,7 @@ index 6e21eab0e..06502cd54 100644
      return description;
  }
  
-@@ -4166,11 +15316,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
+@@ -4166,11 +15318,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -68716,7 +68833,7 @@ index 6e21eab0e..06502cd54 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -4245,6 +15402,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4245,6 +15404,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
@@ -68727,7 +68844,7 @@ index 6e21eab0e..06502cd54 100644
                  if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                      return false;
                  }
-@@ -4315,6 +15476,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4315,6 +15478,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
          case GGML_OP_GET_ROWS:
              {
@@ -68737,7 +68854,7 @@ index 6e21eab0e..06502cd54 100644
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
                      case GGML_TYPE_F32:
-@@ -4343,6 +15507,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4343,6 +15509,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_IQ4_XS:
                          return true;
                      case GGML_TYPE_IQ4_NL:
@@ -68747,7 +68864,7 @@ index 6e21eab0e..06502cd54 100644
                      case GGML_TYPE_MXFP4:
                          // 32-value sub-blocks, the row size does not guarantee
                          // the QK_K super-blocks the get_rows kernel iterates on
-@@ -4442,6 +15609,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4442,6 +15611,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              }
          case GGML_OP_DUP:
                  return true;
@@ -68758,7 +68875,7 @@ index 6e21eab0e..06502cd54 100644
          case GGML_OP_ARGMAX:
              return op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_COUNT_EQUAL:
-@@ -4677,9 +15848,49 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4677,9 +15850,49 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                  op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                  op->type == GGML_TYPE_F32;
@@ -68808,7 +68925,7 @@ index 6e21eab0e..06502cd54 100644
          case GGML_OP_FILL:
          case GGML_OP_CUMSUM:
          case GGML_OP_TRI:
-@@ -4701,67 +15912,899 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4701,67 +15914,899 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
  
@@ -69745,7 +69862,7 @@ index 6e21eab0e..06502cd54 100644
  }
  
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-@@ -4780,6 +16823,39 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4780,6 +16825,39 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -69785,7 +69902,7 @@ index 6e21eab0e..06502cd54 100644
  };
  
  // backend reg
-@@ -4870,22 +16946,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4870,22 +16948,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -69941,7 +70058,7 @@ index 6e21eab0e..06502cd54 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4921,11 +17130,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4921,11 +17132,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -69979,7 +70096,7 @@ index 6e21eab0e..06502cd54 100644
                  dev_ctx->description = ggml_cuda_device_description(i);
  
                  char pci_bus_id[32] = {};
-@@ -4973,6 +17207,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4973,6 +17209,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -70004,7 +70121,7 @@ index 6e21eab0e..06502cd54 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4983,4 +17235,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4983,4 +17237,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  
@@ -81510,7 +81627,7 @@ index 000000000..0f31d5e4f
 +void ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, int64_t m, int64_t n, int64_t k,
 +                                  int64_t ldc, const float * x, const float * y, float * dst);
 diff --git a/ggml/src/ggml-cuda/mmid.cu b/ggml/src/ggml-cuda/mmid.cu
-index 5e3a4a22c..b2b2b02f8 100644
+index 5e3a4a22c..f4a7066a2 100644
 --- a/ggml/src/ggml-cuda/mmid.cu
 +++ b/ggml/src/ggml-cuda/mmid.cu
 @@ -68,6 +68,44 @@ static __device__ __forceinline__ void dump_store(
@@ -81558,7 +81675,7 @@ index 5e3a4a22c..b2b2b02f8 100644
  // Helper function for mul_mat_id, converts ids to a more convenient format and zeroes the dst rows of the skipped slots.
  // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
  // ids_dst describes the same mapping but for the dst tensor.
-@@ -77,8 +115,8 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
+@@ -77,25 +115,34 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
  template <int n_expert_used_template>
  __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
  static __global__ void mm_ids_helper(
@@ -81568,19 +81685,39 @@ index 5e3a4a22c..b2b2b02f8 100644
 +        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ expert_bounds,
          const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
          const int si1, const int sis1, const bool write_inverse, const int ne_store,
-         float * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
-@@ -86,7 +124,9 @@ static __global__ void mm_ids_helper(
+-        float * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
++        float * __restrict__ dst, const int n_experts, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
++        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
      const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
  
-     // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to them in turn.
+-    // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to them in turn.
 -    if (int(blockIdx.x) > n_experts) {
-+    // A launcher that does not own the MUL_MAT_ID dst (the delivery's MMB routed path, its two-dst pair fusion)
-+    // passes nullptr: no graph in this tree emits an id of -1, and neither path can be reached from a test.
-+    if (dst != nullptr && int(blockIdx.x) > n_experts) {
++    // The blocks after the expert blocks zero the dst rows of the skipped slots (id -1), the tokens are dealt out to
++    // them in turn.  A launcher that does not own the MUL_MAT_ID dst (the delivery's MMB routed path) passes
++    // nullptr: that kernel writes its own output.  A launcher with TWO dsts under this one mapping (the routed pair
++    // fusion) hands both in -- an unwritten dst is uninitialised compute memory, i.e. a NaN where the per-op chain
++    // writes 0 -- and both rows are zeroed here, in the blocks this launch already starts.
++    if ((dst != nullptr || dst2 != nullptr) && int(blockIdx.x) > n_experts) {
          const int nblocks = gridDim.x - n_experts - 1;
          for (int it = blockIdx.x - n_experts - 1; it < n_tokens; it += nblocks) {
              for (int iex = 0; iex < n_expert_used; ++iex) {
-@@ -238,32 +278,113 @@ static __global__ void mm_ids_helper(
+                 if (ids[it*si1 + iex] >= 0) {
+                     continue;
+                 }
+-                float * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
+                 for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+-                    dst_row[i] = 0.0f;
++                    if (dst != nullptr) {
++                        dst[it*stride_col_dst + iex*stride_channel_dst + i] = 0.0f;
++                    }
++                    if (dst2 != nullptr && i < nrows2) {
++                        dst2[it*stride_col_dst2 + iex*stride_channel_dst2 + i] = 0.0f;
++                    }
+                 }
+             }
+         }
+@@ -238,35 +285,127 @@ static __global__ void mm_ids_helper(
          return;
      }
  
@@ -81619,7 +81756,8 @@ index 5e3a4a22c..b2b2b02f8 100644
 +        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ expert_bounds,
 +        const int n_tokens, const int nchannels_y,
 +        const uint3 tile_width, const int si1, const int sis1, const bool write_inverse,
-+        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
++        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
++        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
 +    constexpr int n_experts    = 512;
 +    constexpr int n_expert_used = 10;
 +
@@ -81687,16 +81825,25 @@ index 5e3a4a22c..b2b2b02f8 100644
 -    // Finally, at most one extra tile_spec between the seams per expert.
 -    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
 -        = {expert, col_low, col_high, /*padding =*/ 0};
-+    // The skipped slots' dst rows are zero (upstream zeroes them in the helper's extra blocks).
-+    for (int idx = tid; dst != nullptr && idx < n_slots; idx += blockDim.x) {
++    // The skipped slots' dst rows are zero (upstream zeroes them in the helper's extra blocks), for BOTH dsts when
++    // the caller has two under this one mapping (the routed pair fusion).
++    for (int idx = tid; (dst != nullptr || dst2 != nullptr) && idx < n_slots; idx += blockDim.x) {
 +        const int token = idx / n_expert_used;
 +        const int iex   = idx - token * n_expert_used;
 +        if (ids[token * si1 + iex] >= 0) {
 +            continue;
 +        }
-+        float * dst_row = dst + token*stride_col_dst + iex*stride_channel_dst;
-+        for (int i = 0; i < nrows; ++i) {
-+            dst_row[i] = 0.0f;
++        if (dst != nullptr) {
++            float * dst_row = dst + token*stride_col_dst + iex*stride_channel_dst;
++            for (int i = 0; i < nrows; ++i) {
++                dst_row[i] = 0.0f;
++            }
++        }
++        if (dst2 != nullptr) {
++            float * dst_row = dst2 + token*stride_col_dst2 + iex*stride_channel_dst2;
++            for (int i = 0; i < nrows2; ++i) {
++                dst_row[i] = 0.0f;
++            }
 +        }
 +    }
  }
@@ -81708,8 +81855,13 @@ index 5e3a4a22c..b2b2b02f8 100644
 +        int32_t * __restrict__ expert_bounds,
          const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int tile_width,
          const int si1, const int sis1, const bool write_inverse,
-         float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
-@@ -277,8 +398,10 @@ static void launch_mm_ids_helper(
+-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
++        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
++        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
+     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
+     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
+ 
+@@ -277,8 +416,10 @@ static void launch_mm_ids_helper(
  
      const uint3 tile_width_fd = init_fastdiv_values(tile_width);
  
@@ -81718,17 +81870,18 @@ index 5e3a4a22c..b2b2b02f8 100644
 +    // at most one zeroing block per SM, beyond that a block takes several tokens.  A launcher with no dst
 +    // (the delivery's MMB routed path, its two-dst pair fusion) launches none: their skipped-slot rows are
 +    // not this call's to zero, and no graph in this tree emits an id of -1.
-+    const int nblocks_zero = dst == nullptr ? 0 : std::min(n_tokens, ggml_cuda_info().devices[id].nsm);
++    const int nblocks_zero = (dst == nullptr && dst2 == nullptr) ? 0 : std::min(n_tokens, ggml_cuda_info().devices[id].nsm);
      const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
      const dim3 block_size(warp_size, 1, 1);
      const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
-@@ -286,56 +409,98 @@ static void launch_mm_ids_helper(
+@@ -286,56 +427,100 @@ static void launch_mm_ids_helper(
      const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
      const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
      mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
 -        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
+-         dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
 +        (ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
-          dst, n_experts, nrows, stride_channel_dst, stride_col_dst);
++         dst, n_experts, nrows, stride_channel_dst, stride_col_dst, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
  }
  
  void ggml_cuda_launch_mm_ids_helper(
@@ -81737,7 +81890,9 @@ index 5e3a4a22c..b2b2b02f8 100644
 +        int32_t * __restrict__ expert_bounds,
          const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
          const int si1, const int sis1, const bool write_inverse,
-         float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
++        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
++        float * __restrict__ dst2, const int nrows2, const int64_t stride_channel_dst2, const int64_t stride_col_dst2) {
 +    // The 512-expert / 10-used fast path (block 00): one 1024-thread block instead of 512 one-warp expert
 +    // blocks.  RDNA3_5 (source of record) + RDNA4 only -- the shape is a qwen4exp host-expert model's.
 +    {
@@ -81747,7 +81902,8 @@ index 5e3a4a22c..b2b2b02f8 100644
 +                n_experts == 512 && n_expert_used == 10) {
 +            mm_ids_helper_512_10<<<1, 1024, 0, stream>>>(
 +                ids, ids_src1, ids_dst, tile_spec, expert_bounds, n_tokens, nchannels_y, init_fastdiv_values(tile_width),
-+                si1, sis1, write_inverse, dst, nrows, stride_channel_dst, stride_col_dst);
++                si1, sis1, write_inverse, dst, nrows, stride_channel_dst, stride_col_dst,
++                dst2, nrows2, stride_channel_dst2, stride_col_dst2);
 +            return;
 +        }
 +    }
@@ -81757,49 +81913,57 @@ index 5e3a4a22c..b2b2b02f8 100644
 -            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          case  4:
 -            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          case  6:
 -            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          case  8:
 -            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          case 10:
 -            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          case 16:
 -            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          case 32:
 -            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
          default:
 -            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, tile_spec,
 +            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, tile_spec, expert_bounds,
                  n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
-                 dst, nrows, stride_channel_dst, stride_col_dst, stream);
+-                dst, nrows, stride_channel_dst, stride_col_dst, stream);
++                dst, nrows, stride_channel_dst, stride_col_dst, stream, dst2, nrows2, stride_channel_dst2, stride_col_dst2);
              break;
      }
  }
@@ -81831,10 +81995,10 @@ index 5e3a4a22c..b2b2b02f8 100644
 +        tile_spec, expert_bounds, n_tokens, n_expert_used, tile_width_fd);
 +}
 diff --git a/ggml/src/ggml-cuda/mmid.cuh b/ggml/src/ggml-cuda/mmid.cuh
-index 6e79bcc32..7497a0f39 100644
+index 6e79bcc32..ccc1e5581 100644
 --- a/ggml/src/ggml-cuda/mmid.cuh
 +++ b/ggml/src/ggml-cuda/mmid.cuh
-@@ -9,9 +9,17 @@ struct ggml_cuda_mm_id_tile_spec {
+@@ -9,9 +9,23 @@ struct ggml_cuda_mm_id_tile_spec {
  };
  static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
  
@@ -81851,7 +82015,14 @@ index 6e79bcc32..7497a0f39 100644
 +        int32_t * __restrict__ expert_bounds,
          const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
          const int si1, const int sis1, const bool write_inverse,
-         float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream);
+-        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream);
++        float * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
++        // A SECOND destination that lives under the SAME ids mapping (the delivery's routed two-dst pair fusion).
++        // Its skipped-slot rows (id -1) must be zeroed too: leaving them unwritten hands the caller uninitialised
++        // compute memory (a NaN) where the per-op chain writes 0.  Defaulted, so every single-dst caller is
++        // unchanged and pays nothing (the zeroing blocks are only launched when a dst is given).
++        float * __restrict__ dst2 = nullptr, const int nrows2 = 0,
++        const int64_t stride_channel_dst2 = 0, const int64_t stride_col_dst2 = 0);
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
 index 3d9408300..9496885a6 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
@@ -83122,7 +83293,7 @@ index a75dd046e..c8b706f63 100644
              }
          }
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index e7ba22970..5ca8c7291 100644
+index e7ba22970..e9f41ff30 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -1,5 +1,8 @@
@@ -83134,7 +83305,7 @@ index e7ba22970..5ca8c7291 100644
  #include "quantize.cuh"
  #include "mmid.cuh"
  
-@@ -137,39 +140,377 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
+@@ -137,39 +140,379 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
      return GGML_PREC_Q4;
  }
  
@@ -83448,13 +83619,15 @@ index e7ba22970..5ca8c7291 100644
 +        // ONE compaction for both arms: the ids mapping is tile-width independent (only the seams are not),
 +        // so the second arm's layout is re-emitted from the bounds this call writes instead of walking `ids`
 +        // again -- the duplicate launch measured +94 launches and ~2.7 % of 30B-A3B prefill (TODO #301).
-+        // No dst: this is the delivery's two-dst pair fusion, so the helper's skipped-slot (id -1) zeroing
-+        // would cover only one of the two outputs.  No graph in this tree emits an id of -1 (upstream's
-+        // sentinel reaches the backend from test-backend-ops and from models this delivery does not serve),
-+        // and a test can never select the pair fusion, so the arm is unreachable here.
++        // BOTH dsts: this is the delivery's two-dst pair fusion, and a skipped slot (id -1) must read 0 in the two
++        // outputs just as the per-op chain leaves it -- one unwritten dst is uninitialised compute memory (a NaN).
++        // The helper's zeroing blocks run in this same launch, so this costs no extra launch; a graph with no -1
++        // id zeroes nothing.  (r491: test-backend-ops -o MUL_MAT_FUSION's `skip=1` row DOES select this fusion --
++        // use_id, n_used=8, b=1, 17 tokens -- so the earlier "unreachable from a test" claim was wrong.)
 +        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec_0.get(), expert_bounds.get(),
 +            src0s[0]->ne[2], ne12, n_expert_used, ne11, /*tile_width=*/J_best_i[0], si1, sis1, /*write_inverse =*/ dedup_bcast,
-+            /*dst =*/ nullptr, /*nrows =*/ 0, /*stride_channel_dst =*/ 0, /*stride_col_dst =*/ 0, stream);
++            /*dst =*/ (float *) dsts[0]->data, dsts[0]->ne[0], dsts[0]->nb[1]/sizeof(float), dsts[0]->nb[2]/sizeof(float), stream,
++            /*dst2=*/ (float *) dsts[1]->data, dsts[1]->ne[0], dsts[1]->nb[1]/sizeof(float), dsts[1]->nb[2]/sizeof(float));
 +        CUDA_CHECK(cudaGetLastError());
 +        if (J_best_i[1] == J_best_i[0]) {
 +            // identical tile width => identical seams, so arm 1 reuses arm 0's tile_spec
@@ -83522,7 +83695,7 @@ index e7ba22970..5ca8c7291 100644
      GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
      GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
      GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-@@ -179,6 +520,15 @@ void ggml_cuda_mul_mat_q(
+@@ -179,6 +522,15 @@ void ggml_cuda_mul_mat_q(
      const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
      ggml_cuda_mm_fusion_args_device fusion_device = {};
      if (fusion) {
@@ -83538,7 +83711,7 @@ index e7ba22970..5ca8c7291 100644
          GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
          // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
          for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
-@@ -186,7 +536,8 @@ void ggml_cuda_mul_mat_q(
+@@ -186,7 +538,8 @@ void ggml_cuda_mul_mat_q(
                  ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
          }
          if (gate) {
@@ -83548,7 +83721,7 @@ index e7ba22970..5ca8c7291 100644
              GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
              fusion_device.gate       = gate->data;
              fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
-@@ -205,6 +556,8 @@ void ggml_cuda_mul_mat_q(
+@@ -205,6 +558,8 @@ void ggml_cuda_mul_mat_q(
      const int    id    = ggml_cuda_get_device();
      const int    cc    = ggml_cuda_info().devices[id].cc;
      const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
@@ -83557,7 +83730,7 @@ index e7ba22970..5ca8c7291 100644
  
      const size_t ts_src0 = ggml_type_size(src0->type);
      const size_t ts_src1 = ggml_type_size(src1->type);
-@@ -215,11 +568,24 @@ void ggml_cuda_mul_mat_q(
+@@ -215,11 +570,24 @@ void ggml_cuda_mul_mat_q(
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  
@@ -83583,7 +83756,7 @@ index e7ba22970..5ca8c7291 100644
          if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
              const size_t size_data  = ggml_nbytes(t);
              const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
-@@ -253,15 +619,18 @@ void ggml_cuda_mul_mat_q(
+@@ -253,15 +621,18 @@ void ggml_cuda_mul_mat_q(
      int nthreads_best = 0;
      {
          int64_t ncols_opt = ne11;
@@ -83604,7 +83777,7 @@ index e7ba22970..5ca8c7291 100644
      }
      GGML_ASSERT(J_best > 0);
  
-@@ -292,9 +661,24 @@ void ggml_cuda_mul_mat_q(
+@@ -292,9 +663,24 @@ void ggml_cuda_mul_mat_q(
                  quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                          ne11, ne12, ne13, stream);
  
@@ -83630,7 +83803,7 @@ index e7ba22970..5ca8c7291 100644
              }
              CUDA_CHECK(cudaGetLastError());
          }
-@@ -307,7 +691,7 @@ void ggml_cuda_mul_mat_q(
+@@ -307,7 +693,7 @@ void ggml_cuda_mul_mat_q(
  
          const mmq_args args = {
              src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
@@ -83639,7 +83812,7 @@ index e7ba22970..5ca8c7291 100644
              ne00, ne01, ne1, s01, ne11, s1,
              ne02, ne12, s02, s12, s2,
              ne03, ne13, s03, s13, s3,
-@@ -329,6 +713,8 @@ void ggml_cuda_mul_mat_q(
+@@ -329,6 +715,8 @@ void ggml_cuda_mul_mat_q(
  
      const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
      ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
@@ -83648,7 +83821,7 @@ index e7ba22970..5ca8c7291 100644
  
      // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
      // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
-@@ -339,11 +725,21 @@ void ggml_cuda_mul_mat_q(
+@@ -339,11 +727,21 @@ void ggml_cuda_mul_mat_q(
          const int si1  = ids->nb[1] / ggml_element_size(ids);
          const int sis1 = nb12 / nb11;
  
@@ -83671,7 +83844,7 @@ index e7ba22970..5ca8c7291 100644
      const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
      ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
      ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
-@@ -370,12 +766,18 @@ void ggml_cuda_mul_mat_q(
+@@ -370,12 +768,18 @@ void ggml_cuda_mul_mat_q(
                  quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                          ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
              }
@@ -83692,7 +83865,7 @@ index e7ba22970..5ca8c7291 100644
          }
          CUDA_CHECK(cudaGetLastError());
      }
-@@ -388,15 +790,71 @@ void ggml_cuda_mul_mat_q(
+@@ -388,15 +792,71 @@ void ggml_cuda_mul_mat_q(
      // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
      const mmq_args args = {
          src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
@@ -83765,7 +83938,7 @@ index e7ba22970..5ca8c7291 100644
  bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
  #ifdef GGML_CUDA_FORCE_CUBLAS
      return false;
-@@ -502,6 +960,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -502,6 +962,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                  case GGML_TYPE_Q2_K:
                      return ne11 <= 128;
                  case GGML_TYPE_Q6_K:
@@ -83789,7 +83962,7 @@ index e7ba22970..5ca8c7291 100644
                      return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                  case GGML_TYPE_IQ2_XS:
                  case GGML_TYPE_IQ2_S:
-@@ -511,6 +986,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -511,6 +988,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
              }
          }
  
@@ -83804,7 +83977,7 @@ index e7ba22970..5ca8c7291 100644
          // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:
          // https://github.com/ggml-org/llama.cpp/pull/18537#issuecomment-3706422301
          return true;
-@@ -551,3 +1034,206 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+@@ -551,3 +1036,206 @@ bool ggml_cuda_mmq_fusion_is_efficient(
      const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
      return tiles_efficiency_percent >= 90;
  }
