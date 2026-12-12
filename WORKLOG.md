@@ -28,6 +28,11 @@ to `git@github.com:stew675/llama.cpp.git` (lease read the previous `276a757c6`).
 `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `4382b1c4c` -- the branch's NEWEST commit
 is authored 2026-11-29 (block `0300`), which is the reproducibility contract, not staleness.
 
+**`scripts/gate-evidence.sh check` could not read its own documented comma list** (found answering this release's
+runbook: `--gate gate-stage-keepup,gate-host-pool,...` read as ONE gate name and answered OWED for four recorded
+PASSes -- it fails loud, never silently green, but it would have re-bought the ladder).  The `--gate` argument is now
+split on commas; repeated `--gate` still works.  Scripts-only, no patch artifact and no gate owed.
+
 **Container images: the worker's job, and it is long.**  `radiance`'s cron watcher picked the tag up on its next
 tick (`11:20:02 new release v19-8e821c729-r497 (last built: v19-8e821c729-r496); building (attempt 1/3)`, log
 `~/.cache/rdna-containers/build-v19-8e821c729-r497.log`).  It builds **11 architectures**, so the job runs well over

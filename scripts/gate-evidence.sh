@@ -91,7 +91,11 @@ case "$cmd" in
         while [ $# -gt 0 ]; do
             case "$1" in
                 --tree) tree="$2"; shift 2 ;;
-                --gate) gates+=("$2"); shift 2 ;;
+                # `--gate a,b` is documented in the usage; split it here, because a comma list taken as ONE name
+                # reads as "no evidence on this tree" for every gate in it -- i.e. it answers OWED for gates that
+                # were recorded, which is the cost this tool exists to remove (found 2026-12-12 answering the
+                # r497 runbook: `--gate gate-stage-keepup,gate-host-pool,...` said OWED for four recorded PASSes).
+                --gate) IFS=',' read -r -a _gs <<< "$2"; gates+=("${_gs[@]}"); shift 2 ;;
                 --dir)  ROOT="$2"; shift 2 ;;
                 -h|--help) usage 0 ;;
                 *) die "unknown argument: $1" ;;
