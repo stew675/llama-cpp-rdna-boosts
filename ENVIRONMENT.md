@@ -440,6 +440,18 @@ rocBLAS call.
 
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.2.*
 
+### 10.3 `GGML_CUDA_MMB_FP8` — RDNA4 FP8 E4M3 dense prefill (opt-in, lossy)
+
+**Off by default, RDNA4 (`gfx1200`/`gfx1201`) only, and LOSSY.**  Routes quantized dense prefill GEMMs (`Q4_K`, `Q6_K`, `Q8_0`; `K >= 256`, `K % 256 == 0`, `M >= 128`) and fused dense `gate+up+SwiGLU` through RDNA4 native 16×16×16 FP8 E4M3 WMMA (per-row static weight scaling `448 / amax`, single-pass per-token dynamic activation quantization).  Like `GGML_CUDA_ALLREDUCE=q8ce`, this is a deliberate lossy approximation — it exceeds the delivery's `0.005` / `98.0 %` prefill-logit purity limit (measured ~`0.0053–0.0076` mean KLD / `94.5–95.8 %` same top-p on 27B; decode is untouched) and is therefore never enabled by default.  CDNA4 uses different FP8 WMMA intrinsics and is not targeted; on `gfx1100`, `gfx1150`/`gfx1151`, and other non-RDNA4 architectures the switch is inert and refused on the host.  `GGML_CUDA_MMB=0` disables this path as well.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_FP8` | **`0` (off)** | **opt-in (lossy)** | `=1` enables the RDNA4 FP8 E4M3 WMMA dense prefill path for `Q4_K`, `Q6_K`, and `Q8_0` weights (`+23–37 %` pp2048 on 1-GPU 27B; stacks with `GGML_CUDA_ALLREDUCE=q8ce`).  Unset/`0` leaves the default path and census bit-identical. |
+| `GGML_CUDA_MMB_FP8_GLU` | **`1` (on when `MMB_FP8=1`)** | tuning / kill-switch | Fused dense `gate+up+SwiGLU` FP8 WMMA tile (chain-equivalent to the unfused FP8 path).  `=0` keeps standalone dense FP8 GEMMs and disables only the fused lane. |
+| `GGML_CUDA_MMB_FP8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the FP8 dense path; prompts below this threshold and the decode/verify band (`T <= 8`) stay completely inert. |
+
+*The kill-switch order, `GGML_CUDA_MMB_LOG=1` census, and cost-record gate (`scripts/gate-mmb-fp8.sh`) are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.4.*
+
 ---
 
 ## 11. Diagnostics and profiling

@@ -1445,6 +1445,17 @@ resolved one device's row while another card was current (RDNA3_0's `f32split`/`
 RDNA4's, the r245 class).  It now switches through `ggml_cuda_get_physical_device()`.  Identity when one library
 serves the whole visible set.
 
+**PR #488 (proposed block `0006` opt-in amendment, @zhq445078388): RDNA4 FP8 E4M3 WMMA dense GEMM & fused SwiGLU
+(`GGML_CUDA_MMB_FP8=1`, default OFF).**  Adds an opt-in, lossy RDNA4-only (`gfx1200`/`gfx1201`) FP8 E4M3 WMMA dense
+prefill tile and fused dense `gate+up+SwiGLU` tile (`GGML_CUDA_MMB_FP8_GLU`, default `1`; `GGML_CUDA_MMB_FP8_MIN_T`,
+default `128`) for `Q4_K`, `Q6_K`, and `Q8_0` weights (`mmb.cu`, `mmb.cuh`, `ggml-cuda-try-fuse.cu`, plus
+buffer-lifetime invalidation and calling-context device plumbing in `ggml-cuda.cu`).  Refuses non-RDNA4 on the host
+using `ctx.device`, honours `GGML_CUDA_MMB=0` before FP8 admission, invalidates `g_mmb_fp8_wscale` on buffer free and
+tensor writes, and emits a per-device `MMB_FP8_CENSUS` line under `GGML_CUDA_MMB_LOG=1` (silent when off or `< min_t`).
+Always default-OFF because E4M3 quantization exceeds the `0.005` / `98.0 %` purity gate (`0.0053–0.0076` mean KLD /
+`94.5–95.8 %` same top-p).  **Gate:** `scripts/gate-mmb-fp8.sh` (cost-record gate).  Patch & campaign record:
+[`../wip/rdna4-fp8-dense-r496/README.md`](../wip/rdna4-fp8-dense-r496/README.md).
+
 **Credit** @briansp2020 (BF16 dense MMB, the NVFP4 LUT dequant, the MXFP4 LUT dequant at r409), @overdoingism (the
 down epilogue's rounding), @noctrex (the RDNA3_0 routed stand-down, issue #385).  Issue #408 (the scaled down) is
 @briansp2020's report: it named the operand and the layout dependence, and the per-expert/per-tensor forms follow its
