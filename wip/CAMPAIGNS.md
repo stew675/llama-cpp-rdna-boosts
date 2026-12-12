@@ -1,3 +1,18 @@
+> **PROMOTED (r489, 2026-12-11): contributor PR #480 (`@overdoingism`) became an amendment to block `0005`** -- the GDN
+> prefill conv + q / k l2 norm pair as ONE wave per 128-channel group with no block barrier (`gdn_conv_norm_wave_kernel`),
+> bit-identical by construction and proved so (**mean KLD 0.000000 / 100.000 % top-p** against an r488 base, one greedy hash
+> across `default == kill switch == r488` on 27B Q4_K_XL, 35B-A3B UD-Q4_K_M, Qwen4 Q4_K_XL's row-view `x`, 3 GPU
+> `-sm tensor`, and gfx1100), default ON with `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0` as the kill switch: the conv is
+> **128.7 -> 70.7 ms** of an 8 K prefill at 512-token ubatches (-45 %) and `llama-bench pp8192` reads **+0.47 %** on one card
+> and **+0.74 %** on three.  The delivery's part: the default flip, the T-keyed census (the submitted key dropped `T`), the
+> deferred conv-state-gather assertion, and **dropping the submission's q / k channel-skip** -- rebuilt with it disabled it
+> measured at ~6 % of the kernel's own gain (74.9 vs ~79.8 ms), i.e. under 0.1 % of a prefill, which does not buy an
+> unwritten-memory rule (`INVARIANTS.md` r489).  **gfx1151 is inert**: the prefill conv + norm fold itself declines there
+> (the SCALE outputs overlap `x`), so no wave form is taken -- new gate 66 (`gate-gdn-conv-norm-wave.sh`) SKIPs with its
+> reason and exit 2 rather than passing an arm that never launched the kernel.  The PR's record moved WHOLE to
+> [`../archive/work/gdn-conv-norm-wave-r484/`](../archive/work/gdn-conv-norm-wave-r484/README.md); it is not kept here as a
+> stub.  Facts: `INVARIANTS.md` r489; knobs and the census: `DIAGNOSTIC.md` §55; notes: `patches/README.md` block `0005`.
+
 > **PROMOTED (r476, 2026-12-11): `mtp-host-ingest/` became an amendment to block `0013`** -- the MTP host h-rows
 > ingest is reproducible.  The carrier was never the copy path: the target and the in-model drafter are two contexts
 > over ONE process-wide expert cache (one table entry per (layer, role)), the DEVICE h-rows path orders them with
