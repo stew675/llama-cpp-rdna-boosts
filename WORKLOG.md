@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.008 (r496) -- the release actions: tag, delivery push, CI green, fork re-cut -- issue #485 answered and closed
+
+`v19-8e821c729-r496` tagged on `4d08a8ae` (the promotion commit) and pushed with the tag.  CI is **success on all
+three runs**: `Validate delivery set` on `main` (2 m 9 s) and on the tag (2 m 1 s), and `Release patch set` on the tag
+(16 s).
+
+`scripts/fork-refresh.sh --yes --push` re-cut the personal fork's `rdna-boosts` branch at `.base` from `patches/` and
+pushed it (`b5a1e088d...276a757c6`, force-with-lease): the applied tree `1de856c4e` **equals `release.json.tree`**, the
+applied tip is `276a757c6`, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`276a757c698853758a4df1470cd03c5478ffc062`, `.tip` exactly.
+
+**The container images are the worker's, as for r493/r495.**  `radiance` is still working through the backlog, so this
+release does not wait on it: `scripts/build-containers.sh --verify-only` is owed when the queue reaches
+`rocm-10.2-v19-8e821c729-r496`, and the module's arch list is read inside the image rather than off the tag list
+(r463/r467).
+
+**Issue #485 is answered and closed** on @sigmaSd's report, without quoting the maintainer's ruling: the reply gives
+the per-context breakdown, the two bounded values and their kill switches, the measured 180 -> 132 MiB (and 75.2 ->
+27.2 on an APU), what was deliberately NOT taken (the small-GEMM kernel and the reason it was refuted via the MMB arm,
+the mmproj padding script as a model-side change, `HSA_SCRATCH_SINGLE_LIMIT` as a ROCr variable with a hang next to
+it), and that `GGML_CUDA_Q6K_MMQ` stays an opt-in because its numerics drift can never be the default (quality over
+speed; the switch is theirs to set).
+
+**One decision recorded rather than taken.**  The Q6_K-on-RDNA3 band was the reporter's item 1b and is the one lever
+that would remove rocBLAS from a text arm as well, but flipping its default is a purity decision, not a memory fix: the
+maintainer's ruling (2026-12-12) is that the drift keeps it opt-in for good.  Nothing in this release changes its
+default or its documentation beyond the existing entry.
+
 ## 261212.007 (r496) -- issue #485: the cuBLAS handle's 97 MiB per context is bounded to 49 (`GGML_CUDA_CUBLAS_WS_MIB`, `GGML_CUDA_ROCBLAS_DEVMEM_MIB`), which is 48 MiB back on a vision + text run
 
 **The report** (@sigmaSd, RX 7600 XT 16 GiB, gfx1102, Qwen4-35B-A3B IQ3_XXS + a Q8_0 mmproj, `-ub 256`): 15 806 MiB
