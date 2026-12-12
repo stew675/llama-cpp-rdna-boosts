@@ -105,6 +105,17 @@ the gate sets `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` on every run -- without it R
 `gpucore.<pid>.gpu`** into the CWD on each fault (`HSA_ENABLE_COREDUMP=0` does NOT stop it; the knob is
 `HSA_DISABLE_COREDUMP_ON_EXCEPTION`).
 
+**Release mechanics.**  `check-offline-tests.sh` (gate 49) **PASS** — the refusal is a configuration upstream
+accepts, so upstream's own `ctest` was owed and reads green (4 environment-exempt: `test-tokenization-*`... see the
+check's own list; the delivery's five tests are never exempt).  Fork `rdna-boosts` refreshed and pushed to the
+personal fork: it carries **`f43999f11` == `release.json.tip`**, tree `2b8f1103a` — the tree this box built
+(`build-rocm`) and gated, so no result was re-bought for the same tree.  The delivery repo and the tag are pushed
+(`e1baa112`, `v19-8e821c729-r490`); the ROCm images are the off-host worker's (`CONTAINERS.md`), not this box's.
+One bookkeeping note for anyone re-running a gate here within the hour: `check-gpu-faults.sh` reads the KERNEL
+journal, so it fails on the faults this session's experiments put there until they age out of the window
+(`21:00` was the last one); the release tree's own log is clean (it filters the echoed prompt lines and read
+`clean`).
+
 ## 261211.019 (r489) -- contributor PR #480 PROMOTED into block `0005`: the GDN prefill conv + q / k l2 norm pair as one wave per 128-channel group (bit-identical, +0.47 % / +0.74 % prefill), with the submission's q / k channel-skip DROPPED as measured at ~0
 
 **The submission.**  `@overdoingism`'s `wip/gdn-conv-norm-wave-r484/`: in a prefill ubatch the direct GDN conv folds the
