@@ -4908,3 +4908,62 @@ Record: `WORKLOG.md` 261211.004; `archive/work/win32-wddm-ar-single-chunk-flush-
    state's `GET_ROWS` deferred; the wave path returns before that check, so it asserts the same invariant from the other
    side.  Without it a future change to `ggml_cuda_gdn_conv_gather_deferrable` would make the wave kernel read a dead
    gather output silently while the direct kernel aborted loudly.
+
+## r490 (2026-12-11, TODO #455 CLOSED) — an INTEGRATED (APU) device is not a validated split rank: as a SECONDARY rank of a row split it faults in a `mul_mat_q`, and the delivery's copies, transports, graphs and fusions are all refuted as the cause
+
+**1. The shape is refused, and the refusal is the delivery's answer, not a workaround for something it can fix --
+but it is keyed on the ARCH, never on "integrated".**
+`llama_tensor_split_igpu_rank_ok` (block `0012`, `src/llama.cpp`) fails the model load when a tensor-like split's
+rank >= 1 is an integrated device of an **AMD architecture this delivery does not validate**, naming the fault,
+`-sm layer`, the reorder and the override (`LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1`).  `llama_igpu_arch_validated`
+holds the allow list -- **gfx1151** (the delivery's validated APU, RDNA3.5 Strix Halo) -- read out of the device
+DESCRIPTION's `(gfxNNNN)` token, which the CUDA backend already publishes for host-side per-arch policy; a device
+whose description carries no AMD arch token is left alone entirely (a non-AMD integrated device is not this
+delivery's to judge -- refusing one would violate the scope policy).  So an APU + discrete box is affected ONLY
+when the APU is an unvalidated arch AND it sits at rank >= 1 of a ROW split: a Strix Halo user's mixed pair is
+untouched in either order, as is every `-sm layer`/`-sm none` run and the reporter's discrete-V620 shape.  Numbers (fingon, gfx1100 7900 XTX + gfx1036 Raphael 610M, one
+library per architecture, Qwen3.5-9B Q8_0, `-c 1024 -b 256 -ub 64`, 534-token prompt, `-dev ROCm0,ROCm1 -sm
+tensor -ts 1/1`): **3 of 5** fresh processes fault, **4 of 4** with `HIP_LAUNCH_BLOCKING=1`; the same split with
+the APU FIRST is **clean 7 of 7**; a 27B IQ3_S and a 9B Q8_0 both fault, in four templated `mul_mat_q`
+instantiations.  So the trigger is the APU's RANK, not the model, the quant or the collective.
+
+**2. The fault is a shader STORE into process memory the GPU has no mapping for, and that is how to classify one.**
+`Queue error - HSA_STATUS_ERROR_MEMORY_FAULT`, `GPU index: 1`, and the journal's `[gfxhub] page fault ...
+Faulty UTCL2 client ID: TCP (0x8) ... RW: 0x1`.  Sampling `/proc/<pid>/maps` through the run puts the faulting VA
+inside an **anonymous `rw-p`** mapping, 67 MB past the iGPU's 10.01 MiB Meta compute buffer base: the kernel
+stores past its destination into pages with no GPU page-table entry (no XNACK on these parts).  Every traced
+`mul_mat_q` write target (`dst`, `x`, the q8_1 staging) is inside ITS OWN device's allocation and
+`hipPointerGetAttributes` shows the owning device = the running device, so it is not a cross-device pointer.
+**Do not read the ROCr hang analysis' `grid=[...]` as the faulting dispatch**: it read `[32, 256]`/`[32, 384]`
+where every traced launch of that kernel had `block_nums_xy_tiling.x == 1`, so it names some other in-flight
+dispatch, and the `kernel: void mul_mat_q<...>` line above it is the only reliable identity.
+
+**3. Every delivery-side candidate is refuted, with its number — this is the list to check before blaming a copy
+path again.**  `GGML_CUDA_AR_MIXED_CE=0` 1 of 4; staging EVERY cross-device copy through the pinned host bounce
+(what `GGML_CUDA_NO_PEER_COPY` does to the four `ggml_cuda_slab_peer_copy_ok` sites) 1 of 4; both together 4 of 6;
+`GGML_CUDA_DISABLE_GRAPHS=1` 3 of 4; `GGML_CUDA_DISABLE_FUSION=1` 2 of 3; `GGML_CUDA_ASYNC_INPUT=0` 1 of 3;
+`GGML_CUDA_NO_PINNED=1` 2 of 7; `GGML_CUDA_P2P=1` 1 of 4; `GGML_SCHED_PIPELINE=0` faults; `GGML_FORCE_NO_INTEGRATED=1`
+(which turns off every `integrated`-keyed delivery path: the host-buffer admission, the GTT store, `supports_buft`)
+3 of 4.  `HSA_XNACK` does not exist on these GPUs (`rocminfo`: `XNACK enabled: NO`).  **Rule:** a mixed split's
+peer-copy admission is not this class's cause; the TODO's r463 mechanism note is WRONG and must not be re-derived.
+
+**4. The APU is not a validated COMPUTE device either, so `-sm layer` is an alternative and not a guarantee.**  The
+same `mul_mat_q` fault appeared **1 of 9** `-sm layer` runs over the same two devices (`-c 2048 -fit off`).  The
+refusal message therefore says `-sm layer` avoids the split copies; it does not claim the device is safe, and the
+`-sm tensor` refusal is not a promise that every other arrangement is clean.
+
+**5. Any arm that can fault on a mixed box MUST set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1`.**  ROCr writes a
+`gpucore.<pid>.gpu` into the CWD on a GPU exception — **8.7 GB** measured — and `HSA_ENABLE_COREDUMP=0` does NOT
+stop it (the knob that does is `HSA_DISABLE_COREDUMP_ON_EXCEPTION`; `HSA_COREDUMP_PATTERN` redirects it).  A gate
+that loops such an arm can fill a disk in a few runs.  `gate-arch-variants.sh` sets it on every invocation.
+
+**6. Two instruments were blind, in ways that read as "nothing to grade".**  (a) `gate-arch-variants.sh`'s arm-6
+candidate loop copied the candidate LIBRARY into the scratch view but not the arch PROBE, so the loader had an
+empty visible-arch list, opened no variant library and enumerated "(none)" — SKIPping arms 6-11 on every box whose
+second library lives outside the build's `bin/`.  (b) An inherited `ROCR_VISIBLE_DEVICES` overrides the gate's own
+pin (ROCr honours it; HIP maps `HIP_VISIBLE_DEVICES` onto it), so arm 7 read `no ROCm-capable device is detected`
+and again arms 6-11 SKIPped.  **Rule:** an arm that pins must unset the OTHER pin, and a view that is meant to be
+probed must carry the probe.
+
+Record: `WORKLOG.md` 261211.020; `gate-arch-variants.sh` arm 11 (`igpu-rank`), arms 8/10 SKIP on this shape;
+`patches/README.md` block `0012`; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §56.

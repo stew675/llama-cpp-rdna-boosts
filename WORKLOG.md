@@ -16,6 +16,95 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261211.020 (r490) -- TODO #455 CLOSED: a `-sm tensor` split whose second rank is an INTEGRATED device is REFUSED at load, because the fault is the APU's rank and not any path this delivery owns
+
+**The item, re-entered on the r489 tree and closed with a guard.**  #455 asked for three discriminators on the
+r463 tree (`-DGGML_CUDA_NO_PEER_COPY`, `HSA_XNACK=0`, `GGML_SCHED_PIPELINE=0`) and nominated the delivery's
+peer-copy admission as the mechanism.  All three are now answered, the mechanism is refuted, and the shape is
+refused at load with an override and a gate arm.  The box is `fingon` (gfx1100 7900 XTX + gfx1036 Raphael 610M,
+one library per architecture, ROCm 10.2), the model Qwen3.5-9B Q8_0 at `-c 1024 -b 256 -ub 64` on a 534-token
+prompt unless a number says otherwise, and `LD_LIBRARY_PATH` was cleared so the build's own 10.2 runtime is used.
+
+**It reproduces, on two weight types and four templated instantiations.**  The original 27B IQ3_S report faulted
+`mul_mat_q<(ggml_type)19, 48, ...>`; the 9B Q8_0 faults `mul_mat_q<(ggml_type)8, 64, ...>` -- **3 of 5 fresh
+processes** (and 4 of 4 with `HIP_LAUNCH_BLOCKING=1`).  Every abort is the same three lines: `Queue error -
+HSA_STATUS_ERROR_MEMORY_FAULT`, `[host: fingon, GPU index: 1, faulting addr: 0x...]` and the amdgpu journal's
+`[gfxhub] page fault ... Faulty UTCL2 client ID: TCP (0x8) ... PERMISSION_FAULTS: 0x5, RW: 0x1` -- a **shader
+STORE** from the APU rank.
+
+**What the write target is: process memory the GPU holds no mapping for.**  A harness sampled
+`/proc/<pid>/maps` every 50 ms through the run and the faulting VA was inside an **anonymous `rw-p` mapping**
+(1.8 GB of host memory), 67 MB past the iGPU's 10.01 MiB Meta compute buffer base -- i.e. the kernel stores past
+its destination into pages the GPU has no page-table entry for (no XNACK on these parts).  Every `mul_mat_q`
+write target the trace could see -- `dst`, `x`, the q8_1 staging -- is inside its own device's allocation, and
+`hipPointerGetAttributes` shows each one owned by the device that runs the kernel, so this is not a cross-device
+pointer.  The ROCr hang analysis' grid (`[32, 256]`, `[32, 384]`, `[32, 544]`) does not correspond to any traced
+launch's `block_nums_xy_tiling` (`gx=1`) and is not a reliable witness of the faulting dispatch.
+
+**It is the APU's RANK, not the split's copies.**  `-dev ROCm1,ROCm0` (the APU as device 0, same `-ts 1/1`, same
+everything else) read **clean 7 of 7** at 86.5 t/s prefill / 3.9 t/s decode, against 98.5 / 6.6 for the faulting
+order.  `-mg 1` does not change it (1 of 4), so it is not the output/main-GPU placement.
+
+**Every delivery-side candidate is refuted, with its number.**  `GGML_CUDA_AR_MIXED_CE=0` (butterfly) **1 of 4**
+faults; staging EVERY cross-device copy through pinned host memory (a temporary `ggml_cuda_slab_peer_copy_ok` ->
+false, which is what `GGML_CUDA_NO_PEER_COPY` does to the four copy sites) **1 of 4**; both together **4 of 6**;
+`GGML_CUDA_DISABLE_GRAPHS=1` 3 of 4; `GGML_CUDA_DISABLE_FUSION=1` 2 of 3; `GGML_CUDA_ASYNC_INPUT=0` 1 of 3;
+`GGML_CUDA_NO_PINNED=1` 2 of 7; `GGML_CUDA_P2P=1` 1 of 4; `GGML_SCHED_PIPELINE=0` faults; and
+`GGML_FORCE_NO_INTEGRATED=1` -- which turns off every `integrated`-keyed code path (the host-buffer admission,
+the GTT store, `supports_buft`) -- **3 of 4**.  `HSA_XNACK` is not supported on these GPUs (rocminfo reports
+`XNACK enabled: NO`, and setting it changes nothing: 1 of 5).  The mix is not it either: the module is absent so
+the split's collective is `mixedce` by census, and the same two devices are clean on `-sm layer` **8 of 9** at the
+same model/context (the one exception is recorded below) -- so the defect needs a row split's placement, not a
+collective.
+
+**The safe stance, and how narrow it is.**  The shape is REFUSED at model load (`src/llama.cpp`,
+`llama_tensor_split_igpu_rank_ok` + `llama_igpu_arch_validated`, block `0012`), and the rule is keyed on the
+integrated device's **ARCHITECTURE**, not on "integrated":
+* a tensor-like split whose rank >= 1 is an integrated device of an **unvalidated AMD APU arch** (gfx1036, gfx1103,
+  ...) fails the load, naming the fault, `-sm layer`, the reorder and the override;
+* **gfx1151 -- the one APU this delivery VALIDATES (RDNA3.5 Strix Halo) -- is a split rank like any other and is
+  never refused.**  The people who run a Strix Halo iGPU with a discrete card attached are unaffected, in either
+  `-dev` order, at any `-ts`;
+* a device whose description carries no AMD arch token is not this rule's to judge: refusing it would be a
+  *Scope policy* violation for a non-AMD backend, so it is left alone;
+* nothing changes for a DISCRETE second rank (the reporter's V620 shape, the delivery's validated pair), for one
+  device, or for `-sm layer`/`-sm none`.
+
+`LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1` runs a refused shape anyway and says so at load (so an arm can prove the
+override ran rather than inferring it).  This is a correctness guard, so it may default OFF (`AGENTS.md`,
+*Default-on policy*); it is the TODO's own third candidate, and the first two are refuted above.
+
+**One honest caveat, recorded rather than papered over.**  The APU is not a validated compute device: the same
+`mul_mat_q` fault appeared **once in nine** `-sm layer` runs over the same two devices (the gate's own
+`a8.layer` control, `-c 2048 -fit off`).  The refusal therefore does not claim `-sm layer` is *safe* -- it says
+`-sm layer` avoids the split copies, and the device is not validated either way.  A user who needs the 610M must
+expect that; the delivery cannot make an unvalidated device reliable.
+
+**Gates.**  `validate-set.sh` **GREEN** (fresh-tarball strict apply, tree `2b8f1103a`; file-set reconciliation,
+credit, system headers, Windows portability, closure ratchet 11 of 32 unchanged -- the guard adds no edge);
+`gate-arch-variants.sh` **PASS on the r490 tree** with a NEW **arm 11 `igpu-rank`**: `-dev ROCm0,ROCm1 -sm tensor`
+(gfx1036 at rank 1) is refused (exit 1) naming the rank, `-sm layer` and the override, `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1` loads
+(exit 0, its own line), the `-sm layer` control over the same two devices loads with no guard line, and no run
+faults the GPU -- every arm 11 run is LOAD-ONLY (`-n 0 --no-warmup`) on purpose.  Arms 8/10 now **SKIP** with the
+reason on this box (their premise is a *supported* mixed split, and the guard refuses this pair) and are
+unchanged on a box with a discrete second rank.  Coherence: the same-seed greedy text is **identical**
+(`268aa5777066`) to the pre-change build.  Release `v19-8e821c729-r490`, tip `f43999f11`, tree `2b8f1103a`;
+optional artifacts re-cut against the new tree (`0100` tree `528c60dc4`, `0101` tree `1b8b536c8`, cumulative
+`09150abfe`).  Records: `INVARIANTS.md` r490, `DIAGNOSTIC.md` / `ENVIRONMENT.md` §56, `patches/README.md` block
+`0012`.
+
+**Two gate defects found and fixed on the way (both in `gate-arch-variants.sh`).**  (1) The arm-6 candidate loop
+copied the candidate library into the scratch view but NOT the arch probe (`libggml-hip-arch.so`), so the loader
+had an empty visible-arch list, opened no variant library, and the candidate enumerated "(none)" -- which read as
+"this library serves no visible device" and SKIPped arms 6-11 on every box whose second library lives outside
+the build's `bin/` (exactly the `--second-lib` case the gate documents).  (2) An inherited
+`ROCR_VISIBLE_DEVICES=0` in the caller's shell silently overrode the gate's own pin (ROCr honours
+`ROCR_VISIBLE_DEVICES`; HIP maps `HIP_VISIBLE_DEVICES` onto it), so arm 7 read `no ROCm-capable device is
+detected` and arms 6-11 SKIPped on a box with a card AND an iGPU.  Every invocation now unsets the other pin, and
+the gate sets `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` on every run -- without it ROCr writes a **8.7 GB
+`gpucore.<pid>.gpu`** into the CWD on each fault (`HSA_ENABLE_COREDUMP=0` does NOT stop it; the knob is
+`HSA_DISABLE_COREDUMP_ON_EXCEPTION`).
+
 ## 261211.019 (r489) -- contributor PR #480 PROMOTED into block `0005`: the GDN prefill conv + q / k l2 norm pair as one wave per 128-channel group (bit-identical, +0.47 % / +0.74 % prefill), with the submission's q / k channel-skip DROPPED as measured at ~0
 
 **The submission.**  `@overdoingism`'s `wip/gdn-conv-norm-wave-r484/`: in a prefill ubatch the direct GDN conv folds the

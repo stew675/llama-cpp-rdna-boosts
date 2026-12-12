@@ -1735,6 +1735,26 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 ### `0012` — F5 · the model/loader/graph/context seams
 *+19278 / −1555 · 154 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
+**r490 amendment (`TODO` #455) -- an INTEGRATED device is refused as a SECONDARY rank of a row split.**
+`llama_tensor_split_igpu_rank_ok()` runs in `llama_prepare_model_devices` (both device paths: the explicit `-dev`
+array and the auto-collected list) and fails the load when a `-sm tensor` / `-sm relaxed-tensor` split's rank >= 1 is
+an integrated device whose ARCHITECTURE `llama_igpu_arch_validated()` does not validate: the allow list holds
+**gfx1151** (the delivery's validated APU), read from the device description's `(gfxNNNN)` token, and a description
+with no AMD arch token is out of scope and never refused, so a Strix Halo + discrete pair and every non-AMD
+integrated device are unaffected (`LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1` overrides a refusal, and says so at load).  Why it
+is a refusal: on the box that exposed the class (gfx1100 + gfx1036, one library per architecture) that shape aborts
+inside a split-prefill `mul_mat_q` on the APU rank -- a shader store past its compute buffer into process memory the
+GPU has no mapping for (`HSA_STATUS_ERROR_MEMORY_FAULT`), 3 of 5 fresh processes and 4 of 4 with
+`HIP_LAUNCH_BLOCKING=1`, while the same split with the APU FIRST is clean 7 of 7.  Every path this block or its
+neighbours own is refuted as the cause -- the peer-copy admission, `mixedce`/the butterfly, the graph capture, the
+fusions, the async-input ring, pinned memory, `GGML_CUDA_P2P`, `GGML_SCHED_PIPELINE` and `GGML_FORCE_NO_INTEGRATED`
+(`INVARIANTS.md` r490 item 3) -- so the delivery refuses a configuration it cannot serve rather than handing the user
+a process-killing fault.  Nothing changes for a discrete second rank, for one device, or for `-sm layer` (which the
+message names, while saying plainly that an integrated device is not a validated compute device: the same fault
+appeared once in nine `-sm layer` runs).  Gate: `scripts/gate-arch-variants.sh` arm 11 (`igpu-rank`, load-only --
+the refusal, the override and the `-sm layer` control); its arms 8/10 SKIP on a box whose second rank is integrated,
+because their premise is a *supported* mixed split.  `DIAGNOSTIC.md` / `ENVIRONMENT.md` §56.
+
 **r486 amendment (`TODO` #394) -- the embeddings row width is the GRAPH TENSOR's, not the declared output width.**
 `llama_context::decode` read the embedding output with a row width of `hparams.n_embd_out()`, and two archs size that
 for their WIDE nextn hidden while the graph's `res->t_embd` is the `n_embd`-wide hidden after the head mixer

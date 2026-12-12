@@ -1276,3 +1276,13 @@ group and no block barrier instead of one thread per channel with two barriers p
 contributor PR #480).  Every output is bit-identical, it is on by default on RDNA, and there is nothing to set: its only
 switch, `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0`, exists to disable it for an A/B or a bisect, and
 `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE_CENSUS=1` prints the shapes it takes at `-lv 4`.  See `DIAGNOSTIC.md` §55.
+
+## 56. (pointer) an INTEGRATED device as a secondary rank of a row split — a refusal with an override, not an end-user variable
+
+A `-sm tensor` split whose second-or-later device is an INTEGRATED (APU) device of an AMD architecture this
+delivery does not validate is refused at model load (block `0012`, r490, TODO #455) -- gfx1151, the delivery's
+validated APU, and any device without an AMD arch token are unaffected: that shape faults inside a split-prefill `mul_mat_q` on the APU rank on the box that
+exposed it.  The refusal names its alternatives (`-sm layer`, the reorder) and its override,
+`LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED` (set = run the shape anyway, with a load-time warning), which exists for an A/B
+arm and the gate, not for a supported configuration.  No end-user tuning lives here: an integrated device is not in
+this delivery's validated set.  See `DIAGNOSTIC.md` §56.

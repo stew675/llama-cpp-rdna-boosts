@@ -2002,3 +2002,34 @@ when a graph walk proved nothing but the folded norm pair reads them.  Measured 
 gain** (74.9 vs ~79.8 ms of an 8 K prefill, five profiles) — under 0.1 % of a prefill end to end — for 65 lines of
 `use_count`/view walking and a rule that leaves allocated memory unwritten.  It was dropped: an unwritten-memory
 invariant is not worth 0.06 %.
+
+## 56. An INTEGRATED (APU) device as a secondary rank of a row split (`LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED`) — block `0012`, r490
+
+A `-sm tensor` / `-sm relaxed-tensor` split whose rank >= 1 is an **INTEGRATED** (APU) device of an AMD architecture
+this delivery does **not validate** is **REFUSED at model load** (TODO #455, `INVARIANTS.md` r490).  The rule is keyed
+on the ARCH, never on "integrated": **gfx1151** (RDNA3.5 Strix Halo, a validated device here) is a split rank like any
+other and is never refused, and a device whose description carries no AMD arch token is not this rule's to judge.  On the box that exposed it (gfx1100 + gfx1036, one library per
+architecture) that shape aborts inside a split-prefill `mul_mat_q` on the APU rank (`HSA_STATUS_ERROR_MEMORY_FAULT`,
+a shader store past its compute buffer into process memory the GPU has no mapping for): 3 of 5 fresh processes, 4 of 4
+with `HIP_LAUNCH_BLOCKING=1`, on IQ3_S and Q8_0 alike — and the same split with the APU as device 0 read clean 7 of 7,
+so the defect follows the APU's rank.  Every delivery-side candidate is refuted (`INVARIANTS.md` r490 item 3), so the
+refusal is the delivery's answer and it names its own alternatives: `-sm layer`, the reorder, and this variable.
+
+| variable | default | what it does |
+|---|---|---|
+| `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED` | unset (= refused) | Set (any value, INCLUDING the empty string — it is read as `getenv() != nullptr`, the convention every opt-in of this delivery follows) to run the shape anyway.  The load then prints `rank <N> (<dev>) of this row split is an INTEGRATED device and LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED is set: running it anyway`, so an arm can prove the override took rather than inferring it from the absence of a refusal. |
+
+**What it does not change.** One device (nothing is split, so no rank is secondary); an APU + discrete pair whose APU
+is a validated arch (gfx1151) or whose APU is the FIRST device; a split whose ranks are all discrete; and
+`-sm layer`/`-sm none` — the guard is inside the tensor-like branch only, and the `-sm layer` device list is untouched.
+The reporter's own shape (a 7900 XTX + a DISCRETE V620) is unaffected, and so is a non-AMD integrated device.
+
+**What it does not promise.** `-sm layer` avoids the split copies; it is not a statement that the APU is a reliable
+compute device.  The same `mul_mat_q` fault appeared **1 of 9** `-sm layer` runs over the same two devices, which is
+why the message says so and why an integrated device is not in this delivery's validated set at all.
+
+**Where it is proved.** `scripts/gate-arch-variants.sh` arm 11 (`igpu-rank`): the default path must exit non-zero
+naming the rank, `-sm layer` and this variable; this override must LOAD (exit 0) with its own line; and the `-sm
+layer` control over the same two devices must load with no guard line.  Every arm 11 run is load-only (`-n 0
+--no-warmup`) — the faulting shape is never executed by a release gate.  The arm SKIPs (never PASSes) on a box with
+no integrated device to place at rank 1.

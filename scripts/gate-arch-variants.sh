@@ -66,7 +66,9 @@
 #                         because a latched run was served by the butterfly and grades nothing.  The RATE is
 #                         printed, never asserted (this box cannot grade the comm's rate, README sec 7.4), and
 #                         THE TEXT IS NOT AN ORACLE here: a mixed pair's greedy text is not reproducible across
-#                         process starts (README sec 7.5)
+#                         process starts (README sec 7.5).  Its PREMISE (a supported mixed split) does not hold
+#                         when the second rank is an INTEGRATED device: the r490 guard refuses that shape by
+#                         default, the arm SKIPs and names arm 11 -- see arm 11's note.
 #   arm 10 `transport`    the TRANSPORT LADDER of a mixed split, one run per rung, each graded by the census and
 #                         none of them by text: the module present reads `transport=multi-ar` and mixedce serves
 #                         nothing; the module renamed away reads `transport=mixedce` and mixedce DOES serve; the
@@ -74,6 +76,16 @@
 #                         same rung without touching the tree, and it names the override branch);
 #                         `GGML_CUDA_AR_MIXED_CE=0` creates NO comm domain at all (the butterfly), so the ladder is
 #                         not vacuous at either end.  SKIPPED without a module in the build view
+#   arm 11 `igpu-rank`    an INTEGRATED (APU) device whose ARCHITECTURE this delivery does not validate, as a
+#                         SECONDARY rank of a row (`-sm tensor`) split, is REFUSED by default (TODO #455,
+#                         `INVARIANTS.md` r490).  A validated APU (gfx1151) is a split rank like any other and is
+#                         not refused.  The default path must exit
+#                         non-zero naming the integrated rank, `-sm layer` and the override; the override
+#                         (`LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1`) must LOAD and print its own line, and the
+#                         `-sm layer` control must load with no guard line.  Every run is LOAD-ONLY
+#                         (`-n 0 --no-warmup`) on purpose: the defect is in a split PREFILL, so the faulting
+#                         shape is never executed here.  SKIPPED (never PASSed) when the box has no integrated
+#                         device to place at rank 1.
 #   arm 9 `mixedce`       the arm's ARITHMETIC and its kill switch on ONE architecture, via
 #                         GGML_CUDA_AR_COMM_STREAM=1: text hash H == the default chain's, the census must name the
 #                         arm and its rank count, the kill switch must print no census and still read H, and the
@@ -211,19 +223,28 @@ devices() { # $1 = log file; how many ROCm devices llama-cli enumerates
     grep -cE '^[[:space:]]*ROCm[0-9]+:' "$1"
 }
 enumerate() { # $1 = log file
-    HIP_VISIBLE_DEVICES="$GPU" timeout 600 "$WORK/llama-cli" --list-devices > "$1" 2>&1
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" --list-devices > "$1" 2>&1
 }
+# EVERY invocation unsets the OTHER pin as well (`env -u ROCR_VISIBLE_DEVICES` for a pinned arm, and both for the
+# unpinned ones): ROCr honours ROCR_VISIBLE_DEVICES and HIP maps HIP_VISIBLE_DEVICES onto it, so an inherited
+# `ROCR_VISIBLE_DEVICES=0` in the caller's shell silently overrode this gate's own pin -- measured 2026-12-11
+# (r490): arm 7 read "no ROCm-capable device is detected" with HIP_VISIBLE_DEVICES=1,0 while
+# ROCR_VISIBLE_DEVICES=0 was set, and arms 6-11 SKIPped themselves as if the box had one architecture.
 # every VISIBLE device, for the two-registry arms.  `env -u`, never `HIP_VISIBLE_DEVICES=`: an EMPTY value
 # means "no devices" to ROCr (`ROCm error: no ROCm-capable device is detected`), so the empty form made the
 # old arm 5 read 0 devices on every box and skip itself unconditionally (found while writing arm 6).
+# BOTH pins, always: ROCr honours `ROCR_VISIBLE_DEVICES` and HIP maps `HIP_VISIBLE_DEVICES` onto it, so an
+# inherited `ROCR_VISIBLE_DEVICES=0` in the caller's shell silently hid the second GPU from every "every VISIBLE
+# device" enumeration -- measured 2026-12-11 (r490): with it set, the arch probe reported 'gfx1100' alone and
+# arms 6-11 SKIPped themselves on a box that has a discrete card AND an iGPU.
 enumerate_all() { # $1 = log file
-    env -u HIP_VISIBLE_DEVICES timeout 600 "$WORK/llama-cli" --list-devices > "$1" 2>&1
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" --list-devices > "$1" 2>&1
 }
 dev_names() { # $1 = a --list-devices log -> one device name per line
     awk '/^[[:space:]]*ROCm[0-9]+:/ { n = $1; sub(/:$/, "", n); print n }' "$1"
 }
 generate() { # $1 = log file
-    HIP_VISIBLE_DEVICES="$GPU" timeout 600 "$WORK/llama-cli" \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" \
         -m "$MODEL" -ngl 99 -c 2048 -p "The capital of France is" -n 8 \
         --seed 42 --temp 0 --no-display-prompt --single-turn > "$1" 2>&1
 }
@@ -306,7 +327,7 @@ else
     echo "  PASS arm 2 mixed libraries: $d2 device(s), text $h2"
 fi
 # arm 2c: the loader's own count, when the log carries it (see the header's note)
-HIP_VISIBLE_DEVICES="$GPU" timeout 600 "$WORK/llama-cli" \
+env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" \
     -m "$MODEL" -ngl 99 -c 512 -p "hi" -n 2 --temp 0 --no-display-prompt --single-turn -lv 4 \
     > "$WORK/a2c.log" 2>&1
 if grep -q 'arch probe: visible' "$WORK/a2c.log"; then
@@ -400,6 +421,11 @@ for cand in "${second_try[@]:-}"; do
     [ -n "$a" ] || continue
     rm -f "$WORK"/libggml-hip*
     cp -P "$cand" "$WORK/libggml-hip-$a.so"
+    # the ARCH PROBE must be in the view too: without it `ggml_backend_load_all_variants` has an EMPTY visible-arch
+    # list, so it opens no variant library at all and the candidate enumerates "(none)" -- which read as "this
+    # library serves no visible device" and SKIPped arms 6-11 on every box whose second library lives OUTSIDE the
+    # build's bin/ (the `--second-lib` case this gate documents).  Measured 2026-12-11 (r490).
+    place_probe
     enumerate_all "$WORK/a6.cand"
     if [ "$(devices "$WORK/a6.cand")" -ge 1 ]; then
         SECOND_LIB="$cand"; SECOND_ARCH="$a"
@@ -428,7 +454,7 @@ else
     else
         unselectable=""
         for nm in $names6; do
-            env -u HIP_VISIBLE_DEVICES timeout 600 "$WORK/llama-cli" -dev "$nm" --list-devices > "$WORK/a6.$nm.log" 2>&1 \
+            env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" -dev "$nm" --list-devices > "$WORK/a6.$nm.log" 2>&1 \
                 || unselectable="$unselectable $nm"
         done
         if [ -n "$unselectable" ]; then
@@ -482,10 +508,10 @@ if [ -z "$a7_served" ] || [ -z "$a7_unserved" ]; then
 else
     # an unserved device FIRST, so the local library's one served device is runtime ordinal 1
     a7_vis="${a7_unserved#ROCm},${a7_served#ROCm}"
-    HIP_VISIBLE_DEVICES="$a7_vis" timeout 600 "$WORK/llama-cli" --list-devices > "$WORK/a7.dev" 2>&1
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$a7_vis" HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" --list-devices > "$WORK/a7.dev" 2>&1
     a7_n="$(devices "$WORK/a7.dev")"
     a7_name="$(dev_names "$WORK/a7.dev" | head -1)"
-    HIP_VISIBLE_DEVICES="$a7_vis" timeout 600 "$WORK/llama-cli" \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$a7_vis" HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 timeout 600 "$WORK/llama-cli" \
         -m "$MODEL" -ngl 99 -c 2048 -p "The capital of France is" -n 8 \
         --seed 42 --temp 0 --no-display-prompt --single-turn > "$WORK/a7.txt" 2>&1
     a7_rc=$?
@@ -534,30 +560,51 @@ fi
 #     across process starts, on the unmodified butterfly too: measured on this gate's own model, six starts of
 #     this exact command gave four different hashes.  This arm asserted `text == H` before the campaign measured
 #     that, and the assertion was a latent flake whose failure message blamed the cross-library wire.
+a8_supported=0
 if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
     rm -f "$WORK"/libggml-hip*
     cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
     cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
     place_probe
     a8_devs="$a7_served,$a7_unserved"
+    # r490 (TODO #455): when the second rank is an INTEGRATED device the loader REFUSES this shape by default, and
+    # it faults when it is forced -- so this box's pair is not a supported mixed split and arms 8/10 must not
+    # pretend to grade one.  Probe it with the default path and SKIP; arm 11 grades the refusal itself.  A box
+    # whose second rank is DISCRETE (the reporter's V620, the delivery's validated pair) is unaffected.
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+        timeout 600 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 256 -n 0 --no-warmup -p x \
+        -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.probe.txt" 2>&1
+    if grep -q 'does not validate as a split rank, and it is not supported as' "$WORK/a8.probe.txt"; then
+        echo "  SKIP arm 8 mixed-split: this box's second rank is an INTEGRATED device the delivery does not validate, so the r490 guard REFUSES"
+        echo "       this shape by default (it faults in a split prefill on this record) -- arm 11 grades the"
+        echo "       refusal; a mixed split is only a supported shape with a DISCRETE second rank"
+    else
+        a8_supported=1
+    fi
+fi
+if [ "$a8_supported" -eq 1 ]; then
+    # r490 (TODO #455): this shape is REFUSED by default when the second rank is an INTEGRATED device, so an arm
+    # that grades its TRANSPORT has to run it under the documented override.  Arm 11 grades the refusal itself;
+    # the two arms are complementary and neither replaces the other.
+    a8_allow="LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1"
     # the rate arm: -n 32, no -lv (a census arm is a separate run, and its INFO lines would land in this stream)
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 $a8_allow timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
         -p "The capital of France is" -n 32 --seed 42 --temp 0 --no-display-prompt --single-turn \
         -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.tensor.txt" 2>&1
     a8_trc=$?
-    env -u HIP_VISIBLE_DEVICES GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 $a8_allow GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
         -c 2048 -fit off -p "The capital of France is" -n 32 --seed 42 --temp 0 --no-display-prompt \
         --single-turn -sm tensor -ts 1/1 -dev "$a8_devs" > "$WORK/a8.off.txt" 2>&1
     a8_orc=$?
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 $a8_allow timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
         -p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn \
         -sm layer -dev "$a8_devs" > "$WORK/a8.layer.txt" 2>&1
     a8_lrc=$?
-    env -u HIP_VISIBLE_DEVICES timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 $a8_allow timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off \
         -p "The capital of France is" -n 4 --seed 42 --temp 0 --no-display-prompt --single-turn \
         -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.census.txt" 2>&1
     a8_crc=$?
-    env -u HIP_VISIBLE_DEVICES GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
+    env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 $a8_allow GGML_CUDA_AR_MIXED_CE=0 timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
         -c 2048 -fit off -p "The capital of France is" -n 4 --seed 42 --temp 0 --no-display-prompt \
         --single-turn -sm tensor -ts 1/1 -dev "$a8_devs" -lv 4 > "$WORK/a8.off.census.txt" 2>&1
     a8_ocrc=$?
@@ -609,7 +656,7 @@ if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}
         echo "          reason a threshold here would grade the box instead of the arm)"
         echo "       text NOT graded: a mixed pair's greedy text is not reproducible across starts"
     fi
-else
+elif [ -z "${SECOND_LIB:-}" ] || [ -z "${a7_served:-}" ] || [ -z "${a7_unserved:-}" ]; then
     echo "  SKIP arm 8 mixed-split: needs a SECOND-arch library that serves a visible device (arm 6's), never PASSed unproven"
 fi
 
@@ -642,23 +689,23 @@ elif [ "$DEVICES" -ge 2 ]; then
     # scheduler picks devices itself -- measured on a two-library box, it picks one served device, no comm domain is
     # created, and the arm then graded the default chain while reporting FAIL (arm 8 has always passed them).
     a9_devs="$(dev_names "$WORK/a1.dev" | head -n "$DEVICES" | paste -sd, -)"
-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
         -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" > "$WORK/a9.txt" 2>&1
     a9_rc=$?
-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
         "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 8 \
         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" > "$WORK/a9.off.txt" 2>&1
     a9_orc=$?
-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 timeout 1200 "$WORK/llama-cli" \
         -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" -lv 4 > "$WORK/a9.census.txt" 2>&1
     a9_crc=$?
-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE=0 timeout 1200 \
         "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" -lv 4 > "$WORK/a9.off.census.txt" 2>&1
     a9_ocrc=$?
-    HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE_WIRE=fp32 \
+    env -u ROCR_VISIBLE_DEVICES env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$GPU" GGML_CUDA_AR_MODULE=0 GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MIXED_CE_WIRE=fp32 \
         timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 -c 2048 -fit off -p "The capital of France is" -n 4 \
         --seed 42 --temp 0 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a9_devs" -lv 4 > "$WORK/a9.fp32.txt" 2>&1
     a9_frc=$?
@@ -710,7 +757,9 @@ fi
 # No text is asserted, for arm 8's reason: a mixed pair's greedy text is not reproducible across starts.  Every
 # rung must LOAD and DECODE, and each is graded on its own census line.  The ladder is non-vacuous at both ends:
 # rung 1 and rung 2 must read DIFFERENT transports, and the kill rung must create no domain at all.
-if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
+if [ "$a8_supported" -ne 1 ]; then
+    echo "  SKIP arm 10 transport: arm 8's premise does not hold on this box (no supported mixed split: see arm 8/11)"
+elif [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
     a10_module="$WORK/libggml-multi-ar.so"
     if [ ! -f "$a10_module" ]; then
         echo "  SKIP arm 10 transport: no collective module ($(basename "$a10_module")) in this build view -- a build"
@@ -724,7 +773,10 @@ if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}
         place_probe
         a10_run() { # $1 = log, $2.. = the run's environment
             local log="$1"; shift
-            env -u HIP_VISIBLE_DEVICES "$@" timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
+            # LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1: arm 8's reason -- the r490 guard refuses an INTEGRATED
+            # secondary rank by default, and this arm grades the TRANSPORT of that shape (arm 11 grades the refusal)
+            env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+                LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1 "$@" timeout 1200 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
                 -c 2048 -fit off -p "The capital of France is" -n 4 --seed 42 --temp 0 \
                 --no-display-prompt --single-turn -sm tensor -ts 1/1 -dev "$a10_devs" -lv 4 > "$log" 2>&1
             echo $?
@@ -775,6 +827,91 @@ else
     echo "  SKIP arm 10 transport: needs arm 8's two-library box, never PASSed unproven"
 fi
 
+# ---- arm 11: an INTEGRATED rank of a row split is REFUSED (TODO #455) --------------------------
+# A row (`-sm tensor`) split that puts an INTEGRATED (APU) device in a SECONDARY rank faults in a split
+# prefill on the box this was measured on: `mul_mat_q` on the APU rank stores past its compute buffer into
+# process memory the GPU holds no mapping for (`HSA_STATUS_ERROR_MEMORY_FAULT`), 3 of 5 fresh processes at
+# `-ub 64`, on Q8_0 and IQ3_S alike, and 4 of 4 with `HIP_LAUNCH_BLOCKING=1`.  It is not the delivery's
+# peer-copy admission, its transports, its graphs, its fusions, its async input or its pinned memory (all
+# refuted on that record, `INVARIANTS.md` r490), so the loader REFUSES the shape by default and offers
+# `-sm layer`.  This arm is the instrument for that rule, and it grades FOUR things, none by text:
+#   * the box can construct the shape at all: an allow-override probe must name an INTEGRATED device as rank 1.
+#     Without it the arm SKIPs -- a box whose second rank is discrete has nothing to grade, and a silent pass
+#     there would claim coverage this gate does not have.
+#   * the DEFAULT path refuses: non-zero exit AND the refusal naming `-sm layer` AND no GPU fault in the log.
+#   * the override is not vacuous: with `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1` the same command LOADS (exit 0)
+#     and prints the allow line -- so the refusal is the guard, not a broken command line.
+#   * the control still works: `-sm layer` over the same two devices loads, exit 0, and carries no guard line.
+# Every run is LOAD-ONLY (`-n 0 --no-warmup`): the defect is in prefill, so a load is what this arm may run.
+# The faulting shape is never executed here, deliberately -- running it would fault the box, not grade it.
+if [ -n "${SECOND_LIB:-}" ]; then
+    rm -f "$WORK"/libggml-hip*
+    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    place_probe
+    enumerate_all "$WORK/a11.dev"
+    a11_names="$(dev_names "$WORK/a11.dev")"
+    a11_n="$(devices "$WORK/a11.dev")"
+    a11_run() { # $1 = log, $2 = dev list, $3 = env assignment or "", $4.. = CLI args
+        local log="$1" devs="$2" senv="$3"; shift 3
+        env -u HIP_VISIBLE_DEVICES -u ROCR_VISIBLE_DEVICES HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 ${senv} \
+            timeout 600 "$WORK/llama-cli" -m "$MODEL" -ngl 99 \
+            -c 256 -n 0 --no-warmup -p x --seed 42 --temp 0 -lv 4 -dev "$devs" "$@" > "$log" 2>&1
+        echo $?
+    }
+    # which ORDER puts an INTEGRATED device at rank 1?  The probe runs the shape under the override, so it can
+    # only say so; it never executes a prefill (load-only) and it must load (exit 0) or the arm is unbuildable.
+    a11_devs=""
+    a11_prc=1
+    if [ "$a11_n" -eq 2 ]; then
+        for a11_try in "$(sed -n 1p <<<"$a11_names"),$(sed -n 2p <<<"$a11_names")" \
+                        "$(sed -n 2p <<<"$a11_names"),$(sed -n 1p <<<"$a11_names")"; do
+            a11_prc="$(a11_run "$WORK/a11.probe.txt" "$a11_try" LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1 -sm tensor -ts 1/1)"
+            if [ "$a11_prc" -eq 0 ] && grep -q 'rank 1 (.*) of this row split is an INTEGRATED device' "$WORK/a11.probe.txt"; then
+                a11_devs="$a11_try"
+                break
+            fi
+            a11_prc=1
+        done
+    fi
+    if [ -z "$a11_devs" ]; then
+        echo "  SKIP arm 11 igpu-rank: this box offers no UNVALIDATED INTEGRATED device as a SECOND rank of a row"
+        echo "       split ($a11_n visible device(s)) -- the arm is never PASSed unproven"
+    else
+        a11_rrc="$(a11_run "$WORK/a11.refuse.txt" "$a11_devs" "" -sm tensor -ts 1/1)"
+        a11_arc="$(a11_run "$WORK/a11.allow.txt"  "$a11_devs" LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1 -sm tensor -ts 1/1)"
+        a11_lrc="$(a11_run "$WORK/a11.layer.txt"  "$a11_devs" "" -sm layer -ts 1/1)"
+        a11_refusal="$(grep -c 'does not validate as a split rank, and it is not supported as a SECONDARY rank' "$WORK/a11.refuse.txt")"
+        a11_refuse_smlayer="$(grep -c 'use -sm layer with the same -dev/--tensor-split' "$WORK/a11.refuse.txt")"
+        a11_refuse_allow="$(grep -c 'LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1 to run it anyway' "$WORK/a11.refuse.txt")"
+        a11_allow_line="$(grep -c 'running it anyway' "$WORK/a11.allow.txt")"
+        a11_allow_refusal="$(grep -c 'does not validate as a split rank, and it is not supported as a SECONDARY rank' "$WORK/a11.allow.txt")"
+        a11_layer_guard="$(grep -c 'of this row split is an INTEGRATED device' "$WORK/a11.layer.txt")"
+        # the RUNTIME fault lines only: the guard's own message names `HSA_STATUS_ERROR_MEMORY_FAULT` on purpose,
+        # so matching the bare string graded the refusal text as a fault (found on this gate's first r490 run).
+        a11_gpufault="$(cat "$WORK"/a11.*.txt | grep -c 'Queue error - HSA_STATUS_ERROR_MEMORY_FAULT\|Memory access fault by GPU node\|an illegal memory access')"
+        if [ "$a11_gpufault" -ne 0 ]; then
+            fail "arm 11 igpu-rank: a load-only run FAULTED the GPU ($a11_gpufault line(s)) -- the guard must refuse before any split work: $(grep -m1 'Queue error - HSA_STATUS_ERROR_MEMORY_FAULT\|Memory access fault by GPU node\|an illegal memory access' "$WORK"/a11.*.txt)"
+        elif [ "$a11_rrc" -eq 0 ]; then
+            fail "arm 11 igpu-rank: the default path ACCEPTED an INTEGRATED secondary rank of a row split (exit 0) -- the r490 guard did not fire (TODO #455)"
+        elif [ "$a11_refusal" -eq 0 ]; then
+            fail "arm 11 igpu-rank: the default path failed (exit $a11_rrc) without naming the INTEGRATED rank -- an unrelated failure, not the guard"
+        elif [ "$a11_refuse_smlayer" -eq 0 ] || [ "$a11_refuse_allow" -eq 0 ]; then
+            fail "arm 11 igpu-rank: the refusal does not offer the ways forward (-sm layer: $a11_refuse_smlayer, the override: $a11_refuse_allow)"
+        elif [ "$a11_arc" -ne 0 ] || [ "$a11_allow_line" -eq 0 ] || [ "$a11_allow_refusal" -ne 0 ]; then
+            fail "arm 11 igpu-rank: LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1 did not take the override (exit $a11_arc, allow line(s) $a11_allow_line, refusal line(s) $a11_allow_refusal) -- the arm is vacuous without it"
+        elif [ "$a11_lrc" -ne 0 ] || [ "$a11_layer_guard" -ne 0 ]; then
+            fail "arm 11 igpu-rank: the -sm layer control did not load cleanly (exit $a11_lrc, $a11_layer_guard guard line(s))"
+        else
+            echo "  PASS arm 11 igpu-rank: -dev $a11_devs -sm tensor REFUSED (exit $a11_rrc) naming the INTEGRATED"
+            echo "       rank, -sm layer and the override; the override loads (exit 0, its own line);"
+            echo "       -sm layer over the same two devices loads (exit 0) with no guard line; no GPU fault on any run"
+        fi
+    fi
+else
+    echo "  SKIP arm 11 igpu-rank: needs the two-library view arm 8 uses (--second-lib), never PASSed unproven"
+fi
+
 echo
 if [ "$FAILED" -ne 0 ]; then
     echo "FAIL: at least one arm failed"
@@ -785,5 +922,6 @@ echo "    only what the arch probe asks for, the plain-name fallback still works
 echo "    devices side by side expose unique, selectable device names, a filtered table whose served device is"
 echo "    not runtime ordinal 0 decodes instead of aborting, a mixed-library tensor split is served by the"
 echo "    transport its census names (the module with mixedce as the fallback) with a non-vacuous kill switch,"
-echo "    the transport ladder flips with the module's presence and is inert without it, and mixedce's"
-echo "    arithmetic reads the default chain's text."
+echo "    the transport ladder flips with the module's presence and is inert without it, mixedce's"
+echo "    arithmetic reads the default chain's text, and an UNVALIDATED INTEGRATED secondary rank of a row split is"
+echo "    refused by default with its override and its -sm layer control proved (TODO #455)."
