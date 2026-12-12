@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.011 (r497) -- release actions: tag, delivery push, CI green, fork re-cut (tip `4382b1c4c`), images are the worker's backlog
+
+Tag **`v19-8e821c729-r497`** on `e2d7d2f4`, pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`); CI green on both workflows (`Validate delivery set` on `main` and on
+the tag, `Release patch set` on the tag).
+
+Fork refresh (`scripts/fork-refresh.sh --push --yes`): 20 default patches applied strictly at `8e821c729`, applied
+tree == `release.json.tree` (`a72fbbff9`), applied tip **`4382b1c4c`** == `release.json.tip`, force-with-lease pushed
+to `git@github.com:stew675/llama.cpp.git` (lease read the previous `276a757c6`).  Honest freshness read:
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `4382b1c4c` -- the branch's NEWEST commit
+is authored 2026-11-29 (block `0300`), which is the reproducibility contract, not staleness.
+
+**Container images: the worker's job, and it is long.**  `radiance`'s cron watcher picked the tag up on its next
+tick (`11:20:02 new release v19-8e821c729-r497 (last built: v19-8e821c729-r496); building (attempt 1/3)`, log
+`~/.cache/rdna-containers/build-v19-8e821c729-r497.log`).  It builds **11 architectures**, so the job runs well over
+90 minutes and nothing was attempted on this box, per the policy.  Verify once it reports the tag pushed:
+`scripts/build-containers.sh --verify-only` (a missing tag, or a moving tag still carrying r496, exits 1 --
+issue #364).
+
 ## 261212.010 (r497) -- `TODO` #387 retired: the stage-vs-gather crossover is a property of the staging FORM, measured on three shapes
 
 **Release r497** (`v19-8e821c729-r497`, tip `4382b1c4c`, tree `a72fbbff9`): one block amendment (`0012`), no re-base,
