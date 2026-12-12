@@ -81,7 +81,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +7165 / −65 | 32 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +6008 / −2682 | 22 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)** | +19690 / −1607 | 155 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)**, **the tensor split's in-place staged consume and the Meta drain's launch-site scope (r501, `TODO` #388)** | +19933 / −1641 | 155 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7072 / −88 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +962 | 4 | old 15 13 %, 09 5 % |
@@ -92,6 +92,36 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261212.017 amendment: the tensor split consumes its staged slots IN PLACE (`TODO` #388, r501), block `0012`
+
+`TODO` #388 said the `-sm tensor` split gets the staging transport's depth, region and selector but not its fill-ahead
+and in-place consume.  The fill-ahead half stays closed on the measurement (a fourth staging buffer is 0.0 % on this
+form, `benchmarks/2026-12-12-stage-select-per-form.md` §7); the in-place half is now delivered, and it was blocked by
+a **lifecycle** defect rather than by the expert cache:
+
+* **The drain and its guard were scoped inside `if (needs_rebuild)`** in `ggml_backend_meta_graph_compute`, which
+  closes ~380 lines before the subgraph launch loop.  So the guard restored `simple_tensor->data` (and would have
+  dropped any cache view) *before* the consumer ran — the consumer always read the never-filled split input, which is
+  the `3333…`/`////` corruption the 2026-11-27 campaign recorded — and a graph the scheduler REUSED was never drained
+  at all.  Both are fixed by moving the drain to the launch site and letting the guard outlive the launches.
+* **In place on this form is a cache-side feature.**  A routed expert table's consumer resolves through
+  `moe_cache_get_table` (the arena or a remap), not through `simple_tensor->data`, so the transport now registers the
+  ring slot as an **identity view** of the table — the cache serves it before every other branch, at any width and in
+  any residency state (`moe_cache_pass_view`, new appended iface hook, keyed on the tensor pointer the transport
+  repoints as well as on the table).  A geometry the cache cannot express declines (`-1`) and the transport drains
+  exactly as before; a backend without the hook keeps the drain too.
+* **`GGML_STAGE_META_INPLACE=0`** restores the drain copy (the A/B and bisect arm); `GGML_STAGE_META_REDIRECT=1` is
+  the blind-redirect negative control (it reads the same text here, because the cache declines these prefill-width
+  ops, which is why the view is registered rather than assumed).
+
+Measured (2 cards, Flash-Next IQ3_XXS, 89k prompt, `-ub 8192`, idle box, n=2-3, spread 0.0-0.2 %): in place against
+the drain **+1.53 %** at 39.9 % coverage and **+2.90 %** at 60.0 %; the in-place/gather curve keeps the shipped
+selector picking the winner at every point, its crossover reading **≈ 62.7 µs/token** (threshold 66 unchanged — the
+drain copy was not what set it).  Purity: one greedy hash across in-place / drain / gather on two shapes, and the
+canonical prefill-logit point at 0.000000 / 100.000 %.  New census `staged in-place: set=N served=M declined=K` at
+`-lv 4`; gate `scripts/gate-stage-keepup.sh` **section G** (it FAILS on the pre-r501 build).  `INVARIANTS.md` r501,
+`benchmarks/2026-12-12-meta-inplace-consume.md`.
 
 ### 261212.016 amendment: the fill-floor verdict is per DEVICE, and a decline wins over the pair (`TODO` #471, r500), block `0012`
 

@@ -5353,3 +5353,42 @@ Record: `WORKLOG.md` 261212.016; `patches/README.md` block `0012` (261212.016 am
 `scripts/gate-stage-keepup.sh` section F; gates `gate-stage-keepup.sh` (A-F on the fast card, A-D on the slow card),
 `gate-host-pool.sh`, `gate-prefill-logits.sh`, gate 47 + `gate-mixed-kv.sh` on the re-cut optional tree;
 `TODO` #471 retired.
+
+## r501 (2026-12-12, `TODO` #388 retired) — a staged slot is consumed where the consumer READS, and a lifecycle guard must outlive the launches it protects
+
+1. **The Meta drain and its guard were scoped inside `needs_rebuild`, i.e. they ended before the child graphs were
+   launched.**  `ggml_backend_meta_graph_compute` builds the per-device subgraphs in `if (needs_rebuild) { … }`, and
+   the `stage_input` drain plus `ggml_backend_meta_stage_guard` were inside that block, which closes ~380 lines
+   before the subgraph launch loop.  Consequences, both measured: (a) a graph the scheduler REUSED (same `uid`,
+   `copy_inputs` still staging) was never drained — benign for a static host weight, but the slot's bytes are only
+   guaranteed for the pass that staged them; (b) the guard restored `simple_tensor->data` (and would have dropped any
+   cache view) **before** the consumer ran, so the consumer always read the never-filled split input.  That — not the
+   expert cache — is why every in-place attempt on this form produced `3333…`/`////` (`wip/tensor-split-stage-overlap/`
+   2026-11-27, `DIAGNOSTIC.md`'s old `GGML_STAGE_META_REDIRECT` row).  Rule: a drain whose effect is a *pointer or a
+   view the consumer must see* has to run immediately before the launches, and its guard has to die after them.
+2. **In place on this form is a CACHE-side feature, and it is now correct by construction.**  A host-offloaded expert
+   table's consumer does not read `simple_tensor->data`: it asks `moe_cache_get_table`, which answers with the arena
+   or a remap.  So the transport registers the ring slot as an **identity view** of the table
+   (`moe_cache_pass_view`, keyed on the tensor pointer the transport repoints as well as on the table) and the cache
+   serves it *before* every other branch: at any width, in any residency state, and even for a table whose own fills
+   failed.  The slot layout is the identity geometry by construction — `stage_input` compacts each device's whole
+   slice with expert `e` at `e * expert_bytes` — and the hook declines (`-1`) a geometry it cannot express (a fused
+   multi-range or padded slot), which the transport then drains exactly as before.  `GGML_STAGE_META_INPLACE=0`
+   restores the drain; the blind-redirect arm reads the same text on every coverage measured here, because the cache
+   declines these prefill-width ops on a discrete box — correctness must not rest on that decline.
+3. **The drain copy was worth 1.5-2.9 %, and it did NOT set the form's crossover.**  Measured on 2 cards `-sm tensor`,
+   Flash-Next IQ3_XXS, 89k prompt, `-ub 8192`, idle box, rotating ABBA (n=2-3, spread 0.0-0.2 %): in place against
+   the drain **3063.6 vs 3017.3 (+1.53 %)** at 39.9 % coverage and **3198.4 vs 3108.3 (+2.90 %)** at 60.0 %; the
+   in-place/gather curve reads +7.9 % / +2.1 % / -1.6 % / -5.1 % at 39.9 / 60.0 / 69.9 / 80.0 % coverage, whose linear
+   crossover is **≈ 62.7 µs/token** against r497's 62-70 and the shipped 66.  So `GGML_SCHED_STAGE_EXPOSE_US_SPLIT`
+   stays 66 and the form-calibrated rule keeps picking the winner at every measured point.  The fill-ahead half of
+   `TODO` #388 stays closed: a fourth buffer is 0.0 % on this form (r497).
+4. **Two numbers from this investigation were contaminated by a desktop session and are not results.**  The same
+   arms taken with Firefox open read a staged 2436.8 t/s at 80 % coverage (gather 3443.1) against 3285.4 / 3452.2 on
+   the idle box, and 3046 vs 3001 for in place/ drain at 40 % against 3063.6 / 3017.3.  AGENTS.md item 7 (a timing
+   arm needs an idle box) applies to `llama-cli` prefill arms, not only to multi-slot server arms.
+
+Record: `WORKLOG.md` 261212.017; `benchmarks/2026-12-12-meta-inplace-consume.md`; `patches/README.md` block `0012`
+(261212.017 amendment); `DIAGNOSTIC.md` §2 (`GGML_STAGE_META_INPLACE`) and §31; `ENVIRONMENT.md` §31;
+`scripts/gate-stage-keepup.sh` section G (it FAILS on the pre-r501 build and PASSES here); `TODO` #388 retired, the
+campaign moved to `archive/work/tensor-split-stage-overlap/`.

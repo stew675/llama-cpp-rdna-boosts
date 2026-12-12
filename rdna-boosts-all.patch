@@ -8093,7 +8093,7 @@ index 90082d861..1db37f0bc 100644
          struct ggml_tensor * node = graph->nodes[i];
          struct node_alloc * node_alloc = &galloc->node_allocs[i];
 diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
-index 482d6b33c..b985ed6c6 100644
+index 482d6b33c..237625378 100644
 --- a/ggml/src/ggml-backend-impl.h
 +++ b/ggml/src/ggml-backend-impl.h
 @@ -10,6 +10,15 @@ extern "C" {
@@ -8210,7 +8210,7 @@ index 482d6b33c..b985ed6c6 100644
      };
  
      struct ggml_backend_i {
-@@ -170,8 +246,186 @@ extern "C" {
+@@ -170,8 +246,208 @@ extern "C" {
          // wait for an event on on a different stream
          void (*event_wait)  (ggml_backend_t backend, ggml_backend_event_t event);
  
@@ -8394,10 +8394,32 @@ index 482d6b33c..b985ed6c6 100644
 +        // not.
 +        void (*moe_cache_residency)(ggml_backend_t backend, int64_t * covered, int64_t * host,
 +                                    int64_t * gather_read);
++
++        // MoE expert cache (TODO #388): IN-PLACE consume of a STAGED host-expert table.  A transport that lands
++        // each device's whole slice of a table in a ring slot (`stage_input`, the Meta backend under a
++        // `-sm tensor` split) has to copy that slot into the split input before the consumer runs, because the
++        // consuming routed op does not read the tensor's `data` -- it resolves the table through this cache,
++        // which indexes the arena.  This hook lets the cache serve the SLOT instead: `slot` holds this device's
++        // whole table slice in the table's own layout (expert `e` at `e * expert_bytes`, i.e. the arena's
++        // identity geometry), so serving it is one base pointer and the copy disappears.
++        //   returns  1 = registered (`slot` != NULL): the consumer serves this table from the slot for the
++        //                 current graph execution, so the caller need not copy it anywhere;
++        //            0 = not a cache table -- the op reads whatever the caller points the tensor at, so the
++        //                 caller may consume the slot in place itself (also the answer for a `slot` == NULL
++        //                 clear that found no table);
++        //           -1 = the cache owns this table but `size` is not this device's whole slice in that geometry
++        //                 (fused multi-range slots, a table whose slot count is not the expert count): the
++        //                 caller MUST copy, exactly as before.
++        // Lifetime: ONE graph execution -- register before the consuming graph is launched and clear with
++        // `slot` == NULL once its launches are queued (the ring slot is only recycled after that).  A captured
++        // graph bakes the address it resolves, which is why this is only reached below the staging width gate.
++        // APPENDED at the very end, so the other backends' positional initializers stay valid (NULL).
++        int (*moe_cache_pass_view)(ggml_backend_t backend, const struct ggml_tensor * weight,
++                                   const struct ggml_tensor * weight_cpy, void * slot, size_t size);
      };
  
      struct ggml_backend {
-@@ -234,6 +488,218 @@ extern "C" {
+@@ -234,6 +510,218 @@ extern "C" {
          ggml_backend_event_t (*event_new)         (ggml_backend_dev_t dev);
          void                 (*event_free)        (ggml_backend_dev_t dev, ggml_backend_event_t event);
          void                 (*event_synchronize) (ggml_backend_dev_t dev, ggml_backend_event_t event);
@@ -8617,7 +8639,7 @@ index 482d6b33c..b985ed6c6 100644
  
      struct ggml_backend_device {
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 815488f88..24567a972 100644
+index 815488f88..1cfa41c42 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -4,6 +4,7 @@
@@ -11121,7 +11143,7 @@ index 815488f88..24567a972 100644
  struct ggml_backend_meta_context {
      struct cgraph_config {
          ggml_cgraph * cgraph_main = nullptr;
-@@ -2021,15 +3500,74 @@ struct ggml_backend_meta_context {
+@@ -2021,15 +3500,76 @@ struct ggml_backend_meta_context {
      ggml_context_ptr            ctx;
      std::vector<ggml_cgraph *>  cgraphs_aux;
      std::vector<ggml_tensor *>  nodes_aux;
@@ -11167,9 +11189,11 @@ index 815488f88..24567a972 100644
 +        size_t         stride  = 0;       // host-source stride between blocks (gather only)
 +        size_t         n_copies= 0;       // number of blocks to gather (0 = plain contiguous upload)
 +        void *         orig    = nullptr; // the simple tensor's data, restored after the launch
++        bool           view    = false;   // the expert cache serves this slot in place (TODO #388)
 +    };
 +    struct stage_entry {
 +        ggml_tensor * tensor = nullptr;   // the split input (a tensor of this backend)
++        ggml_tensor * master = nullptr;   // the host weight it was staged from (the cache's table key)
 +        int            slot   = 0;
 +        std::vector<stage_chunk> chunks;  // one per device that holds part of the upload
 +    };
@@ -11196,7 +11220,7 @@ index 815488f88..24567a972 100644
  
      ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
          const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
-@@ -2049,18 +3587,69 @@ struct ggml_backend_meta_context {
+@@ -2049,18 +3589,69 @@ struct ggml_backend_meta_context {
          }
          name += ")";
  
@@ -11267,7 +11291,7 @@ index 815488f88..24567a972 100644
          }
      }
  
-@@ -2071,6 +3660,12 @@ struct ggml_backend_meta_context {
+@@ -2071,6 +3662,12 @@ struct ggml_backend_meta_context {
              GGML_ASSERT(comm_free != nullptr);
              comm_free(comm_ctx);
          }
@@ -11280,7 +11304,7 @@ index 815488f88..24567a972 100644
          for (auto & bc : backend_configs) {
              ggml_backend_free(bc.backend);
          }
-@@ -2090,14 +3685,188 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
+@@ -2090,14 +3687,188 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
      delete backend;
  }
  
@@ -11472,7 +11496,7 @@ index 815488f88..24567a972 100644
  
      switch (split_state.axis) {
          case GGML_BACKEND_SPLIT_AXIS_0:
-@@ -2105,25 +3874,105 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2105,25 +3876,105 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
          case GGML_BACKEND_SPLIT_AXIS_2: {
              // Exploit that tensors are contiguous to splice it with simple tensors as "chunks".
              const size_t chunk_size_full = tensor->nb[split_state.axis + 1];
@@ -11593,7 +11617,7 @@ index 815488f88..24567a972 100644
              for (size_t j = 0; j < n_backends; j++) {
                  ggml_backend_tensor_set_async(
                      ggml_backend_meta_simple_backend(backend, j), ggml_backend_meta_buffer_simple_tensor(tensor, j), data, offset, size);
-@@ -2144,67 +3993,300 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2144,67 +3995,307 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
  }
  
  static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -11751,6 +11775,7 @@ index 815488f88..24567a972 100644
 +    // path on its own.
 +    ggml_backend_meta_context::stage_entry entry;
 +    entry.tensor = input_cpy;
++    entry.master = input;
 +    entry.slot   = slot;
 +    size_t offset_j = 0;
 +    for (size_t j = 0; j < n_backends; j++) {
@@ -11854,10 +11879,10 @@ index 815488f88..24567a972 100644
 +        if (bw == 0.0f || b < bw) {
 +            bw = b;
 +        }
-+    }
+     }
 +    return bw;
-+}
-+
+ }
+ 
 +// The fused per-device kernels (see ggml_cuda_try_fuse) must not write into a
 +// source they still read. The scheduler allocates the graph's tensors before
 +// the Meta backend dispatches the per-device subgraphs, so the CUDA-side
@@ -11912,9 +11937,9 @@ index 815488f88..24567a972 100644
 +                params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
 +        }
 +        i += match.node_count - 1;
-     }
- }
- 
++    }
++}
++
 +// RAII: once a split's child graphs have been launched their kernels hold the staged slot pointers,
 +// so the simple tensors can be pointed back at their real data and the slots freed -- on every exit
 +// path, an early error return included.  Recording the free event on the device's main stream is what
@@ -11929,6 +11954,12 @@ index 815488f88..24567a972 100644
 +        for (auto & entry : ctx->stage_pending) {
 +            for (auto & chunk : entry.chunks) {
 +                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(entry.tensor, chunk.device);
++                if (chunk.view && chunk.backend->iface.moe_cache_pass_view != NULL) {
++                    // TODO #388: the consumer resolved the slot through the cache; drop the view now that this
++                    // graph's launches are queued, so no later graph can serve a recycled ring slot.
++                    (void) chunk.backend->iface.moe_cache_pass_view(chunk.backend, entry.master, simple_tensor,
++                                                                   nullptr, 0);
++                }
 +                if (simple_tensor != nullptr && !no_restore) {
 +                    simple_tensor->data = chunk.orig;
 +                }
@@ -11942,7 +11973,7 @@ index 815488f88..24567a972 100644
  static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
      GGML_ASSERT(cgraph->grads == nullptr);
      const size_t n_backends = ggml_backend_meta_n_backends(backend);
-@@ -2239,11 +4321,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2239,11 +4330,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
          }
          for (ggml_backend_buffer_t buf : used_buffers) {
              ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
@@ -11958,7 +11989,7 @@ index 815488f88..24567a972 100644
              stc.simple_tensors.clear();
          }
          size_t n_subgraphs  = 0;
-@@ -2254,6 +4335,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2254,6 +4344,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
  
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
@@ -11976,48 +12007,7 @@ index 815488f88..24567a972 100644
                  if (!ggml_backend_buffer_is_meta(node->buffer)) {
                      // [TAG_META_HOST_VIEWS]
                      GGML_ASSERT(ggml_backend_meta_is_host_view(node));
-@@ -2267,6 +4359,40 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
-             }
-         }
- 
-+        // op-offload H2D staging (issue #50 WIP): the inputs `stage_input` took over are in flight on
-+        // each device's auxiliary copy stream.  Make that device's main stream wait for its copy and
-+        // point its simple tensor at the slot so the child graphs consume the staged bytes; both
-+        // happen before any child graph is launched, and the guard below undoes them once they all
-+        // are.  The lookup is redone here rather than cached because a rebuild replaces the simple
-+        // tensors.
-+        for (auto & entry : backend_ctx->stage_pending) {
-+            for (auto & chunk : entry.chunks) {
-+                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(entry.tensor, chunk.device);
-+                GGML_ASSERT(simple_tensor != nullptr);
-+                ggml_backend_event_t done_ev = backend_ctx->stage_done_ev[chunk.device][entry.slot];
-+                GGML_ASSERT(done_ev != nullptr);
-+                ggml_backend_event_wait(chunk.backend, done_ev);
-+                chunk.orig = simple_tensor->data;
-+                // Copy the staged slot into the tensor's real buffer instead of repointing the tensor
-+                // at the slot.  The redirect is not safe for a host-offloaded expert table: its
-+                // consumer does not read it through `simple_tensor->data`, so the slot is ignored and
-+                // the (stale) real buffer is used instead -- a silent corruption of the whole layer.
-+                // Measured (2 x R9700, IQ3_XXS, `-sm tensor -ub 4096`, ~3.7k-token prompt): redirect ->
-+                // `////` x1 and MTP acc 1.00; this copy -> coherent, acc 3.88, and it keeps the
-+                // staging win (IQ4_XS 16k: ppN 1000 vs 875 with staging off, decode 43.6 vs 48.0).
-+                // `GGML_STAGE_META_REDIRECT=1` restores the redirect for A/B only -- it is not a
-+                // correct configuration.  Latched: this is the per-chunk upload path (issue #273 audit).
-+                static const bool meta_redirect = getenv("GGML_STAGE_META_REDIRECT") != nullptr;
-+                if (!meta_redirect && chunk.backend->iface.stage_d2d != NULL) {
-+                    chunk.backend->iface.stage_d2d(chunk.backend, chunk.orig, chunk.slot,
-+                                                   ggml_nbytes(simple_tensor));
-+                } else {
-+                    simple_tensor->data = chunk.slot;
-+                }
-+            }
-+        }
-+        const ggml_backend_meta_stage_guard stage_guard(backend_ctx);
-+
-         {
-             // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
-             auto get_i_delayed_branch = [&](const int i) -> int {
-@@ -2313,7 +4439,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2313,7 +4414,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                          }
                          ggml_tensor * next = cgraph->nodes[id+1];
                          if (next->op == GGML_OP_MUL && next->src[0] == node &&
@@ -12032,7 +12022,7 @@ index 815488f88..24567a972 100644
                              node = next;
                              id++;
                              idr = id;
-@@ -2432,6 +4564,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2432,6 +4539,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              };
  
              int i_start = 0;
@@ -12043,7 +12033,7 @@ index 815488f88..24567a972 100644
              for (int i = 0; i < cgraph->n_nodes; i++) {
                  ggml_tensor * node = cgraph->nodes[i];
                  if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
-@@ -2441,12 +4577,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2441,12 +4552,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                      max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
                  }
@@ -12065,7 +12055,7 @@ index 815488f88..24567a972 100644
  
                  // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                  // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
-@@ -2465,14 +4608,63 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2465,14 +4583,63 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
  
                  i = i_delayed;
  
@@ -12129,7 +12119,7 @@ index 815488f88..24567a972 100644
          }
  
          backend_ctx->uid         = cgraph->uid;
-@@ -2494,7 +4686,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2494,7 +4661,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
              const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
              const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
@@ -12139,7 +12129,7 @@ index 815488f88..24567a972 100644
              const ggml_init_params params = {
                  /*.mem_size   =*/ n_backends * (mem_per_device_graphs_main + mem_per_device_graphs_aux + mem_per_device_nodes_aux),
                  /*.mem_buffer =*/ nullptr,
-@@ -2515,6 +4708,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2515,6 +4683,14 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              for (size_t k = 0; k < backend_ctx->nodes_aux.size(); k++) {
                  backend_ctx->nodes_aux[k] = ggml_new_tensor_1d(backend_ctx->ctx.get(), GGML_TYPE_F32, 1);
              }
@@ -12154,7 +12144,7 @@ index 815488f88..24567a972 100644
          }
  
          for (size_t j = 0; j < n_backends; j++) {
-@@ -2523,11 +4724,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2523,11 +4699,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  ggml_cgraph * cgraph_ij = bcj.cgraphs[i_graph].cgraph_main;
                  const size_t i_node_start = bcj.cgraphs[i_graph].offset;
                  const size_t i_node_stop = i_graph + 1 < n_subgraphs ? bcj.cgraphs[i_graph + 1].offset : cgraph->n_nodes;
@@ -12174,7 +12164,7 @@ index 815488f88..24567a972 100644
                      const size_t hash_pos_orig = ggml_hash_find(&cgraph->visited_hash_set, cgraph->nodes[i_node]);
                      const size_t hash_pos_ij = ggml_hash_insert(&cgraph_ij->visited_hash_set, node_ij);
                      cgraph_ij->use_counts[hash_pos_ij] = cgraph->use_counts[hash_pos_orig];
-@@ -2535,12 +4742,48 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2535,12 +4717,48 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
                  cgraph_ij->uid = ggml_graph_next_uid();
              }
          }
@@ -12223,7 +12213,7 @@ index 815488f88..24567a972 100644
          ggml_tensor * ret = backend_ctx->nodes_aux[ina++];
          memset(ret, 0, sizeof(ggml_tensor));
          ret->op   = GGML_OP_NONE;
-@@ -2685,6 +4928,246 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2685,6 +4903,325 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
      };
  
  
@@ -12467,10 +12457,89 @@ index 815488f88..24567a972 100644
 +        return GGML_STATUS_SUCCESS;
 +    };
 +
++    if (!backend_ctx->stage_pending.empty()) {
++        static bool logged_form = false;
++        static const bool meta_inplace = [] {
++            const char * e = getenv("GGML_STAGE_META_INPLACE");
++            return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++        }();
++        if (!logged_form) {
++            logged_form = true;
++            GGML_LOG_INFO("%s: transport: staged ring slots consumed %s\n", __func__,
++                          meta_inplace ? "IN PLACE (no drain copy: the expert cache serves the slot as an "
++                                         "identity view of the table, everything else is read through the "
++                                         "tensor)" : "by a device-to-device drain copy (GGML_STAGE_META_INPLACE=0)");
++        }
++    }
++    // op-offload H2D staging (issue #50 WIP): the inputs `stage_input` took over are in flight on
++    // each device's auxiliary copy stream.  Make that device's main stream wait for its copy and
++    // point its simple tensor at the slot so the child graphs consume the staged bytes; both
++    // happen before any child graph is launched, and the guard below undoes them once they all
++    // are.  The lookup is redone here rather than cached because a rebuild replaces the simple
++    // tensors.
++    //
++    // THIS MUST STAY OUTSIDE THE `needs_rebuild` BLOCK, immediately before the launches, which is where
++    // `TODO` #388 found it: the drain used to sit inside that block, so (a) a graph the scheduler REUSED (same
++    // uid, `copy_inputs` still staging) was never drained at all -- benign for a static host weight, but the slot's
++    // bytes are only guaranteed for the pass that staged them -- and (b) the guard's scope ended with the block,
++    // i.e. the tensor pointers were restored and the pass views dropped BEFORE the consuming graphs were
++    // launched -- which is why the in-place redirect never worked (the consumer read the never-filled split input
++    // every time) and why only the drain copy did.  A `stage_input`-staged graph therefore has to reach the
++    // launch loop with its views and pointers in place, and give the ring slot's free event back only once the
++    // launches are queued.
++    for (auto & entry : backend_ctx->stage_pending) {
++        for (auto & chunk : entry.chunks) {
++            ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(entry.tensor, chunk.device);
++            GGML_ASSERT(simple_tensor != nullptr);
++            ggml_backend_event_t done_ev = backend_ctx->stage_done_ev[chunk.device][entry.slot];
++            GGML_ASSERT(done_ev != nullptr);
++            ggml_backend_event_wait(chunk.backend, done_ev);
++            chunk.orig = simple_tensor->data;
++            const size_t nbytes = ggml_nbytes(simple_tensor);
++            // TODO #388: CONSUME THE SLOT IN PLACE.  The staged bytes are already where the consumer wants
++            // them -- copying them into the split input was only ever a way around the fact that a routed
++            // expert table's consumer does not read `simple_tensor->data` but resolves the table through the
++            // expert cache, which indexes the arena.  So ask the cache first: it registers this slot as an
++            // identity view of the table (`moe_cache_pass_view`, the slot holds this device's whole slice
++            // with expert `e` at `e * expert_bytes`) and the consuming op then reads the slot itself.
++            //   1  served from the slot: no copy at all
++            //   0  not a cache table (a dense host weight): point the tensor at the slot, the op reads it
++            //  -1  the cache owns the table but cannot express this slot: copy, exactly as before
++            // `GGML_STAGE_META_INPLACE=0` restores the pre-r501 drain copy for A/B and bisection;
++            // `GGML_STAGE_META_REDIRECT=1` skips the cache view and redirects blindly: the op then reads the slot
++            // through `data`, so a table the cache DOES answer for (an identity table, or a prefill remap
++            // published by `pf_in_place_locked`) is read from the arena instead.  It reads the same text on every
++            // shape measured here -- the cache declines these prefill-width ops -- which is exactly why the view
++            // has to be registered rather than assumed: correctness must not rest on that decline.
++            static const bool meta_inplace = [] {
++                const char * e = getenv("GGML_STAGE_META_INPLACE");
++                return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++            }();
++            static const bool meta_redirect = getenv("GGML_STAGE_META_REDIRECT") != nullptr;
++            int view = 0;
++            if (meta_inplace && !meta_redirect && chunk.backend->iface.moe_cache_pass_view != NULL) {
++                view = chunk.backend->iface.moe_cache_pass_view(chunk.backend, entry.master, simple_tensor,
++                                                                chunk.slot, nbytes);
++            }
++            // The DRAIN: copy the staged slot into the tensor's own buffer, on the compute stream.  It is
++            // what the kill switch restores and what a table the cache cannot express keeps getting.
++            if ((view < 0 || !meta_inplace) && chunk.backend->iface.stage_d2d != NULL) {
++                chunk.backend->iface.stage_d2d(chunk.backend, chunk.orig, chunk.slot, nbytes);
++                continue;
++            }
++            // IN PLACE: the consumer reads the slot itself -- through the cache's identity view for a routed
++            // expert table, through `data` for everything else (a dense host weight).  A backend with no
++            // `stage_d2d` hook had no other way to consume a staged slot before this change either.
++            chunk.view = (view > 0);
++            simple_tensor->data = chunk.slot;
++        }
++    }
++    const ggml_backend_meta_stage_guard stage_guard(backend_ctx);
++
      for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
          for (size_t j = 0; j < n_backends; j++) {
              auto & bcj = backend_ctx->backend_configs[j];
-@@ -2694,6 +5177,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2694,6 +5231,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              }
          }
  
@@ -12493,7 +12562,7 @@ index 815488f88..24567a972 100644
          if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
              bool backend_allreduce_success = false;
              if (backend_ctx->comm_ctx) {
-@@ -2715,9 +5214,467 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -2715,9 +5268,467 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
              }
          }
      }
@@ -12961,7 +13030,7 @@ index 815488f88..24567a972 100644
  static const ggml_backend_i ggml_backend_meta_i = {
      /* .get_name                = */ ggml_backend_meta_get_name,
      /* .free                    = */ ggml_backend_meta_free,
-@@ -2732,9 +5689,32 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -2732,9 +5743,32 @@ static const ggml_backend_i ggml_backend_meta_i = {
      /* .graph_plan_update       = */ nullptr,
      /* .graph_plan_compute      = */ nullptr,
      /* .graph_compute           = */ ggml_backend_meta_graph_compute,
@@ -43539,10 +43608,10 @@ index 000000000..16ad21895
 +int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 new file mode 100644
-index 000000000..bc09d1824
+index 000000000..fc9b2ef62
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,516 @@
 +// MoE expert-cache callbacks + op-offload staging hooks (block 06/09) and the FA/H2D staging
 +// accounting.  Split out of ggml-cuda.cu (an upstream hub).
 +
@@ -43952,6 +44021,14 @@ index 000000000..bc09d1824
 +    return ops->serves_in_place != nullptr && ops->serves_in_place(weight, n_tok, ctx->device);
 +}
 +
++// TODO #388: hand the expert cache an identity view of a STAGED table (see `moe_cache_pass_view`).  Host-side
++// bookkeeping only -- no device work, so this takes no device lock and issues nothing on a stream.
++int ggml_backend_cuda_moe_cache_pass_view(ggml_backend_t backend, const ggml_tensor * weight,
++        const ggml_tensor * weight_cpy, void * slot, size_t size) {
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    return moe_cache_pass_view(weight, weight_cpy, slot, size, ctx->device);
++}
++
 +// B2: device-side host-weight expert gather for an offloaded `MUL_MAT_ID` prefill (see the iface comment).
 +bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct ggml_tensor * weight,
 +        const struct ggml_tensor * weight_cpy, size_t slice_off, int split_axis,
@@ -44054,10 +44131,10 @@ index 000000000..bc09d1824
 \ No newline at end of file
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
 new file mode 100644
-index 000000000..9ab7a3815
+index 000000000..4d32925fb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,103 @@
 +// MoE expert-cache callbacks + op-offload staging hooks and the FA/H2D staging accounting.
 +// Split out of ggml-cuda.cu (an upstream hub); declared here, defined in
 +// ggml-cuda-moe-cache-hooks.cu.  The thin device-API wrappers (which touch the private
@@ -44099,6 +44176,10 @@ index 000000000..9ab7a3815
 +bool   ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t ids_nb0, size_t ids_nb1, size_t slice_off, int split_axis, const struct ggml_backend_moe_slice * slices, int n_slices);
 +bool   ggml_backend_cuda_moe_cache_take_over(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok);
 +bool   ggml_backend_cuda_moe_cache_in_place(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, int64_t n_tok);
++// TODO #388: in-place consume of a STAGED table (see `moe_cache_pass_view`): 1 = the cache serves `slot` for this
++// graph, 0 = not a cache table, -1 = the cache owns it but cannot serve that slot (copy required).
++int    ggml_backend_cuda_moe_cache_pass_view(ggml_backend_t backend, const ggml_tensor * weight,
++        const ggml_tensor * weight_cpy, void * slot, size_t size);
 +// wip/apu-expert-gtt P5 (prefill streaming): fill the split-input copy for a prefill-band routed op from the GTT
 +// arena + a coalesced storage read of only what is not resident.  True = the caller skips its used-expert copy.
 +bool   ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
@@ -53235,7 +53316,7 @@ index 000000000..697cb99ca
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6e21eab0e..1fba6a7a2 100644
+index 6e21eab0e..1e77eaebb 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,8 +1,10 @@
@@ -66828,7 +66909,7 @@ index 6e21eab0e..1fba6a7a2 100644
  static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .get_name                = */ ggml_backend_cuda_get_name,
      /* .free                    = */ ggml_backend_cuda_free,
-@@ -3900,12 +15113,61 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3900,12 +15113,62 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -66853,6 +66934,7 @@ index 6e21eab0e..1fba6a7a2 100644
 +    /* .moe_cache_prefill_stream = */ ggml_backend_cuda_moe_cache_prefill_stream,
 +    /* .stage_release           = */ ggml_backend_cuda_stage_release,
 +    /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
++    /* .moe_cache_pass_view     = */ ggml_backend_cuda_moe_cache_pass_view,
 +};
 +
 +// A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
@@ -66892,7 +66974,7 @@ index 6e21eab0e..1fba6a7a2 100644
  }
  
  bool ggml_backend_is_cuda(ggml_backend_t backend) {
-@@ -3926,6 +15188,14 @@ static std::string ggml_cuda_device_description(int device) {
+@@ -3926,6 +15189,14 @@ static std::string ggml_cuda_device_description(int device) {
          description += " (dev p" + std::to_string(info.devices[device].physical_device) +
                         "/v" + std::to_string(info.devices[device].virtual_index) + ")";
      }
@@ -66907,7 +66989,7 @@ index 6e21eab0e..1fba6a7a2 100644
      return description;
  }
  
-@@ -4166,11 +15436,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
+@@ -4166,11 +15437,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -66928,7 +67010,7 @@ index 6e21eab0e..1fba6a7a2 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -4245,6 +15522,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4245,6 +15523,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
@@ -66939,7 +67021,7 @@ index 6e21eab0e..1fba6a7a2 100644
                  if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                      return false;
                  }
-@@ -4315,6 +15596,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4315,6 +15597,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
          case GGML_OP_GET_ROWS:
              {
@@ -66949,7 +67031,7 @@ index 6e21eab0e..1fba6a7a2 100644
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
                      case GGML_TYPE_F32:
-@@ -4343,6 +15627,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4343,6 +15628,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_IQ4_XS:
                          return true;
                      case GGML_TYPE_IQ4_NL:
@@ -66959,7 +67041,7 @@ index 6e21eab0e..1fba6a7a2 100644
                      case GGML_TYPE_MXFP4:
                          // 32-value sub-blocks, the row size does not guarantee
                          // the QK_K super-blocks the get_rows kernel iterates on
-@@ -4442,6 +15729,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4442,6 +15730,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              }
          case GGML_OP_DUP:
                  return true;
@@ -66970,7 +67052,7 @@ index 6e21eab0e..1fba6a7a2 100644
          case GGML_OP_ARGMAX:
              return op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_COUNT_EQUAL:
-@@ -4677,9 +15968,49 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4677,9 +15969,49 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                  op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                  op->type == GGML_TYPE_F32;
@@ -67020,7 +67102,7 @@ index 6e21eab0e..1fba6a7a2 100644
          case GGML_OP_FILL:
          case GGML_OP_CUMSUM:
          case GGML_OP_TRI:
-@@ -4701,67 +16032,937 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4701,67 +16033,937 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
  
@@ -67995,7 +68077,7 @@ index 6e21eab0e..1fba6a7a2 100644
  }
  
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-@@ -4780,6 +16981,39 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4780,6 +16982,39 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -68035,7 +68117,7 @@ index 6e21eab0e..1fba6a7a2 100644
  };
  
  // backend reg
-@@ -4870,22 +17104,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4870,22 +17105,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -68191,7 +68273,7 @@ index 6e21eab0e..1fba6a7a2 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4921,11 +17288,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4921,11 +17289,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -68229,7 +68311,7 @@ index 6e21eab0e..1fba6a7a2 100644
                  dev_ctx->description = ggml_cuda_device_description(i);
  
                  char pci_bus_id[32] = {};
-@@ -4973,6 +17365,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4973,6 +17366,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -68254,7 +68336,7 @@ index 6e21eab0e..1fba6a7a2 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4983,4 +17393,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4983,4 +17394,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  
@@ -90188,10 +90270,10 @@ index 5605bf7a4..b09ccddca 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..6a5acee7e
+index 000000000..a7dca6e82
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,14853 @@
+@@ -0,0 +1,14963 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -90463,6 +90545,13 @@ index 000000000..6a5acee7e
 +    // prompt.  Scoping it by construction is what makes the repair's premise ("the copy this pass skipped")
 +    // exact.
 +    const void * taken_cpy  = nullptr;
++
++    // TODO #388: in-place consume of a STAGED table.  A transport can land this device's whole table slice in a
++    // ring slot (`stage_input` under `-sm tensor`) and hand the cache an identity view of it, so the consuming op
++    // reads the slot instead of the arena and the transport's drain copy disappears.  Set for ONE graph
++    // execution and cleared by the transport when that graph's launches are queued, never shared between graphs.
++    void *      pass_view   = nullptr;
++    size_t      pass_view_bytes = 0;
 +
 +    // wip/apu-expert-gtt P5 (prefill streaming): this table's own census.  `pf_pass` counts the prefill stream
 +    // calls it has served (one per ubatch), so a pass-indexed read histogram shows whether a repeated prompt
@@ -91328,6 +91417,16 @@ index 000000000..6a5acee7e
 +    return on;
 +}
 +int64_t                             g_get_ok          = 0;
++// TODO #388: the in-place staged consume's own census.  `set` = views registered by the transport, `served` =
++// table reads served off a staged slot (one per routed op that resolved one), `declined` = slots the cache owned
++// but refused to serve (a geometry it cannot express -- the transport then drained, as before).
++int64_t                             g_pass_view_set      = 0;
++int64_t                             g_pass_view_served   = 0;
++int64_t                             g_pass_view_declined = 0;
++// The staged views of the graph being executed: the tensor the transport repointed -> its table id.  Empty
++// outside a staged graph (the transport clears it once the graph's launches are queued), so a lookup cannot
++// serve a ring slot another pass has recycled.
++std::map<const void *, int>         g_pass_view_cpy;
 +int64_t                             g_total_one_expert_bytes = 0;  // sum of one expert per table (the zero-slot reserve)
 +// TODO #335/#336: how many times a take-over's promise was BROKEN (the table could no longer be served when
 +// the op that took it over reached its launch, because the slab evicted it in between) and how many of those
@@ -99008,6 +99107,10 @@ index 000000000..6a5acee7e
 +        if (nid < 0) { it = g_dr_key_to_id.erase(it); } else { it->second = nid; ++it; }
 +    }
 +    devremap_batch_clear_locked();   // the pending sibling ids are g_tables indices too
++    // TODO #388: the staged in-place views are keyed by a tensor pointer AND a g_tables index, and the model that
++    // owned both has just gone: drop them wholesale rather than re-indexing (a live view here would name a ring
++    // slot of a freed pass, and its id would index the table vector that just moved).
++    g_pass_view_cpy.clear();
 +    // The expert-head zeroing ledger is keyed by a DEVICE buffer that just went away with the model, and a
 +    // new allocation can land on the same VA: a stale entry would skip the head zero (the NaN over-read the
 +    // guard exists for).  Clearing it only costs one redundant memset.
@@ -103864,6 +103967,66 @@ index 000000000..6a5acee7e
 +    return n_tok <= MOE_EXPERT_CACHE_MAX_TOK || moe_cache_prefill_in_place();
 +}
 +
++// TODO #388: IN-PLACE consume of a staged table (see the header).  The transport lands this device's whole
++// table slice in a ring slot and asks whether the consuming op can read THAT instead of the arena.
++//
++// Why this is a cache-side feature and not a Meta-side pointer swap: the consumer of a host-offloaded expert
++// table does not read it through `simple_tensor->data` -- it asks `moe_cache_get_table` what to read, and that
++// answers with the arena (or a remap).  Pointing the tensor at the slot alone leaves whatever the cache would
++// have answered in place.  Registered here, the slot IS the answer: it holds every expert at its own index,
++// which is exactly the identity geometry the cache already serves at any width -- so no remap is published and
++// the raw routing ids index it directly.  The view is keyed on the TENSOR POINTER the transport repoints as
++// well, so the consumer's lookup cannot depend on resolving the table a second time.
++int moe_cache_pass_view(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
++                        void * slot, size_t size, int device) {
++    if (!g_enabled || weight_cpy == nullptr) {
++        return 0;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (slot == nullptr) {
++        // Clear.  The pointer key goes first, and on its own: the table resolution can miss at the end of a graph
++        // (the consumer has already been answered), and a view left behind would outlive its ring slot.
++        const auto it = g_pass_view_cpy.find((const void *) weight_cpy);
++        if (it != g_pass_view_cpy.end()) {
++            table_t & tv = g_tables[it->second];
++            tv.pass_view       = nullptr;
++            tv.pass_view_bytes = 0;
++            g_pass_view_cpy.erase(it);
++        }
++        return 0;
++    }
++    // Resolve the table the way the consumer would: `weight_cpy` is the device's simple tensor (the pointer the
++    // op carries) and `weight` is the host master, so the layer half of the semantic key comes from `weight`.
++    int id = -1;
++    if (weight != nullptr) {
++        const int layer = name_layer(weight);
++        id = alias_find_checked(weight_cpy, device, layer);
++        if (id < 0 && weight_cpy->buffer != nullptr) {
++            const auto sit = g_sem_to_id.find(std::make_tuple(layer, sem_role(weight_cpy), device));
++            if (sit != g_sem_to_id.end()) {
++                id = sit->second;
++            }
++        }
++    }
++    if (id < 0) {
++        return 0;   // not a cache table (a dense host weight): the op reads whatever `data` points at
++    }
++    table_t & t = g_tables[id];
++    // Geometry is the whole answer: the view can only be served as the identity mirror when the slot really is
++    // this device's ENTIRE table slice in its own layout.  A fused multi-range slot or a padded one cannot be
++    // expressed by the arena's `n_experts x expert_bytes` walk, so it declines here and the transport drains.
++    if (t.expert_bytes == 0 || t.n_experts <= 0 ||
++        size != (size_t) t.n_experts * t.expert_bytes) {
++        g_pass_view_declined++;
++        return -1;
++    }
++    t.pass_view       = slot;
++    t.pass_view_bytes = size;
++    g_pass_view_cpy[(const void *) weight_cpy] = id;
++    g_pass_view_set++;
++    return 1;
++}
++
 +bool moe_cache_get_table(const ggml_tensor * op, const ggml_tensor * weight_cpy, int device,
 +                         void ** arena, int64_t * n_slots,
 +                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok) {
@@ -103871,6 +104034,29 @@ index 000000000..6a5acee7e
 +        return false;
 +    }
 +    std::lock_guard<std::mutex> lock(g_mutex);
++    // TODO #388: a STAGED identity view (registered by the transport for THIS graph execution) is a
++    // byte-for-byte mirror of the table -- expert `e` at `e * expert_bytes` -- so it is served before every other
++    // branch: at any width, whatever the table's residency state is, and even for a table whose own fills have
++    // failed (the slot holds real bytes; `fill_failed` is about the arena).  Serving it publishes no remap, so
++    // the raw routing ids index it exactly as they index an identity arena.
++    if (!g_pass_view_cpy.empty()) {
++        const auto vit = g_pass_view_cpy.find((const void *) weight_cpy);
++        if (vit != g_pass_view_cpy.end() && vit->second >= 0 && (size_t) vit->second < g_tables.size()) {
++            table_t & tv = g_tables[vit->second];
++            if (tv.pass_view != nullptr && tv.pass_view_bytes == (size_t) tv.n_experts * tv.expert_bytes) {
++                g_get_ok++;
++                g_pass_view_served++;
++                tv.taken_cpy = nullptr;   // served in place: no promise outstanding
++                if (arena)        *arena        = tv.pass_view;
++                if (n_slots)      *n_slots      = tv.n_experts;
++                if (expert_bytes) *expert_bytes = tv.expert_bytes;
++                if (remap_dev)    *remap_dev    = nullptr;
++                if (n_used)       *n_used       = 0;
++                if (n_tok)        *n_tok        = 0;
++                return true;
++            }
++        }
++    }
 +    int id = alias_find_checked(weight_cpy, device, op != nullptr ? name_layer(op) : -1);
 +    // Fallback for `-sm tensor`: a meta graph rebuild can hand the op a different simple-tensor pointer
 +    // than the one the hook saw, so resolve by the semantic (layer, role, device) key.  The buffer
@@ -104588,6 +104774,12 @@ index 000000000..6a5acee7e
 +    GGML_LOG_INFO("%s: takeover=%lld decline_all=%lld get_ok=%lld cold=%s cold_reaches=%lld\n",
 +                  __func__, (long long) g_takeover, (long long) g_decline_all, (long long) g_get_ok,
 +                  g_cold_uva ? "uva" : "off", (long long) g_cold_reaches);
++    // TODO #388: the staged in-place consume's census.  `served` > 0 is what says the transport really read a
++    // ring slot instead of draining it; `declined` names the slots the cache could not express as an identity
++    // mirror (the transport copied those, as before), and `set` how many views the transport registered.
++    GGML_LOG_INFO("%s: staged in-place: set=%lld served=%lld declined=%lld\n",
++                  __func__, (long long) g_pass_view_set, (long long) g_pass_view_served,
++                  (long long) g_pass_view_declined);
 +    // TODO #335/#336: a nonzero `broken` means a take-over's promise was broken by an arena eviction landing
 +    // between the hook and the consumer; `repaired` is how many of those had their skipped copy re-filled
 +    // (they must match, or a repair was skipped -- which logs).
@@ -105047,10 +105239,10 @@ index 000000000..6a5acee7e
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
 new file mode 100644
-index 000000000..cc9c7deb8
+index 000000000..3b2f71f9c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.h
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,560 @@
 +#pragma once
 +
 +// wip/moe-expert-cache — Phase 1a foundation (2026-09-28).
@@ -105473,6 +105665,16 @@ index 000000000..cc9c7deb8
 +bool moe_cache_get_table(const struct ggml_tensor * op, const struct ggml_tensor * weight_cpy, int device,
 +                         void ** arena, int64_t * n_slots,
 +                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok);
++
++// TODO #388: IN-PLACE consume of a table a transport has STAGED into a ring slot.  `slot` holds this device's
++// WHOLE slice of the table in the table's own layout (expert `e` at `e * expert_bytes`), so a registered view
++// makes `moe_cache_get_table` serve the slot with the identity geometry (raw ids, no remap) and the transport
++// needs no drain copy.  `slot` == NULL clears the view for the table `weight_cpy` resolves to.  Returns
++// 1 = registered, 0 = `weight_cpy` is not a cache table (the op reads whatever the caller points it at),
++// -1 = a cache table whose `size` does not match this device's whole slice (the caller must copy).  Per DEVICE
++// (each device stages its own slot) and per graph execution (the transport clears it once the graph is queued).
++int moe_cache_pass_view(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
++                        void * slot, size_t size, int device);
 +
 +// TODO #335/#336: repair a take-over's broken promise.  `moe_cache_take_over` / `moe_cache_update_host` /
 +// `moe_cache_remap_dev` tell the scheduler it may skip filling `input_cpy`, and the slab can still evict the

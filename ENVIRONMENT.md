@@ -184,7 +184,7 @@ that a *speculator* had taken the arena (issue #440).
 | `GGML_SCHED_PIPELINE` | unset = **on** | tuning | The staging transport itself: a 1–3 buffer PIPELINE whose buffers live in the slab's transport region, filled ahead of the compute that consumes them (§31).  `0` = no pipeline at all.  The kill switch's semantics are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §31. |
 | `GGML_SCHED_PIPELINE_BUFS` | unset = the expert cache's residency rule (**0–3**; `GGML_SCHED_STAGE_SLOTS` is its alias) | tuning | The pipeline's **buffer count** — one number that the scheduler's depth, this backend's stage slots and the slab's transport region all read (through the `slab_stage_slots` device hook), so the region cannot be carved for fewer buffers than the pipeline uses.  **`0` is a real answer: GATHER** (no carve, no staging) for a shape whose arena cannot afford even one buffer.  Parsed in ONE place (the CUDA backend's transport authority); a user value is clamped to 1–3 and always wins. |
 | `GGML_SCHED_STAGE_EXPOSE_US` | `38` | tuning | The selector's crossover on the **slot form** (one device, or `-sm layer`), in µs per token: the host bytes a staged ubatch would have to pull over the link, divided by the device's calibrated H2D bandwidth.  Above it the copy engine's overlap wins and the pipeline stages; below it the used-only gather wins.  It decides outright for the graphs before the first gather measurement and is the tie-breaker in the band where the measured byte ratio cannot discriminate (`GGML_SCHED_STAGE_FILL_RATIO`, §31); a different link moves it. |
-| `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` | `66` | tuning | The same crossover for the **`stage_input` form** (a `-sm tensor` split's Meta backend), which has no fill-ahead and pays one extra device-to-device copy, so its fill hides less well: measured 62/67/70 µs/token across three shapes against the slot form's 38 (`benchmarks/2026-12-12-stage-select-per-form.md`).  Read wherever the slot form's value is, and only on a backend whose staged transport is `stage_input`. |
+| `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` | `66` | tuning | The same crossover for the **`stage_input` form** (a `-sm tensor` split's Meta backend): measured 62/67/70 µs/token across three shapes against the slot form's 38 (`benchmarks/2026-12-12-stage-select-per-form.md`), and 62-63 µs after r501 removed the drain copy that form used to pay (`benchmarks/2026-12-12-meta-inplace-consume.md`) -- the copy was not what set the crossover, so the constant stands.  Read wherever the slot form's value is, and only on a backend whose staged transport is `stage_input`. |
 | `GGML_SCHED_STAGE_MIN_TOKENS` | calibrated from the H2D link (`1536` at 14.5 GB/s, floor `64`) | tuning | Width gate floor; below it the copy loop's gather branch serves the input instead (`0` = stage for every batch above the graph-capture-safe width). |
 | `GGML_SCHED_STAGE_MAX_MB` | unset | tuning | Hard per-slot budget cap; `GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT` (§1.3) also applies to a growth. |
 | `GGML_SCHED_DEVGATHER` | **unset = pool-backed tables only** | tuning / A/B | Unset: a `--host-experts pool` table's routed `MUL_MAT_ID` is served by the device gather in the **prefill band**, everything else keeps whole-table staging.  `0` = kill switch.  `1`/`force` = the historical A/B arm for either host-expert mode (it costs a `pinned` master a large share of its prefill).  The decode band keeps the arena slot-remap read on purpose.  Prefill logits are bit-identical to staging. |
@@ -959,8 +959,9 @@ Three consequences a consumer can see:
   `GGML_SCHED_PIPELINE_BUFS`.
 * **Two staging forms, one selector.**  A backend with slots (`stage_buffer`/`stage_upload`/`stage_wait`) runs the
   pipeline and consumes in place; the **Meta** backend of a `-sm tensor` split has only `stage_input`, so each
-  device's slot is filled on that device's copy stream and *copied* into the split input (the in-place redirect is
-  not correct for an offloaded expert table).  Both are eligible transports; which one serves a given ubatch is
+  device's slot is filled on that device's copy stream and consumed in place too -- through the expert cache's
+  identity view of the table for a routed expert table, and through the tensor for a dense host weight (r501; the
+  drain copy that form used to pay is gone).  Both are eligible transports; which one serves a given ubatch is
   the exposure test -- `GGML_SCHED_STAGE_EXPOSE_US` for the slot form, `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` for
   `stage_input` (r497) -- so no policy may hard-code "the gather owns that tier".
 * **The stage-vs-gather choice is MEASURED, not modelled (r375, issue #368).**  The exposure test above is a model:
@@ -1019,16 +1020,18 @@ BELOW it`).
 | `GGML_SCHED_STAGE_FILL_MIB` | `2` | tuning | The fill probe's copy size in MiB — the granularity one fill DMA moves on this model class (~1.6-1.9 MiB measured from `host DMAs` vs MiB in the prefill census).  Clamped to the model's largest host table. |
 | `GGML_SCHED_STAGE_FILL_RATIO` | `2.0` | tuning | The measured selector's threshold: stage only if the whole-table fill moves no more than this multiple of the host bytes the device gather **measured** it would read.  The physical bound is 2.0 (staging's overlap can save at most the gather's own read, and the delivery's measured overlap efficiency is 50 %); lower is more gather-favouring, higher more stage-favouring. |
 | `GGML_SCHED_STAGE_EXPOSE_US` | `38` | tuning | The crossover in µs/token for the **slot** staging form (host bytes the staged ubatch would pull ÷ the device's calibrated H2D bandwidth).  It answers the graphs before the first gather measurement and it is the tie-breaker inside the measured rule's degenerate band (fill ÷ gather read between 1.0x and `GGML_SCHED_STAGE_FILL_RATIO`), where the byte comparison carries no signal. |
-| `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` | `66` | tuning | The crossover for the **`stage_input`** form (a `-sm tensor` split), measured at 62/67/70 µs/token on three shapes: that form has no fill-ahead and copies each device's slot into the split, so the same exposure hides less well.  Same two roles as the row above, on that form only. |
+| `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` | `66` | tuning | The crossover for the **`stage_input`** form (a `-sm tensor` split), measured at 62/67/70 µs/token on three shapes and 62-63 µs after r501 dropped that form's drain copy -- so the constant is the form's own, not the copy's.  Same two roles as the row above, on that form only. |
 | `GGML_CUDA_SLAB_TRANSPORT_HEADROOM_CHUNKS` | `2` | tuning | The cushion above the decode/verify band, in compute chunks; `0` = no cushion. |
 | `MOE_HOST_POOL_STAGE_BULK` | unset = **derived** per device (bulk ≥ ~50 GB/s, else the hybrid) | tuning | The prefill fill's engine: `0` = the pre-patch paths (two-tier kernel, then the per-expert bounce), `1` = one copy-engine DMA of the whole table, `2` = the HYBRID (merged host runs by DMA + one kernel launch for the arena-resident experts). |
 | `MOE_HOST_POOL_STAGE_BULK_GBPS` | `50` | tuning | The link threshold the `auto` fill form uses (a copy engine above it, the hybrid below). |
 | `MOE_HOST_POOL_STAGE_MERGE_FLOOR` | `auto` (`16` MiB when the device's link ≥ `_GBPS`, else `0`) | tuning | The smallest host DMA worth issuing: shorter runs are lengthened by over-fetching neighbouring experts from the pool mirror (`0` = off, `N` = an explicit MiB floor).  A table boundary is the one exception. |
 | `MOE_HOST_POOL_STAGE_MERGE_FLOOR_GBPS` | `50` | tuning | The link threshold the merge floor's `auto` uses. |
 
-On a `-sm tensor` split the pipeline itself does **not** run (its fill-ahead and in-place consume need a per-split
-drain); the Meta `stage_input` transport is what the selector reaches, and it carries the depth/region/selector
-win.  The follow-up work (the drain overlap, then in-place) is `wip/tensor-split-stage-overlap/`.
+On a `-sm tensor` split the pipeline itself does **not** run (it needs backend slots, which the Meta backend has
+none of); the Meta `stage_input` transport is what the selector reaches, and since r501 it carries the depth, the
+region, the selector **and** the in-place consume, so it no longer pays a drain copy per staged chunk
+(`GGML_STAGE_META_INPLACE=0` in `DIAGNOSTIC.md` §2 restores that copy).  A deeper fill-ahead is worth nothing on
+this form: measured 0.0 % for a fourth buffer (`benchmarks/2026-12-12-stage-select-per-form.md` §7).
 
 The numbers of record are in `benchmarks/` and the `WORKLOG.md` entries for r369; the design record is
 `archive/work/flash-next-prefill/`.

@@ -16,6 +16,75 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.017 (r501) -- `TODO` #388 retired: the tensor split consumes its staged slots IN PLACE, and the Meta drain's guard now outlives the launches it protects
+
+**Release r501** (`v19-8e821c729-r501`, tip `71be0fa5c`, tree `eb4c8f3b2`): one block amendment (`0012`), no re-base,
+no file moved out of a block, both optional artifacts re-cut onto the new tree.
+
+**The row.**  `TODO` #388 said the `-sm tensor` split gets the staging transport's depth, region and selector but not
+its **fill-ahead** and **in-place consume**.  Re-assessed on the r500 tree: the fill-ahead half is closed on
+measurement (a fourth staging buffer is worth 0.0 % on this form -- r497's depth-4 experiment), and the in-place half
+turned out to be blocked by a **lifecycle defect**, not by the expert cache.
+
+**What was actually wrong (two defects, both pre-existing).**
+
+1. **The drain and its `stage_guard` were scoped inside `if (needs_rebuild)`** in
+   `ggml_backend_meta_graph_compute`, which closes ~380 lines *before* the subgraph launch loop.  So the guard
+   restored `simple_tensor->data` before the consuming graphs were launched: the consumer always read the
+   never-filled split input.  That is the `3333…`/`////` corruption the 2026-11-27 campaign recorded and attributed to
+   the cache (the receipt in `wip/tensor-split-stage-overlap/`), and it is also why an in-place *overlap* of the drain
+   could never work.  A graph the scheduler REUSED was never drained at all -- benign for a static host weight, but
+   the slot's bytes are only guaranteed for the pass that staged them.
+2. **In place needs a CACHE-side answer.**  A routed expert table's consumer does not read `simple_tensor->data`: it
+   asks `moe_cache_get_table`, which answers with the arena or a remap.  The transport now registers the ring slot as
+   an **identity view** of the table (`moe_cache_pass_view`, a new appended iface hook, keyed on the tensor pointer the
+   transport repoints as well as on the table); the cache serves it before every other branch -- any width, any
+   residency state, even a table whose own fills failed -- because the slot IS the table's identity geometry
+   (`stage_input` compacts each device's whole slice with expert `e` at `e * expert_bytes`).  A geometry it cannot
+   express (a fused multi-range or padded slot) declines and the transport drains as before.
+
+**Measured** (2 cards `-sm tensor`, Flash-Next IQ3_XXS, 89k prompt, `-ub 8192`, pinned mirror, rotating ABBA, n=2-3,
+per-arm spread 0.0-0.2 %, `pswpout` flat): in place against the drain **+1.53 %** at 39.9 % coverage (3063.6 vs
+3017.3) and **+2.90 %** at 60.0 % (3198.4 vs 3108.3).  The in-place/gather curve reads +7.9 / +2.1 / -1.6 / -5.1 % at
+39.9 / 60.0 / 69.9 / 80.0 % coverage and its linear crossover is **≈ 62.7 µs/token**, against the shipped 66 µs
+threshold -- so **the drain copy was not what set the form's crossover** and `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` stays
+66, with the default picking the winner at every measured point.  Census on the same shape: `staged in-place:
+set=3102 served=3102 declined=0` (every staged chunk served, none falling back to a copy).
+
+**Purity.**  One greedy text hash across in-place / drain / gather on two shapes (field shape `97a8c2a4929b`, gate
+shape `e2dde701fc04`); the canonical prefill-logit point 0.000000 / 100.000 %.  The `--ab
+"GGML_STAGE_META_INPLACE=0"` KLD point reads -0.000000 but its ppl shape never carves the region (`set=0`), so it is
+recorded as a general point and **not** as transport evidence.
+
+**Also corrected, in the records this row owns.**  `DIAGNOSTIC.md`'s `GGML_STAGE_META_REDIRECT` row said the blind
+redirect corrupts because the cache ignores the slot: the measured cause was the guard's scope (the redirect reads
+the same text once the guard lives long enough), so the row now says what the arm actually is.  `ENVIRONMENT.md` and
+`DIAGNOSTIC.md` §31 said the `stage_input` form "pays one extra device-to-device copy" -- it does not any more, and the
+`EXPOSE_US_SPLIT` rows now say the copies were not what set that constant.  `AGENTS.md`'s staging row and
+`MANIFESTS.md` gate 10 name section G.
+
+**Gates, all on tree `eb4c8f3b2`** (`scripts/gate-evidence.sh`): `gate-stage-keepup` **PASS** (sections A-G; G is new:
+`set=234 served=234 declined=0` on the small MoE, the kill switch restoring `set=0`, one text hash across the three
+arms; A-D and F ran at `NCMOE=40` to bound the pinned pool on this box -- same text hash `bfe4242c6a53` as the r500
+record, so the slot form is untouched), and **section G FAILS on the pre-r501 build** for the right reasons (no
+in-place census, no in-place line, and the kill switch has nothing to restore) while the text oracle passes on both.
+`gate-host-pool` **61/61** on the field host set (a first attempt on the small MoE failed 9 *arm-vacuous* guards -- the
+shape cannot reach the pool's pressure arms -- so the run that counts is the field one), `gate-moe-promise` **PASS**
+(stale=8352 non-vacuous, fault arm 240/240 repaired, same text), `gate-prefill-logits` **PASS** (0.000000 / 100 %),
+**gate 47** **PASS** (cumulative optional tree `c9b008a2`, `all` target, 16/16 shared libs resolve) and
+`gate-mixed-kv` **12/12** on the artifact's own FA quant set.  `check-shlib-symbols.sh` 16/16.
+`scripts/validate-set.sh` **green** (strict apply to tree `eb4c8f3b2`, rung reconciliation, closure 11 within the
+ratchet of 32, rung syntax at its 76 baseline, credit 0 debt).
+
+**Both optional artifacts were re-cut** onto the new default tree: `0101`'s diff is byte-identical (`git patch-id`
+compared, only its exported commit id and `index` lines moved), `0100`'s hunk CONTEXT in `ggml-backend-impl.h` moved
+because `0012` now appends a field exactly where it patches -- its own `+`/`-` lines are unchanged.  New sha256
+`904b2887…` / `6678f9b6…`, trees `285f8a71` / `084e0798`, cumulative `c9b008a2`.
+
+**The campaign** `wip/tensor-split-stage-overlap/` is done and moved to
+`archive/work/tensor-split-stage-overlap/` (its `README.md` keeps the two root causes, with the drain-scope one now
+written the way the measurement found it); `wip/CAMPAIGNS.md` records the closure and no stub is left behind.
+
 ## 261212.016 (r500) -- `TODO` #471 retired: the r381 fill-floor verdict is per DEVICE, and a decline wins over the pair
 
 The r381 fill floor asked a question about a LINK (`slab_transport_fill_keepup`, one 2 MiB pinned probe per card) and

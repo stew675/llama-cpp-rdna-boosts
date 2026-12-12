@@ -1,4 +1,21 @@
-# Tensor-split staging — the drain overlap and the in-place consume (FOLLOW-UP campaign)
+# Tensor-split staging -- the drain overlap and the in-place consume (CLOSED, r501)
+
+> **CLOSED at r501 (2026-12-12).**  `TODO` #388 is retired: the `-sm tensor` split now consumes its staged slots
+> **in place**, and the two root causes below are both resolved -- with the second one's explanation CORRECTED by the
+> measurement.  The work is in block `0012` (`WORKLOG.md` 261212.017, `INVARIANTS.md` r501,
+> `benchmarks/2026-12-12-meta-inplace-consume.md`, `scripts/gate-stage-keepup.sh` section G).  What follows is the
+> original campaign record, kept because it is the reason the step was gated.
+
+> **What the closure changed in this file.**  §2(b) said the drain overlap corrupted output because
+> `iface.event_record` records on the main stream.  That was true of the attempt, but the *first* obstacle was
+> upstream of it: the drain and its RAII guard were scoped INSIDE the meta backend's `if (needs_rebuild)` block, which
+> closes ~380 lines before the subgraph launches, so the guard restored the tensor pointers (and dropped any cache
+> view) BEFORE the consumer ran -- every in-place attempt therefore read the never-filled split input, and only the
+> drain copy could be correct.  §2(a)'s "the consumer resolves through the cache" is real and is why the fix is a
+> cache-side identity view (`moe_cache_pass_view`) rather than a pointer swap, but the corruption the campaign
+> measured was the scope, not the cache.  The prize is also smaller than the broken-overlap arm suggested: removing
+> the copy is worth **+1.5 % / +2.9 %** at 40 / 60 % coverage, the crossover does **not** move (≈62.7 µs), and the
+> fill-ahead half stays closed at 0.0 % (a fourth buffer).
 
 **Status: OPEN — follow-up work, NOT part of the delivery, nothing in `patches/`.**  Opened 2026-11-27, on the
 maintainer's instruction, after an attempted drain overlap was **reverted for corrupting output**.  It exists so the
