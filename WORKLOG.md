@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.006 (r495) -- the release actions: tag, delivery push, CI green, fork re-cut -- and the container images left to the worker's backlog
+
+`v19-8e821c729-r495` tagged on `bda45571` (the promotion commit) and pushed to the delivery repo with the tag.  CI is
+**success on all three runs**: `Validate delivery set` on `main` (2 m 21 s) and on the tag (1 m 31 s), and `Release
+patch set` on the tag (17 s), which publishes `patches.tar.gz` (3 162 049 bytes), `rdna-boosts-all.patch` (9 704 865),
+`release.json` and `SHA256SUMS`.
+
+`scripts/fork-refresh.sh --yes --push` re-cut the personal fork's `rdna-boosts` branch at `.base` from `patches/` and
+pushed it (`2d4f1a90c...b5a1e088d`, force-with-lease): the applied tree `4ad826410` **equals `release.json.tree`**, the
+applied tip is `b5a1e088d`, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`b5a1e088dcbecf9625bf1f7e3a10102a18ba316f` -- `.tip` exactly.
+
+**The container images are the worker's and are NOT awaited.**  `radiance` is backlogged working through earlier
+releases, so this release does not wait on it: the tag is picked up when the queue reaches it, and
+`scripts/build-containers.sh --verify-only` is owed at that point (a push's exit status is not proof, and the
+r463/r467 module incident is why the verification reads inside the image rather than trusting the tag list).  PR #484
+was answered and closed again in this session.
+
 ## 261212.005 (r495) -- PR #484's review fold-in, item 4: the `MOE_HOST_POOL_RAM_PCT=0` WARN could not fire (blocks `0008`/`0012`) -- and the seven `git am` blank-line-at-EOF warnings are gone
 
 **The report.**  `@zhq445078388` verified r493 on Windows (`tree 8a3d3ea70`, 2x R9700, Adrenalin 26.11.2 / ROCm 10.0)
