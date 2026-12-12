@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.013 (r497) -- `TODO` #471 filed at the maintainer's instruction: the r381 fill-floor verdict is one bit for the whole PROCESS
+
+The finding recorded in `INVARIANTS.md` r497 item 4 and `benchmarks/2026-12-12-stage-select-per-form.md` §4 was
+filed as a forward-looking item on the maintainer's instruction (their call, 2026-12-12: this one is worth tracking,
+unlike the depth question).  Substance, which the row carries:
+
+* `slab_transport_fill_keepup()` (`ggml-cuda.cu`) keeps its verdict in ONE `static int g_transport_fill_verdict` and
+  returns early once it is set, so on a mixed-link pair the first device to ask answers for both and no other device is
+  probed -- while the region, the slots and the fill are all per device, and every other pair-wide answer in this
+  transport is already taken over the slowest child (`stage_h2d_gbps` and `slab_stage_slots` both return the min).
+* Reproduced on this box (r497 tree) with the floor raised between the two cards' fill rates
+  (`GGML_SCHED_STAGE_FILL_GBPS=15`, pair `0,1`): device 0 fill **18.7 GB/s** -> keep, device 1 **never probed**, the run
+  **carves** (`transport_req=0.40 GiB` on both, `transport buffers: 3 -> 2`); the SAME card alone at the same floor
+  reads fill **11.5 GB/s** -> "BELOW it" -> `transport_req=0.00 GiB` and gathers.  The answer follows enumeration order
+  (`-dev`/`HIP_VISIBLE_DEVICES`), not the hardware.  Latent at the shipping floor of 10 (this box's x4 fills at 11.5);
+  active whenever the slow member is under the floor, and its cost is the r381 class on that half.
+* `scripts/gate-stage-keepup.sh` cannot see it (arm B forces EVERY device to decline, so the latch never disagrees);
+  the arm the fix owes is two cards with different fills and a floor between them, `transport_req=0.00` on both plus a
+  fast-card-alone non-vacuity arm.
+
+Fix sketch (per-device verdict + a sticky process-wide `declined` that wins + a per-device keep memo; then the
+process-wide `ggml_cuda_slab_set_stage_region()` request has to become per device or the minimum) is in `TODO.md` §471.
+`#471` is the next handle after it.
+
 ## 261212.012 (r497) -- the depth-4 experiment: a fourth staging buffer is worth nothing on either tier (no delivery change)
 
 Post-tag measurement of the depth question the #387 investigation raised (`GGML_SCHED_PIPE_MAX_BUFS` is 4, the env is
