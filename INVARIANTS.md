@@ -5231,10 +5231,10 @@ the gate's own, repeated above).
 4. **A mixed pair's link is the SLOWEST child, and that is the right model.**  `ggml_backend_meta_stage_h2d_gbps()`
    returns the minimum over the children because every staged chunk must land before its split's consumer; measured on
    a x16 + x4 pair the selector reads 14.4 GB/s (the x4 card) and staging wins **+14.4 %** at 39.8 % coverage, so the
-   form threshold needs no per-device term.  **The r381 fill-rate FLOOR is not covered by that rule**: its verdict is
-   latched per PROCESS (`g_transport_fill_verdict`, first device to ask wins), and in the mixed run the fill check
-   printed for device 0 only, so a pair whose slow card is below the floor still carves.  That is the follow-up, not
-   this change.
+   form threshold needs no per-device term.  **The r381 fill-rate FLOOR was not covered by that rule** until r500: its
+   verdict was latched per PROCESS (`g_transport_fill_verdict`, first device to ask wins), so in the mixed run the fill
+   check printed for device 0 only and a pair whose slow card is below the floor still carved.  r500 makes the verdict
+   per device with a decline that wins process-wide (see the r500 entry below).
 5. **The exposure is "ceiling µs", so it embeds the box's fill:ceiling ratio.**  38/66 divide by the 512 MiB link
    calibration, while the fill's own rate at one DMA's granularity is lower (~0.64 of the ceiling here, measured
    18.4/28.6).  A latency-heavy box (a card behind a chipset: ceiling 12.5, fill 7.9) crosses at a proportionally
@@ -5313,3 +5313,43 @@ renderer already carries `common_chat_prompt_part::is_input` and nothing consume
 Record: `WORKLOG.md` 261212.015; `patches/README.md` block `0016` (261212.015 amendment) and block `0012` (the
 tokenizer); `DIAGNOSTIC.md` §26 / `ENVIRONMENT.md` §26; `MANIFESTS.md` gate 43; gate `gate-tool-text.sh` on tree
 `b195df052` (**56/56 PASS, 0 skipped**); `TODO` #382 retired.
+
+## r500 (2026-12-12, `TODO` #471 retired) — a per-LINK measurement that is spent on a process-wide decision must be taken over the SLOWEST child, and "the first device to ask" is an enumeration order, not a rule
+
+1. **One latch answered for every card, and the answer was whichever card enumerated first.**  `slab_transport_fill_keepup()`
+   kept its verdict in one `static int g_transport_fill_verdict` and returned early once set, so on a mixed-link pair
+   the first device to ask answered for both and the second was **never probed** — while the region, the slots and
+   the fill are per DEVICE, and every other pair-wide answer in this transport is already the minimum over the
+   children (`ggml_backend_meta_stage_h2d_gbps()` returns the min link, `ggml_backend_meta_device_slab_stage_slots()`
+   the min depth).  Measured on this box (r499 tree, x16 card `0` + M.2 x4 card `1`, floor raised between them with
+   `GGML_SCHED_STAGE_FILL_GBPS=15`): the PAIR printed **one** fill check (device 0, **19.8 GB/s**, "at or above it")
+   and carved `transport_req=1.32 GiB` on **both** devices, while card 1 **alone** at the same floor read
+   **11.4 GB/s** -> `BELOW it` -> `transport_req=0.00 GiB`.  The same card, the same floor, two different answers:
+   the defect was the latch, not the measurement.  Rule: a measurement of a LINK may only be memoised per link, and
+   an answer that is spent process-wide must be the slowest child's (a split's consumer waits for all of them).
+2. **The fix is a per-device memo plus a decline that WINS process-wide, and it needs no per-device region request.**
+   `g_transport_fill_memo` holds `verdict[device]` (`-1` unknown) and a sticky `declined`; a KEEP latches only for the
+   card that measured it, a DECLINE latches for the process.  The carve answer is still asked once (`g_transport_zero_carve`,
+   because it takes the expert cache's mutex), so the latch gained one ESCALATION branch: a later device's decline flips
+   the latched carve to 1.  Every preflight runs at model load before any slab exists, so the escalation lands before a
+   carve is taken and the region request stays the one process-wide value it always was — the minimum across the
+   devices that kept, which a decline pins to zero.  So `ggml_cuda_slab_set_stage_region()` did **not** need a device
+   argument: with a decline winning there is no mixed carve/no-carve outcome left to express.  Measured after the fix:
+   the pair reads `BELOW it` (device 1 probed at 11.4 GB/s), `transport_req=0.00 GiB` on **both**, in **both**
+   enumeration orders (`HIP_VISIBLE_DEVICES=0,1` and `1,0`), and on the original `-sm tensor` shape (20.0 / 12.0 ->
+   0.00 / 0.00); the fast card ALONE at that floor still carves 1.32 GiB, and the pair at the shipping floor of 10
+   (25.0 / 13.8) still carves on both — the default's own arms are untouched by construction.
+3. **A gate whose only decline arm forces EVERY device to decline cannot see this class.**  `gate-stage-keepup.sh`
+   arm B raises the floor to 999, so every device agrees and the latch never has to disagree with itself; the
+   missing arm was two cards with different fills and a floor between them.  Section F now measures each card alone,
+   derives the floor from the two numbers (so it is reachable on any pair instead of hard-coding this box's
+   ~19/~11.4), and asserts the pair reads `transport_req=0.00` on every device with `BELOW it` printed — plus three
+   non-vacuity checks: the same pair at `GGML_SCHED_STAGE_FILL_GBPS=1` carves on both, the fast card alone carves at
+   the derived floor, and the slow card alone declines.  On a homogeneous pair (fills within `MIX_MIN_DIFF` percent)
+   the section SKIPS with the number; it never passes vacuously.  The pre-fix build FAILS exactly the two
+   defect assertions and passes all three controls, which is what makes the arm evidence rather than decoration.
+
+Record: `WORKLOG.md` 261212.016; `patches/README.md` block `0012` (261212.016 amendment); `MANIFESTS.md` gate 10;
+`scripts/gate-stage-keepup.sh` section F; gates `gate-stage-keepup.sh` (A-F on the fast card, A-D on the slow card),
+`gate-host-pool.sh`, `gate-prefill-logits.sh`, gate 47 + `gate-mixed-kv.sh` on the re-cut optional tree;
+`TODO` #471 retired.

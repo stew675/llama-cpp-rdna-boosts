@@ -89,10 +89,10 @@ Qwen4 Q8_0, 39.8 % coverage: the selector reads `link 14.4 GB/s` (the x4 card) w
 staging wins at **3817 vs 3337 t/s (+14.4 %)** -- a larger relative win than the homogeneous 0,2 pair (+3.6 %), as
 a gated split should.  The per-FORM threshold therefore needs no per-device term.
 
-**Known gap (not changed here):** the r381 fill-rate FLOOR (`GGML_SCHED_STAGE_FILL_GBPS`) is latched per PROCESS, not
-per device -- `g_transport_fill_verdict` is set by the first device that asks.  In the mixed run above the fill
-check printed for device 0 only; device 1 was never probed, so a pair whose slow card is below the floor would still
-carve.  `TODO` #387's follow-up (a decline-wins latch plus a per-device memo).
+**The r381 fill-rate FLOOR (`GGML_SCHED_STAGE_FILL_GBPS`) was latched per PROCESS until r500** -- `g_transport_fill_verdict`
+was set by the first device that asked, so the mixed run above printed its fill check for device 0 only and device 1
+was never probed.  `TODO` #471 fixed it (a per-device memo plus a decline that wins process-wide); §8 records the
+before/after and the gate arm that pins it.
 
 ## 5. What this cannot fix, and what moves the constants
 
@@ -152,3 +152,23 @@ not what limits the crossover: what would move it is giving the `stage_input` fo
 drain plus a `stage_prefilled` flag, `TODO` #388), or a layer-granular fill (one buffer per layer, which needs the
 layer-sized unit REVIEW #24 removed).  Either would raise the crossovers measured in §1-§3 and owes its own
 re-measurement; raising the cap alone does not.
+
+## 8. The fill-floor latch is per DEVICE (r500, `TODO` #471)
+
+Not a timing record: the floor is a GATE, so the question is whether the verdict follows the hardware.  Floor raised
+between this box's two cards (`GGML_SCHED_STAGE_FILL_GBPS=15`), Flash-Next GSQ-IQ3_XXS, `--n-cpu-moe 47
+--host-experts pool`, `GGML_CUDA_SLAB_STATS=1`, `-lv 4` (a short prompt: the layout is what is read, not a rate):
+
+| arm | device 0 (x16) | device 1 (x4) | `SLAB_INIT transport_req` | verdict |
+|---|---|---|---|---|
+| pair `0,1`, pre-fix (r499 tree) | fill **19.8 GB/s** "at or above it" | **not probed** | `1.32 GiB` / `1.32 GiB` | carves |
+| card 1 alone, same floor | -- | fill **11.4 GB/s** "BELOW it" | `0.00 GiB` | declines |
+| pair `0,1`, r500 | **19.8** keep | **11.4** "BELOW it" | `0.00 GiB` / `0.00 GiB` | declines |
+| pair `1,0`, r500 (reversed order) | 11.3 "BELOW it" | not probed (decline already latched) | `0.00` / `0.00` | declines |
+| card 0 alone, r500, same floor | fill **18.1 GB/s** "at or above it" | -- | `1.32 GiB` | carves (non-vacuity) |
+| pair `0,1`, r500, shipping floor 10 | 25.0 keep | 13.8 keep | `1.32` / `1.32` | carves (the delivery's own arms unchanged) |
+| pair `0,1`, `-sm tensor`, floor 15, r500 | 20.0 keep | 12.0 "BELOW it" | `0.00` / `0.00` | declines (the §4 shape) |
+
+`gate-stage-keepup.sh` section F derives the floor from the two cards' own measurements, so the arm travels: it read
+`floor = 14 GB/s (between 11.4 and 17.9)` on a later run and PASSed the pair plus all three controls.  The pre-fix
+build FAILS exactly the two defect assertions and passes the three controls.

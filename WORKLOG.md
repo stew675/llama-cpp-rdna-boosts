@@ -16,6 +16,72 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.016 (r500) -- `TODO` #471 retired: the r381 fill-floor verdict is per DEVICE, and a decline wins over the pair
+
+The r381 fill floor asked a question about a LINK (`slab_transport_fill_keepup`, one 2 MiB pinned probe per card) and
+spent the answer on a **process-wide** decision, from **one** latch (`static int g_transport_fill_verdict`, first
+device to ask wins, the rest never probed).  On a mixed-link pair that is an enumeration order, not a rule: measured on
+the r499 tree with the floor raised between this box's two cards (`GGML_SCHED_STAGE_FILL_GBPS=15`, pair `0,1`), the
+pair printed **one** fill check (device 0, **19.8 GB/s** -> "at or above it") and carved `transport_req=1.32 GiB` on
+**both** devices, while card 1 **alone** at the same floor read **11.4 GB/s** -> `BELOW it` -> `0.00 GiB`.  The cost of
+the latent half is the r381 class: an un-hideable fill becomes the critical path of every split and the region's VRAM is
+paid twice (eviction, then refill after the drop).  It is latent here only because the shipping floor (10) sits under
+this box's x4 card (11.4-13.8 measured); it is active on the r381 reporter's box, whose fill is 7.9.
+
+**The fix (block `0012`, `TODO` #471).**  `g_transport_fill_memo` holds `verdict[device]` (`-1` unknown) plus a sticky
+process-wide `declined`; a KEEP latches only for the card that measured it, a DECLINE latches for the whole process.
+The carve answer stays asked once (`g_transport_zero_carve` -- it takes the expert cache's mutex), so the latch gained
+one **escalation** branch: a later device's decline flips it, and the device's own region request then reads 0 so the
+following `ggml_cuda_slab_set_stage_region(0)` withdraws the request for every slab.  Every preflight runs at model load
+before any slab exists, so the escalation lands before a carve is taken.  **One part of the row's sketch turned out to
+be unnecessary**: because a decline wins there is no mixed carve/no-carve outcome left to express, so the region
+request did **not** need a device argument -- its single process-wide value is already the minimum across the devices
+that kept.
+
+**Measured after the fix** (same arms): the pair reads `BELOW it` (device 1 probed at 11.4 GB/s) with
+`transport_req=0.00 GiB` on **both**, in **both** enumeration orders (`0,1` and `1,0`), and on the original
+`-sm tensor` shape (20.0 / 12.0 -> `0.00` / `0.00`).  The fast card ALONE at that floor still carves `1.32 GiB`; the
+pair at the shipping floor of 10 (25.0 / 13.8) still carves on both, so the delivery's own arms are untouched by
+construction (a GATE, not a re-tuning).
+
+**The instrument the row asked for, and the negative control.**  `scripts/gate-stage-keepup.sh` could not see this
+class: its arm B forces EVERY device to decline (`GGML_SCHED_STAGE_FILL_GBPS=999`), so the latch never disagrees with
+itself.  New **section F**: each card is measured ALONE first, the floor is DERIVED between the two fills (so the arm
+travels to any mixed pair instead of hard-coding this box's ~19/~11.4), and then the pair must read
+`transport_req=0.00` on EVERY device with `BELOW it` printed -- against three non-vacuity controls (the same pair at
+`GGML_SCHED_STAGE_FILL_GBPS=1` carves on both, the fast card alone carves at the derived floor, the slow card alone
+declines).  A homogeneous pair (fills within `MIX_MIN_DIFF` percent) SKIPS with the number and does not pass.  On the
+**pre-fix** build F FAILS exactly the two defect assertions (`the pair still carved somewhere: dev=0:1.32 dev=1:1.32`,
+`no device reported BELOW it`) and passes all three controls -- which is what makes the arm evidence.  A `SECTIONS=`
+selector was added so one section can be re-run (the negative control is `SECTIONS=F`).
+
+**Gates run (tree `bd83e431a`, all recorded in `scripts/gate-evidence.sh`).**  `gate-stage-keepup.sh` **22/22 PASS**
+on the fast card (A-F) and **22/22 PASS** on the slow card (`DEV=1`, fill 11.7 GB/s, A-F); same-seed greedy text is
+one hash on every arm (`bfe4242c6a53`, and `4c86f56df048` for section E's layer pair), **including across the pre-fix
+and post-fix builds** (the pre-fix `SECTIONS=A` arm reads the same `bfe4242c6a53`), which is gate 10's "default
+configuration's greedy text unchanged".  `gate-host-pool.sh` **61/61 PASS** (every arm one text `83d058e8af9c`, the
+`pinlate` KLD point -0.000000 / 100 %).  `gate-prefill-logits.sh` **PASS**: mean KLD **0.000000**, same-top-p
+**100.000 %** (canonical point, 27B Q8_0, 3 devices `-sm layer`).  `validate-set.sh` **green** (checksums, fresh-tarball
+strict apply to the tree, both optional artifacts alone and cumulatively, rung reconciliation **0 unexplained**,
+`check-credit.sh` 0 debt, block closure within the ratchet, rung syntax scan at its 76 baseline, system headers, tree
+hygiene).  Both optional artifacts were **re-cut onto the new tree** (their own diffs unchanged), so **gate 47**
+(`gate-optional-build.sh`) is owed and **PASS** -- cumulative tree `690c36f4`, the `all` target, one build -- and
+`0101`'s own gate `gate-mixed-kv.sh` **12/12 PASS** on that build (FA `7750/7750` default, `7734/7734` on both kill
+switches, three width-purity rows, three texts, both refusals, journal clean).  `check-shlib-symbols.sh` 16/16,
+`check-gen-docs.sh` and the two Windows checks green; the whole-set `all` build is the tree built and gated.
+
+**Records.**  `INVARIANTS.md` r500 (and r497 item 4 corrected in place: the follow-up is done);
+`patches/README.md` block `0012` (261212.016 amendment); `benchmarks/2026-12-12-stage-select-per-form.md` §8 (the
+before/after table); `MANIFESTS.md` gate 10 (the pair arm and the per-device pass criterion); `ENVIRONMENT.md` §31 /
+`DIAGNOSTIC.md` §31 (the floor's pair semantics, no new variable); `TODO.md` #471 retired (the row and its detail
+section removed, the handle kept in the numbering note so dated records still resolve); `AGENTS.md` / `scripts/README.md`
+gate rows (section F).  **Found and fixed on the way:** `patches/README.md`'s block index carried a `+/−/files`
+column that had drifted from the patches themselves for several releases (e.g. block `0016` read `+15336 / −4549`
+against the shipped `+16717 / −4798`); all twenty rows are now re-derived from `git format-patch`'s own diffstat, so
+the index is checkable against `patches/` rather than against memory.  Release:
+`v19-8e821c729-r500`, tree `bd83e431aa35c5b175fe3701c53d7555a986abf9`, tip `c90e407c2`, optional trees `69a65d09b` /
+`7b971110e`, optional-all `690c36f4`.
+
 ## 261212.015 (r499) -- `TODO` #382 retired: the tool-text protection tokenizes the prompt's INPUT PARTS, and the vision server was not reading the prompt the census described
 
 `TODO` #382 was the design debt behind block `0016`'s r357 tool-text protection: the chat renderer already marks every

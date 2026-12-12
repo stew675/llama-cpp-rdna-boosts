@@ -1,4 +1,4 @@
-From 423fd9039bd5690302349d62a23931d7f600331e Mon Sep 17 00:00:00 2001
+From 6fae5b696d470f0e6f27368860937a3482b72b15 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -242,7 +242,7 @@ r497 (TODO #387): the transport selector's crossover is a property of the stagin
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  472 ++-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  143 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  164 +
- ggml/src/ggml-cuda/ggml-cuda.cu               |  913 +++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  967 +++++-
  ggml/src/ggml-cuda/graph.cuh                  |   17 +-
  ggml/src/ggml-cuda/gtt-expert-store.cu        |   86 +
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |    2 +
@@ -348,7 +348,7 @@ r497 (TODO #387): the transport selector's crossover is a property of the stagin
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 155 files changed, 19644 insertions(+), 1599 deletions(-)
+ 155 files changed, 19690 insertions(+), 1607 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -9501,7 +9501,7 @@ index ceeddaf9e..ac772fe4c 100644
          }
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c357ff6c8..88d518c24 100644
+index c357ff6c8..1a786fee0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -287,18 +287,26 @@ static bool ggml_cuda_min_free_refuses(size_t size, int device) {
@@ -11293,7 +11293,7 @@ index c357ff6c8..88d518c24 100644
 +            memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
 +        }
 +        return;
-+
+ 
 +    // TODO #124: a WINDOWED KV region write must go through the BUFFER's `set_tensor`, which grows/maps the
 +    // right kind for the destination cells first (a restore can write any cell index); a raw H2D into the
 +    // region's VA would write into unmapped VA above the watermark (a GPU fault, not an error) or into the
@@ -11307,7 +11307,7 @@ index c357ff6c8..88d518c24 100644
 +        buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 +        return;
 +    }
- 
++
 +    // wip/kv-residency (TODO #118): a KV region buffer is a CUDA buffer too (`ggml_backend_buft_is_cuda`, the
 +    // same function-pointer identity the scheduler gates on), and its VA is a plain device pointer -- the
 +    // batched state save/restore copies work unchanged.  The windowed KV has to be accepted here or the
@@ -11676,7 +11676,35 @@ index c357ff6c8..88d518c24 100644
  void ggml_cuda_h2d_stage_cap_set(size_t bytes) {
      g_h2d_stage_cap_bytes = bytes;
  }
-@@ -9043,11 +9816,21 @@ static float slab_transport_fill_floor_gbps(void) {
+@@ -9029,7 +9802,26 @@ static int g_transport_zero_carve = -1;
+ //
+ // This is a GATE, not a re-tuning: a box whose fill is above the floor keeps every decision it had (the runtime
+ // rule below is untouched), so the delivery's own arms are behaviourally identical by construction.
+-static int g_transport_fill_verdict = -1;   // 1 = cannot keep up (zero carve), 0 = can, -1 = not asked
++//
++// `TODO` #471: the verdict is per DEVICE, with a sticky process-wide DECLINE that wins.  The floor asks a question
++// about a LINK, so it can only be answered per card -- but its answer is spent on a process-wide decision (the
++// region request is one value applied to every idle slab, and a split's consumer waits for all of its children),
++// so it must be taken over the pair the same way every other pair-wide answer in this transport already is
++// (`ggml_backend_meta_stage_h2d_gbps` returns the min link, `ggml_backend_meta_device_slab_stage_slots` the min
++// depth).  A KEEP therefore latches only for the device that measured it; a DECLINE latches for the process.  That
++// is what makes the answer follow the hardware instead of the enumeration order: before the fix one bit answered
++// for every device and the rest were never probed, so a mixed-link pair carved whenever its FAST card came first.
++// A mixed carve/no-carve outcome therefore cannot arise, and the region request stays one process-wide value
++// (the minimum across the devices that kept, which a decline pins to zero).
++struct transport_fill_memo_t {
++    int  verdict [GGML_CUDA_MAX_DEVICES];   // 1 = keeps up, 0 = below the floor, -1 = not asked on this device
++    bool declined = false;                  // sticky: any device's decline wins, process-wide
++    transport_fill_memo_t() { for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) { verdict[d] = -1; } }
++};
++static transport_fill_memo_t g_transport_fill_memo;
++// Whether the r381 check is part of this run's decision at all (the preflight found the staged transport in play).
++// Read by the latch's escalation path so a device that is not behind a staged transport is never probed.
++static bool g_transport_fill_in_play = false;
+ 
+ // The floor, in GB/s.  `GGML_SCHED_STAGE_FILL_GBPS` overrides; `GGML_SCHED_STAGE_FILL_KEEPUP=0` removes the test
+ // (restores the pre-r381 rule: carve whenever staging could be chosen).
+@@ -9043,28 +9835,49 @@ static float slab_transport_fill_floor_gbps(void) {
  }
  
  // The probe's copy size, in bytes: the staged fill's own granularity.
@@ -11696,17 +11724,76 @@ index c357ff6c8..88d518c24 100644
 +}
 +
  static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
-     if (g_transport_fill_verdict >= 0) {
-         return g_transport_fill_verdict != 0;
-@@ -9057,6 +9840,7 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
-         g_transport_fill_verdict = 1;
+-    if (g_transport_fill_verdict >= 0) {
+-        return g_transport_fill_verdict != 0;
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return true;   // no device to measure: keep the pre-existing behaviour
++    }
++    if (g_transport_fill_memo.declined) {
++        return false;   // TODO #471: a decline from ANY device is process-wide and wins
++    }
++    int & memo = g_transport_fill_memo.verdict[device];
++    if (memo >= 0) {
++        return memo != 0;
+     }
+     const char * off = getenv("GGML_SCHED_STAGE_FILL_KEEPUP");
+     if (off != nullptr && off[0] != '\0' && atoi(off) == 0) {
+-        g_transport_fill_verdict = 1;
++        memo = 1;
          return true;
      }
 +    const size_t piece = slab_transport_fill_piece(max_host_table);
      const float  fill  = ggml_cuda_device_h2d_fill_gbps(device, piece);
      if (fill <= 0.0f) {
-         g_transport_fill_verdict = 1;   // no verdict: keep the pre-existing behaviour
-@@ -9135,6 +9919,8 @@ static void ggml_cuda_transport_region_request(void) {
+-        g_transport_fill_verdict = 1;   // no verdict: keep the pre-existing behaviour
++        memo = 1;   // no verdict: keep the pre-existing behaviour
+         return true;
+     }
+     const float floor_gbps = slab_transport_fill_floor_gbps();
+     const float link       = ggml_cuda_device_h2d_gbps(device);   // 0.0 when the scheduler has not calibrated yet
+-    g_transport_fill_verdict = fill < floor_gbps ? 0 : 1;
++    memo = fill < floor_gbps ? 0 : 1;
++    if (memo == 0) {
++        g_transport_fill_memo.declined = true;
++    }
+     if (link > 0.0f) {
+         GGML_LOG_INFO("%s: device %d: the 512 MiB link ceiling is %.1f GB/s against the fill's %.1f GB/s at "
+                       "%.1f MiB per copy\n", __func__, device, (double) link, (double) fill,
+@@ -9079,7 +9892,7 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
+                                       "GGML_SCHED_STAGE_FILL_KEEPUP=0 disables this test)"
+                                     : "at or above it: the staged transport stays reachable and the runtime "
+                                       "selector decides as before");
+-    return g_transport_fill_verdict != 0;
++    return memo != 0;
+ }
+ 
+ // Latch the answer.  Only legal where the cache mutex is NOT held, so it runs from `slab_stage_region_bytes`
+@@ -9087,7 +9900,8 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
+ static bool slab_stage_region_zero_carve_latch(int device, size_t max_host_table) {
+     if (g_transport_zero_carve < 0) {
+         bool zero = false;
+-        if (moe_cache_host_pool_requested()) {
++        g_transport_fill_in_play = moe_cache_host_pool_requested();
++        if (g_transport_fill_in_play) {
+             const char * stage_env  = getenv("GGML_SCHED_STAGE");
+             const char * select_env = getenv("GGML_SCHED_STAGE_SELECT");
+             const char * dg         = getenv("GGML_SCHED_DEVGATHER");
+@@ -9105,6 +9919,14 @@ static bool slab_stage_region_zero_carve_latch(int device, size_t max_host_table
+             }
+         }
+         g_transport_zero_carve = zero ? 1 : 0;
++    } else if (g_transport_zero_carve == 0 && g_transport_fill_in_play &&
++               !slab_transport_fill_keepup(device, max_host_table)) {
++        // TODO #471: the carve answer is latched once (it is asked under the cache's mutex rules), but a LATER
++        // device's fill check can still DECLINE for the whole process -- a decline wins.  Every preflight runs at
++        // model load, before any slab exists, so this escalation lands before a carve is taken: the device's own
++        // `slab_stage_region_bytes` then reads 0 and the following `ggml_cuda_slab_set_stage_region(0)` withdraws
++        // the request for every slab.
++        g_transport_zero_carve = 1;
+     }
+     return g_transport_zero_carve == 1;
+ }
+@@ -9135,6 +9957,8 @@ static void ggml_cuda_transport_region_request(void) {
      }
      // A depth of 0 requests NO region: the selector's "is a region carved?" test then answers no and every
      // host weight gathers, which is the transport this shape wants.
@@ -11715,7 +11802,7 @@ index c357ff6c8..88d518c24 100644
      if (want > 0 && cap > 0 && want > cap) {
          want = cap;
      }
-@@ -9173,10 +9959,13 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
+@@ -9173,10 +9997,13 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
          return;
      }
      const int      cur    = ggml_backend_cuda_transport_bufs();
@@ -11729,7 +11816,7 @@ index c357ff6c8..88d518c24 100644
      if (unit == 0) {
          return;
      }
-@@ -9212,6 +10001,7 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
+@@ -9212,6 +10039,7 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
      // fixed: gather pp 939 / tg 18.5, fills 108k, evictions 95k; 2 buffers pp 1190 / tg 18.4, fills 107k,
      // evictions 93k; 3 buffers pp 1274 / tg 18.5, fills 104k, evictions 92k -- i.e. on this shape more staging
      // evicts LESS, because it stops the per-expert gather hammering the arena).
@@ -11737,7 +11824,7 @@ index c357ff6c8..88d518c24 100644
      int n = 3;
      if (res_after(3) < 40.0) {                       n = 2; }
      if (left_after(2) < (int64_t) min_arena) {       n = 1; }
-@@ -9227,6 +10017,7 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
+@@ -9227,6 +10055,7 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
          ggml_cuda_transport_region_request();
      }
      // Report the request BEFORE and AFTER the re-derive (not a prediction).
@@ -11745,7 +11832,7 @@ index c357ff6c8..88d518c24 100644
      GGML_LOG_INFO("%s: transport buffers: %d -> %d%s.  Settled arena %.1f MiB (%.1f %% of the %.1f MiB host set), "
                    "%.1f MiB per buffer: the arena left after 1/2/3 buffer(s) is %.1f/%.1f/%.1f MiB (%.1f/%.1f/%.1f %% "
                    "residency); one buffer must leave >= the %.0f MiB slab minimum (it leaves %.1f MiB, %s), two "
-@@ -9354,18 +10145,35 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
+@@ -9354,18 +10183,35 @@ static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_d
      moe_cache_set_host_fill_mode(direct);
  }
  
@@ -11781,7 +11868,7 @@ index c357ff6c8..88d518c24 100644
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(ggml_backend_dev_t dev) {
      const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
      if (dev_ctx == nullptr) {
-@@ -9388,6 +10196,9 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(
+@@ -9388,6 +10234,9 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(
  // placed in; the loader makes the placement decision itself (`plan_host_expert_placement`, so `-lme` and the
  // heat ranking are the DISCRETE path's own code, not a second policy).  `report` prints the once-per-load
  // census, with the bytes the loader read from the GGUF into the GTT store.
@@ -11791,7 +11878,7 @@ index c357ff6c8..88d518c24 100644
      if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted()) {
          return nullptr;
      }
-@@ -9404,7 +10215,10 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(
+@@ -9404,7 +10253,10 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(
          return nullptr;
      }
      return ggml_backend_cuda_gtt_store_buffer_type(dev_ctx->device);
@@ -11802,7 +11889,7 @@ index c357ff6c8..88d518c24 100644
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
      if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted() || moe_cache_gtt_arena()) {
          return moe_cache_gtt_arena();
-@@ -9419,6 +10233,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(
+@@ -9419,6 +10271,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(
          return false;
      }
      return moe_cache_preflight_store(dev_ctx->device, extent_bytes, pinned_layers, n_pinned_layers);
@@ -11810,7 +11897,7 @@ index c357ff6c8..88d518c24 100644
  
  static size_t ggml_backend_cuda_device_gtt_store_arena_min(ggml_backend_dev_t dev) {
      const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-@@ -9471,11 +10286,14 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
+@@ -9471,11 +10324,14 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
  // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
  // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
  // arithmetic.
@@ -11825,7 +11912,7 @@ index c357ff6c8..88d518c24 100644
  
  static size_t ggml_backend_cuda_device_slab_work_size(ggml_backend_dev_t dev) {
      // OPEN 2 (TODO #42): the movable-boundary slab WORK region's current size (the boundary), or 0 when this
-@@ -9499,11 +10317,15 @@ static bool ggml_backend_cuda_device_slab_enabled(ggml_backend_dev_t dev) {
+@@ -9499,11 +10355,15 @@ static bool ggml_backend_cuda_device_slab_enabled(ggml_backend_dev_t dev) {
      return ggml_cuda_slab_enabled();
  }
  
@@ -11841,7 +11928,7 @@ index c357ff6c8..88d518c24 100644
  static void ggml_backend_cuda_device_slab_set_stage_cap(ggml_backend_dev_t dev, size_t bytes) {
      // wip/slab-ring-region (issue #164): apply the context's auto-sized ring cap and recompute the region
      // the slab will carve.  Runs BEFORE the slab exists (context reserve), so the whole layout sees it.
-@@ -9559,6 +10381,7 @@ static void ggml_backend_cuda_device_slab_stage_set(ggml_backend_dev_t dev, bool
+@@ -9559,6 +10419,7 @@ static void ggml_backend_cuda_device_slab_stage_set(ggml_backend_dev_t dev, bool
  
  static void ggml_backend_cuda_device_slab_narrow_floor(ggml_backend_dev_t dev, size_t bytes) {
      // wip/slab-ring-region: pin the narrow (decode/verify) work size; the ring is placed just above it.
@@ -11849,7 +11936,7 @@ index c357ff6c8..88d518c24 100644
      ggml_cuda_slab_set_narrow_floor(ctx->device, bytes);
  }
  
-@@ -9571,6 +10394,7 @@ static void ggml_backend_cuda_device_slab_reserve_wide(ggml_backend_dev_t dev, s
+@@ -9571,6 +10432,7 @@ static void ggml_backend_cuda_device_slab_reserve_wide(ggml_backend_dev_t dev, s
  static void ggml_backend_cuda_device_slab_narrow2_floor(ggml_backend_dev_t dev, size_t bytes) {
      // wip/moe-verify-fusions (narrow-2): pin (idempotently) the MTP draft's compute region from its
      // measured narrow size.  No-op when the slab is not live on this device.
@@ -11857,7 +11944,7 @@ index c357ff6c8..88d518c24 100644
      ggml_cuda_slab_narrow2_floor(ctx->device, bytes);
  }
  
-@@ -9621,6 +10445,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -9621,6 +10483,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .slab_set_stage_cap         = */ ggml_backend_cuda_device_slab_set_stage_cap,
      /* .slab_set_stage_unit        = */ ggml_backend_cuda_device_slab_set_stage_unit,
      /* .slab_enabled              = */ ggml_backend_cuda_device_slab_enabled,
