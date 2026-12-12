@@ -16,6 +16,77 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.014 (r498) -- `TODO` #395 retired: the batched state copy has ONE destination (block `0012`), and the shapes the deleted single region served are region 0 of the packed set
+
+`TODO` #395 scheduled this deletion one release after r379 flipped the per-device default, so the kill switch could
+run a release first.  It has (r380-r497).  What is gone: **`LLAMA_STATE_STAGE_PER_DEVICE`** (and its `DIAGNOSTIC.md`
+§4 row), `llama_context::state_stage()` and `buf_state_stage`, and the single-region branches of
+`llama_io_write_host::flush_async` / `llama_io_read_host::flush_async` -- ~250 lines removed against ~120 added, all
+in block `0012`.
+
+**The deletion had to keep two shapes, and it does so with the same code rather than a second copy of it.**  A
+non-split output device (one GPU, and `-sm layer`, where `dev_output()` is not the Meta device) is now **one region on
+the output device's own pinned host type** -- logically r96's buffer -- and `state_stage_dev_begin` builds **one
+`n_rows == 1` slice per window** there: the copy is exactly the one whole-window 1-D read/write the deleted branch
+issued, the group and event plans are unchanged, and the census calls it the `one-row` class.  `llama_state_copy_staged`
+(the r157 device-state band) reads region 0, as it read the single region.  A flush that genuinely declines (plan
+missing / not adding up, a window the split cannot read, an allocation failure, no host buffer type -- a CPU-only
+context) falls to the **per-tensor** path (`ggml_backend_tensor_get_n`/`set_n`) that `LLAMA_STATE_ASYNC=0` and the
+`_MAX_MIB` cap always used, so no new code carries it.
+
+**The row's own open question is answered by a census, not an argument -- both `ggml_cuda_rows_to_host` arms keep
+callers.**  With the state destination packed, the state flush issues **480 `arm=tight` and 0 `arm=per-row`** on the
+2-device split arm (`tight 40 + one-row 360` per flush x 3 flushes), and **no `d2h:` line at all** on a non-split
+flush.  `per-row` is live from the **output/logits read**: `d2h: dev N 'result_output' arm=per-row` **130 times per
+gate arm** on 35B-A3B + DFlash2 (a 2-4 row verify batch at pitches 496640/993280).  `staged` is what the
+**synchronous** arms use (120 reads -- the per-tensor `get_tensor_n` -> 2-D getter route and the KV region helper).
+Neither arm may be deleted on the strength of a state-path census (the r379-wip lesson, re-used here).
+
+**Correctness, with real models on the established gates** (all on gfx1201 / ROCm 10.2):
+
+* `scripts/gate-state-pipe.sh` canonical 2-device `-sm tensor` (35B-A3B UD-Q4_K_M): **PASS**, 5/5 restored cycles
+  byte-identical on all five arms, save+load **0.38x** the synchronous arm (15.6 vs 40.7 ms; r497 shipped 0.36x).
+  `KV_WINDOW=4096`: **PASS**, **0.43x**.  `-sm layer` 2 devices: **PASS** (1.01-1.28x, identical bytes).  1 device:
+  **PASS** (`state stage: not a split, 1 region, 80 whole-window piece(s)`, 0.98x).  35B-A3B + DFlash2 speculator:
+  **PASS**, 0.28x.
+* **Long context, multi-request** (27B Q8_0 dense, 3 devices `-sm tensor`, `-c 61440`, q8_0 KV, `--cache-ram`, the
+  shipped 58 691-token `prompts/long-context-70k.txt`): five requests -- cold prefill, a cache-prefix extension (a
+  state restore), a displacing prompt, then the first two re-sent (two more restores).  The r497 build and the r498
+  build read the **same five hashes** (`aff06ada6a66`, `4cae59542b3e`, `a0dfa9a72f0a`, then `aff06ada6a66` and
+  `4cae59542b3e`), the same `prompt_n`/`cache_n` (58691/0, 17/58687, 533/0, 4/58687, 17/58687) -- and the 960-char
+  answer was READ: it names all twelve wikitext articles (Boulter, Du Fu, "Kiss You"/One Direction, the Ise-class,
+  Rifenburg, the 1933 Treasure Coast hurricane, Naktong Bulge, Hed PE, ironclads, Little Gidding, Portage to San
+  Cristobal, Temnospondyli) and truncates only where the token budget ends.  With the batched path forced
+  (`LLAMA_STATE_ASYNC_MAX_MIB=16384`) the same arm save+restores a **2 100.9 MiB** state (128 pieces, 8 groups, 3
+  regions, 196.85 ms at 12.4 GiB/s; restore 155.76 ms) and reads the **same five hashes** -- i.e. the packed
+  destination, the per-tensor path and the r497 build are one answer at the largest state a release ships.
+* **The same arm at 5 246 tokens on the non-split shape** (35B-A3B UD-Q4_K_M, 2 devices `-sm layer`, `-c 16384`,
+  `--cache-ram`; 3 requests, 2 restores): byte-identical to r497 (`5b9329153b51`, `4a7677317ea2`, `5b9329153b51`).
+  The `-nkvo` + `-sm tensor` pair is REFUSED AT LOAD identically by both builds (`ggml-backend-meta.cpp:1718` split
+  axis assert), so the declaration that shape would exercise is not reachable either way.
+* `scripts/gate-ckpt-reuse.sh` (Qwen3.5-4B, 5 257-token prompt, 4 requests, hybrid checkpoints): **PASS** on the new
+  build AND on the r497 build, and the four request texts are byte-identical across the two (`prompt_n` 5257/9/8/7
+  with `cache_n` 0/5253/5258/5262 -- the restores really happened).
+* Same-seed greedy coherence vs the r497 build, byte-identical on six arms: 4B 1 GPU `1c5d32ac537d`, 4B 3 GPU
+  `-sm tensor` and 4B 2 GPU `-sm layer` the same hash, 27B 3 GPU `-sm tensor` `da2e2d192e21`, 35B-A3B 2 GPU
+  `-sm tensor -ncmoe 10` `627b2ebd7792` and the same with `--spec-type draft-dflash2` `627b2ebd7792`.
+* `scripts/gate-prefill-logits.sh`: **0.000000 / 100.000 %** on tree `f107e8af2`.
+* `tests/test-llama-context` on 2 devices `-sm tensor`: `cp_h`/`cp_d`/`cp_h_s`/`cp_d_s`/`rt`/`state_load`/`frag`/
+  `rollback*`/`replay`/`shared`/`clear`/`ps`/`noalloc`/`rot` OK; on `-sm layer` 18/18.  One pre-existing limitation is
+  visible only on the tensor arm: `rf` (the corrupted-restore case) sets `opts.fa = DISABLED` on purpose, so
+  `-sm tensor` cannot create its context ("SPLIT_MODE_TENSOR requires flash_attn to be enabled") -- the case's own
+  design, not the state path, and the CPU CI arm runs it.
+  `tests/test-backend-meta-plan` 26/26 (both directions), `test-backend-tensor`, `test-kv-cache`, `test-fp8-kv`,
+  `test-arg-parser`, `test-recurrent-state-depth*` all pass on the CPU build; only `test-kv-cache-scales` (needs
+  `torch`, allowed by `check-offline-tests.sh`) fails.
+
+**Docs.**  `DIAGNOSTIC.md` §4 (the switch's row deleted; the `LLAMA_STATE_TIMING` row now describes `state stage:
+region N: dest ...`, the non-split line and the one-row-class read that leaves no `d2h:` line), `ENVIRONMENT.md` §4
+(`LLAMA_STATE_ASYNC_MAX_MIB`: regions per device, per-tensor decline), `MANIFESTS.md` gate 10 (its (f) control is now
+the shape SET -- the 2-device split, `-sm layer`, 1 device -- graded against the synchronous arm, because there is no
+switch left to turn the old path on), `AGENTS.md`'s state-save gate row, `patches/README.md` block `0012` (the
+261212.014 amendment and the `330+319` line counts), `INVARIANTS.md` r498, `TODO.md` #395 removed and recorded closed.
+
 ## 261212.013 (r497) -- `TODO` #471 filed at the maintainer's instruction: the r381 fill-floor verdict is one bit for the whole PROCESS
 
 The finding recorded in `INVARIANTS.md` r497 item 4 and `benchmarks/2026-12-12-stage-select-per-form.md` §4 was

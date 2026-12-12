@@ -139606,7 +139606,7 @@ index 000000000..28232a4a2
 +    return n_rollback;
 +}
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4485e4436..4b0e73e7f 100644
+index 4485e4436..9baa633f5 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,12 +1,20 @@
@@ -139853,8 +139853,8 @@ index 4485e4436..4b0e73e7f 100644
 +    /*.require_kq_derived =*/ false,
 +    /*.require_observed =*/ false,
 +    /*.query_supports_op =*/ true,
-+};
-+
+ };
+ 
 +// V3: the derived kq mask only changes the flash attention prefill path (the packed mask stays for
 +// decode and small batches), so the probe is a prefill-shaped single sequence
 +static const llm_fused_op_probe llm_fused_op_kq_derived_probe = {
@@ -140055,8 +140055,8 @@ index 4485e4436..4b0e73e7f 100644
 +private:
 +    std::mutex mtx;
 +    bool       used[n_pairs] = {};
- };
- 
++};
++
 +llama_meta_slot_pairs & meta_slot_pairs() {
 +    static llama_meta_slot_pairs inst;
 +    return inst;
@@ -141114,12 +141114,10 @@ index 4485e4436..4b0e73e7f 100644
      }
      ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
      return true;
-@@ -1691,8 +2707,25 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+@@ -1691,6 +2707,23 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
      cparams.nextn_layer_offset = offset;
  }
  
--void llama_context::set_causal_attn(bool value) {
--    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 +int32_t llama_context::set_mtp_draft_full(bool full) {
 +    if (!mtp_draft) {
 +        return 0;
@@ -141137,10 +141135,8 @@ index 4485e4436..4b0e73e7f 100644
 +    return (mtp_draft->member[(size_t) id >> 3] & (1u << (id & 7))) != 0;
 +}
 +
-+void llama_context::set_causal_attn(bool value) {
-+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
- 
-     // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
+ void llama_context::set_causal_attn(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
  
 @@ -1703,6 +2736,17 @@ bool llama_context::get_causal_attn() const {
      return cparams.causal_attn;
@@ -142079,10 +142075,10 @@ index 4485e4436..4b0e73e7f 100644
      if (cparams.embeddings_layer_inp_dev) {
 -        return extracted;
 +        return false;
-+    }
+     }
 +    if (!layer_inp_host_reserve()) {
 +        GGML_ABORT("output layer input buffer not allocated");
-     }
++    }
 +
 +    bool extracted = false;
      for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
@@ -142282,13 +142278,99 @@ index 4485e4436..4b0e73e7f 100644
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -3192,160 +4849,654 @@ ggml_status llama_context::graph_compute(
+@@ -3192,95 +4849,16 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
 -    // the slot maps of the MoE cache
 -    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
 -        return true;
+-    }
+-
+-    auto & st = lctx->copy_experts;
+-
+-    // the ids must be computed before the split starts, so only the first node of the split is considered
+-    if (ggml_graph_n_nodes(graph) == 0) {
+-        return false;
+-    }
+-    const ggml_tensor * node = ggml_graph_node(graph, 0);
+-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+-        return false;
+-    }
+-
+-    // Later loop passes can select different experts from the same device copy.
+-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
+-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+-        return false;
+-    }
+-
+-    const ggml_tensor * ids = node->src[2];
+-    if (ggml_nelements(ids) == 0) {
+-        return true;
+-    }
+-
+-    const int64_t n_expert    = src->ne[2];
+-    const size_t  expert_size = src->nb[2];
+-
+-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+-        ggml_backend_synchronize(backend);
+-
+-        st.used.assign(n_expert, false);
+-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+-                GGML_ASSERT(id >= 0 && id < n_expert);
+-                st.used[id] = true;
+-            }
+-        }
+-
+-        st.ids = ids;
+-    }
+-
+-    // group consecutive experts and copy them together
+-    for (int64_t first = 0; first < n_expert; ) {
+-        if (!st.used[first]) {
+-            first++;
+-            continue;
+-        }
+-        int64_t last = first;
+-        while (last + 1 < n_expert && st.used[last + 1]) {
+-            last++;
+-        }
+-
+-        // the experts in the MoE cache are copied from device memory, the others are uploaded
+-        int64_t next = first;
+-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+-            if (n == 0) {
+-                e++;
+-                continue;
+-            }
+-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+-            }
+-            e   += n;
+-            next = e;
+-        }
+-
+-        // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
+-        const size_t offset  = next*expert_size;
+-        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+-        const size_t size    = (last + 1 - next)*expert_size + padding;
+-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+-        }
+-
+-        first = last + 1;
+-    }
+-
+-    if (lctx->moe_cache) {
+-        lctx->moe_cache->flush_uploads(backend);
+-    }
+-
+-    return true;
 +    // The slot maps of the upstream `llama_moe_cache` (`--moe-cache-mib`): plan the slots, upload
 +    // the missing experts and fill the slot map, so the GET_ROWS that follows reads fresh slot ids.
 +    // This is the ONLY thing this callback answers for.  The used-expert staging and pruning of
@@ -142299,76 +142381,13 @@ index 4485e4436..4b0e73e7f 100644
 +    // (re-base 261130, upstream 5bacb7c86 adds an LLM_ARCH_INKLING2_LOOP early-out and the per-pass
 +    // expert-ids copy to the body above -- that body is upstream's per-node staging, which this fork
 +    // does not use, so the guard has no site here.)
-+}
-+
-+llm_graph_cb llama_context::graph_get_cb() const {
-+    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
-+        if (il >= 0) {
-+            ggml_format_name(cur, "%s-%d", name, il);
-+        } else {
-+            ggml_set_name(cur, name);
-+        }
-+
-+        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
-+        // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
-+        // FIXME: fix in ggml_backend_sched
-+        const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
-+        if (ubatch.n_tokens < 32 || full_offload) {
-+            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
-+                const auto & dev_layer = model.dev_layer(il);
-+                for (const auto & backend : backends) {
-+                    if (ggml_backend_get_device(backend.get()) == dev_layer) {
-+                        if (ggml_backend_supports_op(backend.get(), cur)) {
-+                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
-+                        }
-+                    }
-+                }
-+            }
-+        }
-+    };
-+}
-+
-+//
-+// state save/load
-+//
-+
-+class llama_io_write_dummy : public llama_io_write_i {
-+public:
-+    llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
-+
-+    void write(const void * /* src */, size_t size) override {
-+        size_written += size;
-     }
+ }
  
--    auto & st = lctx->copy_experts;
-+    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
-+        if (skip_tensors) {
-+            return;
-+        }
+ llm_graph_cb llama_context::graph_get_cb() const {
+@@ -3340,12 +4918,483 @@ private:
+     size_t size_written = 0;
+ };
  
--    // the ids must be computed before the split starts, so only the first node of the split is considered
--    if (ggml_graph_n_nodes(graph) == 0) {
--        return false;
-+        size_written += size;
-     }
--    const ggml_tensor * node = ggml_graph_node(graph, 0);
--    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
--        return false;
-+
-+    size_t n_bytes() override {
-+        return size_written;
-     }
- 
--    // Later loop passes can select different experts from the same device copy.
--    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
--    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
--        return false;
-+private:
-+    const bool skip_tensors;
-+
-+    size_t size_written = 0;
-+};
-+
 +// Batched state reads (LLAMA_STATE_ASYNC, default on; 0 = the per-tensor synchronous reads).  A context checkpoint
 +// of a recurrent model is ~75 small tensors (one sequence's cells), split over the devices under -sm tensor, and each
 +// synchronous read costs a device sync plus a bounce through the shared pinned chunk.  Instead, queue them all
@@ -142377,10 +142396,11 @@ index 4485e4436..4b0e73e7f 100644
 +// LLAMA_STATE_ASYNC_READ=0 keeps their per-tensor synchronous sets).  States above LLAMA_STATE_ASYNC_MAX_MIB (default
 +// 256) keep the old path in both directions, so a whole slot save or load never pins gigabytes.
 +//
-+// Fold (r96, PR #189): the staging buffer (`state_stage`) is kept by the context across saves and rounded up to
-+// 16 MiB, so a context holds the checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory
-+// for its lifetime.  It is ONE buffer per context, so state saves and restores on the same context must not run
-+// concurrently; the llama state API is not documented as thread-safe, and this makes that concrete.
++// Fold (r96, PR #189): the pinned regions (`state_stage_dev`, one per simple device of the split, or one when the
++// output is not a split) are kept by the context across saves and rounded up to 16 MiB, so a context holds the
++// checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory for its lifetime.  They are the
++// context's only staging, so state saves and restores on the same context must not run concurrently; the llama state
++// API is not documented as thread-safe, and this makes that concrete.
 +static bool llama_state_async_enabled(size_t total) {
 +    static const bool on = [] { const char * e = getenv("LLAMA_STATE_ASYNC"); return e == nullptr || atoi(e) != 0; }();
 +    static const size_t max_bytes = [] {
@@ -142391,7 +142411,7 @@ index 4485e4436..4b0e73e7f 100644
 +}
 +
 +// Pipelined batched state copies (fold r151, PR #233).  The batched copy ran the host memcpy into/out of the
-+// pinned `state_stage` and the device copies back to back, so a 112.6 MiB recurrent checkpoint paid ~5.3 ms of
++// pinned regions and the device copies back to back, so a 112.6 MiB recurrent checkpoint paid ~5.3 ms of
 +// memcpy plus ~6.4 ms of device copies per restore (and 5.7 + 6.3 per save) serially.  The pieces are cut into
 +// up to LLAMA_STATE_PIPE_GROUPS (default 8; 1 = the unpipelined copy) size-balanced groups, so the host memcpy
 +// of one group overlaps the device copies of another.  Returns the first piece index of each group plus the
@@ -142425,7 +142445,7 @@ index 4485e4436..4b0e73e7f 100644
 +}
 +
 +// Streaming (non-temporal) host copies for the batched state path (fold r152, PR #235).  Both directions move a
-+// checkpoint between the pinned `state_stage` and the caller's buffer with one `memcpy` per piece, and that copy is
++// checkpoint between the pinned regions and the caller's buffer with one `memcpy` per piece, and that copy is
 +// bound by host memory bandwidth.  Two things get in its way, and both are fixed here:
 +//   * a plain store first reads the destination line into the cache (read-for-ownership), so the copy pays a
 +//     destination read on top of its own read and write.  A non-temporal store writes straight to memory and drops
@@ -142485,13 +142505,11 @@ index 4485e4436..4b0e73e7f 100644
 +            memcpy(dst + i, src + i, n - i);
 +        }
 +        return;
-     }
++    }
 +#endif
 +    memcpy(dst, src, n);
 +}
- 
--    const ggml_tensor * ids = node->src[2];
--    if (ggml_nelements(ids) == 0) {
++
 +// a contiguous run to copy, with its stage offset resolved
 +struct llama_state_copy_piece {
 +    uint8_t       * dst;
@@ -142599,7 +142617,7 @@ index 4485e4436..4b0e73e7f 100644
 +        for (const auto & b : band) {
 +            need += b.n;
 +        }
-+        uint8_t * stage = lctx->state_stage(need);
++        uint8_t * stage = lctx->state_stage_dev(0, need);
 +        if (stage == nullptr) {
 +            return false;
 +        }
@@ -142625,7 +142643,7 @@ index 4485e4436..4b0e73e7f 100644
 +        llama_state_sync_all(band_bks);   // also what makes the stage reusable by the next band
 +        band.clear();
 +        pos = 0;
-         return true;
++        return true;
 +    };
 +    for (size_t i = 0; i < jobs.size(); ++i) {
 +        if (pos > 0 && pos + jobs[i].n > band_max && !flush()) {
@@ -142633,12 +142651,10 @@ index 4485e4436..4b0e73e7f 100644
 +        }
 +        band.push_back({ i, jobs[i].n, pos, nullptr });
 +        pos += jobs[i].n;
-     }
++    }
 +    return band.empty() || flush();
 +}
- 
--    const int64_t n_expert    = src->ne[2];
--    const size_t  expert_size = src->nb[2];
++
 +// whether a (tensor, offset, size) window is one the backend serves directly.  A meta buffer's setter/reader
 +// splices a window aligned to the tensor's own layout with one strided copy per device; a view of the piece is
 +// correct for anything else but walks its split state row by row (measured: 4.5 ms vs 0.15 ms for 2 MiB), so
@@ -142647,69 +142663,42 @@ index 4485e4436..4b0e73e7f 100644
 +    const size_t unit = t->nb[1] != 0 ? t->nb[1] : 1;
 +    return off % unit == 0 && n % unit == 0;
 +}
- 
--    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
--        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
--        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
--        ggml_backend_synchronize(backend);
++
 +// whether a copy into `buf` has to be staged: the destination cannot copy on device (the meta backend), so
 +// `ggml_backend_tensor_copy` would take its own pageable bounce
 +static bool llama_state_copy_bounces(ggml_backend_buffer_t buf) {
 +    ggml_backend_dev_t dev = buf != nullptr ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
 +    return dev != nullptr && ggml_backend_dev_is_meta(dev);
 +}
- 
--        st.used.assign(n_expert, false);
--        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
--            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
--                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
--                GGML_ASSERT(id >= 0 && id < n_expert);
--                st.used[id] = true;
--            }
-+class llama_io_write_host : public llama_io_write_i {
-+public:
-+    llama_io_write_host(
++
+ class llama_io_write_host : public llama_io_write_i {
+ public:
+     llama_io_write_host(
+-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 +            uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), base_ptr(p), buf_size(len), lctx(lctx) {}
 +
-+    // wip/state-stage-per-device step 3 (DEFAULT ON since step 7; `LLAMA_STATE_STAGE_PER_DEVICE=0` is the kill
-+    // switch): the SAME batched read, with every piece's destination in the packed region of the device that fills it.
-+    // One tight 1-D copy per piece per device instead of one copy per row, and the interleave moved out of the DMA
-+    // descriptor and into the host splice below -- which is how the 2-D D2H (and the peer grant it needs, INVARIANTS
-+    // r364) stops existing for these destinations by construction rather than by a refusal path.
++    // The batched save: every piece's destination is the packed region of the device that fills it, so the copy is
++    // tight (one 1-D DMA per piece per device instead of one per row) and the interleave moves out of the DMA
++    // descriptor into the host splice below -- which is how the 2-D D2H (and the peer grant it needs, INVARIANTS r364)
++    // stops existing for these destinations by construction rather than by a refusal path.  A non-split output device
++    // (`-sm layer`, one GPU) is one region and one whole-window copy per window: the same machinery, one piece class
++    // (r498 removed the second destination path; the region r96 allocated is region 0 of this set).
 +    //
-+    // The structure mirrors the single-region path line for line (same group plan, same one-event-per-(backend, group),
-+    // same group -> copy-out order), one level down: a group's copies are its windows' pieces instead of its windows.
-+    // False = NOT TAKEN and nothing copied, so the caller falls through to the single-region path unchanged.
-+    bool flush_async_dev() {
-+        if (lctx == nullptr || winfos.empty() || !lctx->state_stage_dev_on()) {
++    // The structure is one level down from that old single-region path (same group plan, same
++    // one-event-per-(backend, group), same group -> copy-out order): a group's copies are its windows' pieces instead
++    // of its windows.  False = NOT TAKEN and nothing copied: the destructor then takes the per-tensor path.
++    bool flush_async() {
++        if (lctx == nullptr || winfos.empty()) {
 +            return false;
-         }
--
--        st.ids = ids;
--    }
--
--    // group consecutive experts and copy them together
--    for (int64_t first = 0; first < n_expert; ) {
--        if (!st.used[first]) {
--            first++;
--            continue;
++        }
 +        size_t total = 0;
 +        for (const auto & w : winfos) {
 +            total += w.size;
-         }
--        int64_t last = first;
--        while (last + 1 < n_expert && st.used[last + 1]) {
--            last++;
++        }
 +        if (!llama_state_async_enabled(total)) {
 +            return false;
-         }
- 
--        // the experts in the MoE cache are copied from device memory, the others are uploaded
--        int64_t next = first;
--        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
--            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
--            if (n == 0) {
--                e++;
++        }
++
 +        std::vector<llama_context::state_stage_window> wins(winfos.size());
 +        std::vector<size_t> data_offsets(winfos.size());
 +        for (size_t i = 0; i < winfos.size(); ++i) {
@@ -142727,23 +142716,12 @@ index 4485e4436..4b0e73e7f 100644
 +        std::vector<uint8_t *> reg(n_dev, nullptr);
 +        for (size_t j = 0; j < n_dev; ++j) {
 +            if (needs[j] == 0) {
-                 continue;
-             }
--            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
--                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
++                continue;
++            }
 +            if ((reg[j] = lctx->state_stage_dev(j, needs[j])) == nullptr) {
 +                return false;
-             }
--            e   += n;
--            next = e;
-         }
--
--        // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
--        const size_t offset  = next*expert_size;
--        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
--        const size_t size    = (last + 1 - next)*expert_size + padding;
--        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
--            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
++            }
++        }
 +        // every slice's reader was resolved (and the buffers validated) by state_stage_dev_begin, before a byte was
 +        // pinned; the de-duplicated list is what the one-per-backend sync and the fallback below walk
 +        std::vector<ggml_backend_t> all_readers;
@@ -142751,42 +142729,12 @@ index 4485e4436..4b0e73e7f 100644
 +            if (std::find(all_readers.begin(), all_readers.end(), bk) == all_readers.end()) {
 +                all_readers.push_back(bk);
 +            }
-         }
- 
--        first = last + 1;
--    }
--
--    if (lctx->moe_cache) {
--        lctx->moe_cache->flush_uploads(backend);
--    }
--
--    return true;
--}
--
--llm_graph_cb llama_context::graph_get_cb() const {
--    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
--        if (il >= 0) {
--            ggml_format_name(cur, "%s-%d", name, il);
--        } else {
--            ggml_set_name(cur, name);
++        }
++
 +        std::vector<size_t> sizes(winfos.size());
 +        for (size_t i = 0; i < winfos.size(); ++i) {
 +            sizes[i] = winfos[i].size;
-         }
--
--        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
--        // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
--        // FIXME: fix in ggml_backend_sched
--        const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
--        if (ubatch.n_tokens < 32 || full_offload) {
--            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
--                const auto & dev_layer = model.dev_layer(il);
--                for (const auto & backend : backends) {
--                    if (ggml_backend_get_device(backend.get()) == dev_layer) {
--                        if (ggml_backend_supports_op(backend.get(), cur)) {
--                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
--                        }
--                    }
++        }
 +        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
 +        const size_t n_grp = grp.size() - 1;
 +        // a group's slices are contiguous (they are in window order)
@@ -142801,7 +142749,7 @@ index 4485e4436..4b0e73e7f 100644
 +            }
 +            slice_grp[n_grp] = sp;
 +        }
-+        // one event per (device backend, group): the same rule as the single-region path, where the backend was the
++        // one event per (device backend, group): the same rule the single-region path used, where the backend was the
 +        // split backend for every window of the group
 +        std::vector<std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>>> grp_ev(n_grp);
 +        bool piped = n_grp > 1;
@@ -142815,23 +142763,9 @@ index 4485e4436..4b0e73e7f 100644
 +                    ggml_backend_event_t ev = lctx->state_pipe_event(readers[si], g);
 +                    piped = ev != nullptr;
 +                    grp_ev[g].emplace_back(readers[si], ev);
-                 }
-             }
-         }
--    };
--}
--
--//
--// state save/load
--//
--
--class llama_io_write_dummy : public llama_io_write_i {
--public:
--    llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
--
--    void write(const void * /* src */, size_t size) override {
--        size_written += size;
--    }
++                }
++            }
++        }
 +        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
 +        const int64_t t_enq = ggml_time_us();
 +        for (size_t g = 0; g < n_grp; ++g) {
@@ -142850,10 +142784,7 @@ index 4485e4436..4b0e73e7f 100644
 +        if (!piped) {
 +            llama_state_sync_all(all_readers);
 +        }
- 
--    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
--        if (skip_tensors) {
--            return;
++
 +        // the splice: one contiguous copy per (piece, row), because the caller's blob interleaves the devices
 +        std::vector<llama_state_copy_piece> pcs;
 +        {
@@ -142874,10 +142805,9 @@ index 4485e4436..4b0e73e7f 100644
 +                    pcs.push_back({ dst + k*sl.dst_pitch, src + k*sl.size, sl.size });
 +                }
 +            }
-         }
++        }
 +        pcs_grp[n_grp] = pcs.size();
- 
--        size_written += size;
++
 +        const int n_copy_threads = llama_state_copy_threads(total);
 +        const int64_t t_copy = ggml_time_us();
 +        for (size_t g = 0; g < n_grp; ++g) {
@@ -142919,9 +142849,9 @@ index 4485e4436..4b0e73e7f 100644
 +                           "row-aligned %zu/%zu\n", winfos.size(), total / 1048576.0, slices.size(), n_dev,
 +                           n_tight, n_one, n_strided, n_strided_rows, pcs.size(), n_aligned, winfos.size());
 +            if (n_tight + n_one == 0) {
-+                // a switch-on flush with nothing tight and nothing one-row has not tested the campaign's premise
++                // a flush with nothing tight and nothing one-row has not tested this destination's premise
 +                LLAMA_LOG_WARN("%s: VACUOUS arm: none of this flush's %zu pieces is tight or one-row, so the "
-+                        "per-device destination changed nothing here\n", __func__, slices.size());
++                        "packed destination changed nothing here\n", __func__, slices.size());
 +            }
 +            const int64_t t_end = ggml_time_us();
 +            LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu group(s): enqueue %.2f ms, copy+wait %.2f ms "
@@ -142930,125 +142860,8 @@ index 4485e4436..4b0e73e7f 100644
 +                           total / 1073741824.0 / std::max(1e-6, (t_end - t_copy) / 1e6), (t_end - t_enq) / 1e3);
 +        }
 +        return true;
-     }
++    }
  
--    size_t n_bytes() override {
--        return size_written;
-+    // the batched path (see llama_state_async_enabled); false = not taken, nothing was copied
-+    bool flush_async() {
-+        size_t total = 0;
-+        for (const auto & w : winfos) {
-+            total += w.size;
-+        }
-+        if (lctx == nullptr || !llama_state_async_enabled(total)) {
-+            return false;
-+        }
-+        if (flush_async_dev()) {
-+            return true;
-+        }
-+        std::vector<ggml_backend_t> bks(winfos.size());
-+        for (size_t i = 0; i < winfos.size(); ++i) {
-+            if ((bks[i] = lctx->state_backend(winfos[i].tensor)) == nullptr) {
-+                return false;
-+            }
-+        }
-+        uint8_t * stage = lctx->state_stage(total);
-+        if (stage == nullptr) {
-+            return false;
-+        }
-+        std::vector<size_t> sizes(winfos.size());
-+        for (size_t i = 0; i < winfos.size(); ++i) {
-+            sizes[i] = winfos[i].size;
-+        }
-+        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
-+        const size_t n_grp = grp.size() - 1;
-+        // one event per (backend, group): an event re-recorded for a later group would move past the earlier one
-+        std::vector<std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>>> grp_ev(n_grp);
-+        bool piped = n_grp > 1;
-+        for (size_t g = 0; piped && g < n_grp; ++g) {
-+            for (size_t i = grp[g]; piped && i < grp[g + 1]; ++i) {
-+                bool seen = false;
-+                for (const auto & be : grp_ev[g]) {
-+                    seen = seen || be.first == bks[i];
-+                }
-+                if (!seen) {
-+                    ggml_backend_event_t ev = lctx->state_pipe_event(bks[i], g);
-+                    piped = ev != nullptr;
-+                    grp_ev[g].emplace_back(bks[i], ev);
-+                }
-+            }
-+        }
-+        // LLAMA_STATE_TIMING=1 logs where the time of a batched state copy goes (a diagnostic; off by default)
-+        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
-+        const int64_t t_enq = ggml_time_us();
-+        size_t off = 0;
-+        for (size_t g = 0; g < n_grp; ++g) {
-+            for (size_t i = grp[g]; i < grp[g + 1]; ++i) {
-+                ggml_backend_tensor_get_async(bks[i], winfos[i].tensor, stage + off, winfos[i].offset, winfos[i].size);
-+                off += winfos[i].size;
-+            }
-+            if (piped) {
-+                for (const auto & be : grp_ev[g]) {
-+                    ggml_backend_event_record(be.second, be.first);
-+                }
-+            }
-+        }
-+        if (!piped) {
-+            llama_state_sync_all(bks);
-+        }
-+        size_t stage_off = 0;
-+        std::vector<llama_state_copy_piece> pcs(winfos.size());
-+        for (size_t i = 0; i < winfos.size(); ++i) {
-+            pcs[i] = { base_ptr + winfos[i].data_offset, stage + stage_off, winfos[i].size };
-+            stage_off += winfos[i].size;
-+        }
-+        const int n_copy_threads = llama_state_copy_threads(total);
-+        const int64_t t_copy = ggml_time_us();
-+        for (size_t g = 0; g < n_grp; ++g) {
-+            if (piped) {
-+                for (const auto & be : grp_ev[g]) {
-+                    ggml_backend_event_synchronize(be.second);
-+                }
-+            }
-+            llama_state_copy_pieces(pcs, grp[g], grp[g + 1], n_copy_threads);
-+        }
-+        if (st_timing) {
-+            // census (LLAMA_STATE_TIMING): the population this flush hands the backends, and what the host then
-+            // copies.  `row-aligned` is the precondition for ANY row-block read (a window that does not cover whole
-+            // rows cannot be read row by row), so a flush that reads 0 here has nothing for that path to do and a
-+            // "no change" arm on it proves nothing.  `host-copy` is one contiguous run per window TODAY because the
-+            // stage is already interleaved exactly like the caller's blob; a per-device packed stage makes it
-+            // n_rows x n_devs pieces (the stride moves to the source side of a memcpy), which is the one cost this
-+            // census must keep visible rather than argue about.  The backend's `d2h:` lines between this flush and
-+            // the previous one add up to this MiB MINUS the flush's mirrored windows (those read through
-+            // `get_tensor_async`, which never enters the row-block path, and must not move), so the remainder is the
-+            // mirrored population and an unexplained shortfall would be a read that escaped the census.
-+            size_t n_aligned = 0;
-+            for (const auto & w : winfos) {
-+                n_aligned += llama_state_copy_window_ok(w.tensor, w.offset, w.size) ? 1 : 0;
-+            }
-+            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, %zu group(s), host-copy %zu piece(s), row-aligned "
-+                           "%zu/%zu\n", winfos.size(), total / 1048576.0, n_grp, pcs.size(), n_aligned, winfos.size());
-+            const int64_t t_end = ggml_time_us();
-+            LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu group(s): enqueue %.2f ms, copy+wait %.2f ms "
-+                           "(%.1f GiB/s), total %.2f ms\n", winfos.size(), total / 1048576.0, n_grp,
-+                           (t_copy - t_enq) / 1e3, (t_end - t_copy) / 1e3,
-+                           total / 1073741824.0 / std::max(1e-6, (t_end - t_copy) / 1e6), (t_end - t_enq) / 1e3);
-+        }
-+        return true;
-     }
- 
--private:
--    const bool skip_tensors;
--
--    size_t size_written = 0;
--};
--
--class llama_io_write_host : public llama_io_write_i {
--public:
--    llama_io_write_host(
--            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
--
      ~llama_io_write_host() {
 +        if (flush_async()) {
 +            return;
@@ -143056,7 +142869,7 @@ index 4485e4436..4b0e73e7f 100644
          if (winfos.empty()) {
              return;
          }
-@@ -3410,13 +5561,247 @@ private:
+@@ -3410,13 +5459,175 @@ private:
          size_t offset;
      };
      std::vector<write_info> winfos;
@@ -143069,20 +142882,21 @@ index 4485e4436..4b0e73e7f 100644
 -    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 +    llama_io_read_host(const uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), base_ptr(p), lctx(lctx), buf_size(len) {}
 +
-+    // wip/state-stage-per-device step 4 (DEFAULT ON since step 7; `LLAMA_STATE_STAGE_PER_DEVICE=0` is the kill
-+    // switch): the restore mirror of the save side's flush_async_dev.  The caller's blob is SPLICED into the
-+    // per-device regions (one contiguous copy per piece per row -- the interleave the blob carries and the packed
-+    // region does not), then each piece is written from the region of the device that owns it.  Same overall shape as
-+    // the single-region path: pack a group, queue that group's writes, so the next group's pack overlaps the previous
-+    // group's transfer; one backend sync at the end (the restore needs no events -- nothing is copied out of a region
-+    // by the host afterwards).
++    // The batched restore: the caller's blob is SPLICED into the region of the device that owns each piece (one
++    // contiguous copy per piece per row -- the interleave the blob carries and the packed region does not), then each
++    // piece is written from that region.  Pack a group, queue that group's writes, so the next group's pack overlaps
++    // the previous group's transfer; one backend sync at the end (the restore needs no events -- nothing is copied out
++    // of a region by the host afterwards).  A non-split output device is one region and one whole-window piece per
++    // window: the same machinery (r498 removed the second destination path).
 +    //
 +    // Where a piece's rows are contiguous inside its device's slice (`src_pitch == size`, the single-segment case) the
-+    // write is ONE 1-D H2D of `n_rows * size` bytes; so is a one-row piece.  Only a multi-row piece whose device rows are
-+    // strided takes the 2-D form, which is the class the split itself makes un-tightenable (INVARIANTS r379-wip).
-+    // False = NOT TAKEN and nothing written, so the caller falls through to the single-region path unchanged.
-+    bool flush_async_dev() {
-+        if (lctx == nullptr || rinfos.empty() || !lctx->state_stage_dev_on()) {
++    // write is ONE 1-D H2D of `n_rows * size` bytes; so is a one-row piece, which is every piece of a non-split
++    // flush.  Only a multi-row piece whose device rows are strided takes the 2-D form, which is the class the split
++    // itself makes un-tightenable (INVARIANTS r379-wip).  False = NOT TAKEN and nothing written: the destructor then
++    // takes the per-tensor path.
++    bool flush_async() {
++        static const bool on = [] { const char * e = getenv("LLAMA_STATE_ASYNC_READ"); return e == nullptr || atoi(e) != 0; }();
++        if (!on || lctx == nullptr || rinfos.empty()) {
 +            return false;
 +        }
 +        size_t total = 0;
@@ -143224,79 +143038,6 @@ index 4485e4436..4b0e73e7f 100644
 +        llama_state_sync_all(all_readers);   // the regions are reused by the next state copy on this context
 +        return true;
 +    }
-+
-+    // Batched restore (LLAMA_STATE_ASYNC_READ, default on; 0 = the per-tensor synchronous sets below).  Each
-+    // synchronous set bounces through a pinned chunk and synchronizes its device, once per tensor and device (a
-+    // hybrid model's checkpoint is ~75 tensors).  Instead pack the pieces into the context's pinned state stage,
-+    // queue every tensor as an async copy from it and synchronize each backend once.  Same bytes, same tensors.
-+    bool flush_async() {
-+        static const bool on = [] { const char * e = getenv("LLAMA_STATE_ASYNC_READ"); return e == nullptr || atoi(e) != 0; }();
-+        if (!on || lctx == nullptr || rinfos.empty()) {
-+            return false;
-+        }
-+        size_t total = 0;
-+        for (const auto & r : rinfos) {
-+            total += r.size;
-+        }
-+        if (!llama_state_async_enabled(total)) {
-+            return false;
-+        }
-+        if (flush_async_dev()) {
-+            return true;
-+        }
-+        std::vector<ggml_backend_t> bks(rinfos.size());
-+        for (size_t i = 0; i < rinfos.size(); ++i) {
-+            if ((bks[i] = lctx->state_backend(rinfos[i].tensor)) == nullptr) {
-+                return false;
-+            }
-+        }
-+        // step 4: with the switch on this path is not reached at all (flush_async_dev below serves the flush), so the
-+        // single region is only ever allocated by a fallback -- which is what removes the ~2x pinned footprint that
-+        // holding both sets cost while only the save side was converted.
-+        uint8_t * stage = lctx->state_stage(total);
-+        if (stage == nullptr) {
-+            return false;
-+        }
-+        // the pieces sit between small metadata fields in the caller's buffer, so pack them one by one; a group's device
-+        // copies are queued before the next group is packed, so they overlap its memcpy (see llama_state_pipe_groups)
-+        std::vector<size_t> sizes(rinfos.size());
-+        for (size_t i = 0; i < rinfos.size(); ++i) {
-+            sizes[i] = rinfos[i].size;
-+        }
-+        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
-+        // each piece's stage offset, resolved once (the pack loop and the queue loop below then read the same address)
-+        std::vector<llama_state_copy_piece> pcs(rinfos.size());
-+        size_t off = 0;
-+        for (size_t i = 0; i < rinfos.size(); ++i) {
-+            pcs[i] = { stage + off, base_ptr + rinfos[i].data_offset, rinfos[i].size };
-+            off += rinfos[i].size;
-+        }
-+        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
-+        const int n_copy_threads = llama_state_copy_threads(total);
-+        const int64_t t_pack = ggml_time_us();
-+        for (size_t g = 0; g + 1 < grp.size(); ++g) {
-+            llama_state_copy_pieces(pcs, grp[g], grp[g + 1], n_copy_threads);
-+            for (size_t i = grp[g]; i < grp[g + 1]; ++i) {
-+                ggml_backend_tensor_set_async(bks[i], rinfos[i].tensor, pcs[i].dst, rinfos[i].offset, rinfos[i].size);
-+            }
-+        }
-+        if (st_timing) {
-+            // the restore side's census (see the save side's note): the population this flush packs, and what the
-+            // host copies.  A window here is packed whole into the stage, so a per-device stage splits it exactly as
-+            // the save side does, in the opposite direction.
-+            size_t n_aligned = 0;
-+            for (const auto & r : rinfos) {
-+                n_aligned += llama_state_copy_window_ok(r.tensor, r.offset, r.size) ? 1 : 0;
-+            }
-+            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, %zu group(s), host-copy %zu piece(s), row-aligned "
-+                           "%zu/%zu (restore)\n", rinfos.size(), total / 1048576.0, grp.size() - 1, pcs.size(),
-+                           n_aligned, rinfos.size());
-+            LLAMA_LOG_INFO("state set: %zu pieces, %.1f MiB in %zu group(s): pack+enqueue %.2f ms\n", rinfos.size(),
-+                           total / 1048576.0, grp.size() - 1, (ggml_time_us() - t_pack) / 1e3);
-+        }
-+        llama_state_sync_all(bks);   // the stage is reused by the next state copy on this context
-+        return true;
-+    }
  
      ~llama_io_read_host() {
 +        if (flush_async()) {
@@ -143305,7 +143046,7 @@ index 4485e4436..4b0e73e7f 100644
          if (rinfos.empty()) {
              return;
          }
-@@ -3474,6 +5859,7 @@ public:
+@@ -3474,6 +5685,7 @@ public:
  private:
      const uint8_t * ptr;
      const uint8_t * base_ptr;
@@ -143313,7 +143054,7 @@ index 4485e4436..4b0e73e7f 100644
      size_t buf_size = 0;
      size_t size_read = 0;
  
-@@ -3538,7 +5924,8 @@ private:
+@@ -3538,7 +5750,8 @@ private:
  
  class llama_io_write_device : public llama_io_write_i {
  public:
@@ -143323,7 +143064,7 @@ index 4485e4436..4b0e73e7f 100644
      }
  
      ~llama_io_write_device() {
-@@ -3628,9 +6015,30 @@ public:
+@@ -3628,9 +5841,30 @@ public:
                  }
              }
  
@@ -143357,7 +143098,7 @@ index 4485e4436..4b0e73e7f 100644
          }
      }
  
-@@ -3667,11 +6075,13 @@ private:
+@@ -3667,11 +5901,13 @@ private:
      std::vector<write_info> winfos;
  
      llama_memory_buffers & mbufs;
@@ -143372,7 +143113,7 @@ index 4485e4436..4b0e73e7f 100644
      }
  
      ~llama_io_read_device() {
-@@ -3727,10 +6137,16 @@ public:
+@@ -3727,10 +5963,16 @@ public:
                  }
  
                  if (same_chunking) {
@@ -143393,7 +143134,7 @@ index 4485e4436..4b0e73e7f 100644
                      continue;
                  }
              }
-@@ -3739,6 +6155,12 @@ public:
+@@ -3739,6 +5981,12 @@ public:
              // with a byte cursor. Write and read enumerate the same logical data in the same order but may chunk
              // it differently (even with an equal number of tensors), so copy across tensor boundaries rather than
              // 1:1 by index.
@@ -143406,7 +143147,7 @@ index 4485e4436..4b0e73e7f 100644
              const size_t total = mbuf_cur.total_size;
  
              ggml_init_params params_scratch = {
-@@ -3748,6 +6170,9 @@ public:
+@@ -3748,6 +5996,9 @@ public:
              };
              ggml_context * ctx_scratch = ggml_init(params_scratch);
  
@@ -143416,7 +143157,7 @@ index 4485e4436..4b0e73e7f 100644
              size_t src_pos  = 0;
              size_t dst_pos  = 0;
              size_t src_j    = 0;
-@@ -3755,11 +6180,6 @@ public:
+@@ -3755,11 +6006,6 @@ public:
              size_t src_base = 0;
              size_t dst_base = 0;
  
@@ -143428,7 +143169,7 @@ index 4485e4436..4b0e73e7f 100644
              while (src_pos < total) {
                  const auto & src_t = mbuf_cur.cpy[src_j];
                  const auto & dst_t = mbuf.org[dst_i];
-@@ -3772,16 +6192,21 @@ public:
+@@ -3772,16 +6018,21 @@ public:
  
                  const size_t n_copy = std::min(src_size - src_off, dst_size - dst_off);
  
@@ -143459,7 +143200,7 @@ index 4485e4436..4b0e73e7f 100644
  
                  src_pos += n_copy;
                  dst_pos += n_copy;
-@@ -3805,7 +6230,27 @@ public:
+@@ -3805,7 +6056,27 @@ public:
                  GGML_ASSERT(ggml_nbytes(mbuf.org[i]) == 0);
              }
  
@@ -143488,7 +143229,7 @@ index 4485e4436..4b0e73e7f 100644
  
              ggml_free(ctx_scratch);
          }
-@@ -3851,6 +6296,7 @@ private:
+@@ -3851,6 +6122,7 @@ private:
      std::vector<read_info> rinfos;
  
      const llama_memory_buffers & mbufs;
@@ -143496,7 +143237,7 @@ index 4485e4436..4b0e73e7f 100644
  };
  
  size_t llama_context::state_get_size() {
-@@ -3864,7 +6310,7 @@ size_t llama_context::state_get_size() {
+@@ -3864,7 +6136,7 @@ size_t llama_context::state_get_size() {
  }
  
  size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
@@ -143505,7 +143246,7 @@ index 4485e4436..4b0e73e7f 100644
      try {
          return state_write_data(io);
      } catch (const std::exception & err) {
-@@ -3874,7 +6320,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+@@ -3874,7 +6146,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
  }
  
  size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
@@ -143514,7 +143255,7 @@ index 4485e4436..4b0e73e7f 100644
      try {
          return state_read_data(io);
      } catch (const std::exception & err) {
-@@ -3902,9 +6348,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+@@ -3902,9 +6174,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
  size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
      std::unique_ptr<llama_io_write_i> io;
      if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -143526,7 +143267,7 @@ index 4485e4436..4b0e73e7f 100644
      }
  
      try {
-@@ -3919,7 +6365,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
+@@ -3919,7 +6191,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
  }
  
  size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
@@ -143537,7 +143278,7 @@ index 4485e4436..4b0e73e7f 100644
  
      try {
          if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-@@ -3938,7 +6386,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
+@@ -3938,7 +6212,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
                  throw std::runtime_error(format("no device state stored for seq_id %d", seq_id_read));
              }
  
@@ -143546,7 +143287,7 @@ index 4485e4436..4b0e73e7f 100644
          }
  
          uint32_t magic_read;
-@@ -4184,6 +6632,59 @@ void llama_context::perf_reset() {
+@@ -4184,6 +6458,59 @@ void llama_context::perf_reset() {
      // note: the reallocation counters are not reset - they track the lifetime totals for this context
  }
  
@@ -143606,7 +143347,7 @@ index 4485e4436..4b0e73e7f 100644
  llama_memory_breakdown llama_context::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
      for (const auto & [buft, size] : model.memory_breakdown()) {
-@@ -4194,22 +6695,39 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4194,22 +6521,39 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -143648,7 +143389,7 @@ index 4485e4436..4b0e73e7f 100644
          }
      }
      return ret;
-@@ -4235,12 +6753,12 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
+@@ -4235,12 +6579,12 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter
      ggml_set_param(tensor);
  }
  
@@ -143665,7 +143406,7 @@ index 4485e4436..4b0e73e7f 100644
      GGML_ASSERT(n_batch                    % n_ubatch == 0);
  
      if (cparams.flash_attn) {
-@@ -4270,22 +6788,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
+@@ -4270,22 +6614,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
      void * param_filter_ud              = lopt_params.param_filter_ud;
  
    //llama_set_param(model->tok_embd,        param_filter, param_filter_ud); // FIXME
@@ -143704,7 +143445,7 @@ index 4485e4436..4b0e73e7f 100644
          for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
              llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
          }
-@@ -4359,12 +6877,15 @@ void llama_context::opt_epoch_iter(
+@@ -4359,12 +6703,15 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -143721,7 +143462,7 @@ index 4485e4436..4b0e73e7f 100644
              res->reset();
  
              auto * gf = model.build_graph(gparams);
-@@ -4395,7 +6916,6 @@ void llama_context::opt_epoch_iter(
+@@ -4395,7 +6742,6 @@ void llama_context::opt_epoch_iter(
                      ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
                  }
              }
@@ -143729,7 +143470,7 @@ index 4485e4436..4b0e73e7f 100644
              ggml_opt_eval(opt_ctx, result);
              if (callback) {
                  callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
-@@ -4468,6 +6988,7 @@ llama_context_params llama_context_default_params() {
+@@ -4468,6 +6814,7 @@ llama_context_params llama_context_default_params() {
          /*.n_outputs_max_per_seq       =*/ 1,
          /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
          /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
@@ -143737,7 +143478,7 @@ index 4485e4436..4b0e73e7f 100644
          /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
          /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
          /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
-@@ -4494,14 +7015,39 @@ llama_context_params llama_context_default_params() {
+@@ -4494,14 +6841,39 @@ llama_context_params llama_context_default_params() {
          /*.op_offload                  =*/ true,
          /*.swa_full                    =*/ true,
          /*.kv_unified                  =*/ false,
@@ -143777,7 +143518,7 @@ index 4485e4436..4b0e73e7f 100644
  llama_context * llama_init_from_model(
                   llama_model * model,
          llama_context_params   params) {
-@@ -4525,7 +7071,7 @@ llama_context * llama_init_from_model(
+@@ -4525,7 +6897,7 @@ llama_context * llama_init_from_model(
          params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
      }
  
@@ -143786,7 +143527,7 @@ index 4485e4436..4b0e73e7f 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-@@ -4537,10 +7083,49 @@ llama_context * llama_init_from_model(
+@@ -4537,10 +6909,49 @@ llama_context * llama_init_from_model(
          if (model->get_split_state_ud.n_devices == 1) {
              LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
          }
@@ -143838,7 +143579,7 @@ index 4485e4436..4b0e73e7f 100644
          return nullptr;
      }
  
-@@ -4642,7 +7227,16 @@ llama_context * llama_init_from_model(
+@@ -4642,7 +7053,16 @@ llama_context * llama_init_from_model(
  
          return ctx;
      } catch (const std::exception & err) {
@@ -143856,7 +143597,7 @@ index 4485e4436..4b0e73e7f 100644
      }
  
      return nullptr;
-@@ -4753,6 +7347,17 @@ float * llama_get_embeddings(llama_context * ctx) {
+@@ -4753,6 +7173,17 @@ float * llama_get_embeddings(llama_context * ctx) {
      return ctx->get_embeddings();
  }
  
@@ -143874,7 +143615,7 @@ index 4485e4436..4b0e73e7f 100644
  float * llama_get_embeddings_ith(llama_context * ctx, int32_t i) {
      ctx->synchronize();
  
-@@ -4765,6 +7370,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
+@@ -4765,6 +7196,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
      return ctx->get_embeddings_seq(seq_id);
  }
  
@@ -143885,7 +143626,7 @@ index 4485e4436..4b0e73e7f 100644
  float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
      ctx->synchronize();
  
-@@ -4807,6 +7416,14 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
+@@ -4807,6 +7242,14 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
      ctx->set_nextn_layer_offset(offset);
  }
  
@@ -143900,7 +143641,7 @@ index 4485e4436..4b0e73e7f 100644
  llama_memory_t llama_get_memory(const struct llama_context * ctx) {
      if (!ctx) {
          return nullptr;
-@@ -5231,6 +7848,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5231,6 +7674,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -143924,7 +143665,7 @@ index 4485e4436..4b0e73e7f 100644
      return ctx->get_cparams().ctx_other;
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe51..774b31ff2 100644
+index e7ababe51..b3e4cecf7 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -19,6 +19,7 @@
@@ -143972,35 +143713,29 @@ index e7ababe51..774b31ff2 100644
      void set_causal_attn(bool value);
  
      void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
-@@ -179,6 +189,58 @@ struct llama_context {
+@@ -179,6 +189,53 @@ struct llama_context {
      size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
  
      size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
 +
-+    // batched state reads: a pinned host staging area of at least `size` bytes (nullptr if unavailable), and the
-+    // backend that owns a state tensor's buffer (nullptr if none).  Fold (r96, PR #189).
-+    uint8_t *      state_stage(size_t size);
++    // the backend that owns a state tensor's buffer (nullptr if none).  Fold (r96, PR #189).
 +    ggml_backend_t state_backend(const ggml_tensor * t);
 +
-+    // wip/state-stage-per-device (the per-device set is the DEFAULT since step 7; `LLAMA_STATE_STAGE_PER_DEVICE=0` is
-+    // the kill switch): the batched state copy's destination as one PACKED pinned region per simple device of a
-+    // `-sm tensor` split, instead of the single region above.  Every device otherwise reads into simple device 0's
-+    // allocation at that allocation's row pitch, and that pitch is what makes each device's slice of a row a strided
-+    // copy -- and a strided device->host copy the one thing that must never become a 2-D D2H on ROCm (INVARIANTS
-+    // r364).  A non-split output device (`-sm layer`, one GPU) never takes this path: the count is 1 and both
-+    // accessors decline.
-+    //
-+    // Step 2 of the campaign ALLOCATES the set (sized from the split plan) and leaves every copy where it is, so the
-+    // cost of holding it is measured on its own; step 3 points the copies at it.  Nothing reads a region until then.
++    // The batched state copy's DESTINATION: one PACKED pinned region per simple device of a `-sm tensor` split, and
++    // ONE region on the output device's own pinned host type when the output is not a split (`-sm layer`, one GPU) --
++    // r96's single region is region 0 of this set and there is no second destination path (r498, `TODO` #395).  Every
++    // device otherwise reads into one device's allocation at that allocation's row pitch, and that pitch is what makes
++    // each device's slice of a row a strided copy -- and a strided device->host copy the one thing that must never
++    // become a 2-D D2H on ROCm (INVARIANTS r364).  Both outcomes use the same machinery: the split's plan gives one
++    // slice per row-block copy, a non-split flush is one whole-window slice per window (`n_rows == 1`).
 +    struct state_stage_window {                    // one window of a batched copy: the split plan's unit
 +        ggml_tensor * tensor;
 +        size_t        offset;                      // into the tensor
 +        size_t        size;                        // bytes
 +    };
 +    size_t  state_stage_dev_count() const;         // simple devices of the split; 1 when the output is not a split
-+    bool    state_stage_dev_on() const;            // the switch AND a real split
 +    // ONE row-block copy of one window, as the split plan names it, plus where it sits in its own device's region:
-+    // the destination pitch is `size`, so the copy is tight whenever the source pitch is too (step 3).
++    // the destination pitch is `size`, so the copy is tight whenever the source pitch is too.
 +    struct state_stage_slice {
 +        size_t window;      // index into the flush's windows
 +        size_t device;      // simple device that reads it
@@ -144014,12 +143749,13 @@ index e7ababe51..774b31ff2 100644
 +        bool   mirrored;    // replicated on every device: a write must reach all of them (a read needs one)
 +    };
 +    // Resolve one flush: the plan's slices (in WINDOW order, so a copy group's slices are contiguous), the bytes each
-+    // device must hold, the READER of every slice (the simple backend and the simple tensor its `device` names), and
-+    // the (grow-only) regions sized for them.  False = decline -- not a split, an unusable plan, a plan that does not
-+    // add up, or a window whose buffer is not one this split can read -- and the caller then keeps the single region,
-+    // i.e. exactly the old behaviour.  The readers are resolved BEFORE anything is allocated precisely so that a
-+    // declining shape (a CPU-buffer KV window under `-nkvo`, any mixed-buffer flush) pays no pinned memory for a set
-+    // it will not use.
++    // device must hold, the READER of every slice (the simple backend and the simple tensor its `device` names, or the
++    // window's own backend when the output is not a split), and the (grow-only) regions sized for them.  False =
++    // decline -- an unusable plan, a plan that does not add up, a window whose buffer this split cannot read, or a
++    // region that could not be allocated -- and the caller then takes the per-tensor path
++    // (`ggml_backend_tensor_get_n` / `set_n`).  The readers are resolved BEFORE anything is allocated precisely so
++    // that a declining shape (a CPU-buffer KV window under `-nkvo`, any mixed-buffer flush) pays no pinned memory for
++    // a set it will not use.
 +    bool    state_stage_dev_begin(const std::vector<state_stage_window> & wins,
 +                                  std::vector<state_stage_slice> & slices, std::vector<size_t> & needs,
 +                                  std::vector<ggml_backend_t> & readers,
@@ -144031,7 +143767,7 @@ index e7ababe51..774b31ff2 100644
      size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
  
      bool state_load_file(
-@@ -214,6 +276,9 @@ struct llama_context {
+@@ -214,6 +271,9 @@ struct llama_context {
  
      llama_memory_breakdown memory_breakdown() const;
  
@@ -144041,7 +143777,7 @@ index e7ababe51..774b31ff2 100644
      //
      // training
      //
-@@ -262,6 +327,12 @@ private:
+@@ -262,6 +322,12 @@ private:
      // from backend into host-side embd_layer_inp buffers
      bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
  
@@ -144054,7 +143790,7 @@ index e7ababe51..774b31ff2 100644
      // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
      void layer_inp_dev_alloc();
  
-@@ -269,6 +340,11 @@ private:
+@@ -269,6 +335,11 @@ private:
      bool h_nextn_dev_alloc();
  
      ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
@@ -144066,7 +143802,7 @@ index e7ababe51..774b31ff2 100644
  
      //
      // graph
-@@ -284,13 +360,31 @@ public:
+@@ -284,13 +355,31 @@ public:
      ggml_status graph_compute(ggml_cgraph * gf, bool batched);
  
      // reserve a graph with a dummy ubatch of the specified size
@@ -144100,7 +143836,7 @@ index e7ababe51..774b31ff2 100644
  
      llm_graph_params graph_params(
                          llm_graph_result * res,
-@@ -317,6 +411,37 @@ private:
+@@ -317,6 +406,37 @@ private:
      // create a new backend scheduler with the given parameters, unless the current one can be reused
      void sched_new(const sched_params & params);
  
@@ -144138,7 +143874,7 @@ index e7ababe51..774b31ff2 100644
      // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
      static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
  
-@@ -347,20 +472,31 @@ private:
+@@ -347,20 +467,31 @@ private:
  
      llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
  
@@ -144171,7 +143907,7 @@ index e7ababe51..774b31ff2 100644
  
      // host buffers for output layer input embeddings, per layer
      // populated when cparams.output_layer_inp[il] is true
-@@ -371,6 +507,13 @@ private:
+@@ -371,6 +502,13 @@ private:
          // !samplers.empty() to check if any samplers are active
          std::map<llama_seq_id, llama_sampler *> samplers;
  
@@ -144185,7 +143921,7 @@ index e7ababe51..774b31ff2 100644
          buffer_view<float>       logits     = {nullptr, 0};
          buffer_view<llama_token> sampled    = {nullptr, 0};
          buffer_view<float>       probs      = {nullptr, 0};
-@@ -399,6 +542,10 @@ private:
+@@ -399,6 +537,10 @@ private:
      uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
      uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
  
@@ -144196,7 +143932,7 @@ index e7ababe51..774b31ff2 100644
      std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
  
      struct swap_info {
-@@ -412,8 +559,33 @@ private:
+@@ -412,8 +554,33 @@ private:
  
      sched_params sched_params_cur;
  
@@ -144230,14 +143966,12 @@ index e7ababe51..774b31ff2 100644
      // whether the reserve graph has a logits tensor, set in sched_reserve()
      // true until then, because the first output_reserve() runs before any graph is reserved
      bool graph_has_logits = true;
-@@ -441,6 +613,16 @@ private:
+@@ -441,6 +608,14 @@ private:
      ggml_backend_t backend_cpu = nullptr;
      std::vector<ggml_backend_ptr> backends;
  
-+    // pinned staging for the batched state reads of llama_io_write_host (see state_stage).  Fold (r96, PR #189):
-+    // retained across saves and one buffer per context (state saves on one context must not run concurrently).
-+    ggml_backend_buffer_ptr buf_state_stage;
-+    // the per-device set above, grown independently and kept (one region per simple device of the split)
++    // the per-device regions above, grown independently and kept (one region per simple device of the split; region 0
++    // is the only one when the output is not a split).  Fold (r96, PR #189) retained, r498 single-region removal.
 +    std::vector<ggml_backend_buffer_ptr> buf_state_stage_dev;
 +    // one warning per CONTEXT (not per flush): a decline is a property of the shape, so a 100-window save must not
 +    // print 100 identical lines -- but a second context on a second shape still gets its own
@@ -144247,7 +143981,7 @@ index e7ababe51..774b31ff2 100644
      // training
      ggml_opt_context_t opt_ctx = nullptr;
  
-@@ -462,6 +644,7 @@ private:
+@@ -462,6 +637,7 @@ private:
      llm_graph_result_ptr gf_res_reserve;
  
      llm_graph_result * gf_res_prev_active = nullptr;
@@ -144255,7 +143989,7 @@ index e7ababe51..774b31ff2 100644
  
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
-@@ -491,6 +674,7 @@ private:
+@@ -491,6 +667,7 @@ private:
      ggml_backend_event_ptr  ev_h_nextn_written;
      ggml_backend_event_ptr  ev_h_nextn_read;
      bool ev_h_nextn_written_recorded = false;
@@ -144263,7 +143997,7 @@ index e7ababe51..774b31ff2 100644
      bool ev_h_nextn_read_recorded    = false;
  
      // keep copies of the per-sequence memory on the device
-@@ -498,6 +682,17 @@ private:
+@@ -498,6 +675,17 @@ private:
  
      bool has_evaluated_once = false;
  
@@ -156501,10 +156235,10 @@ index d8cd441a5..f6b16cc9f 100644
  struct llama_sampler_top_n_sigma {
 diff --git a/src/llama-state-pipe.cpp b/src/llama-state-pipe.cpp
 new file mode 100644
-index 000000000..d85b819a3
+index 000000000..9e851dfb4
 --- /dev/null
 +++ b/src/llama-state-pipe.cpp
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,319 @@
 +// `llama_context`'s state PIPELINE -- the staged save/restore transport: the staging buffers, the per-device
 +// events and the backend a tensor's bytes are copied through (patch-restructure T5: moved VERBATIM out of
 +// `src/llama-context.cpp`).  Upstream's `state_get_size`/`state_get_data`/`state_set_data` keep their
@@ -156543,52 +156277,21 @@ index 000000000..d85b819a3
 +#include <unordered_map>
 +#include <emmintrin.h>
 +
-+uint8_t * llama_context::state_stage(size_t size) {
-+    if (buf_state_stage == nullptr || ggml_backend_buffer_get_size(buf_state_stage.get()) < size) {
-+        buf_state_stage.reset();
-+        // the pinned type of the output device (the first simple device of a meta device), as for the outputs
-+        // Fold (r96, PR #189): retained after the save (see the note above `llama_state_async_enabled`); it only
-+        // ever grows, so a small save after a large one keeps the large allocation.
-+        auto * dev = model.dev_output();
-+        ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-+        if (buft == nullptr && dev != nullptr && ggml_backend_dev_is_meta(dev) && ggml_backend_meta_dev_n_devs(dev) > 0) {
-+            buft = ggml_backend_dev_host_buffer_type(ggml_backend_meta_dev_simple_dev(dev, 0));
-+        }
-+        if (buft == nullptr) {
-+            return nullptr;
-+        }
-+        const size_t gran = 16u << 20;
-+        buf_state_stage.reset(ggml_backend_buft_alloc_buffer(buft, (size + gran - 1) / gran * gran));
-+        if (buf_state_stage == nullptr) {
-+            return nullptr;
-+        }
-+        // census (LLAMA_STATE_TIMING): WHICH allocation the batched state copy reads into.  Every device's pinned
-+        // host buffer type is named the same (`ROCm_Host`), so the DEVICE is the load-bearing field: under `-sm
-+        // tensor` this names simple device 0, i.e. one device's allocation read by all of them -- the destination
-+        // shape r379-wip measured at 313 ms of enqueue, and what wip/state-stage-per-device/ replaces with one
-+        // region per device (so this line is also how the new path proves it ran).
-+        static const bool st_timing_stage = getenv("LLAMA_STATE_TIMING") != nullptr;
-+        if (st_timing_stage) {
-+            ggml_backend_dev_t sdev = ggml_backend_buft_get_device(buft);
-+            LLAMA_LOG_INFO("state stage: dest %s on %s, %.1f MiB (%.1f MiB requested), grow-only\n",
-+                    ggml_backend_buffer_name(buf_state_stage.get()), sdev != nullptr ? ggml_backend_dev_name(sdev) : "?",
-+                    ggml_backend_buffer_get_size(buf_state_stage.get()) / 1048576.0, size / 1048576.0);
-+        }
-+    }
-+    return (uint8_t *) ggml_backend_buffer_get_base(buf_state_stage.get());
-+}
-+
-+// wip/state-stage-per-device: the destination of a batched state copy as one PACKED pinned region per simple device
-+// of a `-sm tensor` split (see llama-context.h).  One sentence of why: a device's slice of a state row is strided
-+// only because the destination is ONE device's allocation at that allocation's row pitch, and the split plan
-+// (`ggml_backend_buffer_get_tensor_split_plan`) describes exactly which runs belong to which device, so sizing the
-+// per-device regions is a sum over that plan and nothing here has to know the split geometry itself.
++// The destination of a batched state copy: one PACKED pinned region per simple device of a `-sm tensor` split, and
++// ONE region on the output device's own pinned host type when the output is not a split (`-sm layer`, one GPU) --
++// i.e. the single region r96 introduced is region 0 of this set, served by the same code, and there is no second
++// destination path (r498, `TODO` #395 retired the single-region branch).  See llama-context.h.
 +//
-+// Step 2 allocates and sizes the set from the plan and leaves every copy where it is; the census line reports each
-+// region's need and its grown (16 MiB-rounded, grow-only) capacity, which is the one cost this step introduces.  The
-+// cap is unchanged and stays a TOTAL: the per-device needs add up to the flush's own size by construction (a plan
-+// tiles its window, tests/test-backend-meta-plan.cpp), so `llama_state_async_enabled(total)` still bounds the sum,
-+// and a plan that did not add up is a decline rather than a silently over-pinned set.
++// One sentence of why: a device's slice of a state row is strided only because ONE destination at one allocation's
++// row pitch is read by every device of the split, and the split plan (`ggml_backend_buffer_get_tensor_split_plan`)
++// describes exactly which runs belong to which device, so sizing the regions is a sum over that plan and nothing here
++// has to know the split geometry itself.
++//
++// The cap stays a TOTAL: the per-device needs add up to the flush's own size by construction (a plan tiles its
++// window, tests/test-backend-meta-plan.cpp), so `llama_state_async_enabled(total)` bounds the sum, and a plan that
++// did not add up is a decline rather than a silently over-pinned set.  Each region is grown 16 MiB at a time and kept
++// for the context's lifetime (a small save after a large one keeps the large allocation), so the set's overhead is at
++// most n_dev x 16 MiB over the state.
 +size_t llama_context::state_stage_dev_count() const {
 +    const ggml_backend_dev_t dev = model.dev_output();
 +    if (dev == nullptr || !ggml_backend_dev_is_meta(dev)) {
@@ -156597,18 +156300,13 @@ index 000000000..d85b819a3
 +    return ggml_backend_meta_dev_n_devs(dev);
 +}
 +
-+// ON by default (step 7): the campaign's gates read 0.37x the synchronous arm with it on and 1.58x with it off, the
-+// restored text is byte-identical to the synchronous arm cycle by cycle on every arm, and the single-region path is
-+// kept as the kill switch's fallback (`LLAMA_STATE_STAGE_PER_DEVICE=0`) until one release has run it on -- AGENTS.md's
-+// default-on policy: a beneficial, gated feature ships ON and the variable exists only to turn it off.
-+bool llama_context::state_stage_dev_on() const {
-+    static const bool on = [] { const char * e = getenv("LLAMA_STATE_STAGE_PER_DEVICE"); return e == nullptr || atoi(e) != 0; }();
-+    return on && state_stage_dev_count() > 1;
-+}
-+
 +uint8_t * llama_context::state_stage_dev(size_t j, size_t size) {
 +    const ggml_backend_dev_t dev = model.dev_output();
-+    if (dev == nullptr || !ggml_backend_dev_is_meta(dev) || j >= ggml_backend_meta_dev_n_devs(dev)) {
++    const ggml_backend_dev_t sdev = dev == nullptr ? nullptr :
++            (ggml_backend_dev_is_meta(dev) ?
++                    (j < ggml_backend_meta_dev_n_devs(dev) ? ggml_backend_meta_dev_simple_dev(dev, j) : nullptr) :
++                    (j == 0 ? dev : nullptr));
++    if (sdev == nullptr) {
 +        return nullptr;
 +    }
 +    const size_t n_dev = state_stage_dev_count();
@@ -156617,10 +156315,8 @@ index 000000000..d85b819a3
 +    }
 +    ggml_backend_buffer_ptr & buf = buf_state_stage_dev[j];
 +    if (buf == nullptr || ggml_backend_buffer_get_size(buf.get()) < size) {
-+        // grow-only, as the single region is: a small save after a large one keeps the large allocation.  The
-+        // 16 MiB granule is the single region's, so the set's overhead is at most n_dev x 16 MiB over the state.
 +        buf.reset();
-+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_meta_dev_simple_dev(dev, j));
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(sdev);
 +        if (buft == nullptr) {
 +            return nullptr;
 +        }
@@ -156628,6 +156324,16 @@ index 000000000..d85b819a3
 +        buf.reset(ggml_backend_buft_alloc_buffer(buft, (size + gran - 1) / gran * gran));
 +        if (buf == nullptr) {
 +            return nullptr;
++        }
++        // census (LLAMA_STATE_TIMING): WHICH allocation each region is.  Every device's pinned host buffer type is
++        // named the same (`ROCm_Host`), so the DEVICE is the load-bearing field: a region allocated on the device
++        // that reads it is the whole point, and a line naming one device while the split has several is the r378
++        // destination shape (313 ms of enqueue on a 226.5 MiB state, `INVARIANTS.md` r379-wip).
++        static const bool st_timing_stage = getenv("LLAMA_STATE_TIMING") != nullptr;
++        if (st_timing_stage) {
++            LLAMA_LOG_INFO("state stage: region %zu: dest %s on %s, %.1f MiB (%.1f MiB requested), grow-only\n", j,
++                    ggml_backend_buffer_name(buf.get()), ggml_backend_dev_name(sdev),
++                    ggml_backend_buffer_get_size(buf.get()) / 1048576.0, size / 1048576.0);
 +        }
 +    }
 +    return (uint8_t *) ggml_backend_buffer_get_base(buf.get());
@@ -156641,18 +156347,58 @@ index 000000000..d85b819a3
 +    readers.clear();
 +    simple_tensors.clear();
 +    needs.assign(n_dev, 0);
-+    if (!state_stage_dev_on()) {
++    const ggml_backend_dev_t out_dev = model.dev_output();
++    if (out_dev == nullptr || wins.empty()) {
 +        return false;
 +    }
 +    // one warning per CONTEXT rather than one per flush: a decline is a property of the shape, not of the save
 +    auto decline = [&](const char * why, const ggml_tensor * t) {
 +        if (!state_stage_dev_warned) {
 +            state_stage_dev_warned = true;
-+            LLAMA_LOG_WARN("%s: the per-device state stage declined (%s%s%s); keeping the single region\n", __func__,
++            LLAMA_LOG_WARN("%s: the batched state stage declined (%s%s%s); taking the per-tensor path\n", __func__,
 +                    why, t != nullptr ? " on " : "", t != nullptr ? t->name : "");
 +        }
 +        return false;
 +    };
++
++    // NOT a split: one region on the output device's pinned host type, one whole-window copy per window, issued by the
++    // backend that owns that window's buffer.  This is r96's single region, expressed in the same slice machinery as
++    // the split below -- a one-piece plan per window -- so there is exactly ONE destination path (r498).
++    if (!ggml_backend_dev_is_meta(out_dev)) {
++        size_t total = 0;
++        for (size_t i = 0; i < wins.size(); ++i) {
++            const auto & w = wins[i];
++            ggml_backend_t bk = state_backend(w.tensor);
++            if (bk == nullptr) {
++                return decline("no backend for a window", w.tensor);
++            }
++            state_stage_slice sl;
++            sl.window    = i;
++            sl.device    = 0;
++            sl.src_off   = w.offset;
++            sl.src_pitch = w.size;
++            sl.dst_off   = 0;
++            sl.dst_pitch = w.size;
++            sl.size      = w.size;
++            sl.n_rows    = 1;          // one contiguous run: the `one-row` class of the census, one 1-D copy
++            sl.pack_off  = needs[0];
++            sl.mirrored  = false;
++            needs[0] += w.size;
++            slices.push_back(sl);
++            readers.push_back(bk);
++            simple_tensors.push_back(w.tensor);
++            total += w.size;
++        }
++        if (needs[0] == 0 || state_stage_dev(0, needs[0]) == nullptr) {
++            return decline("the region could not be allocated", nullptr);
++        }
++        static const bool st_timing_nosplit = getenv("LLAMA_STATE_TIMING") != nullptr;
++        if (st_timing_nosplit) {
++            LLAMA_LOG_INFO("state stage: not a split, 1 region, %zu whole-window piece(s) (state %.1f MiB)\n",
++                    slices.size(), total / 1048576.0);
++        }
++        return true;
++    }
 +
 +    size_t total = 0;
 +    size_t n_pieces = 0;
@@ -156735,8 +156481,8 @@ index 000000000..d85b819a3
 +
 +    // census (LLAMA_STATE_TIMING): what the set must hold against what it is holding, whose allocations they are, and
 +    // how the flush's windows divide into pieces.  A window with ONE piece on one device is already a whole-window
-+    // copy (MIRRORED, or a single-chunk row split); a multi-piece window is the one whose stride a per-device
-+    // destination can or cannot remove, so the histogram is what makes step 3's arms readable.
++    // copy (MIRRORED, a single-chunk row split, or any window of a non-split flush); a multi-piece window is the one
++    // whose stride a per-device destination can or cannot remove, so the histogram is what makes the arms readable.
 +    static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
 +    if (st_timing) {
 +        const ggml_backend_dev_t dev = model.dev_output();

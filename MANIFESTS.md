@@ -406,7 +406,7 @@ in CI.  The model-level gates are manual:
    (`prompt cache update took`) within `SAVE_SLOW_X` (3x) of the synchronous arm's -- r286's HARD 4, added
    because a region-backed buffer's per-row 2-D state copies made every batched arm **114x** slower than the
    synchronous one on a windowed split (4 686 ms vs 41 ms) while the text stayed byte-identical.  Required for
-   any change to `llama_io_write_host` / `llama_io_read_host`, `state_stage`, the state pipelining or its events,
+   any change to `llama_io_write_host` / `llama_io_read_host`, `state_stage_dev`, the state pipelining or its events,
    and **with `KV_WINDOW=<cells>` set** for anything that touches a region-backed buffer (r286, issue #313:
    the window's 2-D directions are 1-D only, in both the buffer interface and the async one).  **No
    other gate reaches the host path**: `llama-cli`/`llama-bench` never save a state, and the file-based slot
@@ -417,13 +417,18 @@ in CI.  The model-level gates are manual:
    `LLAMA_STATE_SEQ_FLAGS_ON_DEVICE`) is a different path and this gate does **not** reach it: it is covered
    by `tests/test-llama-context`, whose `cp_d` restores a sequence over the device io path and compares the
    replayed logits and `cp_d_s` compares the restored KV blob byte for byte (`-sm tensor`, 2 GPU).  Run that
-   binary for any change to those two classes or to `state_stage`/`llama_state_copy_staged` (r157).
+   binary for any change to those two classes or to `state_stage_dev`/`llama_state_copy_staged` (r157).
 
-   **r379 (`state-stage-per-device`), the per-device arms.**  With the per-device state stage as the DEFAULT, this
-   gate is also the campaign's performance oracle for that class, and four more checks belong to it:
-   (f) the **kill-switch control** — `LLAMA_STATE_STAGE_PER_DEVICE=0` must reproduce the previous release's shape
-   (r379 measured **1.56x** and `1 760 arm=per-row` / `440 arm=staged`, against 0.36x and `144 arm=tight` /
-   `0 arm=per-row` with it on), because "the new path is fast" is not a claim until the old path is shown to be slow;
+   **r379 (`state-stage-per-device`), the per-device arms.**  With the packed per-device state stage as the ONLY
+   destination (r498 deleted the single-region path and the `LLAMA_STATE_STAGE_PER_DEVICE` switch once a release had
+   run the flip), this gate is also the performance oracle for that class, and these checks belong to it:
+   (f) the **destination path is single, and every split shape takes it** — the arm set is the split it serves and
+   the shapes it must not decline: the canonical 2-device `-sm tensor` arm, a `-sm layer` arm (the output device is
+   not a split, so the same machinery serves one region and one whole-window copy per window) and a 1-device arm.  A
+   shape that declines to the per-tensor path is visible (`state stage: … declined`), and the pre-r379 destination is
+   **gone**, so "the new path is fast" is graded against the **synchronous arm** (e) rather than a kill switch: r379
+   measured 1.56x / 1 760 `arm=per-row` for the deleted single region against 0.36x / 144 `arm=tight` for this
+   one, and r498 re-read **0.38x** on the canonical arm and `0 arm=per-row`;
    (g) the census must be **exported** (`LLAMA_STATE_TIMING=1`) or the logs carry no class counts at all — the gate
    does not set it and cannot be told to per arm; (h) the frontend's per-flush class counts must be **tieable to the
    backend's arms**: the Flash-Next KV flush reads `tight 48 + one-row 589 + strided 0` with `per-row copies

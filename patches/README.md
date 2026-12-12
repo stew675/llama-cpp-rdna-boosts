@@ -31,7 +31,7 @@ that layer plus whatever foundational infrastructure that feature needs.  Two co
 longer carries exactly the lines it carried between r383 and r438.  **The content is unchanged** -- the applied set's
 tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREMENTS.tsv`](FILE-SET-RETIREMENTS.tsv)
 (124 rows for the r438 -> r439 transition, naming where every moved line went).  The rung syntax gate is
-`scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **10** inversions against a
+`scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **11** inversions against a
 ratchet of 32.
 
 The blocks are applied in filename order: the 19 official `0000`-`0018`, then the temporary `0300`.  The optional
@@ -92,6 +92,52 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261212.014 amendment: the batched state copy has ONE destination -- the single-region path and its switch are deleted (`TODO` #395, r498), block `0012`
+
+`TODO` #395 said the deletion was due one release after r379 flipped the default, so the kill switch could first run a
+release.  It has (r380-r497), and this amendment removes it: **`LLAMA_STATE_STAGE_PER_DEVICE` is gone**
+(`DIAGNOSTIC.md` §4's row with it), and so is everything on the losing side -- `llama_context::state_stage()` and
+`buf_state_stage` (`src/llama-state-pipe.cpp`, `llama-context.h`), and the single-region branches of
+`llama_io_write_host::flush_async` / `llama_io_read_host::flush_async` (`src/llama-context.cpp`, ~250 lines removed
+against ~120 added).
+
+The two classes are now ONE function each.  The packed per-device region set is the only destination, and the shapes
+the single region existed for are **served by the same machinery instead of a second copy of it**: a non-split output
+device (one GPU, and `-sm layer` where `dev_output()` is not the Meta device) is **one region on the output device's
+own pinned host type** -- logically r96's buffer -- and its flush **declines nothing**: `state_stage_dev_begin` builds
+one `n_rows == 1` slice per window there, so the copy is exactly the one queued 1-D whole-window read/write the
+single-region branch issued, the group plan and the event plan are the same, and the census calls it the `one-row`
+class.  `llama_state_copy_staged`'s pinned band (the device-state copy, r157) reads region 0, as it read the single
+region.  A flush that genuinely declines (an unusable/ non-adding-up plan, a window this split cannot read, an
+allocation failure, a box with no host buffer type) now falls to the **per-tensor** path
+(`ggml_backend_tensor_get_n` / `set_n`) instead of the single region; that path is also what
+`LLAMA_STATE_ASYNC=0`/`_MAX_MIB` always used, so it is not new code.
+
+**Both `ggml_cuda_rows_to_host` arms keep callers, which was #395's open question, and the census answers it** (not an
+argument): with the state path packed, the only multi-row read left in a real server is the **output/logits read** --
+`d2h: dev N 'result_output' arm=per-row` **130 times per `gate-state-pipe` arm** on the 35B-A3B + DFlash2 speculator
+shape (a 2-row verify batch at pitches 496640/993280), so `per-row` is live on a path the state stage never touches;
+`staged` is what the **synchronous** arms use (120 `arm=staged` on the split arm, i.e. the per-tensor
+`get_tensor_get_n` -> 2-D getter route, and the KV region helper).  The state flush itself now issues **0 `per-row`**
+reads on every validated shape: 480 `arm=tight` on the 2-device split (`tight 40 + one-row 360` per flush, 40 x 3
+flushes per arm) and **no `d2h:` line at all** on a non-split flush (a one-row piece takes the plain whole-tensor read).
+
+**Measured** (gfx1201, ROCm 10.2, `gate-state-pipe.sh`): canonical 2-device `-sm tensor` (35B-A3B UD-Q4_K_M) **0.38x**
+the synchronous arm (15.6 vs 40.7 ms save+load, r497 shipped 0.36x), `KV_WINDOW=4096` **0.43x** (18.3 vs 42.2 ms), and
+**5/5 restored cycles byte-identical** in both; a `-sm layer` 2-device arm **PASS** (1.01-1.28x, text identical) and a
+1-device arm **PASS** (`state stage: not a split, 1 region, 80 whole-window piece(s)`, 0.98x); a 58 691-token
+long-context server arm (27B Q8_0, 3 devices, `-c 61440`, `--cache-ram`) with the batched path forced
+(`LLAMA_STATE_ASYNC_MAX_MIB=16384`) save+restores a **2 100.9 MiB** state (128 pieces, 8 groups, 196.85 ms at
+12.4 GiB/s; restore 155.76 ms) and reads the **same five response hashes as r497** (`aff06ada6a66`, `4cae59542b3e`,
+a0dfa9a72f0a`, then `aff06ada6a66` and `4cae59542b3e` again on the two restores), the 960-char answer naming all
+twelve wikitext articles; `gate-ckpt-reuse.sh` PASSes on the old and the new build with the four request texts
+byte-identical, and `gate-prefill-logits.sh` reads **0.000000 / 100.000 %**.
+
+**Verify** `scripts/gate-state-pipe.sh` (its (f) control is now the shape set -- the 2-device split, `-sm layer` and
+1 device -- because there is no switch left to turn the old path on; the deletion is graded against the synchronous
+arm), `tests/test-llama-context` on a 2-device `-sm tensor` arm for the `cp_d`/`cp_d_s` device-io path, and
+`tests/test-backend-meta-plan` for the split geometry.  `DIAGNOSTIC.md` §3/§4, `ENVIRONMENT.md` §4, `INVARIANTS.md` r498.
 
 ### 261212.010 amendment: the stage-vs-gather crossover belongs to the staging FORM (`TODO` #387, r497), block `0012`
 
@@ -1985,7 +2031,7 @@ still assumes it: that is upstream's declaration to fix, tracked as an `upstream
 | 527 | `src/llama-model-loader.cpp` | the loader hook: the host-expert placement, `mlock`, the lazy reader's registration |
 | 350 | `ggml/src/ggml-backend-meta.cpp` | the Meta backend's context-side seams |
 | 62 | `ggml/src/ggml-backend.cpp` | the scheduler's **staged-repoint restore** (r431): the pipeline points a split input's copy tensor into the ring for the pass that consumes it, and puts the pointer back once that compute is enqueued; and the **stage-slot free event's owner** (r442): a consuming split records ITS OWN backend's free event, never the buffer's last filler's |
-| 329+306 | `src/llama-lazy-reader.cpp`, `src/llama-state-pipe.cpp` | the managed lazy reader and the pipelined state save/restore |
+| 330+319 | `src/llama-lazy-reader.cpp`, `src/llama-state-pipe.cpp` | the managed lazy reader and the pipelined state save/restore |
 
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
 `tests/` additions and the four delivery tests.
