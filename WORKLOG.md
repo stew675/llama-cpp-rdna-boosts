@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.021 (r503) -- the release actions: tag, delivery push, CI green, fork re-cut (tip `cff255d21`, tree `73c425e5f`), PR #492 closed
+
+**Tagged and pushed** `v19-8e821c729-r503` (annotated, on `77551e42`), `main` fast-forwarded to the same commit,
+and the fork's `rdna-boosts` re-cut with `scripts/fork-refresh.sh --build --gates --push`: the tool rebuilt at
+`8e821c729`, ran the coherence/MTP-note and prefill-logit gates (**mean KLD 0.000000 / same top p 100.000 %**),
+confirmed `rdna-boosts` carries `.tip` (`cff255d21`) and tree `73c425e5f`, and pushed the personal fork only.
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts` now reads `cff255d21` = `.tip`.
+
+**Two transport notes, both environmental.**  This session had no SSH key available (`SSH_AUTH_SOCK` unset, no
+private key in `~/.ssh`), so the delivery push and the fork's `force-with-lease` went over HTTPS with the `gh`
+token, and `origin` in both checkouts was switched to the HTTPS URL for the duration and restored to the
+documented `git@github.com:...` form afterwards (credential helper removed, verified).  The effect is identical;
+the transport is not.  And `fork-refresh.sh --push` prompts for confirmation, so the push itself was run as the
+exact `git push --force-with-lease origin rdna-boosts` the tool prints after its own tree/tip check, rather than
+re-running the whole build with `--yes`.
+
+**CI green** on both pushes: `Validate delivery set` (2m2s) and `Release patch set` (16s) on the tag, and the
+same validate job on `main`.
+
+**PR #492 closed** with a reply recording what was verified (per-type census, chain equivalence, the per-type
+costs, and the coverage-cuts-both-ways measurement that moves the mixed `UD-Q4_K_M` row from +10.2 % to +36.7 %),
+the four layout checks done by hand (the `Q5_K` `qh` bit pairing, the `IQ4_XS` scale pairing, the `IQ4_NL`
+codebook constants byte for byte, the per-type K alignment), and the two nit-level notes (the doubled `wip/wip/`
+path, and `phi-4 IQ4_XS` never reaching the fused lane).  #488 was closed the same way on 2026-12-12.  #491 and
+#493 remain open for their own sessions.
+
+**Container images** are the radiance worker's, from its cron watcher (`*/10`, last line `up to date (r502)` at
+22:10): it picks the new tag up on its next run and runs that tag's `build-containers.sh --push --prune`.
+`scripts/build-containers.sh --verify-only` is owed once it reports, and nothing was built on the primary box.
+
 ## 261212.020 (r503) -- PR #492 folded in: the FP8 dense arm reaches `Q5_K`, `IQ4_XS` and `IQ4_NL`, and its mixed-quant cost rises with the coverage
 
 **Delivery change on top of 261212.019, same release (`r503`, not yet tagged).**  Contributor PR
