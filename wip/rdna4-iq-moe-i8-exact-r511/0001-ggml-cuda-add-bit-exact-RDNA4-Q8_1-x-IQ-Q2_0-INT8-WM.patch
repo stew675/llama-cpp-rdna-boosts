@@ -1,0 +1,1481 @@
+From a68ef69872a2aff753a57f16f4c609a48e716bf3 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 07:34:10 +0800
+Subject: [PATCH] ggml-cuda: add bit-exact RDNA4 Q8_1 x IQ/Q2_0 INT8-WMMA
+ routed-expert MoE kernel
+
+Adds exact-integer Q8_1 x {IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0}
+routed-expert INT8-WMMA kernels (v_wmma_i32_16x16x16_iu8, 383 TOPS) with
+fused gate+up+SwiGLU and J=32/J=64 tile support inside mmq-moe-kq-f16.cu
+(block 0006 only).
+
+Uses the exact MMQ Q8_1 D4 activation quantization, exact integer weight
+grid/table codes, and the exact MMQ FP32 scale accumulation expression
+`acc += ((float) iacc * ws) * yda`, eliminating the FP16 activation/weight
+rounding KLD (0.0229-0.0299) that kept r505 GGML_CUDA_MOE_KQ_F16_IQ=1
+opt-in. Verified bit-identical to stock MMQ (96/96 routed-expert layers
+max_abs=0 / NMSE=0.000e+00, Mean KLD=0.000000 / 100.000% same top-p on
+both J=32 and J=64, identical greedy SHA256 across all switch arms) while
+delivering +24.7% pp4096 at -ub 512 and +4-6% at -ub 2048 on 2x R9700.
+
+Default ON (=1); GGML_CUDA_MOE_KQ_I8_IQ=0 restores stock MMQ for IQ/Q2_0,
+GGML_CUDA_MOE_KQ_F16_IQ=1 still selects the r505 opt-in FP16 IQ path, and
+GGML_CUDA_MOE_KQ_F16=0 disables all routed-expert WMMA.
+---
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu | 1412 ++++++++++++++++++++++++--
+ 1 file changed, 1339 insertions(+), 73 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+index 738948269..f159dd006 100644
+--- a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
++++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+@@ -48,6 +48,35 @@ bool ggml_cuda_moe_kq_f16_iq_enabled() {
+     return on;
+ }
+ 
++// Exact-integer Q8_1 x IQ/Q2_0 INT8-WMMA path on RDNA4 (v_wmma_i32_16x16x16_iu8, 383 TOPS):
++// Uses the exact same 32-element Q8_1 activation quantization and exact integer grid/table codes +
++// FP32 sub-block scales as MMQ, eliminating both FP16 weight rounding and FP16 activation mismatch
++// against MMQ while running register-resident with fused gate+up+SwiGLU.
++// Default ON (=1); `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ for IQ/Q2_0 (and `GGML_CUDA_MOE_KQ_F16=0`
++// disables all routed-expert WMMA).  If `GGML_CUDA_MOE_KQ_F16_IQ=1` is set explicitly, the opt-in FP16
++// IQ path takes precedence to preserve r505 A/B compatibility.
++static bool ggml_cuda_moe_kq_i8_iq_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_MOE_KQ_I8_IQ");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
++static bool mkqi_use_for_type(const ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ3_XXS:
++        case GGML_TYPE_IQ3_S:
++        case GGML_TYPE_IQ4_XS:
++        case GGML_TYPE_IQ4_NL:
++        case GGML_TYPE_Q2_0:
++            return !ggml_cuda_moe_kq_f16_iq_enabled() && ggml_cuda_moe_kq_i8_iq_enabled();
++        default:
++            return false;
++    }
++}
++
+ bool ggml_cuda_moe_kq_f16_type_ok(const ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_Q4_K:
+@@ -60,7 +89,7 @@ bool ggml_cuda_moe_kq_f16_type_ok(const ggml_type type) {
+         case GGML_TYPE_IQ4_XS:
+         case GGML_TYPE_IQ4_NL:
+         case GGML_TYPE_Q2_0:
+-            return ggml_cuda_moe_kq_f16_iq_enabled();
++            return ggml_cuda_moe_kq_f16_iq_enabled() || ggml_cuda_moe_kq_i8_iq_enabled();
+         default:
+             return false;
+     }
+@@ -2462,95 +2491,1332 @@ static void mkqf_dispatch_launch(const ggml_type type, const mkqf_args & a, cons
+     }
+ }
+ 
+-// the activation rows this kernel reads, as f16: row r is token r (per_token: gate / up, src1 broadcast to the experts); one rounding
+-static __global__ void mkqf_rows_to_f16(const float * __restrict__ src1, const int64_t s12, const int K, _Float16 * __restrict__ yh) {
+-    const int64_t r = blockIdx.x;
+-    const int k = (blockIdx.y*blockDim.x + threadIdx.x)*4;
+-    if (k >= K) {
+-        return;
+-    }
+-    const float4 v = *(const float4 *) (src1 + r*s12 + k);
+-    _Float16 * o = yh + r*K + k;
+-    o[0] = (_Float16) v.x; o[1] = (_Float16) v.y; o[2] = (_Float16) v.z; o[3] = (_Float16) v.w;
++// =================================================================================================
++// Exact-integer Q8_1 x IQ/Q2_0 RDNA4 INT8-WMMA routed-expert kernels (v_wmma_i32_16x16x16_iu8)
++// =================================================================================================
++// Uses the exact same 32-element Q8_1 activation quantization (D4 layout) and exact integer weight
++// grid/table codes + FP32 sub-block scales as MMQ, computing exact int32 sub-block dot products in
++// hardware (383 TOPS vs 191 TFLOPS FP16 WMMA) with register-resident weights and fused gate+up+SwiGLU.
++
++typedef int mkqi_v2i __attribute__((ext_vector_type(2)));
++typedef int mkqi_v8i __attribute__((ext_vector_type(8)));
++
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++// 4 nibbles (lo or hi) from 4 packed bytes q4 mapped directly to 4 signed int8 in kvalues_iq4nl[16] via 3x v_perm_b32.
++static __device__ __forceinline__ int mkqi_iq4nl_i4(
++        const uint32_t q4, const bool hi_nib,
++        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
++    const uint32_t q    = hi_nib ? (q4 >> 4) : q4;
++    const uint32_t q7   = q & 0x07070707u;
++    const uint32_t v_lo = __builtin_amdgcn_perm(t1, t0, q7);
++    const uint32_t v_hi = __builtin_amdgcn_perm(t3, t2, q7);
++    const uint32_t mask = 0x03020100u | ((q & 0x08080808u) >> 1);
++    return (int) __builtin_amdgcn_perm(v_hi, v_lo, mask);
+ }
+ 
+-// Flat coalesced F32 -> F16 pre-pass for contiguous per-(token,slot) down activations (8 elements/thread).
+-static __global__ void mkqf_flat_to_f16(const float * __restrict__ src, const int64_t n_elem, _Float16 * __restrict__ dst) {
+-    const int64_t idx = (int64_t(blockIdx.x)*blockDim.x + threadIdx.x)*8;
+-    if (idx + 8 > n_elem) {
+-        return;
+-    }
+-    const float4 v0 = *(const float4 *) (src + idx + 0);
+-    const float4 v1 = *(const float4 *) (src + idx + 4);
+-    *(mkqf_h8 *) (dst + idx) = (mkqf_h8) {
+-        (_Float16) v0.x, (_Float16) v0.y, (_Float16) v0.z, (_Float16) v0.w,
+-        (_Float16) v1.x, (_Float16) v1.y, (_Float16) v1.z, (_Float16) v1.w
+-    };
++// 1 byte of Q2_0 (4 x 2-bit codes c in {0,1,2,3} -> signed int8 (c - 1) in {-1,0,1,2}) via 1x v_perm_b32.
++static __device__ __forceinline__ int mkqi_q2_0_i4(const uint32_t byte) {
++    const uint32_t idx = (byte & 0x03u) | ((byte & 0x0Cu) << 6) | ((byte & 0x30u) << 12) | ((byte & 0xC0u) << 18);
++    return (int) __builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, idx);
+ }
+ 
+-static bool mkqf_glu_shape_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
+-        const ggml_tensor * glu_dst) {
+-    if (glu_dst == nullptr || !ggml_cuda_moe_kq_f16_glu_enabled()) {
+-        return false;
+-    }
+-    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1];
+-    if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 || ne11 != 1 ||
+-            src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0) {
+-        return false;
++template <int QT>
++static __device__ __forceinline__ float mkqi_iq256_scale_f32(
++        const mkqf_iq256_blk<QT> & blk, const float d_f, const int ib, const int k2) {
++    if constexpr (QT == 3) {
++        const uint32_t sc_b = (blk.w[10 + (ib >> 2)] >> (8*(ib & 3))) & 0xFFu;
++        const int ls = (int) ((sc_b >> (4*k2)) & 0xFu);
++        return (ls * d_f + d_f * 0.5f) * 0.25f;
++    } else if constexpr (QT == 4) {
++        const int ls = (int) (blk.w[8 + ib] >> 28);
++        return (ls * d_f + d_f * 0.5f) * 0.5f;
++    } else if constexpr (QT == 5) {
++        const uint32_t sc_b = (blk.w[14] >> (8*(ib >> 1))) & 0xFFu;
++        const int ls = (int) ((sc_b >> (4*(ib & 1))) & 0xFu);
++        return d_f * (float) (1 + 2*ls);
++    } else {
++        const uint32_t scales_h = blk.w[0] & 0xFFFFu;
++        const uint32_t scales_l = (blk.w[0] >> 16) | (blk.w[1] << 16);
++        const uint32_t sl = (scales_l >> (8*(ib >> 1))) & 0xFFu;
++        const int ls = (int) (((sl >> (4*(ib & 1))) & 0xFu) | (((scales_h >> (2*ib)) & 3u) << 4));
++        return d_f * (float) (ls - 32);
+     }
+-    const int64_t n_experts = src0s[0]->ne[2];
+-    if (!mmq_rdna3_5_id_n_experts_ok(n_experts)) {
+-        return false;
++}
++
++template <int QT>
++static __device__ __forceinline__ mkqi_v2i mkqi_iq256_dequant_i8(
++        const mkqf_iq256_blk<QT> & blk, const int ib, const int k2, const int h,
++        const uint32_t * __restrict__ grid32_sh, const uint64_t * __restrict__ grid64_sh,
++        const uint8_t * __restrict__ ksigns_sh,
++        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
++    if constexpr (QT == 3) {
++        const int il = 2*k2 + h;
++        const int shft = 16*(ib & 1) + 8*k2;
++        const uint32_t q_b  = (blk.w[ib >> 1]       >> shft) & 0xFFu;
++        const uint32_t sgn  = (blk.w[4 + (ib >> 1)] >> shft) & 0xFFu;
++        const uint32_t qh_b = (blk.w[8 + (ib >> 2)] >> (8*(ib & 3))) & 0xFFu;
++        const uint32_t idx  = q_b | ((qh_b << (8 - 2*il)) & 0x300u);
++        const uint64_t g64  = grid64_sh[idx];
++        return mkqi_v2i{
++            apply_ksigns((uint32_t) g64,         sgn, 0),
++            apply_ksigns((uint32_t) (g64 >> 32), sgn, 4)
++        };
++    } else if constexpr (QT == 4) {
++        const int il = 2*k2 + h;
++        const uint32_t aux32 = blk.w[8 + ib];
++        const uint32_t q_w   = blk.w[ib] >> (16*k2);
++        const uint32_t g0    = grid32_sh[q_w & 0xFFu];
++        const uint32_t g1    = grid32_sh[(q_w >> 8) & 0xFFu];
++        const uint32_t sgn   = (uint32_t) ksigns_sh[(aux32 >> (7*il)) & 127u];
++        return mkqi_v2i{
++            apply_ksigns(g0, sgn, 0),
++            apply_ksigns(g1, sgn, 4)
++        };
++    } else if constexpr (QT == 5) {
++        const int il = 2*k2 + h;
++        const uint32_t qh_b = (blk.w[12 + (ib >> 2)] >> (8*(ib & 3))) & 0xFFu;
++        const uint32_t q_w  = blk.w[ib] >> (16*k2);
++        const uint32_t i0   = (q_w & 0xFFu)        | ((qh_b << (8 - 2*il)) & 256u);
++        const uint32_t i1   = ((q_w >> 8) & 0xFFu) | ((qh_b << (7 - 2*il)) & 256u);
++        const uint32_t g0   = grid32_sh[i0];
++        const uint32_t g1   = grid32_sh[i1];
++        const uint32_t sgn  = (blk.w[8 + (ib >> 1)] >> (16*(ib & 1) + 8*k2)) & 0xFFu;
++        return mkqi_v2i{
++            apply_ksigns(g0, sgn, 0),
++            apply_ksigns(g1, sgn, 4)
++        };
++    } else {
++        const uint32_t q0 = blk.w[2 + 2*ib + 0];
++        const uint32_t q1 = blk.w[2 + 2*ib + 1];
++        return mkqi_v2i{
++            mkqi_iq4nl_i4(q0, k2 != 0, t0, t1, t2, t3),
++            mkqi_iq4nl_i4(q1, k2 != 0, t0, t1, t2, t3)
++        };
+     }
+-    const ggml_tensor * wg = src0s[0];
+-    const ggml_tensor * wu = src0s[1];
+-    const int64_t k_align = mkqf_type_uses_128(wg->type) ? 128 : 256;
+-    if (!ggml_cuda_moe_kq_f16_type_ok(wg->type) || ne10 % k_align != 0 ||
+-            wg->type != wu->type || wg->ne[0] != ne10 || wg->ne[3] != 1 ||
+-            !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu)) {
+-        return false;
++}
++
++template <int QT>
++static __device__ __forceinline__ float mkqi_iq128_scale_f32(const mkqf_iq128_blk & blk, const int ib) {
++    if constexpr (QT == 7) {
++        return (float) __builtin_bit_cast(_Float16, blk.d_raw[ib]);
++    } else {
++        return (float) __builtin_bit_cast(_Float16, blk.d_raw[ib >> 1]);
+     }
+-    if (glu_dst->type != GGML_TYPE_F32 || glu_dst->nb[0] != sizeof(float) ||
+-            glu_dst->nb[2] != n_expert_used * glu_dst->nb[1]) {
+-        return false;
++}
++
++template <int QT>
++static __device__ __forceinline__ mkqi_v2i mkqi_iq128_dequant_i8(
++        const mkqf_iq128_blk & blk, const int ib, const int k2,
++        const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
++    if constexpr (QT == 7) {
++        return mkqi_v2i{
++            mkqi_iq4nl_i4(blk.q[2*ib + 0], k2 != 0, t0, t1, t2, t3),
++            mkqi_iq4nl_i4(blk.q[2*ib + 1], k2 != 0, t0, t1, t2, t3)
++        };
++    } else {
++        const int ib2 = ib >> 1;
++        const int k4  = 2*(ib & 1) + k2;
++        const uint32_t q16 = (blk.q[2*ib2 + (k4 >> 1)] >> (16*(k4 & 1))) & 0xFFFFu;
++        return mkqi_v2i{
++            mkqi_q2_0_i4(q16 & 0xFFu),
++            mkqi_q2_0_i4(q16 >> 8)
++        };
+     }
+-    return true;
+ }
++#endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+ 
+-bool ggml_cuda_moe_kq_f16_glu_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
+-        const ggml_tensor * glu_dst, const bool eligible) {
+-    return eligible && ggml_cuda_moe_kq_f16_mode() == 1 && mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst);
++// Exact 32-element Q8_1 (D4 layout) activation quantizer matching quantize_mmq_q8_1 bit-for-bit.
++// Quantizes nrows_y rows (ne12 unique tokens for gate/up, or ne12*n_expert_used rows for down)
++// into contiguous int8 yq[nrows_y][K] + float yd[nrows_y][K/32].
++static __global__ void mkqi_quantize_q8_1_kernel(
++        const float * __restrict__ src1, const int64_t ys11, const int64_t ys12, const int yne11,
++        const int K, int8_t * __restrict__ yq, float * __restrict__ yd) {
++    const int64_t r   = blockIdx.x;
++    const int64_t tok = yne11 == 1 ? r : (r / yne11);
++    const int64_t slt = yne11 == 1 ? 0 : (r % yne11);
++    const float * xrow = src1 + tok*ys12 + slt*ys11;
++    const int n_blocks32 = K >> 5;
++    const int lane8 = threadIdx.x & 7;
++    const int gstep = blockDim.x >> 3;
++    char4 * yq4 = (char4 *) (yq + r * K);
++    float * ydr = yd + r * n_blocks32;
++
++    for (int ib = (threadIdx.x >> 3); ib < n_blocks32; ib += gstep) {
++        const float4 xi = *(const float4 *) (xrow + ib*32 + lane8*4);
++        float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, WARP_SIZE));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, WARP_SIZE));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, WARP_SIZE));
++        const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++        const float d     = amax > 0.0f ? (1.0f / d_inv)  : 0.0f;
++        char4 q;
++        q.x = (int8_t) roundf(xi.x * d_inv);
++        q.y = (int8_t) roundf(xi.y * d_inv);
++        q.z = (int8_t) roundf(xi.z * d_inv);
++        q.w = (int8_t) roundf(xi.w * d_inv);
++        yq4[ib*8 + lane8] = q;
++        if (lane8 == 0) {
++            ydr[ib] = d;
++        }
++    }
+ }
+ 
+-static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
+-        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
+-        ggml_tensor * glu_dst) {
+-    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
+-    if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 || src1->nb[0] != sizeof(float) ||
+-            (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0) {
+-        return false;
++// Flat coalesced Q8_1 (D4 layout) quantizer for contiguous activations (100% lane utilization even at small K=640).
++static __global__ void mkqi_quantize_q8_1_flat_kernel(
++        const float * __restrict__ src, const int64_t total_blocks32,
++        int8_t * __restrict__ yq, float * __restrict__ yd) {
++    const int64_t ib = (int64_t(blockIdx.x) * (blockDim.x >> 3)) + (threadIdx.x >> 3);
++    if (ib >= total_blocks32) {
++        return;
+     }
+-    const int64_t n_experts = src0s[0]->ne[2];
+-    if (!mmq_rdna3_5_id_n_experts_ok(n_experts)) {
+-        return false;
++    const int lane8 = threadIdx.x & 7;
++    const float4 xi = *(const float4 *) (src + ib*32 + lane8*4);
++    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
++    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, WARP_SIZE));
++    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, WARP_SIZE));
++    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, WARP_SIZE));
++    const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++    const float d     = amax > 0.0f ? (1.0f / d_inv)  : 0.0f;
++    char4 q;
++    q.x = (int8_t) roundf(xi.x * d_inv);
++    q.y = (int8_t) roundf(xi.y * d_inv);
++    q.z = (int8_t) roundf(xi.z * d_inv);
++    q.w = (int8_t) roundf(xi.w * d_inv);
++    ((char4 *) yq)[ib*8 + lane8] = q;
++    if (lane8 == 0) {
++        yd[ib] = d;
+     }
+-    const bool fused_glu = n == 2 && glu_dst != nullptr;
+-    if (fused_glu) {
+-        if (!mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst)) {
+-            return false;
++}
++
++struct mkqi_args {
++    const char * x;
++    const char * x_up;
++    const int32_t * ids_dst;
++    const int32_t * expert_bounds;
++    const uint32_t * descriptors;
++    int max_descriptors;
++    int descriptor_blocks;
++    float * dst;
++    int nrows_x;
++    int stride_row_x;
++    int64_t stride_channel_x;
++    int stride_col_dst;
++    int nkb;
++    int ydiv;
++    const int8_t * yq;
++    const float * yd;
++};
++
++// Exact-integer IQ256 (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) non-GLU routed-expert INT8-WMMA kernel.
++// NW=8, NT=1 (128 rows/WG) for both J=32 and J=64 -> zero spill, <=128 VGPRs (2 WGs/CU).
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_iq256_kernel(
++        const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW    = 8;
++    constexpr int I     = NW*16; // 128 rows/WG
++    constexpr int NTJ   = J / 16;
++    constexpr int KS    = 256 + 16;
++    constexpr int NTHR  = NW*32;
++    constexpr int NY_LP = (J * 16) / NTHR; // 2 (J=32) or 4 (J=64)
++    constexpr int ND_LP = (J * 8) / NTHR;  // 1 (J=32) or 2 (J=64)
++    constexpr int BS    = QT == 3 ? int(sizeof(block_iq2_s)) :
++                          QT == 4 ? int(sizeof(block_iq3_xxs)) :
++                          QT == 5 ? int(sizeof(block_iq3_s)) : int(sizeof(block_iq4_xs));
++    constexpr int G32_N = (QT == 4) ? 256 : (QT == 5) ? 512 : 1;
++    constexpr int G64_N = (QT == 3) ? 1024 : 1;
++    constexpr int KS_N  = (QT == 4) ? 128 : 1;
++
++    __shared__ int ids_sh[J];
++    __shared__ __attribute__((aligned(16))) int8_t ytile[J][KS];
++    __shared__ __attribute__((aligned(16))) float  ydtile[8][J];
++    __shared__ uint32_t grid32_sh[G32_N];
++    __shared__ uint64_t grid64_sh[G64_N];
++    __shared__ uint8_t  ksigns_sh[KS_N];
++
++    const int lane = threadIdx.x;
++    const int wave = threadIdx.y;
++    const int tid  = wave*32 + lane;
++    const int it   = blockIdx.x;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++    const int m0_y = tid >> 4;
++    const int k16  = 16*(tid & 15);
++    const int r0_d = tid >> 3;
++    const int ib_d = tid & 7;
++
++    if constexpr (QT == 3) {
++        for (int i = tid; i < 1024; i += NTHR) {
++            grid64_sh[i] = iq2s_grid[i];
+         }
+-    } else {
+-        for (int i = 0; i < n; ++i) {
+-            const ggml_tensor * w = src0s[i];
+-            const ggml_tensor * d = dsts[i];
+-            const int64_t k_align = mkqf_type_uses_128(w->type) ? 128 : 256;
+-            if (!ggml_cuda_moe_kq_f16_type_ok(w->type) || ne10 % k_align != 0 || w->ne[0] != ne10 ||
+-                    w->ne[2] != n_experts || w->ne[3] != 1 || d->nb[2] != n_expert_used*d->nb[1] || d->nb[0] != sizeof(float)) {
+-                return false;
+-            }
++    } else if constexpr (QT == 4) {
++        if (tid < 256) {
++            grid32_sh[tid] = iq3xxs_grid[tid];
++        }
++        if (tid < 128) {
++            ksigns_sh[tid] = ksigns_iq2xs[tid];
++        }
++    } else if constexpr (QT == 5) {
++        for (int i = tid; i < 512; i += NTHR) {
++            grid32_sh[i] = iq3s_grid[i];
++        }
++    }
++    __syncthreads();
++
++    const uint32_t * kv = (const uint32_t *) kvalues_iq4nl;
++    const uint32_t t0 = (QT == 6) ? kv[0] : 0u;
++    const uint32_t t1 = (QT == 6) ? kv[1] : 0u;
++    const uint32_t t2 = (QT == 6) ? kv[2] : 0u;
++    const uint32_t t3 = (QT == 6) ? kv[3] : 0u;
++
++    const int K   = nkb*256;
++    const int n32 = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row  = min(it*I + wave*16 + l16, nrows_x - 1);
++        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv[ND_LP];
++        mkqf_iq256_blk<QT> wn, wc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    const int e = ids_sh[m0_y + 16*p];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    ydv[p] = yd[int64_t(e / ydiv)*n32 + doff];
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    *(mkqf_v4i *) &ytile[m0_y + 16*p][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    ydtile[ib_d][r] = ydv[p];
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqf_iq256_load_blk<QT>(xrow, h, wn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            wc = wn;
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
++            }
++
++            const float d_f = (float) __builtin_bit_cast(_Float16, wc.d_raw);
++#pragma unroll
++            for (int ib = 0; ib < 8; ++ib) {
++                if constexpr (QT == 3) {
++#pragma unroll
++                    for (int k2 = 0; k2 < 2; ++k2) {
++                        const int koff = 32*ib + 16*k2 + 8*h;
++                        const mkqi_v2i A = mkqi_iq256_dequant_i8<QT>(wc, ib, k2, h, grid32_sh, grid64_sh, ksigns_sh, t0, t1, t2, t3);
++                        const float ws   = mkqi_iq256_scale_f32<QT>(wc, d_f, ib, k2);
++#pragma unroll
++                        for (int t = 0; t < NTJ; ++t) {
++                            if (has_t[t]) {
++                                const mkqi_v2i B = *(const mkqi_v2i *) &ytile[16*t + l16][koff];
++                                mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                                iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
++                                const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                                const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                                const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++#pragma unroll
++                                for (int e = 0; e < 8; ++e) {
++                                    acc[t][e] += ((float) iacc[e] * ws) * yda[e];
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    const int koff0 = 32*ib + 8*h;
++                    const int koff1 = 32*ib + 16 + 8*h;
++                    const mkqi_v2i A0 = mkqi_iq256_dequant_i8<QT>(wc, ib, 0, h, grid32_sh, grid64_sh, ksigns_sh, t0, t1, t2, t3);
++                    const mkqi_v2i A1 = mkqi_iq256_dequant_i8<QT>(wc, ib, 1, h, grid32_sh, grid64_sh, ksigns_sh, t0, t1, t2, t3);
++                    const float ws    = mkqi_iq256_scale_f32<QT>(wc, d_f, ib, 0);
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][koff0];
++                            const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][koff1];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++                            const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                            const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                            const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                acc[t][e] += ((float) iacc[e] * ws) * yda[e];
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        const int r_out = it*I + wave*16 + l16;
++        if (r_out < nrows_x) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = acc[t][e];
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++#endif
++}
++
++// Exact-integer IQ256 fused gate+up+SwiGLU INT8-WMMA kernel (8 warps = 4 gate + 4 up, 64 rows/WG).
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_iq256_glu_kernel(
++        const char * __restrict__ x_gate, const char * __restrict__ x_up,
++        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW     = 8;
++    constexpr int N_TILE = 64;
++    constexpr int NTJ    = J / 16;
++    constexpr int KS     = 256 + 16;
++    constexpr int NTHR   = NW*32;
++    constexpr int NY_LP  = (J * 16) / NTHR; // 2 (J=32) or 4 (J=64)
++    constexpr int ND_LP  = (J * 8) / NTHR;  // 1 (J=32) or 2 (J=64)
++    constexpr int BS     = QT == 3 ? int(sizeof(block_iq2_s)) :
++                           QT == 4 ? int(sizeof(block_iq3_xxs)) :
++                           QT == 5 ? int(sizeof(block_iq3_s)) : int(sizeof(block_iq4_xs));
++    constexpr int G32_N  = (QT == 4) ? 256 : (QT == 5) ? 512 : 1;
++    constexpr int G64_N  = (QT == 3) ? 1024 : 1;
++    constexpr int KS_N   = (QT == 4) ? 128 : 1;
++
++    __shared__ int ids_sh[J];
++    __shared__ union {
++        __attribute__((aligned(16))) int8_t ytile[J][KS];
++        __attribute__((aligned(16))) float  g_sh[4][J][16];
++    } sh;
++    __shared__ __attribute__((aligned(16))) float ydtile[8][J];
++    __shared__ uint32_t grid32_sh[G32_N];
++    __shared__ uint64_t grid64_sh[G64_N];
++    __shared__ uint8_t  ksigns_sh[KS_N];
++
++    const int lane   = threadIdx.x;
++    const int wave   = threadIdx.y;
++    const int tid    = wave*32 + lane;
++    const int it     = blockIdx.x;
++    const int l16    = lane & 15;
++    const int h      = lane >> 4;
++    const int nslice = wave & 3;
++    const bool is_up = wave >= 4;
++    const int m0_y   = tid >> 4;
++    const int k16    = 16*(tid & 15);
++    const int r0_d   = tid >> 3;
++    const int ib_d   = tid & 7;
++
++    if constexpr (QT == 3) {
++        for (int i = tid; i < 1024; i += NTHR) {
++            grid64_sh[i] = iq2s_grid[i];
++        }
++    } else if constexpr (QT == 4) {
++        if (tid < 256) {
++            grid32_sh[tid] = iq3xxs_grid[tid];
++        }
++        if (tid < 128) {
++            ksigns_sh[tid] = ksigns_iq2xs[tid];
++        }
++    } else if constexpr (QT == 5) {
++        for (int i = tid; i < 512; i += NTHR) {
++            grid32_sh[i] = iq3s_grid[i];
++        }
++    }
++    __syncthreads();
++
++    const uint32_t * kv = (const uint32_t *) kvalues_iq4nl;
++    const uint32_t t0 = (QT == 6) ? kv[0] : 0u;
++    const uint32_t t1 = (QT == 6) ? kv[1] : 0u;
++    const uint32_t t2 = (QT == 6) ? kv[2] : 0u;
++    const uint32_t t3 = (QT == 6) ? kv[3] : 0u;
++
++    const int K   = nkb*256;
++    const int n32 = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row0 = it*N_TILE + nslice*16;
++        const int row  = min(row0 + l16, nrows_x - 1);
++        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv[ND_LP];
++        mkqf_iq256_blk<QT> wn, wc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    const int e = ids_sh[m0_y + 16*p];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    ydv[p] = yd[int64_t(e / ydiv)*n32 + doff];
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    *(mkqf_v4i *) &sh.ytile[m0_y + 16*p][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    ydtile[ib_d][r] = ydv[p];
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqf_iq256_load_blk<QT>(xrow, h, wn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            wc = wn;
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqf_iq256_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
++            }
++
++            const float d_f = (float) __builtin_bit_cast(_Float16, wc.d_raw);
++#pragma unroll
++            for (int ib = 0; ib < 8; ++ib) {
++                if constexpr (QT == 3) {
++#pragma unroll
++                    for (int k2 = 0; k2 < 2; ++k2) {
++                        const int koff = 32*ib + 16*k2 + 8*h;
++                        const mkqi_v2i A = mkqi_iq256_dequant_i8<QT>(wc, ib, k2, h, grid32_sh, grid64_sh, ksigns_sh, t0, t1, t2, t3);
++                        const float ws   = mkqi_iq256_scale_f32<QT>(wc, d_f, ib, k2);
++#pragma unroll
++                        for (int t = 0; t < NTJ; ++t) {
++                            if (has_t[t]) {
++                                const mkqi_v2i B = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff];
++                                mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                                iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
++                                const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                                const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                                const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++#pragma unroll
++                                for (int e = 0; e < 8; ++e) {
++                                    acc[t][e] += ((float) iacc[e] * ws) * yda[e];
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    const int koff0 = 32*ib + 8*h;
++                    const int koff1 = 32*ib + 16 + 8*h;
++                    const mkqi_v2i A0 = mkqi_iq256_dequant_i8<QT>(wc, ib, 0, h, grid32_sh, grid64_sh, ksigns_sh, t0, t1, t2, t3);
++                    const mkqi_v2i A1 = mkqi_iq256_dequant_i8<QT>(wc, ib, 1, h, grid32_sh, grid64_sh, ksigns_sh, t0, t1, t2, t3);
++                    const float ws    = mkqi_iq256_scale_f32<QT>(wc, d_f, ib, 0);
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff0];
++                            const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff1];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++                            const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                            const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                            const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                acc[t][e] += ((float) iacc[e] * ws) * yda[e];
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        __syncthreads();
++        if (!is_up) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        sh.g_sh[nslice][16*t + 8*h + e][l16] = acc[t][e];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (is_up && row0 + l16 < nrows_x) {
++            const int r_out = row0 + l16;
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            const float g = sh.g_sh[nslice][col][l16];
++                            const float u = acc[t][e];
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = (g / (1.0f + expf(-g))) * u;
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++#endif
++}
++
++// Exact-integer IQ128 (IQ4_NL, Q2_0) non-GLU routed-expert INT8-WMMA kernel.
++// NW=8, NT=1 (128 rows/WG) for both J=32 and J=64 -> zero spill, <=128 VGPRs (2 WGs/CU).
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_iq128_kernel(
++        const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW    = 8;
++    constexpr int I     = NW*16; // 128 rows/WG
++    constexpr int NTJ   = J / 16;
++    constexpr int KS    = 128 + 16;
++    constexpr int NTHR  = NW*32;
++    constexpr int NY_LP = (J * 8) / NTHR; // 1 (J=32) or 2 (J=64)
++    constexpr int BS    = QT == 7 ? int(sizeof(block_iq4_nl)) : int(sizeof(block_q2_0));
++
++    __shared__ int ids_sh[J];
++    __shared__ __attribute__((aligned(16))) int8_t ytile[J][KS];
++    __shared__ __attribute__((aligned(16))) float  ydtile[4][J];
++
++    const int lane = threadIdx.x;
++    const int wave = threadIdx.y;
++    const int tid  = wave*32 + lane;
++    const int it   = blockIdx.x;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++    const int r0_y = tid >> 3;
++    const int k16  = 16*(tid & 7);
++    const bool d_act = tid < J*4;
++    const int r0_d = d_act ? (tid >> 2) : 0;
++    const int ib_d = tid & 3;
++
++    const uint32_t * kv = (const uint32_t *) kvalues_iq4nl;
++    const uint32_t t0 = (QT == 7) ? kv[0] : 0u;
++    const uint32_t t1 = (QT == 7) ? kv[1] : 0u;
++    const uint32_t t2 = (QT == 7) ? kv[2] : 0u;
++    const uint32_t t3 = (QT == 7) ? kv[3] : 0u;
++
++    const int K   = nkb*128;
++    const int n32 = nkb*4;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row = min(it*I + wave*16 + l16, nrows_x - 1);
++        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv = 0.0f;
++        mkqf_iq128_blk wn, wc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*128 + k16;
++            const int doff = kb*4 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = r0_y + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++            if (d_act && (r0_d < 16 || has_t[r0_d >> 4])) {
++                const int e = ids_sh[r0_d];
++                ydv = yd[int64_t(e / ydiv)*n32 + doff];
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = r0_y + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    *(mkqf_v4i *) &ytile[r][k16] = yv[p];
++                }
++            }
++            if (d_act && (r0_d < 16 || has_t[r0_d >> 4])) {
++                ydtile[ib_d][r0_d] = ydv;
++            }
++        };
++
++        fetch_y(0);
++        mkqf_iq128_load_blk<QT>(xrow, 0, h, wn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            wc = wn;
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqf_iq128_load_blk<QT>(xrow, kb + 1, h, wn);
++            }
++
++#pragma unroll
++            for (int ib = 0; ib < 4; ++ib) {
++                const int koff0 = 32*ib + 8*h;
++                const int koff1 = 32*ib + 16 + 8*h;
++                const mkqi_v2i A0 = mkqi_iq128_dequant_i8<QT>(wc, ib, 0, t0, t1, t2, t3);
++                const mkqi_v2i A1 = mkqi_iq128_dequant_i8<QT>(wc, ib, 1, t0, t1, t2, t3);
++                const float ws    = mkqi_iq128_scale_f32<QT>(wc, ib);
++#pragma unroll
++                for (int t = 0; t < NTJ; ++t) {
++                    if (has_t[t]) {
++                        const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][koff0];
++                        const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][koff1];
++                        mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                        iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                        iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++                        const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                        const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                        const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[t][e] += ((float) iacc[e] * ws) * yda[e];
++                        }
++                    }
++                }
++            }
++        }
++
++        const int r_out = it*I + wave*16 + l16;
++        if (r_out < nrows_x) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = acc[t][e];
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++#endif
++}
++
++// Exact-integer IQ128 (IQ4_NL, Q2_0) fused gate+up+SwiGLU INT8-WMMA kernel (8 warps = 4 gate + 4 up, 64 rows/WG).
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_iq128_glu_kernel(
++        const char * __restrict__ x_gate, const char * __restrict__ x_up,
++        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW     = 8;
++    constexpr int N_TILE = 64;
++    constexpr int NTJ    = J / 16;
++    constexpr int KS     = 128 + 16;
++    constexpr int NTHR   = NW*32;
++    constexpr int NY_LP  = (J * 8) / NTHR; // 1 (J=32) or 2 (J=64)
++    constexpr int BS     = QT == 7 ? int(sizeof(block_iq4_nl)) : int(sizeof(block_q2_0));
++
++    __shared__ int ids_sh[J];
++    __shared__ union {
++        __attribute__((aligned(16))) int8_t ytile[J][KS];
++        __attribute__((aligned(16))) float  g_sh[4][J][16];
++    } sh;
++    __shared__ __attribute__((aligned(16))) float ydtile[4][J];
++
++    const int lane   = threadIdx.x;
++    const int wave   = threadIdx.y;
++    const int tid    = wave*32 + lane;
++    const int it     = blockIdx.x;
++    const int l16    = lane & 15;
++    const int h      = lane >> 4;
++    const int nslice = wave & 3;
++    const bool is_up = wave >= 4;
++    const int r0_y   = tid >> 3;
++    const int k16    = 16*(tid & 7);
++    const bool d_act = tid < J*4;
++    const int r0_d   = d_act ? (tid >> 2) : 0;
++    const int ib_d   = tid & 3;
++
++    const uint32_t * kv = (const uint32_t *) kvalues_iq4nl;
++    const uint32_t t0 = (QT == 7) ? kv[0] : 0u;
++    const uint32_t t1 = (QT == 7) ? kv[1] : 0u;
++    const uint32_t t2 = (QT == 7) ? kv[2] : 0u;
++    const uint32_t t3 = (QT == 7) ? kv[3] : 0u;
++
++    const int K   = nkb*128;
++    const int n32 = nkb*4;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row0 = it*N_TILE + nslice*16;
++        const int row  = min(row0 + l16, nrows_x - 1);
++        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv = 0.0f;
++        mkqf_iq128_blk wn, wc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*128 + k16;
++            const int doff = kb*4 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = r0_y + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++            if (d_act && (r0_d < 16 || has_t[r0_d >> 4])) {
++                const int e = ids_sh[r0_d];
++                ydv = yd[int64_t(e / ydiv)*n32 + doff];
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = r0_y + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    *(mkqf_v4i *) &sh.ytile[r][k16] = yv[p];
++                }
++            }
++            if (d_act && (r0_d < 16 || has_t[r0_d >> 4])) {
++                ydtile[ib_d][r0_d] = ydv;
++            }
++        };
++
++        fetch_y(0);
++        mkqf_iq128_load_blk<QT>(xrow, 0, h, wn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            wc = wn;
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqf_iq128_load_blk<QT>(xrow, kb + 1, h, wn);
++            }
++
++#pragma unroll
++            for (int ib = 0; ib < 4; ++ib) {
++                const int koff0 = 32*ib + 8*h;
++                const int koff1 = 32*ib + 16 + 8*h;
++                const mkqi_v2i A0 = mkqi_iq128_dequant_i8<QT>(wc, ib, 0, t0, t1, t2, t3);
++                const mkqi_v2i A1 = mkqi_iq128_dequant_i8<QT>(wc, ib, 1, t0, t1, t2, t3);
++                const float ws    = mkqi_iq128_scale_f32<QT>(wc, ib);
++#pragma unroll
++                for (int t = 0; t < NTJ; ++t) {
++                    if (has_t[t]) {
++                        const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff0];
++                        const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff1];
++                        mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                        iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                        iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++                        const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                        const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                        const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[t][e] += ((float) iacc[e] * ws) * yda[e];
++                        }
++                    }
++                }
++            }
++        }
++
++        __syncthreads();
++        if (!is_up) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        sh.g_sh[nslice][16*t + 8*h + e][l16] = acc[t][e];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (is_up && row0 + l16 < nrows_x) {
++            const int r_out = row0 + l16;
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            const float g = sh.g_sh[nslice][col][l16];
++                            const float u = acc[t][e];
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = (g / (1.0f + expf(-g))) * u;
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++#endif
++}
++
++template <int QT>
++static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    const dim3 block(32, 8, 1);
++    if (a.x_up != nullptr) {
++        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++        if (use_j64) {
++            mkqi_iq256_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        } else {
++            mkqi_iq256_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        }
++        return;
++    }
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqi_iq256_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    } else {
++        mkqi_iq256_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    }
++}
++
++template <int QT>
++static void mkqi_launch_iq128(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    const dim3 block(32, 8, 1);
++    if (a.x_up != nullptr) {
++        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++        if (use_j64) {
++            mkqi_iq128_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        } else {
++            mkqi_iq128_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        }
++        return;
++    }
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqi_iq128_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    } else {
++        mkqi_iq128_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    }
++}
++
++static void mkqi_dispatch_launch(const ggml_type type, const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    switch (type) {
++        case GGML_TYPE_IQ2_S:   mkqi_launch_iq256<3>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ3_XXS: mkqi_launch_iq256<4>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ3_S:   mkqi_launch_iq256<5>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ4_XS:  mkqi_launch_iq256<6>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ4_NL:  mkqi_launch_iq128<7>(a, use_j64, stream); break;
++        case GGML_TYPE_Q2_0:    mkqi_launch_iq128<8>(a, use_j64, stream); break;
++        default: GGML_ABORT("unsupported type in mkqi_dispatch_launch");
++    }
++}
++
++static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
++        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
++        ggml_tensor * glu_dst, const bool fused_glu) {
++    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
++    const int64_t n_experts   = src0s[0]->ne[2];
++    const int64_t ne_get_rows = ne12 * n_expert_used;
++    const bool    per_token   = ne11 == 1;
++    if (!per_token && ne11 != n_expert_used) {
++        return false;
++    }
++    const bool    use_j64     = mkqf_j64_enabled() && ne_get_rows > 24 * n_experts;
++
++    const int64_t nrows_y = per_token ? ne12 : ne_get_rows;
++    const int64_t n32     = ne10 >> 5;
++    ggml_cuda_pool_alloc<int8_t> yq(ctx.pool(), nrows_y * ne10);
++    ggml_cuda_pool_alloc<float>  yd(ctx.pool(), nrows_y * n32);
++    const bool contiguous_y = (per_token && src1->nb[2] == (size_t) ne10 * sizeof(float)) ||
++                              (!per_token && ne11 == n_expert_used &&
++                               src1->nb[1] == (size_t) ne10 * sizeof(float) &&
++                               src1->nb[2] == (size_t) ne11 * src1->nb[1]);
++    if (contiguous_y) {
++        const int64_t total_blocks32 = nrows_y * n32;
++        mkqi_quantize_q8_1_flat_kernel<<<int((total_blocks32 + 31) / 32), 256, 0, stream>>>(
++            (const float *) src1->data, total_blocks32, yq.get(), yd.get());
++    } else {
++        mkqi_quantize_q8_1_kernel<<<int(nrows_y), 256, 0, stream>>>(
++            (const float *) src1->data, int64_t(src1->nb[1] / sizeof(float)), int64_t(src1->nb[2] / sizeof(float)),
++            int(ne11), int(ne10), yq.get(), yd.get());
++    }
++
++    const int J_tile = use_j64 ? 64 : 32;
++    const int max_descriptors = int((ne_get_rows + J_tile - 1) / J_tile + n_experts);
++    ggml_cuda_pool_alloc<uint32_t> descriptors(ctx.pool(), max_descriptors);
++    if (use_j64) {
++        build_mmq_routed_descriptors<64><<<1, MMQ_ROUTED_MAX_EXPERTS, 0, stream>>>(expert_bounds, descriptors.get(), int(n_experts), max_descriptors);
++    } else {
++        build_mmq_routed_descriptors<32><<<1, MMQ_ROUTED_MAX_EXPERTS, 0, stream>>>(expert_bounds, descriptors.get(), int(n_experts), max_descriptors);
++    }
++
++    if (fused_glu) {
++        const ggml_tensor * wg = src0s[0];
++        const ggml_tensor * wu = src0s[1];
++        const size_t ts = ggml_type_size(wg->type);
++        const int k_step = mkqf_type_uses_128(wg->type) ? 128 : 256;
++        mkqi_args a = {};
++        a.x = (const char *) wg->data;
++        a.x_up = (const char *) wu->data;
++        a.ids_dst = ids_dst;
++        a.expert_bounds = expert_bounds;
++        a.descriptors = descriptors.get();
++        a.max_descriptors = max_descriptors;
++        a.descriptor_blocks = use_j64 ? max_descriptors : int((ne_get_rows + 31) / 32);
++        a.dst = (float *) glu_dst->data;
++        a.nrows_x = int(wg->ne[1]);
++        a.stride_row_x = int(wg->nb[1] / ts);
++        a.stride_channel_x = int64_t(wg->nb[2] / ts);
++        a.stride_col_dst = int(glu_dst->nb[1] / sizeof(float));
++        a.nkb = int(ne10 / k_step);
++        a.ydiv = int(n_expert_used);
++        a.yq = yq.get();
++        a.yd = yd.get();
++        mkqi_dispatch_launch(wg->type, a, use_j64, stream);
++        return true;
++    }
++
++    for (int i = 0; i < n; ++i) {
++        const ggml_tensor * w = src0s[i];
++        ggml_tensor * d = dsts[i];
++        const size_t ts = ggml_type_size(w->type);
++        const int k_step = mkqf_type_uses_128(w->type) ? 128 : 256;
++        mkqi_args a = {};
++        a.x = (const char *) w->data;
++        a.ids_dst = ids_dst;
++        a.expert_bounds = expert_bounds;
++        a.descriptors = descriptors.get();
++        a.max_descriptors = max_descriptors;
++        a.descriptor_blocks = use_j64 ? max_descriptors : int((ne_get_rows + 31) / 32);
++        a.dst = (float *) d->data;
++        a.nrows_x = int(w->ne[1]);
++        a.stride_row_x = int(w->nb[1] / ts);
++        a.stride_channel_x = int64_t(w->nb[2] / ts);
++        a.stride_col_dst = int(d->nb[1] / sizeof(float));
++        a.nkb = int(ne10 / k_step);
++        a.ydiv = per_token ? int(n_expert_used) : 1;
++        a.yq = yq.get();
++        a.yd = yd.get();
++        mkqi_dispatch_launch(w->type, a, use_j64, stream);
++    }
++    return true;
++}
++
++// the activation rows this kernel reads, as f16: row r is token r (per_token: gate / up, src1 broadcast to the experts); one rounding
++static __global__ void mkqf_rows_to_f16(const float * __restrict__ src1, const int64_t s12, const int K, _Float16 * __restrict__ yh) {
++    const int64_t r = blockIdx.x;
++    const int k = (blockIdx.y*blockDim.x + threadIdx.x)*4;
++    if (k >= K) {
++        return;
++    }
++    const float4 v = *(const float4 *) (src1 + r*s12 + k);
++    _Float16 * o = yh + r*K + k;
++    o[0] = (_Float16) v.x; o[1] = (_Float16) v.y; o[2] = (_Float16) v.z; o[3] = (_Float16) v.w;
++}
++
++// Flat coalesced F32 -> F16 pre-pass for contiguous per-(token,slot) down activations (8 elements/thread).
++static __global__ void mkqf_flat_to_f16(const float * __restrict__ src, const int64_t n_elem, _Float16 * __restrict__ dst) {
++    const int64_t idx = (int64_t(blockIdx.x)*blockDim.x + threadIdx.x)*8;
++    if (idx + 8 > n_elem) {
++        return;
++    }
++    const float4 v0 = *(const float4 *) (src + idx + 0);
++    const float4 v1 = *(const float4 *) (src + idx + 4);
++    *(mkqf_h8 *) (dst + idx) = (mkqf_h8) {
++        (_Float16) v0.x, (_Float16) v0.y, (_Float16) v0.z, (_Float16) v0.w,
++        (_Float16) v1.x, (_Float16) v1.y, (_Float16) v1.z, (_Float16) v1.w
++    };
++}
++
++static bool mkqf_glu_shape_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
++        const ggml_tensor * glu_dst) {
++    if (glu_dst == nullptr || !ggml_cuda_moe_kq_f16_glu_enabled()) {
++        return false;
++    }
++    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1];
++    if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 || ne11 != 1 ||
++            src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0) {
++        return false;
++    }
++    const int64_t n_experts = src0s[0]->ne[2];
++    if (!mmq_rdna3_5_id_n_experts_ok(n_experts)) {
++        return false;
++    }
++    const ggml_tensor * wg = src0s[0];
++    const ggml_tensor * wu = src0s[1];
++    const int64_t k_align = mkqf_type_uses_128(wg->type) ? 128 : 256;
++    if (!ggml_cuda_moe_kq_f16_type_ok(wg->type) || ne10 % k_align != 0 ||
++            wg->type != wu->type || wg->ne[0] != ne10 || wg->ne[3] != 1 ||
++            !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu)) {
++        return false;
++    }
++    if (glu_dst->type != GGML_TYPE_F32 || glu_dst->nb[0] != sizeof(float) ||
++            glu_dst->nb[2] != n_expert_used * glu_dst->nb[1]) {
++        return false;
++    }
++    return true;
++}
++
++bool ggml_cuda_moe_kq_f16_glu_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
++        const ggml_tensor * glu_dst, const bool eligible) {
++    return eligible && ggml_cuda_moe_kq_f16_mode() == 1 && mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst);
++}
++
++static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
++        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
++        ggml_tensor * glu_dst) {
++    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
++    if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 || src1->nb[0] != sizeof(float) ||
++            (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0) {
++        return false;
++    }
++    const int64_t n_experts = src0s[0]->ne[2];
++    if (!mmq_rdna3_5_id_n_experts_ok(n_experts)) {
++        return false;
++    }
++    const bool fused_glu = n == 2 && glu_dst != nullptr;
++    if (fused_glu) {
++        if (!mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst)) {
++            return false;
++        }
++    } else {
++        for (int i = 0; i < n; ++i) {
++            const ggml_tensor * w = src0s[i];
++            const ggml_tensor * d = dsts[i];
++            const int64_t k_align = mkqf_type_uses_128(w->type) ? 128 : 256;
++            if (!ggml_cuda_moe_kq_f16_type_ok(w->type) || ne10 % k_align != 0 || w->ne[0] != ne10 ||
++                    w->ne[2] != n_experts || w->ne[3] != 1 || d->nb[2] != n_expert_used*d->nb[1] || d->nb[0] != sizeof(float)) {
++                return false;
++            }
++        }
++    }
++    const int64_t ne_get_rows = ne12*n_expert_used;
++    {
++        bool any_i8 = false, all_i8 = true;
++        for (int i = 0; i < n; ++i) {
++            const bool u = mkqi_use_for_type(src0s[i]->type);
++            any_i8 = any_i8 || u;
++            all_i8 = all_i8 && u;
++        }
++        if (any_i8) {
++            if (!all_i8) {
++                return false;
++            }
++            return mkqi_mul_mat_id(ctx, src0s, dsts, n, src1, n_expert_used, ids_dst, expert_bounds, stream, glu_dst, fused_glu);
+         }
+     }
+-    const int64_t ne_get_rows = ne12*n_expert_used;
+     bool use_j64 = false;
+     if (mkqf_j64_enabled() && ne_get_rows > 24 * n_experts) {
+         if (fused_glu) {
