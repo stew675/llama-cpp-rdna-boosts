@@ -2867,95 +2867,6 @@ index 49acd1d7f..e6401837e 100644
          kv_partial_meta_ptr, kv_start);
      NO_DEVICE_CODE;
  #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
-diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-index 779e1d121..b211db875 100644
---- a/ggml/src/ggml-cuda/fattn-rdna.cuh
-+++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
-@@ -1,6 +1,7 @@
- // RDNA/ROCm flash-attention predicates: the native-KV staging policy and selectors, and
- // the RDNA4 decode/verify band (WMMA) helpers.  Split out of fattn-common.cuh (an upstream
- // hub) so an upstream re-base collides with the predicate call points, not their bodies.
-+//
- // Include-order requirement: this header must be included AFTER `FATTN_KQ_STRIDE` is defined
- // (fattn-common.cuh line 9) -- it relies on the includer's definition.
- #pragma once
-@@ -156,8 +157,6 @@ static inline bool ggml_cuda_fattn_kv_layout_ok(const ggml_tensor * t, const ggm
-         return ggml_cuda_fattn_kv_##NAME##_supported(K) && ggml_cuda_fattn_kv_##NAME##_supported(V);      \
-     }
- 
--GGML_CUDA_FATTN_KV_NATIVE_ARM(q4_1,   GGML_TYPE_Q4_1)
--GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_0,   GGML_TYPE_Q5_0)
- GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_1,   GGML_TYPE_Q5_1)
- GGML_CUDA_FATTN_KV_NATIVE_ARM(iq4_nl, GGML_TYPE_IQ4_NL)
- 
-@@ -213,15 +212,19 @@ static inline bool ggml_cuda_fattn_kv_bf16_supported(const ggml_tensor * t) {
- 
- // The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
- // launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
-+//
-+// r443: Q4_1 and Q5_0 are RETIRED and have no arm here (there is no instance for them, so a native
-+// read would name an uninstantiated kernel).  A `-ctk q4_1` / `-ctv q5_0` cache still works: it simply
-+// reaches FATTN_KV_NATIVE_NONE, i.e. the F16 staging path, which is what it already did while the
-+// default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
-+// in a log; nothing persists them.
- enum fattn_kv_native_type : int {
-     FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
-     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
-     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
-     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
--    FATTN_KV_NATIVE_Q4_1 = 4, // raw q4_1 rows (issue #30 item 2, default)
--    FATTN_KV_NATIVE_Q5_0 = 5, // raw q5_0 rows (issue #30 item 2, default)
--    FATTN_KV_NATIVE_Q5_1 = 6, // raw q5_1 rows (issue #30 item 2, default)
--    FATTN_KV_NATIVE_IQ4_NL = 7, // raw iq4_nl rows (issue #30 item 2, default)
-+    FATTN_KV_NATIVE_Q5_1 = 4, // raw q5_1 rows (issue #30 item 2, default)
-+    FATTN_KV_NATIVE_IQ4_NL = 5, // raw iq4_nl rows (issue #30 item 2, default)
- };
- 
- // The MMA kernel reads each operand with its own native type; the tile and vec kernels have a single
-@@ -242,12 +245,6 @@ static inline int ggml_cuda_fattn_kv_native_type(const ggml_tensor * t) {
-     if (ggml_cuda_fattn_kv_q4_0_supported(t)) {
-         return FATTN_KV_NATIVE_Q4_0;
-     }
--    if (ggml_cuda_fattn_kv_q4_1_supported(t)) {
--        return FATTN_KV_NATIVE_Q4_1;
--    }
--    if (ggml_cuda_fattn_kv_q5_0_supported(t)) {
--        return FATTN_KV_NATIVE_Q5_0;
--    }
-     if (ggml_cuda_fattn_kv_q5_1_supported(t)) {
-         return FATTN_KV_NATIVE_Q5_1;
-     }
-@@ -271,8 +268,6 @@ template <ggml_type type_KV>
- constexpr int ggml_cuda_fattn_native_type_from_kernel() {
-     if constexpr (type_KV == GGML_TYPE_Q8_0)   { return FATTN_KV_NATIVE_Q8_0; }
-     if constexpr (type_KV == GGML_TYPE_Q4_0)   { return FATTN_KV_NATIVE_Q4_0; }
--    if constexpr (type_KV == GGML_TYPE_Q4_1)   { return FATTN_KV_NATIVE_Q4_1; }
--    if constexpr (type_KV == GGML_TYPE_Q5_0)   { return FATTN_KV_NATIVE_Q5_0; }
-     if constexpr (type_KV == GGML_TYPE_Q5_1)   { return FATTN_KV_NATIVE_Q5_1; }
-     if constexpr (type_KV == GGML_TYPE_IQ4_NL) { return FATTN_KV_NATIVE_IQ4_NL; }
-     return FATTN_KV_NATIVE_NONE;
-@@ -286,7 +281,12 @@ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
- static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
-     switch (type) {
-         case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
-+        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
-+        case GGML_TYPE_Q5_1:    return GGML_CUDA_FA_Q5_1_Q5_1;
-+        case GGML_TYPE_Q8_0:    return GGML_CUDA_FA_Q8_0_Q8_0;
-         case GGML_TYPE_BF16:    return GGML_CUDA_FA_BF16_BF16;
-+        case GGML_TYPE_IQ4_NL:  return GGML_CUDA_FA_IQ4_NL_IQ4_NL;
-+        case GGML_TYPE_F8_E4M3: return GGML_CUDA_FA_F8_E4M3_F8_E4M3;
-         default:                return false;
-     }
- }
-@@ -297,8 +297,6 @@ static inline ggml_type ggml_cuda_fattn_native_ggml_type(const int native_type)
-         case FATTN_KV_NATIVE_Q8_0:   return GGML_TYPE_Q8_0;
-         case FATTN_KV_NATIVE_BF16:   return GGML_TYPE_BF16;
-         case FATTN_KV_NATIVE_Q4_0:   return GGML_TYPE_Q4_0;
--        case FATTN_KV_NATIVE_Q4_1:   return GGML_TYPE_Q4_1;
--        case FATTN_KV_NATIVE_Q5_0:   return GGML_TYPE_Q5_0;
-         case FATTN_KV_NATIVE_Q5_1:   return GGML_TYPE_Q5_1;
-         case FATTN_KV_NATIVE_IQ4_NL: return GGML_TYPE_IQ4_NL;
-         default:                     return GGML_TYPE_F16;
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
 index 9719c913e..94e929c16 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
@@ -26500,3 +26411,87 @@ index fa3249e30..e945fccc3 100644
 -- 
 2.56.1
 
+diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
+--- a/ggml/src/ggml-cuda/fattn-rdna.cuh
++++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
+@@ -35,15 +35,19 @@
+ 
+ // The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
+ // launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
++//
++// r443: Q4_1 and Q5_0 are RETIRED and have no arm here (there is no instance for them, so a native
++// read would name an uninstantiated kernel).  A `-ctk q4_1` / `-ctv q5_0` cache still works: it simply
++// reaches FATTN_KV_NATIVE_NONE, i.e. the F16 staging path, which is what it already did while the
++// default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
++// in a log; nothing persists them.
+ enum fattn_kv_native_type : int {
+     FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
+     FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
+     FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
+     FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
+-    FATTN_KV_NATIVE_Q4_1 = 4, // raw q4_1 rows (issue #30 item 2, default)
+-    FATTN_KV_NATIVE_Q5_0 = 5, // raw q5_0 rows (issue #30 item 2, default)
+-    FATTN_KV_NATIVE_Q5_1 = 6, // raw q5_1 rows (issue #30 item 2, default)
+-    FATTN_KV_NATIVE_IQ4_NL = 7, // raw iq4_nl rows (issue #30 item 2, default)
++    FATTN_KV_NATIVE_Q5_1 = 4, // raw q5_1 rows (issue #30 item 2, default)
++    FATTN_KV_NATIVE_IQ4_NL = 5, // raw iq4_nl rows (issue #30 item 2, default)
+ };
+ 
+ // The MMA kernel reads each operand with its own native type; the tile and vec kernels have a single
+@@ -58,8 +62,6 @@
+ constexpr int ggml_cuda_fattn_native_type_from_kernel() {
+     if constexpr (type_KV == GGML_TYPE_Q8_0)   { return FATTN_KV_NATIVE_Q8_0; }
+     if constexpr (type_KV == GGML_TYPE_Q4_0)   { return FATTN_KV_NATIVE_Q4_0; }
+-    if constexpr (type_KV == GGML_TYPE_Q4_1)   { return FATTN_KV_NATIVE_Q4_1; }
+-    if constexpr (type_KV == GGML_TYPE_Q5_0)   { return FATTN_KV_NATIVE_Q5_0; }
+     if constexpr (type_KV == GGML_TYPE_Q5_1)   { return FATTN_KV_NATIVE_Q5_1; }
+     if constexpr (type_KV == GGML_TYPE_IQ4_NL) { return FATTN_KV_NATIVE_IQ4_NL; }
+     return FATTN_KV_NATIVE_NONE;
+
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+--- a/ggml/src/ggml-cuda/fattn-rdna-policy.cu
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+@@ -139,8 +139,6 @@
+         return ggml_cuda_fattn_kv_##NAME##_supported(K) && ggml_cuda_fattn_kv_##NAME##_supported(V);      \
+     }
+ 
+-GGML_CUDA_FATTN_KV_NATIVE_ARM(q4_1,   GGML_TYPE_Q4_1)
+-GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_0,   GGML_TYPE_Q5_0)
+ GGML_CUDA_FATTN_KV_NATIVE_ARM(q5_1,   GGML_TYPE_Q5_1)
+ GGML_CUDA_FATTN_KV_NATIVE_ARM(iq4_nl, GGML_TYPE_IQ4_NL)
+ 
+@@ -207,12 +205,6 @@
+     if (ggml_cuda_fattn_kv_q4_0_supported(t)) {
+         return FATTN_KV_NATIVE_Q4_0;
+     }
+-    if (ggml_cuda_fattn_kv_q4_1_supported(t)) {
+-        return FATTN_KV_NATIVE_Q4_1;
+-    }
+-    if (ggml_cuda_fattn_kv_q5_0_supported(t)) {
+-        return FATTN_KV_NATIVE_Q5_0;
+-    }
+     if (ggml_cuda_fattn_kv_q5_1_supported(t)) {
+         return FATTN_KV_NATIVE_Q5_1;
+     }
+@@ -237,7 +229,12 @@
+ bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
++        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
++        case GGML_TYPE_Q5_1:    return GGML_CUDA_FA_Q5_1_Q5_1;
++        case GGML_TYPE_Q8_0:    return GGML_CUDA_FA_Q8_0_Q8_0;
+         case GGML_TYPE_BF16:    return GGML_CUDA_FA_BF16_BF16;
++        case GGML_TYPE_IQ4_NL:  return GGML_CUDA_FA_IQ4_NL_IQ4_NL;
++        case GGML_TYPE_F8_E4M3: return GGML_CUDA_FA_F8_E4M3_F8_E4M3;
+         default:                return false;
+     }
+ }
+@@ -248,8 +245,6 @@
+         case FATTN_KV_NATIVE_Q8_0:   return GGML_TYPE_Q8_0;
+         case FATTN_KV_NATIVE_BF16:   return GGML_TYPE_BF16;
+         case FATTN_KV_NATIVE_Q4_0:   return GGML_TYPE_Q4_0;
+-        case FATTN_KV_NATIVE_Q4_1:   return GGML_TYPE_Q4_1;
+-        case FATTN_KV_NATIVE_Q5_0:   return GGML_TYPE_Q5_0;
+         case FATTN_KV_NATIVE_Q5_1:   return GGML_TYPE_Q5_1;
+         case FATTN_KV_NATIVE_IQ4_NL: return GGML_TYPE_IQ4_NL;
+         default:                     return GGML_TYPE_F16;

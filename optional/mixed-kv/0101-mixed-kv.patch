@@ -1,4 +1,4 @@
-From 5a1202c9c565f0d9e398c5aa67e53e2e091e0943 Mon Sep 17 00:00:00 2001
+From b57401dec08634d387c04d284a36c3c00e373982 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sat, 21 Nov 2026 18:16:14 -0600
 Subject: [PATCH] rdna-boosts: block 0101: mixed K/V cache types (optional: NOT
@@ -17,25 +17,42 @@ built (a shared library may carry undefined symbols, so `all` and the optional-b
 `test-backend-ops` then died with `symbol lookup error` before a single mixed case could run.  Measured after
 the fix: zero undefined tile-case symbols, `scripts/check-shlib-symbols.sh` green on the optional build, and
 `scripts/gate-mixed-kv.sh` 12/12.
+
+RE-CUT for the S1 FA policy/TU split (r508).  The delivery now keeps its RDNA/ROCm flash-attention runtime
+policy in a translation unit of its own -- `fattn-rdna-policy.cuh` (declarations) and `fattn-rdna-policy.cu`
+(bodies) -- and `fattn-rdna.cuh` is the kernel-shape half only, so a policy edit recompiles ONE object
+instead of the 171 flash-attention instance TUs (178 objects, 4 m 54 s -> 1 object, 1.3 s; measured, see
+`wip/fa-tu-decoupling/MEASUREMENTS.md`).  This artifact's own policy delta moves with it: the mixed-K/V
+predicates and the `tile_type` / `band_wmma_applies` arms now live in `fattn-rdna-policy.cu`, and the two
+entry points the block's non-policy files call are declared in `fattn-rdna-policy.cuh`.
+
+One linkage change is part of the move and is not cosmetic: `ggml_cuda_fattn_tile_kv_mixed_ok` was
+`static inline` in the header every TU included, so each caller had its own copy.  `fattn-tile.cu` and
+`fattn.cu` call it from their own translation units, so it is now a single EXPORTED definition with a
+declaration.  Without that the block does not link (`use of undeclared identifier` at `fattn-tile.cu:115` and
+`fattn.cu:1315`) -- found by compiling, not by `git apply`, which is gate 47's reason to exist.
+
+Nine of the ten files are byte-identical to the r507 cut; only the policy hunks moved.
 ---
- ggml/src/ggml-cuda/fattn-rdna.cuh             | 48 ++++++++++++++++++-
+ ggml/src/ggml-cuda/fattn-rdna-policy.cu       | 49 ++++++++++++++++++-
+ ggml/src/ggml-cuda/fattn-rdna-policy.cuh      |  5 ++
  ggml/src/ggml-cuda/fattn-tile.cu              | 36 ++++++++++++++
  ggml/src/ggml-cuda/fattn.cu                   | 14 ++++++
- .../fattn-tile-instance-q8_0-q4_0.cu          | 16 +++++++
- .../fattn-tile-instance-q8_0-q5_1.cu          | 16 +++++++
+ .../fattn-tile-instance-q8_0-q4_0.cu          | 16 ++++++
+ .../fattn-tile-instance-q8_0-q5_1.cu          | 16 ++++++
  .../template-instances/generate_cu_files.py   | 30 ++++++++++--
  src/llama-context.cpp                         | 23 ++++++++-
  tests/test-backend-ops.cpp                    |  9 ++++
  tests/test-logits-width-probe.cpp             | 11 +++--
- 9 files changed, 192 insertions(+), 11 deletions(-)
+ 10 files changed, 198 insertions(+), 11 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q4_0.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q5_1.cu
 
-diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-index b211db875..1c89d4f3a 100644
---- a/ggml/src/ggml-cuda/fattn-rdna.cuh
-+++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
-@@ -261,6 +261,43 @@ static inline int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, con
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+index 0d244482f..982fdfcce 100644
+--- a/ggml/src/ggml-cuda/fattn-rdna-policy.cu
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+@@ -221,6 +221,44 @@ int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_tensor
      return tk != FATTN_KV_NATIVE_NONE && tk == ggml_cuda_fattn_kv_native_type(V) ? tk : FATTN_KV_NATIVE_NONE;
  }
  
@@ -71,15 +88,16 @@ index b211db875..1c89d4f3a 100644
 +    }
 +}
 +
-+static inline bool ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V) {
++// Exported (0101): the tile dispatcher and the graph's 'is this pair staged' test call it from their own TUs.
++bool ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V) {
 +    return ggml_cuda_fattn_kv_mixed_native(K, V) && K->ne[0] == 256 && V->ne[0] == 256 &&
 +        ggml_cuda_fattn_tile_kv_mixed_compiled(V->type);
 +}
 +
- // The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*
- // (constexpr, because the tile and vec kernels fix their K/V type at compile time).  BF16 and F16 are
- // read through the kernel's own T_KV, so they map to NONE here.
-@@ -316,6 +353,9 @@ static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const g
+ // Is the DIAGONAL typed instance for this K/V type compiled?  Since D104 a tile/mma instance is a
+ // (type_K, type_V) pair, and a dispatcher whose pair was not compiled falls back to f16-f16 WITH the
+ // classic F16 conversion -- i.e. both operands need the node's staging scratch.  The scratch sizing
+@@ -264,6 +302,9 @@ ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V
      if (K->type == GGML_TYPE_BF16 && V->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc)) {
          return GGML_TYPE_BF16;
      }
@@ -89,19 +107,19 @@ index b211db875..1c89d4f3a 100644
      const int tile_native = ggml_cuda_fattn_tile_kv_native_type(K, V);
      return (tile_native == FATTN_KV_NATIVE_BF16) ? GGML_TYPE_F16
                                                   : ggml_cuda_fattn_native_ggml_type(tile_native);
-@@ -368,6 +408,11 @@ static inline bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k,
+@@ -316,6 +357,11 @@ bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type typ
      return tile == type_k && tile == type_v;
  }
  
 +// The tile instantiation's V type: its K/V type, except for a mixed pair the tile kernel has an instance for.
-+static inline ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc) {
++ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc) {
 +    return ggml_cuda_fattn_tile_kv_mixed_ok(K, V) ? V->type : ggml_cuda_fattn_tile_type(K, V, cc);
 +}
 +
  // Decode/verify band (n_q <= 8) on RDNA4: the whole GQA group is folded into one block
  // (ncols2 = 8) via the WMMA kernel instead of the tile kernel's ncols2 = 2, which fetches and
  // dequantizes every K/V element once per head pair (3x for GQA 6).  This is the default; the env var
-@@ -670,7 +715,8 @@ static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_te
+@@ -618,7 +664,8 @@ bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst) {
      // is the default since the r6 flip; it is deliberately NOT banded while it is staged, where the
      // whole-cache conversion dominates (that staged case only appears under GGML_CUDA_FA_KV_NATIVE=0).
      const int  kv_native = ggml_cuda_fattn_kv_native_type(K);
@@ -111,6 +129,22 @@ index b211db875..1c89d4f3a 100644
      const bool kv_f16    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
      const bool kv_ok     = kv_quant || kv_f16;
  
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cuh b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+index 472a602b5..0fea35bf0 100644
+--- a/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+@@ -22,6 +22,11 @@ int       ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_
+ bool      ggml_cuda_fattn_type_pair_compiled(const ggml_type type);
+ ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V, const int cc);
+ ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V, const int cc, const bool indexed_bias);
++// Optional block 0101 (mixed K/V): the tile instantiation's V type, which differs from its K type only for a
++// mixed pair the build has a dedicated instance for.  Declared here because fattn-tile.cu, which selects the
++// instance, is not this TU.
++bool      ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V);
++ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc);
+ bool      ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type type_v);
+ int       ggml_cuda_fattn_band_wmma_ncols1(const ggml_tensor * dst);
+ int       ggml_cuda_fattn_band_wmma_split(const ggml_tensor * dst, const int tiles, const int nwarps);
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
 index ffa8c7e3c..ad539ec2d 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cu
@@ -385,6 +419,3 @@ index 5b1e3702c..285dc1e8a 100644
              llama_context * ctx = llama_init_from_model(model, cp);
              if (!ctx) { fprintf(stderr, "ctx init failed (arm=%s W=%d)\n", label, W); return 1; }
  
--- 
-2.56.1
-

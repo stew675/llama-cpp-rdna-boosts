@@ -8677,19 +8677,6 @@ index 000000000..e3102c9de
 +
 +typedef _Float16 qsa3_frag_t __attribute__((ext_vector_type(8)));
 +typedef short qsa3_frag_t __attribute__((ext_vector_type(16)));
-diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
-new file mode 100644
-index 000000000..be0a32e36
---- /dev/null
-+++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
-@@ -0,0 +1,7 @@
-+static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
-+    switch (type) {
-+        default:                return false;
-+    }
-+}
-+
-+// The ggml_type a native code stands for (FATTN_KV_NATIVE_NONE -> F16, i.e. the staged type).
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 new file mode 100644
 index 000000000..fe2d3c17e
@@ -18636,3 +18623,80 @@ index d8838f9e0..fa3249e30 100644
 -- 
 2.56.1
 
+diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
+@@ -0,0 +1,19 @@
++// RDNA/ROCm flash-attention predicates: the native-KV staging policy and selectors, and
++// the RDNA4 decode/verify band (WMMA) helpers.  Split out of fattn-common.cuh (an upstream
++// hub) so an upstream re-base collides with the predicate call points, not their bodies.
++//
++// This file is the KERNEL-SHAPE half: only what an INSTANCE translation unit needs at compile
++// time -- the staged-chunk width, the native-type codes the device loaders compare against, and
++// the constexpr per-instantiation mapping.  The RUNTIME POLICY half (the staging policy and its
++// per-type predicates, the tile K/V pair selection, the band gates) is declared in
++// fattn-rdna-policy.cuh and defined in fattn-rdna-policy.cu, deliberately OUTSIDE this header's
++// include cone: every one of the 171 flash-attention instance TUs includes this file, so a body
++// living here would be recompiled by every policy edit (see wip/fa-tu-decoupling/).
++#pragma once
++
++#include "common.cuh"
++#include "fattn-rdna-policy.cuh"
++
++
++
++
+
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cuh b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+@@ -0,0 +1,20 @@
++// RDNA/ROCm flash-attention POLICY: the runtime decision layer -- the native-KV staging policy and
++// its per-type predicates, the tile K/V pair selection, and the RDNA4 decode/verify band (WMMA) gates.
++//
++// DECLARATIONS ONLY, and that is the point.  These predicates are asked by the launcher
++// (`launch_fattn` in fattn-common.cuh, the per-family `_case` functions in fattn-tile.cuh /
++// fattn-mma-f16.cuh) and by the dispatcher (fattn.cu) -- all of which every flash-attention INSTANCE
++// translation unit compiles.  While the bodies sat in that include cone, editing one band threshold
++// (a single integer) recompiled all 171 instance TUs plus the family TUs: 178 objects, ~5 min of wall
++// at -j24, and ccache could not help because the preprocessed stream really had changed.  With the
++// bodies in fattn-rdna-policy.cu a policy edit recompiles ONE object, and only an API change here (a
++// new predicate, a new signature) still costs the set.  Numbers: wip/fa-tu-decoupling/MEASUREMENTS.md.
++//
++// What must NOT move here: GGML_CUDA_FA_Q8_CHUNK, `enum fattn_kv_native_type` and
++// `ggml_cuda_fattn_native_type_from_kernel<>` stay in fattn-rdna.cuh -- the kernels read them at
++// compile time (a `constexpr` in the tile/mma body), so they are kernel shape, not policy.
++#pragma once
++
++#include "common.cuh"
++
++bool      ggml_cuda_fattn_type_pair_compiled(const ggml_type type);
+
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+@@ -0,0 +1,21 @@
++// RDNA/ROCm flash-attention policy layer -- the BODIES.  See fattn-rdna-policy.cuh for why they live in
++// a translation unit of their own (a policy edit must not recompile the 171 flash-attention instance
++// translation units) and wip/fa-tu-decoupling/ for the campaign and its measurements.
++//
++// This TU is the only one that compiles the policy, and therefore the only one that needs what the
++// bodies use but the declarations do not: `FATTN_KQ_STRIDE` and
++// `ggml_cuda_flash_attn_ext_has_mask` (both fattn-common.cuh).
++#include "fattn-common.cuh"
++#include "fattn-rdna-policy.cuh"
++
++#include <algorithm>
++#include <cstdint>
++
++
++bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
++    switch (type) {
++        default:                return false;
++    }
++}
++
++// The ggml_type a native code stands for (FATTN_KV_NATIVE_NONE -> F16, i.e. the staged type).

@@ -5647,3 +5647,37 @@ blocks' notes), `scripts/gate-moe-cache-cli.sh`.
    Same-page fact: an unparseable `MOE_EXPERT_CACHE_MIB_TOTAL` (`auto_`) reads as `0` = the cache DISABLED; it is
    reported once (r507) rather than silently disabling, because `MOE_EXPERT_CACHE_MIB=auto` doing the same thing is what
    took the reporter's run to the abort.
+
+## r508 (2026-12-13, `wip/fa-tu-decoupling/` S1) — an FA *policy* body must live in a translation unit, because the instance TUs instantiates the LAUNCHER that calls it
+
+**The fact.**  Every FlashAttention instance TU (`template-instances/fattn-*`) explicitly instantiates a
+per-pair *case* function (`DECL_FATTN_TILE_CASE` / the MMA equivalent), and that case function is the launcher:
+it computes the launch config and calls `launch_fattn<>`.  So the launcher's include cone — `fattn-tile.cuh`,
+`fattn-mma-f16.cuh`, `fattn-common.cuh` and everything they include — is in the cone of all **171** instance
+TUs, and any *inline body* in any of those headers is compiled 171 times.  Measured on the r507 tree with
+`wip/fa-tu-decoupling/tools/rebuild-matrix.sh`: touching `fattn-rdna.cuh` (685 lines, 100 % delivery) or
+`fattn.cuh` (26 lines) rebuilt 178 objects, 171 of them instance TUs; a **one-integer** policy edit
+(`GGML_HIP_FA_BAND_H256_MIN_WORK` 20000→20001) cost 4 m 54 s wall / 111 m 34 s CPU at `-j 24` **with ccache on**
+— ccache cannot help, because the preprocessed stream really changed (a `touch` with unchanged content is 1.6 s,
+which is why "we have ccache" is not an answer to this class).
+
+**The rule.**  The RDNA FA layer is split by **placement**, and the split is a compile-time contract:
+
+* `ggml-cuda/fattn-rdna.cuh` = **kernel shape only** — `GGML_CUDA_FA_Q8_CHUNK`, `enum fattn_kv_native_type`,
+  `FATTN_KV_NATIVE_PER_OPERAND`, and the `constexpr` `ggml_cuda_fattn_native_type_from_kernel<>` (the kernels
+  read them in `if constexpr`, so they cannot move).
+* `ggml-cuda/fattn-rdna-policy.cuh` = the **declarations** of the 10 runtime predicates (staging policy, tile
+  pair selection, the band gates).
+* `ggml-cuda/fattn-rdna-policy.cu` = their **bodies**, and it is the ONE object a policy edit recompiles.
+
+Do **not** "inline it back for speed": these are host predicates asked a handful of times per launch, and the
+measured cost of a policy body edit is 1 object / 1.3 s against 178 / 4 m 54 s.  A re-base that moves a body
+back into `fattn-rdna.cuh` (or that re-adds a policy `#include` to a kernel header) silently restores the
+178-object tax — the matrix is the detector, and it is cheap enough to run at every re-cut.
+`wip/fa-tu-decoupling/` is the campaign; `tools/split-policy.py --self-test` re-derives the split byte-for-byte
+from the pre-split header and is the tool a future re-cut must use.
+
+**What is deliberately still expensive.**  A kernel-shape edit, a declarations edit, and any edit to
+`fattn-common.cuh` / `common.cuh` / `vecdotq.cuh` still rebuild the set (179 / 318 / 209 objects) — that is
+`S2`/`S3`/`S4`, not this entry.  The split moves the *policy* out of the cone; it does not shrink the kernel set,
+which is the feature the delivery sells.

@@ -30453,43 +30453,25 @@ index 000000000..5b75fc038
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
-diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
 new file mode 100644
-index 000000000..b211db875
+index 000000000..0d244482f
 --- /dev/null
-+++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
-@@ -0,0 +1,684 @@
-+// RDNA/ROCm flash-attention predicates: the native-KV staging policy and selectors, and
-+// the RDNA4 decode/verify band (WMMA) helpers.  Split out of fattn-common.cuh (an upstream
-+// hub) so an upstream re-base collides with the predicate call points, not their bodies.
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+@@ -0,0 +1,632 @@
++// RDNA/ROCm flash-attention policy layer -- the BODIES.  See fattn-rdna-policy.cuh for why they live in
++// a translation unit of their own (a policy edit must not recompile the 171 flash-attention instance
++// translation units) and wip/fa-tu-decoupling/ for the campaign and its measurements.
 +//
-+// Include-order requirement: this header must be included AFTER `FATTN_KQ_STRIDE` is defined
-+// (fattn-common.cuh line 9) -- it relies on the includer's definition.
-+#pragma once
-+
-+#include "common.cuh"
++// This TU is the only one that compiles the policy, and therefore the only one that needs what the
++// bodies use but the declarations do not: `FATTN_KQ_STRIDE` and
++// `ggml_cuda_flash_attn_ext_has_mask` (both fattn-common.cuh).
++#include "fattn-common.cuh"
++#include "fattn-rdna-policy.cuh"
 +
 +#include <algorithm>
 +#include <cstdint>
 +
-+// -------------------------------------------------------------------------------------------------
-+// V4: native q8_0 K/V in the flash-attention kernels.
-+//
-+// With a quantized KV cache the MMA/TILE kernels used to read an F16 copy of the *whole* cache that
-+// the launcher staged into a scratch region appended to the FA node (see get_f16_extra_data above),
-+// i.e. up to ~800 MiB per GPU at a 200k context.  The kernels can instead dequantize while staging
-+// K/V into their shared-memory tiles: a 16-byte half2 chunk covers exactly GGML_CUDA_FA_Q8_CHUNK (8)
-+// elements, a quarter of a q8_0 block.  The staged values are bit-identical to the ones the F16
-+// scratch holds: convert.cu's dequantize_block_q8_0_f16 (the contiguous conversion the launcher
-+// uses) computes a single F16 rounding of the exact int8 * F16-scale product, which is exactly what
-+// ggml_cuda_fattn_dequantize_q8_0_chunk() below computes.
-+//
-+// The F16 scratch (and its per-ubatch global conversion pass) is only skipped when the launcher and
-+// ggml_cuda_flash_attn_ext_get_alloc_size agree, and both ask the predicates below, so they cannot
-+// disagree.  Everything else (other quantized types, mixed K/V types, tile layouts the kernels
-+// cannot chunk, builds without fast FP16) keeps the existing conversion.
-+
-+static constexpr int GGML_CUDA_FA_Q8_CHUNK = 8; // elements staged per 16-byte shared-memory chunk
 +
 +// ACTIVATION POLICY (amended 2026-09-14, issue #30 — refinement uncovered by the reporter; bf16
 +// flipped to default-ON 2026-09-25, the r6 block-15 amendment): native staging is the DEFAULT for the
@@ -30671,32 +30653,10 @@ index 000000000..b211db875
 +#endif // FAST_FP16_AVAILABLE
 +}
 +
-+// The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
-+// launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
-+//
-+// r443: Q4_1 and Q5_0 are RETIRED and have no arm here (there is no instance for them, so a native
-+// read would name an uninstantiated kernel).  A `-ctk q4_1` / `-ctv q5_0` cache still works: it simply
-+// reaches FATTN_KV_NATIVE_NONE, i.e. the F16 staging path, which is what it already did while the
-+// default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
-+// in a log; nothing persists them.
-+enum fattn_kv_native_type : int {
-+    FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
-+    FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
-+    FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
-+    FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
-+    FATTN_KV_NATIVE_Q5_1 = 4, // raw q5_1 rows (issue #30 item 2, default)
-+    FATTN_KV_NATIVE_IQ4_NL = 5, // raw iq4_nl rows (issue #30 item 2, default)
-+};
-+
-+// The MMA kernel reads each operand with its own native type; the tile and vec kernels have a single
-+// K/V type parameter and therefore one type for BOTH operands.  A caller passes this sentinel to
-+// launch_fattn when the kernel derives the type per operand.
-+static constexpr int FATTN_KV_NATIVE_PER_OPERAND = -1;
-+
 +// The native type the MMA kernel may use for `t` (FATTN_KV_NATIVE_NONE means the F16 staging stays).
 +// The launcher, ggml_cuda_flash_attn_ext_get_alloc_size and ggml_cuda_flash_attn_ext_get_f16_extra_data
 +// all ask this, so they cannot disagree on whether the scratch exists.
-+static inline int ggml_cuda_fattn_kv_native_type(const ggml_tensor * t) {
++int ggml_cuda_fattn_kv_native_type(const ggml_tensor * t) {
 +    if (ggml_cuda_fattn_kv_native_supported(t)) {
 +        return FATTN_KV_NATIVE_Q8_0;
 +    }
@@ -30717,21 +30677,9 @@ index 000000000..b211db875
 +
 +// The tile kernel has a single K/V type parameter, so it needs both operands to qualify for the SAME
 +// native type (issue #30: this is also why the launcher must be told the tile's choice explicitly).
-+static inline int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_tensor * V) {
++int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_tensor * V) {
 +    const int tk = ggml_cuda_fattn_kv_native_type(K);
 +    return tk != FATTN_KV_NATIVE_NONE && tk == ggml_cuda_fattn_kv_native_type(V) ? tk : FATTN_KV_NATIVE_NONE;
-+}
-+
-+// The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*
-+// (constexpr, because the tile and vec kernels fix their K/V type at compile time).  BF16 and F16 are
-+// read through the kernel's own T_KV, so they map to NONE here.
-+template <ggml_type type_KV>
-+constexpr int ggml_cuda_fattn_native_type_from_kernel() {
-+    if constexpr (type_KV == GGML_TYPE_Q8_0)   { return FATTN_KV_NATIVE_Q8_0; }
-+    if constexpr (type_KV == GGML_TYPE_Q4_0)   { return FATTN_KV_NATIVE_Q4_0; }
-+    if constexpr (type_KV == GGML_TYPE_Q5_1)   { return FATTN_KV_NATIVE_Q5_1; }
-+    if constexpr (type_KV == GGML_TYPE_IQ4_NL) { return FATTN_KV_NATIVE_IQ4_NL; }
-+    return FATTN_KV_NATIVE_NONE;
 +}
 +
 +// Is the DIAGONAL typed instance for this K/V type compiled?  Since D104 a tile/mma instance is a
@@ -30739,7 +30687,7 @@ index 000000000..b211db875
 +// classic F16 conversion -- i.e. both operands need the node's staging scratch.  The scratch sizing
 +// (ggml_cuda_flash_attn_ext_get_alloc_size) asks this, and the dispatchers' own GGML_CUDA_FA_<T>_<T>
 +// guards are the same set, so the two cannot disagree about whether the scratch exists.
-+static inline bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
++bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
 +    switch (type) {
 +        case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
 +        case GGML_TYPE_Q4_0:    return GGML_CUDA_FA_Q4_0_Q4_0;
@@ -30773,7 +30721,7 @@ index 000000000..b211db875
 +// per-operand predicates are the same ones the launcher asks, and they fall back to NONE, i.e. F16,
 +// outside FAST_FP16 / outside the activation policy); BF16 without native support is staged to F16
 +// by the launcher, so it maps to the F16 instantiation.
-+static inline ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V, const int cc) {
++ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V, const int cc) {
 +    if (K->type == GGML_TYPE_BF16 && V->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc)) {
 +        return GGML_TYPE_BF16;
 +    }
@@ -30795,7 +30743,7 @@ index 000000000..b211db875
 +//
 +// The two call sites (the dispatcher and the node's scratch sizing) share this one function, which is
 +// what keeps `need_f16_K/V` and the scratch honest (TODO 71).
-+static inline ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V,
++ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V,
 +        const int cc, const bool indexed_bias) {
 +    return indexed_bias ? GGML_TYPE_F16 : ggml_cuda_fattn_tile_type(K, V, cc);
 +}
@@ -30815,7 +30763,7 @@ index 000000000..b211db875
 +// less), so one test answers for both.  The per-tensor layout tests are KV-cache invariants
 +// (block-contiguous rows, a head width that is a multiple of the staged chunk), so the probe carries
 +// the smallest row the loaders accept.
-+static inline bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type type_v) {
++bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type type_v) {
 +    ggml_tensor k = {};
 +    k.type  = type_k;
 +    k.ne[0] = GGML_CUDA_FA_Q8_CHUNK;
@@ -30877,7 +30825,7 @@ index 000000000..b211db875
 +    return v;
 +}
 +
-+static inline int ggml_cuda_fattn_band_wmma_ncols1(const ggml_tensor * dst) {
++int ggml_cuda_fattn_band_wmma_ncols1(const ggml_tensor * dst) {
 +    GGML_UNUSED(dst);
 +    const int v = ggml_cuda_fattn_band_wmma_ncols1_env();
 +    if (v > 0) {
@@ -30902,7 +30850,7 @@ index 000000000..b211db875
 +// the band (ntiles_x is 1 for n_q = 1..8), so P is still width- and extent-independent.
 +// Records: benchmarks/2026-11-18-band-fixup-period.md (`r316`),
 +// benchmarks/2026-11-19-band-split-blocks-per-sm.md (`r322`).
-+static inline int ggml_cuda_fattn_band_wmma_split(const ggml_tensor * dst, const int tiles, const int nwarps) {
++int ggml_cuda_fattn_band_wmma_split(const ggml_tensor * dst, const int tiles, const int nwarps) {
 +    GGML_UNUSED(dst);
 +    static const int env_split = []() {
 +        const char * env = getenv("GGML_HIP_FA_BAND_WMMA_SPLIT");
@@ -30925,7 +30873,7 @@ index 000000000..b211db875
 +// With q8_0 K and V the band launches a kernel variant that fetches the raw K/V bytes ahead into registers
 +// (flash_attn_ext_f16_band_depth in fattn-mma-f16.cuh; bit-identical).  GGML_HIP_FA_BAND_FETCH_AHEAD=0 launches the
 +// kernel without it, as for the other K/V types.
-+static inline bool ggml_cuda_fattn_band_fetch_ahead_enabled() {
++bool ggml_cuda_fattn_band_fetch_ahead_enabled() {
 +    static const bool v = []() {
 +        const char * env = getenv("GGML_HIP_FA_BAND_FETCH_AHEAD");
 +        return env == nullptr || atoi(env) != 0;
@@ -31080,7 +31028,7 @@ index 000000000..b211db875
 +// Self-contained band predicate shared by the kernel chooser, the ncols dispatcher and launch_fattn,
 +// so the three can never disagree (a disagreement would launch the WMMA kernel with ncols2 != 8,
 +// whose band fast path is compiled out and whose stream-k split is query-width dependent).
-+static inline bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst) {
++bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst) {
 +    if (!ggml_cuda_fattn_band_wmma_enabled()) {
 +        return false;
 +    }
@@ -31142,6 +31090,115 @@ index 000000000..b211db875
 +
 +    return gqa_opt && Q->ne[1] <= 8 && Q->ne[3] == 1 && head_ok &&
 +        gqa_ratio > 4 && gqa_ratio <= ggml_cuda_fattn_band_wmma_gqa_max() && logit_softcap == 0.0f && kv_ok;
++}
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cuh b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+new file mode 100644
+index 000000000..472a602b5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+@@ -0,0 +1,29 @@
++// RDNA/ROCm flash-attention POLICY: the runtime decision layer -- the native-KV staging policy and
++// its per-type predicates, the tile K/V pair selection, and the RDNA4 decode/verify band (WMMA) gates.
++//
++// DECLARATIONS ONLY, and that is the point.  These predicates are asked by the launcher
++// (`launch_fattn` in fattn-common.cuh, the per-family `_case` functions in fattn-tile.cuh /
++// fattn-mma-f16.cuh) and by the dispatcher (fattn.cu) -- all of which every flash-attention INSTANCE
++// translation unit compiles.  While the bodies sat in that include cone, editing one band threshold
++// (a single integer) recompiled all 171 instance TUs plus the family TUs: 178 objects, ~5 min of wall
++// at -j24, and ccache could not help because the preprocessed stream really had changed.  With the
++// bodies in fattn-rdna-policy.cu a policy edit recompiles ONE object, and only an API change here (a
++// new predicate, a new signature) still costs the set.  Numbers: wip/fa-tu-decoupling/MEASUREMENTS.md.
++//
++// What must NOT move here: GGML_CUDA_FA_Q8_CHUNK, `enum fattn_kv_native_type` and
++// `ggml_cuda_fattn_native_type_from_kernel<>` stay in fattn-rdna.cuh -- the kernels read them at
++// compile time (a `constexpr` in the tile/mma body), so they are kernel shape, not policy.
++#pragma once
++
++#include "common.cuh"
++
++int       ggml_cuda_fattn_kv_native_type(const ggml_tensor * t);
++int       ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_tensor * V);
++bool      ggml_cuda_fattn_type_pair_compiled(const ggml_type type);
++ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V, const int cc);
++ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V, const int cc, const bool indexed_bias);
++bool      ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type type_v);
++int       ggml_cuda_fattn_band_wmma_ncols1(const ggml_tensor * dst);
++int       ggml_cuda_fattn_band_wmma_split(const ggml_tensor * dst, const int tiles, const int nwarps);
++bool      ggml_cuda_fattn_band_fetch_ahead_enabled();
++bool      ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/fattn-rdna.cuh b/ggml/src/ggml-cuda/fattn-rdna.cuh
+new file mode 100644
+index 000000000..e0ce70cda
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-rdna.cuh
+@@ -0,0 +1,68 @@
++// RDNA/ROCm flash-attention predicates: the native-KV staging policy and selectors, and
++// the RDNA4 decode/verify band (WMMA) helpers.  Split out of fattn-common.cuh (an upstream
++// hub) so an upstream re-base collides with the predicate call points, not their bodies.
++//
++// This file is the KERNEL-SHAPE half: only what an INSTANCE translation unit needs at compile
++// time -- the staged-chunk width, the native-type codes the device loaders compare against, and
++// the constexpr per-instantiation mapping.  The RUNTIME POLICY half (the staging policy and its
++// per-type predicates, the tile K/V pair selection, the band gates) is declared in
++// fattn-rdna-policy.cuh and defined in fattn-rdna-policy.cu, deliberately OUTSIDE this header's
++// include cone: every one of the 171 flash-attention instance TUs includes this file, so a body
++// living here would be recompiled by every policy edit (see wip/fa-tu-decoupling/).
++#pragma once
++
++#include "common.cuh"
++#include "fattn-rdna-policy.cuh"
++
++// -------------------------------------------------------------------------------------------------
++// V4: native q8_0 K/V in the flash-attention kernels.
++//
++// With a quantized KV cache the MMA/TILE kernels used to read an F16 copy of the *whole* cache that
++// the launcher staged into a scratch region appended to the FA node (see get_f16_extra_data above),
++// i.e. up to ~800 MiB per GPU at a 200k context.  The kernels can instead dequantize while staging
++// K/V into their shared-memory tiles: a 16-byte half2 chunk covers exactly GGML_CUDA_FA_Q8_CHUNK (8)
++// elements, a quarter of a q8_0 block.  The staged values are bit-identical to the ones the F16
++// scratch holds: convert.cu's dequantize_block_q8_0_f16 (the contiguous conversion the launcher
++// uses) computes a single F16 rounding of the exact int8 * F16-scale product, which is exactly what
++// ggml_cuda_fattn_dequantize_q8_0_chunk() below computes.
++//
++// The F16 scratch (and its per-ubatch global conversion pass) is only skipped when the launcher and
++// ggml_cuda_flash_attn_ext_get_alloc_size agree, and both ask the predicates in fattn-rdna-policy.cu,
++// so they cannot disagree.  Everything else (other quantized types, mixed K/V types, tile layouts the
++// kernels cannot chunk, builds without fast FP16) keeps the existing conversion.
++
++static constexpr int GGML_CUDA_FA_Q8_CHUNK = 8; // elements staged per 16-byte shared-memory chunk
++
++// The staging source of one K/V operand, as the launcher and the kernel agree on it: either the
++// launcher staged an F16 copy in the node's scratch, or the kernel reads the raw cache itself.
++//
++// r443: Q4_1 and Q5_0 are RETIRED and have no arm here (there is no instance for them, so a native
++// read would name an uninstantiated kernel).  A `-ctk q4_1` / `-ctv q5_0` cache still works: it simply
++// reaches FATTN_KV_NATIVE_NONE, i.e. the F16 staging path, which is what it already did while the
++// default GGML_CUDA_FA_QUANTS list omitted them.  The values stay dense so a stored int is readable
++// in a log; nothing persists them.
++enum fattn_kv_native_type : int {
++    FATTN_KV_NATIVE_NONE = 0, // F16-staged data (the usual path)
++    FATTN_KV_NATIVE_Q8_0 = 1, // raw q8_0 rows, dequantized while staging the tiles (V4, default)
++    FATTN_KV_NATIVE_BF16 = 2, // raw bf16 rows, converted to F16 while staging the tiles (block 15, opt-in)
++    FATTN_KV_NATIVE_Q4_0 = 3, // raw q4_0 rows, dequantized while staging the tiles (V4 analogue, default)
++    FATTN_KV_NATIVE_Q5_1 = 4, // raw q5_1 rows (issue #30 item 2, default)
++    FATTN_KV_NATIVE_IQ4_NL = 5, // raw iq4_nl rows (issue #30 item 2, default)
++};
++
++// The MMA kernel reads each operand with its own native type; the tile and vec kernels have a single
++// K/V type parameter and therefore one type for BOTH operands.  A caller passes this sentinel to
++// launch_fattn when the kernel derives the type per operand.
++static constexpr int FATTN_KV_NATIVE_PER_OPERAND = -1;
++
++// The native K/V type a kernel instantiated with `type_KV` reads through the *dequant loaders*
++// (constexpr, because the tile and vec kernels fix their K/V type at compile time).  BF16 and F16 are
++// read through the kernel's own T_KV, so they map to NONE here.
++template <ggml_type type_KV>
++constexpr int ggml_cuda_fattn_native_type_from_kernel() {
++    if constexpr (type_KV == GGML_TYPE_Q8_0)   { return FATTN_KV_NATIVE_Q8_0; }
++    if constexpr (type_KV == GGML_TYPE_Q4_0)   { return FATTN_KV_NATIVE_Q4_0; }
++    if constexpr (type_KV == GGML_TYPE_Q5_1)   { return FATTN_KV_NATIVE_Q5_1; }
++    if constexpr (type_KV == GGML_TYPE_IQ4_NL) { return FATTN_KV_NATIVE_IQ4_NL; }
++    return FATTN_KV_NATIVE_NONE;
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
 new file mode 100644

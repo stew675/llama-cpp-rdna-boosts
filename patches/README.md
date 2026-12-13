@@ -70,11 +70,11 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 
 | # | layer | label | +/− | files | absorbed (r382 → line share) |
 |---|---|---|---|---|---|
-| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s (incl. the `FLASH_ATTN_EXT` `src[]` slot policy), `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +8097 / −5097 | 142 | old 00 19 %, 09 19 %, 10 10 % |
-| `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +12987 / −298 | 96 | old 10 30 %, 14 26 %, 12 7 % |
+| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s (incl. the `FLASH_ATTN_EXT` `src[]` slot policy), `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +8236 / −5097 | 144 | old 00 19 %, 09 19 %, 10 10 % |
+| `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +12988 / −298 | 97 | old 10 30 %, 14 26 %, 12 7 % |
 | `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1659 / −9 | 5 | old 01 51 % |
 | `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6104 / −545 | 58 | old 07 88 %, 08 37 % |
-| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +20149 / −746 | 1153 | old 05 80 %, 03 2 % |
+| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +20142 / −747 | 1155 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv (+ the r489 prefill conv/norm wave form), conv-store, the gather deferral, its ssm/epi/prescan arms | +4261 / −19 | 19 | old 03 84 %, 12 6 % |
 | `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +5667 / −71 | 23 | old 06 78 %, 08 9 % |
 | `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7660 / −451 | 91 | old 08 42 %, 10 12 % |
@@ -82,17 +82,69 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +7165 / −65 | 32 | old 11 43 %, 12 26 % |
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +6008 / −2682 | 22 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)**, **the tensor split's in-place staged consume and the Meta drain's launch-site scope (r501, `TODO` #388)** | +19933 / −1641 | 155 | old 09 13 %, 12 30 %, 00 24 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)**, **the tensor split's in-place staged consume and the Meta drain's launch-site scope (r501, `TODO` #388)** | +20213 / −1674 | 156 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7072 / −88 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +962 | 4 | old 15 13 %, 09 5 % |
-| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +16717 / −4798 | 55 | old 16 91 %, 00 2 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +16918 / −4940 | 56 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +795 / −51 | 16 | old 12 6 %, 03 8 % |
 | `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261213.014 amendment: the FA runtime policy moves into its own translation unit (`S1` of `wip/fa-tu-decoupling/`, r508), blocks `0000` + `0001` + `0004` + `0012` + `0016`
+
+**What moved.**  `ggml/src/ggml-cuda/fattn-rdna.cuh` was 100 % delivery-created and held two different things: the
+**kernel shape** a flash-attention instantiation reads at compile time, and the **runtime policy** the launcher
+asks (`ggml_cuda_fattn_tile_type[_op]`, `…_kv_native_type`, `…_kv_pair_native_host`, `…_band_wmma_*`, and every
+`getenv` cache behind them).  Every FA instance TU includes that header, so editing one band threshold recompiled
+all 171 of them: measured on the r507 tree, a **one-integer** change to
+`GGML_HIP_FA_BAND_H256_MIN_WORK` cost **178 objects / 4 m 54 s wall / 111 m 34 s CPU** (`-j 24`, ccache ON -- a
+`touch` with unchanged content is 1.6 s, so ccache covers a touch but cannot cover an edit).
+
+The header is now split three ways, and the split is what removes the coupling:
+
+| file | content |
+|---|---|
+| `fattn-rdna.cuh` | the **kernel-shape half** only: `GGML_CUDA_FA_Q8_CHUNK`, `enum fattn_kv_native_type`, `FATTN_KV_NATIVE_PER_OPERAND` and the `constexpr` `ggml_cuda_fattn_native_type_from_kernel<>` (the kernels read them in `if constexpr`) -- 685 -> 69 lines |
+| `fattn-rdna-policy.cuh` | **declarations** of the 10 predicates the launcher, the dispatcher and the optional `0101` call |
+| `fattn-rdna-policy.cu` | the **bodies**, moved verbatim (578 of the 583 removed lines reappear byte-identical; the other 5 are two comments the move made wrong) |
+
+Measured after: a policy **body** edit rebuilds **1 object in 1.3 s**; a policy **API** edit (the declarations
+header) or a kernel-shape edit still costs the set, which is `S3`/`S4`'s business and is still the maintainer's
+decision.  Cold build unchanged (111 m 37 s against 111 m 34 s of CPU -- the bodies were a negligible part of a
+120 s tile TU).  **No upstream file is touched** and `patches/FILE-SET-RETIREMENTS.tsv` needs no row: every file
+here is delivery-owned or new.
+
+**Per block** (a block is a LAYER, so each keeps its own lines; no feature, `#define`, env var or option moved
+between blocks):
+
+* **`0000`** creates the three files: the header comment and includes of `fattn-rdna.cuh` plus its
+  `#include "fattn-rdna-policy.cuh"`, the policy declarations header, and the policy TU's preamble with the first
+  five lines of `ggml_cuda_fattn_type_pair_compiled`.
+* **`0001`** adds its two `type_pair_compiled` arms and the `ggml_cuda_fattn_kv_pair_native_host` partial -- into
+  `fattn-rdna-policy.cu`.
+* **`0004`** carries the bulk (the staging policy, the per-type predicates, the tile pair selection and the whole
+  band gate): the kernel-shape constants stay in `fattn-rdna.cuh`, the bodies and their prose go to
+  `fattn-rdna-policy.cu`, and the declarations to `fattn-rdna-policy.cuh`.
+* **`0012`** adds the `nb[0]` layout checks and `ggml_cuda_fattn_kv_layout_ok` (policy TU) plus one
+  `FATTN_KV_NATIVE_NONE` enum line (kernel half).
+* **`0016`** retires `q4_1`/`q5_0` across both halves: the enum and its retirement comment stay in
+  `fattn-rdna.cuh`, the predicate arms and the `kv_native_type`/`native_ggml_type` arms move to the policy TU.
+
+**Evidence (a code move, not a code change).**  Same-seed greedy text identical (`sha=ad1333a99867`, Qwen3.8-27B
+Q4_K_XL, `-ctk q8_0 -ctv q8_0`); the `GGML_CUDA_FA_STAGE_PROBE` dispatch census byte-identical before/after on the
+default arm (80 `TILE` + 32 `MMA_F16`, `natK=1 natV=1`) and the band-forced arm (`GGML_HIP_FA_BAND_WMMA_H256=1`);
+`test-backend-ops -o FLASH_ATTN_EXT` **7763/7763**; `scripts/check-shlib-symbols.sh` green on all 16 libraries.
+The re-cut was produced by `wip/fa-tu-decoupling/tools/{split-policy,recut-s1}.py`, whose `--self-test` proves the
+transformation byte-for-byte against the measured prototype, and whose tip is byte-equal to it.
+
+**The optional `0101` (mixed K/V) is re-cut in the same change** -- its four policy hunks move into the policy TU
+and `ggml_cuda_fattn_tile_kv_mixed_ok` becomes one **exported** definition (it was `static inline`, and
+`fattn-tile.cu` + `fattn.cu` call it from their own TUs; without that the artifact does not link).  See
+`optional/README.md` and `optional/mixed-kv/README.md`.
 
 ### 261213.011 amendment: upstream's two MoE-cache options are TRANSLATED onto the delivery's arena (issue #494, r507), blocks `0000` + `0012` + `0017`
 

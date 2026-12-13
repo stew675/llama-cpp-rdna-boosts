@@ -228,7 +228,18 @@ predicted; the win is in what an *edit* invalidates, not in the total.
 5. `scripts/check-shlib-symbols.sh`: all 16 shipped libraries resolve every symbol (the new TU boundaries are
    the class this checks).
 
-## M7.6 What is still owed on `S1`
+## M7.6 Status: `S1` is FOLDED as r508
+
+The split ships in `patches/` (tree `cc17c612cd0546db8442a0dd13f7b5fc5978d5dc`, tip `23bf92d99`) and the
+optional `0101` was re-cut against it in the same change.  Re-verified on the **shipped** tree, not the
+prototype: a policy body edit rebuilds **2 objects in 2.6 s** (`llama-cli`, so the `.so` link is included --
+`ggml-hip` alone is 1 object / 1.3 s); `test-backend-ops -o FLASH_ATTN_EXT` **7763/7763**; same-seed greedy text
+`sha=ad1333a99867`; `check-shlib-symbols.sh` green; `validate-set.sh` and gate 38 green (the 4 re-cut deltas are
+`moved, not retired` decision rows in `patches/FILE-SET-RETIREMENTS.tsv`); `gate-optional-build.sh` (47) PASS on
+the optional tree `fbe320b2`; `gate-mixed-kv.sh` **12/12** there.  The block re-cut is reproducible:
+`tools/split-policy.py --self-test` and `tools/recut-s1.py --proto …` (both in `tools/`).
+
+What is still owed on `S1`
 
 * The **optional block `0101` re-cut** — it is affected, and [one exists](prototype/0101-mixed-kv-onsplit.patch).
   See [`OPTIONAL-INTERACTION.md`](OPTIONAL-INTERACTION.md).

@@ -1,4 +1,10 @@
-# prototype/ — the `S1` split, as built and measured (not applied anywhere)
+# prototype/ — the `S1` split, as built, measured, and now FOLDED
+
+**Status: FOLDED as r508.**  `patches/` carries this split (blocks `0000`/`0001`/`0004`/`0012`/`0016` were
+re-cut; default tree `cc17c612`, tip `23bf92d99`) and `optional/mixed-kv/` was re-cut against it.  The two
+patches here are kept because they are the **measured artifact** -- the tree the numbers in
+`../MEASUREMENTS.md` §M7 were taken on -- and because `tools/split-policy.py --self-test` verifies the
+re-cut transformation against them byte-for-byte.  Do not apply them to a tree that already carries r508.
 
 Two patches, both cut against the **r507 release tree** (`release.json.base` applied, tip `8ab18c02b`).
 Nothing here is in `patches/`, `optional/` or a block; `wip/` is never applied.  Measured results and the
@@ -19,7 +25,10 @@ git apply wip/fa-tu-decoupling/prototype/S1-policy-tu-split.patch
 Effect: a policy **body** edit goes 178 objects / 4 m 54 s -> **1 object / 1.3 s**.  A policy **API** edit
 (the declarations header) and any kernel-shape edit still cost the set — that is `S3`/`S4`'s territory.
 
-## `0101-mixed-kv-onsplit.patch`
+## `0101-mixed-kv-onsplit.patch`  — now FOLDED into `optional/mixed-kv/0101-mixed-kv.patch`
+
+Kept only as the re-cut's provenance (it is what the block-level re-cut produced before it was given the
+artifact's commit message).  The live copy is the artifact itself.
 
 The `optional/mixed-kv` artifact re-cut onto the split tree: 10 files, **+198 / −11**.  Nine of its ten files
 are the shipped `0101`'s hunks unchanged; the policy hunks move into `fattn-rdna-policy.cu`, plus two

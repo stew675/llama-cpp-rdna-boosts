@@ -1,3 +1,27 @@
+**the r508 re-cut -- the S1 FA policy/TU split** (default tree `cc17c612cd0546db8442a0dd13f7b5fc5978d5dc`, tip
+`23bf92d99`, base `8e821c729`; blocks `0000`/`0001`/`0004`/`0012`/`0016`): this is the first re-cut that has to
+**change** the artifact's own diff rather than only its `index` lines and exported commit id, because the delivery
+moved its RDNA/ROCm flash-attention runtime policy into a translation unit of its own.  `fattn-rdna.cuh` is now the
+kernel-shape half only (`GGML_CUDA_FA_Q8_CHUNK`, `enum fattn_kv_native_type`, the `constexpr`
+`ggml_cuda_fattn_native_type_from_kernel<>`), the policy is declared in `ggml-cuda/fattn-rdna-policy.cuh` and
+defined in `ggml-cuda/fattn-rdna-policy.cu`, and a policy edit therefore recompiles ONE object instead of the 171
+flash-attention instance TUs (178 objects / 4 m 54 s -> 1 object / 1.3 s, `wip/fa-tu-decoupling/MEASUREMENTS.md`).
+
+What moved: the four policy hunks -- `ggml_cuda_fattn_kv_mixed_native`, `..._tile_kv_mixed_compiled`,
+`ggml_cuda_fattn_tile_type_V`, the `ggml_cuda_fattn_tile_type` mixed arm and the band predicate's `kv_quant` term --
+into `fattn-rdna-policy.cu`, and two declarations into `fattn-rdna-policy.cuh`.  **One of them is a real linkage
+change and not a move:** `ggml_cuda_fattn_tile_kv_mixed_ok` was `static inline` in the header every TU included, so
+each caller had a private copy; `fattn-tile.cu` and `fattn.cu` call it from their own TUs, so it is now a single
+exported definition.  Without that the artifact does not link (`use of undeclared identifier` at
+`fattn-tile.cu:115` and `fattn.cu:1315`) -- a build failure, not an apply failure, which is gate 47's reason to
+exist.  The other nine files are byte-identical to the r507 cut.
+
+sha256 `396ed7f494285c361d1726cdfb4fdbc6093bb1965b41a743026e8586eef81ae6`; producing trees
+`249edf7fd3bc429dec9bf5dc38148628ab9948e7` alone on the new default tree and
+`fbe320b204b7c2f177a7568e760b24df31fb97a0` cumulative with `0100`; `git am` STRICT on the default tree.
+`scripts/gate-optional-build.sh` (gate 47) PASSes on that cumulative tree (**all** target) and
+`scripts/gate-mixed-kv.sh` runs its 12/12 matrix there; `scripts/validate-set.sh` re-derives all three trees.
+
 **the r506 re-cut** (default tree `982c1796`, tip `c9ea36152`, base `8e821c729`, contributor PR #496: the Windows WDDM peer `hipMemSetAccess` grant is skipped in blocks `0007` + `0012`): re-cut against the new default tree, `git am` STRICT on it.  The artifact patches neither `ggml-cuda-vmm-region.cu` nor `ggml-cuda-slab.cu`, so its own diff is unchanged and only the exported commit id moves: sha256 `e1ab48b2d032403ce403302230ed63dd35cc37bc517d4a7ee4fc45cb9a80fb1d`, applied tree `91fbe470dce31cfc469dd2bdc92d896844144229` alone on the new default tree and `51ca5768ae0dee287cf7a6a00220e2cf7f715880` with the other artifact on top.  `scripts/gate-optional-build.sh` (gate 47) PASSes on that cumulative tree; `scripts/validate-set.sh` re-derives both trees and is green.  (The entries below stop at r502: the hashes were re-cut at each of r503-r505 without a per-artifact note.)
 
 **the r501 re-cut** (default tree `eb4c8f3b2`, tip `71be0fa5c`, base `8e821c729`, `TODO` #388: the tensor split consumes its staged slots in place, block `0012`): re-cut against the new default tree (`git am` strict on it).  The artifact patches none of the lines r501 edits, so its own diff is byte-identical (`git patch-id` compared) and only the exported commit id and the `index` lines move: sha256 `6678f9b6ec30bd1e6f23db505a37d16cc3714a5b64c5955583436a0cc3d2fd8e`, applied tree `084e07985d0a6a03ee14f71694613a11e75e8af3`, cumulative tree with `0100` on top `c9b008a2f0b5bf5aab63b1c9ba2e3b45fa427c24`.  `scripts/gate-optional-build.sh` (gate 47) PASSes on that tree.
@@ -78,7 +102,11 @@ re-anchored: `6bf5b2f903cf076db9ddb09ae573ec76caeb2e61` alone and
 run on the cumulative build (`scripts/gate-optional-build.sh` gate 47, PASS at `524c59fd`).
 
 * `0101-mixed-kv.patch` -- the artifact.  sha256
-  `cf6b1f372b6cc8eec3e0fd3926f335662d0dc4c5f66c4e56fe885e017cfe6f3b` (the r499 re-cut; every earlier cut is recorded below), producing tree
+  `396ed7f494285c361d1726cdfb4fdbc6093bb1965b41a743026e8586eef81ae6` (the r508 re-cut, the S1 policy/TU split
+  -- the first cut that changes the artifact's own diff; every earlier cut is recorded below), producing tree
+  `249edf7fd3bc429dec9bf5dc38148628ab9948e7` alone and `fbe320b204b7c2f177a7568e760b24df31fb97a0` cumulative with
+  `0100`.  Before it, the r499 cut was sha256
+  `cf6b1f372b6cc8eec3e0fd3926f335662d0dc4c5f66c4e56fe885e017cfe6f3b`, producing tree
   `289d40bb4a10f204c294ac0c78ebe8fe68c1f335` alone and `6e46b4690ba38d5418bc60f6d0cc9ee97d22aa53` cumulative with
   `0100`.  **r445** (default tree `78c2187e`, tip `5a982b991`): re-cut onto the re-based default tree, patch
   unchanged, producing trees `b96849a9882fefc725a9d23c390f3b9aca7c503b` alone and
@@ -513,6 +541,15 @@ scratch).  `ggml_cuda_fattn_kv_mixed_native()` names the pairs, the RDNA4 band p
 `llama_init_from_model` accepts them on a model whose attention layers are all 256-wide and that does not use
 QSA (qwen4exp is refused; `GGML_OP_FLASH_ATTN_QSA` asserts `K->type == V->type`).  Every other head size and
 pair keeps the same-type rule, and the error text names the one mixed form.
+
+**Where the code lives (r508).**  Since the S1 FA policy/TU split the predicates this artifact arms --
+`ggml_cuda_fattn_kv_mixed_native()`, `ggml_cuda_fattn_tile_kv_mixed_compiled()`,
+`ggml_cuda_fattn_tile_kv_mixed_ok()`, `ggml_cuda_fattn_tile_type_V()` and the `tile_type` / band arms -- live in
+`ggml-cuda/fattn-rdna-policy.cu` (bodies) and `ggml-cuda/fattn-rdna-policy.cuh` (declarations), NOT in
+`fattn-rdna.cuh`, which is now the kernel-shape half only.  That is deliberate and it is the artifact's own
+benefit: its tuning knob becomes a one-object edit.  `ggml_cuda_fattn_tile_kv_mixed_ok()` and
+`ggml_cuda_fattn_tile_type_V()` are exported (one definition, one declaration), because `fattn-tile.cu` and
+`fattn.cu` call them from their own translation units.
 
 **Knob.**  `GGML_CUDA_FA_KV_MIXED=0` (kill-switch, default on): the mixed pair takes the staged F16 path (the
 pre-promotion behaviour); the context gate still accepts the pair.  A same-type cache does not reach the new

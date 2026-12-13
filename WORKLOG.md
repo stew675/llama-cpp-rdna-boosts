@@ -16,6 +16,64 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.015 (r508) -- S1 of `fa-tu-decoupling` FOLDED: the FA runtime policy lives in its own translation unit, the block chain is re-cut, and the optional `0101` is re-cut with it
+
+The campaign's `S1` is a delivery change now.  `patches/` was re-cut (blocks `0000`, `0001`, `0004`, `0012`,
+`0016` -- every block that added lines to `fattn-rdna.cuh`), regenerated `release.json` (`v19-8e821c729-r507`
+tree `72e806ff` -> **tree `cc17c612cd0546db8442a0dd13f7b5fc5978d5dc`, tip `23bf92d99`**, `n_blocks` 19 /
+`n_default` 20 / `n_optional` 2 unchanged), and `rdna-boosts-all.patch` regenerated from the new tree.
+
+**What the split is.**  `ggml-cuda/fattn-rdna.cuh` (100 % delivery-created, 685 lines) held two different
+things: the **kernel shape** an FA instance TU reads at compile time, and the **runtime policy** the launcher
+asks.  It is now three files: `fattn-rdna.cuh` = the kernel-shape half only (69 lines: `GGML_CUDA_FA_Q8_CHUNK`,
+`enum fattn_kv_native_type`, `FATTN_KV_NATIVE_PER_OPERAND`, the `constexpr`
+`ggml_cuda_fattn_native_type_from_kernel<>`), `fattn-rdna-policy.cuh` = 10 declarations, `fattn-rdna-policy.cu`
+= the bodies, moved verbatim (578 of the 583 removed lines reappear byte-identical; the other 5 are two comments
+the move made wrong).  Measured on the **shipped** tree: a policy **body** edit rebuilds **1 object / 1.3 s**
+(2 objects / 2.6 s for `llama-cli`, which includes the `.so` link) where the r507 tree paid **178 objects /
+4 m 54 s / 111 m 34 s CPU** for the same one-integer edit.  Cold build unchanged, as the campaign predicted.
+The invariant is `INVARIANTS.md` r508: a policy body must not live in a header an instance TU includes, and the
+matrix (`wip/fa-tu-decoupling/tools/rebuild-matrix.sh`) is the detector at every re-cut.
+
+**Corrected by measurement, and that correction is the campaign's real finding.**  The design in `DESIGN.md` §F4
+said "split the header into a constexpr half plus a policy header" and predicted 178 -> ~4.  That shape measures
+**178 -> 178**: `_tile_case<>` and the MMA case are templates defined in `fattn-tile.cuh` / `fattn-mma-f16.cuh`
+and every instance TU *explicitly instantiates* them, so the launcher -- and therefore any inline body it calls --
+is in the cone wherever the header lives.  The bodies must move to a **translation unit**.  `DESIGN.md` §F4, the
+ladder table and `README.md` now carry the correction and its number.
+
+**How the re-cut was made reproducible.**  A block is a LAYER, so the move had to be replayed at every rung that
+touches the header, not applied once at the tip (`AGENTS.md`: no per-build requirement on an intermediate rung
+since r332, so a rung need only APPLY).  Two instruments, both kept:
+`wip/fa-tu-decoupling/tools/split-policy.py` (segments a `fattn-rdna.cuh` state into the three files, with
+`--self-test` proving it reproduces the measured prototype **byte-for-byte**) and `tools/recut-s1.py` (drives it
+per patch and verifies the applied tip is byte-equal to the prototype).  The re-cut's residue is 4 `moved, not
+retired` decision rows in `patches/FILE-SET-RETIREMENTS.tsv`; block-syntax residue is unchanged at the ratchet
+(76).
+
+**The optional `0101` is re-cut in the same change** (the maintainer's definition of done): its four policy hunks
+move into `fattn-rdna-policy.cu`, two declarations land in `fattn-rdna-policy.cuh`, and
+`ggml_cuda_fattn_tile_kv_mixed_ok` becomes one **exported** definition -- it was `static inline`, and
+`fattn-tile.cu` + `fattn.cu` call it from their own TUs, so without that the artifact does not link (a BUILD
+failure, not an apply failure; gate 47's reason to exist).  Nine of its ten files are byte-identical to the r507
+cut.  `optional/mixed-kv/README.md` gained an `r508` entry plus a "Where the code lives" paragraph, and its
+sha256/producing-tree records were re-derived.
+
+**Gates, all on the shipped tree or the trees it derives.**  `validate-set.sh` **OK** (checksums, fresh-tarball
+strict apply, optional artifacts on the default tree, the cumulative optional order, Windows portability, credit,
+rung reconciliation, system headers, tree hygiene, block closure, block syntax).  Gate 38 (`check-rung-file-sets`)
+**OK**, 4 explained / 0 unexplained.  Gate 47 (`gate-optional-build.sh`) **PASS** on cumulative tree
+`fbe320b204b7c2f177a7568e760b24df31fb97a0` (all target, 16 libraries resolve).  `gate-mixed-kv.sh` **12/12** on
+that build (FLASH_ATTN_EXT 7750/7750 default, 7734/7734 mixed0, 7734/7734 native0, width purity for all three
+pairs, three text arms, both refusals, journal clean).  `test-backend-ops -o FLASH_ATTN_EXT` **7763/7763** on the
+default build; same-seed greedy text `sha=ad1333a99867` (identical to r507); the `GGML_CUDA_FA_STAGE_PROBE`
+dispatch census byte-identical; `check-shlib-symbols.sh` green on both builds.
+
+**Not done here:** no tag, no fork refresh, no container image.  The local `rdna-boosts` branch in `~/llama.cpp`
+was re-cut from `patches/` (deterministic: tip `23bf92d99`) so the checkout matches the delivery; the fork's
+branch and the release tag are the maintainer's to cut.  Campaign record: `wip/fa-tu-decoupling/`
+(`MEASUREMENTS.md` §M7.6, `DESIGN.md` §F4, `OPTIONAL-INTERACTION.md`, `tools/`, `prototype/`).
+
 ## 261213.014 (wip: `fa-tu-decoupling`, S0+S1; NO delivery artifact changed) -- the FA policy layer moves into its own translation unit: a one-line policy edit goes 178 objects / 4 m 54 s -> 1 object / 1.3 s
 
 The campaign that was seeded 2026-12-12 to stop FA *policy* edits forcing a whole-FlashAttention rebuild has its
