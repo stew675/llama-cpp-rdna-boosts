@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.022 (r511) -- the release actions: tag `v19-8e821c729-r511`, delivery push, fork re-cut (tip `0a1b92307`, tree `bc285e2d`), images verified
+
+**What was published.**  Delivery `main` at `7d49c304` with tag `v19-8e821c729-r511`; the fork's `rdna-boosts`
+force-pushed after a re-cut at `.base` and checked against `release.json` (tree `bc285e2d67233afcdd3dad5cf93fc2f88c1775d2`,
+tip `0a1b92307a0359386c6a9b378edd7485e2ca6258`, `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same); PR #498 answered with the assessment and the delivery's part, then closed as folded.
+
+**The images, built off-host by the `radiance` watcher.**  Polled the tag at 17:10 and pushed it at 17:15 (`ROCm 10.2`
+line only, per the 2026-12-02 ruling).  `scripts/build-containers.sh --verify-only` on the primary box: **all 6 expected
+tags resolve** and every moving tag carries this release (`full-rocm-10.2`, `full-rocm-10.2-8e821c729`,
+`full-rocm-10.2-v19-8e821c729-r511`, `rocm-10.2`, `rocm-10.2-v19-8e821c729-r511`, `latest`, all at
+`sha256:67ebe431adf0`), no STALE / MISSING / UNKNOWN row, and the published `full-rocm-10.2-v19-8e821c729-r511` image's
+own `libggml-multi-ar.so` grades against its arch label for **all eleven** architectures (gfx1030/1100/1101/1102/1103/
+1150/1151/1152/1153/1200/1201) -- the r463/r467 class, where a one-architecture module shipped under six perfectly
+resolving tags.
+
+**One operational note, recorded because it cost time twice.**  The verify's pull of the full image on the primary box
+stalled with a FLAT staging dir and no network traffic (the r479 symptom this script's own header describes); it did
+eventually complete, and the second run read the local image.  The tag table alone is available without the pull, so a
+stalled pull never blocks the tag-resolution half of the check.
+
 ## 261213.021 (r511) -- PR #498 folded: the slab peer-copy query answers for both endpoints, in physical ordinals, and names every copy it stages (block `0016`)
 
 **The set.**  Still 19 official + 1 temporary = **20 default** blocks, plus the two optional artifacts; no block was
