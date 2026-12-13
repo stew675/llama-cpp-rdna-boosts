@@ -491,7 +491,19 @@ granularity does not buy the margin: with per-32 exact-integer rescaling - the w
 entirely - the contributor's own arm still read `98.00 %` on `Q8_0`, so the residual is the activation
 side.  The two further layouts measurable here read `UD-Q5_K_M` `0.001692 / 97.922 %` and `IQ4_NL`
 `0.000821 / 98.627 %`: one layout clearing the floor is not a licence to widen the arm, `IQ4_XS` is
-**UNKNOWN** here (no model file, recorded as unknown and never as zero).  Speed at `pp2048`, 1 device: **`+29.0 %` / `+74.3 %` / `+33.2 %`** over the default, which is
+**UNKNOWN** here (no model file, recorded as unknown and never as zero).
+
+**On a MoE the trade is much worse, in both currencies, and the census says why.**  A routed-expert model's
+`MUL_MAT_ID` is not a dense GEMM, so the arm serves only the attention projections, the shared expert and the
+per-layer embeddings: on `Qwen4-35B-A3B` `Q8_0` at 3 devices `-sm tensor` that is 566-574 dense GEMMs plus 78
+fused GLU pairs **per rank**, with `fallback=60(shape=m_lt_128)`.  Measured on that model: `pp2048` 4862.84 ->
+**5011.79** (`+3.1 %`, library default) or 4402.90 -> **4921.04** (`+11.8 %`, `ROCBLAS_USE_HIPBLASLT=0`
+pinned), so the speed side is a third to a fifth of the dense 27B gain -- and the cost side is **30x worse**:
+mean KLD **`0.030049` / same-top-p `93.098 %`** against the E4M3 arm's `0.051605` / `88.745 %` at the same
+point (ctx 512 / 10 chunks / `-ub 2048`).  Both arms are far outside the limit there.  A router's top-k is a
+near-tie by construction, so a small logit perturbation flips an expert rather than nudging a token, which is
+why a MoE amplifies what a dense model absorbs -- the same reason §10.3 records `0.047`-`0.049` / ~`88 %` on
+this model.  **Do not read the dense 27B rows as a MoE expectation.**  Speed at `pp2048`, 1 device: **`+29.0 %` / `+74.3 %` / `+33.2 %`** over the default, which is
 `-4.3 %` / `+9.0 %` / `-1.5 %` against §10.3 - faster on `Q6_K`, a hair slower on the other two.  Its gate
 is a **cost-record** gate, `scripts/gate-mmb-i8.sh` (`DIAGNOSTIC.md` §10.5); the default path is byte-identical
 to a build without the arm (same logit file sha256, `mean KLD -0.000000`).

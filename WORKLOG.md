@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.020 (r510) -- "does either MMB arm speed up a MoE?" measured on `Qwen4-35B-A3B Q8_0`: yes, by a third of the dense delta, at 30x the cost
+
+**The question, answered with a measurement rather than a projection.**  Both lossy prefill arms are dense-GEMM
+arms, so a routed expert's `MUL_MAT_ID` is out of reach and the census says exactly how much is left: 3 devices
+`-sm tensor`, `-b/-ub 4096`, the arm serves **566-574 dense GEMMs + 78 fused GLU pairs per rank** with
+`fallback=60(shape=m_lt_128)` (attention projections, the shared expert, the per-layer embeddings).
+
+| arm | `pp2048` (library default) | `pp2048` (`HIPBLASLT=0` pinned) | mean KLD | same-top-p |
+|---|---:|---:|---:|---:|
+| default | 4862.84 ± 30.95 | 4402.90 ± 119.86 | 0 | 100 % |
+| `MMB_FP8=1` | 4946.02 ± 30.52 (**+1.7 %**) | 4760.23 ± 6.01 (**+8.1 %**) | 0.051605 | 88.745 % |
+| `MMB_I8=1` | 5011.79 ± 33.95 (**+3.1 %**) | 4921.04 ± 26.98 (**+11.8 %**) | **0.030049** | **93.098 %** |
+
+KLD point: `--device 0,1,2 --sm tensor`, ctx 512 / 10 chunks / `-ub 2048`, base recorded from the **r509
+release build** (base PPL 7.9135); the default arm reads `0.000000 / 100.000 %` against it, so the point is not
+vacuous.
+
+**Why the arithmetic is what it is, in both columns.**  The speed side is +3.1 % (product) / +11.8 % (pinned)
+against the dense 27B's +29.0 / +74.3 / +33.2 %, because most of a MoE's prefill FLOPs are in the routed
+experts, which neither arm touches.  The cost side is **30x worse** than the dense `Q8_0` row (0.030049 against
+0.000833) and the E4M3 arm's 0.051605 / 88.745 % here is the same phenomenon at a larger amplitude -- it agrees
+with the 0.047-0.049 / ~88 % already on record for r503.  The mechanism is the router, not the kernel: a MoE's
+top-k is a near-tie by construction, so a small logit perturbation flips an **expert** instead of nudging a
+token, and the divergence is amplified where a dense model absorbs it.  This is the same class as
+`GREEDY-PURITY.md`'s near-tie findings and it is why an approximate arm must never be quoted from one shape to
+another.
+
+**Recorded where a consumer will read it** (`ENVIRONMENT.md` §10.4 and
+`benchmarks/2026-12-13-pr497-mmb-i8.md`), not filed as an item: it is a measured property of both arms, not a
+defect, and the actionable statement is "do not read the dense 27B rows as a MoE expectation".  The delivery is
+unchanged -- **no artifact moved**, so `validate-set` and gate 38 are not owed, and this rides r510 rather than
+opening a revision.
+
 ## 261213.019 (r510) -- PR #497 assessed and folded: a SECOND lossy prefill opt-in (`GGML_CUDA_MMB_I8`) in block `0006`, with the measurement that settles why it can never be a default
 
 **The set.**  Still 19 official + 1 temporary = **20 default** blocks, plus the two optional artifacts; no block
