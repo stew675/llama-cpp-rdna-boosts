@@ -1,3 +1,5 @@
+**the r511 re-cut** (default tree `bc285e2d`, tip `0a1b92307`, base `8e821c729`, contributor PR #498: the slab peer-copy query answers for both endpoints and its staged copies are censused, block `0016`): the artifact patches no line PR #498 touches, so its own diff is byte-identical and only the exported commit id and the `index` lines move: sha256 is UNCHANGED at `396ed7f494285c361d1726cdfb4fdbc6093bb1965b41a743026e8586eef81ae6`, applied tree alone on the new default tree `ba30d4750d1f2b0c40aae798246b2258ea976e5f`, and the cumulative tree with `0100` on top `e22b30a2dc6851836a67c470f141556c3c40c71c`.  `git am` STRICT on the default tree; `scripts/gate-optional-build.sh` (gate 47) PASSes on that cumulative tree and `scripts/validate-set.sh` re-derives all three trees.
+
 **the r508 re-cut -- the S1 FA policy/TU split** (default tree `cc17c612cd0546db8442a0dd13f7b5fc5978d5dc`, tip
 `23bf92d99`, base `8e821c729`; blocks `0000`/`0001`/`0004`/`0012`/`0016`): this is the first re-cut that has to
 **change** the artifact's own diff rather than only its `index` lines and exported commit id, because the delivery

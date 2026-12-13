@@ -16,6 +16,88 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.021 (r511) -- PR #498 folded: the slab peer-copy query answers for both endpoints, in physical ordinals, and names every copy it stages (block `0016`)
+
+**The set.**  Still 19 official + 1 temporary = **20 default** blocks, plus the two optional artifacts; no block was
+created, renumbered or split.  `release.json` (derived, `make-release.sh`): base `8e821c729` (base tree `746e9b3cf3`),
+**tip `0a1b92307`**, **tree `bc285e2d67233afcdd3dad5cf93fc2f88c1775d2`** (r510 was `14c57385`), optional tree
+`e22b30a2dc6851836a67c470f141556c3c40c71c`, release **`v19-8e821c729-r511`**.  Block `0016` alone moved: the fold is
+the slab peer-copy query, its four scheduler-copy call sites, and the census (three files in the tree,
+`ggml-cuda-slab.cu` / `ggml-cuda-vmm.h` / `ggml-cuda.cu`).  `check-block-closure.py` reads **11 violations before and
+after** (the ratchet is 32), and the rung reconciliation reports **0 unexplained, 0 new** against r510.
+
+**What the contribution is.**  Contributor PR #498 (`@zhq445078388`, the follow-up to their own #496): on Windows 11
+2x R9700 with `GGML_CUDA_SLAB=1 -sm layer -ncmoe 48`, `dev=0` mapped a 28.69 GiB OWNER-ONLY slab while `dev=1` fell
+back to plain `cudaMalloc`, and the first cross-device copy died in `amdhip64_7.dll!hipMemcpyPeerAsync() + 0x5A`
+(`0xC0000005`).  Three defects in `ggml_cuda_slab_peer_copy_ok()` and its call sites, all verified here by reading the
+r510 tree, and **two of them are not platform-specific**:
+
+1. the query tested the DESTINATION range only, so `slab -> plain` slipped past `!in_slab` with an ungranted slab
+   pointer as the SOURCE; and its `pending` set was built from the LOGICAL `g_slabs[]` index while the masks it is
+   intersected with (`s.peer_mask`, and `granted` in `ggml_cuda_vmm_map_phys()`) carry PHYSICAL ordinals.  This box
+   serves exactly its three R9700s, so the two coincide here -- which is why it never showed -- and a per-arch-library
+   set (r401) is where they do not;
+2. `ggml_backend_cuda_buffer_cpy_tensor_n` had no guard at all, the one scheduler-copy site of four without it;
+3. the foreign-library path passed `ggml_cuda_peer_copy_staged(dst_ctx->device, ..., src_physical, ...)`, whose
+   parameters are `(src_device, dst_device)` -- the D2H on the destination and an H2D on a FOREIGN physical ordinal,
+   which `ggml_cuda_set_device()` asserts on.
+
+**Assessment.**  Nothing refuted: their root cause, their fix and their crash/fix A/B reproduce as code reading, and
+their "3-arch compile, 0 new warnings" claim reproduces on gfx1201 (10 warnings before the change and 10 after, none
+in the changed TUs).  **What does not transfer is the evidence model**: every arm they have is Windows, and the class
+is in shared code that the delivery ships on Linux, so the Linux record had to be built here.  It is a
+**neutrality** record, and that is a property of this box rather than a gap: 2 devices arm a slab on both cards with
+complete grants (the query answers `true` in both builds), 3 devices arm all three with refused grants
+(3 of the 6 ordered grants; the masks come out `{0,1,2}` / `{0,1}` / `{2}`, intersection empty) where the pre-existing
+process-wide clause already answered `false` in both builds -- so **the asymmetric configuration the fix answers cannot
+be constructed here**, and its evidence stays theirs.  Recorded as a fact, not a TODO: `INVARIANTS.md` r511 item 3.
+
+**The delivery's part (four changes on top of the submission, in the same commit).**
+
+1. **A census, because the class had no oracle.**  A wrong "no" only costs a pinned-host round trip, so no text hash
+   and no existing census can see the decision.  `-lv 4` now prints one line per `(src, dst)` physical pair
+   (`granted 0x.., needed 0x..`), latched per pair.  Non-vacuity measured both ways: the 3-device slab arm prints it
+   (`granted 0x0, needed 0x7`), the 1- and 2-device arms print **nothing** (grants complete, copies direct).
+   `DIAGNOSTIC.md` §1.3.
+2. **`cpy_tensor_n`'s staged branch drains its own device.**  The submission restored `dst_ctx->device` (the entry
+   device) after staging, but the H2D was queued on `dst_ctx_i`'s per-thread stream and `ggml_backend_tensor_copy_n`
+   only requires a shared BUFT -- `dsts` may span devices, and the function-level `cudaStreamSynchronize` then does
+   not cover the copy it just made.  It now synchronizes on `dst_ctx_i->device` and restores the entry device.
+3. **The prototype and all four call sites land in ONE rung.**  `ggml_cuda_slab_peer_copy_ok()`'s body is `0001`'s
+   text, but splitting the prototype across rungs while three callers keep the old signature would leave every rung
+   in between holding a prototype its callers do not match.  `0001`-`0015` therefore keep the old signature everywhere
+   and `0016` -- which introduces three of the four call sites, the staged helper and the async guard -- carries the
+   whole contract.
+4. **The definition's comment no longer says "destination".**  The submission updated `ggml-cuda-vmm.h`'s comment and
+   left slab.cu's, which is the same "prose stale where the code is right" pattern the r506 review named for this
+   contributor.
+
+**The ladder, on tree `bc285e2d`** (`scripts/gate-evidence.sh`, gate names below):
+
+| gate | result |
+|---|---|
+| `validate-set` | `==> OK` -- checksums, fresh-tarball strict apply to `bc285e2d`, block syntax **76 = the ratchet**, closure 11 (unchanged), Windows portability, both optional artifacts still apply strictly |
+| rung reconciliation (gate 38) | **0 unexplained** -- 22 blocks / 1441 files / 241 defines / 661 envs / 18 options identical to r510, 0 moved, 0 new |
+| coherence, 6 arms | one hash each against the **r510 build**: 4B and 27B dense 3-device `-sm tensor` (`7e6229b260f6`, `da2e2d192e21`), 35B-A3B `-ncmoe 48` at 1 device and 2/3-device `-sm layer` and 2-device `-sm tensor` (`461ca8cd0e88`) |
+| the new census | fires on the 3-device slab arm (`peer copy 0 -> 1` / `1 -> 2`, `granted 0x0, needed 0x7`) and is **absent** on the 1- and 2-device arms (the negative control) |
+| `gate-prefill-logits` | **PASS** -- `0.000000` / `100.000 %` at the canonical point **and** at 3-device `-sm tensor`, bases recorded from the **r510** build |
+| `gate-host-pool` (gate 21) | **PASS** -- **61/61** checks, 14 arms on the Flash-Next host-expert shape (a live slab): `ref`/`dio`/`nodisk`/`fail`/`late`/`sink`/`sinkfail`/`pinlate`/`pin0`/`qd1`/`bulkbuf`/`cacheoff` all read `83d058e8af9c`, the `tsplit` pair `e8e834bc572a`, takeover `0` under both fill faults, kernel journal and every arm log clean |
+| gate 47 `gate-optional-build` | **PASS** on the re-cut cumulative optional tree `e22b30a2` (2 artifacts, `all` target) |
+| `check-shlib-symbols` | 16/16 libraries resolve every symbol |
+| `check-credit` | 57 handles covered, 127 rows, 0 debt |
+
+**Why these and not the whole catalogue.**  A changed patch artifact owes `validate-set` + the rung reconciliation (both
+in the set run); a copy-path/slab change owes the coherence arms on the shapes that reach it, the prefill-logit point
+(a cross-device copy sits in the tensor-split path) and gate 47 when the optional tree moves (it did, with the default
+tree).  No kernel, fusion, option, policy or decode path moved, so the MTP four-axis protocol, `gate-lora-fusion`,
+`check-offline-tests` and `check-gen-docs` are not owed -- and the census, not a text arm, is what grades this class.
+
+**One thing left as it is.**  `ggml_cuda_slab_peer_copy_ok()` still knows nothing about VMM **regions** (r506 item 3),
+and the submitter's follow-on observation (`-sm tensor` + `GGML_CUDA_SLAB=1` on WDDM still access-violating in
+`ggml_cuda_rows_to_host`, plus an OOM at the default reserve when both cards map slabs) is untouched by this PR.  Both
+are recorded in `INVARIANTS.md` r511 rather than filed: the first is unmeasurable here, the second is a Windows-only
+path with no Linux instrument, and the slab's Windows default stays `0` (r493).
+
 ## 261213.020 (r510) -- "does either MMB arm speed up a MoE?" measured on `Qwen4-35B-A3B Q8_0`: yes, by a third of the dense delta, at 30x the cost
 
 **The question, answered with a measurement rather than a projection.**  Both lossy prefill arms are dense-GEMM

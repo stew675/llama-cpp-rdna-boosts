@@ -3089,6 +3089,24 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 ### `0016` — F6 · the server
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
 
+**r511 amendment (contributor PR #498, @zhq445078388) -- `ggml_cuda_slab_peer_copy_ok()` asks about BOTH copy
+endpoints, in PHYSICAL ordinals.**  The query that gates a raw `hipMemcpyPeerAsync` around a VMM slab tested only the
+DESTINATION range and built its `pending` set from the LOGICAL device index, while `s.peer_mask` carries physical
+ordinals -- so an asymmetric configuration (one card holds an owner-only slab, its peer fell back to plain
+`cudaMalloc`, which is what a WDDM commit cap produces) approved a copy into or out of a range its grants do not
+cover, and the copy engine faulted the GPU.  It now answers for both ranges and requires both physical endpoints,
+keeping the process-wide intersection invariant (three ~27 GiB slabs: masks `{0,1,2}` / `{0,1}` / `{2}`, 3 of the 6
+ordered grants refused).  The same change closes three call-site defects: `cpy_tensor_n` was the one scheduler-copy
+site with no guard; the foreign-library path called `ggml_cuda_peer_copy_staged()` with its `(src, dst)` arguments
+swapped AND a foreign physical ordinal as a logical device (`ggml_cuda_set_device()` asserts on that), so it now
+declines to base's host bounce; and the staged same-library copy drained `cudaStreamPerThread` without restoring the
+destination device that `ggml_cuda_peer_copy_staged()` leaves on the SOURCE.  `-lv 4` names each staged
+`(src, dst)` pair -- the only oracle this decision can have, since a wrong "no" is only slower (`DIAGNOSTIC.md`
+§1.3).  The slab.cu body and the `ggml-cuda-vmm.h` prototype land HERE rather than with their first caller in `0001`
+because the prototype and all four call sites are one contract: split across rungs, every rung in between would carry
+a prototype its callers do not match.  Their arms are Windows 2x R9700; the Linux record is the neutrality one
+(`INVARIANTS.md` r511).
+
 **261212.015 amendment (`TODO` #382 retired) -- the tool-text protection tokenizes the prompt's INPUT PARTS instead of
 marking strings.**  The chat renderer already marks every span that came from the request (`common_chat_prompt_part`'s
 `is_input`, propagated from `jinja::MARK_INPUT`), and nothing consumed it: `oaicompat_chat_params_parse()` flattened the

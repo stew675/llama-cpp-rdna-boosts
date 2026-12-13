@@ -103,6 +103,22 @@ kernel.  **Do not re-add any of it** (§13, `benchmarks/2026-11-01-host-expert-d
 | `GGML_CUDA_GRAPH_TRACE` | off | diagnostic | Traces the graph capture state machine and, at exit, reports how every `graph_compute` was served (`direct` / `replay` / `capture` / `properties_changed`).  **Read the census, not the capture lines**: a captured graph that is never replayed still logs captures. |
 | `GGML_CUDA_SLAB_STATS` | off | diagnostic | Per-device slab accounting at the arm/drop and destructor (`free`/`free_min`, `outside_max`/`outside_failed`, `pool_wide`, `wide[n_pop hole inval rebase aux_refused]`).  `hole=0` and `outside_failed=0` are the acceptance signals.  The `work=… MiB (narrow=… ring=… wide_aux=…)` field is the layout: `narrow` is the always-resident decode band and `wide_aux` the prefill transients' home **inside** the slab, so a `narrow` that grew to the prefill view's size, or `aux_refused > 0`, means the wide band is not serving them and they are drawing on the outside headroom instead (r366, `INVARIANTS.md`). |
 
+**Which peer copies stage, and the only oracle for that decision (r511).**  `ggml_cuda_slab_peer_copy_ok()` gates
+every raw cross-device copy around the slab, and its answer is a *cost* decision in one direction and a crash
+avoidance in the other -- so a run that stages says nothing unless it names itself.  At `-lv 4` each
+`(src, dst)` **physical** pair prints once, when it is first asked:
+
+```
+I ggml_cuda_slab_peer_copy_ok: peer copy 0 -> 1 touches slab memory whose grants do not cover both ends (granted 0x0, needed 0x7); staging it through host memory
+```
+
+Both endpoints are checked and both are ORed into `needed`, so the asymmetric shape (one card on an owner-only
+slab, its peer on plain `cudaMalloc`) stages too.  Non-vacuity on this box: three 27 GiB R9700 slabs refuse 3 of the
+6 ordered grants and every cross-device copy in that arm stages (`granted 0x0 needed 0x7`); the 1- and 2-device
+slab arms print **nothing** because their grants are complete and the copies are direct.  A run whose grants are
+complete and which prints this line is a different question (the mask is process-wide, so one refused pair stages
+every pair) -- read `granted`/`needed`, not the line's presence alone (`INVARIANTS.md` r511).
+
 **The slab's fit test, and which term gives way (r440).**  A slab that cannot be created prints the whole
 arithmetic (free VRAM, reserve, headroom, draft/aux, work, arena floor, transport) and the `MIN_ARENA_MIB` value
 that *would* have fitted; there is no variable here, only the one-shot message, so a report that quotes it has

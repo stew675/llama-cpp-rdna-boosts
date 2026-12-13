@@ -5746,3 +5746,59 @@ persistent weight cache** (transient `ctx.pool()` scratch, M-chunked at 32 768 r
 `cudaMalloc` scale table.  A *default-path* experiment this campaign does NOT settle is whether an
 int8-WMMA **prefill** tile with per-32 rescales and no rotation beats the VALU MMQ -- exact arithmetic, so a
 reduction-order question, and the maintainer's to schedule.
+
+## r511 (2026-12-13, contributor PR #498 -- the slab peer-copy query) — a slab grant is asked per PHYSICAL copy ENDPOINT, and a copy-path guard has no oracle until it names itself
+
+**The fact.**  `ggml_cuda_slab_peer_copy_ok()` decides whether a raw `hipMemcpyPeerAsync` may run between two
+device pointers, because a copy into a VMM range whose grants do not cover the copying device FAULTS the GPU
+(uncatchable) instead of returning an error.  Three separate defects made its answer wrong, and the first two are
+not platform-specific:
+
+1. **The query asked about the DESTINATION range only**, so `slab -> plain cudaMalloc` slipped past `!in_slab` and
+   handed an ungranted slab pointer to the copy engine as the SOURCE.  Its `pending` set was also built from the
+   **logical** `g_slabs[]` index while every mask it is intersected with (`s.peer_mask`, `granted` in
+   `ggml_cuda_vmm_map_phys()`) carries **physical** ordinals (`1u << phys`, `access[i].location.id`).  On this box
+   the two coincide -- it serves exactly the three R9700s, so logical index == HIP ordinal -- which is why the
+   mismatch never showed here; on a per-arch-library set (r401) they do not.
+2. **`ggml_backend_cuda_buffer_cpy_tensor_n` had no guard at all** -- the one scheduler-copy site of the four
+   without one.
+3. **The foreign-library path passed `ggml_cuda_peer_copy_staged(dst_ctx->device, …, src_physical, …)`**, whose
+   parameters are `(src_device, dst_device)`: the D2H ran on the destination device and the H2D on a *foreign
+   physical ordinal*, which `ggml_cuda_set_device()` asserts on (`device < info.device_count`).
+**A staged copy was also invisible**, which is what let the class live: `ggml_cuda_peer_copy_staged()` leaves the
+current device on the SOURCE, so the same-library site's `cudaStreamSynchronize(cudaStreamPerThread)` after it
+synchronized the source device's per-thread stream and never waited for the H2D it had just issued.
+
+**The rule.**
+
+1. **A grant question is asked for BOTH endpoints, in the ordinal space its mask is built in**:
+   `need = pending | (1 << src_physical) | (1 << dst_physical)`.  The process-wide invariant is preserved -- a copy
+   fails while ANY live slab's grants are incomplete, even between two fully granted devices: measured on three
+   ~27 GiB slabs the masks come out `{0,1,2}` / `{0,1}` / `{2}` (3 of the 6 ordered grants refused) and the
+   intersection is empty -- and the asymmetric case it was blind to (one device holds an owner-only slab, its peer
+   fell back to plain `cudaMalloc`, i.e. what a WDDM commit cap produces) is now refused instead of approved.
+   Pessimism is the right direction: a wrong "yes" kills the process, a wrong "no" costs a pinned-host round trip.
+2. **A copy-path decision needs a census, because a wrong "no" is only slower.**  `-lv 4` now prints one line per
+   (src, dst) physical pair -- `peer copy <src> -> <dst> touches slab memory whose grants do not cover both ends
+   (granted 0x<mask>, needed 0x<mask>); staging it through host memory` -- which is the only oracle this decision
+   can have: no text hash and no existing census can see it.  Non-vacuity on this box: the 3-device slab arm prints
+   it (`granted 0x0, needed 0x7`), while the 1- and 2-device arms print **nothing** because their grants are
+   complete (`DIAGNOSTIC.md` §1.3).
+3. **The configuration the fix answers cannot be built on this box**, so it is the contributor's evidence, not a
+   Linux result: Windows 11, 2x R9700, `dev=0` holding a 28.69 GiB owner-only slab and `dev=1` on plain
+   `cudaMalloc` -- `0xC0000005` inside `hipMemcpyPeerAsync() + 0x5A` before, byte-identical greedy text after.
+4. **On every arm this box can build the fix is decision- and text-neutral**, and that is measured, not assumed:
+   one greedy hash across six arms (4B and 27B dense 3-device `-sm tensor`; 35B-A3B `-ncmoe 48` at 1 device and at
+   2- and 3-device `-sm layer` and 2-device `-sm tensor`), and prefill logits `0.000000 / 100.000 %` against bases
+   recorded from the **r510** build at the canonical point and at 3-device `-sm tensor`.  2 devices arm a slab on
+   both with complete grants (query `true` in both builds); 3 devices arm all three with refused grants, where the
+   pre-existing process-wide intersection already answered `false`, so no copy changes path here.
+
+**Also recorded.**  `ggml_cuda_slab_peer_copy_ok()` still knows nothing about VMM **regions** (r506 item 3): a
+destination in a KV-region range is outside every slab, so it takes the raw peer-copy path with no grant question
+asked.  That gap is unchanged by this entry and remains unmeasured here.  The slab's Windows default remains `0`
+(r493): this removes the peer-copy fault, and the reported follow-on (`-sm tensor` + `GGML_CUDA_SLAB=1` still
+access-violating in a D2H `ggml_cuda_rows_to_host`, plus an OOM at the default reserve when both cards map slabs) is
+a separate, Windows-only finding with no Linux instrument.
+
+Record: `WORKLOG.md` 261213.021; `patches/README.md` block `0016`; `CONTRIBUTORS.md` (PR #498).
