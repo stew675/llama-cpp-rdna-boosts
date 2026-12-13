@@ -16,6 +16,52 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.022 (after r503) -- PR #493 assessed on this box: the `q8ce` 2-rank single exchange is a real (small) win here, and `fp8ce` is refuted
+
+**No delivery change.**  Contributor PR [#493](https://github.com/stew675/llama-cpp-rdna-boosts/pull/493)
+(`@zhq445078388`) answers the r496 ruling on PR B in the negative and then substitutes a different change: the
+`fp8ce` wire they were asked to build (with a 32-point Hadamard rotation) **loses** to the shipped `q8ce` at the
+identical 34 B / 32 wire, 4.9x on mean KLD at equal reduce-scatter + all-gather (0.001047 vs 0.005115) and 2.8x at
+equal single exchange (0.000970 vs 0.002718).  That closes the `fp8ce` direction as a negative result.  What they
+propose instead is the **2-rank single-exchange form for `q8ce`**, which `ce` already has (TODO #461): quantize
+each rank's whole contribution ONCE, one peer transfer, dequantize own + peer and sum in FP32.
+
+**Why it must improve the numerics, by construction.**  Today the q8 path is guarded out of that form
+(`if (!comm_ctx->ce_wire_q8 && ggml_cuda_ar_ce_single_applies(...))`), so it runs phase 0 (quantize own
+contribution), 1b (**re-quantize** the reduced chunk), 2a (all-gather), 2b (dequantize): **two q8 roundings per
+element** and two peer transfers.  The new form removes the second rounding and the second transfer, and both
+ranks sum the same two dequantized blocks in FP32, so cross-rank bit-identity is preserved either way.
+
+**Measured here, not taken from their table** (2 devices `0,2`, `-sm tensor`, 27B Q8_0, ctx 512 / 10 chunks,
+`ROCBLAS_USE_HIPBLASLT=0`, against a `GGML_CUDA_ALLREDUCE=ce` bf16 base):
+
+| arm | mean KLD | same top p | pp2048 (2 dev) |
+|---|---:|---:|---:|
+| `q8ce` today (r503, unpatched) | 0.000923 ± 0.000074 | 97.294 ± 0.321 % | 2570 t/s (2574 / 2567) |
+| `q8ce` + #493 single exchange | **0.000840 ± 0.000042** | **97.647 ± 0.300 %** | **2609 t/s** (2610 / 2608) |
+
+So **KLD -9.0 %, same-top-p +0.35 pp, and +1.5 % prefill**, with the run-to-run spread tightening by a third.
+Non-vacuity: the arm's own `-lv 4` line (`all-reduce: q8ce 2-rank single-exchange arm -- ONE peer transfer ...`)
+appears exactly once in the run, so the form really served the reduction.  The speed number is much smaller than
+their +13.4 % because that figure is a WDDM artifact (a peer round trip is a display-driver round trip there, which
+is the same story as their #465/#473/#475 series); the accuracy number is platform-independent, which is why ours
+is 9 % where theirs is 7 %.
+
+**Two things this measurement settles, and one it does not.**  It settles that the improvement is real here and not
+a port artifact, and that our baseline (0.000923) is already better than their claimed post-patch figure
+(0.000970), so their before/after pair is not ours.  It does **not** make the wire gate-passing: 97.647 % is still
+below the 98.0 % same-top-p floor, so `q8ce` remains an opt-in approximation either way (it can never be a
+default: the lossless bf16 chain is).  The r496 row that credited `q8ce` with 0.000586 / 98.196 % does not
+reproduce on r503 at the same nominal point (0.000923 / 97.294 %, and the ubatch is not the variable: default and
+`-b 2048 -ub 2048` read identical to 6 dp), so that row wants correcting when the wire is next graded.
+
+**Landing it (a separate session, and a block `0002` amendment).**  It changes the form an *existing* opt-in wire
+serves at `n == 2`, so it is the maintainer's block decision, not a gate outcome.  Before it lands the delivery
+owes the instrument it does not have: **no script in `scripts/` mentions `q8ce` at all**, so the all-reduce gate
+row (same-seed greedy text, the prefill-within-1 % check, the `GGML_CUDA_AR_CE_SINGLE=0` non-vacuity arm, the KLD
+between arms, and the `-lv 4` teardown naming the form) has to be written first, plus one `DIAGNOSTIC.md` line
+saying `GGML_CUDA_AR_CE_SINGLE` now governs the q8ce wire too.
+
 ## 261212.021 (r503) -- the release actions: tag, delivery push, CI green, fork re-cut (tip `cff255d21`, tree `73c425e5f`), PR #492 closed
 
 **Tagged and pushed** `v19-8e821c729-r503` (annotated, on `77551e42`), `main` fast-forwarded to the same commit,
