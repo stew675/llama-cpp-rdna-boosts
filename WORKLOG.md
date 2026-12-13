@@ -87,6 +87,14 @@ still what ships; only the base tree they are cut against moved.  **All four gat
 `058c798c6`** (`scripts/gate-evidence.sh check` answers `ok` for `mmb-fp8`, `prefill-logits`, `offline-tests` and
 `optional-build`).
 
+**Throughput, measured on the idle box afterwards** (`benchmarks/2026-12-12-pr488-mmb-fp8.md`, `-b 2048 -ub 2048
+-fa 1 -r 3 -t 8`, `ROCBLAS_USE_HIPBLASLT=0` pinned, 27B, pp2048): `Q8_0` **1494.18 -> 2029.84 (+35.9 %)**,
+`Q6_K` **1078.46 -> 1712.85 (+58.8 %)** and `UD-Q4_K_M` **1367.63 -> 1507.66 (+10.2 %)** on 1 device; `Q8_0`
+**+32.8 %** at 2 devices and **+16.8 %** at 3, `UD-Q4_K_M` **+8.7 %** and **+6.3 %**.  Decode is flat and on the
+same kernels (`20.53 -> 20.53` Q8_0, `33.59 -> 33.62` Q4_K_M).  The Q6_K row is the largest because the pinned
+baseline is MMQ: against hipBLASLt it is the submission's +22.6 %, and both rows are true.  The Q4_K_M row is
+smaller here than the submission's pure-Q4_K file for the reason the census prints.
+
 **Not done, and not mine to do: the release itself.**  No tag, no push, no `fork-refresh.sh`, no container build —
 those are the maintainer's sign-off, and the throughput arms (`llama-bench pp2048`, the `-b 2048 -ub 2048` A/B
 per weight class) belong on the idle box with the rest of the release ladder rather than in the review.
