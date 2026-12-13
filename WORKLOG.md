@@ -16,6 +16,66 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.019 (r503) -- PR #488 folded in: the RDNA4 FP8 E4M3 dense arm is IN the delivery, opt-in and default-OFF, with a cost-record gate (blocks `0006` + `0007` + `0011` + `0012` + `0016`)
+
+**Delivery change, no tag/push yet.**  Contributor PR [#488](https://github.com/stew675/llama-cpp-rdna-boosts/pull/488)
+(`@zhq445078388`, the PR A of the split the r496 review asked for) is folded into the block chain: **tree
+`058c798c6`, tip `97821586e`**, all 20 default patches regenerated, both optional artifacts re-derived on the new
+tree (`0100` alone `a7866c741`, `0101` alone `ca82987b9`, cumulative `739ff009c`), `release.json` = r503.  The
+`patches/README.md` 261212.019 amendment carries the design; this entry carries the numbers and the verdict.
+
+**What it is.**  A native RDNA4 (`gfx1200`/`gfx1201`) 16x16x16 FP8 **E4M3** WMMA dense GEMM and a fused dense
+`gate+up+SwiGLU` tile for `Q4_K`/`Q6_K`/`Q8_0`, behind `GGML_CUDA_MMB_FP8=1` — **default OFF, and it can never be
+otherwise.**  This is the first *documented lossy* arm to live inside a block, on the same footing as
+`GGML_CUDA_ALLREDUCE=q8ce`, and its instrument is a **cost-record** gate: the default arm stays bit-identical and
+the enabled arm records what it costs.
+
+**The cost, measured here** (ctx 512 / 10 chunks, 1 device, `ROCBLAS_USE_HIPBLASLT=0`): `Q4_K_M` (this box's
+`UD-Q4_K_M`) **0.006269 / 94.078 %**, `Q6_K` **0.008985 / 92.980 %**, `Q8_0` **0.008394 / 92.431 %**, and a 4B
+`Q8_0` **0.018511 / 92.04 %** — against the `0.005` / `98.0 %` prefill-logit limit, so it fails it in every
+weight class and the cost grows as the model shrinks.
+
+**The review's open Q4_K_M row is ANSWERED, and it was never a measurement error.**  The review read **+7.7 %**
+where the submission read **+55 %**: the primary box's `Qwen3.8-27B-UD-Q4_K_M.gguf` is a dynamic quant, and its
+`Q5_K`/`IQ4_NL`/`IQ4_XS` layers are declined by `mmb_fp8_wtype_ok()` (census `fallback=708
+type=420(q5_K,iq4_nl,iq4_xs)`), while the submission's pure `Q4_K`+`Q6_K` file routes every dense GEMM.  The
+census's `declined_type=` is the instrument that makes this visible, and the amendment records it.  The
+`shape=` bucket is the GDN per-head `ssm_alpha`/`ssm_beta` pair at `M=32` (probed with a temporary `fprintf`, not
+guessed) — correctly declined, and the census now splits it into `m_lt_128`/`k_not_mult`/`noncontig`/`rows` so a
+reader does not have to repeat that probe.
+
+**What the review changed before the fold.**  Device from the calling context (`ctx.device`) instead of
+`ggml_cuda_get_device()`; `mmb_enabled_for_device()` tested **before** FP8 admission (the first cut had it after, so
+`GGML_CUDA_MMB=0` left FP8 on); a `g_mmb_fp8_wscale` lifetime (keyed on device/buffer/data/bytes/M/K/type,
+invalidated from five buffer hooks); the E4M3 subnormal floor documented instead of "zero clipping"; the census
+under the existing `GGML_CUDA_MMB_LOG=1` with its fallbacks split by **reason**; `git format-patch` framing.  The
+delivery's own additions: a **capture stand-down** (`ggml_backend_cuda_context::capturing` — the arm allocates
+lazily and `cudaMalloc` is illegal inside a capture), the census's `shape=` reason split, cross-reference comments
+tying each of the three dequant copies to the helper it mirrors, and a gate whose model paths and multi-GPU arm
+derivation actually work on this box.
+
+**Where the hunks landed (a block is a LAYER).**  `0006` carries the kernel, `mmb.cu`/`mmb.cuh`, the context
+census call, the buffer/host-buffer free hooks and `takes_mmq`; `0007` the `ggml_cuda_mul_mat` dispatch; `0011` the
+fused-GLU admission in `ggml_cuda_gate_up_pair_try_fuse()`; `0012` the GTT-store and host-map free hooks (those
+blocks introduce those buffers); `0016` the async-input write hooks and the three graph-optimize call sites.
+Closure stays clean: every glue hunk calls `0006`'s own symbols.
+
+**Gates.**  `scripts/gate-mmb-fp8.sh` (new) **PASS** on the 3-device box: default arm bit-identical
+(`97799798a6b1`) and silent; `FP8=1` 1191 launches with `glu_pairs=189`; `GLU=0` keeps `dense=1191` and stops only
+the fused lane; `MMB=0` reads `gemms=0` with `mmb_off=912`; the fused lane reproduces the unfused FP8 chain
+(`KLD 0.000000` / `top-p 100.000 %`); the sub-128-token prompt is inert with no census line; `short_t=1726` is the
+non-vacuity evidence that decode was declined; `-sm tensor` on 2 devices (`0,2`) and 3 devices (`0,1,2`) censuses
+once per rank (2382 / 2907 launches); the kernel journal is clean.  **gfx1151 inertness PASS on `halo`** (same
+build shape, `gemms=0`, text `b2db551df1f9`, no census, no faults).  **gfx1100 is OWED**: `fingon` is running a
+`llama-server` that holds 23.5 GiB, so the arm could not be run there and it is recorded as owed rather than
+passed by absence.  `scripts/validate-set.sh` **green** (strict apply to `058c798c6`, both optional artifacts on
+their trees, credit 0 debt, rung reconciliation 0 unexplained / 3 new, closure clean, Windows portability clean);
+`check-windows-portability.sh` and `check-windows-paths.sh` clean over the payload.
+
+**Still owed on this tree** (`scripts/gate-evidence.sh check`): `prefill-logits` (the switch-off default path must
+stay bit-identical — the amendment does touch `ggml_cuda_mul_mat`'s dispatch) and `offline-tests`.  No tag, no
+push, and no container build until those are recorded and the maintainer signs off the release.
+
 ## 261212.018 (r502) -- `TODO` #390 retired: the pair's host-expert livelock was the staging pipeline, and what is left is SHARED EXPERT-CACHE STATE -- refused by construction, and now gated
 
 **Release r502** (`v19-8e821c729-r502`): the **default tree `eb4c8f3b2` and tip `71be0fa5c` do not move** -- this

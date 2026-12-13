@@ -400,7 +400,7 @@ and Q8_0.  It cannot become default-on while width 1 keeps the K-split kernel: t
 
 ---
 
-## 10. MMB (block 08)
+## 10. MMB (block 0006)
 
 The `mmb` campaign is part of the delivery: `GGML_CUDA_MMB` defaults to `1` and the rest are internal
 tuning knobs for tile/shape selection and cache sizing.  The validated configuration is the default.
@@ -439,7 +439,29 @@ rocBLAS call.
 | `GGML_CUDA_MMB_BF16_MIN_T` | **33** | tuning | The lowest `n_tokens` that may take the BF16 dense tile; clamped up to 33, because below that the decode/verify band must stay on MMVF. |
 | `GGML_CUDA_MMB_SMALL_GRID` | **64** | tuning | The workgroup count a tile must reach to be taken; `<= 0` behaves as off. |
 
-*The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.2.*
+*The kill-switches, A/B arms and diagnostics for §10.1/§10.2 are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.2.*
+
+### 10.3 `GGML_CUDA_MMB_FP8` — RDNA4 FP8 E4M3 dense prefill (opt-in, lossy)
+
+**Off by default, RDNA4 (`gfx1200`/`gfx1201`) only, and LOSSY.**  Routes quantized dense prefill GEMMs
+(`Q4_K`, `Q6_K`, `Q8_0`; `K >= 256`, `K % 256 == 0`, `M >= 128`) and fused dense `gate+up+SwiGLU` through
+RDNA4 native 16×16×16 FP8 E4M3 WMMA, with per-row static weight scaling (`448 / amax`) and single-pass
+per-token dynamic activation quantization.  Like `GGML_CUDA_ALLREDUCE=q8ce`, this is a deliberate lossy
+approximation and is therefore **never enabled by default**: it exceeds the delivery's `0.005` mean-KLD /
+`98.0 %` same-top-p prefill-logit limit, and by a margin that depends on the model — mean KLD `0.0053`–`0.0076`
+/ same-top-p `94.5`–`95.8 %` on `Qwen3.8-27B` (Q4_K/Q6_K/Q8_0), `0.0185` / `92.0 %` on a 4B `Q8_0`, decode
+untouched.  CDNA4 uses different FP8 WMMA intrinsics and is not targeted; on `gfx1100`, `gfx1150`/`gfx1151`
+and other non-RDNA4 architectures the switch is inert and refused on the host.  `GGML_CUDA_MMB=0` disables
+this path as well.  Its gate is a **cost-record** gate, not a purity gate:
+`scripts/gate-mmb-fp8.sh` (see `DIAGNOSTIC.md` §10.4).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_FP8` | **`0` (off)** | **opt-in (lossy)** | `=1` enables the RDNA4 FP8 E4M3 WMMA dense prefill path and the fused dense `gate+up+SwiGLU` lane for `Q4_K`, `Q6_K` and `Q8_0` weights.  Unset/`0` leaves the default path, the census and the greedy text bit-identical.  The prefill gain is a property of the FILE as well as the kernel: a pure `Q4_K`/`Q6_K`/`Q8_0` model routes every dense GEMM, while a dynamic quant (`UD-Q4_K_M`, `UD-Q4_K_XL`, …) carries `Q5_K`/`IQ4_NL`/`IQ4_XS` layers that the kernel declines — the `MMB_FP8_CENSUS` line's `declined_type=` names them. |
+| `GGML_CUDA_MMB_FP8_GLU` | **`1` (on when `MMB_FP8=1`)** | tuning / kill-switch | The fused dense `gate+up+SwiGLU` FP8 WMMA tile, chain-equivalent to the unfused FP8 pair (measured `mean KLD -0.000000` / `same top p 100.000 %`).  `=0` keeps the standalone dense FP8 GEMMs and disables only the fused lane. |
+| `GGML_CUDA_MMB_FP8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the FP8 path.  Below it the prompt stays completely inert (no launch, no census line), which is what keeps the whole decode/verify band on the pre-existing kernels. |
+
+*The kill-switch order, `GGML_CUDA_MMB_LOG=1` census, and cost-record gate (`scripts/gate-mmb-fp8.sh`) are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.4.*
 
 ---
 

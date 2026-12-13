@@ -519,9 +519,45 @@ is absent entirely (the variable unset) is not detected and pays the Tensile cos
 |---|---|---|---|
 | `GGML_CUDA_MMB_FP4_PERM` | **on** | kill-switch | `0` restores the pre-r382 NVFP4 dequant **and the pre-r409 MXFP4 one**.  NVFP4: the E2M1 values from one `kvalues_fp4` table load per value inside `store_lds_a` (between the barriers around the LDS write), the bf16 pack with `mmb_pack2`'s round-to-nearest adds, and no `load_regs` prefetch — i.e. template value **WTYPE 19**, which is the old code and not a new weight format.  MXFP4: `mmb_dq_row_mxfp4` with the same table loads and the rounding pack — template value **WTYPE 20**, likewise the old code and not a weight format.  The default takes the table from four registers by `v_perm_b32` byte permutes (`mmb_fp4_lut4`) and packs without the rounding (`mmb_pack2_exact`) for both types (WTYPE 15 / 14), and prefetches NVFP4's 36-byte block like WTYPE 0.  It is **bit-identical** in both cases (a UE4M3 x E2M1 product has at most 6 significant bits and an E8M0 x E2M1 one at most 2, and bf16 holds 8, so the rounding is a no-op — `INVARIANTS.md` r382 / r409), so this is a bisect/A/B arm and never a supported configuration.  Reachable only where FP4 takes MMB at all: **by default on gfx1100/gfx1151**, never on RDNA4 (its weight-type masks exclude `nvfp4` and `mxfp4` — `GGML_CUDA_MMB_TYPES=nvfp4 GGML_CUDA_MMB_DENSE_TYPES=nvfp4`, or the same with `mxfp4`, is how those arms are forced).  Gate: `scripts/gate-prefill-logits.sh` over the two arms (reads -0.000000 / 100.000 %), plus same-seed text. |
 
+### 10.4 `GGML_CUDA_MMB_FP8` — kill-switch order, census, and the cost-record gate (block `0006`)
+
+**Kill-switch order.**  `GGML_CUDA_MMB_FP8=0` (default) restores the pre-existing kernels *and the old census*
+identically, and prints no census line.  `GGML_CUDA_MMB_FP8_GLU=0` keeps the standalone dense FP8 GEMMs and
+stops only the fused `gate+up+SwiGLU` lane (`glu_pairs=0`).  `GGML_CUDA_MMB=0` stops the FP8 path as well —
+the admission predicate tests `mmb_enabled_for_device()` **before** the FP8 test, which is the order the first
+cut had backwards.
+
+**Census (`GGML_CUDA_MMB_LOG=1`).**  No variable of its own: it rides the existing `GGML_CUDA_MMB_LOG`.  One
+`MMB_FP8_CENSUS` line per device at context teardown, silent when `MMB_FP8=0` or `MMB_LOG=0`:
+
+```
+MMB_FP8_CENSUS dev=0 mmb=1 glu=1 min_t=128 gemms=591 dense=405(q4k=0,q6k=0,q80=405) glu_pairs=93(q4k=0,...)
+  wscale=197 act_cvt=378 act_hit=120 fallback=144(mmb_off=0,non_rdna4=0,type=0,shape=144(m_lt_128=144,
+  k_not_mult=0,noncontig=0,rows=0),short_t=710)
+```
+
+`gemms` counts launches (`dense + 2*glu_pairs`), `wscale` the per-row scale tables built, `act_cvt`/`act_hit`
+the per-graph activation quantizations and cache hits, and `fallback` **why** a GEMM was declined: `mmb_off`,
+`non_rdna4`, `type=<names>` (the declined weight types, by name) and `shape=` with its own reason split —
+`m_lt_128`, `k_not_mult`, `noncontig`, `rows`.  `short_t` is the decode/verify band (`T < min_t`) and it is the
+only non-vacuity evidence that decode was left alone.  Read it before comparing two runs: on a GDN model
+`shape=` is always the per-head `ssm_alpha`/`ssm_beta` GEMMs at `M=32`, and on a dynamic quant `type=` is the
+`Q5_K`/`IQ4_NL`/`IQ4_XS` layers — both are legitimate declines, and neither is visible from a text hash.
+
+**The arm stands down while a graph capture is active** (`ggml_backend_cuda_context::capturing`): it allocates
+lazily (the per-row weight scales, the per-graph activation buffer) and `cudaMalloc` is illegal inside a
+capture.  The default `min_t=128` already keeps it out of the `<= 16`-row captured graphs, so this only bites a
+hand-lowered `MIN_T` — the same rule, and the same member, as the FA staging arena's capture guard.
+
+**Gate: `scripts/gate-mmb-fp8.sh`** — a *cost-record* gate.  The default arm must be bit-identical and silent,
+the enabled arm records its measured mean KLD / same-top-p per weight type (it will be above `0.005`; that is
+the record, not a failure), the fused lane must reproduce the unfused FP8 chain, a sub-128-token prompt must be
+inert, the `-sm tensor` arms must census once per rank, and the non-RDNA4 direction must be inert.  It pins
+`ROCBLAS_USE_HIPBLASLT=0` on every arm.
+
 ---
 
-*The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.2.*
+*The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.3.*
 
 ---
 

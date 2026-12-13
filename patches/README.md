@@ -93,6 +93,66 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261212.019 amendment: the RDNA4 FP8 E4M3 dense prefill arm — OPT-IN, with a cost-record gate (contributor PR #488, @zhq445078388), blocks `0006` + `0007` + `0011` + `0012` + `0016`
+
+**What it carries.**  A native RDNA4 (`gfx1200`/`gfx1201`) 16×16×16 **FP8 E4M3** WMMA dense GEMM and a fused
+dense `gate+up+SwiGLU` tile for `Q4_K` / `Q6_K` / `Q8_0` weights, behind `GGML_CUDA_MMB_FP8=1` — **off by
+default, and it can never be otherwise.**  Per-row static weight scales (`448 / amax`) and single-pass per-token
+dynamic activation scales; `K >= 256`, `K % 256 == 0`, `M >= 128`, `T >= GGML_CUDA_MMB_FP8_MIN_T` (128).  The
+kernels are gfx12-native (`__builtin_amdgcn_cvt_pk_fp8_f32`, `__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12`)
+and the whole arm is `#if defined(GGML_USE_HIP)` + `#if defined(RDNA4)`, so a CUDA pass compiles the stand-down
+and nothing takes a launch — the same shape as the TQ and qsa3 kernels.
+
+**Why it cannot be default-on.**  E4M3 keeps 3 mantissa bits.  `gate-prefill-logits`-shaped points at ctx 512 /
+10 chunks read **mean KLD 0.0053–0.0076 / same-top-p 94.5–95.8 %** on `Qwen3.8-27B` (Q4_K, Q6_K, Q8_0) and
+**0.0185 / 92.0 %** on a 4B `Q8_0`, against the delivery's `0.005` / `98.0 %` limit — so this is the first
+*documented lossy* arm to live inside a block, on the same footing as `GGML_CUDA_ALLREDUCE=q8ce`, and its
+instrument is a **cost-record** gate rather than a purity gate: the default arm must stay bit-identical and the
+enabled arm records what it costs.
+
+**The Q4_K_M disagreement that held the first cut, resolved.**  The review's Q4_K_M row read **+7.7 %** where the
+submission read **+55 %**.  It is a FILE difference, not a measurement error: the primary box's
+`Qwen3.8-27B-UD-Q4_K_M.gguf` is a dynamic quant whose `Q5_K`/`IQ4_NL`/`IQ4_XS` layers the kernel declines
+(census `fallback=708 type=420(q5_K,iq4_nl,iq4_xs) shape=288`), while the submission's pure `Q4_K`+`Q6_K` file
+routes every dense GEMM.  The census's `declined_type=` is what makes that visible, and the gate's cost arm now
+prints it so a future reader compares like with like.
+
+**Knobs and kill-switch order.**  `GGML_CUDA_MMB_FP8` (default `0`), `GGML_CUDA_MMB_FP8_GLU` (default **1**),
+`GGML_CUDA_MMB_FP8_MIN_T` (default `128`).  `MMB_FP8=0` restores the pre-existing kernels **and** the old census
+identically; `MMB_FP8_GLU=0` keeps the dense GEMMs and stops only the fused lane; `MMB=0` stops FP8 as well
+(the admission predicate now tests `mmb_enabled_for_device()` **before** the FP8 test — the first cut had that
+backwards, which is what made `GGML_CUDA_MMB=0` leave the FP8 path on).  The arm **stands down while a graph
+capture is active** (`ggml_backend_cuda_context::capturing`), because it allocates lazily and `cudaMalloc` is
+illegal inside a capture; the same rule and member as the FA staging arena.
+
+**Review changes folded in.**  The target device comes from the calling context (`ctx.device`) instead of
+`ggml_cuda_get_device()`, so a mixed set can no longer land the launch on a device where the kernel body is the
+empty branch; `g_mmb_fp8_wscale` is keyed on `(device, buffer, data, data_bytes, M, K, type)` and invalidated
+from the buffer-free, `set_tensor`, `memset_tensor`, GTT-store and host-map hooks (a second model in one process
+can no longer read the first model's scales); the E4M3 subnormal floor is documented instead of the "zero
+clipping" claim; the census rides the existing `GGML_CUDA_MMB_LOG=1` (no fourth variable) and splits its
+fallbacks by reason (`mmb_off`, `non_rdna4`, `type=<names>`, `shape=<m_lt_128,k_not_mult,noncontig,rows>`,
+`short_t`); `short_t` is the non-vacuity check that decode was left alone.
+
+**Where the hunks landed, and why not all in `0006`.**  A block is a LAYER, so a line lands in the block whose
+tree first contains the code around it: the kernel, `mmb.cu`/`mmb.cuh`, the context-destructor census call, the
+buffer/host-buffer free hooks and the `takes_mmq` predicate are `0006`; the `ggml_cuda_mul_mat` dispatch is
+`0007`; the fused-GLU admission in `ggml_cuda_gate_up_pair_try_fuse()` is `0011`; the GTT-store and host-map
+buffer hooks are `0012` (that block introduces those buffers); the async-input write hooks and the three
+graph-optimize call sites are `0016`.  `scripts/check-block-closure.py` stays clean: every glue hunk calls
+`0006`'s own `ggml_cuda_mmb_fp8_*` symbols, never a later block's.
+
+**Two things this arm deliberately repeats.**  It carries a third copy of the Q4_K / Q6_K / Q8_0 dequant in
+`mmb.cu` (the scale builder walks a row once; the tile loaders keep the raw block in registers so the LDS write
+is the only traffic).  Each copy now names the delivery helper it mirrors (`mmb_dq_row_q4k()`,
+`mmb_dq_row_q6k()`, ggml's `dequantize_row_q8_0` layout) so a layout change cannot drift silently.
+
+**Gate.**  `scripts/gate-mmb-fp8.sh` — default arm bit-identical and silent, kill-switch order, the recorded
+cost per weight type, fused-vs-unfused chain equivalence (measured `mean KLD -0.000000` / `same top-p
+100.000 %`), sub-128-token inertness, `-sm tensor` at 2 and 3 devices (one census per rank), the decode band
+declined (`short_t > 0`), and the non-RDNA4 direction (owed on an RDNA4 box, printed as OWED, run on
+gfx1100/gfx1151).  It pins `ROCBLAS_USE_HIPBLASLT=0` on every arm (`GREEDY-PURITY.md` §44).
+
 ### 261212.017 amendment: the tensor split consumes its staged slots IN PLACE (`TODO` #388, r501), block `0012`
 
 `TODO` #388 said the `-sm tensor` split gets the staging transport's depth, region and selector but not its fill-ahead
@@ -1501,6 +1561,12 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 | 372 | `ggml/src/ggml-cuda/topk-moe.cu` | the top-k routing kernel |
 | 156 | `ggml/src/ggml-moe-weighted-reduction.h` | the reduction's public contract header |
 | 39 | `ggml/src/ggml-cuda/ggml-cuda.cu` | the dispatcher's MoE seam lines |
+
+**The RDNA4 FP8 E4M3 dense prefill arm lives here too, and it is OPT-IN (`GGML_CUDA_MMB_FP8=1`, default OFF)
+— see the 261212.019 amendment above.**  It is the block's one *lossy* path: E4M3 costs mean KLD 0.0053–0.0076
+on 27B and 0.0185 on a 4B `Q8_0`, so it is gated by `scripts/gate-mmb-fp8.sh` (a cost record, not a purity
+gate) and never enters the default.  Its glue hunks sit in blocks `0007`, `0011`, `0012` and `0016` because
+those blocks own the code they sit in; `mmb.cu`, `mmb.cuh` and the rest of it are here.
 
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
