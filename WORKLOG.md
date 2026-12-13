@@ -70,6 +70,17 @@ main's `archive/work/mixed-split-boundary/README.md` (966 lines) is a superset o
 lines) -- the branch's one branch-only material is the pre-promotion defect register (rows A-H), i.e. the form the
 seven shipping changes were cut from, not work still owed.  Neither was deleted here; both are candidates.
 
+**Amendment 2.**  The maintainer's decision on the three refs above: prune the two closed campaigns and keep
+`wip/host-memory-unification`.  `origin/wip/prefill-transport-pingpong` (`b40148ee`) and
+`origin/mixed-split-boundary` (`829944e3`) are deleted, so `origin` is 15 branches and they are `main` plus the six
+`baseline/` checkpoints plus the eight backed-up `wip` refs.  `wip/host-memory-unification` is **kept, and it is not
+a superseded ref**: no successor campaign was created for its subject.  Its off-script phase was recast *in place*
+(the branch's own `77cde56b` says the campaign was re-founded on its real premise, with a CORRECTION to the
+load-mode decode coupling), and `wip/CAMPAIGNS.md` still carries it as an OPEN campaign -- one host allocator API,
+already four times in-tree under three names, with nothing implemented and no block proposed.  Its tip also records
+what the campaign still owns after the r458 prefetch pass became delivery: the allocator premise, the D2H shape and
+the Windows copy-engine cost.
+
 ## 261212.026 (after r504) -- the FA rebuild tax is the *policy* layer, not the KV pair matrix: `wip/fa-tu-decoupling/` opens with the measurement and the split design
 
 **The maintainer's question, 2026-12-12:** the paired FA instance TUs are a standing development-speed problem, and
