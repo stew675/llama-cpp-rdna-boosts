@@ -68,7 +68,8 @@ the campaigns' own status banners.  Two **index defects** were found and one was
 
 **Reported (the maintainer ruled on every one of these the same day — see `261213.002`).**  The bullets
 below are the findings as reported; the ruling is that entry, and this list is corrected by it (two archives, a
-corrected row and a re-issued handle; `batch-composition-determinism/` and `bimodal-slab/` stay as they are).
+corrected row and a re-issued handle; `bimodal-slab/` stays open and `batch-composition-determinism/` was archived
+later the same day, `261213.003`).
 
 * `wip/fp8-support/` still says it is "tracked as `TODO` **#116**", and `TODO.md` **no longer carries that handle** —
   it was deleted on 2026-12-11 (`af50d191`, "Remove parked FP8 E4M3 entry") with no `WORKLOG` entry, so the
@@ -135,16 +136,47 @@ the campaign README names it, and the next free handle is `#473`.  The row also 
 `GGML_CUDA_MMB_FP8` dense GEMM is a compute path for int-quantized weights, so it neither closes nor supersedes a
 campaign whose subject is an FP8 *weight type* an `/llm/models/.../FP8/` checkpoint needs to load at all.
 
-**NOT ACTED ON.**  `batch-composition-determinism/` is left exactly as it is (the maintainer's call is pending); for
-the record it is the two assessments of 2026-11-28 — contributor PR #383's fair-share rotation rejected as
-superseded by r373 (measured inert: the patched build reproduces the unmodified build's hashes bit for bit) and
-issue #384's 9..16-row verify-band report answered as the delivery's documented trade (`GREEDY-PURITY.md` §11/§63),
-with both instruments (`fair-share-repeat.py`, `mulmat-width-probe.cpp`) kept in the directory.
+**LEFT OPEN at this point, ruled on later the same day:** `batch-composition-determinism/` — the maintainer read it and
+had it archived (`261213.003`).  For the record it is the two assessments of 2026-11-28 — contributor PR #383's
+fair-share rotation rejected as superseded by r373 (measured inert: the patched build reproduces the unmodified
+build's hashes bit for bit) and issue #384's 9..16-row verify-band report answered as the delivery's documented trade
+(`GREEDY-PURITY.md` §11/§63), with both instruments (`fair-share-repeat.py`, `mulmat-width-probe.cpp`) kept in the
+directory.
 
 **Verified.**  `scripts/check-credit.sh` green (55 handles, 122 rows, 0 debt); `wip/CAMPAIGNS.md` reads 18 rows for
 18 directories; no live `wip/issue-388-389/` or `wip/spec-draft-mtp-vocab-relaunch/` pointer remains outside dated
 records; `TODO.md`'s open list carries `#378` and `#472`, its numbering note names `#473` next, and the deleted
 `#116` is named only as history.
+
+## 261213.003 (no delivery revision) -- `batch-composition-determinism/` archived: a closed study is a retained record, not an open campaign
+
+**Scope.**  This repo's records only.  **No patch artifact changed**, so `scripts/validate-set.sh` is not owed;
+`scripts/check-credit.sh` is owed for `patches/README.md` and is green.  Amendment to `261213.001`/`261213.002`, which
+listed this directory as the one finding still awaiting a ruling.
+
+**ARCHIVED — `batch-composition-determinism/`** ->
+[`archive/work/batch-composition-determinism/`](archive/work/batch-composition-determinism/README.md).  It was never
+open work: both questions it was seeded for were answered on 2026-11-28 and neither produced a delivery change.
+Contributor **PR #383**'s fair-share rotation restart is **rejected as superseded** — r373 (PR #376) made a share pass
+divide `budget_before`, so two prompting slots read `1024/1024` on every step and `slot_next` has no reachable input
+left at the default `LLAMA_SERVER_PREFILL_SKEW=1`; the patch applies to r378 and is **measured inert** (the patched
+build reproduces the unmodified build's two text hashes bit for bit, and `-lv 5` reads `budget = 1024 1024` on every
+prefill step).  **Issue #384**'s 9..16-row verify-band report is the delivery's **documented trade** —
+`GREEDY-PURITY.md` §11 (`W = 1..8` one logits class, `9..16` another, with FA off too), §63 (a two-slot co-batched pair
+is not a determinism statement), `INVARIANTS.md` r377, and `LLAMA_SPEC_ALIGN_WIDTH_BAND` aligning two sequences'
+verify batches **by design** — and the report's per-type claim is corrected by measurement: 12 quantized types read
+`N = 1..8` bit-identical with the first difference at `N = 9`, `q4_1`/`q5_1` are in-band pure on r378/ROCm 10.2, and
+a weight whose output-row count is not a multiple of 128 keeps `N = 1..16` one class through the default-on dense
+MMVQ band (so the pure verify width is 8 rows *on the shapes that leave MMVQ at 9*, up to 16 on the band's shapes).
+
+The directory stays as the **retained record** a revived submission would be judged with, which is why the two
+instruments travel with it — `fair-share-repeat.py` and `mulmat-width-probe.cpp`, both runnable in place, with the
+README's reproduction commands repointed at the archived path.  Its banner says what closing it means and
+`GREEDY-PURITY.md` §11's pointer to the probe moved with it.  Dated `WORKLOG` records keep the path that was correct
+when they were written (`261128.011`).
+
+**`wip/` is now 17 directories for 17 table rows** — the audit that began at `261213.001` closes with no defect left
+in the index: every directory has one row, every row has a directory, and nothing in the table is a closed campaign.
 
 ## Archive index — days before today
 

@@ -1,4 +1,12 @@
-# wip/batch-composition-determinism — PR #383 (fair-share rotation) and issue #384 (the 9..16-row verify band)
+# batch-composition-determinism — PR #383 (fair-share rotation) and issue #384 (the 9..16-row verify band)
+
+> **CLOSED, ARCHIVED 2026-12-13.**  Both questions were answered and neither produced a delivery change: PR #383's
+> rotation restart is **rejected as superseded** (r373 removed the mechanism; the patched build reproduces the
+> unmodified build's hashes bit for bit), and issue #384's report is the delivery's **documented trade**
+> (`GREEDY-PURITY.md` §11: `W = 1..8` is one logits class and `9..16` another; §63: a two-slot co-batched pair is not
+> a determinism statement).  The two instruments stay here because they are what a revived submission would be
+> judged with.  It left `wip/` on the maintainer's decision — it is a retained record, not an open campaign, and
+> `wip/` is for work in flight.
 
 **NOT PART OF THE DELIVERY.**  Two assessments done in one session on `v18-919794500-r378`, on one gfx1201
 (R9700, 32 GB), ROCm 10.2, Linux: a **contributor PR that is superseded** (PR #383, the fair-share rotation
@@ -6,7 +14,7 @@ restarting at slot 0) and the **issue it does not fix** (issue #384, two slots v
 ubatch).  Both come down to one question — *when may the same tokens produce the same values* — so they are
 kept together.  Nothing here is in `patches/`; no block, no gate and no knob changes.
 
-## 1. PR #383 (`wip/prefill-fair-restart` by @overdoingism) — REJECTED: the mechanism was removed at r373
+## 1. PR #383 (`prefill-fair-restart` by @overdoingism) — REJECTED: the mechanism was removed at r373
 
 **The claim.**  `share_prompt_budget()` (block 16) advances `slot_next` on every step, decode-only steps
 included, and never resets it, so two prompts that arrive together are split by a rotation left over from the
@@ -125,12 +133,12 @@ Not a defect report, so nothing is opened as a bug.  Either of these would be:
 
 ```bash
 # 1. the fair-share repeat harness (PR #383): needs a built llama-server
-python3 wip/batch-composition-determinism/fair-share-repeat.py \
+python3 archive/work/batch-composition-determinism/fair-share-repeat.py \
   --server ~/llama.cpp/build-rocm/bin/llama-server --repeat 3 --tag r378
 #    --same (both prompts identical), --skew N, --duty K, --n-predict N, --extra "-ncmax 5"
 
 # 2. the op-level width probe (issue #384): build it against the same build
-g++ -O2 -std=c++17 wip/batch-composition-determinism/mulmat-width-probe.cpp \
+g++ -O2 -std=c++17 archive/work/batch-composition-determinism/mulmat-width-probe.cpp \
   -I ~/llama.cpp/ggml/include -I ~/llama.cpp/ggml/src \
   -L ~/llama.cpp/build-rocm/bin -lggml -lggml-base \
   -Wl,-rpath,$HOME/llama.cpp/build-rocm/bin -o /tmp/mulmat-width-probe
