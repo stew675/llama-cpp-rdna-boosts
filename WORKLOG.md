@@ -46,7 +46,10 @@ make it a default) and was **closed as folded**.
 
 **Images.**  The ROCm 10.2 line is built and pushed **off-host** by the radiance worker watcher, which polls the new
 tag; `scripts/build-containers.sh --verify-only` is the read-back that proves the moving tags resolve (a push exit
-status is not proof -- issue #364).
+status is not proof -- issue #364).  Verified at 2026-12-13: **all 6 tags for `v19-8e821c729-r505` resolve**
+(`sha256:eecdd14c2c6f`), every moving tag (`latest`, `rocm-10.2`, `rocm-10.2-8e821c729`, `full-rocm-10.2`,
+`full-rocm-10.2-8e821c729`) carries this release, and the published `/app/libggml-multi-ar.so` covers every image
+architecture (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).
 
 **Still owed for anyone promoting the IQ arm to a default** (recorded in `MANIFESTS.md` gate 0006/0012, not tracked
 as a `TODO`): the MTP four-axis protocol and `llama-batched-bench -npl 1,4,8` for the verify batch, because the
