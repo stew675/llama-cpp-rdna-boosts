@@ -16,6 +16,86 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.018 (r502) -- `TODO` #390 retired: the pair's host-expert livelock was the staging pipeline, and what is left is SHARED EXPERT-CACHE STATE -- refused by construction, and now gated
+
+**Release r502** (`v19-8e821c729-r502`): the **default tree `eb4c8f3b2` and tip `71be0fa5c` do not move** -- this
+release re-cuts **one optional artifact** (`0100-two-lane-prefill`, sha256
+`73bd26a79a23a991311e5197a9561c1448594f23159956818fbd1435c1a7976a`, tree alone `4fae0d012`, cumulative with
+`0101` `fae273d43`) and adds `scripts/gate-two-lane-prefill.sh` (gate 67).  `0101` is untouched.
+
+**The row.**  `TODO` #390: `optional/two-lane-prefill` (`0100`) *livelocks* on a host-expert tier, because a pair
+shares its backends between the two lanes while the staging transport's slots are per BACKEND -- and its re-entry
+recipe was "partition the slots per lane (a lane offset, depth <= 2 each) and make the ids readback lane-local".
+The status cell said the pair is refused on that tier since r369, which is honest, so the question was whether the
+refusal is still needed and whether the recipe is the fix.
+
+**What is actually true on the r501 tree** -- measured with the refusal removed (3 x R9700 gfx1201, 35B-A3B Q8_0,
+`-sm layer -ot 'blk\.0\.attn_q\.weight=ROCm0'`, `MOE_EXPERT_HEATMAP=load` + `ROCBLAS_USE_HIPBLASLT=0` pinned,
+`llama-bench pp2048 -b 2048 -ub 2048 -r 3`, A B B A, `-ts` dropped -- see below):
+
+| arm | 1 lane | 2 lanes | |
+|---|---|---|---|
+| device-resident experts | 7240.1 / 7189.5 t/s | **8447.0 / 8379.6 t/s** | **+17.1 %** -- the artifact still earns its win |
+| `-ncmoe 40` (host-expert tier) | 6907.3 / 6932.8 t/s | 6122.7 / 6107.4 t/s | **-11.8 %**, and the bench shapes ABORT |
+
+1. **The livelock is already gone, and it was never the reason to refuse.**  The r369 port turned the staging
+   pipeline OFF for a pair (`sched->pipe_on = false`, one INFO line) because its slots are per backend.  With the
+   pipeline off the pair runs on the host-expert tier -- `llama-cli` even completes (4441 t/s against 4271) -- so
+   the item's premise ("the slots alias, so partition them") no longer describes the state.
+2. **What bites is the routed expert ENGINE, which no lane can own half of.**  The pair asserts
+   `sched_a->backends[i] == sched_b->backends[i]`, so the expert cache's arena, its per-table expert -> slot maps,
+   its in-place admission and its take-over promises are shared by both lanes.  Two interleaved lanes admit into
+   ONE arena and both rewrite the ids a consumer reads: the shipped recipe cannot fix this (a second 24 GiB arena
+   does not fit), and the measured consequence is the -11.8 % above plus
+   `GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's used-expert readback with real `[gfxhub] page fault`
+   entries in the kernel journal for that pid.  An unpinned residency prior is worse (one arm read 961 t/s against
+   6907 and then faulted), and `llama-cli` completing is exactly why a refusal must not depend on a shape that
+   happens to survive.
+3. **The refusal's predicate was narrower than the mechanism.**  `--moe-cache-mib` (upstream's `llama_moe_cache`)
+   is the same class -- a per-backend slot map a host weight carries -- and the pair armed on it with no guard at
+   all.  Widened at r502 to `cparams.moe_cache_size > 0`, and the WARN now names both
+   (`host_experts = %d, moe_cache = %d`).
+
+**What changed.**  `0100`'s arm gate keeps the refusal and widens it; its comment carries the measured mechanism
+instead of the r369 livelock anecdote.  **`scripts/gate-two-lane-prefill.sh`** (gate 67) is the artifact's gate and
+pins the whole class: the pair must ENGAGE in the one reachable layout (census + one greedy text across lanes 1/2);
+`-sm tensor`, the host-expert tier and `--moe-cache-mib` must all be REFUSED with no enable line and the
+single-lane answer; and the kernel journal must be clean over the gate's window (an arm that faults but prints the
+right line is the defect).  **`--self-test`** requires a build *without* the refusal and rejects it: on the r501
+artifact **4 of 14 checks fail**, and the pair arms on both refused tiers -- which is what makes the gate
+non-vacuous.
+
+**Gates** (all on the r502 optional build, tree `fae273d43`): `gate-two-lane-prefill.sh` **PASS 14/14** on gate
+47's build, and its `--self-test` **rejects** the pre-r502 build (4 of 14 fail); **gate 47**
+(`gate-optional-build.sh`) **PASS** (`fae273d43`, `all` target built, 16/16 shared libs resolve);
+`scripts/validate-set.sh` **green** (strict apply to `eb4c8f3b2`, both optional artifacts on their recorded trees,
+the cumulative order `fae273d43`, credit OK, rung reconciliation 0 unexplained, closure within the ratchet); the
+default tree is untouched, so the default ladder's evidence carries forward on `eb4c8f3b2`
+(`scripts/gate-evidence.sh check` reports `gate-prefill-logits` **ok** for it), and the default path was re-measured
+on the optional build anyway: `gate-prefill-logits.sh` reads **mean KLD 0.000000** (limit 0.005) against the r501
+base -- bit-inert, because this cut moves only the arm gate and its log line.
+
+**Also fixed in flight (found while establishing the above).**
+
+* **A GPU fault costs the box more than the fault.**  Each one wrote a `gpucore.<pid>.gpu` **60-72 GiB** into the
+  CWD -- two of them filled `/home` to 100 % with no obvious culprit -- and KFD then leaked the dead process's
+  whole VRAM allocation (3 x 31.5 GiB, `No KFD PIDs currently running`, kernel:
+  `VM memory stats ... non-zero when fini`).  `scripts/check-gpu-faults.sh`'s header now says both, with the two
+  switches that matter: `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` (dump off, fault still visible) and
+  `sudo rocm-smi --gpureset -d <n>` (recovery -- no reboot needed).  The new gate sets the first for every arm.
+* **`-sm layer -ts a,b,c` is not inert on this tree**: it puts the whole model in ONE buffer on the first card
+  (35B-A3B Q8_0: `allocating 34667.78 MiB on device 0`, load fails; the same model loads on 3 cards without
+  `-ts`).  `0100`'s README arms all quote `-ts 1,1,1` (inert on the trees that recorded them), so the README now
+  says to drop it, the reachable layout is `-sm layer -ot <pattern>` alone, and the gate uses that.
+* **Step numbering drift, reported not renumbered:** gate numbers **62** and **66** are each claimed by two
+  different gates (`gate-gdn-folds.sh`/`gate-cache-ram.sh`, and `gate-gdn-conv-norm-wave.sh`/
+  `gate-cublas-residency.sh`).  A renumber would have to edit dated records (`INVARIANTS.md` r496, today's r489
+  entry), so the new gate takes the next free number (**67**) and the collision is left to the maintainer.
+
+**Records.**  `optional/two-lane-prefill/README.md` (new top bullet + *The r502 re-cut* + the `-ts` note + the
+refused-tier row), `optional/README.md`, `MANIFESTS.md` gate 67, `AGENTS.md`'s gate table, `scripts/README.md`,
+`INVARIANTS.md` r502, `TODO.md` (#390 removed), `scripts/check-gpu-faults.sh` header, `release.json`.
+
 ## 261212.017 (r501) -- `TODO` #388 retired: the tensor split consumes its staged slots IN PLACE, and the Meta drain's guard now outlives the launches it protects
 
 **Release r501** (`v19-8e821c729-r501`, tip `71be0fa5c`, tree `eb4c8f3b2`): one block amendment (`0012`), no re-base,

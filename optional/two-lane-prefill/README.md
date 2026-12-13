@@ -1,3 +1,5 @@
+**the r502 re-cut** (default tree `eb4c8f3b2`, tip `71be0fa5c`, base `8e821c729`, `TODO` #390 retired: the pair on a cache-managed routed-expert tier): the arm gate's refusal is **WIDENED** -- `cparams.moe_cache_size > 0` (upstream's `--moe-cache-mib` engine on device-resident experts) is refused beside `!model.moe_host_expert_bytes.empty()`, and the WARN now prints `host_experts = %d, moe_cache = %d` so an armed-by-accident tier is visible -- and its **reason is re-measured**: the r369 livelock was the staging pipeline, which the pair turns off by construction; what is left is the routed-expert ENGINE, and no lane can own half of it (see *The r502 re-cut* below).  sha256 `73bd26a79a23a991311e5197a9561c1448594f23159956818fbd1435c1a7976a`, applying strictly at the r501 default tree `eb4c8f3b2` and producing tree `4fae0d012cf63890eb8b854cb38b2a25a2695677` alone (with `0101` on top, `fae273d43a1beee0e566e9d30a1e03e0307d4016`).  `scripts/gate-two-lane-prefill.sh` is the artifact's gate (14/14 PASS on gate 47's build of that tree; its `--self-test` runs the pre-r502 build and REQUIRES the refusal arms to fail -- 4 of 14 fail there).
+
 **the r501 re-cut** (default tree `eb4c8f3b2`, tip `71be0fa5c`, base `8e821c729`, `TODO` #388: the tensor split consumes its staged slots in place, block `0012`): re-cut against the new default tree, `git am` STRICT on it.  The artifact patches `ggml/src/ggml-backend-impl.h` exactly where r501 appends its new iface hook, so the hunk's CONTEXT line moves (its own `+`/`-` lines do not) and the exported commit id, the `index` lines and the sha256 move with it: sha256 `904b2887a6b5cad6ff8fe502e1031b8227d5a581f412f44db0e43fb8388b2998`, applied tree `285f8a719e81d347e19fcfab74e3074ba700816c`, cumulative tree with `0101` on top `c9b008a2f0b5bf5aab63b1c9ba2e3b45fa427c24`.  `scripts/gate-optional-build.sh` (gate 47) PASSes on that tree; `scripts/validate-set.sh` re-derives both trees and is green.
 
 **the r500 re-cut** (default tree `bd83e431a`, tip `c90e407c2`, base `8e821c729`, `TODO` #471: the r381 fill-floor verdict is per DEVICE, block `0012`): re-cut against the new default tree (`git am` strict on it).  The artifact patches `ggml-cuda.cu`, which r500 edits, but not the lines it edits, so its own diff is unchanged and only the exported commit id and the `index` lines move with the tree: sha256 `f53062e025aeeea213567679fedf81f11802754a05ce600376a94b2aecf27aca`, applied tree `69a65d09b081b8bc1bec45bb12d2b4fc786953c5`, cumulative tree with `0101` on top `690c36f484642227691433196484eb4c2608baea`.  `scripts/gate-optional-build.sh` (gate 47) PASSes on that tree.
@@ -319,7 +321,9 @@ are in the PRs; this file records what *this repo* verified, what it measures he
   (`LLAMA_PREFILL_LANES ignored (... host_experts = 1)`) because the pair **LIVELOCKS** there: 3 x R9700,
   `-sm layer`, 35B-A3B Q8_0 `-ncmoe 40 -ub 2048`, lane 0 idles at 3 W while lanes 1/2 spin at 100 %/~90 W with no
   progress.  That arm was never reachable in this artifact's own measurements and its record measures staging
-  there as a **14.6 % loss**, so nothing is given up.  Re-verified on this port (3 x R9700, gfx1201): default path
+  there as a **14.6 % loss**, so nothing is given up.  (**Superseded at r502:** with the pipeline off for a pair
+  the livelock is gone and what is left is worse -- the tier is slow *and* unsafe, because the expert-cache engine
+  is shared per backend.  The refusal is unchanged in effect; *The r502 re-cut* below is the current reason.)  Re-verified on this port (3 x R9700, gfx1201): default path
   inert -- `-sm tensor` 4B Q8_0 text `b065f37593b3` for lanes unset/1/2; the reachable layout engages and still
   wins -- `-sm layer -ts 1,1,1 -ot 'blk\.0\.attn_q\.weight=ROCm0' -b 2048 -ub 2048`, 35B-A3B Q8_0, 5256-token
   prefill **5761.2 -> 6811.9 t/s (+18.2 %)** with `two-lane prefill enabled (LLAMA_PREFILL_LANES)`, greedy text
@@ -533,10 +537,14 @@ This matters more than the knob does, so it is measured, not assumed (3× R9700,
 | `-sm row` | **not usable at all on ROCm**: `llama_model_load: device ROCm0 does not support split buffers` (the r220 cut listed this as a reachable layout — it is an inference, not a measurement, and it is wrong for this backend) |
 | `-sm none` | one GPU backend, i.e. the `-sm tensor` case |
 
-| any layout, with a **host-expert tier** (`-ncmoe`, `-lme`, `--host-experts`) | **refused since the r369 port** — `ignored (... host_experts = 1)`.  The pair shares its backends between the lanes while the staging transport's slots are per BACKEND, and the pair **livelocks** on this tier (measured: lane 0 idle at 3 W, lanes 1/2 spinning at 100 %/~90 W, no progress).  This artifact's own record measures that arm as a **14.6 % loss**, so the single-lane path is what it always effectively was |
+| any layout, with a **cache-managed routed-expert tier** (`-ncmoe`, `-lme`, `--host-experts`, or upstream's `--moe-cache-mib`) | **refused** — `ignored (... host_experts = 1, moe_cache = 0)` for a host-resident tier, `... moe_cache = 1` for the upstream engine on device-resident experts (widened at r502).  The pair shares its backends (`sched_a->backends[i] == sched_b->backends[i]`), and the expert-cache engine's arena, slot maps, in-place admission and take-over promises are per DEVICE state with no lane in them: two interleaved lanes admit into ONE arena and both rewrite the ids a consumer reads.  A second arena does not fit in VRAM, so -- unlike the staging slots -- this one cannot be partitioned.  Measured with the refusal removed at r502: **−11.8 %** prefill at `-ub 2048` *and* an abort with real GPU page faults (see *The r502 re-cut*) |
 
 The **expert tier was orthogonal to reachability** before r369 (it only changed whether the pair was *worth it*);
-since the port it is a hard refusal, for the reason in the table row above.
+since the port it is a hard refusal, for the reason in the table row above.  **`-ts` is not part of any arm:** on
+this tree `-sm layer -ts a,b,c` makes the loader place the whole model in ONE buffer on the first card (measured at
+r502: 35B-A3B Q8_0 fails to load with `allocating 34667.78 MiB on device 0`, and the same model loads on 3 cards
+without it).  `-sm layer -ot <pattern>` alone is the reachable layout; the `-ts` in the older arms below was inert
+on the trees that recorded them.
 
 The submitter's **dense** reference layout (`-sm layer -ts 1,0`, no `-ot`) is refused here for the same reason,
 so the +13.3 % PR #268 reported for it was not measured with this patch on this base.
@@ -546,6 +554,43 @@ so the +13.3 % PR #268 reported for it was not measured with this patch on this 
 `-sm layer -ts 1/1/1 -ot 'blk\.0\.attn_q\.weight=ROCm0'` (a placement-neutral override: it only turns pipeline
 parallelism off) and `-ub 2048 -b 2048` throughout; the `llama-bench` arms add `-t 16 -r 3`, the `llama-cli` arms
 run the tool's default thread count (one arm per line, A B B A order).  Same binary, env-gated.
+
+**Drop the `-ts` when re-running any arm below on a current tree**: `-sm layer -ts a,b,c` now makes the loader put
+the whole model in one buffer on the first card (r502: 35B-A3B Q8_0 → `allocating 34667.78 MiB on device 0`,
+`failed to load model`; the same model loads normally on 3 cards without `-ts`).  The reachable layout is
+`-sm layer -ot <pattern>` alone, which is what the r502 arms and the gate use.
+
+### The r502 re-cut — why the refusal is structural, measured (3 x R9700 gfx1201, ROCm 10.2.0)
+
+`TODO` #390's re-entry recipe was "partition the staging slots per lane (depth <= 2 each) and make the ids readback
+lane-local".  Re-assessed on the r501 tree with the refusal removed, that recipe is **incomplete**: the pipeline is
+already a single-lane transport (the pair clears `sched->pipe_on`), so the stage slots were never what a pair hits
+-- the shared structure is the routed expert engine.
+
+| arm (35B-A3B Q8_0, `-sm layer -ot 'blk\.0\.attn_q\.weight=ROCm0'`, `MOE_EXPERT_HEATMAP=load`) | 1 lane | 2 lanes | |
+|---|---|---|---|
+| device-resident experts, `llama-bench pp2048 -b 2048 -ub 2048` (`-r 3`, A B B A) | 7240.1 / 7189.5 t/s | **8447.0 / 8379.6 t/s** | **+17.1 %** -- the win the artifact exists for, unchanged by the r502 refusal |
+| `-ncmoe 40` (host-expert tier), same shape | 6907.3 / 6932.8 t/s | 6122.7 / 6107.4 t/s | **−11.8 %** -- and this is the *surviving* arm: the bench shapes also **abort** |
+
+* The `-ncmoe 40` abort is `GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's used-expert readback
+  (`ggml-backend.cpp`), i.e. the ids a consumer reads were rewritten under it by the other lane's admission, and
+  the kernel journal carries real `[gfxhub] page fault` entries on the third card for that pid.  An unpinned
+  residency prior makes it worse (one arm read 961 t/s against 6907 single-lane, then faulted): the arena the two
+  lanes fight over is also the arena the heat map seeds.
+* `llama-cli` on the same tier sometimes *completes* (4441 t/s against 4271) -- the tier is **not reproducibly
+  correct**, which is the point: a refusal cannot depend on a shape that happens to survive.
+* Upstream's `--moe-cache-mib` had the same hazard with **no guard at all** before r502 (its slot map is a host
+  weight the scheduler's `callback_copy` fills, per backend): the pair armed on it.  That is the half of the
+  refusal r502 adds.
+* The gate (`scripts/gate-two-lane-prefill.sh`) asserts: the pair engages in the one reachable layout with one
+  greedy text across lanes 1/2; `-sm tensor`, the host-expert tier and `--moe-cache-mib` are all REFUSED with no
+  enable line; the host-expert tier's answer is the single-lane answer; and the kernel journal is clean.  Its
+  `--self-test` runs against a build without the refusal and requires those arms to FAIL (verified: 4 of 14
+  checks fail there, and the pair arms on both tiers).
+* **Default path inert, measured on this cut**: `scripts/gate-prefill-logits.sh` on gate 47's build of the r502
+  optional tree reads **mean KLD 0.000000** (limit 0.005) against the recorded r501 base (gfx1201, 27B Q8_0,
+  `ctx 512`, 40 chunks, 1 device, `fa on`, `kv f16`) -- bit-inert, as it must be: this cut moves only the arm gate
+  and its log line.  The `-sm tensor` arm still refuses at `n_gpu = 1`.
 
 ### The r285 cut — the port re-measured (3 x R9700 gfx1201, ROCm 10.1.0)
 
@@ -688,7 +733,8 @@ chunks (one split batch per call) leaves +5.5 %.
 * **The host-expert tier loses at a wide ubatch** (r259): `-ncmoe 40`, `llama-bench pp2048 -b 2048 -ub 2048`,
   6276.7 -> 5544.4 t/s (**−11.8 %**); `llama-cli` on the 5 256-token prompt, 5135.4 -> 4218.4 (**−17.9 %**).  It
   gains **+5.6 %** at the default `-ub 512`, so the shape decides.  Before the r259 cut it did not regress — it
-  aborted (`What changed in the rebase`, item 13).
+  aborted (`What changed in the rebase`, item 13).  **Since r502 that trade is not on offer:** the tier is refused
+  (an arena cannot be partitioned between lanes), so the +5.6 % shape is unreachable too.
 
 * **A second compute-buffer set per armed context**: ~1.4–1.5 GiB at `-ub 2048` (the r229 record: `ROCm0 441 +
   ROCm1 430 + ROCm2 430 + host 65` MiB, logged once as `compute buffer size = … (prefill lane 2)`).  A **draft**
@@ -856,7 +902,12 @@ and `optional/README.md`.
 * The ~8 % second-context penalty and the −6.1 % 8-sequence regression above are observed, not explained.
 * The host-expert wide-ubatch loss (−11.8 % / −17.9 %, r259) is measured and explained as link-bound contention,
   not tuned away; it is documented rather than gated, because the layout that gains is the one the artifact is
-  for.
+  for.  **Since r502 the tier is refused outright** and `scripts/gate-two-lane-prefill.sh` pins the refusal: the
+  measured mechanism is not the link but the shared expert-cache engine (see *The r502 re-cut*), so the loss was
+  the visible half of a correctness hazard.
+* `TODO` #390 is retired on that gate.  Its re-entry condition (a host-expert pair anyone actually wants) would
+  now need **per-lane expert-cache state** -- an arena, a slot map and a residency policy per lane -- not the
+  stage-slot partition the item proposed, and that does not fit beside a 74 %-residency arena.
 * The delivery's own draft detection (`graph_reserve()`'s narrow-2 route, `process_ubatch()`'s `is_draft`, the
   narrow-2 floor re-pin in `sched_reserve()`) still tests `ctx_other` alone, so none of it fires for a
   qwen3-family MTP draft.  That is pre-existing delivery behaviour (`WORKLOG.md` 261109.011 item 3), not this

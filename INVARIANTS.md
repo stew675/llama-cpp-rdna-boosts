@@ -5392,3 +5392,53 @@ Record: `WORKLOG.md` 261212.017; `benchmarks/2026-12-12-meta-inplace-consume.md`
 (261212.017 amendment); `DIAGNOSTIC.md` §2 (`GGML_STAGE_META_INPLACE`) and §31; `ENVIRONMENT.md` §31;
 `scripts/gate-stage-keepup.sh` section G (it FAILS on the pre-r501 build and PASSES here); `TODO` #388 retired, the
 campaign moved to `archive/work/tensor-split-stage-overlap/`.
+
+## r502 (2026-12-12, `TODO` #390 retired) — a pair of schedulers holds ONE set of backends, so a cache-managed routed-expert tier cannot be served by it: the arena is per DEVICE, not per lane, and "partition the slots" was the wrong fix
+
+The optional two-lane prefill artifact (`optional/two-lane-prefill/`, block `0100`) runs two prefill ubatches on
+two schedulers and submits their splits alternately.  `ggml_backend_sched_graph_compute_async_pair` asserts
+`sched_a->backends[i] == sched_b->backends[i]`, i.e. **the pair shares every backend object between its lanes**, and
+anything that hangs off a backend is therefore shared too.
+
+1. **The staging transport's slots are one such structure, and they are already handled.**  `stage_buffer` /
+   `stage_upload` take a slot index and one backend owns slots `0..depth-1`, so a second lane cannot own slots
+   beside the first; the pair therefore clears `sched->pipe_on` for both schedulers (one INFO line) and both lanes
+   keep the gather / the plain whole-table upload.  That is why `TODO` #390's r369 "livelock" is gone: the livelock
+   was the pipeline being on for the pair.
+2. **The routed expert engine is the structure that cannot be shared, and it is not the stage slots.**  Its arena,
+   the per-table expert -> slot maps, the in-place admission (`MOE_EXPERT_PREFILL_IN_PLACE`) and the take-over
+   promises are per-DEVICE state with a host-side residency policy and no notion of a lane.  Two interleaved lanes
+   both admit experts into ONE arena and both rewrite the ids a consumer reads.  The `TODO`'s re-entry recipe
+   ("partition the staging slots per lane, depth <= 2 each, and make the ids readback lane-local") is therefore
+   **incomplete**: staging is not what bites, and the arena cannot be partitioned -- a second one does not fit in
+   VRAM beside a 74 %-residency arena (24 225 MiB of a 32 640 MiB host set on the measured shape).
+3. **Measured with the refusal removed** (35B-A3B Q8_0, 3 x R9700 gfx1201, `-sm layer -ot
+   'blk\.0\.attn_q\.weight=ROCm0'`, `MOE_EXPERT_HEATMAP=load` pinned, `llama-bench pp2048 -b 2048 -ub 2048 -r 3`,
+   A B B A): device-resident experts **7240.1 / 7189.5 -> 8447.0 / 8379.6 t/s (+17.1 %)**; the host-expert tier
+   (`-ncmoe 40`) **6907.3 / 6932.8 -> 6122.7 / 6107.4 t/s (-11.8 %)**, and the same arm **aborts**
+   (`GGML_ASSERT(id >= 0 && id < n_expert)`, the scheduler's used-expert readback) with real `[gfxhub] page fault`
+   entries in the kernel journal for that pid.  An unpinned residency prior is worse still (one arm read 961 t/s
+   against 6907 single-lane and then faulted): the arena the lanes fight over is also the arena the heat map seeds.
+   `llama-cli` on the same tier sometimes *completes* -- the tier is not reproducibly correct, so the refusal cannot
+   rest on a shape that happens to survive.
+4. **Upstream's `--moe-cache-mib` engine is the same class and had no guard until r502** (its slot map is a host
+   weight the scheduler's `callback_copy` fills, per backend), so the arm gate now refuses
+   `cparams.moe_cache_size > 0` beside `!model.moe_host_expert_bytes.empty()`, and the WARN names both
+   (`host_experts = %d, moe_cache = %d`).  A refusal whose predicate is narrower than the mechanism it protects
+   cannot see the next arm in.
+5. **A GPU fault costs the box two things that are not obvious** (measured while establishing (3), `check-gpu-faults.sh`
+   header): a `gpucore.<pid>.gpu` **60-72 GiB** in the process's CWD (`HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` turns
+   the dump off and leaves the fault visible), and a KFD **VRAM leak of the dead process's whole allocation**
+   (`VM memory stats ... non-zero when fini`, no KFD pid; recover with `sudo rocm-smi --gpureset -d <n>` each card).
+6. **`-ts` on `-sm layer` is not inert on this tree**: `-sm layer -ts a,b,c` puts the whole model in ONE buffer on
+   the first card (35B-A3B Q8_0: `allocating 34667.78 MiB on device 0`, load fails; the same model loads on 3 cards
+   without `-ts`).  The reachable pair layout is `-sm layer -ot <pattern>` alone, and the artifact's older arms that
+   quote `-ts 1,1,1` were recorded on a tree where it was ignored.
+
+The invariant: **a shared backend is a shared cache**.  A feature that interleaves two lanes over one set of
+backends owes an account of every backend-scoped structure it touches, and a tier whose state cannot be partitioned
+is refused, not tuned.  `scripts/gate-two-lane-prefill.sh` (gate 67) pins the refusal, its `--self-test` proves the
+gate can see the defect, and the reachable layout keeps its +17.1 %.
+
+Record: `WORKLOG.md` 261212.018; `optional/two-lane-prefill/README.md` (*The r502 re-cut*); `MANIFESTS.md` gate 67;
+`scripts/gate-two-lane-prefill.sh`; `TODO` #390 retired.

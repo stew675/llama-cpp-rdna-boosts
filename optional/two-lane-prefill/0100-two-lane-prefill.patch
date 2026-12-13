@@ -1,4 +1,4 @@
-From 85efdb06d8ef0e23b685ec0baea377265d65cc5b Mon Sep 17 00:00:00 2001
+From 6630e0b1bb32cf1b8887bc744ea513fa63723262 Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 16:50:09 -0600
 Subject: [PATCH] rdna-boosts: block 0100: two-lane prefill for a draft-mtp
@@ -19,10 +19,24 @@ but r369 rewrote the function this artifact refactors, so this is a port, not a 
     (`pipe_host`/`pipe_n_host`), because a pair has one scheduler per lane and the list is per graph.
   * the pipeline is DISABLED for a pair (one INFO line): its slots are per BACKEND and a pair shares every backend
     between its two lanes, so two lanes cannot both own slots 0..depth-1.
-  * a HOST-EXPERT tier (`-ncmoe`, `-lme`) is refused by the arm gate (`LLAMA_PREFILL_LANES ignored (... host_experts
-    = 1)`): measured on this port (3 x R9700, `-sm layer`, 35B-A3B Q8_0 `-ncmoe 40 -ub 2048`) the pair LIVELOCKS
-    there -- lane 0 at 3 W idle while lanes 1/2 spin at 100 %/~90 W with no progress -- and this artifact's own
-    record measures that arm as a 14.6 % LOSS, so the single-lane path is the honest answer.
+  * a ROUTED-EXPERT TIER THAT IS CACHE-MANAGED is refused by the arm gate (`LLAMA_PREFILL_LANES ignored (...
+    host_experts = 1)` for a host-resident tier, `... moe_cache = 1` for upstream's `--moe-cache-mib` engine on
+    device-resident experts).  The staging slots are only one of the shared structures: the routed expert engine
+    (`moe-expert-cache.cu` -- its arena, the per-table expert -> slot maps, the in-place admission and the
+    take-over promises) is per DEVICE state with a host-side residency policy and no notion of a lane, so two
+    interleaved lanes both admit into ONE arena and both rewrite the ids a consumer reads; a second arena does not
+    fit in VRAM, so this one cannot be partitioned the way the stage slots can.
+
+RE-CUT at r502 (v19-8e821c729-r501 tree): the refusal WIDENED, and the reason re-measured.  The r369 port refused
+the host tier on a LIVELOCK alone (lane 0 at 3 W idle, lanes 1/2 spinning); with the staging pipeline off for a
+pair (above) that is not what happens any more -- what happens is worse and quieter: `-sm layer -ot
+'blk\.0\.attn_q\.weight=ROCm0'`, 35B-A3B Q8_0 `-ncmoe 40`, heat map pinned, 3 x R9700 reads **-11.8 %** prefill
+at `-ub 2048` (6107/6123 t/s against 6907/6933 single-lane, A B B A), the bench shapes ABORT
+(`GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's ids readback) and the kernel journal carries real GPU
+page faults on the third card.  So the refusal stays, and `cparams.moe_cache_size > 0` is refused too: upstream's
+cache has the same per-device slot-map/arena shape, and before r502 the pair happily armed on it.  `scripts/
+gate-two-lane-prefill.sh` pins all of it (its `--self-test` is this defect); the reachable layout still reads
+**+17.1 %** (7240/7189 -> 8447/8380 t/s, same shape, device-resident experts).
 
 Applied on the r369 default tree: one commit, parent = the default tip.
 
@@ -36,10 +50,10 @@ Co-authored-by: slavap <slavap@users.noreply.github.com>
  ggml/src/ggml-cuda/ggml-cuda.cu |  44 +-
  ggml/src/ggml-rpc/ggml-rpc.cpp  |   1 +
  include/llama.h                 |   2 +
- src/llama-context.cpp           | 567 +++++++++++++++++++++---
+ src/llama-context.cpp           | 582 +++++++++++++++++++++---
  src/llama-context.h             |  34 +-
  src/llama-cparams.h             |   1 +
- 11 files changed, 1286 insertions(+), 146 deletions(-)
+ 11 files changed, 1301 insertions(+), 146 deletions(-)
 
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index bacda4240..ea1f3587e 100644
@@ -1276,10 +1290,10 @@ index 3991eb8b2..06ff7d55a 100644
      LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
      LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 9baa633f5..f1c71879f 100644
+index 9baa633f5..757a7d4a2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1853,6 +1853,74 @@ void llama_context::sched_reserve() {
+@@ -1853,6 +1853,89 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -1305,15 +1319,26 @@ index 9baa633f5..f1c71879f 100644
 +            }
 +        }
 +        const bool is_draft_ctx = cparams.ctx_other != nullptr || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-+        // wip/flash-next-prefill (r369 port): a HOST-EXPERT tier (`-ncmoe`, `-lme`) is refused as well.  The pair
-+        // shares its backends between the lanes while the staging transport's slots are PER BACKEND (block 09/10:
-+        // `stage_buffer`/`stage_upload` take a slot index, and slot `b` is one buffer of that one backend), so a
-+        // second lane cannot own slots beside the first -- and the routed host-weight path also does a synchronous
-+        // ids readback that a queued lane must not wait behind.  Measured on this port (3 x R9700, `-sm layer`,
-+        // 35B-A3B Q8_0 `-ncmoe 40 -ub 2048`): lane 0 idles at 3 W while lanes 1/2 spin at 100 % / ~90 W with no
-+        // progress, i.e. a livelock, not a slow arm.  Nothing is lost: this artifact's own record measures that arm
-+        // as a **14.6 % loss** (5230.4 -> 4465.7 t/s), so the honest answer is the single-lane path.
-+        const bool is_host_expert = !model.moe_host_expert_bytes.empty();
++        // A ROUTED EXPERT TIER THAT IS CACHE-MANAGED IS REFUSED (r369 for the delivery's host tier, widened at
++        // r502 to upstream's `--moe-cache-mib` engine).  The pair shares its BACKENDS between the lanes
++        // (`ggml_backend_sched_graph_compute_async_pair` asserts `sched_a->backends[i] == sched_b->backends[i]`),
++        // so every piece of state that hangs off a backend is shared, and two of them cannot serve two lanes:
++        //   * the H2D staging slots (`stage_buffer`/`stage_upload`, one set per backend, slot `b` = one buffer of
++        //     that one backend), which is why the staging pipeline is a SINGLE-lane transport and the pair path
++        //     turns it off (`sched->pipe_on = false`) -- closed by construction, not by this gate;
++        //   * the routed expert engine (`moe-expert-cache.cu`): its arena, the per-table expert -> slot maps, the
++        //     in-place admission and the take-over promises are per DEVICE state with a host-side residency
++        //     policy and no notion of a lane, so two interleaved lanes both admit experts into ONE arena and both
++        //     rewrite the ids a consumer reads.  A second arena does not fit in VRAM, so this one cannot be
++        //     partitioned the way the stage slots could: the tier stays refused.
++        // Measured at r502 with the refusal removed (3 x R9700, `-sm layer -ot 'blk\.0\.attn_q\.weight=ROCm0'`,
++        // 35B-A3B Q8_0 `-ncmoe 40`, heat map pinned): **-11.8 %** prefill at `-ub 2048` (6107/6123 vs 6907/6933
++        // t/s), and the bench shapes abort (`GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's ids
++        // readback) with real GPU page faults in the kernel journal.  Before that, the r369 port of the staging
++        // pipeline livelocked here.  Nothing is lost: this artifact's own record measures the tier as a loss
++        // anyway, at a wide ubatch.  `scripts/gate-two-lane-prefill.sh` pins the refusal (and its `--self-test`
++        // is this defect).
++        const bool is_host_expert = !model.moe_host_expert_bytes.empty() || cparams.moe_cache_size > 0;
 +        if (lanes_req >= 2 && n_gpu >= 2 && !cparams.pipeline_parallel && !model.no_alloc() &&
 +                !is_draft_ctx && !is_host_expert) {
 +            cparams.prefill_lanes = 2;
@@ -1345,16 +1370,20 @@ index 9baa633f5..f1c71879f 100644
 +                cparams.prefill_lanes = 1;
 +            }
 +        } else if (lanes_req >= 2) {
++            // `host_experts` is a host-resident routed tier; `moe_cache` is upstream's `--moe-cache-mib`
++            // engine on device-resident experts -- the same shared per-device arena state, hence the same
++            // refusal (r502).
 +            LLAMA_LOG_WARN("%s: LLAMA_PREFILL_LANES ignored (n_gpu = %d, pipeline_parallel = %d, draft = %d, "
-+                    "host_experts = %d)\n",
-+                    __func__, n_gpu, cparams.pipeline_parallel, (int) is_draft_ctx, (int) is_host_expert);
++                    "host_experts = %d, moe_cache = %d)\n",
++                    __func__, n_gpu, cparams.pipeline_parallel, (int) is_draft_ctx,
++                    (int) !model.moe_host_expert_bytes.empty(), (int) (cparams.moe_cache_size > 0));
 +        }
 +    }
 +
      // wip/moe-verify-fusions (narrow-2): re-affirm the pinned narrow-2 floor for the MTP draft context
      // from its measured compute size.  The region is established lazily on the draft's first allocation
      // (its widest reserve); this keeps the pin at least as large as that layout.  A no-op for the target
-@@ -1976,6 +2044,10 @@ uint32_t llama_context::n_ubatch() const {
+@@ -1976,6 +2059,10 @@ uint32_t llama_context::n_ubatch() const {
      return cparams.n_ubatch;
  }
  
@@ -1365,7 +1394,7 @@ index 9baa633f5..f1c71879f 100644
  uint32_t llama_context::n_seq_max() const {
      return cparams.n_seq_max;
  }
-@@ -2883,7 +2955,7 @@ bool llama_context::set_adapter_cvec(
+@@ -2883,7 +2970,7 @@ bool llama_context::set_adapter_cvec(
      // one), so 512 MiB is comfortably below anything worth reclaiming.
      static const size_t GGML_DROP_RESERVE_SLACK_BYTES = (size_t) 512 << 20;
  
@@ -1374,7 +1403,7 @@ index 9baa633f5..f1c71879f 100644
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
          ret = GGML_STATUS_FAILED;
-@@ -3022,7 +3094,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3022,7 +3109,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
      // post-prefill re-arm sizes against the FULL (disarmed) arena instead of the ring-reduced one.  It does
      // NOT piggyback on the compute-buffer drop: the drop only fires when the work boundary actually grew,
      // while the ring is used on every wide pass.  `stage_set` is a no-op when the state already matches.
@@ -1387,7 +1416,7 @@ index 9baa633f5..f1c71879f 100644
          const bool ring_arm = ubatch.n_tokens >= 64;
          // wip/slab-ring-region (issue #164): the narrow -> wide drop below exists only to force the wide
          // view to re-place ABOVE a carved stage region so the ring arms.  When the slab carved no hole
-@@ -3054,7 +3130,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3054,7 +3145,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              ggml_backend_sched_drop_buffers(sched.get());
          }
      }
@@ -1396,7 +1425,7 @@ index 9baa633f5..f1c71879f 100644
          ggml_backend_sched_drop_buffers(sched.get());
          // re-reserve the widest post-prefill (verify) layout so the first decode graphs fit.
          // The reserve must use the CURRENT ubatch's sequence count, not a fixed 1: the memory context
-@@ -3167,16 +3243,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3167,16 +3258,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
      }
  
@@ -1418,7 +1447,7 @@ index 9baa633f5..f1c71879f 100644
      // Under pipeline parallelism (-sm layer, n_copies = 4), reusing the previous graph keeps
      // sched->cur_copy pinned to one slot and forces the full ggml_backend_sched_synchronize()
      // below, serializing all pipeline stages.  Because kv-cache bucketing keeps n_kv constant
-@@ -3193,7 +3271,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3193,7 +3286,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
      const bool skip_reuse_for_pipeline =
          cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
  
@@ -1427,7 +1456,7 @@ index 9baa633f5..f1c71879f 100644
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
          // with pipeline parallelism, the previous graph_compute_async may still be running
-@@ -3203,16 +3281,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3203,16 +3296,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          // `set_tensor_async` is the async-input ring, which orders the upload against the NEXT graph, never
          // against the previous compute's reads of the destination -- so the destination side still needs this.
          if (cparams.pipeline_parallel) {
@@ -1448,7 +1477,7 @@ index 9baa633f5..f1c71879f 100644
  
          //const auto t_start_us = ggml_time_us();
  
-@@ -3237,7 +3315,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3237,7 +3330,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                  ggml_backend_dev_slab_compute_plain(d.dev, sched_alt_in_use);
              }
          }
@@ -1457,7 +1486,7 @@ index 9baa633f5..f1c71879f 100644
          if (is_draft) {
              for (const auto & d : model.devices) {
                  ggml_backend_dev_slab_compute_narrow2(d.dev, false);
-@@ -3250,19 +3328,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -3250,19 +3343,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -1498,7 +1527,7 @@ index 9baa633f5..f1c71879f 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -3714,8 +3812,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3714,8 +3827,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      llama_memory_context_ptr mctx;
  
@@ -1528,7 +1557,7 @@ index 9baa633f5..f1c71879f 100644
          if (!mctx) {
              return -2;
          }
-@@ -3781,11 +3899,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3781,11 +3914,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      }();
  
      // complete the async device->host readbacks issued for one ubatch
@@ -1542,7 +1571,7 @@ index 9baa633f5..f1c71879f 100644
          if (backend != nullptr) {
              ggml_backend_synchronize(backend);
          }
-@@ -3834,6 +3952,249 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3834,6 +3967,249 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
      }
  
@@ -1792,7 +1821,7 @@ index 9baa633f5..f1c71879f 100644
      do {
          const auto & ubatch = mctx->get_ubatch();
  
-@@ -3855,6 +4216,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3855,6 +4231,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          ggml_status status;
  
@@ -1854,7 +1883,7 @@ index 9baa633f5..f1c71879f 100644
          const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
  
          if (!res) {
-@@ -4056,45 +4472,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -4056,45 +4487,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          n_outputs_prev += n_outputs;
          n_tokens_prev_l  += ubatch.n_tokens;
  
@@ -1904,7 +1933,7 @@ index 9baa633f5..f1c71879f 100644
      } while (true);
  
      if (layer_inp_dev && ev_layer_inp_written) {
-@@ -4391,7 +4775,11 @@ ggml_backend_buffer_type_t llama_context::output_host_buft() const {
+@@ -4391,7 +4790,11 @@ ggml_backend_buffer_type_t llama_context::output_host_buft() const {
      return buft;
  }
  
@@ -1917,7 +1946,7 @@ index 9baa633f5..f1c71879f 100644
      if (cparams.embeddings_layer_inp_dev) {
          return false;
      }
-@@ -4422,7 +4810,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+@@ -4422,7 +4825,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
          const size_t dst_offset = token_offset * row_floats;
          GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
  
@@ -1926,7 +1955,7 @@ index 9baa633f5..f1c71879f 100644
          GGML_ASSERT(backend != nullptr);
          // Tensor-split backends require a zero source offset.
          ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-@@ -4570,6 +4958,18 @@ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
+@@ -4570,6 +4973,18 @@ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
      return res.get();
  }
  
@@ -1945,7 +1974,7 @@ index 9baa633f5..f1c71879f 100644
  // pack sampler outputs into as few sequences as possible before using sequences without samplers
  static void ubatch_prepare_reserve(
                llama_ubatch                            & ubatch,
-@@ -4629,7 +5029,7 @@ static void ubatch_prepare_reserve(
+@@ -4629,7 +5044,7 @@ static void ubatch_prepare_reserve(
  
  ggml_cgraph * llama_context::graph_reserve(
          uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs_l, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
@@ -1954,7 +1983,7 @@ index 9baa633f5..f1c71879f 100644
      LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs_l);
      GGML_ASSERT(n_outputs_l >= 1);
  
-@@ -4638,7 +5038,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4638,7 +5053,7 @@ ggml_cgraph * llama_context::graph_reserve(
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs_l);
      }
  
@@ -1963,7 +1992,7 @@ index 9baa633f5..f1c71879f 100644
  
      // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
      for (auto & res : gf_res_prev) {
-@@ -4646,6 +5046,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4646,6 +5061,9 @@ ggml_cgraph * llama_context::graph_reserve(
      }
      gf_res_prev_active = nullptr;
      gf_res_prev_active_alt = nullptr;
@@ -1973,7 +2002,7 @@ index 9baa633f5..f1c71879f 100644
  
      // store the n_outputs as it is, and restore it afterwards
      // TODO: not sure if needed, might simplify in the future by removing this
-@@ -4660,7 +5063,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4660,7 +5078,7 @@ ggml_cgraph * llama_context::graph_reserve(
  
      auto * res = gf_res_reserve.get();
  
@@ -1982,7 +2011,7 @@ index 9baa633f5..f1c71879f 100644
  
      // The derived kq mask is a *per-batch* optimization, so a batch it cannot serve allocates the
      // packed mask, n_kv*n_tokens*2 bytes - and at a deep context that is hundreds of MiB, which a
-@@ -4718,9 +5121,9 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4718,9 +5136,9 @@ ggml_cgraph * llama_context::graph_reserve(
      // initialize scheduler with the specified graph
      if (split_only) {
          if (sizes) {
@@ -1994,7 +2023,7 @@ index 9baa633f5..f1c71879f 100644
          }
      } else {
          // wip/moe-verify-fusions (narrow-2): the MTP draft context (identified by `ctx_other`, set for
-@@ -4739,7 +5142,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4739,7 +5157,7 @@ ggml_cgraph * llama_context::graph_reserve(
                  ggml_backend_dev_slab_compute_narrow2(d.dev, true);
              }
          }
@@ -2003,7 +2032,7 @@ index 9baa633f5..f1c71879f 100644
          if (is_draft) {
              for (const auto & d : model.devices) {
                  ggml_backend_dev_slab_compute_narrow2(d.dev, false);
-@@ -4759,13 +5162,15 @@ llm_graph_params llama_context::graph_params(
+@@ -4759,13 +5177,15 @@ llm_graph_params llama_context::graph_params(
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
@@ -2021,7 +2050,7 @@ index 9baa633f5..f1c71879f 100644
          /*.backend_cpu =*/ backend_cpu,
          /*.cvec        =*/ cvec.get(),
          /*.loras       =*/ loras.get(),
-@@ -4831,6 +5236,15 @@ ggml_status llama_context::graph_compute(
+@@ -4831,6 +5251,15 @@ ggml_status llama_context::graph_compute(
          set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
      }
  
@@ -2037,7 +2066,7 @@ index 9baa633f5..f1c71879f 100644
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -4846,6 +5260,29 @@ ggml_status llama_context::graph_compute(
+@@ -4846,6 +5275,29 @@ ggml_status llama_context::graph_compute(
      return status;
  }
  
@@ -2067,7 +2096,7 @@ index 9baa633f5..f1c71879f 100644
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
-@@ -4879,7 +5316,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
+@@ -4879,7 +5331,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                  for (const auto & backend : backends) {
                      if (ggml_backend_get_device(backend.get()) == dev_layer) {
                          if (ggml_backend_supports_op(backend.get(), cur)) {
@@ -2076,7 +2105,7 @@ index 9baa633f5..f1c71879f 100644
                          }
                      }
                  }
-@@ -7088,6 +7525,10 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
+@@ -7088,6 +7540,10 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
      return ctx->n_ubatch();
  }
  

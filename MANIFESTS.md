@@ -1566,6 +1566,28 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     every release (no other gate reaches the pool).  Record: `WORKLOG.md` 261211.017, `INVARIANTS.md` r488,
     `DIAGNOSTIC.md` §6, `patches/README.md` block `0016`.
 
+**Gate 67 (r502, `TODO` #390) -- the two-lane pair may not share a cache-managed routed-expert tier.**  The
+optional artifact `optional/two-lane-prefill/` (`0100`) runs two prefill ubatches on two schedulers whose splits
+are submitted alternately, and both schedulers hold the SAME backend objects.  The staging transport's slots are
+one shared structure (the pair clears `sched->pipe_on`, so it never uses them), and the routed expert engine is
+the other and the one that matters: its arena, the per-table expert -> slot maps, the in-place admission and the
+take-over promises are per DEVICE state with a host-side residency policy and no lane in them, so two interleaved
+lanes admit into ONE arena and both rewrite the ids a consumer reads.  A second arena does not fit in VRAM, so
+unlike the stage slots this one cannot be partitioned -- the tier is REFUSED (`LLAMA_PREFILL_LANES ignored (...
+host_experts = 1, moe_cache = 0)`, and `... moe_cache = 1` for upstream's `--moe-cache-mib` engine on
+device-resident experts, which had no guard at all before r502).  `scripts/gate-two-lane-prefill.sh` pins it: the
+pair must ENGAGE in the one reachable layout (`-sm layer -ot <pattern>`, census + one greedy text across lanes
+1/2), `-sm tensor` / the host-expert tier / `--moe-cache-mib` must all be refused with no enable line and the
+single-lane answer, and the kernel journal must be clean over the gate's window -- an arm that faults but prints
+the right line is the defect.  **`--self-test`** runs against a build without the refusal and requires those arms to
+FAIL (r502: 4 of 14 checks fail there, and the pair arms on both tiers).  Measured with the refusal removed
+(35B-A3B Q8_0, 3 x R9700, heat map pinned): **-11.8 %** prefill at `-ub 2048` (6107/6123 against 6907/6933 t/s,
+A B B A) *and* `GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's ids readback with real `[gfxhub] page
+fault` entries for that pid; the reachable layout still reads **+17.1 %** (7240/7189 -> 8447/8380 t/s).  Owed by any
+change to the artifact's arm gate or to the pair path, and by every re-cut of `0100` (gate 47 then this gate on
+that build).  Record: `optional/two-lane-prefill/README.md` (*The r502 re-cut*), `INVARIANTS.md` r502,
+`WORKLOG.md` 261212.018.
+
 ## Release cycle: order, concurrency and cost
 
 The release ladder is one pass of the gates above on **one** tree.  Three rules keep it from growing into the
