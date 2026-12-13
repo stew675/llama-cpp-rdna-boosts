@@ -5069,7 +5069,11 @@ Record: `WORKLOG.md` 261211.022; `DIAGNOSTIC.md` / `ENVIRONMENT.md` §57; `scrip
    where 85 % would leave ~0.4 GiB.  An explicit budget stays honoured in full (r278's rule) and only WARNs.
 3. **The slab's Windows default is a platform fact, and defaulting it off costs nothing else.**  Arming the
    movable-boundary slab on Windows HIP access-violates inside `amdhip64_7.dll` (`hipMemSetAccess() + 0x3F`,
-   `0xC0000005`, 11.8 s into a host-offloaded load).  `GGML_CUDA_SLAB` therefore defaults to 0 on Windows HIP.  The
+   `0xC0000005`, 11.8 s into a host-offloaded load).  `GGML_CUDA_SLAB` therefore defaults to 0 on Windows HIP.
+   *(Corrected 2026-12-13 by r506 item 1: the crashing descriptor is the **non-owner (peer)** one -- the owner grant
+   succeeds, which is why a 1-GPU Windows run never hit this and why the crash needs two or more Windows devices in
+   the grant loop.  A single-arch box like the one that produced that number would still have listed the peer, so the
+   default is unchanged; the scope of the fault is now named.)*  The
    scope is exactly the failing configuration because `g_slab_armed` is set **only** from
    `ggml_backend_cuda_device_moe_cache_preflight` -- a dense model and the GTT tier never arm it -- so no other
    Windows run loses the slab, and `GGML_CUDA_SLAB=1` still overrides for a future driver.
