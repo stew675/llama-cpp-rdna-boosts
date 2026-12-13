@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.017 -- the `fa-tu-decoupling` campaign CLOSES at `S2` and moves WHOLE to `archive/work/`: `S3`/`S4` were not taken, so the FA policy split ships as it is and the seam register stays empty
+
+The maintainer's decision: the campaign's own exit criterion (`REBASE.md` §R6 -- a policy edit at <= 8 objects) is
+met by what r508/r509 already ship, so **`D2` is not taken and `S3`/`S4` (the kernel/launcher TU split for the tile
+and MMA families) is not done**.  That is not a refutation and nothing in it is owed: `launch_fattn` keeps upstream's
+signature, the 171 instance TUs keep instantiating the launcher per pair, and a kernel-shape edit therefore still
+costs the set -- which is the delivery's feature (native typed reads), not a defect this campaign was asked to fix.
+
+**What shipped and stays shipped.**  `S1` (r508) put the FA runtime policy in its own TU and `S2` (r509) moved the
+delivery's 14 narrow `common.cuh` helpers into cone-sized headers; both are pure code moves and both are in
+`patches/`.  A policy **body** edit is now **1 object / 1.3 s** (was 178 objects / 4 m 54 s) and an edit to a moved
+`common.cuh` helper **14 objects / 1 m 32 s** (was 318, i.e. the whole backend).  Neither step touched a file the
+delivery does not own: `SEAMS.tsv` is still **empty**, where the design predicted four `include` rows, and the
+optional `0101` was re-cut with `S1` and is in `optional/mixed-kv/`.
+
+**The move.**  `wip/fa-tu-decoupling/` -> `archive/work/fa-tu-decoupling/` (`git mv`, so the record's history
+follows it), its `README.md` opened with a CLOSED header naming the decision and what was not taken, and
+`wip/CAMPAIGNS.md` lost the campaign's table row and had its OPEN note replaced by an ARCHIVED one.  No stub is left
+behind.  **Live pointers moved with it** -- `INVARIANTS.md` r508/r509, the four `patches/README.md` notes and
+`optional/mixed-kv/README.md` now name `archive/work/fa-tu-decoupling/`, and the campaign's own prose (`HANDOVER.md`,
+`PATCHES.md`, `REBASE.md`, `prototype/README.md`) names the new path in the commands it hands a future session.
+**What was deliberately NOT touched:** the shipped artifacts that mention the old path inside a source comment
+(`patches/0000-*.patch`, `rdna-boosts-all.patch`, `optional/mixed-kv/0101-mixed-kv.patch`) -- a comment edit is a
+tree change and a new sha256 for no gain -- and the campaign's **tools** (`tools/split-policy.py`,
+`split-common.py`, the `prototype*/` files), because the embedded comment text is what `--self-test` compares
+byte-for-byte against the measured prototype; both self-tests still read BYTE-identical after the move.  Dated
+records that name the old `wip/` path (`WORKLOG.md` 261213.014/.015/.016, `archive/worklog/WORKLOG-20261212.md`) are
+historical locations and stand as written.
+
+This is a docs-only change: no patch artifact, `release.json` or optional artifact moved, so no gate is owed
+(`AGENTS.md` -> Verify).
+
 ## 261213.016 (r509) -- S2 of `fa-tu-decoupling` folded: the delivery's narrow `common.cuh` additions move into cone-sized headers (318 -> 14 objects), with the block chain re-cut the same way as S1
 
 `common.cuh` is upstream's catch-all and **318 objects include it**, so an edit to any delivery addition in it

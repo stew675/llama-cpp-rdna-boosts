@@ -5648,14 +5648,14 @@ blocks' notes), `scripts/gate-moe-cache-cli.sh`.
    reported once (r507) rather than silently disabling, because `MOE_EXPERT_CACHE_MIB=auto` doing the same thing is what
    took the reporter's run to the abort.
 
-## r508 (2026-12-13, `wip/fa-tu-decoupling/` S1) — an FA *policy* body must live in a translation unit, because the instance TUs instantiates the LAUNCHER that calls it
+## r508 (2026-12-13, `archive/work/fa-tu-decoupling/` S1) — an FA *policy* body must live in a translation unit, because the instance TUs instantiates the LAUNCHER that calls it
 
 **The fact.**  Every FlashAttention instance TU (`template-instances/fattn-*`) explicitly instantiates a
 per-pair *case* function (`DECL_FATTN_TILE_CASE` / the MMA equivalent), and that case function is the launcher:
 it computes the launch config and calls `launch_fattn<>`.  So the launcher's include cone — `fattn-tile.cuh`,
 `fattn-mma-f16.cuh`, `fattn-common.cuh` and everything they include — is in the cone of all **171** instance
 TUs, and any *inline body* in any of those headers is compiled 171 times.  Measured on the r507 tree with
-`wip/fa-tu-decoupling/tools/rebuild-matrix.sh`: touching `fattn-rdna.cuh` (685 lines, 100 % delivery) or
+`archive/work/fa-tu-decoupling/tools/rebuild-matrix.sh`: touching `fattn-rdna.cuh` (685 lines, 100 % delivery) or
 `fattn.cuh` (26 lines) rebuilt 178 objects, 171 of them instance TUs; a **one-integer** policy edit
 (`GGML_HIP_FA_BAND_H256_MIN_WORK` 20000→20001) cost 4 m 54 s wall / 111 m 34 s CPU at `-j 24` **with ccache on**
 — ccache cannot help, because the preprocessed stream really changed (a `touch` with unchanged content is 1.6 s,
@@ -5674,7 +5674,7 @@ Do **not** "inline it back for speed": these are host predicates asked a handful
 measured cost of a policy body edit is 1 object / 1.3 s against 178 / 4 m 54 s.  A re-base that moves a body
 back into `fattn-rdna.cuh` (or that re-adds a policy `#include` to a kernel header) silently restores the
 178-object tax — the matrix is the detector, and it is cheap enough to run at every re-cut.
-`wip/fa-tu-decoupling/` is the campaign; `tools/split-policy.py --self-test` re-derives the split byte-for-byte
+`archive/work/fa-tu-decoupling/` is the campaign; `tools/split-policy.py --self-test` re-derives the split byte-for-byte
 from the pre-split header and is the tool a future re-cut must use.
 
 **What is deliberately still expensive.**  A kernel-shape edit, a declarations edit, and any edit to
@@ -5682,14 +5682,14 @@ from the pre-split header and is the tool a future re-cut must use.
 `S2`/`S3`/`S4`, not this entry.  The split moves the *policy* out of the cone; it does not shrink the kernel set,
 which is the feature the delivery sells.
 
-## r509 (2026-12-13, `wip/fa-tu-decoupling/` S2) — `common.cuh` is a 318-object cone, so a narrow delivery helper must not live in it
+## r509 (2026-12-13, `archive/work/fa-tu-decoupling/` S2) — `common.cuh` is a 318-object cone, so a narrow delivery helper must not live in it
 
 **The fact.**  **318 of the backend's 319 objects** include `ggml-cuda/common.cuh`, so an *edit* to anything in it
 rebuilds the whole backend (a `touch` with unchanged content is free via ccache; an edit is not).  Inverting the
 build's own dependency data (`build-rocm/.../depend.make`) gives every delivery addition an object fan-out, and
 they are not alike: 14 of them are called by 1-13 objects, three (`is_copy_stream_index`, `slab_stats_on`,
 `xor_lane`) are called *by* `common.cuh` itself, and four (`fattn_stage_max_bytes` 180, `grid_stall_pad` 185,
-`mad` 195, `shfl_xor` ~all) are most-of-the-backend already.  `wip/fa-tu-decoupling/MEASUREMENTS.md` §M8 is the
+`mad` 195, `shfl_xor` ~all) are most-of-the-backend already.  `archive/work/fa-tu-decoupling/MEASUREMENTS.md` §M8 is the
 census; `patches/README.md`'s r509 amendment is the placement table.
 
 **The rule.**  The narrow helpers live in `ggml-cuda/common-rdna-host.cuh` (11 host) and

@@ -5,7 +5,7 @@ moved its RDNA/ROCm flash-attention runtime policy into a translation unit of it
 kernel-shape half only (`GGML_CUDA_FA_Q8_CHUNK`, `enum fattn_kv_native_type`, the `constexpr`
 `ggml_cuda_fattn_native_type_from_kernel<>`), the policy is declared in `ggml-cuda/fattn-rdna-policy.cuh` and
 defined in `ggml-cuda/fattn-rdna-policy.cu`, and a policy edit therefore recompiles ONE object instead of the 171
-flash-attention instance TUs (178 objects / 4 m 54 s -> 1 object / 1.3 s, `wip/fa-tu-decoupling/MEASUREMENTS.md`).
+flash-attention instance TUs (178 objects / 4 m 54 s -> 1 object / 1.3 s, `archive/work/fa-tu-decoupling/MEASUREMENTS.md`).
 
 What moved: the four policy hunks -- `ggml_cuda_fattn_kv_mixed_native`, `..._tile_kv_mixed_compiled`,
 `ggml_cuda_fattn_tile_type_V`, the `ggml_cuda_fattn_tile_type` mixed arm and the band predicate's `kv_quant` term --

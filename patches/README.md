@@ -94,7 +94,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
-### 261213.016 amendment: the delivery's NARROW `common.cuh` additions move into cone-sized headers (`S2` of `wip/fa-tu-decoupling/`, r509), blocks `0000` + `0001` + `0003` + `0006` + `0007` + `0011`
+### 261213.016 amendment: the delivery's NARROW `common.cuh` additions move into cone-sized headers (`S2` of `archive/work/fa-tu-decoupling/`, r509), blocks `0000` + `0001` + `0003` + `0006` + `0007` + `0011`
 
 **What moved, and why only this much.**  `ggml-cuda/common.cuh` is upstream's catch-all: **318 objects** include
 it, so an edit to any delivery addition in it rebuilt the whole backend.  S2 moves the additions whose caller
@@ -106,7 +106,7 @@ cone is narrow into two delivery-created headers:
 | `ggml-cuda/common-rdna-dev.cuh` | 3 device helpers (`ggml_cuda_nt_load`, the BF16 permutation pair) | **10 objects** |
 | `ggml-cuda/common.cuh` | everything else -- struct fields, the wide helpers, and the three that `common.cuh` itself calls | 318 (unchanged) |
 
-The set is an explicit, measured list, not a heuristic: `wip/fa-tu-decoupling/MEASUREMENTS.md` §M8 inverts the
+The set is an explicit, measured list, not a heuristic: `archive/work/fa-tu-decoupling/MEASUREMENTS.md` §M8 inverts the
 build's dependency data to get each candidate's object fan-out, and **three of the delivery's additions stay
 put on purpose** -- `ggml_cuda_is_copy_stream_index`, `ggml_cuda_slab_stats_on` and `ggml_cuda_xor_lane` are
 called *from* `common.cuh`, so moving one would force `common.cuh` to include the new header and restore the
@@ -139,7 +139,7 @@ and `git diff` against r508 is 17 include lines + 219 moved lines and nothing el
 OK, gate 38 OK (5 more decision rows, each naming the verification), block syntax at the ratchet, gate 47 PASS
 on the cumulative optional tree.
 
-### 261213.014 amendment: the FA runtime policy moves into its own translation unit (`S1` of `wip/fa-tu-decoupling/`, r508), blocks `0000` + `0001` + `0004` + `0012` + `0016`
+### 261213.014 amendment: the FA runtime policy moves into its own translation unit (`S1` of `archive/work/fa-tu-decoupling/`, r508), blocks `0000` + `0001` + `0004` + `0012` + `0016`
 
 **What moved.**  `ggml/src/ggml-cuda/fattn-rdna.cuh` was 100 % delivery-created and held two different things: the
 **kernel shape** a flash-attention instantiation reads at compile time, and the **runtime policy** the launcher
@@ -183,7 +183,7 @@ between blocks):
 Q4_K_XL, `-ctk q8_0 -ctv q8_0`); the `GGML_CUDA_FA_STAGE_PROBE` dispatch census byte-identical before/after on the
 default arm (80 `TILE` + 32 `MMA_F16`, `natK=1 natV=1`) and the band-forced arm (`GGML_HIP_FA_BAND_WMMA_H256=1`);
 `test-backend-ops -o FLASH_ATTN_EXT` **7763/7763**; `scripts/check-shlib-symbols.sh` green on all 16 libraries.
-The re-cut was produced by `wip/fa-tu-decoupling/tools/{split-policy,recut-s1}.py`, whose `--self-test` proves the
+The re-cut was produced by `archive/work/fa-tu-decoupling/tools/{split-policy,recut-s1}.py`, whose `--self-test` proves the
 transformation byte-for-byte against the measured prototype, and whose tip is byte-equal to it.
 
 **The optional `0101` (mixed K/V) is re-cut in the same change** -- its four policy hunks move into the policy TU

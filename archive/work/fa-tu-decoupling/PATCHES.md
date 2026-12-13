@@ -37,7 +37,7 @@ that move.  Feeding a re-cut tool its own output is refused by a guard (it cost 
 
 ```bash
 cd ~/llama-cpp-rdna-boosts
-C=wip/fa-tu-decoupling
+C=archive/work/fa-tu-decoupling
 
 # 0. gate the transformation against the measured artifacts (both must be BYTE-identical)
 $C/tools/split-policy.py --self-test

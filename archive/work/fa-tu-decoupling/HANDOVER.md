@@ -66,7 +66,7 @@ not approval.  If the answer is "stop at S2", the campaign's exit criterion (`RE
 ```bash
 cd ~/llama-cpp-rdna-boosts && git pull --ff-only
 python3 -c "import json;d=json.load(open('release.json'));print(d['release'],d['tree'],d['tip'])"
-wip/fa-tu-decoupling/tools/split-policy.py --self-test      # both must be BYTE-identical
-wip/fa-tu-decoupling/tools/split-common.py --self-test
+archive/work/fa-tu-decoupling/tools/split-policy.py --self-test      # both must be BYTE-identical
+archive/work/fa-tu-decoupling/tools/split-common.py --self-test
 cd ~/llama.cpp && git log --oneline -1 && git rev-parse HEAD^{tree}   # must be 54f58c195 / ecf6d15c…
 ```

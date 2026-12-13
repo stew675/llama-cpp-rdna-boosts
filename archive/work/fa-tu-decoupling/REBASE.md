@@ -109,7 +109,7 @@ git -C ~/llama.cpp merge-tree --write-tree <delivery-tip> <new-upstream-tip>  # 
 diff <(cut -f1,2 SEAMS.tsv | sort) <(previous hop's copy)                     # seam rows added/closed
 
 # 3. the cone still holds: a policy file must NOT reach an instance TU
-wip/fa-tu-decoupling/tools/rebuild-matrix.sh \
+archive/work/fa-tu-decoupling/tools/rebuild-matrix.sh \
     ~/llama.cpp/ggml/src/ggml-cuda/fattn-rdna-policy.cuh \
     ~/llama.cpp/ggml/src/ggml-cuda/fattn.cuh \
     ~/llama.cpp/ggml/src/ggml-cuda/fattn.cu

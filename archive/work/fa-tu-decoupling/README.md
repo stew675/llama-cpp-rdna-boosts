@@ -1,9 +1,18 @@
 # FA translation-unit decoupling — put the *policy* out of the kernel instantiations' include cone
 
-**Status: OPEN — a design campaign, with `S0` DONE and `S1` BUILT AND MEASURED (2026-12-13).**  Nothing here
-is in `patches/`, nothing is applied to any `llama.cpp` checkout, no block is proposed and no `TODO.md`
-handle is taken.  Its own revision track is `-wip` (`fa-tu-decoupling-wip1`); it never consumes a
-delivery revision.  Seeded 2026-12-12 at the maintainer's request, after a build-time investigation into why
+> **CLOSED, ARCHIVED 2026-12-13 at r509 — the exit criterion of [`REBASE.md`](REBASE.md) §R6 is met.**  `S1`
+> (r508) and `S2` (r509) are **shipped in `patches/`** and are pure code moves: a policy *body* edit rebuilds
+> **1 object / 1.3 s** (was 178 / 4 m 54 s) and an edit to a narrowed `common.cuh` helper **14 objects / 1 m
+> 32 s** (was 318), which is inside the ≤ 8-object policy target once the launcher's own TU is counted.  The
+> maintainer's decision (2026-12-13) is that the campaign stops here: **`S3`/`S4`, the kernel/launcher TU split,
+> was NOT taken** (`D2`), so `SEAMS.tsv` is still empty -- `S1`/`S2` touched no file the delivery does not own.
+> If that decision is revisited it is the maintainer's to reopen, and the reading order below (`REBASE.md` §R5,
+> [`UPSTREAM-PR.md`](UPSTREAM-PR.md)) is unchanged.  It left `wip/` on the same decision (an archived campaign is a
+> retained record, not work in flight); the `-wip` revision track stays parallel and consumed no delivery revision.
+
+**Status: CLOSED at `S2` (2026-12-13, r509).**  Nothing in this directory is applied by anything; the
+shipped artifacts are `patches/` and `optional/mixed-kv/0101-mixed-kv.patch`, recorded in `release.json`.
+Seeded 2026-12-12 at the maintainer's request, after a build-time investigation into why
 small changes to a handful of files force a full FlashAttention rebuild.
 
 **Where the ladder actually stands:**

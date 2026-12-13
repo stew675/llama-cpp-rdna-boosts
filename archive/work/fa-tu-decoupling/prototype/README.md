@@ -21,7 +21,7 @@ correctness evidence: [`../MEASUREMENTS.md`](../MEASUREMENTS.md) §M7.  The opti
 
 ```bash
 cd ~/llama.cpp && git checkout <release.json.base-derived tip>
-git apply wip/fa-tu-decoupling/prototype/S1-policy-tu-split.patch
+git apply archive/work/fa-tu-decoupling/prototype/S1-policy-tu-split.patch
 ~/bin/build-llama-rocm          # the new .cu is picked up by the existing `file(GLOB … "*.cu")`
 ```
 
@@ -41,8 +41,8 @@ declarations in `fattn-rdna-policy.cuh` (one of them a real linkage change —
 pairs in `GGML_CUDA_FA_QUANTS`) are owed when it becomes a delivery change.
 
 ```bash
-git apply wip/fa-tu-decoupling/prototype/S1-policy-tu-split.patch
-git apply wip/fa-tu-decoupling/prototype/0101-mixed-kv-onsplit.patch
+git apply archive/work/fa-tu-decoupling/prototype/S1-policy-tu-split.patch
+git apply archive/work/fa-tu-decoupling/prototype/0101-mixed-kv-onsplit.patch
 ```
 
 `sha256`:
