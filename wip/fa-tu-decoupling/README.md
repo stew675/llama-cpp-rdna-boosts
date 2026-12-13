@@ -38,7 +38,12 @@ upstream re-base.
    lets the delivery drop its copy in one commit when upstream lands it.
 5. [`OPTIONAL-INTERACTION.md`](OPTIONAL-INTERACTION.md) — what the split does to the optional blocks:
    `0101` (mixed K/V) must be re-cut and a re-cut is provided; `0100` is untouched.
-6. [`prototype/`](prototype/README.md) — the two patches as built, and how to apply them.
+6. [`prototype/`](prototype/README.md) and [`prototype-common/`](prototype-common/) — the measured
+   artifacts of `S1` and `S2`.
+7. [`PATCHES.md`](PATCHES.md) — where every artifact lives, how to regenerate a re-cut from scratch, and
+   the seven traps that cost a cycle each.
+8. [`HANDOVER.md`](HANDOVER.md) — the cold-start sheet: state, what is done, what is left (`S3`/`S4` =
+   `D2`), and the first five commands.
 
 ## 1. The finding, in one table
 

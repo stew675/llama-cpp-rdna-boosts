@@ -1,5 +1,8 @@
 # prototype/ — the `S1` split, as built, measured, and now FOLDED
 
+> `S2`'s measured artifacts are the sibling [`../prototype-common/`](../prototype-common/) (the three
+> transformed files); the artifact ledger is [`../PATCHES.md`](../PATCHES.md).
+
 **Status: FOLDED as r508.**  `patches/` carries this split (blocks `0000`/`0001`/`0004`/`0012`/`0016` were
 re-cut; default tree `cc17c612`, tip `23bf92d99`) and `optional/mixed-kv/` was re-cut against it.  The two
 patches here are kept because they are the **measured artifact** -- the tree the numbers in
