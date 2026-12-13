@@ -1,0 +1,100 @@
+From 5d66761f4ad17b4cf82e5998bcfa585b712345a3 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 13 Dec 2026 06:28:09 +0800
+Subject: [PATCH 2/2] rdna4: use non-temporal streaming stores and float4 loads
+ in hc_combine_norm_f32
+
+- Stream out_res and out_xn writes via GGML_CUDA_NT_STORE in hc_combine_norm_f32 (bit-identical),
+  avoiding ~15.6 GB of RFO L2/L3 cache pollution per 2048-token prefill on Qwen3.8-Flash-Next.
+- Use true 128-bit float4 vector loads in the aligned vec4 path.
+---
+ ggml/src/ggml-cuda/hyperconn.cu | 50 ++++++++++++++++++++++++---------
+ 1 file changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
+index 583178772..4c362c9b1 100644
+--- a/ggml/src/ggml-cuda/hyperconn.cu
++++ b/ggml/src/ggml-cuda/hyperconn.cu
+@@ -247,14 +247,29 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+                 continue;
+             }
+             const int col = 4 * i;
++            if (!blk16 && !res16 && !dst16) {
++                const float4 bv = reinterpret_cast<const float4 *>(block_out)[i];
++                const float4 rv = reinterpret_cast<const float4 *>(res)[i];
++                const float x0 = hc_add_rn(rv.x, hc_mul_rn(bv.x, w));
++                const float x1 = hc_add_rn(rv.y, hc_mul_rn(bv.y, w));
++                const float x2 = hc_add_rn(rv.z, hc_mul_rn(bv.z, w));
++                const float x3 = hc_add_rn(rv.w, hc_mul_rn(bv.w, w));
++                GGML_CUDA_NT_STORE(x0, dst + col + 0);
++                GGML_CUDA_NT_STORE(x1, dst + col + 1);
++                GGML_CUDA_NT_STORE(x2, dst + col + 2);
++                GGML_CUDA_NT_STORE(x3, dst + col + 3);
++                xs[k][0] = x0; xs[k][1] = x1; xs[k][2] = x2; xs[k][3] = x3;
++                tmp += x0*x0 + x1*x1 + x2*x2 + x3*x3;
++            } else {
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col + j]) : block_out[col + j], w);
+-                const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col + j]) : res[col + j], m);
+-                if (dst16) { dst16[col + j] = hc_f2bf32(xi); } else { dst[col + j] = xi; }
+-                xs[k][j] = xi;
++                for (int j = 0; j < 4; ++j) {
++                    const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col + j]) : block_out[col + j], w);
++                    const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col + j]) : res[col + j], m);
++                    if (dst16) { dst16[col + j] = hc_f2bf32(xi); } else { GGML_CUDA_NT_STORE(xi, dst + col + j); }
++                    xs[k][j] = xi;
++                }
++                tmp += xs[k][0]*xs[k][0] + xs[k][1]*xs[k][1] + xs[k][2]*xs[k][2] + xs[k][3]*xs[k][3];
+             }
+-            tmp += xs[k][0]*xs[k][0] + xs[k][1]*xs[k][1] + xs[k][2]*xs[k][2] + xs[k][3]*xs[k][3];
+         }
+     } else {
+ #pragma unroll
+@@ -264,7 +279,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+             if (col < n_embd) {
+                 const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col]) : block_out[col], w);
+                 const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col]) : res[col], m);
+-                if (dst16) { dst16[col] = hc_f2bf32(xi); } else { dst[col] = xi; }
++                if (dst16) { dst16[col] = hc_f2bf32(xi); } else { GGML_CUDA_NT_STORE(xi, dst + col); }
+                 xs[k][0] = xi;
+                 tmp += xi * xi;
+             }
+@@ -286,11 +301,20 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+                 continue;
+             }
+             const int col = 4 * i;
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][j]), g[col + j]);
+-                if (store_xn_f32) xn[col + j] = v;
+-                if (xh) xh[col + j] = hc_f2bf32(v);
++            const float4 gv = reinterpret_cast<const float4 *>(g)[i];
++            const float v0 = hc_mul_rn(hc_mul_rn(scale, xs[k][0]), gv.x);
++            const float v1 = hc_mul_rn(hc_mul_rn(scale, xs[k][1]), gv.y);
++            const float v2 = hc_mul_rn(hc_mul_rn(scale, xs[k][2]), gv.z);
++            const float v3 = hc_mul_rn(hc_mul_rn(scale, xs[k][3]), gv.w);
++            if (store_xn_f32) {
++                GGML_CUDA_NT_STORE(v0, xn + col + 0);
++                GGML_CUDA_NT_STORE(v1, xn + col + 1);
++                GGML_CUDA_NT_STORE(v2, xn + col + 2);
++                GGML_CUDA_NT_STORE(v3, xn + col + 3);
++            }
++            if (xh) {
++                xh[col + 0] = hc_f2bf32(v0); xh[col + 1] = hc_f2bf32(v1);
++                xh[col + 2] = hc_f2bf32(v2); xh[col + 3] = hc_f2bf32(v3);
+             }
+         }
+     } else {
+@@ -299,7 +323,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+             const int col = tid + k * HC_CN_BLOCK;
+             if (col < n_embd) {
+                 const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][0]), g[col]);
+-                if (store_xn_f32) xn[col] = v;
++                if (store_xn_f32) GGML_CUDA_NT_STORE(v, xn + col);
+                 if (xh) xh[col] = hc_f2bf32(v);
+             }
+         }
+-- 
+2.55.0.windows.5
+
