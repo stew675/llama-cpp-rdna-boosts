@@ -131,6 +131,9 @@ Full evidence, the log lines, the graph counts, the honoured `GGML_MOE_HOST_OFFL
 
 ## 5. Reading order and how to resume
 
+**Resuming?  Read [`HANDOVER.md`](HANDOVER.md) first**: state, the decided surface, the ordered implementation steps with
+file/line anchors, and the traps.
+
 0. [`COEXISTENCE.md`](COEXISTENCE.md): what actually works -- the measured matrix of the two engines (who serves,
    what it costs, which delivery features break), which is the evidence P0 needs.
 1. [`DIAGNOSIS.md`](DIAGNOSIS.md): the report, the mechanism, the reproduction, the named mask (§4), the constraints
