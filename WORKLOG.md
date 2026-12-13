@@ -51,12 +51,24 @@ been pruned by `git fetch --prune origin` before the audit: they were no longer 
 * `wip/host-memory-unification` (13 unique) and `wip/prefill-transport-pingpong` (16 unique) -- archived campaign
   records exist for both, and each still carries prototype commits.
 
-**Local-only branches kept for a decision** (no remote, unmerged, so the local ref is the only copy; none is
-referenced by a current record): `wip-hc-docs-pre-rebase` (27 unique, 2026-11-27, docs from before the r383
-layer re-base), `wip/moe-gather-persistent` (6, 2026-10-02), `wip-kv-cache-q8-write` (2) and
+**Local-only branches kept, then pushed -- no ref in this clone is now single-copy** (they were unmerged with no
+remote; none is referenced by a current record): `wip-hc-docs-pre-rebase` (27 unique, 2026-11-27, docs from before
+the r383 layer re-base), `wip/moe-gather-persistent` (6, 2026-10-02), `wip-kv-cache-q8-write` (2) and
 `wip-mrope-rope-fusion` (2) (2026-10-17), and `wip-gdn-conv-snapshot-fold`, `wip-gdn-l2-norm-pair`,
-`wip-spec-batch-budget` (1 each, 2026-10-16/17).  They are old scratch refs with no record pointing at them; they
-were left in place rather than deleted on an inference, and deleting them is the maintainer's call.
+`wip-spec-batch-budget` (1 each, 2026-10-16/17).  **Amendment, after this entry's commit:** the maintainer's
+instruction was to back them up rather than delete them, so all seven were pushed to `origin` under their own
+names on the same day and every one of the eight remaining local branches now reads `IN SYNC` against its
+`origin` counterpart (`wip/host-memory-unification` was already there and unchanged).  They are old scratch refs
+with no record pointing at them: backed up, still not deleted, and deleting them remains the maintainer's call.
+
+**Two closed-campaign refs re-examined after the prune, and what they turned out to hold.**  `wip/prefill-transport-pingpong`
+(16 unique) is the flash-next-prefill campaign, **PROMOTED at r369 and archived**: `archive/work/flash-next-prefill/`
+carries the whole record including the branch's final export (`experiments/0013-stage-slot-depth.patch`,
+`0013-revert-wide-aux.patch`), so the ref is a superseded snapshot and holds nothing outstanding.  `mixed-split-boundary`
+(5 unique) is **PROMOTED at r467, register EMPTY, record CLOSED**: its unique commits are campaign record only, and
+main's `archive/work/mixed-split-boundary/README.md` (966 lines) is a superset of the branch's `wip/` form (479
+lines) -- the branch's one branch-only material is the pre-promotion defect register (rows A-H), i.e. the form the
+seven shipping changes were cut from, not work still owed.  Neither was deleted here; both are candidates.
 
 ## 261212.026 (after r504) -- the FA rebuild tax is the *policy* layer, not the KV pair matrix: `wip/fa-tu-decoupling/` opens with the measurement and the split design
 
