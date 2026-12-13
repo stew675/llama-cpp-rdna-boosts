@@ -61,6 +61,10 @@
 #   MODEL_Q6K       Q6_K model for cost-record arm
 #                   (default: /llm/models/Qwen3.8/27B/Q6_K/Qwen3.8-27B-Q6_K.gguf)
 #   MODEL_Q80       Q8_0 model for cost-record arm (default: $MODEL)
+#   MODEL_Q5K       Q5_K model for cost-record arm
+#   MODEL_IQ4NL     IQ4_NL model for cost-record arm
+#   MODEL_IQ4XS     IQ4_XS model for cost-record arm
+#   (all three are skipped when the file is absent, and the run then SAYS so)
 #   GPU             primary HIP_VISIBLE_DEVICES (default: 0)
 #   ARMS            multi-GPU arms `<devs>:tensor`, space-separated (default: derived from GPU count)
 #   FORCE_ARCH      override arch detection (`rdna4` or `other`, default: auto-detect)
@@ -70,6 +74,8 @@
 #   KLD_CTX         context size for KLD/cost arms (default: 512)
 #   KLD_CHUNKS      chunks for KLD/cost arms (default: 10)
 #   COST_CEIL_KLD   catastrophic ceiling on recorded E4M3 KLD (default: 0.05)
+#   the cost arm covers every weight type the arm serves (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS, IQ4_NL) and skips a
+#   type whose model file is absent
 #
 # ENVIRONMENT (recorded numbers are only comparable within it):
 #   every arm pins ROCBLAS_USE_HIPBLASLT=0 and HIP_VISIBLE_DEVICES itself, because a fresh-process
@@ -100,6 +106,9 @@ MODEL="${MODEL:-/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf}"
 MODEL_Q4K="${MODEL_Q4K:-/llm/models/Qwen3.8/27B/Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf}"
 MODEL_Q6K="${MODEL_Q6K:-/llm/models/Qwen3.8/27B/Q6_K/Qwen3.8-27B-Q6_K.gguf}"
 MODEL_Q80="${MODEL_Q80:-$MODEL}"
+MODEL_Q5K="${MODEL_Q5K:-/llm/models/Qwen3.8/27B/Q5_K/Qwen3.8-27B-UD-Q5_K_M.gguf}"
+MODEL_IQ4NL="${MODEL_IQ4NL:-/llm/models/Qwen3.8/27B/IQ4_NL/Qwen3.8-27B-IQ4_NL.gguf}"
+MODEL_IQ4XS="${MODEL_IQ4XS:-/llm/models/phi-4/IQ4_XS/phi-4-IQ4_XS.gguf}"
 
 GPU="${GPU:-0}"
 FORCE_ARCH="${FORCE_ARCH:-}"
@@ -391,7 +400,8 @@ if [ "$RUN_KLD" -eq 1 ] && [ "$ARCH_CLASS" = "rdna4" ]; then
     else
         # 4a. Cost-record across all 3 weight types
         tested_types=0
-        for pair in "q4k:$MODEL_Q4K" "q6k:$MODEL_Q6K" "q80:$MODEL_Q80"; do
+        for pair in "q4k:$MODEL_Q4K" "q5k:$MODEL_Q5K" "q6k:$MODEL_Q6K" "q80:$MODEL_Q80" \
+                    "iq4xs:$MODEL_IQ4XS" "iq4nl:$MODEL_IQ4NL"; do
             wtag="${pair%%:*}"
             wmdl="${pair#*:}"
             if [ ! -f "$wmdl" ]; then
@@ -421,10 +431,15 @@ if [ "$RUN_KLD" -eq 1 ] && [ "$ARCH_CLASS" = "rdna4" ]; then
                 continue
             fi
             g_k="$(census_field "$KEEPOUT/cost-$wtag-fp8.log" gemms)"
+            g_ty="$(census_sub "$KEEPOUT/cost-$wtag-fp8.log" "$wtag")"
             read -r mean_kld same_topp <<< "$(parse_kld_summary "$KEEPOUT/cost-$wtag-fp8.log")"
             note "[$wtag] COST RECORD: mean_KLD=$mean_kld  same_top_p=${same_topp}%  $(census_lines "$KEEPOUT/cost-$wtag-fp8.log")"
             if [ "$g_k" -le 0 ]; then
                 fail "cost arm [$wtag]: gemms=0 on RDNA4 (vacuous)"
+            elif [ "$g_ty" -le 0 ]; then
+                # the file was found but this TYPE never reached the kernel: a mixed quant whose layers are
+                # other types, so the row would grade something else.  Say it rather than record it as this type.
+                note "cost arm [$wtag]: no $wtag launches in the census (the file is a mixed quant) -- row recorded as informational only"
             elif [ "$mean_kld" = "NA" ]; then
                 fail "cost arm [$wtag]: could not parse Mean KLD from log"
             elif ! python3 -c "import sys; sys.exit(0 if float('$mean_kld') <= float('$COST_CEIL_KLD') else 1)"; then

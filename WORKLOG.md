@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.020 (r503) -- PR #492 folded in: the FP8 dense arm reaches `Q5_K`, `IQ4_XS` and `IQ4_NL`, and its mixed-quant cost rises with the coverage
+
+**Delivery change on top of 261212.019, same release (`r503`, not yet tagged).**  Contributor PR
+[#492](https://github.com/stew675/llama-cpp-rdna-boosts/pull/492) (`@zhq445078388`, the follow-up they filed on
+top of their own #488) extends the opt-in RDNA4 FP8 E4M3 dense arm to the three remaining block layouts, so it
+now serves `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS` and `IQ4_NL`.  **Tree `73c425e5f`, tip `3a6a0081f`**; the
+change is `mmb.cu` only, so it lands entirely in block `0006` this time (no glue hunks in later blocks).
+
+**What it costs.**  ctx 512 / 10 chunks, 1 device, against each model's switch-off base: `Q5_K` **0.009683 /
+93.80 %**, `IQ4_NL` **0.009282 / 92.59 %**, `IQ4_XS` **0.006584 / 94.55 %** -- every one above the limit, so the
+default stays off.  The fused lane still reproduces the unfused FP8 chain bit-for-bit on both new types that
+reach it (`Q5_K` -0.000000 / 100.000 %, `IQ4_NL` 0.000000 / 100.000 %), which is what says the new scale builder
+and tile loaders agree.
+
+**Coverage cuts both ways, and that is the finding of record.**  This box's dynamic `UD-Q4_K_M` used to decline
+its `Q5_K`/`IQ4_XS` layers and read 0.006269 / 94.08 %; it now serves them (`dense=948(q4k=279,q5k=339,q6k=72,
+q80=24,iq4xs=219,iq4nl=15)`, `type=0`) and reads **0.010258 / 93.41 %**.  So on a mixed quant the extension buys
+more speed and charges more for it in the same change; on a pure file it is coverage that was simply missing.
+The `type=` fallback bucket in the census is now nearly empty on k-quant files, which is the point of the change.
+
+**A closure edge the fold introduced, found and fixed.**  Folding #488 had left two glue hunks (the
+`buffer_free` and `host_buffer_free` invalidation calls) in blocks `0000`/`0001`, one rung earlier than the
+symbol they call: `check-block-closure.py` read **13** violations against the r502 baseline of **11**.  The
+hunks are now in `0006`, where `mmb.cuh` declares the symbol, the count is back to **11**, and the tip tree did
+not move (`73c425e5f` before and after).  Worth recording because the ratchet (32) would have hidden it: the
+policy is that a re-cut may not GROW the count, and this one had.
+
+**Gates on `73c425e5f`.**  `gate-mmb-fp8.sh` **PASS** with six cost rows and both `-sm tensor` arms (2 devices
+2382 launches, 3 devices 3573, one census per rank); `gate-prefill-logits.sh` **PASS** at mean KLD `0.000000` /
+same top p `100.000 %` for the switch-off path; **gfx1151 and gfx1100 inertness PASS** again on builds of this
+tree (`gemms=0`, text `b2db551df1f9` and `fa04ca1a9853`); `validate-set.sh` green (strict apply to `73c425e5f`,
+optional artifacts re-derived: `0100` alone `2ee652112`, `0101` alone `6038524c9`, cumulative `1b14e9bd8`);
+credit 0 debt; rung reconciliation 0 unexplained.  Owed for a release: `offline-tests` and gate 47 on this tree
+(both were green on `058c798c6`), plus the throughput arms if the maintainer wants them re-measured.
+
 ## 261212.019 (r503) -- PR #488 folded in: the RDNA4 FP8 E4M3 dense arm is IN the delivery, opt-in and default-OFF, with a cost-record gate (blocks `0006` + `0007` + `0011` + `0012` + `0016`)
 
 **Delivery change, no tag/push yet.**  Contributor PR [#488](https://github.com/stew675/llama-cpp-rdna-boosts/pull/488)

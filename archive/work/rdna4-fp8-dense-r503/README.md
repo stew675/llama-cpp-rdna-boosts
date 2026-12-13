@@ -12,7 +12,8 @@ bytes, `WORKLOG.md` 261212.009).
 ## What it is
 
 A native RDNA4 (`gfx1200`/`gfx1201`) 16×16×16 **FP8 E4M3** WMMA dense GEMM, and a fused dense
-`gate+up+SwiGLU` tile, for `Q4_K` / `Q6_K` / `Q8_0` weights.  Per-row static weight scales (`448 / amax`,
+`gate+up+SwiGLU` tile, for `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` / `IQ4_NL` weights (the last three added
+by the follow-up PR #492, same contributor).  Per-row static weight scales (`448 / amax`,
 `inv_sw`) plus single-pass per-token dynamic activation scales (`sx`, `inv_sx`).  Admission:
 `K >= 256 && K % 256 == 0 && M >= 128 && T >= GGML_CUDA_MMB_FP8_MIN_T (128)`, dense (`ne[2] == ne[3] == 1`),
 contiguous, a real (non-compute) weight buffer, and an RDNA4 device resolved from the **calling context**.
@@ -26,7 +27,8 @@ contiguous, a real (non-compute) weight buffer, and an RDNA4 device resolved fro
 
 | model | weight type | mean KLD | same top p | delivery limit |
 |---|---|---:|---:|---|
-| `Qwen3.8-27B` (this box, `UD-Q4_K_M`) | mixed (Q4_K/Q6_K/Q8_0/Q5_K/IQ4_NL/IQ4_XS) | **0.006269** | **94.08 %** | 0.005 / 98.0 % — **fails** |
+| `Qwen3.8-27B` (this box, `UD-Q4_K_M`, after PR #492) | mixed (Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/IQ4_NL) | **0.010258** | **93.41 %** | 0.005 / 98.0 % — **fails** |
+| `Qwen3.8-27B` (`UD-Q4_K_M`, before #492, `Q5_K`/`IQ4_XS` declined) | mixed | 0.006269 | 94.08 % | fails |
 | `Qwen3.8-27B` (review, r496) | `Q8_0` | 0.007256 | 94.47 % | fails |
 | `Qwen3.8-27B` (review, r496) | `Q4_K_M` | 0.005306 | 95.77 % | fails |
 | `Qwen3.5-4B` | `Q8_0` | **0.018511** | **92.04 %** | fails, by more (small model) |
@@ -61,6 +63,9 @@ evidence that decode was left alone.
 | 2-device `-sm tensor` | one census line per rank, per-device scale tables, kernel journal clean |
 | sub-128-token prompt | inert, byte-identical text, no census line |
 | 4B `Q8_0` cost | 0.018511 / 92.04 % (the table above) |
+| `Q5_K` / `IQ4_NL` / `IQ4_XS` cost (PR #492) | 0.009683 / 93.80 %, 0.009282 / 92.59 %, 0.006584 / 94.55 % |
+| the same `UD-Q4_K_M` row, once its `Q5_K`/`IQ4_XS` layers are served | **0.010258 / 93.41 %** (was 0.006269 / 94.08 %) |
+| fused lane vs unfused chain, new types | `Q5_K` -0.000000 / 100.000 %, `IQ4_NL` 0.000000 / 100.000 % |
 | default path vs the r502 base | **mean KLD 0.000000 / same-top-p 100.000 %** (prefill-logit gate, switch off) |
 | gfx1151 / gfx1100 | inert, `gemms=0`, identical text on each (`b2db551df1f9` / `fa04ca1a9853`) |
 

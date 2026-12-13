@@ -147,8 +147,23 @@ graph-optimize call sites are `0016`.  `scripts/check-block-closure.py` stays cl
 is the only traffic).  Each copy now names the delivery helper it mirrors (`mmb_dq_row_q4k()`,
 `mmb_dq_row_q6k()`, ggml's `dequantize_row_q8_0` layout) so a layout change cannot drift silently.
 
+**Coverage extended to `Q5_K`, `IQ4_XS` and `IQ4_NL` (contributor PR #492).**  The arm now serves every block
+layout a k-quant dense prefill meets: the K granularity became per-type (64 for `Q8_0`/`IQ4_NL`, 256 for the
+superblock types), the scale builder gained the `Q5_K` `gsm` packing, the `IQ4_XS` per-sub-block 6-bit scale and
+the `IQ4_NL` codebook, and the tile loaders decode IQ4 through a `v_perm_b32` LUT of `kvalues_iq4nl` packed into
+four constants (verified byte for byte against the table, which carries `value + 128` because the kernel folds
+the bias into the FMA as `-128*d`).  Measured cost at ctx 512 / 10 chunks, 1 device, against the switch-off
+base: **`Q5_K` 0.009683 / 93.80 %**, **`IQ4_NL` 0.009282 / 92.59 %**, **`IQ4_XS` 0.006584 / 94.55 %**, all above
+the limit.  **Coverage cuts both ways**: the same dynamic `UD-Q4_K_M` file whose cost read 0.006269 when its
+`Q5_K`/`IQ4_XS` layers were declined now serves them (`q5k=339, iq4xs=219` of 948 dense launches) and reads
+**0.010258 / 93.41 %** — the arm buys more speed on a mixed quant and pays more for it, in the same change.  The fused lane still reproduces the unfused FP8 chain exactly on both types that reach it
+(`Q5_K` -0.000000 / 100.000 %, `IQ4_NL` 0.000000 / 100.000 %), and the census breaks its counts out per type.
+This makes the `type=` fallback bucket much smaller in practice: a dynamic quant's quantized layers now mostly
+route.
+
 **Gate.**  `scripts/gate-mmb-fp8.sh` — default arm bit-identical and silent, kill-switch order, the recorded
-cost per weight type, fused-vs-unfused chain equivalence (measured `mean KLD -0.000000` / `same top-p
+cost per weight type (all six: `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, each skipped-with-a-note when
+its model file is absent), fused-vs-unfused chain equivalence (measured `mean KLD -0.000000` / `same top-p
 100.000 %`), sub-128-token inertness, `-sm tensor` at 2 and 3 devices (one census per rank), the decode band
 declined (`short_t > 0`), and the non-RDNA4 direction (owed on an RDNA4 box, printed as OWED, run on
 gfx1100/gfx1151).  It pins `ROCBLAS_USE_HIPBLASLT=0` on every arm (`GREEDY-PURITY.md` §44).

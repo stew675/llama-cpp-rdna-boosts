@@ -531,15 +531,18 @@ cut had backwards.
 `MMB_FP8_CENSUS` line per device at context teardown, silent when `MMB_FP8=0` or `MMB_LOG=0`:
 
 ```
-MMB_FP8_CENSUS dev=0 mmb=1 glu=1 min_t=128 gemms=591 dense=405(q4k=0,q6k=0,q80=405) glu_pairs=93(q4k=0,...)
-  wscale=197 act_cvt=378 act_hit=120 fallback=144(mmb_off=0,non_rdna4=0,type=0,shape=144(m_lt_128=144,
-  k_not_mult=0,noncontig=0,rows=0),short_t=710)
+MMB_FP8_CENSUS dev=0 mmb=1 glu=1 min_t=128 gemms=397 dense=303(q4k=0,q5k=2,q6k=77,q80=62,iq4xs=0,
+  iq4nl=162) glu_pairs=47(q4k=0,q5k=0,q6k=0,q80=0,iq4xs=0,iq4nl=47) wscale=397 act_cvt=254 act_hit=96
+  fallback=0(mmb_off=0,non_rdna4=0,type=0,shape=0(m_lt_128=0,k_not_mult=0,noncontig=0,rows=0),short_t=1556)
 ```
 
 `gemms` counts launches (`dense + 2*glu_pairs`), `wscale` the per-row scale tables built, `act_cvt`/`act_hit`
 the per-graph activation quantizations and cache hits, and `fallback` **why** a GEMM was declined: `mmb_off`,
 `non_rdna4`, `type=<names>` (the declined weight types, by name) and `shape=` with its own reason split —
-`m_lt_128`, `k_not_mult`, `noncontig`, `rows`.  `short_t` is the decode/verify band (`T < min_t`) and it is the
+`m_lt_128`, `k_not_mult`, `noncontig`, `rows`.  The dense/GLU counts break out per weight type
+(`q4k`, `q5k`, `q6k`, `q80`, `iq4xs`, `iq4nl`), which is what tells a mixed quant's rows apart: a dynamic
+`UD-Q5_K_M` file serves `q5k` only for part of its layers and declines the rest by type, and `k_not_mult` is
+per-layout (`K % 256` for the superblock types, `K % 64` for `Q8_0`/`IQ4_NL`).  `short_t` is the decode/verify band (`T < min_t`) and it is the
 only non-vacuity evidence that decode was left alone.  Read it before comparing two runs: on a GDN model
 `shape=` is always the per-head `ssm_alpha`/`ssm_beta` GEMMs at `M=32`, and on a dynamic quant `type=` is the
 `Q5_K`/`IQ4_NL`/`IQ4_XS` layers — both are legitimate declines, and neither is visible from a text hash.
