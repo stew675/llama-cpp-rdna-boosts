@@ -78,8 +78,14 @@ their trees, credit 0 debt, rung reconciliation 0 unexplained / 3 new, closure c
 when the switch is off, including the `ggml_cuda_mul_mat` dispatch it touches.  `scripts/check-offline-tests.sh`:
 **OFFLINE_TESTS=PASS**, the default set materialised at `8e821c729` with strict `git am`, one CPU-only test build,
 `ctest` green (4 environment-exempt: two need `torch`, one `jinja2`, one `git-lfs`; the delivery's five are in
-the pass).  **All three gates now carry PASS evidence on `058c798c6`** (`scripts/gate-evidence.sh check`
-answers `ok` for `mmb-fp8`, `prefill-logits` and `offline-tests`).
+the pass).  **Plus gate 47**, which the amendment owes because it touches `ggml/src/ggml-cuda/ggml-cuda.cu` — a file
+optional `0100` patches: `scripts/gate-optional-build.sh` **OPTIONAL_BUILD=PASS** on the cumulative tree
+`739ff009c` (`all` target, 16/16 shared libs resolve).  Both artifacts also still apply strictly to the new
+default tree, so `validate-set` check 8 and gate 47 agree.  Their own behaviour gates (`gate-mixed-kv.sh`,
+`gate-two-lane-prefill.sh`) are *not* re-run here: neither artifact's content changed, so what r502 measured is
+still what ships; only the base tree they are cut against moved.  **All four gates now carry PASS evidence on
+`058c798c6`** (`scripts/gate-evidence.sh check` answers `ok` for `mmb-fp8`, `prefill-logits`, `offline-tests` and
+`optional-build`).
 
 **Not done, and not mine to do: the release itself.**  No tag, no push, no `fork-refresh.sh`, no container build —
 those are the maintainer's sign-off, and the throughput arms (`llama-bench pp2048`, the `-b 2048 -ub 2048` A/B
