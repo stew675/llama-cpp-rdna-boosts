@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.019 (no release, `wip/` seed) -- the FA rebuild tax is the *policy* layer, not the KV pair matrix: `wip/fa-tu-decoupling/` opens with the measurement and the split design
+
+**The maintainer's question, 2026-12-12:** the paired FA instance TUs are a standing development-speed problem, and
+the ask was to find the files they all depend on that force a rebuild after almost every small change, on the view
+that those files should be stable.  **They are not stable, and they are not kernel files:** they are the delivery's
+*runtime policy* headers, and they are inside the kernel instantiations' include cone.
+
+**Measured** on the r502 default tree (`build-rocm`, `gfx1150`, `Unix Makefiles`) by touching a header and counting
+the objects the build system says it would rebuild (`wip/fa-tu-decoupling/tools/rebuild-matrix.sh`, mtime restored
+under a `trap`):
+
+| header touched | objects | of which FA instance TUs | delivery-owned |
+|---|---:|---:|---|
+| `common.cuh` | **315** (whole backend) | 171 | 1937 added lines / 107 hunks |
+| `vecdotq.cuh` | 207 | 171 | 637 / 32 |
+| `fattn-common.cuh` | 178 | **171** | 1831 / 119 |
+| `fattn-rdna.cuh` | 178 | **171** | 700 / 17 (the file is delivery-created) |
+| `fattn.cuh` | 178 | **171** | 19 / 2 (**of 26 lines**) |
+| `fattn-mma-f16.cuh` | 158 | 157 | 1505 / 128 |
+| `fattn-tile.cuh` | 9 | 8 | 999 / 99 |
+| `fattn.cu` (dispatcher) | **1** | 0 | — |
+
+A 26-line policy header costs the same rebuild as a 3400-line kernel header, because the set is decided by the
+include graph and not by the size of the edit.  Per-TU costs (single-threaded, ccache bypassed,
+`tools/tu-cost.sh`): tile pair TU **120.6 s / 773 MB RSS / 17.8 MB object**; MMA `q8_0` slice 64.7 s; `f16` slice
+14.0 s; band fetch-ahead slice 5.3 s.  A policy edit invalidating the 171 instance TUs is therefore ~5-6 thousand
+CPU-seconds, i.e. roughly 6-8 min of wall at `-j16` *(derived from those two tables; a single measured rebuild is
+`S0`'s job)*.
+
+**Why.** `DECL_FATTN_*_CASE` instantiates `…_case()`, which is not the kernel but the **launcher** that computes the
+config and calls `launch_fattn` (32 references in `fattn-tile.cuh`).  So every per-pair TU compiles a launcher copy
+for its shape, which is what drags `fattn-common.cuh` — and through its line 286 include, the delivery's whole policy
+layer — into all 171.  The contrast with the base is stark and it is **not** a structure upstream got right:
+`TYPES_KV_TILE_MMA = ["GGML_TYPE_F16"]` at `8e821c729`, i.e. upstream compiles tile and MMA for **one** pair and maps
+every other cache type to F16 at run time.  The pair × shape instance set is the delivery's native-read feature, and
+that trade is not in question here — only the coupling that makes a policy edit pay for it.
+
+**The campaign.** `wip/fa-tu-decoupling/` (branch `campaign/fa-tu-decoupling`) designs a three-layer split — kernel
+*shapes* (cold, constexpr), runtime *policy* (hot, never reachable from an instance TU), *launcher* (hot, one TU per
+family) — as a ladder: `S0` instruments + baseline; **`S1` policy-header split (the 80/20: 178 → ~4 objects, no
+upstream refactor)**; `S2` narrow `common.cuh`'s delivery free functions; `S3`/`S4` the kernel/launcher TU split
+(tile then MMA) which enters `launch_fattn` and is therefore gated on the maintainer's decision; `S5` upstream PR and
+a one-commit deletion of our copy.  The re-base constraint is the design driver: new files over edits, every edit in
+an upstream file recorded as an additive row in `SEAMS.tsv` with the base it was cut against, upstream's path kept
+compiled and reachable as the control (with a dispatch census so "the new path never ran" fails loudly), and the
+existing factory pattern (`…_band_fetch_ahead_kernel<…>()`) generalised rather than a mechanism invented.  The
+alternatives this repo already measured are recorded in `DESIGN.md` §F7 so they are not re-derived: merging TUs
+(509 s dispatch TU), `__noinline__` loaders (−43 % build, −1.5…2.5 % prefill), runtime KV-type dispatch (236 → 304 s).
+
+**Not done, deliberately:** no new KV pair and no `0101` promotion (the pair-cost arithmetic is restated in
+`DESIGN.md` §F6 so that decision stands on its own); no block, no renumbering, no `TODO.md` item; no source change on
+any `~/llama.cpp` branch.  **No gate is owed** — this branch is docs plus two tools.  Owed next: the `S0` baseline
+re-run on `gfx1201`, one *measured* end-to-end rebuild after touching `fattn-rdna.cuh`, and the `D1`/`D2` answers.
+
 ## 261212.018 (r502) -- `TODO` #390 retired: the pair's host-expert livelock was the staging pipeline, and what is left is SHARED EXPERT-CACHE STATE -- refused by construction, and now gated
 
 **Release r502** (`v19-8e821c729-r502`): the **default tree `eb4c8f3b2` and tip `71be0fa5c` do not move** -- this

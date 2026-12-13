@@ -1,3 +1,15 @@
+> **OPEN (wip1, 2026-12-12): `fa-tu-decoupling/` -- put the FA *policy* layer out of the kernel instantiations'
+> include cone.**  The FA instance TUs were named as a standing development-speed problem; the measured cause is not the
+> pair matrix but the coupling: each instance TU instantiates the *launcher* (`…_case()`, 32 `launch_fattn` references in
+> `fattn-tile.cuh`), so it includes `fattn-common.cuh` and, through it, the delivery's whole runtime policy layer.  Touching
+> `fattn.cuh` (**26 lines, 19 of them ours**) or `fattn-rdna.cuh` (**100 % delivery-created**) rebuilds **178 objects, 171 of
+> them FA instance TUs**; touching `common.cuh` rebuilds the whole backend (**315**); touching the dispatcher `fattn.cu`
+> rebuilds **one**.  The campaign designs a three-layer split (kernel shapes / runtime policy / launcher) in a shape a
+> re-base can carry: new files over edits, additive seams recorded in `SEAMS.tsv`, upstream's path kept live as the control,
+> and a one-commit deletion when upstream lands it.  `S1` (policy-header split, needs no upstream refactor) is the 80/20;
+> `S3`/`S4` (kernel/launcher TU split) enter `launch_fattn`, so they are gated on the maintainer's `D2`.  **Nothing here is in
+> `patches/`, no block is proposed, no `TODO.md` item is taken.**  Doc: [`fa-tu-decoupling/README.md`](fa-tu-decoupling/README.md).
+
 > **PROMOTED (r489, 2026-12-11): contributor PR #480 (`@overdoingism`) became an amendment to block `0005`** -- the GDN
 > prefill conv + q / k l2 norm pair as ONE wave per 128-channel group with no block barrier (`gdn_conv_norm_wave_kernel`),
 > bit-identical by construction and proved so (**mean KLD 0.000000 / 100.000 % top-p** against an r488 base, one greedy hash
