@@ -16,6 +16,20 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.013 (r507) -- issue #494 answered and relabelled, and the campaign record archived (`archive/work/moe-cache-translation/`)
+
+The reply was posted from the campaign's draft (`gh issue comment 494`, comment 7676621469): the two caches and why the
+report aborted, what `--moe-cache-mib` / `--moe-cache-cpu-share` mean now, the corrected configuration for the reporter's
+box, and that it lands in r507.  No em dashes or en dashes in the posted body (checked before posting).  One correction
+was made to the draft first: it said a total below 6144 MiB is refused on three cards, which is only true for an EQUAL
+split -- the shipped refusal prints each device's share and the minimum for the actual split, so the sentence now says
+that.  Labels: `not-a-bug` removed, `fixed` added (`documentation`/`discussion` kept).  The issue is left OPEN for the
+reporter to confirm; closing it is not an agent's call.
+
+The campaign record moved `wip/moe-cache-translation/` -> `archive/work/moe-cache-translation/` (promoted, not stubbed),
+its `wip/CAMPAIGNS.md` row was removed, and the paths the live record cites (`INVARIANTS.md` r506-wip/r507, the previous
+day's entries) were corrected to the archive location.  `wip/` no longer claims any in-flight work on this.
+
 ## 261213.012 (r507) -- the release: tag `v19-8e821c729-r507`, the gate ladder on tree `72e806ff`, the fork re-cut (tip `8ab18c02b`), and the campaign closed with issue #494 answered
 
 **Nothing outstanding: this is the cut that lands 261213.011.**  Blocks `0000` + `0012` + `0014` + `0017` were amended in
@@ -188,7 +202,7 @@ The maintainer has decided the surface, which is what P0 was blocking on since 2
 6. **The 14x attribution is dropped with the state it described.**  It was owed only for the both-engines-on run, which
    dormancy removes from the command line.  Recording that explicitly so a later session does not re-open it.
 7. **Issue #494 is answered after the campaign completes**, with the policy and the compatibility direction and no em
-   dashes.  The draft is `wip/moe-cache-translation/ISSUE-494-REPLY.md`; it is **not posted yet**.
+   dashes.  The draft is `archive/work/moe-cache-translation/ISSUE-494-REPLY.md`; it is **not posted yet**.
 
 The implementation is one change across three blocks, written out as `PLAN.md` P0's step list: `0017` (`arg.cpp`: stop
 setting `moe_cache_size`, record the total, both WARNs, regenerate `tools/*/README.md`), `0012` (the arena's sizing path:

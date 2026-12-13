@@ -10,7 +10,7 @@ that the behaviour it describes is what shipped (the gate's arms are the evidenc
 
 Thanks for the report and for the level of detail in it. The reproduction was accurate and it took us straight to the
 cause. Short version: the two options you set belong to a different MoE cache than the one this patch set ships, and the
-abort came from the two systems meeting in a configuration neither of them is tested for. As of the next release the
+abort came from the two systems meeting in a configuration neither of them is tested for. As of r507 the
 upstream options are routed to the cache this patch set actually ships, so your configuration works rather than aborting.
 
 **The two caches.** This patch set predates upstream's MoE cache and ships its own, a device side expert arena selected by
@@ -52,7 +52,7 @@ free VRAM), keep `--moe-cache-mib` if you want an explicit size or set `MOE_EXPE
 **On the label.** `not-a-bug` was right about the configuration as documented, but the abort itself was ours, and it is
 fixed by the direction above rather than by documenting a workaround. Relabelled accordingly.
 
-Lands in the next release. Thanks again for the reproduction, and for the patience while the two engines were separated.
+Lands in r507. Thanks again for the reproduction, and for the patience while the two engines were separated.
 
 ---
 

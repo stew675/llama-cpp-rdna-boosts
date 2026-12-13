@@ -5585,7 +5585,7 @@ Record: `WORKLOG.md` 261213.006; `patches/README.md` 261213.006; `DIAGNOSTIC.md`
 5. **No text arm can see this class, even when the option IS honoured.**  All four running arms of
    `DIAGNOSIS.md` §3.4 -- including the one where the CPU computed 431 misses -- read `110 chars sha=461ca8cd0e88`.
    The oracles are upstream's `impl:`/`(N on the CPU)` census, the delivery's `tables=`/`takeover=` census, and (for a
-   fix) a counted negative-id census.  Gate spec: `wip/moe-cache-translation/PLAN.md` P4.
+   fix) a counted negative-id census.  Gate spec: `archive/work/moe-cache-translation/PLAN.md` P4.
 
 6. **The two engines do not share a schedule: with both requested the delivery's arena is ALLOCATED, FILLED and INERT.**
    Measured on one R9700 (Qwen3.6-35B-A3B Q4_K_M, `--cpu-moe --load-mode none`): `--moe-cache-mib 5000` + the arena on
@@ -5606,7 +5606,7 @@ Record: `WORKLOG.md` 261213.006; `patches/README.md` 261213.006; `DIAGNOSTIC.md`
    after re-running it reads clean, and the both/`-sm layer` logs scan clean, so a fix has no device state to repair --
    which is why the tolerant half of the fix can be local.
 
-Record: `wip/moe-cache-translation/` (`DIAGNOSIS.md` §3.4/§4, `COEXISTENCE.md`, `PLAN.md` P1/P1b, `OPTION-MAP.md` §2.4);
+Record: `archive/work/moe-cache-translation/` (`DIAGNOSIS.md` §3.4/§4, `COEXISTENCE.md`, `PLAN.md` P1/P1b, `OPTION-MAP.md` §2.4);
 `ENVIRONMENT.md` §1.2; `AGENTS.md` untouched (no delivery change).
 
 ## r507 (2026-12-13, GitHub issue #494) -- a parse-time `LOG_WRN` is invisible at llama-cli's default, and a TOTAL budget has exactly one honest division
