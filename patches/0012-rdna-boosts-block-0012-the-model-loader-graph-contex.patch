@@ -1,4 +1,4 @@
-From 4c0f20fbc31fbd0f11174d1b07d7a59081d89d55 Mon Sep 17 00:00:00 2001
+From 550c2ff0b69c299766823fb734b99beaaa8a3a24 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -243,7 +243,7 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  ggml/src/ggml-cuda/ggml-cuda-arena.cu         |    9 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |   42 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |    6 +
- ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  472 ++-
+ ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  486 ++-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  143 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  164 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |  970 +++++-
@@ -352,7 +352,7 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 155 files changed, 20011 insertions(+), 1655 deletions(-)
+ 155 files changed, 20025 insertions(+), 1655 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -7558,10 +7558,10 @@ index f412bca66..4d32925fb 100644
      bool    (* residency)                (int device, int64_t * covered, int64_t * host, int64_t * gather_read);
      bool    (* fattn_kv_pair_native_host)(int cc, ggml_type type_k, ggml_type type_v);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-index 3cd35e968..0cf6e0bb8 100644
+index 3cd35e968..ca00fe55a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -87,12 +87,14 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
+@@ -87,12 +87,27 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
      // effort): a failed peer descriptor must not fail the mapping.
      const int n_dev = ggml_backend_cuda_get_device_count();
      std::vector<CUmemAccessDesc> access;
@@ -7573,10 +7573,31 @@ index 3cd35e968..0cf6e0bb8 100644
          own.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
          access.push_back(own);
 +    }
++    // ... and NOT AT ALL on Windows HIP: `hipMemSetAccess` access-violates (0xC0000005) inside `amdhip64_7.dll`
++    // when it is handed a non-owner device descriptor, which is how the slab was first measured dying on that
++    // platform (INVARIANTS.md r493), and WDDM grants no GPU-to-GPU peer access anyway.  Owner access below is what
++    // the slab needs, and `ggml_cuda_slab_peer_copy_ok()` answers from the grants this leaves behind, so every
++    // cross-device copy into the range takes the host-staged path that function exists for.
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    static const bool peer_note = [](const char * fn) {
++        GGML_LOG_INFO("%s: Windows WDDM/HIP: the slab grants OWNER access only (hipMemSetAccess "
++                      "access-violates on a non-owner descriptor); cross-device copies stage through host\n", fn);
++        return true;
++    }(__func__);
++    (void) peer_note;
++#else
      for (int d = 0; d < n_dev; d++) {
          const int p = ggml_cuda_get_physical_device(d);
          if (p == phys) {
-@@ -151,10 +153,44 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
+@@ -104,6 +119,7 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
+         peer.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+         access.push_back(peer);
+     }
++#endif
+     // Grant the OWNER first, then each peer ON ITS OWN: one refused peer descriptor would otherwise poison
+     // the whole call.  That is exactly what used to happen -- a single all-descriptors call failed on the
+     // second and third ~29 GiB slab (no free VRAM left in the peers for the driver to build a 29 GiB peer
+@@ -151,10 +167,44 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
  // (which re-enters via `ggml_cuda_slab_arena_free`), so `work_alloc` computes the range, unlocks, evicts,
  // relocks.  Ordering is cache lock -> slab lock everywhere (the cache allocates arena slabs under its own
  // lock); nothing takes the slab lock and then the cache lock.
@@ -7621,7 +7642,7 @@ index 3cd35e968..0cf6e0bb8 100644
      bool                     wide_armed   = false; // a wide (prefill) pass is live and the boundary covers
                                                  //  its view: the WIDE BAND is armed, whether or not a stage
                                                  //  region was carved (r362 declines it on a pool tier; the
-@@ -164,11 +200,73 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
+@@ -164,11 +214,73 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
      // transition.  `wide_aux_off` is the base offset, `wide_aux_size` the bytes reserved (0 = none), and
      // `wide_aux_gen` changes whenever the region is released or moves, so a cached pointer can be validated
      // (the FA staging arena keeps one per stream and must not read a stale region).
@@ -7695,7 +7716,7 @@ index 3cd35e968..0cf6e0bb8 100644
      bool                     cache_unusable = false; // the slab was declined because `work + min arena`
                                                  //  does not fit: the cache must stream instead
      // Issue #136 (item F): the slab was armed/wanted for this device but could not be CREATED at all.
-@@ -183,6 +281,9 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
+@@ -183,6 +295,9 @@ static bool ggml_cuda_vmm_map_phys(int device, CUdeviceptr addr, size_t aligned,
      // present"), it does not return an error, so every cross-device copy asks `ggml_cuda_slab_peer_copy_ok`
      // first and stages through pinned host memory when the grants are incomplete.
      uint32_t                 peer_mask     = 0;
@@ -7705,7 +7726,7 @@ index 3cd35e968..0cf6e0bb8 100644
  static std::mutex    g_slab_mutex;
  static ggml_cuda_slab g_slabs[GGML_CUDA_MAX_DEVICES];
  
-@@ -228,12 +329,22 @@ static bool ggml_cuda_slab_narrow2_enabled() {
+@@ -228,12 +343,22 @@ static bool ggml_cuda_slab_narrow2_enabled() {
  
  // wip/slab-ring-region: the transport region the slab must carve (0 = the staging transport stays a cudaMalloc
  // outside the slab).  Set before the slab is created from one buffer's bytes x the transport's depth.
@@ -7728,7 +7749,7 @@ index 3cd35e968..0cf6e0bb8 100644
      g_slab_stage_region_bytes = bytes;
      // wip/flash-next-prefill: the request is derived from the transport's DEPTH, and the depth is chosen when the
      // expert cache's arena settles -- which can be after a carve already happened (the warmup carves at the
-@@ -259,7 +370,10 @@ size_t ggml_cuda_slab_stage_request(void) {
+@@ -259,7 +384,10 @@ size_t ggml_cuda_slab_stage_request(void) {
  // to).  The transport region's headroom is denominated in THESE, never in a magic 256/512 MiB: a raise is always
  // a whole number of chunks.
  static size_t ggml_cuda_slab_compute_chunk_bytes() {
@@ -7739,7 +7760,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return cchunk;
  }
  
-@@ -270,7 +384,10 @@ static size_t ggml_cuda_slab_compute_chunk_bytes() {
+@@ -270,7 +398,10 @@ static size_t ggml_cuda_slab_compute_chunk_bytes() {
  // needed exactly two chunks, 1536 -> 1792 -> 2048 MiB -- and if the overrun counter in the census is non-zero, N
  // is too small for that shape, which is the number to tune (not the presence of the fallback).
  static size_t ggml_cuda_slab_headroom_chunks() {
@@ -7750,7 +7771,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return n;
  }
  
-@@ -294,9 +411,14 @@ static void ggml_cuda_slab_transport_base_establish(ggml_cuda_slab & s, size_t n
+@@ -294,9 +425,14 @@ static void ggml_cuda_slab_transport_base_establish(ggml_cuda_slab & s, size_t n
      if (narrow_floor == 0 || s.transport_base >= narrow_floor) {
          return;
      }
@@ -7765,7 +7786,7 @@ index 3cd35e968..0cf6e0bb8 100644
      s.transport_base = base + s.chunk <= s.mapped ? base : narrow_floor;
  }
  
-@@ -308,6 +430,7 @@ static void ggml_cuda_slab_transport_base_establish(ggml_cuda_slab & s, size_t n
+@@ -308,6 +444,7 @@ static void ggml_cuda_slab_transport_base_establish(ggml_cuda_slab & s, size_t n
  // layout decision (`ggml_cuda_slab_transport_base_establish`), and the room test below must use the base, not the
  // floor, or the cushion is not accounted for and the region overlaps the wide view.
  static size_t ggml_cuda_slab_stage_candidate(ggml_cuda_slab & s, size_t narrow_floor, int device) {
@@ -7773,7 +7794,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (stage == 0) {
          return 0;
      }
-@@ -335,7 +458,10 @@ static size_t ggml_cuda_slab_stage_candidate(ggml_cuda_slab & s, size_t narrow_f
+@@ -335,7 +472,10 @@ static size_t ggml_cuda_slab_stage_candidate(ggml_cuda_slab & s, size_t narrow_f
      }
      stage = ggml_cuda_slab_up(stage, s.chunk);
      // The region lives at the transport BASE (floor + cushion), so the cushion is part of this layout test.
@@ -7784,7 +7805,7 @@ index 3cd35e968..0cf6e0bb8 100644
          if (base != base_before) {
              GGML_LOG_INFO("%s: dev=%d: transport region base %.1f MiB = decode/verify band %.1f MiB + a "
                            "%.1f MiB headroom cushion (%zu x %.0f MiB compute chunks); a band raise that fits "
-@@ -344,6 +470,10 @@ static size_t ggml_cuda_slab_stage_candidate(ggml_cuda_slab & s, size_t narrow_f
+@@ -344,6 +484,10 @@ static size_t ggml_cuda_slab_stage_candidate(ggml_cuda_slab & s, size_t narrow_f
                            (double) (base - narrow_floor) / 1048576.0, ggml_cuda_slab_headroom_chunks(),
                            (double) ggml_cuda_slab_compute_chunk_bytes() / 1048576.0);
          }
@@ -7795,7 +7816,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return stage;
  }
  
-@@ -388,6 +518,8 @@ void ggml_cuda_slab_set_narrow_floor(int device, size_t bytes) {
+@@ -388,6 +532,8 @@ void ggml_cuda_slab_set_narrow_floor(int device, size_t bytes) {
      // `GGML_COMPUTE_BUFFER_CHUNK_MIB` units plus one spare unit (`ggml_vbuffer_chunk_alloc_size`).  Apply
      // the same formula so the pinned floor matches the size the first narrow reserve will actually request
      // (otherwise the floor is a chunk short and that reserve is misclassified as wide).
@@ -7804,7 +7825,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (cchunk > 0) {
          nf = ggml_cuda_slab_up(bytes, cchunk) + cchunk;
      }
-@@ -398,6 +530,7 @@ void ggml_cuda_slab_set_narrow_floor(int device, size_t bytes) {
+@@ -398,6 +544,7 @@ void ggml_cuda_slab_set_narrow_floor(int device, size_t bytes) {
      // raise that stays UNDER that base costs no VA move at all and is applied right here -- even while the region
      // holds the pipeline buffers.  Measured on the field GSQ server: the band grows 1536 -> 1792 -> 2048 MiB across
      // the first two requests, and with a 2-chunk cushion every one of those raises landed immediately.
@@ -7812,7 +7833,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (nf <= tbase) {
          s.band_raise_n++;
          GGML_LOG_INFO("%s: dev=%d: decode/verify compute band (narrow floor) raised %.1f -> %.1f MiB, inside "
-@@ -465,16 +598,22 @@ size_t ggml_cuda_slab_seed_floor(int device) {
+@@ -465,16 +612,22 @@ size_t ggml_cuda_slab_seed_floor(int device) {
      if (!s.inited || s.narrow_floor == 0) {
          return 0;
      }
@@ -7835,7 +7856,7 @@ index 3cd35e968..0cf6e0bb8 100644
  void ggml_cuda_slab_set_aux_reserve(size_t bytes) {
      g_slab_aux_reserve_bytes = bytes;
  }
-@@ -483,7 +622,12 @@ void ggml_cuda_slab_set_aux_reserve(size_t bytes) {
+@@ -483,7 +636,12 @@ void ggml_cuda_slab_set_aux_reserve(size_t bytes) {
  size_t ggml_cuda_slab_headroom_bytes();
  
  static size_t ggml_cuda_slab_reserve_bytes(size_t total_b) {
@@ -7848,7 +7869,7 @@ index 3cd35e968..0cf6e0bb8 100644
              // fit-slab-accounting revival (G3): size the reserve from what actually appears AFTER the
              // slab, not a flat guess.  The slab is born during `sched_reserve`, and `llama_context`
              // allocates the KV cache BEFORE that (`create_memory` at llama-context.cpp:543 vs
-@@ -496,6 +640,11 @@ static size_t ggml_cuda_slab_reserve_bytes(size_t total_b) {
+@@ -496,6 +654,11 @@ static size_t ggml_cuda_slab_reserve_bytes(size_t total_b) {
              // slab DECLINED -- the cache streamed from the host (measured on a 32 GiB card, Q8_0 35B-A3B,
              // `-ncmoe 16`: 47 t/s, vs 55-59 t/s once the reserve fits).  `GGML_CUDA_SLAB_RESERVE_MIB`
              // remains the explicit override.
@@ -7860,7 +7881,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return reserve_mib * 1024 * 1024;
  }
  
-@@ -514,7 +663,11 @@ static size_t ggml_cuda_slab_reserve_mib(size_t total_b) {
+@@ -514,7 +677,11 @@ static size_t ggml_cuda_slab_reserve_mib(size_t total_b) {
  // moves the boundary again and eats into the floor.  The cache's own auto floor at sizing
  // (`MOE_EXPERT_CACHE_MIN_MIB`) is the second, later guard for that case.
  static size_t ggml_cuda_slab_min_arena_bytes() {
@@ -7872,7 +7893,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return mib * 1024 * 1024;
  }
  
-@@ -612,15 +765,27 @@ static size_t ggml_cuda_slab_min_arena_bytes() {
+@@ -612,15 +779,27 @@ static size_t ggml_cuda_slab_min_arena_bytes() {
  #define GGML_CUDA_SLAB_HEADROOM_MIB_DEFAULT 1408  // base; the default is 1408 + 128 x n_gpu
  #define GGML_CUDA_SLAB_HEADROOM_MIB_PER_GPU 128   // per device, so 1->1536, 2->1664, 3->1792 MiB
  
@@ -7900,7 +7921,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (!env_set && g_slab_headroom_min_mib > eff) {
          eff = g_slab_headroom_min_mib;
      }
-@@ -642,7 +807,11 @@ static size_t ggml_cuda_slab_up(size_t x, size_t a) {
+@@ -642,7 +821,11 @@ static size_t ggml_cuda_slab_up(size_t x, size_t a) {
  // usable top is the mapped extent, clamped to the ceiling -- and the clamp is LOAD-BEARING, not defensive:
  // a narrow-2 region wider than the unmapped spare straddles `mapped` (`narrow2_off < mapped`) and its
  // commit then maps the VA above `mapped` as well, so `mapped` ends up ABOVE `narrow2_off` (TODO #143).
@@ -7912,7 +7933,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return s.mapped < lim ? s.mapped : lim;
  }
  
-@@ -650,6 +819,7 @@ static size_t ggml_cuda_slab_arena_top(const ggml_cuda_slab & s) {
+@@ -650,6 +833,7 @@ static size_t ggml_cuda_slab_arena_top(const ggml_cuda_slab & s) {
  // bookkeeping -- the sub-slab ranges are not separately mapped -- which is why it can be much finer than
  // the boundary's chunk without any extra HIP work.
  static size_t ggml_cuda_slab_unit_bytes(int device) {
@@ -7920,7 +7941,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return g != 0 ? g : (2u * 1024 * 1024);
  }
  
-@@ -778,6 +948,22 @@ const char * ggml_cuda_slab_decline_reason(int device) {
+@@ -778,6 +962,22 @@ const char * ggml_cuda_slab_decline_reason(int device) {
      return g_slabs[device].decline_reason;
  }
  
@@ -7943,7 +7964,7 @@ index 3cd35e968..0cf6e0bb8 100644
  size_t ggml_cuda_slab_chunk_size(int device) {
      std::lock_guard<std::mutex> lock(g_slab_mutex);
      const ggml_cuda_slab & s = g_slabs[device];
-@@ -809,6 +995,8 @@ size_t ggml_cuda_slab_arena_total(int device) {
+@@ -809,6 +1009,8 @@ size_t ggml_cuda_slab_arena_total(int device) {
      // wip/slab-ring-region: the cache's real allocations are bounded by `arena_free`, so this is the CAP
      // it sizes its budget against and it must reflect what is allocatable NOW (an inflated cap here makes
      // `alloc_table_locked` fail and self-disable).
@@ -7952,7 +7973,7 @@ index 3cd35e968..0cf6e0bb8 100644
      return total;
  }
  
-@@ -828,10 +1016,12 @@ bool ggml_cuda_slab_extend(int device) {
+@@ -828,10 +1030,12 @@ bool ggml_cuda_slab_extend(int device) {
      if (!s.inited) {
          return false;
      }
@@ -7965,7 +7986,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
          (void) cudaGetLastError();
          return false;
-@@ -842,9 +1032,13 @@ bool ggml_cuda_slab_extend(int device) {
+@@ -842,9 +1046,13 @@ bool ggml_cuda_slab_extend(int device) {
      // `free_b` is what is free OUTSIDE the slab, so the gain is a DELTA: map that much MORE VA, bounded by
      // what the creation reservation left spare.  (Treating it as a total extent would compare a few GiB of
      // free VRAM against a 20+ GiB `mapped` and never fire.)
@@ -7979,7 +8000,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (add > room) {
          add = room;
      }
-@@ -865,8 +1059,11 @@ bool ggml_cuda_slab_extend(int device) {
+@@ -865,8 +1073,11 @@ bool ggml_cuda_slab_extend(int device) {
      s.peer_mask &= granted;
      // Hand the new range to the arena (coalescing with the run below it if there is one; the arena fills
      // top-down, so normally the top of the region IS the free run).
@@ -7991,7 +8012,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (next != s.arena_free.end() && next->first == new_hi) {
          new_hi = next->first + next->second;
          s.arena_free.erase(next);
-@@ -896,6 +1093,79 @@ void ggml_cuda_slab_extend_all() {
+@@ -896,6 +1107,79 @@ void ggml_cuda_slab_extend_all() {
      }
  }
  
@@ -8071,7 +8092,7 @@ index 3cd35e968..0cf6e0bb8 100644
  // Reserve + map the whole slab ONCE.  `work_min` sets the initial boundary (the first work need).
  static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t work_min) {
      // VMM capability first: on a device that does not report it the driver API calls below are not
-@@ -922,18 +1192,26 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+@@ -922,18 +1206,26 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
          return false;
      }
      ggml_cuda_set_device(device);
@@ -8098,7 +8119,7 @@ index 3cd35e968..0cf6e0bb8 100644
          s.declined       = true;
          s.decline_reason = "the estimated work buffer does not fit after the reserve";
          return false;
-@@ -943,23 +1221,33 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+@@ -943,23 +1235,33 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
      // instead of building an arena that a wide prefill would have to evict wholesale (the r21 abort).
      // wip/flash-next-prefill: the stage region sits ABOVE the narrow floor and its size only needs to be
      // reserved against the arena budget (it is work space while the wide view is reserved).
@@ -8146,7 +8167,7 @@ index 3cd35e968..0cf6e0bb8 100644
          s.declined       = true;
          s.decline_reason = "there is not enough room for the work region plus the minimum expert-cache arena";
          return false;
-@@ -968,12 +1256,17 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+@@ -968,12 +1270,17 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
      // weights do not exist yet, so `ggml_cuda_slab_extend` later maps the part of it the model turned out
      // not to need (down to `headroom`) and the arena uses it.  A VA reservation holds no physical, so
      // reserving wide costs nothing and cannot deprive the weights' cudaMalloc of anything.
@@ -8164,7 +8185,7 @@ index 3cd35e968..0cf6e0bb8 100644
          return false;
      }
      s.boundary     = w;
-@@ -1003,12 +1296,15 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+@@ -1003,12 +1310,15 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
                    "transport_req=%.2f GiB\n",
                    device, (double) free_b/(1ull<<30), (double) ggml_cuda_slab_reserve_bytes(total_b)/(1ull<<30),
                    (double) ggml_cuda_slab_headroom_bytes()/(1ull<<30), (double) g_slab_aux_reserve_bytes/(1ull<<30),
@@ -8180,7 +8201,7 @@ index 3cd35e968..0cf6e0bb8 100644
                    g_slab_stage_region_bytes > 0 ? "pending (above the narrow floor)" : "off");
      return true;
  }
-@@ -1045,6 +1341,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+@@ -1045,6 +1355,7 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
  //     draft-context estimate).  Nothing has to be moved and no arena byte is spent -- the MTP-draft case.
  //   * STRADDLING `mapped` (`off < mapped < off + nf2`): the shortfall case -- the draft's compute region
  //     is bigger than the unmapped spare the creation reservation left.  The arena yields [off, mapped)
@@ -8188,7 +8209,7 @@ index 3cd35e968..0cf6e0bb8 100644
  //     region the buffer occupies is [off, off + nf2) whatever the split: mapping only the part the arena
  //     happened to have mapped leaves the top of the region with no physical behind it, and a device
  //     access there is a hard GPU page fault on a no-XNACK part (TODO #143: `HSA_STATUS_ERROR_MEMORY_FAULT`
-@@ -1059,13 +1356,21 @@ static size_t ggml_cuda_slab_narrow2_pin_locked(int device, ggml_cuda_slab & s,
+@@ -1059,13 +1370,21 @@ static size_t ggml_cuda_slab_narrow2_pin_locked(int device, ggml_cuda_slab & s,
      if (!s.inited || bytes == 0) {
          return 0;
      }
@@ -8210,7 +8231,7 @@ index 3cd35e968..0cf6e0bb8 100644
                            (double) s.mapped / (1ull << 30));
              return 0;
          }
-@@ -1096,11 +1401,19 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
+@@ -1096,11 +1415,19 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
      if (!s.inited || s.narrow2_floor != 0 || bytes == 0) {
          return;
      }
@@ -8230,7 +8251,7 @@ index 3cd35e968..0cf6e0bb8 100644
              if (lo >= off) {
                  it = s.arena_free.erase(it);
                  continue;
-@@ -1115,6 +1428,8 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
+@@ -1115,6 +1442,8 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
          // [mapped_before, want) is reserved VA with no physical behind it -- either the whole region (the
          // arena never mapped up there) or its tail above the arena's mapped extent.  Map it, so the VA
          // the draft's compute buffer occupies is ACTUALLY PRESENT for the whole region.
@@ -8239,7 +8260,7 @@ index 3cd35e968..0cf6e0bb8 100644
          ggml_cuda_set_device(device);
          uint32_t granted = 0;
          if (!ggml_cuda_vmm_map_phys(device, (CUdeviceptr) ((uintptr_t) s.base + map_off), map_len, &granted)) {
-@@ -1131,6 +1446,7 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
+@@ -1131,6 +1460,7 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
      s.narrow2_off   = off;
      GGML_LOG_WARN("%s: device %d: narrow-2 (draft compute) pinned at [%.2f, %.2f] GiB "
                    "(%.2f GiB, %s); the arena now tops out at %.2f GiB\n",
@@ -8247,7 +8268,7 @@ index 3cd35e968..0cf6e0bb8 100644
                    (double) nf2 / (1ull << 30),
                    off >= mapped_before ? "unmapped VA spare"
                                         : off + nf2 <= mapped_before ? "taken from the arena (tables evicted)"
-@@ -1142,6 +1458,7 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
+@@ -1142,6 +1472,7 @@ static void ggml_cuda_slab_narrow2_commit_locked(int device, ggml_cuda_slab & s,
  // The draft context's narrow-2 compute allocation.  Runs OUTSIDE `g_slab_mutex` because pinning may have to
  // evict arena tables first (that callback re-enters the slab).
  static void * ggml_cuda_slab_narrow2_alloc(int device, size_t need) {
@@ -8255,7 +8276,7 @@ index 3cd35e968..0cf6e0bb8 100644
      bool   evict = false;
      {
          std::lock_guard<std::mutex> lock(g_slab_mutex);
-@@ -1170,9 +1487,13 @@ static void * ggml_cuda_slab_narrow2_alloc(int device, size_t need) {
+@@ -1170,9 +1501,13 @@ static void * ggml_cuda_slab_narrow2_alloc(int device, size_t need) {
          return nullptr;
      }
      if (evict) {
@@ -8269,7 +8290,7 @@ index 3cd35e968..0cf6e0bb8 100644
          slab_engine_evict_tables(device, (void *) (uintptr_t) (base + off),
                                   (void *) (uintptr_t) (base + top));
      }
-@@ -1198,6 +1519,7 @@ static void * ggml_cuda_slab_narrow2_alloc(int device, size_t need) {
+@@ -1198,6 +1533,7 @@ static void * ggml_cuda_slab_narrow2_alloc(int device, size_t need) {
  void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
      // Same placement decision as the allocation path, but never grows/evicts for a live view: if the
      // region is not pinned yet this pins it from the measured size.
@@ -8277,7 +8298,7 @@ index 3cd35e968..0cf6e0bb8 100644
      bool   evict = false;
      {
          std::lock_guard<std::mutex> lock(g_slab_mutex);
-@@ -1211,9 +1533,13 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
+@@ -1211,9 +1547,13 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
          return;
      }
      if (evict) {
@@ -8291,7 +8312,7 @@ index 3cd35e968..0cf6e0bb8 100644
          slab_engine_evict_tables(device, (void *) (uintptr_t) (base + off),
                                   (void *) (uintptr_t) (base + top));
      }
-@@ -1225,6 +1551,7 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
+@@ -1225,6 +1565,7 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
  // MTP draft context each own one), so a release must not make the slab believe the work region is idle --
  // doing that is what corrupted the no-drop runs (a release shrank the boundary under a live view and the
  // arena re-took chunks that view was still using: MTP acceptance 0.010, `////` output).
@@ -8299,7 +8320,7 @@ index 3cd35e968..0cf6e0bb8 100644
      std::lock_guard<std::mutex> lock(g_slab_mutex);
      ggml_cuda_slab & s = g_slabs[device];
      if (!s.inited) {
-@@ -1243,19 +1570,37 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
+@@ -1243,19 +1584,37 @@ void ggml_cuda_slab_narrow2_floor(int device, size_t bytes) {
          return;
      }
      // Remove this view's boundary contribution (`off + up(need)`), the same value `work_alloc` inserted.
@@ -8337,7 +8358,7 @@ index 3cd35e968..0cf6e0bb8 100644
      CUdeviceptr base = 0;
      {
          std::lock_guard<std::mutex> lock(g_slab_mutex);
-@@ -1319,6 +1664,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1319,6 +1678,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
              // wide view is live and the region is idle, so moving its base is safe -- and with the cushion a
              // raise that fits UNDER the transport base moves nothing at all, so it neither re-carves the region
              // nor resets the cursor.
@@ -8345,7 +8366,7 @@ index 3cd35e968..0cf6e0bb8 100644
              const bool   absorbed = nf <= ggml_cuda_slab_transport_base(s);
              s.narrow_floor = nf;
              if (absorbed) {
-@@ -1398,12 +1744,16 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1398,12 +1758,16 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
              s.wide_aux_gen++;
              s.wide_n_inval++;
          }
@@ -8362,7 +8383,7 @@ index 3cd35e968..0cf6e0bb8 100644
              if (mx > floor) {
                  floor = mx;
              }
-@@ -1411,6 +1761,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1411,6 +1775,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
          if (contrib > floor) {
              floor = contrib;
          }
@@ -8370,7 +8391,7 @@ index 3cd35e968..0cf6e0bb8 100644
          if (s.wide_aux_off != 0 && target < s.wide_aux_off) {
              // The boundary is about to shrink below the (empty but retained) wide-aux base, so those
              // bytes go back to the arena: drop the base so the next wide aux allocation re-bases.
-@@ -1422,6 +1773,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1422,6 +1787,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
          base    = s.base;
          // wip/moe-verify-fusions: never grow the work pool into a pinned narrow-2 region (the draft's
          // compute VA).  A request that does not fit falls back to cudaMalloc rather than corrupt it.
@@ -8378,7 +8399,7 @@ index 3cd35e968..0cf6e0bb8 100644
              GGML_LOG_WARN("%s: device %d: work request %.2f MiB (target %.2f GiB) does not fit below the "
                            "pinned narrow-2 region at %.2f GiB; falling back to cudaMalloc\n",
                            __func__, device, (double) need / (1ull << 20), (double) target / (1ull << 30),
-@@ -1432,6 +1784,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1432,6 +1798,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
              // Shrink to the live need so the slack goes back to the arena (the decode layout should not hold
              // the wide region).  Safe while a view is live: the target never goes below the floor.
              if (target < s.boundary) {
@@ -8386,7 +8407,7 @@ index 3cd35e968..0cf6e0bb8 100644
                  s.boundary = target;
                  s.wide_aux_denied_want = 0;   // TODO #70: the VA above the boundary grew; allow one new grow
                  s.wide_aux_denied_n    = 0;
-@@ -1452,6 +1805,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1452,6 +1819,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
                              device, (double) old/1048576.0, (double) target/1048576.0);
                  }
                  // return [target, old) to the arena free list (coalescing)
@@ -8394,7 +8415,7 @@ index 3cd35e968..0cf6e0bb8 100644
                  auto next = s.arena_free.lower_bound(target);
                  if (next != s.arena_free.end() && next->first == hi2) {
                      hi2 = next->first + next->second;
-@@ -1483,9 +1837,13 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1483,9 +1851,13 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
              s.boundary = hi;
              // drop/clip every arena free run at or below the new boundary
              for (auto it = s.arena_free.begin(); it != s.arena_free.end(); ) {
@@ -8408,7 +8429,7 @@ index 3cd35e968..0cf6e0bb8 100644
                      s.arena_free.erase(it);
                      s.arena_free[keep_off] = keep_sz;
                      break;
-@@ -1495,6 +1853,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1495,6 +1867,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
              }
          }
          if (s.inited) {
@@ -8416,7 +8437,7 @@ index 3cd35e968..0cf6e0bb8 100644
              s.wide_armed = s.stage_requested && s.narrow_floor > 0 && s.boundary >= contrib;
              s.work_needs.insert(contrib);
          }
-@@ -1512,16 +1871,22 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1512,16 +1885,22 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
  // evicts nothing.  A bottom-up fill would put the very first table hard against the boundary and make
  // every growth of the work pool cost a table even when the arena is nearly empty.
  void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
@@ -8439,7 +8460,7 @@ index 3cd35e968..0cf6e0bb8 100644
          s.arena_free.erase(run_off);
          if (run_sz > want) {
              s.arena_free[run_off] = run_sz - want;
-@@ -1530,15 +1895,21 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
+@@ -1530,15 +1909,21 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
      }
  }
  void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {
@@ -8461,7 +8482,7 @@ index 3cd35e968..0cf6e0bb8 100644
      auto next = s.arena_free.lower_bound(off);
      if (next != s.arena_free.end() && next->first == hi) {
          hi = next->first + next->second;
-@@ -1563,11 +1934,18 @@ void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {
+@@ -1563,11 +1948,18 @@ void ggml_cuda_slab_arena_free(int device, void * ptr, size_t size) {
  // `narrow_floor` and the stage region returns to the arena as its coldest space.  `arena_alloc_transient`
  // bump-allocates the slots within it; the ring calls it once per slot with the full per-slot capacity, so
  // each slot has a stable VA.
@@ -8480,7 +8501,7 @@ index 3cd35e968..0cf6e0bb8 100644
  size_t ggml_cuda_slab_stage_region(int device) {
      std::lock_guard<std::mutex> lock(g_slab_mutex);
      const ggml_cuda_slab & s = g_slabs[device];
-@@ -1597,7 +1975,19 @@ static void ggml_cuda_slab_log_stats_locked(int device, const char * tag) {
+@@ -1597,7 +1989,19 @@ static void ggml_cuda_slab_log_stats_locked(int device, const char * tag) {
          return;
      }
      const ggml_cuda_slab & s = g_slabs[device];
@@ -8500,7 +8521,7 @@ index 3cd35e968..0cf6e0bb8 100644
      ggml_cuda_set_device(device);
      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
          (void) cudaGetLastError();
-@@ -1673,12 +2063,15 @@ void ggml_cuda_slab_transport_reset(int device) {
+@@ -1673,12 +2077,15 @@ void ggml_cuda_slab_transport_reset(int device) {
  }
  
  void * ggml_cuda_slab_arena_alloc_transient(int device, size_t size) {
@@ -8516,7 +8537,7 @@ index 3cd35e968..0cf6e0bb8 100644
      if (s.stage_used + want > s.stage_region) {
          // Region exhausted.  `want` is one slot's per-slot capacity, so this means every buffer the region was
          // sized for is still accounted for -- either genuinely live (a bug in the caller's release) or left over
-@@ -1718,19 +2111,33 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
+@@ -1718,19 +2125,33 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
      if (gen_out != nullptr) {
          *gen_out = 0;
      }
@@ -8550,7 +8571,7 @@ index 3cd35e968..0cf6e0bb8 100644
                  s.wide_aux_denied_n++;
              }
              return nullptr;   // narrow-only stretch: the region belongs to the arena
-@@ -1743,9 +2150,15 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
+@@ -1743,9 +2164,15 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
              s.wide_aux_off = s.boundary;   // just above the wide compute view
              s.wide_n_rebase++;
          }
@@ -8566,7 +8587,7 @@ index 3cd35e968..0cf6e0bb8 100644
                            (double) aux_end/1048576.0, (double) s.wide_aux_size/1048576.0,
                            (double) target/1048576.0, (double) s.boundary/1048576.0,
                            (double) aux_limit/1048576.0, (int) s.wide_armed);
-@@ -1795,6 +2208,7 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
+@@ -1795,6 +2222,7 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
              // the new state normally succeeds.  Retry, but at most `GGML_CUDA_SLAB_WIDE_AUX_RACE_MAX` times
              // per pass -- each attempt evicts another band, which is what made the pre-r168 code fault a
              // queued graph that still held the previous placement -- and then latch the pass.
@@ -8574,7 +8595,7 @@ index 3cd35e968..0cf6e0bb8 100644
              s.wide_aux_race_n++;
              if (s.wide_aux_race_n < GGML_CUDA_SLAB_WIDE_AUX_RACE_MAX) {
                  return nullptr;   // next allocation re-reads the layout and tries again
-@@ -1802,15 +2216,23 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
+@@ -1802,15 +2230,23 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
              s.wide_aux_denied_want = s.wide_aux_denied_want != 0
                  ? std::min(s.wide_aux_denied_want, want_denied)
                  : want_denied;
@@ -8598,7 +8619,7 @@ index 3cd35e968..0cf6e0bb8 100644
                      s.arena_free.erase(it);
                      s.arena_free[keep_off] = keep_sz;
                      break;
-@@ -1819,6 +2241,7 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
+@@ -1819,6 +2255,7 @@ void * ggml_cuda_slab_wide_aux_alloc(int device, size_t size, size_t * gen_out)
                  }
              }
          }
@@ -8606,7 +8627,7 @@ index 3cd35e968..0cf6e0bb8 100644
          s.wide_live[off] = want2;
          s.wide_aux_size += want2;
          if (gen_out != nullptr) {
-@@ -1854,18 +2277,21 @@ size_t ggml_cuda_slab_wide_aux_gen(int device) {
+@@ -1854,18 +2291,21 @@ size_t ggml_cuda_slab_wide_aux_gen(int device) {
  // and the region shrinks to the extent of the highest block that is still live.  (A bump stack that only
  // pops its exact top turns every out-of-order free into a permanent hole; see `wide_live`.)
  static void ggml_cuda_slab_wide_aux_free_locked(ggml_cuda_slab & s, void * ptr, size_t size) {
@@ -8628,7 +8649,7 @@ index 3cd35e968..0cf6e0bb8 100644
                       ? 0
                       : s.wide_live.rbegin()->first + s.wide_live.rbegin()->second - s.wide_aux_off;
      if (top < s.wide_aux_size) {
-@@ -1878,8 +2304,25 @@ static void ggml_cuda_slab_wide_aux_free_locked(ggml_cuda_slab & s, void * ptr,
+@@ -1878,8 +2318,25 @@ static void ggml_cuda_slab_wide_aux_free_locked(ggml_cuda_slab & s, void * ptr,
      // invalidates the base if a wider view would overlap it or if the boundary shrinks below it.
  }
  
@@ -8654,7 +8675,7 @@ index 3cd35e968..0cf6e0bb8 100644
  void ggml_cuda_slab_stage_set(int device, bool arm) {
      std::lock_guard<std::mutex> lock(g_slab_mutex);
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-@@ -1926,6 +2369,7 @@ void ggml_cuda_slab_stage_set(int device, bool arm) {
+@@ -1926,6 +2383,7 @@ void ggml_cuda_slab_stage_set(int device, bool arm) {
          // non-zero count means a retained site (an activation cache, a comm scratch, ...) was not pinned
          // with `ggml_cuda_pool_wide_pin`: the delivery would be a silent use-after-free, so say so loudly
          // (not gated on GGML_CUDA_SLAB_STATS).
@@ -9143,7 +9164,7 @@ index 6d3e2d524..a8450e705 100644
                      };
                      auto overlap = [span](const ggml_tensor * a, const ggml_tensor * b) {
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
-index ceeddaf9e..ac772fe4c 100644
+index 892bab3f0..bbcefa9d8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
 @@ -22,29 +22,46 @@
@@ -9285,7 +9306,7 @@ index ceeddaf9e..ac772fe4c 100644
      ~vmm_quarantine_hold() {
          if (p != nullptr) {
              (void) cudaFree(p);
-@@ -247,9 +306,11 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
+@@ -263,9 +322,11 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
  
      vmm_bind_device(device);   // `cuMemAddressReserve`/`cuMemCreate` are driver calls (issue #275)
      const int phys = ggml_cuda_get_physical_device(device);
@@ -9297,7 +9318,7 @@ index ceeddaf9e..ac772fe4c 100644
      u = vmm_up(u, gran);
  
      auto * r = new ggml_cuda_vmm_region();
-@@ -257,12 +318,18 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
+@@ -273,12 +334,18 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
      r->phys   = phys;
      r->unit   = u;
      r->gran   = vmm_granularity_min(device);
@@ -9316,7 +9337,7 @@ index ceeddaf9e..ac772fe4c 100644
      r->base = (void *) base;
  
      if (err != nullptr && errsz > 0) {
-@@ -278,6 +345,8 @@ namespace {
+@@ -294,6 +361,8 @@ namespace {
  // The mapping whose range contains (or starts at) `off`, or nullptr.  `maps` is sorted by `off` and
  // non-overlapping, so this is a binary search: the sliding window calls it once per cell per batch.
  const vmm_mapping * vmm_at(const ggml_cuda_vmm_region * r, size_t off) {
@@ -9325,7 +9346,7 @@ index ceeddaf9e..ac772fe4c 100644
      if (it == r->maps.begin()) {
          return nullptr;
      }
-@@ -287,12 +356,16 @@ const vmm_mapping * vmm_at(const ggml_cuda_vmm_region * r, size_t off) {
+@@ -303,12 +372,16 @@ const vmm_mapping * vmm_at(const ggml_cuda_vmm_region * r, size_t off) {
  
  // The first mapping that starts strictly after `off`, or nullptr.
  const vmm_mapping * vmm_next(const ggml_cuda_vmm_region * r, size_t off) {
@@ -9342,7 +9363,7 @@ index ceeddaf9e..ac772fe4c 100644
      bool first = true;
      while (a < b) {
          const vmm_mapping * m = vmm_at(r, a);
-@@ -324,6 +397,8 @@ void vmm_insert(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool host) {
+@@ -340,6 +413,8 @@ void vmm_insert(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool host) {
      // of them (measured 2026-10-30: an 8 MiB unit inside a coalesced 24 MiB entry read back all zeros after its
      // flip).  Keeping the entries 1:1 also makes "does this request coincide with a mapping?" -- the question a
      // flip has to answer -- exact.
@@ -9351,7 +9372,7 @@ index ceeddaf9e..ac772fe4c 100644
      r->maps.insert(r->maps.begin() + (long) i, vmm_mapping{off, bytes, host});
      r->mapped += bytes;
      if (host) { r->mapped_host += bytes; }
-@@ -338,16 +413,24 @@ bool ggml_cuda_vmm_region_map_span(ggml_cuda_vmm_region * r, size_t off, size_t
+@@ -354,16 +429,24 @@ bool ggml_cuda_vmm_region_map_span(ggml_cuda_vmm_region * r, size_t off, size_t
      if (bytes == 0) {
          return true;
      }
@@ -9376,7 +9397,7 @@ index ceeddaf9e..ac772fe4c 100644
          if (const vmm_mapping * nxt = vmm_next(r, a)) {
              if (nxt->off - a < n) { n = nxt->off - a; }   // do not step over an existing mapping
          }
-@@ -424,6 +507,7 @@ static bool vmm_detach(ggml_cuda_vmm_region * r, const vmm_mapping & m) {
+@@ -440,6 +523,7 @@ static bool vmm_detach(ggml_cuda_vmm_region * r, const vmm_mapping & m) {
          return false;
      }
      vmm_unmap(r, m.off, m.bytes);
@@ -9384,7 +9405,7 @@ index ceeddaf9e..ac772fe4c 100644
      const bool   was_host = m.host;
      r->maps.erase(std::find_if(r->maps.begin(), r->maps.end(),
              [off](const vmm_mapping & e) { return e.off == off; }));
-@@ -468,7 +552,10 @@ static bool vmm_attach(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool
+@@ -484,7 +568,10 @@ static bool vmm_attach(ggml_cuda_vmm_region * r, size_t off, size_t bytes, bool
              // see a corruption smaller than that -- and the open finding is a *small*, deterministic numeric
              // change.  Compare every byte and report the first offset plus how many differ.
              const char * src = (const char *) r->stage + stage_off;
@@ -9395,7 +9416,7 @@ index ceeddaf9e..ac772fe4c 100644
              GGML_LOG_INFO("%s: VERIFY device %d off=%.3f MiB bytes=%.3f MiB -> %s\n", __func__, r->device,
                      off / 1048576.0, bytes / 1048576.0, first_bad == bytes ? "ok (exhaustive)" : "MISMATCH");
              if (first_bad != bytes) {
-@@ -509,7 +596,10 @@ static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes,
+@@ -525,7 +612,10 @@ static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes,
          std::vector<unsigned char> ce(bytes);
          if (cudaMemcpy(ce.data(), (const char *) r->base + off, bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
              const unsigned char * k = (const unsigned char *) r->probe_host;
@@ -9406,7 +9427,7 @@ index ceeddaf9e..ac772fe4c 100644
              if (first != bytes) {
                  fprintf(stderr, "READER_DIFF off=%.3f MiB: kernel vs copy-engine differ, %zu of %zu bytes, first at %zu "
                          "(kernel=%02x ce=%02x)\n", off / 1048576.0, nb, bytes, first, k[first], ce[first]);
-@@ -521,8 +611,11 @@ static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes,
+@@ -537,8 +627,11 @@ static bool vmm_fingerprint(ggml_cuda_vmm_region * r, size_t off, size_t bytes,
      }
      const unsigned char * p = (const unsigned char *) r->probe_host;
      uint64_t hv = 1469598103934665603ull;
@@ -9418,7 +9439,7 @@ index ceeddaf9e..ac772fe4c 100644
      if (h  != nullptr) { *h  = hv; }
      if (nz != nullptr) { *nz = z;  }
      return true;
-@@ -538,6 +631,7 @@ void ggml_cuda_vmm_region_verify_host(ggml_cuda_vmm_region * r, const char * whe
+@@ -554,6 +647,7 @@ void ggml_cuda_vmm_region_verify_host(ggml_cuda_vmm_region * r, const char * whe
          if (!m.host || m.h_flip == 0) {
              continue;
          }
@@ -9426,7 +9447,7 @@ index ceeddaf9e..ac772fe4c 100644
          if (!vmm_fingerprint(r, m.off, m.bytes, &h, &nz)) {
              fprintf(stderr, "HOSTMAP_CLOBBER dev=%d at=%s off=%.3f MiB: READBACK FAILED\n",
                      r->device, where, m.off / 1048576.0);
-@@ -589,7 +683,10 @@ bool vmm_remap(ggml_cuda_vmm_region * r, const vmm_mapping & m, bool host) {
+@@ -605,7 +699,10 @@ bool vmm_remap(ggml_cuda_vmm_region * r, const vmm_mapping & m, bool host) {
      }
      if (pre_ok) {
          const char * st = (const char *) r->stage;
@@ -9437,7 +9458,7 @@ index ceeddaf9e..ac772fe4c 100644
          GGML_LOG_INFO("%s: STAGEOUT device %d off=%.3f MiB -> %s\n", __func__, r->device,
                  saved.off / 1048576.0,
                  first_bad == saved.bytes ? "ok (copy-engine vs kernel copy, exhaustive)" : "MISMATCH");
-@@ -636,11 +733,20 @@ bool ggml_cuda_vmm_region_ensure_span(ggml_cuda_vmm_region * r, size_t off, size
+@@ -652,11 +749,20 @@ bool ggml_cuda_vmm_region_ensure_span(ggml_cuda_vmm_region * r, size_t off, size
      if (bytes == 0) {
          return true;
      }
@@ -9458,7 +9479,7 @@ index ceeddaf9e..ac772fe4c 100644
              if (cur->host != host) {
                  // The kind is wrong for [a, b): flip the mapping, preserving its bytes.
                  //
-@@ -673,6 +779,7 @@ bool ggml_cuda_vmm_region_ensure_span(ggml_cuda_vmm_region * r, size_t off, size
+@@ -689,6 +795,7 @@ bool ggml_cuda_vmm_region_ensure_span(ggml_cuda_vmm_region * r, size_t off, size
              a = seg_end;                       // [a, seg_end) is the kind we want now
              continue;
          }
@@ -9466,7 +9487,7 @@ index ceeddaf9e..ac772fe4c 100644
          if (const vmm_mapping * nxt = vmm_next(r, a)) {
              if (nxt->off - a < n) { n = nxt->off - a; }
          }
-@@ -701,9 +808,14 @@ bool ggml_cuda_vmm_region_grow_span(ggml_cuda_vmm_region * r, size_t off, size_t
+@@ -717,9 +824,14 @@ bool ggml_cuda_vmm_region_grow_span(ggml_cuda_vmm_region * r, size_t off, size_t
      if (bytes == 0) {
          return true;
      }
@@ -9481,7 +9502,7 @@ index ceeddaf9e..ac772fe4c 100644
      return ggml_cuda_vmm_region_map_span(r, a, b - a, false);
  }
  
-@@ -721,7 +833,12 @@ bool ggml_cuda_vmm_region_is_mapped(const ggml_cuda_vmm_region * r, size_t off,
+@@ -737,7 +849,12 @@ bool ggml_cuda_vmm_region_is_mapped(const ggml_cuda_vmm_region * r, size_t off,
      if (r == nullptr) {
          return false;
      }
@@ -9494,7 +9515,7 @@ index ceeddaf9e..ac772fe4c 100644
      return vmm_find(r, off, bytes, nullptr, nullptr);
  }
  
-@@ -753,12 +870,20 @@ void * ggml_cuda_vmm_region_base  (const ggml_cuda_vmm_region * r) { return r !=
+@@ -769,12 +886,20 @@ void * ggml_cuda_vmm_region_base  (const ggml_cuda_vmm_region * r) { return r !=
  // The VA offset of every cell is identical in every arm, so two arms' dumps are byte-comparable: this is the
  // instrument that separates "the bytes in the spill are wrong" from "the reader is wrong".
  bool ggml_cuda_vmm_region_dump(ggml_cuda_vmm_region * r, const char * path) {
@@ -9515,7 +9536,7 @@ index ceeddaf9e..ac772fe4c 100644
              if (!vmm_ensure_stage(r, n) || !vmm_ensure_dev_stage(r, n)) {
                  fprintf(stderr, "KVREGION_DUMP stage alloc failed (%zu)\n", n);
                  fclose(f);
-@@ -775,8 +900,11 @@ bool ggml_cuda_vmm_region_dump(ggml_cuda_vmm_region * r, const char * path) {
+@@ -791,8 +916,11 @@ bool ggml_cuda_vmm_region_dump(ggml_cuda_vmm_region * r, const char * path) {
                  return false;
              }
              done += n;
@@ -9527,7 +9548,7 @@ index ceeddaf9e..ac772fe4c 100644
      fflush(stderr);
      return true;
  }
-@@ -788,6 +916,8 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+@@ -804,6 +932,8 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
      vmm_bind_device(r->device);   // `cuMemUnmap`/`cuMemAddressFree` are driver calls (issue #275)
      if (const char * dump = getenv("LLAMA_KV_REGION_DUMP")) {
          if (dump[0] != '\0') {
@@ -9536,7 +9557,7 @@ index ceeddaf9e..ac772fe4c 100644
              fflush(stderr);
              (void) ggml_cuda_vmm_region_dump(r, dump);
          }
-@@ -813,7 +943,9 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+@@ -829,7 +959,9 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
      if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
      if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
      if (r->base != nullptr) {
@@ -9546,7 +9567,7 @@ index ceeddaf9e..ac772fe4c 100644
      }
      delete r;
  }
-@@ -823,6 +955,7 @@ bool ggml_cuda_vmm_region_capable(int device) {
+@@ -839,6 +971,7 @@ bool ggml_cuda_vmm_region_capable(int device) {
      // THIS (issue #275) -- see the header.
      const ggml_cuda_device_info & info = ggml_cuda_info();
      return device >= 0 && device < GGML_CUDA_MAX_DEVICES && info.devices[device].vmm &&
@@ -9554,7 +9575,7 @@ index ceeddaf9e..ac772fe4c 100644
  }
  
  bool ggml_cuda_vmm_region_available(int device) {
-@@ -839,9 +972,11 @@ bool ggml_cuda_vmm_region_available(int device) {
+@@ -855,9 +988,11 @@ bool ggml_cuda_vmm_region_available(int device) {
      }
      done[device] = true;
      vmm_bind_device(device);
@@ -9566,7 +9587,7 @@ index ceeddaf9e..ac772fe4c 100644
      char err[128] = {0};
      ggml_cuda_vmm_region * r = ggml_cuda_vmm_region_create(device, u, u, err, sizeof(err));
      if (r == nullptr) {
-@@ -862,16 +997,22 @@ bool ggml_cuda_vmm_region_available(int device) {
+@@ -878,16 +1013,22 @@ bool ggml_cuda_vmm_region_available(int device) {
  namespace {
  
  __global__ void st_fill_kernel(uint32_t * p, size_t n, uint32_t v) {
@@ -9589,7 +9610,7 @@ index ceeddaf9e..ac772fe4c 100644
      (void) cudaMemset(d_bad, 0, sizeof(int));
      st_check_kernel<<<256, 256>>>((const uint32_t *) ggml_cuda_vmm_region_base(r), n, v, d_bad);
      if (cudaDeviceSynchronize() != cudaSuccess) {
-@@ -893,6 +1034,9 @@ bool st_units_are(const ggml_cuda_vmm_region * r, size_t n_units, uint32_t v, in
+@@ -909,6 +1050,9 @@ bool st_units_are(const ggml_cuda_vmm_region * r, size_t n_units, uint32_t v, in
  bool ggml_cuda_vmm_region_selftest(int device) {
      // 6 units of 64 MiB = 384 MiB reserved, 3 mapped -- small enough to run at every start, and enough to
      // exercise the watermark contract, the stale-content clear, and a growth step of more than one unit.
@@ -9599,7 +9620,7 @@ index ceeddaf9e..ac772fe4c 100644
      vmm_bind_device(device);   // the kernels below run in this device's context (issue #275)
      char err[128] = {0};
      ggml_cuda_vmm_region * r = ggml_cuda_vmm_region_create(device, n_units * unit, unit, err, sizeof(err));
-@@ -932,6 +1076,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -948,6 +1092,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
      check(ggml_cuda_vmm_region_mapped(r) == 3 * unit, "watermark is three units");
      if (ok) {
          check(st_units_are(r, 1, 0x5a5a5a5au, d_bad, "unit 0 preserved across a grow"), "unit 0 preserved across a grow");
@@ -9607,7 +9628,7 @@ index ceeddaf9e..ac772fe4c 100644
          (void) cudaMemset(d_bad, 0, sizeof(int));
          st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(r) + unit), two_units, 0u, d_bad);
          int bad = -1;
-@@ -979,6 +1124,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -995,6 +1140,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
      // device must be able to WRITE it (the KV's set_rows path) and read it back -- that is the whole
      // capability the windowed KV rests on (wip/kv-residency/mixed-backing-probe.cc measured 28.4 GB/s).
      {
@@ -9615,7 +9636,7 @@ index ceeddaf9e..ac772fe4c 100644
          const bool mapped_host = ggml_cuda_vmm_region_map_span(r, off, unit, /*host=*/ true);
          check(mapped_host, "a HOST-backed span maps into the same reservation");
          if (mapped_host) {
-@@ -1008,6 +1154,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1024,6 +1170,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
      // aligned flip moves exactly its mapping, and a request that still straddles degrades loudly and keeps
      // every byte (never a wrong answer).
      {
@@ -9623,7 +9644,7 @@ index ceeddaf9e..ac772fe4c 100644
          ggml_cuda_vmm_region * w = ggml_cuda_vmm_region_create(device, 4 * u2, u2, err, sizeof(err));
          check(w != nullptr, "window selftest: create");
          if (w != nullptr) {
-@@ -1025,6 +1172,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1041,6 +1188,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
              check(ggml_cuda_vmm_region_mapped_host(w) == 0, "window: nothing is host after flipping back");
  
              // every byte survives both flips, in every unit
@@ -9631,7 +9652,7 @@ index ceeddaf9e..ac772fe4c 100644
                  (void) cudaMemset(d_bad, 0, sizeof(int));
                  st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(w) + at),
                          u2 / 4, 0x12345678u, d_bad);
-@@ -1032,6 +1180,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1048,6 +1196,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
                  (void) cudaDeviceSynchronize();
                  (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
                  check(bad == 0, "window: every byte survives a flip");
@@ -9639,7 +9660,7 @@ index ceeddaf9e..ac772fe4c 100644
  
              // a request that straddles a mapping (a caller bug -- a windowed KV always lands on the unit grid)
              // is REFUSED: flipping only part of a mapping is not safe on this driver, and flipping all of it
-@@ -1046,6 +1195,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1062,6 +1211,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
              check(ggml_cuda_vmm_region_mapped_host(w) == 2 * u2, "window: both whole mappings are host");
              check(ggml_cuda_vmm_region_ensure_span(w, 0, 2 * u2, false), "window: flip them back");
              check(ggml_cuda_vmm_region_mapped_host(w) == 0, "window: nothing is host after flipping back");
@@ -9647,7 +9668,7 @@ index ceeddaf9e..ac772fe4c 100644
                  (void) cudaMemset(d_bad, 0, sizeof(int));
                  st_check_kernel<<<256, 256>>>((const uint32_t *) ((char *) ggml_cuda_vmm_region_base(w) + at),
                          u2 / 4, 0x12345678u, d_bad);
-@@ -1053,6 +1203,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1069,6 +1219,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
                  (void) cudaDeviceSynchronize();
                  (void) cudaMemcpy(&bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost);
                  check(bad == 0, "window: a refused request moves no byte");
@@ -9655,7 +9676,7 @@ index ceeddaf9e..ac772fe4c 100644
              ggml_cuda_vmm_region_free(w);
          }
      }
-@@ -1067,19 +1218,31 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1083,19 +1234,31 @@ bool ggml_cuda_vmm_region_selftest(int device) {
      // stops working, fails here instead of in a model.  Cross-check it with `LLAMA_KV_REGION_QUARANTINE=0`: the
      // case must then FAIL, which is what makes it a test rather than a formality.
      {
@@ -9687,7 +9708,7 @@ index ceeddaf9e..ac772fe4c 100644
                              hz_win / 4, 0x1000u + (uint32_t) v, d_bad);
                      int bad = -1;
                      (void) cudaDeviceSynchronize();
-@@ -1088,6 +1251,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+@@ -1104,6 +1267,7 @@ bool ggml_cuda_vmm_region_selftest(int device) {
                  }
                  check(bad_here == 0, "hazard: every already-flipped window still holds its bytes");
              }

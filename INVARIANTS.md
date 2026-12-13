@@ -5515,3 +5515,37 @@ Record: `WORKLOG.md` 261212.023; `patches/README.md` 261212.023; `scripts/gate-q
 
 Record: `WORKLOG.md` 261213.004; `benchmarks/r505-iq-moe-kq-f16-optin.md`; `patches/README.md` 261213.004;
 `DIAGNOSTIC.md` §53/§45; `ENVIRONMENT.md` §53/§7; `CONTRIBUTORS.md` (PR #495).
+
+## r506 (2026-12-13, contributor PR #496) -- the WDDM `hipMemSetAccess` crash is the PEER descriptor, not the owner, and it sits at two VMM map sites (blocks `0007` + `0012`)
+
+1. **On Windows HIP the owner grant succeeds and the non-owner grant kills the process.**  `vmm_map()` grants the
+   owner device `READWRITE` and then each peer on its own, best effort; on Windows HIP the owner call returns
+   successfully (which is why a **1-GPU** `--kv-window` run always worked) while the first **non-owner** descriptor
+   access-violates (`0xC0000005`) inside `amdhip64_7.dll` -- uncatchable, so a 2+-GPU windowed run died before its
+   first token on both `-sm layer` and `-sm tensor`.  This is the **same driver fault** r493 recorded as the reason
+   `GGML_CUDA_SLAB` defaults off on Windows HIP (`hipMemSetAccess() + 0x3F`), which is why the fix had to move to the
+   second map site too -- `ggml_cuda_vmm_map_phys()` has the identical best-effort peer loop.  Both now skip the peers
+   entirely under `#if defined(_WIN32) && defined(GGML_USE_HIP)` and log one `-lv 4` INFO line saying so.
+2. **A VMM region needs owner access only; the delivery's shapes never read another device's region.**  A tensor split
+   is head-split (each device computes its own heads against its own KV shard) and the window's spill/restore is a
+   device-local kernel, so the peer grant was always defensive rather than load-bearing.  That is what makes skipping
+   it a fix instead of a trade: WDDM grants no GPU-to-GPU peer access at all, so there was nothing to grant.
+3. **`ggml_cuda_slab_peer_copy_ok()` does not know about VMM REGIONS, and that is a latent gap.**  It scans live
+   **slabs** and answers "fine" for a destination outside every one of them, so a cross-device copy whose destination
+   is a KV-region range takes the raw `cudaMemcpyPeerAsync` path with no grant question asked.  On Linux the grant is
+   present and this is invisible; on Windows the grant is now skipped, so such a copy relies on WDDM staging it.  No
+   shape in the delivery has been shown to do that copy, and the fix is a region mask in that query if one ever does
+   -- recorded here rather than filed, because it cannot be measured from this box.
+4. **The slab's Windows default is unchanged, and its reason is now narrower.**  `GGML_CUDA_SLAB` still defaults to 0
+   on Windows HIP (r493).  What r506 removes is the **peer**-grant crash, so `GGML_CUDA_SLAB=1` there now reaches the
+   owner grant -- with the peers skipped, `granted` keeps the owner bit only, `ggml_cuda_slab_peer_copy_ok()` answers
+   "stage" for every pair and cross-device copies take the pinned-host path it exists for.  Whether the slab then works
+   on WDDM is the contributor's to measure; nothing here asserts it.
+5. **The submission's prose was wrong where its code was right, which is the failure mode to check for.**  Its commit
+   message, PR body and README all print the guard as `#if !defined(_WIN32) || defined(GGML_USE_HIP)` -- true on
+   Windows HIP, i.e. no fix -- while the patch itself carries `|| !defined(GGML_USE_HIP)`.  A De Morgan guard on a
+   platform is read by humans as it is written, so the delivery spells it positively
+   (`#if defined(_WIN32) && defined(GGML_USE_HIP)` + `#else`, matching the backend's own idiom) and the record says
+   which form is the fix.
+
+Record: `WORKLOG.md` 261213.006; `patches/README.md` 261213.006; `DIAGNOSTIC.md` §1.3; `CONTRIBUTORS.md` (PR #496).

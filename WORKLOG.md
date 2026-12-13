@@ -16,6 +16,59 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.006 (r506) -- PR #496 folded: the Windows WDDM peer `hipMemSetAccess` crash is gone from BOTH VMM map sites (region + slab), a platform guard proved neutral with the preprocessor
+
+**Delivery change on top of r505 (new revision `r506`).**  Contributor PR #496 (`@zhq445078388`, the ninth of their WDDM
+series), split out of their #491 as a standalone 5-line fix: on Windows HIP, `hipMemSetAccess` access-violates
+(`0xC0000005`) inside `amdhip64_7.dll` the moment it is handed a **NON-OWNER** device descriptor, so `vmm_map()`'s
+best-effort *peer* grant killed any 2+-GPU `--kv-window` run before its first token (`-sm layer` and `-sm tensor`);
+their measurement is that the OWNER descriptor succeeds (1-GPU `--kv-window` worked all along).
+
+**Assessed first, and two things in the submission needed correcting.**  Its mechanical claims hold exactly -- applying
+it to a fresh r503 apply reproduced the claimed result tree `522be44a02d1` byte for byte, and the TU is unchanged
+r503 -> r505 so it applies to the current tree too.  Its *prose* did not: the commit message, the PR body and the
+`wip/` README all state the guard as `#if !defined(_WIN32) || defined(GGML_USE_HIP)`, which is TRUE on Windows HIP and
+therefore fixes nothing; the code says `|| !defined(GGML_USE_HIP)`.  And the root cause is already in this repo's
+record one layer down: `INVARIANTS.md` r493 has `hipMemSetAccess() + 0x3F` / `0xC0000005` in `amdhip64_7.dll` as the
+reason `GGML_CUDA_SLAB` defaults off on Windows HIP -- the *same* driver fault, at the *same* shape of call.
+
+**The fold (the maintainer's decisions: fold with the corrections, and extend it to the second site).**  Both
+best-effort peer loops now skip on Windows HIP, spelled positively (`#if defined(_WIN32) && defined(GGML_USE_HIP)` +
+`#else`, the form the rest of the backend uses) and each with a one-time `-lv 4` INFO line, because on Windows a text
+hash cannot show which branch ran:
+
+* **block `0007`** -- `ggml-cuda-vmm-region.cu`'s `vmm_map()` (+16 lines).  Owner access is the whole requirement for a
+  region: nothing in the delivery's shapes reads another device's region (a tensor split is head-split, and the
+  window's own spill is a device-local kernel), and WDDM grants no GPU-to-GPU peer access anyway.
+* **block `0012`** -- `ggml-cuda-slab.cu`'s `ggml_cuda_vmm_map_phys()` (+14 lines), which is the call site r493
+  recorded crashing.  The maintainer's extension: with the peer grant skipped, `granted` keeps the owner bit only, so
+  `ggml_cuda_slab_peer_copy_ok()` answers "stage" for every pair and cross-device copies take the pinned-host path it
+  exists for.  The slab's Windows **default** is untouched (`GGML_CUDA_SLAB` stays 0 there); this only removes the
+  peer-grant crash, so `GGML_CUDA_SLAB=1` on Windows now reaches the owner grant, which is the contributor's to
+  measure -- asked on the PR rather than assumed.
+
+**The instrument is the preprocessor, and no gate here can see this class** (`AGENTS.md`, the platform-guard row;
+`INVARIANTS.md` r479 item 4).  Both TUs, both passes (`clang -E` and `+ -Xclang -fcuda-is-device`, the real compile
+flags from `compile_commands.json`): the token streams are **byte-equal** -- the only difference is one `# line` marker
+and a blank line, no token and no `__LINE__` (neither TU has an abort site).  The Windows branch parses
+(`-D_WIN32 -fsyntax-only`, 0 errors, 0 diagnostics from either TU) and the INFO line is really in the Windows stream.
+
+**Measured here** (gfx1201, ROCm 10.2, `all` build): greedy text **`7e6229b260f6` before and after** (4B Q8_0, 1 GPU,
+`-n 24`); `gate-prefill-logits` **0.000000 / 100.000 %**; `gate-kv-window-split` **PASS on every arm** (win3/win2,
+the uneven 60/40 split, `win2fine`, the 1M-context `big2`, the MTP arms, the 1-device arms, the `fit-*` arms) -- the
+only Linux instrument that exercises `vmm_map`, run as the belt to the preprocessor's braces; a **slab-armed
+host-expert smoke** (35B-A3B Q8_0, 3 devices `-sm layer`, `-ncmoe 48`) which mapped all three slabs and took the
+documented peer-refusal fallback (`the driver refused peer access to the 27.31 GiB slab range`, text `1ca6c96863a6`);
+`check-gpu-faults` clean; `gate-optional-build` (gate 47) PASS on the new cumulative optional tree `51ca5768`;
+`check-shlib-symbols` 16/16; `check-gen-docs` ok; `check-rung-file-sets` 0 unexplained (22 blocks, 1437 files, 241
+defines, 654 envs, 18 options unchanged); `check-credit` clean; `validate-set` OK.
+
+**New artifacts.**  tree `982c1796`, canonical tip `c9ea36152` (derived by `make-release.sh` from an apply, not
+typed), optional tree `51ca5768`, all 22 patch hashes re-cut.  Blocks `0007` and `0012` already carry the
+`Co-authored-by: yikuaier` trailer from r493's fold, so the credit is real in both patches this landed in.
+`INVARIANTS.md` r506 records the driver fact, the "`ggml_cuda_slab_peer_copy_ok()` does not know about regions"
+latent gap, and the narrowed meaning of the slab's Windows default.
+
 ## 261213.005 (r505) -- the release actions: tag `v19-8e821c729-r505`, delivery push, CI green, fork re-cut (tip `f73ae8bd2`, tree `326cc7e0`), PR #495 answered and closed
 
 **Tagged and pushed** `v19-8e821c729-r505` (annotated, on `294060db`), `main` fast-forwarded to the same commit, and the

@@ -44240,10 +44240,10 @@ index 000000000..4d32925fb
 +const struct ggml_cuda_moe_cache_ops * ggml_cuda_moe_cache_ops(void);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 new file mode 100644
-index 000000000..ac5087383
+index 000000000..bd57a0c2a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -0,0 +1,2435 @@
+@@ -0,0 +1,2449 @@
 +// Movable-boundary slab (OPEN 2 / r42): the per-device VMM reserve + work/arena boundary move.
 +// Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
 +
@@ -44341,6 +44341,19 @@ index 000000000..ac5087383
 +        own.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 +        access.push_back(own);
 +    }
++    // ... and NOT AT ALL on Windows HIP: `hipMemSetAccess` access-violates (0xC0000005) inside `amdhip64_7.dll`
++    // when it is handed a non-owner device descriptor, which is how the slab was first measured dying on that
++    // platform (INVARIANTS.md r493), and WDDM grants no GPU-to-GPU peer access anyway.  Owner access below is what
++    // the slab needs, and `ggml_cuda_slab_peer_copy_ok()` answers from the grants this leaves behind, so every
++    // cross-device copy into the range takes the host-staged path that function exists for.
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    static const bool peer_note = [](const char * fn) {
++        GGML_LOG_INFO("%s: Windows WDDM/HIP: the slab grants OWNER access only (hipMemSetAccess "
++                      "access-violates on a non-owner descriptor); cross-device copies stage through host\n", fn);
++        return true;
++    }(__func__);
++    (void) peer_note;
++#else
 +    for (int d = 0; d < n_dev; d++) {
 +        const int p = ggml_cuda_get_physical_device(d);
 +        if (p == phys) {
@@ -44352,6 +44365,7 @@ index 000000000..ac5087383
 +        peer.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 +        access.push_back(peer);
 +    }
++#endif
 +    // Grant the OWNER first, then each peer ON ITS OWN: one refused peer descriptor would otherwise poison
 +    // the whole call.  That is exactly what used to happen -- a single all-descriptors call failed on the
 +    // second and third ~29 GiB slab (no free VRAM left in the peers for the driver to build a 29 GiB peer
@@ -51715,10 +51729,10 @@ index 000000000..1187e04a4
 +bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, struct ggml_cuda_topk_moe_args & args);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
 new file mode 100644
-index 000000000..ac772fe4c
+index 000000000..bbcefa9d8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
-@@ -0,0 +1,1284 @@
+@@ -0,0 +1,1300 @@
 +// wip/kv-residency (TODO #117): the grow-only VMM region -- the O1 "fixed KV region" primitive.
 +// Contract, driver facts and the two traps: ggml-cuda-vmm-region.h.
 +//
@@ -51973,6 +51987,21 @@ index 000000000..ac772fe4c
 +        (void) cuMemRelease(handle);
 +        return false;
 +    }
++    // The peers are granted BEST EFFORT -- a refused descriptor must not fail the mapping -- and on Windows HIP
++    // they are NOT ATTEMPTED AT ALL: `hipMemSetAccess` access-violates (0xC0000005) inside `amdhip64_7.dll` the
++    // moment it is handed a NON-OWNER device descriptor (the same driver fault that makes `GGML_CUDA_SLAB` default
++    // off there, INVARIANTS.md r493), and WDDM grants no GPU-to-GPU peer access, so there is nothing to grant.  The
++    // OWNER access above is the whole requirement; a device that does need to read this range stages through host
++    // on that platform (`ggml_cuda_peer_copy_staged`), and the census below is what proves this branch ran.
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    static const bool peer_note = [](const char * fn, int dev) {
++        GGML_LOG_INFO("%s: device %d: Windows WDDM/HIP: peer access to a VMM region is not granted "
++                      "(hipMemSetAccess access-violates on a non-owner descriptor); owner access only\n",
++                      fn, dev);
++        return true;
++    }(__func__, r->device);
++    (void) peer_note;
++#else
 +    const int n_dev = ggml_backend_cuda_get_device_count();
 +    for (int d = 0; d < n_dev; d++) {
 +        const int p = ggml_cuda_get_physical_device(d);
@@ -51987,6 +52016,7 @@ index 000000000..ac772fe4c
 +            (void) cudaGetLastError();   // owner access stands; copies from that peer stage via host
 +        }
 +    }
++#endif
 +    (void) cuMemRelease(handle);   // the mapping keeps the physical alive
 +    if (vmm_trace_on()) {
 +        fprintf(stderr, "MMAP   addr=%8.3f MiB bytes=%7.3f host=%d\n", addr_off / 1048576.0, bytes / 1048576.0, (int) host);

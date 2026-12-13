@@ -378,6 +378,28 @@ hash is unchanged and the gate's arms read one hash), so the KLD point is the at
 0.000000 / 100.000 %.  `ENVIRONMENT.md` §2/§31, `DIAGNOSTIC.md` §31, `INVARIANTS.md` r497,
 `benchmarks/2026-12-12-stage-select-per-form.md`.
 
+### 261213.006 amendment: the Windows WDDM peer `hipMemSetAccess` grant is skipped at BOTH VMM map sites (contributor PR #496, @zhq445078388), blocks `0007` + `0012`
+
+* **`0007`** -- `ggml-cuda-vmm-region.cu`'s `vmm_map()` grants the OWNER `READWRITE` and then each peer best effort.
+  On Windows HIP the owner call succeeds and the first **non-owner** descriptor access-violates (`0xC0000005`) inside
+  `amdhip64_7.dll`, uncatchable, so a 2+-GPU `--kv-window` run died before its first token on `-sm layer` and
+  `-sm tensor` alike (1 GPU always worked).  The peers are now **not attempted at all** on that platform
+  (`#if defined(_WIN32) && defined(GGML_USE_HIP)`, with a one-time `-lv 4` INFO line naming the arm): a region needs
+  owner access only -- a tensor split is head-split and the window's spill is device-local -- and WDDM grants no
+  GPU-to-GPU peer access, so there was nothing to grant.  Linux and CUDA builds are byte-identical (proved with the
+  preprocessor, both passes; `INVARIANTS.md` r506).
+* **`0012`** -- `ggml-cuda-slab.cu`'s `ggml_cuda_vmm_map_phys()` has the same best-effort peer loop, and it is the call
+  site r493 recorded dying on Windows HIP.  It takes the same guard, so the owner grant is the only one issued there;
+  `granted` then keeps the owner bit only and `ggml_cuda_slab_peer_copy_ok()` answers "stage" for every pair, i.e.
+  cross-device copies take the pinned-host path that function exists for.  **The slab's Windows default is unchanged**
+  (`GGML_CUDA_SLAB` stays 0 there): what is removed is the peer-grant crash, so `GGML_CUDA_SLAB=1` now reaches the
+  owner grant.  Whether the slab then works on WDDM is the contributor's to measure and is not claimed here.
+* **No gate here can see this class** (`AGENTS.md`, the platform-guard row): the whole change is inside
+  `#if defined(_WIN32) && defined(GGML_USE_HIP)`.  Owed and done: `validate-set.sh`, the whole-set `all` build, the
+  preprocessor neutrality proof on both TUs in both passes (byte-equal token streams apart from one `# line` marker),
+  and `gate-kv-window-split.sh` -- the only Linux instrument that exercises `vmm_map` -- which PASSes every arm.  The
+  Windows behavioural arms are the contributor's (`INVARIANTS.md` r506, `WORKLOG.md` 261213.006).
+
 ### 261212.007 amendment: the per-context cuBLAS residency is bounded (issue #485, r496), block `0001`
 
 The reporter of issue #485 (`@sigmaSd`, a 16 GiB gfx1102 card carrying a 15 GiB model) measured a `hipMalloc` trace
