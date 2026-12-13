@@ -154,9 +154,10 @@ the `IQ4_NL` codebook, and the tile loaders decode IQ4 through a `v_perm_b32` LU
 four constants (verified byte for byte against the table, which carries `value + 128` because the kernel folds
 the bias into the FMA as `-128*d`).  Measured cost at ctx 512 / 10 chunks, 1 device, against the switch-off
 base: **`Q5_K` 0.009683 / 93.80 %**, **`IQ4_NL` 0.009282 / 92.59 %**, **`IQ4_XS` 0.006584 / 94.55 %**, all above
-the limit.  **Coverage cuts both ways**: the same dynamic `UD-Q4_K_M` file whose cost read 0.006269 when its
-`Q5_K`/`IQ4_XS` layers were declined now serves them (`q5k=339, iq4xs=219` of 948 dense launches) and reads
-**0.010258 / 93.41 %** — the arm buys more speed on a mixed quant and pays more for it, in the same change.  The fused lane still reproduces the unfused FP8 chain exactly on both types that reach it
+the limit.  **Coverage cuts both ways, and on a mixed quant it is the whole point**: the same dynamic `UD-Q4_K_M` file that
+read **+10.2 %** pp2048 (1367.63 → 1507.66 t/s) while its `Q5_K`/`IQ4_XS` layers were declined now serves them
+(`q5k=339, iq4xs=219` of 948 dense launches) and reads **+36.7 %** (1388.09 → 1898.48 t/s) — at a cost of
+**0.010258 / 93.41 %** against the earlier 0.006269 / 94.08 %.  More speed, more price, same switch.  The fused lane still reproduces the unfused FP8 chain exactly on both types that reach it
 (`Q5_K` -0.000000 / 100.000 %, `IQ4_NL` 0.000000 / 100.000 %), and the census breaks its counts out per type.
 This makes the `type=` fallback bucket much smaller in practice: a dynamic quant's quantized layers now mostly
 route.

@@ -32,7 +32,10 @@ and tile loaders agree.
 
 **Coverage cuts both ways, and that is the finding of record.**  This box's dynamic `UD-Q4_K_M` used to decline
 its `Q5_K`/`IQ4_XS` layers and read 0.006269 / 94.08 %; it now serves them (`dense=948(q4k=279,q5k=339,q6k=72,
-q80=24,iq4xs=219,iq4nl=15)`, `type=0`) and reads **0.010258 / 93.41 %**.  So on a mixed quant the extension buys
+q80=24,iq4xs=219,iq4nl=15)`, `type=0`) and reads **0.010258 / 93.41 %**.  On the speed side the same file moves
+from **+10.2 %** (1367.63 → 1507.66 t/s pp2048) to **+36.7 %** (1388.09 → 1898.48), which is the case the mixed
+quants actually live in -- so this is the change that makes the arm interesting for 4-bit usage, not just for
+`Q8_0`/`Q6_K`.  So on a mixed quant the extension buys
 more speed and charges more for it in the same change; on a pure file it is coverage that was simply missing.
 The `type=` fallback bucket in the census is now nearly empty on k-quant files, which is the point of the change.
 
@@ -48,8 +51,9 @@ policy is that a re-cut may not GROW the count, and this one had.
 same top p `100.000 %` for the switch-off path; **gfx1151 and gfx1100 inertness PASS** again on builds of this
 tree (`gemms=0`, text `b2db551df1f9` and `fa04ca1a9853`); `validate-set.sh` green (strict apply to `73c425e5f`,
 optional artifacts re-derived: `0100` alone `2ee652112`, `0101` alone `6038524c9`, cumulative `1b14e9bd8`);
-credit 0 debt; rung reconciliation 0 unexplained.  Owed for a release: `offline-tests` and gate 47 on this tree
-(both were green on `058c798c6`), plus the throughput arms if the maintainer wants them re-measured.
+credit 0 debt; rung reconciliation 0 unexplained.  `check-offline-tests.sh` **PASS** and gate 47 **PASS**
+(cumulative optional tree `1b14e9bd8`, `all` target, 16/16 libs resolve) on this tree, and
+`scripts/gate-evidence.sh check` answers `ok` for all four.  Nothing is owed except the maintainer's sign-off.
 
 ## 261212.019 (r503) -- PR #488 folded in: the RDNA4 FP8 E4M3 dense arm is IN the delivery, opt-in and default-OFF, with a cost-record gate (blocks `0006` + `0007` + `0011` + `0012` + `0016`)
 

@@ -64,7 +64,7 @@ evidence that decode was left alone.
 | sub-128-token prompt | inert, byte-identical text, no census line |
 | 4B `Q8_0` cost | 0.018511 / 92.04 % (the table above) |
 | `Q5_K` / `IQ4_NL` / `IQ4_XS` cost (PR #492) | 0.009683 / 93.80 %, 0.009282 / 92.59 %, 0.006584 / 94.55 % |
-| the same `UD-Q4_K_M` row, once its `Q5_K`/`IQ4_XS` layers are served | **0.010258 / 93.41 %** (was 0.006269 / 94.08 %) |
+| the same `UD-Q4_K_M` row, once its `Q5_K`/`IQ4_XS` layers are served | **0.010258 / 93.41 %** (was 0.006269 / 94.08 %), and **+36.7 %** pp2048 instead of +10.2 % |
 | fused lane vs unfused chain, new types | `Q5_K` -0.000000 / 100.000 %, `IQ4_NL` 0.000000 / 100.000 % |
 | default path vs the r502 base | **mean KLD 0.000000 / same-top-p 100.000 %** (prefill-logit gate, switch off) |
 | gfx1151 / gfx1100 | inert, `gemms=0`, identical text on each (`b2db551df1f9` / `fa04ca1a9853`) |
