@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.027 (after r504) -- branch audit and prune: 48 local refs and 3 `origin` refs held nothing outstanding, and 9 refs were deliberately kept
+
+**Scope.**  The delivery repo only: local branches and `origin`.  A contributor's fork is somebody else's
+repository and is not a pruning target here.  **No patch artifact changed**, so `scripts/validate-set.sh` is not
+owed; the checks this change owes are its own (the WORKLOG id and order, and the refs the entry names).
+
+**The oracle is not `git cherry` alone.**  A delivery fold re-authors or re-cuts a contributor's diff, so a
+contributor's commit and the delivery's copy of it rarely share a patch-id: a `pr-*` branch reading "unique:1" is
+the normal state of a PR that landed.  The evidence used instead was (a) ancestry of `main`, (b) patch-id equality
+where it does hold, and (c) the PR's own state from the API, which is what decides a pickup branch.
+
+**Local: 57 -> 9 branches.**  Deleted 48, each with its content recoverable from somewhere that survives:
+
+| group | count | why nothing is outstanding |
+|---|---:|---|
+| ancestors of `main` | 20 | the commits are *in* `main` |
+| patch-id-equal to `main` | 4 | the same diff is in `main` |
+| `pr-*` pickup branches | 35 | every one maps to a **closed** PR (34 distinct PRs, `pr312` and `pr312-head` share #312; checked per branch against the API: 10 merged, 24 closed unmerged); a head is restorable with `git fetch origin pull/NNN/head`, whose refs GitHub keeps |
+
+(The groups overlap in the total: 11 of the 35 pickup branches were also ancestors or patch-equal.)
+
+**`origin`: 13 -> 10.**  Deleted `campaign/mixed-ce-allreduce` (ancestor of `main`), `wip/adaptive-kv-stage`
+(patch-id equal) and `wip/state-stage-per-device` (ancestor).  Fifteen further remote-tracking refs had already
+been pruned by `git fetch --prune origin` before the audit: they were no longer on `origin` at all.
+
+**Kept, deliberately** -- these still hold commits that are in no other ref:
+
+* `baseline/` x 6 -- documented historical checkpoints (`archive/docs/baseline-history.md` names each one).  Four
+  are ancestors of `main` and one is patch-equal, so pruning them would lose no content, but they are published
+  reference anchors and retiring them is a documentation decision, not hygiene.
+* `mixed-split-boundary` (5 unique) -- its campaign record is in `archive/work/mixed-split-boundary/`, but the
+  prototype commits exist nowhere else.
+* `wip/host-memory-unification` (13 unique) and `wip/prefill-transport-pingpong` (16 unique) -- archived campaign
+  records exist for both, and each still carries prototype commits.
+
+**Local-only branches kept for a decision** (no remote, unmerged, so the local ref is the only copy; none is
+referenced by a current record): `wip-hc-docs-pre-rebase` (27 unique, 2026-11-27, docs from before the r383
+layer re-base), `wip/moe-gather-persistent` (6, 2026-10-02), `wip-kv-cache-q8-write` (2) and
+`wip-mrope-rope-fusion` (2) (2026-10-17), and `wip-gdn-conv-snapshot-fold`, `wip-gdn-l2-norm-pair`,
+`wip-spec-batch-budget` (1 each, 2026-10-16/17).  They are old scratch refs with no record pointing at them; they
+were left in place rather than deleted on an inference, and deleting them is the maintainer's call.
+
 ## 261212.026 (after r504) -- the FA rebuild tax is the *policy* layer, not the KV pair matrix: `wip/fa-tu-decoupling/` opens with the measurement and the split design
 
 **The maintainer's question, 2026-12-12:** the paired FA instance TUs are a standing development-speed problem, and
