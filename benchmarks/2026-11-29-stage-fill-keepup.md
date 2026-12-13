@@ -4,7 +4,7 @@ Box: 3 x R9700 (gfx1201), ROCm 10.2.0, 32-core, 91 GiB.  **GPU0** is PCIe 5.0 x1
 **GPU1** is an M.2 x4 slot that measures 14.4 GB/s — the analog of @DanoPTT's PCIe 3.0 x16 link (12.5-13.3 GB/s).
 Field shape throughout: Qwen3.8-Flash-Next `GSQ-RCO-IQ3_XXS`, `--n-cpu-moe 47 --host-experts pool`, a 40 012 MiB
 host set, `-c 131072 -np 2 --kv-unified -fa on -ctk q8_0 -ctv q8_0 -b/-ub 8192`, an 89 182-token L1 prompt, a
-fresh server per visit, greedy.  Harness: `wip/issue-388-389/visit.sh` (S1 -> L1 -> S2 -> L2).
+fresh server per visit, greedy.  Harness: `archive/work/issue-388-389/visit.sh` (S1 -> L1 -> S2 -> L2; the directory was in `wip/` until 2026-12-13).
 
 ## 1. The probe (the new measurement)
 

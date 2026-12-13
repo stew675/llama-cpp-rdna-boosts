@@ -1,8 +1,10 @@
 # spec-draft-mtp-vocab-relaunch — the r447 re-land's record and its `d2t` fixture
 
-**Status: CLOSED at r447** (2026-12-07).  The feature landed in the blocks, so this directory holds only the one
-artifact that is not reproducible from the repo alone: the **`d2t` fixture generator** used to reach the two
-acceptance arms no file on this box can reach.
+**Status: CLOSED at r447** (2026-12-07), **archived 2026-12-13.**  The feature landed in the blocks, so this
+directory holds only the one artifact that is not reproducible from the repo alone: the **`d2t` fixture
+generator** used to reach the two acceptance arms no file on this box can reach.  It left `wip/` on the
+maintainer's decision (the campaign is closed and its one survivor is a tool, so `wip/` was claiming an open
+campaign that is not one); the tool lives here unchanged and nothing in it is applied to a checkout.
 
 Record: `WORKLOG.md` 261207.009 · decision: `archive/work/upstream-rebase-261206/DECISIONS.md` D207 (**AMENDED** — both
 forms ship) · facts: `INVARIANTS.md` r447 · option: `ENVIRONMENT.md` §3 / `DIAGNOSTIC.md` §3 · per-block notes:

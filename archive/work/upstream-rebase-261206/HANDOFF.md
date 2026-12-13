@@ -83,7 +83,7 @@ scripts/validate-set.sh | tail -3                                               
 ```
 
 **The r447 option has a fixture** (`~/.cache/rdna-boosts/fixtures/qwen35-4b-d2t.gguf`, ~1 GiB, rebuilt by
-`wip/spec-draft-mtp-vocab-relaunch/make-d2t-fixture.py` from the stock 4B): an MTP-ONLY draft file with a trimmed
+`archive/work/spec-draft-mtp-vocab-relaunch/make-d2t-fixture.py` from the stock 4B): an MTP-ONLY draft file with a trimmed
 `output.weight` + a `d2t` table whose row `j` is token `j + 1000`.  Use it as
 `llama-cli -m <stock 4B> -md <fixture> --spec-type draft-mtp [-lv 4]`; the arms and their verdicts are
 `WORKLOG.md` 261207.009.  `-sm layer`/one device for the `d2t`-only arm — under `-sm tensor` upstream's own `d2t`

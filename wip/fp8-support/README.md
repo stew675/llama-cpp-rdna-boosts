@@ -1,12 +1,20 @@
 # wip/fp8-support — native FP8 E4M3 for llama.cpp (RDNA4)
 
-**Status: PARKED (2026-09-26), tracked as `TODO.md` #116** (the permanent handle; resume actions below and in
-`PLAN.md`).  Branch `wip/fp8-support`.  Re-based and building — the cllm FP8 work
+**Status: PARKED (2026-09-26), tracked as `TODO.md` **#472** — NOT dead, just low priority at the current time.**
+(The old handle was `#116`; it was deleted from `TODO.md` on 2026-12-11 with no record, so the maintainer re-issued
+the subject as `#472` on 2026-12-13 — resume actions below and in `PLAN.md`.)  Branch `wip/fp8-support`.  Re-based
+and building — the cllm FP8 work
 sits on the current `rdna-boosts` (r9) as **13 commits** (`patches-rebased/`, branch `fp8-rebase` in
 `~/llama-fp8`, tip `bc01a921e`, tree `f1e49b6f8`), clean on gfx1201 and fully **RDNA4-gated** — but
 **gate 2 FAILED**: the fp8 4B is **0.69x Q8_0** where cllm had **1.16x**, because the delivery's
 MMB/GEMM work made Q8_0 **+32 %** while the fp8 WMMA path did not follow.  Parked here — the main
-16-patch work takes priority.
+16-patch work takes priority, and this stays a low-priority project until it does.
+
+**Not superseded by r503's FP8 dense arm.**  `GGML_CUDA_MMB_FP8` (blocks `0006`/`0007`/`0011`/`0012`/`0016`, opt-in,
+default OFF) is an FP8 **compute path for int-quantized weights** — an E4M3 WMMA dense GEMM and a fused dense
+gate+up+SwiGLU tile serving `Q4_K`/`Q6_K`/`Q8_0`/`Q5_K`/`IQ4_XS`/`IQ4_NL`.  This campaign is a different thing: an FP8
+**weight type** plus the model-conversion path, which is what makes an `/llm/models/.../FP8/` checkpoint runnable at
+all.  Neither replaces the other.
 
 **Records:** `REBASE-2026-09-26.md` (what was dropped/resolved), `RESULTS-2026-09-26-rebase-gate.md`
 (the failing gate + profile).  **Resume** via `PLAN.md` next-actions: (1) A/B `mul_mat_fp8_wmma`

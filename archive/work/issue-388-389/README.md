@@ -1,10 +1,11 @@
 # issue-388-389 -- the staged fill's own rate, and what a transport region costs a gather
 
-> **CLOSED at r381 (2026-11-29).**  Both GitHub issues were resolved by one mechanism: the fill's effective rate at
+> **CLOSED at r381 (2026-11-29), ARCHIVED 2026-12-13.**  Both GitHub issues were resolved by one mechanism: the fill's effective rate at
 > one DMA's granularity is measured at load, and a link below `GGML_SCHED_STAGE_FILL_GBPS` carves no transport region
 > at all.  The record is `WORKLOG.md` 261129.008, `benchmarks/2026-11-29-stage-fill-keepup.md`, `INVARIANTS.md` r381
-> and `scripts/gate-stage-keepup.sh`; this directory keeps the harness and the five visit arms it was measured on.
-> It is not an open campaign and it is not a stub: the work is in `patches/` and the docs named above.
+> and `scripts/gate-stage-keepup.sh`; this directory keeps the harness and the five visit arms it was measured on,
+> and that benchmark now points here.  It is not an open campaign and it is not a stub: the work is in `patches/` and
+> the docs named above.
 
 ## The two issues, one mechanism
 
@@ -55,7 +56,7 @@ exists.
 Reproduce an arm:
 
 ```bash
-cd ~/llama-cpp-rdna-boosts/wip/issue-388-389
+cd ~/llama-cpp-rdna-boosts/archive/work/issue-388-389
 DEV=1 timeout 400 ./visit.sh my-arm                       # this box's own verdict
 DEV=1 timeout 400 ./visit.sh my-declined GGML_SCHED_STAGE_FILL_GBPS=999   # force the decline
 ```

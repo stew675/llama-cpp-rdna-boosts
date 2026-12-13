@@ -66,7 +66,9 @@ the campaigns' own status banners.  Two **index defects** were found and one was
    into `archive/worklog/WORKLOG-20261128.md` at their entry, with a dated note, and removed from `WORKLOG.md`'s
    tail.  A reader of the index was previously the only one who could find them.
 
-**Reported, not acted on (the maintainer's call).**
+**Reported (the maintainer ruled on every one of these the same day — see `261213.002`).**  The bullets
+below are the findings as reported; the ruling is that entry, and this list is corrected by it (two archives, a
+corrected row and a re-issued handle; `batch-composition-determinism/` and `bimodal-slab/` stay as they are).
 
 * `wip/fp8-support/` still says it is "tracked as `TODO` **#116**", and `TODO.md` **no longer carries that handle** —
   it was deleted on 2026-12-11 (`af50d191`, "Remove parked FP8 E4M3 entry") with no `WORKLOG` entry, so the
@@ -86,13 +88,63 @@ the campaigns' own status banners.  Two **index defects** were found and one was
 * `wip/batch-composition-determinism/` is a **finished study** — PR #383 rejected as superseded (with measurements
   proving it inert), issue #384 answered as the delivery's documented trade — marked `OPEN`.  It reads like a
   retained record (the instruments are what a revived submission would be judged with), not open work.
-* **Deliberately parked, unchanged:** `ple-residency/`, `vram-resident-slots/`, `fp8-support/`,
-  `prefill-decode-arms-v2/` (in progress), `bench-56gb/` (the rig other campaigns measure on).
+* **Deliberately parked, unchanged:** `ple-residency/`, `vram-resident-slots/`, `fp8-support/` (now handle
+  `#472`), `prefill-decode-arms-v2/` (in progress), `bench-56gb/` (the rig other campaigns measure on).
 
 **Verified.**  `scripts/check-credit.sh` green; `git grep` finds no live `wip/prefill-decode-arms/` pointer outside
 dated records (`archive/worklog/`, `archive/docs/`, `archive/work/` campaign narratives) and the immutable delivery
-artifacts; `wip/CAMPAIGNS.md` now carries 19 rows for 20 directories, the one exception being the closed
-`spec-draft-mtp-vocab-relaunch/` reported above.
+artifacts; `wip/CAMPAIGNS.md` then carried 19 rows for 20 directories, the one exception being the closed
+`spec-draft-mtp-vocab-relaunch/` reported above (`261213.002` archives it, so both sides of the audit close
+with rows == directories).
+
+## 261213.002 (no delivery revision) -- the maintainer's rulings on the `wip/` audit: two archives, a corrected row, and `TODO` #472 re-issued
+
+**Scope.**  This repo's records only.  **No patch artifact changed** (`patches/*.patch`,
+`rdna-boosts-all.patch`, `release.json`, `optional/*/*.patch` all untouched), so `scripts/validate-set.sh` is not owed;
+`scripts/check-credit.sh` is owed for `patches/README.md` and is green.  Carries out the rulings on the findings
+reported in `261213.001`, which see for the audit table.
+
+**ARCHIVED — `issue-388-389/`** -> [`archive/work/issue-388-389/`](archive/work/issue-388-389/README.md).  Closed at
+r381; the directory existed only for its harness and five visit arms, and keeping a closed campaign in `wip/` is
+what the WIP rules forbid (only `moe-cpu-overlap/` is marked RETAINED DELIBERATELY, and this is not one).  The
+benchmark that cites them now points at the archived path
+(`benchmarks/2026-11-29-stage-fill-keepup.md` §"Harness"), and the README's own `cd` line moved with it.  Dated
+`WORKLOG` references keep the path that was correct when they were written.
+
+**ARCHIVED — `spec-draft-mtp-vocab-relaunch/`** ->
+[`archive/work/spec-draft-mtp-vocab-relaunch/`](archive/work/spec-draft-mtp-vocab-relaunch/README.md).  CLOSED at
+r447 and it had neither a table row nor an archive move: it held one survivor, the `d2t` fixture generator, which
+travels with it and stays runnable in place.  The one live pointer to it moved too
+(`archive/work/upstream-rebase-261206/HANDOFF.md`); the `WORKLOG` 261207.009 and 261212.* records keep the old path
+as a historical location.  `wip/CAMPAIGNS.md` now reads **18 rows for 18 directories**.
+
+**CORRECTED — `bimodal-slab/`'s table row.**  It still called the arena sizing fix **S** a "beta candidate, nothing
+in `patches/`" forty revisions after S shipped as a block-09 amendment (r292,
+`archive/work/arena-steady-sizing/`, kill switch `MOE_EXPERT_CACHE_STEADY_REARM=0`).  The row now says what shipped,
+what is actually left (the §9 decisions **A** decline the mode / **C** reopen on a 16 GiB card / **D** fold §3.5's
+sizing facts into `INVARIANTS.md`, plus the one arm §9 says to measure before S is called done: the **disk/`DIO`
+tier** sweep, which the partial-pool arm does not substitute for), and the maintainer's note that the campaign is
+**deprioritised by other work, not abandoned**.  The directory stays open.
+
+**RE-ISSUED — `TODO` #472 (the native FP8 E4M3 campaign).**  `wip/fp8-support/` still cited `#116`, which was deleted
+from `TODO.md` on 2026-12-11 (`af50d191`) with no record, so both the campaign README and its `CAMPAIGNS.md` row
+named a handle that resolved to nothing.  The maintainer's ruling: the subject is **parked and low priority, not
+dead** — re-issue it.  `#472` is now a PARKED row with a `## 472.` body that restores the deleted scoping (the
+weight type and the HF conversion path, the port's state, gate 2's 0.69x Q8_0 failure, the five resume actions),
+the campaign README names it, and the next free handle is `#473`.  The row also records what this is **not**: r503's
+`GGML_CUDA_MMB_FP8` dense GEMM is a compute path for int-quantized weights, so it neither closes nor supersedes a
+campaign whose subject is an FP8 *weight type* an `/llm/models/.../FP8/` checkpoint needs to load at all.
+
+**NOT ACTED ON.**  `batch-composition-determinism/` is left exactly as it is (the maintainer's call is pending); for
+the record it is the two assessments of 2026-11-28 — contributor PR #383's fair-share rotation rejected as
+superseded by r373 (measured inert: the patched build reproduces the unmodified build's hashes bit for bit) and
+issue #384's 9..16-row verify-band report answered as the delivery's documented trade (`GREEDY-PURITY.md` §11/§63),
+with both instruments (`fair-share-repeat.py`, `mulmat-width-probe.cpp`) kept in the directory.
+
+**Verified.**  `scripts/check-credit.sh` green (55 handles, 122 rows, 0 debt); `wip/CAMPAIGNS.md` reads 18 rows for
+18 directories; no live `wip/issue-388-389/` or `wip/spec-draft-mtp-vocab-relaunch/` pointer remains outside dated
+records; `TODO.md`'s open list carries `#378` and `#472`, its numbering note names `#473` next, and the deleted
+`#116` is named only as history.
 
 ## Archive index — days before today
 
