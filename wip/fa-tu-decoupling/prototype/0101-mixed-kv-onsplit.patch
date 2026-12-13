@@ -1,0 +1,391 @@
+From 5a2cb75be4458a40d37bbf7bfac3ed46ff77fcf3 Mon Sep 17 00:00:00 2001
+From: wip <wip@local>
+Date: Sun, 13 Dec 2026 11:51:43 -0600
+Subject: [PATCH] B: 0101 mixed-KV re-cut onto the split policy layer
+
+---
+ ggml/src/ggml-cuda/fattn-rdna-policy.cu       | 49 ++++++++++++++++++-
+ ggml/src/ggml-cuda/fattn-rdna-policy.cuh      |  5 ++
+ ggml/src/ggml-cuda/fattn-tile.cu              | 36 ++++++++++++++
+ ggml/src/ggml-cuda/fattn.cu                   | 14 ++++++
+ .../fattn-tile-instance-q8_0-q4_0.cu          | 16 ++++++
+ .../fattn-tile-instance-q8_0-q5_1.cu          | 16 ++++++
+ .../template-instances/generate_cu_files.py   | 30 ++++++++++--
+ src/llama-context.cpp                         | 23 ++++++++-
+ tests/test-backend-ops.cpp                    |  9 ++++
+ tests/test-logits-width-probe.cpp             | 11 +++--
+ 10 files changed, 198 insertions(+), 11 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q4_0.cu
+ create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q5_1.cu
+
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+index 0d244482f..982fdfcce 100644
+--- a/ggml/src/ggml-cuda/fattn-rdna-policy.cu
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
+@@ -221,6 +221,44 @@ int ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_tensor
+     return tk != FATTN_KV_NATIVE_NONE && tk == ggml_cuda_fattn_kv_native_type(V) ? tk : FATTN_KV_NATIVE_NONE;
+ }
+ 
++// Mixed K/V: a q8_0 K with a smaller quantized V (q4_0 / q5_0 / q5_1), each operand read through its own
++// dequant arm.  The MMA kernel takes a native type per operand; the tile kernel has one instance per pair,
++// for head 256 only (ggml_cuda_fattn_tile_kv_mixed_ok).  GGML_CUDA_FA_KV_MIXED=0: off, a mixed pair is then
++// staged through F16 as before.
++static inline bool ggml_cuda_fattn_kv_mixed_native(const ggml_tensor * K, const ggml_tensor * V) {
++    static const bool on = []() {
++        const char * env = getenv("GGML_CUDA_FA_KV_MIXED");
++        return env == nullptr || atoi(env) != 0;
++    }();
++    if (!on || K == nullptr || V == nullptr) {
++        return false;
++    }
++    if (ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_Q8_0) {
++        return false;
++    }
++    const int tv = ggml_cuda_fattn_kv_native_type(V);
++    return tv == FATTN_KV_NATIVE_Q4_0 || tv == FATTN_KV_NATIVE_Q5_1;
++}
++
++// Whether this BUILD compiled a tile instance for the mixed V type (`GGML_CUDA_FA_QUANTS` decides it at configure
++// time; every non-listed pair is defined 0).  A pair that is not compiled must be REFUSED rather than dispatched:
++// the f16-staging fallback for an uncompiled pair wrote past its staged arena and aborted with
++// HSA_STATUS_ERROR_MEMORY_FAULT in `dequantize_block<..., dequantize_q4_0>` at head 256 on gfx1201, and the process
++// then spun (measured 2026-12-04: 32 min at 100 % CPU) -- `TODO` #421, which this predicate retires.
++static inline bool ggml_cuda_fattn_tile_kv_mixed_compiled(const ggml_type type_V) {
++    switch (type_V) {
++        case GGML_TYPE_Q4_0: return GGML_CUDA_FA_Q8_0_Q4_0 != 0;
++        case GGML_TYPE_Q5_1: return GGML_CUDA_FA_Q8_0_Q5_1 != 0;
++        default:             return false;
++    }
++}
++
++// Exported (0101): the tile dispatcher and the graph's 'is this pair staged' test call it from their own TUs.
++bool ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V) {
++    return ggml_cuda_fattn_kv_mixed_native(K, V) && K->ne[0] == 256 && V->ne[0] == 256 &&
++        ggml_cuda_fattn_tile_kv_mixed_compiled(V->type);
++}
++
+ // Is the DIAGONAL typed instance for this K/V type compiled?  Since D104 a tile/mma instance is a
+ // (type_K, type_V) pair, and a dispatcher whose pair was not compiled falls back to f16-f16 WITH the
+ // classic F16 conversion -- i.e. both operands need the node's staging scratch.  The scratch sizing
+@@ -264,6 +302,9 @@ ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V
+     if (K->type == GGML_TYPE_BF16 && V->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc)) {
+         return GGML_TYPE_BF16;
+     }
++    if (ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
++        return K->type;
++    }
+     const int tile_native = ggml_cuda_fattn_tile_kv_native_type(K, V);
+     return (tile_native == FATTN_KV_NATIVE_BF16) ? GGML_TYPE_F16
+                                                  : ggml_cuda_fattn_native_ggml_type(tile_native);
+@@ -316,6 +357,11 @@ bool ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type typ
+     return tile == type_k && tile == type_v;
+ }
+ 
++// The tile instantiation's V type: its K/V type, except for a mixed pair the tile kernel has an instance for.
++ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc) {
++    return ggml_cuda_fattn_tile_kv_mixed_ok(K, V) ? V->type : ggml_cuda_fattn_tile_type(K, V, cc);
++}
++
+ // Decode/verify band (n_q <= 8) on RDNA4: the whole GQA group is folded into one block
+ // (ncols2 = 8) via the WMMA kernel instead of the tile kernel's ncols2 = 2, which fetches and
+ // dequantizes every K/V element once per head pair (3x for GQA 6).  This is the default; the env var
+@@ -618,7 +664,8 @@ bool ggml_cuda_fattn_band_wmma_applies(const int cc, const ggml_tensor * dst) {
+     // is the default since the r6 flip; it is deliberately NOT banded while it is staged, where the
+     // whole-cache conversion dominates (that staged case only appears under GGML_CUDA_FA_KV_NATIVE=0).
+     const int  kv_native = ggml_cuda_fattn_kv_native_type(K);
+-    const bool kv_quant  = kv_native != FATTN_KV_NATIVE_NONE && kv_native == ggml_cuda_fattn_kv_native_type(V);
++    const bool kv_quant  = (kv_native != FATTN_KV_NATIVE_NONE && kv_native == ggml_cuda_fattn_kv_native_type(V)) ||
++        ggml_cuda_fattn_kv_mixed_native(K, V);
+     const bool kv_f16    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+     const bool kv_ok     = kv_quant || kv_f16;
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cuh b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+index bdd2ba243..826d4862c 100644
+--- a/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
++++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cuh
+@@ -30,6 +30,11 @@ int       ggml_cuda_fattn_tile_kv_native_type(const ggml_tensor * K, const ggml_
+ bool      ggml_cuda_fattn_type_pair_compiled(const ggml_type type);
+ ggml_type ggml_cuda_fattn_tile_type(const ggml_tensor * K, const ggml_tensor * V, const int cc);
+ ggml_type ggml_cuda_fattn_tile_type_op(const ggml_tensor * K, const ggml_tensor * V, const int cc, const bool indexed_bias);
++// Optional block 0101 (mixed K/V): the tile instantiation's V type, which differs from its K type only for a
++// mixed pair the build has a dedicated instance for.  Declared here because fattn-tile.cu, which selects the
++// instance, is not this TU.
++bool      ggml_cuda_fattn_tile_kv_mixed_ok(const ggml_tensor * K, const ggml_tensor * V);
++ggml_type ggml_cuda_fattn_tile_type_V(const ggml_tensor * K, const ggml_tensor * V, const int cc);
+ bool      ggml_cuda_fattn_kv_pair_native_host(int cc, ggml_type type_k, ggml_type type_v);
+ int       ggml_cuda_fattn_band_wmma_ncols1(const ggml_tensor * dst);
+ int       ggml_cuda_fattn_band_wmma_split(const ggml_tensor * dst, const int tiles, const int nwarps);
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cu b/ggml/src/ggml-cuda/fattn-tile.cu
+index ffa8c7e3c..ad539ec2d 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cu
++++ b/ggml/src/ggml-cuda/fattn-tile.cu
+@@ -97,6 +97,42 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor
+     const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[ggml_cuda_get_device()].cc,
+                                                            ggml_flash_attn_ext_has_indexed_bias(dst));
+ 
++    // optional block 0101 -- MIXED K/V: a q8_0 K with a smaller quantized V (head 256 only, gated by
++    // ggml_cuda_fattn_tile_kv_mixed_ok in fattn-rdna.cuh) reads each operand through its OWN arm, so it takes
++    // the (type_K, type_V) PAIR instance.  That pair is only compiled when the build's GGML_CUDA_FA_QUANTS
++    // lists it, so a build without it must STAGE BOTH OPERANDS TO F16 and NOT fall through to the diagonal
++    // q8_0 instance: a diagonal instance read as q8_0 would dequantize a q4_0/q5_0/q5_1 V as q8_0 -- wrong
++    // numbers, not a slow path.  (Measured: without this guard the FA_EXT op matrix fails every
++    // type_K=q8_0,type_V=q5_1 row against the CPU reference.)
++    {
++        // The gate is the MIXED PAIR PREDICATE, never a comparison of the two selected types: `tile_type`
++        // above is F16 for every indexed-bias case (ggml_cuda_fattn_tile_type_op's override), so comparing the
++        // two would fire for a DIAGONAL q4_0/q4_0 case with a bias and dispatch the q8_0/q4_0 instance at it --
++        // measured: NaN at index 1 on FLASH_ATTN_EXT(hs=128,...,sinks=1,type_KV=q4_0) as soon as the pair was
++        // compiled.  ggml_cuda_fattn_tile_kv_mixed_ok requires a q8_0 K and 256-wide K and V, so a bias or a
++        // narrow head can never reach it.
++        const int tile_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++        if (ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
++            const ggml_type tile_type_V = ggml_cuda_fattn_tile_type_V(K, V, tile_cc);
++#define FATTN_TILE_MIXED_CASE(TV)                                                                        \
++            if constexpr (GGML_CUDA_FA_Q8_0_##TV) {                                                  \
++                if (tile_type_V == GGML_TYPE_##TV) {                                                 \
++                    ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_##TV>(  \
++                        ctx, dst);                                                                   \
++                    return;                                                                              \
++                }                                                                                         \
++            }
++            FATTN_TILE_MIXED_CASE(Q4_0)
++            FATTN_TILE_MIXED_CASE(Q5_1)
++#undef FATTN_TILE_MIXED_CASE
++            // An uncompiled mixed pair never reaches this point: `ggml_cuda_fattn_tile_kv_mixed_ok` requires the
++            // compiled instance and `ggml_cuda_flash_attn_ext_supported` refuses the op otherwise (`TODO` #421).
++            // The f16-staging fallback that used to live here is DELETED: it wrote past its staged arena and
++            // aborted with HSA_STATUS_ERROR_MEMORY_FAULT at head 256 on gfx1201 rather than producing a result.
++            GGML_ABORT("a mixed K/V pair reached the tile dispatcher without a compiled instance");
++        }
++    }
++
+     FATTN_TILE_CASE(F16)
+     FATTN_TILE_CASE(Q4_0)
+     FATTN_TILE_CASE(Q5_1)
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 658f983af..b05bdc046 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1305,11 +1305,25 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     }
+ }
+ 
++// A mixed K/V pair (type_K != type_V) is served ONLY by the pair instances this build compiled: with the default
++// `GGML_CUDA_FA_QUANTS` (the nine diagonal pairs) the tile pair instances are defined 0, and the f16-staging
++// fallback that used to catch such a pair read past its staged arena and aborted with
++// HSA_STATUS_ERROR_MEMORY_FAULT at head 256 on gfx1201 (the process could then spin -- `TODO` #421).  So an
++// uncompiled mixed pair is UNSUPPORTED here: the scheduler places the op on the CPU backend, which serves it
++// correctly.  `GGML_CUDA_FA_KV_MIXED=0` therefore declines the pair to the CPU rather than staging it.
++static bool ggml_cuda_fattn_mixed_pair_unservable(const ggml_tensor * K, const ggml_tensor * V) {
++    return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
++}
++
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+     if (kernel == BEST_FATTN_KERNEL_NONE) {
+         return false;
+     }
++    // a mixed K/V pair this build has no instance for takes the CPU backend (see the note above)
++    if (ggml_cuda_fattn_mixed_pair_unservable(dst->src[1], dst->src[2])) {
++        return false;
++    }
+     // The derived kq mask is implemented by the MMA and the tile kernels.  The vec kernel has no
+     // derived arm, but it is decode/verify-only (n_tps <= 2) while the derived form only exists for
+     // prefill-shaped batches (kq_mask_derivable() rejects n_tokens <= 8), so it is unreachable there;
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q4_0.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q4_0.cu
+new file mode 100644
+index 000000000..cb62bd9e9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q4_0.cu
+@@ -0,0 +1,16 @@
++// This file has been autogenerated by generate_cu_files.py, do not edit manually.
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(40, 40, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(64, 64, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(72, 72, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(80, 80, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(96, 96, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(112, 112, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(192, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
++DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q5_1.cu b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q5_1.cu
+new file mode 100644
+index 000000000..24a7835b5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-tile-instance-q8_0-q5_1.cu
+@@ -0,0 +1,16 @@
++// This file has been autogenerated by generate_cu_files.py, do not edit manually.
++
++#include "../fattn-tile.cuh"
++
++DECL_FATTN_TILE_CASE(40, 40, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(64, 64, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(72, 72, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(80, 80, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(96, 96, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(112, 112, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(192, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
++DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
+diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
+index dc4419755..47bb2efb4 100755
+--- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
++++ b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
+@@ -49,6 +49,19 @@ DECL_FATTN_TILE_GQA6_FOLD_CASE();
+ 
+ SOURCE_FATTN_TILE_CASE = "DECL_FATTN_TILE_CASE({head_size_kq}, {head_size_v}, {type_k}, {type_v});\n"
+ 
++# The mixed (q8_0 K, smaller quantized V) tile pair.  Dedicated TUs because the delivery's own tile set is
++# diagonal-only (the tile family cannot select a mixed pair on its own); this is the arm
++# ggml_cuda_fattn_tile_kv_mixed_ok reaches.  ONE file per pair carrying EVERY head size, in the same form as
++# the diagonal files: ggml_cuda_flash_attn_ext_tile_switch_head_size() instantiates the whole head-size switch
++# for whatever pair it is called with, so a pair that defines fewer shapes than the switch names leaves
++# undefined symbols in libggml-hip (measured at r443 with a 256-only mixed TU: 10 of them, and
++# `test-backend-ops` then died with `symbol lookup error` before a single mixed case could run).
++SOURCE_FATTN_TILE_MIXED = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
++
++#include "../fattn-tile.cuh"
++
++"""
++
+ SOURCE_FATTN_VEC = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
+ 
+ #include "../fattn-vec.cuh"
+@@ -129,9 +142,9 @@ for filename in glob("*.cu"):
+ # One translation unit per tile-selectable K/V type, carrying every head size inside it: upstream
+ # 94a1e4b72's typed-instance grouping.  DIAGONAL ONLY -- see TILE_TYPES_KV above for why the tile family
+ # cannot select a mixed pair, and note that optional block 0101 (mixed K/V) ships its own dedicated
+-# `fattn-tile-instance-dkq256-dv256-q8_0-<type_v>.cu` files for the three mixed pairs it actually reaches,
+-# so it does not depend on anything generated here.  CMake globs the combination form via
+-# ggml_cuda_fattn_instances(), so the file name must be fattn-tile-instance-<type>-<type>.cu.
++# `fattn-tile-instance-q8_0-<type_v>.cu` files for the two mixed pairs it actually reaches, generated below
++# in the same per-pair form.  CMake globs the combination form via ggml_cuda_fattn_instances(), so the file
++# name must start with fattn-tile-instance-<type_K>-<type_V>.
+ for type_k in TILE_TYPES_KV:
+     path = f"fattn-tile-instance-{get_short_name(type_k)}-{get_short_name(type_k)}.cu"
+     with open(path, "w") as f:
+@@ -145,6 +158,17 @@ for type_k in TILE_TYPES_KV:
+ # The padded GQA-6 kernel has a dedicated translation unit so no existing tile instantiation contains its code.
+ with open("fattn-tile-gqa6-fold-dkq256-dv256-q8_0.cu", "w") as f:
+     f.write(SOURCE_FATTN_TILE_GQA6_FOLD)
++# mixed K/V pairs of the tile kernel (q8_0 K, smaller V).  The file name starts with
++# fattn-tile-instance-<type_K>-<type_V> so ggml_cuda_fattn_instances()'s glob appends it; the shapes inside
++# are the same set (and the same DKQ->DV overrides) the diagonal TUs carry, which is what the head-size
++# switch names.
++for type_v in ["GGML_TYPE_Q4_0", "GGML_TYPE_Q5_1"]:
++    with open(f"fattn-tile-instance-q8_0-{get_short_name(type_v)}.cu", "w") as f:
++        f.write(SOURCE_FATTN_TILE_MIXED)
++        for head_size_kq in HEAD_SIZES_KQ:
++            head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
++            f.write(SOURCE_FATTN_TILE_CASE.format(head_size_kq=head_size_kq, head_size_v=head_size_v,
++                                                  type_k="GGML_TYPE_Q8_0", type_v=type_v))
+ 
+ for type_k in TYPES_KV:
+     for type_v in TYPES_KV:
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9baa633f5..316786da0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -6948,9 +6948,28 @@ llama_context * llama_init_from_model(
+     // split/flash-attention one - assumes type_k == type_v, so a mixed configuration is rejected
+     // rather than accepted as a slow-but-valid one.  Both types default to f16, so only an explicit
+     // --cache-type-k (or --cache-type-v) can trigger this.
+-    if (params.type_k != params.type_v) {
++    // Exception: a q8_0 K with a q4_0 / q5_0 / q5_1 V on a model whose attention heads are all 256 wide.  The HIP
++    // flash-attention kernels read that pair natively (ggml_cuda_fattn_kv_mixed_native and
++    // ggml_cuda_fattn_tile_kv_mixed_ok in ggml/src/ggml-cuda/fattn-rdna.cuh), so it is smaller and not staged.
++    // The tile kernel's mixed instances exist for head 256 only, so any other head size keeps the rule.
++    bool kv_mixed_native = params.type_k == GGML_TYPE_Q8_0 &&
++        (params.type_v == GGML_TYPE_Q4_0 || params.type_v == GGML_TYPE_Q5_1);
++    // The sparse attention op (GGML_OP_FLASH_ATTN_QSA, built by qwen4exp) requires K->type == V->type
++    // (ggml/src/ggml-cuda/fattn-qsa.cu), so a model that uses it keeps the rule although its heads are 256 wide.
++    if (model->arch == LLM_ARCH_QWEN4EXP) {
++        kv_mixed_native = false;
++    }
++    for (uint32_t il = 0; kv_mixed_native && il < model->hparams.n_layer_all; ++il) {
++        if (model->hparams.has_kv(il) &&
++                (model->hparams.n_embd_head_k(il) != 256 || model->hparams.n_embd_head_v(il) != 256)) {
++            kv_mixed_native = false;
++        }
++    }
++    if (params.type_k != params.type_v && !kv_mixed_native) {
+         LLAMA_LOG_ERROR("%s: models require the same K and V cache types, got K=%s and V=%s; "
+-                "set --cache-type-v to match --cache-type-k (both default to f16)\n",
++                "set --cache-type-v to match --cache-type-k (both default to f16); the one mixed form is "
++                "K=q8_0 with V=q4_0, q5_0 or q5_1 on a model whose attention heads are all 256 wide and that does not use "
++                "the sparse (QSA) attention\n",
+                 __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+         return nullptr;
+     }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 9706c2f49..5d70cab62 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16317,6 +16317,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // mixed K/V cache types (q8_0 K, smaller V) at head 256: decode / verify widths and a prefill width, GQA 4 and 6
++    for (ggml_type type_V : { GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, }) {
++        for (int gqa : { 4, 6, }) {
++            for (int nb : { 1, 3, 8, 32, }) {
++                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {gqa, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, type_V));
++            }
++        }
++    }
++
+     // KV-head counts that do not divide the device count
+     for (int hs : { 128, 256, 512, }) {
+         for (int nh : { 1, 2, 6, }) {
+diff --git a/tests/test-logits-width-probe.cpp b/tests/test-logits-width-probe.cpp
+index 5b1e3702c..285dc1e8a 100644
+--- a/tests/test-logits-width-probe.cpp
++++ b/tests/test-logits-width-probe.cpp
+@@ -21,6 +21,7 @@
+ // Env: RS=0|from_w|<n>  pins llama_context_params.n_rs_seq (default 0 = plain decode)
+ //      FA=0|1|auto     (default auto)
+ //      KV=f16|bf16|q8_0|q4_0|... (default f16)
++//      KVV=q4_0|q5_0|q5_1 the V cache type when it differs from KV (the mixed pairs: KV=q8_0)
+ // Exit: 0 all rows bit-identical across widths, 2 otherwise.
+ 
+ #include "llama.h"
+@@ -43,9 +44,9 @@ static uint64_t fnv1a(const void * p, size_t n) {
+     return h;
+ }
+ 
+-static ggml_type kv_from_env() {
+-    const char * s = getenv("KV");
+-    if (!s) return GGML_TYPE_F16;
++static ggml_type kv_from_env(const char * name = "KV", ggml_type dflt = GGML_TYPE_F16) {
++    const char * s = getenv(name);
++    if (!s) return dflt;
+     if (!strcmp(s, "f16"))   return GGML_TYPE_F16;
+     if (!strcmp(s, "bf16"))  return GGML_TYPE_BF16;
+     if (!strcmp(s, "q8_0"))  return GGML_TYPE_Q8_0;
+@@ -54,7 +55,7 @@ static ggml_type kv_from_env() {
+     if (!strcmp(s, "q5_0"))  return GGML_TYPE_Q5_0;
+     if (!strcmp(s, "q5_1"))  return GGML_TYPE_Q5_1;
+     if (!strcmp(s, "iq4_nl"))return GGML_TYPE_IQ4_NL;
+-    fprintf(stderr, "unknown KV=%s\n", s);
++    fprintf(stderr, "unknown %s=%s\n", name, s);
+     exit(1);
+ }
+ 
+@@ -178,7 +179,7 @@ int main(int argc, char ** argv) {
+                                     : (fa && (!strcmp(fa, "1") || !strcmp(fa, "on")))  ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+                                     : LLAMA_FLASH_ATTN_TYPE_AUTO;
+             }
+-            cp.type_k = kv_type; cp.type_v = kv_type;
++            cp.type_k = kv_type; cp.type_v = kv_from_env("KVV", kv_type);
+             llama_context * ctx = llama_init_from_model(model, cp);
+             if (!ctx) { fprintf(stderr, "ctx init failed (arm=%s W=%d)\n", label, W); return 1; }
+ 

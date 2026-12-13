@@ -119,28 +119,43 @@ deliberate: cheapest-conflict first, upstream-shaped last.
 
 **Oracle:** the tools reproduce the numbers in `MEASUREMENTS.md` on a second invocation. No gate.
 
-### `S1` — split the policy layer (the 80/20)
+### `S1` — split the policy layer (the 80/20) — **BUILT AND MEASURED, `MEASUREMENTS.md` §M7**
+
+> **CORRECTION (measured 2026-12-13).** The step as first written — "a new `fattn-rdna-policy.cuh` takes the
+> runtime half", i.e. a split across two *headers* — **does not reach the oracle**, and the reason is §F2 read
+> one level too shallow: `_tile_case<>` and the MMA case are **templates defined in `fattn-tile.cuh` /
+> `fattn-mma-f16.cuh`**, and every instance TU *explicitly instantiates* them (`DECL_FATTN_*_CASE`).  The
+> launcher is therefore inside the instance TU's cone wherever its header lives, so a header of *inline
+> bodies* stays in the cone too.  The bodies must move to a **translation unit**.  Both shapes were built:
+> the header-only split measures 178 → 178; the shape below measures **178 → 1**.
 
 Move, without changing a line of logic:
 
-* `fattn-rdna.cuh` keeps **only** what a kernel instantiation needs at compile time (the `FATTN_KV_NATIVE_*`
-  enum, `ggml_cuda_fattn_native_type_from_kernel<>`, the constexpr config tables, `…_tile_use_bf16<>`).
-* a new `fattn-rdna-policy.cuh` takes the runtime half: `ggml_cuda_fattn_tile_type[_op]`,
-  `ggml_cuda_fattn_tile_type_V`, `ggml_cuda_fattn_kv_pair_native_host`, `ggml_cuda_fattn_band_wmma_applies`,
-  `ggml_cuda_fattn_kv_mixed_native`, `ggml_cuda_fattn_tile_kv_mixed_{ok,compiled}`, and every `getenv`
-  cache.
-* `fattn.cuh`'s kernel-choice predicate moves the same way (it is 26 lines; split it or leave it with the
-  policy header, but it must leave the kernel cone).
-* four `#include "fattn-rdna-policy.cuh"` lines land in the four TUs that call the policy layer.
+* `fattn-rdna.cuh` keeps **only** what a kernel instantiation needs at compile time: `GGML_CUDA_FA_Q8_CHUNK`,
+  `enum fattn_kv_native_type`, `FATTN_KV_NATIVE_PER_OPERAND`, and `ggml_cuda_fattn_native_type_from_kernel<>`
+  (a `constexpr` the tile/mma bodies read in `if constexpr`).  685 → 69 lines.  It `#include`s the policy
+  declarations header, so no call site changes and **no upstream file is touched**.
+* a new `fattn-rdna-policy.cuh` holds the **declarations** only — the 10 predicates the launcher, the
+  dispatcher and the two optional-block call sites use (`…_kv_native_type`, `…_tile_kv_native_type`,
+  `…_type_pair_compiled`, `…_tile_type[_op]`, `…_kv_pair_native_host`, `…_band_wmma_ncols1`,
+  `…_band_wmma_split`, `…_band_fetch_ahead_enabled`, `…_band_wmma_applies`).
+* a new `fattn-rdna-policy.cu` holds the **bodies**, moved verbatim, with every `getenv` cache and all the
+  design prose that goes with them.  The 10 exported definitions lose `static inline`; the helpers used only
+  inside the TU keep it.
+* `fattn.cuh`'s kernel-choice predicate is **not** moved: measurement found no policy predicate in it, and
+  moving it would have been an upstream `removal`/`signature` seam for no gain.  `S1` therefore has **zero**
+  upstream seams — `SEAMS.tsv` stays empty, where the design predicted four `include` rows.
 
-**Oracle:** token-stream equality per TU (`clang -E`, both passes, masked), byte-identical objects for the
-instance TUs, then `tools/rebuild-matrix.sh` showing a *policy-header* touch rebuilding the dispatcher set
-and not the 171 instance TUs.
+**Oracle, as measured:** line-set equality (578 of the 583 removed lines appear verbatim; the other 5 are two
+comments the move made wrong), same-seed greedy text identical (`sha=ad1333a99867` both arms), the
+`GGML_CUDA_FA_STAGE_PROBE` dispatch census **byte-identical** on the default and the band-forced arm,
+`test-backend-ops -o FLASH_ATTN_EXT` **7763/7763**, `scripts/check-shlib-symbols.sh` green, and
+`tools/rebuild-matrix.sh` showing a policy **body** touch rebuilding **1** object.
 
-**Conflict surface:** four additive `#include` lines plus, if a policy function had to move across an
-`extern` boundary, a declaration. Nothing in upstream's code is re-expressed.
-
-**Expected:** policy edit 178 → ~4 objects (171 instance TUs out of the cone); cold build unchanged.
+**Expected (now measured):** policy body edit **178 → 1** object, **4 m 54 s → 1.3 s**; cold build unchanged
+(the bodies were a negligible part of a 120 s tile TU); an API edit or a kernel-shape edit still costs the full
+set, which is `S3`/`S4`'s business.  **Side effect:** the optional block `0101` must be re-cut —
+[`OPTIONAL-INTERACTION.md`](OPTIONAL-INTERACTION.md).
 
 ### `S2` — narrow `common.cuh`
 

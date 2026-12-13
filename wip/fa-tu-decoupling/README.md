@@ -1,10 +1,23 @@
 # FA translation-unit decoupling — put the *policy* out of the kernel instantiations' include cone
 
-**Status: OPEN — a design campaign. Nothing here is in `patches/`, nothing is applied to any `llama.cpp`
-checkout, no block is proposed and no `TODO.md` handle is taken.**  Its own revision track is `-wip`
-(`fa-tu-decoupling-wip1`); it never consumes a delivery revision.  Seeded 2026-12-12 at the maintainer's
-request, after a build-time investigation into why small changes to a handful of files force a full
-FlashAttention rebuild.
+**Status: OPEN — a design campaign, with `S0` DONE and `S1` BUILT AND MEASURED (2026-12-13).**  Nothing here
+is in `patches/`, nothing is applied to any `llama.cpp` checkout, no block is proposed and no `TODO.md`
+handle is taken.  Its own revision track is `-wip` (`fa-tu-decoupling-wip1`); it never consumes a
+delivery revision.  Seeded 2026-12-12 at the maintainer's request, after a build-time investigation into why
+small changes to a handful of files force a full FlashAttention rebuild.
+
+**Where the ladder actually stands:**
+
+| step | state | result |
+|---|---|---|
+| `S0` | **done** | the matrix reproduces on `gfx1201`; a 1-line policy edit measures **4 m 54 s / 111 CPU-min** (a `touch` with unchanged content: 1.6 s — ccache handles a touch, not an edit) |
+| `S1` | **built + measured**, prototype in [`prototype/`](prototype/README.md) | a policy **body** edit: **178 objects / 4 m 54 s -> 1 object / 1.3 s**.  The design's own `S1` shape did *not* reach this — see [`MEASUREMENTS.md`](MEASUREMENTS.md) §M7.1: the bodies must leave the include cone, not merely the file |
+| `S2` | measured, not started | **viable but modest**: 52 delivery-added inline functions, 98 call edges, widest fan-out 8 files -> ~315 objects down to tens ([`MEASUREMENTS.md`](MEASUREMENTS.md) §M8) |
+| `S3`/`S4` | not started | the high-conflict half, still `D2` |
+| `S5` | not started | — |
+
+**The optional block `0101` is affected** — its 5 policy hunks land in the new TU, and a re-cut exists.  `0100`
+is not.  [`OPTIONAL-INTERACTION.md`](OPTIONAL-INTERACTION.md).
 
 **The question this campaign answers.** The delivery's FA instance TUs are expensive and were named as a
 standing development-speed problem. The investigation's finding is that **the pair matrix is not the
@@ -23,6 +36,9 @@ upstream re-base.
    re-measured before any step is called done.
 4. [`UPSTREAM-PR.md`](UPSTREAM-PR.md) — which parts are upstream-shaped, in what order, and the rule that
    lets the delivery drop its copy in one commit when upstream lands it.
+5. [`OPTIONAL-INTERACTION.md`](OPTIONAL-INTERACTION.md) — what the split does to the optional blocks:
+   `0101` (mixed K/V) must be re-cut and a re-cut is provided; `0100` is untouched.
+6. [`prototype/`](prototype/README.md) — the two patches as built, and how to apply them.
 
 ## 1. The finding, in one table
 
@@ -50,17 +66,22 @@ complaint, quantified — and it is fixable without touching the pair matrix at 
 | step | what | touches | expected effect | conflict surface |
 |---|---|---|---|---|
 | `S0` | the instruments + a recorded baseline matrix | `wip/` only | none (it is the oracle) | none |
-| `S1` | **split the policy layer out of the kernel cone** (`fattn-rdna.cuh` → constexpr half + `fattn-rdna-policy.cuh`; `fattn.cuh` likewise) | 2 delivery-owned headers + ~4 `#include` lines | policy edit **178 → ~4** objects (171 instance TUs leave the cone) | **low** — additive includes |
+| `S1` | **split the policy layer out of the kernel cone** (`fattn-rdna.cuh` → kernel-shape half + `fattn-rdna-policy.cuh` **declarations** + `fattn-rdna-policy.cu` **bodies**) | 2 delivery-owned headers + 2 new files + 1 `#include` | policy **body** edit **178 → 1** object (**measured**); an API or kernel-shape edit still costs the set | **none** — delivery-owned files only, `SEAMS.tsv` stays empty |
 | `S2` | narrow `common.cuh`: the delivery's hot free functions move to a delivery header that only their call sites include | `common.cuh` + call sites | policy edit **315 → tens** | medium — many small additive edits in an upstream file |
 | `S3` | kernel/launcher TU split, **tile** family first (per-pair TUs expose `fattn_kernel_t` factories; one launcher TU per family) | `fattn-tile.cuh`, `fattn-tile.cu`, `fattn-common.cuh` (`launch_fattn`'s template params → runtime data), the generator | *any* launcher-side edit **178 → 2-3**; cold build smaller | **high** — `launch_fattn` is upstream's |
 | `S4` | the same for the **MMA** family (157 TUs) | `fattn-mma-f16.cuh` + generator | as `S3`, largest absolute win | **high** |
 | `S5` | carry `S3`/`S4` to upstream as a PR; delete the delivery's copy when it lands | `upstream/` | the re-base cost of the whole campaign goes to zero | none (it is the exit) |
 | (parked) | `common.cuh`'s **struct/field** additions | — | not attempted: a field change is global by nature | — |
 
-**`S1` is the 80/20 and is deliberately first.** It needs no refactor of any upstream function: the two
-hottest files are delivery-owned (one created by block `0000`, one 19 of whose 26 lines are the delivery's),
-so the split is a move inside our own surface plus four `#include` lines. If only `S1` and `S2` are ever
-done, the development-speed complaint is largely answered — policy edits stop rebuilding the FA set.
+**`S1` is the 80/20 and is deliberately first**, and it is **already built and measured**
+([`prototype/`](prototype/README.md), [`MEASUREMENTS.md`](MEASUREMENTS.md) §M7).  It needs no refactor of any
+upstream function: the two hottest files are delivery-owned (one created by block `0000`, one 19 of whose 26
+lines are the delivery's), so the split is a move inside our own surface.  One correction to the original
+design, found by measurement: **splitting the header is not enough** — the case/launcher functions live in
+`fattn-tile.cuh` / `fattn-mma-f16.cuh` and every instance TU *explicitly instantiates* them, so inline bodies
+stay in the cone wherever the header lives.  The bodies must move to a **translation unit**; that is the
+shape that measures 178 → 1.  If only `S1` and `S2` are ever done, the development-speed complaint is
+largely answered — policy edits stop rebuilding the FA set.
 
 **`S3`/`S4` are the deep version** and they are not free: `launch_fattn` is templated on
 `<DV, ncols1, ncols2, T_K_stride, T_V_stride, force_split>` and those become runtime data. That is a real
@@ -72,6 +93,7 @@ puts it last and why [`UPSTREAM-PR.md`](UPSTREAM-PR.md) exists.
 | id | decision | why it is not an agent's call |
 |---|---|---|
 | `D1` | approve `S1`/`S2` (they move lines inside files owned by blocks `0000`/`0001`/`0004`/`0012`) | `AGENTS.md` rule 14: a change that moves a feature across block boundaries is the maintainer's |
+| `D1a` | **which block creates the two new files** (`fattn-rdna-policy.cuh` / `.cu`)?  They carry lines that are spread over several blocks today, and a block is a LAYER (`AGENTS.md` → Block numbering), so this is a re-cut shape question, not a mechanical one.  The optional `0101` re-cut rides with the same decision | the block structure is the maintainer's |
 | `D2` | `S3`/`S4`: refactor `launch_fattn`, or stop at `S2` and file the split upstream only? | either answer is defensible; the trade is delivery maintenance vs a temporary upstream-shaped delta |
 | `D3` | upstream-first (file the PR, carry the interim) or delivery-first (land it here, offer it later)? | it changes the re-base cost profile for the next several hops |
 | `D4` | is `common.cuh`'s struct surface in scope at all? (the campaign says no, and says why) | it would touch every block and cannot pay off for field edits |
@@ -109,3 +131,10 @@ run.
 5. **Nothing here is promoted without a gate ladder**, and a promotion is a block decision (ask first).
 6. **Keep the instrument when a step closes**, even a refuted one: the matrix is re-run at every re-cut, and
    a refuted step's numbers are what stop the next session re-deriving the same "no".
+
+## 6. The `S1` finding, in one line, for the next session
+
+The policy layer's *bodies* must live in a translation unit, not merely in a different header: the
+instance TUs explicitly instantiate the launcher that calls them (`DECL_FATTN_*_CASE`), so any inline
+body in any header they include is in their cone.  Declarations cost nothing; bodies cost the set.
+Measured `178 objects / 4 m 54 s -> 1 object / 1.3 s`, no `SEAMS.tsv` row, no numeric or text difference.

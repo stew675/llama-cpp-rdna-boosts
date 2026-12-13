@@ -37,8 +37,9 @@ TU-boundary campaign.
 
 | file | owner | campaign touches | size of the seam |
 |---|---|---|---|
-| `ggml/src/ggml-cuda/fattn-rdna.cuh` | **delivery** (created by block `0000`) | split into constexpr half + `fattn-rdna-policy.cuh` (`S1`) | ours: free to move, no conflict |
-| `ggml/src/ggml-cuda/fattn-rdna-policy.cuh` | **delivery** (new) | the whole runtime policy layer | new file: never conflicts |
+| `ggml/src/ggml-cuda/fattn-rdna.cuh` | **delivery** (created by block `0000`) | split into the kernel-shape half + the policy declarations header (`S1`) | ours: free to move, no conflict |
+| `ggml/src/ggml-cuda/fattn-rdna-policy.cuh` | **delivery** (new) | the policy **declarations** (10 functions) | new file: never conflicts |
+| `ggml/src/ggml-cuda/fattn-rdna-policy.cu` | **delivery** (new) | the policy **bodies** — the one TU a policy edit recompiles | new file: never conflicts |
 | `ggml/src/ggml-cuda/fattn.cuh` | shared (26 lines, 19 delivery) | move the kernel-choice predicate to the policy header (`S1`) | one removal + one include |
 | `ggml/src/ggml-cuda/fattn.cu`, `fattn-tile.cu`, `fattn-vec.cu` | shared, delivery-heavy | 1 `#include` each; in `S3`, the case function becomes table-driven | additive; the table is ours |
 | `ggml/src/ggml-cuda/fattn-common.cuh` | **upstream** (1831 delivery-added lines) | `S3`: `launch_fattn`'s shape template params → runtime data; one `#include` in `S2`/`S1` | **the expensive seam** — see R5 |
@@ -55,8 +56,9 @@ a single line unless it is `fattn-common.cuh`, and that one is quarantined in `S
 ## R2. The four rules
 
 1. **New files over edits.** A capability lands in a new file that upstream does not have. The delivery
-   already owns `fattn-rdna.cuh`; the campaign adds `fattn-rdna-policy.cuh`, `fattn-kernel-api.cuh` (the
-   factory declarations and the pair/shape table type) and the generated `…-kernel-*.cu` TUs.
+   already owns `fattn-rdna.cuh`; the campaign adds `fattn-rdna-policy.cuh` + `fattn-rdna-policy.cu` (the
+   policy API and its one TU — `S1`, built, measured, **zero upstream seams**), `fattn-kernel-api.cuh` (the
+   factory declarations and the pair/shape table type, `S3`) and the generated `…-kernel-*.cu` TUs.
 2. **Additive seams, versioned.** Where an upstream file must change, the edit is an `#include`, a
    declaration, a table entry or a list append — never a re-expression of an upstream line. Each one is a
    row in [`SEAMS.tsv`](SEAMS.tsv) with the upstream base it was cut against, so a hop can diff the row set.

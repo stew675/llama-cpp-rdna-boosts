@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.014 (wip: `fa-tu-decoupling`, S0+S1; NO delivery artifact changed) -- the FA policy layer moves into its own translation unit: a one-line policy edit goes 178 objects / 4 m 54 s -> 1 object / 1.3 s
+
+The campaign that was seeded 2026-12-12 to stop FA *policy* edits forcing a whole-FlashAttention rebuild has its
+first two rungs measured.  Nothing is in `patches/`, `optional/` or a block, no `TODO` item was created, and
+`~/llama.cpp` was left clean on `rdna-boosts` at the release tip (`build-rocm` rebuilt to match); the two
+prototypes are patches under `wip/fa-tu-decoupling/prototype/` and were applied only to a scratch branch.
+
+**S0 (the baseline), on the r507 tree / `build-rocm` / gfx1201.**  `tools/rebuild-matrix.sh` reproduces the
+campaign's matrix (`fattn-rdna.cuh` 178 objects of which 171 are FA instance TUs, `fattn.cuh` likewise at 26
+lines, `common.cuh` 317, `fattn.cu` 1).  The wall-clock baseline the complaint is actually about: a **one-integer
+policy edit** (`GGML_HIP_FA_BAND_H256_MIN_WORK` 20000 -> 20001) costs **4 m 54 s wall / 111 m 34 s CPU** on
+`--target ggml-hip -j 24` **with ccache on**, because all 171 instance TUs really do re-preprocess.  The control
+that makes the number mean something: a `touch` with *unchanged* content on the same header is **1.6 s** (all
+ccache hits).  ccache already covers a touch; it cannot cover an edit.
+
+**S1, CORRECTED BY MEASUREMENT.**  The campaign's `S1` as designed (split `fattn-rdna.cuh` into a constexpr half
+plus a second header of the runtime half, add four `#include`s) does **not** reach its own oracle, and the reason
+is worth carrying forward: `_tile_case<>` and the MMA case are templates defined in `fattn-tile.cuh` /
+`fattn-mma-f16.cuh`, and **every instance TU explicitly instantiates them** (`DECL_FATTN_*_CASE`).  The launcher
+is inside the instance TU's cone wherever its header lives, so *inline bodies* stay in the cone too.  The shape
+that works is one step further: the policy becomes an **API (10 declarations) plus one translation unit**.
+Built that way: `fattn-rdna.cuh` keeps only the kernel-shape half (685 -> 69 lines: the staged-chunk width, the
+`fattn_kv_native_type` codes and the `constexpr` per-instantiation mapping), `fattn-rdna-policy.cuh` declares, and
+`fattn-rdna-policy.cu` holds the bodies **moved verbatim** (578 of the 583 removed lines reappear byte-identical;
+the other 5 are two comments the move made wrong).  Measured: **a policy body edit is now 1 object, 1.3 s**; an
+API edit or a kernel-shape edit still costs the set (that is `S3`/`S4`'s territory, still the maintainer's `D2`).
+Cold-build cost unchanged (111 m 37 s against 111 m 34 s of CPU -- the bodies are a negligible part of a 120 s
+tile TU), which is what the design predicted and what makes this a *development-speed* win and not a build win.
+**`S1` has ZERO upstream seams** -- the include lands in `fattn-rdna.cuh`, which the delivery owns, so the four
+`include` rows `SEAMS.tsv` expected never appear and the campaign's own re-base cost metric stays at zero.
+
+Evidence for a code *move* rather than a change: same-seed greedy text identical (`sha=ad1333a99867`,
+Qwen3.8-27B Q4_K_XL, `-ctk q8_0 -ctv q8_0`); the existing `GGML_CUDA_FA_STAGE_PROBE` dispatch census
+**byte-identical** before/after on both the default arm (80 `TILE` + 32 `MMA_F16`, `natK=1 natV=1`) and the
+band-forced arm (`GGML_HIP_FA_BAND_WMMA_H256=1`); `test-backend-ops -o FLASH_ATTN_EXT` **7763/7763**;
+`scripts/check-shlib-symbols.sh` green on all 16 libraries (the new TU boundaries are that check's class).
+
+**The optional block `0101` IS affected**, as suspected: 5 of its hunks are `fattn-rdna.cuh` policy and 9 of its
+10 files are untouched, so the re-cut is mechanical -- and it was done and **builds**, as
+`wip/fa-tu-decoupling/prototype/0101-mixed-kv-onsplit.patch` (+198/-11).  It surfaces one real linkage change the
+shipped artifact hid behind `static inline`: `ggml_cuda_fattn_tile_kv_mixed_ok` is called from `fattn-tile.cu`
+*and* `fattn.cu`, so it must be exported once it has one definition.  `0100` (two-lane prefill) is untouched.
+The upside for `0101` is that its whole policy delta becomes a 1-object edit.  Its runtime gates
+(`gate-mixed-kv.sh`, `gate-optional-build.sh`, `validate-set.sh`) are owed when it becomes a delivery change.
+
+**Also measured, no work done:** `S2`'s call-site census (`common.cuh`, the design's own precondition for the
+step) -- the delivery adds **52** `static inline` functions there with **98** call edges and a widest fan-out of
+**8** files, so `S2` is viable but per-function modest (~315 objects down to tens) and is not a wash.
+Record: `wip/fa-tu-decoupling/` (`MEASUREMENTS.md` §M7/M8, `OPTIONAL-INTERACTION.md`,
+`prototype/README.md`); no other file changed and no gate is owed for wip prose.
+
 ## 261213.013 (r507) -- issue #494 answered and relabelled, and the campaign record archived (`archive/work/moe-cache-translation/`)
 
 The reply was posted from the campaign's draft (`gh issue comment 494`, comment 7676621469): the two caches and why the
