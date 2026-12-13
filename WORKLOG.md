@@ -92,7 +92,12 @@ still what ships; only the base tree they are cut against moved.  **All four gat
 `Q6_K` **1078.46 -> 1712.85 (+58.8 %)** and `UD-Q4_K_M` **1367.63 -> 1507.66 (+10.2 %)** on 1 device; `Q8_0`
 **+32.8 %** at 2 devices and **+16.8 %** at 3, `UD-Q4_K_M` **+8.7 %** and **+6.3 %**.  Decode is flat and on the
 same kernels (`20.53 -> 20.53` Q8_0, `33.59 -> 33.62` Q4_K_M).  The Q6_K row is the largest because the pinned
-baseline is MMQ: against hipBLASLt it is the submission's +22.6 %, and both rows are true.  The Q4_K_M row is
+baseline is MMQ: **with the library default (`ROCBLAS_USE_HIPBLASLT` unset) the same three rows read +35.6 %,
++21.0 % and +7.6 %**, because the r483 hipBLASLt route then serves the Q6_K/Q4_K baseline while the FP8 number
+itself does not move (1712.85 / 1707.09 / 1714.09) — so the pinned row is the mechanism claim and the unset row is
+the product claim.  `scripts/check-hipblaslt-lottery.sh` reads **NO-CHOICE** on this line (one candidate per call,
+320 calls, 8 fresh starts, one logits hash), so the pin is a portability precaution here and not a load-bearing
+one.  The Q4_K_M row is
 smaller here than the submission's pure-Q4_K file for the reason the census prints.
 
 **Not done, and not mine to do: the release itself.**  No tag, no push, no `fork-refresh.sh`, no container build —
