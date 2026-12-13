@@ -93,6 +93,45 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261212.023 amendment: the `q8ce` wire takes the 2-rank SINGLE exchange (contributor PR #493, @zhq445078388), block `0016`
+
+**What landed.**  `GGML_CUDA_ALLREDUCE=q8ce` ran the general n-rank phases at every rank count, so a 2-rank
+reduction paid **two** q8_0 roundings per element and **two** peer transfers for something that needs one of each.
+The 2-rank form quantizes each rank's whole contribution once, moves it in ONE peer transfer, and both ranks
+dequantize own + peer and sum in FP32 before a single inverse Hadamard; the fp32 sum is commutative, so cross-rank
+bit-identity holds.  `GGML_CUDA_AR_CE_SINGLE=0` restores the two-phase form (the guard is the shared
+`ggml_cuda_ar_ce_single_applies()`), and `n >= 3` is untouched.  The PR's other half is a NEGATIVE result and is
+recorded as one: `fp8ce` with a 32-point Hadamard loses to `q8ce` at the identical 34 B / 32 wire (4.9x mean KLD at
+equal reduce-scatter + all-gather, 2.8x at equal single exchange), so that direction is closed, not deferred.
+
+**Why this block and not `0002`.**  The all-reduce *layer* is block `0002`, but the predicate this hunk calls and the
+bf16 single-exchange caller beside it live in `0016` (the collective module took them out of `ggml-cuda.cu`).
+Folding the hunk into `0002` reads as a new closure inversion -- `block 0002 ... ggml_cuda_ar_ce_single_applies <-
+introduced by 0016` -- and the ratchet may never grow, so the hunk goes at the rung that owns the symbol, which is
+the same rule that relocated the #488 glue hunks.  `check-block-closure.py`: **11 before, 11 after**.
+
+**Measured** (2 devices `0,2`, `-sm tensor`, 27B Q8_0, ctx 512 / 10 chunks, `ROCBLAS_USE_HIPBLASLT=0`,
+`scripts/gate-q8ce-single.sh`, whose bases are recorded from the PRE-change build; every arm repeatable to 6 dp):
+
+| arm | mean KLD vs `ce` | same top p | pp2048 (2 dev) |
+|---|---:|---:|---:|
+| `q8ce`, two-phase wire (`AR_CE_SINGLE=0`) | 0.000583 | 98.196 % | 2511 t/s |
+| `q8ce`, 2-rank single exchange | **0.000569** | **98.549 %** | **2544 t/s** |
+| `ce` (the lossless bf16 reference) | -- | 100 % | 2446 t/s |
+
+The form really swapped (0.000564 against the pre-change `q8ce` base) and the switch restores it bit for bit
+(`-0.000000` / 100.000 %).  **The wire stays BELOW the 98.0 % same-top-p floor in BOTH forms**, so `q8ce` remains a
+documented opt-in approximation and can never be a default; the accuracy gain is +0.35 pp of top-p and -2.4 % mean
+KLD, not the -9 % a WDDM-side table suggested (that direction reproduces, that magnitude does not).
+
+**The base ARM is part of the point.**  At this shape `q8ce` reads 0.000583 against the DEFAULT chain, 0.000569
+against `ce` and 0.000564 against its own pre-change self, so a `q8ce` figure without its base arm is not a
+measurement -- which is why every base file `gate-q8ce-single.sh` records is named for the arm it was recorded with.
+
+**What is NOT changed.**  The default chain, `GGML_CUDA_ALLREDUCE=ce` and 3-rank `q8ce` are BIT-IDENTICAL to the
+pre-change build: KLD exactly 0.000000 / 100.000 % against bases recorded from it, plus same-seed greedy text --
+the part a text hash alone cannot certify.  `INVARIANTS.md` r504; `WORKLOG.md` 261212.023.
+
 ### 261212.019 amendment: the RDNA4 FP8 E4M3 dense prefill arm — OPT-IN, with a cost-record gate (contributor PR #488, @zhq445078388), blocks `0006` + `0007` + `0011` + `0012` + `0016`
 
 **What it carries.**  A native RDNA4 (`gfx1200`/`gfx1201`) 16×16×16 **FP8 E4M3** WMMA dense GEMM and a fused
@@ -1207,6 +1246,11 @@ them unless that fusion is armed (`DIAGNOSTIC.md` §44).
 
 **Knobs** `GGML_CUDA_ALLREDUCE` (`==q8ce` is the opt-in lossy 8-bit copy-engine wire), `GGML_CUDA_AR_CE_*` (the
 scratch, the peer arm, the single-shot arm), `NCCL_P2P_DISABLE`.
+
+**r504: the `q8ce` wire's 2-rank form is NOT in this block's files.**  It is a hunk in `ggml-cuda.cu`'s
+copy-engine arm that calls `ggml_cuda_ar_ce_single_applies()`, which is block `0016`'s symbol, so it
+belongs at that rung (a `0002` placement would invert the closure ratchet).  Read the 261212.023
+amendment above and the `0016` section; the layer is still this one.
 
 **Notes** own block because it has its own gate and its own measurement: a single device never reaches the comm
 layer, so the gate must run a multi-device `-sm tensor` arm or it is vacuous.
@@ -2838,6 +2882,12 @@ no foreign device table is indexed) and copied peer-to-peer; a source that does 
 `ggml_cuda_ar_ce_single_raw` — the file the module compiles — so the delivery's fast arm and the module are ONE
 implementation with two callers.  The selection rule (`ggml_cuda_ar_ce_single_applies`, `GGML_CUDA_AR_CE_SINGLE`) is
 shared, so `=0` means the same thing to both: *this form does not apply, serve the call your own way*.
+* **The `q8ce` wire takes the same 2-rank form (r504, contributor PR #493, `patches/README.md` 261212.023).**
+`ggml_backend_cuda_comm_allreduce_ce`'s 8-bit branch now asks `ggml_cuda_ar_ce_single_applies()` before the
+n-rank phases: at `n == 2` each rank quantizes its whole contribution once, ships it in ONE peer transfer, and
+both ranks form `fp32(own + peer)` and inverse-Hadamard it straight into the output.  `AR_CE_SINGLE=0`
+restores the two-phase wire and 3+ ranks never reach it.  A new `-lv 4` line names the form -- the only
+non-vacuity evidence a value-ish-neutral form swap can have -- and `scripts/gate-q8ce-single.sh` grades it.
 * **The module declines a rank it carries no code object for**: `ggml_multi_ar_arches` is an **optional** symbol
 answering the module's BUILD, compared with every rank's `gcnArchName` before anything is served, so a wrong-arch
 module is a WARN plus `mixedce` instead of `invalid kernel file` + `ggml_abort()`.  A module that does not answer

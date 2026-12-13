@@ -5442,3 +5442,32 @@ gate can see the defect, and the reachable layout keeps its +17.1 %.
 
 Record: `WORKLOG.md` 261212.018; `optional/two-lane-prefill/README.md` (*The r502 re-cut*); `MANIFESTS.md` gate 67;
 `scripts/gate-two-lane-prefill.sh`; `TODO` #390 retired.
+
+## r504 (2026-12-12, contributor PR #493) — at `n == 2` the `q8ce` wire needs ONE rounding and ONE transfer, and the wire's COST is only meaningful with the arm it was measured against
+
+1. **Fact.**  `GGML_CUDA_ALLREDUCE=q8ce` ran the general n-rank phases at every rank count, so a 2-rank reduction
+   paid two q8_0 roundings per element (phase 0 quantizes, phase 1b **re-quantizes** the reduced chunk) and two peer
+   transfers.  The 2-rank single-exchange form quantizes each rank's contribution once, moves it in one peer transfer,
+   and both ranks form `fp32(own + peer)` and inverse-Hadamard it into the output.  Measured here on the gate point
+   (2 devices `0,2`, `-sm tensor`, 27B Q8_0, ctx 512 / 10 chunks, `ROCBLAS_USE_HIPBLASLT=0`): mean KLD against a
+   `ce` base **0.000583 -> 0.000569**, same-top-p **98.196 -> 98.549 %**, pp2048 **2511 -> 2544 t/s** (+1.3 % over the
+   form it replaces; `ce` itself reads 2446).  The patched wire reads **0.000564** against its own pre-change base —
+   so the form is a real, *different* rounding, not a no-op — and `GGML_CUDA_AR_CE_SINGLE=0` reproduces the pre-change
+   switch-off arm to the digit (`-0.000000` / 100.000 %), i.e. the switch keeps meaning *this form does not apply*.
+2. **The wire is still BELOW the 98.0 % same-top-p floor in both forms**, so it stays a documented opt-in
+   approximation and is never a default; the lossless bf16 chain is the reference.  A submission's own KLD delta is
+   not evidence for a smaller delta here: the direction reproduced (+0.35 pp of top-p, matching the contributor's
+   +0.31 pp) while their -9 % mean KLD did not (-2.4 % here), and the `-13/-21 %` speed claim is the WDDM peer round
+   trip, not the arithmetic.
+3. **The base ARM is part of the POINT.**  At the same shape `q8ce` reads **0.000583** against the DEFAULT chain,
+   **0.000569** against `ce` and **0.000564** against its own pre-change self, because `auto` keeps the internal
+   pipeline for decode-sized tensors.  A bare "q8ce reads X" is therefore not a measurement, and a base recorded with
+   `--record` but without `--ab` silently records the DEFAULT arm (a first cut of `scripts/gate-q8ce-single.sh` did
+   exactly that and made every q8ce base read 0.000583): name each base file for its own arm.
+4. **A text hash cannot see a form swap inside a lossy wire.**  All four text arms here (default, `ce`, 3-rank
+   `q8ce`, 2-rank `q8ce`) read the same greedy `sha256=d03d0bc727a8`, which is why the gate's oracle is the KLD
+   point against pre-change bases, and the `-lv 4` form line is the non-vacuity check.  A gate on this class must
+   FAIL when the form line is absent rather than pass on the text.
+
+Record: `WORKLOG.md` 261212.023; `patches/README.md` 261212.023; `scripts/gate-q8ce-single.sh`;
+`archive/work/q8ce-single-exchange-r503/`; `MANIFESTS.md` gate 01; `DIAGNOSTIC.md` §6; `CONTRIBUTORS.md` (PR #493).

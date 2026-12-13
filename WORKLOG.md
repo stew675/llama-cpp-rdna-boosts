@@ -16,6 +16,77 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.023 (r504) -- PR #493 folded in: the `q8ce` wire takes the 2-rank single exchange, with the instrument the wire never had
+
+**Delivery change on top of r503 (new revision `r504`, not tagged).**  Contributor PR
+[#493](https://github.com/stew675/llama-cpp-rdna-boosts/pull/493) (`@zhq445078388`) refutes its own PR B (the
+`fp8ce` + 32-point-Hadamard wire loses to `q8ce` at the identical 34 B / 32 width, 4.9x / 2.8x mean KLD) and
+substitutes the **2-rank single-exchange form for `q8ce`**, the form `ce` has had since r272 (`TODO` #461).  The
+change is 58 added lines in `ggml-cuda.cu`; **tree `087e6633`, tip `07497e8ba`** (`release.json` re-derived by
+`make-release.sh` from an `apply-all.sh` at `8e821c729`, not typed).
+
+**Where it landed, and why not block `0002`.**  The all-reduce layer is `0002`, but the hunk's guard
+(`ggml_cuda_ar_ce_single_applies`) and the bf16 single-exchange caller beside it are block **`0016`**'s, since the
+collective module took them out of `ggml-cuda.cu` -- `git log -S` names `0016` for the predicate and `0001` for the
+function.  Folding into `0002` reads as a new closure inversion and the ratchet may never grow, so the hunk went at
+the rung that owns the symbol (the rule that relocated the #488 glue hunks).  **`check-block-closure.py`: 11 before,
+11 after.**  Tip tree = old tree + the payload exactly (`git diff cff255d21..07497e8ba` = 58 insertions, 1 file).
+
+**The instrument came first, because the wire had none.**  `scripts/gate-q8ce-single.sh`: no script in `scripts/`
+had ever mentioned `q8ce`, so a change that makes the wire serve a *different form* at `n == 2` had nothing that
+could see it (the wire already diverges from `ce`, so no text hash can).  Arms: **A1** the q8ce default vs a base
+recorded from the PRE-change build (must be non-zero -- a zero means the form did not serve); **A2**
+`GGML_CUDA_AR_CE_SINGLE=0` vs its own pre-change base (must be 0.000000 / 100.000 %, the kill switch's contract);
+**A3** the `-lv 4` census, which must print `all-reduce: q8ce 2-rank single-exchange arm -- ONE peer transfer` by
+default and NOT under the switch, with the wire's own line in both -- absent means FAIL, loudly, because that line
+is the only non-vacuity evidence; **B** 3 ranks must be bit-identical (KLD + greedy text), the form is `n == 2`;
+**C** the default chain and `GGML_CUDA_ALLREDUCE=ce` must be bit-identical; **D** the publishable numbers.
+
+**Measured (2 devices `0,2`, `-sm tensor`, 27B Q8_0, ctx 512 / 10 chunks, `ROCBLAS_USE_HIPBLASLT=0`; every arm
+repeatable to 6 dp, bases recorded from the pre-change build):**
+
+| arm | mean KLD | same top p | pp2048 (2 dev) |
+|---|---:|---:|---:|
+| `q8ce` default, vs its PRE-change `q8ce` base (A1) | 0.000564 | 98.235 % | -- |
+| `q8ce` + `AR_CE_SINGLE=0`, vs its pre-change base (A2) | **-0.000000** | **100.000 %** | -- |
+| 3-rank `q8ce`, vs the pre-change 3-rank base (B1) | **-0.000000** | **100.000 %** | -- |
+| default chain / `ce`, 2 ranks (C1/C2) | **0.000000** | **100.000 %** | 2446 t/s (`ce`) |
+| `q8ce` single exchange, vs `ce` (D1) | **0.000569** | **98.549 %** | **2544 t/s** (+4.0 % vs `ce`) |
+| `q8ce` two-phase wire, vs `ce` (D2) | 0.000583 | 98.196 % | 2511 t/s (+1.3 % over the two-phase form) |
+
+**What the numbers say, and what they refuse to say.**  The change is a real rounding change and it is slightly
+better: -2.4 % mean KLD, **+0.35 pp same-top-p**, +1.3 % pp2048 over the form it replaces.  The contributor's
++0.31 pp of top-p direction reproduces; their -7 % mean KLD (-9 % in the r496-style reading) does not, and their
++13-21 % speed is their WDDM peer round trip (it reads +1.3 % over the form it replaces here).  **The wire stays
+BELOW the 98.0 % same-top-p floor in both forms**, so `q8ce` remains an opt-in approximation and can never be a
+default; the floor was not touched.
+
+**A trap this session hit and the record keeps.**  The base ARM is part of the point: at this shape `q8ce` reads
+**0.000583** against the DEFAULT chain, **0.000569** against `ce`, and **0.000564** against its own pre-change self.
+A first cut of the gate recorded its bases with `--record` **without `--ab`**, which records the DEFAULT arm, so every
+q8ce base looked like `ce` and the numbers were meaningless; the gate now names every base file after its arm and the
+header says why.
+
+**Gates, all on tree `087e6633` and all recorded in `scripts/gate-evidence.sh` (`check --gate <all>` answers ok):**
+`gate-q8ce-single` **14/14 PASS**; `gate-prefill-logits` **0.000000 / 100.000 %** at the canonical point (the default
+path is untouched); `check-offline-tests` **PASS** (4 environment-exempt); `gate-optional-build` (gate 47) **PASS**
+(cumulative optional tree `6fd4453b`, both artifacts re-cut against the new default tree, all target builds, 16
+shared libs resolve).  `validate-set.sh` **green** (applied tree = `release.json.tree`, 0 unexplained rungs, credit
+0 debt), `check-credit.sh` green, rung reconciliation 0 unexplained.  Note the optional re-cuts and 19 patches whose
+`From <sha>` line moved: a re-export from the canonical apply refreshes those ids by construction (the bodies are
+identical), which is why the whole `patches/` set shows as modified.
+
+**The r496 row is corrected, not silently re-measured.**  That entry credited `q8ce` with 0.000586 / 98.196 % "and
+passes".  On this point the two-phase wire reads 0.000583 / 98.196 % against `ce` -- i.e. the mean KLD reproduces and
+the top-p is below the floor, so the "passes" half was wrong (an amendment line now says so in place); the 0.000586 /
+98.196 % pair is what a `q8ce`-vs-`AR_CE_SINGLE=0` base reads, which is a different point.  `q8ce` stays below the
+98.0 % floor today and after this change.
+
+**Not done here (the maintainer's release sign-off):** no tag, no push, no `fork-refresh.sh`, no container images.
+**Also owed:** the gate has no arch-specific arm (the form is rank-count gated, not arch gated), so there is no
+non-RDNA4 arm to run -- `halo` is a single-device APU and `fingon`'s two gfx1100 cards sit one release behind this
+tree.  The cross-arch claim stays compile-level.
+
 ## 261212.022 (after r503) -- PR #493 assessed on this box: the `q8ce` 2-rank single exchange is a real (small) win here, and `fp8ce` is refuted
 
 **No delivery change.**  Contributor PR [#493](https://github.com/stew675/llama-cpp-rdna-boosts/pull/493)
@@ -760,6 +831,13 @@ At the same gate point (Q8_0, 2 devices, ctx 512, ch10) the wire we already ship
 E4M3 wire (no rotation, one scale per 512 values) reads **0.001403 / 97.647 %** at 1.008 B/elem and fails the 98 %
 floor.  The default chain is the reference itself: default vs `GGML_CUDA_ALLREDUCE=ce` reads **0.000000 / 100.000 %**.
 So B duplicates an existing lever on the wrong chain and loses the accuracy argument by 2.4x for 5 % of bytes.
+
+**Amendment (261212.023, r504): that `q8ce` row is stale in one half.**  Re-measured on r503/r504 at the same nominal
+point, `q8ce` (two-phase wire) reads **mean KLD 0.000583 / same-top-p 98.196 %** against a `ce` base -- the KLD
+reproduces, the "and passes" does not: **98.196 % is BELOW the 98.0 % floor** this entry's own limit sets, so `q8ce`
+is an opt-in approximation that fails the same-top-p floor and can never be a default (the lossless bf16 chain is the
+reference).  The 0.000586 / 98.196 % pair is what a `q8ce`-against-`AR_CE_SINGLE=0` base reads, i.e. a different
+point, not this one.  Do not quote 0.000586 as this wire's cost against `ce`.
 
 **The decision (the maintainer's ruling, 2026-12-12: split the PR).**  Two PRs.  **A** comes into `patches/` as part
 of block `0006` **default-off**, with the gate that enables it: a **cost-record** gate (default arm bit-identical, the
