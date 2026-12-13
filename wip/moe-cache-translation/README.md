@@ -1,8 +1,12 @@
 # `moe-cache-translation`: make upstream's MoE-cache options mean what this delivery's cache does
 
-**Status: OPEN, scoping only (2026-12-12).**  Nothing in `patches/`, no block proposed, no code written, no
-`TODO.md` handle filed (that is the maintainer's call; `AGENTS.md`, *TODO items need approval*).  The only external
-artifact so far is the reply on issue #494.
+**Status: OPEN; P1 done (2026-12-13), scoping otherwise (2026-12-12).**  Nothing in `patches/`, no block proposed, no
+code written, no `TODO.md` handle filed (that is the maintainer's call; `AGENTS.md`, *TODO items need approval*).  The
+only external artifact so far is the reply on issue #494.  **P1 is answered**: there is no masking early-out -- the
+CPU arm is never *built* while the delivery's arena is enabled, because upstream's `get_cpu_map()` probe is answered by
+the delivery's cache-band offload clause.  The defect is the probe and the real op being answered by two clauses of one
+predicate.  That makes the crash reachable on a **supported** configuration (`MOE_EXPERT_CACHE_MIB=0`), so the fix is
+owed whatever the surface decision.  P0 stays the maintainer's, and P2/P3 wait on it.
 
 **Branch:** `campaign/moe-cache-translation`, merged to `main` at r504.  The campaign is not a delivery source:
 nothing here is in `patches/` and nothing is applied to a fork checkout.
@@ -103,17 +107,24 @@ cache being **off**:
 | unset (`auto`) | runs | runs |
 
 With the arena on, `--moe-cache-cpu-share 1.0` and `0.0` read one greedy text (`461ca8cd0e88`): the option is
-absorbed, not honoured.  Which delivery early-out does the absorbing is **not yet named**, and naming it is P1,
-before any code changes.
+absorbed, not honoured.  **P1 named it, and it is not a copy-path early-out:** with the arena enabled upstream never
+builds the CPU chain at all -- its `get_cpu_map()` asks every device `ggml_backend_offload_op()` with a bare
+`MUL_MAT_ID` probe (no `src[0]`), and the cache-band clause answers `true` for it, so the map is `nullptr` and no `-1`
+id ever exists.  With the arena off the same probe falls to the generic workload-size rule (32 rows) and answers
+`false`, the chain is built -- and the real op, which carries its `src[0]` host-expert weight, is offloaded at any
+width by the #323 clause.  That disagreement is the defect; `(0 on the CPU)` in upstream's own census is the proof the
+chain was absent.  The trigger is `moe_cache_enabled() == false`, which also covers an unparseable budget such as
+`MOE_EXPERT_CACHE_MIB=auto` (`atoll` reads it as `0`), i.e. a supported configuration.
 
-Full evidence, the quoted log lines, the commands and the open questions: [`DIAGNOSIS.md`](DIAGNOSIS.md).
+Full evidence, the log lines, the graph counts, the honoured `GGML_MOE_HOST_OFFLOAD=0` arm and the commands:
+[`DIAGNOSIS.md`](DIAGNOSIS.md) §3.4 and §4.
 
 ---
 
 ## 5. Reading order and how to resume
 
-1. [`DIAGNOSIS.md`](DIAGNOSIS.md): the report, the mechanism, the reproduction, what is unnamed, the constraints any
-   fix must respect.
+1. [`DIAGNOSIS.md`](DIAGNOSIS.md): the report, the mechanism, the reproduction, the named mask (§4), the constraints
+   any fix must respect.
 2. [`OPTION-MAP.md`](OPTION-MAP.md): what each option means, the mapping table, the precedence rules a translation
    must define, the corrected recipes.
 3. [`PLAN.md`](PLAN.md): P0 (decisions) through P6 (the cut), the gate specification, the risk register, the

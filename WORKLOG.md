@@ -16,6 +16,67 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.008 (no delivery revision) -- `moe-cache-translation` P1: upstream's `--moe-cache-cpu-share` CPU arm is never BUILT while the delivery's arena is enabled, and the crash is one predicate answering a probe it cannot see whole
+
+**Measurement and campaign records only.  Nothing in `patches/`, no block proposed, no code landed, no `TODO` handle
+filed (the maintainer's call).  Docs-only, so `scripts/validate-set.sh` is not owed; the files touched are the
+campaign's four, `ENVIRONMENT.md` §1.2, `DIAGNOSTIC.md` §2, `INVARIANTS.md` (r506-wip) and this entry.**
+
+**The question.**  `PLAN.md` P1: name the delivery early-out that absorbs `--moe-cache-cpu-share` when the arena is on,
+because with the arena **off** the same option aborts (`GGML_ASSERT(id >= 0 && id < n_expert)`,
+`ggml/src/ggml-backend.cpp:3904`) and the campaign had four candidate hooks and no evidence.
+
+**The answer: there is no early-out, and the graph does not contain the consumer.**  Upstream decides whether to build
+its per-layer CPU chain by asking every device `ggml_backend_offload_op()` with a **bare** `MUL_MAT_ID` probe -- `op`,
+`type`, `ne[]` only, **no `src[0]`** (`src/llama-moe-cache.cpp:1236-1255`).  Block `0008`'s cache-band clause
+(`ggml/src/ggml-cuda/ggml-cuda.cu:16170`) answers `true` for that probe while the arena is enabled, so `get_cpu_map()`
+returns `nullptr`, `build_lookup` never emits `cpu_ids` and no `-1` id exists.  With the arena off the same probe falls
+to the generic rule -- `get_op_batch_size(op) = ne[2] = 2 < GGML_OP_OFFLOAD_MIN_BATCH` -- answers `false`, the chain is
+built, and the **real** op, which carries its `src[0]` host-expert weight, is offloaded at any width by the #323 clause
+(`:16196-16203`): the readback then meets `-1`.  One predicate, two differently-shaped questions, two answers.
+
+**Evidence** (r506 build, Qwen3.6-35B-A3B UD-Q4_K_M, one R9700, `--moe-cache-mib 5000 --moe-cache-cpu-share 1.0
+--cpu-moe --load-mode none`):
+
+* `-lv 5 GGML_SCHED_DEBUG=2`: every `MUL_MAT_ID` node in **both** arms is on `ROCm0` (the CPU arm was never a placement
+  question -- the cache-off arm puts it on the GPU too, which is the bug); the cache-off decode graph carries **six**
+  routed ops per layer (cached chain + CPU chain) against **three**, and the reserve counts read `nodes 3833 / 4340,
+  splits 123 / 162` against `3826 / 4060, splits 120 / 42`.
+* A temporary `LLAMA_LOG_INFO` in `build_lookup` (reverted, no delivery change): `cpu_share=1.000 n_zero=8` in both
+  arms, `cpu_map=no` **441/441** with the arena on and `cpu_map=yes` **242/242** with it off.
+* The early-outs the campaign listed are all **0** in the running arm: `takeover=0 decline_all=0 get_ok=0`, `fills=0`,
+  `staged in-place: set=0 served=0 declined=0` -- because no host expert table is ever a split input.
+* `moe_cache_enabled() == false` is the trigger, and it is broader than an explicit `0`: `MOE_EXPERT_CACHE_MIB=auto` (or
+  any non-numeric value) is `atoll`-parsed as `0` (`moe-expert-cache.cu:1764`) -- measured, aborts identically -- and
+  `g_enabled` is also cleared at run time by the non-slot-uniform check (`:7694`), the GTT cap refusal (`:7722`) and the
+  shared-pool/APU guard (`:8014`, `:8026`).  So the crash is on a **supported** configuration (the documented
+  "no VRAM for an arena" arm), not only on a foreign graph.
+* `LLAMA_ARG_MOE_CACHE_CPU_SHARE` reproduces it (env form, same site), and upstream's own `impl:` line reads `(0 on the
+  CPU)` in every arena-on arm.
+* The arm that **honours** the option: arena off **plus** `GGML_MOE_HOST_OFFLOAD=0` -- `ubatch <= 8: hits = 2338,
+  misses = 1811 (431 on the CPU)`.  So the share is not inert by nature here; it is inert while the #323 relaxation,
+  which is on by default, overrides the workload-size rule for a host-expert routed op.
+* Text visibility, four running arms, pinned (`MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, no `-lv`): all
+  `110 chars sha=461ca8cd0e88`, **including the arm where the CPU really computed 431 misses**.  No text gate can grade
+  this class; the censuses are the oracle (the campaign's warning, now measured).
+
+**What this changes in the campaign.**  `PLAN.md` P1 is closed and P2's two candidates are re-costed: the tolerant half
+(skip `id < 0`) is no longer protection for a foreign graph -- it fixes a supported configuration, owed whatever the
+surface decision -- and the semantic half has a named detector (the probe and the real op must agree) instead of a
+heuristic.  P1 also settles open questions 2-4: no fill state can reach the share while the arena is on (the chain is
+absent before any fill), the env spellings abort too, and `cpu_map[e] = -1` (`llama-moe-cache.cpp:1371`) is the tree's
+only negative routing id (the slot maps' `0xff` resolve into the cache's *device* banks, never a host table).
+
+**The maintainer's point, recorded**: this delivery does allow CPU processing of a routed op, but by **workload size**
+(`GGML_OP_OFFLOAD_MIN_BATCH`), never by expert -- which is exactly why upstream's per-expert `--moe-cache-cpu-share` has
+no mapping here, and why a fix must restore a *width* decision rather than invent an expert selection.
+
+**Owed, and blocked on the maintainer**: `PLAN.md` P0's five decisions (the surface shape, whether upstream's engine
+stays CLI-reachable, one block or two for the crash, a `TODO` handle, and the issue's `not-a-bug` label).  The crash fix
+itself is owed whatever those answers are.  Issue #494's reply has not been updated with P1's finding.
+
+---
+
 ## 261213.007 (r506) -- the release actions: tag `v19-8e821c729-r506`, delivery push, CI green, fork re-cut (tip `c9ea36152`, tree `982c1796`), images verified, PR #496 answered and closed
 
 **Tagged and pushed** `v19-8e821c729-r506` (annotated, on the fold commit), `main` pushed to the same commit, and the tag

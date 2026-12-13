@@ -4,8 +4,8 @@ Companion to [`README.md`](README.md).  This file is the *finding*: what the rep
 reproduction on this box, and the open question the campaign must answer before it changes code.  The option
 semantics are in [`OPTION-MAP.md`](OPTION-MAP.md); the steps are in [`PLAN.md`](PLAN.md).
 
-All line references are the r501 tree (`release.json.tree` = `eb4c8f3b2`, fork chain tip `71be0fa5c`); all
-measurements are on this box's working chain at that tip.
+All line references are the r506 tree (`release.json.tree` = `982c1796b`, fork chain tip `c9ea36152`); the 2x2 and
+§3.2/§3.3 were measured at r501 and re-confirmed at r506, §3.4 and §4 were measured at r506.
 
 ---
 
@@ -144,27 +144,78 @@ with the arena on, `--moe-cache-cpu-share` is **not** a semantic win or a hazard
 
 Both are smoke figures from a 9-token prompt, not benchmarks; the residency difference is the point, not the ratio,
 and the second row is the "both engines on" state that no gate covers: the delivery's engine registered **no tables**
-while upstream held the bytes.
+while upstream held the bytes.  (§3.4 names why that second row is not two engines sharing the work.)
+
+### 3.4 P1's arms: what the mask is, and the one configuration that honours the share
+
+One shape throughout, r506, `--moe-cache-mib 5000`, `-p "The capital of France is"`, `-n 8|24`, `--cpu-moe`,
+`--load-mode none`, `HIP_VISIBLE_DEVICES=0`:
+
+| arm | `MOE_EXPERT_CACHE_MIB` | `GGML_MOE_HOST_OFFLOAD` | verdict |
+|---|---|---|---|
+| share via the **env form** (`LLAMA_ARG_MOE_CACHE_CPU_SHARE=1.0`) | `0` | default | **abort**, same site |
+| share `1.0`, relaxation stood down | `0` | `0` | **runs**, and the CPU arm *computes*: `ubatch <= 8: hits = 2338, misses = 1811 (431 on the CPU)` |
+| share `0.0`, same | `0` | `0` | runs, `(0 on the CPU)` |
+| share `1.0`, arena enabled | unset | default | runs, `(0 on the CPU)` |
+| `MOE_EXPERT_CACHE_MIB=auto_` (an unparseable value), share `1.0` | `auto_` | default | **abort** -- `atoll` reads it as `0` |
+
+Text, all four running arms, `-n 24`, pinned (`MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`, no `-lv`):
+`110 chars sha=461ca8cd0e88`, i.e. **one text**, including the arm where the CPU really computed 431 misses.  So no text
+arm can see this class even when the option is honoured -- the census is the only oracle, as the campaign warned.
 
 ---
 
-## 4. What is not yet named: why the cache being on masks it
+## 4. The masking path, named (P1, 2026-12-13): the CPU arm is never BUILT while the arena is enabled
 
-The two arms differ only in `MOE_EXPERT_CACHE_MIB`, and the delivery's arena reports zero tables in both states (the
-upstream engine owns them in one and there is no arena at all in the other).  So the masking is **not** a residency
-effect: it is one of the delivery's early-outs on the copy path, which returns before the used-expert readback:
+It is not a copy-path early-out.  With the arena enabled the scheduler never sees a host expert table at all: the only
+host weights it copies are upstream's slot maps (`in=moe_cache.slot_map-N`, no `MUL_MAT_ID` consumer, i.e. the `else`
+branch), and the exit census reads `takeover=0 decline_all=0 get_ok=0`, `staged in-place: set=0 served=0 declined=0`,
+`fills=0`.  None of the four early-outs the campaign listed fires, because the *graph* has no CPU chain in it.
 
-* the per-op take-over (`split_backend->iface.moe_cache_take_over`, `ggml-backend.cpp` ~`:3790`),
-* the cache update (`iface.moe_cache_update`, ~`:3918`),
-* the staging hand-off (`iface.stage_input`, ~`:3735`), or
-* the slab/transport consuming the input (the `sched->pipe_on` / `stage_ok` paths above them).
+**The mechanism.**  Upstream builds that chain only when `get_cpu_map()` returns a map, and it deliberately refuses to
+when "the scheduler would run the CPU part on a device that offloads such batches from host weights"
+(`src/llama-moe-cache.cpp:1236-1255`): it builds a bare `MUL_MAT_ID` **probe** -- `probe.op`, `.type`, `.ne[0..3]` set,
+**no `src[0]`** -- and asks every device `ggml_backend_offload_op(dev, &probe)`.  Block `0008`'s cache-band clause
+(`ggml/src/ggml-cuda/ggml-cuda.cu:16170`: `moe_cache_enabled() && op->op == GGML_OP_MUL_MAT_ID && op->ne[2] <=
+MOE_EXPERT_CACHE_MAX_TOK`) answers **true** for that probe, so `get_cpu_map` returns `nullptr`, `build_lookup` never
+creates `cpu_ids` (`:1468`, `:1510`) and `build_experts` adds no CPU chain.  No CPU chain, no `-1` ids, nothing for the
+readback to assert on.
 
-Naming it is **P1** in [`PLAN.md`](PLAN.md), and it must be named before either side is changed: a fix that removes
-the assert without knowing which path was protecting the other configuration is how the next regression ships, and
-it would also tell us whether the "arena on" cell is genuinely safe or merely not-reached on these shapes.
+With the arena off the same probe falls to the generic rule, `get_op_batch_size(op) = op->ne[2] = n_tokens >=
+GGML_OP_OFFLOAD_MIN_BATCH` (32): at a 2-token width it answers **false**, the map is built -- and the *real* op, which
+carries its `src[0]` host-expert weight and therefore matches the #323 clause at any width (`:16196-16203`), is placed
+on the GPU, where the readback meets `-1`.
 
-What is already known for certain: with the cache off the readback runs (that is the abort), and with it on the
-readback does not (that is the running arm).  Any statement beyond that is a hypothesis until P1.
+**Measurement.**  `-lv 5 GGML_SCHED_DEBUG=2` on both arms (r506): every `MUL_MAT_ID` node in both graphs is on
+`ROCm0` -- the CPU arm was never a *placement* question; the cache-off arm puts it on the GPU too, which is the bug.
+Per layer the cache-off decode graph carries **six** routed ops (cached chain + CPU chain) against **three** with the
+arena on, and the reserve counts read `nodes 3833 / 4340, splits 123 / 162` off against `3826 / 4060, splits 120 / 42`
+on.  A temporary `LLAMA_LOG_INFO` in `build_lookup` (reverted; no delivery change) reads `cpu_share=1.000 n_zero=8` in
+both arms and `cpu_map=no` **441/441** times with the arena on, `cpu_map=yes` **242/242** with it off.
+
+**So the absorption in §3.2 is a graph upstream declined to build, not a copy the cache consumed.**  While the
+arena is enabled, `--moe-cache-cpu-share` is not "honoured badly" -- it is not reachable, and that is why the two
+share values read one text.  The `arena` cell is genuinely safe *for this class*: with the chain absent there is no
+negative id to meet.  It is safe by construction, not by luck, and the construction is the delivery's offload
+predicate.
+
+**The contradiction is the defect.**  One predicate answers two questions with two clauses, and they disagree exactly
+where upstream relies on the probe: the probe has no `src[0]`, so the #323 host-expert clause (which reads
+`op->src[0]->buffer`) can never fire for it, while the cache-band clause fires only while the arena is enabled.  So a
+host-expert routed op that the delivery will put on the GPU **whatever the width** (the #323 rule) is measured by
+upstream as "not offloaded at 2 tokens", and a CPU arm is built for it.
+
+**The mask's radius is `moe_cache_enabled()`, not an explicit `0`.**  It is also cleared at run time by the
+non-slot-uniform check (`moe-expert-cache.cu:7694`), the GTT cap refusal (`:7722`) and the shared-pool/APU guard
+(`:8014`, `:8026`), and the budget is parsed with `atoll` (`:1764`) -- so a plausible spelling like
+`MOE_EXPERT_CACHE_MIB=auto` **is** `0`, and reaches the crash (§3.4).  The crash therefore sits on a **supported**
+delivery configuration (the "no VRAM for an arena" arm this repo recommends), not on an unreachable foreign one.
+
+**The honoured arm exists, and it is the configuration the delivery does not recommend.**  With the arena off **and**
+`GGML_MOE_HOST_OFFLOAD=0` (the #323 relaxation stood down), upstream's CPU arm stays on the CPU and computes its
+share -- `431` misses in the 8-token ubatch of §3.4.  So the option is not inert by nature on this tree and the
+report's shape has a working configuration today; what makes it inert is the delivery's host-expert offload
+relaxation, which is ON by default.
 
 ---
 
@@ -179,7 +230,17 @@ readback does not (that is the running arm).  Any statement beyond that is a hyp
   short-prompt MoE case it was landed for.  The decline must be *specific to an op whose routing is a host map's
   lookup*, not to "host-expert routed op".
 * **`GGML_OP_OFFLOAD_MIN_BATCH` is not enough on its own**: above 32 rows the generic rule offloads the op again, so
-  "never offload this one" is the shape of the semantic fix, not "do not apply the relaxation".
+  "never offload this one" is the shape of the semantic fix, not "do not apply the relaxation".  And it is the *only*
+  CPU arm the delivery has for a routed op: **this delivery decides CPU-vs-device by WORKLOAD SIZE** (that threshold),
+  never by expert.  The #323 relaxation is the single thing that overrides the width rule for a host-expert routed op,
+  so a fix that restores a CPU arm has to restore a *width* decision, not invent an expert selection.
+* **The probe and the real op must be answered consistently** (§4).  Any fix that keeps the #323 clause must also make
+  the bare probe answer the way the real op will, or upstream keeps building a CPU arm for an op the delivery then
+  offloads.  Conversely, a fix that makes the real op decline has to answer the probe `false` too, or the two halves
+  disagree in the other direction.
+* **The crash is on a supported configuration**, `MOE_EXPERT_CACHE_MIB=0` (the documented no-VRAM arm) -- not on a
+  foreign graph alone.  A fix is therefore graded on that arm first; the "foreign graph" framing is what made the
+  earlier reading look cheaper than it is.
 * **A text hash cannot prove which arm ran**, and here the two engines read the same text when the option is inert.
   The non-vacuity instruments are upstream's `impl:` line, the delivery's `tables=`/`takeover=` census, and (for a
   fix) a census that counts the negative ids a declined/staged op skipped.
@@ -188,14 +249,18 @@ readback does not (that is the running arm).  Any statement beyond that is a hyp
 
 ## 6. Open questions (to close before or during the cut)
 
-1. **Which early-out masks it with the arena on?**  (P1.)
+1. **Which early-out masks it with the arena on?**  **Answered (§4):** none -- the CPU chain is not built, because
+   upstream's `get_cpu_map` probe is answered by the delivery's cache-band offload clause.
 2. **On a shape where upstream's cache really fills**, does `--moe-cache-cpu-share` with the delivery's cache on
-   change the text, abort, or stay inert?  The measured shape (8192 ctx, 24 tokens) may never have filled the
-   5 GiB cache.  A longer run at a small cache (`--moe-cache-mib 512`, `-n 200`) is the arm.
-3. **Does the crash reproduce with `--moe-cache-mib` set but `--moe-cache-cpu-share` via its env form**
-   (`LLAMA_ARG_MOE_CACHE_CPU_SHARE`)?  It should (same parse path), and a translation has to handle both.
-4. **Is the `cpu_ids` graph the only source of a negative id in a delivery run?**  The claim in D208 was checked for
-   `src/`; the campaign should re-check every `ggml_get_rows` of an `I32` map that reaches a routed op.
+   change the text, abort, or stay inert?  **Answered by construction (§4):** with the arena enabled the chain does
+   not exist in any pass, so no fill state can make the share reach the graph.  The filling-shape arm is no longer
+   owed; the `(0 on the CPU)` census in every arena-on arm is the check that it stays that way.
+3. **Does the crash reproduce with `--moe-cache-cpu-share` via its env form** (`LLAMA_ARG_MOE_CACHE_CPU_SHARE`)?
+   **Yes**, measured (§3.4), same site.  `LLAMA_ARG_MOE_CACHE_MIB` behaves like the flag.
+4. **Is the `cpu_ids` graph the only source of a negative id in a delivery run?**  **Yes** for a routed op's ids:
+   `cpu_map[e] = -1` (`llama-moe-cache.cpp:1371`) is the tree's only writer of a negative routing id, and
+   `build_lookup` builds its only reader.  The slot maps carry `0xff` (`-1`) too, but they resolve through
+   `GET_ROWS` into the cache's *device* banks, i.e. never into a host table the readback inspects.
 5. **What does the fix do at the boundaries**: a pass whose ids are *all* -1 (must stage nothing, not the whole
    table), and a table that serves both a cached and a CPU arm (two consumers: the existing
    `node_n_consumers == 1` guard already declines, which is why the readback is only reached for the CPU arm).

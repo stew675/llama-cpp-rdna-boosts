@@ -5551,3 +5551,41 @@ Record: `WORKLOG.md` 261213.004; `benchmarks/r505-iq-moe-kq-f16-optin.md`; `patc
    which form is the fix.
 
 Record: `WORKLOG.md` 261213.006; `patches/README.md` 261213.006; `DIAGNOSTIC.md` §1.3; `CONTRIBUTORS.md` (PR #496).
+
+## r506-wip (2026-12-13, `WORKLOG.md` 261213.008) -- upstream's `--moe-cache-cpu-share` CPU arm is NOT BUILT while the delivery's arena is enabled, and the reason is one predicate answering a probe it cannot see whole (`moe-cache-translation` P1; no delivery change)
+
+1. **The `-1` routing id is unreachable while the arena is on, and not because a copy path intervenes.**  Upstream
+   decides whether to build its per-layer CPU chain by asking every device
+   `ggml_backend_offload_op(dev, &probe)` with a **bare** `MUL_MAT_ID` probe -- `op`/`type`/`ne[]` only, **no
+   `src[0]`** (`src/llama-moe-cache.cpp:1236-1255`).  Block `0008`'s cache-band clause
+   (`ggml/src/ggml-cuda/ggml-cuda.cu:16170`, `moe_cache_enabled() && MUL_MAT_ID && ne[2] <= band`) answers `true` for
+   it, so `get_cpu_map()` returns `nullptr`, `build_lookup` never emits `cpu_ids` and `build_experts` adds nothing.
+   Measured (Qwen3.6-35B-A3B Q4_K_M, one R9700, `--moe-cache-mib 5000 --moe-cache-cpu-share 1.0 --cpu-moe`): `cpu_map`
+   is null on 441/441 `build_lookup` calls with the arena on and non-null on 242/242 with `MOE_EXPERT_CACHE_MIB=0`; the
+   decode graph carries 3 routed ops per layer against 6, `nodes 4060 / splits 42` against `4340 / 162`; the delivery's
+   own copy censuses (`takeover`, `get_ok`, `fills`, `staged in-place`) all read 0 in the arena-on arm, i.e. **no
+   early-out is reached because there is nothing to copy**.  Never explain an inert upstream option by a delivery
+   early-out without checking that the graph contains the consumer at all.
+2. **The two clauses disagree exactly where upstream trusts the probe.**  The #323 host-expert clause needs
+   `op->src[0]->buffer`, which a bare probe does not have, so a host-expert routed op the delivery will **always**
+   offload is measured by upstream as "not offloaded at 2 tokens" (the generic `GGML_OP_OFFLOAD_MIN_BATCH` fallback) --
+   and a CPU chain is built for it, whose `-1` ids then meet the scheduler readback's `GGML_ASSERT` on the GPU.  So this
+   class is not an upstream bug that a tolerance fixes and leaves behind: it is one predicate answering two
+   differently-shaped questions, and any fix must make the probe and the real op agree.
+3. **This delivery selects CPU-vs-device for a routed op by WORKLOAD SIZE, never by expert.**  The rule is
+   `get_op_batch_size(op) >= GGML_OP_OFFLOAD_MIN_BATCH` (32 rows) plus the cache-band and #323 clauses above it; nothing
+   selects *which experts* a device computes.  Upstream's `--moe-cache-cpu-share` is a per-expert selection, so it has
+   no equivalent here -- the mapping is empty for a reason, not for a missing feature.  The one arm that honours it is
+   the arena off **plus** `GGML_MOE_HOST_OFFLOAD=0` (measured: 431 misses computed on the CPU, one text).
+4. **`MOE_EXPERT_CACHE_MIB` is `atoll`-parsed, so a word is a silent `0`.**  `MOE_EXPERT_CACHE_MIB=auto` (or `auto_`, or
+   any non-numeric string) is the cache **off** (`moe-expert-cache.cu:1764`), which reads as "the documented default"
+   to a user and reaches the crash above; the documented auto is the variable being UNSET.  `g_enabled` is also cleared
+   at run time by the non-slot-uniform check (`:7694`), the GTT cap refusal (`:7722`) and the shared-pool/APU guard
+   (`:8014`, `:8026`), so "the arena is enabled" is a per-run property, not a per-command-line one.
+5. **No text arm can see this class, even when the option IS honoured.**  All four running arms of
+   `DIAGNOSIS.md` §3.4 -- including the one where the CPU computed 431 misses -- read `110 chars sha=461ca8cd0e88`.
+   The oracles are upstream's `impl:`/`(N on the CPU)` census, the delivery's `tables=`/`takeover=` census, and (for a
+   fix) a counted negative-id census.  Gate spec: `wip/moe-cache-translation/PLAN.md` P4.
+
+Record: `wip/moe-cache-translation/` (`DIAGNOSIS.md` §3.4/§4, `PLAN.md` P1, `OPTION-MAP.md` §2.4);
+`ENVIRONMENT.md` §1.2; `AGENTS.md` untouched (no delivery change).

@@ -33,7 +33,31 @@ Exit: the four answers in this file (a short "decided" block at the bottom), plu
 
 ---
 
-## P1: name the masking path (measurement only, no code)
+## P1: name the masking path (measurement only, no code) -- **DONE, 2026-12-13**
+
+**Result: there is no masking early-out.  The CPU arm is never BUILT while the delivery's arena is enabled.**
+Upstream's `get_cpu_map()` asks `ggml_backend_offload_op()` with a bare `MUL_MAT_ID` probe (no `src[0]`), and block
+`0008`'s cache-band clause answers `true` for it.  With the arena off the same probe falls to the generic workload-size
+rule (`get_op_batch_size(op) >= GGML_OP_OFFLOAD_MIN_BATCH`) and answers `false`, so the chain is built -- and the real
+op, which carries its `src[0]` host-expert weight, is then offloaded at any width by the #323 clause.  That mismatch is
+the defect.  It is reachable through `moe_cache_enabled() == false`: the supported `MOE_EXPERT_CACHE_MIB=0` arm, plus
+an unparseable value such as `auto`, which `atoll` reads as `0`.
+
+The evidence (graph counts, the temporary-instrumentation reading, the honoured `GGML_MOE_HOST_OFFLOAD=0` arm) is
+[`DIAGNOSIS.md`](DIAGNOSIS.md) §3.4 and §4; open questions 1-4 close there.  Three consequences for the steps below:
+
+* **The delivery's own CPU arm for a routed op is by WORKLOAD SIZE, not by expert.**  That is the generic
+  `GGML_OP_OFFLOAD_MIN_BATCH` rule (default 32 rows); there is no per-expert CPU arm anywhere in the delivery.  The
+  #323 relaxation is what removes the width gate for a host-expert routed op, and that is exactly why upstream's
+  per-expert `--moe-cache-cpu-share` has no home here: it selects *which experts* the CPU computes, a decision the
+  delivery does not make.  A mapping must not invent one (`OPTION-MAP.md` §3 stands: no equivalent).
+* **P2's candidates are unchanged, their costs are not.**  The tolerant half (skip `id < 0`) is no longer protection
+  for a foreign graph only: it fixes a **supported** configuration, so it is owed whatever P0 answers.  The semantic
+  half has a named detector (the probe/real-op inconsistency) instead of a heuristic.
+* **P4's `share1-on` arm is graded by upstream's census, not by text**: with the arena on the option must read
+  `(0 on the CPU)` on every pass, and both share arms read one text (measured).
+
+**The original method below is kept as the record of what was run.**
 
 **Goal.**  Say exactly which delivery early-out consumes the input copy when the arena is active, so the "arena on"
 cell of the 2x2 is explained rather than assumed.  Until this is answered, "with the cache on it is inert" is an
@@ -61,7 +85,7 @@ and a re-scan for every `GET_ROWS` of a host `I32` map that can reach a routed o
 foreign source of a negative id.
 
 **Exit.**  One paragraph added to `DIAGNOSIS.md` §4 naming the path, with the log lines, plus the two answers above.
-No delivery change.
+No delivery change.  **[DONE 2026-12-13]**: `DIAGNOSIS.md` §3.4 + §4, no delivery change, open questions 1-4 closed.
 
 ---
 
@@ -83,6 +107,13 @@ Two candidates (`DIAGNOSIS.md` §5 has the constraints, `README.md` §4 the trad
 
 The campaign's position: ship **both**, semantic first, tolerant second, because the tolerant half is what protects a
 graph the delivery did not build.
+
+**Updated by P1 (2026-12-13).**  That premise is wrong in one respect: the graph is one the delivery's own default
+rebuilds once its arena is off, so the tolerant half protects a **supported** configuration, not a foreign edge.  It
+also cannot be a value-gated arm alone -- the negative id must be counted per table so the gate can prove the arm ran.
+The semantic half's detector is now named: the bare probe and the real op must be answered by one predicate, because
+the delivery's own CPU arm is a **workload-size** rule (`GGML_OP_OFFLOAD_MIN_BATCH`) and the #323 relaxation is the
+only thing that overrides it for a host-expert routed op.  Both halves keep the P2 order; P0 picks which ships first.
 
 **Files.**  `ggml/src/ggml-backend.cpp` (the readback), `ggml/src/ggml-cuda/ggml-cuda.cu` (the offload decision),
 `ggml/include/ggml-backend.h` only if a census counter is added to an iface.  No change to `src/llama-moe-cache.cpp`
@@ -221,9 +252,10 @@ masks it), so the census lines are the oracle and the text is the regression gua
 
 | step | state |
 |---|---|
-| P0 | **open** (five decisions) |
-| P1 | not started |
-| P2 | not started |
+| P0 | **open** (five decisions) -- P1 has made #1 and #3 cheaper to answer |
+| P1 | **done 2026-12-13**: the CPU arm is not built while the arena is enabled; the probe/real-op inconsistency is the
+           defect; open questions 1-4 closed (`DIAGNOSIS.md` §3.4, §4, §6) |
+| P2 | not started -- owed whatever P0 answers (the crash is on a supported configuration) |
 | P3 | not started (depends on P0) |
 | P4 | not started (specified above) |
 | P5 | partially drafted at r501 (`ENVIRONMENT.md` §1.2 rows, `DIAGNOSTIC.md` §1.2 pointer, `WORKLOG.md` 261212.025) |

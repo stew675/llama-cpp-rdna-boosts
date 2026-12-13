@@ -78,6 +78,19 @@ That second op is the crash (issue #494, [`DIAGNOSIS.md`](DIAGNOSIS.md)).  There
 delivery's cache never computes an expert on the CPU, a miss is filled or gathered to the device.  Its two real arms
 are `MOE_EXPERT_CACHE_MIB` (the cache: on, `auto`) and `MOE_EXPERT_CACHE_MIB=0` (every expert on the CPU).
 
+**Why no equivalent, precisely.**  The delivery *does* have a CPU arm for a routed op, but it chooses it by **workload
+size**: the generic `get_op_batch_size(op) >= GGML_OP_OFFLOAD_MIN_BATCH` rule in
+`ggml_backend_cuda_device_offload_op` (32 rows by default), plus the cache-band and #323 clauses above it.  A batch
+below the threshold runs on the CPU; nothing in the delivery selects *which experts* a device computes.  Upstream's
+`--moe-cache-cpu-share` is exactly that per-expert selection, so a mapping would be fiction regardless of the number.
+And while the arena is enabled the CPU arm is not even built: upstream's `get_cpu_map()` probe is answered `true` by
+the cache-band clause (`DIAGNOSIS.md` §4), which is why both share values read one text.
+
+There is one configuration where the option *is* honoured today, and it is not a supported one to recommend: the
+arena off (`MOE_EXPERT_CACHE_MIB=0`) **and** `GGML_MOE_HOST_OFFLOAD=0`, which stands the #323 relaxation down so the
+CPU arm keeps the CPU placement upstream intends -- measured `431` misses computed on the CPU and still one greedy
+text (`DIAGNOSIS.md` §3.4).
+
 ### 2.5 `MOE_EXPERT_CACHE_MIB` (delivery, env only)
 
 Per-device arena.  Unset = `auto` (sized from each device's free VRAM against the host-expert bytes, with
@@ -94,7 +107,7 @@ size the delivery's arena, which is why the surface decision is a user-facing on
 | `-cmoe` / `--cpu-moe` | all MoE expert weights in host memory | **same flag, same meaning** | the host tier both caches serve |
 | `-ncmoe N` | the last N trunk layers' experts in host memory | **same flag, same meaning** | counts weight layers (#420) |
 | `--moe-cache-mib N` | upstream's device cache, `N` total, split across GPUs | `MOE_EXPERT_CACHE_MIB=<MiB>` | **per device**, not a total; unset = `auto` (not "off"); `0` = off |
-| `--moe-cache-cpu-share F` | share of upstream's **misses** computed on the CPU, once its cache is full | **none** | the two real arms are `MOE_EXPERT_CACHE_MIB` and `=0`; the in-between arm was measured negative (`wip/moe-cpu-overlap/`) |
+| `--moe-cache-cpu-share F` | share of upstream's **misses** computed on the CPU, once its cache is full | **none** | the delivery's CPU arm is by **workload size** (`GGML_OP_OFFLOAD_MIN_BATCH`), never per expert; the two real arms are `MOE_EXPERT_CACHE_MIB` and `=0`; the in-between arm was measured negative (`wip/moe-cpu-overlap/`) |
 | `LLAMA_ARG_MOE_CACHE_MIB` | the env form of the above | `MOE_EXPERT_CACHE_MIB` | different variable names; a translation has to handle both spellings |
 | `LLAMA_ARG_MOE_CACHE_CPU_SHARE` | the env form of the above | **none** | refuse or warn, per the surface decision |
 | `--host-experts pool` / `pinned` | deprecated host-tier spellings | `-lme N` / `-lme auto` / `-lme mirror` | delivery only; already documented |
