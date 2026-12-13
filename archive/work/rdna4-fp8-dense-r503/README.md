@@ -61,10 +61,12 @@ evidence that decode was left alone.
 | 2-device `-sm tensor` | one census line per rank, per-device scale tables, kernel journal clean |
 | sub-128-token prompt | inert, byte-identical text, no census line |
 | 4B `Q8_0` cost | 0.018511 / 92.04 % (the table above) |
+| default path vs the r502 base | **mean KLD 0.000000 / same-top-p 100.000 %** (prefill-logit gate, switch off) |
+| gfx1151 / gfx1100 | inert, `gemms=0`, identical text on each (`b2db551df1f9` / `fa04ca1a9853`) |
 
-**Owed, not guessed:** the gfx1100 and gfx1151 arms (the switch must be inert there and the text identical).
-They are run from the boxes that have those devices, not from the RDNA4 box, and the gate prints `OWED` instead
-of passing by absence.  Throughput numbers are the maintainer's on an idle box; the submission's own Windows arms
+**Both non-RDNA4 arms PASS** on builds of this tree: gfx1151 (`halo`, `gemms=0`, text `b2db551df1f9`) and
+gfx1100 (`fingon`, `gemms=0`, text `fa04ca1a9853`), no census line, clean kernel journal.  On an RDNA4 box the
+gate prints `OWED` rather than passing by absence, which is what sent us to those boxes.  Throughput numbers are the maintainer's on an idle box; the submission's own Windows arms
 are theirs (2× R9700, `ROCm 10.0`, `pp2048 -b 2048 -ub 2048`: Q8_0 +36 %, Q6_K +25 %, pure-Q4_K +55 %, and
 +13-21 % when stacked with `GGML_CUDA_ALLREDUCE=q8ce`).
 

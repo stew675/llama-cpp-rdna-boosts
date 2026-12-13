@@ -65,16 +65,25 @@ Closure stays clean: every glue hunk calls `0006`'s own symbols.
 the fused lane; `MMB=0` reads `gemms=0` with `mmb_off=912`; the fused lane reproduces the unfused FP8 chain
 (`KLD 0.000000` / `top-p 100.000 %`); the sub-128-token prompt is inert with no census line; `short_t=1726` is the
 non-vacuity evidence that decode was declined; `-sm tensor` on 2 devices (`0,2`) and 3 devices (`0,1,2`) censuses
-once per rank (2382 / 2907 launches); the kernel journal is clean.  **gfx1151 inertness PASS on `halo`** (same
-build shape, `gemms=0`, text `b2db551df1f9`, no census, no faults).  **gfx1100 is OWED**: `fingon` is running a
-`llama-server` that holds 23.5 GiB, so the arm could not be run there and it is recorded as owed rather than
-passed by absence.  `scripts/validate-set.sh` **green** (strict apply to `058c798c6`, both optional artifacts on
+once per rank (2382 / 2907 launches); the kernel journal is clean.  **Both non-RDNA4 directions PASS**: gfx1151
+on `halo` (`gemms=0`, text `b2db551df1f9`, no census) and gfx1100 on `fingon` (`gemms=0`, text
+`fa04ca1a9853`), each on a build of the same tree, both with a clean kernel journal — so the switch really is
+inert on the two RDNA3 devices the delivery validates, and `non_rdna4=0` in the census is explained rather than
+ignored (there the pre-existing MMB tile already serves those GEMMs, so the FP8 decline path is never reached).  `scripts/validate-set.sh` **green** (strict apply to `058c798c6`, both optional artifacts on
 their trees, credit 0 debt, rung reconciliation 0 unexplained / 3 new, closure clean, Windows portability clean);
 `check-windows-portability.sh` and `check-windows-paths.sh` clean over the payload.
 
-**Still owed on this tree** (`scripts/gate-evidence.sh check`): `prefill-logits` (the switch-off default path must
-stay bit-identical — the amendment does touch `ggml_cuda_mul_mat`'s dispatch) and `offline-tests`.  No tag, no
-push, and no container build until those are recorded and the maintainer signs off the release.
+**And the two the tree still owed.**  `scripts/gate-prefill-logits.sh` on the **switch-off default path**:
+**mean KLD 0.000000 / same-top-p 100.000 %** against the gfx1201 base (ctx 512, chunks 40) — the arm is dormant
+when the switch is off, including the `ggml_cuda_mul_mat` dispatch it touches.  `scripts/check-offline-tests.sh`:
+**OFFLINE_TESTS=PASS**, the default set materialised at `8e821c729` with strict `git am`, one CPU-only test build,
+`ctest` green (4 environment-exempt: two need `torch`, one `jinja2`, one `git-lfs`; the delivery's five are in
+the pass).  **All three gates now carry PASS evidence on `058c798c6`** (`scripts/gate-evidence.sh check`
+answers `ok` for `mmb-fp8`, `prefill-logits` and `offline-tests`).
+
+**Not done, and not mine to do: the release itself.**  No tag, no push, no `fork-refresh.sh`, no container build —
+those are the maintainer's sign-off, and the throughput arms (`llama-bench pp2048`, the `-b 2048 -ub 2048` A/B
+per weight class) belong on the idle box with the rest of the release ladder rather than in the review.
 
 ## 261212.018 (r502) -- `TODO` #390 retired: the pair's host-expert livelock was the staging pipeline, and what is left is SHARED EXPERT-CACHE STATE -- refused by construction, and now gated
 
