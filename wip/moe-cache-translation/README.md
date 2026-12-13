@@ -6,7 +6,11 @@ only external artifact so far is the reply on issue #494.  **P1 is answered**: t
 CPU arm is never *built* while the delivery's arena is enabled, because upstream's `get_cpu_map()` probe is answered by
 the delivery's cache-band offload clause.  The defect is the probe and the real op being answered by two clauses of one
 predicate.  That makes the crash reachable on a **supported** configuration (`MOE_EXPERT_CACHE_MIB=0`), so the fix is
-owed whatever the surface decision.  P0 stays the maintainer's, and P2/P3 wait on it.
+owed whatever the surface decision.  **P1b is answered too** ([`COEXISTENCE.md`](COEXISTENCE.md)): upstream's
+engine is functional here **only** with the delivery's arena off, and then it is 2.3x slower on one card and 3.3x
+on two, refuses `-sm tensor` outright, and costs the delivery's fused decode chain its in-place arm -- while with
+both requested the delivery's arena registers, fills and pins everything and serves **0-117** ops against 1234.
+P0 stays the maintainer's, and it now has numbers; P2/P3 wait on it.
 
 **Branch:** `campaign/moe-cache-translation`, merged to `main` at r504.  The campaign is not a delivery source:
 nothing here is in `patches/` and nothing is applied to a fork checkout.
@@ -123,6 +127,8 @@ Full evidence, the log lines, the graph counts, the honoured `GGML_MOE_HOST_OFFL
 
 ## 5. Reading order and how to resume
 
+0. [`COEXISTENCE.md`](COEXISTENCE.md): what actually works -- the measured matrix of the two engines (who serves,
+   what it costs, which delivery features break), which is the evidence P0 needs.
 1. [`DIAGNOSIS.md`](DIAGNOSIS.md): the report, the mechanism, the reproduction, the named mask (§4), the constraints
    any fix must respect.
 2. [`OPTION-MAP.md`](OPTION-MAP.md): what each option means, the mapping table, the precedence rules a translation
@@ -168,6 +174,8 @@ engine is primary; upstream's may co-exist, dormant), `TRAPS.md` **T-62** (three
 | `README.md` | this overview: the problem, the target state, the decisions, the reading order, the rules |
 | `DIAGNOSIS.md` | the crash: mechanism with line references, the 2x2 reproduction, the unnamed masking path, the constraints, the open questions, the evidence rules |
 | `OPTION-MAP.md` | the translation: the four surfaces, what each option does, the mapping table, the precedence rules, the corrected recipes, whether upstream's engine stays reachable |
+| `COEXISTENCE.md` | the measured coexistence matrix: is upstream's engine functional here, who serves when both are
+  on, what it costs the delivery |
 | `PLAN.md` | P0 to P6 with per-step oracles and exits, the gate specification, the risk register, the definition of done, the status table |
 
 The docs landed with it: `ENVIRONMENT.md` §1.2 (a `--moe-cache-cpu-share` row, the amended

@@ -8,6 +8,17 @@ P2 without P0 is the one way to waste the ladder.
 
 ---
 
+## P0: the decisions (the maintainer's, not a gate outcome) -- **now has the measurement it was missing**
+
+`COEXISTENCE.md` answers the question P0 was really asking ("is the upstream cache even functional here, and what does
+it cost?").  Measured on this box: upstream's engine works **only** with the delivery's arena off (370/51.7 t/s against
+the delivery's 1133/117.5 and the pure-CPU 313/22.7), it **refuses `-sm tensor`** at context init, and with both
+engines enabled the delivery's arena registers, fills and pins everything while serving **0-117** ops against 1234, for
+a 3-14x loss.  So option **D (keep both, fix the crash)** legitimises the worst-measured state; **A** (translate) and
+**B** (refuse) both have a basis; **C** (warn) needs those numbers in the WARN.  One attribution is still owed before C/D
+could ship: why the collapse is 14x (the pool and the #323 relaxation are excluded; the per-op `moe_cache_enabled()`
+gates remain).
+
 ## P0: the decisions (the maintainer's, not a gate outcome)
 
 Five questions, in the order they unblock each other:
@@ -255,6 +266,8 @@ masks it), so the census lines are the oracle and the text is the regression gua
 | P0 | **open** (five decisions) -- P1 has made #1 and #3 cheaper to answer |
 | P1 | **done 2026-12-13**: the CPU arm is not built while the arena is enabled; the probe/real-op inconsistency is the
            defect; open questions 1-4 closed (`DIAGNOSIS.md` §3.4, §4, §6) |
+| P1b | **done 2026-12-13**: [`COEXISTENCE.md`](COEXISTENCE.md) -- functional only with the arena off, tensor splits
+            refused, both-on costs 3-14x with the delivery's cache inert; the 14x attribution is owed |
 | P2 | not started -- owed whatever P0 answers (the crash is on a supported configuration) |
 | P3 | not started (depends on P0) |
 | P4 | not started (specified above) |

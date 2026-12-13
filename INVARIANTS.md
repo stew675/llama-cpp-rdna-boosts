@@ -5587,5 +5587,24 @@ Record: `WORKLOG.md` 261213.006; `patches/README.md` 261213.006; `DIAGNOSTIC.md`
    The oracles are upstream's `impl:`/`(N on the CPU)` census, the delivery's `tables=`/`takeover=` census, and (for a
    fix) a counted negative-id census.  Gate spec: `wip/moe-cache-translation/PLAN.md` P4.
 
-Record: `wip/moe-cache-translation/` (`DIAGNOSIS.md` §3.4/§4, `PLAN.md` P1, `OPTION-MAP.md` §2.4);
+6. **The two engines do not share a schedule: with both requested the delivery's arena is ALLOCATED, FILLED and INERT.**
+   Measured on one R9700 (Qwen3.6-35B-A3B Q4_K_M, `--cpu-moe --load-mode none`): `--moe-cache-mib 5000` + the arena on
+   reads `get_ok=117` (explicit arena: **0**) against **1234** when it owns the tables, while it still registers 120
+   tables, fills all 30 720 slots and pins the 18 662 MiB host pool -- and both engines report the **same** device
+   footprint (`7435 MiB self`), so this is not VRAM competition.  Cost: prompt **1133 -> 69-78 t/s**, generation
+   **117.7 -> 40** on one card; 93.2/98.4 -> 28.3/29.8 on two devices `-sm layer`.  `MOE_HOST_POOL_MIB=0` and
+   `GGML_MOE_HOST_OFFLOAD=0` both leave it at ~79/40, so neither the pool nor the #323 relaxation causes it (attribution
+   of the 14x is owed).  Upstream's engine is functional here **only** with the arena off (370.4/51.7 t/s against the
+   delivery's 1133/117.5 and the pure-CPU 313/22.7; same greedy text, `04041e572377`), and it **refuses `-sm tensor`**
+   outright -- `MoE cache requires a GPU backend` (`llama-moe-cache.cpp:818-819`), surfaced as a model-load failure.
+   A surface that keeps both engines therefore legitimises the delivery's worst measured state.
+7. **A `moe_cache_enabled()`-gated decision also moves where a routed op's work goes**, so the flag is not a pure
+   capacity knob: with it on while upstream owns the op, the fused decode chain loses its in-place arm
+   (`mmvq_glu` 317/0 -> 0/119 staged).  Never grade "both engines on" by whether the text matches -- it does
+   (`04041e572377` on all three arms) and the run is 3-14x slower.
+8. **The `-1` abort is a host-side assert, not a device fault.**  `scripts/check-gpu-faults.sh --since "3 minutes ago"`
+   after re-running it reads clean, and the both/`-sm layer` logs scan clean, so a fix has no device state to repair --
+   which is why the tolerant half of the fix can be local.
+
+Record: `wip/moe-cache-translation/` (`DIAGNOSIS.md` §3.4/§4, `COEXISTENCE.md`, `PLAN.md` P1/P1b, `OPTION-MAP.md` §2.4);
 `ENVIRONMENT.md` §1.2; `AGENTS.md` untouched (no delivery change).

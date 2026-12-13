@@ -16,6 +16,66 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.009 (no delivery revision) -- `moe-cache-translation` P1b: upstream's MoE cache works here ONLY with the delivery's arena off, and with both on the delivery pays for its cache and gets none of the reads (3-14x)
+
+**Measurement and campaign records only.  Nothing in `patches/`, no block proposed, no code landed, no `TODO` handle.
+Docs-only, so no delivery gate is owed.**
+
+The maintainer's question after P1 was the right one: before choosing a surface, establish what is even *possible* --
+is upstream's `llama_moe_cache` functional with the delivery applied, what decides which cache serves, and does turning
+it on break what the delivery provides.  Measured on the r506 build and recorded in the campaign's new
+`COEXISTENCE.md`; Qwen3.6-35B-A3B UD-Q4_K_M, `--cpu-moe --load-mode none`, pinned heat prior and hipBLASLt, one R9700
+unless stated, one arm at a time.
+
+| arm | upstream | arena | prompt t/s | gen t/s | who served |
+|---|---|---|---|---|---|
+| `deliv` | -- | `auto` | **1133.5 / 1059.9** | **117.5 / 117.7** | the delivery, `get_ok=1234`, 100 % residency, `mmvq_glu` 317/0 in-place |
+| `cpu` | -- | `0` | 313.6 | 22.7 | nobody |
+| `upstr` | 5000 | `0` | 370.4 | 51.7 | upstream, 73.34 % hit |
+| `both` | 5000 | `auto` | **68.8 / 78.4** | 40.1 / 40.0 | upstream, `get_ok=117` |
+| `bothX` | 5000 | `12000` | 61.8 | 39.6 | upstream, `get_ok=0` |
+| 2 dev `-sm layer` | -- | `auto` | 93.2 | 98.4 | the delivery |
+| 2 dev `-sm layer` | 5000 | `0` | **28.3** | **29.8** | upstream (3.3x slower) |
+| 2 dev `-sm tensor` | 5000 | any | -- | -- | **context init fails**: `MoE cache requires a GPU backend` (`llama-moe-cache.cpp:818-819`) |
+
+**Functional, in one configuration.**  With the delivery's arena off, upstream's engine loads, serves routed ops at a
+73 % hit rate, reads the same greedy text as the delivery's engine, and beats the pure-CPU arm on both axes
+(+18 % prompt, +128 % generation -- it is a decode lever, as upstream documents).  On `-sm tensor` it is not slow, it is
+**refused**: the Meta device is not a GPU backend and the throw surfaces as a model-load failure, so the delivery's
+primary multi-GPU configuration cannot carry it at all.
+
+**Nothing chooses between them.**  `llama_context` builds upstream's cache on `cparams.moe_cache_size > 0` and the
+delivery's arena is sized independently at slab settle; neither consults the other, and the *graph* decides.  With both
+on, the routed op reads upstream's bank through its slot map, so the delivery's hooks see `get_ok` 1234 -> 117 (auto)
+and -> 0 (explicit arena) while its arena still registers 120 tables, fills all 30 720 slots and keeps the 18 662 MiB
+host pool pinned.  Both engines report the **same** device footprint (`7435 MiB self`), so it is not VRAM competition
+and not the arena's auto sizing: the delivery pays memory, load time and pinning, and gets no reads.
+
+**What it costs.**  Prompt 14x on one card (1133 -> 69-78) and 3.3x on two; generation 3x / 3.3x.  The fused decode chain
+loses its in-place arm (`mmvq_glu` 317/0 -> 0/119, i.e. staged).  `-sm tensor` is refused outright.  Pipeline parallelism
+is refused in code when upstream is on (`llama-context.cpp:1147`) but is **inert on every shape measured here** -- a
+host-expert model already sets tensor-buffer overrides, so the gate is untestable on a `--cpu-moe`/`-ncmoe` arm and must
+not be quoted as a measured regression.  The `-1` abort (`DIAGNOSIS.md`) sits in exactly the configuration where
+upstream's engine is the functional one, and `--moe-cache-cpu-share` is inert with the arena on and crashes with it off.
+
+**Coherence and faults.**  Three arms (`deliv`, `upstr`, `both`, `-n 24`) read one text: `96 chars sha=04041e572377`.
+`scripts/check-gpu-faults.sh --since "3 minutes ago"` after re-running the abort reads **clean**, and the both/layer logs
+scan clean -- the abort is a host-side assert, not a device fault, so a fix has no device state to repair.
+
+**Owed: the attribution of the 14x.**  It survives both obvious candidates -- `MOE_HOST_POOL_MIB=0` (79/40, unchanged)
+and `GGML_MOE_HOST_OFFLOAD=0` (79/40, unchanged) -- so it is neither the pinned pool nor the #323 relaxation.  What is
+left is the per-op work gated on `moe_cache_enabled()` while upstream owns the op (the prefill heat tally at
+`ggml-cuda.cu:11554`, `moe_cache_get_table` per dispatch at `:11564`, the fusion stand-downs at `mmvq.cu:3025` /
+`ggml-cuda-try-fuse.cu:1882`) and the loss of the delivery's staging/fusion arms.  It is owed **before** any surface
+that keeps both engines (P0 options C/D) can ship with a straight face.
+
+**What it settles for P0** (still the maintainer's): "keep both and only fix the crash" is now measured to be the
+*worst* surface -- it legitimises the state where the delivery's cache is inert and the run is 3-14x slower -- while
+translating `--moe-cache-mib` (A) or refusing it (B) both have a factual basis.  Issue #494 has not been replied to with
+P1/P1b.
+
+---
+
 ## 261213.008 (no delivery revision) -- `moe-cache-translation` P1: upstream's `--moe-cache-cpu-share` CPU arm is never BUILT while the delivery's arena is enabled, and the crash is one predicate answering a probe it cannot see whole
 
 **Measurement and campaign records only.  Nothing in `patches/`, no block proposed, no code landed, no `TODO` handle
