@@ -52,96 +52,8 @@ left in this file.  The r236 re-base
 |---|---|---|---|
 | **378** | the two-arm server (frozen in `archive/work/prefill-decode-arms/artifact-r382/`, its campaign `wip/prefill-decode-arms-v2/`) **corrupts output under heavy concurrent load**: the maintainer reproduced a corruption on 2026-11-24 by pushing it hard (pair ON, concurrent prefill + decode; the candidate otherwise passes its own crash/state/text/gate ladder).  No reproducer, no captured failing run and no localisation yet -- this is the campaign's last known open defect and it is why the artifact ships as BETA | beta candidate / correctness | **OPEN -- TWO SUSPECTS, one now fixed.**  **SUSPECT 1 (r363): block 14's attendance pool served STALE K/V after any batch that wrote the KV mirror without resolving through it (a prefill chunk, the QSA dense/shortcut arm) — i.e. exactly a slot re-prefilling cells another slot left resident, which is what a pair under concurrent prefill + decode does constantly.  The pool WAS ON in the corruption run: `LLAMA_KV_REGION_POOL=N` (`--kv-region-pool N`) is the same switch as `--kv-attendance-pool on` (the numeric size is IGNORED since r247, the placement is not), and this box's Flash-Next IQ4_NL `runme` sets `LLAMA_KV_REGION_POOL=32768`.  It is FIXED in block 14 (r363, `ggml_kv_pool_drop`, GitHub PR #369) and the pool ALONE is measured to corrupt an answer (225-228 M VERIFY mismatches on the r362 tree, 0 with the fix, gfx1201 and gfx1100) — see §378.**  SUSPECT 2 is the pair itself, still needing a REPRODUCER first (the shape, the request pattern and the symptom are not recorded beyond "pushed hard"); then the usual split: text/KLD oracles on the same shape, the gate that owns the mechanism, and `INVARIANTS.md` for the fact.  **AND AS OF THE r369 PORT (2026-11-27, `WORKLOG.md` 261127.023) THE PAIR NO LONGER SHARES THE STAGED TRANSPORT** -- `llama_context_disable_staged_transport()` puts both arms on the plain whole-table/gather transport because r369's pipeline slots, transport region and Meta ring are backend state booked per scheduler -- so the slot-aliasing and the release race are gone *by construction*, which removes a whole candidate mechanism for a two-arm-only corruption (a re-test should start from the ported artifact; nothing published was ever affected, and the port also measures 33 % faster prefill on the pair's host-expert arm).  Re-entry: any pair run that returns text differing from the single-context server at the same seed, or a `state-split`/`arms` gate failure that is not reproducible on the pair-off arm |
 | **472** | **native FP8 E4M3 for RDNA4** — an FP8 **weight type** (`GGML_TYPE_F8_E4M3`, 43, a self-contained `[f32 scale][128 fp8]` block) with its WMMA GEMM, the activation staging, `GET_ROWS`, direct HF `safetensors` loading and the `convert_hf_to_gguf.py --outtype fp8_e4m3` path.  The campaign is `wip/fp8-support/` (`README.md`, `PLAN.md`, `HANDOVER.md`, `RESULTS-2026-09-26-rebase-gate.md`); the port is rebased onto r9 as 13 commits (`patches-rebased/`) and builds clean and RDNA4-gated, but **gate 2 fails**: the fp8 4B reads 0.69x Q8_0 where `cllm` had 1.16x, because the delivery's MMB/GEMM work made Q8_0 +32 % while the fp8 WMMA path did not follow, and `fp8_repack_weights` costs 7.3 % as if it ran per call instead of once.  **This is a weight type and a model-conversion path, NOT the r503 opt-in FP8 E4M3 dense GEMM** (`GGML_CUDA_MMB_FP8`, default off), which is a compute path for int-quantized weights and does not supersede it | parked project (feature) | **PARKED (2026-09-26; handle re-issued 2026-12-13 because the old `#116` had been deleted from this file with no record) — NOT dead, just low priority at the current time.**  Nothing in `patches/`, nothing applied to any checkout (`wip/` is never a source); resume order is `PLAN.md`'s: interleaved `mul_mat_fp8_wmma` A/B against `~/cllm` at `pp512`, then the repack caching, then the 4B gate (fp8 must beat Q8_0 again), then convert the 27B FP8 checkpoint and measure `pp8192`, then AITER's gfx1201 tiles |
-## Handle numbering
+| **473** | Tracks the next unused number | Counter | When adding a TODO item to the table, use this number for the new item, and increase this item's number by 1 |
 
-**`#400` is CLOSED (r383, 2026-11-29), issued and closed in the same re-cut**: the writer-driven attendance pool
-existed to remove the one `0012` -> `0014` block-closure edge, and the layer re-cut removed that edge by
-**attribution** instead (R2(c): the `kv_pool_invalidate()` calls arrive with block 14, so `patches/BLOCK-CLOSURE-ALLOW.tsv`
-has no rows and the cut reads 0 with `--allow /dev/null`).  It is a design option, not a layering requirement
-(WORKLOG.md 261129.040).  `#397` is CLOSED too (done by construction: the layer blocks are the hoist).  **The next
-free handle was `#402` (`#402` was the Vulkan `GATED_DELTA_NET` validation row, issued the same day and retired at
-r418 when its premise was refuted by measurement), so the D104 port's `q8_0` prefill investigation took `#403`.
-**`#403` is CLOSED** (2026-12-06, `WORKLOG.md` 261206.006: same-day control recorded, the loss reproduced at
-1.082x/1.101x on its two shapes and localised to codegen at the 256-VGPR cap, the dead-tile-instance removal decided
-not to be done -- `archive/work/upstream-rebase-261130/Q8-PREFILL-FOLLOWUP.md`).**
-**New handles append after the highest issued so far, so the next free handle was `#400` (`#399` was the aged `gate-mwr-exact.sh` pre-r324 text anchor: **issued and CLOSED the same day**, 2026-11-29 -- the maintainer ruled the anchor stale on the evidence in `WORKLOG.md` 261129.024, and the gate re-baselined and re-run green) (`#397` is the block-layer dependency / MMB-cache hoist follow-up, `#398` the few-row MMQ WMMA band-purity question) (`#395` was the old state path's deletion, CLOSED at r498 -- recorded below, `#396` the deferred FA instantiation-structure campaign, `#394` is the qwen4exp
-embeddings read below, `#393` the `draft-lilicorr` arm) (`#391` was the beta two-arm server's r369 port, CLOSED at r371-beta (WORKLOG.md 261127.023), with one wake left: the 3-device `-sm tensor` shapes and the Meta `stage_input` ring were unreachable on the box the port was verified on; `#390` was the `0100` host-expert pair livelock, CLOSED at r502 (`WORKLOG.md` 261212.018: the refusal is structural -- the expert-cache engine is shared per backend -- and `scripts/gate-two-lane-prefill.sh` pins it), `#392` the credit-trailer backfill, CLOSED at r370 (WORKLOG.md 261127.021), `#389` was the `0100` port and is CLOSED at r369 (WORKLOG.md 261127.019), `#388` (the tensor split's in-place staged consume, CLOSED at r501 -- `WORKLOG.md` 261212.017), `#387` (CLOSED at r497), `#386`/`#385` are the r369 plumbing rows, `#383` is the tool-text protection's remaining limitations (amended at r499, when `#382` shipped: user / system text is covered now), `#382` was its parked redesign and is CLOSED at r499 (`WORKLOG.md` 261212.015), `#381` was block 17's owed gfx1100 arm and is CLOSED at r372 (`WORKLOG.md` 261127.025, the `fingon` gfx1100 run: 12/12 arms, NMSE exactly 0), `#380` was block 17's unverified CUDA build and is CLOSED at r400 (`WORKLOG.md` 261201.008: this delivery is AMD-only and no box here has an NVIDIA device or a CUDA toolkit, so the item could never be validated, and the r383 layer restructure moved the ternary path to block `0009` anyway) `#379` (the whole-graph reader-count cache) is CLOSED at r492 (`WORKLOG.md` 261211.022), `#378` the two-arm server's corruption under heavy load, `#377` the missing `gate-seqpar` prefill-logit base, `#376` the block-17 promotion-time fold, `#375` the cache-off page fault).  `#364`-`#372` and `#374` were issued for the block-17 follow-ups and **retracted (void) on 2026-11-23**; a number is never reused.**  `#NN` is a permanent handle: a `WORKLOG.md` entry that cites `TODO #74` still means the same
-subject after that item has closed and left this file.  The recent ones, so the sequence is auditable:
-
-* **`#394` and `#384` are CLOSED at r486** (2026-12-11, `WORKLOG.md` 261211.012) and **`#464` was CLOSED at r487**
-  (2026-12-11, `WORKLOG.md` 261211.016) -- all three are recorded here only so a dated record that cites them still
-  resolves.  `#394` (the embeddings read sized its row by `n_embd_out()`) was fixed in blocks `0012`/`0016` with
-  `scripts/gate-embeddings.sh` as the arm the delivery never had.  `#464` was closed at r486 on a derived BOUND and
-  correctly re-opened hours later (`WORKLOG.md` 261211.013); it is closed for real at r487 with a NAMED mechanism: the
-  fused top-k MoE router summed the selected gating weights with a warp butterfly where the chain's `sum_rows` takes
-  `reduce_rows_f32_short` (a SEQUENTIAL accumulation at `n_expert_used <= 8`), so `wt_sum` -- and every gating weight --
-  was a ULP off, which a router near-tie turns into a different expert.  Fixed in block `0006`; A.2 reads
-  `0.000040 / 100.000 %` at the unchanged r340 limits with the fold firing.  `#384` (a Gemma4 server abort on two
-  co-batched sequences) did **not** reproduce at r485 -- the prune path ran with a host, allocated mask -- and is
-  recorded with that re-entry condition.  Also of note: `#384` had been
-  listed BOTH as an open row and as an accepted limitation, which the file's own rules forbid; that duplicate is
-  gone, and the "one detail section per row" claim was corrected (a row carries one only when it needs one).
-* **`#395` is CLOSED at r498** (2026-12-12, `WORKLOG.md` 261212.014, `INVARIANTS.md` r498): the deletion the row
-  scheduled one release after the r379 flip is done -- `LLAMA_STATE_STAGE_PER_DEVICE`, `state_stage()` / `buf_state_stage`
-  and the single-region branches of both `flush_async` are gone (`patches/README.md` block `0012`, the 261212.014
-  amendment).  The shapes the single region existed for are served by the SAME machinery (a non-split output device is
-  region 0 of the packed set, one whole-window piece per window), so nothing lost a destination; a genuine decline now
-  falls to the per-tensor path every `LLAMA_STATE_ASYNC=0` arm already used.  #395's own open question is answered by
-  the census rather than an argument: **both `ggml_cuda_rows_to_host` arms keep callers** -- `staged` is the synchronous
-  arms' form (120 reads on the split gate arm) and `per-row` is the speculator's `result_output` verify-batch read (130
-  per arm), while the state flush itself issues 480 `arm=tight` and **0 `per-row`** on the split, and no `d2h:` line at
-  all on a non-split flush.
-* **`#387` is CLOSED at r497** (2026-12-12, `WORKLOG.md` 261212.010, `INVARIANTS.md` r497): the per-tier crossover the row asked for is real and is now measured -- the remaining half lived in the r375 measured RATIO rule, whose byte comparison cannot discriminate a `-sm tensor` split (1.10x-1.35x at every coverage), so the shipped default staged to full residency for a 4-9 % loss above ~70 % coverage.  The selector is now three bands with a per-FORM exposure threshold (`GGML_SCHED_STAGE_EXPOSE_US` 38 for the slot form, `GGML_SCHED_STAGE_EXPOSE_US_SPLIT` 66 for `stage_input`, measured 62/67/70 us/token on three shapes), the ratios moved out of the bands they cannot decide, and `benchmarks/2026-12-12-stage-select-per-form.md` carries the curves.  Two findings from the same investigation are recorded there and NOT closed: the r381 fill-rate floor's per-PROCESS latch (a mixed-link pair probes one device) and the pipeline's split-granular depth against the layer-interleaved design intent.
-* **`#449` was issued 2026-12-06 at HOP-7** and **CLOSED** (2026-12-07, `WORKLOG.md` 261207.013): the per-hop ladder's missing model-load arm for a `supports_op` narrowing is now an `AGENTS.md` -> *Pick the gate* row (a `supports_op`/`offload_op`/`supports_buft` narrowing is a CAPABILITY change whose oracle is a load / a graph placement, never `test-backend-ops`, which builds its own tensors) plus ladder step 5b in `archive/work/upstream-rebase-261206/PROCEDURE.md` §5.1 -- the HOP-6 Qwen4 load break it would have caught.  **handles `#441`-`#443` were issued 2026-12-06** (r443 and the 261206 re-base campaign): `#441` the
-  `promote-patch.py` tool, `#442` gate 47's missing symbol resolution (**CLOSED at r444**, `WORKLOG.md` 261206.022:
-  the gate now runs `check-shlib-symbols.sh` over its own build and clears stale versioned libraries first),
-  `#443` the `gate-arch-variants.sh` re-buy deferred to the next major checkpoint (below).  **`#444` (CLOSED 2026-12-07, `WORKLOG.md` 261207.006 -- the pool-lifetime repair, `INVARIANTS.md` r445) / `#445` were issued 2026-12-06 at HOP-2**
-  of the same campaign: `#444` the `test-llama-archs` fixture abort (the r414 LIFO class at a second site,
-  which costs `gate-fused-probe-splits.sh` its fixture ladder), `#445` the qwen4exp PLE conv's
-  hybrid-vs-retire question that D205 parks.  **`#446` is CLOSED** (2026-12-07, `WORKLOG.md` 261207.017, `INVARIANTS.md` r450): the mask-less many-query
-WMMA launch's RDNA3 `% 16 == 8` head defect is a DELIVERY bound, not upstream's launch -- block `0004`'s
-`VKQ_C` sizing used `DV` where the three loops that index it iterate to `DVp = GGML_PAD(DV, 16)`, so head 72
-asked for 5 accumulators of a 4-element register array (head 40: 3 of 2) and the op matrix read `ERR 0.40-0.66`
-on gfx1100/gfx1151 while being 4.4-4.6x FASTER than the tile kernel.  The fix is one operand (`DVp`) plus a
-`static_assert` on the span, with the dispatch untouched (D209's ruling: no restriction, no head exclusion, no
-TILE fallback); the op matrix is green on all three arches (7763/7763 gfx1201, 7699/7699 gfx1100 and gfx1151,
-MMA_F16 on the default arm and TILE on the `GGML_CUDA_FA_WMMA_256=0` control), the 15-arm shape/dtype sweep is
-1826/1826, and the canonical prefill-logit point is bit-identical.  The two heads' by-name exclusion in the GQA
-rule is now ARITHMETICALLY unnecessary (a probe that lifts it passes) and lifting it is a separate dispatch
-decision.  **`#445` is CLOSED** (2026-12-07, `WORKLOG.md` 261207.014): the three-arm op-level A/B on the qwen4exp PLE shape is measured -- the delivery's fold keeps prefill parity with the unfused chain (2849.50 vs 2848.00 `pp2048`), gains **+3.6 %** at decode (95.64 vs 92.30 `tg64`), and upstream's `im2col`+`MUL_MAT` form is a **4.2-4.7 % prefill LOSS** (2733.85 `pp2048`) -- so D205's decline is confirmed by measurement, no hybrid matcher is owed (it would be dead code on a graph this delivery does not build) and no delivery code is dropped (`benchmarks/2026-12-07-ple-conv-two-form-ab.md`).  **`#446` was issued the same day at HOP-4** (the
-  mask-less many-query FA arm that upstream #32930 newly enables on AMD: mechanism + a 4.4-4.6x op-level win
-  proved, the numeric arm still owed).  **`#447` was issued and RETRACTED the same day at HOP-5** (`WORKLOG.md` 261206.016): it proposed an RPC-coverage row for upstream #32532's `SUPPORTS_OP` / `graph_preprocess` path, but the delivery changes nothing in RPC beyond the documented `RPC_PROTO_PATCH_VERSION` constant -- RPC is upstream's code verbatim, so its coverage is upstream's business and not a delivery obligation.  Per the policy a retracted handle is VOID and is never reused.  **`#427` is CLOSED** (2026-12-06, HOP-6: the `past_is_cell` port is carried as `111f42974` and the oracle that replaced its nominated census -- which does not exist -- is `test-backend-ops -o SHORT_CONV` 82/82, `WORKLOG.md` 261206.018).  **`#448` was issued and CLOSED the same day at HOP-6** (2026-12-06, `WORKLOG.md` 261206.018): the hop's test-signature fix surfaced a real defect -- the fully-masked-group FA bitmap is built from ONE mask head and applied to every head -- and the maintainer's call was to fix it there; it ships as the carry commit `f824199cb` and is owed to block `0004` at the HOP-8 re-cut.  The next free handle is **`#452`**.  **`#451` was issued at HOP-10** (2026-12-07) and **CLOSED at the re-cut** (`WORKLOG.md` 261207.004): the D207 retirement's five `FILE-SET-RETIREMENTS.tsv` rows are in, and the `--accept`s it owed are moot -- the re-cut's rung check reads **0 unexplained** against the whole-check allowlist.  **`#452` (the re-cut) is CLOSED by the same entry**: `set^{tree}` == the carry tree `ab818602b`, the strict apply at `8e821c729` reproduces it, and the optional artifacts apply strictly on the new tree.  **`#455` is CLOSED** (2026-12-11, `WORKLOG.md` 261211.020): the row was RE-MEASURED on the r489 tree and every one of its own discriminators answered -- the shape faults on the APU's RANK (clean 7 of 7 with the APU first, 3 of 5 and 4 of 4 under `HIP_LAUNCH_BLOCKING` otherwise), and the peer-copy admission it nominated is refuted along with every other delivery-side candidate, so a tensor-like split whose secondary rank is an INTEGRATED device is now REFUSED at load with `LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED=1` as its override (`INVARIANTS.md` r490, `gate-arch-variants.sh` arm 11).  The next free handle is **`#473`** (`#472` was issued 2026-12-13 at the maintainer's instruction to re-issue the
-native-FP8 campaign's handle, which had been deleted with `#116` on 2026-12-11: the subject is PARKED and low
-priority, not dead).  **`#471` is CLOSED** (2026-12-12, `WORKLOG.md` 261212.016): the r381 fill-floor's per-process latch was fixed in block `0012` -- the verdict is per DEVICE with a decline that wins process-wide, `gate-stage-keepup.sh` gained the mixed-link pair arm that the row named (and FAILS on the pre-fix build), `INVARIANTS.md` r500.  **`#454` was CLOSED** (2026-12-07, `WORKLOG.md` 261207.010) by moving it to `upstream/README.md`: an upstream-PR candidate is recorded there, never as an open `TODO` row.  **`#444` is CLOSED** (2026-12-07, `WORKLOG.md` 261207.006): the `test-llama-archs` fixture abort is repaired in the code (a cached pool block is released only when the pool says it is the newest live allocation -- `INVARIANTS.md` r445), `gate-fused-probe-splits.sh`'s fixture ladder is now **PASS** (recorded as a PASS, not REPORTED) and its seven server arms are green with **`NGPU=3`**.  **`#450` was issued at HOP-9** (2026-12-07, `WORKLOG.md` 261207.001) and **CLOSED** (2026-12-07, `WORKLOG.md` 261207.012): the `gate-prefill-fairness.sh` `share split` check's false 10/13 tail-step reading is repaired to the max-min invariant it claims (each step judged against the split's own fair share, a capped tail slot checked rather than counted uneven), the arrival race in `measure_share` is discarded and re-run, the 80 %-of-steps floor is gone, and `--self-test` now replays both criteria on synthetic censuses so it must reject the pre-fix ruler -- measured **10/10 consecutive PASS** plus a FAIR=0 control that still fails on `admission`, `fairness` and `share split` (`DECISIONS.md` D206 CLOSED).  **`#453` is CLOSED** (2026-12-07, `WORKLOG.md` 261207.008): the `MUL_MAT_ID` capture-path failure is repaired in the graph replay IDENTITY -- a captured graph's per-source guard now carries the source's TYPE, because `data`/`ne`/`nb` alone cannot tell `iq3_s` from `q3_K` (both 110 B/block) or `f16` from `bf16` (both 2 B/element) -- and `-o MUL_MAT_ID` reads **1506/1506 on every ROCm backend with graphs ON** (`INVARIANTS.md` r446).  It is folded into blocks `0012`+`0016`, and the same gap in unadulterated upstream is recorded in
-  `upstream/graph-replay-src-type/` -- **not** as a `TODO` row: an upstream-PR candidate is a `upstream/` artifact, and
-  this file tracks only delivery work (`#454` was issued for it and is CLOSED with that move).
-* **issued and retired the same day** (2026-11-16): `#337` — the attendance pool *does* engage on
-  Qwen3.8-Flash-Next under `--kv-unified`, so the "cannot be exercised" premise was wrong; the arm and its
-  numbers are in `archive/work/session-scheduling/`.
-* **`#329`** retired at r312 (`WORKLOG.md` 261118.005) — *refuted*, not implemented: at 2..4 verified columns the
-  K-split `mmvq` kernel is already at 92-98 % of the DRAM roof, so no narrower tile or dot-product low-band arm
-  has anything to win; the family stays opt-in and width-split, and what shipped instead is the measured
-  **per-type** `auto` floor (5 / 5 / 8 / 8 / 8).  Record: `archive/work/rdna4-wmma-verify/LOW-BAND-2026-11-18.md`.
-* **`#345`** (issued r308 -- the 256-dim band) retired at **r315** (`WORKLOG.md` 261118.010): implemented as the
-  class's per-layer work gate, with its preferred route (an adaptive `P`) refuted by measurement.  It was
-  mistakenly listed here as retired at r311 while the open table still carried it; the r315 record is the
-  authoritative closure.
-* **`#346`** (issued r315 -- the band's fixup period `P`) retired at **r316** (`WORKLOG.md` 261118.011): the
-  quantized types' `P = nsm` shipped as `nsm/2` (one constant for every K/V type), chosen on the deep
-  attention-bound arm; **`P` 8 was measured and rejected**, and the 2-byte family's own verify-width optimum is
-  recorded in the benchmark rather than acted on.
-* **`#338`-`#340`** retired at r301, **`#341`** (issued r303) retired at r309 (`WORKLOG.md` 261117.008).
-* **`#335`/`#336`** retired at r298 — an alias ROLE gap in the expert cache, `WORKLOG.md` 261116.005;
-  **`#282`** at r299 — the mid-run latch's mixture is gated on the logits, `WORKLOG.md` 261116.006.
-* **`#349`** retired at **r333** (`WORKLOG.md` 261121.012): the arm was asserting a concurrent two-slot text
-  hash under `--kv-unified`, which `GREEDY-PURITY.md` **§38** forbids; the fix is `--no-kv-unified` plus a
-  deterministic admission (pinned `id_slot` + a warm-up request that holds the scheduler while both real
-  requests queue), and the item's own prescribed fix (release slot 1 on slot 0's first streamed token) was
-  implemented and **refuted by measurement** first.  `#351` and `#353` were retired at the same time (no
-  reminder owed for either: the `flint`/`0300` question is a maintainer call at each re-base, and Inkling-2
-  support is upstream and arrives with the next re-base).
-* **`#342`** (r303) and **`#343`** (r304) are the newest still tracked; `#342` is WAITING on upstream, `#343`
-  is an accepted limitation.
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -150,7 +62,13 @@ records** (the commit messages that cite them are immutable).  The r187-r189 ses
 
 ---
 
-## 378. The two-arm server's corruption under heavy load — SUSPECT 1 is the attendance pool's stale pages (fixed at r363)
+## Open Item Details
+
+In orders to keep the table uncluttered, each open item may be described in detail here
+
+---
+
+### 378. The two-arm server's corruption under heavy load — SUSPECT 1 is the attendance pool's stale pages (fixed at r363)
 
 **The observation (2026-11-24).**  Pair ON, pushed hard: output corrupted.  No reproducer, no captured failing run,
 no localisation; the same build passes its crash/split-state/text/gate ladders.  It is why the artifact ships BETA.
@@ -175,13 +93,9 @@ the same-seed text against the pool-off arm.  r362 `bad > 0` and r363 `bad 0` wi
 the corruption was this defect; what remains is SUSPECT 2 — a pair defect with no reproducer.  **Record the shape
 with the run** (request pattern, `-np`, `-c`, `cache_prompt`): that record is what this item has always lacked.
 
-## Re-entry / does it block promotion?
+---
 
-The two-arm candidate is **not** blocked on this fix for testing (the fd work landed; this defect needs a drafter
-on a 3-device tensor split and a big prefill).  It **is** a blocker for folding the pair into the delivery: a
-promotion that swallowed a lower block's bug would be the wrong shape.
-
-## 472. Native FP8 E4M3 for RDNA4 — a weight type, parked behind a GEMM regression (campaign `wip/fp8-support/`)
+### 472. Native FP8 E4M3 for RDNA4 — a weight type, parked behind a GEMM regression (campaign `wip/fp8-support/`)
 
 **Why it exists.**  Single-request prefill is 70-81 % `mul_mat_q`, so the vLLM gap is a GEMM problem, and the int8
 MMQ is epilogue-bound (~57 TFLOPS against Q8_0's 83 and F16's 107).  FP8 tensor cores need no int8 dequant epilogue;
@@ -217,6 +131,8 @@ PPL against the vLLM fp8 record (fp8 6.2250 vs Q8_0 6.2464) plus the prefill-log
 **Record.**  This section replaces the deleted `#116` body (2026-12-11, no `WORKLOG` entry); re-issued as **`#472`**
 at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the subject is parked, not dead.  The
 campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s WIP rules keep out of the delivery.
+
+---
 
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
