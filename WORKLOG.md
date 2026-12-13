@@ -45,10 +45,15 @@ campaign; and that it is **closed rather than merged** because the mechanism alr
 merging would add a `wip/` copy of an applied patch (`wip/` is not a delivery source).  Their multi-arch compile check
 is recorded as theirs, and the doubled `wip/wip/` path is noted as a nit.
 
-**Container images are the radiance worker's.**  Its watcher picked the new tag up at 23:30 local (`new release
-v19-8e821c729-r504 ...; building (attempt 1/3)`) after finishing the r503 build at 23:22.  `scripts/build-containers.sh
---verify-only` is owed once it reports the tag pushed (the GitHub issue #364 lesson: a push's exit status is not proof,
-and a moving tag can still carry the previous release).  Nothing was built on the primary box.
+**Container images are the radiance worker's, and they are VERIFIED.**  Its watcher picked the new tag up at 23:30
+local (`new release v19-8e821c729-r504 ...; building (attempt 1/3)`) after finishing the r503 build at 23:22, reported
+`v19-8e821c729-r504 pushed` at 23:35 (the layer cache from r503 made it minutes, not the hour r503 cost) and has read
+`up to date (v19-8e821c729-r504)` since.  `scripts/build-containers.sh --verify-only` then confirmed it on the registry
+rather than trusting the worker's exit status (the GitHub issue #364 lesson: a moving tag can still carry the previous
+release): all 6 tags resolve at `sha256:cd2bb10a010a` -- `full-rocm-10.2`, `full-rocm-10.2-8e821c729`,
+`full-rocm-10.2-v19-8e821c729-r504`, `rocm-10.2`, `rocm-10.2-v19-8e821c729-r504`, `latest` -- every moving tag
+carries this release, and the collective module covers all eleven image architectures.  Nothing was built on the
+primary box.
 
 ## 261212.023 (r504) -- PR #493 folded in: the `q8ce` wire takes the 2-rank single exchange, with the instrument the wire never had
 
