@@ -98,7 +98,16 @@ with "both on is 3-14x slower and we do not know exactly why".
 
 ---
 
-## 5. What this settles for P0
+## 5. What this settled for P0 (decided 2026-12-13)
+
+**The maintainer's direction, recorded in `PLAN.md` P0:** this delivery's cache is the only supported engine and upstream's
+is dormant with no CLI path; `--moe-cache-mib` is translated into the delivery's cache as a **total divided by the
+split**; `--moe-cache-cpu-share` is accepted and ignored with a WARN that names `GGML_OP_OFFLOAD_MIN_BATCH`.  Two of the
+observations below were load-bearing in that decision (the delivery's engine is faster on every axis, and upstream's is
+only functional in a configuration that costs the delivery 2.3-3.3x), and one of them stopped mattering (the 14x
+attribution: the state it described becomes unreachable from the command line).
+
+
 
 * **`--moe-cache-mib` has a functional configuration here, and it is the one that costs the delivery everything**:
   arena off, no tensor split, 3.3x slower on two devices and 2.3x on one -- against the delivery's cache, which is

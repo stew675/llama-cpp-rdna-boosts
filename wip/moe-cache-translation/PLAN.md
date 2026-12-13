@@ -263,13 +263,74 @@ masks it), so the census lines are the oracle and the text is the regression gua
 
 | step | state |
 |---|---|
-| P0 | **open** (five decisions) -- P1 has made #1 and #3 cheaper to answer |
+| P0 | **DECIDED 2026-12-13** (the maintainer): the delivery's engine is the only supported one, upstream's is dormant with no CLI path, `--moe-cache-mib` translated as a split-proportional total, `--moe-cache-cpu-share` ignored with a WARN, no `TODO` handle, no outstanding items |
 | P1 | **done 2026-12-13**: the CPU arm is not built while the arena is enabled; the probe/real-op inconsistency is the
            defect; open questions 1-4 closed (`DIAGNOSIS.md` §3.4, §4, §6) |
 | P1b | **done 2026-12-13**: [`COEXISTENCE.md`](COEXISTENCE.md) -- functional only with the arena off, tensor splits
             refused, both-on costs 3-14x with the delivery's cache inert; the 14x attribution is owed |
 | P2 | not started -- owed whatever P0 answers (the crash is on a supported configuration) |
-| P3 | not started (depends on P0) |
+| P3 | **decided**; implementation merged into P2's step list above (P3 and P2 are one change now) |
 | P4 | not started (specified above) |
 | P5 | partially drafted at r501 (`ENVIRONMENT.md` §1.2 rows, `DIAGNOSTIC.md` §1.2 pointer, `WORKLOG.md` 261212.025) |
 | P6 | not started |
+
+---
+
+## P0 -- DECIDED (2026-12-13, the maintainer)
+
+The direction, in substance (not a quotation):
+
+1. **This delivery's MoE cache is the only supported engine**, because it predates upstream's and is the part of the
+   delivery that is validated here.  Running both is not a supported mode; when the patches are applied, upstream's
+   `llama_moe_cache` must be **dormant at all times**, with no viable run-time path to it from a delivery run.  It stays
+   compiled and present (the C API and `tests/test-llama-archs.cpp` keep driving it), which is what makes it dormant
+   rather than dead code.
+2. **`--moe-cache-mib N` is translated into this delivery's cache, not refused.**  It is a **total**, divided across the
+   devices that actually hold host-expert cache in proportion to the tensor split, because users arrive with upstream's
+   option and this delivery's cache is what they want.  A **warning** says that the option sizes the delivery's cache.
+   `0` means the cache disabled, as it does upstream (`MOE_EXPERT_CACHE_MIB=0`).  An explicit `MOE_EXPERT_CACHE_MIB`
+   (per device) wins, with a warning that the environment overrode the command line.
+3. **`--moe-cache-cpu-share F` is accepted and ignored**, with a **warning** for any value above `0` that says it has no
+   effect here and names `GGML_OP_OFFLOAD_MIN_BATCH` (printing its current value) as the supported way to choose how much
+   routed work the CPU does.  That is the delivery's real CPU/GPU cut: by workload size, per device.
+4. **`GGML_OP_OFFLOAD_MIN_BATCH` is therefore a documented knob**, because the delivery now points users at it
+   (`ENVIRONMENT.md` §2, tuning; cross-referenced from `DIAGNOSTIC.md` §2's `GGML_MOE_HOST_OFFLOAD` row).
+5. **No `TODO.md` handle**: the campaign's definition of done is *no outstanding item*.  Anything that would have to be
+   filed is fixed in this campaign or is not owed at all.  The owed **14x attribution is dropped with the state it
+   described**: with upstream's engine dormant from the command line, the "both engines on" run no longer exists.
+6. **The `-1` readback defence still lands** (`0000`): the C API keeps the engine reachable for an embedder, so a graph
+   can still carry `-1`.  That is deliberate framing, not a foreign-graph excuse.
+7. **Issue #494 is answered after the campaign completes**, with the policy and the compatibility direction, and the
+   `not-a-bug` label revisited at the same time.  Draft: [`ISSUE-494-REPLY.md`](ISSUE-494-REPLY.md).
+
+**Defaults taken from P1/P1b's proposals, none of them objected to, and each cheap to change if wrong:** the parse-time
+WARN plus a translation-time `-lv 4` line (because `llama-cli` runs at ERROR and would not show a WARN emitted after
+arg parsing); the below-floor ABORT with per-device shares and the minimum total in the message; a share weighting by
+each device's host-expert bytes (`-sm tensor`'s per-device population to be verified in code, with "devices that own
+routed ops" as the fallback); and the equal treatment of `--moe-cache-mib 0` as the disable mapping.
+
+### The implementation shape (P2/P3 merged, in this order)
+
+1. **`0017` (`common/arg.cpp` + generated docs).**  `--moe-cache-mib` stops setting `params.moe_cache_size`; it records a
+   *total* (a new `common_params` field) and emits the parse-time WARN.  `--moe-cache-cpu-share` forces `0` and emits
+   the ignore-WARN (`> 0` only) naming `GGML_OP_OFFLOAD_MIN_BATCH` and its current value.  Same for both env spellings.
+   Regenerate `tools/*/README.md` (`scripts/check-gen-docs.sh`), which is why this is the last official block that
+   touches `arg.cpp`.
+2. **`0012` (the arena's sizing path).**  Accept the total, divide it by the split's host-expert bytes per device, abort
+   below 2048 MiB/device with the numbers, and print the translation line.  **Do not** change
+   `MOE_EXPERT_CACHE_MIB`'s per-device semantics.  The `--fit` estimate (`common/fit.cpp`) must see the same number, or
+   the margin and the arena disagree.
+3. **`0000` (the readback).**  Skip `id < 0` for the used-expert set, keep the upper-bound assert, count the skips per
+   table at `-lv 4`, and give it a value-gated bisect arm (restores the assert).
+4. **`scripts/gate-moe-cache-cli.sh`** with arms: `default`; `mib` (translated, WARN + `tables>0`, arena takes the
+   per-device shares); `mib0` (cache off, no abort); `mib-env`; `mib-both` (env wins + WARN); `share0` (no WARN);
+   `share1` (WARN names `GGML_OP_OFFLOAD_MIN_BATCH` and prints the value, text identical to `default`); `tensor`
+   (`-sm tensor` with `--moe-cache-mib`, must now work); and `control-neg`, the **pre-fix** build on the reporter's shape,
+   which must FAIL.
+5. **Docs**: `ENVIRONMENT.md` §1.2 rows rewritten to the decided meaning, §2 gains `GGML_OP_OFFLOAD_MIN_BATCH`; the
+   `DIAGNOSTIC.md` cross-reference; `patches/README.md` notes for `0017`/`0012`/`0000`; `README.md` and
+   `COMMUNITY-CONFIG.md` point at the arena; the campaign row; `WORKLOG.md`.
+6. **The cut**: re-cut the three blocks through `apply-all.sh` + `make-patches.sh`, `make-release.sh` (derived
+   `.tip`/`.tree`), `check-rung-file-sets.py` per rung, `validate-set.sh`, then the release ladder.  **Ask the maintainer
+   before the re-cut lands** (block amendments are theirs).
+7. **Then** post [`ISSUE-494-REPLY.md`](ISSUE-494-REPLY.md).

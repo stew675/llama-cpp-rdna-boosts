@@ -15,9 +15,9 @@ All line references are the r501 tree (`release.json.tree` = `eb4c8f3b2`).
 |---|---|---|---|
 | expert placement | `-cmoe` / `--cpu-moe`, `-ncmoe N` / `--n-cpu-moe N` | upstream (delivery keeps it) | which layers' expert weights live in host memory.  Both caches serve this tier and neither exists without it |
 | host-tier budget | `-lme [auto\|mirror\|N]` / `--limit-host-experts` (and the deprecated `--host-experts pinned\|pool`) | **the delivery** | how the host experts are backed: a pinned per-expert pool, a whole-tensor master, or the model mapping behind a bounded pool.  Orthogonal to which cache runs |
-| device cache | `--moe-cache-mib N` (`LLAMA_ARG_MOE_CACHE_MIB`) | **upstream** `llama_moe_cache` | a total cache size, split among GPUs like the layers; `0` = off (the default) |
+| device cache | `--moe-cache-mib N` (`LLAMA_ARG_MOE_CACHE_MIB`) | **upstream** `llama_moe_cache`; **translated (DECIDED 2026-12-13)** | upstream: a total cache size split among GPUs like the layers, `0` = off.  Here: a WARN + the same option sizing **this delivery's** cache as a total divided by the split; `0` = the arena off |
 | device cache | `MOE_EXPERT_CACHE_MIB` (**env only**) | **the delivery** `moe-expert-cache.{cu,h}` | a per-device arena; unset = `auto`, `0` = off |
-| CPU share of misses | `--moe-cache-cpu-share F` (`LLAMA_ARG_MOE_CACHE_CPU_SHARE`) | **upstream** only | the share of *upstream's cache* misses computed on the CPU instead of uploaded; inert unless `--moe-cache-mib` is set |
+| CPU share of misses | `--moe-cache-cpu-share F` (`LLAMA_ARG_MOE_CACHE_CPU_SHARE`) | **upstream** only; **accepted and IGNORED here (DECIDED 2026-12-13)** | upstream: the share of *upstream's cache* misses computed on the CPU.  Here: a WARN for any value above `0`, naming `GGML_OP_OFFLOAD_MIN_BATCH` and printing its value |
 
 Two engines, one name.  The delivery's `MOE_EXPERT_CACHE_MIB` is the one every delivery gate pins and the one that is
 on by default; upstream's is off by default and documented as "works, not recommended" (`ENVIRONMENT.md` §1.2).
@@ -106,10 +106,10 @@ size the delivery's arena, which is why the surface decision is a user-facing on
 |---|---|---|---|
 | `-cmoe` / `--cpu-moe` | all MoE expert weights in host memory | **same flag, same meaning** | the host tier both caches serve |
 | `-ncmoe N` | the last N trunk layers' experts in host memory | **same flag, same meaning** | counts weight layers (#420) |
-| `--moe-cache-mib N` | upstream's device cache, `N` total, split across GPUs | `MOE_EXPERT_CACHE_MIB=<MiB>` | **per device**, not a total; unset = `auto` (not "off"); `0` = off |
-| `--moe-cache-cpu-share F` | share of upstream's **misses** computed on the CPU, once its cache is full | **none** | the delivery's CPU arm is by **workload size** (`GGML_OP_OFFLOAD_MIN_BATCH`), never per expert; the two real arms are `MOE_EXPERT_CACHE_MIB` and `=0`; the in-between arm was measured negative (`wip/moe-cpu-overlap/`) |
-| `LLAMA_ARG_MOE_CACHE_MIB` | the env form of the above | `MOE_EXPERT_CACHE_MIB` | different variable names; a translation has to handle both spellings |
-| `LLAMA_ARG_MOE_CACHE_CPU_SHARE` | the env form of the above | **none** | refuse or warn, per the surface decision |
+| `--moe-cache-mib N` | upstream's device cache, `N` total, split across GPUs | **this delivery's arena** | **translated**: `N` is a total, divided across the devices that hold expert weights in proportion to the split; a WARN says so; `N` below `2048 x devices` is refused with the minimum printed; `0` = the arena off; an explicit `MOE_EXPERT_CACHE_MIB` (per device) wins, with a WARN |
+| `--moe-cache-cpu-share F` | share of upstream's **misses** computed on the CPU, once its cache is full | **none, and the option is ignored** | the delivery's CPU arm is by **workload size** (`GGML_OP_OFFLOAD_MIN_BATCH`, per device, default 32): that is what the WARN points at; the in-between per-expert arm was measured negative (`wip/moe-cpu-overlap/`) |
+| `LLAMA_ARG_MOE_CACHE_MIB` | the env form of the above | `MOE_EXPERT_CACHE_MIB` (and the env form of `--moe-cache-mib` is translated identically) | different variable names; both spellings translated, an explicit `MOE_EXPERT_CACHE_MIB` wins |
+| `LLAMA_ARG_MOE_CACHE_CPU_SHARE` | the env form of the above | **none** | accepted and ignored, same WARN as the flag |
 | `--host-experts pool` / `pinned` | deprecated host-tier spellings | `-lme N` / `-lme auto` / `-lme mirror` | delivery only; already documented |
 
 ---
@@ -128,14 +128,34 @@ size the delivery's arena, which is why the surface decision is a user-facing on
    anyone who carries the option with its default.
 5. **Both spellings, both engines.**  A translation must decide what `LLAMA_ARG_MOE_CACHE_MIB` does alongside
    `MOE_EXPERT_CACHE_MIB` (same rule as 1), and what happens when the upstream engine is also reachable (see §5).
-6. **Say it once, at load.**  Whichever way it resolves, one `-lv 4` line must name the engine that is active and
+6. **The total is divided by the SPLIT, not by the device count.**  `--moe-cache-mib N` is distributed across the
+   devices that actually hold host-expert bytes, in proportion to those bytes (the split's outcome).  Equal division
+   would over-size a device that holds few expert layers and under-size the one that holds many, which is exactly the
+   weakness upstream's "like the layers" wording exists to avoid.
+7. **Below the floor is an abort, with the arithmetic in the message.**  `MOE_EXPERT_CACHE_MIB` refuses less than
+   2048 MiB per device, so a translated total that gives any device less than that is refused: the message names the
+   total requested, the device count, each device's share and the minimum total for this split.  Never clamp: a silent
+   clamp turns the user's total into a number they did not ask for.
+8. **`--moe-cache-mib 0` is the disable mapping**, i.e. it means what `MOE_EXPERT_CACHE_MIB=0` means, because that is
+   what it means upstream (no cache).  It is not an abort and not "treat as absent" (this is the one place the
+   campaign's original rule 3 was changed by the maintainer's decision).
+9. **Say it once, at load.**  Whichever way it resolves, one `-lv 4` line must name the engine that is active and
    the bytes per device, so a consumer can tell what they got without reading the source.  The delivery's auto sizing
    already prints such a line (`MoE expert cache (auto): arena ... (N% residency)`); a translation must not make it
    ambiguous.
 
 ---
 
-## 5. Does upstream's engine stay reachable?
+## 5. Does upstream's engine stay reachable? -- **DECIDED (2026-12-13): not from the command line**
+
+The maintainer's direction: this delivery's cache is the only supported engine, and upstream's must be **dormant at all
+times** in a delivery run, meaning **no viable run-time path to it**.  It stays compiled and present, and the C API
+(`llama_context_params.moe_cache_size`, driven by `tests/test-llama-archs.cpp`) is what keeps it present rather than dead
+code.  So the question below is answered by "the CLI never sets `cparams.moe_cache_size`": no translate-and-say-so
+escape option is added, and there is no `--moe-cache-engine` flag.  The three answers that were on the table are kept
+below as the record of the decision's alternatives.
+
+
 
 Today the CLI is the only way to upstream's engine (`--moe-cache-mib`); the C API reaches it directly
 (`llama_context_params.moe_cache_size`), and `tests/test-llama-archs.cpp` exercises it (the `device_config`

@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.010 (no delivery revision) -- `moe-cache-translation` P0 is DECIDED: the delivery's cache is the only supported engine, upstream's goes dormant with no CLI path, and its two options become a translation plus two warnings
+
+**Campaign records only.  Nothing in `patches/`, no code landed, no block cut, no `TODO` handle.  Docs only, so no
+delivery gate is owed.**
+
+The maintainer has decided the surface, which is what P0 was blocking on since 2026-12-12.  The substance, recorded in
+`PLAN.md` P0:
+
+1. **This delivery's MoE cache is the only supported engine.**  It predates upstream's and is the part of the delivery
+   that is validated here, so when these patches are applied upstream's `llama_moe_cache` must be **dormant at all
+   times**, i.e. no viable run-time path to it.  It stays compiled and present (the C API keeps it driven, so it is
+   dormant rather than dead code), and a run of both is not a supported mode.
+2. **`--moe-cache-mib N` is translated, not refused**: it sizes this delivery's cache as a **total**, divided across the
+   devices that actually hold host experts **in proportion to the split** (not equally, and not by every device), with a
+   WARN saying which cache it now sizes.  Minimum 2048 MiB/device, so a total that would fall below that is refused with
+   the arithmetic and the minimum printed.  `0` means the cache disabled, as it does upstream.  An explicit
+   `MOE_EXPERT_CACHE_MIB` (per device) wins, with a WARN that the environment overrode the command line.
+3. **`--moe-cache-cpu-share F` is accepted and ignored**, WARNed for any value above `0`, naming
+   `GGML_OP_OFFLOAD_MIN_BATCH` and printing its current value, because that workload-size cut is this delivery's real
+   CPU/GPU decision and the per-expert share has no analogue here.
+4. **`GGML_OP_OFFLOAD_MIN_BATCH` therefore gets a documented row** (`ENVIRONMENT.md` §2, cross-referenced from
+   `DIAGNOSTIC.md` §2) -- the delivery now points users at it, and AGENTS rule 9 applies.
+5. **No `TODO` handle**, because the campaign's definition of done is *no outstanding item*: anything that would need one
+   is fixed here or is not owed.
+6. **The 14x attribution is dropped with the state it described.**  It was owed only for the both-engines-on run, which
+   dormancy removes from the command line.  Recording that explicitly so a later session does not re-open it.
+7. **Issue #494 is answered after the campaign completes**, with the policy and the compatibility direction and no em
+   dashes.  The draft is `wip/moe-cache-translation/ISSUE-494-REPLY.md`; it is **not posted yet**.
+
+The implementation is one change across three blocks, written out as `PLAN.md` P0's step list: `0017` (`arg.cpp`: stop
+setting `moe_cache_size`, record the total, both WARNs, regenerate `tools/*/README.md`), `0012` (the arena's sizing path:
+the split-proportional total, the floor abort, the translation line, and `common/fit.cpp` kept in step), `0000` (the
+`id < 0` readback defence, which the C-API path still needs), then `scripts/gate-moe-cache-cli.sh` with its pre-fix
+negative control, the docs, and the cut.  Nothing is cut yet; block amendments are the maintainer's call.
+
+**Two mechanical findings from this round, both folded into the plan**: `llama-cli` runs at `LOG_LEVEL_ERROR`
+(`tools/cli/cli.cpp:36`) and applies it only at the end of arg parsing (`common/arg.cpp:792`), so the translation WARN
+must be emitted **at parse time** to be seen in a default `llama-cli` run, with the per-device numbers on a separate
+`-lv 4` line; and the total cannot be divided in `arg.cpp` at all, because the device list does not exist until
+`llama_model_moe_cache_preflight` (`common/common.cpp:1630`), which `common/fit.cpp` mirrors.
+
+---
+
 ## 261213.009 (no delivery revision) -- `moe-cache-translation` P1b: upstream's MoE cache works here ONLY with the delivery's arena off, and with both on the delivery pays for its cache and gets none of the reads (3-14x)
 
 **Measurement and campaign records only.  Nothing in `patches/`, no block proposed, no code landed, no `TODO` handle.

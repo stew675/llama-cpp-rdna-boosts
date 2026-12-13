@@ -10,7 +10,11 @@ owed whatever the surface decision.  **P1b is answered too** ([`COEXISTENCE.md`]
 engine is functional here **only** with the delivery's arena off, and then it is 2.3x slower on one card and 3.3x
 on two, refuses `-sm tensor` outright, and costs the delivery's fused decode chain its in-place arm -- while with
 both requested the delivery's arena registers, fills and pins everything and serves **0-117** ops against 1234.
-P0 stays the maintainer's, and it now has numbers; P2/P3 wait on it.
+**P0 is DECIDED (2026-12-13, `PLAN.md` P0):** this delivery's cache is the only supported engine, upstream's is
+dormant with no CLI path, `--moe-cache-mib N` is translated into the delivery's cache as a total divided across the
+devices by the split (WARN, floor abort, `0` = off, env wins), and `--moe-cache-cpu-share F` is accepted and ignored
+with a WARN naming `GGML_OP_OFFLOAD_MIN_BATCH`.  Implementation is P2/P3's merged step list; issue #494 is answered
+after the campaign completes (`ISSUE-494-REPLY.md`, drafted).
 
 **Branch:** `campaign/moe-cache-translation`, merged to `main` at r504.  The campaign is not a delivery source:
 nothing here is in `patches/` and nothing is applied to a fork checkout.
