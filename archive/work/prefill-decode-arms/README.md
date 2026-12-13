@@ -9,6 +9,14 @@
 > — it is the evidence behind the block, not a description of the delivery.  The two measured losers
 > (`3f2768131`, `540d442a8`) are **not** in the block and live only here.
 
+## The r382 artifact lives in `artifact-r382/`
+
+The FROZEN r382 candidate — `README.md` (what it was, the r369 port, the measured numbers), `BETA-TESTING.md` and
+`prefill-decode-arms.patch` — was archived into this directory on 2026-12-13 (the maintainer's decision: the feature's
+work is `wip/prefill-decode-arms-v2/`, which re-ports its STEP 1 fixes).  It is a reproduction of the r382 code,
+**never applied**, and it is not this campaign's evidence — the promotion record below is.  See
+[`artifact-r382/README.md`](artifact-r382/README.md).
+
 **Status: pass 10 (2026-11-22) — opt-in only, and the P0 is CLOSED.**  `llama-server --prefill-decode-arms` is the
 design (a prefill arm + a decode arm on one shared KV, a slot crossing only at a request boundary).  The last open
 blocker — on Qwen3.8-Flash-Next (`qwen4exp`) a ~70K-token prompt with five attached files answered as if the model

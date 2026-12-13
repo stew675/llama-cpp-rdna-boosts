@@ -28,7 +28,7 @@ facts in `INVARIANTS.md` (r353-wip … r384-wip).
 | release the candidate is cut against | `release.json`: base `919794500`, tip `089f90067`, tree `27db9bfd4ef7f41c7df60f704410de28863beac3`, 18 default blocks |
 | work tree | `~/llama.cpp`, branch **`arms-v2`** (local only, NEVER pushed), tip **`67946d6f0`** (STEP 15), tree clean |
 | build | `~/bin/build-llama-rocm` → `build-rocm` (ROCm **10.2.0**); fast loop `cmake --build build-rocm --target llama-server -j 16` |
-| candidate artifact | `wip/prefill-decode-arms/prefill-decode-arms.patch`, sha256 **`f51a78b0…82d35bb`**, 42 files, +3147/−776, applied tree **`29c9644350`** (STEP 15 cut) |
+| candidate artifact | `archive/work/prefill-decode-arms/artifact-r382/prefill-decode-arms.patch` (frozen; in `wip/` until 2026-12-13), sha256 **`f51a78b0…82d35bb`**, 42 files, +3147/−776, applied tree **`29c9644350`** (STEP 15 cut) |
 | campaign `steps/` | 22 patches, `STEP-1-0001` … `STEP-15-0022-no-2d-d2h` (landed `67946d6f0`) |
 | **the defect** | this file, §2 — **FIXED** (see the status banner; `WORKLOG.md` 261124.007, `INVARIANTS.md` r384-wip, gate `gates/gate-arms-state-split.sh`) |
 | what is NOT the task | rewriting the two-arm design, re-litigating the AR chain, promotion into `patches/` (that is the maintainer's, and it comes *after* this fix) |
@@ -269,10 +269,9 @@ block.  When the time comes:
    reading the patches, not by file mtime; if the fix spans both, it is two changes into two blocks.
 2. Re-cut that block's patch in place (`scripts/make-patches.sh` from a canonical chain), then
    `scripts/check-rung-file-sets.py` for the rung and `scripts/validate-set.sh` — a block must not shrink.
-3. The beta artifact then drops that fix — since 2026-11-24 it is **its own patch file**
-   (`wip/prefill-decode-arms/state-split-2d-read.patch`), so "dropping it" is deleting that file, not re-cutting the
-   block-17 patch; the candidate is still re-cut against the new `release.json` (the lower blocks moved), and the
-   two-arm block keeps only what is *its*.
+3. The candidate then drops that fix — the 2-D D2H fix **landed on its own** at r364 as a block-14 amendment, so
+   what a v2 candidate keeps is only the pair's machinery (its own patch file, or nothing at all).  The candidate is
+   re-cut against the new `release.json` (the lower blocks moved), and the two-arm block keeps only what is *its*.
 4. Record the split in `WORKLOG.md` and in the beta artifact's README, so a reader of either can see that the fix
    exists twice-transitionally and once permanently.
 
@@ -292,10 +291,10 @@ decision).
   split state, never by `chunk_size_j × i`), tagged with the landing.
 * `RUNS.md` — a dated section with the commands, the shape and the numbers (the fd trace, rounds survived, the
   gate verdicts).
-* `wip/prefill-decode-arms/README.md` — its **"Open: a 2-D state-save read…"** section becomes *fixed*, with the
-  gate name; keep a one-line pointer to the delivery-folding obligation (§5 above).
-* The artifact's sha256 / applied tree / file count, in `wip/prefill-decode-arms/README.md`, `beta/README.md` and
-  the `MANIFESTS.md` block-17 row (three places; they drifted once already).
+* The frozen artifact (`archive/work/prefill-decode-arms/artifact-r382/`) is **not** updated: it is a reproduction
+  of the r382 code and its README says so.  What a landing records is the candidate's own `README.md` in `beta/`.
+* The candidate's sha256 / applied tree / file count, in that `beta/` README and the `MANIFESTS.md` block-17 row
+  (two places; they drifted once already).
 * `steps/STEP-15-0022-<name>.patch` (`git diff HEAD~1` from the landing commit).
 
 ### 6.2 Re-cutting the candidate (exact, because it has been got wrong)

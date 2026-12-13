@@ -48,8 +48,9 @@ bash /path/to/rdna-boosts/scripts/apply-all.sh --include-optional . # + a [y/N] 
 
 All blocks with **`git am`**, in order.  `git apply` on the concatenated series silently drops hunks; the manual
 equivalent is `git am patches/00[0-9][0-9]-*.patch patches/03[0-9][0-9]-*.patch`.  `apply-all.sh` asserts the applied
-tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (the two-arm server lives in
-`wip/prefill-decode-arms/` as WIP, which is never applied; the Qwen4 candidate was promoted to `0301`).
+tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (the two-arm server is frozen in
+`archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
+`wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
 ## Block index — the r383 LAYER blocks
 

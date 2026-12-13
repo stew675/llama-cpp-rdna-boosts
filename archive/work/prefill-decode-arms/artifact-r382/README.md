@@ -1,14 +1,17 @@
-# `wip/prefill-decode-arms` — the two-arm server (the withdrawn block 17), **v2 design**
+# `archive/work/prefill-decode-arms/artifact-r382` — the two-arm server, the FROZEN r382 artifact
 
-> **STATUS r383 (2026-11-29) — MOVED BACK TO `wip/`, AND IT DOES NOT APPLY.**
-> This candidate was `beta/prefill-decode-arms/` until r383; the maintainer moved it back to `wip/` (the
-> external-validation holding area is for a candidate cut against the CURRENT tree, and this one is cut against r382)
-> to re-port it in a later session.  Its patch conflicts on **six files** of the r383 layer tree — exactly the six the
-> restructure moved code out of (`ggml-backend.cpp`, `ggml-cuda-slab.cu`, `ggml-cuda.cu`, `llama-context.cpp`,
-> `llama-kv-cache.cpp`, `llama-kv-cache.h`) — so `apply-all.sh --include-beta` no longer applies it and nothing in
-> `wip/` is ever applied (`AGENTS.md`, WIP and promotion rules).  The artifact is **frozen as a code reproduction**
-> (2026-11-23) and the 2026-11-24 decision makes `wip/prefill-decode-arms-v2/` its replacement: the re-port should
-> follow that campaign, not this patch.  Read this file for what the design was, not for something to apply.
+> **ARCHIVED 2026-12-13 (no delivery revision) — THE CAMPAIGN IS `wip/prefill-decode-arms-v2/`.**
+> The maintainer's decision: the two-arm server's work is covered by the v2 campaign, so this frozen artifact leaves
+> `wip/` for the r346 promotion record's directory (it is not a live campaign and was never a source).  It had been
+> moved back into `wip/` at r383 (2026-11-29) only to keep it beside the campaign that re-ports from it; v2 is
+> self-contained, and its STEP 1 now reads the patch from **this** path.
+>
+> **It does not apply and must not be applied.**  The cut is against r382 and its patch conflicts on **six files** of
+> the r383+ layer tree — exactly the six the restructure moved code out of (`ggml-backend.cpp`,
+> `ggml-cuda-slab.cu`, `ggml-cuda.cu`, `llama-context.cpp`, `llama-kv-cache.cpp`, `llama-kv-cache.h`).
+> Nothing under `wip/` or `archive/work/` is ever applied, and the artifact stays **frozen as a code reproduction**
+> (2026-11-23): read this file for what the design was and for the three backend/concurrency fixes v2's STEP 1
+> ports, never for something to apply.
 
 
 **One sentence:** ONE `llama_memory_i`, TWO `llama_context`s — the prefill arm **owns** the memory, the decode arm
@@ -351,7 +354,7 @@ copy per row.  Both 2-D read entry points use it (`ggml_backend_cuda_get_tensor_
 and the buffer's synchronous `ggml_backend_cuda_buffer_get_tensor_2d`).  Also fixed in passing: the async read never
 selected its own device (its write twin does).
 
-**Gate:** `../../wip/prefill-decode-arms-v2/gates/gate-arms-state-split.sh` — the crash recipe for N rounds with
+**Gate:** `../../../../wip/prefill-decode-arms-v2/gates/gate-arms-state-split.sh` — the crash recipe for N rounds with
 the big prefill really served (`prompt_n = 77100`), the decode arm's non-vacuity census, the multi-row verify batch
 present, and the pair-OFF control (which provably does NOT reach the read on this box, see the gate header).
 Numbers and the full ladder: `WORKLOG.md` 261124.007, `INVARIANTS.md` r384-wip, `RUNS.md` (2026-11-24 STEP 15).

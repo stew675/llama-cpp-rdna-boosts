@@ -1,6 +1,7 @@
-# TEST LADDER (historical) — `wip/prefill-decode-arms` (the two-arm server)
+# TEST LADDER (historical) — `archive/work/prefill-decode-arms/artifact-r382/` (the two-arm server)
 
-**NOT APPLYABLE at r383**: the candidate is cut against the r382 tree and `wip/` is never applied.  This
+**NOT APPLYABLE at r383+**: the candidate is cut against the r382 tree, nothing under `wip/` or `archive/work/`
+is ever applied, and the campaign that replaces it is `wip/prefill-decode-arms-v2/` (2026-12-13).  This
 checklist is kept as the test ladder a re-port has to satisfy; see the STATUS block in `README.md`.
 
 Run the ladder **in order**; each arm is one GPU job, never two at once.  Expect ~20 minutes for A1-A6 on a
@@ -30,7 +31,7 @@ git checkout 919794500
 bash "$DELIVERY/scripts/apply-all.sh" --include-beta .
 ```
 
-It must print `Applied tip: 5e844cbc6 (...)`, then apply `wip/prefill-decode-arms/prefill-decode-arms.patch` (ONE
+It must print `Applied tip: 5e844cbc6 (...)`, then apply `archive/work/prefill-decode-arms/artifact-r382/prefill-decode-arms.patch` (ONE
 patch), then:
 
 ```

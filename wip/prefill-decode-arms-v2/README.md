@@ -31,9 +31,11 @@ assumptions are exactly what this project deletes.  So:
 * **Out of scope — do not read, do not cite, do not "check what the old one did":**
   `archive/work/prefill-decode-arms/`, `archive/work/prefill-decode-arms-followups/`,
   `archive/work/prefill-transfer-overlap/`, `archive/work/build-time-regression/`-style campaign narrative for
-  this feature, and the design half of `wip/prefill-decode-arms/README.md` (its "what it contains",
-  "hard-won rules", "what it does NOT cover").  `TODO.md` no longer carries any row for this feature, on purpose.
-* **One narrow exception:** `wip/prefill-decode-arms/prefill-decode-arms.patch` may be opened for **STEP 1
+  this feature, and the design half of the artifact's `README.md` (its "what it contains",
+  "hard-won rules", "what it does NOT cover") — the artifact is frozen at
+  `archive/work/prefill-decode-arms/artifact-r382/` (it was in `wip/` until 2026-12-13).  `TODO.md` no longer
+  carries any row for this feature, on purpose.
+* **One narrow exception:** `archive/work/prefill-decode-arms/artifact-r382/prefill-decode-arms.patch` may be opened for **STEP 1
   only** — three backend/concurrency fixes that v2 intends to port (per-thread host stream, VMM pool peer
   grants, the unconditionally-defined `ggml_cuda_pool_peer_copy_ok`).  Read those three hunks, re-review them as
   standalone fixes on the delivery tree, and close the file.  Do **not** use it as a template for anything in

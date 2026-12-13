@@ -19,7 +19,7 @@ step**, and so that each step is independently reviewable.
 | 9 | the shape/latency matrix + records | — | `WORKLOG.md`, `ENVIRONMENT.md`, `INVARIANTS.md` rows | the matrix reproduces text on every shape |
 | 10 | re-admit the speculator on the pair | the STEP 7 guard | the draft/verify/accept on the decode arm | 3-way cold text + the four axes |
 | 11 | the delivery regression sweep | — | — | `validate-set.sh` + the delivery ladder |
-| 12 | the candidate patch + the promotion ask | — | `wip/prefill-decode-arms/` (replaces it whole) | the block-17 promotion is the maintainer's decision (never a gate outcome) |
+| 12 | the candidate patch + the promotion ask | — | `beta/` (a candidate cut against the CURRENT tree) | the block-17 promotion is the maintainer's decision (never a gate outcome) |
 
 ---
 
@@ -68,7 +68,7 @@ git switch -c arms-v2                          # the feature branch, on top of t
 having even if the feature is abandoned; that is why they go first and alone.
 
 **Read (narrow exception, `README.md` §0):** the relevant hunks of
-`wip/prefill-decode-arms/prefill-decode-arms.patch`.  Re-derive each as a fix to the delivery tree; do not copy
+`archive/work/prefill-decode-arms/artifact-r382/prefill-decode-arms.patch`.  Re-derive each as a fix to the delivery tree; do not copy
 the surrounding design.
 
 1. **Per-thread host stream** (`ggml/src/ggml-cuda/ggml-cuda.cu`).  The synchronous host↔device paths
@@ -492,9 +492,12 @@ a text comparison, always).
 
 * Regenerate the patch **from a canonical chain**, never from the working branch:
   `scripts/make-patches.sh` on a tree built by `scripts/apply-all.sh` at `release.json.base`.
-* Put it in **`wip/prefill-decode-arms/`**, REPLACING that artifact in its entirety (the maintainer's decision,
-  2026-11-24): the old directory's design text, README and patch are deleted, not kept beside it, because this is a
-  different design and must not inherit its readers' expectations.  `README.md` (what it is, the applied tree, the
+* Put it in **`beta/prefill-decode-arms/`** — the holding area for a candidate cut against the CURRENT tree
+  (`AGENTS.md`, promotion rules).  The maintainer's 2026-11-24 decision was that this design replaces the old
+  artifact in its entirety; the 2026-12-13 decision moved that artifact, FROZEN, to
+  `archive/work/prefill-decode-arms/artifact-r382/`, so there is nothing to replace there and nothing is deleted:
+  the old design text stays as the historical reproduction, and this candidate is its own thing from STEP 0 on.
+  `README.md` (what it is, the applied tree, the
   shapes it reaches and the ones it refuses, the measured numbers) and `BETA-TESTING.md` (the ladder a tester
   runs), and it stays **ONE self-contained patch** — on promotion it is **delivery block 17**, a modification to
   the lower-numbered blocks, cut against the release tree (`release.json`), never against the working branch.

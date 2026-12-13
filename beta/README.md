@@ -3,10 +3,11 @@
 > **EMPTY at r420 (2026-12-03).**  The last candidate, `qwen4-pr33626`, was **promoted to the temporary delivery
 > block `0301` at r420** -- cut against that release's tree, authored by upstream PR #33626's own author with the
 > PR's `Co-authored-by:` trailers, and deleted at the next re-base, which carries all of it (`TODO` #426).  Before
-> it, the two-arm server moved back to
-> [`../wip/prefill-decode-arms/`](../wip/prefill-decode-arms/README.md) by the maintainer's decision: that
-> artifact was frozen (2026-11-23), its r382 cut no longer applies to the r383 layer tree (six files conflict) and
-> `wip/prefill-decode-arms-v2/` is the design that replaces it.  The conventions below stand for every candidate.
+> it, the two-arm server was archived, FROZEN, to
+> [`../archive/work/prefill-decode-arms/artifact-r382/`](../archive/work/prefill-decode-arms/artifact-r382/README.md)
+> by the maintainer's decision (2026-12-13): that artifact was frozen on 2026-11-23, its r382 cut no longer applies
+> to the r383 layer tree (six files conflict) and `wip/prefill-decode-arms-v2/` is the design that replaces it and
+> the campaign's only live entry.  The conventions below stand for every candidate.
 
 This directory holds **self-contained patches that are candidates for folding into the delivery block
 set**, staged for a validation window before the maintainer decides.  Nothing here is part of
