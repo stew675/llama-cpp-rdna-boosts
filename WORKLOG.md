@@ -96,6 +96,15 @@ base -- bit-inert, because this cut moves only the arm gate and its log line.
 refused-tier row), `optional/README.md`, `MANIFESTS.md` gate 67, `AGENTS.md`'s gate table, `scripts/README.md`,
 `INVARIANTS.md` r502, `TODO.md` (#390 removed), `scripts/check-gpu-faults.sh` header, `release.json`.
 
+**Release actions (r502).**  Commit + tag `v19-8e821c729-r502` pushed to `origin`, and CI is **green** on both
+(`Validate delivery set` on `main` and on the tag, `Release patch set` on the tag) -- the tag is what the worker
+watcher polls for.  **The fork needed no re-cut**: the default tree did not move, so `rdna-boosts` already carries
+`.tip` `71be0fa5c` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`71be0fa5c294…`, and a deterministic re-cut of an unchanged tree reproduces that id by construction) -- compare
+trees, never wall clocks.  Images: the source tree is identical to r501's, so the worker's rebuild of this tag is
+the same content (`CONTAINERS.md`); `scripts/build-containers.sh --verify-only` against the worker's result is the
+check owed once it reports.
+
 ## 261212.017 (r501) -- `TODO` #388 retired: the tensor split consumes its staged slots IN PLACE, and the Meta drain's guard now outlives the launches it protects
 
 **Release r501** (`v19-8e821c729-r501`, tip `71be0fa5c`, tree `eb4c8f3b2`): one block amendment (`0012`), no re-base,
