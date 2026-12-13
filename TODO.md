@@ -2,6 +2,8 @@
 
 Cross-project tracker so important state survives context compaction.
 
+## Using this file
+
 **Forward-looking only.**  This file lists open work, items waiting on someone else, accepted limitations
 and parked ideas.  **A closed or resolved item is not kept here** — it is one dated entry in
 [`WORKLOG.md`](WORKLOG.md) — today's entries at its top, earlier days under `archive/worklog/` — plus the
@@ -15,6 +17,9 @@ more than the table cell carries a `## NNN.` detail section below, in handle ord
 section disagrees with, and a closed item leaves both (the record is a `WORKLOG.md` entry plus the campaign it
 points at).
 
+**Open Item Details** - In order to reduce clutter in the main table, details for the open items should go into
+this section with one detailed item per table item.
+
 **Accepted limitations** — deliberately not fixed, do not re-report — come last, as `### #NNN — subject`
 entries, and they are **not** rows: an accepted limitation is not open work, so listing it in the table would
 be the one place a "status" could read as a task.  The handle stays in the heading where one was ever
@@ -25,35 +30,14 @@ records it points at (`WORKLOG.md`, the campaign, the `benchmarks/` or `archive/
 **Numbers are never reused.**  `#NN` is a permanent handle: an old `WORKLOG.md` entry that cites `TODO #74`
 still means the same subject after that item is closed and removed from this file.  New items append.
 
-**Current state:** the **20-patch default set** (19 official blocks `0000`-`0018` + the temporary `0300`)
-at the fork point and release id `release.json` records -- that file is the single source of truth for the
-base, the tip/tree and the counts, so this line repeats none of them.  **Block 17 (the two-arm server) remains WITHDRAWN from the delivery** (r352) and its
-repair is the standalone project `wip/prefill-decode-arms-v2/` -- **this file carries no row for that feature**
-(the 2026-11-23 housekeeping note below says why).  `#375` is the cache-off host-tier GPU page fault (open,
-**not reproducible at r352**) and is a *delivery* item (blocks 09/12/15), not a feature item.  Block 14 is the **streamed KV** (the resident window, the
-attendance pool and the MTP draft window -- all three opt-in, default off); block 15 is the UMA GTT expert
-store.  The **mixed K/V cache types** are **optional block `0101`** since the r288 block-number re-org (they
-were numbered block 17 in r287, PR #312 -- a different block from today's `0017`; the one native pair, head 256
-only), and `0100` is two-lane prefill.  `release.json` is the source of truth for the tip/tree, counts and hashes; the top of `WORKLOG.md` is the
-newest record.  **Block `0300` is the only temporary block** (item #104); `0301` retired at the r444 re-base (#426,
-closed).
-The r278 re-base (`archive/work/upstream-rebase-261113/`, base `4f9dfa0e3`) is **cut and released into
-`patches/`**: its 17 blocks are replayed, both rung-repairs are squashed into their owning blocks, and the gates
-are recorded in `WORKLOG.md` 261113.015.  What it left open -- #322 (a stale `gate-server-arms` baseline), #323 (the
-prefill-logit base file name), #324 (both `optional/` artifacts stale), #325 (the APU-only gate set) and #326 (the
-loader's async-upload lifetime) -- closed at **r285** (`WORKLOG.md` 261114.006), which is why nothing about them is
-left in this file.  The r236 re-base
-(`archive/work/upstream-rebase-261108/`) is superseded and closed.
 
 ## The open list
-
 
 | # | subject | kind | status |
 |---|---|---|---|
 | **378** | the two-arm server (frozen in `archive/work/prefill-decode-arms/artifact-r382/`, its campaign `wip/prefill-decode-arms-v2/`) **corrupts output under heavy concurrent load**: the maintainer reproduced a corruption on 2026-11-24 by pushing it hard (pair ON, concurrent prefill + decode; the candidate otherwise passes its own crash/state/text/gate ladder).  No reproducer, no captured failing run and no localisation yet -- this is the campaign's last known open defect and it is why the artifact ships as BETA | beta candidate / correctness | **OPEN -- TWO SUSPECTS, one now fixed.**  **SUSPECT 1 (r363): block 14's attendance pool served STALE K/V after any batch that wrote the KV mirror without resolving through it (a prefill chunk, the QSA dense/shortcut arm) — i.e. exactly a slot re-prefilling cells another slot left resident, which is what a pair under concurrent prefill + decode does constantly.  The pool WAS ON in the corruption run: `LLAMA_KV_REGION_POOL=N` (`--kv-region-pool N`) is the same switch as `--kv-attendance-pool on` (the numeric size is IGNORED since r247, the placement is not), and this box's Flash-Next IQ4_NL `runme` sets `LLAMA_KV_REGION_POOL=32768`.  It is FIXED in block 14 (r363, `ggml_kv_pool_drop`, GitHub PR #369) and the pool ALONE is measured to corrupt an answer (225-228 M VERIFY mismatches on the r362 tree, 0 with the fix, gfx1201 and gfx1100) — see §378.**  SUSPECT 2 is the pair itself, still needing a REPRODUCER first (the shape, the request pattern and the symptom are not recorded beyond "pushed hard"); then the usual split: text/KLD oracles on the same shape, the gate that owns the mechanism, and `INVARIANTS.md` for the fact.  **AND AS OF THE r369 PORT (2026-11-27, `WORKLOG.md` 261127.023) THE PAIR NO LONGER SHARES THE STAGED TRANSPORT** -- `llama_context_disable_staged_transport()` puts both arms on the plain whole-table/gather transport because r369's pipeline slots, transport region and Meta ring are backend state booked per scheduler -- so the slot-aliasing and the release race are gone *by construction*, which removes a whole candidate mechanism for a two-arm-only corruption (a re-test should start from the ported artifact; nothing published was ever affected, and the port also measures 33 % faster prefill on the pair's host-expert arm).  Re-entry: any pair run that returns text differing from the single-context server at the same seed, or a `state-split`/`arms` gate failure that is not reproducible on the pair-off arm |
 | **472** | **native FP8 E4M3 for RDNA4** — an FP8 **weight type** (`GGML_TYPE_F8_E4M3`, 43, a self-contained `[f32 scale][128 fp8]` block) with its WMMA GEMM, the activation staging, `GET_ROWS`, direct HF `safetensors` loading and the `convert_hf_to_gguf.py --outtype fp8_e4m3` path.  The campaign is `wip/fp8-support/` (`README.md`, `PLAN.md`, `HANDOVER.md`, `RESULTS-2026-09-26-rebase-gate.md`); the port is rebased onto r9 as 13 commits (`patches-rebased/`) and builds clean and RDNA4-gated, but **gate 2 fails**: the fp8 4B reads 0.69x Q8_0 where `cllm` had 1.16x, because the delivery's MMB/GEMM work made Q8_0 +32 % while the fp8 WMMA path did not follow, and `fp8_repack_weights` costs 7.3 % as if it ran per call instead of once.  **This is a weight type and a model-conversion path, NOT the r503 opt-in FP8 E4M3 dense GEMM** (`GGML_CUDA_MMB_FP8`, default off), which is a compute path for int-quantized weights and does not supersede it | parked project (feature) | **PARKED (2026-09-26; handle re-issued 2026-12-13 because the old `#116` had been deleted from this file with no record) — NOT dead, just low priority at the current time.**  Nothing in `patches/`, nothing applied to any checkout (`wip/` is never a source); resume order is `PLAN.md`'s: interleaved `mul_mat_fp8_wmma` A/B against `~/cllm` at `pp512`, then the repack caching, then the 4B gate (fp8 must beat Q8_0 again), then convert the 27B FP8 checkpoint and measure `pp8192`, then AITER's gfx1201 tiles |
 | **473** | Tracks the next unused number | Counter | When adding a TODO item to the table, use this number for the new item, and increase this item's number by 1 |
-
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -64,7 +48,7 @@ records** (the commit messages that cite them are immutable).  The r187-r189 ses
 
 ## Open Item Details
 
-In orders to keep the table uncluttered, each open item may be described in detail here
+In order to keep the table uncluttered, each open item may be described in further detail here
 
 ---
 
