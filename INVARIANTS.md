@@ -5608,3 +5608,42 @@ Record: `WORKLOG.md` 261213.006; `patches/README.md` 261213.006; `DIAGNOSTIC.md`
 
 Record: `wip/moe-cache-translation/` (`DIAGNOSIS.md` §3.4/§4, `COEXISTENCE.md`, `PLAN.md` P1/P1b, `OPTION-MAP.md` §2.4);
 `ENVIRONMENT.md` §1.2; `AGENTS.md` untouched (no delivery change).
+
+## r507 (2026-12-13, GitHub issue #494) -- a parse-time `LOG_WRN` is invisible at llama-cli's default, and a TOTAL budget has exactly one honest division
+
+The campaign's shipped surface (upstream's two MoE-cache options translated onto this delivery's arena) produced four
+facts worth not re-deriving.  Record: `WORKLOG.md` 261213.011, `patches/README.md` (the 261213.011 amendment + the
+blocks' notes), `scripts/gate-moe-cache-cli.sh`.
+
+1. **A WARN logged from an arg HANDLER is filtered in a default `llama-cli` run.**  `common_params_parse_ex()` calls
+   `common_log_set_verbosity_thold(params.verbosity)` at its START and `llama-cli` sets `LOG_LEVEL_ERROR` before
+   parsing, so `LOG_WRN` (verbosity 2) never reaches the threshold while the handlers run -- it becomes visible only if
+   `-lv 2` came EARLIER on the command line (the threshold is re-set by the `-lv` handler as it is parsed).  Measured on
+   r506: `llama-cli -c 64 -c 64` prints no DEPRECATED line; `-lv 2 -c 64 -c 64` does; `-c 64 -c 64 -lv 2` does not.
+   So a notice that reinterprets the operator's command line uses the parse loop's own channel -- a bare
+   `fprintf(stderr, "warn: ...")`, the form `parse_cli_args()` already uses for "environment variable is set, but will
+   be overwritten" -- and `ggml`/`LLAMA_LOG_*` from a post-parse path is not a substitute either: it is also behind the
+   threshold (`llama-cli` at ERROR shows no WARN at all).
+2. **The total -> per-device division belongs where the device set is known, and only once.**  The arena's budget is
+   per device and `parse_env()` runs at the first cache call (before any table registers), while the weighting source
+   (`model->moe_host_expert_bytes`, i.e. the split's own outcome) is only complete after the model load: so the total is
+   recorded as `MOE_EXPERT_CACHE_MIB_TOTAL` and divided in `alloc_all_locked` (`resolve_total_locked`), which is also
+   the first point that may abort.  The weight is the per-device host-expert bytes as the LOADER recorded them and never
+   reduced by a later pool takeover: under `-sm tensor` the model's device list is the Meta wrapper and the index-based
+   `llama_model_moe_host_expert_bytes()` reads 0 on every device (measured: `8192 -> 4096 / 4096` on two tensor-split
+   devices, `12288 -> 4277 / 4277 / 3733` on three `-sm layer`), so a per-device share computed from the Meta wrapper is
+   a silently wrong 0, not a small number.
+3. **The `--fit` reserve and the arena must be the SAME number, and they are computed by two different blocks.**  The fit
+   margin withholds VRAM from the context for the arena (`common/fit.cpp`, block `0014`) and the arena takes it at sizing
+   (`ggml-cuda/moe-expert-cache.cu`, blocks `0008`/`0012`); with a total, BOTH divide proportionally, and the arithmetic
+   exists in both because `common_fit_params()` never sees `common_params` (it takes `mparams`/`cparams`), so the env var
+   is the only channel that reaches the fit probe, the model-load preflight and the backend alike.  Gate 68's `mib` arm
+   asserts the two agree (census budget == the translation line's share), which is what keeps them from drifting.
+4. **An all-negative routing pass is a second hazard behind the `-1` skip.**  Skipping `id < 0` in the used-expert
+   readback (block `0000`) leaves the used set EMPTY when every id is negative, and the copy path that follows begins by
+   scanning for the first set bit -- an out-of-bounds read and a bogus `copy_experts`.  "Stages nothing" therefore needs
+   an explicit early return, not just the skip, and the case is only reachable through a foreign graph, which is why the
+   fault injector (`GGML_SCHED_IDS_NEGATIVE_INJECT`) exists: with the engine dormant, a delivery run cannot produce one.
+   Same-page fact: an unparseable `MOE_EXPERT_CACHE_MIB_TOTAL` (`auto_`) reads as `0` = the cache DISABLED; it is
+   reported once (r507) rather than silently disabling, because `MOE_EXPERT_CACHE_MIB=auto` doing the same thing is what
+   took the reporter's run to the abort.

@@ -20,7 +20,7 @@ index c454f6bb3..ceb5a845e 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 7b9db4263..d3dfb113f 100644
+index 7b9db4263..d93595e59 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -42,7 +42,64 @@ index 7b9db4263..d3dfb113f 100644
  
      const bool spec_type_draft_dflash = std::find(params.speculative.types.begin(),
                                             params.speculative.types.end(),
-@@ -1458,6 +1457,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1382,6 +1381,56 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
+     return fields;
+ }
+ 
++// r507 (issue #494): `--moe-cache-mib` sizes THIS delivery's MoE expert cache (the arena of block 08), not
++// upstream's `llama_moe_cache`, which a delivery run must leave dormant (`llama-context.cpp` constructs it
++// only when `cparams.moe_cache_size > 0`, and nothing here sets that any more; the C API keeps it reachable).
++//
++// The arena's budget is PER DEVICE (`MOE_EXPERT_CACHE_MIB`) and is read by the backend's `parse_env()` before
++// `common` knows which devices hold host-resident experts, so the option's value -- a TOTAL across those
++// devices, which is what upstream's option means -- is handed over as `MOE_EXPERT_CACHE_MIB_TOTAL`.  The
++// backend divides it in proportion to each device's host-expert bytes at arena-sizing time and refuses a
++// total below 2048 MiB/device with the arithmetic (`//moe-cache-mib TOTAL` in moe-expert-cache.cu).  An
++// explicit `MOE_EXPERT_CACHE_MIB` still wins over it, per device.
++//
++// The notices go to stderr rather than through LOG_WRN on purpose.  `common_params_parse_ex()` installs
++// `params.verbosity` as the common log threshold at its START, and `llama-cli`'s default is LOG_LEVEL_ERROR,
++// so a WARN logged from a parse handler is FILTERED unless the user passed `-lv` earlier on the command line
++// (measured on r506: `-c 64 -c 64` prints no DEPRECATED line, `-lv 2 -c 64 -c 64` does).  A notice that
++// reinterprets the operator's own command line has to be visible without `-lv`, and this is the channel
++// `parse_cli_args()` already uses for its "environment variable is set, but will be overwritten" warning.
++static void common_params_moe_cache_total(int mib) {
++    common_set_env("MOE_EXPERT_CACHE_MIB_TOTAL", std::to_string(mib));
++
++    fprintf(stderr, "warn: --moe-cache-mib %d sizes this delivery's MoE expert cache as a TOTAL over the "
++                    "devices that hold host-resident experts (in proportion to the split) -- not upstream's "
++                    "llama_moe_cache, which is dormant when the delivery is applied; 0 disables the cache.  "
++                    "Per-device spelling: MOE_EXPERT_CACHE_MIB.\n", mib);
++
++    const char * per_dev = getenv("MOE_EXPERT_CACHE_MIB");
++    if (per_dev != nullptr && per_dev[0] != '\0') {
++        fprintf(stderr, "warn: MOE_EXPERT_CACHE_MIB=%s is set and WINS over --moe-cache-mib: it is the "
++                        "per-device budget, so the environment overrides the command line.\n", per_dev);
++    }
++}
++
++// r507 (issue #494): `--moe-cache-cpu-share` is upstream's arm, and this delivery has no equivalent to map it
++// to.  A routed CPU/GPU split here is decided by WORKLOAD SIZE (`GGML_OP_OFFLOAD_MIN_BATCH`, per device),
++// never by expert, so the option is accepted (an existing script must not break on it) and ignored.
++static void common_params_moe_cache_cpu_share(common_params & params, float share) {
++    params.moe_cache_cpu_share = 0.0f;   // nothing downstream may see it
++    if (share <= 0.0f) {
++        return;
++    }
++    // the backend resolves this once per process, per device (ggml-cuda.cu: `ggml_cuda_op_offload_min_batch`)
++    const char * e = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
++    const char * cur = (e != nullptr && e[0] != '\0') ? e : "32";
++    fprintf(stderr, "warn: --moe-cache-cpu-share %.2f has NO effect here and is ignored: upstream computes a "
++                    "share of its cache MISSES on the CPU, while this delivery decides which routed work the "
++                    "CPU does by WORKLOAD SIZE, per device (GGML_OP_OFFLOAD_MIN_BATCH, currently %s rows).  "
++                    "Use that variable, or MOE_EXPERT_CACHE_MIB=0 for the all-CPU expert path.\n",
++            (double) share, cur);
++}
++
+ common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
+     // per-example default params
+     // we define here to make sure it's included in llama-gen-docs
+@@ -1458,6 +1507,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              exit(0);
          }
      ));
@@ -70,7 +127,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"--completion-bash"},
          "print source-able bash completion script for llama.cpp",
-@@ -1720,6 +1740,72 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1720,6 +1790,72 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.kv_unified = value;
          }
      ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
@@ -143,7 +200,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"--cache-idle-slots"},
          {"--no-cache-idle-slots"},
-@@ -2429,6 +2515,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2429,6 +2565,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.no_host = true;
          }
      ).set_env("LLAMA_ARG_NO_HOST"));
@@ -177,7 +234,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"-ctk", "--cache-type-k"}, "TYPE",
          string_format(
-@@ -2561,6 +2674,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2561,6 +2724,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.cont_batching = value;
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
@@ -201,7 +258,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"-mm", "--mmproj"}, "FILE",
          "path to a multimodal projector file. see tools/mtmd/README.md\n"
-@@ -2682,7 +2812,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2682,7 +2862,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          "- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)\n"
          "- mlock: force system to keep model in RAM rather than swapping or compressing\n"
          "- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing\n"
@@ -216,7 +273,7 @@ index 7b9db4263..d3dfb113f 100644
          [](common_params & params, const std::string & value) {
              /**/ if (value == "auto")       { params.load_mode = LLAMA_LOAD_MODE_AUTO;       }
              else if (value == "none")       { params.load_mode = LLAMA_LOAD_MODE_NONE;       }
-@@ -2690,19 +2826,163 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2690,19 +2876,163 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              else if (value == "mlock")      { params.load_mode = LLAMA_LOAD_MODE_MLOCK;      }
              else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
              else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
@@ -386,7 +443,7 @@ index 7b9db4263..d3dfb113f 100644
              else { throw std::invalid_argument("invalid value"); }
          }
      ).set_env("LLAMA_ARG_LAZY_MODE"));
-@@ -2752,11 +3032,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2752,33 +3082,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_env("LLAMA_ARG_CPU_MOE"));
      add_opt(common_arg(
          {"-ncmoe", "--n-cpu-moe"}, "N",
@@ -401,7 +458,39 @@ index 7b9db4263..d3dfb113f 100644
              llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
          }
      ).set_env("LLAMA_ARG_N_CPU_MOE"));
-@@ -2812,12 +3094,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     add_opt(common_arg(
+         {"--moe-cache-mib"}, "N",
+-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+-        [](common_params & params, int value) {
++        "GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold\n"
++        "them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).\n"
++        "This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is\n"
++        "not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device",
++        [](common_params & /*params*/, int value) {
+             if (value < 0) {
+                 throw std::invalid_argument("invalid value");
+             }
+-            params.moe_cache_size = (size_t) value*1024*1024;
++            common_params_moe_cache_total(value);
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+     add_opt(common_arg(
+         {"--moe-cache-cpu-share"}, "F",
+-        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
++        "accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides\n"
++        "which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,\n"
++        "so a value above 0 warns and changes nothing (default: 0)",
+         [](common_params & params, const std::string & value) {
+             const float share = std::stof(value);
+             if (share < 0.0f || share > 1.0f) {
+                 throw std::invalid_argument("invalid value");
+             }
+-            params.moe_cache_cpu_share = share;
++            common_params_moe_cache_cpu_share(params, share);
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+     add_opt(common_arg(
+@@ -2812,12 +3149,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
      add_opt(common_arg(
@@ -420,7 +509,7 @@ index 7b9db4263..d3dfb113f 100644
          [](common_params & params, const std::string & value) {
              if (value == "none") {
                  params.split_mode = LLAMA_SPLIT_MODE_NONE;
-@@ -2827,6 +3113,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2827,6 +3168,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                  params.split_mode = LLAMA_SPLIT_MODE_ROW;
              } else if (value == "tensor") {
                  params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
@@ -429,7 +518,7 @@ index 7b9db4263..d3dfb113f 100644
              } else {
                  throw std::invalid_argument("invalid value");
              }
-@@ -2932,6 +3220,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2932,6 +3275,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.fit_params_min_ctx = value;
          }
      ).set_env("LLAMA_ARG_FIT_CTX"));
@@ -475,7 +564,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"--check-tensors"},
          string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
-@@ -4174,12 +4501,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4174,12 +4556,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for K for the draft model\n"
              "allowed values: %s\n"
@@ -493,7 +582,7 @@ index 7b9db4263..d3dfb113f 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -4187,12 +4515,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4187,12 +4570,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for V for the draft model\n"
              "allowed values: %s\n"
@@ -511,7 +600,7 @@ index 7b9db4263..d3dfb113f 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4210,25 +4539,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4210,25 +4594,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -564,7 +653,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4246,6 +4600,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4246,6 +4655,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -624,7 +713,7 @@ index 7b9db4263..d3dfb113f 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4883,6 +5290,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -4883,6 +5345,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  
@@ -2869,10 +2958,10 @@ index 000000000..20a42f3b2
 +                                                   bool kv_unified = false,
 +                                                   int32_t draft_kv_window = -1);
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 7ab89cc09..876d94f16 100644
+index 7ab89cc09..932dee7fe 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -55,6 +55,201 @@ private:
+@@ -55,6 +55,225 @@ private:
      ggml_log_level min_level;
  };
  
@@ -2884,6 +2973,14 @@ index 7ab89cc09..876d94f16 100644
 +    bool    cache_auto    = true;   // MOE_EXPERT_CACHE_MIB unset
 +    bool    unified       = false;  // MOE_EXPERT_CACHE_UNIFIED: allow the arena on a shared host/device pool
 +    int64_t mib_bytes     = 0;      // explicit MOE_EXPERT_CACHE_MIB, in bytes
++    // r507 (issue #494): MOE_EXPERT_CACHE_MIB_TOTAL, in bytes -- a TOTAL to distribute over the devices that
++    // hold host-resident experts, in proportion to their bytes (the `--moe-cache-mib` translation).  The
++    // backend divides it the same way at arena-sizing time (`resolve_total_locked`), and the two MUST agree:
++    // the margin here is the VRAM that is withheld from the context for the arena, so a disagreement either
++    // starves the context or over-commits the arena.  An explicit per-device MOE_EXPERT_CACHE_MIB wins, as it
++    // does in the backend.
++    int64_t total_bytes   = 0;
++    int64_t host_total_bytes = 0;   // the split's whole host-expert set (set by the caller, once per pass)
 +    int64_t min_mib_bytes = 0;      // MOE_EXPERT_CACHE_MIN_MIB, in bytes
 +    int     min_res_pct   = 18;     // MOE_EXPERT_CACHE_MIN_RES_PCT
 +
@@ -2896,6 +2993,17 @@ index 7ab89cc09..876d94f16 100644
 +        if (mib_env != nullptr && mib_env[0] != '\0') {
 +            r.cache_auto = false;
 +            r.mib_bytes  = (int64_t) atoll(mib_env) * MiB;
++        } else {
++            const char * tot_env = getenv("MOE_EXPERT_CACHE_MIB_TOTAL");
++            if (tot_env != nullptr && tot_env[0] != '\0') {
++                // r507: a total is an EXPLICIT budget too (the backend does not apply the auto floor to it),
++                // so `cache_auto` is false and the share below replaces the verbatim per-device value.
++                r.cache_auto  = false;
++                r.total_bytes = (int64_t) atoll(tot_env) * MiB;
++                if (r.total_bytes <= 0) {
++                    r.total_bytes = 0;   // 0 = the cache disabled, as in the backend
++                }
++            }
 +        }
 +        const char * min_mib_env = getenv("MOE_EXPERT_CACHE_MIN_MIB");
 +        const char * min_res_env = getenv("MOE_EXPERT_CACHE_MIN_RES_PCT");
@@ -2938,7 +3046,12 @@ index 7ab89cc09..876d94f16 100644
 +        }
 +        int64_t arena;
 +        if (!cache_auto) {
-+            arena = mib_bytes;  // G1: the explicit budget is reserved verbatim
++            // G1: an explicit budget is reserved verbatim (per device).  r507: a TOTAL is reserved as this
++            // device's proportional share of it, the same division the arena performs.
++            arena = (total_bytes > 0 && host_total_bytes > 0)
++                  ? (int64_t) ((long double) total_bytes * (long double) host_bytes /
++                               (long double) host_total_bytes)
++                  : mib_bytes;
 +        } else {
 +            arena = min_mib_bytes;
 +            if (min_res_pct > 0) {
@@ -3074,7 +3187,7 @@ index 7ab89cc09..876d94f16 100644
  static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          const std::vector<std::string> & paths_model,
          const llama_model_params * mparams,
-@@ -64,7 +259,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -64,7 +283,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          uint32_t & hp_ngl_skip,
          uint32_t & hp_n_ctx_train,
          uint32_t & hp_n_expert,
@@ -3088,7 +3201,7 @@ index 7ab89cc09..876d94f16 100644
      common_fit_log_scope log_scope(log_level);
  
      llama_model_params mparams_copy = *mparams;
-@@ -87,6 +287,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -87,6 +311,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
  
      llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
  
@@ -3113,7 +3226,7 @@ index 7ab89cc09..876d94f16 100644
      for (const auto & [buft, mb] : memory_breakdown) {
          if (ggml_backend_buft_is_host(buft)) {
              ret.back().mb.model   += mb.model;
-@@ -104,6 +322,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -104,6 +346,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                  ret[i].mb.model   += mb.model;
                  ret[i].mb.context += mb.context;
                  ret[i].mb.compute += mb.compute;
@@ -3125,7 +3238,7 @@ index 7ab89cc09..876d94f16 100644
                  break;
              }
          }
-@@ -149,7 +372,31 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -149,7 +396,31 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
@@ -3158,7 +3271,7 @@ index 7ab89cc09..876d94f16 100644
      if (mparams->load_mtp) {
          hp_ngl    += llama_model_n_layer_nextn(model);
      }
-@@ -158,6 +405,28 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -158,6 +429,28 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
      hp_n_ctx_train = llama_model_n_ctx_train(model);
      hp_n_expert    = llama_model_n_expert(model);
  
@@ -3187,7 +3300,7 @@ index 7ab89cc09..876d94f16 100644
      common_memory_breakdown_print(ctx);
  
      llama_free(ctx);
-@@ -261,14 +530,85 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -261,14 +554,85 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -3276,7 +3389,7 @@ index 7ab89cc09..876d94f16 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -310,10 +650,48 @@ static void common_params_fit_impl(
+@@ -310,10 +674,48 @@ static void common_params_fit_impl(
                  measured = common_get_device_memory_data_impl(
                      extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
              } catch (const std::runtime_error & e) {
@@ -3327,7 +3440,7 @@ index 7ab89cc09..876d94f16 100644
                  return;
              }
  
-@@ -345,10 +723,30 @@ static void common_params_fit_impl(
+@@ -345,10 +747,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -3359,7 +3472,7 @@ index 7ab89cc09..876d94f16 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -360,11 +758,27 @@ static void common_params_fit_impl(
+@@ -360,11 +782,27 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -3388,7 +3501,7 @@ index 7ab89cc09..876d94f16 100644
      const size_t nd = devs.size(); // number of devices
  
      std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
-@@ -373,7 +787,627 @@ static void common_params_fit_impl(
+@@ -373,7 +811,631 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -3424,11 +3537,13 @@ index 7ab89cc09..876d94f16 100644
 +    // (host_experts), not on model->devices: under -sm tensor the latter is the scheduler's Meta wrapper,
 +    // which is why the old code silently reserved nothing there.  The tensor-split path applies the same
 +    // reservation to its per-simple-device targets below.
-+    const common_fit_cache_reserve cache_reserve = common_fit_cache_reserve::from_env();
++    common_fit_cache_reserve cache_reserve = common_fit_cache_reserve::from_env();
 +    int64_t host_total = 0;
 +    for (const auto & he : host_experts) {
 +        host_total += (int64_t) he.second;
 +    }
++    // r507: the denominator a TOTAL budget is divided by, so this margin is the same share the arena takes.
++    cache_reserve.host_total_bytes = host_total;
 +    if (host_total > 0) {
 +        int64_t reserve_total = 0;
 +        bool    refused_shared = false;
@@ -3457,7 +3572,9 @@ index 7ab89cc09..876d94f16 100644
 +                    "memory keeping MOE_EXPERT_CACHE_RESERVE_MIB=%d MiB per device.\n",
 +                    __func__,
 +                    cache_reserve.cache_auto ? "auto floor: MOE_EXPERT_CACHE_MIN_MIB / MIN_RES_PCT"
-+                                             : "explicit MOE_EXPERT_CACHE_MIB",
++                                             : (cache_reserve.total_bytes > 0
++                                                    ? "MOE_EXPERT_CACHE_MIB_TOTAL, divided by the host-expert bytes"
++                                                    : "explicit MOE_EXPERT_CACHE_MIB"),
 +                    (double) reserve_total / MiB, (double) host_total / MiB, reserve_mib);
 +        }
 +    }
@@ -4017,7 +4134,7 @@ index 7ab89cc09..876d94f16 100644
          }
      }
  
-@@ -477,7 +1511,15 @@ static void common_params_fit_impl(
+@@ -477,7 +1539,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -4034,7 +4151,7 @@ index 7ab89cc09..876d94f16 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -540,6 +1582,56 @@ static void common_params_fit_impl(
+@@ -540,6 +1610,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -4091,7 +4208,7 @@ index 7ab89cc09..876d94f16 100644
              }
          }
      }
-@@ -989,11 +2081,14 @@ enum common_params_fit_status common_fit_params(
+@@ -989,11 +2109,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -13337,15 +13454,16 @@ index 680463cfa..5118a533a 100644
      ggml_backend_load_best("metal",    silent, dir_path);
      ggml_backend_load_best("rpc",      silent, dir_path);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 88def1505..792f05ea8 100644
+index 88def1505..cdd03b47f 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -21,9 +21,23 @@
+@@ -21,9 +21,24 @@
  #include <string.h>
  #include <algorithm>
  #include <unordered_map>
 +#include <string>
  #include <unordered_set>
++#include <mutex>
  #include <vector>
  
 +
@@ -13364,7 +13482,7 @@ index 88def1505..792f05ea8 100644
  #ifdef __APPLE__
  #include <sys/types.h>
  #include <sys/sysctl.h>
-@@ -192,6 +206,37 @@ size_t ggml_backend_buft_get_max_size(ggml_backend_buffer_type_t buft) {
+@@ -192,6 +207,37 @@ size_t ggml_backend_buft_get_max_size(ggml_backend_buffer_type_t buft) {
      return SIZE_MAX;
  }
  
@@ -13402,7 +13520,7 @@ index 88def1505..792f05ea8 100644
  size_t ggml_backend_buft_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
      GGML_ASSERT(buft);
      // get_alloc_size is optional, defaults to ggml_nbytes
-@@ -232,6 +277,300 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
+@@ -232,6 +278,300 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
      return buft->device;
  }
  
@@ -13703,7 +13821,7 @@ index 88def1505..792f05ea8 100644
  // backend buffer
  
  ggml_backend_buffer_t ggml_backend_buffer_init(
-@@ -338,7 +677,16 @@ void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backe
+@@ -338,7 +678,16 @@ void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backe
  }
  
  enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage(ggml_backend_buffer_t buffer) {
@@ -13721,7 +13839,7 @@ index 88def1505..792f05ea8 100644
      return buffer->usage;
  }
  
-@@ -777,12 +1125,37 @@ void ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size
+@@ -777,12 +1126,37 @@ void ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size
      buf->iface.memset_tensor(buf, tensor, value, offset, size);
  }
  
@@ -13760,7 +13878,7 @@ index 88def1505..792f05ea8 100644
      backend->iface.synchronize(backend);
  }
  
-@@ -1124,6 +1497,7 @@ static const struct ggml_backend_buffer_i ggml_backend_multi_buffer_i = {
+@@ -1124,6 +1498,7 @@ static const struct ggml_backend_buffer_i ggml_backend_multi_buffer_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -13768,7 +13886,7 @@ index 88def1505..792f05ea8 100644
  };
  
  ggml_backend_buffer_t ggml_backend_multi_buffer_alloc_buffer(ggml_backend_buffer_t * buffers, size_t n_buffers) {
-@@ -1183,6 +1557,13 @@ static bool ggml_is_view_op(enum ggml_op op) {
+@@ -1183,6 +1558,13 @@ static bool ggml_is_view_op(enum ggml_op op) {
  #define GGML_SCHED_MAX_COPIES 4
  #endif
  
@@ -13782,7 +13900,7 @@ index 88def1505..792f05ea8 100644
  struct ggml_backend_sched_split {
      int backend_id;
      int i_start;
-@@ -1192,8 +1573,17 @@ struct ggml_backend_sched_split {
+@@ -1192,8 +1574,17 @@ struct ggml_backend_sched_split {
      int inputs_capacity;
      // graph view of this split
      struct ggml_cgraph graph;
@@ -13800,7 +13918,7 @@ index 88def1505..792f05ea8 100644
  struct ggml_backend_sched {
      bool is_reset; // true if the scheduler has been reset since the last graph split
      bool is_alloc;
-@@ -1229,6 +1619,13 @@ struct ggml_backend_sched {
+@@ -1229,6 +1620,13 @@ struct ggml_backend_sched {
      int cur_copy;
      int next_copy;
      ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
@@ -13814,7 +13932,7 @@ index 88def1505..792f05ea8 100644
      struct ggml_tensor ** graph_inputs;
      int n_graph_inputs;
      int graph_inputs_capacity;
-@@ -1249,6 +1646,51 @@ struct ggml_backend_sched {
+@@ -1249,6 +1647,51 @@ struct ggml_backend_sched {
  
      bool op_offload;
  
@@ -13866,7 +13984,7 @@ index 88def1505..792f05ea8 100644
      int debug;
  
      // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
-@@ -1349,6 +1791,19 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
+@@ -1349,6 +1792,19 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
  #endif
  
  // returns the backend that should be used for the node based on the current locations
@@ -13886,7 +14004,7 @@ index 88def1505..792f05ea8 100644
  static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
      // assign pre-allocated nodes to their backend
      int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
-@@ -1389,6 +1844,15 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+@@ -1389,6 +1845,15 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
      // skip FLASH_ATTN_EXT since the sinks tensor is too small to choose a based based on it
      allow = allow && tensor->op != GGML_OP_FLASH_ATTN_EXT;
  
@@ -13902,7 +14020,7 @@ index 88def1505..792f05ea8 100644
      if (allow) {
          for (int i = 0; i < GGML_MAX_SRC; i++) {
              const struct ggml_tensor * src = tensor->src[i];
-@@ -1399,7 +1863,22 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+@@ -1399,7 +1864,22 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                  int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                  // check if a backend with higher prio wants to offload the op
                  if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
@@ -13925,7 +14043,7 @@ index 88def1505..792f05ea8 100644
                          if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                              SET_CAUSE(tensor, "1.off");
                              return b;
-@@ -1465,6 +1944,18 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
+@@ -1465,6 +1945,18 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
      }
  }
  
@@ -13944,7 +14062,7 @@ index 88def1505..792f05ea8 100644
  static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
      ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
      ggml_backend_buffer_type_t buft = NULL;
-@@ -1483,6 +1974,21 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
+@@ -1483,6 +1975,21 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
          }
      }
  
@@ -13966,7 +14084,7 @@ index 88def1505..792f05ea8 100644
      return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
  }
  
-@@ -1494,6 +2000,55 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
+@@ -1494,6 +2001,55 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
  }
  
  // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
@@ -14022,7 +14140,7 @@ index 88def1505..792f05ea8 100644
  void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
      // reset splits
      sched->n_splits = 0;
-@@ -1693,6 +2248,86 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1693,6 +2249,86 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
          }
      }
  
@@ -14109,7 +14227,7 @@ index 88def1505..792f05ea8 100644
      // pass 4: assign backends to remaining src from dst and view_src
      for (int i = 0; i < graph->n_nodes; i++) {
          struct ggml_tensor * node = graph->nodes[i];
-@@ -1741,7 +2376,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1741,7 +2377,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
          split->i_start = 0;
          split->n_inputs = 0;
          int cur_backend_id = split->backend_id;
@@ -14121,7 +14239,7 @@ index 88def1505..792f05ea8 100644
          for (; i < graph->n_nodes; i++) {
              struct ggml_tensor * node = graph->nodes[i];
  
-@@ -1756,7 +2394,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1756,7 +2395,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
              // check if we should start a new split based on the sources of the current node
              // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
              bool need_new_split = false;
@@ -14137,7 +14255,7 @@ index 88def1505..792f05ea8 100644
                  for (int j = 0; j < GGML_MAX_SRC; j++) {
                      struct ggml_tensor * src = node->src[j];
                      if (src == NULL) {
-@@ -1767,7 +2412,74 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1767,7 +2413,74 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                      if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                          int src_backend_id = tensor_backend_id(src);
                          if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
@@ -14212,7 +14330,7 @@ index 88def1505..792f05ea8 100644
                              break;
                          }
                      }
-@@ -1792,8 +2504,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1792,8 +2505,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                  split->i_start = i;
                  split->n_inputs = 0;
                  cur_backend_id = node_backend_id;
@@ -14222,7 +14340,7 @@ index 88def1505..792f05ea8 100644
  
              // find inputs that are not on the same backend
              for (int j = 0; j < GGML_MAX_SRC; j++) {
-@@ -1816,6 +2528,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1816,6 +2529,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                              if (sched->n_copies > 1) {
                                  ggml_set_input(tensor_copy);
                                  ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
@@ -14231,7 +14349,7 @@ index 88def1505..792f05ea8 100644
                              }
                              tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
                              SET_CAUSE(tensor_copy, "4.cpy");
-@@ -1825,6 +2539,29 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1825,6 +2540,29 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                              ggml_backend_sched_split_inputs_grow(split);
                          }
                          split->inputs[n_inputs] = src;
@@ -14261,7 +14379,7 @@ index 88def1505..792f05ea8 100644
                      }
                      // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
                      // stay in the split so that the allocation does not change, but they do not need to be copied
-@@ -1926,6 +2663,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+@@ -1926,6 +2664,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
              return t;
          },
          /* .user_data     = */ &opt_state,
@@ -14272,7 +14390,7 @@ index 88def1505..792f05ea8 100644
      };
  
      for (int i = 0; i < sched->n_splits; i++) {
-@@ -2131,15 +2872,49 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2131,15 +2873,49 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
              }
          }
  
@@ -14328,7 +14446,7 @@ index 88def1505..792f05ea8 100644
          }
          if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
              GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-@@ -2150,21 +2925,751 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2150,21 +2926,805 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      return true;
  }
  
@@ -14456,8 +14574,10 @@ index 88def1505..792f05ea8 100644
 +    }
 +    const int vram = sched_pipe_free_vram_rule(sched);
 +    return hook_depth > 0 && hook_depth < vram ? hook_depth : vram;
-+}
-+
+ }
+ 
+-// returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+-static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
 +// Does this split carry a host-resident weight that would be STAGED (a gatherable input is left to the gather)?
 +static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
 +                              size_t * bytes) {
@@ -14926,6 +15046,60 @@ index 88def1505..792f05ea8 100644
 +           ggml_backend_buffer_is_host(input->buffer);
 +}
 +
++// r507 (issue #494): the used-expert readback tolerates a negative routing id.  Upstream's `llama_moe_cache`
++// writes -1 into its `cpu_map` for every expert its CPU arm does NOT compute (`llama-moe-cache.cpp`), and the
++// C API keeps that engine compiled and reachable, so a graph can carry such ids.  `GGML_SCHED_IDS_NEGATIVE=0`
++// restores the pre-r507 assert: the bisect arm for this class (DIAGNOSTIC.md), never a supported mode.
++static bool sched_ids_negative_allowed() {
++    static const bool on = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_IDS_NEGATIVE");
++        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
++    }();
++    return on;
++}
++
++// GGML_SCHED_IDS_NEGATIVE_INJECT=N (diagnostic, default 0): feed N synthetic negative ids through the readback
++// test.  The skip is otherwise unreachable from a delivery run (the engine that writes -1 is dormant from the
++// command line since r507), so this is what proves the arm on a live graph: the DEFAULT run must skip them and
++// count them, and `GGML_SCHED_IDS_NEGATIVE=0` must abort on them -- the same assert the pre-r507 code raised.
++// It cannot move a token: the staged expert set is still the real ids' set.
++static int64_t sched_ids_negative_inject() {
++    static const int64_t n = [] {
++        const char * e = GGML_ENV_STR("GGML_SCHED_IDS_NEGATIVE_INJECT");
++        return e == nullptr ? (int64_t) 0 : (int64_t) atoll(e);
++    }();
++    return n;
++}
++
++// The negative-id census: per host expert table, the number of routing ids the readback skipped, reported once
++// per table (cumulative) at INFO, i.e. the `-lv 4` census.  A DELIVERY graph emits no negative id (D208 in
++// GREEDY-PURITY.md), so a line here is a report about a foreign graph; it exists because the skip otherwise
++// hides the only host-side range check the readback performs.
++static std::mutex                                 g_ids_neg_mtx;
++static std::unordered_map<const void *, int64_t>  g_ids_neg_tbl;
++static int64_t                                    g_ids_neg_total = 0;
++static void sched_ids_negative_census(const void * table, int64_t n_skipped) {
++    int64_t here  = 0;
++    int64_t total = 0;
++    {
++        std::lock_guard<std::mutex> lock(g_ids_neg_mtx);
++        int64_t & e = g_ids_neg_tbl[table];
++        const bool first = e == 0;
++        e += n_skipped;
++        g_ids_neg_total += n_skipped;
++        here  = e;
++        total = g_ids_neg_total;
++        if (!first) {
++            return;   // one line per table; the count is cumulative, so a repeat only repeats the number
++        }
++    }
++    GGML_LOG_INFO("%s: negative routing ids skipped: this arm owns no expert for those rows, so nothing is staged "
++                  "for them (table %p: %lld so far, %lld over the graph).  Expected only for a FOREIGN graph "
++                  "(issue #494): a delivery run emits no negative id, so report one if this appears without the "
++                  "C API's llama_moe_cache.  GGML_SCHED_IDS_NEGATIVE=0 restores the assert.\n",
++                  __func__, table, (long long) here, (long long) total);
++}
++
 +// Adaptive gate (issue #50 WIP): whole-tensor staging bypasses the used-expert pruning, so it only
 +// wins when the batch is wide enough that pruning would not prune much.  The crossover width is
 +// **link-dependent** (measured: ~2048 tokens at ~14.5 GB/s PCIe5 x4, ~700 at ~25 GB/s PCIe4 x16), so
@@ -15031,10 +15205,8 @@ index 88def1505..792f05ea8 100644
 +        return e != nullptr && atoi(e) != 0;
 +    }();
 +    return on;
- }
- 
--// returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
--static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
++}
++
 +
 +static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 +    return t->buffer != NULL &&
@@ -15087,7 +15259,7 @@ index 88def1505..792f05ea8 100644
          for (int i = 0; i < sched->n_prefetched; i++) {
              if (sched->prefetched[i] == input) {
                  ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
-@@ -2173,7 +3678,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2173,7 +3733,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          }
      }
  
@@ -15104,7 +15276,7 @@ index 88def1505..792f05ea8 100644
      ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
      if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
              ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-@@ -2182,7 +3695,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2182,7 +3750,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          return true;
      }
  
@@ -15114,7 +15286,7 @@ index 88def1505..792f05ea8 100644
          // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-@@ -2191,39 +3705,402 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2191,39 +3760,433 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          }
          ggml_backend_tensor_copy(input, input_cpy);
          return false;
@@ -15328,15 +15500,46 @@ index 88def1505..792f05ea8 100644
 +                // find the used experts
 +                used_ids.clear();
 +                used_ids.resize(ggml_bitset_size(n_expert));
++                // r507 (issue #494): an id < 0 is "this expert is not this arm's to stage" (see
++                // `sched_ids_negative_allowed`).  Skipping it cannot change what is staged for the experts this
++                // arm DOES own; the UPPER bound stays an assert, because an id at or above `n_expert` is a
++                // defect on any arm.
++                const bool    neg_ok   = sched_ids_negative_allowed();
++                const int64_t n_inject = sched_ids_negative_inject();
++                int64_t       n_neg    = 0;
++                int64_t       n_used   = 0;
 +                for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
 +                    for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
-+                        int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
++                        const int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
++                        if (id < 0 && neg_ok) {
++                            n_neg++;
++                            continue;
++                        }
 +                        GGML_ASSERT(id >= 0 && id < n_expert);
 +                        ggml_bitset_set(used_ids.data(), id);
++                        n_used++;
 +                    }
++                }
++                for (int64_t inj = 0; inj < n_inject; inj++) {
++                    int32_t id = -1;   // synthetic; a real one, and the bisect arm must still abort on it
++                    if (id < 0 && neg_ok) {
++                        n_neg++;
++                        continue;
++                    }
++                    GGML_ASSERT(id >= 0 && id < n_expert);
++                }
++                if (n_neg > 0) {
++                    sched_ids_negative_census(input, n_neg);
 +                }
 +
 +                prev_ids_tensor = ids_tensor;
++
++                if (n_used == 0) {
++                    // every id was negative, so this arm owns none of the routed experts: stage NOTHING.  The
++                    // copy path below begins by scanning for the first set bit, and an empty bitset has none --
++                    // the empty case has to be handled here, not left to that scan.
++                    return false;
++                }
 +            }
 +
 +            // wip/moe-expert-cache: drive the backend's per-(layer, expert) residency
@@ -15538,7 +15741,7 @@ index 88def1505..792f05ea8 100644
      if (split_id + 1 >= sched->n_splits) {
          return;
      }
-@@ -2234,9 +4111,15 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2234,9 +4197,15 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      if (backend->iface.get_tensor_async == NULL) {
          return;
      }
@@ -15555,7 +15758,7 @@ index 88def1505..792f05ea8 100644
          if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
              continue;
          }
-@@ -2251,13 +4134,15 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2251,13 +4220,15 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
              continue;
          }
  
@@ -15573,7 +15776,7 @@ index 88def1505..792f05ea8 100644
              continue;
          }
  
-@@ -2271,12 +4156,67 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2271,12 +4242,67 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
  
          ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
          sched->prefetched[sched->n_prefetched++] = input;
@@ -15642,7 +15845,7 @@ index 88def1505..792f05ea8 100644
      }
  }
  
-@@ -2284,13 +4224,201 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2284,13 +4310,201 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      GGML_ASSERT(sched);
      struct ggml_backend_sched_split * splits = sched->splits;
  
@@ -15844,7 +16047,7 @@ index 88def1505..792f05ea8 100644
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
          if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-@@ -2307,7 +4435,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2307,7 +4521,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          for (int input_id = 0; input_id < split->n_inputs; input_id++) {
              struct ggml_tensor * input = split->inputs[input_id];
              if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
@@ -15853,7 +16056,7 @@ index 88def1505..792f05ea8 100644
              }
          }
          // the host data of async copies can be overwritten by later splits or by the user after this function returns
-@@ -2316,16 +4444,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2316,16 +4530,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          }
          // after the copies above, which may read host memory reused by the copies of the next split
          // before the weights, whose copy callback may queue large uploads
@@ -15879,7 +16082,7 @@ index 88def1505..792f05ea8 100644
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
              }
-@@ -2349,6 +4484,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2349,6 +4570,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                  if (ec != GGML_STATUS_SUCCESS) {
@@ -15889,7 +16092,7 @@ index 88def1505..792f05ea8 100644
                      return ec;
                  }
  
-@@ -2361,6 +4499,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2361,6 +4585,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  j0 = j1;
              }
@@ -15917,7 +16120,7 @@ index 88def1505..792f05ea8 100644
          }
  
          // record the event of this split
-@@ -2371,6 +4530,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2371,6 +4616,35 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          prev_backend_id = split_backend_id;
      }
  
@@ -15953,7 +16156,7 @@ index 88def1505..792f05ea8 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -2387,14 +4575,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2387,14 +4661,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
  
@@ -15970,7 +16173,7 @@ index 88def1505..792f05ea8 100644
      sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
  
      sched->n_backends = n_backends;
-@@ -2436,6 +4624,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2436,6 +4710,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
          ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
          sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
  
@@ -15993,7 +16196,7 @@ index 88def1505..792f05ea8 100644
          if (sched->n_copies > 1) {
              for (int c = 0; c < sched->n_copies; c++) {
                  sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
-@@ -2445,6 +4649,104 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2445,6 +4735,104 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
      sched->op_offload = op_offload;
@@ -16098,7 +16301,7 @@ index 88def1505..792f05ea8 100644
  
      ggml_backend_sched_reset(sched);
  
-@@ -2460,6 +4762,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2460,6 +4848,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -16112,7 +16315,7 @@ index 88def1505..792f05ea8 100644
      }
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
-@@ -2526,6 +4835,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+@@ -2526,6 +4921,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
      return true;
  }
  
@@ -16130,7 +16333,7 @@ index 88def1505..792f05ea8 100644
  bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
      GGML_ASSERT(sched);
      GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
-@@ -2563,6 +4883,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -2563,6 +4969,8 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
          }
      }
  
@@ -16139,7 +16342,7 @@ index 88def1505..792f05ea8 100644
      return ggml_backend_sched_compute_splits(sched);
  }
  
-@@ -2570,6 +4892,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+@@ -2570,6 +4978,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      for (int i = 0; i < sched->n_backends; i++) {
          ggml_backend_synchronize(sched->backends[i]);
@@ -16150,7 +16353,7 @@ index 88def1505..792f05ea8 100644
      }
      if (!sched->is_alloc) {
          // if the graph is not already allocated, always use copy 0 after a synchronization
-@@ -2657,6 +4983,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+@@ -2657,6 +5069,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
  bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
      switch (op) {
          case GGML_OP_FLASH_ATTN_EXT:
@@ -16159,7 +16362,7 @@ index 88def1505..792f05ea8 100644
          case GGML_OP_MUL_MAT:
          case GGML_OP_MUL_MAT_ID:
          case GGML_OP_CUMSUM:
-@@ -2972,6 +5300,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
+@@ -2972,6 +5386,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -16167,7 +16370,7 @@ index 88def1505..792f05ea8 100644
  };
  
  static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
-@@ -2989,6 +5318,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
+@@ -2989,6 +5404,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -16175,7 +16378,7 @@ index 88def1505..792f05ea8 100644
  };
  
  // CPU backend buffer type
-@@ -3035,6 +5365,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
+@@ -3035,6 +5451,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -16185,7 +16388,7 @@ index 88def1505..792f05ea8 100644
          },
          /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
          /* .context = */ NULL,
-@@ -3060,6 +5393,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
+@@ -3060,6 +5479,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -93757,10 +93960,10 @@ index 5605bf7a4..b09ccddca 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..a7dca6e82
+index 000000000..a444e8c1c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,14963 @@
+@@ -0,0 +1,15132 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -94581,6 +94784,17 @@ index 000000000..a7dca6e82
 +bool                                g_decay_per_call = true;
 +size_t                              g_budget     = 0;    // bytes (per device); SIZE_MAX in auto mode
 +bool                                g_auto       = false;  // MOE_EXPERT_CACHE_MIB unset: size each device from its free VRAM
++// r507 (issue #494): a TOTAL budget.  `--moe-cache-mib` is upstream's option and upstream divided it across the
++// devices as a TOTAL; this arena's budget is per device, so `common` hands the value over as
++// `MOE_EXPERT_CACHE_MIB_TOTAL` and `resolve_total_locked` divides it once the device set is known.  0 = none
++// (absent, or the GTT store replaced it).  `g_budget_d` holds the resolved per-device shares; an unset entry
++// means "this device has no share" and `budget_for_device` falls back to the per-device explicit/auto form.
++size_t                              g_total      = 0;
++size_t                              g_budget_d[GGML_CUDA_MAX_DEVICES] = {};
++bool                                g_total_resolved = false;
++// r507: the per-device floor the arena needs at all.  One number for both roads into it: the explicit
++// per-device refusal in `parse_env` and the share refusal of a total in `resolve_total_locked`.
++static const int64_t                MOE_EXPERT_CACHE_MIN_MIB_PER_DEV = 2048;
 +int                                 g_unified    = 0;      // MOE_EXPERT_CACHE_UNIFIED: allow the arena on a shared host/device pool
 +bool                                g_preflight_done = false; // the early auto floor decision has run
 +int64_t                             g_min_mib    = 0;      // auto: decline the arena below this many MiB/run
@@ -94675,6 +94889,11 @@ index 000000000..a7dca6e82
 +// by the H2D staging transport (which does not register cache tables) while the final 1-token ubatch reaches
 +// the decode hook and primes only the last host layer.  See `moe_cache_tables_complete_locked`.
 +int64_t                             g_preflight_device_bytes[GGML_CUDA_MAX_DEVICES] = {0};
++// r507: the largest host-expert byte count ever preflighted for this device, never reduced (unlike
++// `g_preflight_device_bytes`, which the host pool's takeover lowers as it pins a master).  This is the
++// weighting source for a TOTAL budget: it is the split's own outcome, i.e. the same per-device figure
++// `model->moe_host_expert_bytes` holds at load, and it cannot be moved by a later pool decision.
++int64_t                             g_preflight_device_max[GGML_CUDA_MAX_DEVICES] = {0};
 +bool                                g_preflight_device_seen [GGML_CUDA_MAX_DEVICES] = {false};
 +// The aux (draft/MTP) estimate the early auto floor last used.  The preflight now runs once at model
 +// load (aux 0, before the speculative params are known) and again from `common` with the real estimate;
@@ -95432,14 +95651,112 @@ index 000000000..a7dca6e82
 +    return t.host != nullptr && !t.host_pinned;
 +}
 +
++// r507: the budget a device is sized against.  A resolved share of a total wins over the per-device form
++// (an explicit MOE_EXPERT_CACHE_MIB never gets here: `parse_env` gives it precedence and clears `g_total`).
++static size_t budget_for_device(int device) {
++    if (g_total != 0 && device >= 0 && device < GGML_CUDA_MAX_DEVICES && g_budget_d[device] != 0) {
++        return g_budget_d[device];
++    }
++    return g_budget;
++}
++
++// r507 (issue #494): distribute a TOTAL budget across the devices that hold host-resident expert bytes, in
++// proportion to those bytes, and REFUSE (abort) when any device's share is below the arena's floor.  Called
++// from `alloc_all_locked`, which runs once the host-expert table set is complete and BEFORE anything is
++// sized, so the refusal lands before any graph is planned against the cache.  A refusal, not a clamp: a
++// starved arena is slower than the host path (the same reason `parse_env` aborts on a small explicit budget).
++static void resolve_total_locked() {
++    if (g_total == 0 || g_total_resolved) {
++        return;
++    }
++    g_total_resolved = true;
++    int64_t host_total = 0;
++    int     n_dev      = 0;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (g_preflight_device_max[d] > 0) {
++            host_total += g_preflight_device_max[d];
++            n_dev++;
++        }
++    }
++    if (n_dev == 0 || host_total <= 0) {
++        // No device holds host-resident experts, so there is no arena to size (a dense model, or `-ncmoe 0`).
++        return;
++    }
++    const int64_t floor_b = MOE_EXPERT_CACHE_MIN_MIB_PER_DEV * 1024 * 1024;
++    // the smallest total this split can be served with: the max over devices of the total that would give it
++    // exactly the floor, `floor * host_total / bytes_d`.  Reported on a refusal so the number is actionable.
++    long double min_total = 0.0L;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (g_preflight_device_max[d] > 0) {
++            const long double t = (long double) floor_b * (long double) host_total /
++                                  (long double) g_preflight_device_max[d];
++            if (t > min_total) {
++                min_total = t;
++            }
++        }
++    }
++    // floor, not round: every device's share must clear the floor, and rounding up one device's share out of
++    // the total would take the bytes from another's.
++    bool below = false;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (g_preflight_device_max[d] <= 0) {
++            continue;
++        }
++        g_budget_d[d] = (size_t) ((long double) g_total * (long double) g_preflight_device_max[d] /
++                                  (long double) host_total);
++        if ((int64_t) g_budget_d[d] < floor_b) {
++            below = true;
++        }
++    }
++    if (below) {
++        // the arithmetic in the message, because the minimum is what the operator has to change
++        char devs[512];
++        size_t off = 0;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && off + 1 < sizeof(devs); d++) {
++            if (g_preflight_device_max[d] > 0) {
++                const int n = std::snprintf(devs + off, sizeof(devs) - off, "%sdevice %d: %.0f MiB (%.1f%% of the "
++                                            "host experts)", off == 0 ? "" : ", ", d,
++                                            (double) g_budget_d[d] / (1024 * 1024),
++                                            100.0 * (double) g_preflight_device_max[d] / (double) host_total);
++                if (n > 0) {
++                    off += (size_t) n;
++                }
++            }
++        }
++        GGML_ABORT("%s: MOE_EXPERT_CACHE_MIB_TOTAL=%.0f MiB over %d device(s) gives %s -- below the %lld MiB/device "
++                   "the expert cache needs.  This split needs a total of at least %.0f MiB "
++                   "(server: --moe-cache-mib N; the total is divided by each device's share of the host-resident "
++                   "experts).  Set 0 to disable the cache instead.\n",
++                   __func__, (double) g_total / (1024 * 1024), n_dev, devs,
++                   (long long) MOE_EXPERT_CACHE_MIN_MIB_PER_DEV, (double) min_total / (1024 * 1024));
++    }
++    // the translation itself (the census, `-lv 4`): what the operator asked for and where it landed
++    char devs[512];
++    size_t off = 0;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && off + 1 < sizeof(devs); d++) {
++        if (g_preflight_device_max[d] > 0) {
++            const int n = std::snprintf(devs + off, sizeof(devs) - off, "%s%.0f", off == 0 ? "" : " / ",
++                                        (double) g_budget_d[d] / (1024 * 1024));
++            if (n > 0) {
++                off += (size_t) n;
++            }
++        }
++    }
++    GGML_LOG_INFO("%s: MOE_EXPERT_CACHE_MIB_TOTAL: %.0f MiB total -> %s MiB on %d device(s), in proportion to each "
++                  "device's host-resident expert bytes (%.0f MiB over the split); MOE_EXPERT_CACHE_MIB is the "
++                  "per-device spelling and wins over this.\n",
++                  __func__, (double) g_total / (1024 * 1024), devs, n_dev, (double) host_total / (1024 * 1024));
++}
++
 +// Human-readable cache budget for the log lines: "auto" when MOE_EXPERT_CACHE_MIB was unset (each
-+// device is sized from its free VRAM at `alloc_all_locked`), otherwise the requested MiB/device.
-+static const char * budget_desc() {
++// device is sized from its free VRAM at `alloc_all_locked`), a resolved share of a total, otherwise the
++// requested MiB/device.
++static const char * budget_desc(int device = -1) {
 +    static char buf[32];
 +    if (g_auto) {
 +        std::snprintf(buf, sizeof(buf), "auto");
 +    } else {
-+        std::snprintf(buf, sizeof(buf), "%zu", g_budget >> 20);
++        std::snprintf(buf, sizeof(buf), "%zu", budget_for_device(device) >> 20);
 +    }
 +    return buf;
 +}
@@ -95520,8 +95837,21 @@ index 000000000..a7dca6e82
 +    // `moe_cache_preflight` sees it even when the cache itself is explicitly disabled.
 +    g_unified = env_int("MOE_EXPERT_CACHE_UNIFIED", 0) != 0;
 +    const char * mib = getenv("MOE_EXPERT_CACHE_MIB");
-+    g_auto = false;
++    const char * tot = getenv("MOE_EXPERT_CACHE_MIB_TOTAL");
++    g_auto           = false;
++    g_total          = 0;
++    g_total_resolved = false;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        g_budget_d[d] = 0;
++    }
 +    if (mib != nullptr && mib[0] != '\0') {
++        // r507: the per-device spelling wins over a total, and the operator has to be told which one ran
++        // (the CLI path warns at parse time; this catches the env-only pair and the two env spellings).
++        if (tot != nullptr && tot[0] != '\0') {
++            env_logf(GGML_LOG_LEVEL_WARN, "%s: MOE_EXPERT_CACHE_MIB=%s (per device) is set, so it WINS over "
++                     "MOE_EXPERT_CACHE_MIB_TOTAL=%s (a total to distribute); the total is ignored.\n",
++                     __func__, mib, tot);
++        }
 +        // Explicit value wins and is used verbatim (locked semantics): `0` is the kill switch,
 +        // `>0` is a fixed per-device budget.
 +        const long long v = atoll(mib);
@@ -95533,11 +95863,36 @@ index 000000000..a7dca6e82
 +        // A tiny arena leaves most routed experts non-resident on every token, and the resulting
 +        // residency churn (evictions, cold/2-D fills) has proven unsafe at these sizes. `0` still
 +        // disables the cache, and an unset value still auto-sizes from free VRAM.
-+        if (v < 2048) {
++        if (v < MOE_EXPERT_CACHE_MIN_MIB_PER_DEV) {
 +            GGML_ABORT("%s: MOE_EXPERT_CACHE_MIB=%lld MiB/device is too small; the expert cache needs at "
-+                       "least 2048 MiB/device (set 0 to disable the cache)\n", __func__, v);
++                       "least %lld MiB/device (set 0 to disable the cache)\n", __func__, v,
++                       (long long) MOE_EXPERT_CACHE_MIN_MIB_PER_DEV);
 +        }
 +        g_budget = (size_t) v * 1024 * 1024;
++    } else if (tot != nullptr && tot[0] != '\0') {
++        // r507 (issue #494): the TOTAL form -- upstream's `--moe-cache-mib` semantics, which `common` hands
++        // over here.  `0` disables the cache (the same mapping as MOE_EXPERT_CACHE_MIB=0); `>0` is divided
++        // across the devices that hold host-resident experts by `resolve_total_locked`, once the device set
++        // is known (it is not, here).  An explicit budget is not subject to the AUTO floor: this is the
++        // operator's decision, so `g_auto` stays false and `moe_cache_preflight` returns before the floor.
++        char * end = nullptr;
++        const long long v = std::strtoll(tot, &end, 10);
++        if (end == tot || (end != nullptr && *end != '\0') || v < 0) {
++            // r507: `MOE_EXPERT_CACHE_MIB=auto` reads as 0 through `atoll` and silently disables the cache;
++            // a total must not repeat that trap, so a non-number says so and still reads as 0 (the
++            // predictable answer) rather than quietly meaning something else.
++            env_logf(GGML_LOG_LEVEL_WARN, "%s: MOE_EXPERT_CACHE_MIB_TOTAL=%s is not a size in MiB; reading it as "
++                     "0, which DISABLES the expert cache.  Pass an integer number of MiB, or unset it for "
++                     "auto-sizing.\n", __func__, tot);
++            g_enabled = false;
++            return;
++        }
++        g_enabled = v > 0;
++        if (!g_enabled) {
++            return;
++        }
++        g_total  = (size_t) v * 1024 * 1024;
++        g_budget = 0;   // every size comes from `budget_for_device`, i.e. from the resolved shares
 +    } else {
 +        // Unset == AUTO: enable and let `alloc_all_locked` size each device from its free VRAM
 +        // (free - reserve).  A model with no host-resident expert table (`-ncmoe 0`) registers no
@@ -100859,6 +101214,9 @@ index 000000000..a7dca6e82
 +        g_sized = true;
 +        return;
 +    }
++    // r507: divide a TOTAL budget now that the host-expert device set is known, before anything is sized
++    // (the refusal below is an abort, so no graph is ever planned against a starved arena).
++    resolve_total_locked();
 +    // WIP moe-upload-overlap: do not latch the sizing on a partial table set (see the helper above).
 +    if (!moe_cache_tables_complete_locked()) {
 +        return;   // defer: `g_sized` stays false, so a later decode-band pass re-enters
@@ -101010,7 +101368,7 @@ index 000000000..a7dca6e82
 +        if (dev_n_tables[d] == 0) {
 +            continue;
 +        }
-+        size_t budget = g_budget;
++        size_t budget = budget_for_device(d);
 +        // wip/arena-steady-sizing: the PRE-clamp request.  `budget` below is clamped to the capacity for the
 +        // sizing itself, which makes an auto budget indistinguishable from an explicit one that happened to
 +        // match it -- and the settle needs that difference: `auto` must grow with the capacity, while an
@@ -101020,7 +101378,7 @@ index 000000000..a7dca6e82
 +        size_t slab_headroom_here = 0;   // what has to be held back from any later capacity reading
 +        if (g_gtt_arena && dev_head_bytes[d] > 0) {
 +            // P3c: `-lme` buys TRUNK residency; the head's bytes sit on top of it, inside the same store.
-+            const int64_t trunk_budget = (int64_t) g_budget - dev_head_bytes[d];
++            const int64_t trunk_budget = (int64_t) budget_for_device(d) - dev_head_bytes[d];
 +            budget = trunk_budget > 0 ? (size_t) trunk_budget : 0;
 +        }
 +        // issue #471: the type-pinned tables need their FULL mirror or nothing, so their bytes come out of the
@@ -101064,7 +101422,7 @@ index 000000000..a7dca6e82
 +                        GGML_LOG_WARN("%s: device %d: MOE_EXPERT_CACHE_MIB=%zu MiB exceeds the %.0f MiB free "
 +                                      "(free=%zu MiB - %zu MiB reserve); clamping to %.0f MiB so the compute "
 +                                      "reserve / KV cache are not starved\n",
-+                                      __func__, d, g_budget >> 20, (double) avail / (1024 * 1024),
++                                      __func__, d, budget_for_device(d) >> 20, (double) avail / (1024 * 1024),
 +                                      free_b >> 20, reserve >> 20, (double) avail / (1024 * 1024));
 +                    }
 +                    budget = avail;
@@ -101465,7 +101823,7 @@ index 000000000..a7dca6e82
 +        }
 +        GGML_LOG_INFO("%s: device %d: sized %d slots/table from %d tables / %.1f MiB per expert (budget %s MiB/device)\n",
 +                      __func__, d, slots_d[d], dev_n_tables[d],
-+                      (double) dev_one_bytes[d] / (1024 * 1024), budget_desc());
++                      (double) dev_one_bytes[d] / (1024 * 1024), budget_desc(d));
 +    }
 +    GGML_LOG_INFO("%s: per-device sizing: %d device(s), arena total %.1f MiB\n",
 +                  __func__, max_dev + 1, (double) g_arena_bytes / (1024 * 1024));
@@ -101476,6 +101834,8 @@ index 000000000..a7dca6e82
 +    // or a second device quietly buying a second arena out of one store.  Both must be visible, not silent.
 +    // 1.25x is the stated cap: the per-table head pad and the page rounding are the only legitimate overhead.
 +    if (g_gtt_arena) {
++        // r507: on this tier the store's extent IS the budget, and `moe_cache_gtt_arena_select` clears
++        // `g_total`, so `g_budget` is the extent for every device.
 +        const int64_t cap = (int64_t) ((double) g_budget * 1.25);
 +        if (g_arena_bytes > cap) {
 +            GGML_LOG_ERROR("%s: the GTT arena tier planned %.1f MiB of slots against a %.1f MiB store extent "
@@ -101758,6 +102118,10 @@ index 000000000..a7dca6e82
 +        if ((int64_t) host_expert_bytes > g_preflight_device_bytes[device]) {
 +            g_preflight_device_bytes[device] = (int64_t) host_expert_bytes;
 +        }
++        // r507: the weighting source for a TOTAL budget -- max-only and never reduced (see the declaration).
++        if ((int64_t) host_expert_bytes > g_preflight_device_max[device]) {
++            g_preflight_device_max[device] = (int64_t) host_expert_bytes;
++        }
 +        g_preflight_device_seen [device] = true;
 +    }
 +    {
@@ -101813,10 +102177,10 @@ index 000000000..a7dca6e82
 +        }
 +        static std::atomic<bool> unified_logged{false};
 +        if (!unified_logged.exchange(true)) {
-+            GGML_LOG_WARN("%s: MOE_EXPERT_CACHE_UNIFIED=1: expert cache ON with MOE_EXPERT_CACHE_MIB=%zu "
-+                          "MiB/device on integrated device %d (shared host/device pool requested by the "
++            GGML_LOG_WARN("%s: MOE_EXPERT_CACHE_UNIFIED=1: expert cache ON with budget %s MiB/device "
++                          "on integrated device %d (shared host/device pool requested by the "
 +                          "user); this is a copy tier over host RAM unless the platform caps VRAM\n",
-+                          __func__, g_budget >> 20, device);
++                          __func__, budget_desc(device), device);
 +        }
 +    }
 +    // (the per-device host-expert byte recording lives ABOVE the GTT tier's early return, so this tier
@@ -101944,6 +102308,13 @@ index 000000000..a7dca6e82
 +    g_enabled      = true;
 +    g_auto         = false;
 +    g_budget       = extent_bytes;
++    // r507: this tier's budget is the store extent, so a TOTAL to distribute has no meaning here (there is
++    // one store, and its extent is already the bound).  Cleared rather than divided; the WARN below names it.
++    g_total          = 0;
++    g_total_resolved = true;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        g_budget_d[d] = 0;
++    }
 +    g_gtt_arena    = true;
 +    g_preflight_done = true;
 +    g_preflight_aux  = SIZE_MAX;   // no auto floor may be re-derived from free VRAM on this tier
@@ -101951,7 +102322,8 @@ index 000000000..a7dca6e82
 +                  "host memory as the slot store, the pageable model mapping as the fill source, and no in-place "
 +                  "cold read (the APU's cold path is the model mapping, which the GPU cannot address).  "
 +                  "MoE_EXPERT_CACHE_MIB, the movable-boundary slab and the pinned host pool do not apply to this "
-+                  "tier; MOE_EXPERT_CACHE_TOUCH is a no-op here by construction (every miss fills).\n",
++                  "tier; MOE_EXPERT_CACHE_MIB_TOTAL (a total to distribute) is replaced by the store's extent; "
++                  "MOE_EXPERT_CACHE_TOUCH is a no-op here by construction (every miss fills).\n",
 +                  __func__, device, (double) extent_bytes / (1024.0 * 1024.0));
 +    return true;
 +}
@@ -108301,12 +108673,12 @@ index 000000000..a7dca6e82
 +        if (dev_tables[d] > 0) {
 +            GGML_LOG_INFO("%s: device %d: tables=%d slots/table(sum)=%lld arena=%.1f MiB (budget %s MiB/device)\n",
 +                          __func__, d, dev_tables[d], (long long) dev_slots[d],
-+                          (double) dev_arena[d] / (1024 * 1024), budget_desc());
-+            if (!g_auto && dev_arena[d] > (int64_t) g_budget) {
++                          (double) dev_arena[d] / (1024 * 1024), budget_desc(d));
++            if (!g_auto && dev_arena[d] > (int64_t) budget_for_device(d)) {
 +                GGML_LOG_WARN("%s: device %d arena %.1f MiB exceeds the %.1f MiB per-device budget "
 +                              "(an explicit MOE_EXPERT_CACHE_SLOTS override, or per-table expert_bytes varying)\n",
 +                              __func__, d, (double) dev_arena[d] / (1024 * 1024),
-+                              (double) g_budget / (1024 * 1024));
++                              (double) budget_for_device(d) / (1024 * 1024));
 +            }
 +        }
 +    }
@@ -168592,7 +168964,7 @@ index 000000000..a5ae0bc64
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 1dc83ee81..80b924d15 100644
+index 1dc83ee81..a4b8d44b2 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -13,6 +13,7 @@
@@ -168633,9 +169005,11 @@ index 1dc83ee81..80b924d15 100644
  | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
  | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 -| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+-| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+-| `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 +| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
- | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
- | `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
++| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
++| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
  | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
 -| `-sm, --split-mode {none,layer,row,tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>(env: LLAMA_ARG_SPLIT_MODE) |
@@ -168706,7 +169080,7 @@ index 92c86614f..dc69ffa15 100644
      llama_numa_init(params.numa);
  
 diff --git a/tools/completion/README.md b/tools/completion/README.md
-index cc6aae3d0..1a427a891 100644
+index cc6aae3d0..4746257c3 100644
 --- a/tools/completion/README.md
 +++ b/tools/completion/README.md
 @@ -96,6 +96,7 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
@@ -168747,9 +169121,11 @@ index cc6aae3d0..1a427a891 100644
  | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
  | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 -| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+-| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+-| `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 +| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
- | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
- | `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
++| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
++| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
  | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
 -| `-sm, --split-mode {none,layer,row,tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>(env: LLAMA_ARG_SPLIT_MODE) |
@@ -169319,7 +169695,7 @@ index 09cae0ad8..5c68a00bb 100644
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/README.md b/tools/server/README.md
-index f43490ee2..f32d6adfb 100644
+index f43490ee2..90a1bc594 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -34,6 +34,7 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -169359,9 +169735,11 @@ index f43490ee2..f32d6adfb 100644
  | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
  | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 -| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+-| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+-| `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 +| `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
- | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
- | `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
++| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
++| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
  | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
 -| `-sm, --split-mode {none,layer,row,tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>(env: LLAMA_ARG_SPLIT_MODE) |

@@ -87,7 +87,10 @@ bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 20 default bl
   and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (the switches, A/B arms and diagnostics)
 - **Running a model bigger than your VRAM on one card** (`-ncmoe` + the MoE expert cache, with the
   measured config tables and the measurement method, including the looping `inkling2_loop` shape where only
-  the non-looping layers are worth hosting): [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md)
+  the non-looping layers are worth hosting): [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md).  The cache is
+  `MOE_EXPERT_CACHE_MIB` (per device, on by default); upstream's `--moe-cache-mib` sizes that same cache as a
+  total and `--moe-cache-cpu-share` is accepted and ignored, because upstream's engine is dormant with these
+  patches applied ([`ENVIRONMENT.md`](ENVIRONMENT.md) §1.2)
 - What changed recently: [`WORKLOG.md`](WORKLOG.md) (today's entries at the top, the index of earlier days at
   the end)
 - Current status and validation: [`release.json`](release.json) (source of truth) and [`MANIFESTS.md`](MANIFESTS.md)

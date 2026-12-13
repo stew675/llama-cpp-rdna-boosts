@@ -33,8 +33,9 @@ now translated rather than rejected:
 `--moe-cache-mib N` sizes this patch set's cache. You keep upstream's meaning of "one total for the whole GPU set": the
 total is divided across the devices that hold expert weights, in proportion to the tensor split, and a warning tells you
 that the option now sizes this delivery's cache. `--moe-cache-mib 0` means the cache is off, as it does upstream. The
-minimum is 2048 MiB per device, so on three cards a total below 6144 MiB is refused with a message that prints the
-minimum for your device count. `MOE_EXPERT_CACHE_MIB` still takes precedence per device, and if both are set you get a
+minimum is 2048 MiB per device, so a total that would leave any device below that is refused, and the message
+prints each device's share and the smallest total your own split can be run with. `MOE_EXPERT_CACHE_MIB` still
+takes precedence per device, and if both are set you get a
 warning that the environment overrode the command line.
 
 `--moe-cache-cpu-share F` is accepted and ignored, with a warning. This patch set has no equivalent, because a miss is

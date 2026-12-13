@@ -16,6 +16,100 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.011 (code landed on the working chain; the re-cut is PENDING the maintainer's approval) -- `moe-cache-translation` implemented: upstream's two MoE-cache options are translated onto the delivery's arena, the readback tolerates a negative id, and the new gate fails on the pre-fix build
+
+**Blocks `0017` + `0012` + `0000` amended in `~/llama.cpp`'s working chain (three files of code, one of them a generated
+docs regeneration); nothing is in `patches/` yet, and no tag, no push, no `TODO` handle.**  Gate 68
+(`scripts/gate-moe-cache-cli.sh`, new, delivery-level) **PASS 31/31** on the fixed tree and the pre-fix binary **FAILS**
+its `control-neg` arm.  The gate and its evidence are delivery-level, so they land with the cut; the three blocks' code
+lands in the re-cut that follows this entry.
+
+**What was implemented (the decided surface from 261213.010, not a re-decision).**
+
+1. **`0017` (`common/arg.cpp`)** -- `--moe-cache-mib` no longer sets `params.moe_cache_size` (the only construction gate
+   upstream's `llama_moe_cache` had, so it is dormant from every delivery run now); it publishes the value as
+   `MOE_EXPERT_CACHE_MIB_TOTAL` and `0` disables the cache.  `--moe-cache-cpu-share` forces the value to `0` and warns
+   above `0`, naming `GGML_OP_OFFLOAD_MIN_BATCH` and printing its CURRENT value.  Both notices are `fprintf(stderr)`
+   -- see finding 1 below -- and both help texts are rewritten; the generated `tools/{cli,completion,server}/README.md`
+   are regenerated.
+2. **`0012` (`ggml/src/ggml-cuda/moe-expert-cache.cu` + `common/fit.cpp`)** -- a third budget input: the total is divided
+   across the devices that hold host-resident expert bytes in proportion to those bytes (`resolve_total_locked`, called
+   from `alloc_all_locked`), the below-2048-MiB case ABORTS with the arithmetic and the minimum total, every device is
+   then sized against its own share, and `--fit` reserves the same share and names its source.  An APU's GTT store
+   replaces a total with the store's extent (one WARN), and a non-numeric total is reported and reads as `0`.
+3. **`0000` (`ggml/src/ggml-backend.cpp`)** -- the used-expert readback SKIPS `id < 0` (an expert this arm does not own
+   cannot be staged), keeps the upper bound as an assert, counts the skips per table at `-lv 4`, and stages nothing when
+   a pass's ids are ALL negative; `GGML_SCHED_IDS_NEGATIVE=0` restores the assert (bisect arm) and
+   `GGML_SCHED_IDS_NEGATIVE_INJECT=N` feeds synthetic negative ids through the same test (diagnostic).
+
+**Measured** (gfx1201; Qwen3.6-35B-A3B UD-Q4_K_M, `--cpu-moe --load-mode none`, model and box as in the campaign).  The
+division: one device `6000 MiB total -> 6000 MiB` (arena 3936.5 MiB, 54 slots/table, a partial arena as asked); three
+devices `-sm layer` `12288 -> 4277 / 4277 / 3733 MiB` (42/42/36 tables, sum 12287, floor division) with each device's
+census budget EQUAL to its share; two devices `-sm tensor` `8192 -> 4096 / 4096 MiB` (so the weighting map IS populated
+per real device behind the Meta split -- the handover's verification point, and no "devices that own routed ops"
+fallback was needed).  The refusal: `--moe-cache-mib 1024` on one device aborts at `resolve_total_locked` with
+`1024 MiB over 1 device(s) gives device 0: 1024 MiB (100.0 % of the host experts) -- below the 2048 MiB/device ...
+at least 2048 MiB`.  Precedence: `MOE_EXPERT_CACHE_MIB=4096 --moe-cache-mib 9000` sizes the arena at 4096 and prints both
+notices.  Text: **every arm reads `110 chars sha=461ca8cd0e88`**, which is the pre-fix build's own default hash (measured
+on both binaries), and `--moe-cache-mib 0` reads it too.  The negative control: the PRE-FIX binary on the reporter's shape
+(`MOE_EXPERT_CACHE_MIB=0 --moe-cache-mib 1024 --moe-cache-cpu-share 1.0`) exits 134 at
+`ggml-backend.cpp: GGML_ASSERT(id >= 0 && id < n_expert) failed`, and the same shape on the fixed build runs and reads the
+default text.
+
+**The gate** (`scripts/gate-moe-cache-cli.sh`, gate **68**, 31 criteria): section A grades the parse-time notices with a
+model-free `-h` run (including that the share notice follows `GGML_OP_OFFLOAD_MIN_BATCH`, asserted at 32 and at 64 through
+the env, so a hardcoded number fails); B the 1-device arms (`default`, `mib`, `mib-env`, `mib0`, `mib-both`, `share0`,
+`share1`); C the 3-device `-sm layer` division (proportional, sum, floor, census agreement, text against the same shape
+without the option); D the 2-device `-sm tensor` division; E the readback (skip counted, text unchanged, the bisect arm
+MUST abort, the unparseable total reported); F the pre-fix control, which MUST fail.  A build whose `default` arm prints
+no census is the pre-change binary and SKIPs; a missing `PREFIX_BIN` SKIPs rather than passing vacuously.
+
+**Findings reported before this work landed, and what was done with each** (none of them changes the decided surface):
+
+1. **The handover's premise about parse-time WARNs is wrong in this tree.**  It said `llama-cli` applies the ERROR
+   threshold only at the END of arg parsing, so a handler's WARN would be visible.  The code applies
+   `params.verbosity` at the START of `common_params_parse_ex` (`common/arg.cpp:792`) and `llama-cli` sets
+   `LOG_LEVEL_ERROR` before parsing (`tools/cli/cli.cpp:36`), so the handler's `LOG_WRN` is filtered; measured three ways
+   (see `INVARIANTS.md` r507 item 1).  Fixed in the mechanism only: the notices use the parse loop's own bare
+   `fprintf(stderr, "warn: ...")` channel, which is the in-tree form for a notice about the command line, so the decided
+   behaviour (a WARN at parse time, visible by default) is what shipped.
+2. **The total cannot travel in a `common_params` field alone, and no field was added.**  `common_fit_params()` never sees
+   `common_params`, the model-load preflight runs before `common` knows anything, and block closure forbids `0012`/`0014`
+   reading a field added by `0017`.  The env var (`MOE_EXPERT_CACHE_MIB_TOTAL`, documented in `ENVIRONMENT.md` §1.2 as a
+   real knob) is the one channel all three see; it also gives an env-only user the upstream semantics directly.  A
+   `common_params` field with no reader would have been dead code, so none was added.
+3. **The generated docs belong to `0018`, not `0017`.**  The plan's reason ("block `0017` is the last official block
+   touching `common/arg.cpp`") is stale: `0018` adds `--model-scan` / `--chat-template-scan` / `--chat-template-trust`
+   there.  The substance (regenerate, fold into the last official block that touches `arg.cpp`, never `0300`) holds;
+   `scripts/check-gen-docs.sh` is green on the working tree.
+4. **The `-1` fix needed one more guard than the plan listed.**  After the skip, an all-negative pass leaves the
+   used-expert bitset empty and the next statement scans for the first set bit -- an out-of-bounds read plus a bogus
+   `copy_experts`.  "Stages nothing" is now an explicit early return (and the pre-fix binary never got that far, because
+   the assert fired first).
+5. **The tolerant half is unreachable from a delivery run once the engine is dormant**, so a gate arm that merely runs the
+   reporter's shape would prove nothing about it.  Two things were added for that: the fault injector
+   (`GGML_SCHED_IDS_NEGATIVE_INJECT`, with the bisect arm aborting on the injected id -- the in-fix non-vacuity control)
+   and the pre-fix `control-neg` arm (the class-level one).  No `TODO` item, no new block, and no change to
+   `tests/test-llama-archs.cpp` (its MoE-cache row sets no CPU share, and with the arena on upstream's CPU arm is not
+   built at all, so a row there would not reach the class).
+
+`ENVIRONMENT.md` §1.2 (both option rows rewritten, `MOE_EXPERT_CACHE_MIB_TOTAL` added) and §2 (`GGML_OP_OFFLOAD_MIN_BATCH`
+documented as the delivery's real CPU/GPU cut), `DIAGNOSTIC.md` §2 (`GGML_SCHED_IDS_NEGATIVE` + its injector, and the
+`GGML_MOE_HOST_OFFLOAD` row corrected: it no longer gates anything about upstream's CPU arm), `patches/README.md` (the
+261213.011 amendment + a note on each of `0000`/`0012`/`0017`), `README.md` and `COMMUNITY-CONFIG.md` (the arena is THE
+cache, the upstream options are its spellings), `MANIFESTS.md` (gate 68 with its evidence), `scripts/README.md`,
+`AGENTS.md` (the pick-the-gate row + the scripts index), `INVARIANTS.md` r507, `CONTRIBUTORS.md` (`@geekyjackson`,
+`register`: their report is the gate's negative control).
+
+**Still owed for the release** (the maintainer's approval first, then): the three block amendments through
+`apply-all.sh`/`make-patches.sh` from a canonical chain at `release.json.base`, `make-release.sh` (derived `.tip`/`.tree`),
+`check-rung-file-sets.py` per rung and on the whole set, `validate-set.sh`, `check-gen-docs.sh`, `check-offline-tests.sh`
+(a runtime policy replaces upstream's; `test-arg-parser` must stay green), gate 47 (`gate-optional-build.sh` -- block
+`0012` is an optional artifact's base), `check-shlib-symbols.sh`, `gate-host-pool.sh`, `gate-prefill-logits.sh` on the
+host-expert shape, `gate-moe-residency-repro.sh` (a budget change selects the kernel set) and the coherence arms; then
+the fork refresh, and only then the #494 reply (whose draft says the minimum is "6144 MiB on three cards" -- with a
+proportional division it is whatever the message prints for that split, so that line was corrected in the draft).
+
 ## 261213.010 (no delivery revision) -- `moe-cache-translation` P0 is DECIDED: the delivery's cache is the only supported engine, upstream's goes dormant with no CLI path, and its two options become a translation plus two warnings
 
 **Campaign records only.  Nothing in `patches/`, no code landed, no block cut, no `TODO` handle.  Docs only, so no

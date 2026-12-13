@@ -1,4 +1,4 @@
-From 3992d582ed4f4d41465a4cc1520c2e09645213a8 Mon Sep 17 00:00:00 2001
+From 7a9a1ce6db35f5714ed602c487f033d47b05710d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/19] rdna-boosts: block 0014: the streamed KV: the growable
@@ -31,7 +31,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  532 ++-
  common/common.h                               |  177 +-
- common/fit.cpp                                | 1102 +++++-
+ common/fit.cpp                                | 1130 ++++++-
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  432 ++-
  .../speculative-simple/speculative-simple.cpp |    8 +-
@@ -63,7 +63,7 @@ Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7072 insertions(+), 88 deletions(-)
+ 35 files changed, 7100 insertions(+), 88 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -1024,10 +1024,10 @@ index 9d00ee5cb..0f1ad461d 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
 diff --git a/common/fit.cpp b/common/fit.cpp
-index e88977f57..829abd63f 100644
+index e88977f57..f6c5560fb 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -55,6 +55,201 @@ private:
+@@ -55,6 +55,225 @@ private:
      ggml_log_level min_level;
  };
  
@@ -1039,6 +1039,14 @@ index e88977f57..829abd63f 100644
 +    bool    cache_auto    = true;   // MOE_EXPERT_CACHE_MIB unset
 +    bool    unified       = false;  // MOE_EXPERT_CACHE_UNIFIED: allow the arena on a shared host/device pool
 +    int64_t mib_bytes     = 0;      // explicit MOE_EXPERT_CACHE_MIB, in bytes
++    // r507 (issue #494): MOE_EXPERT_CACHE_MIB_TOTAL, in bytes -- a TOTAL to distribute over the devices that
++    // hold host-resident experts, in proportion to their bytes (the `--moe-cache-mib` translation).  The
++    // backend divides it the same way at arena-sizing time (`resolve_total_locked`), and the two MUST agree:
++    // the margin here is the VRAM that is withheld from the context for the arena, so a disagreement either
++    // starves the context or over-commits the arena.  An explicit per-device MOE_EXPERT_CACHE_MIB wins, as it
++    // does in the backend.
++    int64_t total_bytes   = 0;
++    int64_t host_total_bytes = 0;   // the split's whole host-expert set (set by the caller, once per pass)
 +    int64_t min_mib_bytes = 0;      // MOE_EXPERT_CACHE_MIN_MIB, in bytes
 +    int     min_res_pct   = 18;     // MOE_EXPERT_CACHE_MIN_RES_PCT
 +
@@ -1051,6 +1059,17 @@ index e88977f57..829abd63f 100644
 +        if (mib_env != nullptr && mib_env[0] != '\0') {
 +            r.cache_auto = false;
 +            r.mib_bytes  = (int64_t) atoll(mib_env) * MiB;
++        } else {
++            const char * tot_env = getenv("MOE_EXPERT_CACHE_MIB_TOTAL");
++            if (tot_env != nullptr && tot_env[0] != '\0') {
++                // r507: a total is an EXPLICIT budget too (the backend does not apply the auto floor to it),
++                // so `cache_auto` is false and the share below replaces the verbatim per-device value.
++                r.cache_auto  = false;
++                r.total_bytes = (int64_t) atoll(tot_env) * MiB;
++                if (r.total_bytes <= 0) {
++                    r.total_bytes = 0;   // 0 = the cache disabled, as in the backend
++                }
++            }
 +        }
 +        const char * min_mib_env = getenv("MOE_EXPERT_CACHE_MIN_MIB");
 +        const char * min_res_env = getenv("MOE_EXPERT_CACHE_MIN_RES_PCT");
@@ -1093,7 +1112,12 @@ index e88977f57..829abd63f 100644
 +        }
 +        int64_t arena;
 +        if (!cache_auto) {
-+            arena = mib_bytes;  // G1: the explicit budget is reserved verbatim
++            // G1: an explicit budget is reserved verbatim (per device).  r507: a TOTAL is reserved as this
++            // device's proportional share of it, the same division the arena performs.
++            arena = (total_bytes > 0 && host_total_bytes > 0)
++                  ? (int64_t) ((long double) total_bytes * (long double) host_bytes /
++                               (long double) host_total_bytes)
++                  : mib_bytes;
 +        } else {
 +            arena = min_mib_bytes;
 +            if (min_res_pct > 0) {
@@ -1229,7 +1253,7 @@ index e88977f57..829abd63f 100644
  static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          const std::vector<std::string> & paths_model,
          const llama_model_params * mparams,
-@@ -64,7 +259,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -64,7 +283,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          uint32_t & hp_ngl_skip,
          uint32_t & hp_n_ctx_train,
          uint32_t & hp_n_expert,
@@ -1243,7 +1267,7 @@ index e88977f57..829abd63f 100644
      common_fit_log_scope log_scope(log_level);
  
      llama_model_params mparams_copy = *mparams;
-@@ -87,6 +287,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -87,6 +311,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
  
      llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
  
@@ -1268,7 +1292,7 @@ index e88977f57..829abd63f 100644
      for (const auto & [buft, mb] : memory_breakdown) {
          if (ggml_backend_buft_is_host(buft)) {
              ret.back().mb.model   += mb.model;
-@@ -104,6 +322,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -104,6 +346,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                  ret[i].mb.model   += mb.model;
                  ret[i].mb.context += mb.context;
                  ret[i].mb.compute += mb.compute;
@@ -1280,7 +1304,7 @@ index e88977f57..829abd63f 100644
                  break;
              }
          }
-@@ -149,7 +372,30 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -149,7 +396,30 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
@@ -1312,7 +1336,7 @@ index e88977f57..829abd63f 100644
      hp_ngl         = llama_model_n_layer_weights(model) - llama_model_n_layer_nextn(model);
      if (mparams->load_mtp) {
          hp_ngl    += llama_model_n_layer_nextn(model);
-@@ -159,6 +405,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -159,6 +429,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
      hp_n_ctx_train = llama_model_n_ctx_train(model);
      hp_n_expert    = llama_model_n_expert(model);
  
@@ -1340,7 +1364,7 @@ index e88977f57..829abd63f 100644
  
      common_memory_breakdown_print(ctx);
  
-@@ -263,11 +530,80 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -263,11 +554,80 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -1421,7 +1445,7 @@ index e88977f57..829abd63f 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -309,10 +645,48 @@ static void common_params_fit_impl(
+@@ -309,10 +669,48 @@ static void common_params_fit_impl(
                  measured = common_get_device_memory_data_impl(
                      extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
              } catch (const std::runtime_error & e) {
@@ -1472,7 +1496,7 @@ index e88977f57..829abd63f 100644
                  return;
              }
  
-@@ -344,10 +718,30 @@ static void common_params_fit_impl(
+@@ -344,10 +742,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -1504,7 +1528,7 @@ index e88977f57..829abd63f 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -359,11 +753,26 @@ static void common_params_fit_impl(
+@@ -359,11 +777,26 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -1532,7 +1556,7 @@ index e88977f57..829abd63f 100644
  
      const size_t nd = devs.size(); // number of devices
  
-@@ -373,7 +782,623 @@ static void common_params_fit_impl(
+@@ -373,7 +806,627 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -1568,11 +1592,13 @@ index e88977f57..829abd63f 100644
 +    // (host_experts), not on model->devices: under -sm tensor the latter is the scheduler's Meta wrapper,
 +    // which is why the old code silently reserved nothing there.  The tensor-split path applies the same
 +    // reservation to its per-simple-device targets below.
-+    const common_fit_cache_reserve cache_reserve = common_fit_cache_reserve::from_env();
++    common_fit_cache_reserve cache_reserve = common_fit_cache_reserve::from_env();
 +    int64_t host_total = 0;
 +    for (const auto & he : host_experts) {
 +        host_total += (int64_t) he.second;
 +    }
++    // r507: the denominator a TOTAL budget is divided by, so this margin is the same share the arena takes.
++    cache_reserve.host_total_bytes = host_total;
 +    if (host_total > 0) {
 +        int64_t reserve_total = 0;
 +        bool    refused_shared = false;
@@ -1601,7 +1627,9 @@ index e88977f57..829abd63f 100644
 +                    "memory keeping MOE_EXPERT_CACHE_RESERVE_MIB=%d MiB per device.\n",
 +                    __func__,
 +                    cache_reserve.cache_auto ? "auto floor: MOE_EXPERT_CACHE_MIN_MIB / MIN_RES_PCT"
-+                                             : "explicit MOE_EXPERT_CACHE_MIB",
++                                             : (cache_reserve.total_bytes > 0
++                                                    ? "MOE_EXPERT_CACHE_MIB_TOTAL, divided by the host-expert bytes"
++                                                    : "explicit MOE_EXPERT_CACHE_MIB"),
 +                    (double) reserve_total / MiB, (double) host_total / MiB, reserve_mib);
 +        }
 +    }
@@ -2157,7 +2185,7 @@ index e88977f57..829abd63f 100644
          }
      }
  
-@@ -477,7 +1502,15 @@ static void common_params_fit_impl(
+@@ -477,7 +1530,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -2174,7 +2202,7 @@ index e88977f57..829abd63f 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -540,6 +1573,56 @@ static void common_params_fit_impl(
+@@ -540,6 +1601,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -2231,7 +2259,7 @@ index e88977f57..829abd63f 100644
              }
          }
      }
-@@ -989,11 +2072,14 @@ enum common_params_fit_status common_fit_params(
+@@ -989,11 +2100,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;

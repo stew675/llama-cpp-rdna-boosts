@@ -1,4 +1,4 @@
-From 387e65d04929020c512a580d788771ee95dcfb78 Mon Sep 17 00:00:00 2001
+From 5345cbc0ea9664cabd52bab3d811937a17a7b72e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/19] rdna-boosts: block 0017: the CLI/args surface, the two
@@ -23,27 +23,27 @@ CONTRIBUTORS.md.
 * `tests/test-preset.cpp` pins the reader (the repeated keys, the per-variable cascade, the round trip and the
   refusals); an `env` line that reaches a program which cannot re-exec itself is ignored with a warning.
 ---
- common/arg.cpp                       | 409 +++++++++++++++++++++++++--
+ common/arg.cpp                       | 474 +++++++++++++++++++++++++--
  common/arg.h                         |   1 +
- common/preset.cpp                    |  96 ++++++-
+ common/preset.cpp                    |  96 +++++-
  common/preset.h                      |   4 +
  docs/build.md                        |   2 +-
  docs/multi-gpu.md                    |   4 +-
  docs/speculative.md                  |   9 +-
  tests/CMakeLists.txt                 |   1 +
- tests/test-preset.cpp                | 100 +++++++
+ tests/test-preset.cpp                | 100 ++++++
  tools/cli/README.md                  |  28 +-
  tools/completion/README.md           |  18 +-
- tools/llama-bench/llama-bench.cpp    | 120 +++++++-
- tools/server/README.md               |  18 ++
+ tools/llama-bench/llama-bench.cpp    | 120 ++++++-
+ tools/server/README.md               |  18 +
  tools/server/server-models-sched.cpp |   1 +
- tools/server/server-models.cpp       |  32 +++
+ tools/server/server-models.cpp       |  32 ++
  tools/server/server-models.h         |   3 +
- 16 files changed, 795 insertions(+), 51 deletions(-)
+ 16 files changed, 855 insertions(+), 56 deletions(-)
  create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 7ea63d45c..49c8cb5df 100644
+index 7ea63d45c..1560fc367 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -349,9 +349,7 @@ common_models_handler common_models_handler_init(const common_params & params, l
@@ -57,7 +57,64 @@ index 7ea63d45c..49c8cb5df 100644
  
      const bool spec_type_draft_dflash = std::find(params.speculative.types.begin(),
                                             params.speculative.types.end(),
-@@ -1459,6 +1457,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1382,6 +1380,56 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
+     return fields;
+ }
+ 
++// r507 (issue #494): `--moe-cache-mib` sizes THIS delivery's MoE expert cache (the arena of block 08), not
++// upstream's `llama_moe_cache`, which a delivery run must leave dormant (`llama-context.cpp` constructs it
++// only when `cparams.moe_cache_size > 0`, and nothing here sets that any more; the C API keeps it reachable).
++//
++// The arena's budget is PER DEVICE (`MOE_EXPERT_CACHE_MIB`) and is read by the backend's `parse_env()` before
++// `common` knows which devices hold host-resident experts, so the option's value -- a TOTAL across those
++// devices, which is what upstream's option means -- is handed over as `MOE_EXPERT_CACHE_MIB_TOTAL`.  The
++// backend divides it in proportion to each device's host-expert bytes at arena-sizing time and refuses a
++// total below 2048 MiB/device with the arithmetic (`//moe-cache-mib TOTAL` in moe-expert-cache.cu).  An
++// explicit `MOE_EXPERT_CACHE_MIB` still wins over it, per device.
++//
++// The notices go to stderr rather than through LOG_WRN on purpose.  `common_params_parse_ex()` installs
++// `params.verbosity` as the common log threshold at its START, and `llama-cli`'s default is LOG_LEVEL_ERROR,
++// so a WARN logged from a parse handler is FILTERED unless the user passed `-lv` earlier on the command line
++// (measured on r506: `-c 64 -c 64` prints no DEPRECATED line, `-lv 2 -c 64 -c 64` does).  A notice that
++// reinterprets the operator's own command line has to be visible without `-lv`, and this is the channel
++// `parse_cli_args()` already uses for its "environment variable is set, but will be overwritten" warning.
++static void common_params_moe_cache_total(int mib) {
++    common_set_env("MOE_EXPERT_CACHE_MIB_TOTAL", std::to_string(mib));
++
++    fprintf(stderr, "warn: --moe-cache-mib %d sizes this delivery's MoE expert cache as a TOTAL over the "
++                    "devices that hold host-resident experts (in proportion to the split) -- not upstream's "
++                    "llama_moe_cache, which is dormant when the delivery is applied; 0 disables the cache.  "
++                    "Per-device spelling: MOE_EXPERT_CACHE_MIB.\n", mib);
++
++    const char * per_dev = getenv("MOE_EXPERT_CACHE_MIB");
++    if (per_dev != nullptr && per_dev[0] != '\0') {
++        fprintf(stderr, "warn: MOE_EXPERT_CACHE_MIB=%s is set and WINS over --moe-cache-mib: it is the "
++                        "per-device budget, so the environment overrides the command line.\n", per_dev);
++    }
++}
++
++// r507 (issue #494): `--moe-cache-cpu-share` is upstream's arm, and this delivery has no equivalent to map it
++// to.  A routed CPU/GPU split here is decided by WORKLOAD SIZE (`GGML_OP_OFFLOAD_MIN_BATCH`, per device),
++// never by expert, so the option is accepted (an existing script must not break on it) and ignored.
++static void common_params_moe_cache_cpu_share(common_params & params, float share) {
++    params.moe_cache_cpu_share = 0.0f;   // nothing downstream may see it
++    if (share <= 0.0f) {
++        return;
++    }
++    // the backend resolves this once per process, per device (ggml-cuda.cu: `ggml_cuda_op_offload_min_batch`)
++    const char * e = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
++    const char * cur = (e != nullptr && e[0] != '\0') ? e : "32";
++    fprintf(stderr, "warn: --moe-cache-cpu-share %.2f has NO effect here and is ignored: upstream computes a "
++                    "share of its cache MISSES on the CPU, while this delivery decides which routed work the "
++                    "CPU does by WORKLOAD SIZE, per device (GGML_OP_OFFLOAD_MIN_BATCH, currently %s rows).  "
++                    "Use that variable, or MOE_EXPERT_CACHE_MIB=0 for the all-CPU expert path.\n",
++            (double) share, cur);
++}
++
+ common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
+     // per-example default params
+     // we define here to make sure it's included in llama-gen-docs
+@@ -1459,6 +1507,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ));
      add_opt(common_arg(
@@ -84,7 +141,7 @@ index 7ea63d45c..49c8cb5df 100644
      add_opt(common_arg(
          {"--completion-bash"},
          "print source-able bash completion script for llama.cpp",
-@@ -1721,6 +1739,72 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1721,6 +1789,72 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.kv_unified = value;
          }
      ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
@@ -157,7 +214,7 @@ index 7ea63d45c..49c8cb5df 100644
      add_opt(common_arg(
          {"--cache-idle-slots"},
          {"--no-cache-idle-slots"},
-@@ -2431,6 +2515,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2431,6 +2565,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_env("LLAMA_ARG_NO_HOST"));
      add_opt(common_arg(
@@ -190,7 +247,7 @@ index 7ea63d45c..49c8cb5df 100644
      add_opt(common_arg(
          {"-ctk", "--cache-type-k"}, "TYPE",
          string_format(
-@@ -2564,6 +2674,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2564,6 +2724,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          }
      ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
      add_opt(common_arg(
@@ -213,7 +270,7 @@ index 7ea63d45c..49c8cb5df 100644
      add_opt(common_arg(
          {"-mm", "--mmproj"}, "FILE",
          "path to a multimodal projector file. see tools/mtmd/README.md\n"
-@@ -2685,7 +2811,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2685,7 +2861,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          "- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)\n"
          "- mlock: force system to keep model in RAM rather than swapping or compressing\n"
          "- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing\n"
@@ -228,7 +285,7 @@ index 7ea63d45c..49c8cb5df 100644
          [](common_params & params, const std::string & value) {
              /**/ if (value == "auto")       { params.load_mode = LLAMA_LOAD_MODE_AUTO;       }
              else if (value == "none")       { params.load_mode = LLAMA_LOAD_MODE_NONE;       }
-@@ -2693,20 +2825,163 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2693,20 +2875,163 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              else if (value == "mlock")      { params.load_mode = LLAMA_LOAD_MODE_MLOCK;      }
              else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
              else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
@@ -398,7 +455,7 @@ index 7ea63d45c..49c8cb5df 100644
              else { throw std::invalid_argument("invalid value"); }
          }
      ).set_env("LLAMA_ARG_LAZY_MODE"));
-@@ -2756,11 +3031,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2756,33 +3081,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_env("LLAMA_ARG_CPU_MOE"));
      add_opt(common_arg(
          {"-ncmoe", "--n-cpu-moe"}, "N",
@@ -413,7 +470,39 @@ index 7ea63d45c..49c8cb5df 100644
              llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
          }
      ).set_env("LLAMA_ARG_N_CPU_MOE"));
-@@ -2817,11 +3094,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     add_opt(common_arg(
+         {"--moe-cache-mib"}, "N",
+-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+-        [](common_params & params, int value) {
++        "GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold\n"
++        "them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).\n"
++        "This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is\n"
++        "not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device",
++        [](common_params & /*params*/, int value) {
+             if (value < 0) {
+                 throw std::invalid_argument("invalid value");
+             }
+-            params.moe_cache_size = (size_t) value*1024*1024;
++            common_params_moe_cache_total(value);
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+     add_opt(common_arg(
+         {"--moe-cache-cpu-share"}, "F",
+-        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
++        "accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides\n"
++        "which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,\n"
++        "so a value above 0 warns and changes nothing (default: 0)",
+         [](common_params & params, const std::string & value) {
+             const float share = std::stof(value);
+             if (share < 0.0f || share > 1.0f) {
+                 throw std::invalid_argument("invalid value");
+             }
+-            params.moe_cache_cpu_share = share;
++            common_params_moe_cache_cpu_share(params, share);
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+     add_opt(common_arg(
+@@ -2817,11 +3149,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
      add_opt(common_arg(
          {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
@@ -431,7 +520,7 @@ index 7ea63d45c..49c8cb5df 100644
          [](common_params & params, const std::string & value) {
              if (value == "none") {
                  params.split_mode = LLAMA_SPLIT_MODE_NONE;
-@@ -4178,12 +4461,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4178,12 +4516,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for K for the draft model\n"
              "allowed values: %s\n"
@@ -447,7 +536,7 @@ index 7ea63d45c..49c8cb5df 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
      add_opt(common_arg(
-@@ -4191,12 +4473,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4191,12 +4528,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for V for the draft model\n"
              "allowed values: %s\n"
@@ -465,7 +554,7 @@ index 7ea63d45c..49c8cb5df 100644
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
      add_opt(common_arg(
-@@ -4214,25 +4497,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4214,25 +4552,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
      add_opt(common_arg(
          {"--spec-draft-n-cpu-moe", "--spec-draft-ncmoe", "-ncmoed", "--n-cpu-moe-draft"}, "N",
@@ -518,7 +607,7 @@ index 7ea63d45c..49c8cb5df 100644
      add_opt(common_arg(
          {"--spec-draft-n-min"}, "N",
          string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
-@@ -4250,6 +4558,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4250,6 +4613,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.n_ubatch = value;
          }
      ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -578,7 +667,7 @@ index 7ea63d45c..49c8cb5df 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4887,6 +5248,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -4887,6 +5303,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  

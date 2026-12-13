@@ -94,6 +94,45 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261213.011 amendment: upstream's two MoE-cache options are TRANSLATED onto the delivery's arena (issue #494, r507), blocks `0000` + `0012` + `0017`
+
+Issue #494 (reporter @geekyjackson, gfx1100) reported that `--moe-cache-mib` together with `--moe-cache-cpu-share > 0` aborts: `ggml-backend.cpp`'s
+used-expert readback asserted `id >= 0 && id < n_expert` on a routing id of `-1`.  The maintainer's decision
+(2026-12-13, `PLAN.md` P0 in the campaign record) is that **this delivery's expert cache is the only supported engine**,
+so upstream's `llama_moe_cache` becomes **dormant from a delivery command line** (it stays compiled and reachable from
+the C API and `tests/test-llama-archs.cpp`, which is what makes it dormant rather than dead code), and its two options
+are translated rather than refused:
+
+* `--moe-cache-mib N` sizes **this** arena as a **total**, divided across the devices that hold host-resident expert
+  bytes in proportion to those bytes (layer counts under `-sm layer`, row fractions under `-sm tensor`); `0` disables
+  the cache, as upstream's does.  It is the same knob as `MOE_EXPERT_CACHE_MIB_TOTAL`, and an explicit
+  `MOE_EXPERT_CACHE_MIB` (per device) still wins, with a warning.  A share below 2048 MiB/device is **refused, never
+  clamped**, with the per-device arithmetic and the minimum total for that split in the message.
+* `--moe-cache-cpu-share F` is **accepted and ignored**, with a warning that names `GGML_OP_OFFLOAD_MIN_BATCH` and
+  prints its current value: this delivery cuts routed work by **workload size**, per device, never by expert, so
+  upstream's per-expert share has no equivalent to map onto (`GGML_OP_OFFLOAD_MIN_BATCH` is documented as a knob of
+  its own for that reason).
+* The `-1` readback defence lands anyway: the C API keeps a graph able to carry a negative id, and a refusal at the
+  scheduler is the wrong answer for an expert another arm owns.
+
+Why the two options could not simply be refused: users arrive with upstream's command line, and the option they typed
+has an unambiguous intent (`ENVIRONMENT.md` §1.2).  Why the engine had to go dormant rather than be "kept working":
+measured on this box, upstream's engine is functional only with the delivery's arena OFF (370/51.7 t/s against the
+delivery's 1133/117.5 and the pure-CPU 313/22.7), it refuses `-sm tensor` at context init, and with both engines
+enabled this delivery's arena registers, fills and pins everything while serving 0-117 ops against 1234 (3-14x).  The
+mechanism behind the abort is one predicate answering two questions two different ways: upstream builds its CPU arm only
+when a bare `MUL_MAT_ID` **probe** is answered "not offloaded", while the delivery's cache-band clause answers that probe
+`true` (the arena is on) and its host-expert clause offloads the **real** op at any width -- so a CPU arm is built for a
+routing the GPU then serves, and its `-1` ids meet the readback.  The measurement and the attribution are in the
+campaign record; what ships here is the surface above, not the investigation.
+
+The gate (`scripts/gate-moe-cache-cli.sh`, gate **68**) passes 31/31 on gfx1201 and the **pre-fix build fails** its
+`control-neg` arm (the reporter's shape, exit 134 with the readback assert), which is what makes it non-vacuous.
+`--moe-cache-mib` on three cards reads `12288 MiB total -> 4277 / 4277 / 3733 MiB` and on a 2-device tensor split
+`8192 -> 4096 / 4096`; every text arm reads `110 chars sha=461ca8cd0e88`, the pre-fix build's own default hash.  The
+generated docs (`tools/{cli,completion,server}/README.md`) are regenerated in block `0018`, the last official block that
+touches `common/arg.cpp`.  `ENVIRONMENT.md` §1.2/§2, `DIAGNOSTIC.md` §2, `INVARIANTS.md` r507.
+
 ### 261212.023 amendment: the `q8ce` wire takes the 2-rank SINGLE exchange (contributor PR #493, @zhq445078388), block `0016`
 
 **What landed.**  `GGML_CUDA_ALLREDUCE=q8ce` ran the general n-rank phases at every rank count, so a 2-rank
@@ -956,6 +995,18 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 
 … plus ~65 smaller edits that keep the shared lists consistent across backends (CPU, RPC, Vulkan/Metal/SYCL
 dispatch tables — consistency only, never behaviour).
+
+**r507 amendment (issue #494) -- the used-expert readback tolerates a negative routing id, counts it, and has both a
+bisect arm and a fault injector.**  `ggml-backend.cpp`'s staged-input path read the routing back to the host and
+asserted every id into `[0, n_expert)`.  Upstream's `llama_moe_cache` writes `-1` into its `cpu_map` for every expert its
+CPU arm does not compute, and the C API keeps that engine reachable, so a graph can carry such ids: an expert this arm
+does not own cannot be staged, and the row is now SKIPPED, counted per host table (`-lv 4`: `negative routing ids
+skipped: ... N so far, M over the graph`).  The UPPER bound stays an assert.  A pass whose ids are ALL negative stages
+nothing -- an explicit early return, because the copy path that follows begins by scanning for the first set bit and an
+empty bitset has none.  `GGML_SCHED_IDS_NEGATIVE=0` restores the pre-r507 assert (the bisect arm) and
+`GGML_SCHED_IDS_NEGATIVE_INJECT=N` feeds N synthetic `-1` ids through the same test (the diagnostic that makes the arm
+gradable at all once the engine above is dormant; it cannot move a token, the staged set is the real ids' set).
+`DIAGNOSTIC.md` §2, gate `scripts/gate-moe-cache-cli.sh` arms `ids-neg`/`ids-neg-bisect`, `INVARIANTS.md` r507.
 
 **Knobs** `GGML_GLU_INPLACE` (the in-place rule), `GGML_SCHED_EVENTS`/`GGML_SCHED_COPY_EVENT` (per-copy events — **`GGML_SCHED_EVENTS` is RETIRED in the fork tree** (`8b9a7f94c`, the maintainer's D103 ruling: the events are created only at `n_copies > 1`, measured neutral at `n_copies == 1`); this block still carries it until the next re-cut drops it, `WORKLOG.md` 261130.014, `DIAGNOSTIC.md` §2),
 `GGML_META_*` (the Meta backend's cache/segment arms), `LLAMA_SEQPAR*` (sequence-parallel splits), and the
@@ -2230,6 +2281,18 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 ### `0012` — F5 · the model/loader/graph/context seams
 *+19644 / −1599 · 155 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
+**r507 amendment (issue #494) -- `--moe-cache-mib` is a TOTAL, divided over the split's host-expert bytes and refused
+below the floor.**  `parse_env()` gains a third input, `MOE_EXPERT_CACHE_MIB_TOTAL` (an explicit `MOE_EXPERT_CACHE_MIB`
+still wins verbatim, per device), and `resolve_total_locked()` -- called from `alloc_all_locked`, i.e. once the device
+set is known and before anything is sized -- divides it in proportion to each device's host-expert bytes as the LOADER
+recorded them (never reduced by a later pool takeover, so the weighting is the split's own outcome) and fills a
+per-device budget table.  A share under 2048 MiB **aborts** with the total, the device count, every share with its
+percentage and the minimum total for that split; the successful division prints at `-lv 4` (`MOE_EXPERT_CACHE_MIB_TOTAL:
+12288 MiB total -> 4277 / 4277 / 3733 MiB on 3 device(s)`) and each device's census line prints the share it was sized
+against.  A non-numeric value is reported and reads as `0` (the trap `MOE_EXPERT_CACHE_MIB=auto` hid in).  On the APU
+GTT tier the store's extent IS the budget and a total is replaced by it (one WARN).  `common/fit.cpp`'s reserve takes
+the same share -- the margin that withholds VRAM from the context for the arena and the arena itself must agree -- and
+names the source in its WRN.  `ENVIRONMENT.md` §1.2, `INVARIANTS.md` r507, gate `scripts/gate-moe-cache-cli.sh`.
 **261212.015 amendment (`TODO` #382) -- the tokenizer takes a set of byte spans in which no special token is matched.**
 `llama_vocab::tokenize` gains an overload carrying `text_spans` (`std::vector<std::pair<size_t, size_t>>`), exposed to
 `common/` as `llama_tokenize_text_spans` in `src/llama-ext.h` (the staging header, so upstream's `include/llama.h` does
@@ -3042,6 +3105,20 @@ the size of the win).  Which transport ran is in the census at `-lv 4`
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
 *+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*
 
+**r507 amendment (issue #494) -- the two upstream MoE-cache options stop reaching `llama_moe_cache`: one translates,
+one is ignored, and both say so at parse time.**  `--moe-cache-mib` no longer sets `params.moe_cache_size` (whose
+`> 0` was the only construction gate upstream's engine had, so it is now dormant from every delivery run); it sets
+`MOE_EXPERT_CACHE_MIB_TOTAL` -- the total that block `0012` divides -- and `0` disables the cache.  `LLAMA_ARG_MOE_CACHE_MIB`
+is the option's own env spelling and goes through the same handler, so both spellings behave identically.
+`--moe-cache-cpu-share` forces the value to `0` (nothing downstream may see it) and warns above `0`, naming
+`GGML_OP_OFFLOAD_MIN_BATCH` and printing its current value, which is the delivery's real CPU/GPU cut for routed work.
+**Both notices are `fprintf(stderr)`, not `LOG_WRN`, and that is the point:** `common_params_parse_ex()` installs
+`params.verbosity` as the common log threshold at the START of parsing and `llama-cli`'s default is ERROR, so a WARN
+logged from a handler is FILTERED unless `-lv` came earlier on the command line (measured on r506: `-c 64 -c 64` prints
+no DEPRECATED line, `-lv 2 -c 64 -c 64` does).  A notice that reinterprets the operator's command line must be visible
+without `-lv`, and the parse loop already uses that channel for its "environment variable is set, but will be
+overwritten" warning.  Help text for both options is rewritten; the generated docs are regenerated in block `0018`
+(see the 261213.011 amendment).  `ENVIRONMENT.md` §1.2, gate `scripts/gate-moe-cache-cli.sh` section A.
 | lines | file | what it is |
 |---:|---|---|
 | 374 | `common/arg.cpp` | every delivery option: one `add_opt()` line plus one handler call into a delivery TU (the `-of`/`--optional-features` tag table included) |

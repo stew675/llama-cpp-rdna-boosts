@@ -6,7 +6,12 @@ in VRAM, so some MoE layers must be offloaded.
 
 **Scope:** the decode-side MoE expert cache (campaign record: `archive/work/moe-expert-cache/`).  `MOE_EXPERT_CACHE_MIB` arms a
 persistent per-device VRAM cache of the hot experts; `-ncmoe N` decides how many MoE layers' experts
-live in the host pool.  All numbers below are single-GPU unless stated.  The sections are per SHAPE:
+live in the host pool.
+
+**That arena is THE MoE cache, and it is the only one.**  It predates upstream's `llama_moe_cache`, which is dormant
+when these patches are applied, so `--moe-cache-mib` is a spelling for this arena's **total** budget (divided across the
+devices, `ENVIRONMENT.md` §1.2) and `--moe-cache-cpu-share` is accepted and ignored.  Every table below is
+`MOE_EXPERT_CACHE_MIB`; do not reach for the upstream options, and do not combine the two engines.  All numbers below are single-GPU unless stated.  The sections are per SHAPE:
 the oversized dense-stack MoEs (Qwen3.6-35B-A3B, qwen4exp), and
 [the looping MoE](#a-looping-moe-on-a-small-card--inkling-2-mini-gsq-rco-iq3_s-106-gib) (Inkling 2 Mini),
 whose shared repeat layers change which layers are cheap to host.
