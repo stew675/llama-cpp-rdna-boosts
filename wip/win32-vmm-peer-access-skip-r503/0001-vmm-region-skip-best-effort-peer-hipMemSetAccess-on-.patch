@@ -1,0 +1,42 @@
+From 1367137cc1115655a8fed5fcd5c0fa2c6bdc8df4 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 13 Dec 2026 07:45:31 +0800
+Subject: [PATCH] vmm-region: skip best-effort peer hipMemSetAccess on Windows
+ WDDM to avoid 0xC0000005 crash
+
+- On Windows WDDM (amdhip64_7.dll), cuMemSetAccess/hipMemSetAccess succeeds for the owner
+  device (so 1-GPU --kv-window works), but passing a non-owner peer device descriptor in
+  vmm_map() triggers an instant 0xC0000005 access violation on 2+ GPU splits (-sm layer and
+  -sm tensor), whereas Linux ROCm returns a recoverable error.
+- Guard the best-effort peer loop with #if !defined(_WIN32) || !defined(GGML_USE_HIP) since
+  WDDM peer copies stage via host anyway. Unblocks --kv-window on Windows multi-GPU.
+---
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+index ac772fe4c..98cc98d74 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+@@ -252,6 +252,10 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+         (void) cuMemRelease(handle);
+         return false;
+     }
++#if !defined(_WIN32) || !defined(GGML_USE_HIP)
++    // Windows WDDM amdhip64_7.dll access-violates (0xC0000005) inside hipMemSetAccess() when passed
++    // a non-owner peer device descriptor (while owner access above succeeds and WDDM peer copies
++    // stage via host anyway).
+     const int n_dev = ggml_backend_cuda_get_device_count();
+     for (int d = 0; d < n_dev; d++) {
+         const int p = ggml_cuda_get_physical_device(d);
+@@ -266,6 +270,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+             (void) cudaGetLastError();   // owner access stands; copies from that peer stage via host
+         }
+     }
++#endif
+     (void) cuMemRelease(handle);   // the mapping keeps the physical alive
+     if (vmm_trace_on()) {
+         fprintf(stderr, "MMAP   addr=%8.3f MiB bytes=%7.3f host=%d\n", addr_off / 1048576.0, bytes / 1048576.0, (int) host);
+-- 
+2.55.0.windows.5
+
