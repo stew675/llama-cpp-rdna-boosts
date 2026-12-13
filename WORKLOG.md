@@ -16,9 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.007 (r506) -- the release actions: tag `v19-8e821c729-r506`, delivery push, CI green, fork re-cut (tip `c9ea36152`, tree `982c1796`), images verified, PR #496 answered and closed
+
+**Tagged and pushed** `v19-8e821c729-r506` (annotated, on the fold commit), `main` pushed to the same commit, and the tag
+pushed.
+
+**CI green** on the tag and on `main`: `Validate delivery set` 2 m 25 s / 1 m 36 s and `Release patch set` 20 s, both
+`success`.
+
+**Fork re-cut** with `scripts/fork-refresh.sh --push --yes`: the 20 default blocks applied strictly at `8e821c729`, the
+applied **tree matched `release.json`** (`982c1796`) and the canonical **tip `c9ea36152`** was reproduced by the apply
+(not typed), then `rdna-boosts` was force-with-lease pushed to `git@github.com:stew675/llama.cpp.git` (lease read remote
+`f73ae8bd2`).  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`c9ea361520fac627005d2a53da4cf699cdad3550` = `.tip`.
+
+**Gate evidence** is recorded against the tree (`scripts/gate-evidence.sh list --tree 982c1796`): `validate-set`,
+`check-credit`, `check-windows-portability`, `check-gen-docs`, `check-rung-file-sets`, `check-shlib-symbols`,
+`gate-prefill-logits` (**0.000000 / 100.000 %**), `gate-kv-window-split` (every arm), `gate-optional-build` (gate 47,
+cumulative optional tree `51ca5768`), `gate-coherence-text` (`7e6229b260f6`, identical to the r505 build),
+`gate-host-expert-slab-smoke`, and `preproc-neutrality` (both TUs, both passes).  The list is what a later promotion
+step reads instead of re-buying the review's arms (`MANIFESTS.md` rule 0).
+
+**Images.**  The radiance worker watcher saw the tag at 09:30 and pushed at 09:35:13 (log
+`~/.cache/rdna-containers/build-v19-8e821c729-r506.log`); the read-back `scripts/build-containers.sh --verify-only` run
+**on the worker** (the box that has the image, so no multi-GB pull): **all 6 tags for `v19-8e821c729-r506` resolve** at
+`sha256:2fb17aa7f7ad`, every moving tag (`latest`, `rocm-10.2`, `rocm-10.2-8e821c729`, `full-rocm-10.2`,
+`full-rocm-10.2-8e821c729`) carries this release, and the published `/app/libggml-multi-ar.so` covers every image
+architecture (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).
+
+**Answered on the PR.**  #496 received the assessment (the mechanical claims reproduced, the misquoted guard in its
+commit message/PR body/README, the two corrections made in the fold, the slab extension and the validation now asked of
+the contributor there, and the `ggml_cuda_slab_peer_copy_ok()`-does-not-know-about-regions note) and was **closed as
+folded**, with a follow-up directed to a new PR cut against the current release tree rather than a reopened branch.
+
+**Still owed by the contributor** (asked on the PR, not tracked as a `TODO`): whether `GGML_CUDA_SLAB=1` now works on
+WDDM with the peer grant skipped.  The delivery's slab default there stays 0 until that measurement exists.
+
 ## 261213.006 (r506) -- PR #496 folded: the Windows WDDM peer `hipMemSetAccess` crash is gone from BOTH VMM map sites (region + slab), a platform guard proved neutral with the preprocessor
 
-**Delivery change on top of r505 (new revision `r506`).**  Contributor PR #496 (`@zhq445078388`, the ninth of their WDDM
+**Delivery change on top of r505 (new revision `r506`).**  Contributor PR #496 (`@zhq445078388`, their latest in the WDDM
 series), split out of their #491 as a standalone 5-line fix: on Windows HIP, `hipMemSetAccess` access-violates
 (`0xC0000005`) inside `amdhip64_7.dll` the moment it is handed a **NON-OWNER** device descriptor, so `vmm_map()`'s
 best-effort *peer* grant killed any 2+-GPU `--kv-window` run before its first token (`-sm layer` and `-sm tensor`);
@@ -37,9 +73,12 @@ best-effort peer loops now skip on Windows HIP, spelled positively (`#if defined
 `#else`, the form the rest of the backend uses) and each with a one-time `-lv 4` INFO line, because on Windows a text
 hash cannot show which branch ran:
 
-* **block `0007`** -- `ggml-cuda-vmm-region.cu`'s `vmm_map()` (+16 lines).  Owner access is the whole requirement for a
-  region: nothing in the delivery's shapes reads another device's region (a tensor split is head-split, and the
-  window's own spill is a device-local kernel), and WDDM grants no GPU-to-GPU peer access anyway.
+* **block `0007`** -- `ggml-cuda-vmm-region.cu`'s `vmm_map()` (+16 lines).  Owner access is what a region needs in
+  the delivery's shapes: a tensor-split child runs its own attention against its own KV shard (no peer-memory FA
+  path exists) and the window's spill is a device-local kernel, so the peer grant was defensive -- and WDDM
+  grants no GPU-to-GPU peer access anyway.  That the skip is safe on WDDM is the contributor's arms (2x R9700,
+  `--kv-window` at `c=32768`/W=8192 and `c=524288`/W=131072, `-sm layer` **and** `-sm tensor`, a 15 461-token
+  prompt, no crash).
 * **block `0012`** -- `ggml-cuda-slab.cu`'s `ggml_cuda_vmm_map_phys()` (+14 lines), which is the call site r493
   recorded crashing.  The maintainer's extension: with the peer grant skipped, `granted` keeps the owner bit only, so
   `ggml_cuda_slab_peer_copy_ok()` answers "stage" for every pair and cross-device copies take the pinned-host path it

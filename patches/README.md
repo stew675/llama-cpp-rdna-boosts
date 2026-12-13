@@ -384,10 +384,11 @@ hash is unchanged and the gate's arms read one hash), so the KLD point is the at
   On Windows HIP the owner call succeeds and the first **non-owner** descriptor access-violates (`0xC0000005`) inside
   `amdhip64_7.dll`, uncatchable, so a 2+-GPU `--kv-window` run died before its first token on `-sm layer` and
   `-sm tensor` alike (1 GPU always worked).  The peers are now **not attempted at all** on that platform
-  (`#if defined(_WIN32) && defined(GGML_USE_HIP)`, with a one-time `-lv 4` INFO line naming the arm): a region needs
-  owner access only -- a tensor split is head-split and the window's spill is device-local -- and WDDM grants no
-  GPU-to-GPU peer access, so there was nothing to grant.  Linux and CUDA builds are byte-identical (proved with the
-  preprocessor, both passes; `INVARIANTS.md` r506).
+  (`#if defined(_WIN32) && defined(GGML_USE_HIP)`, with a one-time `-lv 4` INFO line naming the arm): a region
+  needs owner access in the delivery's shapes (a tensor-split child runs its own attention against its own KV
+  shard; the window's spill is device-local), and WDDM grants no GPU-to-GPU peer access, so there was nothing
+  to grant -- safe per the contributor's 2x R9700 arms at `c=32768`/`c=524288`, `-sm layer` and `-sm tensor`.
+  Linux and CUDA builds are byte-identical (proved with the preprocessor, both passes; `INVARIANTS.md` r506).
 * **`0012`** -- `ggml-cuda-slab.cu`'s `ggml_cuda_vmm_map_phys()` has the same best-effort peer loop, and it is the call
   site r493 recorded dying on Windows HIP.  It takes the same guard, so the owner grant is the only one issued there;
   `granted` then keeps the owner bit only and `ggml_cuda_slab_peer_copy_ok()` answers "stage" for every pair, i.e.

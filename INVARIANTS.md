@@ -5526,10 +5526,12 @@ Record: `WORKLOG.md` 261213.004; `benchmarks/r505-iq-moe-kq-f16-optin.md`; `patc
    `GGML_CUDA_SLAB` defaults off on Windows HIP (`hipMemSetAccess() + 0x3F`), which is why the fix had to move to the
    second map site too -- `ggml_cuda_vmm_map_phys()` has the identical best-effort peer loop.  Both now skip the peers
    entirely under `#if defined(_WIN32) && defined(GGML_USE_HIP)` and log one `-lv 4` INFO line saying so.
-2. **A VMM region needs owner access only; the delivery's shapes never read another device's region.**  A tensor split
-   is head-split (each device computes its own heads against its own KV shard) and the window's spill/restore is a
-   device-local kernel, so the peer grant was always defensive rather than load-bearing.  That is what makes skipping
-   it a fix instead of a trade: WDDM grants no GPU-to-GPU peer access at all, so there was nothing to grant.
+2. **A VMM region needs owner access only in the shapes this delivery builds.**  A tensor-split child runs its own
+   attention against its own KV shard (there is no peer-memory FA path in `fattn*.cu`), and the window's spill/restore
+   is a device-local kernel (`vmm_device_copy`), so the peer grant was always defensive rather than load-bearing.  The
+   evidence that skipping it is safe on WDDM is the contributor's own arms: 2x R9700, `--kv-window` at `c=32768`
+   (W=8192) and `c=524288` (W=131072), `-sm layer` **and** `-sm tensor`, a 15 461-token prompt, no crash.  That is
+   also what makes it a fix rather than a trade: WDDM grants no GPU-to-GPU peer access, so there was nothing to grant.
 3. **`ggml_cuda_slab_peer_copy_ok()` does not know about VMM REGIONS, and that is a latent gap.**  It scans live
    **slabs** and answers "fine" for a destination outside every one of them, so a cross-device copy whose destination
    is a KV-region range takes the raw `cudaMemcpyPeerAsync` path with no grant question asked.  On Linux the grant is
