@@ -100,6 +100,14 @@ the product claim.  `scripts/check-hipblaslt-lottery.sh` reads **NO-CHOICE** on 
 one.  The Q4_K_M row is
 smaller here than the submission's pure-Q4_K file for the reason the census prints.
 
+**A MoE target is a poor trade, measured.**  On `Qwen4-35B-A3B` (256 experts, top-8) the arm converts attention
+and the shared expert and never the routed bank (census `gemms=134 dense=106(q80=106) glu_pairs=14`, per device,
+against 1203 on the dense 27B): pp2048 **+6.3 %** pinned / **+5.0 %** at the library default, for mean KLD
+**0.049023 / 88.863 %** under a 3-device layer split and **0.047054 / 87.882 %** under a 2-device tensor split.  So
+six to eight times the dense cost for a sixth of the dense gain, because the slice a MoE leaves to a dense path is
+the attention one.  Recorded in the benchmark file and the campaign record; the routed bank's lever stays
+`MOE_KQ_F16`, which is what PR #491 extends.
+
 **Not done, and not mine to do: the release itself.**  No tag, no push, no `fork-refresh.sh`, no container build —
 those are the maintainer's sign-off, and the throughput arms (`llama-bench pp2048`, the `-b 2048 -ub 2048` A/B
 per weight class) belong on the idle box with the rest of the release ladder rather than in the review.

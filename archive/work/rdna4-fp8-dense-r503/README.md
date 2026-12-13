@@ -82,3 +82,8 @@ are theirs (2× R9700, `ROCm 10.0`, `pp2048 -b 2048 -ub 2048`: Q8_0 +36 %, Q6_K 
   captured graphs.
 * **`M >= 128`.**  Small-M projections (the GDN per-head gate/beta pair at `M=32`) stay on the pre-existing
   kernels by design, not by omission.
+* **A MoE is a poor target.**  The path is dense `MUL_MAT` only, so on `Qwen4-35B-A3B` (256 experts, top-8) it
+  converts attention and the shared expert and never the routed bank: 134 launches per device, +5-6 % prefill,
+  but mean KLD 0.047-0.049 / same top p ~88 % (measured under both a 3-device layer split and a 2-device tensor
+  split).  Six to eight times the dense cost for a sixth of the dense gain, because the slice it gets on a MoE is
+  the attention one.  The routed bank's lever is `MOE_KQ_F16` (r480/r494), not this.
