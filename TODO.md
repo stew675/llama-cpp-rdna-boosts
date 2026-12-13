@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#473`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#474`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -40,6 +40,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **443** | `gate-arch-variants.sh` has not been run since r441 | verification debt / waiting on the checkpoint | **WAITING** — not owed while the variant loader is byte-identical; re-bought at the next major checkpoint — §443 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
+| **473** | the per-TU device codegen cost: every `.cu` pays a full-LTO `-O3` device link (`--lto-CGO3`, a ~1.8 GiB hipfb image); `-O1` compiles 45 % faster and its runtime cost is unmeasured | build-time / performance (campaign candidate) | **OPEN** — three levers measured or planned: the `-j`/memory curve (zero risk), a device opt-level A/B, and monolithic-TU splitting — §473 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -182,6 +183,59 @@ supersede it.
 **Record.**  This section replaces the deleted `#116` body (2026-12-11, no `WORKLOG` entry); re-issued as **`#472`**
 at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the subject is parked, not dead.  The
 campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s WIP rules keep out of the delivery.
+
+### 473. The per-TU device codegen cost — every `.cu` pays a full-LTO `-O3` device link, and `-O1` compiles 45 % faster for a runtime cost nobody has measured
+
+**What it is.**  Every HIP translation unit in this backend pays a device code-generation step that looks like a
+link and is not one: with no `-fgpu-rdc` in the build, the driver compiles the TU's *whole* device IR
+(`-flto=full -flto-unit`), then `clang-linker-wrapper` device-links it through
+`ld.lld --no-undefined -shared --lto-CGO3 -plugin-opt=O3 -plugin-opt=mcpu=gfx1201` into one self-contained image
+via a `~1.8 GiB` `/tmp/<tu>-<id>.hipfb.<arch>-<id>.img`.  That step **is** the TU's O3 codegen; nothing is inlined
+across TUs, so there is no multi-TU device link to make cheaper.  Measured 2026-12-13 on `mmvf.cu` (the widest
+instantiation set in the backend, r508 tree, gfx1201):
+
+| device opt | wall | peak RSS | object |
+|---|---:|---:|---:|
+| `-O3` (what the delivery ships) | **256.7 s** | 2.04 GB | 46.32 MB |
+| `-O2` | 239.4 s | 2.04 GB | 46.26 MB |
+| `-O1` | **140.2 s** | 2.06 GB | 50.61 MB |
+| `-O3` + `-fno-lto` | 256.4 s | 2.04 GB | 46.32 MB (**identical size** — the flag does not reach the device link) |
+
+So ~45 % of every device compile is available **if** the optimizer's marginal contribution is small, and that is
+plausible here: this delivery's kernels are heavily hand-written (explicit `__builtin_amdgcn_*`/dpp paths, manual
+unrolls, pinned tile configs and launch bounds).  It is also entirely unmeasured — which is why this is an item and
+not a change.
+
+**The three levers, cheapest first.**
+
+1. **`-j` against memory (zero codegen risk, unmeasured).**  Each TU wants ~2.0 GB of RSS *and* writes a 1.8 GiB
+   image into `/tmp`, which is tmpfs on every box here (46 GiB, shared with the model page cache).  At `-j 24`
+   that is ~48 GB of RSS against 46 GiB of RAM: the wide `-j` is probably memory-bound and self-contending rather
+   than CPU-bound.  Measure one wide-header rebuild at `-j 8 / 16 / 24` (and `TMPDIR` on a real disk as the other
+   side of that trade) — no source change, no gate, and it may be worth more wall-clock than anything else here.
+2. **A device opt-level A/B (a codegen change: perf ladder owed).**  Arm A is today's `-O3` tree; arm B is the same
+   tree configured with `-DCMAKE_HIP_FLAGS_RELEASE="-O1 -DNDEBUG"` in a separate build dir — the *allowed* form,
+   because it leaves `CMAKE_HIP_FLAGS` (and the `-isystem` include-order guard `~/bin/build-llama-rocm` refuses to
+   let anyone override) untouched.  Compare `llama-bench` pp512/tg128 on a dense and a MoE shape,
+   `scripts/gate-prefill-logits.sh` KLD against the `-O3` base, and one greedy hash.  If O1 is inside the gate's
+   noise the trade is 45 % off every device compile; if it is not, the item closes with the number.
+3. **Monolithic-TU splitting (structural, and the shape this campaign already uses).**  LTO cost is superlinear in
+   IR size, so `mmvf.cu`/`mmq.cu`'s instantiation sets split into per-shape TUs should cost *less than* the same
+   total and run in parallel (exactly what `S3`/`S4` propose for the FA families, and what the per-pair FA split
+   already does).  Needs the gate set of the family it splits.
+
+**What is NOT available**, so nobody re-derives it: "compile the pieces at `-O3` and then combine them at `-O1`".
+There is no cross-TU device link in this build, so an `-O1` combine would land on the *same* codegen and discard
+the O3 work; turning on `-fgpu-rdc` to make that shape real adds a whole-program device link on top, i.e. strictly
+more work per build.
+
+**Why it matters to this repo.**  The `fa-tu-decoupling` campaign attacks *how many* TUs a policy edit rebuilds
+(178 -> 1 for FA, 318 -> ~13 for `common.cuh`).  This item attacks *the cost of one TU*, which is the other factor
+in the same product; the two are complementary and neither subsumes the other.
+
+**Acceptance.**  A `benchmarks/` record with the `-j` curve (lever 1) and, if lever 2 is run, the opt-level A/B's
+`llama-bench` + KLD + hash table.  Adoption of a lower device opt level is a maintainer decision and ships only
+with the perf ladder green; lever 1 needs no decision, only the measurement.
 
 ---
 
