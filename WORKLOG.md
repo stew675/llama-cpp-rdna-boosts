@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.018 (r509) -- the release: tag `v19-8e821c729-r509`, the ladder on tree `ecf6d15c`, the fork re-cut (tip `54f58c195`), and the `fa-tu-decoupling` campaign closed at `S2`
+
+**Nothing outstanding: this is the cut that lands `261213.014`-`261213.017`.**  Rows 014/015 are the `S1`/`S2` code
+moves and their block re-cuts, 016 is `S2`'s fold, 017 closes the campaign.  `release.json` is derived, not typed
+(`make-release.sh`), and it has not moved in this entry: **the tag records the tree the set already had.**
+
+**The set.**  19 official + 1 temporary = **20 default** patches, plus the two optional artifacts.  `release.json`:
+base `8e821c729` (base tree `746e9b3cf3`), **tip `54f58c195`**, **tree `ecf6d15c078f6ca7d36550b96da00ab40a2e99ce`**,
+optional tree `fb76c562ccd5667c273a1e90d5c2baa2e58d7028` (`n_default` 20, `n_optional` 2).  **No block was created,
+renumbered or split** in r508/r509 -- both steps are pure code moves inside blocks the delivery owns, which is what
+keeps the seam register empty.
+
+**The ladder, on tree `ecf6d15c`** (every row recorded with `scripts/gate-evidence.sh` against that tree; `check` now
+answers `ok` for all of them):
+
+| gate | result |
+|---|---|
+| `validate-set` | `==> OK` -- checksums, fresh-tarball strict apply to `ecf6d15c`, gate 38 reconciled inside it, block syntax **76 = the ratchet**, closure 11 within the ratchet of 32, Windows portability clean, both optional artifacts still apply |
+| `check-rung-file-sets` (gate 38) | whole set vs **`v19-8e821c729-r507`** (the last TAGGED release, which is what the decision rows are scoped to): **0 unexplained** -- 0 loss / 0 gone / 0 shrunk, **9 explained by decision rows**, 19 moved, 0 new |
+| `gate-prefill-logits` | **mean KLD 0.000000 / same-top-p 100.000 %** against the gfx1201 base at the canonical point (27B Q8_0, ctx 512, ch 40, 1 device, layer split) -- the moves are arithmetic-neutral |
+| `gate-spec-purity` | **PASS** -- `plain == draft-mtp` byte-identical on **q8_0 and bf16** at 3 devices `-sm tensor`, manifests A/B plus all **8** four-axis arms, with the draft-rate non-vacuity at ~2.3x; the width probe reads worst maxdiff **0** on the flat AND the 256-cell boundary prefix for both caches |
+| `check-shlib-symbols` | **16/16** libraries resolve every symbol -- the check that owns new TU boundaries (a `.so` may carry an undefined symbol, so `all` going green is not evidence) |
+| gate **47** `gate-optional-build` | PASS on the cumulative optional tree `fb76b562` (measured with the r509 review) |
+| FA op matrix / census / text | `test-backend-ops -o FLASH_ATTN_EXT` **7763/7763**, the `GGML_CUDA_FA_STAGE_PROBE` dispatch census byte-identical, greedy text `sha=ad1333a99867` unchanged from r507 (measured on the shipped trees in 261213.014/.016) |
+
+**Why these and not the whole catalogue.**  `AGENTS.md` -> *Pick the gate*: a changed patch artifact owes
+`validate-set` + the rung reconciliation; a change to the FA policy layer's *placement* owes the FA gates (the op
+matrix, the prefill KLD, the speculator purity arm, the shlib check) with a census proving the moved path still
+served the op.  No arithmetic, dispatch table, instance set or knob moved, so nothing else is owed -- and the two
+gates the tree had been owing since r508 are now paid.
+
+**Release actions.**  Delivery commit + annotated tag `v19-8e821c729-r509`; `scripts/fork-refresh.sh --push` re-cuts
+the personal fork's `rdna-boosts` branch at `.base` and pushes it (target `git@github.com:stew675/llama.cpp.git`,
+`--force-with-lease` only), with the re-cut tip **`54f58c195`** = `release.json.tip`; the CI validate workflow runs
+from the tag.  The container images are built off-host by the worker watcher (`radiance`), which polls for the new
+tag and runs that tag's `scripts/build-containers.sh --push --prune` there -- this release is a **first build of a
+new tree**, so it is a full rebuild of every TU on the worker, not the ~10 min incremental case.  The resolution
+check afterwards is `scripts/build-containers.sh --verify-only`, run on the primary box once the worker has
+published (never the image build itself: it pins every core and would contaminate any timing arm).
+
+**What this release does NOT carry.**  `S3`/`S4` (the kernel/launcher TU split) were not taken -- the maintainer's
+`D2` -- so `launch_fattn` keeps upstream's signature and the 171 instance TUs keep instantiating the launcher; a
+kernel-shape edit still costs the set, by design.  `TODO` #473 (the per-TU device codegen cost) is untouched and is
+the next session's own axis.
+
 ## 261213.017 -- the `fa-tu-decoupling` campaign CLOSES at `S2` and moves WHOLE to `archive/work/`: `S3`/`S4` were not taken, so the FA policy split ships as it is and the seam register stays empty
 
 The maintainer's decision: the campaign's own exit criterion (`REBASE.md` §R6 -- a policy edit at <= 8 objects) is
