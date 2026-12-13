@@ -12,13 +12,11 @@ Details never live here: they live in `AGENTS.md`, `patches/README.md`, `MANIFES
 `GREEDY-PURITY.md`, `ENVIRONMENT.md`, `wip/*` and `benchmarks/`.
 
 **How this file is organised.**  The **index table** is the only list: every **OPEN**, **PARKED** or
-**WAITING** handle appears there exactly once, in handle order, and nothing else does.  A row whose finding needs
-more than the table cell carries a `## NNN.` detail section below, in handle order; a row never states a status its
-section disagrees with, and a closed item leaves both (the record is a `WORKLOG.md` entry plus the campaign it
-points at).
-
-**Open Item Details** - In order to reduce clutter in the main table, details for the open items should go into
-this section with one detailed item per table item.
+**WAITING** handle appears there exactly once, in handle order, and nothing else does.  **A row is a pointer**: a
+short subject, its kind and its status, plus `— §NNN` when the item needs more.  The evidence, the numbers, the next
+actions and the re-entry condition live in that row's `### NNN.` section under *Open Item Details*, in the same
+handle order.  A row never states a status its section disagrees with, and a closed item leaves both (the record is
+a `WORKLOG.md` entry plus the campaign it points at).
 
 **Accepted limitations** — deliberately not fixed, do not re-report — come last, as `### #NNN — subject`
 entries, and they are **not** rows: an accepted limitation is not open work, so listing it in the table would
@@ -33,11 +31,15 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
+**Next free handle: `#473`** — take this number for a new row and increment this line.  It is a bookmark, not an
+item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
+
 | # | subject | kind | status |
 |---|---|---|---|
-| **378** | the two-arm server (frozen in `archive/work/prefill-decode-arms/artifact-r382/`, its campaign `wip/prefill-decode-arms-v2/`) **corrupts output under heavy concurrent load**: the maintainer reproduced a corruption on 2026-11-24 by pushing it hard (pair ON, concurrent prefill + decode; the candidate otherwise passes its own crash/state/text/gate ladder).  No reproducer, no captured failing run and no localisation yet -- this is the campaign's last known open defect and it is why the artifact ships as BETA | beta candidate / correctness | **OPEN -- TWO SUSPECTS, one now fixed.**  **SUSPECT 1 (r363): block 14's attendance pool served STALE K/V after any batch that wrote the KV mirror without resolving through it (a prefill chunk, the QSA dense/shortcut arm) — i.e. exactly a slot re-prefilling cells another slot left resident, which is what a pair under concurrent prefill + decode does constantly.  The pool WAS ON in the corruption run: `LLAMA_KV_REGION_POOL=N` (`--kv-region-pool N`) is the same switch as `--kv-attendance-pool on` (the numeric size is IGNORED since r247, the placement is not), and this box's Flash-Next IQ4_NL `runme` sets `LLAMA_KV_REGION_POOL=32768`.  It is FIXED in block 14 (r363, `ggml_kv_pool_drop`, GitHub PR #369) and the pool ALONE is measured to corrupt an answer (225-228 M VERIFY mismatches on the r362 tree, 0 with the fix, gfx1201 and gfx1100) — see §378.**  SUSPECT 2 is the pair itself, still needing a REPRODUCER first (the shape, the request pattern and the symptom are not recorded beyond "pushed hard"); then the usual split: text/KLD oracles on the same shape, the gate that owns the mechanism, and `INVARIANTS.md` for the fact.  **AND AS OF THE r369 PORT (2026-11-27, `WORKLOG.md` 261127.023) THE PAIR NO LONGER SHARES THE STAGED TRANSPORT** -- `llama_context_disable_staged_transport()` puts both arms on the plain whole-table/gather transport because r369's pipeline slots, transport region and Meta ring are backend state booked per scheduler -- so the slot-aliasing and the release race are gone *by construction*, which removes a whole candidate mechanism for a two-arm-only corruption (a re-test should start from the ported artifact; nothing published was ever affected, and the port also measures 33 % faster prefill on the pair's host-expert arm).  Re-entry: any pair run that returns text differing from the single-context server at the same seed, or a `state-split`/`arms` gate failure that is not reproducible on the pair-off arm |
-| **472** | **native FP8 E4M3 for RDNA4** — an FP8 **weight type** (`GGML_TYPE_F8_E4M3`, 43, a self-contained `[f32 scale][128 fp8]` block) with its WMMA GEMM, the activation staging, `GET_ROWS`, direct HF `safetensors` loading and the `convert_hf_to_gguf.py --outtype fp8_e4m3` path.  The campaign is `wip/fp8-support/` (`README.md`, `PLAN.md`, `HANDOVER.md`, `RESULTS-2026-09-26-rebase-gate.md`); the port is rebased onto r9 as 13 commits (`patches-rebased/`) and builds clean and RDNA4-gated, but **gate 2 fails**: the fp8 4B reads 0.69x Q8_0 where `cllm` had 1.16x, because the delivery's MMB/GEMM work made Q8_0 +32 % while the fp8 WMMA path did not follow, and `fp8_repack_weights` costs 7.3 % as if it ran per call instead of once.  **This is a weight type and a model-conversion path, NOT the r503 opt-in FP8 E4M3 dense GEMM** (`GGML_CUDA_MMB_FP8`, default off), which is a compute path for int-quantized weights and does not supersede it | parked project (feature) | **PARKED (2026-09-26; handle re-issued 2026-12-13 because the old `#116` had been deleted from this file with no record) — NOT dead, just low priority at the current time.**  Nothing in `patches/`, nothing applied to any checkout (`wip/` is never a source); resume order is `PLAN.md`'s: interleaved `mul_mat_fp8_wmma` A/B against `~/cllm` at `pp512`, then the repack caching, then the 4B gate (fp8 must beat Q8_0 again), then convert the 27B FP8 checkpoint and measure `pp8192`, then AITER's gfx1201 tiles |
-| **473** | Tracks the next unused number | Counter | When adding a TODO item to the table, use this number for the new item, and increase this item's number by 1 |
+| **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
+| **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
+| **443** | `gate-arch-variants.sh` has not been run since r441 | verification debt / waiting on the checkpoint | **WAITING** — not owed while the variant loader is byte-identical; re-bought at the next major checkpoint — §443 |
+| **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -48,11 +50,19 @@ records** (the commit messages that cite them are immutable).  The r187-r189 ses
 
 ## Open Item Details
 
-In order to keep the table uncluttered, each open item may be described in further detail here
+One `### NNN.` section per row above, in handle order: what the item is, the evidence and numbers behind its
+status, the next action, and its re-entry condition.  A row needing none of that has no section here.
 
 ---
 
 ### 378. The two-arm server's corruption under heavy load — SUSPECT 1 is the attendance pool's stale pages (fixed at r363)
+
+**What the row is.**  The two-arm server is FROZEN and not delivered: `archive/work/prefill-decode-arms/artifact-r382/`
+is its code reproduction and `wip/prefill-decode-arms-v2/` is the campaign that would replace it.  Under heavy
+concurrent load it corrupts its own output, and that is the campaign's last known open defect — which is why the
+artifact ships as a BETA rather than as a block.  **Re-entry:** any pair run whose text differs from the
+single-context server at the same seed, or a `state-split`/`arms` gate failure that is not reproducible on the
+pair-off arm.
 
 **The observation (2026-11-24).**  Pair ON, pushed hard: output corrupted.  No reproducer, no captured failing run,
 no localisation; the same build passes its crash/split-state/text/gate ladders.  It is why the artifact ships BETA.
@@ -70,12 +80,63 @@ mismatching words on the r362 tree with a wrong answer, `bad 0` and the resident
 `ggml_kv_pool_drop`; 217 M on gfx1100 (`fingon`), same fix, same equality (`WORKLOG.md` 261125.011).  So the pool
 alone is SUFFICIENT to corrupt an answer.
 
+**SUSPECT 2 lost a mechanism at the r369 port (2026-11-27, `WORKLOG.md` 261127.023).**  The pair no longer shares the
+staged transport: `llama_context_disable_staged_transport()` puts both arms on the plain whole-table/gather transport,
+because r369's pipeline slots, transport region and Meta ring are backend state booked per scheduler — so the
+slot-aliasing and the release race are gone *by construction*.  That removes a whole candidate mechanism for a
+two-arm-only corruption, and a re-test should start from the ported artifact (nothing published was ever affected,
+and the port also measures 33 % faster prefill on the pair's host-expert arm).
+
 **THE EXPERIMENT that closes or splits this item** (the artifact applies strictly on the r363 tree — applied tree
 `c1d50b664`; `archive/work/prefill-decode-arms/artifact-r382/README.md`): build r362+beta and r363+beta, run the load shape that
 corrupted with `--kv-attendance-pool on LLAMA_KV_POOL_VERIFY=1` on both, and read the teardown `bad` counter plus
 the same-seed text against the pool-off arm.  r362 `bad > 0` and r363 `bad 0` with identical pool-off text means
 the corruption was this defect; what remains is SUSPECT 2 — a pair defect with no reproducer.  **Record the shape
 with the run** (request pattern, `-np`, `-c`, `cache_prompt`): that record is what this item has always lacked.
+
+---
+
+### 441. A `promote-patch.py` tool for folding a contribution into the blocks — the mechanics, not the judgement
+
+**What it is.**  Promotion is the one release step still done by hand: split the contributor's rebased diff into
+hunks, place each hunk in the block that owns the line it edits, `git add -A` + amend with the committer date
+stamped from the author date, and verify the tip tree.  r437, r440 and r441 each re-derived it (~40 min of
+mechanics per promotion, plus one abandoned attempt at r440 and two wasted runs at r441).  `MANIFESTS.md` ->
+*Promotion re-cut* now carries the recipe; a script that executes steps 3-4 (given the placement table) would
+remove the rest.
+
+**Why it is not written yet.**  Two automation attempts on r441 failed on the same thing: "the earliest rung whose
+text the hunk matches" is *not* a safe automatic rule -- the merged `ssm_beta_alpha` fold's hunks match block
+`0010`'s text, but placing them there makes block `0011`'s patch stop applying (it rewrites the same region), so
+the chain has to be rebuilt by hand-verified placement.  A useful tool therefore takes the placement table as
+input (the judgement) and owns only the mechanics: split, order, late-fallback, determinism, tree verification,
+and the `hunk -> rung` table for the block notes.  The failed `--check` runs are in this entry's WORKLOG.
+
+**Acceptance.**  Fed r441's own table it reproduces tree `d16de8fc` byte for byte, and its placement table matches
+the shipped `patches/README.md` notes.
+
+---
+
+### 443. `gate-arch-variants.sh` has not been run since r441, and the 261206 re-base defers it to a major checkpoint
+
+**What it is.**  The gate for the per-arch backend split (`ggml_backend_load_all_variants()`,
+`ggml_cuda_device_served()`, the `ggml_backend_score()` export, `GGML_CUDA_DEVICE_ARCHES`): seven arms over a
+`GGML_BACKEND_DL=ON` build plus a foreign-arch library, proving the arch filter filters, the loader does not
+regress to "best only", the plain-name fallback still works, and the device names stay unique.
+
+**Why it is owed.**  It needs a `build-dl` reconfigure + a foreign `libggml-hip` and is model-free but
+build-heavy, so it is the one AGENTS row that can go stale between releases without any text arm noticing.
+
+**State at the 261206 re-base.**  HOP-1 (2026-12-06) resolved the only `ggml-backend-reg.cpp` conflict as a
+pure **union** (upstream's three HRX additions beside the delivery's untouched variant loader, the file
+differing from r443 by exactly those added lines), so the gate was **judged not owed** for that hop — the
+loader body, the arch filter and `ggml_backend_score()` are byte-identical.  The maintainer's ruling
+(2026-12-06) is that the gate is re-bought at the **next major checkpoint** rather than per hop.
+
+**Acceptance.**  `gate-arch-variants.sh` on the current tip, arms 1-4, 6 and 7 PASS (arm 5 needs a mixed-arch
+box and is never PASSed without one), recorded with `scripts/gate-evidence.sh record --tree <tip tree>`.  Any
+hop that *does* move the variant loader (a hunk inside `ggml_backend_load_all_variants`,
+`ggml_backend_variant_serves`, `ggml_backend_visible_arches` or `ggml_cuda_device_served`) buys it in that hop.
 
 ---
 
@@ -89,16 +150,18 @@ measured **+13-17 % prefill over Q8_0** on a 4B / gfx1201.
 
 **What exists.**  `wip/fp8-support/patches/` = the original 23-commit `cllm` series (provenance, `~/cllm` tip
 `7c17faffc`); `patches-rebased/` = 13 commits / 37 files / +5374-12 on the r9 base, with the 10 superseded commits
-(chunked GDN, ssm-conv, perf docs — block 02 ships a newer GDN) dropped.  The port is `GGML_TYPE_F8_E4M3` (43),
+(chunked GDN, ssm-conv, perf docs — block 02 ships a newer GDN) dropped.  The campaign's own files are
+`README.md`, `PLAN.md`, `HANDOVER.md` and `RESULTS-2026-09-26-rebase-gate.md`.  The port is `GGML_TYPE_F8_E4M3` (43),
 `ggml-cuda/fp8.cu` (`mul_mat_fp8_wmma`: CTA 128x64, 8 warps, `GROUP_M=4` pid swizzle, 16x16x128 tiles,
 register-staged, repacked weights; `quantize_fp8` staging and a `dot4` GEMV for decode), HF `safetensors` loading,
 the `--outtype fp8_e4m3` converter, a CPU quant + `GET_ROWS` (bit-exact vs CPU) and RDNA4 gating (compile-time
 `RDNA4` + runtime `CC_IS_RDNA4`, scalar fallback otherwise).
 
 **Where it stopped (gate 2 fails).**  4B, `pp512`, gfx1201, same box: Q8_0 **8146 ± 221** against `F8_E4M3`
-**5607 ± 15** — 0.69x where `cllm` had 1.16x.  The fp8 path runs ~65 TFLOP/s against the ~77 the old notes recorded
-on the same source, and `fp8_repack_weights` takes 7.3 % as if it ran per call (it is meant to be a lazy one-time
-layout change cached on the context).
+**5607 ± 15** — 0.69x where `cllm` had 1.16x.  The delivery's MMB/GEMM work had meanwhile taken Q8_0 up 32 %
+while the fp8 WMMA path did not follow it, so what inverted is the ratio, not the fp8 kernel.  The fp8 path runs
+~65 TFLOP/s against the ~77 the old notes recorded on the same source, and `fp8_repack_weights` takes 7.3 % as if
+it ran per call (it is meant to be a lazy one-time layout change cached on the context).
 
 **Next actions** (`wip/fp8-support/PLAN.md`, in order).  (1) Interleaved A/B of `mul_mat_fp8_wmma` on the re-based
 tree against `~/cllm` at the same `pp512`, to isolate codegen from launch configuration; (2) fix/confirm the repack
@@ -111,6 +174,10 @@ our 77-98).
 **Risk / the correctness cliff.**  HF fp8 (per-tensor/per-channel weight scales, dynamic per-token activations) ->
 the 128-block `block_f8_e4m3` grid, where a wrong scale mapping produces plausible-but-wrong text.  The oracle is
 PPL against the vLLM fp8 record (fp8 6.2250 vs Q8_0 6.2464) plus the prefill-logit KLD, never a text hash alone.
+
+**Not the same thing as r503's FP8 GEMM.**  This row is a weight type and a model-conversion path.  The r503
+opt-in `GGML_CUDA_MMB_FP8` E4M3 dense GEMM (default off) is a compute path for int-quantized weights and does not
+supersede it.
 
 **Record.**  This section replaces the deleted `#116` body (2026-12-11, no `WORKLOG` entry); re-issued as **`#472`**
 at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the subject is parked, not dead.  The
@@ -262,6 +329,19 @@ Three limits of the same tier, recorded together because they are one hardware s
 
 ### #343 — Q5_K / Q6_K / IQ4_XS `ssm_alpha` projections are on the r304 path with no local GGUF to test it
 
+**Accepted limitation** (r304).  Block 10's GDN gate/beta epilogue takes `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and
+`MXFP4` (`mmvq_gdn_epi_type`), but neither this box nor the contributor's has a GDN GGUF whose
+`ssm_alpha`/`ssm_beta` are `Q5_K`, `Q6_K` or `IQ4_XS`, so those three quant types run the same code path
+*untested* by anything: the class survey in `DIAGNOSTIC.md` §7.1 covers Q8_0 (most files), F32 (the UD and
+`Q6_K` files), `Q4_K` (lmstudio-community's 35B-A3B Q4_K_M) and `IQ4_NL` (which the epilogue declines by type,
+so it is the reorder-only control).  What would close it: any GDN-architecture GGUF quantized by llama.cpp's own
+`llama-quantize` from a UD-Q4_K_* source with `--token-embedding-type`/default rules (a `Q6_K` requant is the
+cheapest), then `scripts/gate-gdn-epi.sh MODEL_Q=<that file>` — the gate's mechanism check is what would catch a
+wrong `qk`/`vdr` in the ksplit body for that type (the arithmetic is the body's, shared with `Q4_K`, and the
+per-row dot product is unchanged by construction).  Do not add a KLD arm for it before the mechanism line is
+observed: an arm that never fires passes vacuously.  The same gap is recorded in the r304 release entry and in
+the PR #322 reply, so it is a stated limitation, not a claim.
+
 ### No handle — a merged-layout (`hc_*_down_inject`) qwen4exp GGUF with Q8_0 hc weights is untested (r313)
 
 **Accepted limitation** (r313, contributor PR #326).  Block 11's Q8_0 hyper-connection mixer covers the
@@ -278,19 +358,6 @@ reaches the fused op at all.  What would close it: any merged-layout UD flash-ne
 (`hc == 4`, `hc_lr == 320`).  `LLAMA_FUSED_HC_MIX=0` is the reference for anyone holding such a file; the same
 gap is recorded in `archive/work/hc-mix-q8/README.md` and in the PR #326 reply, so it is a stated limitation, not
 a claim.
-
-**Accepted limitation** (r304).  Block 10's GDN gate/beta epilogue takes `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and
-`MXFP4` (`mmvq_gdn_epi_type`), but neither this box nor the contributor's has a GDN GGUF whose
-`ssm_alpha`/`ssm_beta` are `Q5_K`, `Q6_K` or `IQ4_XS`, so those three quant types run the same code path
-*untested* by anything: the class survey in `DIAGNOSTIC.md` §7.1 covers Q8_0 (most files), F32 (the UD and
-`Q6_K` files), `Q4_K` (lmstudio-community's 35B-A3B Q4_K_M) and `IQ4_NL` (which the epilogue declines by type,
-so it is the reorder-only control).  What would close it: any GDN-architecture GGUF quantized by llama.cpp's own
-`llama-quantize` from a UD-Q4_K_* source with `--token-embedding-type`/default rules (a `Q6_K` requant is the
-cheapest), then `scripts/gate-gdn-epi.sh MODEL_Q=<that file>` — the gate's mechanism check is what would catch a
-wrong `qk`/`vdr` in the ksplit body for that type (the arithmetic is the body's, shared with `Q4_K`, and the
-per-row dot product is unchanged by construction).  Do not add a KLD arm for it before the mechanism line is
-observed: an arm that never fires passes vacuously.  The same gap is recorded in the r304 release entry and in
-the PR #322 reply, so it is a stated limitation, not a claim.
 
 ### #404 — a biased FA op stages F16 by design (the native tile read is not exercised with the bias)
 
@@ -350,174 +417,3 @@ escape on a media request, or mtmd taking a per-part tokenization.
 
 Record: `patches/README.md` block `0016`, `MANIFESTS.md` gate 43, `DIAGNOSTIC.md` §26, `INVARIANTS.md` r499,
 `archive/work/tool-text/`.
-
-
-### #413 — `gate-spec-purity.sh`'s negative control has no decisive shape at the r400 base (FOUND at r400, RETIRED r400)
-
-**What.** The gate's control is `GGML_CUDA_FA_SPLIT_CONST=0` (the pre-fix FA KV-split search) on manifest A
-(q8_0 + prose): it must make plain and draft diverge, proving the gate can see the decode/verify split class.  At
-r400 it does not: the two arms agree, and with the spread-aware basin-set form (r400) the pre-fix plain arm reads a
-**single basin** on prose — i.e. the control is **inert**, not spread-limited.  On the reasoning axis the same arm
-is multi-basin, so a text comparison cannot decide the class there either.
-
-So the r400 record carries `PASS (with an INCONCLUSIVE control)`: the equality arms, the four axes and the width
-probe are green and spread-checked, but the control that proves the gate is non-vacuous has no shape on this base.
-
-**Retired at r400, the same day it was found.**  The control is now an **op-level assertion**:
-`GGML_CUDA_FA_SPLIT_CONST=0` must make `test-logits-width-probe`'s `boundary` arm diverge, and it reads **worst
-maxdiff 0.18154** (W=1..4 against W=8) where the default reads **0** — deterministic and immune to #412's spread.
-A text-based control (basin sets) was the first attempt and is not enough: it reads inert unless a greedy near-tie
-happens to fall at the boundary step.  The gate's header carries the numbers; the fix is `WORKLOG.md` 261201.006.
-
-
-### #386 — `gate-moe-promise.sh` deleted the only log of a one-off abort (the log-retention half; closed 2026-12-01, after r400)
-
-**What the row asked for.** The `MOE_EXPERT_TAKEOVER_FAULT=1` arm aborted **once** (exit 134) during the r369
-ladder and did not reproduce in three re-runs with the text identical every time; the log was lost because the gate
-defaulted its per-arm directory to `mktemp -d` and removed it on exit.  The row recorded the abort as an
-accepted unknown and named its re-entry as *any repeat, or a fix to the gate's log retention*.
-
-**Closed by the retention fix (2026-12-01, after r400).** `scripts/gate-moe-promise.sh` now keeps `$KEEPOUT` on **any** non-zero
-exit or any failed check (and prints the path in the summary), so `--keep` is only needed to keep the logs of a
-PASS.  A usage/startup error keeps them too.  Exit-code semantics are unchanged (0 pass, 1 fail, 2 usage).  Proof:
-the forced-failure arm (`MODEL=/nonexistent.gguf --fault-only`) exits 1 and leaves `ref/log.txt` plus the printed
-path behind.
-
-**What is still unknown, and where it now lives.** The abort itself — the recorded unknown, in the fault-injection
-path — is unchanged: it never reproduced, and a log-retention fix cannot explain it.  Any repeat now arrives with
-its `log.txt` intact; a repeat is the re-entry, not this section.
-
-### #377 — `gate-seqpar.sh`'s "no base" failure read as a red gate (closed 2026-12-01, after r400; the base was also four releases stale)
-
-**What the row said.** Arm 2 (the `LLAMA_SEQPAR=0` identity against the recorded base) "could not pass on any build"
-because this box had no Flash-Next prefill-logit base, and a *fresh* box would hit the same red gate with no hint
-that the fix is to record one.
-
-**What was actually true on 2026-12-01.** The base **existed** -- it had been recorded 2026-11-24 (build
-`67946d6f0`, the r369-era tree) and the row was written before that.  What made arm 2 red was **staleness**: measured
-on the r400 build, the off arm read **mean KLD 0.011671 / same-top-p 96.529 %** against that base (limits
-0.005 / 98 %), because the r400 re-base plus the typed-instance FA port are a genuine prefill-numerics change (base
-PPL 2.8548 -> 2.8484).  So the "missing base" and the "stale base" are one subject: the base is **per release**,
-and the message must say which tree to record it from.
-
-**Fixed.** (1) A missing base is detected and reported as a SETUP state, not a verdict: the arm names the expected
-path, says the base is machine-local and must be recorded **from a pre-change tree, never the build under test**,
-and gives the exact command (`./scripts/gate-seqpar.sh --record`) -- still a non-zero exit, because an arm that
-measured nothing must not pass.  Arms 2, 3a and 3b all use it (3b compares against the base 3a records).  (2) The
-gate keeps its log dir on any failure and prints the path, so the sub-gate's own message is readable after the fact
-(the `TODO` #386 rule, and the reason arm 2's diagnosis was previously invisible).  (3) The base and the
-family-switch control were **re-recorded on this box from the r400 tree** (`--record`, PPL 2.8484) and the gate now
-reads **PASS** end to end: arm 2 `0.000000 / 100.000 %`, arm 3a within the same-kernel control (0.010522 vs
-0.014385), 3b's bf16 wire identical to its round-only control (0.014042 / 96.265 %), arms 4-6 green, GPU journal
-clean.
-
-**Re-entry:** a release that moves prefill numerics makes arm 2 red by construction -- that is the gate asking to
-be re-recorded, not a defect, and the record must be made on the tree the *next* change is measured against.
-
-### #385 — `gate-fused-probe-splits.sh`'s split bound did not model a host-expert graph (closed 2026-12-01, after r400)
-
-**What the row said.** The default `SPLITS_MAX` of 1 (single device / tensor split) cannot pass on a `-ncmoe` arm,
-where the same graph legitimately reads 144; the fix must teach the bound about the host-expert split count (or
-derive it from the shape) rather than raise the number.
-
-**Derived, from the layout (not raised).** `ggml_backend_sched_get_n_splits()` counts maximal same-backend node runs,
-so the count is a property of the layout.  Measured on the r400 tree (this gate's own Flash-Next IQ4_NL default
-model, 2026-12-01):
-
-| layout | worst `splits` | derivation |
-|---|---|---|
-| 1 device, dense | 1 | unchanged r307 rule |
-| 3 devices `-sm layer`, dense | 4 | unchanged r307 rule (`NGPU+1`) |
-| 1 device, `-ncmoe 48` | 144 | `3 x 48` |
-| 1 device, `-ncmoe 56` | 144 | `3 x 48` -- the model has 48 expert layers, so `-ncmoe` CLAMPS |
-| 3 devices `-sm layer`, `-ncmoe 24` | 74 | `2 + 3 x 24` |
-| 3 devices `-sm layer`, `-ncmoe 48` | 146 | `2 + 3 x 48` |
-| 1 device, `-ncmoe 48` + MTP drafter | 147 | `3 x 48 + 3` (the draft head's own offloaded layer) |
-
-So: `device_segments` (0 on one device or a tensor split -- the Meta backend is one -- and `NGPU-1` on a layer
-split) `+ 3 x (offloaded MoE layers + SPLITS_DRAFT_LAYERS when the arm runs a drafter) + SPLITS_SLACK` (1), with the
-offloaded count read from `-ncmoe`/`--n-cpu-moe` and clamped by the model's layer count.  The dense rule is
-unchanged, so the r307 negative test (a dense log at 25 splits) still fails at a bound of 1, and a synthetic
-host-expert log one segment over the bound still fails (`splits = 76` against `-ncmoe 24`'s 75; `149` against the
-drafter arm's 148).  `SPLITS_MAX`, `SPLITS_CPU_LAYERS` and `SPLITS_SLACK` override.
-
-**Run.** `-ncmoe 48 -lme mirror -ot per_layer_token_embd.*=CPU`, all seven arms: **PASS** (bound 145/148, worst
-144/147; the two MTP arms are what needed the drafter term).  Dense arm, 3 devices `-sm layer`, all seven arms:
-**PASS** (bound 4, worst 4).  One transient `fixture/deepseek4` failure in the first `-ncmoe` run did not reproduce
-(the arch reads `Summary: all 4 test(s) passed` standalone, and the repeat run is clean).
-
-**Re-entry:** a layout whose per-layer segment count is not 3 (a different arch's offloaded block, a new CPU-placed
-op class in the graph) -- re-derive it with a two-point measurement like the table above, never by raising the number.
-
-### #369 — three gate defaults named the RETIRED Flash-Next IQ3_XXS tree (closed 2026-12-01, after r400)
-
-**What the row said.** `gate-hc-base-copy.sh`, `gate-hc-fusions.sh` and `gate-host-expert-text.sh` still defaulted
-to `Qwen3.8-Flash-Next/GSQ-IQ3_XXS/...` and were deliberately not repointed at r346 because each carries recorded
-text anchors for the BF16-hc / all-VRAM class: a path edit alone would leave a gate that passes nothing.
-
-**Done, all three, with the anchors re-recorded on the new class in the same change.**  The target is the
-maintainer's quality-first `STEW675-IQ4_NL` tree (`.../STEW675-IQ4_NL/Qwen3.8-Flash-Next-MTP4-IQ4_NL-00001-of-00002.gguf`,
-94 GB), which is what gates 15/16 (`gate-moe-promise`, `gate-host-pool`) already use.  Note that its
-`hc_attn_down` is **Q8_0**, so `gate-hc-fusions` runs the *fused-mixer* class on it, not the `iq4nl` (chain-mixer)
-class the older `IQ4_NL-PROJFIX` file produced.
-
-| gate | re-recorded | proven by |
-|---|---|---|
-| `gate-hc-fusions.sh` | `fusedmixer/meta` and `fusedmixer/local` re-derived together on the new file (two full `SOFT_EXPECT=""` runs, one table per state) | a PASS run in **both** splits (`-sm tensor` and `-sm layer`, 3 devices): every hard arm byte-identical to its chain, the numeric arms on their anchors, GPU journal clean |
-| `gate-hc-base-copy.sh` | `ANCHOR` `e52f27fb3492` (172 chars), and `TS` `60,20,20` -> `33,34,33` because the 94 GB file cannot load at 60 % on a 34 GB card (measured: a 40.8 GB `cudaMalloc` on device 0) | full PASS: both text arms, both census arms, `hc=0` on every device, `made` 13/17/18, `mmb=4`, `bf16=1`, GPU journal clean |
-| `gate-host-expert-text.sh` | informational `KNOW_GOOD` `319/a455bfe7267a` -> `332/063c3fbaa0ed`, and the header's size/RSS line | PASS: 3/3 runs byte-identical at `063c3fbaa0ed`, the `ROCBLAS_USE_HIPBLASLT=1` flip reading its documented different text, GPU journal clean |
-
-**One criterion change came with it, and it is the reason `gate-hc-base-copy` could not be repointed alone.**  At a
-near-equal three-card split every device carries layers *and* its own legitimate per-graph caches, so the retained
-bytes are ~844 MiB summed (286/310/248 per device) against a devices-SUMMED 512 MiB ceiling.  The same build reads
-exactly the recorded 292 MiB on the GSQ file at its own `-ts 60,20,20`, so nothing regressed in the machinery -- the
-summed ceiling only modelled a split where one card carries (nearly) all the layers, and the legitimate floor is
-per device (`mmb 4 x block + one bf16 block`).  `MAX_RETAINED_MIB` is therefore **per device**, which the
-maintainer approved on 2026-12-01 rather than raising the sum: the recorded pre-fix signature is 620 MiB on **one**
-device, so a summed ceiling big enough for the new split would pass the defect the arm exists to catch.
-
-**Not re-derived, deliberately:** `gate-hc-fusions`' `iq4nl/{meta,local}` rows (the older `IQ4_NL-PROJFIX` file,
-r308-era) and the GSQ file's `fusedmixer` values (kept in the gate's history block).  Each belongs to a file the
-gate no longer defaults to and needs `SOFT_EXPECT` to run; re-deriving them would be a re-anchor of a shape nothing
-runs, so they are recorded as owed for the day one is pointed at.
-
-### #441 — a `promote-patch.py` tool for folding a contribution into the blocks (the mechanics, not the judgement)
-
-**What it is.**  Promotion is the one release step still done by hand: split the contributor's rebased diff into
-hunks, place each hunk in the block that owns the line it edits, `git add -A` + amend with the committer date
-stamped from the author date, and verify the tip tree.  r437, r440 and r441 each re-derived it (~40 min of
-mechanics per promotion, plus one abandoned attempt at r440 and two wasted runs at r441).  `MANIFESTS.md` ->
-*Promotion re-cut* now carries the recipe; a script that executes steps 3-4 (given the placement table) would
-remove the rest.
-
-**Why it is not written yet.**  Two automation attempts on r441 failed on the same thing: "the earliest rung whose
-text the hunk matches" is *not* a safe automatic rule -- the merged `ssm_beta_alpha` fold's hunks match block
-`0010`'s text, but placing them there makes block `0011`'s patch stop applying (it rewrites the same region), so
-the chain has to be rebuilt by hand-verified placement.  A useful tool therefore takes the placement table as
-input (the judgement) and owns only the mechanics: split, order, late-fallback, determinism, tree verification,
-and the `hunk -> rung` table for the block notes.  The failed `--check` runs are in this entry's WORKLOG.
-
-**Acceptance.**  Fed r441's own table it reproduces tree `d16de8fc` byte for byte, and its placement table matches
-the shipped `patches/README.md` notes.
-
-### #443 — `gate-arch-variants.sh` has not been run since r441, and the 261206 re-base defers it to a major checkpoint
-
-**What it is.**  The gate for the per-arch backend split (`ggml_backend_load_all_variants()`,
-`ggml_cuda_device_served()`, the `ggml_backend_score()` export, `GGML_CUDA_DEVICE_ARCHES`): seven arms over a
-`GGML_BACKEND_DL=ON` build plus a foreign-arch library, proving the arch filter filters, the loader does not
-regress to "best only", the plain-name fallback still works, and the device names stay unique.
-
-**Why it is owed.**  It needs a `build-dl` reconfigure + a foreign `libggml-hip` and is model-free but
-build-heavy, so it is the one AGENTS row that can go stale between releases without any text arm noticing.
-
-**State at the 261206 re-base.**  HOP-1 (2026-12-06) resolved the only `ggml-backend-reg.cpp` conflict as a
-pure **union** (upstream's three HRX additions beside the delivery's untouched variant loader, the file
-differing from r443 by exactly those added lines), so the gate was **judged not owed** for that hop — the
-loader body, the arch filter and `ggml_backend_score()` are byte-identical.  The maintainer's ruling
-(2026-12-06) is that the gate is re-bought at the **next major checkpoint** rather than per hop.
-
-**Acceptance.**  `gate-arch-variants.sh` on the current tip, arms 1-4, 6 and 7 PASS (arm 5 needs a mixed-arch
-box and is never PASSed without one), recorded with `scripts/gate-evidence.sh record --tree <tip tree>`.  Any
-hop that *does* move the variant loader (a hunk inside `ggml_backend_load_all_variants`,
-`ggml_backend_variant_serves`, `ggml_backend_visible_arches` or `ggml_cuda_device_served`) buys it in that hop.
-
