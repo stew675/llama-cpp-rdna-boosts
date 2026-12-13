@@ -1,0 +1,197 @@
+From f34bfb0136eb809966adc1d83bdf00c0ff783977 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 05:08:25 +0800
+Subject: [PATCH] cuda: check both endpoints and physical peer mask in
+ ggml_cuda_slab_peer_copy_ok
+
+Follow-up to PR #496 (r506) fixing asymmetric multi-GPU slab peer-copy crashes
+(`0xC0000005` inside `amdhip64_7.dll!hipMemcpyPeerAsync() + 0x5A`) when one GPU
+holds an owner-only slab (e.g. Windows WDDM) and a peer GPU falls back to plain
+`cudaMalloc`:
+
+1. Check both `src` and `dst` ranges against live slabs (not `dst` alone), so
+   `slab -> plain cudaMalloc` copies do not slip past `!in_slab`.
+2. Index `pending` by `ggml_cuda_get_physical_device(d)` (matching `s.peer_mask`,
+   which is populated with physical ordinals) and OR both physical copy endpoints
+   `(src_physical, dst_physical)` into `need`, so a single live slab (`n_live == 1`)
+   cannot falsely approve an ungranted peer while preserving the existing
+   process-wide 3-slab intersection invariant.
+3. Update all 4 peer-copy call sites in `ggml-cuda.cu`:
+   - `ggml_backend_cuda_cpy_tensor_async_impl` (check both endpoints)
+   - `ggml_backend_cuda_buffer_cpy_tensor` same-library path (check both endpoints,
+     and select `dst_ctx->device` before `cudaStreamSynchronize` after staged H2D)
+   - `ggml_backend_cuda_buffer_cpy_tensor` foreign-library path (decline via
+     `return false` to ggml-base host bounce instead of calling
+     `ggml_cuda_peer_copy_staged` with swapped/foreign device ordinals)
+   - `ggml_backend_cuda_buffer_cpy_tensor_n` (add previously missing
+     `ggml_cuda_slab_peer_copy_ok` guard + host-staged fallback)
+---
+ ggml/src/ggml-cuda/ggml-cuda-slab.cu | 44 ++++++++++++++++++----------
+ ggml/src/ggml-cuda/ggml-cuda-vmm.h   | 15 ++++++----
+ ggml/src/ggml-cuda/ggml-cuda.cu      | 24 ++++++++++-----
+ 3 files changed, 54 insertions(+), 29 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+index a9dcd51e8..7077425e9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+@@ -907,41 +907,55 @@ bool ggml_cuda_slab_active(int device) {
+ // a copy fails while ANY live slab's grants are incomplete -- even between two fully granted devices.  A
+ // destination outside every slab is always fine (plain memory peer copies stage inside the driver).
+ // false => stage the copy through pinned host memory.
+-bool ggml_cuda_slab_peer_copy_ok(const void * dst, size_t nbytes) {
+-    if (dst == nullptr || nbytes == 0) {
++bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes) {
++    if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
+         return true;
+     }
+     std::lock_guard<std::mutex> lock(g_slab_mutex);
+     int      n_live  = 0;
+-    uint32_t pending = 0;                         // device ids that have a live slab
++    uint32_t pending = 0;                         // physical ordinals that have a live slab (matches s.peer_mask)
+     uint32_t common  = ~0u;                       // INTERSECT of every live slab's grant mask
+     bool     in_slab = false;
+-    const uintptr_t lo = (uintptr_t) dst;
+-    const uintptr_t hi = lo + nbytes - 1;
++    const uintptr_t d_lo = (uintptr_t) dst;
++    const uintptr_t d_hi = d_lo + nbytes - 1;
++    const uintptr_t src_lo = (uintptr_t) src;
++    const uintptr_t src_hi = src_lo + nbytes - 1;
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+         const ggml_cuda_slab & s = g_slabs[d];
+         if (!s.inited || s.base == 0 || s.mapped == 0) {
+             continue;
+         }
+         n_live++;
+-        pending |= 1u << (uint32_t) d;
+-        common  &= s.peer_mask;
++        const int phys = ggml_cuda_get_physical_device(d);
++        if (phys >= 0 && phys < 32) {
++            pending |= 1u << (uint32_t) phys;
++        }
++        common &= s.peer_mask;
+         const uintptr_t s_lo = (uintptr_t) s.base;
+         const uintptr_t s_hi = s_lo + s.mapped - 1;
+-        if (hi >= s_lo && lo <= s_hi) {
++        if ((dst != nullptr && d_hi >= s_lo && d_lo <= s_hi) ||
++            (src != nullptr && src_hi >= s_lo && src_lo <= s_hi)) {
+             in_slab = true;
+         }
+     }
+     if (n_live == 0 || !in_slab) {
+-        // Plain `cudaMalloc` memory: a peer copy there stages inside the driver and always works.
++        // Neither endpoint sits inside a live slab: plain `cudaMalloc` peer copies stage inside the driver.
+         return true;
+     }
+-    // The destination IS in a slab, so its peer-access grants decide it -- and the check is PROCESS-WIDE,
+-    // not per-pair: measured on three ~28 GiB slabs (masks {0,1,2} / {0,1} / {0}), a peer copy between the
+-    // TWO FULLY MUTUALLY GRANTED devices (0 -> 1) still fails `invalid argument` while a third slab's grants
+-    // are incomplete, and succeeds once all grants complete (three 20 GiB slabs).  A wrong "yes" faults the
+-    // GPU (uncatchable, process-killing), so the query is pessimistic on purpose.
+-    return (common & pending) == pending;
++    // An endpoint IS in a slab, so its peer-access grants decide it -- both PROCESS-WIDE (measured on three
++    // ~28 GiB slabs with masks {0,1,2} / {0,1} / {0}, a peer copy between 0 -> 1 still fails `invalid argument`
++    // while a third slab's grants are incomplete) AND for BOTH physical endpoints of this copy: when only one
++    // GPU has an owner-only slab and its peer fell back to plain `cudaMalloc` (e.g. Windows WDDM commit cap),
++    // `pending` alone holds only the slabbed device's bit and would falsely approve the ungranted peer.
++    // A wrong "yes" faults the GPU or access-violates in HIP (uncatchable, process-killing).
++    uint32_t need = pending;
++    if (src_physical >= 0 && src_physical < 32) {
++        need |= 1u << (uint32_t) src_physical;
++    }
++    if (dst_physical >= 0 && dst_physical < 32) {
++        need |= 1u << (uint32_t) dst_physical;
++    }
++    return (common & need) == need;
+ }
+ 
+ // The slab declined because `work estimate + cache floor` does not fit on this device (see
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm.h b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
+index 697cb99ca..c9b4291f1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm.h
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
+@@ -26,13 +26,16 @@ bool   ggml_cuda_slab_configured();
+ // Is the slab live on THIS device?  (The gate can be on while a device failed to create one.)  Used to
+ // keep the generic OOM path from churning the arena, which cannot help under the slab.
+ bool   ggml_cuda_slab_active    (int device);
+-// May `[dst, dst+nbytes)` be the destination of a raw cross-device peer copy?  A peer copy into a slab range
+-// the driver's grants do not cover FAULTS the GPU instead of returning an error (the grant is best effort:
+-// three ~29 GiB slabs leave the peers no free VRAM to build it), and the slab check is process-wide because
+-// a copy fails while ANY live slab's grants are incomplete -- even between two fully granted devices.  A
+-// destination outside every slab is always fine (plain memory peer copies stage inside the driver).
++// May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
++// A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU or access-violates
++// inside HIP (Windows WDDM grants OWNER access only; Linux best-effort peer grants can be refused under
++// tight VRAM).  Both `src` and `dst` are checked against every live slab, and when either endpoint lies in a
++// slab the query requires BOTH the process-wide slab grant intersection (existing 3-slab invariant) AND both
++// physical copy endpoints (`src_physical`, `dst_physical`) -- catching asymmetric configs where one GPU has
++// an owner-only slab and the peer fell back to plain `cudaMalloc`.  When neither endpoint lies in a slab,
++// plain memory peer copies stage inside the driver and return true.
+ // false => stage the copy through pinned host memory.
+-bool   ggml_cuda_slab_peer_copy_ok(const void * dst, size_t nbytes);
++bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
+ // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
+ // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.
+ bool   ggml_cuda_slab_cache_unusable(int device);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index be6da4122..bf8e19a19 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3118,10 +3118,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;
+ #else
+-            if (!ggml_cuda_slab_peer_copy_ok(dst->data, ggml_nbytes(src))) {
+-                ggml_cuda_peer_copy_staged(dst_ctx->device, cudaStreamPerThread,
+-                                           src_physical, cudaStreamPerThread,
+-                                           dst->data, src->data, ggml_nbytes(src));
++            if (!ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
++                // `src` belongs to a foreign per-arch library whose ordinal is not a logical device index in this
++                // library's table; decline so ggml-base runs its synchronous host-bounce copy (same as NO_PEER_COPY).
++                return false;
+             } else {
+                 CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
+             }
+@@ -3145,10 +3145,11 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;
+ #else
+-            if (!ggml_cuda_slab_peer_copy_ok(dst->data, ggml_nbytes(src))) {
++            if (!ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
+                 ggml_cuda_peer_copy_staged(src_ctx->device, cudaStreamPerThread,
+                                            dst_ctx->device, cudaStreamPerThread,
+                                            dst->data, src->data, ggml_nbytes(src));
++                ggml_cuda_set_device(dst_ctx->device);
+             } else {
+                 CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
+             }
+@@ -3201,7 +3202,14 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             GGML_ABORT("peer copy not supported");
+ #else
+-            CUDA_CHECK(cudaMemcpyPeerAsync(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]), cudaStreamPerThread));
++            if (!ggml_cuda_slab_peer_copy_ok(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]))) {
++                ggml_cuda_peer_copy_staged(src_ctx->device, cudaStreamPerThread,
++                                           dst_ctx_i->device, cudaStreamPerThread,
++                                           dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]));
++                ggml_cuda_set_device(dst_ctx->device);
++            } else {
++                CUDA_CHECK(cudaMemcpyPeerAsync(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]), cudaStreamPerThread));
++            }
+ #endif
+         }
+     }
+@@ -12765,8 +12773,8 @@ static bool ggml_backend_cuda_cpy_tensor_async_impl(ggml_backend_t backend_src,
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;
+ #else
+-            // a peer copy the driver's grants do not cover faults the GPU, so ask first
+-            if (!ggml_cuda_slab_peer_copy_ok(dst->data, ggml_nbytes(dst))) {
++            // a peer copy the driver's grants do not cover faults the GPU or access-violates in HIP, so ask first
++            if (!ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst))) {
+                 ggml_cuda_peer_copy_staged(cuda_ctx_src->device, cuda_ctx_src->stream(),
+                                            cuda_ctx_dst->device, cuda_ctx_dst->stream(),
+                                            dst->data, src->data, ggml_nbytes(dst));
+-- 
+2.55.0.windows.5
+
