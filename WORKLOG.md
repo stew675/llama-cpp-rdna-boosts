@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.024 (r504) -- the release actions: tag, delivery push, CI green, fork re-cut (tip `07497e8ba`, tree `087e6633`), PR #493 closed
+
+**Tagged and pushed** `v19-8e821c729-r504` (annotated, on `c9730f95`), `main` fast-forwarded to the same commit
+(`f80188c6..c9730f95`).  CI green on both: `Release patch set` 17 s and `Validate delivery set` success on the tag,
+`Validate delivery set` success on `main`; the GitHub Release carries `patches.tar.gz`, `rdna-boosts-all.patch`,
+`release.json` and `SHA256SUMS`.
+
+**Fork re-cut and published.**  `scripts/fork-refresh.sh` re-cut `rdna-boosts` from `patches/` at `8e821c729`, asserted
+the applied tree `087e6633` against `release.json`, the 20-block count and the reproducible tip `07497e8ba`, then the
+branch was force-pushed to the **personal fork only**.  `gh api repos/stew675/llama.cpp/branches/rdna-boosts` now reads
+`07497e8ba` = `.tip`.  It ran **without** `--build --gates`: this tree was already built and gated here (the four gate
+rows are in `scripts/gate-evidence.sh` for it), and `--build --gates` is only for a refresh that is the *first* build
+of a tree.
+
+**Transport note (environmental, same as r503).**  This session again had no usable SSH path to GitHub (no agent
+socket, and the key was refused), so both pushes went over HTTPS with the `gh` credential helper supplied as a one-shot
+`-c credential.helper='!gh auth git-credential'` on the command itself.  That is deliberately different from r503's
+temporary `origin` rewrite: no remote is modified this time.  The fork's force-push pinned the expected pre-state
+explicitly (`--force-with-lease=rdna-boosts:cff255d21`) rather than relying on a tracking ref that an explicit URL does
+not have.
+
+**PR #493 closed** with a reply (no em dashes) recording: the fold at block `0016` and why not `0002`; the measured
+table with the platform note (accuracy direction reproduces, magnitudes are WDDM-local, their 99th-percentile and
+median figures recorded as theirs); that the wire stays below the 98.0 % same-top-p floor here in both forms so it
+remains opt-in; the new `scripts/gate-q8ce-single.sh` and what it grades; the `CONTRIBUTORS.md` row and the archived
+campaign; and that it is **closed rather than merged** because the mechanism already ships as a block amendment, so
+merging would add a `wip/` copy of an applied patch (`wip/` is not a delivery source).  Their multi-arch compile check
+is recorded as theirs, and the doubled `wip/wip/` path is noted as a nit.
+
+**Container images are the radiance worker's.**  Its watcher picked the new tag up at 23:30 local (`new release
+v19-8e821c729-r504 ...; building (attempt 1/3)`) after finishing the r503 build at 23:22.  `scripts/build-containers.sh
+--verify-only` is owed once it reports the tag pushed (the GitHub issue #364 lesson: a push's exit status is not proof,
+and a moving tag can still carry the previous release).  Nothing was built on the primary box.
+
 ## 261212.023 (r504) -- PR #493 folded in: the `q8ce` wire takes the 2-rank single exchange, with the instrument the wire never had
 
 **Delivery change on top of r503 (new revision `r504`, not tagged).**  Contributor PR
