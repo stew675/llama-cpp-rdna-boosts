@@ -1,0 +1,231 @@
+# Plan: steps, oracles and the cut
+
+Companion to [`README.md`](README.md).  Read [`DIAGNOSIS.md`](DIAGNOSIS.md) (why it aborts, and what is not yet
+named) and [`OPTION-MAP.md`](OPTION-MAP.md) (what each option means) first: this file assumes them.
+
+Nothing here starts before **P0** is answered.  The answer changes which blocks move, so a session that starts at
+P2 without P0 is the one way to waste the ladder.
+
+---
+
+## P0: the decisions (the maintainer's, not a gate outcome)
+
+Five questions, in the order they unblock each other:
+
+1. **The surface shape.**  Translate `--moe-cache-mib` to the delivery's arena (A), refuse the upstream cache
+   options (B), warn and document only (C), or keep both surfaces and only fix the crash (D)?  The campaign's
+   recommendation is **D first, then A for `--moe-cache-mib` and B for `--moe-cache-cpu-share`, with C's WARN kept
+   for "both engines requested".**  Rationale: `--moe-cache-mib` has a true equivalent and an unambiguous intent;
+   `--moe-cache-cpu-share` has none, so any mapping would be fiction.
+2. **Does upstream's engine stay CLI-reachable** after a translation?  Today `--moe-cache-mib` is the only CLI path
+   to it; the C API and `tests/test-llama-archs.cpp` reach it directly.  If it must stay reachable, a translation
+   needs an explicit escape option (`--moe-cache-engine upstream`), which is a new option and therefore a decision
+   in itself (`OPTION-MAP.md` §5 lists the three answers).
+3. **One block or two for the crash fix.**  A readback-only fix is `0000`.  A semantic fix ("never offload an op
+   whose routing is a host map's lookup") is `0000` + `0007` and a re-cut.  The second is the honest shape; the
+   first is cheaper and makes the semantic half disappear.
+4. **A `TODO.md` handle**, if the campaign is to be tracked there.  None has been filed: `AGENTS.md` makes that the
+   maintainer's call, and an agent filing one instead of asking is how findings become churn.
+5. **The issue's label.**  #494 carries `not-a-bug`: the *configuration* is unsupported, but the *abort* is the
+   delivery's.  Relabel or leave, and record the answer.
+
+Exit: the four answers in this file (a short "decided" block at the bottom), plus the mapping shape.
+
+---
+
+## P1: name the masking path (measurement only, no code)
+
+**Goal.**  Say exactly which delivery early-out consumes the input copy when the arena is active, so the "arena on"
+cell of the 2x2 is explained rather than assumed.  Until this is answered, "with the cache on it is inert" is an
+observation about one shape, not a property.
+
+**Method.**  Re-run the two running arms of `DIAGNOSIS.md` §3.1 with the copy-path censuses on:
+
+```bash
+M=/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+BASE="-ngl 99 -m $M --cpu-moe --load-mode none --moe-cache-mib 5000 --moe-cache-cpu-share 1.0 \
+      --ctx-size 8192 -p 'The capital of France is' -n 24 --seed 42 --temp 0 \
+      --no-display-prompt --single-turn -lv 4"
+GGML_SCHED_DEBUG=2 HIP_VISIBLE_DEVICES=0 ./build-rocm/bin/llama-cli $BASE          > /tmp/p1-arena-on.log 2>&1
+GGML_SCHED_DEBUG=2 HIP_VISIBLE_DEVICES=0 MOE_EXPERT_CACHE_MIB=0 ./build-rocm/bin/llama-cli $BASE  # abort, control
+```
+
+Read from the first log: the `takeover=` / `expert access:` census, any `staged in-place:` line, any
+`moe_cache_pass_view`/gather line, and the `GGML_SCHED_DEBUG=2` split listing (which backend each split landed on,
+and whether the host table's input copy was staged or taken over).  Cross-check the second arm's split listing: it
+must show the readback running for the same input.
+
+**Also measured in P1** (open questions 2 and 4 of `DIAGNOSIS.md`): a shape where upstream's cache really fills
+(`--moe-cache-mib 512`, a 32k-context prompt, `-n 200`), so "inert" is not an artefact of a cache that never filled;
+and a re-scan for every `GET_ROWS` of a host `I32` map that can reach a routed op, to confirm `cpu_ids` is the only
+foreign source of a negative id.
+
+**Exit.**  One paragraph added to `DIAGNOSIS.md` §4 naming the path, with the log lines, plus the two answers above.
+No delivery change.
+
+---
+
+## P2: the crash (one block, or two)
+
+**Goal.**  The reporter's shape runs, coherent, on both placements, with the CPU arm either honoured (semantic fix)
+or clearly declined (tolerant fix), and a census that proves which.
+
+Two candidates (`DIAGNOSIS.md` §5 has the constraints, `README.md` §4 the trade-offs):
+
+* **Tolerant (`0000` only).**  The used-expert readback skips `id < 0` (the set to stage/upload is unaffected by an
+  expert this arm does not own) and keeps the upper-bound assert (`id >= n_expert` is still a bug).  A pass whose ids
+  are all negative stages nothing.  Census: count the negative ids skipped, per pass, at `-lv 4`. Kill switch:
+  value-gated, e.g. `GGML_SCHED_IDS_NEGATIVE=0` restores the assert (a bisect arm, never a supported mode).
+* **Semantic (`0000` + `0007`).**  `device_offload_op` answers "never offload" for a `MUL_MAT_ID` whose ids are a
+  `GET_ROWS` of a host `I32` map (the layer's `cpu_map`), so upstream's CPU arm lands on the CPU as it intends, at
+  every width.  The detector must be proven on the graph, not assumed (`DIAGNOSIS.md` §5); a "has a sibling" or
+  "came from a host map" heuristic with no gate is a T-30 waiting to happen.
+
+The campaign's position: ship **both**, semantic first, tolerant second, because the tolerant half is what protects a
+graph the delivery did not build.
+
+**Files.**  `ggml/src/ggml-backend.cpp` (the readback), `ggml/src/ggml-cuda/ggml-cuda.cu` (the offload decision),
+`ggml/include/ggml-backend.h` only if a census counter is added to an iface.  No change to `src/llama-moe-cache.cpp`
+(upstream's engine is kept whole, D202).
+
+**Oracle.**  In this order, on the failing shape and its controls:
+
+1. The 2x2 of `DIAGNOSIS.md` §3.1: all four cells run, both placements, `--moe-cache-cpu-share 1.0` and `0.0`.
+2. `test-backend-ops -o MUL_MAT_ID` (upstream's skipped-slot (`-1`) cases are in the matrix since HOP-11, and the
+   delivery's own `mmvq-moe` guard was landed for them).  Green before and after; this is the kernel contract the
+   host-side change must not contradict.
+3. Same-seed greedy text: the cache-off arm against the same build with `--moe-cache-mib` removed, and (tolerant fix)
+   against the pre-fix build where it ran at all.  Pins: `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0` on
+   fresh-process comparisons, no `-lv` on a text arm.
+4. The census: the negative-id count is `> 0` on the fix arm and `0` on the `cpu-share 0` control (the non-vacuity).
+5. `scripts/check-gpu-faults.sh` over the run window (a skipped slot that is mis-indexed is a fault, not a value
+   error).
+
+**Second arch.**  gfx1100 if the reporter can run the fix's arm, never as a precondition: the diagnosis already has
+their log and this box's gfx1201 abort.
+
+**Exit.**  The 2x2 green on both placements, the op matrix green, one text per arm, the census proving the arm
+existed, and the block(s) recorded.
+
+---
+
+## P3: the surface (per P0's answer)
+
+### If A (translate `--moe-cache-mib`)
+
+`common/arg.cpp` (block `0017`): the option sets the delivery's arena instead of `params.moe_cache_size`, with
+`OPTION-MAP.md` §4's precedence rules (explicit `MOE_EXPERT_CACHE_MIB` wins; `=0` is a request for off and is never
+overridden; `--moe-cache-mib 0` is "no request"; both env spellings handled).  Its help text must say "the delivery's
+per-device arena; the value is applied per device (upstream split a total across devices)" and name
+`MOE_EXPERT_CACHE_MIB`.  If P0 chose to keep upstream's engine reachable, the escape option is added here too.
+
+### If B (refuse `--moe-cache-cpu-share`, and optionally `--moe-cache-mib`)
+
+The message must contain: what the option does upstream, that this delivery has no such arm, and the two real arms
+(`MOE_EXPERT_CACHE_MIB` unset/`auto`, and `MOE_EXPERT_CACHE_MIB=0`), and it must fire only for `> 0` (never for the
+default).  A refusal is a runtime policy that replaces an upstream one, so `scripts/check-offline-tests.sh` (gate 49)
+is owed, and `test-arg-parser` must stay green.
+
+### If C (warn only)
+
+A WARN (not INFO) when both engines are requested, naming which one is serving: the delivery's census reads
+`tables=0` in that state, so the WARN has a fact to print.  Plus the `ENVIRONMENT.md` rows (already drafted on this
+branch).
+
+**Owed for any of the three:** `scripts/check-gen-docs.sh` (the three generated docs, folded into the last official
+block that touches `common/arg.cpp`, never `0300`), `scripts/check-offline-tests.sh`, and `scripts/validate-set.sh`
+at the cut.
+
+---
+
+## P4: the gate (`scripts/gate-moe-cache-cli.sh`)
+
+The oracle for everything above, in the delivery's gate style: it prints its arms, refuses to pass vacuously, and
+has a negative control.
+
+| arm | shape | criterion |
+|---|---|---|
+| `default` | no upstream options, `--cpu-moe`, arena `auto` | the delivery's census shows `tables>0`; one text hash; the arena line prints |
+| `mib` | `--moe-cache-mib 1024` | per P0: either the arena takes 1024 and the delivery's census shows tables (translated), or the run refuses with the two-arm message; the arm must print WHICH engine claimed the tables |
+| `share0` | `--moe-cache-cpu-share 0` (with and without `--moe-cache-mib`) | identical to `default`: the option is a no-op |
+| `share1-off` | `MOE_EXPERT_CACHE_MIB=0 --moe-cache-mib 1024 --moe-cache-cpu-share 1.0`, `--cpu-moe` **and** `-ncmoe N` | no abort; runs; coherent; the negative-id census `> 0` (tolerant fix) or the CPU arm's census (semantic fix) |
+| `share1-on` | the same with the arena `auto` | no abort; text agrees with `share1-off` where the option is inert, or the divergence is the documented one (P1's finding) |
+| `control-neg` | the **pre-fix** build on `share1-off` | must FAIL (the assert).  Without this arm the gate is vacuous, exactly like `gate-cublas-residency.sh`'s pre-r496 control |
+| `text` | every running arm | one greedy text, no `-lv`, pinned heat prior and no hipBLASLt lottery across fresh processes |
+
+Also stated in the gate's header: this class cannot be graded by text alone (the option is inert when the engine
+masks it), so the census lines are the oracle and the text is the regression guard.
+
+---
+
+## P5: docs
+
+* `ENVIRONMENT.md` §1.2: the `--moe-cache-mib` row (amended on this branch) and the `--moe-cache-cpu-share` row (new
+  on this branch); adjust the wording to P0's answer.
+* `DIAGNOSTIC.md` §1.2: the pointer (drafted on this branch); add the new switch (`GGML_SCHED_IDS_NEGATIVE`) if the
+  tolerant half lands, in both files at the shared section number.
+* `patches/README.md`: the note for each block touched (`0000`, `0007`/`0008`, `0017`), with the census and the
+  measurement record.
+* `README.md` and `COMMUNITY-CONFIG.md`: point at the arena as the cache to use ("the MoE cache is
+  `MOE_EXPERT_CACHE_MIB`; `--moe-cache-mib` is upstream's engine and is not recommended").  **Do not bundle the
+  `COMMUNITY-CONFIG.md` stale-`MOE_EXPERT_CACHE_DEVMAP` finding** into this change (`DEVMAP` is deleted and ignored
+  since r40, and the tables were measured while it was real): it is a separate decision.
+* `WORKLOG.md`: the day's entry on the branch that cuts it, and the index row when the day rolls over.
+
+---
+
+## P6: the cut and the record
+
+1. The code lands on the fork's working chain (`~/llama.cpp`), built and gated there.
+2. The blocks touched are re-cut through `scripts/apply-all.sh` + `scripts/make-patches.sh` from a canonical chain at
+   `release.json.base`; `scripts/make-release.sh` derives `.tip`/`.tree` (never hand-typed).
+3. `scripts/check-rung-file-sets.py` per rung, then the whole set (a re-cut may not drop a file, define or option).
+4. `scripts/validate-set.sh`; then the release ladder in `MANIFESTS.md` (`gate-host-pool.sh`,
+   `gate-prefill-logits.sh` on the host-expert shape, `gate-moe-residency-repro.sh` because residency selects the
+   kernel set, the coherence arms and `check-shlib-symbols.sh`).
+5. `WORKLOG.md`, `patches/README.md`, `ENVIRONMENT.md`/`DIAGNOSTIC.md`, the campaign row in `wip/CAMPAIGNS.md`
+   (this directory is deleted when the campaign is promoted, closed or refuted, per the no-stub rule), and the issue
+   #494 reply.
+6. Revisions: the delivery track is `previous release + 1` at the release; this campaign's own work uses the
+   parallel `rNN-wip` track and never consumes a delivery number.
+
+---
+
+## Risk register
+
+| risk | why it bites | mitigation |
+|---|---|---|
+| translating silently reinterprets the option | total-vs-per-device and slot-map-vs-arena are different promises | the per-device wording in `--help`, the load-time line, and `ENVIRONMENT.md`; the gate's `mib` arm prints which engine claimed |
+| the refusal breaks a working script | someone runs `--moe-cache-mib` today | fire only on the combination, print the replacement; consider a one-release WARN before a hard refusal (P0) |
+| tolerating `id < 0` hides a real out-of-range id | the readback is the only host-side range check | keep the upper bound an assert; census the skipped count; `test-backend-ops -o MUL_MAT_ID` on both sides |
+| the semantic fix regresses the #323 win | the relaxation was landed for 17..31-token prompts (2.2 -> 102.5 t/s) | the decline must be specific (a host-map routing source), and the gate must include that short-prompt shape |
+| "arena on is inert" is really "not reached on this shape" | the masking path is unnamed until P1 | P1 before code; the filling-shape arm; the `share1-on` gate arm |
+| two blocks and a re-cut | file-set/closure bookkeeping | `check-rung-file-sets.py --rung`, then the whole set; a deliberate retirement goes in `patches/FILE-SET-RETIREMENTS.tsv` |
+| the op matrix's `-1` cases are WDDM/graphs sensitive | HOP-11 recorded `1504-1506/1506` with capture arms failing (#453) | run with `GGML_CUDA_DISABLE_VERIFY_GRAPHS=1` as the direct arm and record the capture arm as reported, not as a pass |
+
+---
+
+## Definition of done
+
+* P0's answers are recorded here, and the surface decision is implemented and documented.
+* The reporter's shape runs on the delivery's engine and, per P0, either runs or refuses cleanly on upstream's.
+* The gate exists, prints its arms, passes on the fixed tree and **fails on the pre-fix build**.
+* The op matrix, the text arms, the censuses and the release ladder are recorded against a tree in the WORKLOG.
+* The issue is answered with what shipped, and the campaign record is closed out (archived or promoted) rather than
+  left as a stub.
+* If the campaign is refuted (e.g. P0 answers C and the crash fix is accepted as the whole of it), the record says
+  so in one line and moves to `archive/work/moe-cache-translation/`.
+
+---
+
+## Status
+
+| step | state |
+|---|---|
+| P0 | **open** (five decisions) |
+| P1 | not started |
+| P2 | not started |
+| P3 | not started (depends on P0) |
+| P4 | not started (specified above) |
+| P5 | partially drafted on this branch (`ENVIRONMENT.md` §1.2 rows, `DIAGNOSTIC.md` §1.2 pointer, `WORKLOG.md` 261212.018) |
+| P6 | not started |

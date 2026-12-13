@@ -38,6 +38,8 @@ the gate on a fused chain).  Value-gated; `0` restores the pre-r323 allocator.  
 
 ### 1.2 MoE expert-cache arena
 
+*The upstream `--moe-cache-mib` / `--moe-cache-cpu-share` options and this engine's relation to them are catalogued in [`ENVIRONMENT.md`](ENVIRONMENT.md) §1.2; the CPU-computes-the-misses arm has no switch here because it does not exist (measured negative, `wip/moe-cpu-overlap/`, campaign `wip/moe-cache-translation/`).*
+
 | variable | default | class | what it does |
 |---|---|---|---|
 | `MOE_EXPERT_CACHE_IDENTITY_PREF` | `1` | kill-switch | Whole-table identity placement: a table takes the decode band's identity fast path only at its FULL slot count, so a uniform placement one slot short drops *every* table off it.  When ≥ 96 % of the layers can have a full slot count, those get full residency and the coldest few are dropped to 0 slots.  `0` = the pre-r117 uniform placement. |

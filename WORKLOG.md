@@ -16,6 +16,83 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261212.018 (r501) -- issue #494: upstream's MoE-cache command line and this delivery's cache are two engines, and their overlap aborts (no delivery change; a campaign and two doc rows)
+
+**No patch artifact moved**, so `scripts/validate-set.sh` is not owed: `wip/moe-cache-translation/` (new: `README.md`,
+`DIAGNOSIS.md`, `OPTION-MAP.md`, `PLAN.md`), a row in `wip/CAMPAIGNS.md`, and one row each in `ENVIRONMENT.md` §1.2
+and `DIAGNOSTIC.md` §1.2 (the latter a pointer).  The whole set is on branch `campaign/moe-cache-translation`, pushed
+for the maintainer to merge, not merged and not a delivery source until then.  No `TODO` item was filed (the
+maintainer's call).  Tree: `release.json.tree` (`eb4c8f3b2`, r501); measurements on this box's working chain at
+`71be0fa5c`.
+
+**The report.**  `@geekyjackson` (RX 7900 XTX, gfx1100, 24 GiB, Qwen4-35B-A3B UD-Q6_K_XL + BF16 engram) sets
+`--moe-cache-mib 5000 --moe-cache-cpu-share 1.0` with `MOE_EXPERT_CACHE_MIB=0`, and `llama-server` aborts in warmup at
+`ggml-backend.cpp:3904` (`GGML_ASSERT(id >= 0 && id < n_expert)`).  The maintainer's initial reply pointed at the
+name clash and asked for the translation and a campaign.
+
+**What it is.**  Two unrelated engines share the name.  `--moe-cache-mib` / `--moe-cache-cpu-share` drive upstream's
+`llama_moe_cache` (`src/llama-moe-cache.cpp`); `MOE_EXPERT_CACHE_MIB` drives block `0008`'s arena.  With
+`cpu_share > 0` upstream adds a **second** routed op per layer whose ids are `GET_ROWS(cpu_map, ids)`, where
+`cpu_map` holds **-1** for every expert that arm does not compute (its kernels are built for that: `mmid.cu` and
+`mmvq-moe.cu` zero a skipped slot).  Block `0007`'s host-expert offload relaxation keeps every host-expert
+`MUL_MAT_ID` on the GPU at any width, so that arm is scheduled there; block `0000`'s
+`ggml_backend_sched_copy_input` then reads the routing to build the used-expert set and aborts on the -1.  That is
+exactly `D208`'s premise ("no graph in this tree emits an `id == -1`") meeting the graph that falsifies it.
+
+**Reproduced here** (gfx1201, one R9700, Qwen3.6-35B-A3B UD-Q4_K_M, `--moe-cache-mib 5000 --load-mode none
+-c 65536`, `-p "The capital of France is" -n 8 --seed 42 --temp 0 --no-display-prompt --single-turn`, `-lv 4` where a
+census was wanted), a 2x2 on the one variable that matters:
+
+| `MOE_EXPERT_CACHE_MIB` | placement | `--moe-cache-cpu-share 1.0` |
+|---|---|---|
+| `0` | `--cpu-moe` | **abort**, same assert, same line |
+| `0` | `-ncmoe 40` | **abort**, core dumped |
+| unset (`auto`) | `--cpu-moe` | runs |
+| unset (`auto`) | `-ncmoe 40` | runs |
+
+The trigger is the delivery's cache being **off**, not the arch, the model family or the placement spelling.  Both
+running arms read one greedy text with `--moe-cache-cpu-share 1.0` and `0.0` (**110 chars, `461ca8cd0e88`**), so with
+the arena active upstream's CPU arm is absorbed rather than computed: accidentally safe, semantically confusing, and
+not a state to recommend.  Which of the delivery's copy-path early-outs does the absorbing is **not yet named** and
+is the campaign's P1; the arena reports `tables=0` in that state, so it is not a residency effect.
+
+**Two side measurements that frame the mapping.**  With upstream's engine on (`--moe-cache-mib 1024`, share 0) the
+delivery's exit census reads `tables=0, slots=0, resident=0.0 MiB` while upstream reports `1022.39 MiB ... 518 + 41
+slots (5.5 % residency)`, i.e. "both engines on" is one engine owning the tables and no gate covers it.  On the same
+shape with the arena alone, `auto` sized **18662.0 MiB of 18662.0 MiB (100 % residency)**, 120 tables / 30720 slots,
+136 t/s prompt and 111 t/s generation against upstream's 5.5 % at 8.6 / 19.2.  Smoke figures from a 9-token prompt,
+not benchmarks; the residency difference is the point.
+
+**The mapping recorded** (the reply's table, and now the docs'): `--cpu-moe` / `-ncmoe N` unchanged (the host tier
+both engines serve); `--moe-cache-mib N` -> `MOE_EXPERT_CACHE_MIB=<MiB>` (per device, against upstream's total split,
+so the numbers are not interchangeable); `--moe-cache-cpu-share` -> **no equivalent** (nearest arm
+`MOE_EXPERT_CACHE_MIB=0`, and the in-between CPU-miss arm was measured negative, `wip/moe-cpu-overlap/`).
+
+**Filed.**  `wip/moe-cache-translation/` is the scoping campaign, four files: `README.md` (the problem, the target
+state, the decisions, the reading order, the rules), `DIAGNOSIS.md` (the mechanism with line references, the 2x2, the
+unnamed masking path, the constraints, the open questions), `OPTION-MAP.md` (the four surfaces, what each option does,
+the mapping table, the precedence rules, the corrected recipes, whether upstream's engine stays CLI-reachable) and
+`PLAN.md` (P0 the mapping decision, P1 name the masking path, P2 the -1 fix: `0000`'s readback plus, preferably,
+`0007`'s offload decision, with the negative-id census as the non-vacuity, P3 the option surface: recommended
+translate `--moe-cache-mib`, refuse `--moe-cache-cpu-share` with a message naming the two real arms, WARN when both
+engines are requested, P4 the new `scripts/gate-moe-cache-cli.sh` with a pre-fix arm that must FAIL or the gate is
+vacuous, P5 docs, P6 the cut, plus a risk register and a definition of done).  Five decisions are the maintainer's,
+including whether upstream's engine stays CLI-reachable
+after a translation (today `--moe-cache-mib` is the only CLI way to it; `test-llama-archs` sets
+`llama_context_params.moe_cache_size` directly, so the engine stays tested either way).
+
+**Two findings reported, not acted on.**  (1) `COMMUNITY-CONFIG.md`'s "Repeat it yourself" block and its `-ncmoe`
+tables set `MOE_EXPERT_CACHE_DEVMAP`, which `ENVIRONMENT.md` §1.2 lists as **deleted and ignored** since r40, and the
+tables' numbers were measured while it was real, so removing it would silently rewrite a recipe: the maintainer's
+call, not a drive-by edit.  (2) Issue #494 carries `not-a-bug`: the configuration is invalid, but the abort is the
+delivery's, and the campaign record says so; the label is a candidate for revisiting.
+
+**Answered on the issue** (`#issuecomment-7662789414`, `#issuecomment-7662815395`): the mapping, why it aborts, and a
+corrected configuration for the reporter's box (drop both upstream flags and the `MOE_EXPERT_CACHE_MIB=0` override,
+keep `--cpu-moe`, let `auto` size the arena, ~18 GiB available on their shape), with the `-lv 4` lines that prove the
+right engine is serving; then the gfx1201 reproduction and the 2x2.  No fix is being shipped yet and nothing was
+asked of the reporter.
+
 ## 261212.017 (r501) -- `TODO` #388 retired: the tensor split consumes its staged slots IN PLACE, and the Meta drain's guard now outlives the launches it protects
 
 **Release r501** (`v19-8e821c729-r501`, tip `71be0fa5c`, tree `eb4c8f3b2`): one block amendment (`0012`), no re-base,
