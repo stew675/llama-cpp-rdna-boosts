@@ -1,4 +1,4 @@
-From 6122c19a7534ab9a6696b0ff2702b177eb5ecd62 Mon Sep 17 00:00:00 2001
+From 4c0f20fbc31fbd0f11174d1b07d7a59081d89d55 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -251,14 +251,14 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  ggml/src/ggml-cuda/gtt-expert-store.cu        |   86 +
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |    2 +
  ggml/src/ggml-cuda/hc-mix.cu                  |    3 +
- ggml/src/ggml-cuda/hyperconn.cu               |    8 +-
+ ggml/src/ggml-cuda/hyperconn.cu               |   89 +-
  ggml/src/ggml-cuda/indexer-score.cu           |   35 +-
  ggml/src/ggml-cuda/indexer-topk.cu            |   81 +-
  ggml/src/ggml-cuda/kv-pool.cu                 |   40 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |    7 +
  ggml/src/ggml-cuda/mmb.cu                     |  237 ++
  ggml/src/ggml-cuda/mmf32.cu                   |   14 +
- ggml/src/ggml-cuda/mmq.cu                     |  102 +-
+ ggml/src/ggml-cuda/mmq.cu                     |  101 +-
  ggml/src/ggml-cuda/mmq.cuh                    |   11 +
  ggml/src/ggml-cuda/mmvf.cu                    |    4 +
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       |    1 +
@@ -343,7 +343,7 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  src/models/step35.cpp                         |   16 +-
  tests/CMakeLists.txt                          |    3 +
  tests/test-backend-meta-plan.cpp              |  184 ++
- tests/test-backend-ops.cpp                    |  143 +-
+ tests/test-backend-ops.cpp                    |  153 +-
  tests/test-fusion-gate-beta-multiseq.cpp      |   28 +
  tests/test-kv-cache.cpp                       |    9 +-
  tests/test-lazy-reader.cpp                    |  260 ++
@@ -352,7 +352,7 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 155 files changed, 19935 insertions(+), 1641 deletions(-)
+ 155 files changed, 20011 insertions(+), 1655 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -12501,10 +12501,143 @@ index 7e932dd99..f3da3fc84 100644
  #define HC_UP_BAND(NT) (pre \
          ? ((up_preload && maxi_ok) \
 diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
-index 8a78a1154..583178772 100644
+index 8a78a1154..9e443452c 100644
 --- a/ggml/src/ggml-cuda/hyperconn.cu
 +++ b/ggml/src/ggml-cuda/hyperconn.cu
-@@ -477,8 +477,11 @@ int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc
+@@ -192,6 +192,22 @@ void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_cuda_hc
+ #define HC_CN_BLOCK   1024
+ #define HC_CN_MAX_EMB 3072
+ 
++// Non-temporal (streaming) stores for the combine/norm outputs, plus the aligned float4 fast path, are an
++// OPT-IN memory hint (default OFF, the maintainer's r505 decision): the two outputs of this kernel are read
++// again by the very next kernels of the block, so a store that leaves the cache is a trade, and the trade
++// does not pay on every shape.  Measured on the delivery's own box (gfx1201 x3, Qwen3.8-Flash-Next IQ3_S,
++// pp4096/tg128, two runs a side) the whole change is +0.5 % pp4096 at best and neutral on decode, while the
++// contribution measured -4.8 % on this kernel's own time on Windows / 2 cards; the delivery therefore ships
++// it as an unvalidated opt-in rather than a default.  It is a cache policy and never a value, so both arms
++// are bit-identical (one greedy hash); `=1` turns it on (DIAGNOSTIC.md §53).
++static bool hc_cn_nt_store() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_HC_NT_STORE");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
+ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+         const float * __restrict__ inject, const float * __restrict__ residual,
+         const float * __restrict__ block_out, const float * __restrict__ gamma,
+@@ -200,7 +216,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+         const uint16_t * __restrict__ res_in_bf16, uint16_t * __restrict__ res_out_bf16,
+         const uint16_t * __restrict__ blk_in_bf16,
+         const int n_embd, const bool bo_hc, const bool rms_vec,
+-        const float s1, const float b1, const float s2, const float b2, const float eps) {
++        const float s1, const float b1, const float s2, const float b2, const float eps, const bool nt_store) {
+     __shared__ float s_sum[32];
+ 
+     const int c   = blockIdx.x;   // stream
+@@ -247,14 +263,33 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+                 continue;
+             }
+             const int col = 4 * i;
++            // The float4 fast path is opt-in WITH the NT stores and needs its own alignment check: `vec4` only
++            // proves dst/xn/g are 16-byte aligned, and it must not be tightened (the same predicate selects the
++            // reduction grouping that mirrors rms_norm_f32's vec4 path).
++            if (nt_store && !blk16 && !res16 && !dst16 && (((uintptr_t) block_out & 15) == 0) &&
++                    (((uintptr_t) res & 15) == 0)) {
++                const float4 bv = reinterpret_cast<const float4 *>(block_out)[i];
++                const float4 rv = reinterpret_cast<const float4 *>(res)[i];
++                const float x0 = hc_add_rn(rv.x, hc_mul_rn(bv.x, w));
++                const float x1 = hc_add_rn(rv.y, hc_mul_rn(bv.y, w));
++                const float x2 = hc_add_rn(rv.z, hc_mul_rn(bv.z, w));
++                const float x3 = hc_add_rn(rv.w, hc_mul_rn(bv.w, w));
++                GGML_CUDA_NT_STORE(x0, dst + col + 0);
++                GGML_CUDA_NT_STORE(x1, dst + col + 1);
++                GGML_CUDA_NT_STORE(x2, dst + col + 2);
++                GGML_CUDA_NT_STORE(x3, dst + col + 3);
++                xs[k][0] = x0; xs[k][1] = x1; xs[k][2] = x2; xs[k][3] = x3;
++                tmp += x0*x0 + x1*x1 + x2*x2 + x3*x3;
++            } else {
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col + j]) : block_out[col + j], w);
+-                const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col + j]) : res[col + j], m);
+-                if (dst16) { dst16[col + j] = hc_f2bf32(xi); } else { dst[col + j] = xi; }
+-                xs[k][j] = xi;
++                for (int j = 0; j < 4; ++j) {
++                    const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col + j]) : block_out[col + j], w);
++                    const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col + j]) : res[col + j], m);
++                    if (dst16) { dst16[col + j] = hc_f2bf32(xi); } else if (nt_store) { GGML_CUDA_NT_STORE(xi, dst + col + j); } else { dst[col + j] = xi; }
++                    xs[k][j] = xi;
++                }
++                tmp += xs[k][0]*xs[k][0] + xs[k][1]*xs[k][1] + xs[k][2]*xs[k][2] + xs[k][3]*xs[k][3];
+             }
+-            tmp += xs[k][0]*xs[k][0] + xs[k][1]*xs[k][1] + xs[k][2]*xs[k][2] + xs[k][3]*xs[k][3];
+         }
+     } else {
+ #pragma unroll
+@@ -264,7 +299,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+             if (col < n_embd) {
+                 const float m  = hc_mul_rn(blk16 ? hc_bf2f32(blk16[col]) : block_out[col], w);
+                 const float xi = hc_add_rn(res16 ? hc_bf2f32(res16[col]) : res[col], m);
+-                if (dst16) { dst16[col] = hc_f2bf32(xi); } else { dst[col] = xi; }
++                if (dst16) { dst16[col] = hc_f2bf32(xi); } else if (nt_store) { GGML_CUDA_NT_STORE(xi, dst + col); } else { dst[col] = xi; }
+                 xs[k][0] = xi;
+                 tmp += xi * xi;
+             }
+@@ -286,11 +321,29 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+                 continue;
+             }
+             const int col = 4 * i;
++            if (nt_store) {
++                const float4 gv = reinterpret_cast<const float4 *>(g)[i];
++                const float v0 = hc_mul_rn(hc_mul_rn(scale, xs[k][0]), gv.x);
++                const float v1 = hc_mul_rn(hc_mul_rn(scale, xs[k][1]), gv.y);
++                const float v2 = hc_mul_rn(hc_mul_rn(scale, xs[k][2]), gv.z);
++                const float v3 = hc_mul_rn(hc_mul_rn(scale, xs[k][3]), gv.w);
++                if (store_xn_f32) {
++                    GGML_CUDA_NT_STORE(v0, xn + col + 0);
++                    GGML_CUDA_NT_STORE(v1, xn + col + 1);
++                    GGML_CUDA_NT_STORE(v2, xn + col + 2);
++                    GGML_CUDA_NT_STORE(v3, xn + col + 3);
++                }
++                if (xh) {
++                    xh[col + 0] = hc_f2bf32(v0); xh[col + 1] = hc_f2bf32(v1);
++                    xh[col + 2] = hc_f2bf32(v2); xh[col + 3] = hc_f2bf32(v3);
++                }
++            } else {
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) {
+-                const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][j]), g[col + j]);
+-                if (store_xn_f32) xn[col + j] = v;
+-                if (xh) xh[col + j] = hc_f2bf32(v);
++                for (int j = 0; j < 4; ++j) {
++                    const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][j]), g[col + j]);
++                    if (store_xn_f32) xn[col + j] = v;
++                    if (xh) xh[col + j] = hc_f2bf32(v);
++                }
+             }
+         }
+     } else {
+@@ -299,7 +352,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK, 1) hc_combine_norm_f32(
+             const int col = tid + k * HC_CN_BLOCK;
+             if (col < n_embd) {
+                 const float v = hc_mul_rn(hc_mul_rn(scale, xs[k][0]), g[col]);
+-                if (store_xn_f32) xn[col] = v;
++                if (store_xn_f32) { if (nt_store) { GGML_CUDA_NT_STORE(v, xn + col); } else { xn[col] = v; } }
+                 if (xh) xh[col] = hc_f2bf32(v);
+             }
+         }
+@@ -456,7 +509,7 @@ void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cu
+         (const float *) a.block_out->data, (const float *) a.gamma->data,
+         (float *) a.out_res->data, (float *) a.out_xn->data,
+         a.out_xn_bf16, a.store_xn_f32, a.res_in_bf16, a.res_out_bf16, a.blk_in_bf16,
+-        (int) n_embd, a.block_out_hc, ggml_cuda_rms_norm_vec(), a.s1, a.b1, a.s2, a.b2, a.eps);
++        (int) n_embd, a.block_out_hc, ggml_cuda_rms_norm_vec(), a.s1, a.b1, a.s2, a.b2, a.eps, hc_cn_nt_store());
+ }
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_mix_args & args, enum ggml_op * ops) {
+@@ -477,8 +530,11 @@ int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc
      const int64_t n_tokens = cont->ne[1];
      const int64_t hc_dim   = mul->ne[0];
      const int     hc       = n_embd > 0 ? (int) (hc_dim / n_embd) : 0;
@@ -12516,7 +12649,7 @@ index 8a78a1154..583178772 100644
              v->ne[0] == n_embd && v->ne[1] == n_tokens && v->ne[2] == 1 && v->ne[3] == 1 &&
              v->nb[0] == sizeof(float) && v->nb[1] == row_size;
      };
-@@ -662,6 +665,7 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
+@@ -662,6 +718,7 @@ void ggml_cuda_hc_combine_norm_set_bf16(ggml_backend_cuda_context & ctx, ggml_cu
      // F32 (the hc_norm half of the mmb_cvt_f32_bf16 traffic).  Writing it here is bit-identical to
      // the on-the-fly conversion (same RNE rounding) and lets the F32 store be dropped.
      if (ggml_cuda_mmb_active() && ggml_cuda_mmb_is_bf16_only(args.out_xn)) {
@@ -12524,7 +12657,7 @@ index 8a78a1154..583178772 100644
          args.store_xn_f32 = args.out_xn_bf16 == nullptr;
      }
      // BF16 HC streams (LLAMA_HC_BLK16 / LLAMA_HC_RES16, both default OFF).
-@@ -936,9 +940,9 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
+@@ -936,9 +993,9 @@ int ggml_cuda_hc_combine_norm_try_fuse(ggml_backend_cuda_context & ctx, const gg
                                              ctx.pool_stack_hc_made++;
                                              base_copy = *base_root;
                                              base_copy_buf = new ggml_cuda_pool_alloc<char>(ctx.pool());
@@ -13806,7 +13939,7 @@ index 7b46c0058..110a844d0 100644
      if (m <= 64) {
          mmf32_launch<32, 256, 32, 4, 8>(x, y, dst, tmp_ptr, m, n, k, ldc, ks, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 7ff767d5d..35e04ab37 100644
+index 7ff767d5d..8d3f5e881 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -283,9 +283,9 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
@@ -13969,7 +14102,7 @@ index 7ff767d5d..35e04ab37 100644
      }
      GGML_ASSERT(J_best > 0);
  
-@@ -1103,24 +1155,54 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+@@ -1103,24 +1155,53 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
              ggml_cuda_mul_mat_q_pair(ctx, node, next);   // dense pair (e.g. the shared-expert up+gate): no routing
              return 1;
          }
@@ -13978,8 +14111,7 @@ index 7ff767d5d..35e04ab37 100644
 +        ggml_tensor * up_node   = next;
 +        ggml_tensor * glu_dst   = nullptr;
 +        if (GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_moe_kq_f16_mode() == 1 && ggml_cuda_moe_kq_f16_glu_enabled() &&
-+                src0->type == src0_next->type &&
-+                (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) &&
++                src0->type == src0_next->type && ggml_cuda_moe_kq_f16_type_ok(src0->type) &&
 +                i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
 +            ggml_tensor * glu = cgraph->nodes[i + 2];
 +            const bool pair_match = (glu->src[0] == node && glu->src[1] == next) ||
@@ -38588,7 +38720,7 @@ index 4c0832bbd..01336ece7 100644
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index bb73209ee..074611089 100644
+index bb73209ee..9706c2f49 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -1589,8 +1589,14 @@ struct test_case {
@@ -38840,8 +38972,8 @@ index bb73209ee..074611089 100644
 +                            data[c + k*n_kv + s*n_kv*n_col] = own ? (int32_t) (c % n_kv) : -1;
 +                        }
 +                    }
-+                }
-+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+                 }
+                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
 +            } else if (t == q_col_t) {
 +                // the token's own column; every token of a (tps, stream) row takes its row's
 +                std::vector<int32_t> data(ggml_nelements(t));
@@ -38849,8 +38981,8 @@ index bb73209ee..074611089 100644
 +                    for (int64_t i = 0; i < n_tps; ++i) {
 +                        data[i + s*n_tps] = (int32_t) ((i + s) % n_col);
 +                    }
-                 }
-                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
 +            } else if (t == q_pos_t) {
                  std::vector<int32_t> data(ggml_nelements(t), (int32_t) (q_override >= 0 ? q_override : n_kv));
                  ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
@@ -38994,7 +39126,24 @@ index bb73209ee..074611089 100644
      }
  };
  
-@@ -15933,6 +16033,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15441,6 +15541,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_mul_mat_id_skip_all(type_a, GGML_TYPE_F32, 8, 4, false, 96, n, 512, 0, false, true));
+         }
+     }
++    // Routed-expert eligibility needs >= 8 experts (`mmq_rdna3_5_id_n_experts_ok`), and the only cases the IQ
++    // super-block layouts used to have carry 4 mats, which every routed kernel declines -- so IQ2_S and IQ3_XXS had
++    // no op oracle at all until r505 added these (the GGML_CUDA_MOE_KQ_F16_IQ arm serves both).
++    for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
++        for (bool b : {false, true}) {
++            for (int n : {1, 8, 32}) {
++                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, b, 96, n, 768, 0, false, true));
++            }
++        }
++    }
+     // BF16 src1, CUDA takes MMVF for these
+     for (int n : {1, 2, 8}) {
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
+@@ -15933,6 +16043,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 512));  // offset cells, one sequence
      test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 2, 4, 512, 3));    // two streams (unified KV)
      test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 7, false)); // plain decode: null blk_idx/blk_tail

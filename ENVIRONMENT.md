@@ -336,6 +336,7 @@ leave the GPU IRQ cores free (`AGENTS.md`).
 | `GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS` | off | **opt-in** (`-of rdna35-single-token-fuse`), RDNA3.5 only | The qwen4exp weighted-down single-token chain. |
 | `GGML_CUDA_SPLICE_GATHER`, `GGML_CUDA_SCALE_UNARY`, `GGML_CUDA_HC_MIX_BAND`, `GGML_CUDA_HC_MIX_PREQ`, `GGML_CUDA_DISABLE_HC_COMB`, `GGML_CUDA_DISABLE_HC_MIX`, `LLAMA_FUSED_HC_MIX`, `LLAMA_FUSED_HC_COMBINE`, `LLAMA_FUSED_DSV4_HC_PRE`/`POST`, `LLAMA_HC_MIX_BF16`, `GGML_CUDA_LIGHTNING_INDEXER4_GFX1100`/`GFX1201`, `LLAMA_INDEXER_NOBLOCK`, `LLAMA_INDEXER_NOGROUP` | off / default-on | tuning | Model-specific fused chains; A/B only.  `DSV4_HC_POST` has a **split-mode-dependent default**: the fused op whenever a Meta (tensor-split) device is in play, the plain chain otherwise (the chain is faster on one device but not correct across a tensor split).  The qwen4exp `LLAMA_FUSED_HC_MIX` / `_HC_COMBINE` are two **independent** arms and each must reproduce its own chain **with the two DSV4 switches pinned OFF** — that is the oracle `scripts/gate-hc-fusions.sh` checks.  The fused mixer is a numeric arm (its inject half is the fused band dot, the chain's is the lora GEMM), so the gate anchors it per class and split state.  The three CUDA-side `GGML_CUDA_DISABLE_HC_*` knobs disable matchers over the unfused chain, so on a default qwen4exp build they are inert. |
 | `GGML_CUDA_FA_KQ_BLOCKS_REUSE` | **off** = opt-in `=1` | **opt-in** (`-of fa-kq-blocks-reuse`) | The packed FA KV-group bitmap is built ONCE per graph evaluation and shared by its attention layers (the first layer builds it into a context-owned 64 KiB buffer, later layers reuse it when the mask tensor, its `data` pointer, the stream and the producer's whole argument list match).  **Bit-identical by construction.**  Off by default because it buys nothing here — its case is launch cost (Windows/WDDM), which this repo does not validate.  Reach: needs a multi-sequence ubatch or the RDNA4 band at depth.  **The key is the producer's ARGUMENTS, not a hash of its body: re-audit it whenever the band's tile/KV split moves.** |
+| `GGML_CUDA_HC_NT_STORE` | **`0` (off)** | **opt-in**, tuning (`-of`-less) | `=1` makes the qwen4exp combine/norm kernel (`hc_combine_norm_f32`, block `0012`) write `out_res` / `out_xn` with non-temporal (streaming) stores and read `block_out` / `res` / `gamma` through 128-bit `float4` loads, instead of the plain scalar path.  **A cache policy, never a value: both arms are bit-identical** (one greedy hash, Qwen3.8-Flash-Next IQ3_S).  It is a *trade* — the two outputs are read again by the next kernels of the block — and on this repo's own box the trade is neutral (pp4096 +0.5 % at best over two runs a side, decode flat) while the contribution measured −4.8 % on the kernel's own time on Windows / 2 cards, which is a platform this repo does not validate.  Hence: accepted, default **off**, and no gate claims it.  The `float4` loads carry their own 16-byte alignment check (`block_out` / `res`), separate from the `vec4` predicate, which selects the reduction *grouping* and must not be tightened. |
 | `GGML_CUDA_GRAPH_OPT` | off | **opt-in**, diagnostic/experimental | The concurrent fork/join scheduler: a decode graph whose `attn_norm` forks 3 ways runs the branches on their own streams and joins before attention.  The stream-number layout is a contract — `0` compute, `1..4` copy streams, `5..7` the branch streams, `static_assert`ed and printed by a `-lv 4` census.  Gate `scripts/gate-graph-opt-streams.sh` (**needs `--fit off`**, or no concurrent event is created and it fails rather than passing vacuously).  Measured effect is inside noise. |
 | `GGML_FORCE_NO_INTEGRATED` | off | tuning | Ignore integrated GPUs when picking devices. |
 
@@ -1290,11 +1291,19 @@ mixer, and its census field set is documented with the other kill switches and c
 Nothing in this section is needed to run the delivery: the feature is on by default, bit-identical, and the switch
 exists only to disable it for an A/B, a bisect or a report.
 
-## 53. (pointer) the routed-expert k-quant GEMMs — diagnostics, not end-user variables
+## 53. (pointer) the routed-expert k-quant GEMMs, and the opt-in IQ/Q2_0 extension — diagnostics, not end-user variables
 
 The RDNA4 routed-expert GEMMs for Q4_K / Q5_K experts are bit-identical to the MMQ dispatch they replace and are on
 by default.  The f16 variant that took over as the default at r494 is not bit-identical: its product is closer to f32 than
-the int8 one, which is why it is on.  Their kill switches, the bit-for-bit checker and the census are documented in
+the int8 one, which is why it is on.  Its **IQ / Q2_0 extension** (r505, blocks `0006` + `0012`, contributor PR #495)
+reaches `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` / `IQ4_NL` / `Q2_0` routed experts and is **opt-in and off by
+default**: it is a measured prefill win (+12.9 % pp4096 at `-ub 2048` on `Qwen3.8-Flash-Next IQ3_S`, +25.4 % at the
+default ubatch) but it costs mean KLD **0.0229** / 96.2 % same-top-p against the int8 arm where the delivery's limit is
+0.005 / 98.0 %, and — unlike the r494 flip — the direction argument does **not** apply to these layouts (MMQ keeps the
+IQ codes exact and quantises only the activation; this kernel rounds both the dequantized weight and the activation to
+f16, and reads PPL 2.7355 against 2.7238, i.e. no closer to the reference).  A path over the KLD limits is never a
+default (`GGML_CUDA_MMB_FP8` is the same rule), so `GGML_CUDA_MOE_KQ_F16_IQ=1` opts in and the default tree is
+bit-identical to r504.  Their kill switches, the bit-for-bit checker and the census are documented in
 `DIAGNOSTIC.md` §53.  Nothing in this section is needed to run the delivery.
 
 ## 54. (pointer) the RDNA4 dense K-quant large-batch route — a diagnostic, not an end-user variable

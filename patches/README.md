@@ -133,6 +133,43 @@ measurement -- which is why every base file `gate-q8ce-single.sh` records is nam
 pre-change build: KLD exactly 0.000000 / 100.000 % against bases recorded from it, plus same-seed greedy text --
 the part a text hash alone cannot certify.  `INVARIANTS.md` r504; `WORKLOG.md` 261212.023.
 
+### 261213.004 amendment: the routed-expert f16 GEMM reaches the IQ / Q2_0 layouts — OPT-IN (contributor PR #495, @zhq445078388), blocks `0006` + `0012`
+
+**What it carries.**  The r494 f16 routed-expert GEMM (`mmq-moe-kq-f16.*`, block `0006`) widened from the three
+k-quant layouts to **`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`** (256-value superblocks) and **`IQ4_NL`, `Q2_0`**
+(128-value K-step), with the triple `{gate, up, SwiGLU}` fusion on both, plus a **`J = 64` 4+4 warp-split** fused
+kernel (warps 0..3 gate, 4..7 up, the gate accumulators exchanged through the dead `ytile` LDS) and a `J = 64`
+down kernel fed by a flat F32→F16 pre-pass, taken above **24 tokens per expert** on average.  The `mmq.cu`
+pair-fuse matcher (block `0012`) now asks `ggml_cuda_moe_kq_f16_type_ok()` instead of a literal three-type list, so
+the fused arm follows the type set.  `GGML_CUDA_MOE_KQ_F16_IQ=1` opts in; **unset, the six layouts stay on MMQ and
+the applied tree is bit-identical to r504** (one greedy hash, measured).
+
+**Why it cannot be default-on.**  It is a value-changing kernel over the prefill-logit limits: **mean KLD 0.022948 /
+same-top-p 96.235 %** against the int8 arm on `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S` (3 devices `-sm layer`, ctx 512,
+5120 scored tokens), where the limits are 0.005 / 98.0 %.  The r494 direction argument that justified the k-quant
+default **does not transfer**: MMQ keeps the IQ codes exact and quantises only the activation, while this kernel
+rounds the dequantized weight *and* the activation to f16 — and the PPL point agrees (2.7355 ± 0.0529 vs
+2.7238 ± 0.0525, no closer to the reference).  Same rule as `GGML_CUDA_MMB_FP8`: a path over the limits is opt-in.
+
+**What it buys.**  +12.9 % pp4096 at `-ub 2048` (2376.0 → 2682.7 t/s) and +25.4 % at the tool's default ubatch,
+decode flat, on the file above; the `J = 64` selection is +2.2 % of that and is bit-identical (its oracle is that the
+`=0` arm MOVES the rate — there is no census for the width, and the tiling reorders nothing).
+
+**What the delivery added at the fold.**  The `_IQ` default inverted to opt-in; the `J = 64`/`GLU` neutrality claims
+reproduced as one greedy hash each; the **8-expert `MUL_MAT_ID` cases `IQ2_S` and `IQ3_XXS` never had** (every case
+either layout carried used 4 mats, which `mmq_rdna3_5_id_n_experts_ok` declines — so 2 of the 6 new layouts had *no*
+op oracle; with the cases the arm reads `f16=4` and passes 20/20 at NMSE ≤ 5e-4, and reads `f16=0 / declined=6` with
+the switch off); the block split (`0006` for the two kernel files, `0012` for `mmq.cu` and the tests — the
+last-toucher rule); and the docs/records.
+
+**The same fold carries the hc combine/norm store policy** (`hyperconn.cu`, block `0012`, from the same PR):
+`GGML_CUDA_HC_NT_STORE=1` writes `out_res` / `out_xn` non-temporally and reads `block_out` / `res` / `gamma` as
+`float4`.  **Accepted, default OFF**: it is bit-identical (one greedy hash), neutral on this box (pp4096 +0.5 % at
+best over two runs a side, decode flat) and the contribution's −4.8 % on the kernel's time is from Windows / 2
+cards, which this repo does not validate — so no gate claims it and no `TODO` tracks it.  The `float4` loads got
+their own 16-byte alignment predicate (`block_out` / `res`): the existing `vec4` flag also selects the reduction
+*grouping*, so it must not be tightened, and it never checked those two pointers.
+
 ### 261212.019 amendment: the RDNA4 FP8 E4M3 dense prefill arm — OPT-IN, with a cost-record gate (contributor PR #488, @zhq445078388), blocks `0006` + `0007` + `0011` + `0012` + `0016`
 
 **What it carries.**  A native RDNA4 (`gfx1200`/`gfx1201`) 16×16×16 **FP8 E4M3** WMMA dense GEMM and a fused

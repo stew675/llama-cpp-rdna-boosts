@@ -5471,3 +5471,47 @@ Record: `WORKLOG.md` 261212.018; `optional/two-lane-prefill/README.md` (*The r50
 
 Record: `WORKLOG.md` 261212.023; `patches/README.md` 261212.023; `scripts/gate-q8ce-single.sh`;
 `archive/work/q8ce-single-exchange-r503/`; `MANIFESTS.md` gate 01; `DIAGNOSTIC.md` §6; `CONTRIBUTORS.md` (PR #493).
+
+## r505 (2026-12-13, contributor PR #495 reviewed) -- "closer to f32 by construction" does not survive a change of LAYOUT, and a routed-expert kernel's type coverage is not gate-able until its types have an op case
+
+1. **The r494 direction argument is a property of the arithmetic, not of "f16 vs int8", and it does not carry across
+   quant families.**  The k-quant flip rested on two things: the f16 product reads closer to the reference (PPL
+   6.4835 vs 6.5028) and, by construction, it has no integer per-sub-block scaling.  For an **IQ** layout neither
+   holds: MMQ's IQ path keeps the *weight codes exact* (the grid indices and signs are resolved and only the
+   per-sub-block scale is a multiply), so an int8 dot there is not the same kind of approximation it is on `Q4_K`,
+   while the f16 kernel rounds the dequantized weight (11-bit mantissa) **and** the activation.  Measured on
+   `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S` (wikitext, `-c 512 --chunks 40`, 3 devices `-sm layer`): the f16 IQ arm reads
+   **PPL 2.7355 ± 0.0529** against the int8 arm's **2.7238 ± 0.0525** — inside the stderr, and *not* in the up
+   direction, while the KLD A/B reads **0.022948 / 96.235 %** against the 0.005 / 98.0 % limits (the contributor's
+   own point read 0.012965 / 94.886 %).  So the arm ships **opt-in, default off**
+   (`GGML_CUDA_MOE_KQ_F16_IQ`), the `GGML_CUDA_MMB_FP8` rule, and the default tree stays bit-identical to r504.  The
+   general form: *before* adopting a value change because the previous one of its class was adopted for accuracy,
+   re-measure the direction on the new class — "same kernel shape, same story" is not an argument.
+2. **A routed-expert kernel is not covered by the op matrix just because its `type_a` has cases.**  `test-backend-ops`
+   carries `IQ2_S` / `IQ3_XXS` `MUL_MAT_ID` cases, and every one of them uses **4 experts** — below
+   `mmq_rdna3_5_id_n_experts_ok()`'s 8 — so two of the six layouts this arm adds were reached by **no** op case at
+   all: a green `test-backend-ops -o MUL_MAT_ID -p type_a=iq2_s` said nothing about the new kernel (its census read
+   `f16=0 f16_declined=1`).  The fix is the case, not the reading: with an 8-expert case the arm reads `f16=4` and
+   20/20 at NMSE ≤ 5e-4, and with the switch off `f16=0 / declined=6`.  **Check the census, not the verdict**, when a
+   newly routed type is claimed to be op-tested.
+3. **A bit-identical tiling selection has no text oracle, and its only honest instrument is that the arm MOVES the
+   rate.**  The `J = 64` warp split reorders no accumulation (each output still reduces over K in one order), so
+   `GGML_CUDA_MOE_KQ_F16_J64=0` reads the same greedy hash — and it also reads the same *rate* when the threshold is
+   never crossed, which is how a vacuous "no effect" reading appears (`llama-bench`'s default ubatch 512 gives 5120
+   tokens over 512 experts, 10 < 24, so the `J = 64` path is never selected; at `-ub 2048` it is, and the arm moves
+   +2.2 % pp4096).  A width/tile knob therefore needs the **ubatch that reaches it** named in its record, exactly
+   like a width-gated route needs a point that reaches the route.
+4. **A `float4` fast path must prove the alignment of every pointer it vector-loads, and the grouping flag is not that
+   proof.**  The submission's fast path opened on `vec4`, which checks `dst` / `xn` / `gamma` only, yet the single
+   `float4` reads were of `block_out` and `res`; and `vec4` cannot simply be tightened because the same flag selects
+   the **reduction grouping** that mirrors `rms_norm_f32`'s vec4 path (the r140 KLD anchor lives on it).  The
+   alignment predicate belongs **inside** the fast-path condition, on its own pointers.  A misaligned vector load is
+   a fault, not a slow path, and no gate in this repo would see it on the shapes that happen to be aligned.
+5. **A default-off arm that the repo cannot validate is documented, not tracked.**  The hc store policy of the same PR
+   is bit-identical and measured neutral here (+0.5 % pp4096 at best, two runs a side) while the contributor measured
+   −4.8 % on the kernel's own time on Windows / 2 cards; it is accepted **default off** behind
+   `GGML_CUDA_HC_NT_STORE`, recorded in `ENVIRONMENT.md` §7 and `patches/README.md`, and it grows **no `TODO` row** —
+   same reasoning as the retired `TODO` #460: this repo does not carry a forward-looking item it can never validate.
+
+Record: `WORKLOG.md` 261213.004; `benchmarks/r505-iq-moe-kq-f16-optin.md`; `patches/README.md` 261213.004;
+`DIAGNOSTIC.md` §53/§45; `ENVIRONMENT.md` §53/§7; `CONTRIBUTORS.md` (PR #495).

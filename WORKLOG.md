@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.004 (r505) -- PR #495 folded as an OPT-IN: the routed-expert f16 GEMM reaches `IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`IQ4_NL`/`Q2_0` (default OFF), and the hc store policy ships default off behind `GGML_CUDA_HC_NT_STORE`
+
+**Delivery change on top of r504 (new revision `r505`, not yet tagged).**  Contributor PR #495
+(`@zhq445078388`), split out of their #491 so the non-KV work could be judged without
+`campaign/fa-tu-decoupling`.  Two changes in one PR, and they are different kinds of change:
+
+* **the routed-expert f16 GEMM's IQ / Q2_0 coverage** -- `mmq-moe-kq-f16.*` (block `0006`) widened from the three
+  k-quant layouts to the six IQ/Q2_0 ones, with the fused `{gate, up, SwiGLU}` triple on both families, a `J = 64`
+  4+4 warp-split fused kernel (warps 0..3 gate, 4..7 up, the gate accumulators exchanged through the dead `ytile`
+  LDS) and a `J = 64` down kernel with a flat F32→F16 pre-pass, taken above 24 tokens per expert; the `mmq.cu`
+  pair-fuse matcher (block `0012`) now asks `ggml_cuda_moe_kq_f16_type_ok()` instead of a literal type list.
+* **an hc store policy** -- non-temporal stores for `hc_combine_norm_f32`'s `out_res`/`out_xn` plus `float4` loads
+  (`hyperconn.cu`, block `0012`).
+
+**The ruling (the maintainer's, 2026-12-13): the IQ arm is opt-in, the hc store policy is default off.**  The
+numbers behind it, all measured here (`benchmarks/r505-iq-moe-kq-f16-optin.md`; IQ3_S, 3 devices `-sm layer`):
+
+| arm | result |
+|---|---|
+| greedy text, arm unset vs the r504 build | `8975ff65a33c` = `8975ff65a33c` -- **the default tree is bit-identical** |
+| greedy text, `_IQ=1` | `e82e1992943a` (value change, expected) |
+| greedy text, `_J64=0` / `_GLU=0` / `HC_NT_STORE=1` | `e82e1992943a` / `e82e1992943a` / `8975ff65a33c` -- all three bit-identical, as claimed |
+| `gate-prefill-logits --ab "GGML_CUDA_MOE_KQ_F16_IQ=0"` | **mean KLD 0.022948 / 96.235 % top-p** (limit 0.005 / 98.0 %) |
+| `llama-perplexity` wikitext c512x40 | f16 **2.7355 ± 0.0529** vs MMQ **2.7238 ± 0.0525** -- no closer to the reference |
+| pp4096 `-ub 2048` | 2376.0 → **2682.7 t/s (+12.9 %)**; `_J64=0` 2625.0 (+2.2 % is the J=64 tile); tg flat |
+| pp4096 at the tool's ubatch | 1617.1 → 2027-2079 t/s (**+25 %**) |
+| hc store policy, pp4096 | neutral (+0.5 % at best over two runs a side), tg flat |
+
+So the r494 direction argument **does not transfer**: MMQ keeps the IQ grid/sign codes exact and quantises only the
+activation, while this kernel rounds the dequantized weight *and* the activation to f16 -- and the PPL point agrees.
+A path over the KLD limits is never a default (`GGML_CUDA_MMB_FP8` is the same rule), so
+`GGML_CUDA_MOE_KQ_F16_IQ=1` opts in and `GGML_CUDA_MOE_KQ_F16_J64` is the width knob inside that arm.  The hc store
+policy is accepted **default off**: bit-identical, neutral here, and its −4.8 % on the kernel's own time is the
+contributor's Windows / 2-card measurement, which this repo does not validate.
+
+**What the fold added (the corrections, all in this change).**  The `_IQ` default inverted; the **8-expert
+`MUL_MAT_ID` cases `IQ2_S` and `IQ3_XXS` never had** -- every case those layouts carried used 4 experts, which
+`mmq_rdna3_5_id_n_experts_ok()` (≥ 8) declines, so the census read `f16=0` and two of the six new layouts had no op
+oracle at all (with the cases the arm reads `f16=4` and 20/20 pass at NMSE ≤ 5e-4; switch off, `f16=0/declined=6`);
+`GGML_CUDA_HC_NT_STORE` (the submission had no switch and no census, so it could be neither A/B'd nor bisected); the
+`float4` load alignment predicate for `block_out`/`res` (the fast path opened on `vec4`, which checks `dst`/`xn`/`gamma`
+and must not be tightened -- it also selects the reduction grouping); and the fold itself: `0006` for the two kernel
+files, `0012` for `mmq.cu`, `hyperconn.cu` and the tests, by the last-toucher rule.
+
+**Re-cut.**  `git commit --fixup` + `rebase --autosquash` into the two block commits, `make-patches.sh`, and the
+optional artifacts `0100`/`0101` re-cut against the new default tree (they drift with it, gate 47).  `release.json` =
+`v19-8e821c729-r505`, tip `f73ae8bd2` (derived by `make-release.sh`, never typed), tree `326cc7e0`, `optional_tree`
+`3b037571`.
+
+**Records.**  `INVARIANTS.md` r505 (five items: the layout argument, the op-coverage/census rule, the tiling oracle,
+the vector-load alignment rule, the unvalidated default-off arm); `patches/README.md` 261213.004; `DIAGNOSTIC.md`
+§53 (the two switches) and §45 (the hc store row); `ENVIRONMENT.md` §53/§7; `CONTRIBUTORS.md` (PR #495, **register**);
+`benchmarks/r505-iq-moe-kq-f16-optin.md`.
+
 ## 261213.001 (no delivery revision) -- `wip/` campaign audit: the frozen two-arm artifact is archived out of `wip/`, and the index and the day file are repaired
 
 **Scope.**  This repo's records only.  **No patch artifact changed** — `patches/*.patch`,
