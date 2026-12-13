@@ -12,7 +12,7 @@ small changes to a handful of files force a full FlashAttention rebuild.
 |---|---|---|
 | `S0` | **done** | the matrix reproduces on `gfx1201`; a 1-line policy edit measures **4 m 54 s / 111 CPU-min** (a `touch` with unchanged content: 1.6 s — ccache handles a touch, not an edit) |
 | `S1` | **SHIPPED, r508** (tree `cc17c612`, tip `23bf92d99`) | a policy **body** edit: **178 objects / 4 m 54 s -> 1 object / 1.3 s** (2.6 s wall with the link, re-measured on the shipped tree).  The design's own `S1` shape did *not* reach this — [`MEASUREMENTS.md`](MEASUREMENTS.md) §M7.1: the bodies must leave the include cone, not merely the file.  The optional `0101` was re-cut in the same change |
-| `S2` | **in progress** (census done) | **viable but modest**: 52 delivery-added inline functions, 98 call edges, widest fan-out 8 files -> ~315 objects down to tens ([`MEASUREMENTS.md`](MEASUREMENTS.md) §M8) |
+| `S2` | **SHIPPED, r509** (tree `ecf6d15c`, tip `54f58c195`) | the census picked 14 of the 52 functions by object fan-out: an edit to one rebuilds **14 objects / 1 m 32 s** against **318** (the whole backend) before.  3 stay because `common.cuh` calls them, 4 because their cone is most of the backend ([`MEASUREMENTS.md`](MEASUREMENTS.md) §M8) |
 | `S3`/`S4` | not started | the high-conflict half, still `D2` |
 | `S5` | not started | — |
 

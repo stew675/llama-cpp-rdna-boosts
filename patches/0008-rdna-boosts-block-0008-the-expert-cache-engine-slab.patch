@@ -445,192 +445,6 @@ index 286df0214..92ffd7bb3 100644
      # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
      # runtime behaviour was carried by it.  The tile/mma globs themselves moved into that function.
      file(GLOB   SRCS "template-instances/mmq*.cu")
-diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-index 6e37fa62d..99fd04fda 100644
---- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-+++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
-@@ -717,6 +717,7 @@ static __global__ void flash_attn_tile_gqa6_fold(
-     using T_KV = std::conditional_t<type_KV == GGML_TYPE_BF16, nv_bfloat162, half2>;
-     // The strides arrive divided by the instance's own element size (upstream's typed contract).
-     const T_KV * K_h2 = (const T_KV *) (K + off_KV);
-+    const T_KV * V_h2 = (const T_KV *) (V + off_KV); // K and V have same shape
-     const fattn_kv_native_t kv_q8 = {
-         kv_is_native ? K + off_KV : nullptr,
-         kv_is_native ? V + off_KV : nullptr,
-diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 7583e2297..2a8b23215 100644
---- a/ggml/src/ggml-cuda/fattn-tile.cuh
-+++ b/ggml/src/ggml-cuda/fattn-tile.cuh
-@@ -572,9 +572,6 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
- template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
-     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
- static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
--        T_vec_dot   * const Q_tmp,
--        const T_K   * const __restrict__ K_h2,
--        T_vec_dot   * const KV_tmp,
-         const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
-         const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
-         T_Q        * const Q_tmp,
-@@ -584,26 +581,42 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
-         const int k_VKQ_sup,
-         const int k_KQ_0,
-         float * KQ_acc,
--        const int32_t * const __restrict__ rows) {
--    constexpr int cpy_nb = 16;
-+        const fattn_kv_native_t kv_q8, const int32_t * const __restrict__ rows) {
-+    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-     constexpr int cpy_ne = cpy_nb / 4;
- 
-     constexpr int ncols = ncols1*ncols2;
-     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
-     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
- 
-+    // Issue #30 item 2: this must test the same set the native dequant loaders support, i.e. the
-+    // kernels' compile-time K/V type, not a hand-written list -- when this tested only q8_0/q4_0,
-+    // the q4_1/q5_0/q5_1/iq4_nl instantiations took the F16 branch and read a staging buffer that
-+    // need_f16_K == false had left unwritten (NaN in the KQ dot product).
-+    // The native arm is chosen by the instance's compile-time K/V type, which is also what derives
-+    // need_f16_K in the launcher, so a biased op over a native cache reads it natively with the bias
-+    // applied at the KQ level (iter's `bias_indexed` term).  Only the ROWS form needs the indirection,
-+    // which is what `use_kv_rows` selects below.
-+    // A sparse load always takes the indirection-capable staged loader: the native (V4) dequant loader
-+    // has no indirect arm, and `use_sparse` is compile-time so the native instantiation is simply not
-+    // used for the sparse one.  The launcher pairs this with a forced F16 staging (need_f16_K), because
-+    // a staging buffer this branch does not fill would read unwritten memory (the Issue #30 item 2 trap).
-+    if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
-         // V4: read and dequantize the raw quantized cache rows instead of an F16 staging copy.
-         flash_attn_tile_load_tile_native<type_K, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
-             (kv_q8.K + int64_t(k_VKQ_0)*kv_q8.stride_K, KV_tmp, kv_q8.stride_K, k_KQ_0, k_VKQ_sup);
-+    } else {
-         // upstream 94a1e4b72's loader spine: the copy width, the K tile's cpy_ne padding and the RDNA2
-         // clamp live in flash_attn_load_tile_impl (fattn-common.cuh) now; the pointer is the tile's
-         // first column and k_VKQ_0 is the row window, exactly as the matrix expects.
-         constexpr int stride_tile_K = std::is_same_v<T_tile, float> ? nbatch_K + cpy_ne : nbatch_K/2 + cpy_ne;
-         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, use_kv_rows || use_sparse, false, T_K, T_tile>
-+            (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
-     }
-     __syncthreads();
- 
- #ifdef FAST_FP16_AVAILABLE
-+    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
-     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<type_K, type_V>();
-     using T_fast = std::conditional_t<use_bf16, nv_bfloat162, half2>;
-     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
-@@ -618,7 +631,6 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
-         constexpr int nsteps = (nbatch_K/2) / cpy_ne;
-         constexpr int nrows  = nbatch_fa/(np*warp_size);
- #pragma unroll
--    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
-         for (int step = 0; step < nsteps; ++step) {
-             const int k_KQ_1 = step*cpy_ne;
-             __align__(16) half2 K_k[nrows][cpy_ne];
-@@ -770,9 +782,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
-     constexpr int nbatch_K_last = DKQ % nbatch_K;
- #pragma unroll
-     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
-+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
-+            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
-     }
-     if (nbatch_K_last > 0) {
-         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
-+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
-+            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
-     }
- 
-     // Apply logit softcap + mask, update KQ_max:
-@@ -780,6 +796,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
-     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-         const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
- 
-+        // V3 derived kq mask: cell values are derived instead of read from the packed mask, and the
-+        // choice is made ONCE per query row rather than once per cell.  Testing it inside the unrolled
-+        // KV loop (the first cut of this) cost ~0.5-0.8 % of tile decode at depth on gfx1201/gfx1100:
-+        // the per-iteration test makes the compiler rematerialize `derived` out of the parameter space
-+        // instead of keeping it in registers, and this kernel is register-bound by design.  Hoisting
-+        // it leaves the packed path's code generation as it was, so decode pays nothing.
-         if (derived.cell_pos != nullptr) {
-             // The query token's visibility window, constant across the i loop below.  An empty or
-             // foreign cell carries the INT32_MIN sentinel, which is below every tok_lo, so it falls
-@@ -830,6 +852,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
-                 if (!oob_check || i_KQ < k_VKQ_sup) {
-                     // the mask term, plus upstream #33063's indexed bias: one bias bin per (query, key)
-                     if (bias_indexed || ncols2 > 1 || mask) {
-+                        const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
-                         const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
-                         KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
-                     }
-@@ -914,11 +937,15 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
-     static_assert(nbatch_V % np == 0, "bad nbatch_V");
- #pragma unroll
-     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
-+        if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
-             flash_attn_tile_load_tile_native<type_V, warp_size, nwarps, nbatch_V, DV, 0, oob_check>
-                 (kv_q8.V + int64_t(k_VKQ_0 + k0)*kv_q8.stride_V, KV_tmp, kv_q8.stride_V, 0, k_VKQ_sup - k0);
-+        } else {
-             // Same spine as the K tile, with no padding on the V tile (J_padding == 0).
-             constexpr int stride_tile_V = std::is_same_v<T_tile, float> ? DV : DV/2;
-             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_tile>
-+                (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
-+        }
-         __syncthreads();
- 
-         if constexpr (use_bf16) {
-@@ -1172,6 +1199,13 @@ static __global__ void flash_attn_tile(
-     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
-     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
-     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
-+    const T_V * V_h2 = (const T_V *) (V + off_V); // K and V have same shape
-+
-+    // Native K/V rows for the quantized path (V4 + issue #30 item 2, elided for every other type).  The
-+    // tile kernel reads bf16 natively through its own T_K/T_V, so it never needs the bf16 arm here, and
-+    // each operand carries its own native code: a typed instance's two halves can differ (they only do
-+    // for the pairs a mixed cache reaches, which the launcher stages to one type -- the per-operand
-+    // form is what keeps the two halves independent).
-     constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
-     constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
-     constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
-@@ -1362,13 +1396,25 @@ static __global__ void flash_attn_tile(
-             }
-             constexpr bool oob_check = false;
-             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
-+                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0_cur, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
-         }
-         if (k_VKQ_0 < k_VKQ_max &&
-                 !(kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa))) {
-             constexpr bool oob_check = true;
-             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
-+                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
-         }
-     } else {
-+        // Branch without out-of-bounds checks.  The last tile may extend past k_VKQ_max, where the
-+        // unchecked loads would read up to nbatch_fa - 1 rows past the KV data.  In a real model that
-+        // stays inside the KV cache tensor's slack, but an exact-size operand (test-backend-ops) can
-+        // reach the neighbouring allocation.  On RDNA2 the last tile therefore takes the checked form
-+        // (zero-fills the tail rows and keeps them out of the softmax; the ncols2 == 1 branch has
-+        // always checked its tail).  The checked form used to run for the whole loop and spilled
-+        // registers on gfx1030, which is why this branch avoided it -- as a single tail tile its cost
-+        // is measured in TODO 72.  Every other target keeps this branch as it was.
-         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
-             if (kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa)) {
-                 continue;
-@@ -1377,11 +1423,15 @@ static __global__ void flash_attn_tile(
-             if (k_VKQ_0 + nbatch_fa > k_VKQ_max) {
-                 constexpr bool oob_check_tail = true;
-                 flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check_tail, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
-+                    (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-+                    stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
-                 continue;
-             }
- #endif // defined(RDNA2)
-             constexpr bool oob_check = false;
-             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
-+                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-+                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
-         }
-     }
- 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 index f88876f62..dd88746fe 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
@@ -688,610 +502,6 @@ index f88876f62..dd88746fe 100644
  bool ggml_backend_cuda_moe_cache_gather(ggml_backend_t backend, const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids, size_t slice_off, int split_axis) {
      ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_cuda_set_device(ctx->device);   // issue #294: the scheduler leaves another split's device current
-diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 3f36bb2db..12ffb92b5 100644
---- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -29,7 +29,12 @@ bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_
- }
-         const bool          is_clamp = denom->op == GGML_OP_CLAMP;
-         const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
-+            args.norm = false;
-             return true;
-+        args.norm_bias = is_bias;
-+        node_idx++;
-+
-+        // DIV <- CLAMP|SCALE, RESHAPE
-     const ggml_tensor * wf   = nd[4]->src[0];
-     const ggml_tensor * wg   = nd[8]->src[0];
-     ggml_tensor *       dst  = nd[11];
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 262d8448d..80154b84b 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -41,6 +41,7 @@
- #include "ggml-cuda/internal-ops.cuh"
- #include "ggml-cuda/mmf.cuh"
- #include "ggml-cuda/mmb.cuh"
-+#include "ggml-cuda/moe-expert-cache.h"
- #include "ggml-cuda/cpy-batch.cuh"
- #include "ggml-cuda/mmq.cuh"
- #include "ggml-cuda/mmq-few.cuh"
-@@ -121,6 +122,7 @@
- #include "ggml-cuda-vmm-region.h"
- #include "ggml-cuda-moe-cache-hooks.cuh"
- #include "ggml-cuda-arena.cuh"
-+#include "gtt-expert-store.cuh"
- 
- #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
- #include "ggml-backend-dl.h"
-@@ -385,6 +387,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
-     } else {
-         err = cudaMalloc(ptr, size);
-     }
-+    if (err == cudaErrorMemoryAllocation) {
-         (void) cudaGetLastError();
-         // OPEN 2 slab: with the movable-boundary slab the arena's physical is MAPPED INTO the slab, so
-         // freeing a table returns its bytes to the slab's free list -- never to the driver -- and ROCm
-@@ -401,6 +404,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
-                           "the VRAM; the arena cannot yield physical back to the driver.  Raise "
-                           "GGML_CUDA_SLAB_RESERVE_MIB (or disable the slab with GGML_CUDA_SLAB=0) so the "
-                           "weights / KV cache / workspaces stay outside it.\n",
-+            moe_cache_validate("device-malloc-yield");
-             return err;
-         }
-         // WIP r42 (TODO #42) fail-soft policy at the ONE choke point every device allocation can share.
-@@ -412,8 +416,12 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
-         // losing game; the policy belongs here.  Every allocator that already has its own recovery (the
-         // workspace pool flushes its cached blocks) keeps it -- this simply adds the arena to the pool of
-         // things that can be given back.  Nothing changes when the cache is off.
-+        while (moe_cache_shrink_step(device)) {
-             (void) cudaGetLastError();
-+        }
-             (void) cudaGetLastError();
-+        moe_cache_validate("device-malloc-yield");
-+    }
-                 ggml_cuda_free_min_sample(device, fb);
-                 (void) cudaGetLastError();
-     }
-@@ -2406,11 +2414,13 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
-     if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && ggml_cuda_work_alloc_debug()) {
-     }
- 
-+    if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-         // OPEN 2: the movable-boundary slab.  The compute buffer is a VIEW of the slab's work region: its
-         // base is the slab base (so a growing layout keeps its tensor addresses) and its REPORTED size is
-         // the boundary (so growth inside the region does not look like a realloc to the graph allocator).
-         // Growing past the boundary moves the split -- evicting the arena tables in the taken chunks -- and
-         // HIP is NOT called at runtime.
-+        if (ggml_cuda_slab_enabled() && ggml_cuda_slab_compute_enabled()) {
-             ggml_cuda_set_device(buft_ctx->device);
-                 // REPORT the size that was actually REQUESTED, not the slab's boundary.  The boundary is
-                 // shared by every view (the widest one pins it), so reporting it makes a small buffer
-@@ -2426,6 +2436,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
-                               buft_ctx->device);
-                 ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
-                 ctx->slab_view     = true;
-+            if (ggml_cuda_slab_cache_unusable(buft_ctx->device)) {
-+                moe_cache_disable_streaming("the movable-boundary slab cannot hold the work buffers plus the "
-+                                            "minimum MoE cache on this device (MOE_EXPERT_CACHE_MIB / "
-+                                            "GGML_CUDA_SLAB_MIN_ARENA_MIB set the floor); lower "
-+                                            "GGML_CUDA_SLAB_RESERVE_MIB if the reserve is too large");
-+            } else if (ggml_cuda_slab_configured() && ggml_cuda_slab_declined(buft_ctx->device)) {
-                 // Issue #136 (item F): the slab was armed for a host-expert model but could not be CREATED on
-                 // this device at all (VMM unavailable, bad chunk geometry, cudaMemGetInfo failure, or too
-                 // little free VRAM for the reserve).  Nothing was committed (`!inited`; the single
-@@ -2434,11 +2450,13 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
-                 // graph, which is what makes the disable safe (see `moe_cache_disable_streaming`).  If it
-                 // is somehow too late, that would be an inconsistent run: refuse to continue.
-                 const char * why = ggml_cuda_slab_decline_reason(buft_ctx->device);
-+                if (moe_cache_is_sized()) {
-                     GGML_ABORT("%s: device %d: the movable-boundary slab was armed but could not be created "
-                                "(%s), and the MoE expert cache is already sized -- it is too late to stream "
-                                "without an inconsistent run.  Set GGML_CUDA_SLAB=0 and restart, or report the "
-                                "reproduction at https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
-                                __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
-+                }
-                 static bool warned[GGML_CUDA_MAX_DEVICES] = {};
-                 if (!warned[buft_ctx->device]) {
-                     warned[buft_ctx->device] = true;
-@@ -2452,6 +2470,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
-                                    "https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
-                                    __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
-                 }
-+                moe_cache_disable_streaming("the movable-boundary slab was armed but could not be created on "
-+                                            "this device");
-+            }
-+        }
-+    }
-+
- }
- 
- static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-@@ -2620,6 +2644,7 @@ int64_t ggml_hip_win_available_ram_bytes();   // GlobalMemoryStatusEx (wddm-mem.
-     ggml_cuda_async_input_drain(ctx->device);
-     ggml_cuda_set_device(ctx->device);
-     ggml_cuda_async_input_drain(ctx->device);
-+    char err[192] = {0};
-         static bool warned = false;
-             warned = true;
-     static bool init[GGML_CUDA_MAX_DEVICES] = {};
-@@ -5256,6 +5281,15 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
-     const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
-     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
- 
-+    GGML_ASSERT(ffn_up && ffn_gate && glu);
-+
-+    if (!is_mul_mat && !is_mul_mat_id) {
-+        return false;
-+    }
-+
-+    // a scaled pair is not fused by this delivery: none of its fused gate/up kernels applies the weight
-+    // scale that upstream a38695013 attached to the matmul (TODO #405 threads it).  Declining is exact --
-+    // the plain matmuls plus ggml_cuda_op_mul_mat_scale are the same numbers.
-     if (ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) {
-         return false;
-     }
-@@ -5545,7 +5579,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
-     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
- 
-+    if (moe_cache_enabled() && src0->buffer != nullptr && ids != nullptr) {
-         moe_cache_heat_observe(dst, src0, ids, ctx.stream(), ctx.device);
-+    }
- 
-     // wip/moe-expert-cache slot-remap consumer: if the scheduler handed this expert table to the
-     // cache (the backend iface `moe_cache_update` returned true), read the compact arena and the
-@@ -5553,6 +5589,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
-     // which the cache aliased; `moe_cache_get_table` maps it to the arena.  The shallow `src0`/
-     // `ids` copies are re-dispatched through this same function, whose cache check then misses
-     // (the copies are stack pointers), so the normal kernel selection runs on the compact table.
-+    if (moe_cache_enabled()) {
-         void *    arena   = nullptr;
-         void *    remap   = nullptr;
-         int64_t   n_slots = 0;
-@@ -5590,6 +5627,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
-         // TODO #335/#336: the cache declined this table.  If a take-over hook had told the scheduler to skip
-         // `input_cpy` for it (and the slab then took its arena before this launch), that buffer holds stale or
-         // uninitialised bytes; re-fill it from the host master.  No promise outstanding -> no work.
-+        moe_cache_repair_copy(src0, ctx.device, ctx.stream());
-+    }
- 
-     GGML_TENSOR_BINARY_OP_LOCALS
- 
-@@ -5598,6 +5637,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
- 
-     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
-     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-+    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
-+    // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
-+    // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
-     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL && src0->buffer != nullptr &&
-         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
-         ggml_is_contiguous(ggml_get_src_scale(dst, 0));
-@@ -6614,11 +6656,21 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
-     // wip/adaptive-kv-stream-comparison (DESIGN §2.3): a STAGED windowed KV must not capture -- see
-     // ggml_cuda_kv_stage_graphs_declined, which carries the measurement.
- 
-+    if (moe_cache_enabled() && !moe_cache_ready()) {
-+        for (int i = 0; i < cgraph->n_nodes; i++) {
-             const ggml_tensor * n = cgraph->nodes[i];
-+            if (n->op == GGML_OP_MUL_MAT_ID && n->ne[2] <= MOE_EXPERT_CACHE_MAX_TOK) {
-+                return false;
-+            }
-+        }
-+    }
- 
-     bool use_cuda_graph = true;
-     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
- 
-+    // The arch is a property of the device this graph runs on, not of the node, so read it once (and only
-+    // if a MUL_MAT_ID is found): `ggml_cuda_get_device()` is a cudaGetDevice() runtime call, and a decode
-+    // split carries several MUL_MAT_IDs.
-     int cc = -1;
- 
-     for (int i = 0; i < cgraph->n_nodes; i++) {
-@@ -7545,6 +7597,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
-     // (a scope guard: every return path) keeps the repair's premise to the pass that made the promise.
-     struct moe_cache_pass_guard {
-         int device;
-+        ~moe_cache_pass_guard() { (void) moe_cache_pass_end(device); }
-     } moe_cache_pass_guard_inst{cuda_ctx->device};
- 
-     bool use_cuda_graph             = false;
-@@ -7720,6 +7773,10 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
- 
- 
- 
-+static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
-+static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
-+                                                 int64_t * gather_read);
-+
- static const ggml_backend_i ggml_backend_cuda_interface = {
-     /* .get_name                = */ ggml_backend_cuda_get_name,
-     /* .free                    = */ ggml_backend_cuda_free,
-@@ -7736,7 +7793,27 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
-     /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
-     /* .event_record            = */ ggml_backend_cuda_event_record,
-     /* .event_wait              = */ ggml_backend_cuda_event_wait,
-+    /* .stage_buffer            = */ ggml_backend_cuda_stage_buffer,
-+    /* .stage_upload            = */ ggml_backend_cuda_stage_upload,
-+    /* .stage_gather            = */ ggml_backend_cuda_stage_gather,
-+    /* .stage_wait              = */ ggml_backend_cuda_stage_wait,
-+    /* .stage_d2d               = */ ggml_backend_cuda_stage_d2d,
-+    /* .stage_h2d_gbps          = */ ggml_backend_cuda_stage_h2d_gbps,
-+    /* .stage_input             = */ nullptr, // the CUDA backend stages into a single ring: stage_buffer
-     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
-+    /* .moe_cache_update        = */ ggml_backend_cuda_moe_cache_update,
-+    /* .moe_cache_take_over     = */ ggml_backend_cuda_moe_cache_take_over,
-+    /* .moe_cache_band          = */ ggml_backend_cuda_moe_cache_band,
-+    /* .moe_cache_gather        = */ ggml_backend_cuda_moe_cache_gather,
-+    /* .moe_cache_remap         = */ ggml_backend_cuda_moe_cache_remap,
-+    /* .moe_cache_pool_backed   = */ ggml_backend_cuda_moe_cache_pool_backed,
-+    /* .cpy_tensor_async_nowait = */ ggml_backend_cuda_cpy_tensor_async_nowait,
-+    /* .moe_cache_pending      = */ ggml_backend_cuda_moe_cache_pending,
-+    /* .moe_cache_register     = */ ggml_backend_cuda_moe_cache_register,
-+    /* .moe_cache_in_place     = */ ggml_backend_cuda_moe_cache_in_place,
-+    /* .moe_cache_prefill_stream = */ ggml_backend_cuda_moe_cache_prefill_stream,
-+    /* .stage_release           = */ ggml_backend_cuda_stage_release,
-+    /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
- };
- 
- // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
-@@ -7791,6 +7868,8 @@ static std::string ggml_cuda_device_description(int device) {
-         description += " (dev p" + std::to_string(info.devices[device].physical_device) +
-                        "/v" + std::to_string(info.devices[device].virtual_index) + ")";
-     }
-+    // expose the AMD gfx id in the description: host-side (model-layer) code keys per-arch
-+    // policies (e.g. the qwen4exp QSA dense-vs-sparse decode crossover) off the device string
-     const int cc = info.devices[device].cc;
-     if (cc >= GGML_CUDA_CC_OFFSET_AMD) {
-         char buf[16];
-@@ -8682,6 +8761,32 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
-     // consumer can read the compact arena.  ONLY within the decode band: above it the cache is not
-     // involved, and forcing offload there took the >8-token batched decode off its normal path
-     // (measured: `llama-batched-bench -npl 16` 137 -> 52 t/s with the cache merely enabled).
-+    if (moe_cache_enabled() && op->op == GGML_OP_MUL_MAT_ID &&
-+        op->ne[2] <= MOE_EXPERT_CACHE_MAX_TOK) {
-+        return true;
-+    }
-+
-+    // Issue #323: a routed MoE whose expert bank is in the delivery's HOST-EXPERT tier ALWAYS runs on the
-+    // GPU, whatever the ubatch width.
-+    //
-+    // `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) exists because a host weight is uploaded whole before the op
-+    // runs, so for a small batch the copy costs more than the CPU compute -- true for a plain host weight and
-+    // NOT true here, on both axes of the comparison:
-+    //   * the GPU arm does not upload the bank: the expert cache serves the routed set from the arena/pool,
-+    //     or streams only the experts that are not resident, through the delivery's own coalesced parallel
-+    //     read engine (block 15's prefill stream / block 12's staging ring);
-+    //   * the CPU arm reads the SAME bytes out of the pageable model mapping (Brian's trace: a page fault and
-+    //     `do_sync_mmap_readahead` per 4 KiB, all OpenMP threads on one page-cache lock) and then computes
-+    //     them at CPU rates.
-+    // So between the cache band and 32 tokens the CPU arm was dominated on both counts, and only that window
-+    // was affected -- at or below the band the take-over above already forces the GPU, at 32 and above the
-+    // generic threshold did.  Measured (Flash-Next GSQ-RCO IQ3_S, 2 x R9700, `-ncmoe 47 -lme 47`, a 19-token
-+    // prompt, prompt eval): pool tier **2.2 -> 102.5 t/s**, pinned master **67.6 -> 93.7**, cache off
-+    // (`MOE_EXPERT_CACHE_MIB=0`) **3.0 -> 17.2**.  It also removes a purity split: the same routed op used to
-+    // run on a different backend depending on how many tokens happened to share its ubatch.
-+    //
-+    // The width-independent offload is the whole point: `MOE_EXPERT_PREFILL_IN_PLACE`-style width gates are
-+    // decisions about a table the cache manages, and this one is not a width gate.
-     if (ggml_cuda_moe_host_offload() && op->op == GGML_OP_MUL_MAT_ID) {
-         const ggml_tensor * w = op->src[0];
-         if (w != nullptr && w->buffer != nullptr && ggml_backend_buft_is_cuda_host_expert(w->buffer->buft)) {
-@@ -8889,6 +8994,7 @@ static bool slab_transport_fill_keepup(int device, size_t max_host_table) {
- static bool slab_stage_region_zero_carve_latch(int device, size_t max_host_table) {
-     if (g_transport_zero_carve < 0) {
-         bool zero = false;
-+        if (moe_cache_host_pool_requested()) {
-             const char * stage_env  = getenv("GGML_SCHED_STAGE");
-             const char * select_env = getenv("GGML_SCHED_STAGE_SELECT");
-             const char * dg         = getenv("GGML_SCHED_DEVGATHER");
-@@ -8904,6 +9010,7 @@ static bool slab_stage_region_zero_carve_latch(int device, size_t max_host_table
-             if (!zero) {
-                 zero = !slab_transport_fill_keepup(device, max_host_table);
-             }
-+        }
-         g_transport_zero_carve = zero ? 1 : 0;
-     }
-     return g_transport_zero_carve == 1;
-@@ -9047,43 +9154,236 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
- 
- static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
-     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
-+    const bool on = moe_cache_preflight(ctx->device, host_expert_bytes, aux_reserve_bytes);
-+    if (on && moe_cache_gtt_arena()) {
-+        // wip/apu-expert-gtt P3: the GTT tier's arena is REGISTERED HOST MEMORY, not a VRAM slab, so the
-+        // movable-boundary slab has nothing to do here -- and arming it is actively wrong on a UMA device:
-+        // it sizes itself as `free VRAM - reserve`, which on a shared host/device pool is the whole machine
-+        // (measured elsewhere at `SLAB_INIT size(VA)=98.44 GiB mapped=98.19 GiB` on this 123 GiB box, the
-+        // over-commit).  The tier's budget is the store's extent and nothing else.  Disarm so the compute
-+        // buffers take their plain path and the census has no slab to report.
-+        ggml_cuda_slab_disarm();
-+        return on;
-+    }
-+    if (on) {
-+        // fit-slab-accounting revival (G3): remember the draft-context estimate for the slab reserve (it
-+        // is created BEFORE the draft context, so the reserve has to leave room for it).
-+        ggml_cuda_slab_set_aux_reserve(aux_reserve_bytes);
-+        // wip/slab-ring-region: size the slab's reserved, non-evictable staging region from the largest
-+        // host-resident weight table.  Done here, before the slab is created, so the hole is part of the
-+        // slab from birth and never competes with the post-slab consumers for free VRAM.  The context may
-+        // later re-apply an auto-size cap (`slab_set_stage_cap`) before the slab actually exists.
-+        g_stage_max_table = max_host_table_bytes;
-+        ggml_cuda_slab_set_stage_region(slab_stage_region_bytes(ctx->device, max_host_table_bytes));
-+        // This model HAS host-resident experts, so the work/arena split is meaningful -- arm the slab.
-+        // Dense models never reach here (`llama_model_moe_cache_preflight` skips an empty host-expert map),
-+        // which is what keeps the slab off them.  Runs before the context, so before any compute buffer.
-+        ggml_cuda_slab_arm();
-+    } else {
-+        // The preflight now runs once at model load (universal, aux 0) and again from `common` with the
-+        // draft/MTP aux; if the better-informed call declines the cache, undo the earlier arm so a
-+        // cache-off run does not still withhold VRAM for an arena it will never use.
-+        ggml_cuda_slab_disarm();
-+    }
-     return on;
- }
- 
-+static void ggml_backend_cuda_device_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
-     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
-+    moe_cache_set_extra_reserve(ctx->device, bytes);
-+}
-+
-+static bool ggml_backend_cuda_device_moe_cache_stats(ggml_backend_dev_t dev, int64_t * hits, int64_t * misses, int64_t * arena_bytes) {
-+    (void) dev;
-+    return moe_cache_get_stats(hits, misses, arena_bytes);
-+}
-+
-+// TODO #59: the expert cache's decode/verify band for this device (0 = the cache is not active, so a
-+// speculative verify batch has no band to respect).  `common` clamps the draftless speculators' draft
-+// length to `band - 1` so every verify batch stays inside it: above the band the routed `MUL_MAT_ID`
-+// leaves the arena and its experts are streamed from the pinned host master every step, which on a
-+// host-expert config costs far more than the extra accepted tokens buy.
-+static int ggml_backend_cuda_device_moe_cache_band(ggml_backend_dev_t dev) {
-     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
-+    return moe_cache_enabled() ? moe_cache_max_tok_dev(ctx->device) : 0;
-+}
-+
-+static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight) {
-+    // wip/host-pool-speed (#131): see the iface comment.  `backend->context` is the CUDA backend context.
-+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-+    return moe_cache_table_is_pool(weight, ctx->device);
-+}
-+
-+// wip/flash-next-prefill: the transport selector's input (see the iface comment).
-+static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
-+                                                 int64_t * gather_read) {
-+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-+    if (covered != nullptr) { *covered = 0; }
-+    if (host != nullptr)    { *host    = 0; }
-+    if (ctx == nullptr) {
-+        if (gather_read != nullptr) { *gather_read = 0; }
-+        return;
-+    }
-+    (void) moe_cache_residency(ctx->device, covered, host, gather_read);
-+}
-+
-+static void ggml_backend_cuda_device_moe_cache_forget(ggml_backend_dev_t dev) {
-     // r143: the model that registered this device's host-expert tables is being freed (`llama_model_free`).
-     // Drop them before its host masters go: the deferred arena sizing fills EVERY registered table, so a
-     // surviving table would read freed memory (a host memcpy SIGSEGV in `fill_slot_from_host`).
-+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
-+    if (moe_cache_enabled() || moe_cache_has_tables()) {
-+        moe_cache_forget_all(ctx->device);
-+    }
-+}
-+
-+static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
-     // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
-+    (void) dev;
-+    const bool rearmed = moe_cache_rearm();
-+    // Debug validator (no-op unless MOE_EXPERT_CACHE_VALIDATE is set); runs outside the cache lock.
-+    moe_cache_validate("after-rearm");
-+    return rearmed;
-+}
-+
-+// issue #130: route the host-pool entry points through the device API so that libllama does not
-+// forward-declare and call a ggml-cuda symbol directly (a backend-DL build, and a Windows DLL, only
-+// export what is marked GGML_API).  The pool is global in ggml-cuda, so any CUDA device serves.
-+static void ggml_backend_cuda_device_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
-+    (void) dev;
-+    moe_cache_set_host_pool(on);
-+}
-+
-+// wip/host-expert-tier: the persisted heat prior, so the loader can fill the pinned host-master tier in
-+// descending hotness.  The prior is process-global in the cache, so any CUDA device serves.
-+static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
-     GGML_UNUSED(dev);
-+    moe_cache_set_host_fill_mode(direct);
-+}
-+
-+    (void) dev;
-+    moe_cache_set_host_pool_budget(bytes, explicit_abs);
-+
-+static void ggml_backend_cuda_device_moe_heat_open(ggml_backend_dev_t dev, const char * model_path) {
-+    (void) dev;
-+    moe_cache_heat_open(model_path);
-+}
-+
-+    (void) dev;
-+    return moe_cache_heat_table_score(layer, name, n_experts, host_bytes);
-+
-+    (void) dev;
-+static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(ggml_backend_dev_t dev) {
-     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-     if (dev_ctx == nullptr) {
-         return nullptr;
-     }
-+    if (ggml_cuda_info().devices[dev_ctx->device].integrated) {
-+        // wip/apu-expert-gtt P3: with the GTT store as the ARENA there is no pinned master at all -- the expert
-+        // tensors stay in the read-only model mapping (nothing allocated, nothing pinned) and the cache serves
-+        // every read from the GTT store.  `llama-model.cpp`'s `host_master_mapped` path then places them straight
-+        // into the mapping, which is the zero-copy source of truth this tier wants, and the buffer type still
-+        // carries this device so the scheduler offloads each expert op to its own layer's GPU.
-+        return moe_cache_gtt_arena() ? ggml_backend_cuda_host_map_buffer_type_dev(dev_ctx->device) : nullptr;
-+    }
-+    return ggml_backend_cuda_host_map_buffer_type_dev(dev_ctx->device);
-+}
-+
-+// wip/apu-expert-gtt P2: the two device hooks the model loader reaches the GTT expert store through.
-+//
-+// `open` accepts (or refuses) a budget and answers the buffer type the resident expert tables should be
-+// placed in; the loader makes the placement decision itself (`plan_host_expert_placement`, so `-lme` and the
-+// heat ranking are the DISCRETE path's own code, not a second policy).  `report` prints the once-per-load
-+// census, with the bytes the loader read from the GGUF into the GTT store.
-+    if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted()) {
-+        return nullptr;
-+    }
-+    // An APU only: on a discrete device the expert set belongs in VRAM, and this tier would be host memory
-+    // read across PCIe.  Same `prop.integrated` question the expert cache's own guard asks, and the reason
-+    // the GTT store must be provably inert on every non-APU device.
-     if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
-         return nullptr;
-     }
-+    ggml_cuda_set_device(dev_ctx->device);
-+    char err[192] = {0};
-+    if (!ggml_cuda_gtt_store_open(dev_ctx->device, extent_bytes, source, err, sizeof(err))) {
-+        GGML_LOG_WARN("%s: device %d: no GTT expert store: %s\n", __func__, dev_ctx->device, err);
-+        return nullptr;
-+    }
-+    return ggml_backend_cuda_gtt_store_buffer_type(dev_ctx->device);
-+
-+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
-+    if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted() || moe_cache_gtt_arena()) {
-+        return moe_cache_gtt_arena();
-+    }
-     if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
-         return false;
-     }
-+    ggml_cuda_set_device(dev_ctx->device);
-+    char err[192] = {0};
-+    if (!ggml_cuda_gtt_store_open(dev_ctx->device, extent_bytes, "arena", err, sizeof(err))) {
-+        GGML_LOG_WARN("%s: device %d: no GTT arena: %s\n", __func__, dev_ctx->device, err);
-+        return false;
-+    }
-+    return moe_cache_preflight_store(dev_ctx->device, extent_bytes, pinned_layers, n_pinned_layers);
-+
-+static size_t ggml_backend_cuda_device_gtt_store_arena_min(ggml_backend_dev_t dev) {
-     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-+    if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted()) {
-+        return 0;
-+    }
-+    // Only an integrated device offers the arena (`gtt_store_arena` refuses every other device), and the floor
-+    // belongs to the cache that serves it -- one definition, `moe_cache_gtt_arena_floor()`.
-     if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
-         return 0;
-     }
-+    return moe_cache_gtt_arena_floor();
-+}
-+
-+static size_t ggml_backend_cuda_device_gtt_store_free_bytes(ggml_backend_dev_t dev) {
-     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-     if (dev_ctx == nullptr) {
-         return SIZE_MAX;
-     }
-+    if (moe_cache_gtt_arena()) {
-+        // The live store IS this run's arena: its extent is the trunk's budget and the cache reserves its slots
-+        // out of the same free list, so there is nothing to share.  A second model taking bytes from here would
-+        // silently shrink the trunk's residency (measured: a 2 550 MiB head out of an 8 192 MiB arena).
-         return 0;
-+    }
-+    return ggml_cuda_gtt_store_free_bytes(dev_ctx->device);
-+}
-+
-+static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev) {
-     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-     if (dev_ctx == nullptr) {
-         return SIZE_MAX;
-     }
-+    return ggml_cuda_gtt_store_lockable();
-+}
-+
-+// issue #439: does a weight placed on this device come out of a pool of its own, i.e. memory the CPU cannot
-+// allocate from and the platform's system-RAM figure does not describe?
-+//
-+// Windows/WDDM is where this matters.  An APU's frame buffer there is a DEDICATED segment the firmware carves
-+// out at boot, so the OS's available-RAM figure excludes it and the CPU cannot allocate from it -- which is
-+// why a 32 GiB carve-out box reports ~10 GiB of MemAvailable while the adapter reports ~44 GiB free.  Past the
-+// segment's commit limit WDDM does not refuse an allocation, it spills to the adapter's APERTURE segments, and
-+// those ARE system RAM: so the number the loader needs is the LOCAL segments' free, which is exactly what
-+// `cudaMemGetInfo` returns on Windows (`ggml_hip_mem_get_info` takes the smaller of HIP's and WDDM's, see
-+// `wddm-mem.cu`), and the spill over it is charged to the host pool by the caller.
-+//
-+// Linux/amdgpu is the other way round: an APU's device allocations are GTT pages, i.e. THE SAME system RAM the
-+// CPU allocates from, and `MemAvailable` describes them.  Counting them a second time against a device pool of
-+// their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
-+// 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
-+// arithmetic.
-     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-     if (dev_ctx == nullptr) {
-         return;
-     }
-+    ggml_cuda_gtt_store_report(dev_ctx->device, filled_bytes, n_tables, n_slots);
-+
- static size_t ggml_backend_cuda_device_slab_work_size(ggml_backend_dev_t dev) {
-     // OPEN 2 (TODO #42): the movable-boundary slab WORK region's current size (the boundary), or 0 when this
-     // device has no slab.  `llama_context` compares it against the narrow size it last settled on to decide
-@@ -9210,6 +9510,10 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-     /* .event_new               = */ ggml_backend_cuda_device_event_new,
-     /* .event_free              = */ ggml_backend_cuda_device_event_free,
-     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
-+    /* .moe_cache_preflight     = */ ggml_backend_cuda_device_moe_cache_preflight,
-+    /* .moe_cache_set_reserve   = */ ggml_backend_cuda_device_moe_cache_set_reserve,
-+    /* .moe_cache_stats         = */ ggml_backend_cuda_device_moe_cache_stats,
-+    /* .moe_cache_rearm         = */ ggml_backend_cuda_device_moe_cache_rearm,
-     /* .slab_work_size          = */ ggml_backend_cuda_device_slab_work_size,
-     /* .slab_headroom_bytes     = */ ggml_backend_cuda_device_slab_headroom_bytes,
-     /* .slab_stage_set           = */ ggml_backend_cuda_device_slab_stage_set,
-@@ -9217,16 +9521,26 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-     /* .slab_reserve_wide       = */ ggml_backend_cuda_device_slab_reserve_wide,
-     /* .slab_narrow2_floor      = */ ggml_backend_cuda_device_slab_narrow2_floor,
-     /* .slab_compute_narrow2    = */ ggml_backend_cuda_device_slab_compute_narrow2,
-+    /* .moe_cache_set_host_pool   = */ ggml_backend_cuda_device_moe_cache_set_host_pool,
-     /* .moe_cache_set_host_source = */ ggml_backend_cuda_device_moe_cache_set_host_source,
-     /* .slab_compute_plain        = */ ggml_backend_cuda_device_slab_compute_plain,
-     /* .slab_stage_region          = */ ggml_backend_cuda_device_slab_stage_region,
-     /* .slab_set_stage_cap         = */ ggml_backend_cuda_device_slab_set_stage_cap,
-     /* .slab_set_stage_unit        = */ ggml_backend_cuda_device_slab_set_stage_unit,
-     /* .slab_enabled              = */ ggml_backend_cuda_device_slab_enabled,
-+    /* .moe_host_master_buft      = */ ggml_backend_cuda_device_moe_host_master_buft,
-+    /* .moe_cache_band            = */ ggml_backend_cuda_device_moe_cache_band,
-+    /* .moe_cache_forget          = */ ggml_backend_cuda_device_moe_cache_forget,
-+    /* .moe_cache_set_host_pool_budget = */ ggml_backend_cuda_device_moe_cache_set_host_pool_budget,
-+    /* .moe_heat_open             = */ ggml_backend_cuda_device_moe_heat_open,
-     /* .moe_heat_score            = */ ggml_backend_cuda_device_moe_heat_score,
-+    /* .moe_cache_set_host_fill_mode = */ ggml_backend_cuda_device_moe_cache_set_host_fill_mode,
-     /* .gtt_store_open            = */ ggml_backend_cuda_device_gtt_store_open,
-     /* .gtt_store_report          = */ ggml_backend_cuda_device_gtt_store_report,
-+    /* .gtt_store_lockable        = */ ggml_backend_cuda_device_gtt_store_lockable,
-     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
-+    /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
-+    /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
- };
- 
- // backend reg
-@@ -9492,6 +9806,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
-     }
- 
-     // wip/moe-expert-cache Phase 1a: parse the env, allocate/report the arena (no-op if disabled).
-+    moe_cache_init(device);
-+
-+    // wip/kv-residency (TODO #117): the grow-only VMM region's oracle.  Nothing in the delivery consumes
-+    // the primitive yet (the KV buffer type that will is the next slice), so this is the only place it can
-+    // be exercised in-tree.  One-shot, env-gated, and it never changes a run's behaviour or allocation.
-+    {
-         static bool vmm_st_done = false;
-         if (!vmm_st_done) {
-             vmm_st_done = true;
-@@ -9501,6 +9821,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
-                 (void) ggml_cuda_vmm_region_selftest(device);
-             }
-         }
-+    }
- 
-     ggml_backend_t cuda_backend = new ggml_backend {
-         /* .guid    = */ ggml_backend_cuda_guid(),
 diff --git a/ggml/src/ggml-cuda/gtt-expert-store.cu b/ggml/src/ggml-cuda/gtt-expert-store.cu
 index fb1ef86ff..7a0455ab7 100644
 --- a/ggml/src/ggml-cuda/gtt-expert-store.cu
@@ -1927,42 +1137,6 @@ index 350cb149d..dcf55c8e1 100644
  void   ggml_cuda_gtt_store_release(int device, void * p, size_t size);
  
  // The largest single run still free (0 when the store is not open).  The cache's arena sizing asks this to
-diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index bb91d4a7b..77bb78597 100644
---- a/ggml/src/ggml-cuda/mmq.cu
-+++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -1109,6 +1109,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
-                                                                     ctx.device, ctx.stream(),
-                                                                     &src0_c0, &ids_c, &src0_c1);
-         if (serve == MOE_CACHE_SERVE_MIXED) {
-+            moe_cache_fusion_launched(serve, 2);
-             return 0;   // one lane would read a table the scheduler never copied: let the per-op chain resolve it
-         }
-         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
-@@ -1116,6 +1117,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
-         } else {
-             ggml_cuda_mul_mat_q_pair(ctx, node, next);
-         }
-+        moe_cache_fusion_launched(serve, 2);
-         return 1;
-     }
-     return 0;
-@@ -1183,6 +1185,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
-         const moe_cache_serve_status serve = moe_cache_fusion_serve(
-             next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr);
-         if (serve == MOE_CACHE_SERVE_MIXED) {
-+            moe_cache_fusion_launched(serve, 3);
-             return 0;
-         }
-         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
-@@ -1190,6 +1193,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
-         } else {
-             ggml_cuda_mul_mat_q_swiglu(ctx, weights, ids, next, node);
-         }
-+        moe_cache_fusion_launched(serve, 3);
-         return 1;
-     }
-     return 0;
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
 index 4495d1f83..73d6c74d6 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
@@ -2001,8 +1175,1296 @@ index 0de826c93..9683afead 100644
      // The kernel indexes in type-block units; the cold geometry is reported in bytes.
      const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
      const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index e800e0487..b2cd1b7c9 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -1,8 +1,93 @@
++#pragma once
++
++// wip/moe-expert-cache — Phase 1a foundation (2026-09-28).
++//
++// The `device_alias()` seam: every MoE expert blob address the compute kernel reads must go
++// through `moe_cache_alias_get()`.  Under one GPU / `-sm layer` the resident alias is a VRAM slot
++// holding the whole expert; under `-sm tensor` it is a VRAM slot holding *this device's slice*,
++// and the cold alias is the host master (Phase 1b: a UVA view of the pinned host slice).  Nothing
++// in this module assumes a whole-expert blob — it only knows "n_experts blobs of expert_bytes".
++//
++// Default OFF: `MOE_EXPERT_CACHE_MIB` unset/0 -> every entry point is a cheap no-op and backend
++// behaviour (and output) is bit-identical to a cache-less build.
++//
++// Env (all read once):
++//   MOE_EXPERT_CACHE_MIB=N     per-device VRAM budget in MiB; 0/unset disables (default 0).  Under
++//                              `-sm layer` each device owns a disjoint set of layers, so N is
++//                              allocated on EVERY device that owns cache tables.
++//   MOE_EXPERT_CACHE_SLOTS=S   uniform slots/table override; 0 (default) derives it from the budget
++//                              and the *measured* total expert bytes (adaptive and uniform)
++//   MOE_EXPERT_CACHE_PERIOD=P  LFRU decay period in decode steps (default 32)
++//   MOE_EXPERT_CACHE_TOUCH=T   re-touch threshold before admission (default 2; floored at 2)
++//   MOE_EXPERT_CACHE_FILL=0    disable the master->slot copy (default 1; the kernel consumer
++//                              reads the slot, so the copy must be on whenever the cache takes
++//                              an op over)
++//   MOE_EXPERT_CACHE_RESERVE_MIB=R  VRAM held back from the arena (default 1024; the arena is sized
++//                              from *free* memory, so `--fit` need not know about it)
++//   MOE_EXPERT_CACHE_PREFILL_SEED=0  disable the prompt-routing seed (default 1)
++//   MOE_EXPERT_CACHE_PREFILL_SEED_N=N  cap the seeded experts/table (0 = all slots)
++//   MOE_EXPERT_HEATMAP=0             disable the persistent cross-run expert heat map (default 1;
++//                                    only active when the cache serves host-expert tables)
++//   MOE_EXPERT_HEATMAP=load          load and seed from the heat map but never write it (aliases ro,
++//                                    read-only); a read-only heat-map FILE is also loaded and frozen,
++//                                    with no fallback to a cache directory
++//   MOE_EXPERT_HEATMAP_DIR=DIR       sidecar directory when the model directory is not writable
++//   MOE_EXPERT_HEATMAP_DEBOUNCE_S=N  minimum seconds between heat-map writes (default 60)
++//   MOE_EXPERT_HEATMAP_MAX_FAILS=N   consecutive write failures before persistence is disabled
++//                                    for the session (default 3)
++//   MOE_EXPERT_HEATMAP_DECODE_SAMPLE=N  tally a fully-resident (identity) table's DECODE routing from
++//                                    the device, one op in N (default 64, 0 disables).  Every other
++//                                    table's decode band is tallied exactly on the host; an identity
++//                                    table's routing is never read back, so this is the only tally it
++//                                    can have.  The sample is weighted by N, so the counts stay on the
++//                                    same scale as the exact tallies.
++//   MOE_EXPERT_TRACE=PATH      diagnostic (never default-on): write the raw routing of every
++//                                    `mul_mat_id` to PATH for the offline policy replayer
++//                                    (`scripts/moe-trace-replay.py`).  DECODE records come from the
++//                                    scheduler hook (the ids are already on the host); PREFILL records
++//                                    come from the device entry and pay one readback per op.  An
++//                                    identity table's decode band is not traced (it cannot miss).
++//   MOE_EXPERT_TRACE_MIB=N           trace file cap in MiB (default 1024); recording stops at the cap
++//   MOE_EXPERT_CACHE_PROVISIONAL=0  disable reclaiming pre-filled/seed slots before first hit
++//                              (default 1)
++//   MOE_HOST_POOL_MIB=N        PROCESS-WIDE pinned host pool (L2) size in MiB; 0/unset disables it
++//                              (default 0).  One pool per host tensor, shared by every device; the budget
++//                              is split over the registered host tensors.  The pool is a GPU-readable
++//                              BOUNCE BUFFER: the GPU reads it (pinned), and it is refilled from the GGUF
++//                              BUFFERED, through the page cache, so a miss is a RAM read, not disk.
++//                              Phase 2b of wip/host-expert-dio-cache.
++//   MOE_HOST_POOL_DIO=1        fill the pool with O_DIRECT instead of buffered (debug fallback only:
++//                              bypasses the page cache)
++//   MOE_HOST_POOL_PREWARM=0    do not DIO/buffered-fill every pool slot when it is built (default on)
++
++// Phase 1a status: registration + LFRU policy + arena + alias + fill + report.  The `mul_mat_id`
++// dispatch calls `moe_cache_heat_observe()` (routing tally, both bands) and the scheduler hook
++// `moe_cache_update_host()` drives the policy; see wip/ and archive/work/moe-expert-cache/.
++
++#include "ggml-backend-impl.h"
++
++#include <cstddef>
++#include <cstdint>
++
++struct ggml_tensor;
++
++// The decode/verify band the cache serves.  Prefill (n_tokens > this) keeps the full-table path
++// and its MoE fusions; the offload relaxation and the fusion guard both key off this value.
++// The cache serves a routed MUL_MAT_ID only through the routed-expert MMVQ kernel (it reads the arena
++// through the slot remap; MMQ/MMF do not), so the band is that kernel's band on the device: the narrowest
++// get_mmvq_mmid_max_batch over the quantized types (16 on RDNA4, 8 on RDNA3 / NVIDIA), never below the
++// historical 8.  GGML_MOE_CACHE_MAX_TOK lowers it (e.g. 8 = the pre-extension band).  This is the single
++// source: the scheduler asks the backend through the `moe_cache_band` iface hook.
+ int moe_cache_max_tok_dev(int device);
+ int moe_cache_max_tok();   // the current device's band
+ 
+ #define MOE_EXPERT_CACHE_MAX_TOK (moe_cache_max_tok())
+ 
++struct moe_cache_alias {
++    void * ptr;        // device-usable address; nullptr if unknown
++    bool   resident;   // true iff backed by a VRAM slot
++};
++
+ bool moe_cache_enabled();
+ // true once the cache is sized with host-expert tables: the workspace pool then keeps a free-VRAM floor on its
+ // first attempt (ggml_cuda_pool_leg::alloc)
+@@ -23,6 +108,9 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
+ // P3c: `pinned_layers` are the MTP/nextn HEAD's expert layers.  Their tables are resident at their FULL slot
+ // count and their bytes are NOT part of `-lme`'s arithmetic: the head is metadata overhead read on every draft
+ // step, so the residency policy must not be able to trade it away, and it must not eat the trunk's budget.
++bool moe_cache_preflight_store(int device, size_t extent_bytes, const int * pinned_layers, int n_pinned_layers);
++
++// True when this run's arena is the GTT store (see `moe_cache_preflight_store`).
+ bool moe_cache_gtt_arena();
+ 
+ // TODO #319: the smallest `extent_bytes` `moe_cache_preflight_store` accepts.  The model loader's `-lme` plan
+@@ -33,6 +121,17 @@ size_t moe_cache_gtt_arena_floor();
+ // WIP r42 (TODO #42): hold `bytes` of the free VRAM on `device` for the post-prefill compute layout,
+ // so the auto-sized arena does not take the space a later compute growth needs.  Called at the
+ // prefill -> decode transition, before the arena is sized.
++void moe_cache_set_extra_reserve(int device, size_t bytes);
++
++// WIP r42: aggregate the arena's cumulative counters for per-turn logging.  Returns false when the
++// cache is disabled.  The counters are process-global (one shared cache), so a before/after delta is
++// whole-process activity during the turn.
++bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes);
++
++// wip/flash-next-prefill: the RESIDENT expert bytes, lock-free, for the slab's own stats line.
++// `moe_cache_get_stats` gives the same figure but takes the cache mutex, and the cache calls INTO the slab
++// with that mutex held, so a slab->cache take would invert the order.  This reads an atomic mirror that the
++// cache maintains beside `g_arena_bytes`, so it is safe under `g_slab_mutex` and never blocks.
+ int64_t moe_cache_resident_bytes(int device);
+ 
+ // wip/flash-next-prefill: the transport selector's input -- how much of `device`'s host-resident expert set the
+@@ -50,11 +149,28 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
+ 
+ // issue #368: the cumulative host bytes a device gather has read (the experts it took from the pool or the master,
+ // counted in the gather kernel), stale by at most one graph and never behind a synchronize.
++int64_t moe_cache_gather_read(int device);
++
++// r143: the model that registered this device's host-resident expert tables is going away
++// (`llama_model_free`), so drop them BEFORE its host masters are freed.  The cache is process-global and
++// its deferred arena sizing fills every registered table, so a table whose master was freed is a
++// host-memory use-after-free (a SIGSEGV inside the fill's host memcpy).  Frees each dropped table's arena
++// slice, remap staging, bounce ring and host pool, then un-sizes the cache so the next model re-sizes on
++// its own first band pass instead of silently running uncached.  `device < 0` drops every device.
++void moe_cache_forget_all(int device);
++
++// WIP r42: fail-soft guard -- free the whole arena (once) so a compute allocation that needs the VRAM
++// can succeed; the cache is disabled for the rest of the run.  Returns true when it released anything.
+ bool moe_cache_release_arena();
+ 
+ // WIP r42: free the largest table arenas until `need_bytes` (+margin) is released, so a compute
+ // allocation that is only a little short of a contiguous block can succeed while most of the cache
+ // survives.  Returns true when anything was freed.
++bool moe_cache_shrink_arena(size_t need_bytes);
++
++// WIP r42: free ONE (the largest) table arena on `device`; the caller retries the failed allocation and
++// calls this again only if it is still short.  Device-scoped: a failed allocation on one device must not
++// evict another device's residency.  Returns false when there is nothing to free on that device.
+ bool moe_cache_shrink_step(int device);
+ 
+ // OPEN 2 (TODO #42): disable the cache outright (stream the experts from the host) because the
+@@ -87,11 +203,50 @@ void moe_cache_validate(const char * where);
+ 
+ // True when the in-place UVA cold transport is active.  Both the per-op consumer and the cache-band
+ // gate+up+GLU / down-fold kernels do the cold-region lookup, so no fusion has to stand down.
++bool moe_cache_cold_active();
++
++// True once the arena sizing has run (or an explicit slot count was given).  Before this the per-op read
++// source can still change, so CUDA graph capture must wait; after it the source is a constant per table.
+ bool moe_cache_ready();
+ 
+ // True only when the cache has at least one registered routed expert table (i.e. it observed
+ // host-resident expert weights and can participate in this run).  When false, the cache can never take
+ // an input over, so its fusions must behave exactly as if it were disabled.
++bool moe_cache_has_tables();
++
++// wip/host-pool-speed (#131): true when the routed expert table backing `weight` on `device` is served by
++// the bounded pinned host POOL (`--host-experts pool`) instead of a pinned master.  The scheduler uses this
++// to send a pool-backed table to the device gather unconditionally: its whole-table staging is the slow
++// path at every width, while the gather reads the two pinned tiers on the device.
++bool moe_cache_table_is_pool(const struct ggml_tensor * weight, int device);
++
++// True only when EVERY table has a usable arena.  The cache-band fusion guard is global (one answer
++// for the whole graph) and the gate+up fused kernel indexes the gate lane with the up table's remap, so
++// a partially-failed cache (any allocation failed, or a budget below one expert) must stand its fusions
++// down wholesale and let the per-op path run.  Returns false before sizing and for an empty cache.
++bool moe_cache_has_arena();
++
++// Per-table form of the fusion guard: true when THIS table can serve the cache-aware fused path, i.e.
++// it is an identity table (fully resident; `moe_cache_take_over` serves it with the raw ids).  The
++// global `moe_cache_has_arena()` requires ALL tables, so one evicted table flips the arithmetic of
++// every other table in the graph; this lets a resident table keep the fused path while only the
++// unserveable op(s) stand down.  `op` is the `MUL_MAT_ID` (for the layer suffix), `weight` is the
++// tensor the fused call site would redirect (the scheduler's copy or the original).
++bool moe_cache_table_serves(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device);
++
++// Geometry-only registration of a host-resident expert table (no routing needed).  The scheduler calls it
++// for every routed host-expert input of every split BEFORE the first split of a graph runs, which is what
++// arms the arena on a workload that never runs a <=8-token warmup pass and on `-sm tensor` (where the Meta
++// update hook declines every prefill width).  Idempotent.  Returns the table id, or -1 when the table must
++// stay on the scheduler's own copy path.  `slice_off`/`split_axis`/`slices` are this device's slice geometry
++// (0/-1/null for an unsplit table), exactly as `moe_cache_update_host` takes them.
++int moe_cache_register_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, int device,
++                            const struct ggml_backend_moe_slice * slices, int n_slices);
++
++// The cache is enabled, this device expects host expert tables, and the arena has NOT armed yet: the
++// scheduler keeps a routed host-expert table on the host path (off the staging ring) while this is true, so
++// the cache can observe/register/prime its table set and latch the deferred sizing.  See the comment at the
++// definition for the measurement that makes this necessary (a prefill-only workload never warmed up).
+ bool moe_cache_pending(int device);
+ 
+ // wip/slab-ring-region: the deferred arena sizing has run.  The slab's staging region must stay ARMED
+@@ -112,6 +267,16 @@ bool moe_cache_is_sized();
+ // wip/fix-gemma-4 (TODO #77/C): `slices`/`n_slices` describe a FUSED table whose device slot is the
+ // concatenation of several ranges of the host expert blob (gemma4 `ffn_gate_up_exps` under `-sm tensor`).
+ // `n_slices == 0` keeps the historical single-slice geometry (`src_off`/`host_pitch`/`split_axis`).
++int moe_cache_table(const void * src0, int layer, const char * role, int n_experts, size_t expert_bytes,
++                    const void * host, int device,
++                    const struct ggml_backend_moe_slice * slices = nullptr, int n_slices = 0);
++
++// wip/host-expert-dio-cache Phase 1 (plumbing, inert): register the on-disk source of a host-resident
++// expert tensor, keyed by its host data pointer (== the `host` passed to `moe_cache_table`).  Called by
++// the model loader with the GGUF path, the tensor's file offset and its whole-tensor geometry; the
++// per-device slice geometry is merged in `moe_cache_table`.  A no-op unless the host pool is enabled
++// (`--host-experts pool` or `MOE_HOST_POOL_MIB`), so with the pool off no state is created and behaviour
++// is byte-identical.
+ void moe_cache_set_host_pool(bool on);
+ 
+ // r362 (issue #368): did the LOADER ask for the explicit `--host-experts pool` tier?  Such a tier has no
+@@ -130,12 +295,73 @@ bool moe_cache_host_pool_requested();
+ // `MOE_EXPERT_HEATMAP` is on and a sidecar exists, in which case a caller that gets no score falls back to
+ // the model's own order.  The sidecar is the same one the residency prior uses, so a pinned set and a
+ // pool's contents are ranked by the same evidence.
++void    moe_cache_heat_open(const char * model_path);
++
++// wip/host-expert-pool-region (TODO #139): an explicit process-wide pinned-pool budget, in bytes.  The loader
++// sets it from `-lme N` when N is below the host expert set -- the same non-swappable budget, spent per EXPERT
++// (pool residency, ranked by the heat prior) instead of per TENSOR (a pinned master).  The pool's expert-indexed
++// slots are also the region's presence bitmap, and with `MOE_HOST_POOL_COLD_MULTIDEV` a resident expert is read
++// in place by any device's kernel, so residency there buys the native transport at any device count.
++// `explicit_abs` (r273): the operator typed this number, so it is a reservation and is honoured in full.
++// False = a DERIVED budget (`-lme auto`'s resolution), which the RAM ceiling may still scale.
+ void    moe_cache_set_host_pool_budget(size_t bytes, bool explicit_abs);
+ // r212: the loader's RESOLVED `--load-mode` (1 = O_DIRECT), so the host pool's fill mode can mirror it.
+ // The pool fills the same way the model was loaded, because `--load-mode` is the operator's caching
+ // decision; `MOE_HOST_POOL_DIO=0|1` still forces either arm.  -1 (never told) keeps the historical
+ // MemAvailable heuristic for a consumer that is not the CLI loader.
+ void    moe_cache_set_host_fill_mode(int direct);
++int64_t moe_cache_heat_table_score(int layer, const char * name, int n_experts, size_t host_bytes);
++
++// LFRU residency decision + alias for expert `expert` of `table`.  The single compute-path seam.
++moe_cache_alias moe_cache_alias_get(int table, int expert);
++
++// wip/moe-heatmap-persistence (R2): device-side routing tally.  Called from the CUDA `mul_mat_id`
++// dispatch (the OUTER entry, before the cache's slot-remap redirect), so the routing is counted even
++// when the host copy path is bypassed by the H2D staging transport (`stage_consumed`) and even when the ids
++// are never read back.  `ids` is the raw routing on the device.  The PREFILL band is tallied exactly
++// and, when `MOE_EXPERT_TRACE` is set, is also where the trace's PREFILL records come from; the DECODE
++// band is tallied only for a fully-resident (identity) table and only SAMPLED
++// (`MOE_EXPERT_HEATMAP_DECODE_SAMPLE`), because the eager host path tallies every other table exactly.
++// A no-op unless `MOE_EXPERT_HEATMAP` is on (default on; `=load` to freeze) or a trace is requested.
++void moe_cache_heat_observe(const struct ggml_tensor * op, const struct ggml_tensor * src0,
++                            const struct ggml_tensor * ids, void * stream, int device);
++
++// Drive the LFRU policy + slot fill from the scheduler, which is the only place the *host master*
++// (`weight`/`weight->data`) and the host-readable routing are both available (the op-offload
++// redirect makes `src0->data` point at the device `input_cpy`).  `weight_cpy` is the scheduler's
++// redirected device tensor the op will actually read; the cache aliases it to the same table so
++// `moe_cache_get_table()` can find the residency from the op.  `ids` is the contiguous host copy
++// of the routing, `n_used x n_tok` int32.  Registers the table on first call and stages the
++// slot-remapped ids (see `moe_cache_get_table`).  Returns true when it took the input over, i.e.
++// the scheduler must skip its own expert copy and let the op read the compact arena.
++// Called once per gate/up/down op per (layer, token); each weight tensor is its own table.
++//
++// `device` is the CUDA ordinal running this upload (the backend adapter's `ctx->device`); it is the
++// device that will read the arena, and the cache allocates/migrates this table's arena onto it.
++//
++// `slice_off`/`split_axis` are the per-device slice geometry under `-sm tensor` (see `moe_cache_table`);
++// they are `0`/`-1` for an unsplit table (1 GPU and `-sm layer`).  When the split backend is the Meta
++// backend it computes them per device and forwards here once per simple device.
++// Sync-free decode device remap (GGML_MOE_DEVREMAP): remap the device routing `ids` to slot ids on `stream` with the
++// residency policy one call late; true = the op reads the arena through the table's remap.  `check_only`: report
++// whether the call would take the input, change nothing.  Per table AND per device: each device maps the
++// (global) routing through its own expert -> slot map, and the cold half of that map is expressed with this
++// device's slot count -- `slots + e` for a pinned master, `slots + pool slot` for a host pool that covers the
++// table (TODO #269).  Under `-sm tensor` the Meta backend forwards it to every simple device.
++bool moe_cache_remap_dev(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
++                         void * stream, int device, bool check_only);
++bool moe_cache_update_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
++                           const int32_t * ids, int64_t n_used, int64_t n_tok,
++                           const struct ggml_backend_moe_slice * slices = nullptr, int n_slices = 0);
++
++// Host-weight expert gather (B2, session 15).  For a `-ncmoe` `MUL_MAT_ID` prefill whose expert upload is
++// NOT staged, copy only the routed experts from the host master into the scheduler's device `input_cpy`,
++// on the device, instead of reading the routing back to the host and copying per-run.  Independent of the
++// cache (it is a `-ncmoe` prefill feature; the tables need not be cache-managed).  `weight` is the host
++// master, `weight_cpy` the device tensor the op reads, `ids` the device routing (strided).
++// `slice_off`/`split_axis` are the per-device slice geometry (`0`/`-1` for an unsplit table).  `ids` is
++// the routing tensor (device resident; `ne[0] x ne[1]`, strided).
++                           const struct ggml_tensor * ids, void * stream, int device,
+ bool moe_cache_source_pageable(const void * p);
+ 
+ // wip/host-expert-master-drop (TODO #55): copy `size` bytes of a POOL-BACKED host expert master (the
+@@ -152,6 +378,30 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+ // the arena may have been written) and returns true; the caller records its completion event.  A
+ // geometry mismatch or an unusable table declines (false) so the caller uses the plain upload.  Kill
+ // switch: `GGML_MOE_CACHE_STAGE=0` (the plain whole-table upload).
++
++// wip/apu-expert-gtt P5 -- PREFILL STREAMING.  Fill the scheduler's split-input copy (`weight_cpy->data`) for a
++// prefill-band routed op from the GTT arena (a D2D for every used expert that is RESIDENT) plus a COALESCED
++// storage read of only the used experts that are not (`stage_span_fill`'s span shape, the tier's buffered read
++// transport), and skip an expert the destination buffer still holds from a previous ubatch.  The used set comes
++// from `ids` (host memory, the scheduler's own readback), so this never adds a readback.
++//
++// Returns true when `weight_cpy` holds every used expert of this op, in which case the caller MUST skip its
++// used-expert copy.  Returns false on any decline or failure -- including a partial fill -- and the caller's
++// own copy then serves the op exactly as before (it overwrites whatever this wrote), so a decline can only be
++// slower, never wrong.  Prefill band only: at or below the cache's band the arena take-over owns the op.
++// Kill switch: `MOE_EXPERT_GTT_PREFILL=0` (the whole path; the delivery's per-expert copy as before).
++// Tuning: `MOE_EXPERT_GTT_PREFILL_READERS` (the reader-pool width, default 4).
++bool moe_cache_prefill_stream(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
++                              const void * used, int64_t n_expert, int64_t n_tok, void * stream, int device);
++
++// Kernel consumer seam.  Given the op (`op`) and the (redirected) expert table the op will read
++// (`weight_cpy`) plus the CUDA ordinal running it, return the compact arena the op must read instead:
++// `arena` holds `n_slots` experts of `expert_bytes`, and `remap_dev` holds the slot-remapped ids for
++// the current routing (`n_used x n_tok` int32, device).  Returns false when this tensor is not
++// cache-managed (caller uses the normal path).
++bool moe_cache_get_table(const struct ggml_tensor * op, const struct ggml_tensor * weight_cpy, int device,
++                         void ** arena, int64_t * n_slots,
++                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok);
+ size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, void * stream);
+ 
+ // issue #327: END of a staging pass, called by the backend when it finishes computing one split's graph.
+@@ -175,12 +425,84 @@ int64_t moe_cache_pass_end(int device);
+ // identity table is served from the arena with the raw ids whatever the ubatch is, so a wide prefill no
+ // longer stages the whole table into the split input only to read the same bytes back out of the arena
+ // (measured 1489.6 -> ~3.8 k t/s prefill on 3 x RDNA4, 35B-A3B Q8_0 `-ncmoe 48 -ub 2048 -sm tensor`).
++bool moe_cache_take_over(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
++                         int64_t n_tok, int device);
++
++// Side-effect-free form of `moe_cache_take_over`: true iff that call would take `weight` over, i.e. this
++// table is an identity (fully resident) one with a usable arena.  The scheduler asks it BEFORE it plans a
++// split's staging (`moe_cache_in_place`), so the staging never fills a ring slot the take-over then makes
++// dead.  It must NOT bump `g_write_seq` or publish the alias the way the take-over does: the staging
++// snapshot's freshness is keyed on that sequence, and a query that bumped it would force every other
++// table in the pass to rebuild its two-tier map (and to order the copy stream behind the compute stream).
+ bool moe_cache_serves_in_place(const struct ggml_tensor * weight, int64_t n_tok, int device);
+ 
+ // Is the in-place prefill read armed at all (`MOE_EXPERT_PREFILL_IN_PLACE`)?  A fusion guard that stands a
+ // prefill MoE fusion down for a served-in-place table must ask this too, or the kill-switch arm would also
+ // lose its fusions and would no longer be the pre-r258 path -- every A/B of this feature, including the
+ // prefill-logit gate's `--ab` arm, would then measure two changes at once.
++bool moe_cache_prefill_in_place_enabled();
++
++// wip/moe-expert-cache: redirect a fused decode MoE (gate+up+GLU) onto the cache arenas.  When the
++// routed up table (`src0`) and the gate table (`gate`) are both cache-managed for the current routing,
++// fills the caller-owned shallow copies `src0_cpy`/`ids_cpy`/`gate_cpy` (arena base + slot-remapped ids)
++// and returns true - the caller then passes them to the mmvq gate+up+GLU fusion, which reads the compact
++// arena exactly as the unfused per-op consumer does.  Returns false when the cache is not managing this
++// op (declined for the shape, or disabled), in which case the caller keeps the original tensors - which
++// the scheduler copied in full.  Both tables must be redirected together: the hook takes over each of
++// them independently and skips the scheduler's copy, so a mixed redirect would read a stale table.
++bool moe_cache_redirect_fused(const struct ggml_tensor * op,
++                              const struct ggml_tensor * src0,
++                              const struct ggml_tensor * gate,
++                              const struct ggml_tensor * ids,
++                              int device,
++                              void * stream,
++                              struct ggml_tensor * src0_cpy,
++                              struct ggml_tensor * ids_cpy,
++                              struct ggml_tensor * gate_cpy);
++
++// TODO #327: the PREFILL fusions' in-place contract.  A prefill MoE fusion (the MMB gate+up+GLU triple, the MMQ
++// gate+up+GLU triple, the MMQ shared-quantize pair, the MMQ swiglu->down fold) reads its expert table DIRECTLY
++// instead of going through the `ggml_cuda_mul_mat_id` dispatch, so it never saw the dispatch's redirect and used
++// to stand down for a table served in place -- which made a fully resident table run a different kernel set
++// from a staged one, and a run's greedy text a function of the persisted heat prior (TODO #321, r284).  This
++// answers the same question per lane as `moe_cache_get_table` and returns the placement the fusion must use:
++//
++//   MOE_CACHE_SERVE_NONE      -- no lane is served: keep the graph's tensors (the scheduler staged them).  The
++//                                query has ALREADY re-filled any staged lane whose take-over promise a mid-pass
++//                                eviction broke (`moe_cache_repair_copy`), so the fused launch reads live bytes.
++//   MOE_CACHE_SERVE_IN_PLACE  -- every lane is served: pass `src0_cpy`/`gate_cpy`/`ids_cpy` to the fused launch.
++//   MOE_CACHE_SERVE_MIXED     -- the lanes disagree (or a lane flipped unserveable mid-call): STAND THE FUSION
++//                                DOWN.  A one-lane redirect would read a table the scheduler never copied (its
++//                                in-place decision is per split), so the per-op chain, which resolves each table
++//                                on its own, is the only correct consumer of that state.
++//
++// `gate == nullptr` is a SINGLE-lane caller (the decode down fold, the single-lane routed bias/scale folds, the
++// RDNA3_5 swiglu->down fold): it is served exactly when its one lane is, so a staged table answers NONE (issue
++// #332 -- reading it as "the gate lane is satisfied" made every gate-less fusion stand down for as long as its
++// table was staged, i.e. residency selected its kernel set again).
++//
++// Every returned placement must be fed to `moe_cache_fusion_launched()` with the fusion's census `kind`
++// (0 = mmb-glu, 1 = mmq gate+up+GLU triple, 2 = mmq shared-quantize pair, 3 = mmq swiglu->down fold,
++//  4 = decode mmvf gate+up+GLU, 5 = decode mmvq gate+up+GLU), once the launch actually happens: that census is
++// what a gate reads to prove residency no longer selects the kernel set.  Kinds 4/5 also cover the single-lane
++// routed folds (bias / scale / shared-expert / down fold), which have no gate lane; their MIXED count is a
++// decode one and now only comes from the mid-call flip, never from a plainly staged table.
++enum moe_cache_serve_status {
++    MOE_CACHE_SERVE_NONE     = 0,
++    MOE_CACHE_SERVE_IN_PLACE = 1,
++    MOE_CACHE_SERVE_MIXED    = 2,
++};
++
++enum moe_cache_serve_status moe_cache_fusion_serve(const struct ggml_tensor * op,
++                                                  const struct ggml_tensor * src0,
++                                                  const struct ggml_tensor * gate,
++                                                  const struct ggml_tensor * ids,
++                                                  int device,
++                                                  void * stream,
++                                                  struct ggml_tensor * src0_cpy,
++                                                  struct ggml_tensor * ids_cpy,
++                                                  struct ggml_tensor * gate_cpy);
++
+ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
+ 
+ // Phase 1b/3 UVA cold seam.  Given the arena base the op is reading (`src0->data` after the slot-remap
+@@ -193,4 +515,8 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
+ // right host bytes.  The strides are in BYTES; the caller converts them to the kernel's type-block
+ // units.  Returns false when cold reads are disabled or this arena is not cache-managed, in which case
+ // every id is a resident slot (the 1a contract).
++bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
++                        size_t * cold_channel_bytes, size_t * cold_row_bytes);
+ void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
++void moe_cache_selftest();         // synthetic arena fill/verify
++void moe_cache_report();           // hit/miss/fill/eviction summary
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index f5822344c..4684c8280 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -738,25 +738,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+ 
+     const int n_expert_used = weights->ne[1];
+ 
+-    const bool with_norm = denom != nullptr;
+-
+-    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
+     float clamp_val = -INFINITY;
+-    float norm_bias = 0.0f;
+-    if (denom && denom->op == GGML_OP_SCALE) {
+-        norm_bias = ggml_get_op_params_f32(denom, 1);
+-    } else if (denom) {
+-        clamp_val = ggml_get_op_params_f32(denom, 0);
+-    }
+-
+-    topk_moe_config config;
+-    config.use_sigmoid       = args.sigmoid;
+-    config.use_sqrt_softplus = args.sqrt_softplus;
+-    config.with_norm         = with_norm;
+-    config.delayed_softmax   = args.delayed_softmax;
+-    config.n_groups          = args.n_groups;
+-    config.n_group_used      = args.n_group_used;
+-    config.norm_bias         = norm_bias;
++    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
+ 
+     topk_moe_trace(false, logits, denom, args);
+     if (bias) {
+@@ -818,6 +801,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+ 
+     return true;
+ }
++
++// 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
++// mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
++// The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
++// the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
++// GGML_CUDA_ROUTER_TOPK=0: off.
+ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
+                                   const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 360cf0e61..3d564da61 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -61,6 +61,7 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
+ list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
+ 
+ file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
++# of the source list) has no target here any more -- upstream 94a1e4b72 folds every head size into the
+ # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
+ file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
+ list(APPEND GGML_SOURCES_ROCM ${SRCS})
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index ff5a0cc9d..56bd9cb4c 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1410,15 +1410,18 @@ static ggml_backend_i ggml_backend_rpc_interface = {
+     /* .stage_input             = */ NULL,
+     /* .graph_optimize          = */ NULL,
+     /* .moe_cache_update        = */ NULL,
++    /* .moe_cache_take_over     = */ NULL,
+     /* .moe_cache_band          = */ NULL,
+     /* .moe_cache_gather        = */ NULL,
+     /* .moe_cache_remap         = */ NULL,
+     /* .moe_cache_pool_backed   = */ NULL,
+     /* .cpy_tensor_async_nowait = */ NULL,
++    /* .moe_cache_pending       = */ NULL,
+     /* .moe_cache_register      = */ NULL,
+     /* .moe_cache_in_place      = */ NULL,
+     /* .moe_cache_prefill_stream = */ NULL,
+     /* .stage_release           = */ NULL,
++    /* .moe_cache_residency     = */ NULL,
+ };
+ 
+ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
+@@ -3038,8 +3041,10 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
+     /* .event_new            = */ ggml_backend_rpc_device_event_new,
+     /* .event_free           = */ ggml_backend_rpc_device_event_free,
+     /* .event_synchronize    = */ ggml_backend_rpc_device_event_synchronize,
++    /* .moe_cache_preflight  = */ nullptr,
+     /* .moe_cache_set_reserve = */ nullptr,
+     /* .moe_cache_stats      = */ nullptr,
++    /* .moe_cache_rearm      = */ nullptr,
+     /* .slab_work_size       = */ nullptr,
+     /* .slab_headroom_bytes  = */ nullptr,
+     /* .slab_stage_set        = */ nullptr,
+@@ -3047,6 +3052,7 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
+     /* .slab_reserve_wide    = */ nullptr,
+     /* .slab_narrow2_floor   = */ nullptr,
+     /* .slab_compute_narrow2 = */ nullptr,
++    /* .moe_cache_set_host_pool   = */ nullptr,
+     /* .moe_cache_set_host_source = */ nullptr,
+     /* .slab_compute_plain   = */ nullptr,
+     /* .slab_stage_region     = */ nullptr,
+@@ -3057,8 +3063,10 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
+     /* .moe_host_master_buft      = */ nullptr,
+     /* .moe_cache_band            = */ nullptr,
+     /* .moe_cache_forget          = */ nullptr,
++    /* .moe_cache_set_host_pool_budget = */ nullptr,
+     /* .moe_heat_open             = */ nullptr,
+     /* .moe_heat_score            = */ nullptr,
++    /* .moe_cache_set_host_fill_mode = */ nullptr,
+     /* .gtt_store_open            = */ nullptr,
+     /* .gtt_store_report          = */ nullptr,
+     /* .gtt_store_lockable        = */ nullptr,
+diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
+new file mode 100644
+index 000000000..874bec900
+--- /dev/null
++++ b/src/llama-expert-gtt.cpp
+@@ -0,0 +1 @@
++#include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
+diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
+index 9cb2ed38b..1e21be038 100644
+--- a/src/llama-expert-tier.cpp
++++ b/src/llama-expert-tier.cpp
+@@ -1,2 +1,11 @@
+ size_t host_experts_available_bytes() {
+ }
++void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
++    // record the tail bound before any early return: `get_tensor`'s `-ncmoe` rule reads it, and a
++    // shared-pool device refuses the placement altogether (issue #420)
++}
++void llama_model_loader::report_host_expert_placement() {
++    // wip/apu-expert-gtt P2: the GTT expert store's census, once per load, through the device that owns it (the
++    // backend knows the region's realised extent, its registration mode and its huge-page granularity; the
++    // loader knows how many slots it placed and how many bytes it read in).
++}
+diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
+index 2d5f6c75a..8c5fcc644 100644
+--- a/src/llama-kv-region.cpp
++++ b/src/llama-kv-region.cpp
+@@ -1,3 +1,26 @@
++#include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
++
++//
++// wip/kv-residency (TODO #117): provider P1 for the KV cache -- a growable VMM region instead of one
++// `cudaMalloc` of the whole context.
++//
++// The KV buffer is allocated BEFORE the movable-boundary slab exists, so `SLAB_INIT` maps `free VRAM -
++// reserve` and every token of context comes out of the MoE expert arena 1:1.  A region reserves the KV's VA
++// up front and maps physical only for the cells a run reaches, which keeps that arithmetic exact at any
++// context length without touching a kernel: the region's base never moves, so a captured graph's baked
++// pointers stay valid, and the graph's existing "view is [0, n_kv) cells" contract is exactly the mapped
++// extent.
++//
++// Gated OFF (`LLAMA_KV_REGION=1` enables).  When the backend cannot provide a region -- no VMM, a driver
++// refusal, or no such hook at all -- the plain device buffer type is used and the numbers are the old ones.
++//
++
++// `n_cells` = the PADDED extent the graph's views use (what must be MAPPED); `n_used` = the cells that
++// actually exist (the windowed KV's spill boundary follows THIS -- issue #314 F7).
++
++// Is the region PROVIDER usable at all?  Default yes: the buffer type is only ever taken when a window is
++// actually asked for (`--kv-window`, or its `LLAMA_KV_RESIDENT_CELLS` alias), so the default path is the plain device buffer and this
++// switch exists for A/B testing and bisection.  `LLAMA_KV_REGION=0` disables the provider outright.
+ typedef ggml_backend_buffer_type_t (*llama_kv_region_buft_fn)(ggml_backend_dev_t dev);
+ 
+ typedef ggml_backend_buffer_type_t (*llama_kv_pool_mirror_buft_fn)(ggml_backend_dev_t dev);
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 5a2a4161c..c22f5fa1d 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -72,6 +72,7 @@ struct llama_model_loader {
+     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
+     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
++    static const int TENSOR_NO_SCALE        = 1 << 7; // this weight takes no dequantization scale
+ 
+     int n_kv      = 0;
+     int n_tensors = 0;
+@@ -82,7 +83,26 @@ struct llama_model_loader {
+ 
+     bool use_mmap = false;
+     bool use_direct_io = false;
++    // Host-resident expert weights (`-ncmoe`/`-cmoe`) are always pinned (`ROCm_Host`) unless the caller
++    // selected `--host-experts pool`: in that mode the backend may offer a pageable, file-mapping-backed
++    // master buffer type and every GPU read is served through the bounded pinned host pool (TODO #55).
++    // The pageable `--host-experts mmap` mode was removed (issue #116).
+     bool host_expert_master_mapped() const {
++    void plan_host_expert_placement(int n_layer_trunk);
++
++    // wip/apu-expert-gtt P2: the UMA arm of the same budget.  On an integrated GPU there is no host-expert
++    // tier (`-ncmoe`/`-cmoe` are refused there, r236), so `-lme` becomes the size of the registered GTT EXPERT
++    // STORE and has to engage it by itself.  The budget, the ceiling and the ranking are the SAME code as the
++    // discrete arm (`MOE_HOST_LIMIT_FRAC` of MemAvailable, descending hotness from the persisted prior); only
++    // the granularity differs -- a whole expert tensor here rather than a per-expert pool slot, because the
++    // GTT store is a placement, not a cache (eviction is P3).
++    //
++    // P3c: `n_layer_trunk` splits the candidate set into the TRUNK (what `-lme` buys) and the MTP/nextn HEAD
++    // (`layers[n_layer()]` and above), whose tables are pinned outside that budget.
++    //
++    // issue #439: the fit arithmetic charges a weight to the pool it will actually occupy, which needs the
++    // PLACEMENT -- `load_tensors` records it in `layer_on_device`/`output_on_device` before calling here.
++    void report_host_expert_placement();
+     bool check_tensors;
+     bool no_alloc;
+     bool load_mtp;
+@@ -93,6 +113,9 @@ struct llama_model_loader {
+         // set by the caller before the create_tensor() calls
+         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+ 
++        // managed buffer size in bytes for the managed LAZY_MODE_AUTO PLE reader
++        // (qwen4exp per_layer_token_embd); 0 = no managed reader (fall back to the mmap
++        // lazy path / full load).  Set by the caller before the create_tensor() calls.
+         // decide whether this tensor is read lazily
+         // pass w to also record it, or nullptr to only ask
+         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+index e81771f7e..f881c601a 100644
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -741,6 +741,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                         mode = LLAMA_SPLIT_MODE_TENSOR;
+                     } else if (m == "relaxed-tensor") {
+                         // block 0300 (TEMPORARY): the tensor split that also admits a per-device scalar
++                        mode = LLAMA_SPLIT_MODE_RELAXED_TENSOR;
+                     } else {
+                         invalid_param = true;
+                         break;
+-- 
+2.56.1
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -29,7 +29,12 @@
+ }
+         const bool          is_clamp = denom->op == GGML_OP_CLAMP;
+         const bool          is_bias  = denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
++            args.norm = false;
+             return true;
++        args.norm_bias = is_bias;
++        node_idx++;
++
++        // DIV <- CLAMP|SCALE, RESHAPE
+     const ggml_tensor * wf   = nd[4]->src[0];
+     const ggml_tensor * wg   = nd[8]->src[0];
+     ggml_tensor *       dst  = nd[11];
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -42,6 +42,7 @@
+ #include "ggml-cuda/internal-ops.cuh"
+ #include "ggml-cuda/mmf.cuh"
+ #include "ggml-cuda/mmb.cuh"
++#include "ggml-cuda/moe-expert-cache.h"
+ #include "ggml-cuda/cpy-batch.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmq-few.cuh"
+@@ -122,6 +123,7 @@
+ #include "ggml-cuda-vmm-region.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
+ #include "ggml-cuda-arena.cuh"
++#include "gtt-expert-store.cuh"
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #include "ggml-backend-dl.h"
+@@ -386,6 +388,7 @@
+     } else {
+         err = cudaMalloc(ptr, size);
+     }
++    if (err == cudaErrorMemoryAllocation) {
+         (void) cudaGetLastError();
+         // OPEN 2 slab: with the movable-boundary slab the arena's physical is MAPPED INTO the slab, so
+         // freeing a table returns its bytes to the slab's free list -- never to the driver -- and ROCm
+@@ -402,6 +405,7 @@
+                           "the VRAM; the arena cannot yield physical back to the driver.  Raise "
+                           "GGML_CUDA_SLAB_RESERVE_MIB (or disable the slab with GGML_CUDA_SLAB=0) so the "
+                           "weights / KV cache / workspaces stay outside it.\n",
++            moe_cache_validate("device-malloc-yield");
+             return err;
+         }
+         // WIP r42 (TODO #42) fail-soft policy at the ONE choke point every device allocation can share.
+@@ -413,8 +417,12 @@
+         // losing game; the policy belongs here.  Every allocator that already has its own recovery (the
+         // workspace pool flushes its cached blocks) keeps it -- this simply adds the arena to the pool of
+         // things that can be given back.  Nothing changes when the cache is off.
++        while (moe_cache_shrink_step(device)) {
+             (void) cudaGetLastError();
++        }
+             (void) cudaGetLastError();
++        moe_cache_validate("device-malloc-yield");
++    }
+                 ggml_cuda_free_min_sample(device, fb);
+                 (void) cudaGetLastError();
+     }
+@@ -2407,11 +2415,13 @@
+     if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && ggml_cuda_work_alloc_debug()) {
+     }
+ 
++    if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+         // OPEN 2: the movable-boundary slab.  The compute buffer is a VIEW of the slab's work region: its
+         // base is the slab base (so a growing layout keeps its tensor addresses) and its REPORTED size is
+         // the boundary (so growth inside the region does not look like a realloc to the graph allocator).
+         // Growing past the boundary moves the split -- evicting the arena tables in the taken chunks -- and
+         // HIP is NOT called at runtime.
++        if (ggml_cuda_slab_enabled() && ggml_cuda_slab_compute_enabled()) {
+             ggml_cuda_set_device(buft_ctx->device);
+                 // REPORT the size that was actually REQUESTED, not the slab's boundary.  The boundary is
+                 // shared by every view (the widest one pins it), so reporting it makes a small buffer
+@@ -2427,6 +2437,12 @@
+                               buft_ctx->device);
+                 ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+                 ctx->slab_view     = true;
++            if (ggml_cuda_slab_cache_unusable(buft_ctx->device)) {
++                moe_cache_disable_streaming("the movable-boundary slab cannot hold the work buffers plus the "
++                                            "minimum MoE cache on this device (MOE_EXPERT_CACHE_MIB / "
++                                            "GGML_CUDA_SLAB_MIN_ARENA_MIB set the floor); lower "
++                                            "GGML_CUDA_SLAB_RESERVE_MIB if the reserve is too large");
++            } else if (ggml_cuda_slab_configured() && ggml_cuda_slab_declined(buft_ctx->device)) {
+                 // Issue #136 (item F): the slab was armed for a host-expert model but could not be CREATED on
+                 // this device at all (VMM unavailable, bad chunk geometry, cudaMemGetInfo failure, or too
+                 // little free VRAM for the reserve).  Nothing was committed (`!inited`; the single
+@@ -2435,11 +2451,13 @@
+                 // graph, which is what makes the disable safe (see `moe_cache_disable_streaming`).  If it
+                 // is somehow too late, that would be an inconsistent run: refuse to continue.
+                 const char * why = ggml_cuda_slab_decline_reason(buft_ctx->device);
++                if (moe_cache_is_sized()) {
+                     GGML_ABORT("%s: device %d: the movable-boundary slab was armed but could not be created "
+                                "(%s), and the MoE expert cache is already sized -- it is too late to stream "
+                                "without an inconsistent run.  Set GGML_CUDA_SLAB=0 and restart, or report the "
+                                "reproduction at https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
+                                __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
++                }
+                 static bool warned[GGML_CUDA_MAX_DEVICES] = {};
+                 if (!warned[buft_ctx->device]) {
+                     warned[buft_ctx->device] = true;
+@@ -2453,6 +2471,12 @@
+                                    "https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
+                                    __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
+                 }
++                moe_cache_disable_streaming("the movable-boundary slab was armed but could not be created on "
++                                            "this device");
++            }
++        }
++    }
++
+ }
+ 
+ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+@@ -2621,6 +2645,7 @@
+     ggml_cuda_async_input_drain(ctx->device);
+     ggml_cuda_set_device(ctx->device);
+     ggml_cuda_async_input_drain(ctx->device);
++    char err[192] = {0};
+         static bool warned = false;
+             warned = true;
+     static bool init[GGML_CUDA_MAX_DEVICES] = {};
+@@ -5257,6 +5282,15 @@
+     const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
+     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
+ 
++    GGML_ASSERT(ffn_up && ffn_gate && glu);
++
++    if (!is_mul_mat && !is_mul_mat_id) {
++        return false;
++    }
++
++    // a scaled pair is not fused by this delivery: none of its fused gate/up kernels applies the weight
++    // scale that upstream a38695013 attached to the matmul (TODO #405 threads it).  Declining is exact --
++    // the plain matmuls plus ggml_cuda_op_mul_mat_scale are the same numbers.
+     if (ggml_cuda_mm_scaled(ffn_up) || ggml_cuda_mm_scaled(ffn_gate)) {
+         return false;
+     }
+@@ -5546,7 +5580,9 @@
+     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+ 
++    if (moe_cache_enabled() && src0->buffer != nullptr && ids != nullptr) {
+         moe_cache_heat_observe(dst, src0, ids, ctx.stream(), ctx.device);
++    }
+ 
+     // wip/moe-expert-cache slot-remap consumer: if the scheduler handed this expert table to the
+     // cache (the backend iface `moe_cache_update` returned true), read the compact arena and the
+@@ -5554,6 +5590,7 @@
+     // which the cache aliased; `moe_cache_get_table` maps it to the arena.  The shallow `src0`/
+     // `ids` copies are re-dispatched through this same function, whose cache check then misses
+     // (the copies are stack pointers), so the normal kernel selection runs on the compact table.
++    if (moe_cache_enabled()) {
+         void *    arena   = nullptr;
+         void *    remap   = nullptr;
+         int64_t   n_slots = 0;
+@@ -5591,6 +5628,8 @@
+         // TODO #335/#336: the cache declined this table.  If a take-over hook had told the scheduler to skip
+         // `input_cpy` for it (and the slab then took its arena before this launch), that buffer holds stale or
+         // uninitialised bytes; re-fill it from the host master.  No promise outstanding -> no work.
++        moe_cache_repair_copy(src0, ctx.device, ctx.stream());
++    }
+ 
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+@@ -5599,6 +5638,9 @@
+ 
+     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
++    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4. Not in the expert cache's
++    // redirected re-entry (src0 is the arena copy, buffer == nullptr): its ids may be cache slots, and the kernels index
++    // the scale by the ids they read, so there the caller's ggml_cuda_op_mul_mat_scale applies it with the raw ids.
+     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL && src0->buffer != nullptr &&
+         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
+         ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+@@ -6615,11 +6657,21 @@
+     // wip/adaptive-kv-stream-comparison (DESIGN §2.3): a STAGED windowed KV must not capture -- see
+     // ggml_cuda_kv_stage_graphs_declined, which carries the measurement.
+ 
++    if (moe_cache_enabled() && !moe_cache_ready()) {
++        for (int i = 0; i < cgraph->n_nodes; i++) {
+             const ggml_tensor * n = cgraph->nodes[i];
++            if (n->op == GGML_OP_MUL_MAT_ID && n->ne[2] <= MOE_EXPERT_CACHE_MAX_TOK) {
++                return false;
++            }
++        }
++    }
+ 
+     bool use_cuda_graph = true;
+     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
+ 
++    // The arch is a property of the device this graph runs on, not of the node, so read it once (and only
++    // if a MUL_MAT_ID is found): `ggml_cuda_get_device()` is a cudaGetDevice() runtime call, and a decode
++    // split carries several MUL_MAT_IDs.
+     int cc = -1;
+ 
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+@@ -7546,6 +7598,7 @@
+     // (a scope guard: every return path) keeps the repair's premise to the pass that made the promise.
+     struct moe_cache_pass_guard {
+         int device;
++        ~moe_cache_pass_guard() { (void) moe_cache_pass_end(device); }
+     } moe_cache_pass_guard_inst{cuda_ctx->device};
+ 
+     bool use_cuda_graph             = false;
+@@ -7721,6 +7774,10 @@
+ 
+ 
+ 
++static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
++static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
++                                                 int64_t * gather_read);
++
+ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .get_name                = */ ggml_backend_cuda_get_name,
+     /* .free                    = */ ggml_backend_cuda_free,
+@@ -7737,7 +7794,27 @@
+     /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
+     /* .event_record            = */ ggml_backend_cuda_event_record,
+     /* .event_wait              = */ ggml_backend_cuda_event_wait,
++    /* .stage_buffer            = */ ggml_backend_cuda_stage_buffer,
++    /* .stage_upload            = */ ggml_backend_cuda_stage_upload,
++    /* .stage_gather            = */ ggml_backend_cuda_stage_gather,
++    /* .stage_wait              = */ ggml_backend_cuda_stage_wait,
++    /* .stage_d2d               = */ ggml_backend_cuda_stage_d2d,
++    /* .stage_h2d_gbps          = */ ggml_backend_cuda_stage_h2d_gbps,
++    /* .stage_input             = */ nullptr, // the CUDA backend stages into a single ring: stage_buffer
+     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
++    /* .moe_cache_update        = */ ggml_backend_cuda_moe_cache_update,
++    /* .moe_cache_take_over     = */ ggml_backend_cuda_moe_cache_take_over,
++    /* .moe_cache_band          = */ ggml_backend_cuda_moe_cache_band,
++    /* .moe_cache_gather        = */ ggml_backend_cuda_moe_cache_gather,
++    /* .moe_cache_remap         = */ ggml_backend_cuda_moe_cache_remap,
++    /* .moe_cache_pool_backed   = */ ggml_backend_cuda_moe_cache_pool_backed,
++    /* .cpy_tensor_async_nowait = */ ggml_backend_cuda_cpy_tensor_async_nowait,
++    /* .moe_cache_pending      = */ ggml_backend_cuda_moe_cache_pending,
++    /* .moe_cache_register     = */ ggml_backend_cuda_moe_cache_register,
++    /* .moe_cache_in_place     = */ ggml_backend_cuda_moe_cache_in_place,
++    /* .moe_cache_prefill_stream = */ ggml_backend_cuda_moe_cache_prefill_stream,
++    /* .stage_release           = */ ggml_backend_cuda_stage_release,
++    /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
+ };
+ 
+ // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
+@@ -7792,6 +7869,8 @@
+         description += " (dev p" + std::to_string(info.devices[device].physical_device) +
+                        "/v" + std::to_string(info.devices[device].virtual_index) + ")";
+     }
++    // expose the AMD gfx id in the description: host-side (model-layer) code keys per-arch
++    // policies (e.g. the qwen4exp QSA dense-vs-sparse decode crossover) off the device string
+     const int cc = info.devices[device].cc;
+     if (cc >= GGML_CUDA_CC_OFFSET_AMD) {
+         char buf[16];
+@@ -8683,6 +8762,32 @@
+     // consumer can read the compact arena.  ONLY within the decode band: above it the cache is not
+     // involved, and forcing offload there took the >8-token batched decode off its normal path
+     // (measured: `llama-batched-bench -npl 16` 137 -> 52 t/s with the cache merely enabled).
++    if (moe_cache_enabled() && op->op == GGML_OP_MUL_MAT_ID &&
++        op->ne[2] <= MOE_EXPERT_CACHE_MAX_TOK) {
++        return true;
++    }
++
++    // Issue #323: a routed MoE whose expert bank is in the delivery's HOST-EXPERT tier ALWAYS runs on the
++    // GPU, whatever the ubatch width.
++    //
++    // `GGML_OP_OFFLOAD_MIN_BATCH` (default 32) exists because a host weight is uploaded whole before the op
++    // runs, so for a small batch the copy costs more than the CPU compute -- true for a plain host weight and
++    // NOT true here, on both axes of the comparison:
++    //   * the GPU arm does not upload the bank: the expert cache serves the routed set from the arena/pool,
++    //     or streams only the experts that are not resident, through the delivery's own coalesced parallel
++    //     read engine (block 15's prefill stream / block 12's staging ring);
++    //   * the CPU arm reads the SAME bytes out of the pageable model mapping (Brian's trace: a page fault and
++    //     `do_sync_mmap_readahead` per 4 KiB, all OpenMP threads on one page-cache lock) and then computes
++    //     them at CPU rates.
++    // So between the cache band and 32 tokens the CPU arm was dominated on both counts, and only that window
++    // was affected -- at or below the band the take-over above already forces the GPU, at 32 and above the
++    // generic threshold did.  Measured (Flash-Next GSQ-RCO IQ3_S, 2 x R9700, `-ncmoe 47 -lme 47`, a 19-token
++    // prompt, prompt eval): pool tier **2.2 -> 102.5 t/s**, pinned master **67.6 -> 93.7**, cache off
++    // (`MOE_EXPERT_CACHE_MIB=0`) **3.0 -> 17.2**.  It also removes a purity split: the same routed op used to
++    // run on a different backend depending on how many tokens happened to share its ubatch.
++    //
++    // The width-independent offload is the whole point: `MOE_EXPERT_PREFILL_IN_PLACE`-style width gates are
++    // decisions about a table the cache manages, and this one is not a width gate.
+     if (ggml_cuda_moe_host_offload() && op->op == GGML_OP_MUL_MAT_ID) {
+         const ggml_tensor * w = op->src[0];
+         if (w != nullptr && w->buffer != nullptr && ggml_backend_buft_is_cuda_host_expert(w->buffer->buft)) {
+@@ -8890,6 +8995,7 @@
+ static bool slab_stage_region_zero_carve_latch(int device, size_t max_host_table) {
+     if (g_transport_zero_carve < 0) {
+         bool zero = false;
++        if (moe_cache_host_pool_requested()) {
+             const char * stage_env  = getenv("GGML_SCHED_STAGE");
+             const char * select_env = getenv("GGML_SCHED_STAGE_SELECT");
+             const char * dg         = getenv("GGML_SCHED_DEVGATHER");
+@@ -8905,6 +9011,7 @@
+             if (!zero) {
+                 zero = !slab_transport_fill_keepup(device, max_host_table);
+             }
++        }
+         g_transport_zero_carve = zero ? 1 : 0;
+     }
+     return g_transport_zero_carve == 1;
+@@ -9048,43 +9155,236 @@
+ 
+ static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
+     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
++    const bool on = moe_cache_preflight(ctx->device, host_expert_bytes, aux_reserve_bytes);
++    if (on && moe_cache_gtt_arena()) {
++        // wip/apu-expert-gtt P3: the GTT tier's arena is REGISTERED HOST MEMORY, not a VRAM slab, so the
++        // movable-boundary slab has nothing to do here -- and arming it is actively wrong on a UMA device:
++        // it sizes itself as `free VRAM - reserve`, which on a shared host/device pool is the whole machine
++        // (measured elsewhere at `SLAB_INIT size(VA)=98.44 GiB mapped=98.19 GiB` on this 123 GiB box, the
++        // over-commit).  The tier's budget is the store's extent and nothing else.  Disarm so the compute
++        // buffers take their plain path and the census has no slab to report.
++        ggml_cuda_slab_disarm();
++        return on;
++    }
++    if (on) {
++        // fit-slab-accounting revival (G3): remember the draft-context estimate for the slab reserve (it
++        // is created BEFORE the draft context, so the reserve has to leave room for it).
++        ggml_cuda_slab_set_aux_reserve(aux_reserve_bytes);
++        // wip/slab-ring-region: size the slab's reserved, non-evictable staging region from the largest
++        // host-resident weight table.  Done here, before the slab is created, so the hole is part of the
++        // slab from birth and never competes with the post-slab consumers for free VRAM.  The context may
++        // later re-apply an auto-size cap (`slab_set_stage_cap`) before the slab actually exists.
++        g_stage_max_table = max_host_table_bytes;
++        ggml_cuda_slab_set_stage_region(slab_stage_region_bytes(ctx->device, max_host_table_bytes));
++        // This model HAS host-resident experts, so the work/arena split is meaningful -- arm the slab.
++        // Dense models never reach here (`llama_model_moe_cache_preflight` skips an empty host-expert map),
++        // which is what keeps the slab off them.  Runs before the context, so before any compute buffer.
++        ggml_cuda_slab_arm();
++    } else {
++        // The preflight now runs once at model load (universal, aux 0) and again from `common` with the
++        // draft/MTP aux; if the better-informed call declines the cache, undo the earlier arm so a
++        // cache-off run does not still withhold VRAM for an arena it will never use.
++        ggml_cuda_slab_disarm();
++    }
+     return on;
+ }
+ 
++static void ggml_backend_cuda_device_moe_cache_set_reserve(ggml_backend_dev_t dev, size_t bytes) {
+     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
++    moe_cache_set_extra_reserve(ctx->device, bytes);
++}
++
++static bool ggml_backend_cuda_device_moe_cache_stats(ggml_backend_dev_t dev, int64_t * hits, int64_t * misses, int64_t * arena_bytes) {
++    (void) dev;
++    return moe_cache_get_stats(hits, misses, arena_bytes);
++}
++
++// TODO #59: the expert cache's decode/verify band for this device (0 = the cache is not active, so a
++// speculative verify batch has no band to respect).  `common` clamps the draftless speculators' draft
++// length to `band - 1` so every verify batch stays inside it: above the band the routed `MUL_MAT_ID`
++// leaves the arena and its experts are streamed from the pinned host master every step, which on a
++// host-expert config costs far more than the extra accepted tokens buy.
++static int ggml_backend_cuda_device_moe_cache_band(ggml_backend_dev_t dev) {
+     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
++    return moe_cache_enabled() ? moe_cache_max_tok_dev(ctx->device) : 0;
++}
++
++static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight) {
++    // wip/host-pool-speed (#131): see the iface comment.  `backend->context` is the CUDA backend context.
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    return moe_cache_table_is_pool(weight, ctx->device);
++}
++
++// wip/flash-next-prefill: the transport selector's input (see the iface comment).
++static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
++                                                 int64_t * gather_read) {
++    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
++    if (covered != nullptr) { *covered = 0; }
++    if (host != nullptr)    { *host    = 0; }
++    if (ctx == nullptr) {
++        if (gather_read != nullptr) { *gather_read = 0; }
++        return;
++    }
++    (void) moe_cache_residency(ctx->device, covered, host, gather_read);
++}
++
++static void ggml_backend_cuda_device_moe_cache_forget(ggml_backend_dev_t dev) {
+     // r143: the model that registered this device's host-expert tables is being freed (`llama_model_free`).
+     // Drop them before its host masters go: the deferred arena sizing fills EVERY registered table, so a
+     // surviving table would read freed memory (a host memcpy SIGSEGV in `fill_slot_from_host`).
++    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
++    if (moe_cache_enabled() || moe_cache_has_tables()) {
++        moe_cache_forget_all(ctx->device);
++    }
++}
++
++static bool ggml_backend_cuda_device_moe_cache_rearm(ggml_backend_dev_t dev) {
+     // OPEN 2 (TODO #42): re-arm the expert-cache arena after a compute-buffer drop returned the VRAM.
++    (void) dev;
++    const bool rearmed = moe_cache_rearm();
++    // Debug validator (no-op unless MOE_EXPERT_CACHE_VALIDATE is set); runs outside the cache lock.
++    moe_cache_validate("after-rearm");
++    return rearmed;
++}
++
++// issue #130: route the host-pool entry points through the device API so that libllama does not
++// forward-declare and call a ggml-cuda symbol directly (a backend-DL build, and a Windows DLL, only
++// export what is marked GGML_API).  The pool is global in ggml-cuda, so any CUDA device serves.
++static void ggml_backend_cuda_device_moe_cache_set_host_pool(ggml_backend_dev_t dev, bool on) {
++    (void) dev;
++    moe_cache_set_host_pool(on);
++}
++
++// wip/host-expert-tier: the persisted heat prior, so the loader can fill the pinned host-master tier in
++// descending hotness.  The prior is process-global in the cache, so any CUDA device serves.
++static void ggml_backend_cuda_device_moe_cache_set_host_fill_mode(ggml_backend_dev_t dev, int direct) {
+     GGML_UNUSED(dev);
++    moe_cache_set_host_fill_mode(direct);
++}
++
++    (void) dev;
++    moe_cache_set_host_pool_budget(bytes, explicit_abs);
++
++static void ggml_backend_cuda_device_moe_heat_open(ggml_backend_dev_t dev, const char * model_path) {
++    (void) dev;
++    moe_cache_heat_open(model_path);
++}
++
++    (void) dev;
++    return moe_cache_heat_table_score(layer, name, n_experts, host_bytes);
++
++    (void) dev;
++static ggml_backend_buffer_type_t ggml_backend_cuda_device_moe_host_master_buft(ggml_backend_dev_t dev) {
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+     if (dev_ctx == nullptr) {
+         return nullptr;
+     }
++    if (ggml_cuda_info().devices[dev_ctx->device].integrated) {
++        // wip/apu-expert-gtt P3: with the GTT store as the ARENA there is no pinned master at all -- the expert
++        // tensors stay in the read-only model mapping (nothing allocated, nothing pinned) and the cache serves
++        // every read from the GTT store.  `llama-model.cpp`'s `host_master_mapped` path then places them straight
++        // into the mapping, which is the zero-copy source of truth this tier wants, and the buffer type still
++        // carries this device so the scheduler offloads each expert op to its own layer's GPU.
++        return moe_cache_gtt_arena() ? ggml_backend_cuda_host_map_buffer_type_dev(dev_ctx->device) : nullptr;
++    }
++    return ggml_backend_cuda_host_map_buffer_type_dev(dev_ctx->device);
++}
++
++// wip/apu-expert-gtt P2: the two device hooks the model loader reaches the GTT expert store through.
++//
++// `open` accepts (or refuses) a budget and answers the buffer type the resident expert tables should be
++// placed in; the loader makes the placement decision itself (`plan_host_expert_placement`, so `-lme` and the
++// heat ranking are the DISCRETE path's own code, not a second policy).  `report` prints the once-per-load
++// census, with the bytes the loader read from the GGUF into the GTT store.
++    if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted()) {
++        return nullptr;
++    }
++    // An APU only: on a discrete device the expert set belongs in VRAM, and this tier would be host memory
++    // read across PCIe.  Same `prop.integrated` question the expert cache's own guard asks, and the reason
++    // the GTT store must be provably inert on every non-APU device.
+     if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
+         return nullptr;
+     }
++    ggml_cuda_set_device(dev_ctx->device);
++    char err[192] = {0};
++    if (!ggml_cuda_gtt_store_open(dev_ctx->device, extent_bytes, source, err, sizeof(err))) {
++        GGML_LOG_WARN("%s: device %d: no GTT expert store: %s\n", __func__, dev_ctx->device, err);
++        return nullptr;
++    }
++    return ggml_backend_cuda_gtt_store_buffer_type(dev_ctx->device);
++
++    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
++    if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted() || moe_cache_gtt_arena()) {
++        return moe_cache_gtt_arena();
++    }
+     if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
+         return false;
+     }
++    ggml_cuda_set_device(dev_ctx->device);
++    char err[192] = {0};
++    if (!ggml_cuda_gtt_store_open(dev_ctx->device, extent_bytes, "arena", err, sizeof(err))) {
++        GGML_LOG_WARN("%s: device %d: no GTT arena: %s\n", __func__, dev_ctx->device, err);
++        return false;
++    }
++    return moe_cache_preflight_store(dev_ctx->device, extent_bytes, pinned_layers, n_pinned_layers);
++
++static size_t ggml_backend_cuda_device_gtt_store_arena_min(ggml_backend_dev_t dev) {
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
++    if (dev_ctx == nullptr || !ggml_cuda_gtt_store_wanted()) {
++        return 0;
++    }
++    // Only an integrated device offers the arena (`gtt_store_arena` refuses every other device), and the floor
++    // belongs to the cache that serves it -- one definition, `moe_cache_gtt_arena_floor()`.
+     if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
+         return 0;
+     }
++    return moe_cache_gtt_arena_floor();
++}
++
++static size_t ggml_backend_cuda_device_gtt_store_free_bytes(ggml_backend_dev_t dev) {
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+     if (dev_ctx == nullptr) {
+         return SIZE_MAX;
+     }
++    if (moe_cache_gtt_arena()) {
++        // The live store IS this run's arena: its extent is the trunk's budget and the cache reserves its slots
++        // out of the same free list, so there is nothing to share.  A second model taking bytes from here would
++        // silently shrink the trunk's residency (measured: a 2 550 MiB head out of an 8 192 MiB arena).
+         return 0;
++    }
++    return ggml_cuda_gtt_store_free_bytes(dev_ctx->device);
++}
++
++static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev) {
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+     if (dev_ctx == nullptr) {
+         return SIZE_MAX;
+     }
++    return ggml_cuda_gtt_store_lockable();
++}
++
++// issue #439: does a weight placed on this device come out of a pool of its own, i.e. memory the CPU cannot
++// allocate from and the platform's system-RAM figure does not describe?
++//
++// Windows/WDDM is where this matters.  An APU's frame buffer there is a DEDICATED segment the firmware carves
++// out at boot, so the OS's available-RAM figure excludes it and the CPU cannot allocate from it -- which is
++// why a 32 GiB carve-out box reports ~10 GiB of MemAvailable while the adapter reports ~44 GiB free.  Past the
++// segment's commit limit WDDM does not refuse an allocation, it spills to the adapter's APERTURE segments, and
++// those ARE system RAM: so the number the loader needs is the LOCAL segments' free, which is exactly what
++// `cudaMemGetInfo` returns on Windows (`ggml_hip_mem_get_info` takes the smaller of HIP's and WDDM's, see
++// `wddm-mem.cu`), and the spill over it is charged to the host pool by the caller.
++//
++// Linux/amdgpu is the other way round: an APU's device allocations are GTT pages, i.e. THE SAME system RAM the
++// CPU allocates from, and `MemAvailable` describes them.  Counting them a second time against a device pool of
++// their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
++// 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
++// arithmetic.
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+     if (dev_ctx == nullptr) {
+         return;
+     }
++    ggml_cuda_gtt_store_report(dev_ctx->device, filled_bytes, n_tables, n_slots);
++
+ static size_t ggml_backend_cuda_device_slab_work_size(ggml_backend_dev_t dev) {
+     // OPEN 2 (TODO #42): the movable-boundary slab WORK region's current size (the boundary), or 0 when this
+     // device has no slab.  `llama_context` compares it against the narrow size it last settled on to decide
+@@ -9211,6 +9511,10 @@
+     /* .event_new               = */ ggml_backend_cuda_device_event_new,
+     /* .event_free              = */ ggml_backend_cuda_device_event_free,
+     /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
++    /* .moe_cache_preflight     = */ ggml_backend_cuda_device_moe_cache_preflight,
++    /* .moe_cache_set_reserve   = */ ggml_backend_cuda_device_moe_cache_set_reserve,
++    /* .moe_cache_stats         = */ ggml_backend_cuda_device_moe_cache_stats,
++    /* .moe_cache_rearm         = */ ggml_backend_cuda_device_moe_cache_rearm,
+     /* .slab_work_size          = */ ggml_backend_cuda_device_slab_work_size,
+     /* .slab_headroom_bytes     = */ ggml_backend_cuda_device_slab_headroom_bytes,
+     /* .slab_stage_set           = */ ggml_backend_cuda_device_slab_stage_set,
+@@ -9218,16 +9522,26 @@
+     /* .slab_reserve_wide       = */ ggml_backend_cuda_device_slab_reserve_wide,
+     /* .slab_narrow2_floor      = */ ggml_backend_cuda_device_slab_narrow2_floor,
+     /* .slab_compute_narrow2    = */ ggml_backend_cuda_device_slab_compute_narrow2,
++    /* .moe_cache_set_host_pool   = */ ggml_backend_cuda_device_moe_cache_set_host_pool,
+     /* .moe_cache_set_host_source = */ ggml_backend_cuda_device_moe_cache_set_host_source,
+     /* .slab_compute_plain        = */ ggml_backend_cuda_device_slab_compute_plain,
+     /* .slab_stage_region          = */ ggml_backend_cuda_device_slab_stage_region,
+     /* .slab_set_stage_cap         = */ ggml_backend_cuda_device_slab_set_stage_cap,
+     /* .slab_set_stage_unit        = */ ggml_backend_cuda_device_slab_set_stage_unit,
+     /* .slab_enabled              = */ ggml_backend_cuda_device_slab_enabled,
++    /* .moe_host_master_buft      = */ ggml_backend_cuda_device_moe_host_master_buft,
++    /* .moe_cache_band            = */ ggml_backend_cuda_device_moe_cache_band,
++    /* .moe_cache_forget          = */ ggml_backend_cuda_device_moe_cache_forget,
++    /* .moe_cache_set_host_pool_budget = */ ggml_backend_cuda_device_moe_cache_set_host_pool_budget,
++    /* .moe_heat_open             = */ ggml_backend_cuda_device_moe_heat_open,
+     /* .moe_heat_score            = */ ggml_backend_cuda_device_moe_heat_score,
++    /* .moe_cache_set_host_fill_mode = */ ggml_backend_cuda_device_moe_cache_set_host_fill_mode,
+     /* .gtt_store_open            = */ ggml_backend_cuda_device_gtt_store_open,
+     /* .gtt_store_report          = */ ggml_backend_cuda_device_gtt_store_report,
++    /* .gtt_store_lockable        = */ ggml_backend_cuda_device_gtt_store_lockable,
+     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
++    /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
++    /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
+ };
+ 
+ // backend reg
+@@ -9493,6 +9807,12 @@
+     }
+ 
+     // wip/moe-expert-cache Phase 1a: parse the env, allocate/report the arena (no-op if disabled).
++    moe_cache_init(device);
++
++    // wip/kv-residency (TODO #117): the grow-only VMM region's oracle.  Nothing in the delivery consumes
++    // the primitive yet (the KV buffer type that will is the next slice), so this is the only place it can
++    // be exercised in-tree.  One-shot, env-gated, and it never changes a run's behaviour or allocation.
++    {
+         static bool vmm_st_done = false;
+         if (!vmm_st_done) {
+             vmm_st_done = true;
+@@ -9502,6 +9822,7 @@
+                 (void) ggml_cuda_vmm_region_selftest(device);
+             }
+         }
++    }
+ 
+     ggml_backend_t cuda_backend = new ggml_backend {
+         /* .guid    = */ ggml_backend_cuda_guid(),
+
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1110,6 +1110,7 @@
+                                                                     ctx.device, ctx.stream(),
+                                                                     &src0_c0, &ids_c, &src0_c1);
+         if (serve == MOE_CACHE_SERVE_MIXED) {
++            moe_cache_fusion_launched(serve, 2);
+             return 0;   // one lane would read a table the scheduler never copied: let the per-op chain resolve it
+         }
+         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
+@@ -1117,6 +1118,7 @@
+         } else {
+             ggml_cuda_mul_mat_q_pair(ctx, node, next);
+         }
++        moe_cache_fusion_launched(serve, 2);
+         return 1;
+     }
+     return 0;
+@@ -1184,6 +1186,7 @@
+         const moe_cache_serve_status serve = moe_cache_fusion_serve(
+             next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr);
+         if (serve == MOE_CACHE_SERVE_MIXED) {
++            moe_cache_fusion_launched(serve, 3);
+             return 0;
+         }
+         if (serve == MOE_CACHE_SERVE_IN_PLACE) {
+@@ -1191,6 +1194,7 @@
+         } else {
+             ggml_cuda_mul_mat_q_swiglu(ctx, weights, ids, next, node);
+         }
++        moe_cache_fusion_launched(serve, 3);
+         return 1;
+     }
+     return 0;
+
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index ae5412ad9..bdaa38748 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -3,6 +3,7 @@
@@ -2013,7 +2475,7 @@ index ae5412ad9..bdaa38748 100644
  #include "quantize.cuh"
  #include "unary.cuh"
  #include "vecdotq.cuh"
-@@ -3508,6 +3509,7 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+@@ -3509,6 +3510,7 @@
              const moe_cache_serve_status serve = moe_cache_fusion_serve(mm_node, mm_node->src[0], nullptr,
                                                                         mm_ids, ctx.device, ctx.stream(),
                                                                         &src0_c, &ids_c, &gate_c);
@@ -2021,7 +2483,7 @@ index ae5412ad9..bdaa38748 100644
              if (serve == MOE_CACHE_SERVE_IN_PLACE) {
                  ggml_cuda_mul_mat_vec_q(ctx, &src0_c, mm_node->src[1], &ids_c, mul_node, &fusion_data);
              } else {
-@@ -3775,6 +3777,9 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -3776,6 +3778,9 @@
      // (MIXED) means the scheduler filled only one copy: stand the fusion down.
      ggml_tensor src0_c, ids_c, gate_c;
      const ggml_tensor * up_ids = up->op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
@@ -2031,11 +2493,11 @@ index ae5412ad9..bdaa38748 100644
      if (serve == MOE_CACHE_SERVE_MIXED) {
          return 0;
      }
+
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index dfdd6a33f..2b3e162e4 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,52 +1,8812 @@
+@@ -1,52 +1,8813 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -2044,6 +2506,7 @@ index dfdd6a33f..2b3e162e4 100644
 +#include "ggml-cuda-vmm.h"
 +
 +#include "common.cuh"
++#include "common-rdna-host.cuh"
 +#include "mmvq.cuh"
 +
 +#include <algorithm>
@@ -10851,7 +11314,7 @@ index dfdd6a33f..2b3e162e4 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -58,13 +8818,4512 @@ void moe_cache_set_host_pool(bool on) {
+@@ -58,13 +8819,4512 @@
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.
@@ -15364,652 +15827,189 @@ index dfdd6a33f..2b3e162e4 100644
 +        (void) cudaSetDevice(prev);
 +    }
 +}
-diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
-index e800e0487..b2cd1b7c9 100644
---- a/ggml/src/ggml-cuda/moe-expert-cache.h
-+++ b/ggml/src/ggml-cuda/moe-expert-cache.h
-@@ -1,8 +1,93 @@
-+#pragma once
-+
-+// wip/moe-expert-cache — Phase 1a foundation (2026-09-28).
-+//
-+// The `device_alias()` seam: every MoE expert blob address the compute kernel reads must go
-+// through `moe_cache_alias_get()`.  Under one GPU / `-sm layer` the resident alias is a VRAM slot
-+// holding the whole expert; under `-sm tensor` it is a VRAM slot holding *this device's slice*,
-+// and the cold alias is the host master (Phase 1b: a UVA view of the pinned host slice).  Nothing
-+// in this module assumes a whole-expert blob — it only knows "n_experts blobs of expert_bytes".
-+//
-+// Default OFF: `MOE_EXPERT_CACHE_MIB` unset/0 -> every entry point is a cheap no-op and backend
-+// behaviour (and output) is bit-identical to a cache-less build.
-+//
-+// Env (all read once):
-+//   MOE_EXPERT_CACHE_MIB=N     per-device VRAM budget in MiB; 0/unset disables (default 0).  Under
-+//                              `-sm layer` each device owns a disjoint set of layers, so N is
-+//                              allocated on EVERY device that owns cache tables.
-+//   MOE_EXPERT_CACHE_SLOTS=S   uniform slots/table override; 0 (default) derives it from the budget
-+//                              and the *measured* total expert bytes (adaptive and uniform)
-+//   MOE_EXPERT_CACHE_PERIOD=P  LFRU decay period in decode steps (default 32)
-+//   MOE_EXPERT_CACHE_TOUCH=T   re-touch threshold before admission (default 2; floored at 2)
-+//   MOE_EXPERT_CACHE_FILL=0    disable the master->slot copy (default 1; the kernel consumer
-+//                              reads the slot, so the copy must be on whenever the cache takes
-+//                              an op over)
-+//   MOE_EXPERT_CACHE_RESERVE_MIB=R  VRAM held back from the arena (default 1024; the arena is sized
-+//                              from *free* memory, so `--fit` need not know about it)
-+//   MOE_EXPERT_CACHE_PREFILL_SEED=0  disable the prompt-routing seed (default 1)
-+//   MOE_EXPERT_CACHE_PREFILL_SEED_N=N  cap the seeded experts/table (0 = all slots)
-+//   MOE_EXPERT_HEATMAP=0             disable the persistent cross-run expert heat map (default 1;
-+//                                    only active when the cache serves host-expert tables)
-+//   MOE_EXPERT_HEATMAP=load          load and seed from the heat map but never write it (aliases ro,
-+//                                    read-only); a read-only heat-map FILE is also loaded and frozen,
-+//                                    with no fallback to a cache directory
-+//   MOE_EXPERT_HEATMAP_DIR=DIR       sidecar directory when the model directory is not writable
-+//   MOE_EXPERT_HEATMAP_DEBOUNCE_S=N  minimum seconds between heat-map writes (default 60)
-+//   MOE_EXPERT_HEATMAP_MAX_FAILS=N   consecutive write failures before persistence is disabled
-+//                                    for the session (default 3)
-+//   MOE_EXPERT_HEATMAP_DECODE_SAMPLE=N  tally a fully-resident (identity) table's DECODE routing from
-+//                                    the device, one op in N (default 64, 0 disables).  Every other
-+//                                    table's decode band is tallied exactly on the host; an identity
-+//                                    table's routing is never read back, so this is the only tally it
-+//                                    can have.  The sample is weighted by N, so the counts stay on the
-+//                                    same scale as the exact tallies.
-+//   MOE_EXPERT_TRACE=PATH      diagnostic (never default-on): write the raw routing of every
-+//                                    `mul_mat_id` to PATH for the offline policy replayer
-+//                                    (`scripts/moe-trace-replay.py`).  DECODE records come from the
-+//                                    scheduler hook (the ids are already on the host); PREFILL records
-+//                                    come from the device entry and pay one readback per op.  An
-+//                                    identity table's decode band is not traced (it cannot miss).
-+//   MOE_EXPERT_TRACE_MIB=N           trace file cap in MiB (default 1024); recording stops at the cap
-+//   MOE_EXPERT_CACHE_PROVISIONAL=0  disable reclaiming pre-filled/seed slots before first hit
-+//                              (default 1)
-+//   MOE_HOST_POOL_MIB=N        PROCESS-WIDE pinned host pool (L2) size in MiB; 0/unset disables it
-+//                              (default 0).  One pool per host tensor, shared by every device; the budget
-+//                              is split over the registered host tensors.  The pool is a GPU-readable
-+//                              BOUNCE BUFFER: the GPU reads it (pinned), and it is refilled from the GGUF
-+//                              BUFFERED, through the page cache, so a miss is a RAM read, not disk.
-+//                              Phase 2b of wip/host-expert-dio-cache.
-+//   MOE_HOST_POOL_DIO=1        fill the pool with O_DIRECT instead of buffered (debug fallback only:
-+//                              bypasses the page cache)
-+//   MOE_HOST_POOL_PREWARM=0    do not DIO/buffered-fill every pool slot when it is built (default on)
-+
-+// Phase 1a status: registration + LFRU policy + arena + alias + fill + report.  The `mul_mat_id`
-+// dispatch calls `moe_cache_heat_observe()` (routing tally, both bands) and the scheduler hook
-+// `moe_cache_update_host()` drives the policy; see wip/ and archive/work/moe-expert-cache/.
-+
-+#include "ggml-backend-impl.h"
-+
-+#include <cstddef>
-+#include <cstdint>
-+
-+struct ggml_tensor;
-+
-+// The decode/verify band the cache serves.  Prefill (n_tokens > this) keeps the full-table path
-+// and its MoE fusions; the offload relaxation and the fusion guard both key off this value.
-+// The cache serves a routed MUL_MAT_ID only through the routed-expert MMVQ kernel (it reads the arena
-+// through the slot remap; MMQ/MMF do not), so the band is that kernel's band on the device: the narrowest
-+// get_mmvq_mmid_max_batch over the quantized types (16 on RDNA4, 8 on RDNA3 / NVIDIA), never below the
-+// historical 8.  GGML_MOE_CACHE_MAX_TOK lowers it (e.g. 8 = the pre-extension band).  This is the single
-+// source: the scheduler asks the backend through the `moe_cache_band` iface hook.
- int moe_cache_max_tok_dev(int device);
- int moe_cache_max_tok();   // the current device's band
- 
- #define MOE_EXPERT_CACHE_MAX_TOK (moe_cache_max_tok())
- 
-+struct moe_cache_alias {
-+    void * ptr;        // device-usable address; nullptr if unknown
-+    bool   resident;   // true iff backed by a VRAM slot
-+};
-+
- bool moe_cache_enabled();
- // true once the cache is sized with host-expert tables: the workspace pool then keeps a free-VRAM floor on its
- // first attempt (ggml_cuda_pool_leg::alloc)
-@@ -23,6 +108,9 @@ bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserv
- // P3c: `pinned_layers` are the MTP/nextn HEAD's expert layers.  Their tables are resident at their FULL slot
- // count and their bytes are NOT part of `-lme`'s arithmetic: the head is metadata overhead read on every draft
- // step, so the residency policy must not be able to trade it away, and it must not eat the trunk's budget.
-+bool moe_cache_preflight_store(int device, size_t extent_bytes, const int * pinned_layers, int n_pinned_layers);
-+
-+// True when this run's arena is the GTT store (see `moe_cache_preflight_store`).
- bool moe_cache_gtt_arena();
- 
- // TODO #319: the smallest `extent_bytes` `moe_cache_preflight_store` accepts.  The model loader's `-lme` plan
-@@ -33,6 +121,17 @@ size_t moe_cache_gtt_arena_floor();
- // WIP r42 (TODO #42): hold `bytes` of the free VRAM on `device` for the post-prefill compute layout,
- // so the auto-sized arena does not take the space a later compute growth needs.  Called at the
- // prefill -> decode transition, before the arena is sized.
-+void moe_cache_set_extra_reserve(int device, size_t bytes);
-+
-+// WIP r42: aggregate the arena's cumulative counters for per-turn logging.  Returns false when the
-+// cache is disabled.  The counters are process-global (one shared cache), so a before/after delta is
-+// whole-process activity during the turn.
-+bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes);
-+
-+// wip/flash-next-prefill: the RESIDENT expert bytes, lock-free, for the slab's own stats line.
-+// `moe_cache_get_stats` gives the same figure but takes the cache mutex, and the cache calls INTO the slab
-+// with that mutex held, so a slab->cache take would invert the order.  This reads an atomic mirror that the
-+// cache maintains beside `g_arena_bytes`, so it is safe under `g_slab_mutex` and never blocks.
- int64_t moe_cache_resident_bytes(int device);
- 
- // wip/flash-next-prefill: the transport selector's input -- how much of `device`'s host-resident expert set the
-@@ -50,11 +149,28 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
- 
- // issue #368: the cumulative host bytes a device gather has read (the experts it took from the pool or the master,
- // counted in the gather kernel), stale by at most one graph and never behind a synchronize.
-+int64_t moe_cache_gather_read(int device);
-+
-+// r143: the model that registered this device's host-resident expert tables is going away
-+// (`llama_model_free`), so drop them BEFORE its host masters are freed.  The cache is process-global and
-+// its deferred arena sizing fills every registered table, so a table whose master was freed is a
-+// host-memory use-after-free (a SIGSEGV inside the fill's host memcpy).  Frees each dropped table's arena
-+// slice, remap staging, bounce ring and host pool, then un-sizes the cache so the next model re-sizes on
-+// its own first band pass instead of silently running uncached.  `device < 0` drops every device.
-+void moe_cache_forget_all(int device);
-+
-+// WIP r42: fail-soft guard -- free the whole arena (once) so a compute allocation that needs the VRAM
-+// can succeed; the cache is disabled for the rest of the run.  Returns true when it released anything.
- bool moe_cache_release_arena();
- 
- // WIP r42: free the largest table arenas until `need_bytes` (+margin) is released, so a compute
- // allocation that is only a little short of a contiguous block can succeed while most of the cache
- // survives.  Returns true when anything was freed.
-+bool moe_cache_shrink_arena(size_t need_bytes);
-+
-+// WIP r42: free ONE (the largest) table arena on `device`; the caller retries the failed allocation and
-+// calls this again only if it is still short.  Device-scoped: a failed allocation on one device must not
-+// evict another device's residency.  Returns false when there is nothing to free on that device.
- bool moe_cache_shrink_step(int device);
- 
- // OPEN 2 (TODO #42): disable the cache outright (stream the experts from the host) because the
-@@ -87,11 +203,50 @@ void moe_cache_validate(const char * where);
- 
- // True when the in-place UVA cold transport is active.  Both the per-op consumer and the cache-band
- // gate+up+GLU / down-fold kernels do the cold-region lookup, so no fusion has to stand down.
-+bool moe_cache_cold_active();
-+
-+// True once the arena sizing has run (or an explicit slot count was given).  Before this the per-op read
-+// source can still change, so CUDA graph capture must wait; after it the source is a constant per table.
- bool moe_cache_ready();
- 
- // True only when the cache has at least one registered routed expert table (i.e. it observed
- // host-resident expert weights and can participate in this run).  When false, the cache can never take
- // an input over, so its fusions must behave exactly as if it were disabled.
-+bool moe_cache_has_tables();
-+
-+// wip/host-pool-speed (#131): true when the routed expert table backing `weight` on `device` is served by
-+// the bounded pinned host POOL (`--host-experts pool`) instead of a pinned master.  The scheduler uses this
-+// to send a pool-backed table to the device gather unconditionally: its whole-table staging is the slow
-+// path at every width, while the gather reads the two pinned tiers on the device.
-+bool moe_cache_table_is_pool(const struct ggml_tensor * weight, int device);
-+
-+// True only when EVERY table has a usable arena.  The cache-band fusion guard is global (one answer
-+// for the whole graph) and the gate+up fused kernel indexes the gate lane with the up table's remap, so
-+// a partially-failed cache (any allocation failed, or a budget below one expert) must stand its fusions
-+// down wholesale and let the per-op path run.  Returns false before sizing and for an empty cache.
-+bool moe_cache_has_arena();
-+
-+// Per-table form of the fusion guard: true when THIS table can serve the cache-aware fused path, i.e.
-+// it is an identity table (fully resident; `moe_cache_take_over` serves it with the raw ids).  The
-+// global `moe_cache_has_arena()` requires ALL tables, so one evicted table flips the arithmetic of
-+// every other table in the graph; this lets a resident table keep the fused path while only the
-+// unserveable op(s) stand down.  `op` is the `MUL_MAT_ID` (for the layer suffix), `weight` is the
-+// tensor the fused call site would redirect (the scheduler's copy or the original).
-+bool moe_cache_table_serves(const struct ggml_tensor * op, const struct ggml_tensor * weight, int device);
-+
-+// Geometry-only registration of a host-resident expert table (no routing needed).  The scheduler calls it
-+// for every routed host-expert input of every split BEFORE the first split of a graph runs, which is what
-+// arms the arena on a workload that never runs a <=8-token warmup pass and on `-sm tensor` (where the Meta
-+// update hook declines every prefill width).  Idempotent.  Returns the table id, or -1 when the table must
-+// stay on the scheduler's own copy path.  `slice_off`/`split_axis`/`slices` are this device's slice geometry
-+// (0/-1/null for an unsplit table), exactly as `moe_cache_update_host` takes them.
-+int moe_cache_register_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, int device,
-+                            const struct ggml_backend_moe_slice * slices, int n_slices);
-+
-+// The cache is enabled, this device expects host expert tables, and the arena has NOT armed yet: the
-+// scheduler keeps a routed host-expert table on the host path (off the staging ring) while this is true, so
-+// the cache can observe/register/prime its table set and latch the deferred sizing.  See the comment at the
-+// definition for the measurement that makes this necessary (a prefill-only workload never warmed up).
- bool moe_cache_pending(int device);
- 
- // wip/slab-ring-region: the deferred arena sizing has run.  The slab's staging region must stay ARMED
-@@ -112,6 +267,16 @@ bool moe_cache_is_sized();
- // wip/fix-gemma-4 (TODO #77/C): `slices`/`n_slices` describe a FUSED table whose device slot is the
- // concatenation of several ranges of the host expert blob (gemma4 `ffn_gate_up_exps` under `-sm tensor`).
- // `n_slices == 0` keeps the historical single-slice geometry (`src_off`/`host_pitch`/`split_axis`).
-+int moe_cache_table(const void * src0, int layer, const char * role, int n_experts, size_t expert_bytes,
-+                    const void * host, int device,
-+                    const struct ggml_backend_moe_slice * slices = nullptr, int n_slices = 0);
-+
-+// wip/host-expert-dio-cache Phase 1 (plumbing, inert): register the on-disk source of a host-resident
-+// expert tensor, keyed by its host data pointer (== the `host` passed to `moe_cache_table`).  Called by
-+// the model loader with the GGUF path, the tensor's file offset and its whole-tensor geometry; the
-+// per-device slice geometry is merged in `moe_cache_table`.  A no-op unless the host pool is enabled
-+// (`--host-experts pool` or `MOE_HOST_POOL_MIB`), so with the pool off no state is created and behaviour
-+// is byte-identical.
- void moe_cache_set_host_pool(bool on);
- 
- // r362 (issue #368): did the LOADER ask for the explicit `--host-experts pool` tier?  Such a tier has no
-@@ -130,12 +295,73 @@ bool moe_cache_host_pool_requested();
- // `MOE_EXPERT_HEATMAP` is on and a sidecar exists, in which case a caller that gets no score falls back to
- // the model's own order.  The sidecar is the same one the residency prior uses, so a pinned set and a
- // pool's contents are ranked by the same evidence.
-+void    moe_cache_heat_open(const char * model_path);
-+
-+// wip/host-expert-pool-region (TODO #139): an explicit process-wide pinned-pool budget, in bytes.  The loader
-+// sets it from `-lme N` when N is below the host expert set -- the same non-swappable budget, spent per EXPERT
-+// (pool residency, ranked by the heat prior) instead of per TENSOR (a pinned master).  The pool's expert-indexed
-+// slots are also the region's presence bitmap, and with `MOE_HOST_POOL_COLD_MULTIDEV` a resident expert is read
-+// in place by any device's kernel, so residency there buys the native transport at any device count.
-+// `explicit_abs` (r273): the operator typed this number, so it is a reservation and is honoured in full.
-+// False = a DERIVED budget (`-lme auto`'s resolution), which the RAM ceiling may still scale.
- void    moe_cache_set_host_pool_budget(size_t bytes, bool explicit_abs);
- // r212: the loader's RESOLVED `--load-mode` (1 = O_DIRECT), so the host pool's fill mode can mirror it.
- // The pool fills the same way the model was loaded, because `--load-mode` is the operator's caching
- // decision; `MOE_HOST_POOL_DIO=0|1` still forces either arm.  -1 (never told) keeps the historical
- // MemAvailable heuristic for a consumer that is not the CLI loader.
- void    moe_cache_set_host_fill_mode(int direct);
-+int64_t moe_cache_heat_table_score(int layer, const char * name, int n_experts, size_t host_bytes);
-+
-+// LFRU residency decision + alias for expert `expert` of `table`.  The single compute-path seam.
-+moe_cache_alias moe_cache_alias_get(int table, int expert);
-+
-+// wip/moe-heatmap-persistence (R2): device-side routing tally.  Called from the CUDA `mul_mat_id`
-+// dispatch (the OUTER entry, before the cache's slot-remap redirect), so the routing is counted even
-+// when the host copy path is bypassed by the H2D staging transport (`stage_consumed`) and even when the ids
-+// are never read back.  `ids` is the raw routing on the device.  The PREFILL band is tallied exactly
-+// and, when `MOE_EXPERT_TRACE` is set, is also where the trace's PREFILL records come from; the DECODE
-+// band is tallied only for a fully-resident (identity) table and only SAMPLED
-+// (`MOE_EXPERT_HEATMAP_DECODE_SAMPLE`), because the eager host path tallies every other table exactly.
-+// A no-op unless `MOE_EXPERT_HEATMAP` is on (default on; `=load` to freeze) or a trace is requested.
-+void moe_cache_heat_observe(const struct ggml_tensor * op, const struct ggml_tensor * src0,
-+                            const struct ggml_tensor * ids, void * stream, int device);
-+
-+// Drive the LFRU policy + slot fill from the scheduler, which is the only place the *host master*
-+// (`weight`/`weight->data`) and the host-readable routing are both available (the op-offload
-+// redirect makes `src0->data` point at the device `input_cpy`).  `weight_cpy` is the scheduler's
-+// redirected device tensor the op will actually read; the cache aliases it to the same table so
-+// `moe_cache_get_table()` can find the residency from the op.  `ids` is the contiguous host copy
-+// of the routing, `n_used x n_tok` int32.  Registers the table on first call and stages the
-+// slot-remapped ids (see `moe_cache_get_table`).  Returns true when it took the input over, i.e.
-+// the scheduler must skip its own expert copy and let the op read the compact arena.
-+// Called once per gate/up/down op per (layer, token); each weight tensor is its own table.
-+//
-+// `device` is the CUDA ordinal running this upload (the backend adapter's `ctx->device`); it is the
-+// device that will read the arena, and the cache allocates/migrates this table's arena onto it.
-+//
-+// `slice_off`/`split_axis` are the per-device slice geometry under `-sm tensor` (see `moe_cache_table`);
-+// they are `0`/`-1` for an unsplit table (1 GPU and `-sm layer`).  When the split backend is the Meta
-+// backend it computes them per device and forwards here once per simple device.
-+// Sync-free decode device remap (GGML_MOE_DEVREMAP): remap the device routing `ids` to slot ids on `stream` with the
-+// residency policy one call late; true = the op reads the arena through the table's remap.  `check_only`: report
-+// whether the call would take the input, change nothing.  Per table AND per device: each device maps the
-+// (global) routing through its own expert -> slot map, and the cold half of that map is expressed with this
-+// device's slot count -- `slots + e` for a pinned master, `slots + pool slot` for a host pool that covers the
-+// table (TODO #269).  Under `-sm tensor` the Meta backend forwards it to every simple device.
-+bool moe_cache_remap_dev(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
-+                         void * stream, int device, bool check_only);
-+bool moe_cache_update_host(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
-+                           const int32_t * ids, int64_t n_used, int64_t n_tok,
-+                           const struct ggml_backend_moe_slice * slices = nullptr, int n_slices = 0);
-+
-+// Host-weight expert gather (B2, session 15).  For a `-ncmoe` `MUL_MAT_ID` prefill whose expert upload is
-+// NOT staged, copy only the routed experts from the host master into the scheduler's device `input_cpy`,
-+// on the device, instead of reading the routing back to the host and copying per-run.  Independent of the
-+// cache (it is a `-ncmoe` prefill feature; the tables need not be cache-managed).  `weight` is the host
-+// master, `weight_cpy` the device tensor the op reads, `ids` the device routing (strided).
-+// `slice_off`/`split_axis` are the per-device slice geometry (`0`/`-1` for an unsplit table).  `ids` is
-+// the routing tensor (device resident; `ne[0] x ne[1]`, strided).
-+                           const struct ggml_tensor * ids, void * stream, int device,
- bool moe_cache_source_pageable(const void * p);
- 
- // wip/host-expert-master-drop (TODO #55): copy `size` bytes of a POOL-BACKED host expert master (the
-@@ -152,6 +378,30 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
- // the arena may have been written) and returns true; the caller records its completion event.  A
- // geometry mismatch or an unusable table declines (false) so the caller uses the plain upload.  Kill
- // switch: `GGML_MOE_CACHE_STAGE=0` (the plain whole-table upload).
-+
-+// wip/apu-expert-gtt P5 -- PREFILL STREAMING.  Fill the scheduler's split-input copy (`weight_cpy->data`) for a
-+// prefill-band routed op from the GTT arena (a D2D for every used expert that is RESIDENT) plus a COALESCED
-+// storage read of only the used experts that are not (`stage_span_fill`'s span shape, the tier's buffered read
-+// transport), and skip an expert the destination buffer still holds from a previous ubatch.  The used set comes
-+// from `ids` (host memory, the scheduler's own readback), so this never adds a readback.
-+//
-+// Returns true when `weight_cpy` holds every used expert of this op, in which case the caller MUST skip its
-+// used-expert copy.  Returns false on any decline or failure -- including a partial fill -- and the caller's
-+// own copy then serves the op exactly as before (it overwrites whatever this wrote), so a decline can only be
-+// slower, never wrong.  Prefill band only: at or below the cache's band the arena take-over owns the op.
-+// Kill switch: `MOE_EXPERT_GTT_PREFILL=0` (the whole path; the delivery's per-expert copy as before).
-+// Tuning: `MOE_EXPERT_GTT_PREFILL_READERS` (the reader-pool width, default 4).
-+bool moe_cache_prefill_stream(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
-+                              const void * used, int64_t n_expert, int64_t n_tok, void * stream, int device);
-+
-+// Kernel consumer seam.  Given the op (`op`) and the (redirected) expert table the op will read
-+// (`weight_cpy`) plus the CUDA ordinal running it, return the compact arena the op must read instead:
-+// `arena` holds `n_slots` experts of `expert_bytes`, and `remap_dev` holds the slot-remapped ids for
-+// the current routing (`n_used x n_tok` int32, device).  Returns false when this tensor is not
-+// cache-managed (caller uses the normal path).
-+bool moe_cache_get_table(const struct ggml_tensor * op, const struct ggml_tensor * weight_cpy, int device,
-+                         void ** arena, int64_t * n_slots,
-+                         size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok);
- size_t moe_cache_repair_copy(const struct ggml_tensor * weight_cpy, int device, void * stream);
- 
- // issue #327: END of a staging pass, called by the backend when it finishes computing one split's graph.
-@@ -175,12 +425,84 @@ int64_t moe_cache_pass_end(int device);
- // identity table is served from the arena with the raw ids whatever the ubatch is, so a wide prefill no
- // longer stages the whole table into the split input only to read the same bytes back out of the arena
- // (measured 1489.6 -> ~3.8 k t/s prefill on 3 x RDNA4, 35B-A3B Q8_0 `-ncmoe 48 -ub 2048 -sm tensor`).
-+bool moe_cache_take_over(const struct ggml_tensor * weight, const struct ggml_tensor * weight_cpy,
-+                         int64_t n_tok, int device);
-+
-+// Side-effect-free form of `moe_cache_take_over`: true iff that call would take `weight` over, i.e. this
-+// table is an identity (fully resident) one with a usable arena.  The scheduler asks it BEFORE it plans a
-+// split's staging (`moe_cache_in_place`), so the staging never fills a ring slot the take-over then makes
-+// dead.  It must NOT bump `g_write_seq` or publish the alias the way the take-over does: the staging
-+// snapshot's freshness is keyed on that sequence, and a query that bumped it would force every other
-+// table in the pass to rebuild its two-tier map (and to order the copy stream behind the compute stream).
- bool moe_cache_serves_in_place(const struct ggml_tensor * weight, int64_t n_tok, int device);
- 
- // Is the in-place prefill read armed at all (`MOE_EXPERT_PREFILL_IN_PLACE`)?  A fusion guard that stands a
- // prefill MoE fusion down for a served-in-place table must ask this too, or the kill-switch arm would also
- // lose its fusions and would no longer be the pre-r258 path -- every A/B of this feature, including the
- // prefill-logit gate's `--ab` arm, would then measure two changes at once.
-+bool moe_cache_prefill_in_place_enabled();
-+
-+// wip/moe-expert-cache: redirect a fused decode MoE (gate+up+GLU) onto the cache arenas.  When the
-+// routed up table (`src0`) and the gate table (`gate`) are both cache-managed for the current routing,
-+// fills the caller-owned shallow copies `src0_cpy`/`ids_cpy`/`gate_cpy` (arena base + slot-remapped ids)
-+// and returns true - the caller then passes them to the mmvq gate+up+GLU fusion, which reads the compact
-+// arena exactly as the unfused per-op consumer does.  Returns false when the cache is not managing this
-+// op (declined for the shape, or disabled), in which case the caller keeps the original tensors - which
-+// the scheduler copied in full.  Both tables must be redirected together: the hook takes over each of
-+// them independently and skips the scheduler's copy, so a mixed redirect would read a stale table.
-+bool moe_cache_redirect_fused(const struct ggml_tensor * op,
-+                              const struct ggml_tensor * src0,
-+                              const struct ggml_tensor * gate,
-+                              const struct ggml_tensor * ids,
-+                              int device,
-+                              void * stream,
-+                              struct ggml_tensor * src0_cpy,
-+                              struct ggml_tensor * ids_cpy,
-+                              struct ggml_tensor * gate_cpy);
-+
-+// TODO #327: the PREFILL fusions' in-place contract.  A prefill MoE fusion (the MMB gate+up+GLU triple, the MMQ
-+// gate+up+GLU triple, the MMQ shared-quantize pair, the MMQ swiglu->down fold) reads its expert table DIRECTLY
-+// instead of going through the `ggml_cuda_mul_mat_id` dispatch, so it never saw the dispatch's redirect and used
-+// to stand down for a table served in place -- which made a fully resident table run a different kernel set
-+// from a staged one, and a run's greedy text a function of the persisted heat prior (TODO #321, r284).  This
-+// answers the same question per lane as `moe_cache_get_table` and returns the placement the fusion must use:
-+//
-+//   MOE_CACHE_SERVE_NONE      -- no lane is served: keep the graph's tensors (the scheduler staged them).  The
-+//                                query has ALREADY re-filled any staged lane whose take-over promise a mid-pass
-+//                                eviction broke (`moe_cache_repair_copy`), so the fused launch reads live bytes.
-+//   MOE_CACHE_SERVE_IN_PLACE  -- every lane is served: pass `src0_cpy`/`gate_cpy`/`ids_cpy` to the fused launch.
-+//   MOE_CACHE_SERVE_MIXED     -- the lanes disagree (or a lane flipped unserveable mid-call): STAND THE FUSION
-+//                                DOWN.  A one-lane redirect would read a table the scheduler never copied (its
-+//                                in-place decision is per split), so the per-op chain, which resolves each table
-+//                                on its own, is the only correct consumer of that state.
-+//
-+// `gate == nullptr` is a SINGLE-lane caller (the decode down fold, the single-lane routed bias/scale folds, the
-+// RDNA3_5 swiglu->down fold): it is served exactly when its one lane is, so a staged table answers NONE (issue
-+// #332 -- reading it as "the gate lane is satisfied" made every gate-less fusion stand down for as long as its
-+// table was staged, i.e. residency selected its kernel set again).
-+//
-+// Every returned placement must be fed to `moe_cache_fusion_launched()` with the fusion's census `kind`
-+// (0 = mmb-glu, 1 = mmq gate+up+GLU triple, 2 = mmq shared-quantize pair, 3 = mmq swiglu->down fold,
-+//  4 = decode mmvf gate+up+GLU, 5 = decode mmvq gate+up+GLU), once the launch actually happens: that census is
-+// what a gate reads to prove residency no longer selects the kernel set.  Kinds 4/5 also cover the single-lane
-+// routed folds (bias / scale / shared-expert / down fold), which have no gate lane; their MIXED count is a
-+// decode one and now only comes from the mid-call flip, never from a plainly staged table.
-+enum moe_cache_serve_status {
-+    MOE_CACHE_SERVE_NONE     = 0,
-+    MOE_CACHE_SERVE_IN_PLACE = 1,
-+    MOE_CACHE_SERVE_MIXED    = 2,
-+};
-+
-+enum moe_cache_serve_status moe_cache_fusion_serve(const struct ggml_tensor * op,
-+                                                  const struct ggml_tensor * src0,
-+                                                  const struct ggml_tensor * gate,
-+                                                  const struct ggml_tensor * ids,
-+                                                  int device,
-+                                                  void * stream,
-+                                                  struct ggml_tensor * src0_cpy,
-+                                                  struct ggml_tensor * ids_cpy,
-+                                                  struct ggml_tensor * gate_cpy);
-+
- enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
- 
- // Phase 1b/3 UVA cold seam.  Given the arena base the op is reading (`src0->data` after the slot-remap
-@@ -193,4 +515,8 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
- // right host bytes.  The strides are in BYTES; the caller converts them to the kernel's type-block
- // units.  Returns false when cold reads are disabled or this arena is not cache-managed, in which case
- // every id is a resident slot (the 1a contract).
-+bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
-+                        size_t * cold_channel_bytes, size_t * cold_row_bytes);
- void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
-+void moe_cache_selftest();         // synthetic arena fill/verify
-+void moe_cache_report();           // hit/miss/fill/eviction summary
-diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index f5822344c..4684c8280 100644
---- a/ggml/src/ggml-cuda/topk-moe.cu
-+++ b/ggml/src/ggml-cuda/topk-moe.cu
-@@ -738,25 +738,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
- 
-     const int n_expert_used = weights->ne[1];
- 
--    const bool with_norm = denom != nullptr;
--
--    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
-     float clamp_val = -INFINITY;
--    float norm_bias = 0.0f;
--    if (denom && denom->op == GGML_OP_SCALE) {
--        norm_bias = ggml_get_op_params_f32(denom, 1);
--    } else if (denom) {
--        clamp_val = ggml_get_op_params_f32(denom, 0);
--    }
--
--    topk_moe_config config;
--    config.use_sigmoid       = args.sigmoid;
--    config.use_sqrt_softplus = args.sqrt_softplus;
--    config.with_norm         = with_norm;
--    config.delayed_softmax   = args.delayed_softmax;
--    config.n_groups          = args.n_groups;
--    config.n_group_used      = args.n_group_used;
--    config.norm_bias         = norm_bias;
-+    const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
- 
-     topk_moe_trace(false, logits, denom, args);
-     if (bias) {
-@@ -818,6 +801,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
- 
-     return true;
- }
-+
-+// 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
-+// mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
-+// The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
-+// the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
-+// GGML_CUDA_ROUTER_TOPK=0: off.
- bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
-                                   const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
-     static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
-diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index 360cf0e61..3d564da61 100644
---- a/ggml/src/ggml-hip/CMakeLists.txt
-+++ b/ggml/src/ggml-hip/CMakeLists.txt
-@@ -61,6 +61,7 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
- list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
- 
- file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
-+# of the source list) has no target here any more -- upstream 94a1e4b72 folds every head size into the
- # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
- file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
- list(APPEND GGML_SOURCES_ROCM ${SRCS})
-diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index ff5a0cc9d..56bd9cb4c 100644
---- a/ggml/src/ggml-rpc/ggml-rpc.cpp
-+++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -1410,15 +1410,18 @@ static ggml_backend_i ggml_backend_rpc_interface = {
-     /* .stage_input             = */ NULL,
-     /* .graph_optimize          = */ NULL,
-     /* .moe_cache_update        = */ NULL,
-+    /* .moe_cache_take_over     = */ NULL,
-     /* .moe_cache_band          = */ NULL,
-     /* .moe_cache_gather        = */ NULL,
-     /* .moe_cache_remap         = */ NULL,
-     /* .moe_cache_pool_backed   = */ NULL,
-     /* .cpy_tensor_async_nowait = */ NULL,
-+    /* .moe_cache_pending       = */ NULL,
-     /* .moe_cache_register      = */ NULL,
-     /* .moe_cache_in_place      = */ NULL,
-     /* .moe_cache_prefill_stream = */ NULL,
-     /* .stage_release           = */ NULL,
-+    /* .moe_cache_residency     = */ NULL,
- };
- 
- ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
-@@ -3038,8 +3041,10 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
-     /* .event_new            = */ ggml_backend_rpc_device_event_new,
-     /* .event_free           = */ ggml_backend_rpc_device_event_free,
-     /* .event_synchronize    = */ ggml_backend_rpc_device_event_synchronize,
-+    /* .moe_cache_preflight  = */ nullptr,
-     /* .moe_cache_set_reserve = */ nullptr,
-     /* .moe_cache_stats      = */ nullptr,
-+    /* .moe_cache_rearm      = */ nullptr,
-     /* .slab_work_size       = */ nullptr,
-     /* .slab_headroom_bytes  = */ nullptr,
-     /* .slab_stage_set        = */ nullptr,
-@@ -3047,6 +3052,7 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
-     /* .slab_reserve_wide    = */ nullptr,
-     /* .slab_narrow2_floor   = */ nullptr,
-     /* .slab_compute_narrow2 = */ nullptr,
-+    /* .moe_cache_set_host_pool   = */ nullptr,
-     /* .moe_cache_set_host_source = */ nullptr,
-     /* .slab_compute_plain   = */ nullptr,
-     /* .slab_stage_region     = */ nullptr,
-@@ -3057,8 +3063,10 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
-     /* .moe_host_master_buft      = */ nullptr,
-     /* .moe_cache_band            = */ nullptr,
-     /* .moe_cache_forget          = */ nullptr,
-+    /* .moe_cache_set_host_pool_budget = */ nullptr,
-     /* .moe_heat_open             = */ nullptr,
-     /* .moe_heat_score            = */ nullptr,
-+    /* .moe_cache_set_host_fill_mode = */ nullptr,
-     /* .gtt_store_open            = */ nullptr,
-     /* .gtt_store_report          = */ nullptr,
-     /* .gtt_store_lockable        = */ nullptr,
-diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-new file mode 100644
-index 000000000..874bec900
---- /dev/null
-+++ b/src/llama-expert-gtt.cpp
-@@ -0,0 +1 @@
-+#include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
-diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 9cb2ed38b..1e21be038 100644
---- a/src/llama-expert-tier.cpp
-+++ b/src/llama-expert-tier.cpp
-@@ -1,2 +1,11 @@
- size_t host_experts_available_bytes() {
- }
-+void llama_model_loader::plan_host_expert_placement(int n_layer_trunk) {
-+    // record the tail bound before any early return: `get_tensor`'s `-ncmoe` rule reads it, and a
-+    // shared-pool device refuses the placement altogether (issue #420)
-+}
-+void llama_model_loader::report_host_expert_placement() {
-+    // wip/apu-expert-gtt P2: the GTT expert store's census, once per load, through the device that owns it (the
-+    // backend knows the region's realised extent, its registration mode and its huge-page granularity; the
-+    // loader knows how many slots it placed and how many bytes it read in).
-+}
-diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
-index 2d5f6c75a..8c5fcc644 100644
---- a/src/llama-kv-region.cpp
-+++ b/src/llama-kv-region.cpp
-@@ -1,3 +1,26 @@
-+#include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
-+
-+//
-+// wip/kv-residency (TODO #117): provider P1 for the KV cache -- a growable VMM region instead of one
-+// `cudaMalloc` of the whole context.
-+//
-+// The KV buffer is allocated BEFORE the movable-boundary slab exists, so `SLAB_INIT` maps `free VRAM -
-+// reserve` and every token of context comes out of the MoE expert arena 1:1.  A region reserves the KV's VA
-+// up front and maps physical only for the cells a run reaches, which keeps that arithmetic exact at any
-+// context length without touching a kernel: the region's base never moves, so a captured graph's baked
-+// pointers stay valid, and the graph's existing "view is [0, n_kv) cells" contract is exactly the mapped
-+// extent.
-+//
-+// Gated OFF (`LLAMA_KV_REGION=1` enables).  When the backend cannot provide a region -- no VMM, a driver
-+// refusal, or no such hook at all -- the plain device buffer type is used and the numbers are the old ones.
-+//
-+
-+// `n_cells` = the PADDED extent the graph's views use (what must be MAPPED); `n_used` = the cells that
-+// actually exist (the windowed KV's spill boundary follows THIS -- issue #314 F7).
-+
-+// Is the region PROVIDER usable at all?  Default yes: the buffer type is only ever taken when a window is
-+// actually asked for (`--kv-window`, or its `LLAMA_KV_RESIDENT_CELLS` alias), so the default path is the plain device buffer and this
-+// switch exists for A/B testing and bisection.  `LLAMA_KV_REGION=0` disables the provider outright.
- typedef ggml_backend_buffer_type_t (*llama_kv_region_buft_fn)(ggml_backend_dev_t dev);
- 
- typedef ggml_backend_buffer_type_t (*llama_kv_pool_mirror_buft_fn)(ggml_backend_dev_t dev);
-diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 5a2a4161c..c22f5fa1d 100644
---- a/src/llama-model-loader.h
-+++ b/src/llama-model-loader.h
-@@ -72,6 +72,7 @@ struct llama_model_loader {
-     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
-     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
-     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
-+    static const int TENSOR_NO_SCALE        = 1 << 7; // this weight takes no dequantization scale
- 
-     int n_kv      = 0;
-     int n_tensors = 0;
-@@ -82,7 +83,26 @@ struct llama_model_loader {
- 
-     bool use_mmap = false;
-     bool use_direct_io = false;
-+    // Host-resident expert weights (`-ncmoe`/`-cmoe`) are always pinned (`ROCm_Host`) unless the caller
-+    // selected `--host-experts pool`: in that mode the backend may offer a pageable, file-mapping-backed
-+    // master buffer type and every GPU read is served through the bounded pinned host pool (TODO #55).
-+    // The pageable `--host-experts mmap` mode was removed (issue #116).
-     bool host_expert_master_mapped() const {
-+    void plan_host_expert_placement(int n_layer_trunk);
-+
-+    // wip/apu-expert-gtt P2: the UMA arm of the same budget.  On an integrated GPU there is no host-expert
-+    // tier (`-ncmoe`/`-cmoe` are refused there, r236), so `-lme` becomes the size of the registered GTT EXPERT
-+    // STORE and has to engage it by itself.  The budget, the ceiling and the ranking are the SAME code as the
-+    // discrete arm (`MOE_HOST_LIMIT_FRAC` of MemAvailable, descending hotness from the persisted prior); only
-+    // the granularity differs -- a whole expert tensor here rather than a per-expert pool slot, because the
-+    // GTT store is a placement, not a cache (eviction is P3).
-+    //
-+    // P3c: `n_layer_trunk` splits the candidate set into the TRUNK (what `-lme` buys) and the MTP/nextn HEAD
-+    // (`layers[n_layer()]` and above), whose tables are pinned outside that budget.
-+    //
-+    // issue #439: the fit arithmetic charges a weight to the pool it will actually occupy, which needs the
-+    // PLACEMENT -- `load_tensors` records it in `layer_on_device`/`output_on_device` before calling here.
-+    void report_host_expert_placement();
-     bool check_tensors;
-     bool no_alloc;
-     bool load_mtp;
-@@ -93,6 +113,9 @@ struct llama_model_loader {
-         // set by the caller before the create_tensor() calls
-         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
- 
-+        // managed buffer size in bytes for the managed LAZY_MODE_AUTO PLE reader
-+        // (qwen4exp per_layer_token_embd); 0 = no managed reader (fall back to the mmap
-+        // lazy path / full load).  Set by the caller before the create_tensor() calls.
-         // decide whether this tensor is read lazily
-         // pass w to also record it, or nullptr to only ask
-         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
-diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
-index e81771f7e..f881c601a 100644
---- a/tools/llama-bench/llama-bench.cpp
-+++ b/tools/llama-bench/llama-bench.cpp
-@@ -741,6 +741,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
-                         mode = LLAMA_SPLIT_MODE_TENSOR;
-                     } else if (m == "relaxed-tensor") {
-                         // block 0300 (TEMPORARY): the tensor split that also admits a per-device scalar
-+                        mode = LLAMA_SPLIT_MODE_RELAXED_TENSOR;
-                     } else {
-                         invalid_param = true;
-                         break;
--- 
-2.56.1
 
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -573,9 +573,6 @@
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
+ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+-        T_vec_dot   * const Q_tmp,
+-        const T_K   * const __restrict__ K_h2,
+-        T_vec_dot   * const KV_tmp,
+         const half2 * __restrict__ Qg_base, // Q as half2 in global memory (see launch_fattn), or nullptr
+         const int   * __restrict__ q_row,   // per Q column of this warp: row index into Qg_base
+         T_Q        * const Q_tmp,
+@@ -585,26 +582,42 @@
+         const int k_VKQ_sup,
+         const int k_KQ_0,
+         float * KQ_acc,
+-        const int32_t * const __restrict__ rows) {
+-    constexpr int cpy_nb = 16;
++        const fattn_kv_native_t kv_q8, const int32_t * const __restrict__ rows) {
++    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+ 
+     constexpr int ncols = ncols1*ncols2;
+     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
+     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
+ 
++    // Issue #30 item 2: this must test the same set the native dequant loaders support, i.e. the
++    // kernels' compile-time K/V type, not a hand-written list -- when this tested only q8_0/q4_0,
++    // the q4_1/q5_0/q5_1/iq4_nl instantiations took the F16 branch and read a staging buffer that
++    // need_f16_K == false had left unwritten (NaN in the KQ dot product).
++    // The native arm is chosen by the instance's compile-time K/V type, which is also what derives
++    // need_f16_K in the launcher, so a biased op over a native cache reads it natively with the bias
++    // applied at the KQ level (iter's `bias_indexed` term).  Only the ROWS form needs the indirection,
++    // which is what `use_kv_rows` selects below.
++    // A sparse load always takes the indirection-capable staged loader: the native (V4) dequant loader
++    // has no indirect arm, and `use_sparse` is compile-time so the native instantiation is simply not
++    // used for the sparse one.  The launcher pairs this with a forced F16 staging (need_f16_K), because
++    // a staging buffer this branch does not fill would read unwritten memory (the Issue #30 item 2 trap).
++    if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_K>() != FATTN_KV_NATIVE_NONE) {
+         // V4: read and dequantize the raw quantized cache rows instead of an F16 staging copy.
+         flash_attn_tile_load_tile_native<type_K, warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
+             (kv_q8.K + int64_t(k_VKQ_0)*kv_q8.stride_K, KV_tmp, kv_q8.stride_K, k_KQ_0, k_VKQ_sup);
++    } else {
+         // upstream 94a1e4b72's loader spine: the copy width, the K tile's cpy_ne padding and the RDNA2
+         // clamp live in flash_attn_load_tile_impl (fattn-common.cuh) now; the pointer is the tile's
+         // first column and k_VKQ_0 is the row window, exactly as the matrix expects.
+         constexpr int stride_tile_K = std::is_same_v<T_tile, float> ? nbatch_K + cpy_ne : nbatch_K/2 + cpy_ne;
+         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, use_kv_rows || use_sparse, false, T_K, T_tile>
++            (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+     }
+     __syncthreads();
+ 
+ #ifdef FAST_FP16_AVAILABLE
++    // BF16 K/V keeps packed BF16 registers and uses v_dot2_f32_bf16; F16 K/V uses the half2 (FAST) path.
+     constexpr bool use_bf16 = ggml_cuda_fattn_tile_use_bf16<type_K, type_V>();
+     using T_fast = std::conditional_t<use_bf16, nv_bfloat162, half2>;
+     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
+@@ -619,7 +632,6 @@
+         constexpr int nsteps = (nbatch_K/2) / cpy_ne;
+         constexpr int nrows  = nbatch_fa/(np*warp_size);
+ #pragma unroll
+-    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
+         for (int step = 0; step < nsteps; ++step) {
+             const int k_KQ_1 = step*cpy_ne;
+             __align__(16) half2 K_k[nrows][cpy_ne];
+@@ -771,9 +783,13 @@
+     constexpr int nbatch_K_last = DKQ % nbatch_K;
+ #pragma unroll
+     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
++        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
++            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
+     }
+     if (nbatch_K_last > 0) {
+         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
++        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>(
++            Qg_base, q_row, Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_q8, rows);
+     }
+ 
+     // Apply logit softcap + mask, update KQ_max:
+@@ -781,6 +797,12 @@
+     for (int jc0 = 0; jc0 < cpw; ++jc0) {
+         const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
+ 
++        // V3 derived kq mask: cell values are derived instead of read from the packed mask, and the
++        // choice is made ONCE per query row rather than once per cell.  Testing it inside the unrolled
++        // KV loop (the first cut of this) cost ~0.5-0.8 % of tile decode at depth on gfx1201/gfx1100:
++        // the per-iteration test makes the compiler rematerialize `derived` out of the parameter space
++        // instead of keeping it in registers, and this kernel is register-bound by design.  Hoisting
++        // it leaves the packed path's code generation as it was, so decode pays nothing.
+         if (derived.cell_pos != nullptr) {
+             // The query token's visibility window, constant across the i loop below.  An empty or
+             // foreign cell carries the INT32_MIN sentinel, which is below every tok_lo, so it falls
+@@ -831,6 +853,7 @@
+                 if (!oob_check || i_KQ < k_VKQ_sup) {
+                     // the mask term, plus upstream #33063's indexed bias: one bias bin per (query, key)
+                     if (bias_indexed || ncols2 > 1 || mask) {
++                        const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
+                         const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
+                         KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
+                     }
+@@ -915,11 +938,15 @@
+     static_assert(nbatch_V % np == 0, "bad nbatch_V");
+ #pragma unroll
+     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
++        if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
+             flash_attn_tile_load_tile_native<type_V, warp_size, nwarps, nbatch_V, DV, 0, oob_check>
+                 (kv_q8.V + int64_t(k_VKQ_0 + k0)*kv_q8.stride_V, KV_tmp, kv_q8.stride_V, 0, k_VKQ_sup - k0);
++        } else {
+             // Same spine as the K tile, with no padding on the V tile (J_padding == 0).
+             constexpr int stride_tile_V = std::is_same_v<T_tile, float> ? DV : DV/2;
+             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_tile>
++                (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
++        }
+         __syncthreads();
+ 
+         if constexpr (use_bf16) {
+@@ -1173,6 +1200,13 @@
+     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
+     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
++    const T_V * V_h2 = (const T_V *) (V + off_V); // K and V have same shape
++
++    // Native K/V rows for the quantized path (V4 + issue #30 item 2, elided for every other type).  The
++    // tile kernel reads bf16 natively through its own T_K/T_V, so it never needs the bf16 arm here, and
++    // each operand carries its own native code: a typed instance's two halves can differ (they only do
++    // for the pairs a mixed cache reaches, which the launcher stages to one type -- the per-operand
++    // form is what keeps the two halves independent).
+     constexpr int kv_native_self_K = ggml_cuda_fattn_native_type_from_kernel<type_K>();
+     constexpr int kv_native_self_V = ggml_cuda_fattn_native_type_from_kernel<type_V>();
+     constexpr bool kv_is_native_K  = kv_native_self_K != FATTN_KV_NATIVE_NONE;
+@@ -1363,13 +1397,25 @@
+             }
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
++                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0_cur, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
+         }
+         if (k_VKQ_0 < k_VKQ_max &&
+                 !(kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa))) {
+             constexpr bool oob_check = true;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
++                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
+         }
+     } else {
++        // Branch without out-of-bounds checks.  The last tile may extend past k_VKQ_max, where the
++        // unchecked loads would read up to nbatch_fa - 1 rows past the KV data.  In a real model that
++        // stays inside the KV cache tensor's slack, but an exact-size operand (test-backend-ops) can
++        // reach the neighbouring allocation.  On RDNA2 the last tile therefore takes the checked form
++        // (zero-fills the tail rows and keeps them out of the softmax; the ncols2 == 1 branch has
++        // always checked its tail).  The checked form used to run for the whole loop and spilled
++        // registers on gfx1030, which is why this branch avoided it -- as a single tail tile its cost
++        // is measured in TODO 72.  Every other target keeps this branch as it was.
+         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+             if (kq_blocks != nullptr && fattn_kq_group_masked(kq_blocks_tile, k_VKQ_0/nbatch_fa, nbatch_fa)) {
+                 continue;
+@@ -1378,11 +1424,15 @@
+             if (k_VKQ_0 + nbatch_fa > k_VKQ_max) {
+                 constexpr bool oob_check_tail = true;
+                 flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check_tail, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
++                    (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                    stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
+                 continue;
+             }
+ #endif // defined(RDNA2)
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse, use_kv_rows, type_K, type_V>
++                (Qg_base, q_row, Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
++                stride_K2, stride_V2, stride_mask, derived, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, kv_q8, head_bias, rows);
+         }
+     }
+ 
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
+--- a/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh
+@@ -718,6 +718,7 @@
+     using T_KV = std::conditional_t<type_KV == GGML_TYPE_BF16, nv_bfloat162, half2>;
+     // The strides arrive divided by the instance's own element size (upstream's typed contract).
+     const T_KV * K_h2 = (const T_KV *) (K + off_KV);
++    const T_KV * V_h2 = (const T_KV *) (V + off_KV); // K and V have same shape
+     const fattn_kv_native_t kv_q8 = {
+         kv_is_native ? K + off_KV : nullptr,
+         kv_is_native ? V + off_KV : nullptr,

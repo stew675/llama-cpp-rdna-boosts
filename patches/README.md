@@ -70,29 +70,74 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 
 | # | layer | label | +/− | files | absorbed (r382 → line share) |
 |---|---|---|---|---|---|
-| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s (incl. the `FLASH_ATTN_EXT` `src[]` slot policy), `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +8236 / −5097 | 144 | old 00 19 %, 09 19 %, 10 10 % |
-| `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +12988 / −298 | 97 | old 10 30 %, 14 26 %, 12 7 % |
+| `0000` | F0 | foundational iface: op/subtype slots, split axes, shared `#define`s (incl. the `FLASH_ATTN_EXT` `src[]` slot policy), `graph_optimize` params, Meta split-state, alloc-dep surface, cross-backend consistency | +8269 / −5102 | 148 | old 00 19 %, 09 19 %, 10 10 % |
+| `0001` | F1 | CUDA backend scaffolding: context/pool/slab/arena/VMM/KV-pool, graph capture+replay, the staging transport, the q8_1 cache, `common.cuh` helpers, the CPU wins | +12999 / −298 | 99 | old 10 30 %, 14 26 %, 12 7 % |
 | `0002` | F1 | the hybrid HIP all-reduce and its RDNA4 gate | +1659 / −9 | 5 | old 01 51 % |
-| `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6104 / −545 | 58 | old 07 88 %, 08 37 % |
-| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +20142 / −747 | 1155 | old 05 80 %, 03 2 % |
+| `0003` | F2 | the quantize/dispatch API: `type_src1`/`n_chunks`, the GLU quantizers, the mmq/mmvq/mmvf signatures, mmf32, the BF16 src1 cache, vec-dot, `mmvq-rdna` (and the MMVQ parameter-table ids upstream's RDNA1 row is added to) | +6123 / −561 | 60 | old 07 88 %, 08 37 % |
+| `0004` | F3 | the FA family: tile/mma/band, native quant K/V, the derived kq mask, the padded GQA-6 fold, the BF16 destination arm, the instances (**r443: the instance set is EXACTLY what the dispatcher can select**) | +20170 / −770 | 1155 | old 05 80 %, 03 2 % |
 | `0005` | F3 | the GDN family: chunked prefill (+bf16/gfx11), conv (+ the r489 prefill conv/norm wave form), conv-store, the gather deferral, its ssm/epi/prescan arms | +4261 / −19 | 19 | old 03 84 %, 12 6 % |
-| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +5667 / −71 | 23 | old 06 78 %, 08 9 % |
-| `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7660 / −451 | 91 | old 08 42 %, 10 12 % |
+| `0006` | F3 | the MoE family: MMB quantized prefill GEMM, top-k routing, the weighted reduction and its fold, the routed decode family, the routed-expert k-quant GEMMs | +9020 / −87 | 23 | old 06 78 %, 08 9 % |
+| `0007` | F3 | the small kernels: norm, norm-gated, unary, ple-conv, set-rows, getrows, rope, convert, argsort, top-k, ssm-scan, concat, pool, the instance lists | +7698 / −472 | 91 | old 08 42 %, 10 12 % |
 | `0008` | F3 | the expert-cache engine: slab residency, the hook implementations, the UMA store's CUDA side | +14790 / −27 | 28 | old 09 37 %, 12 37 %, 15 63 % |
 | `0009` | F3 | TQ1_0/TQ2_0 ternary weights on the GPU and the TQ fusor | +719 | 4 | old 17 75 % |
 | `0010` | F3 | the qwen4exp hyper-connection / lightning-indexer / QSA family | +7165 / −65 | 32 | old 11 43 %, 12 26 % |
-| `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +6008 / −2682 | 22 | old 10 20 %, 12 8 % |
-| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)**, **the tensor split's in-place staged consume and the Meta drain's launch-site scope (r501, `TODO` #388)** | +20213 / −1674 | 156 | old 09 13 %, 12 30 %, 00 24 % |
+| `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +6019 / −2685 | 23 | old 10 20 %, 12 8 % |
+| `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)**, **the tensor split's in-place staged consume and the Meta drain's launch-site scope (r501, `TODO` #388)** | +20239 / −1700 | 156 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
 | `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7072 / −88 | 35 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +962 | 4 | old 15 13 %, 09 5 % |
-| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +16918 / −4940 | 56 | old 16 91 %, 00 2 % |
+| `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +12815 / −837 | 56 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +795 / −51 | 16 | old 12 6 %, 03 8 % |
 | `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261213.016 amendment: the delivery's NARROW `common.cuh` additions move into cone-sized headers (`S2` of `wip/fa-tu-decoupling/`, r509), blocks `0000` + `0001` + `0003` + `0006` + `0007` + `0011`
+
+**What moved, and why only this much.**  `ggml-cuda/common.cuh` is upstream's catch-all: **318 objects** include
+it, so an edit to any delivery addition in it rebuilt the whole backend.  S2 moves the additions whose caller
+cone is narrow into two delivery-created headers:
+
+| header | contents | an edit rebuilds |
+|---|---|---:|
+| `ggml-cuda/common-rdna-host.cuh` | 11 host helpers, 242 lines of bodies with their prose | **14 objects** |
+| `ggml-cuda/common-rdna-dev.cuh` | 3 device helpers (`ggml_cuda_nt_load`, the BF16 permutation pair) | **10 objects** |
+| `ggml-cuda/common.cuh` | everything else -- struct fields, the wide helpers, and the three that `common.cuh` itself calls | 318 (unchanged) |
+
+The set is an explicit, measured list, not a heuristic: `wip/fa-tu-decoupling/MEASUREMENTS.md` §M8 inverts the
+build's dependency data to get each candidate's object fan-out, and **three of the delivery's additions stay
+put on purpose** -- `ggml_cuda_is_copy_stream_index`, `ggml_cuda_slab_stats_on` and `ggml_cuda_xor_lane` are
+called *from* `common.cuh`, so moving one would force `common.cuh` to include the new header and restore the
+318-object cone.  Four more (`fattn_stage_max_bytes`, `grid_stall_pad`, `mad`, `shfl_xor`) have a cone that is
+most of the backend already.
+
+**The contract this creates, and the rule that keeps it.**  `common.cuh` must **never** include either new
+header, and nothing in them may be called from `common.cuh`.  A future amendment that wants to add a narrow
+helper should add it to `common-rdna-host.cuh`, not to `common.cuh`; a helper that `common.cuh` needs belongs in
+`common.cuh`.  `INVARIANTS.md` r509 states it.
+
+**Per block** (a block is a LAYER, so each keeps its own lines):
+
+* **`0000`** creates both headers (with their preambles) and moves the two functions it adds -- its
+  `ggml_cuda_work_alloc_debug` is only a signature at this rung (block `0001` completes it), so the extractor
+  leaves it in `common.cuh` here and moves it at `0001`, which is what keeps the rung's parse residue unchanged;
+  `0000` also carries the include line for the six files it first touches (`ggml-cuda.cu`, `mmq.cu`,
+  `mmvq.cu`, `norm.cu`, `moe-expert-cache.cu`, `unary.cu`, `gated_delta_net.cu`, `ggml-cuda-slab.cu`,
+  `ggml-cuda-try-fuse.cu`, `mmb.cu`, `fattn-tile.cuh`, `fattn-tile-gqa6-fold.cuh`).
+* **`0001`** moves the 9 functions it adds and carries the include lines for `gdn-conv.cu`, `hc-mix.cu`,
+  `hyperconn.cu`.
+* **`0003`** moves `ggml_cuda_bf16_producer_mode` (host) and the permutation pair (device).
+* **`0011`** moves `ggml_cuda_mm_scale_foldable`.
+* **`0006`** / **`0007`** carry one include line each (`dsv4-hc.cu`, `ssm-scan.cu`).
+
+**Measured after:** a one-line edit in a moved function rebuilds **14 objects in 1 m 32 s** (the remaining 14
+include the backend's largest TUs) against 318 objects for the whole backend before; the revert is 0.5 s.  The
+tree is behaviour-neutral: same-seed greedy text identical (`sha=ad1333a99867`), `check-shlib-symbols.sh` green,
+and `git diff` against r508 is 17 include lines + 219 moved lines and nothing else.  Gates: `validate-set.sh`
+OK, gate 38 OK (5 more decision rows, each naming the verification), block syntax at the ratchet, gate 47 PASS
+on the cumulative optional tree.
 
 ### 261213.014 amendment: the FA runtime policy moves into its own translation unit (`S1` of `wip/fa-tu-decoupling/`, r508), blocks `0000` + `0001` + `0004` + `0012` + `0016`
 

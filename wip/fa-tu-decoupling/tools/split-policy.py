@@ -278,12 +278,18 @@ def split(text):
         pre_keep.pop(0)
     while pre_keep and not pre_keep[-1].strip():
         pre_keep.pop()
-    kernel_txt = (KERNEL_HDR + "\n" + "\n".join(pre_keep) + "\n\n"
-                  + "\n".join([l for u in kernel for l in u]).rstrip() + "\n")
+    # no trailing blank line at EOF (the r495 discipline: `git am` reports it as a whitespace error), and no
+    # separators for an empty part -- an intermediate rung can hold only policy, or only the preamble
+    _pre = "\n".join(pre_keep).rstrip("\n")
+    _body = "\n".join([l for u in kernel for l in u]).rstrip("\n")
+    kernel_txt = (KERNEL_HDR + (("\n" + _pre) if _pre else "")
+                  + (("\n\n" + _body) if _body else ""))
+    if not kernel_txt.endswith("\n"):
+        kernel_txt += "\n"      # KERNEL_HDR already ends with one, so an empty rung file stops there
     for old, new in KERNEL_TEXT_FIXES:
         kernel_txt = kernel_txt.replace(old, new)
-    api_txt = API_HDR + "\n" + "\n".join(decls) + "\n"
-    body_txt = BODY_HDR + "\n\n" + "\n".join(body).rstrip("\n") + "\n"
+    api_txt = API_HDR + ("\n" + "\n".join(decls) + "\n" if decls else "")
+    body_txt = BODY_HDR + ("\n\n" + "\n".join(body).rstrip("\n") + "\n" if body else "")
     return kernel_txt, api_txt, body_txt
 
 
@@ -302,7 +308,7 @@ def self_test():
     repo = os.path.expanduser("~/llama.cpp")
     here = os.path.dirname(os.path.abspath(__file__))
     proto = os.path.join(os.path.dirname(here), "prototype")
-    base = subprocess.run(["git", "-C", repo, "show", "rdna-boosts:ggml/src/ggml-cuda/fattn-rdna.cuh"],
+    base = subprocess.run(["git", "-C", repo, "show", "8ab18c02b:ggml/src/ggml-cuda/fattn-rdna.cuh"],
                           capture_output=True, text=True)
     if base.returncode != 0:
         print("self-test: cannot read the release file from " + repo, file=sys.stderr)

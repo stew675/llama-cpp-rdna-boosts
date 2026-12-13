@@ -5681,3 +5681,28 @@ from the pre-split header and is the tool a future re-cut must use.
 `fattn-common.cuh` / `common.cuh` / `vecdotq.cuh` still rebuild the set (179 / 318 / 209 objects) — that is
 `S2`/`S3`/`S4`, not this entry.  The split moves the *policy* out of the cone; it does not shrink the kernel set,
 which is the feature the delivery sells.
+
+## r509 (2026-12-13, `wip/fa-tu-decoupling/` S2) — `common.cuh` is a 318-object cone, so a narrow delivery helper must not live in it
+
+**The fact.**  **318 of the backend's 319 objects** include `ggml-cuda/common.cuh`, so an *edit* to anything in it
+rebuilds the whole backend (a `touch` with unchanged content is free via ccache; an edit is not).  Inverting the
+build's own dependency data (`build-rocm/.../depend.make`) gives every delivery addition an object fan-out, and
+they are not alike: 14 of them are called by 1-13 objects, three (`is_copy_stream_index`, `slab_stats_on`,
+`xor_lane`) are called *by* `common.cuh` itself, and four (`fattn_stage_max_bytes` 180, `grid_stall_pad` 185,
+`mad` 195, `shfl_xor` ~all) are most-of-the-backend already.  `wip/fa-tu-decoupling/MEASUREMENTS.md` §M8 is the
+census; `patches/README.md`'s r509 amendment is the placement table.
+
+**The rule.**  The narrow helpers live in `ggml-cuda/common-rdna-host.cuh` (11 host) and
+`ggml-cuda/common-rdna-dev.cuh` (3 device), each included only by its call sites, and:
+
+> **`common.cuh` must never include either header, and nothing in them may be called from `common.cuh`.**
+
+That is the whole invariant: the moment `common.cuh` includes one, its 318-object cone comes back and the split
+buys nothing.  So a helper that `common.cuh` itself calls stays in `common.cuh` even if its own fan-out is 1.
+A new narrow helper goes in `common-rdna-host.cuh`; a helper every kernel needs goes in `common.cuh`.
+
+**Measured.**  A one-line edit in a moved function rebuilds **14 objects** (the cone of `common-rdna-host.cuh`)
+against 318 before; the `dev` header is 10.  `tools/split-common.py --self-test` re-derives the split
+byte-for-byte from the pre-S2 file, `tools/recut-s2.py` replays it across the six blocks that own the lines, and
+gate 38 records the per-block deltas as `moved, not retired` rows naming the `git diff` that proves the tree did
+not move.

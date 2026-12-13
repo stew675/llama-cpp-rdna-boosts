@@ -96,6 +96,12 @@ def main():
         return 2
     os.makedirs(args.out, exist_ok=True)
     names = sorted(f for f in os.listdir(pat) if f.endswith(".patch"))
+    # REFUSE an already-re-cut set: this tool replays the pre-split header, so feeding it its own output makes
+    # every rung meaningless (it produced an empty tip).
+    for f in names:
+        if "fattn-rdna-policy" in open(os.path.join(pat, f), errors="replace").read():
+            raise SystemExit("recut-s1: patches/ already carries the S1 split (%s) -- restore the original set "
+                             "first (`git show <r507-commit>:patches/<file>`)" % f)
 
     tmp = tempfile.mkdtemp(prefix="recut-s1.")
     try:

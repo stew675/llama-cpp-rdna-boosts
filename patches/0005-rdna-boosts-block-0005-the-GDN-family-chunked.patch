@@ -47,553 +47,6 @@ index a01fb8418..38657eb56 100644
          idx[n++] = j; last = j;
      }
      if (n < 2) return 0;
-diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 4c49f559f..f241cfd4a 100644
---- a/ggml/src/ggml-cuda/gated_delta_net.cu
-+++ b/ggml/src/ggml-cuda/gated_delta_net.cu
-@@ -1,5 +1,6 @@
- #include "gated_delta_net.cuh"
- #include "gated-delta-net-mma.cuh"
-+#include "gated_delta_net_chunked.cuh"
- #include "ggml-cuda/common.cuh"
- 
- #include <cstdint>
-@@ -51,6 +52,9 @@ gated_delta_net_cuda(const float * q,
-                                      float         scale,
-                                      int64_t       state_slot_stride,
-                                      int           K,
-+                                     int           beta_sigmoid,
-+                                     const int32_t * s_ids,
-+                                     int64_t       s_row_stride,
-                                      const gdn_replay_args rep) {
-     const uint32_t h_idx    = blockIdx.x;
-     const uint32_t sequence = blockIdx.y;
-@@ -78,13 +82,19 @@ gated_delta_net_cuda(const float * q,
-     const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
-     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
-     state += state_out_offset;
--    curr_state += state_in_offset + col * S_v;
-     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
- 
-     float         s_shard[rows_per_lane];
-     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
- 
-     ggml_cuda_pdl_sync();
-+    // s_ids: the input state is read straight from the cache rows a deferred GET_ROWS would have gathered
-+    // (row s_ids[sequence], s_row_stride floats apart); the gather is a plain copy, so the values are the same
-+    if (s_ids != nullptr) {
-+        curr_state += (int64_t) s_ids[sequence] * s_row_stride + h_idx * S_v * S_v + col * S_v;
-+    } else {
-+        curr_state += state_in_offset + col * S_v;
-+    }
- #pragma unroll
-     for (int r = 0; r < rows_per_lane; r++) {
-         const int i = r * lanes_per_col + lane_in_col;
-@@ -147,7 +157,9 @@ gated_delta_net_cuda(const float * q,
-         const float * beta_t = beta + gb_offset;
-         const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
- 
--        const float beta_val = *beta_t;
-+        // beta_sigmoid: beta is the pre-sigmoid value (the UNARY(sigmoid) node was fused in); same expression as
-+        // unary.cu op_sigmoid
-+        const float beta_val = beta_sigmoid ? 1.0f / (1.0f + expf(-*beta_t)) : *beta_t;
- 
-         // Cache k and q in registers
-         float k_reg[rows_per_lane];
-@@ -283,7 +295,8 @@ static void launch_gated_delta_net(
-         int64_t sv1,   int64_t sv2, int64_t sv3,
-         int64_t sb1,   int64_t sb2, int64_t sb3,
-         int64_t neqk1, int64_t rq3,
--        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream) {
-+        float scale, int64_t state_slot_stride, int K, int beta_sigmoid,
-+        const int32_t * s_ids, int64_t s_row_stride, const gdn_replay_args & rep, cudaStream_t stream) {
-     //TODO: Add chunked kernel for even faster pre-fill
-     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
-@@ -307,26 +320,26 @@ static void launch_gated_delta_net(
-             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
-                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
-             break;
-         case 32:
-             ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay>, launch_params,
-                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
-             break;
-         case 64: {
-             ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay>, launch_params,
-                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
-             break;
-         }
-         case 128: {
-             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
-                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
--                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
-             break;
-         }
-         default:
-@@ -373,7 +386,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
- }
- 
- static void ggml_cuda_op_gated_delta_net_impl(
--        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
-+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
-         const ggml_tensor * beta_presig = nullptr) {
-     ggml_tensor * src_q     = dst->src[0];
-     ggml_tensor * src_k     = dst->src[1];
-@@ -408,11 +421,34 @@ static void ggml_cuda_op_gated_delta_net_impl(
-     const float * k_d = (const float *) src_k->data;
-     const float * v_d = (const float *) src_v->data;
-     const float * g_d = (const float *) src_g->data;
--    const float * b_d = (const float *) src_beta->data;
-+    // beta_presig: the input of a fused UNARY(sigmoid) beta node (contiguous, same element order as the contiguous beta,
-+    // so beta's strides index it); the sequential kernel applies the
-+    // sigmoid.  Only the decode/verify band uses it (n_seqs == 1, n_tokens <= 16 never takes the chunked path below).
-+    const int     beta_sigmoid = beta_presig != nullptr;
-+    const float * b_d = (const float *) (beta_presig ? beta_presig->data : src_beta->data);
-+    GGML_ASSERT(!beta_sigmoid || (n_seqs == 1 && n_tokens <= 16 && ggml_is_contiguous(beta_presig) &&
-+                                  ggml_nelements(beta_presig) == ggml_nelements(src_beta)));
- 
-     const float * s_d   = (const float *) src_state->data;
-     float *       dst_d = (float *) dst->data;
- 
-+    // the state's GET_ROWS was deferred by the graph loop (ggml_cuda_gdn_state_gather_deferrable): read the
-+    // cache rows it would have copied.  Decode/verify band only (checked there), so the sequential kernel runs.
-+    const int32_t * s_ids        = nullptr;
-+    int64_t         s_row_stride = 0;
-+    {
-+        const ggml_tensor * root = src_state;
-+        while (root->view_src != nullptr) {
-+            root = root->view_src;
-+        }
-+        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) {
-+            GGML_ASSERT(n_seqs == 1 && n_tokens <= 16 && src_state->data == root->data);
-+            s_d          = (const float *) root->src[0]->data;
-+            s_ids        = (const int32_t *) root->src[1]->data;
-+            s_row_stride = root->src[0]->nb[1] / sizeof(float);
-+        }
-+    }
-+
-     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
-     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
-     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
-@@ -441,14 +477,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
-     const int K = ggml_get_op_params_i32(dst, 0);
-     const bool keep_rs = K > 1;
- 
--    // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
--    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
--    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
--    if (cache != nullptr) {
--        state_d           = cache->data;
--        state_slot_stride = cache->slot_stride;
--    }
--
-+    // The replay form (upstream's `_ext`, op params 1 = n_pend and 2 = keep): the pending tokens of
-+    // the previous ubatch run before this batch's, so no snapshots are written and no snapshot is
-+    // restored.  Built here, above the chunked dispatch, because the chunked kernel neither replays
-+    // nor writes per-token states -- a replay op must take the sequential kernel.
-     const ggml_tensor * src_pend  = dst->src[6];
- 
-     gdn_replay_args rep = {};
-@@ -457,6 +489,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
-         const ggml_tensor * src_pgb = dst->src[8];
- 
-         GGML_ASSERT(K == 1);
-+        GGML_ASSERT(!keep_rs || cache != nullptr); // replay + keep is the fused cpy path only
-         rep.pk     = (const float *) src_pend->data;
-         rep.pv     = (const float *) src_pv->data;
-         rep.pgb    = (const float *) src_pgb->data;
-@@ -481,10 +514,215 @@ static void ggml_cuda_op_gated_delta_net_impl(
-         }
-     }
- 
-+    // Chunked prefill with a FIXED-D sequential tail.  The chunked kernel is not bit-exact with
-+    // the sequential kernel (the fp32 path differs only in rounding order; the bf16/WMMA path is
-+    // materially lossy -- issue #113) and computes NO per-token states, so a rollback into a batch
-+    // it served would restore a slot it never wrote (measured: logit NMSE 0.09-0.72).  One rule
-+    // handles both: a single-sequence batch always finishes with D = GDN_CHUNKED_MIN_TOKENS tokens
-+    // decoded by the SEQUENTIAL kernel, so slots 0..D-1 exist for every batch and the state handed
-+    // to the next batch is an fp32 sequential result.  D depends on K only above K > 16, never on
-+    // the draft depth inside the clamp: a K-dependent boundary would make
-+    // plain decode and MTP chunk a prefill differently, and the two post-prefill states would
-+    // disagree (greedy near-ties flipping between --spec-type none and draft-mtp).
-+    //
-+    // THE TAIL IS THE WHOLE CORRECTNESS ARGUMENT, AND n_rs_batch IS NOT PART OF IT.  A per-seq batch
-+    // can be partially rolled back only while its state's `rs_max` allows it, and upstream's
-+    // llama_memory_recurrent::prepare() sets
-+    //     cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
-+    // so a batch with more than K = n_rs_seq + 1 per-seq tokens cannot be rolled back at all: seq_rm
-+    // refuses (`rollback <= cell.rs_max` fails) and the caller must restore a full state checkpoint
-+    // instead (the tools do exactly that when a draft is deeper than n_rs_seq -- the server/cli's
-+    // `spec_ckpt_*`).  A batch that CAN be rolled back has n_seq_tokens <= K <= D, so it is at or
-+    // below the threshold and takes the sequential kernel, which writes every slot it may read.
-+    // Both halves therefore hold with D = the snapshot-set bound alone, and `n_rs_batch` is not a
-+    // kernel-selection input.
-+    //
-+    // WHY THE FLOOR AT `n_rs_batch` WAS THERE AND WHY IT IS GONE (issue #309).  The 2026-09-12
-+    // amendment that introduced `n_rs_batch` did so when the chunked path had NO sequential tail:
-+    // a whole-batch chunked run wrote no snapshots, so any rollback restored an unwritten plane
-+    // (test-recurrent-state-rollback: max diff 6.5366).  The fix of the day was to push every
-+    // possible verify batch onto the sequential kernel by flooring the threshold with n_rs_batch.
-+    // The fixed-D tail (r91) then made that floor redundant for the snapshots -- but it stayed, so
-+    // an n-gram speculator's default draft width (ngram-mod n_max = 64 => n_rs_batch = 65) moved
-+    // GDN_CHUNKED_MIN_TOKENS from the constant 16 to 65, the PREFILL was split at a different point
-+    // than in the same run without that speculator, and the two post-prefill states disagreed for
-+    // every following token: measured on qwen35 27B Q8_0 (Bartowski AND Unsloth, -sm tensor, 3
-+    // devices, -n 1200 --temp 0) `--spec-type draft-mtp-adaptive` and
-+    // `--spec-type draft-mtp-adaptive,ngram-mod` emitted different text, and identical text once
-+    // GGML_CUDA_GDN_CHUNKED=0 pinned one kernel.  A speculator must not change the model's own
-+    // greedy output, and the draft width is a throughput knob, so the floor is dropped: the tail
-+    // length is a function of the snapshot set only, and it is the same for a plain decode, an MTP
-+    // verify and an n-gram verify.
-+    //
-+    // The rollback bound is the memory module's pending count (`seq_rm`), i.e. n_rs_seq + 1 per-seq
-+    // tokens; the deleted snapshot engine's separate `n_rs_batch` op param went with it (TODO #401).
-+    //
-+    // What this does NOT claim: a verify batch WIDER than the threshold takes the chunked path, so
-+    // its rows are computed with a different reduction order than a W = 1 decode and a greedy
-+    // near-tie can flip inside that band.  That is the same documented trade as a verify above 8
-+    // rows (`GREEDY-PURITY.md` 11/19) and it is bounded by the draft width the user configured,
-+    // not by an unrelated knob.  The state itself is exact: the tail writes the slots, and rs_max
-+    // bounds what may be read.
-+    //
-+    // The tail also covers the non-speculator rewind case (server cancel / --cache-reuse into a
-+    // prefill batch) -- without it that case would read an unwritten slot.  Cost stays bounded: D
-+    // tokens per batch, not per token, no extra memory, no extra graph and no ubatch split (which
-+    // measured -13.7 % pp512; see archive/work/rs-rollback-boundary/).  GGML_CUDA_GDN_TAIL=0
-+    // restores whole-batch chunking.
-+    //
-+    // D must be a CONSTANT for K <= 16 or the two paths diverge again on short prompts; 16 covers
-+    // K <= 16 (n_max <= 15, including adaptive MTP's recommended n_max = 12).  K > 16 is only
-+    // reachable with LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0, and then D = K keeps a rollback-able batch at
-+    // or below the threshold as well.
-+    //
-+    // The fused GDN->cpy (cache != nullptr) is still honoured: the chunked kernel writes the new
-+    // state (slot 0) straight into the cache slot, so the cpy node can be skipped.  n_seqs > 1
-+    // keeps the whole-ubatch chunked path for K == 1 -- the chunked n_tokens override is also the
-+    // sequence stride, so only n_seqs == 1 may choose per-batch.  GGML_CUDA_GDN_CHUNKED=0 forces
-+    // the sequential kernel everywhere (the A/B switch, and the fully-snapshot-safe fallback).
-+    // The chunked ops report a synchronous launch rejection (ROCm: AQL dispatch refused, e.g. a
-+    // code object carrying a hidden hostcall buffer on a platform without PCIe atomics ->
-+    // hipErrorIllegalState, llama-cpp-rdna-boosts#2); a rejected launch has no side effects, so we
-+    // recompute with the sequential kernel below, bit-identical to GGML_CUDA_GDN_CHUNKED=0.  An
-+    // async fault inside a launched kernel is NOT caught here and surfaces at the next sync point.
-+    if (!kda && n_tokens > 1 &&
-+        (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128)) {
-+        // read once as a value: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused)
-+        // -1 = auto (default), 0 = force sequential, 1 = force chunked
-+        static const int chunked_env = [] {
-+            const char * env = getenv("GGML_CUDA_GDN_CHUNKED");
-+            if (env == nullptr) {
-+                return -1;
-+            }
-+            return strcmp(env, "0") != 0 ? 1 : 0;
-+        }();
-+        // RDNA2 ONLY (r334, PR #338 -> folded into block 10): gfx1030 has no BF16 WMMA, so the FP32 chunked
-+        // kernel only wins on a low-head long prefill there.  H is the value-head count (nev1) and the state
-+        // stride is H * S_v * S_v per sequence, so H * n_seqs is the concurrency the kernel really sees.
-+        // Measured on a V620 (Radeon Pro), idle card, sequential / chunked us per call, S_v = 128:
-+        //   H=4:  n=64 76/176, n=256 126/150, n=512 299/240, n=1024 589/462   -> chunked above 256 tokens
-+        //   H=8:  n=256 147/172, n=512 288/310, n=1024 569/607                -> sequential
-+        //   H=4 x 2 seqs: n=512 285/302; H=12: n=512 282/521; H=32: n=512 409/1126
-+        //   H=16 with v_repeat=3 (Qwen3.8-27B, H = 48 here): n=512 560/1374   -> sequential
-+        // H * n_seqs of 5..7 is unmeasured and takes the sequential kernel.
-+        // This does NOT reintroduce the issue-#309 impurity: n_seqs is a property of the batch, not of a
-+        // speculator (a draft/verify batch on one sequence keeps n_seqs == 1), and n_rs_batch is not read
-+        // here.  What it does do is make a multi-sequence ubatch take the sequential kernel where a
-+        // single-sequence one takes chunked -- the same batch-composition split `n_seqs > 1` already has.
-+        bool chunked_on = (chunked_env != 0);
-+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
-+        if (chunked_env < 0 && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-+            chunked_on = (H * n_seqs <= 4 && n_tokens > 256);
-+        }
-+#endif
-+        // A replay op chunks too, now that the pending tokens are replayed INTO the state first: the
-+        // sequential kernel runs with n_tokens = 0 and keep = true (the pending loop only, which writes
-+        // the state after the replay), and the chunked kernel then reads that state
-+        // (state_in == state_d_ext, in place -- the same in-place contract the snapshot tail already
-+        // uses).  Only the plain replay form qualifies: a `keep` op must write its own inputs as
-+        // pending, and the fused-store form (rep.st[0]) has its inputs written by the sequential
-+        // kernel's pending loop only, so both stay on the sequential kernel (and both are bounded by
-+        // n_pend <= 17, i.e. at or below the chunk threshold anyway).
-+            const int64_t GDN_CHUNKED_MIN_TOKENS = K > 16 ? (int64_t) K : 16;
-+            // GGML_CUDA_GDN_CHUNKED_BF16 / arch selection: the bf16/WMMA chunked kernel is the
-+            // DEFAULT for S_v == 128 prefill on RDNA3/RDNA4 (opt out with `=0`).  It is
-+            // near-lossless, NOT bit-exact (bf16 operands, fp32 accumulation, ~1e-5 op NMSE);
-+            // the r29 default-off was a workaround for the n_seqs > 1 `A_sc` stride aliasing
-+            // bug (llama-cpp-rdna-boosts#113), fixed in r30.  The fp32 chunked kernel is the
-+            // opt-out and the non-RDNA fallback.  n_tokens_limit > 0 truncates to a single-seq
-+            // prefix.
-+                // a replay op: run the pending tokens of the previous ubatch into the state output first,
-+                // then let the chunked kernel start from that state instead of the cache rows
-+#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
-+                const int cc_c = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-+                const bool bf16_rdna_c = GGML_CUDA_CC_IS_RDNA4(cc_c) || GGML_CUDA_CC_IS_RDNA3(cc_c);
-+                static const bool bf16_env_on = [] {
-+                    const char * envb_c = getenv("GGML_CUDA_GDN_CHUNKED_BF16");
-+                    return envb_c == nullptr || strcmp(envb_c, "0") != 0;
-+                }();
-+                const bool want_bf16_c = bf16_rdna_c && S_v == 128 && bf16_env_on;
-+#endif
-+            if (n_seqs == 1) {
-+                if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
-+                    // The snapshot tail (see the long note above): chunk the PREFIX and run the
-+                    // sequential kernel on the last `D = GDN_CHUNKED_MIN_TOKENS` tokens, in the SAME
-+                    // launch.  The chunked kernel takes that prefix length directly
-+                    // (`n_tokens_limit`), and D is the batch size the sequential kernel is anyway used
-+                    // for, so slots 0..D-1 are written and a rollback of up to D tokens is always a
-+                    // restore of state this batch produced.  D is fixed (not K-dependent) so plain
-+                    // decode and MTP chunk a prefill identically -- `none == draft-mtp` needs that.
-+                    static const bool tail_on = [] {
-+                        const char * env = getenv("GGML_CUDA_GDN_TAIL");
-+                        return env == nullptr || strcmp(env, "0") != 0;
-+                    }();
-+                    const int64_t D = GDN_CHUNKED_MIN_TOKENS;
-+                    // the state after the prefix lands here: the fused cache slot when the GDN->cpy is
-+                    // fused, else the snapshot tail of the output (computed from the FULL n_tokens, which
-+                    // the chunked op would otherwise shrink to the limit)
-+                    float * const tail_base = cache ? cache->data : dst_d + S_v * H * n_tokens * n_seqs;
-+                    const int64_t n_head = tail_on ? n_tokens - D : 0;
-+                    if (launch_chunked(tail_base, n_head)) {
-+                        if (n_head > 0) {
-+                            // the tail: same kernel, last D tokens.  q/k/g/beta advance by sq2 per token,
-+                            // v by sv2, the attention scores by S_v*H (n_seqs == 1 here).  The input
-+                            // state is the prefix's final state (slot 0 of `tail_base`); the kernel reads
-+                            // the state into registers before writing any slot, so aliasing it with the
-+                            // slot output is safe, and slot 0 is written last.
-+                            const float * q_t = q_d + n_head * sq2;
-+                            const float * k_t = k_d + n_head * sq2;
-+                            const float * v_t = v_d + n_head * sv2;
-+                            const float * g_t = g_d + n_head * sb2;
-+                            const float * b_t = b_d + n_head * sb2;
-+                            float * const dst_t = dst_d + n_head * S_v * H;
-+                            const int64_t slot_stride = cache ? cache->slot_stride : S_v * S_v * H * n_seqs;
-+                            if (keep_rs) {
-+                                launch_gated_delta_net<false, true>(q_t, k_t, v_t, g_t, b_t, tail_base,
-+                                    dst_t, tail_base, S_v, H, D, n_seqs,
-+                                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
-+                                    scale, slot_stride, K, beta_sigmoid, s_ids, s_row_stride, gdn_replay_args{}, stream);
-+                            } else {
-+                                launch_gated_delta_net<false, false>(q_t, k_t, v_t, g_t, b_t, tail_base,
-+                                    dst_t, tail_base, S_v, H, D, n_seqs,
-+                                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
-+                                    scale, slot_stride, K, beta_sigmoid, s_ids, s_row_stride, gdn_replay_args{}, stream);
-+                            }
-+                        }
-+                        static bool logged_free = false;
-+                        if (!logged_free) {
-+                                          __func__, (long) n_tokens, K, (long) n_seqs,
-+                            logged_free = true;
-+                        }
-+                        return;
-+                    }
-+                    GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
-+                }
-+            } else if (K == 1) {
-+                // Multi-sequence ubatch: the kernel choice must not depend on how many sequences
-+                // share the ubatch, or a sequence's logits depend on its neighbours.  Use the same
-+                // per-token threshold as the single-sequence branch above; the whole-batch chunked
-+                // path is then only taken for batches a solo decode would also chunk.
-+                // A replay op needs the state output named (the replay step writes it, the chunk reads
-+                // it); the output's default tail is exactly that address.
-+                if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
-+                        return;
-+                    GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
-+                }
-+            }
-+    }
-+
-+    // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
-+    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
-+    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
-+    if (cache != nullptr) {
-+        state_d           = cache->data;
-+        state_slot_stride = cache->slot_stride;
-+    }
-+
-+
- #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
-     launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
-         S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
--        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
-+        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, REP, stream)
- #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
- 
-     if (!src_pend) {
-@@ -538,5 +776,163 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
-         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
-     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
- }
-+
-+void ggml_cuda_op_gated_delta_net_beta_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * beta_presig,
-+                                               const ggml_cuda_gated_delta_net_fused_cache * cache) {
-+    ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, beta_presig);
-+}
-+
-+
-+// moved out of ggml-cuda.cu (Phase-2 self-contained extraction; see PHASE2-REFACTOR.md)
-+int ggml_cuda_try_gdn_cache_fusion(
-+        const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
-+    const ggml_tensor * gdn = cgraph->nodes[node_idx];
-+    // the kernel skips the snapshot tail, so the gdn output must not be a graph output
-+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
-+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-+        return 0;
-+    }
-+
-+    const ggml_tensor * src_v     = gdn->src[2];
-+    const int64_t       S_v       = src_v->ne[0];
-+    const int64_t       H         = src_v->ne[1];
-+    const int64_t       n_tokens  = src_v->ne[2];
-+    const int64_t       n_seqs    = src_v->ne[3];
-+    const int64_t       D         = S_v * S_v * H;
-+    const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
-+    const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
-+
-+    // snapshot tail starts right after the attention scores
-+    const ggml_tensor * cpy  = nullptr;
-+    int                 skip = 0;
-+    for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
-+        const ggml_tensor * n = cgraph->nodes[j];
-+        if (ggml_cuda_is_view_or_noop(n)) {
-+            continue;
-+        }
-+        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-+            return 0;
-+        }
-+        cpy  = n;
-+        skip = j - node_idx;
-+    }
-+    if (cpy == nullptr) {
-+        return 0;
-+    }
-+
-+    const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
-+    const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
-+
-+    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
-+    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
-+        !ggml_is_contiguous(src)) {
-+        return 0;
-+    }
-+
-+    // dst is the [D, n_seqs, n_written] cache view; require nb[1] == D (the per-seq stride the kernel
-+    // assumes). ggml_cpy pins src to the same element count.
-+    const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
-+    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
-+        !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
-+        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
-+        return 0;
-+    }
-+
-+    fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
-+    fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
-+
-+    // rs_replay (upstream d35dc4d9e): the next 4 real nodes may store the k, v, g, beta inputs into the
-+    // pending rows.  Ported verbatim from upstream's ggml_cuda_try_gdn_cache_fusion; it is only reached
-+    // on a replay op (src[6] set), which the delivery runs behind LLAMA_RS_REPLAY=1 (D102/TODO #401).
-+    if (gdn->src[6] != nullptr && gdn->src[3]->ne[0] == 1) {
-+        int    j = node_idx + skip + 1;
-+        int    skip_in = skip;
-+        float * in_dst[4];
-+        int64_t in_nb2[4];
-+        int64_t in_nb3[4];
-+        int i = 0;
-+        for (; i < 4 && j < cgraph->n_nodes; ++j) {
-+            const ggml_tensor * n = cgraph->nodes[j];
-+            if (ggml_cuda_is_view_or_noop(n)) {
-+                continue;
-+            }
-+            const ggml_tensor * in = gdn->src[1 + i];
-+            const ggml_tensor * d  = n->src[1];
-+            // the cpy reads the whole input, directly or through a view of the same data
-+            const ggml_tensor * s0 = n->src[0];
-+            const bool whole_in = s0 == in || (s0 != nullptr && s0->data == in->data && ggml_are_same_shape(s0, in) &&
-+                                               ggml_are_same_stride(s0, in));
-+            if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || !whole_in ||
-+                d->type != GGML_TYPE_F32 || d->data == nullptr || !ggml_are_same_shape(d, in) ||
-+                d->nb[0] != sizeof(float) || d->nb[1] != d->ne[0]*sizeof(float) || d->nb[2] != d->ne[0]*d->ne[1]*sizeof(float)) {
-+                break;
-+            }
-+            in_dst[i] = (float *) d->data;
-+            in_nb2[i] = d->nb[2] / sizeof(float);
-+            in_nb3[i] = d->nb[3] / sizeof(float);
-+            skip_in   = j - node_idx;
-+            ++i;
-+        }
-+        if (i == 4) {
-+            for (int c = 0; c < 4; ++c) {
-+                fused_state_cpy.in_dst[c] = in_dst[c];
-+                fused_state_cpy.in_nb2[c] = in_nb2[c];
-+                fused_state_cpy.in_nb3[c] = in_nb3[c];
-+            }
-+            skip = skip_in;
-+        }
-+    }
-+
-+    return skip;
-+}
-+
-+// UNARY(sigmoid) beta -> GATED_DELTA_NET (GGML_CUDA_FUSE_GDN_BETA_SIGMOID=0: off): the sequential
-+// GDN kernel applies the sigmoid to the beta it loads.  Decode/verify band only (single sequence,
-+// <= 16 tokens: never the chunked kernels).  GGML_CUDA_DISABLE_GDN_CPY=1 also disables the fused
-+// snapshot-copy scatter.
-+int ggml_cuda_gdn_beta_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-+    static const bool disable_gdn_cpy = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CPY"); return e != nullptr && std::atoi(e); }();
-+    static const bool fuse_gdn_beta_sig = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_BETA_SIGMOID"); return e == nullptr || atoi(e) != 0; }();
-+    const ggml_tensor * node = cgraph->nodes[i];
-+    if (!fuse_gdn_beta_sig || node->op != GGML_OP_UNARY || ggml_get_unary_op(node) != GGML_UNARY_OP_SIGMOID ||
-+            node->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
-+            !ggml_is_contiguous(node->src[0]) || !ggml_are_same_shape(node, node->src[0])) {
-+        return 0;
-+    }
-+    // view/no-op nodes that do not read the sigmoid may sit between it and the GDN (the state reshape does)
-+    int j = i + 1;
-+    while (j < cgraph->n_nodes && j <= i + 4 && ggml_cuda_is_view_or_noop(cgraph->nodes[j]) &&
-+           cgraph->nodes[j]->src[0] != node && cgraph->nodes[j]->view_src != node) {
-+        ++j;
-+    }
-+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_GATED_DELTA_NET && cgraph->nodes[j]->src[4] == node &&
-+            cgraph->nodes[j]->src[2]->ne[2] <= 16 && cgraph->nodes[j]->src[2]->ne[3] == 1 &&
-+            ggml_node_get_use_count(cgraph, i) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-+        ggml_tensor * gdn = cgraph->nodes[j];
-+        ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-+        const int nodes_to_skip = disable_gdn_cpy ? 0 : ggml_cuda_try_gdn_cache_fusion(cgraph, j, fused_state_cpy);
-+        ggml_cuda_op_gated_delta_net_beta_sigmoid(ctx, gdn, node->src[0], nodes_to_skip > 0 ? &fused_state_cpy : nullptr);
-+        return (j - i) + nodes_to_skip;
-+    }
-+    return 0;
-+}
-+
-+// gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache.
- int ggml_cuda_gdn_cache_cpy_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-+    static const bool disable_gdn_cpy = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CPY"); return e != nullptr && std::atoi(e); }();
-+    const ggml_tensor * node = cgraph->nodes[i];
-+    if (disable_gdn_cpy || node->op != GGML_OP_GATED_DELTA_NET) {
-+        return 0;
-+    }
-+    ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-+    const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
-+    if (nodes_to_skip > 0) {
-+#ifdef GGML_CUDA_DEBUG
-+        GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
-+                      __func__, node->name, nodes_to_skip);
-+#endif
-+        ggml_cuda_op_gated_delta_net_fused_cache(ctx, cgraph->nodes[i], fused_state_cpy);
-+        return nodes_to_skip;
-+    }
-+    return 0;
- }
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cuh b/ggml/src/ggml-cuda/gated_delta_net.cuh
 index 97c3e0963..a75001b7f 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cuh
@@ -3770,11 +3223,704 @@ index ee14f86bb..d5721bf6f 100644
 +struct ggml_cuda_gdn_gather_index;
 +// the conv-state GET_ROWS at node_idx feeds a store match that reads the cache row itself
  bool ggml_cuda_gdn_store_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index b1678baf5..e411fc498 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -1,2 +1,26 @@
++#pragma once
++#include "common.cuh"
++struct ggml_cuda_gdn_conv_match {
++    int concat_idx = -1, conv_idx = -1;   // node indices
++    const ggml_tensor * state = nullptr;  // [3, C] F32 contiguous
++    const ggml_tensor * concat = nullptr; // [T+3, C] F32
++    const ggml_tensor * w = nullptr;
++    ggml_tensor * conv_out = nullptr;
++    int64_t C = 0, T = 0, tail_from = 0;  // first concat column that must be materialized
++    bool silu = false;
++    // snapshot fold: the direct kernel also writes the 3-column snapshot tails, CONCAT and the snapshot CPYs launch nothing
++    static constexpr int SNAP_MAX = 8;
++    bool snap = false;
++    int  n_snap = 0;
++    int  snap_idx[SNAP_MAX] = {};         // node indices of the snapshot CPYs
++    int  snap_col[SNAP_MAX] = {};         // first concat column each one copies
++    ggml_tensor * snap_dst[SNAP_MAX] = {};
++};
++bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
++bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m);
++void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
++struct gdn_conv_norm_args;
++void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * norm = nullptr);
++int  ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
+new file mode 100644
+index 000000000..24f4e31f7
+--- /dev/null
++++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
+@@ -0,0 +1,52 @@
++    ggml_tensor * node = cgraph->nodes[i];
++    if (disable_ssm_conv_in || node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++            !ggml_cuda_should_fuse_mul_mat_vec_q(node)) {
++        return 0;
++    }
++    ggml_tensor * node = cgraph->nodes[i];
++        return 0;
++int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    ggml_tensor * node = cgraph->nodes[i];
++    // at most 256 rows: the fused and the unfused launches both take one row per block (no block straddles the segments)
++    if (node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes || node->ne[1] < 2 || node->ne[1] > MMVQ_MAX_BATCH_SIZE || node->ne[0] > 256 ||
++            !mmvq_gdn_epi_type(node->src[0]->type) || !ggml_cuda_gdn_epi_enabled()) {
++        return 0;
++    }
++    ggml_tensor * mm[2] = { node, cgraph->nodes[i + 1] };
++    const int mm_idx[2] = { i, i + 1 };
++        return t->op == GGML_OP_MUL_MAT && (t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == node->src[1] && t->src[2] == nullptr &&
++               t->src[0]->type == node->src[0]->type && t->src[0]->ne[0] == node->src[0]->ne[0] &&
++               t->src[0]->nb[1] == node->src[0]->nb[1] && ggml_is_matrix(t->src[0]) && t->src[0]->buffer != nullptr &&
++               ggml_backend_buffer_get_usage(t->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++    if (!ok(mm[0]) || !ok(mm[1]) || mm[0]->src[0] == mm[1]->src[0]) {
++        return 0;
++    }
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const int table_id = get_device_table_id(cc);
++    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0) {
++        return 0;
++    }
++    const ggml_type type = node->src[0]->type;
++    if (table_id == MMVQ_PARAMETERS_RDNA3_0 &&
++            mmvq_rdna3_0_small_m_weight(type, mm[0]->ne[0]) != mmvq_rdna3_0_small_m_weight(type, mm[0]->ne[0] + mm[1]->ne[0])) {
++        return 0;
++    }
++    mmvq_gdn_epi_m gm;
++    const int gdn_end = mmvq_gdn_epi_find(cgraph, i, i + 1, mm, 2, mm_idx, gm);
++    if (gdn_end == 0) {
++        return 0;
++    }
++    ggml_tensor gate_c = *mm[gm.ia];
++    gate_c.data = gm.gate->data;
++    ggml_tensor beta_c = *mm[gm.ib];
++    beta_c.data = gm.beta->data;
++    ggml_cuda_mm_fusion_args_host fusion_data{};
++    fusion_data.cat_x[0]     = mm[gm.ib]->src[0];
++    fusion_data.cat_dst[0]   = &beta_c;
++    fusion_data.gdn_dt       = gm.dt;
++    fusion_data.gdn_a        = gm.a;
++    fusion_data.gdn_gate_seg = 0;
++    fusion_data.gdn_beta_seg = 1;
++    ggml_cuda_mul_mat_vec_q(ctx, mm[gm.ia]->src[0], mm[gm.ia]->src[1], nullptr, &gate_c, &fusion_data);
++    return gdn_end - i;
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh
+new file mode 100644
+index 000000000..54cd86232
+--- /dev/null
++++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh
+@@ -0,0 +1,4 @@
++bool ggml_cuda_ssm_prescan_match_at(const ggml_cgraph * cgraph, int i);
++
++// Launch the pre-scan fusion at i; returns the node count to skip, 0 = not ours.
++int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
+index e082e77c7..8277c02c2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
+@@ -16,6 +16,15 @@ const ggml_tensor * ggml_cuda_gdn_gather_candidate(const ggml_cgraph * cgraph, i
+ // Conservative relative to the walk -- any disagreement can only drop a deferral, never add one, so the
+ // kernel path is unchanged either way.  GGML_CUDA_GDN_GATHER_INDEX=0 selects the walk; =2 runs both and
+ // aborts on a different answer.
++struct ggml_cuda_gdn_gather_index {
++    struct gather_info {
++        int  gdn          = -1;    // index of the GATED_DELTA_NET whose state (src[5]) roots at the gather
++        int  n_gdn        = 0;
++        bool other_reader = false; // a non-view node other than that GDN reads the gathered rows
++        int  concat       = -1;    // index of the GDN conv CONCAT whose state (src[0]) roots at the gather
++        int  n_concat     = 0;
++    };
++};
+ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_gather_index & idx);
+ bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
+ // the conv-state gather of a GDN layer whose direct conv reads the cache row itself (ggml_cuda_gdn_conv_direct)
+diff --git a/src/llama-context-seams.cpp b/src/llama-context-seams.cpp
+new file mode 100644
+index 000000000..dd2d25213
+--- /dev/null
++++ b/src/llama-context-seams.cpp
+@@ -0,0 +1,8 @@
++uint32_t llama_context::verify_batch_width() const {
++    // TODO #96: see the declaration.  The band is queried live (not cached) on purpose: it is 0 once the
++    // slab declines or the arena is released, and the reserve probes below run after the first compute
++    // buffer (i.e. after that decision), so the answer here is the one the run will really issue.
++    // the rollback bound: one state plane plus the pending columns of the last ubatch, i.e. n_rs_seq + 1
++    // per-seq tokens (the delivery's replay engine, TODO #401; the snapshot engine's separate `n_rs_batch`
++    // bound is gone with it)
++}
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 5289f5115..fecedf46d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -299,6 +299,7 @@ public:
+     // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
+     // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
+     // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
++    uint32_t verify_batch_width() const;
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
+-- 
+2.56.1
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -1,5 +1,6 @@
+ #include "gated_delta_net.cuh"
+ #include "gated-delta-net-mma.cuh"
++#include "gated_delta_net_chunked.cuh"
+ #include "ggml-cuda/common.cuh"
+ #include "common-rdna-host.cuh"
+ 
+@@ -52,6 +53,9 @@
+                                      float         scale,
+                                      int64_t       state_slot_stride,
+                                      int           K,
++                                     int           beta_sigmoid,
++                                     const int32_t * s_ids,
++                                     int64_t       s_row_stride,
+                                      const gdn_replay_args rep) {
+     const uint32_t h_idx    = blockIdx.x;
+     const uint32_t sequence = blockIdx.y;
+@@ -79,13 +83,19 @@
+     const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
+     state += state_out_offset;
+-    curr_state += state_in_offset + col * S_v;
+     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
+ 
+     float         s_shard[rows_per_lane];
+     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
+ 
+     ggml_cuda_pdl_sync();
++    // s_ids: the input state is read straight from the cache rows a deferred GET_ROWS would have gathered
++    // (row s_ids[sequence], s_row_stride floats apart); the gather is a plain copy, so the values are the same
++    if (s_ids != nullptr) {
++        curr_state += (int64_t) s_ids[sequence] * s_row_stride + h_idx * S_v * S_v + col * S_v;
++    } else {
++        curr_state += state_in_offset + col * S_v;
++    }
+ #pragma unroll
+     for (int r = 0; r < rows_per_lane; r++) {
+         const int i = r * lanes_per_col + lane_in_col;
+@@ -148,7 +158,9 @@
+         const float * beta_t = beta + gb_offset;
+         const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
+ 
+-        const float beta_val = *beta_t;
++        // beta_sigmoid: beta is the pre-sigmoid value (the UNARY(sigmoid) node was fused in); same expression as
++        // unary.cu op_sigmoid
++        const float beta_val = beta_sigmoid ? 1.0f / (1.0f + expf(-*beta_t)) : *beta_t;
+ 
+         // Cache k and q in registers
+         float k_reg[rows_per_lane];
+@@ -284,7 +296,8 @@
+         int64_t sv1,   int64_t sv2, int64_t sv3,
+         int64_t sb1,   int64_t sb2, int64_t sb3,
+         int64_t neqk1, int64_t rq3,
+-        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream) {
++        float scale, int64_t state_slot_stride, int K, int beta_sigmoid,
++        const int32_t * s_ids, int64_t s_row_stride, const gdn_replay_args & rep, cudaStream_t stream) {
+     //TODO: Add chunked kernel for even faster pre-fill
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
+@@ -308,26 +321,26 @@
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
+             break;
+         case 32:
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
+             break;
+         case 64: {
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
+             break;
+         }
+         case 128: {
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, replay>, launch_params,
+                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, rep);
+             break;
+         }
+         default:
+@@ -374,7 +387,7 @@
+ }
+ 
+ static void ggml_cuda_op_gated_delta_net_impl(
+-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
++        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+         const ggml_tensor * beta_presig = nullptr) {
+     ggml_tensor * src_q     = dst->src[0];
+     ggml_tensor * src_k     = dst->src[1];
+@@ -409,10 +422,33 @@
+     const float * k_d = (const float *) src_k->data;
+     const float * v_d = (const float *) src_v->data;
+     const float * g_d = (const float *) src_g->data;
+-    const float * b_d = (const float *) src_beta->data;
++    // beta_presig: the input of a fused UNARY(sigmoid) beta node (contiguous, same element order as the contiguous beta,
++    // so beta's strides index it); the sequential kernel applies the
++    // sigmoid.  Only the decode/verify band uses it (n_seqs == 1, n_tokens <= 16 never takes the chunked path below).
++    const int     beta_sigmoid = beta_presig != nullptr;
++    const float * b_d = (const float *) (beta_presig ? beta_presig->data : src_beta->data);
++    GGML_ASSERT(!beta_sigmoid || (n_seqs == 1 && n_tokens <= 16 && ggml_is_contiguous(beta_presig) &&
++                                  ggml_nelements(beta_presig) == ggml_nelements(src_beta)));
+ 
+     const float * s_d   = (const float *) src_state->data;
+     float *       dst_d = (float *) dst->data;
++
++    // the state's GET_ROWS was deferred by the graph loop (ggml_cuda_gdn_state_gather_deferrable): read the
++    // cache rows it would have copied.  Decode/verify band only (checked there), so the sequential kernel runs.
++    const int32_t * s_ids        = nullptr;
++    int64_t         s_row_stride = 0;
++    {
++        const ggml_tensor * root = src_state;
++        while (root->view_src != nullptr) {
++            root = root->view_src;
++        }
++        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) {
++            GGML_ASSERT(n_seqs == 1 && n_tokens <= 16 && src_state->data == root->data);
++            s_d          = (const float *) root->src[0]->data;
++            s_ids        = (const int32_t *) root->src[1]->data;
++            s_row_stride = root->src[0]->nb[1] / sizeof(float);
++        }
++    }
+ 
+     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
+     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
+@@ -442,14 +478,10 @@
+     const int K = ggml_get_op_params_i32(dst, 0);
+     const bool keep_rs = K > 1;
+ 
+-    // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
+-    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
+-    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
+-    if (cache != nullptr) {
+-        state_d           = cache->data;
+-        state_slot_stride = cache->slot_stride;
+-    }
+-
++    // The replay form (upstream's `_ext`, op params 1 = n_pend and 2 = keep): the pending tokens of
++    // the previous ubatch run before this batch's, so no snapshots are written and no snapshot is
++    // restored.  Built here, above the chunked dispatch, because the chunked kernel neither replays
++    // nor writes per-token states -- a replay op must take the sequential kernel.
+     const ggml_tensor * src_pend  = dst->src[6];
+ 
+     gdn_replay_args rep = {};
+@@ -458,6 +490,7 @@
+         const ggml_tensor * src_pgb = dst->src[8];
+ 
+         GGML_ASSERT(K == 1);
++        GGML_ASSERT(!keep_rs || cache != nullptr); // replay + keep is the fused cpy path only
+         rep.pk     = (const float *) src_pend->data;
+         rep.pv     = (const float *) src_pv->data;
+         rep.pgb    = (const float *) src_pgb->data;
+@@ -482,10 +515,215 @@
+         }
+     }
+ 
++    // Chunked prefill with a FIXED-D sequential tail.  The chunked kernel is not bit-exact with
++    // the sequential kernel (the fp32 path differs only in rounding order; the bf16/WMMA path is
++    // materially lossy -- issue #113) and computes NO per-token states, so a rollback into a batch
++    // it served would restore a slot it never wrote (measured: logit NMSE 0.09-0.72).  One rule
++    // handles both: a single-sequence batch always finishes with D = GDN_CHUNKED_MIN_TOKENS tokens
++    // decoded by the SEQUENTIAL kernel, so slots 0..D-1 exist for every batch and the state handed
++    // to the next batch is an fp32 sequential result.  D depends on K only above K > 16, never on
++    // the draft depth inside the clamp: a K-dependent boundary would make
++    // plain decode and MTP chunk a prefill differently, and the two post-prefill states would
++    // disagree (greedy near-ties flipping between --spec-type none and draft-mtp).
++    //
++    // THE TAIL IS THE WHOLE CORRECTNESS ARGUMENT, AND n_rs_batch IS NOT PART OF IT.  A per-seq batch
++    // can be partially rolled back only while its state's `rs_max` allows it, and upstream's
++    // llama_memory_recurrent::prepare() sets
++    //     cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
++    // so a batch with more than K = n_rs_seq + 1 per-seq tokens cannot be rolled back at all: seq_rm
++    // refuses (`rollback <= cell.rs_max` fails) and the caller must restore a full state checkpoint
++    // instead (the tools do exactly that when a draft is deeper than n_rs_seq -- the server/cli's
++    // `spec_ckpt_*`).  A batch that CAN be rolled back has n_seq_tokens <= K <= D, so it is at or
++    // below the threshold and takes the sequential kernel, which writes every slot it may read.
++    // Both halves therefore hold with D = the snapshot-set bound alone, and `n_rs_batch` is not a
++    // kernel-selection input.
++    //
++    // WHY THE FLOOR AT `n_rs_batch` WAS THERE AND WHY IT IS GONE (issue #309).  The 2026-09-12
++    // amendment that introduced `n_rs_batch` did so when the chunked path had NO sequential tail:
++    // a whole-batch chunked run wrote no snapshots, so any rollback restored an unwritten plane
++    // (test-recurrent-state-rollback: max diff 6.5366).  The fix of the day was to push every
++    // possible verify batch onto the sequential kernel by flooring the threshold with n_rs_batch.
++    // The fixed-D tail (r91) then made that floor redundant for the snapshots -- but it stayed, so
++    // an n-gram speculator's default draft width (ngram-mod n_max = 64 => n_rs_batch = 65) moved
++    // GDN_CHUNKED_MIN_TOKENS from the constant 16 to 65, the PREFILL was split at a different point
++    // than in the same run without that speculator, and the two post-prefill states disagreed for
++    // every following token: measured on qwen35 27B Q8_0 (Bartowski AND Unsloth, -sm tensor, 3
++    // devices, -n 1200 --temp 0) `--spec-type draft-mtp-adaptive` and
++    // `--spec-type draft-mtp-adaptive,ngram-mod` emitted different text, and identical text once
++    // GGML_CUDA_GDN_CHUNKED=0 pinned one kernel.  A speculator must not change the model's own
++    // greedy output, and the draft width is a throughput knob, so the floor is dropped: the tail
++    // length is a function of the snapshot set only, and it is the same for a plain decode, an MTP
++    // verify and an n-gram verify.
++    //
++    // The rollback bound is the memory module's pending count (`seq_rm`), i.e. n_rs_seq + 1 per-seq
++    // tokens; the deleted snapshot engine's separate `n_rs_batch` op param went with it (TODO #401).
++    //
++    // What this does NOT claim: a verify batch WIDER than the threshold takes the chunked path, so
++    // its rows are computed with a different reduction order than a W = 1 decode and a greedy
++    // near-tie can flip inside that band.  That is the same documented trade as a verify above 8
++    // rows (`GREEDY-PURITY.md` 11/19) and it is bounded by the draft width the user configured,
++    // not by an unrelated knob.  The state itself is exact: the tail writes the slots, and rs_max
++    // bounds what may be read.
++    //
++    // The tail also covers the non-speculator rewind case (server cancel / --cache-reuse into a
++    // prefill batch) -- without it that case would read an unwritten slot.  Cost stays bounded: D
++    // tokens per batch, not per token, no extra memory, no extra graph and no ubatch split (which
++    // measured -13.7 % pp512; see archive/work/rs-rollback-boundary/).  GGML_CUDA_GDN_TAIL=0
++    // restores whole-batch chunking.
++    //
++    // D must be a CONSTANT for K <= 16 or the two paths diverge again on short prompts; 16 covers
++    // K <= 16 (n_max <= 15, including adaptive MTP's recommended n_max = 12).  K > 16 is only
++    // reachable with LLAMA_SPEC_DRAFT_N_MAX_CLAMP=0, and then D = K keeps a rollback-able batch at
++    // or below the threshold as well.
++    //
++    // The fused GDN->cpy (cache != nullptr) is still honoured: the chunked kernel writes the new
++    // state (slot 0) straight into the cache slot, so the cpy node can be skipped.  n_seqs > 1
++    // keeps the whole-ubatch chunked path for K == 1 -- the chunked n_tokens override is also the
++    // sequence stride, so only n_seqs == 1 may choose per-batch.  GGML_CUDA_GDN_CHUNKED=0 forces
++    // the sequential kernel everywhere (the A/B switch, and the fully-snapshot-safe fallback).
++    // The chunked ops report a synchronous launch rejection (ROCm: AQL dispatch refused, e.g. a
++    // code object carrying a hidden hostcall buffer on a platform without PCIe atomics ->
++    // hipErrorIllegalState, llama-cpp-rdna-boosts#2); a rejected launch has no side effects, so we
++    // recompute with the sequential kernel below, bit-identical to GGML_CUDA_GDN_CHUNKED=0.  An
++    // async fault inside a launched kernel is NOT caught here and surfaces at the next sync point.
++    if (!kda && n_tokens > 1 &&
++        (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128)) {
++        // read once as a value: a cached getenv() pointer is unsafe on Windows (the CRT buffer is reused)
++        // -1 = auto (default), 0 = force sequential, 1 = force chunked
++        static const int chunked_env = [] {
++            const char * env = getenv("GGML_CUDA_GDN_CHUNKED");
++            if (env == nullptr) {
++                return -1;
++            }
++            return strcmp(env, "0") != 0 ? 1 : 0;
++        }();
++        // RDNA2 ONLY (r334, PR #338 -> folded into block 10): gfx1030 has no BF16 WMMA, so the FP32 chunked
++        // kernel only wins on a low-head long prefill there.  H is the value-head count (nev1) and the state
++        // stride is H * S_v * S_v per sequence, so H * n_seqs is the concurrency the kernel really sees.
++        // Measured on a V620 (Radeon Pro), idle card, sequential / chunked us per call, S_v = 128:
++        //   H=4:  n=64 76/176, n=256 126/150, n=512 299/240, n=1024 589/462   -> chunked above 256 tokens
++        //   H=8:  n=256 147/172, n=512 288/310, n=1024 569/607                -> sequential
++        //   H=4 x 2 seqs: n=512 285/302; H=12: n=512 282/521; H=32: n=512 409/1126
++        //   H=16 with v_repeat=3 (Qwen3.8-27B, H = 48 here): n=512 560/1374   -> sequential
++        // H * n_seqs of 5..7 is unmeasured and takes the sequential kernel.
++        // This does NOT reintroduce the issue-#309 impurity: n_seqs is a property of the batch, not of a
++        // speculator (a draft/verify batch on one sequence keeps n_seqs == 1), and n_rs_batch is not read
++        // here.  What it does do is make a multi-sequence ubatch take the sequential kernel where a
++        // single-sequence one takes chunked -- the same batch-composition split `n_seqs > 1` already has.
++        bool chunked_on = (chunked_env != 0);
++#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
++        if (chunked_env < 0 && GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++            chunked_on = (H * n_seqs <= 4 && n_tokens > 256);
++        }
++#endif
++        // A replay op chunks too, now that the pending tokens are replayed INTO the state first: the
++        // sequential kernel runs with n_tokens = 0 and keep = true (the pending loop only, which writes
++        // the state after the replay), and the chunked kernel then reads that state
++        // (state_in == state_d_ext, in place -- the same in-place contract the snapshot tail already
++        // uses).  Only the plain replay form qualifies: a `keep` op must write its own inputs as
++        // pending, and the fused-store form (rep.st[0]) has its inputs written by the sequential
++        // kernel's pending loop only, so both stay on the sequential kernel (and both are bounded by
++        // n_pend <= 17, i.e. at or below the chunk threshold anyway).
++            const int64_t GDN_CHUNKED_MIN_TOKENS = K > 16 ? (int64_t) K : 16;
++            // GGML_CUDA_GDN_CHUNKED_BF16 / arch selection: the bf16/WMMA chunked kernel is the
++            // DEFAULT for S_v == 128 prefill on RDNA3/RDNA4 (opt out with `=0`).  It is
++            // near-lossless, NOT bit-exact (bf16 operands, fp32 accumulation, ~1e-5 op NMSE);
++            // the r29 default-off was a workaround for the n_seqs > 1 `A_sc` stride aliasing
++            // bug (llama-cpp-rdna-boosts#113), fixed in r30.  The fp32 chunked kernel is the
++            // opt-out and the non-RDNA fallback.  n_tokens_limit > 0 truncates to a single-seq
++            // prefix.
++                // a replay op: run the pending tokens of the previous ubatch into the state output first,
++                // then let the chunked kernel start from that state instead of the cache rows
++#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
++                const int cc_c = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++                const bool bf16_rdna_c = GGML_CUDA_CC_IS_RDNA4(cc_c) || GGML_CUDA_CC_IS_RDNA3(cc_c);
++                static const bool bf16_env_on = [] {
++                    const char * envb_c = getenv("GGML_CUDA_GDN_CHUNKED_BF16");
++                    return envb_c == nullptr || strcmp(envb_c, "0") != 0;
++                }();
++                const bool want_bf16_c = bf16_rdna_c && S_v == 128 && bf16_env_on;
++#endif
++            if (n_seqs == 1) {
++                if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
++                    // The snapshot tail (see the long note above): chunk the PREFIX and run the
++                    // sequential kernel on the last `D = GDN_CHUNKED_MIN_TOKENS` tokens, in the SAME
++                    // launch.  The chunked kernel takes that prefix length directly
++                    // (`n_tokens_limit`), and D is the batch size the sequential kernel is anyway used
++                    // for, so slots 0..D-1 are written and a rollback of up to D tokens is always a
++                    // restore of state this batch produced.  D is fixed (not K-dependent) so plain
++                    // decode and MTP chunk a prefill identically -- `none == draft-mtp` needs that.
++                    static const bool tail_on = [] {
++                        const char * env = getenv("GGML_CUDA_GDN_TAIL");
++                        return env == nullptr || strcmp(env, "0") != 0;
++                    }();
++                    const int64_t D = GDN_CHUNKED_MIN_TOKENS;
++                    // the state after the prefix lands here: the fused cache slot when the GDN->cpy is
++                    // fused, else the snapshot tail of the output (computed from the FULL n_tokens, which
++                    // the chunked op would otherwise shrink to the limit)
++                    float * const tail_base = cache ? cache->data : dst_d + S_v * H * n_tokens * n_seqs;
++                    const int64_t n_head = tail_on ? n_tokens - D : 0;
++                    if (launch_chunked(tail_base, n_head)) {
++                        if (n_head > 0) {
++                            // the tail: same kernel, last D tokens.  q/k/g/beta advance by sq2 per token,
++                            // v by sv2, the attention scores by S_v*H (n_seqs == 1 here).  The input
++                            // state is the prefix's final state (slot 0 of `tail_base`); the kernel reads
++                            // the state into registers before writing any slot, so aliasing it with the
++                            // slot output is safe, and slot 0 is written last.
++                            const float * q_t = q_d + n_head * sq2;
++                            const float * k_t = k_d + n_head * sq2;
++                            const float * v_t = v_d + n_head * sv2;
++                            const float * g_t = g_d + n_head * sb2;
++                            const float * b_t = b_d + n_head * sb2;
++                            float * const dst_t = dst_d + n_head * S_v * H;
++                            const int64_t slot_stride = cache ? cache->slot_stride : S_v * S_v * H * n_seqs;
++                            if (keep_rs) {
++                                launch_gated_delta_net<false, true>(q_t, k_t, v_t, g_t, b_t, tail_base,
++                                    dst_t, tail_base, S_v, H, D, n_seqs,
++                                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
++                                    scale, slot_stride, K, beta_sigmoid, s_ids, s_row_stride, gdn_replay_args{}, stream);
++                            } else {
++                                launch_gated_delta_net<false, false>(q_t, k_t, v_t, g_t, b_t, tail_base,
++                                    dst_t, tail_base, S_v, H, D, n_seqs,
++                                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
++                                    scale, slot_stride, K, beta_sigmoid, s_ids, s_row_stride, gdn_replay_args{}, stream);
++                            }
++                        }
++                        static bool logged_free = false;
++                        if (!logged_free) {
++                                          __func__, (long) n_tokens, K, (long) n_seqs,
++                            logged_free = true;
++                        }
++                        return;
++                    }
++                    GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
++                }
++            } else if (K == 1) {
++                // Multi-sequence ubatch: the kernel choice must not depend on how many sequences
++                // share the ubatch, or a sequence's logits depend on its neighbours.  Use the same
++                // per-token threshold as the single-sequence branch above; the whole-batch chunked
++                // path is then only taken for batches a solo decode would also chunk.
++                // A replay op needs the state output named (the replay step writes it, the chunk reads
++                // it); the output's default tail is exactly that address.
++                if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
++                        return;
++                    GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
++                }
++            }
++    }
++
++    // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
++    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
++    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
++    if (cache != nullptr) {
++        state_d           = cache->data;
++        state_slot_stride = cache->slot_stride;
++    }
++
++
+ #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
+     launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
+         S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
+-        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
++        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, beta_sigmoid, s_ids, s_row_stride, REP, stream)
+ #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
+ 
+     if (!src_pend) {
+@@ -539,5 +777,163 @@
+         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
+     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
+ }
++
++void ggml_cuda_op_gated_delta_net_beta_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * beta_presig,
++                                               const ggml_cuda_gated_delta_net_fused_cache * cache) {
++    ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, beta_presig);
++}
++
++
++// moved out of ggml-cuda.cu (Phase-2 self-contained extraction; see PHASE2-REFACTOR.md)
++int ggml_cuda_try_gdn_cache_fusion(
++        const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
++    const ggml_tensor * gdn = cgraph->nodes[node_idx];
++    // the kernel skips the snapshot tail, so the gdn output must not be a graph output
++    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
++        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++
++    const ggml_tensor * src_v     = gdn->src[2];
++    const int64_t       S_v       = src_v->ne[0];
++    const int64_t       H         = src_v->ne[1];
++    const int64_t       n_tokens  = src_v->ne[2];
++    const int64_t       n_seqs    = src_v->ne[3];
++    const int64_t       D         = S_v * S_v * H;
++    const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
++    const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
++
++    // snapshot tail starts right after the attention scores
++    const ggml_tensor * cpy  = nullptr;
++    int                 skip = 0;
++    for (int j = node_idx + 1; j < cgraph->n_nodes && cpy == nullptr; ++j) {
++        const ggml_tensor * n = cgraph->nodes[j];
++        if (ggml_cuda_is_view_or_noop(n)) {
++            continue;
++        }
++        if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return 0;
++        }
++        cpy  = n;
++        skip = j - node_idx;
++    }
++    if (cpy == nullptr) {
++        return 0;
++    }
++
++    const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
++    const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
++
++    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
++    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
++        !ggml_is_contiguous(src)) {
++        return 0;
++    }
++
++    // dst is the [D, n_seqs, n_written] cache view; require nb[1] == D (the per-seq stride the kernel
++    // assumes). ggml_cpy pins src to the same element count.
++    const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
++    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
++        !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
++        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
++        return 0;
++    }
++
++    fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
++    fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
++
++    // rs_replay (upstream d35dc4d9e): the next 4 real nodes may store the k, v, g, beta inputs into the
++    // pending rows.  Ported verbatim from upstream's ggml_cuda_try_gdn_cache_fusion; it is only reached
++    // on a replay op (src[6] set), which the delivery runs behind LLAMA_RS_REPLAY=1 (D102/TODO #401).
++    if (gdn->src[6] != nullptr && gdn->src[3]->ne[0] == 1) {
++        int    j = node_idx + skip + 1;
++        int    skip_in = skip;
++        float * in_dst[4];
++        int64_t in_nb2[4];
++        int64_t in_nb3[4];
++        int i = 0;
++        for (; i < 4 && j < cgraph->n_nodes; ++j) {
++            const ggml_tensor * n = cgraph->nodes[j];
++            if (ggml_cuda_is_view_or_noop(n)) {
++                continue;
++            }
++            const ggml_tensor * in = gdn->src[1 + i];
++            const ggml_tensor * d  = n->src[1];
++            // the cpy reads the whole input, directly or through a view of the same data
++            const ggml_tensor * s0 = n->src[0];
++            const bool whole_in = s0 == in || (s0 != nullptr && s0->data == in->data && ggml_are_same_shape(s0, in) &&
++                                               ggml_are_same_stride(s0, in));
++            if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || !whole_in ||
++                d->type != GGML_TYPE_F32 || d->data == nullptr || !ggml_are_same_shape(d, in) ||
++                d->nb[0] != sizeof(float) || d->nb[1] != d->ne[0]*sizeof(float) || d->nb[2] != d->ne[0]*d->ne[1]*sizeof(float)) {
++                break;
++            }
++            in_dst[i] = (float *) d->data;
++            in_nb2[i] = d->nb[2] / sizeof(float);
++            in_nb3[i] = d->nb[3] / sizeof(float);
++            skip_in   = j - node_idx;
++            ++i;
++        }
++        if (i == 4) {
++            for (int c = 0; c < 4; ++c) {
++                fused_state_cpy.in_dst[c] = in_dst[c];
++                fused_state_cpy.in_nb2[c] = in_nb2[c];
++                fused_state_cpy.in_nb3[c] = in_nb3[c];
++            }
++            skip = skip_in;
++        }
++    }
++
++    return skip;
++}
++
++// UNARY(sigmoid) beta -> GATED_DELTA_NET (GGML_CUDA_FUSE_GDN_BETA_SIGMOID=0: off): the sequential
++// GDN kernel applies the sigmoid to the beta it loads.  Decode/verify band only (single sequence,
++// <= 16 tokens: never the chunked kernels).  GGML_CUDA_DISABLE_GDN_CPY=1 also disables the fused
++// snapshot-copy scatter.
++int ggml_cuda_gdn_beta_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool disable_gdn_cpy = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CPY"); return e != nullptr && std::atoi(e); }();
++    static const bool fuse_gdn_beta_sig = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_BETA_SIGMOID"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * node = cgraph->nodes[i];
++    if (!fuse_gdn_beta_sig || node->op != GGML_OP_UNARY || ggml_get_unary_op(node) != GGML_UNARY_OP_SIGMOID ||
++            node->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
++            !ggml_is_contiguous(node->src[0]) || !ggml_are_same_shape(node, node->src[0])) {
++        return 0;
++    }
++    // view/no-op nodes that do not read the sigmoid may sit between it and the GDN (the state reshape does)
++    int j = i + 1;
++    while (j < cgraph->n_nodes && j <= i + 4 && ggml_cuda_is_view_or_noop(cgraph->nodes[j]) &&
++           cgraph->nodes[j]->src[0] != node && cgraph->nodes[j]->view_src != node) {
++        ++j;
++    }
++    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_GATED_DELTA_NET && cgraph->nodes[j]->src[4] == node &&
++            cgraph->nodes[j]->src[2]->ne[2] <= 16 && cgraph->nodes[j]->src[2]->ne[3] == 1 &&
++            ggml_node_get_use_count(cgraph, i) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        ggml_tensor * gdn = cgraph->nodes[j];
++        ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
++        const int nodes_to_skip = disable_gdn_cpy ? 0 : ggml_cuda_try_gdn_cache_fusion(cgraph, j, fused_state_cpy);
++        ggml_cuda_op_gated_delta_net_beta_sigmoid(ctx, gdn, node->src[0], nodes_to_skip > 0 ? &fused_state_cpy : nullptr);
++        return (j - i) + nodes_to_skip;
++    }
++    return 0;
++}
++
++// gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache.
+ int ggml_cuda_gdn_cache_cpy_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool disable_gdn_cpy = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CPY"); return e != nullptr && std::atoi(e); }();
++    const ggml_tensor * node = cgraph->nodes[i];
++    if (disable_gdn_cpy || node->op != GGML_OP_GATED_DELTA_NET) {
++        return 0;
++    }
++    ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
++    const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
++    if (nodes_to_skip > 0) {
++#ifdef GGML_CUDA_DEBUG
++        GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
++                      __func__, node->name, nodes_to_skip);
++#endif
++        ggml_cuda_op_gated_delta_net_fused_cache(ctx, cgraph->nodes[i], fused_state_cpy);
++        return nodes_to_skip;
++    }
++    return 0;
+ }
+
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index 16cf6478e..fe3b578c9 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
-@@ -1,4 +1,617 @@
+@@ -1,4 +1,618 @@
 +#include "gdn-conv.cuh"
 +#include "unary.cuh"
 +#include "mmvq.cuh"
@@ -3783,6 +3929,7 @@ index 16cf6478e..fe3b578c9 100644
 +#include <mutex>
 +#include <set>
 +#include <utility>
++#include "common-rdna-host.cuh"
 +
 +// The direct kernel is bit-identical to the CONCAT+SSM_CONV+SILU reference: same 4-tap reduction
 +// order, same silu, and `gdn_concat_tail` still materializes the snapshot tail.
@@ -4379,6 +4526,7 @@ index 16cf6478e..fe3b578c9 100644
 +// fusion, which would otherwise take the run of snapshot CPYs.  Returns 1 (the CPY and the no-op node after it, which
 +// gdn_conv_snap_safe requires) when the node is skipped, 0 otherwise.
  int ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i) {
+-}
 +    const ggml_tensor * node = cgraph->nodes[i];
 +    if (node->op != GGML_OP_CPY || !node->src[0] || node->src[0]->op != GGML_OP_VIEW) return 0;
 +    const ggml_tensor * cc = node->src[0]->view_src;
@@ -4391,131 +4539,12 @@ index 16cf6478e..fe3b578c9 100644
 +        return 0;
 +    }
 +    return 0;
- }
-diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
-index b1678baf5..e411fc498 100644
---- a/ggml/src/ggml-cuda/gdn-conv.cuh
-+++ b/ggml/src/ggml-cuda/gdn-conv.cuh
-@@ -1,2 +1,26 @@
-+#pragma once
-+#include "common.cuh"
-+struct ggml_cuda_gdn_conv_match {
-+    int concat_idx = -1, conv_idx = -1;   // node indices
-+    const ggml_tensor * state = nullptr;  // [3, C] F32 contiguous
-+    const ggml_tensor * concat = nullptr; // [T+3, C] F32
-+    const ggml_tensor * w = nullptr;
-+    ggml_tensor * conv_out = nullptr;
-+    int64_t C = 0, T = 0, tail_from = 0;  // first concat column that must be materialized
-+    bool silu = false;
-+    // snapshot fold: the direct kernel also writes the 3-column snapshot tails, CONCAT and the snapshot CPYs launch nothing
-+    static constexpr int SNAP_MAX = 8;
-+    bool snap = false;
-+    int  n_snap = 0;
-+    int  snap_idx[SNAP_MAX] = {};         // node indices of the snapshot CPYs
-+    int  snap_col[SNAP_MAX] = {};         // first concat column each one copies
-+    ggml_tensor * snap_dst[SNAP_MAX] = {};
-+};
-+bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
- bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
-+bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m);
-+void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
-+struct gdn_conv_norm_args;
-+void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * norm = nullptr);
-+int  ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
- int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
-diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
-new file mode 100644
-index 000000000..24f4e31f7
---- /dev/null
-+++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
-@@ -0,0 +1,52 @@
-+    ggml_tensor * node = cgraph->nodes[i];
-+    if (disable_ssm_conv_in || node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
-+            !ggml_cuda_should_fuse_mul_mat_vec_q(node)) {
-+        return 0;
-+    }
-+    ggml_tensor * node = cgraph->nodes[i];
-+        return 0;
-+int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-+    ggml_tensor * node = cgraph->nodes[i];
-+    // at most 256 rows: the fused and the unfused launches both take one row per block (no block straddles the segments)
-+    if (node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes || node->ne[1] < 2 || node->ne[1] > MMVQ_MAX_BATCH_SIZE || node->ne[0] > 256 ||
-+            !mmvq_gdn_epi_type(node->src[0]->type) || !ggml_cuda_gdn_epi_enabled()) {
-+        return 0;
-+    }
-+    ggml_tensor * mm[2] = { node, cgraph->nodes[i + 1] };
-+    const int mm_idx[2] = { i, i + 1 };
-+        return t->op == GGML_OP_MUL_MAT && (t->flags & GGML_TENSOR_FLAG_COMPUTE) && t->src[1] == node->src[1] && t->src[2] == nullptr &&
-+               t->src[0]->type == node->src[0]->type && t->src[0]->ne[0] == node->src[0]->ne[0] &&
-+               t->src[0]->nb[1] == node->src[0]->nb[1] && ggml_is_matrix(t->src[0]) && t->src[0]->buffer != nullptr &&
-+               ggml_backend_buffer_get_usage(t->src[0]->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-+    if (!ok(mm[0]) || !ok(mm[1]) || mm[0]->src[0] == mm[1]->src[0]) {
-+        return 0;
-+    }
-+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-+    const int table_id = get_device_table_id(cc);
-+    if (table_id != MMVQ_PARAMETERS_RDNA4 && table_id != MMVQ_PARAMETERS_RDNA3_0) {
-+        return 0;
-+    }
-+    const ggml_type type = node->src[0]->type;
-+    if (table_id == MMVQ_PARAMETERS_RDNA3_0 &&
-+            mmvq_rdna3_0_small_m_weight(type, mm[0]->ne[0]) != mmvq_rdna3_0_small_m_weight(type, mm[0]->ne[0] + mm[1]->ne[0])) {
-+        return 0;
-+    }
-+    mmvq_gdn_epi_m gm;
-+    const int gdn_end = mmvq_gdn_epi_find(cgraph, i, i + 1, mm, 2, mm_idx, gm);
-+    if (gdn_end == 0) {
-+        return 0;
-+    }
-+    ggml_tensor gate_c = *mm[gm.ia];
-+    gate_c.data = gm.gate->data;
-+    ggml_tensor beta_c = *mm[gm.ib];
-+    beta_c.data = gm.beta->data;
-+    ggml_cuda_mm_fusion_args_host fusion_data{};
-+    fusion_data.cat_x[0]     = mm[gm.ib]->src[0];
-+    fusion_data.cat_dst[0]   = &beta_c;
-+    fusion_data.gdn_dt       = gm.dt;
-+    fusion_data.gdn_a        = gm.a;
-+    fusion_data.gdn_gate_seg = 0;
-+    fusion_data.gdn_beta_seg = 1;
-+    ggml_cuda_mul_mat_vec_q(ctx, mm[gm.ia]->src[0], mm[gm.ia]->src[1], nullptr, &gate_c, &fusion_data);
-+    return gdn_end - i;
 +}
-diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh
-new file mode 100644
-index 000000000..54cd86232
---- /dev/null
-+++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh
-@@ -0,0 +1,4 @@
-+bool ggml_cuda_ssm_prescan_match_at(const ggml_cgraph * cgraph, int i);
-+
-+// Launch the pre-scan fusion at i; returns the node count to skip, 0 = not ours.
-+int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
-diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
-index e082e77c7..8277c02c2 100644
---- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
-+++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
-@@ -16,6 +16,15 @@ const ggml_tensor * ggml_cuda_gdn_gather_candidate(const ggml_cgraph * cgraph, i
- // Conservative relative to the walk -- any disagreement can only drop a deferral, never add one, so the
- // kernel path is unchanged either way.  GGML_CUDA_GDN_GATHER_INDEX=0 selects the walk; =2 runs both and
- // aborts on a different answer.
-+struct ggml_cuda_gdn_gather_index {
-+    struct gather_info {
-+        int  gdn          = -1;    // index of the GATED_DELTA_NET whose state (src[5]) roots at the gather
-+        int  n_gdn        = 0;
-+        bool other_reader = false; // a non-view node other than that GDN reads the gathered rows
-+        int  concat       = -1;    // index of the GDN conv CONCAT whose state (src[0]) roots at the gather
-+        int  n_concat     = 0;
-+    };
-+};
- void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_gather_index & idx);
- bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
- // the conv-state gather of a GDN layer whose direct conv reads the cache row itself (ggml_cuda_gdn_conv_direct)
+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a18c3fbf7..e97240755 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -32,6 +32,8 @@
+@@ -33,6 +33,8 @@
  #include "ggml-cuda/fattn-qsa.cuh"
  #include "ggml-cuda/kv-pool.cuh"
  #include "ggml-cuda/fwht.cuh"
@@ -4524,7 +4553,7 @@ index a18c3fbf7..e97240755 100644
  #include "ggml-cuda/getrows.cuh"
  #include "ggml-cuda/im2col.cuh"
  #include "ggml-cuda/internal-ops.cuh"
-@@ -41,6 +43,7 @@
+@@ -42,6 +44,7 @@
  #include "ggml-cuda/mmq-few.cuh"
  #include "ggml-cuda/mmvf.cuh"
  #include "ggml-cuda/mmvq.cuh"
@@ -4532,7 +4561,7 @@ index a18c3fbf7..e97240755 100644
  #include "ggml-cuda/mmvq-wmma.cuh"
  #include "ggml-cuda/mmf32.cuh"
  #include "ggml-cuda/norm.cuh"
-@@ -7014,6 +7017,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -7015,6 +7018,9 @@
                      bool deferrable;
                              GGML_ABORT("GDN gather index mismatch at node %d (%s): index %d, walk %d",
                                         i, node->name, (int) deferrable, (int) !deferrable);
@@ -4542,11 +4571,11 @@ index a18c3fbf7..e97240755 100644
                      if (deferrable) {
                          cuda_ctx->gdn_deferred_gathers.push_back(node);
                          continue;
+
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index ebf4b1151..24890f82d 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -295,6 +295,7 @@ void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -296,6 +296,7 @@
      ggml_tensor * dsts[] = { dst0, dst1 };
      const ggml_tensor * src1 = dst0->src[1];
      // upstream a38695013: src[2] is the weight scale on a dense MUL_MAT, ids only on MUL_MAT_ID
@@ -4554,8 +4583,8 @@ index ebf4b1151..24890f82d 100644
      const ggml_tensor * src0 = src0s[0];
  
      GGML_ASSERT(src1->type == GGML_TYPE_F32);
+
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index f2bf9cb7e..4bf8f34db 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,6 +1,7 @@
@@ -4566,7 +4595,7 @@ index f2bf9cb7e..4bf8f34db 100644
  #include "mmq-few.cuh"          // ggml_cuda_should_use_mmq_few (upstream #32065's early-out)
  #include "quantize.cuh"
  #include "unary.cuh"
-@@ -2450,7 +2451,9 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -2451,7 +2452,9 @@
  
  int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
                               const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m) {
@@ -4576,32 +4605,3 @@ index f2bf9cb7e..4bf8f34db 100644
      const ggml_tensor * view[3] = { nullptr, nullptr, nullptr };   // the RESHAPE of mm[k]
      int view_idx[3] = { -1, -1, -1 };
      const ggml_tensor * add = nullptr;
-diff --git a/src/llama-context-seams.cpp b/src/llama-context-seams.cpp
-new file mode 100644
-index 000000000..dd2d25213
---- /dev/null
-+++ b/src/llama-context-seams.cpp
-@@ -0,0 +1,8 @@
-+uint32_t llama_context::verify_batch_width() const {
-+    // TODO #96: see the declaration.  The band is queried live (not cached) on purpose: it is 0 once the
-+    // slab declines or the arena is released, and the reserve probes below run after the first compute
-+    // buffer (i.e. after that decision), so the answer here is the one the run will really issue.
-+    // the rollback bound: one state plane plus the pending columns of the last ubatch, i.e. n_rs_seq + 1
-+    // per-seq tokens (the delivery's replay engine, TODO #401; the snapshot engine's separate `n_rs_batch`
-+    // bound is gone with it)
-+}
-diff --git a/src/llama-context.h b/src/llama-context.h
-index 5289f5115..fecedf46d 100644
---- a/src/llama-context.h
-+++ b/src/llama-context.h
-@@ -299,6 +299,7 @@ public:
-     // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
-     // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
-     // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).
-+    uint32_t verify_batch_width() const;
- 
-     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
- 
--- 
-2.56.1
-

@@ -16,6 +16,52 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.016 (r509) -- S2 of `fa-tu-decoupling` folded: the delivery's narrow `common.cuh` additions move into cone-sized headers (318 -> 14 objects), with the block chain re-cut the same way as S1
+
+`common.cuh` is upstream's catch-all and **318 objects include it**, so an edit to any delivery addition in it
+rebuilt the whole backend.  S2 moves the additions whose caller cone is *narrow* into two delivery headers and
+adds one `#include` to their call sites, which is 17 files in total.
+
+**The census decided the seam, not a guess.**  Inverting the build's `depend.make` (object -> header) gives each
+candidate its object fan-out: of the delivery's additions, **14 functions have a cone of 1-13 objects** and are
+moved; three stay although they look movable (`ggml_cuda_is_copy_stream_index`, `ggml_cuda_slab_stats_on`,
+`ggml_cuda_xor_lane`) because **`common.cuh` itself calls them**, and moving one would force `common.cuh` to
+include the new header and put all 318 objects back in the cone; four more stay because their cone is most of the
+backend already (`fattn_stage_max_bytes` 180, `grid_stall_pad` 185, `mad` 195, `shfl_xor` ~everything), where a
+move buys 318 -> ~180 for another wide header.  Struct/field additions are out of scope (parked, `DESIGN.md`
+F4).
+
+| header | contents | an edit rebuilds |
+|---|---|---:|
+| `ggml-cuda/common-rdna-host.cuh` | 11 host helpers (11 call-site files) | **14 objects** |
+| `ggml-cuda/common-rdna-dev.cuh` | 3 device helpers (2 tile headers + `unary.cu`) | **10 objects** |
+| `ggml-cuda/common.cuh` | everything else, unchanged | 318 |
+
+**Measured on the shipped tree:** a one-line edit in a moved function (`GGML_CUDA_BF16_SRC1_CACHE`'s default)
+rebuilds **14 objects in 1 m 32 s** where it was 318 objects / the whole backend; the revert is 0.5 s.  This is
+the campaign's "315 -> tens" prediction, realised.  Same-seed greedy text identical (`sha=ad1333a99867`),
+`check-shlib-symbols.sh` green, and `git diff` against r508 is exactly **17 include lines + 219 moved lines** --
+nothing else in the tree moved.
+
+**The re-cut, and why it is reproducible.**  Six blocks carry the change (`0000`, `0001`, `0003`, `0011` add the
+definitions; `0000`, `0001`, `0006`, `0007` carry the include lines of the files they first touch), so the move
+is replayed at every rung, not applied at the tip: `wip/fa-tu-decoupling/tools/split-common.py` extracts the 14
+units from a rung's `common.cuh` (brace **and** preprocessor-depth aware -- a brace-only scan splits `#if`
+regions, and a rung legitimately holds a *partial* function, which it refuses to move), and
+`tools/recut-s2.py` drives it per patch with two trees (the patches still apply to the untransformed chain) and
+verifies the applied tip byte-equal.  Two mistakes are recorded in the tools as guards because they cost a cycle
+each: feeding a re-cut tool its own output, and initialising the "before" state to the transformed fork point
+(which silently drops every include line).
+
+**Gates.**  `validate-set.sh` **OK** (strict apply on a fresh tarball, the optional artifacts on the default
+tree, the cumulative optional order, Windows portability, credit, rung reconciliation, system headers, tree
+hygiene, block closure); gate 38 **OK** with 9 decision rows (the S1 four plus five for the minimal-diff
+normalisation, each naming the `git diff` verification); block syntax **76**, at the ratchet -- the first S2
+attempt read 77 because a partial rung had moved a dangling `{` into the new header, which is exactly the class
+that ratchet exists for; gate 47 **PASS** on the cumulative optional tree `fb76c562`; `test-backend-ops` and the
+FA text/census arms unchanged (pure move).  Deliverable: default tree `ecf6d15c`, tip `54f58c195`, optional tree
+`fb76c562`.  No tag, no fork refresh, no container image.
+
 ## 261213.015 (r508) -- S1 of `fa-tu-decoupling` FOLDED: the FA runtime policy lives in its own translation unit, the block chain is re-cut, and the optional `0101` is re-cut with it
 
 The campaign's `S1` is a delivery change now.  `patches/` was re-cut (blocks `0000`, `0001`, `0004`, `0012`,

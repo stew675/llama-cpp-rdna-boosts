@@ -10,54 +10,6 @@ Subject: [PATCH 15/19] rdna-boosts: block 0015: the UMA GTT expert store and
  tools/llama-bench/llama-bench.cpp |   5 +
  4 files changed, 962 insertions(+)
 
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8f16e03fa..f33d2799b 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -13218,6 +13218,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
- // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
- // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
- // arithmetic.
-+static bool ggml_backend_cuda_device_mem_pool_separate(ggml_backend_dev_t dev) {
-+    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-+    if (dev_ctx == nullptr) {
-+        return true;
-+    }
-+    if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
-+        return true;   // VRAM on a discrete device: never system RAM, on any platform
-+    }
-+#if defined(_WIN32)
-+    return true;       // WDDM: a dedicated frame-buffer segment (the BIOS/UMA carve-out)
-+#else
-+    return false;      // GTT: the device allocation IS system RAM
-+#endif
-+}
-+
- static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
-         int n_tables, int64_t n_slots) {
-     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-@@ -13391,6 +13406,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
-     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
-     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
-+    /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
- };
- 
- // backend reg
-@@ -13481,6 +13497,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
-     GGML_UNUSED(reg);
- }
- 
-+
-+// wip/kv-residency (TODO #117): the KV cache reaches the region buffer type by proc address, so the delivery
-+// library gains no new public symbol and a backend without VMM simply does not answer.
-+//   ggml_backend_cuda_kv_region_buft : ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)  -- nullptr = no region
-+//   ggml_backend_cuda_kv_region_grow : int (*)(ggml_backend_buffer_t, uint32_t n_cells, uint32_t n_used)
-+//                                      -- 1 ok, 0 n/a, -1 refused   (n_used = the unpadded extent: the
-+//                                      window's spill boundary follows it, the MAPPING follows n_cells)
- static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
-     for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
-         if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
 index 9c2e17223..6e3a5b933 100644
 --- a/src/llama-expert-gtt.cpp
@@ -1044,3 +996,50 @@ index e5b8c3f16..1cf2b74d3 100644
 -- 
 2.56.1
 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13219,6 +13219,21 @@
+ // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
+ // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
+ // arithmetic.
++static bool ggml_backend_cuda_device_mem_pool_separate(ggml_backend_dev_t dev) {
++    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
++    if (dev_ctx == nullptr) {
++        return true;
++    }
++    if (!ggml_cuda_info().devices[dev_ctx->device].integrated) {
++        return true;   // VRAM on a discrete device: never system RAM, on any platform
++    }
++#if defined(_WIN32)
++    return true;       // WDDM: a dedicated frame-buffer segment (the BIOS/UMA carve-out)
++#else
++    return false;      // GTT: the device allocation IS system RAM
++#endif
++}
++
+ static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
+         int n_tables, int64_t n_slots) {
+     const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+@@ -13392,6 +13407,7 @@
+     /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
+     /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
+     /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
++    /* .mem_pool_separate         = */ ggml_backend_cuda_device_mem_pool_separate,
+ };
+ 
+ // backend reg
+@@ -13482,6 +13498,13 @@
+     GGML_UNUSED(reg);
+ }
+ 
++
++// wip/kv-residency (TODO #117): the KV cache reaches the region buffer type by proc address, so the delivery
++// library gains no new public symbol and a backend without VMM simply does not answer.
++//   ggml_backend_cuda_kv_region_buft : ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)  -- nullptr = no region
++//   ggml_backend_cuda_kv_region_grow : int (*)(ggml_backend_buffer_t, uint32_t n_cells, uint32_t n_used)
++//                                      -- 1 ok, 0 n/a, -1 refused   (n_used = the unpadded extent: the
++//                                      window's spill boundary follows it, the MAPPING follows n_cells)
+ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_for_dev(ggml_backend_dev_t dev) {
+     for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+         if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {

@@ -262,7 +262,16 @@ What is still owed on `S1`
   (`ggml_cuda_bf16_perm_ll` / `_hh`, from `fattn-tile.cuh`) and `ggml_cuda_grid_stall_pad` (from
   `fattn-common.cuh`), i.e. exactly the ones that cannot be narrowed.
 
-Verdict: **`S2` is viable but modest, and it is not a wash.**  Moving the free functions to a delivery header
+**SHIPPED (r509), and the measurement beat the estimate.**  The seam chosen from this census is the 14
+functions with a cone of 1-13 objects (11 host → `gmml-cuda/common-rdna-host.cuh`, 3 device →
+`common-rdna-dev.cuh`); the three `common.cuh` calls and the four wide helpers stay.  Measured on the shipped
+tree: a one-line edit in a moved function rebuilds **14 objects in 1 m 32 s** (318 objects before, i.e. the whole
+backend), and `common-rdna-dev.cuh` is 10.  The tree is behaviour-neutral (greedy text `sha=ad1333a99867`,
+`git diff` against r508 = 17 include lines + 219 moved lines).  Reproduce with
+`tools/split-common.py --self-test` + `tools/recut-s2.py`.
+
+The pre-move verdict, kept because it is what decided to do the step at all: **`S2` is viable but modest, and it
+is not a wash.**  Moving the free functions to a delivery header
 makes an edit to one of them rebuild only its caller files' TUs (1-8 objects each) instead of 315 — that is
 the "315 -> tens" the design predicted — but no single function carries more than 8 callers, so the win is
 per-function and the work is ~52 moves plus include lines at ~30 call sites.  `S2` stays where the ladder
