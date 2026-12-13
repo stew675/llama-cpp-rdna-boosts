@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.005 (r505) -- the release actions: tag `v19-8e821c729-r505`, delivery push, CI green, fork re-cut (tip `f73ae8bd2`, tree `326cc7e0`), PR #495 answered and closed
+
+**Tagged and pushed** `v19-8e821c729-r505` (annotated, on `294060db`), `main` fast-forwarded to the same commit, and the
+tag pushed.
+
+**CI green** on the tag and on `main`: `Validate delivery set` 1 m 34 s / 1 m 39 s and `Release patch set` 24 s, both
+`success`.
+
+**Fork re-cut** with `scripts/fork-refresh.sh --push --yes`: the 20 default blocks applied strictly at
+`8e821c729`, the applied **tree matched `release.json`** (`326cc7e0`) and the canonical **tip `f73ae8bd2`** was
+reproduced by the apply (not typed), then `rdna-boosts` was force-with-lease pushed to
+`git@github.com:stew675/llama.cpp.git`.  `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`f73ae8bd2faaa998d19f22cf8272e39d9eed696d` = `.tip`.
+
+**Gate evidence** is recorded against the tree (`scripts/gate-evidence.sh list --tree 326cc7e0`): `validate-set`,
+`check-credit`, `check-rung-file-sets`, `check-windows-portability`, `check-shlib-symbols`, `check-gen-docs`,
+`gate-optional-build` (gate 47, cumulative optional tree `3b037571`), `gate-hc-fusions` (every hard arm
+byte-identical, sha `23c1d83b83e6`, on the default **and** on `GGML_CUDA_HC_NT_STORE=1`),
+`gate-prefill-logits` (**0.000000 / 100.000 %** against a base recorded from the r504 build -- the default tree is
+numerically identical), `test-backend-ops-mul-mat-id`, `gate-arch-variants` (gfx1100 on `fingon` and gfx1151 on
+`halo`: both build the folded change and are **inert** with the arm ON -- same greedy text as arm off, and the op
+matrix's census reads `f16=0 / f16_declined=76` on both), and the arm's own **cost** as `REPORTED` (mean KLD
+0.022948 / 96.235 %), which is not a pass criterion -- it is why the arm is opt-in.
+
+**Answered on the PR.**  #495 received the assessment (the direction measurement that fails to transfer, the two
+layout pairs with no op case, the missing switch on the hc store policy, the `float4` alignment gap, and what would
+make it a default) and was **closed as folded**.
+
+**Images.**  The ROCm 10.2 line is built and pushed **off-host** by the radiance worker watcher, which polls the new
+tag; `scripts/build-containers.sh --verify-only` is the read-back that proves the moving tags resolve (a push exit
+status is not proof -- issue #364).
+
+**Still owed for anyone promoting the IQ arm to a default** (recorded in `MANIFESTS.md` gate 0006/0012, not tracked
+as a `TODO`): the MTP four-axis protocol and `llama-batched-bench -npl 1,4,8` for the verify batch, because the
+kernel serves `n > 1` routed GEMMs as well as prefill.  The delivery's supported configuration does not reach it.
+
 ## 261213.004 (r505) -- PR #495 folded as an OPT-IN: the routed-expert f16 GEMM reaches `IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`IQ4_NL`/`Q2_0` (default OFF), and the hc store policy ships default off behind `GGML_CUDA_HC_NT_STORE`
 
 **Delivery change on top of r504 (new revision `r505`, not yet tagged).**  Contributor PR #495
