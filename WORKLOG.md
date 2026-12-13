@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.012 (r507) -- the release: tag `v19-8e821c729-r507`, the gate ladder on tree `72e806ff`, the fork re-cut (tip `8ab18c02b`), and the campaign closed with issue #494 answered
+
+**Nothing outstanding: this is the cut that lands 261213.011.**  Blocks `0000` + `0012` + `0014` + `0017` were amended in
+the working chain and both optional artifacts re-cut against the new default tree; `release.json` is derived, not typed.
+
+**The set.** 19 official + 1 temporary = 20 default patches, plus the re-cut `optional/0100` + `0101`.  `release.json`:
+base `8e821c729` (base tree `746e9b3cf3`), **tip `8ab18c02b`**, **tree `72e806ffdd82cd89377c7fd353ce7133a012ffde`**,
+optional trees `38069d24f` / `33859d605` alone and `2007441a3` cumulative.  The tip and tree are DERIVED
+(`make-release.sh` adds a worktree at `.base` and runs `apply-all.sh`), and the derivation agrees with an independent
+canonical apply in `~/llama-canonical-r507` run from the same patches -- one tree, three ways.
+
+**Blocks touched** (a note each in `patches/README.md`, the amendment entry `261213.011` there): `0017` the two option
+handlers + the regenerated `tools/*/README.md` (folded into `0018`, the last official block that touches `arg.cpp` --
+the plan's `0017` predates that block's three scan options); `0012` the arena's total -> per-device division, the floor
+refusal and the per-device budget; `0014` the `--fit` reserve that must reserve the same share (`common_fit_cache_reserve`
+is that block's code, so the mirror cannot live in `0012` without a forward reference); `0000` the used-expert readback's
+`id < 0` tolerance with its census, bisect arm and fault injector.
+
+**The ladder, on tree `72e806ff`** (recorded with `scripts/gate-evidence.sh`; every row is a PASS on that tree):
+
+| gate | result |
+|---|---|
+| gate **68** `gate-moe-cache-cli` | **PASS 31/31**; `control-neg` (the PRE-FIX build on the reporter's shape) FAILS as required -- exit 134, `ggml-backend.cpp`'s readback assert.  1 device `6000 -> 6000 MiB`; 3 devices `-sm layer` `12288 -> 4277 / 4277 / 3733` (each census budget equal to its share, sum 12287 = floor division); 2 devices `-sm tensor` `8192 -> 4096 / 4096`; refusal `1024 MiB over 1 device(s) ... at least 2048 MiB` |
+| `check-gen-docs` | green on the working tree (regenerated in `0018`) |
+| `validate-set` | checksums, fresh-tarball strict apply, both optional artifacts alone and cumulative (`2007441a3`), Windows portability scan |
+| `check-rung-file-sets.py` | 22 -> 22 blocks, 1437 -> 1437 files, 241 -> 241 defines, 654 -> 658 envs (the four new ones), 18 -> 18 options; **0 loss / 0 gone / 0 shrunk** |
+| gate **47** `gate-optional-build` | cumulative optional tree builds and links (`all` profile) |
+| gate **49** `check-offline-tests` | CPU-only ctest green; the four environment-exempt tests reported, not dropped; `test-arg-parser` + `test-llama-context` pass |
+| `check-shlib-symbols` | 16 shared libraries resolve every symbol |
+| `gate-host-pool` | 13 arms + the tensor-split pair, one text per arm group |
+| `gate-prefill-logits` | base recorded from the **pre-r507 r506 build**, candidate **KLD 0.000000 / 100.000 %** -- the default path is bit-identical |
+| `gate-moe-residency-repro` | 8 fresh processes at `MOE_EXPERT_CACHE_MIB=8192` read one text (`86b796d314e3`), the 12288 pressure and `--spec-type none` controls agree, the census churned (8985 evictions), acceptance 0.68836 |
+| coherence | `110 chars sha=461ca8cd0e88` on every arm and on the pre-fix build |
+
+**Why these and not the whole catalogue.** `AGENTS.md` -> *Pick the gate* names them for this change: an option's
+semantics + `arg.cpp` (gen-docs, gate 49), the arena's sizing (residency selects the kernel set -> the repro gate, and
+prefill-logits on the default path), the scheduler's staged-input readback (host pool), a re-cut artifact
+(`validate-set`, rung reconciliation), and the optional artifacts it re-cuts (gate 47).  The pre-fix binary preserved at
+`~/.cache/rdna-boosts/pre-fix-r506/` is what makes gate 68's negative control reproducible.
+
+**Release actions.**  Delivery commit + annotated tag `v19-8e821c729-r507`; `scripts/fork-refresh.sh --push` re-cuts the
+personal fork's `rdna-boosts` branch at `.base` and pushes it (target `git@github.com:stew675/llama.cpp.git`,
+`--force-with-lease`); the CI validate workflow runs from the tag.  The container images are built off-host by the worker
+watcher (`radiance`) from the tag; `scripts/build-containers.sh --verify-only` is the resolution check afterwards, and it
+is **not** run on the primary box.
+
+**Campaign closed.**  `wip/moe-cache-translation/` (the seven documents) moves to
+`archive/work/moe-cache-translation/` -- promoted, not stubbed, per the no-stub rule -- with the `wip/CAMPAIGNS.md` row
+removed and every path in the record corrected.  The reply on issue #494 is posted from `ISSUE-494-REPLY.md` (archived
+with the campaign) and the `not-a-bug` label revisited, per the maintainer's decision of 2026-12-13.
+
 ## 261213.011 (code landed on the working chain; the re-cut is PENDING the maintainer's approval) -- `moe-cache-translation` implemented: upstream's two MoE-cache options are translated onto the delivery's arena, the readback tolerates a negative id, and the new gate fails on the pre-fix build
 
 **Blocks `0017` + `0012` + `0000` amended in `~/llama.cpp`'s working chain (three files of code, one of them a generated
