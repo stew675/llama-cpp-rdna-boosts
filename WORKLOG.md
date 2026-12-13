@@ -16,6 +16,86 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.019 (r510) -- PR #497 assessed and folded: a SECOND lossy prefill opt-in (`GGML_CUDA_MMB_I8`) in block `0006`, with the measurement that settles why it can never be a default
+
+**The set.**  Still 19 official + 1 temporary = **20 default** blocks, plus the two optional artifacts; no block
+was created, renumbered or split.  `release.json` (derived, `make-release.sh`): base `8e821c729` (base tree
+`746e9b3cf3`), **tip `a8dc3bb62`**, **tree `14c5738522ef3ce6cd9ac8e306c497b92456e5f2`** (r509 was `ecf6d15c`),
+optional tree `6ed9409d5fc5d0348c3cab699510ec610efeb6c0`, release **`v19-8e821c729-r510`**.  Block `0006` alone
+moved: the submission adds lines only to `mmb.cu` (+669/-12) and every symbol is `0006`'s own, so no later
+block's hunk shifted and `check-block-closure.py` stays clean.
+
+**What it is.**  Contributor PR #497 (`@zhq445078388`, the author of the `MMB_FP8` arm this one sits beside):
+an opt-in RDNA4 dense prefill path that rotates BOTH operands along `K` with an orthogonal in-register 256-point
+Walsh-Hadamard transform, quantizes `1x256` symmetric signed `int8`, and runs `v_wmma_i32_16x16x16_iu8`
+(`317.7` TOPS on `gfx1201`), plus a fused `gate+up+SwiGLU` tile, over all six quantized dense layouts.
+
+**Why it cannot be default-on, and why it is still worth shipping.**  Assessed against the SAME exact base at
+ctx 512 / 10 chunks / `-ub 2048`, 1 device, `ROCBLAS_USE_HIPBLASLT=0`:
+
+| 27B | exact | `MMB_FP8=1` (r503) | `MMB_I8=1` (this) |
+|---|---|---|---|
+| `Q8_0` | 0 / 100 % | 0.007219 / 94.471 % | **0.000833 / 97.569 %** |
+| `Q6_K` | 0 / 100 % | 0.007471 / 94.157 % | **0.000915 / 98.000 %** |
+| `UD-Q4_K_M` | 0 / 100 % | 0.008889 / 95.176 % | **0.002775 / 97.804 %** |
+| `UD-Q5_K_M` | -- | -- | **0.001692 / 97.922 %** |
+| `IQ4_NL` | -- | -- | **0.000821 / 98.627 %** |
+
+8.7x / 8.2x / 3.2x closer to exact than the arm we already ship, and **still under the `98.0 %` default floor
+at two of three points** (the `Q6_K` point is a tie at the floor).  Their own exact-integer `1x32` arm -- the
+weight error removed entirely -- still read `98.00 %` on `Q8_0`, so the residual is the 8-bit **activation**
+quantization and no affordable rescale granularity buys the margin; "tune it until it clears" was therefore not
+offered as a follow-up.  Speed `pp2048`, 1 device: **+29.0 / +74.3 / +33.2 %** over the default, i.e.
+`-4.3 / +9.0 / -1.5 %` against `MMB_FP8`.  So the delivery now ships TWO documented-lossy prefill arms as two
+points on one trade-off curve (`INVARIANTS.md` r510), both opt-in, neither ever a default.
+
+**Assessment of the submission's claims.**  Nothing was refuted and the headline was CONSERVATIVE: their
+"2.6x-7.3x lower KLD than `MMB_FP8`" reproduces as 3.2x-8.7x here.  Everything they claimed about the contract
+reproduced -- default arm byte-identical, `MMB=0` subordinate, sub-`MIN_T` inertness, fused-vs-unfused chain
+equivalence (their `0.000001 / 99.961 %` measures `0.000000 / 100.000 %` here), 3-arch compile with zero
+warnings, per-rank census on 2- and 3-device `-sm tensor`.  Two numbers are FILE/platform facts and are recorded
+as theirs: their `+55.5 %` `Q4_K_M` row (a pure `Q4_K`+`Q6_K` file; this box's `UD-Q4_K_M` is a dynamic quant
+this arm routes MORE of, so the mix moves it) and their Windows same-top-p offset (which made their purity
+verdict more pessimistic than ours, not less).
+
+**Default-path neutrality is measured, not assumed.**  `gate-prefill-logits.sh` on the canonical point with the
+base recorded from the **r509 release build**: **mean KLD `0.000000` / same-top-p `100.000 %`**.  The gate also
+asserts the greedy text against the pre-amendment binary (`build-r509`), which is identical run to run.
+
+**The ladder, on tree `14c57385`** (recorded with `scripts/gate-evidence.sh`):
+
+| gate | result |
+|---|---|
+| `validate-set` | `==> OK` -- checksums, fresh-tarball strict apply to `14c57385`, block syntax **76 = the ratchet**, closure clean, Windows portability, both optional artifacts still apply strictly |
+| `gate-mmb-i8` (new) | **PASS** -- 22 passed / 0 failed / 2 skipped: default arm stable and identical to `I8=0` AND to the pre-amendment build, no census line; `I8=1` fires (397 gemms / 63 GLU pairs); `I8_GLU=0` reads `glu=0 glu_pairs=0` with `dense` 271 -> 397; `MMB=0` stops it (`mmb=0 gemms=0 mmb_off=304`) and restores the text; fused-vs-unfused `0.000000 / 100.000 %`; sub-128-token inert; 5 cost rows; `gfx1151` and `gfx1100` **runtime** inertness paid on `halo` and `fingon` (text identical, `gemms=0` with `non_rdna4=304` / `152`); 2- and 3-device `-sm tensor` census per rank; GPU fault scan clean |
+| `gate-prefill-logits` | **PASS** -- `0.000000 / 100.000 %` (above) |
+| gate **47** `gate-optional-build` | **PASS** on the cumulative optional tree `6ed9409d` (all target, 2 artifacts) |
+| `check-shlib-symbols` | **16/16** libraries resolve every symbol |
+| `check-credit` | 56 handles covered, 0 debt rows |
+
+**Why these and not the whole catalogue.**  `AGENTS.md` -> *Pick the gate*: a changed patch artifact owes
+`validate-set` + the rung reconciliation (both inside the set run); a lossy MMB opt-in owes its cost-record gate
+(new, and it is the row this change added to the pick-the-gate table); a prefill kernel owes the prefill-logit
+point; an optional artifact whose default tree moved owes gate 47.  No runtime policy, `arg.cpp` option or
+generated doc moved, so `check-offline-tests`/`check-gen-docs` are not owed.
+
+**Two instrument defects found and fixed in the change in flight** (not filed): the new gate initially read
+census fields with a whole-log `grep -o` and picked up `MMB_CFG`'s own `glu=1` for the block's GLU fuser, which
+made `I8_GLU=0` look like it had not stood down while the behaviour was correct; and its `-lv 4` census run was
+being compared as a text arm, which `-lv 4` is not by definition.  Both are fixed in the gate and the first is
+recorded as a fact in `INVARIANTS.md` r510.
+
+**Not carried, and not filed.**  The open question this campaign raises -- whether an int8-WMMA *prefill* tile
+with per-32 rescales and no rotation (exact integer arithmetic, so a reduction-order question, not a purity one)
+beats the delivery's VALU MMQ -- is a different experiment than this PR and is the maintainer's to schedule.  No
+`TODO` item was created for it.
+
+**Release actions.**  Delivery commit + annotated tag `v19-8e821c729-r510`; the `wip/` campaign record archived
+to `archive/work/rdna4-fwht256-iu8-dense-r510/` (the artifact is promoted, so no stub is left behind, and the PR
+itself did not land as `wip/`); `scripts/fork-refresh.sh --push` re-cuts the personal fork's `rdna-boosts` branch
+at `.base` and pushes it (`--force-with-lease`, target `git@github.com:stew675/llama.cpp.git`) with tip
+`a8dc3bb62` = `release.json.tip`; the container images build off-host from the tag by the worker watcher.
+
 ## 261213.018 (r509) -- the release: tag `v19-8e821c729-r509`, the ladder on tree `ecf6d15c`, the fork re-cut (tip `54f58c195`), and the `fa-tu-decoupling` campaign closed at `S2`
 
 **Nothing outstanding: this is the cut that lands `261213.014`-`261213.017`.**  Rows 014/015 are the `S1`/`S2` code

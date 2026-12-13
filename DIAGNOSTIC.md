@@ -566,6 +566,55 @@ inert, the `-sm tensor` arms must census once per rank, and the non-RDNA4 direct
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.3.*
 
+### 10.5 `GGML_CUDA_MMB_I8` — kill-switch order, census, and the cost-record gate (block `0006`)
+
+**Kill-switch order.**  `GGML_CUDA_MMB_I8=0` (default) restores the pre-existing kernels *and* the old
+census identically, and prints no census line.  `GGML_CUDA_MMB_I8_GLU=0` keeps the standalone dense int8
+GEMMs and stops only the fused `gate+up+SwiGLU` lane.  `GGML_CUDA_MMB=0` stops the arm as well, and the
+admission predicate tests `mmb_enabled_for_device()` **before** the int8 test, so the order is
+`MMB=0` > `I8=0` > `I8_GLU=0`.  The arm also stands down while a graph capture is active
+(`ggml_backend_cuda_context::capturing`) for the same reason §10.4 does: it allocates its weight scratch
+lazily from the pool.
+
+**Census (`GGML_CUDA_MMB_LOG=1`).**  No variable of its own: it rides the existing `GGML_CUDA_MMB_LOG`, one
+`MMB_I8_CENSUS` line per device at context teardown, silent when `I8=0` or `MMB_LOG=0`.  When `I8=1` it
+REPLACES the `MMB_FP8_CENSUS` line for that device (the two arms share the counters), and with both
+switches on the int8 arm is the one that claims a supported shape.
+
+```
+MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=397 dense=271(q4k=0,q5k=0,q6k=0,
+  q80=271,iq4xs=0,iq4nl=0) glu_pairs=63(q4k=0,q5k=0,q6k=0,q80=63,iq4xs=0,iq4nl=0) act_cvt=254 act_hit=80
+  fallback=96(mmb_off=0,non_rdna4=0,type=0,shape=96(m_lt_128=96,k_not_mult=0,noncontig=0,rows=0),short_t=2030)
+```
+
+Same field meanings as §10.4's line, plus `fwht=256 blk=256` (the rotation length and the rescale
+period, so a future granularity change is visible in the census rather than only in the source) and
+without `wscale` — this arm keeps no persistent weight cache at all, so there is no scale table to count.
+`shape=<k_not_mult>` is per-layout here too, but the rule is coarser than §10.4's: `K % 256` for **every**
+layout, including `Q8_0`/`IQ4_NL`, because the rotation is 256 wide.  **Read it before comparing two runs:**
+`fallback=...(m_lt_128=N)` on a GDN model is the per-head `ssm_alpha`/`ssm_beta` pair at `M=32` and is
+always there, and a `Q4_K_M` delta measured on a dynamic quant is smaller than the same kernel's delta on a
+pure `Q4_K` file for that reason plus the routing mix — the two arms' per-type counts are what tell them
+apart.
+
+**Which arm to compare against which.**  `MMB_I8` is not a replacement for `MMB_FP8` and neither is a
+default: measure each against the SAME exact base (the default arm), never against each other.  At the
+cost point of §10.4, `I8` is 8.7x / 8.2x / 3.2x closer to exact on `Q8_0` / `Q6_K` / `UD-Q4_K_M` and is
+`-4.3 %` / `+9.0 %` / `-1.5 %` against it in `pp2048` speed.
+
+**Gate: `scripts/gate-mmb-i8.sh`** — a *cost-record* gate, the sibling of §10.4's.  The default arm must be
+bit-identical and silent (including against a pre-amendment build via `BASELINE_CLI`), the enabled arm must
+record its mean KLD / same-top-p per weight type (it will be near `0.005` / `98.0 %`; that is the record,
+not a failure), the fused lane must reproduce the unfused chain at `0.000000`, a sub-128-token prompt must
+be inert, the `-sm tensor` arms must census once per rank, and a non-RDNA4 box must be inert.  Its KLD arms
+are DELEGATED to `scripts/gate-prefill-logits.sh` rather than reimplementing `--kl-divergence`, so there is
+one instrument and one base-file bookkeeping; the cost arm passes `--max-kld 999 --min-top-p 0` to make that
+instrument record the number it would otherwise refuse.  It pins `ROCBLAS_USE_HIPBLASLT=0` on every arm.
+
+---
+
+*The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.4.*
+
 ---
 
 ## 11. Diagnostics and profiling

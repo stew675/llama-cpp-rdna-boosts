@@ -382,6 +382,76 @@ its model file is absent), fused-vs-unfused chain equivalence (measured `mean KL
 declined (`short_t > 0`), and the non-RDNA4 direction (owed on an RDNA4 box, printed as OWED, run on
 gfx1100/gfx1151).  It pins `ROCBLAS_USE_HIPBLASLT=0` on every arm (`GREEDY-PURITY.md` §44).
 
+### 261213.019 amendment: the RDNA4 FWHT-256 / signed-int8 dense prefill arm -- a SECOND opt-in, with its own cost-record gate (contributor PR #497, @zhq445078388), block `0006`
+
+**What it carries.**  A native RDNA4 (`gfx1200`/`gfx1201`) dense GEMM and a fused dense `gate+up+SwiGLU` tile
+behind `GGML_CUDA_MMB_I8=1` -- **off by default, and it can never be otherwise.**  Each 256-element block of
+`K` is rotated on *both* operands by an orthogonal wave32 256-point Walsh-Hadamard transform (32 lanes x 8
+floats, in registers, zero LDS), then quantized `1x256` symmetric signed `int8` and fed to
+`v_wmma_i32_16x16x16_iu8` (`317.7` TOPS on `gfx1201` against the fp8 WMMA's `262.6` and f16's `174.4`).  One
+int32 rescale per 256 K-elements is what buys the speed; the *second* quantization it performs on
+already-quantized weights is what it costs.  It serves all six dense block layouts (`Q4_K`, `Q5_K`, `Q6_K`,
+`Q8_0`, `IQ4_XS`, `IQ4_NL`) through one 177-VGPR dense kernel and one 183-VGPR fused kernel, both 0 B spill
+and 2 WGs/CU, and keeps **no persistent weight cache at all** -- only transient `ctx.pool()` scratch,
+M-chunked at 32 768 rows (so the E4M3 arm's `cudaMalloc` weight-scale table has no counterpart here).
+Admission is the same shape as the E4M3 arm -- `K >= 256` and `K % 256 == 0`, `M >= 128`,
+`T >= GGML_CUDA_MMB_I8_MIN_T` (128), subordinate to `GGML_CUDA_MMB=0` -- except that the K rule is 256 for
+**every** layout, including `Q8_0`/`IQ4_NL`, because the rotation is 256 wide.
+
+**Why it cannot be default-on, and why it is still an order of magnitude better than the E4M3 arm.**  Measured
+here at ctx 512 / 10 chunks / `-ub 2048`, 1 device, `ROCBLAS_USE_HIPBLASLT=0` pinned, every arm against the
+**same exact base**:
+
+| 27B | exact | `MMB_FP8=1` | `MMB_I8=1` |
+|---|---|---|---|
+| `Q8_0`  | 0 / 100 % | 0.007219 / 94.471 % | **0.000833 / 97.569 %** |
+| `Q6_K`  | 0 / 100 % | 0.007471 / 94.157 % | **0.000915 / 98.000 %** |
+| `UD-Q4_K_M` | 0 / 100 % | 0.008889 / 95.176 % | **0.002775 / 97.804 %** |
+| `UD-Q5_K_M` | -- | -- | **0.001692 / 97.922 %** |
+| `IQ4_NL` | -- | -- | **0.000821 / 98.627 %** |
+
+8.7x / 8.2x / 3.2x closer to exact on the three layouts both arms serve, and still short of the `98.0 %` floor
+at two of the three (the `Q6_K` point lands exactly ON it, which is a tie, not a pass with margin).  The two
+further rows are this arm's alone (`IQ4_NL` `98.627 %` clears both limits, `UD-Q5_K_M` `97.922 %` does not):
+**one layout passing is not a licence to widen the arm**, and widening it is a fresh design decision rather
+than a knob.  `IQ4_XS` is UNKNOWN -- no model file on this box -- and is recorded as unknown, never as zero.  **Raising the granularity does not buy the
+margin**: the contributor's own exact-integer `1x32` arm -- the weight error removed entirely -- still read
+`98.00 %` on `Q8_0`, so the residual is the 8-bit *activation* quantization and this arm sits at its
+architectural limit for purity rather than at a tuning miss.  Speed, `pp2048` on 1 device: **`+29.0 %` /
+`+74.3 %` / `+33.2 %`** over the default, i.e. `-4.3 %` / `+9.0 %` / `-1.5 %` against the E4M3 arm.  So the two
+arms are two points on the same trade-off curve and the delivery ships both, on the same footing: neither is
+ever a default, and neither is graded by a purity gate.
+
+**The Q4_K_M row moves for the same reason the E4M3 row did -- the FILE.**  This arm serves all six layouts, so
+on the primary box's dynamic `UD-Q4_K_M` it routes the `Q5_K`/`IQ4_XS`/`IQ4_NL` layers that the E4M3 arm
+declines (`q4k=93, q5k=112, q6k=21, q80=8, iq4xs=73, iq4nl=5` of 382 dense launches).  Its `+33.2 %` here is
+therefore not comparable with the submission's `+55.5 %` on a pure `Q4_K`+`Q6_K` file: read the census's
+per-type counts before comparing two runs.
+
+**Default-path neutrality is measured, not assumed.**  The default arm's logits are byte-identical to a build
+without the arm (same logit-file sha256, `mean KLD -0.000000 / same top-p 100.000 %`), the census stays silent,
+every fusion decision is unchanged, and the greedy text matches the pre-amendment binary run-to-run.  The
+delivery's `check-block-closure.py` stays clean: every new symbol is `0006`'s own, and the arm sits entirely
+inside `mmb.cu`, so no later block's hunk moves.
+
+**Knobs and kill-switch order.**  `GGML_CUDA_MMB_I8` (default `0`), `GGML_CUDA_MMB_I8_GLU` (default **1**),
+`GGML_CUDA_MMB_I8_MIN_T` (default `128`), census under the existing `GGML_CUDA_MMB_LOG=1` with its own
+`MMB_I8_CENSUS` line (which *replaces* the `MMB_FP8_CENSUS` line while the arm is on, since the two share the
+counters).  `I8=0` restores the pre-existing kernels and census identically; `I8_GLU=0` keeps the dense GEMMs
+and stops only the fused lane; `MMB=0` stops the arm as well.  The arm stands down while
+`ggml_backend_cuda_context::capturing` is set, on the same reasoning as the E4M3 arm.
+
+**Gate.**  `scripts/gate-mmb-i8.sh` -- the sibling of `gate-mmb-fp8.sh`: default arm bit-identical (including
+against a pre-amendment `BASELINE_CLI`), kill-switch order, the recorded cost per weight type (a layout whose
+model file is absent is SKIPPED with a note, never counted as zero), fused-vs-unfused chain equivalence
+(measured `0.000000` / `100.000 %`), sub-128-token inertness, `-sm tensor` at 2 and 3 devices (one census per
+rank, `gemms > 0` on each), and the non-RDNA4 direction.  Two implementation rules the review paid for: it
+reads every census field from the `MMB_I8_CENSUS` line and never from the whole log (`MMB_CFG` carries its own
+`glu=1` for the block's fuser, which made `I8_GLU=0` look like it had not stood down), and it **delegates** its
+`--kl-divergence` arms to `scripts/gate-prefill-logits.sh` (`--max-kld 999 --min-top-p 0` so the instrument
+records the number it would otherwise refuse) rather than keeping a second copy of that instrument.
+`ROCBLAS_USE_HIPBLASLT=0` is pinned on every arm (`GREEDY-PURITY.md` §44).
+
 ### 261212.017 amendment: the tensor split consumes its staged slots IN PLACE (`TODO` #388, r501), block `0012`
 
 `TODO` #388 said the `-sm tensor` split gets the staging transport's depth, region and selector but not its fill-ahead

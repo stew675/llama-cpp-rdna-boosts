@@ -5706,3 +5706,43 @@ against 318 before; the `dev` header is 10.  `tools/split-common.py --self-test`
 byte-for-byte from the pre-S2 file, `tools/recut-s2.py` replays it across the six blocks that own the lines, and
 gate 38 records the per-block deltas as `moved, not retired` rows naming the `git diff` that proves the tree did
 not move.
+
+## r510 (2026-12-13, contributor PR #497 -- a second lossy prefill opt-in) -- an int8 WMMA tile is EXACT arithmetic, so a quantized-activation arm's purity is set by the NUMBER of int8 conversions, and rescale granularity buys wall-clock rather than floor margin
+
+**The fact.**  `v_wmma_i32_16x16x16_iu8` times two signed-int8 operands into an `int32` accumulator, and integer
+addition is associative and exact: a tile that consumes the delivery's **existing** `q8_1` activations and the
+**existing** integer weight values reproduces MMQ's arithmetic class, with only the reduction *order* free to
+move (`mmvq-wmma.cu` is the shipping precedent, and the reason it is opt-in is the order, not the precision).
+`GGML_CUDA_MMB_I8=1` is lossy for a different reason: it performs a **second** quantization, of already
+quantized weights and of the activation, at `1x256` granularity after an FWHT-256 rotation.  Measured on
+gfx1201 at ctx 512 / 10 chunks / `-ub 2048`, against the same exact base: `0.000833` / `0.000915` / `0.002775`
+mean KLD and `97.569` / `98.000` / `97.804 %` same-top-p on 27B `Q8_0` / `Q6_K` / `UD-Q4_K_M` -- 8.7x / 8.2x /
+3.2x closer to exact than the E4M3 arm it sits beside (`0.007219` / `0.007471` / `0.008889` and `94.471` /
+`94.157` / `95.176 %`), and still under the `98.0 %` floor at two of the three.
+
+**The rule.**  Two consequences, both of which cost a session to re-derive otherwise:
+
+1. **The residual is the conversion count, not the granularity.**  The contributor's exact-integer `1x32` arm --
+   weight error removed entirely, four rescales per 256 instead of one -- still reads **`98.00 %` on `Q8_0`**.
+   So an arm whose residual is the 8-bit *activation* quantization cannot be tuned into default-eligibility: a
+   finer rescale buys wall-clock cost and buys no floor margin.  Offer that as a measurement, never as a fix.
+2. **Two lossy arms are two points on ONE curve, and each is measured against the EXACT base.**  "8x better
+   than the other opt-in" is a real and shippable property (it is what makes `MMB_I8` worth carrying beside
+   `MMB_FP8`) and it is **not** a purity claim: the floor is an absolute distance-from-exact test that decides
+   whether a path may be on by default, and an arm can win the comparison and fail the floor at the same time.
+   Never A/B two approximate arms against each other to decide purity -- that instrument answers "how different
+   are they", not "which is closer to truth".  Both of r510's arms are cost-record gates for this reason.
+
+**Measured instrument trap, folded into the gate.**  `MMB_CFG` (printed under the same `GGML_CUDA_MMB_LOG=1`)
+carries `glu=1` for block `0006`'s own GLU fuser, so a census field read with a whole-log `grep -o` returns
+`MMB_CFG`'s value instead of the census line's: `I8_GLU=0` then looks like it did not stand down while the
+behaviour is correct.  Every field is read from the `MMB_I8_CENSUS` line itself.  The same class of mistake as
+r507's parse-time WARN -- the value is present in the log and belongs to something else.
+
+**Also recorded.**  The default path is untouched and that is measured, not assumed: logits byte-identical to
+the pre-amendment build (same logit-file sha256, `mean KLD -0.000000 / same top-p 100.000 %`), census silent,
+the fused `gate+up+SwiGLU` lane reproducing the unfused chain at `0.000000 / 100.000 %`.  The arm keeps **no
+persistent weight cache** (transient `ctx.pool()` scratch, M-chunked at 32 768 rows), unlike the E4M3 arm's
+`cudaMalloc` scale table.  A *default-path* experiment this campaign does NOT settle is whether an
+int8-WMMA **prefill** tile with per-32 rescales and no rotation beats the VALU MMQ -- exact arithmetic, so a
+reduction-order question, and the maintainer's to schedule.
