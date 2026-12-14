@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.016 (r521) -- the release actions: tag `v19-8e821c729-r521`, delivery push, fork re-cut (tip `347704a17`, tree `b626ca2b2ebd`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r521` (tag object `e0ecc3227`, pointing at `f54408f2`) on
+delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`b626ca2b2ebd68cba05c70a61b5a12ed2aba2c4d`, tip `347704a1712c7cc3f4ebf9591e1ad331c950566e`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100` tree
+on the new default is `65f72b4839cce74659dc9ea10c2550317b8f269f` (sha256
+`4e61a7ba497ffd521e4a3960a528f956bc53fdd4ab833cf8c14bfcfc51d9d4c1`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.015 on the same tree
+`b626ca2b2ebd68cba05c70a61b5a12ed2aba2c4d` (whole-set `all` build, `validate-set`, `check-shlib-symbols` 16/16,
+coherence `111 chars sha=7e6229b260f6`, canonical prefill-logit `0.000000 / 100.000 %`, `gate-optional-build` gate
+47 on tree `65f72b4839cce7`, `check-gen-docs`, `check-windows-paths`, `check-module` covering all 11 arches,
+GPU-fault scan clean, Windows-target parse and Linux preprocessor neutrality), so the refresh owed the re-cut, the
+`.tree`/`.tip` equality and the push (release cycle rule 3): the re-cut applied all 20 patches strictly at
+`8e821c729`, matched tree `b626ca2b2ebd68cba05c70a61b5a12ed2aba2c4d` / tip `347704a17`, and pushed to the personal fork
+only.  Gate evidence remains recorded on that tree and optional tree in the ledger.  PR #503 was answered with the
+assessment and closed as folded.
+
 ## 261214.015 (r521) -- PR #503 folded: the Windows WDDM all-reduce heuristic's 16-slot LRU and pool-relative byte threshold (block `0002`)
 
 **What landed.**  Contributor PR #503 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) is the follow-up the r479
