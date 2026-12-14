@@ -6270,3 +6270,32 @@ Record: `WORKLOG.md` 261214.019; `patches/README.md` (261214.019 + blocks `0012`
 `ENVIRONMENT.md` §4; `DIAGNOSTIC.md` §4; `CONTRIBUTORS.md` (PR #522);
 `optional/two-lane-prefill/README.md`; `archive/work/state-pipe-banded-streaming-r517/`.
 
+## r524 (2026-12-14, GitHub issue #523, @DanoPTT) -- the pool-backed gather/stage decision must agree with the pipeline's width gate, and the gather sample must be read one graph late
+
+1. **A split the pipeline will not stage must GATHER, not fall through to the serial whole-table upload.**
+   `sched_input_gatherable`'s mode-1 (pool-backed) branch asked `sched_stage_exposure_decides` before applying
+   `sched_stage_min_tokens`, while `sched_pipe_split_set` enforces that gate when it sizes the pipeline: a split
+   below the gate was told "stage" by the selector, refused by the pipeline, and took the serial whole-table
+   host upload instead of the gather.  On the reporter's Flash-Next IQ4_XS + MTP shape (`--host-experts pool`,
+   150k cached prefix) the first ubatch of a 25-67-token turn is 16..63 tokens; the serial upload moves ~46 GiB
+   for a few dozen tokens (the 4-11 s stall in issue #523).  The gate check now returns GATHER before the
+   selector, matching the pipeline's own predicate.
+2. **The issue #368 gather-read sample was never recorded because its mirror event is asynchronous.**
+   `moe_cache_gather_read` returns the last COMPLETE copy of the device counter (an event is recorded behind the
+   async D2H); reading it at the END of the graph that issued the gather, as the old sampler did, normally sees
+   the pre-graph value and records a zero delta, leaving `tr_gather_bpt == 0` for the whole run.  Every
+   >=64-token prefill then fell back to the unmeasured exposure rule and staged whole tables regardless of
+   width (83/124/331-token appends after the big prefill: 2042/2077/2129 ms).  The sample is now taken at the
+   START of the next graph (one-graph delay) against the previous graph's own widest hosted-set token count;
+   the existing wider-sample / minimum-at-width rule is unchanged.  Measured here: at 8188 tokens fill
+   5.93 MB/tok vs measured gather 4.91 MB/tok = 1.21x -> STAGE (9884-token prefill 6273 ms); at 41/83/124/125/
+   331 tokens the ratio is far above the 2.0x gather threshold -> GATHER (502/705/754/786/1006 ms).
+3. **Both decisions are transport choices, so text is identical by construction; the oracles are the gate
+   `scripts/gate-stage-keepup.sh` (sections A-G, text identical across default/decline/kill-switch and
+   pipeline on/off), `scripts/gate-host-pool.sh` (61/61, one text per shape), and the canonical prefill-logit
+   gate 0.000000 / 100.000 %.**  The optional `0100` two-lane refactor carries the same `pipe_begin`/`pipe_end`
+   sample seam; its re-cut had to resolve that hunk to the delayed-sample design (optional tree
+   `9c81ec319b8cec299f11b00de4d7f4507a89133b`).
+
+Record: `WORKLOG.md` 261214.021; `patches/README.md` (261214.021 + block `0012`); `CONTRIBUTORS.md` (issue #523);
+`optional/two-lane-prefill/README.md`.

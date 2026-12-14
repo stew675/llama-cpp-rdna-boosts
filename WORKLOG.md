@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.021 (r524) -- host-expert MoE mid-size prompt stall with MTP draft: staging/gather gate mismatch and the never-measured gather ratio (GitHub issue #523, block `0012`)
+
+**The defect (reproduced on the reporter's model, gfx1201 single card, 150k cached prefix, MTP draft on).**
+Two independent bugs in the scheduler's pool-backed staged-transport selector (both in `ggml/src/ggml-backend.cpp`,
+block `0012`).  (1) `sched_input_gatherable`'s mode-1 branch asked the exposure selector before applying the
+staging width gate that `sched_pipe_split_set` enforces: a prompt above the cache band (16 tokens) and below the
+gate (64 tokens here) was told "do not gather, stage it", then refused by the pipeline width gate, so the split
+fell through BOTH transports into the **serial whole-table host upload** (about 46 GiB for a 25-67-token turn;
+the server splits a prompt as `prompt_n-4` tokens plus a 4-token tail, so 67 tokens was a 63-token first ubatch).
+(2) The issue #368 gather-read sample was taken at the END of the graph that issued the gather, while the async
+mirror event behind `moe_cache_gather_read` had not fired, so `tr_gather_bpt` stayed 0 for the whole run and every
+>=64-token prefill chose STAGE on the unmeasured per-token exposure fallback regardless of width: a 83/124/331
+token append after the big prefill staged whole tables and read 2042/2077/2129 ms.
+
+**The fix.**  Mode 1 now returns GATHER below the staging width gate (matching the pipeline's own refusal), and
+the gather sample is taken at the start of the NEXT graph (one-graph delay, when the mirror event is complete)
+using the previous graph's widest hosted-set token count; the existing wider-sample/minimum rule is unchanged.
+With the measured ratio active (fill 5.93 MB/tok vs measured gather 4.91 MB/tok = 1.21x at 8188 tokens), the
+9884-token prefill still stages (6273 ms) while a 150k-prefix 41/83/124/125/331-token append now gathers at
+502/705/754/786/1006 ms (was 2042-2129 ms for the >=64 band; <=63 was the serial-upload stall).
+
+**No new env var, no block change.**  Block `0012` amended (message gains r524), blocks `0013`-`0300` replayed
+strictly; optional `0100` re-applied onto the new default tree (`git am -3`, conflict in the moved
+`compute_splits`/`pipe_begin`/`pipe_end` sample lines resolved to the same delayed-sample design) and re-exported:
+sha256 `4dd489f489e79f43eb90dfda4ed23533cef56efac091718835cc8ae25d78305b`, tree
+`9c81ec319b8cec299f11b00de4d7f4507a89133b`.  `release.json` re-derived to `v19-8e821c729-r524`: default tree
+`a0a279f91dc049d29bfe9e29d13a8cebee98b955`, deterministic tip `2a69f89b6`.
+
+**Gates (tree `a0a279f91dc0` / optional tree `9c81ec319b8c`).**  `validate-set.sh` OK (strict apply/tree, optional
+strict apply/tree, rung reconciliation 0 unexplained / 0 new, closure 11, syntax 76, credit 0 debt, Windows
+portability clean, system headers clean, hygiene OK); whole-set `all` build clean; `check-shlib-symbols.sh` 16/16;
+coherence (same-seed greedy text) unchanged; `gate-prefill-logits.sh` canonical **0.000000 / 100.000 %**;
+`gate-stage-keepup.sh` PASS (sections A-G, including the 2-device depth-3 event ownership, the per-device floor and
+the in-place consume); `gate-host-pool.sh` **61/61** (every pool arm text `83d058e8af9c`, tsplit
+`e8e834bc572a`, GPU faults clean); `gate-optional-build.sh` (gate 47) PASS on optional tree `9c81ec319b8c` (all
+target, 16/16 shlibs); `check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6279 paths); GPU-fault scan clean.
+Docs: `INVARIANTS.md` r524, `patches/README.md` 261214.021 + block `0012`, `CONTRIBUTORS.md` issue #523
+(@DanoPTT), optional `0100` README.
+
 ## 261214.020 (r523) -- the release actions: tag `v19-8e821c729-r523`, delivery push, fork re-cut (tip `ab96cba76`, tree `7bf277680f20`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r523` (tag object `8262895f4`, pointing at

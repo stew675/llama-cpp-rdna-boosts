@@ -95,6 +95,21 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.021 amendment: host-expert MoE mid-size prompt stall with MTP draft -- gate-consistent gather decision and one-graph-late gather sample (GitHub issue #523, @DanoPTT), block `0012`
+
+**What it fixes.**  Two scheduler transport-selector defects in `ggml/src/ggml-backend.cpp` behind the issue's
+4-11 s prompt batches (25-67 tokens at a 150k cached prefix, MTP draft on, `--host-experts pool`):
+(1) `sched_input_gatherable`'s mode-1 branch consulted the exposure selector before the staging width gate that
+`sched_pipe_split_set` enforces, so a split below the gate was told "stage" yet refused by the pipeline and fell
+through both transports into the **serial whole-table host upload** (~46 GiB for a 30-token turn); it now returns
+GATHER below the gate.  (2) the issue #368 gather-read sample was taken at the end of the graph that issued the
+gather, before the async mirror event had fired, so `tr_gather_bpt` stayed 0 and every >=64-token prefill staged
+whole tables (83/124/331-token appends: 2042/2077/2129 ms); the sample is now taken at the next graph's start
+using the previous graph's widest token count, so the measured ratio chooses (9884-token prefill still stages at
+1.21x, 6273 ms; 41/83/124/125/331-token appends gather at 502/705/754/786/1006 ms).  No new env var; the optional
+`0100` artifact carries the same seam and was re-cut onto the new default tree.  `INVARIANTS.md` r524,
+`WORKLOG.md` 261214.021, gate evidence on tree `a0a279f91dc049d29bfe9e29d13a8cebee98b955`.
+
 ### 261214.019 amendment: bounded banded ping-pong state streaming, the compact 2-D host splice and the Windows VMM `ROCm_Host` / foreign-pinned fixes (contributor PR #522, register @zhq445078388), blocks `0012` + `0014`
 
 **What it carries.**  Contributor PR #522 (`@zhq445078388`, register in `CONTRIBUTORS.md`) lifts the
@@ -2792,6 +2807,8 @@ outside the spans is tokenized exactly as before and the characters are untouche
 `add_space_prefix` logic and inserts a space the client never sent, which is why r357's workaround required a
 byte-level-BPE vocab.  One call, one prefix decision, every vocab type.  Consumer: block `0016`'s tool-text path.
 Spans must not overlap; the call asserts they lie inside the text and are ordered.  `INVARIANTS.md` r499.
+
+**r524 amendment (issue #523, @DanoPTT) -- the pool-backed staging selector agrees with the pipeline width gate, and the gather-read ratio is sampled one graph late.**  `sched_input_gatherable`'s mode-1 branch now returns GATHER when `sched_stage_batch_tokens(split) < sched_stage_min_tokens(sched)` (the pipeline would refuse staging there, so the old path fell to the serial whole-table upload), and `tr_gather_bpt` is sampled from the previous graph at the next graph's start (`pipe_begin`/`pipe_end` in the optional re-cut) because the async mirror event has not completed when the gathering graph returns.  `INVARIANTS.md` r524; `patches/README.md` 261214.021 above.
 
 **r523 amendment (contributor PR #522, @zhq445078388) -- bounded banded state streaming and per-device ROCm_Host binding.**  States above `LLAMA_STATE_ASYNC_MAX_MIB` stream in bounded bands (2-slot ping-pong on the existing 8 events; `LLAMA_STATE_BANDED=0` restores the hard refusal), the host splice is a compact 2-D descriptor with a scoped worker pool and the streaming-copy rule preserved, the pin chunk and per-device `ROCm_Host` allocation bind their device, and the Win32 foreign-pinned bounce covers the setters/getter (the KV-region row half is in block `0014`).  `patches/README.md` 261214.019 above; `INVARIANTS.md` r523; gate `scripts/gate-state-pipe.sh` adds `banded`/`banded0`.
 
