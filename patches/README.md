@@ -95,6 +95,26 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.013 amendment: the host-pool ceiling log attribution (contributor PR #502, register @zhq445078388), block `0008`
+
+**What it carries.**  When the Windows `MOE_HOST_POOL_WIN32_SHM_PCT` ceiling (or the 30 %-of-`MemAvailable` WDDM
+fallback used when the D3DKMT query is unavailable) is tighter than `MOE_HOST_POOL_RAM_PCT`, the three host-pool
+scaling log lines in `ggml/src/ggml-cuda/moe-expert-cache.cu` still attributed the proportional scale to
+`MOE_HOST_POOL_RAM_PCT %d %% of MemAvailable`.  The fold adds `g_pool_ram_cap_src` (`0` = RAM_PCT, `1` =
+WIN32_SHM_PCT, `2` = WDDM 30 % fallback) and `g_pool_ram_cap_win32_pct`, records them where `pool_ram_cap_locked()`
+overwrites `g_pool_ram_cap`, adds `pool_ram_cap_desc()`, and uses it in `pool_clamp_slots_to_ram()` and both
+`pool_report_layout_once_locked()` budget strings; `scaled[96]` -> `[144]` and `budget[256]` -> `[320]` so the
+longer Windows strings cannot truncate.  On non-Windows / non-HIP builds the source stays `0`, so the three strings
+are the previous text byte for byte.
+
+**What the fold verified.**  The submission re-cut onto r512 applies with exact context at the r519 block-`0008`
+rung and was folded there (the rung that owns `pool_ram_cap_locked()`, `pool_clamp_slots_to_ram()` and
+`pool_report_layout_once_locked()`); no code correction was needed.  On Linux the r519 and r520 builds read the
+same three scaling lines with timestamp and numeric values normalised.  The contributor's Windows arms (live
+`MOE_HOST_POOL_WIN32_SHM_PCT=30` and `MOE_HOST_POOL_RAM_PCT=15` logs on Qwen4-35B-A3B Q4_K_M `-ncmoe 48`, R9700
+gfx1201, and the 3-arch compile) remain theirs (`INVARIANTS.md` r520).  The optional `0100` artifact was re-cut onto
+the new default tree (own diff unchanged, `git am` strict, sha256 `e2398385...`, tree `5782bcf3...`).
+
 ### 261214.011 amendment: the Windows/hybrid-CPU gather-split cap, idle-worker poll spin and CPU->GPU handoff pause (contributor PR #518, register @zhq445078388), block `0012`
 
 **What it carries.**  Three `_WIN32`-only mechanisms for Windows/hybrid-CPU hosts, all in block `0012` (which already owns the `ggml_backend_cpu_graph_n_threads()` byte threshold and the scheduler's `compute_splits` seam, keeping the proc export and its caller in one rung): (1) `ggml_backend_cpu_graph_n_threads()` caps pure-gather CPU splits (all nodes `GGML_OP_GET_ROWS` or empty, total `> 16 MiB`) at `min(4, max(1, hardware_concurrency()/2))` threads, independently of `GGML_CPU_MOE_OFFLOAD_THREADS`; `GGML_CPU_GATHER_THREADS` overrides it (`0` = uncapped) and a one-shot `GGML_LOG_INFO` names the bytes and the cap when it engages; (2) a secondary worker polls only if it participated in the previous graph (`was_active`), and `ggml_graph_compute()` bypasses waking N-1 paused workers for a `n_threads == 1 && pause` graph while still applying `threadpool->prio` and `workers[0].cpumask` (preserving `--prio`, `--cpu-mask`, `--cpu-strict`); (3) `ggml_backend_sched_compute_splits()` pauses the CPU threadpool immediately at a CPU -> non-CPU split handoff, after both the direct and `callback_eval` branches, via the `ggml_backend_cpu_pause_threadpool` proc address added under `_WIN32`; `GGML_SCHED_PAUSE_CPU_SPLIT=0` restores the old behaviour and the cached `GGML_ENV_STR` is used in `ggml-backend.cpp`.
@@ -2283,6 +2303,8 @@ amendment.
 
 ### `0008` — F3 · the expert-cache engine
 *+14574 / −24 · 28 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
+
+**261214.013 amendment (contributor PR #502, @zhq445078388) -- the host-pool ceiling logs name the ceiling that bound.**  `g_pool_ram_cap_src` (`0` = `MOE_HOST_POOL_RAM_PCT`, `1` = `MOE_HOST_POOL_WIN32_SHM_PCT`, `2` = the WDDM 30 % fallback) and `g_pool_ram_cap_win32_pct` record which ceiling set `g_pool_ram_cap`; `pool_ram_cap_desc()` feeds the `pool_clamp_slots_to_ram()` line and both `pool_report_layout_once_locked()` budget strings, with `scaled[144]` / `budget[320]` widened for the longer Windows text.  Non-Windows/non-HIP builds keep source `0`, so the Linux strings are unchanged (`INVARIANTS.md` r520).
 
 **261214.003 amendment (contributor PR #500, @zhq445078388) -- the WDDM pinned-pool cap sees the other GPUs' VMM slabs.**  In `pool_ram_cap_locked()`'s Windows block, `ggml_cuda_slab_mapped_bytes_other(cur_dev)` is added to the adapter's resident figure before the 70% clamp, so a multi-GPU `GGML_CUDA_SLAB=1` slab pair and the pinned host pool stay under the WDDM shared cliff.  The fold passes `ggml_cuda_get_device()` (the device-table position) rather than the raw `cudaGetDevice()` runtime ordinal r401's per-arch filter renumbers (`INVARIANTS.md` r515).  Compiled out on Linux/CUDA.
 

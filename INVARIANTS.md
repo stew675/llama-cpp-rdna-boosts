@@ -6091,3 +6091,42 @@ Record: `WORKLOG.md` 261214.009; `patches/README.md` (261214.009 amendment + blo
 
 Record: `WORKLOG.md` 261214.011; `patches/README.md` (261214.011 + block `0012`); `ENVIRONMENT.md` §5;
 `DIAGNOSTIC.md` §5; `CONTRIBUTORS.md` (PR #518); `archive/work/win32-cpu-gather-handoff-r515/`.
+
+## r520 (2026-12-14, contributor PR #502) -- the host-pool ceiling logs name the ceiling that bound, and a Windows-only attribution is proved neutral on Linux at RUNTIME rather than by the preprocessor
+
+1. **The three host-pool scaling log strings name the ceiling that actually bound.**  On Windows HIP the
+   `MOE_HOST_POOL_WIN32_SHM_PCT` ceiling (or the 30 %-of-`MemAvailable` fallback when the D3DKMT query is
+   unavailable) can be tighter than `MOE_HOST_POOL_RAM_PCT`, which overwrites `g_pool_ram_cap`; before r520 the
+   clamp line in `pool_clamp_slots_to_ram()` and both budget strings in `pool_report_layout_once_locked()` still
+   printed `MOE_HOST_POOL_RAM_PCT %d %% of MemAvailable` and `g_pool_ram_pct`.  The fold records
+   `g_pool_ram_cap_src` (`0` = RAM_PCT, `1` = WIN32_SHM_PCT, `2` = WDDM fallback) and
+   `g_pool_ram_cap_win32_pct` exactly where `pool_ram_cap_locked()` overwrites `g_pool_ram_cap`, adds
+   `pool_ram_cap_desc()`, and widens `scaled[96]` -> `[144]` / `budget[256]` -> `[320]` (the longest Windows
+   description is 76 chars, the longest `scaled` line 84 and the longest `budget` line 154).  No sizing,
+   cap-selection or arithmetic line changes; the separate `host pool RAM ceiling:` INFO line still names the RAM
+   ceiling when it is computed, followed by the Windows cap's own INFO line when that one binds.
+2. **A change that adds code visible to the Linux compiler is neutral by construction only at RUNTIME, and the
+   preprocessor-equality instrument does not apply.**  Unlike r519's `_WIN32`-only work, this adds two globals,
+   a helper and the `src == 1|2` branches unconditionally; on non-Windows / non-HIP builds `src` is always 0, so
+   the three lines are the pre-change text byte for byte.  Measured here: the r519 and r520 builds run the
+   Flash-Next IQ4_NL `-ncmoe 48` pool arm at `MOE_HOST_POOL_RAM_PCT=15 -lv 4` and print the same three scaling
+   lines with timestamps and the MemAvailable/planned figures normalised (empty diff); `MOE_HOST_POOL_WIN32_SHM_PCT`
+   is inert on Linux as before.  Every checkable claim in the submission reproduced (single file, +50 / -14,
+   LF-only, sha256 `273438cd...`, exact context at the block `0008` rung, 3-arch compile: gfx1201 whole-set build
+   plus gfx1100/gfx1151 single-TU `rc=0` with 0 warnings); no code correction was needed.
+3. **Where it landed and what it did not move.**  All three functions belong to block `0008`, so the fold amends
+   only that block; block closure stays at 11 and block syntax at 76, and the rung reconciliation against r519
+   reads 0 unexplained / 0 new.  The optional `0100` artifact was re-cut on the new default tree (own diff
+   unchanged, only its exported commit id / index lines / sha256 moved: `e2398385...`, tree `5782bcf3...`).
+4. **The Windows live arms remain the contributor's** (Windows 11, Qwen4-35B-A3B Q4_K_M `-ncmoe 48`, R9700
+   gfx1201): `MOE_HOST_POOL_WIN32_SHM_PCT=30` cites the WDDM non-local reservation in the clamp and layout
+   strings (checked on both `-lme auto` and `MOE_HOST_POOL_FRAC=100`), and `MOE_HOST_POOL_RAM_PCT=15` tighter
+   still cites `RAM_PCT 15 % of MemAvailable`.  Verified here: `validate-set.sh` OK (strict apply/tree, optional
+   strict apply/tree, rung reconciliation 0 unexplained, closure 11, syntax 76, credit 0 debt, Windows
+   portability 1375 files clean), whole-set `all` build clean, `check-shlib-symbols` 16/16, coherence
+   `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits` `0.000000 / 100.000 %`, `gate-host-pool`
+   61/61 (every pool arm `156 chars sha=83d058e8af9c`, the 2-device `tsplit` pair `147 chars sha=e8e834bc572a`, GPU faults clean), gate 47 PASS on optional tree `5782bcf3...`, `check-gen-docs` ok, `check-windows-paths`
+   safe (6267 paths), `check-module` covers all 11 arches, GPU-fault scan clean since the run window.
+
+Record: `WORKLOG.md` 261214.013; `patches/README.md` (261214.013 amendment + block `0008`); `CONTRIBUTORS.md`
+(PR #502); `optional/two-lane-prefill/README.md`; `archive/work/win32-host-pool-log-wording-r512/`.
