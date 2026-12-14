@@ -1,0 +1,265 @@
+From 5077185f731a32af678da152a8d30961717f2516 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 08:25:12 +0800
+Subject: [PATCH] ggml-cuda: fix async tensor device selection and Windows WDDM
+ multi-GPU VMM slab budget
+
+Resolves both issues blocking Windows WDDM GGML_CUDA_SLAB=1 under -sm tensor
+(recorded in PR #498 / r511):
+
+1. Missing ggml_cuda_set_device() on async 1-D/D2D copy paths (shared code):
+   - ggml_backend_cuda_get_tensor_async() never called ggml_cuda_set_device(cuda_ctx->device)
+     before cudaMemcpyAsync(..., cudaMemcpyDeviceToHost, cuda_ctx->stream()), unlike its 2-D
+     twin get_tensor_2d_async(). Under -sm tensor with n_copies == 1 (ggml_backend_tensor_get_2d_async
+     delegates n_copies <= 1 to get_tensor_async), issuing hipMemcpyAsync from an owner-only
+     WDDM VMM slab while another device is current access-violates (0xC0000005 reading 0xC)
+     inside amdhip64_7.dll.
+   - ggml_backend_cuda_set_tensor_async() only called ggml_cuda_set_device() inside the small
+     upload-ring branch, leaving the fallback cudaMemcpyAsync H2D unguarded.
+   - ggml_backend_cuda_cpy_tensor_async_impl() also missed ggml_cuda_set_device(cuda_ctx_src->device)
+     on its same-physical and same-backend cudaMemcpyAsync D2D branches.
+
+2. Windows WDDM hipMemMap 1x host RAM / 1x non-local / 2x commit charge accounting:
+   - Direct amdhip64_7.dll measurement shows hipMemCreate(S) consumes 1x S Windows commit
+     charge and hipMemMap(S) consumes another 1x S commit charge PLUS 1x S physical host RAM
+     and 1x S WDDM non-local aperture (vs 1x commit and 0 host RAM/non-local for hipMalloc).
+   - Cap Windows WDDM per-GPU slab size in ggml_cuda_slab_init_locked() against remaining
+     devices' fair share of 35% TotalPhys (70% of the 50% WDDM shared cliff), avail commit/2,
+     and avail phys RAM; add ggml_cuda_slab_mapped_bytes_other() to pool_ram_cap_locked() so
+     multi-GPU WDDM slabs + pinned host pool never push past the shared-memory TDR cliff.
+   - Keep GGML_CUDA_SLAB default 0 on Windows WDDM and update the rationale comment/log to
+     state the measured hipMemMap host-RAM/2x-commit cost.
+---
+ ggml/src/ggml-cuda/ggml-cuda-slab.cu   | 93 ++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/ggml-cuda-vmm.h     |  1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu        | 17 ++++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 11 ++-
+ 4 files changed, 112 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+index a30954d94..d1b8a475a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+@@ -9,6 +9,15 @@
+ #include "ggml-impl.h"
+ 
+ #include <algorithm>
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
+ #include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+@@ -857,13 +866,15 @@ static int ggml_cuda_slab_env() {
+         // (and the abort).  The slab declines per device where VMM is unavailable, and falls back cleanly.
+         const char * env = getenv("GGML_CUDA_SLAB");
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+-        // Windows ROCm/WDDM hipMemSetAccess() access-violates (0xC0000005) inside amdhip64_7.dll
+-        // when mapping the movable-boundary VMM slab. Default off on Windows HIP so the expert cache
+-        // uses its static hipMalloc arena fallback cleanly (GGML_CUDA_SLAB=1 still overrides).
++        // On Windows WDDM/HIP (amdhip64_7.dll), mapping a VMM slab of size S consumes 2x S of Windows
++        // system commit charge (1x in hipMemCreate + 1x in hipMemMap) AND 1x S of physical host RAM
++        // (until hipMemAddressFree), whereas plain hipMalloc consumes 1x commit and 0 physical host RAM.
++        // Keep default OFF on Windows WDDM so the expert cache does not compete with host-resident experts
++        // for desktop RAM; GGML_CUDA_SLAB=1 opts in cleanly with a WDDM commit/RAM-aware per-device cap.
+         enabled = env != NULL ? atoi(env) : 0;
+         if (env == NULL) {
+             GGML_LOG_INFO("%s: Windows WDDM/HIP: movable-boundary VMM slab default OFF "
+-                          "(hipMemSetAccess crashes on WDDM; GGML_CUDA_SLAB=1 overrides)\n",
++                          "(WDDM hipMemMap consumes 1x host RAM + 2x commit; GGML_CUDA_SLAB=1 overrides)\n",
+                           __func__);
+         }
+ #else
+@@ -901,6 +912,21 @@ bool ggml_cuda_slab_active(int device) {
+     return g_slabs[device].inited;
+ }
+ 
++// Total mapped VMM slab bytes on all devices OTHER than `exclude_device`.
++// Used on Windows WDDM/HIP where each GPU's hipMemMap bills host shared/non-local memory,
++// while ggml_hip_win_shared_mem_budget() only queries the current adapter's resident usage.
++size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
++    std::lock_guard<std::mutex> lock(g_slab_mutex);
++    size_t total = 0;
++    const int n_dev = ggml_backend_cuda_get_device_count();
++    for (int d = 0; d < n_dev && d < GGML_CUDA_MAX_DEVICES; ++d) {
++        if (d != exclude_device && g_slabs[d].inited) {
++            total += g_slabs[d].mapped;
++        }
++    }
++    return total;
++}
++
+ // May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
+ // A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU (or access-violates
+ // inside HIP) instead of returning an error, because the grant is best effort: three ~29 GiB slabs leave the
+@@ -1255,7 +1281,59 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+         s.decline_reason = "there is not enough free VRAM for the slab reserve plus two chunks";
+         return false;
+     }
+-    const size_t want = (free_b - reserve) / s.chunk * s.chunk;   // (W + A), chunk-aligned
++    size_t want = (free_b - reserve) / s.chunk * s.chunk;   // (W + A), chunk-aligned
++    size_t wddm_cap = SIZE_MAX;
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // Measured on Windows WDDM/HIP (amdhip64_7.dll): hipMemCreate(S) consumes 1x S of system commit charge
++    // and hipMemMap(S) consumes another 1x S of commit charge PLUS 1x S of physical host RAM (held until
++    // hipMemAddressFree).  Without capping per GPU, device 0 greedily maps ~28 GiB (consuming ~56 GiB commit
++    // and ~28 GiB host RAM), starving device 1's hipMemCreate (hipErrorOutOfMemory) on a 2-GPU 64 GiB host.
++    // Divide available commit/2 and physical RAM (minus a 4 GiB OS/runtime safety margin) across all devices
++    // that have not yet initialized or declined a slab.
++    {
++        MEMORYSTATUSEX ms = {};
++        ms.dwLength = sizeof(ms);
++        if (GlobalMemoryStatusEx(&ms)) {
++            const int n_dev = ggml_backend_cuda_get_device_count();
++            int n_rem = 0;
++            for (int d = 0; d < n_dev && d < GGML_CUDA_MAX_DEVICES; ++d) {
++                if (!g_slabs[d].inited && !g_slabs[d].declined) {
++                    ++n_rem;
++                }
++            }
++            if (n_rem < 1) {
++                n_rem = 1;
++            }
++            size_t mapped_so_far = 0;
++            for (int d = 0; d < n_dev && d < GGML_CUDA_MAX_DEVICES; ++d) {
++                if (g_slabs[d].inited) {
++                    mapped_so_far += g_slabs[d].mapped;
++                }
++            }
++            // WDDM non-local/shared GPU memory cliff is ~50% of TotalPhys across ALL GPUs + pinned host pool
++            // combined (and each hipMemMap byte bills 1x non-local + 1x phys RAM + 2x Windows commit charge).
++            // Cap total mapped slabs across all GPUs to 35% of TotalPhys (70% of the 50% WDDM shared cliff,
++            // leaving room for the pinned host pool and OS) as well as available commit/2 and phys RAM.
++            const size_t margin = 4ull * 1024 * 1024 * 1024;
++            const size_t avail_commit = (size_t) ms.ullAvailPageFile;
++            const size_t avail_phys   = (size_t) ms.ullAvailPhys;
++            const size_t shm_budget   = (size_t) ((ms.ullTotalPhys * 35ull) / 100ull);
++            const size_t shm_rem      = shm_budget > mapped_so_far ? (shm_budget - mapped_so_far) : 0;
++            const size_t shm_cap      = shm_rem / (size_t) n_rem;
++            const size_t commit_cap   = avail_commit > margin ? (avail_commit - margin) / (2u * (size_t) n_rem) : 0;
++            const size_t phys_cap     = avail_phys   > margin ? (avail_phys   - margin) / (size_t) n_rem : 0;
++            wddm_cap = std::min(shm_cap, std::min(commit_cap, phys_cap)) / s.chunk * s.chunk;
++            if (wddm_cap < want) {
++                GGML_LOG_INFO("%s: device %d: capping WDDM VMM slab %.2f -> %.2f GiB "
++                              "(avail phys %.2f GiB, avail commit %.2f GiB, %d device(s) remaining; "
++                              "hipMemMap uses 1x phys + 2x commit)\n",
++                              __func__, device, (double) want / (1ull << 30), (double) wddm_cap / (1ull << 30),
++                              (double) avail_phys / (1ull << 30), (double) avail_commit / (1ull << 30), n_rem);
++                want = wddm_cap;
++            }
++        }
++    }
++#endif
+     const size_t w    = ggml_cuda_slab_up(work_min, s.chunk);
+     if (w == 0 || w + s.chunk > want) {
+         ggml_cuda_slab_report_fit(device, free_b, total_b, want, w, /*min_arena*/ 0, /*stage*/ 0);
+@@ -1303,9 +1381,12 @@ static bool ggml_cuda_slab_init_locked(int device, ggml_cuda_slab & s, size_t wo
+     // weights do not exist yet, so `ggml_cuda_slab_extend` later maps the part of it the model turned out
+     // not to need (down to `headroom`) and the arena uses it.  A VA reservation holds no physical, so
+     // reserving wide costs nothing and cannot deprive the weights' cudaMalloc of anything.
+-    const size_t va = ggml_cuda_slab_headroom_bytes() > 0
++    size_t va = ggml_cuda_slab_headroom_bytes() > 0
+                     ? (free_b - ggml_cuda_slab_headroom_bytes()) / s.chunk * s.chunk
+                     : want;
++    if (va > wddm_cap) {
++        va = wddm_cap;
++    }
+     s.size   = va > want ? va : want;
+     s.mapped = want;
+     if (cuMemAddressReserve(&s.base, s.size, s.chunk, 0, 0) != cudaSuccess) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm.h b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
+index c9b4291f1..2ab543de5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm.h
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
+@@ -36,6 +36,7 @@ bool   ggml_cuda_slab_active    (int device);
+ // plain memory peer copies stage inside the driver and return true.
+ // false => stage the copy through pinned host memory.
+ bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
++size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device);
+ // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
+ // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.
+ bool   ggml_cuda_slab_cache_unusable(int device);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ce37332ce..4ec16551d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -12399,6 +12399,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+     // LLAMA_KV_REGION=1, `llama_io_write_host::flush_async` -> this assert).
+     GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
+ 
++    // The meta (tensor-split) backend forwards set_tensor_async per child, so do not assume the caller left
++    // this backend's device current: both the upload ring and the fallback cudaMemcpyAsync on cuda_ctx->stream()
++    // require the owning device to be active (on Windows WDDM/HIP, hipMemcpyAsync on a VMM slab pointer with a
++    // non-owner device current access-violates inside amdhip64_7.dll).
++    ggml_cuda_set_device(cuda_ctx->device);
++
+     // A pinned-source cudaMemcpyAsync is read by the copy engine when the stream reaches it, not when it is
+     // issued, so the caller must not modify `data` until the copy has completed -- and this path's caller
+     // cannot promise that: the scheduler uses it for a host-resident *split* input, and the one that bites is
+@@ -12409,9 +12415,6 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+     // optimisation.
+     if (size > 0 && size <= GGML_CUDA_ASYNC_INPUT_MAX &&
+         ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+-        // the ring is per device, and the meta (tensor-split) backend forwards set_tensor_async per child,
+-        // so do not assume the caller left this backend's device current
+-        ggml_cuda_set_device(cuda_ctx->device);
+         if (ggml_cuda_async_input_set(cuda_ctx->device, (char *) tensor->data + offset, data, size)) {
+             return;
+         }
+@@ -12469,6 +12472,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+     GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
+     ggml_cuda_async_input_drain(cuda_ctx->device);
+ 
++    // Match the 2-D twin (ggml_backend_cuda_get_tensor_2d_async): the meta (tensor-split) backend forwards per
++    // child (and ggml_backend_tensor_get_2d_async delegates n_copies <= 1 here), so select this context's device
++    // before issuing cudaMemcpyAsync on its stream.  On Windows WDDM/HIP, hipMemcpyAsync from an owner-only VMM
++    // slab pointer while another device is current access-violates (0xC0000005) inside amdhip64_7.dll.
++    ggml_cuda_set_device(cuda_ctx->device);
++
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+ }
+ 
+@@ -12773,6 +12782,7 @@ static bool ggml_backend_cuda_cpy_tensor_async_impl(ggml_backend_t backend_src,
+         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
+         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+         if (src_physical == dst_physical) {
++            ggml_cuda_set_device(cuda_ctx_src->device);
+             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+         } else {
+ #ifdef GGML_CUDA_NO_PEER_COPY
+@@ -12810,6 +12820,7 @@ static bool ggml_backend_cuda_cpy_tensor_async_impl(ggml_backend_t backend_src,
+         }
+     } else {
+         // src and dst are on the same backend
++        ggml_cuda_set_device(cuda_ctx_src->device);
+         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+     }
+     return true;
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 95987403c..ba21773e4 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -3341,7 +3341,16 @@ static int64_t pool_ram_cap_locked() {
+                 const int64_t ceiling_mib = shm_avail_res_mib > 0
+                     ? shm_avail_res_mib
+                     : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
+-                const int64_t res_mib  = shm_resident_mib > 0 ? shm_resident_mib : 0;
++                int cur_dev = 0;
++                if (cudaGetDevice(&cur_dev) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    cur_dev = 0;
++                }
++                // On Windows WDDM/HIP, hipMemMap bills each GPU's VMM slab against host shared/non-local
++                // memory, while ggml_hip_win_shared_mem_budget only queries cur_dev's adapter. Add other
++                // devices' mapped slabs so multi-GPU SLAB=1 + pinned host pool stays under the WDDM cliff.
++                const int64_t other_slab_mib = (int64_t) (ggml_cuda_slab_mapped_bytes_other(cur_dev) >> 20);
++                const int64_t res_mib  = (shm_resident_mib > 0 ? shm_resident_mib : 0) + other_slab_mib;
+                 const int64_t free_mib = ceiling_mib > res_mib ? (ceiling_mib - res_mib) : 0;
+                 const int64_t raw_cap  = (int64_t) ((double) free_mib * (double) pct_clamped / 100.0) * 1024 * 1024;
+                 // Keep >= 1 byte when ceiling_mib > 0 so pool_ram_cap_locked() > 0 stays armed even if
