@@ -17,7 +17,7 @@ the pages are file-backed and reclaimable.
 | `mmproj-mmap.patch` | `mtmd_map_cpu_weights()` in `tools/mtmd/mtmd-model.cpp`, called from `load_tensors` before the allocation; 2 files (`mtmd-model.{h,cpp}`), +95/−3 | `02019337f837b88cda865256f3a636d398aabbee46916263a7509956cf47f53f` |
 
 `git am` on the r513 tip (`4dcf295bd`) -> tree **`e3712d6a2ea9eeb434d63b0ae3a5f22d4d743871`**.  `apply-all.sh
---include-beta` (all seven candidates) -> **`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified 2026-12-13).
+--include-beta` (all seven candidates) -> **`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified 2026-12-14).
 
 ## How it works
 

@@ -47,9 +47,9 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-`mmproj-mmap` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`e3712d6a2ea9eeb434d63b0ae3a5f22d4d743871`** (verified 2026-12-13).  It is
+`mmproj-mmap` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`e3712d6a2ea9eeb434d63b0ae3a5f22d4d743871`** (verified 2026-12-14).  It is
 one of seven candidates sent as separate PRs; applied together with `apply-all.sh --include-beta` they give tree
-`cdbacd92c5c02d85fb8801de40c218d109317389`.
+`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`.
 
 * **`mmproj-mmap`**: a CPU-resident multimodal projector is mapped from its file instead of read into anonymous
   memory (BF16 mmproj: RssAnon −0.85 GiB, output identical).  Default on where it applies, `MTMD_MMAP=0` = off.
