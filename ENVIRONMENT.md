@@ -290,6 +290,7 @@ already the useful one.
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CPU_MOE_OFFLOAD_THREADS` | derived | tuning | Overrides the thread cap for `-ncmoe` offloaded-MoE decode.  The cap only covers that case. |
+| `GGML_CPU_GATHER_THREADS` | derived = `min(4, max(1, hw/2))` (Windows only) | tuning | Caps the thread count for Windows pure-gather CPU splits (`GET_ROWS` / empty ops only, > 16 MiB) independently of `GGML_CPU_MOE_OFFLOAD_THREADS` (prevents all-core barrier preemption convoys on Windows/hybrid CPUs); `0` disables the cap. Compiled out on non-Windows (`#ifdef _WIN32`). |
 
 Thread sizing is **not** a variable and is not optional: size `-t` (or `--cpu-mask` with `-t` inside it) to
 leave the GPU IRQ cores free (`AGENTS.md`).
