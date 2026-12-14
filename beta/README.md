@@ -47,9 +47,9 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-`qsa-verify-fused` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`d29ce2bb5eed381660d9b65da056c53999006bc7`** (verified 2026-12-13).  It is
+`qsa-verify-fused` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`d29ce2bb5eed381660d9b65da056c53999006bc7`** (verified 2026-12-14).  It is
 one of seven candidates sent as separate PRs; applied together with `apply-all.sh --include-beta` they give tree
-`cdbacd92c5c02d85fb8801de40c218d109317389`.
+`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`.
 
 * **`qsa-verify-fused`**: the fused QSA indexer score and its derived key cache serve MTP verify batches
   (`n_tps <= 8`), not only 1-token decode (QFN at `-c 262144`, 192K depth: attendance pool + this patch 51.9 t/s vs

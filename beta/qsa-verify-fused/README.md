@@ -24,7 +24,7 @@ scores the cached rows with one warp per row instead of one 256-thread block per
 | `qsa-verify-fused.patch` | 7 files: `ggml.h`, `ggml.c`, `ggml-cuda/indexer-score.cu`, `src/models/qwen4exp.cpp`, `src/llama-memory-hybrid-idx.{h,cpp}`, `src/llama-context.cpp` | `90f1fb90bb70b6eb104c931342d7338c50b4ae539f31ebdfc0ffebaae0707b5f` |
 
 `git am` on the r513 tip (`4dcf295bd`) gives tree **`d29ce2bb5eed381660d9b65da056c53999006bc7`**; `apply-all.sh
---include-beta` on a fresh checkout (all seven candidates) gives **`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified 2026-12-13).
+--include-beta` on a fresh checkout (all seven candidates) gives **`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified 2026-12-14).
 
 ## Why (1x R9700, Qwen3.8-Flash-Next UD-IQ4_XS, MTP n-max 3, pool on, 96K depth; rocprofv3 kernel times in the
 ## CPU-expert config described under "Measured", i.e. with local patches that are not part of this candidate)
