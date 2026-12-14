@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.025 (r513) -- the release actions: tag `v19-8e821c729-r513`, delivery push, fork re-cut (tip `4dcf295bd`, tree `ba30d475`), images left to the worker
+
+**What was published.**  Delivery `main` at `d7a03f5a` with the annotated tag `v19-8e821c729-r513`; the fork's
+`rdna-boosts` branch force-pushed after a re-cut at `.base` and checked against `release.json` (tree
+`ba30d4750d1f2b0c40aae798246b2258ea976e5f`, tip `4dcf295bd05f76d22e04fc44abfc7acd78576127`,
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The `radiance` watcher
+polls for the tag and builds the ROCm 10.2 images off-host (the r512 tag was still its last poll at 20:30, so
+nothing has been published yet and `scripts/build-containers.sh --verify-only` is owed once it reports).
+
+**The reference numbers for this tree.**  Greedy text `b065f37593b3` (147 chars, `Qwen3.5 4B Q8_0`, seed 42,
+`--temp 0`, `-n 32`, one device); prefill logits **mean KLD 0.000000 / same-top-p 100.000 %** against the
+recorded base at the canonical point -- the fold is arithmetic-neutral, which is the whole claim, because the
+mixed-pair instances are not compiled.  Both are recorded as evidence on tree `ba30d475` together with
+`gate-mixed-kv` (12/12), `gate-optional-build`, `check-offline-tests`, `check-credit` and
+`check-shlib-symbols`, so the next release re-runs only what it owes.
+
+**One defect in the fold itself, caught by the block-syntax ratchet, and what it teaches.**  The first cut put
+`0101`'s context-gate hunk wholly into block `0012`, including the line
+`if (params.type_k != params.type_v && !kv_mixed_native) {`.  That line is not `0012`'s: block `0012` DELETES
+upstream's plain form and block `0300` re-adds it, so an added opening brace at `0012` left the rung imbalanced
+(the ratchet moved 76 -> 79 across rungs `0012`/`0013`/`0016`) even though the folded TIP tree was already
+byte-identical to "r511 default + `0101`" (`ba30d475`).  The correction is the rule: **a folded hunk belongs to
+the rung that OWNS the construct's braces**, so the `kv_mixed_native` computation stayed in `0012` and the `if`
+line plus its extended message went to `0300`, where the line already lived.  The tip tree did not move
+(`ba30d475` again) and the ratchet returned to 76.  `INVARIANTS.md` r513 item 4.
+
+**Release gates, all green on the shipped trees** (recorded in the entry below and recorded as evidence):
+`validate-set` `==> OK` (checksums, strict `git am` on a fresh tarball, the `0100` tree re-derived at
+`e22b30a2`, Windows portability, credit, block syntax 76, include closure, block closure), rung reconciliation
+**0 unexplained** vs `v19-8e821c729-r512`, the `all`-target build at the tip (5 m 01 s), `gate-mixed-kv --build`
+**12/12**, `gate-prefill-logits` **0.000000 / 100.000 %**, `check-offline-tests` PASS, gate 47 PASS on
+`e22b30a2`, `check-shlib-symbols` **16/16**, `check-credit` **0 debt**.
+
 ## 261213.024 (r513) -- optional block `0101`'s CODE becomes the default set's (blocks `0004`+`0012`+`0014`), with the pair list UNTOUCHED: the artifact is gone, `0100` is the only optional block left
 
 **The maintainer's call.**  Promote the mixed-K/V **dispatch** and leave `GGML_CUDA_FA_QUANTS` exactly as it is:

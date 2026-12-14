@@ -5866,3 +5866,12 @@ parallelism*.
    routes to the same hashes is the proof; a diff review cannot give it.
 
 Record: `WORKLOG.md` 261213.024; `patches/README.md` (the `261213.024` amendment); `patches/FILE-SET-RETIREMENTS.tsv`.
+4. **A hunk folded into an earlier block belongs to the rung that OWNS the construct's braces.**  The first
+   attempt at 1-3 put `0101`'s context gate wholly into block `0012`, including
+   `if (params.type_k != params.type_v && !kv_mixed_native) {`.  That line is not `0012`'s: `0012` DELETES
+   upstream's plain form and `0300` re-adds it, so an added `{` at `0012` left that rung with one unclosed brace
+   and `scripts/check-block-syntax.py` moved **76 -> 79** (rungs `0012`/`0013`/`0016`), while the folded TIP tree
+   was already exactly right (`ba30d475`) -- the tree oracle of item 3 cannot see this class.  The fix is to keep
+   the balanced computation in `0012` and the `if` line (plus its extended message) in `0300`, after which the tip
+   tree is unchanged and the ratchet returns to 76.  So: correct by the RUNG that owns the construct, verify with
+   the syntax ratchet AND the tree hash -- each catches what the other cannot.
