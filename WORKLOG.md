@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.022 (r524) -- the release actions: tag `v19-8e821c729-r524`, delivery push, fork re-cut (tip `2a69f89b6`, tree `a0a279f91dc0`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r524` (tag object `4816e0ae1`, pointing at
+`5b6aeb2d`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`a0a279f91dc049d29bfe9e29d13a8cebee98b955`, tip `2a69f89b63d3a6f3a4af15f7db7a5ce95fa19fec`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100`
+tree on the new default is `9c81ec319b8cec299f11b00de4d7f4507a89133b` (sha256
+`4dd489f489e79f43eb90dfda4ed23533cef56efac091718835cc8ae25d78305b`).  The `radiance` watcher polls for the
+tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it
+reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.021 on the same tree
+`a0a279f91dc049d29bfe9e29d13a8cebee98b955` (whole-set `all` build, `validate-set`, `check-shlib-symbols` 16/16,
+coherence, canonical prefill-logit `0.000000 / 100.000 %`, `gate-stage-keepup` PASS A-G, `gate-host-pool`
+61/61, `gate-optional-build` gate 47 PASS on tree `9c81ec319b8c`, `check-gen-docs`, `check-windows-paths`,
+check-credit 0 debt, GPU-fault scan clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality and the
+push: the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`a0a279f91dc049d29bfe9e29d13a8cebee98b955` / tip `2a69f89b6`, and pushed to the personal fork only.  Gate
+evidence recorded on that tree and optional tree in the ledger.  Issue #523 was answered and closed.
+
 ## 261214.021 (r524) -- host-expert MoE mid-size prompt stall with MTP draft: staging/gather gate mismatch and the never-measured gather ratio (GitHub issue #523, block `0012`)
 
 **The defect (reproduced on the reporter's model, gfx1201 single card, 150k cached prefix, MTP draft on).**
