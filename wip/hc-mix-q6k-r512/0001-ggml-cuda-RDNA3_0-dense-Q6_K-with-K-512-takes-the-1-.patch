@@ -1,0 +1,94 @@
+From 0b56840aec46ac9f31b8b1d977c9b9100aba9e32 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 13 Dec 2026 16:20:15 -0800
+Subject: [PATCH 1/2] ggml-cuda: RDNA3_0 dense Q6_K with K <= 512 takes the
+ 1-warp mmvq block
+
+At K <= 512 a Q6_K row is at most two super-blocks, so the 8-warp ksplit block
+leaves seven warps idle (only lanes 0..15 of warp 0 hold a dot at K = 256, vdr 2).
+Qwen4-35B-A3B UD-IQ4_XS stores hc_attn_up / hc_ffn_up as Q6_K 256 x 8192, so the
+unfused hc chain spends ~20 us per launch there on gfx1100.  The 1-warp variant is
+already instantiated for Q6_K; the dense dispatch now selects it for short K.
+
+Every row keeps the same lanes, items and warp reduction (the other warps only
+added +0.0), so the output is bit-identical at every width.
+GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0 turns it off.
+
+gfx1100, UD-IQ4_XS: that launch 20.7 -> 3.9 us; llama-bench tg128 94.4 -> 103.3;
+server plain decode 103.6 -> 114.5 (+10.5 %), MTP-3 +3.2 % / +6.4 %.
+---
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh |  1 +
+ ggml/src/ggml-cuda/mmvq-rdna.cuh        | 16 ++++++++++++++--
+ ggml/src/ggml-cuda/mmvq.cu              |  5 ++++-
+ 3 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+index 067c5e13b9..055b2e2d18 100644
+--- a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
++++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
+@@ -92,6 +92,7 @@ static constexpr __host__ __device__ int calc_rows_per_block_weight(ggml_type ty
+     if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_IQ4_XS && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+         return GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB;
+     }
++    // (The 1-warp Q6_K short-K launches inherit these 2 rows; not separately measured.)
+     // Q6_K (8-warp blocks) peaks at 2 rows: gfx1100 W = 4 kernel times vs 1 row, Qwen3.8-27B: lm_head 248320 x 5120
+     // -18 %, attn_qkv 10240 x 5120 -14 %, ffn_down 5120 x 17408 -3 %; 4 rows is slower on the last two, 8 spills.
+     if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q6_K && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+diff --git a/ggml/src/ggml-cuda/mmvq-rdna.cuh b/ggml/src/ggml-cuda/mmvq-rdna.cuh
+index e76f4c652f..b891ee1689 100644
+--- a/ggml/src/ggml-cuda/mmvq-rdna.cuh
++++ b/ggml/src/ggml-cuda/mmvq-rdna.cuh
+@@ -85,7 +85,7 @@ static constexpr __host__ __device__ int mmvq_rdna_nwarps(ggml_type type, int nc
+ // wip/nwarps: RDNA3_0 per-shape nwarps for the dense mmvq *weight* kernel.
+ //
+ // GGML_CUDA_MMVQ_RDNA3_SMALL_M=<n>  DEFAULT 8192 (= the measured best policy);
+-// set it to 0 to restore the pre-2026-10-19 wide-block table (kill-switch: the
++// set it to 0 to restore the pre-2026-10-19 wide-block table (Q6_K short-K has its own switch) (kill-switch: the
+ // projection below then returns `false` for every shape, i.e. byte-identical to the
+ // delivery this block grew out of).
+ //   Q4_0/Q4_1/Q5_0/Q5_1 : always nwarps=1 (narrow block wins at every row count
+@@ -97,7 +97,8 @@ static constexpr __host__ __device__ int mmvq_rdna_nwarps(ggml_type type, int nc
+ //                         block wins (12B ffn_gate/up M = 15360: -2 % narrow), and
+ //                         below it the 27B's M = 48 / 1024 Q8_0 shapes (K = 5120)
+ //                         lose 0.6 % narrow, so neither is flipped.
+-//   Q6_K / IQ4_NL       : unchanged (the wide block wins: the 27B's Q6_K/IQ4_NL
++//   Q6_K, K <= 512      : nwarps=1 (mmvq_rdna3_0_q6k_short_k below; GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0 off)
++//   Q6_K / IQ4_NL       : otherwise unchanged (the wide block wins: the 27B's Q6_K/IQ4_NL
+ //                         shapes lose 0.6 % narrow)
+ //
+ // The knob is shape-scoped, not width-scoped: M is fixed per weight tensor, so all
+@@ -145,3 +146,14 @@ static bool mmvq_rdna3_0_small_m_weight(ggml_type type, int64_t nrows) {
+             return false;
+     }
+ }
++
++// Q6_K short-K (K <= 512 columns, i.e. at most two Q6_K super-blocks per row; the 256-wide hc up
++// weights of Qwen4-35B-A3B UD-IQ4_XS): the 8-warp block leaves seven warps idle -- K = 256 is one
++// block per row, so (vdr 2) only lanes 0..15 of warp 0 hold a dot -- and gfx1100 spends ~20 us on a
++// 256 x 8192 weight.  The 1-warp block gives every row the same lanes, the same items and the same
++// warp reduction (the other warps only added +0.0 to it): bit-identical at every width, so the
++// fused launches that still pass only M stay exact against it.  GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0: off.
++static bool mmvq_rdna3_0_q6k_short_k(ggml_type type, int64_t ncols) {
++    static const bool on = [] { const char * s = getenv("GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K"); return !s || atoi(s) != 0; }();
++    return on && type == GGML_TYPE_Q6_K && ncols <= 2*QK_K;
++}
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 567c499b33..7f83b5ba37 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1599,8 +1599,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
+             // to a tensor: every width of it -- and every launch of it, fused or not
+             // -- must take the same branch, or decode and the verify batch take
+             // different K-split orders.
++            // A Q6_K weight with K <= 512 (mmvq_rdna3_0_q6k_short_k) takes the narrow block too: K is also a
++            // weight dimension, and at that K both blocks compute every row identically.
+             const bool long_k = ncols_x >= 4096;
+-            const bool small_m = table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(type, nrows_x);
++            const bool small_m = table_id == MMVQ_PARAMETERS_RDNA3_0 &&
++                (mmvq_rdna3_0_small_m_weight(type, nrows_x) || mmvq_rdna3_0_q6k_short_k(type, ncols_x));
+             const auto launch_ksplit_rpb = [&](auto ncols_tag, auto rpb_tag, auto long_k_tag, auto small_m_tag) {
+                 constexpr int  c_ncols_dst = decltype(ncols_tag)::value;
+                 constexpr int  c_rpb       = decltype(rpb_tag)::value;
+-- 
+2.53.0
+
