@@ -1,0 +1,311 @@
+From 9794e68cf81d78c865696146287c03371e1fc22b Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 10:27:09 +0800
+Subject: [PATCH] ggml-cuda: recognize live VMM regions in
+ ggml_cuda_slab_peer_copy_ok
+
+Track live ggml_cuda_vmm_region VA ranges and per-mapping cuMemSetAccess
+peer grant masks (owner-only on Windows WDDM/HIP; best-effort intersection
+on Linux), expose ggml_cuda_vmm_region_peer_copy_ok() with a lock-free
+single-atomic fast path when no VMM regions exist, and call it from
+ggml_cuda_slab_peer_copy_ok() after releasing g_slab_mutex.
+
+Closes the latent cudaMemcpyPeerAsync gap noted in PR #496 (r506): any
+cross-device copy touching a live VMM region (e.g. --kv-window /
+LLAMA_KV_REGION) whose grants do not cover both physical endpoints now
+falls back to host-staged copy at all 4 cudaMemcpyPeerAsync sites instead
+of risking an unguarded peer copy. Also exercises the guard in
+ggml_cuda_vmm_region_selftest().
+---
+ ggml/src/ggml-cuda/ggml-cuda-slab.cu       |  12 ++-
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu | 120 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.h  |   6 ++
+ ggml/src/ggml-cuda/ggml-cuda-vmm.h         |  15 +--
+ 4 files changed, 141 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+index a30954d94..1192f88f1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
+@@ -2,6 +2,7 @@
+ // Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
+ 
+ #include "ggml-cuda-vmm.h"
++#include "ggml-cuda-vmm-region.h"
+ #include "common.cuh"
+ #include "common-rdna-host.cuh"
+ #include "ggml-cuda.h"
+@@ -915,7 +916,7 @@ bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void
+     if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
+         return true;
+     }
+-    std::lock_guard<std::mutex> lock(g_slab_mutex);
++    std::unique_lock<std::mutex> lock(g_slab_mutex);
+     int      n_live  = 0;
+     uint32_t pending = 0;                         // physical ordinals that have a live slab (matches s.peer_mask)
+     uint32_t common  = ~0u;                       // INTERSECT of every live slab's grant mask
+@@ -943,8 +944,10 @@ bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void
+         }
+     }
+     if (n_live == 0 || !in_slab) {
+-        // Neither endpoint sits inside a live slab: plain `cudaMalloc` peer copies stage inside the driver.
+-        return true;
++        // Neither endpoint sits inside a live slab: plain `cudaMalloc` peer copies stage inside the driver,
++        // unless an endpoint lies inside a live VMM region (e.g. `--kv-window`) whose grants are incomplete.
++        lock.unlock();
++        return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
+     }
+     // An endpoint IS in a slab, so its peer-access grants decide it -- both PROCESS-WIDE (measured on three
+     // ~28 GiB slabs with masks {0,1,2} / {0,1} / {0}, a peer copy between 0 -> 1 still fails `invalid argument`
+@@ -973,7 +976,8 @@ bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void
+         }
+         return false;
+     }
+-    return true;
++    lock.unlock();
++    return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
+ }
+ 
+ // The slab declined because `work estimate + cache floor` does not fit on this device (see
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+index bbcefa9d8..8413fa872 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu
+@@ -7,6 +7,7 @@
+ // primitive lives inside the backend library, so a diagnostic is the only way to exercise it in-tree).
+ 
+ #include "ggml-cuda-vmm-region.h"
++#include "ggml-cuda-vmm.h"
+ 
+ #include "common.cuh"
+ #include "ggml-impl.h"
+@@ -15,6 +16,10 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <set>
++#include <utility>
+ #include <vector>
+ 
+ // One mapping.  Mixed backing (A2) needs mappings of *different* sizes inside one reservation -- a 2 MiB
+@@ -54,10 +59,18 @@ struct ggml_cuda_vmm_region {
+     void *   probe_host       = nullptr;
+     size_t   probe_bytes      = 0;
+     void *   probe_dev        = nullptr;
++    // Intersection of physical device ordinals granted access across every mapping in this region.
++    // Initialized to the owner bit on creation and updated on every `vmm_map` under `g_vmm_region_mtx`.
++    uint32_t peer_mask        = 0;
++    bool     peer_mask_init   = false;
+ };
+ 
+ namespace {
+ 
++std::mutex                          g_vmm_region_mtx;
++std::vector<ggml_cuda_vmm_region *> g_vmm_regions;
++std::atomic<int>                    g_vmm_region_count { 0 };
++
+ __global__ void vmm_copy_kernel(uint4 * __restrict__ dst, const uint4 * __restrict__ src, size_t n4) {
+     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+         dst[i] = src[i];
+@@ -258,6 +271,7 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+     // off there, INVARIANTS.md r493), and WDDM grants no GPU-to-GPU peer access, so there is nothing to grant.  The
+     // OWNER access above is the whole requirement; a device that does need to read this range stages through host
+     // on that platform (`ggml_cuda_peer_copy_staged`), and the census below is what proves this branch ran.
++    uint32_t granted = (r->phys >= 0 && r->phys < 32) ? (1u << (uint32_t) r->phys) : 0u;
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+     static const bool peer_note = [](const char * fn, int dev) {
+         GGML_LOG_INFO("%s: device %d: Windows WDDM/HIP: peer access to a VMM region is not granted "
+@@ -279,9 +293,20 @@ bool vmm_map(ggml_cuda_vmm_region * r, size_t addr_off, size_t bytes, bool host
+         peer.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+         if (cuMemSetAccess(addr, bytes, &peer, 1) != cudaSuccess) {
+             (void) cudaGetLastError();   // owner access stands; copies from that peer stage via host
++        } else if (p >= 0 && p < 32) {
++            granted |= 1u << (uint32_t) p;
+         }
+     }
+ #endif
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        if (!r->peer_mask_init) {
++            r->peer_mask      = granted;
++            r->peer_mask_init = true;
++        } else {
++            r->peer_mask &= granted;
++        }
++    }
+     (void) cuMemRelease(handle);   // the mapping keeps the physical alive
+     if (vmm_trace_on()) {
+         fprintf(stderr, "MMAP   addr=%8.3f MiB bytes=%7.3f host=%d\n", addr_off / 1048576.0, bytes / 1048576.0, (int) host);
+@@ -346,7 +371,13 @@ ggml_cuda_vmm_region * ggml_cuda_vmm_region_create(int device, size_t bytes, siz
+         delete r;
+         return fail("cuMemAddressReserve refused the VA reservation");
+     }
+-    r->base = (void *) base;
++    r->base      = (void *) base;
++    r->peer_mask = (phys >= 0 && phys < 32) ? (1u << (uint32_t) phys) : 0u;
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        g_vmm_regions.push_back(r);
++        g_vmm_region_count.store((int) g_vmm_regions.size(), std::memory_order_release);
++    }
+ 
+     if (err != nullptr && errsz > 0) {
+         err[0] = '\0';
+@@ -958,6 +989,14 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+     }
+     if (r->probe_host != nullptr) { (void) cudaFreeHost(r->probe_host); r->probe_host = nullptr; }
+     if (r->probe_dev  != nullptr) { (void) cudaFree(r->probe_dev);      r->probe_dev  = nullptr; }
++    {
++        std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++        auto it = std::find(g_vmm_regions.begin(), g_vmm_regions.end(), r);
++        if (it != g_vmm_regions.end()) {
++            g_vmm_regions.erase(it);
++        }
++        g_vmm_region_count.store((int) g_vmm_regions.size(), std::memory_order_release);
++    }
+     if (r->base != nullptr) {
+         if (cuMemAddressFree((CUdeviceptr) (uintptr_t) r->base, r->size) != cudaSuccess) {
+             (void) cudaGetLastError();
+@@ -966,6 +1005,58 @@ void ggml_cuda_vmm_region_free(ggml_cuda_vmm_region * r) {
+     delete r;
+ }
+ 
++bool ggml_cuda_vmm_region_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes) {
++    if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
++        return true;
++    }
++    if (g_vmm_region_count.load(std::memory_order_acquire) == 0) {
++        return true;
++    }
++    std::lock_guard<std::mutex> lock(g_vmm_region_mtx);
++    if (g_vmm_regions.empty()) {
++        return true;
++    }
++    const uintptr_t d_lo   = (uintptr_t) dst;
++    const uintptr_t d_hi   = d_lo + nbytes - 1;
++    const uintptr_t src_lo = (uintptr_t) src;
++    const uintptr_t src_hi = src_lo + nbytes - 1;
++
++    bool     in_region = false;
++    uint32_t common    = ~0u;
++    for (const ggml_cuda_vmm_region * r : g_vmm_regions) {
++        if (r == nullptr || r->base == nullptr || r->size == 0) {
++            continue;
++        }
++        const uintptr_t r_lo = (uintptr_t) r->base;
++        const uintptr_t r_hi = r_lo + r->size - 1;
++        if ((dst != nullptr && d_hi >= r_lo && d_lo <= r_hi) ||
++            (src != nullptr && src_hi >= r_lo && src_lo <= r_hi)) {
++            in_region = true;
++            common &= r->peer_mask;
++        }
++    }
++    if (!in_region) {
++        return true;
++    }
++    uint32_t need = 0;
++    if (src_physical >= 0 && src_physical < 32) {
++        need |= 1u << (uint32_t) src_physical;
++    }
++    if (dst_physical >= 0 && dst_physical < 32) {
++        need |= 1u << (uint32_t) dst_physical;
++    }
++    if (src_physical < 0 || src_physical >= 32 || dst_physical < 0 || dst_physical >= 32 || (common & need) != need) {
++        static std::set<std::pair<int, int>> staged_warned;
++        if (staged_warned.insert({ src_physical, dst_physical }).second) {
++            GGML_LOG_INFO("%s: peer copy %d -> %d touches VMM region memory whose grants do not cover both ends "
++                          "(granted 0x%x, needed 0x%x); staging it through host memory\n",
++                          __func__, src_physical, dst_physical, common, need);
++        }
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_cuda_vmm_region_capable(int device) {
+     // No driver traffic: the backend latched both facts at init, in the right context.  A buffer type asks
+     // THIS (issue #275) -- see the header.
+@@ -1272,8 +1363,35 @@ bool ggml_cuda_vmm_region_selftest(int device) {
+         }
+     }
+ 
++    // Verify peer-copy guard recognizes this live VMM region through `ggml_cuda_slab_peer_copy_ok`.
++    const int    r_phys = r->phys;
++    void * const r_base = ggml_cuda_vmm_region_base(r);
++    check(ggml_cuda_slab_peer_copy_ok(r_base, r_phys, r_base, r_phys, 4096),
++            "peer_copy_ok: same-device VMM endpoint allowed");
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    int peer_phys = (r_phys + 1) % 32;
++    {
++        const int n_dev = ggml_backend_cuda_get_device_count();
++        for (int d = 0; d < n_dev; d++) {
++            const int p = ggml_cuda_get_physical_device(d);
++            if (p != r_phys) {
++                peer_phys = p;
++                break;
++            }
++        }
++    }
++    check(!ggml_cuda_slab_peer_copy_ok(nullptr, peer_phys, r_base, r_phys, 4096),
++            "peer_copy_ok: Windows owner-only VMM region src forces host staging");
++    check(!ggml_cuda_slab_peer_copy_ok(r_base, r_phys, nullptr, peer_phys, 4096),
++            "peer_copy_ok: Windows owner-only VMM region dst forces host staging");
++#endif
++
+     // and it must survive its own teardown (with holes in the mapped set)
+     ggml_cuda_vmm_region_free(r);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    check(ggml_cuda_slab_peer_copy_ok(nullptr, peer_phys, r_base, r_phys, 4096),
++            "peer_copy_ok: freed VMM region unregisters cleanly");
++#endif
+     (void) cudaFree(d_bad);
+ 
+     // The VERDICT is WARN/ERROR, never INFO (issue #275 follow-up).  An INFO line is invisible at every
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
+index 5f47fce87..dc114e034 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm-region.h
+@@ -112,6 +112,12 @@ void * ggml_cuda_vmm_region_base  (const ggml_cuda_vmm_region * r);
+ // Unmap what is mapped, free the VA, destroy the object.
+ void   ggml_cuda_vmm_region_free  (ggml_cuda_vmm_region * r);
+ 
++// Peer-copy legality check matching `ggml_cuda_slab_peer_copy_ok`: returns false (force host-staged copy)
++// when either [dst, dst + nbytes) or [src, src + nbytes) overlaps a live VMM region whose `cuMemSetAccess`
++// grants do not cover both physical endpoints (Windows WDDM/HIP grants owner access only; Linux best-effort
++// peer grants can fail under tight VRAM).  Lock-free single-atomic fast path when no VMM regions exist.
++bool   ggml_cuda_vmm_region_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
++
+ // DIAGNOSTIC (block §3.7.6): write every MAPPED byte of the region to `path` at its own file offset, read
+ // back through a device kernel (the access a host-location mapping is known to serve), so two arms' dumps are
+ // byte-comparable and can separate "the bytes in the spill are wrong" from "the reader is wrong".  Triggered
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm.h b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
+index c9b4291f1..45d925177 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-vmm.h
++++ b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
+@@ -27,13 +27,14 @@ bool   ggml_cuda_slab_configured();
+ // keep the generic OOM path from churning the arena, which cannot help under the slab.
+ bool   ggml_cuda_slab_active    (int device);
+ // May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
+-// A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU or access-violates
+-// inside HIP (Windows WDDM grants OWNER access only; Linux best-effort peer grants can be refused under
+-// tight VRAM).  Both `src` and `dst` are checked against every live slab, and when either endpoint lies in a
+-// slab the query requires BOTH the process-wide slab grant intersection (existing 3-slab invariant) AND both
+-// physical copy endpoints (`src_physical`, `dst_physical`) -- catching asymmetric configs where one GPU has
+-// an owner-only slab and the peer fell back to plain `cudaMalloc`.  When neither endpoint lies in a slab,
+-// plain memory peer copies stage inside the driver and return true.
++// A peer copy touching ANY slab or VMM-region range the driver's grants do not cover FAULTS the GPU or
++// access-violates inside HIP (Windows WDDM grants OWNER access only; Linux best-effort peer grants can be
++// refused under tight VRAM).  Both `src` and `dst` are checked against every live slab and every live VMM
++// region (`ggml_cuda_vmm_region_peer_copy_ok`), requiring BOTH the process-wide slab grant intersection
++// (existing 3-slab invariant) AND both physical copy endpoints (`src_physical`, `dst_physical`) -- catching
++// asymmetric configs where one GPU has an owner-only slab/VMM region and the peer fell back to plain
++// `cudaMalloc`.  When neither endpoint lies in a slab or VMM region, plain memory peer copies stage inside
++// the driver and return true.
+ // false => stage the copy through pinned host memory.
+ bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
+ // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
+-- 
+2.55.0.windows.5
+

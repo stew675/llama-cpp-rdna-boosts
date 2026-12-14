@@ -6012,3 +6012,41 @@ Record: `WORKLOG.md` 261214.005; `patches/README.md` (261214.005 amendment + blo
 Record: `WORKLOG.md` 261214.007; `patches/README.md` (261214.007 amendment + block `0006`); `DIAGNOSTIC.md` §10.6;
 `ENVIRONMENT.md` §10.5; `CONTRIBUTORS.md` (PR #501); `benchmarks/2026-12-14-pr501-q80-i8-dense.md`;
 `archive/work/rdna4-q80-exact-i8-dense-r511/`.
+
+
+## r518 (2026-12-14, contributor PR #505) -- the peer-copy query also answers for live VMM regions, with a no-region atomic fast path and a platform-independent selftest control
+
+1. **A live `ggml_cuda_vmm_region` is a second ungranted-range hazard for `cudaMemcpyPeerAsync`.**  r506 item 3 /
+   r511 recorded that `ggml_cuda_slab_peer_copy_ok()` only scanned live movable-boundary slabs, so a cross-device
+   copy touching a live region (`--kv-window` / `LLAMA_KV_REGION`) asked no grant question.  The query now calls
+   `ggml_cuda_vmm_region_peer_copy_ok()` after releasing the slab mutex (no nested lock order): the region module
+   tracks live instances in a vector and each region's `cuMemSetAccess` grant intersection across its mappings
+   (owner bit only on Windows WDDM/HIP; best-effort peer grants on Linux).  Both copy ranges are tested against
+   every live region and both physical endpoints must be covered, else the copy stages through pinned host memory.
+   All four `cudaMemcpyPeerAsync` sites are covered through the existing slab predicate with no `ggml-cuda.cu`
+   edit.  A wrong "no" only costs a host round trip; a wrong "yes" kills the process, so the intersection only
+   shrinks over a region's life (a missing/replaced mapping grant keeps a peer bit cleared).
+2. **The count publication race.**  The submission's lock-free fast path (`g_vmm_region_count == 0`) was paired
+   with a create path that pushed the region BEFORE storing the count: a concurrent reader could observe zero while
+   a live region was in the vector and skip the guard.  The fold stores the count (release) before the `push_back`,
+   both under `g_vmm_region_mtx`, so a reader seeing non-zero blocks on the mutex until the entry is visible.
+3. **The selftest needed a platform-independent control.**  As submitted, the only checks that distinguished the
+   fix were inside `#if defined(_WIN32) && defined(GGML_USE_HIP)`; the Linux "same-device allowed" arm passed before
+   and after the patch.  The fold adds a refusal through the real slab predicate using physical ordinal `31`
+   (outside `GGML_CUDA_MAX_DEVICES = 16`, so no grant can ever cover it) for both src and dst, and makes the
+   freed-region unregister check unconditional.  Measured here: `granted 0x1, needed 0x80000001` on 1 device,
+   `granted 0x3` on 2 devices, then clean unregister after `ggml_cuda_vmm_region_free()`.
+4. **Linux neutrality, and the Windows evidence model.**  With complete grants the new query returns true, so the
+   shared code is neutral here: coherence `111 chars sha=7e6229b260f6` == r517, prefill-logit `0.000000 / 100.000 %`,
+   `gate-kv-window-split` PASS on every arm (`win3 == ref3 057ea27b1009`, `win2 == ref2 7a7430617465`),
+   `gate-kv-residency --window-only` PASS on every window arm (`wref == wres == wspill be904e86f248`, 16 flips,
+   64 MiB host), `gate-host-pool` 57/57, whole-set `all` build + `check-shlib-symbols` 16/16, gfx1100/gfx1151
+   cross-compiles clean.  **One pre-existing gate-environment fact measured here:** with ROCm 10.2 on gfx1201 the
+   host-mapping-hazard quarantine control (`LLAMA_KV_REGION_QUARANTINE=0`) PASSES on the pre-change r419 build and
+   on this tree alike -- the hazard does not reproduce on this driver, so `gate-kv-residency` needs `gfx1201` in
+   `SELFTEST_HOLD_VACUOUS_ARCHS` on this line; it is not caused by this change and the gate script was not edited.
+   The contributor's Windows arms (3-arch compile, selftest with `0 -> 1` / `1 -> 0` staging lines, deep
+   `--kv-window` `-sm layer` text + `-sm tensor` KLD `100.000 %` same top-p / max KLD `0.000059`) remain theirs.
+
+Record: `WORKLOG.md` 261214.009; `patches/README.md` (261214.009 amendment + block `0016`); `DIAGNOSTIC.md` §1.3;
+`CONTRIBUTORS.md` (PR #505); `archive/work/win32-vmm-region-peer-copy-r512/`.

@@ -95,6 +95,38 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.009 amendment: the VMM-region peer-copy guard (contributor PR #505, register @zhq445078388), block `0016`
+
+**What it carries.**  `ggml_cuda_vmm_region_peer_copy_ok()` (declared in `ggml-cuda-vmm-region.h`, defined in
+`ggml-cuda-vmm-region.cu`) tracks live `ggml_cuda_vmm_region` reservations and the intersection of each region's
+per-mapping `cuMemSetAccess` physical-device grants (owner bit only on Windows WDDM/HIP; best-effort peer grants on
+Linux), with a single-atomic count fast path when no region exists.  It answers false when either copy range overlaps
+a live region whose grant intersection does not cover both physical endpoints: out-of-mask or owner-only endpoints
+stage through pinned host memory (`ggml_cuda_peer_copy_staged`), and a one-shot `-lv 4` line names each staged
+`(src, dst)` pair (`DIAGNOSTIC.md` §1.3).  `ggml_cuda_slab_peer_copy_ok()` calls it after releasing the slab mutex,
+so all four `cudaMemcpyPeerAsync` sites in `ggml-cuda.cu` are covered with no edit to `ggml-cuda.cu`.
+`ggml_cuda_vmm_region_selftest()` exercises the live same-device allow, a platform-independent ungranted-ordinal
+(`31`, outside `GGML_CUDA_MAX_DEVICES`) refusal, and that a freed region unregisters cleanly.
+
+**What the fold corrected.**  Two defects found in the submission: (1) `ggml_cuda_vmm_region_create()` published
+the region in `g_vmm_regions` before storing `g_vmm_region_count`, so a concurrent lock-free fast-path reader could
+see the count at zero while the region was live; the fold stores the count before the push (both under the mutex).
+(2) the submission's selftest negative checks were inside `#if defined(_WIN32) && defined(GGML_USE_HIP)`, leaving
+the only distinguishing check vacuous on Linux; the fold adds the ungranted-ordinal checks and the freed-region
+unregister check on every platform.  Everything was placed in block `0016` (the r511 peer-copy contract's rung), so
+the rungs keep one matching prototype/caller contract and closure stays at 11.
+
+**Measured on this box (gfx1201, ROCm 10.2).**  `ggml_cuda_vmm_region_selftest` PASS with the new checks firing
+(`granted 0x1, needed 0x80000001` on 1 device; `granted 0x3` on 2 devices); coherence `111 chars sha=7e6229b260f6`
+identical to r517; prefill-logit gate **mean KLD 0.000000 / same-top-p 100.000 %**; `gate-kv-residency.sh
+--window-only` PASS (`wref == wres == wspill = be904e86f248`, 16 flips, 64 MiB host-backed; the quarantine-hold
+control is inert on gfx1201 + ROCm 10.2 -- confirmed on the r419 build too, so the run passes with
+`SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"`); `gate-kv-window-split.sh` PASS on every arm (`win3 == ref3
+057ea27b1009`, `win2 == ref2 7a7430617465`, uneven + MTP + 1M-context arms pass); `gate-host-pool.sh` 57/57; the
+whole-set `all` build and `check-shlib-symbols` 16/16; `gate-optional-build.sh` PASS on optional tree
+`2e3b4fb60c30076a5f61309572765d750e444989`; gfx1100/gfx1151 cross-compiles of the changed TUs clean.  The
+contributor's Windows arms are theirs (3-arch compile, selftest, deep `--kv-window` text/KLD).
+
 ### 261214.007 amendment: the RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill becomes the DEFAULT (contributor PR #501, register @zhq445078388), block `0006`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (+653 lines) gains a default-on RDNA4 dense prefill path for
@@ -3275,6 +3307,19 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
 
 **261214.003 amendment (contributor PR #500, @zhq445078388) -- the shared async copy paths select their own device.**  `ggml_backend_cuda_set_tensor_async()` sets `cuda_ctx->device` before its upload-ring and fallback copies, `ggml_backend_cuda_get_tensor_async()` before its D2H `cudaMemcpyAsync` (matching the 2-D twin; `ggml_backend_tensor_get_2d_async` delegates `n_copies <= 1` here), and `ggml_backend_cuda_cpy_tensor_async_impl()` on its same-physical and same-backend D2D branches.  On Windows WDDM/HIP issuing an async copy from an owner-only VMM slab while another device is current access-violates (`0xC0000005`); Linux gates are neutrality (`INVARIANTS.md` r515).
+
+**r518 amendment (contributor PR #505, @zhq445078388) -- `ggml_cuda_slab_peer_copy_ok()` also answers for live
+VMM regions.**  `ggml_cuda_vmm_region_peer_copy_ok()` tracks live `ggml_cuda_vmm_region` instances (the
+`--kv-window` / `LLAMA_KV_REGION` reservations) and the intersection of each region's per-mapping `cuMemSetAccess`
+physical grants (owner-only on Windows WDDM/HIP; best-effort peer intersection on Linux), and answers false when
+either copy endpoint overlaps a region whose grants do not cover both physical endpoints.  The slab query calls it
+after releasing the slab mutex, so all four `cudaMemcpyPeerAsync` sites are covered with no `ggml-cuda.cu` edit; the
+no-region fast path is one atomic count load.  The VMM selftest exercises the live same-device allow and a
+platform-independent ungranted-ordinal (`31`) staging refusal, plus that a freed region unregisters cleanly.  The
+fold fixes a count-publication race in creation (the count is published before the vector entry) and adds that
+non-vacuous selftest arm (the submission's negative checks were Windows-only); the census is `DIAGNOSTIC.md` §1.3.
+Their Windows arms are Windows 11, 2x R9700, 3-arch compile, `--kv-window` `-sm layer`/`-sm tensor` KLD; the Linux
+record is neutrality (`INVARIANTS.md` r518).
 
 **r511 amendment (contributor PR #498, @zhq445078388) -- `ggml_cuda_slab_peer_copy_ok()` asks about BOTH copy
 endpoints, in PHYSICAL ordinals.**  The query that gates a raw `hipMemcpyPeerAsync` around a VMM slab tested only the

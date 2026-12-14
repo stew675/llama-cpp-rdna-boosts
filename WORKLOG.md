@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.009 (r518) -- PR #505 folded: the peer-copy query also answers for live VMM regions (block `0016`)
+
+**What landed.**  Contributor PR #505 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) closes the gap recorded in
+r506 item 3 / r511: `ggml_cuda_slab_peer_copy_ok()` scanned only live movable-boundary slabs, so a cross-device
+`cudaMemcpyPeerAsync` touching a live `ggml_cuda_vmm_region` VA range (`--kv-window` / `LLAMA_KV_REGION`) asked no
+grant question.  The fold adds `ggml_cuda_vmm_region_peer_copy_ok()` (live-region registry + per-mapping
+`cuMemSetAccess` grant intersection: owner-only on Windows WDDM/HIP, best-effort peers on Linux; single-atomic
+no-region fast path), calls it from the slab query after releasing the slab mutex (all four `cudaMemcpyPeerAsync`
+sites covered, no `ggml-cuda.cu` edit), documents the one-shot `-lv 4` census (`DIAGNOSTIC.md` §1.3), and
+exercises the live/freed guard in `ggml_cuda_vmm_region_selftest()`.  The whole change is in block `0016` (the r511
+peer-copy contract's rung), leaving closure at 11 and block syntax at 76.
+
+**Assessment and corrections.**  The submission's premise and fix read true; it was based on r512 and its
+`ggml-cuda-vmm.h` hunk conflicted at r517 only because r515 inserted `ggml_cuda_slab_mapped_bytes_other()` (comment
+context).  Two defects were corrected at the fold: (1) `ggml_cuda_vmm_region_create()` pushed the region into
+`g_vmm_regions` before storing `g_vmm_region_count`, so a lock-free fast-path reader could see zero while the region
+was live -- the count is now published before the push under the mutex; (2) the submission's selftest negative
+checks were `_WIN32`-only, leaving the differing check vacuous on Linux -- the fold adds ungranted physical ordinal
+`31` (outside `GGML_CUDA_MAX_DEVICES = 16`) src/dst refusals and makes the freed-region unregister check
+unconditional.  The contributor's Windows arms (3-arch compile, selftest `0 -> 1`/`1 -> 0` staging lines, deep
+`--kv-window` `-sm layer` text match and `-sm tensor` KLD `100.000 %` same top-p / max KLD `0.000059`) are recorded
+as theirs; the Linux record is neutrality.
+
+**Re-cut and trees.**  Block `0016` amended with the four-file change (blocks `0017`/`0018`/`0300` replayed), optional
+`0100` re-cut on the new default tree (sha256 `d81c1efc...`, tree `2e3b4fb60c30076a5f61309572765d750e444989`),
+`release.json` re-derived to `v19-8e821c729-r518`, tip `4fe99850a`, tree
+`cefc98cedebdebd6ed231569df837cb200e7990e`.
+
+**Gates (tree `cefc98cedebd`, gfx1201, ROCm 10.2).**  `validate-set.sh` **OK** (strict apply/tree, optional strict
+apply/tree `2e3b4fb60`, rung reconciliation **0 unexplained** vs r517, closure **11** = baseline, block syntax **76**
+= baseline, credit 0 debt); whole-set `all` build clean and `check-shlib-symbols` **16/16**; coherence **111 chars
+sha=7e6229b260f6** == r517; `gate-prefill-logits` **0.000000 / 100.000 %**; VMM selftest PASS with the new checks
+firing (`granted 0x1, needed 0x80000001` on 1 device, `granted 0x3` on 2 devices); `gate-kv-residency.sh
+--window-only` **PASS 19/19** (`wref == wres == wspill be904e86f248`, 16 flips, 64 MiB host-backed; run with
+`SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"` because the quarantine-hold control is inert on gfx1201 + ROCm 10.2
+-- confirmed on the pre-change r419 build too, a pre-existing gate-environment fact, gate script unchanged);
+`gate-kv-window-split.sh` **PASS 44/44** (`win3 == ref3 057ea27b1009`, `win2 == ref2 7a7430617465`, uneven/MTP/1M/fit
+arms all pass); `gate-host-pool.sh` **57/57**; `gate-optional-build.sh` (gate 47) **PASS** on tree
+`2e3b4fb60c30`; `check-gen-docs.sh` ok; `check-gpu-faults.sh` clean; gfx1100/gfx1151 cross-compiles of the changed
+TUs clean (0 warnings).  Gate evidence recorded on tree `cefc98cedebd` and optional tree `2e3b4fb60c30`.
+
+Record: `patches/README.md` (261214.009 amendment + block `0016`), `DIAGNOSTIC.md` §1.3, `INVARIANTS.md` r518,
+`CONTRIBUTORS.md` (PR #505), `optional/two-lane-prefill/README.md`,
+`archive/work/win32-vmm-region-peer-copy-r512/`.
+
 ## 261214.008 (r517) -- the release actions: tag `v19-8e821c729-r517`, delivery push, fork re-cut (tip `73cf3bf6e`, tree `8447a023`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r517` on delivery `main` at `0df46df0` (pushed to `origin`);

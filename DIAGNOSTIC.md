@@ -119,6 +119,21 @@ slab arms print **nothing** because their grants are complete and the copies are
 complete and which prints this line is a different question (the mask is process-wide, so one refused pair stages
 every pair) -- read `granted`/`needed`, not the line's presence alone (`INVARIANTS.md` r511).
 
+**The VMM-region variant (r518, PR #505).**  `ggml_cuda_vmm_region_peer_copy_ok()` applies the same rule to live
+`ggml_cuda_vmm_region` ranges (`--kv-window` / `LLAMA_KV_REGION`) and prints its own one-shot line per
+`(src, dst)` physical pair from `-lv 4`:
+
+```
+I ggml_cuda_vmm_region_peer_copy_ok: peer copy 0 -> 31 touches VMM region memory whose grants do not cover both ends (granted 0x1, needed 0x80000001); staging it through host memory
+```
+
+It is reached from `ggml_cuda_slab_peer_copy_ok()` after the slab mutex is released, so an endpoint inside a live
+region is staged whenever the region's `cuMemSetAccess` grant intersection lacks either physical endpoint (Windows
+WDDM/HIP grants owner-only; Linux grants peers best effort).  With no live region the query is a single atomic
+count load and prints nothing.  `GGML_CUDA_VMM_REGION_SELFTEST=1` exercises the live and freed region through the
+query, using an ungranted physical ordinal (31, outside `GGML_CUDA_MAX_DEVICES`) as the platform-independent
+negative arm (`INVARIANTS.md` r518).
+
 **The Windows WDDM slab cap (r515).**  Under `#if defined(_WIN32) && defined(GGML_USE_HIP)` the slab's `want`/`va` are capped per device against available host commit/2 and physical RAM (a 4 GiB safety margin) and 35% of TotalPhys across all GPUs; when the cap binds `-lv 4` prints `capping WDDM VMM slab <want> -> <cap> GiB (avail phys ..., avail commit ..., N device(s) remaining; hipMemMap uses 1x phys + 2x commit)`.  The pinned-pool WDDM reservation cap adds `ggml_cuda_slab_mapped_bytes_other(ggml_cuda_get_device())` -- the device-table position, not the runtime ordinal -- so a multi-GPU slab pair and the pool stay under the shared cliff.  Inert on Linux/CUDA.
 
 **The slab's fit test, and which term gives way (r440).**  A slab that cannot be created prints the whole
