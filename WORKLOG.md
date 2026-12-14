@@ -16,6 +16,65 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.005 (r516) -- PR #499 folded: the routed-expert IQ/Q2_0 exact INT8-WMMA path becomes the DEFAULT (block `0006`)
+
+**What landed.**  Contributor PR #499 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds an exact-integer
+`Q8_1 x {IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_0}` RDNA4 INT8-WMMA routed-expert path to
+`ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` (+1339 / −73, block `0006` only; the file blob is unchanged since r511, so no
+other block's hunk moved).  It keeps MMQ's exact Q8_1 activation quantization, exact integer grid/table decode and
+MMQ's scale-accumulation order `acc += ((float) iacc * ws) * yda`, with a fused gate+up+SwiGLU and J=32/J=64 tiles.
+**Default ON** (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ; `GGML_CUDA_MOE_KQ_F16_IQ=1` still takes precedence and
+selects the r505 opt-in FP16 IQ arm; `GGML_CUDA_MOE_KQ_F16=0` remains the master kill switch).  The existing
+`f16`/`f16_declined`/`f16_glu` census counters cover the path too.
+
+**Assessment of the submission, all on this box (gfx1201, 3x R9700, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`).**  Every
+checkable claim reproduced; **no correction was needed to the patch**.
+
+* Strict apply to the r515 file blob clean; tree c15d44534190f2fa29e979a7a703a8178c8df771 (identical to the submitted
+  patch's tree on the r515 default).
+* Prefill-logit A/B against `GGML_CUDA_MOE_KQ_I8_IQ=0` on `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S` (3 devices `-sm layer`):
+  **mean KLD 0.000000 / same-top-p 100.000 %** at J=32 (`-c 512 --chunks 4 --ub 2048`) and **-0.000000 / 100.000 %**
+  at J=64 (`-c 2048 --chunks 2 --ub 2048`), max KLD `0.000049` (their `0.000048` reproduces; the per-layer
+  `max_abs=0` probe itself was not supplied as a tool and was not re-run).
+* One greedy hash across default / `I8_IQ=0` / `F16_J64=0` / `F16_GLU=0` / `F16=0`: `169 chars sha=f92f706b58d8`
+  (5,246-token prose prompt, `-c 8192 -b 2048 -ub 2048 -n 32`).  Census non-vacuous: `f16=94 f16_glu=47` over 3
+  devices default vs `f16=0 f16_declined=94` with `I8_IQ=0`.
+* `test-backend-ops -o MUL_MAT_ID` over all six IQ/Q2_0 layouts: **255/255**; `test-logits-width-probe RS=0` on the
+  IQ3_S model: PASS (flat + 256-cell boundary, worst maxdiff 0) with hashes identical to `I8_IQ=0`.
+* Speed (`llama-bench -ngl 99 -sm layer -fa 1 -b 2048 -p 4096 -n 64 -r 3`): pp4096 **1614.32 -> 2011.18 t/s
+  (+24.6 %) at `-ub 512`** and **2298.89 -> 2521.90 t/s (+9.7 %) at `-ub 2048`**, tg64 flat (54.72 vs 54.49 /
+  54.39 vs 54.12).  `llama-batched-bench -npp 16 -ntg 32 -npl 1,4,8` on the IQ3_S file: default >= `I8_IQ=0` at
+  B=1/4/8.
+* MTP four-axis (Flash-Next IQ3_S + its shared MTP head, 3 devices `-sm layer`, `-n 3000`, f16 KV, f16 prompts
+  R/P/C/K): `none == draft-mtp` text on all four axes (`3962b4f798ae`, `e011d2ba2eab`, `5643cd6d6d91`,
+  `a87c4318b649`); draft acceptance `0.390 / 0.650 / 0.774 / 0.949`; MTP 71.1 / 102.1 / 122.4 / 148.0 t/s vs plain
+  54.5 / 53.7 / 54.5 / 55.4.  This closes the r505 "still owed for anyone promoting the IQ arm to a default" note.
+* gfx1100 / gfx1151 single-TU cross-compiles of `mmq-moe-kq-f16.cu`: `rc=0`, **0 warnings**; new kernel bodies are
+  `AMD_WMMA_AVAILABLE && RDNA4`-guarded and the caller's RDNA4 gate keeps the path off there.
+
+**The fold.**  Block chain re-cut at `~/llama.cpp` (amend block `0006` + replay `0007`-`0300`; tip tree unchanged vs
+the submission on r515), optional `0100` re-cut on the new default (sha256
+`292a636d16014c20efa7873d988c74849f990a13d01c18e8fbd3ab318f059b17`, tree `58595f8ea03f39660b291f5c098892324490e1bc`),
+`release.json` re-derived: tip `3ff0c4859`, tree `c15d44534190f2fa29e979a7a703a8178c8df771`, optional tree
+`58595f8ea03f39660b291f5c098892324490e1bc`; `v19-8e821c729-r516`.  Docs: `patches/README.md` (261214.005 amendment
++ block `0006`), `DIAGNOSTIC.md` §53 (`GGML_CUDA_MOE_KQ_I8_IQ`), `ENVIRONMENT.md` §53, `INVARIANTS.md` r516,
+`CONTRIBUTORS.md` (PR #499), `benchmarks/2026-12-14-pr499-iq-moe-i8.md`, and the archived campaign in
+`archive/work/rdna4-iq-moe-i8-exact-r511/`.
+
+**Gates (tree `c15d445341`, gfx1201, ROCm 10.2).**  `validate-set.sh` **OK** (strict apply/tree, optional strict
+apply/tree, Windows portability 1375 files, credit 0 debt, rung reconciliation **0 unexplained** vs r515 / 1 new env,
+closure **11** = baseline, block syntax **76** = baseline, tree hygiene); `gate-optional-build.sh` (gate 47)
+**PASS** on tree `58595f8ea` (all target, 16/16 shlibs); `fork-refresh.sh --build --gates` **PASS** (whole-set `all`
+build, `check-shlib-symbols` 16/16, coherence `Qwen3.5-4B Q8_0` `111 chars sha=7e6229b260f6` identical to r515,
+canonical prefill-logits **0.000000 / 100.000 %** against the recorded 27B Q8_0 base); GPU journal clean since the
+run window (`check-gpu-faults.sh --since "2 hours ago"`).  Gate evidence recorded on tree `c15d445341`
+(`validate-set`, `check-shlib-symbols`, `coherence`, `gate-prefill-logits`, `test-backend-ops-mul-mat-id`,
+`test-logits-width-probe`, `mtp-4axis`) and on optional tree `58595f8ea` (`gate-optional-build`).
+
+Record: `patches/README.md` (261214.005 amendment, block `0006`), `DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53,
+`INVARIANTS.md` r516, `CONTRIBUTORS.md` (PR #499), `benchmarks/2026-12-14-pr499-iq-moe-i8.md`,
+`archive/work/rdna4-iq-moe-i8-exact-r511/`.
+
 ## 261214.004 (r515) -- the release actions: tag `v19-8e821c729-r515`, delivery push, fork re-cut (tip `86bc68a30`, tree `392cda2c`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r515` on delivery `main` at `fccafd8d` (pushed to

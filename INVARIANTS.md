@@ -5948,3 +5948,34 @@ Record: `WORKLOG.md` 261214.001/002; `patches/README.md` blocks `0003` / `0010` 
 
 Record: `WORKLOG.md` 261214.003; `patches/README.md` blocks `0001`/`0008`/`0012`/`0016`; `DIAGNOSTIC.md` §1.3;
 `CONTRIBUTORS.md` (PR #500); `archive/work/win32-slab-smtensor-r511/`.
+
+## r516 (2026-12-14, contributor PR #499) -- the routed-expert IQ/Q2_0 path is EXACT integer arithmetic, so it becomes
+the default; the r505 f16 arm stays an opt-in
+
+1. **An exact-integer Q8_1 x integer-code INT8-WMMA path is bit-identical to stock MMQ on the delivery's oracle.**
+   For `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` / `IQ4_NL` / `Q2_0` routed experts on RDNA4, `mmq-moe-kq-f16.cu`'s
+   new `mkqi_*` kernels quantize the activations with MMQ's own Q8_1 formula, decode the exact integer grid/table
+   codes, and accumulate with MMQ's own order `acc += ((float) iacc * ws) * yda` (not an fma-style rescale).  On
+   `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S` (3 devices `-sm layer`, `ROCBLAS_USE_HIPBLASLT=0`) the prefill-logit gate reads
+   **mean KLD 0.000000 / same-top-p 100.000 %** at J=32 (ctx 512, 4 chunks) and **-0.000000 / 100.000 %** at J=64
+   (ctx 2048, 2 chunks) against `GGML_CUDA_MOE_KQ_I8_IQ=0` (max KLD `0.000049`); one greedy hash (`169 chars
+   sha=f92f706b58d8`) spans default / `I8_IQ=0` / `F16_J64=0` / `F16_GLU=0` / `F16=0`, and `test-backend-ops -o
+   MUL_MAT_ID -p 'type_a=(iq|q2_0)'` is 255/255.  So it is **default ON** (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock
+   MMQ), with the measured win `llama-bench` pp4096 **+24.6 % at `-ub 512`** (1614.32 -> 2011.18 t/s) and **+9.7 % at
+   `-ub 2048`** (2298.89 -> 2521.90 t/s), tg64 flat.
+2. **The r505 opt-in f16 IQ arm is still selectable and still NEVER a default.**  `GGML_CUDA_MOE_KQ_F16_IQ=1` takes
+   precedence over the exact path and selects the r505 f16 kernels (mean KLD 0.022948 / 96.235 %, over the 0.005 /
+   98.0 % limits); `GGML_CUDA_MOE_KQ_F16=0` remains the master kill switch for all routed-expert WMMA.  The r505
+   diagnosis (no dequant bug or overflow; a 512-expert router amplifies tiny per-op/1-ULP differences) is consistent
+   with r505/r510 and explains why the default path had to keep MMQ's exact arithmetic rather than approximate it.
+3. **One TU, RDNA4-guarded, and the census reuses the f16 counters.**  The whole change is in
+   `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` (block `0006`, zero hunks elsewhere; the file blob was unchanged from r511)
+   and every new kernel body is `#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)`.  gfx1100 and gfx1151 single-TU
+   cross-compiles are clean with 0 warnings and take no code path (the caller's RDNA4 `eligible` gate keeps it off
+   there).  The existing `moe_kq_census[5..7]` counters (`f16`, `f16_declined`, `f16_glu`) count both the f16 and the
+   exact INT8-WMMA IQ path: non-vacuous on that model (`f16=94 f16_glu=47` across 3 devices default vs `f16=0
+   f16_declined=94` with `I8_IQ=0`), which is the oracle for the fused gate+up+SwiGLU lane too.
+
+Record: `WORKLOG.md` 261214.005; `patches/README.md` (261214.005 amendment + block `0006`); `DIAGNOSTIC.md` §53;
+`ENVIRONMENT.md` §53; `CONTRIBUTORS.md` (PR #499); `benchmarks/2026-12-14-pr499-iq-moe-i8.md`;
+`archive/work/rdna4-iq-moe-i8-exact-r511/`.

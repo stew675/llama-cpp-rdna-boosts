@@ -95,6 +95,30 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.005 amendment: the routed-expert IQ / Q2_0 exact INT8-WMMA path becomes the default (contributor PR #499, register @zhq445078388), block `0006`
+
+**What it carries.**  `mmq-moe-kq-f16.cu` (+1339 / −73, block `0006` only, the file blob unchanged since r511) gains an
+**exact-integer** routed-expert path for `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` / `IQ4_NL` / `Q2_0` on RDNA4:
+`v_wmma_i32_16x16x16_iu8` with the exact MMQ Q8_1 activation quantization (one quantizer per unique token for gate/up,
+a flat one for down), exact integer grid/table codes decoded in registers, the MMQ accumulation order
+`acc += ((float) iacc * ws) * yda`, fused gate+up+SwiGLU and J=32/J=64 tiles.  Unlike the r505 opt-in it does NOT round
+the weight and activation to f16: it is the same arithmetic as stock MMQ, so it replaces the r505 opt-in as the
+**default** path.  `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ; `GGML_CUDA_MOE_KQ_F16_IQ=1` still takes precedence
+and selects the r505 FP16 IQ arm; `GGML_CUDA_MOE_KQ_F16=0` remains the master kill switch.  The existing
+`f16` / `f16_declined` / `f16_glu` census counters cover this path too (no `common.cuh` change).
+
+**Measured on this box (gfx1201, 3x R9700, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`).**  `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S`
+against `GGML_CUDA_MOE_KQ_I8_IQ=0`: prefill-logit **mean KLD 0.000000 / same-top-p 100.000 %** at J=32 (ctx 512,
+4 chunks) and **-0.000000 / 100.000 %** at J=64 (ctx 2048, 2 chunks), max KLD `0.000049`; one greedy hash across
+default / `I8_IQ=0` / `F16_J64=0` / `F16_GLU=0` / `F16=0` (`169 chars sha=f92f706b58d8`, 5,246-token prose prompt,
+`-n 32`, `-ub 2048`); census `f16=94 f16_glu=47` over 3 devices default vs `f16=0 f16_declined=94` with `I8_IQ=0`;
+`test-backend-ops -o MUL_MAT_ID -p 'type_a=(iq|q2_0)'` **255/255**; `llama-bench` pp4096 **2011.18 vs 1614.32 t/s
+(+24.6 %) at `-ub 512`** and **2521.90 vs 2298.89 t/s (+9.7 %) at `-ub 2048`**, tg64 flat (54.49 vs 54.72); gfx1100
+and gfx1151 single-TU cross-compiles clean, 0 warnings.  The contributor's per-layer `max_abs=0` probe was not
+independently re-run (no probe shipped); the delivery's gate reads match their numbers (including max KLD `0.000049`
+against `0.000048`) and the same one-greedy-hash contract.  No correction was needed to the submitted patch; the fold
+adds the docs, the credit row, the benchmark record and the archived campaign.
+
 ### 261214.001 amendment: the Q6_K hc-up fused mixer, and the RDNA3_0 dense Q6_K short-K mmvq block (contributor PR #516, register @briansp2020), blocks `0003` + `0010` + `0012`
 
 **What it is.**  Qwen4-35B-A3B `UD-IQ4_XS` stores `hc_attn_up` / `hc_ffn_up` as Q6_K (256 x 8192) beside a Q8_0
@@ -1970,7 +1994,7 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 | lines | file | what it is |
 |---:|---|---|
 | 2628 | `ggml/src/ggml-cuda/mmb.cu` | the MMB quantized prefill GEMM (dense and routed, the BF16/NVFP4 weight arms) |
-| 494 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the routed-expert k-quant GEMM in f16 (default-on since r494, changes values toward f32) |
+| 494 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the routed-expert k-quant GEMM in f16 (default-on since r494, changes values toward f32) and the exact-integer IQ/Q2_0 INT8-WMMA path (default-on since r516, bit-identical) |
 | 393 | `ggml/src/ggml-cuda/mmq-moe-kq.cu` | the routed-expert k-quant GEMM in int8 (Q4_K / Q5_K, bit-identical) |
 | 36 | `ggml/src/ggml-cuda/mmq-moe-kq.cuh` | its args, its switch and its bit-for-bit checker |
 | 18 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh` | the f16 variant's entry point |
@@ -1989,8 +2013,9 @@ those blocks own the code they sit in; `mmb.cu`, `mmb.cuh` and the rest of it ar
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
-`GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`) and `GGML_CUDA_MOE_KQ_F16_GLU`
-(`DIAGNOSTIC.md` §53, `ENVIRONMENT.md` §53).
+`GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`), `GGML_CUDA_MOE_KQ_F16_GLU`,
+`GGML_CUDA_MOE_KQ_F16_IQ`, `GGML_CUDA_MOE_KQ_F16_J64` and `GGML_CUDA_MOE_KQ_I8_IQ` (`DIAGNOSTIC.md` §53,
+`ENVIRONMENT.md` §53).
 
 **Notes — the routed-expert k-quant GEMMs (r480, contributor PR #477, @overdoingism).**  Two kernels replace the
 routed-compact MMQ dispatch (`mul_mat_q_routed_compact` at J = 32) for a k-quant MoE's routed expert matrices, which is
@@ -2014,6 +2039,18 @@ is a further +8.4 % pp2048 over the int8 tree on Qwen4 (261212.002, `benchmarks/
 Both TUs are AMD-only behind
 `defined(GGML_USE_HIP)` with a stub host API, so a CUDA pass of a hybrid tree keeps MMQ (the `nvcc` rule,
 `INVARIANTS.md` 261208.015).
+
+**r516 (contributor PR #499, @zhq445078388): the IQ / Q2_0 routed-expert path is the exact-integer INT8-WMMA one,
+default ON.**  `mmq-moe-kq-f16.cu` gains `mkqi_*` kernels with the exact Q8_1 (`D4` value) activation quantization,
+exact integer grid/table decode, the MMQ scale-accumulation order `((float) iacc * ws) * yda`, a fused gate+up+SwiGLU
+and J=32/J=64 tiles for `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` / `IQ4_NL` / `Q2_0` on RDNA4.  The r505 f16 IQ arm
+stays opt-in and still takes precedence at `GGML_CUDA_MOE_KQ_F16_IQ=1`; `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ
+for the six layouts and `GGML_CUDA_MOE_KQ_F16=0` disables all routed-expert WMMA.  Measured here (3 devices `-sm layer`,
+`Qwen3.8-Flash-Next GSQ-RCO-IQ3_S`): mean KLD **0.000000 / 100.000 %** against that switch on both J=32 and J=64
+(max KLD `0.000049`), one greedy hash across all five switch arms, `test-backend-ops -o MUL_MAT_ID -p
+'type_a=(iq|q2_0)'` **255/255**, and **+24.6 % pp4096 at `-ub 512` / +9.7 % at `-ub 2048`** (decode flat).  The
+census reuses `f16` / `f16_declined` / `f16_glu` (non-vacuous: `f16=94 f16_glu=47` default vs `f16=0
+f16_declined=94` disabled).  Record: `benchmarks/2026-12-14-pr499-iq-moe-i8.md`; `INVARIANTS.md` r516.
 
 **Notes** `mmb_arch_defaults` is a per-arch table: a row is measured per weight class (the RDNA3_0 routed stand-down
 is a loss on IQ4_XS and neutral on IQ4_NL, so say which).  The weighted reduction's fold must equal the *fully
