@@ -1,0 +1,309 @@
+From af4ae6afd915a3480144126ca7721bcf3c25cedf Mon Sep 17 00:00:00 2001
+From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:44:36 -0600
+Subject: [PATCH 5/8] cuda: persistent prefill workspaces for QSA3 attention
+ and the indexer top-k
+
+Both took their scratch from the workspace pool, sized by the current KV
+length. Each deeper prompt read asked for slightly bigger blocks and the
+legacy pool kept every older size cached, so VRAM filled to the card's edge
+(QSA3 up to 2.3 GiB, top-k up to 1.2 GiB in a replayed agentic session) and
+was only released by an out-of-memory flush.
+
+Now each context keeps one block per op (slot 0 QSA3, slot 1 top-k), sized
+once for the full cache: the QSA3 launcher reads the cache length from the
+K view's parent tensor and records it for the top-k sizing. Growth only
+happens if a call needs more, never inside a graph capture; allocation
+failure falls back to the pool. Slab-active configs keep their wide-band
+path. GGML_CUDA_QSA3_WS=0 restores the old behaviour.
+
+Checked: greedy output and top-5 probabilities identical to the old path
+(25K read; 120K read, follow-ups, an image and a 2K decode); prompt-read
+speed unchanged; VRAM peak at 120K 30.98 GiB vs 32.52 GiB, no flushes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/common.cuh      | 32 ++++++++++
+ ggml/src/ggml-cuda/fattn-qsa3.cu   | 94 +++++++++++++++++++++---------
+ ggml/src/ggml-cuda/ggml-cuda.cu    |  5 ++
+ ggml/src/ggml-cuda/indexer-topk.cu | 48 ++++++++++++++-
+ 4 files changed, 152 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 1bc7c92df..79dcaaff2 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -2288,6 +2288,38 @@ struct ggml_backend_cuda_context {
+         return total;
+     }
+ 
++    // Persistent prefill workspaces (slot 0: QSA3 attention, fattn-qsa3.cu; slot 1: indexer top-k, indexer-topk.cu):
++    // one block each, sized once for the largest cache, instead of per-call pool blocks that grow with depth and
++    // stay cached in the pool (every older size kept).  Grows only if a call needs more than it holds; nullptr on
++    // failure or inside a graph capture (the caller falls back to the pool).  kv_cells_max = the cache length the
++    // QSA3 launcher read from its K view's parent (0 until the first call).
++    char * prefill_ws[2]      = {};
++    size_t prefill_ws_size[2] = {};
++    size_t kv_cells_max       = 0;
++    void * prefill_ws_get(int slot, size_t need, size_t want) {
++        if (need <= prefill_ws_size[slot]) {
++            return prefill_ws[slot];
++        }
++        if (capturing) {
++            return nullptr;
++        }
++        if (prefill_ws[slot] != nullptr) {
++            CUDA_CHECK(cudaStreamSynchronize(stream()));   // earlier calls on this stream may still read it
++            ggml_cuda_graph_mem_freed(device);
++            CUDA_CHECK(cudaFree(prefill_ws[slot]));
++            prefill_ws[slot] = nullptr;
++            prefill_ws_size[slot] = 0;
++        }
++        const size_t sz = std::max(need, want);
++        if (ggml_cuda_device_malloc((void **) &prefill_ws[slot], sz, device) != cudaSuccess) {
++            (void) cudaGetLastError();
++            prefill_ws[slot] = nullptr;
++            return nullptr;
++        }
++        prefill_ws_size[slot] = sz;
++        return prefill_ws[slot];
++    }
++
+     // Try to make the per-stream staging arena hold at least `size` bytes.  Returns the arena
+     // (possibly larger than requested) on success, or nullptr when the device has no room for the
+     // transient: the previous arena is kept so a later, smaller request can still be served.
+diff --git a/ggml/src/ggml-cuda/fattn-qsa3.cu b/ggml/src/ggml-cuda/fattn-qsa3.cu
+index 5b75fc038..c19576a4b 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa3.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa3.cu
+@@ -855,38 +855,80 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ 
+     // Fused pack: one pass per tensor from the natural [D, n_head_kv, n_kv] F16/BF16/Q8_0 view
+     // into the F16 block layouts the WMMA attention kernel reads.
+-    qsa3_scratch<uint16_t> pk16(ctx, (size_t) 256 * nk * nh_kv);
+-    qsa3_scratch<uint16_t> pv16(ctx, (size_t) 256 * nk * nh_kv);
++    // Persistent workspace (default): all seven arrays carved from one block sized for the cache's full length,
++    // so deeper reads do not leave a trail of ever-larger blocks cached in the pool.  GGML_CUDA_QSA3_WS=0 = the
++    // per-call pool path; the slab's wide band, when active, keeps its own path.  The cache length comes from the
++    // K view's parent (k is a permuted view of the layer's cache tensor); GGML_CUDA_QSA3_WS_NK overrides it.
++    static const int ws_on = [] { const char * e = getenv("GGML_CUDA_QSA3_WS"); return e ? atoi(e) : 1; }();
++    static const long long ws_nk_env = [] { const char * e = getenv("GGML_CUDA_QSA3_WS_NK"); return e ? atoll(e) : 0LL; }();
++    const int ngroups_ = (n_q + QSA3_G - 1) / QSA3_G;
++    const int cap_     = (QSA3_G * ns + 3) & ~3;
++    auto ws_bytes = [&](size_t nk_, size_t nq_) {
++        const size_t ng = (nq_ + QSA3_G - 1) / QSA3_G;
++        auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
++        return 2 * al(512 * nk_ * nh_kv) + al(4 * ng * cap_) + al(2 * ng * cap_) + al(4 * ng) + al(4 * nq_ * ns) + al(4 * nq_);
++    };
++    char * ws = nullptr;
++    if (ws_on && !ggml_cuda_slab_active(ctx.device)) {
++        size_t nk_max = (size_t) nk;
++        if (ws_nk_env > 0) {
++            nk_max = std::max(nk_max, (size_t) ws_nk_env);
++        } else if (k->view_src != nullptr && k->ne[0] > 0 && nh_kv > 0) {
++            // k is a permuted view of the layer's cache tensor: its element count / (D * n_head_kv) = cells
++            nk_max = std::max(nk_max, (size_t) (ggml_nelements(k->view_src) / (k->ne[0] * nh_kv)));
++        }
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            GGML_LOG_WARN("%s: QSA3 workspace sized for %zu cells (call: %d cells, cache view_src %s)\n", __func__,
++                          nk_max, nk, k->view_src ? k->view_src->name : "none");
++        }
++        nk_max = (nk_max + 3) & ~(size_t) 3;
++        ctx.kv_cells_max = std::max(ctx.kv_cells_max, nk_max);
++        ws = (char *) ctx.prefill_ws_get(0, ws_bytes(nk, n_q), ws_bytes(nk_max, std::max(n_q, 2048)));
++    }
++    auto carve = [&](size_t b) { char * p = ws; ws += (b + 255) & ~(size_t) 255; return p; };
++    GGML_UNUSED(ngroups_);
++
++    qsa3_scratch<uint16_t> pk16_s(ctx, ws ? 0 : (size_t) 256 * nk * nh_kv);
++    qsa3_scratch<uint16_t> pv16_s(ctx, ws ? 0 : (size_t) 256 * nk * nh_kv);
++    uint16_t * pk16_p = ws ? (uint16_t *) carve((size_t) 512 * nk * nh_kv) : pk16_s.get();
++    uint16_t * pv16_p = ws ? (uint16_t *) carve((size_t) 512 * nk * nh_kv) : pv16_s.get();
+     {
+         const int q4 = nk >> 2;
+         const int tk = nh_kv * q4 * 64;
+         const int tv = 256 * q4 * nh_kv;
+         if (tk > 0) {
+             if (pk->type == GGML_TYPE_Q8_0) {
+-                qsa3_pack_keys_q8_0_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pk->data, pk16.get(), nh_kv, nk);
++                qsa3_pack_keys_q8_0_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pk->data, pk16_p, nh_kv, nk);
+             } else if (pk->type == GGML_TYPE_BF16) {
+-                qsa3_pack_keys_bf16_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
++                qsa3_pack_keys_bf16_kernel<<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16_p, nh_kv, nk);
+             } else {
+-                qsa3_pack_keys_kernel     <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16.get(), nh_kv, nk);
++                qsa3_pack_keys_kernel     <<<(tk + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pk->data, pk16_p, nh_kv, nk);
+             }
+         }
+         if (tv > 0) {
+             if (pv->type == GGML_TYPE_Q8_0) {
+-                qsa3_pack_values_q8_0_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pv->data, pv16.get(), nh_kv, nk);
++                qsa3_pack_values_q8_0_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const block_q8_0 *) pv->data, pv16_p, nh_kv, nk);
+             } else if (pv->type == GGML_TYPE_BF16) {
+-                qsa3_pack_values_bf16_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++                qsa3_pack_values_bf16_kernel<<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16_p, nh_kv, nk);
+             } else {
+-                qsa3_pack_values_kernel     <<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16.get(), nh_kv, nk);
++                qsa3_pack_values_kernel     <<<(tv + 255) / 256, 256, 0, ctx.stream()>>>((const uint16_t *) pv->data, pv16_p, nh_kv, nk);
+             }
+         }
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+-    qsa3_scratch<uint32_t> ublk(ctx, (size_t) ngroups * cap);
+-    qsa3_scratch<uint16_t> umask(ctx, (size_t) ngroups * cap);
+-    qsa3_scratch<int>      ucount(ctx, (size_t) ngroups);
+-    qsa3_scratch<int>      srow(ctx, (size_t) n_q * ns);
+-    qsa3_scratch<int>      sflag(ctx, (size_t) n_q);
++    qsa3_scratch<uint32_t> ublk_s(ctx, ws ? 0 : (size_t) ngroups * cap);
++    qsa3_scratch<uint16_t> umask_s(ctx, ws ? 0 : (size_t) ngroups * cap);
++    qsa3_scratch<int>      ucount_s(ctx, ws ? 0 : (size_t) ngroups);
++    qsa3_scratch<int>      srow_s(ctx, ws ? 0 : (size_t) n_q * ns);
++    qsa3_scratch<int>      sflag_s(ctx, ws ? 0 : (size_t) n_q);
++    uint32_t * ublk_p   = ws ? (uint32_t *) carve((size_t) 4 * ngroups * cap) : ublk_s.get();
++    uint16_t * umask_p  = ws ? (uint16_t *) carve((size_t) 2 * ngroups * cap) : umask_s.get();
++    int *      ucount_p = ws ? (int *) carve((size_t) 4 * ngroups) : ucount_s.get();
++    int *      srow_p   = ws ? (int *) carve((size_t) 4 * n_q * ns) : srow_s.get();
++    int *      sflag_p  = ws ? (int *) carve((size_t) 4 * n_q) : sflag_s.get();
+     {
+         // rows-kernel dynamic smem: [ns] keys + the nk-bit presence bitmap + 256 scan offsets.
+         // When that does not fit the 48 KiB budget (a very long cache) the kernel falls back to the
+@@ -897,15 +939,15 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+         const size_t rows_smem    = rows_bitmap ? rows_smem_bm : (size_t) ns * sizeof(int);
+         const ggml_cuda_kernel_launch_params launch(dim3(n_q), dim3(256), rows_smem, ctx.stream());
+         ggml_cuda_kernel_launch(qsa3_rows_kernel, launch, (const int *) ids->data, ids->nb[1], ns, nk,
+-                                rows_bitmap ? bitmap_words : 0, srow.get(), sflag.get());
++                                rows_bitmap ? bitmap_words : 0, srow_p, sflag_p);
+         CUDA_CHECK(cudaGetLastError());
+         const ggml_cuda_kernel_launch_params launch2(dim3(ngroups), dim3(QSA3_MERGE_LANES), (size_t) QSA3_G * ns * sizeof(int), ctx.stream());
+         ggml_cuda_kernel_launch(qsa3_merge_kernel, launch2, (const int *) ids->data, ids->nb[1], n_q, ns, nk,
+-                                (const int *) srow.get(), (const int *) sflag.get(),
++                                (const int *) srow_p, (const int *) sflag_p,
+                                 (mask == nullptr && cell_vis != nullptr) ? (const int *) cell_vis->data : nullptr,
+                                 (mask == nullptr && q_vis    != nullptr) ? (const int *) q_vis->data    : nullptr,
+                                 (mask == nullptr && cell_vis != nullptr && q_vis_col != nullptr) ? (const int *) q_vis_col->data : nullptr,
+-                                ublk.get(), umask.get(), ucount.get(), cap);
++                                ublk_p, umask_p, ucount_p, cap);
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+@@ -915,22 +957,22 @@ void ggml_cuda_flash_attn_qsa3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     if (hq == 8) {
+         ggml_cuda_kernel_launch(qsa3_attn_kernel<8>, launch,
+                 (const float    *) q->data,
+-                (const uint16_t *) pk16.get(),
+-                (const uint16_t *) pv16.get(),
++                (const uint16_t *) pk16_p,
++                (const uint16_t *) pv16_p,
+                 mask     ? (const uint16_t *) mask->data     : nullptr,
+-                (const uint32_t *) ublk.get(),
+-                (const uint16_t *) umask.get(),
+-                (const int      *) ucount.get(),
++                (const uint32_t *) ublk_p,
++                (const uint16_t *) umask_p,
++                (const int      *) ucount_p,
+                 (float          *) dst->data, layout);
+     } else {
+         ggml_cuda_kernel_launch(qsa3_attn_kernel<12>, launch,
+                 (const float    *) q->data,
+-                (const uint16_t *) pk16.get(),
+-                (const uint16_t *) pv16.get(),
++                (const uint16_t *) pk16_p,
++                (const uint16_t *) pv16_p,
+                 mask     ? (const uint16_t *) mask->data     : nullptr,
+-                (const uint32_t *) ublk.get(),
+-                (const uint16_t *) umask.get(),
+-                (const int      *) ucount.get(),
++                (const uint32_t *) ublk_p,
++                (const uint16_t *) umask_p,
++                (const int      *) ucount_p,
+                 (float          *) dst->data, layout);
+     }
+     CUDA_CHECK(cudaGetLastError());
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5a24fb5a7..6ba460677 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2161,6 +2161,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+         }
+     }
+     h2d_stage_free();
++    for (auto * w : prefill_ws) {
++        if (w != nullptr) {
++            CUDA_CHECK(cudaFree(w));
++        }
++    }
+ 
+     for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
+         if (fattn_stage[i] != nullptr && !fattn_stage_slab[i]) {
+diff --git a/ggml/src/ggml-cuda/indexer-topk.cu b/ggml/src/ggml-cuda/indexer-topk.cu
+index af096daf8..4b78cb0bd 100644
+--- a/ggml/src/ggml-cuda/indexer-topk.cu
++++ b/ggml/src/ggml-cuda/indexer-topk.cu
+@@ -1238,6 +1238,33 @@ static void indexer_topk_radix_cuda_blocks(
+             n_cells, n_tps, n_blocks, n_cells, k, blocks_per_row, bchunk * r, reg, r);
+ }
+ 
++// Serves one call's scratch from the context's persistent top-k workspace (bump allocation; everything is freed at
++// the end of the call), falling back to the real pool for anything that does not fit.  Keeps the depth-scaled
++// visibility scratch (nrows x n_blocks) from leaving a trail of ever-larger blocks cached in the pool.
++struct indexer_topk_ws_pool : ggml_cuda_pool {
++    ggml_cuda_pool & fb;
++    char * base;
++    size_t cap;
++    size_t off = 0;
++    indexer_topk_ws_pool(ggml_cuda_pool & fb, void * base, size_t cap) : fb(fb), base((char *) base), cap(base ? cap : 0) {}
++    void * alloc(size_t size, size_t * actual_size) override {
++        const size_t a = (size + 255) & ~(size_t) 255;
++        if (off + a <= cap) {
++            void * p = base + off;
++            off += a;
++            *actual_size = size;
++            return p;
++        }
++        return fb.alloc(size, actual_size);
++    }
++    void free(void * ptr, size_t size) override {
++        if ((char *) ptr >= base && (char *) ptr < base + cap) {
++            return;   // released with the whole call
++        }
++        fb.free(ptr, size);
++    }
++};
++
+ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * score    = dst->src[0];
+     const ggml_tensor * cell_blk = dst->src[1];
+@@ -1284,7 +1311,26 @@ void ggml_cuda_indexer_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const int n_kv     = cell_blk->ne[0];
+     const int nrows    = n_tps * n_stream;
+     const int k        = dst->ne[0];
+-    ggml_cuda_pool & pool = ctx.pool();
++    // workspace bound for this call: states + histograms + visibility + 4 count arrays + reg (each 256-aligned);
++    // `want` sizes it for the full cache (kv_cells_max from the QSA3 launcher) at a 2048-row batch.  GGML_CUDA_QSA3_WS=0
++    // turns it off with the QSA3 workspace.
++    static const int ws_on = [] { const char * e = getenv("GGML_CUDA_QSA3_WS"); return e ? atoi(e) : 1; }();
++    auto ws_bytes = [](size_t rows, size_t blocks) {
++        const size_t bpr = 8;
++        return rows * sizeof(indexer_topk_radix_state) + rows * bpr * 256 * 4 + rows * blocks * 4 + 4 * rows * bpr * 4 +
++               sizeof(indexer_topk_reg) + 16 * 256;
++    };
++    void * ws = nullptr;
++    size_t ws_cap = 0;
++    if (ws_on && !ggml_cuda_slab_active(ctx.device)) {   // slab configs keep the pool (its wide band absorbs these)
++        const size_t r_cells = n_blocks > 0 ? std::max<size_t>(1, (size_t) n_kv / n_blocks) : 1;
++        const size_t blocks_max = std::max<size_t>(n_blocks, (ctx.kv_cells_max + r_cells - 1) / r_cells);
++        const size_t need = ws_bytes(nrows, n_blocks);
++        ws = ctx.prefill_ws_get(1, need, ws_bytes(std::max(nrows, 2048), blocks_max));
++        ws_cap = ws ? ctx.prefill_ws_size[1] : 0;
++    }
++    indexer_topk_ws_pool ws_pool(ctx.pool(), ws, ws_cap);
++    ggml_cuda_pool & pool = ws_pool;
+ 
+     if (additive == nullptr || additive->type == GGML_TYPE_F16) {
+         // the additive is null on the default derived path: the value is per-block, so the
+-- 
+2.53.0
+
