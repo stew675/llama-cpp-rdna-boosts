@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.010 (r518) -- the release actions: tag `v19-8e821c729-r518`, delivery push, fork re-cut (tip `4fe99850a`, tree `cefc98cedebd`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r518` on delivery `main` at `eb77f8bb` (pushed to
+`origin`); the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at
+`.base` and checked it against `release.json`: tree `cefc98cedebdebd6ed231569df837cb200e7990e`, tip
+`4fe99850ab06da738b4356175d6f4e9f062957cb` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same).  The optional `0100` tree on the new default is
+`2e3b4fb60c30076a5f61309572765d750e444989` (sha256
+`d81c1efcf50ec5a6ee8fa9a3a9d329725f33d4f147bde036d37df858f2c61734`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.  PR #505
+was answered with the assessment and the two fold corrections, then closed as folded.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.009 on the same tree
+`cefc98cedebdebd6ed231569df837cb200e7990e` (whole-set `all` build, `validate-set`, `check-shlib-symbols` 16/16,
+coherence `111 chars sha=7e6229b260f6`, canonical prefill-logit `0.000000 / 100.000 %`, VMM selftest, gate 18
+`gate-kv-window-split` 44/44, `gate-kv-residency --window-only` 19/19, `gate-host-pool` 57/57, gate 47
+`gate-optional-build` on tree `2e3b4fb60c30`, `check-gen-docs`, GPU-fault scan clean, gfx1100/gfx1151 cross-compiles
+clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality, the optional tree re-check and the push: the
+re-cut applied all 20 patches strictly at `8e821c729`, matched tree `cefc98cedebdebd6ed231569df837cb200e7990e` / tip
+`4fe99850a`, and pushed to the personal fork only.  Gate evidence remains recorded on that tree in the ledger.
+
 ## 261214.009 (r518) -- PR #505 folded: the peer-copy query also answers for live VMM regions (block `0016`)
 
 **What landed.**  Contributor PR #505 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) closes the gap recorded in
