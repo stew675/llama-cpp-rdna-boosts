@@ -1325,6 +1325,8 @@ The 261209.009 amendment above has the mechanism and the Windows evidence.
 ### `0001` — F1 · the CUDA backend scaffolding
 *+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
 
+**261214.003 amendment (contributor PR #500, @zhq445078388) -- the slab's Windows WDDM cost rationale and the mapped-bytes query.**  `ggml-cuda-slab.cu` takes the `<windows.h>` include under `_WIN32 && GGML_USE_HIP`, updates the Windows default comment/log from the stale `hipMemSetAccess` crash note to the measured `hipMemMap` cost (1x host RAM + 2x commit), and adds `ggml_cuda_slab_mapped_bytes_other(exclude_device)` with its `ggml-cuda-vmm.h` prototype, so the engine's pinned-pool cap (block `0008`) can see the other GPUs' slabs.  Inert off Windows (`INVARIANTS.md` r515).
+
 | lines | file | what it is |
 |---:|---|---|
 | 6895 | `ggml/src/ggml-cuda/ggml-cuda.cu` | the dispatcher: the device context, the compute-graph build/launch, graph capture+replay, the staging transport, the q8_1 cache, the iface shims |
@@ -2167,6 +2169,8 @@ amendment.
 ### `0008` — F3 · the expert-cache engine
 *+14574 / −24 · 28 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
 
+**261214.003 amendment (contributor PR #500, @zhq445078388) -- the WDDM pinned-pool cap sees the other GPUs' VMM slabs.**  In `pool_ram_cap_locked()`'s Windows block, `ggml_cuda_slab_mapped_bytes_other(cur_dev)` is added to the adapter's resident figure before the 70% clamp, so a multi-GPU `GGML_CUDA_SLAB=1` slab pair and the pinned host pool stay under the WDDM shared cliff.  The fold passes `ggml_cuda_get_device()` (the device-table position) rather than the raw `cudaGetDevice()` runtime ordinal r401's per-arch filter renumbers (`INVARIANTS.md` r515).  Compiled out on Linux/CUDA.
+
 | lines | file | what it is |
 |---:|---|---|
 | 13181 | `ggml/src/ggml-cuda/moe-expert-cache.cu` | the engine: residency and the LFRU, the slab's arena rules, the fill transport (buffered/DIO/qd1/bulkbuf), the gather, the take-over promise, the census |
@@ -2541,6 +2545,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 
 ### `0012` — F5 · the model/loader/graph/context seams
 *+19644 / −1599 · 155 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
+
+**261214.003 amendment (contributor PR #500, @zhq445078388) -- the Windows WDDM per-GPU VMM slab budget.**  Under `_WIN32 && GGML_USE_HIP`, `ggml_cuda_slab_init_locked()` caps `want` (and the VA reserve) at the remaining devices' fair share of `min(35% TotalPhys - mapped_so_far, (avail_commit - 4 GiB)/2, avail_phys - 4 GiB)`, because `hipMemCreate(S)` consumes 1x S commit and `hipMemMap(S)` another 1x S commit plus 1x S physical host RAM (and a non-local aperture); the cap and `va` clamp are inside the guard, with one INFO line naming the arithmetic when it binds.  Inert on Linux/CUDA (`INVARIANTS.md` r515).
 
 **r507 amendment (issue #494) -- `--moe-cache-mib` is a TOTAL, divided over the split's host-expert bytes and refused
 below the floor.**  `parse_env()` gains a third input, `MOE_EXPERT_CACHE_MIB_TOTAL` (an explicit `MOE_EXPERT_CACHE_MIB`
@@ -3190,6 +3196,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
+
+**261214.003 amendment (contributor PR #500, @zhq445078388) -- the shared async copy paths select their own device.**  `ggml_backend_cuda_set_tensor_async()` sets `cuda_ctx->device` before its upload-ring and fallback copies, `ggml_backend_cuda_get_tensor_async()` before its D2H `cudaMemcpyAsync` (matching the 2-D twin; `ggml_backend_tensor_get_2d_async` delegates `n_copies <= 1` here), and `ggml_backend_cuda_cpy_tensor_async_impl()` on its same-physical and same-backend D2D branches.  On Windows WDDM/HIP issuing an async copy from an owner-only VMM slab while another device is current access-violates (`0xC0000005`); Linux gates are neutrality (`INVARIANTS.md` r515).
 
 **r511 amendment (contributor PR #498, @zhq445078388) -- `ggml_cuda_slab_peer_copy_ok()` asks about BOTH copy
 endpoints, in PHYSICAL ordinals.**  The query that gates a raw `hipMemcpyPeerAsync` around a VMM slab tested only the

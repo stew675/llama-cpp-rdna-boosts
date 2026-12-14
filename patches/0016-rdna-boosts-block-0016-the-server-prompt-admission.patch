@@ -1,4 +1,4 @@
-From a3f0a7dc0d7bb53e6979c91542db53fd9c3711aa Mon Sep 17 00:00:00 2001
+From f1f0e0f8ceee7430e4148940ef5694f81857f8e2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -124,7 +124,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    74 +-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |   442 +-
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |    15 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               | 11872 ++++++++++------
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 11883 ++++++++++------
  ggml/src/ggml-cuda/mmb.cu                     |    36 +-
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvf.cu                    |     1 +
@@ -162,7 +162,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tools/server/server-slot-sched.cpp            |   221 +-
  tools/server/server-slot-sched.h              |    62 +
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 57 files changed, 16639 insertions(+), 4613 deletions(-)
+ 57 files changed, 16650 insertions(+), 4613 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -3428,11 +3428,11 @@ index ecb2563a6..b05bdc046 100644
              need_f16_K = !tile_ok || K->type != tile_type;
              need_f16_V = !tile_ok || V->type != tile_type;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-index 4cf9bc33e..a30954d94 100644
+index 8ab02d00c..d1b8a475a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -901,47 +901,79 @@ bool ggml_cuda_slab_active(int device) {
-     return g_slabs[device].inited;
+@@ -927,47 +927,79 @@ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
+     return total;
  }
  
 -// May `[dst, dst+nbytes)` be the destination of a raw cross-device peer copy?  A peer copy into a slab range
@@ -3531,7 +3531,7 @@ index 4cf9bc33e..a30954d94 100644
  }
  
  // The slab declined because `work estimate + cache floor` does not fit on this device (see
-@@ -1908,7 +1940,9 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
+@@ -1989,7 +2021,9 @@ void * ggml_cuda_slab_arena_alloc(int device, size_t size) {
          }
          return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
      }
@@ -4539,7 +4539,7 @@ index de9e69f5c..ba304ff8c 100644
      }
      ggml_cuda_gdn_norm_gate_census_decline(cuda_ctx, cgraph, i);   // census only, and only with the SILU switch off
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-vmm.h b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
-index 697cb99ca..c9b4291f1 100644
+index 39ffad300..2ab543de5 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-vmm.h
 +++ b/ggml/src/ggml-cuda/ggml-cuda-vmm.h
 @@ -26,13 +26,16 @@ bool   ggml_cuda_slab_configured();
@@ -4562,11 +4562,11 @@ index 697cb99ca..c9b4291f1 100644
  // false => stage the copy through pinned host memory.
 -bool   ggml_cuda_slab_peer_copy_ok(const void * dst, size_t nbytes);
 +bool   ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes);
+ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device);
  // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
  // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.
- bool   ggml_cuda_slab_cache_unusable(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 4dfd01422..062e9e05f 100644
+index 4dfd01422..8f2ba6e2b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4,6 +4,7 @@
@@ -13192,7 +13192,7 @@ index 4dfd01422..062e9e05f 100644
              // this device's token slice of a mirrored input: one contiguous copy starting at the token
              // the meta backend recorded in op_params[1] (0, i.e. a plain copy, on a single backend)
              const ggml_tensor * src = dst->src[0];
-@@ -9797,1694 +12322,2857 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
+@@ -9797,1694 +12322,2868 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
              if (!ggml_cuda_op_internal(ctx, dst)) {
                  return false;
              }
@@ -13276,6 +13276,12 @@ index 4dfd01422..062e9e05f 100644
 +    // LLAMA_KV_REGION=1, `llama_io_write_host::flush_async` -> this assert).
 +    GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
 +
++    // The meta (tensor-split) backend forwards set_tensor_async per child, so do not assume the caller left
++    // this backend's device current: both the upload ring and the fallback cudaMemcpyAsync on cuda_ctx->stream()
++    // require the owning device to be active (on Windows WDDM/HIP, hipMemcpyAsync on a VMM slab pointer with a
++    // non-owner device current access-violates inside amdhip64_7.dll).
++    ggml_cuda_set_device(cuda_ctx->device);
++
 +    // A pinned-source cudaMemcpyAsync is read by the copy engine when the stream reaches it, not when it is
 +    // issued, so the caller must not modify `data` until the copy has completed -- and this path's caller
 +    // cannot promise that: the scheduler uses it for a host-resident *split* input, and the one that bites is
@@ -13286,9 +13292,6 @@ index 4dfd01422..062e9e05f 100644
 +    // optimisation.
 +    if (size > 0 && size <= GGML_CUDA_ASYNC_INPUT_MAX &&
 +        ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-+        // the ring is per device, and the meta (tensor-split) backend forwards set_tensor_async per child,
-+        // so do not assume the caller left this backend's device current
-+        ggml_cuda_set_device(cuda_ctx->device);
 +        if (ggml_cuda_async_input_set(cuda_ctx->device, (char *) tensor->data + offset, data, size)) {
 +            return;
 +        }
@@ -13345,6 +13348,12 @@ index 4dfd01422..062e9e05f 100644
 +    // LLAMA_KV_REGION=1, `llama_io_write_host::flush_async` -> this assert).
 +    GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
 +    ggml_cuda_async_input_drain(cuda_ctx->device);
++
++    // Match the 2-D twin (ggml_backend_cuda_get_tensor_2d_async): the meta (tensor-split) backend forwards per
++    // child (and ggml_backend_tensor_get_2d_async delegates n_copies <= 1 here), so select this context's device
++    // before issuing cudaMemcpyAsync on its stream.  On Windows WDDM/HIP, hipMemcpyAsync from an owner-only VMM
++    // slab pointer while another device is current access-violates (0xC0000005) inside amdhip64_7.dll.
++    ggml_cuda_set_device(cuda_ctx->device);
 +
 +    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 +}
@@ -13665,6 +13674,7 @@ index 4dfd01422..062e9e05f 100644
 +        const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
 +        const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
 +        if (src_physical == dst_physical) {
++            ggml_cuda_set_device(cuda_ctx_src->device);
 +            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
 +        } else {
 +#ifdef GGML_CUDA_NO_PEER_COPY
@@ -13702,6 +13712,7 @@ index 4dfd01422..062e9e05f 100644
 +        }
 +    } else {
 +        // src and dst are on the same backend
++        ggml_cuda_set_device(cuda_ctx_src->device);
 +        CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
 +    }
 +    return true;
@@ -17475,7 +17486,7 @@ index 4dfd01422..062e9e05f 100644
  static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
  static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
                                                   int64_t * gather_read);
-@@ -12409,10 +16097,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -12409,10 +16108,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_indexer_score_supported(dev_ctx->device, op);
          case GGML_OP_INDEXER_FILL:
              return ggml_cuda_indexer_fill_supported(dev_ctx->device, op);
@@ -17486,7 +17497,7 @@ index 4dfd01422..062e9e05f 100644
          case GGML_OP_FILL:
          case GGML_OP_CUMSUM:
          case GGML_OP_TRI:
-@@ -12566,6 +16250,9 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
+@@ -12566,6 +16261,9 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
  
  static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
      GGML_UNUSED(dev);
@@ -17496,7 +17507,7 @@ index 4dfd01422..062e9e05f 100644
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
-@@ -13529,6 +17216,44 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_split_for_dev
+@@ -13529,6 +17227,44 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_split_for_dev
      return nullptr;
  }
  
@@ -17541,7 +17552,7 @@ index 4dfd01422..062e9e05f 100644
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
      if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
-@@ -13582,6 +17307,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -13582,6 +17318,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *)ggml_backend_cuda_comm_init;
      }
@@ -18009,7 +18020,7 @@ index 6612529b2..7f83b5ba3 100644
      }
      if constexpr (type != GGML_TYPE_NVFP4) {
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index 8a8e66029..95987403c 100644
+index 5696f4148..a263c2483 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -318,6 +318,7 @@ struct table_t {
@@ -18028,7 +18039,7 @@ index 8a8e66029..95987403c 100644
  bool                                g_heat_dead       = false; // too many soft-fails: off for this session
  int                                 g_heat_fails      = 0;
  int                                 g_heat_max_fails  = 3;
-@@ -6469,6 +6471,7 @@ static void heat_map_open_locked(const char * model_path) {
+@@ -6476,6 +6478,7 @@ static void heat_map_open_locked(const char * model_path) {
          g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
          g_heat_write_ok = access(env_dir, W_OK) == 0;
      } else if (g_heat_frozen) {
@@ -18036,7 +18047,7 @@ index 8a8e66029..95987403c 100644
          g_heat_write_ok = false;
      } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
          // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
-@@ -8401,6 +8404,8 @@ static bool residency_audit_locked(int device) {
+@@ -8408,6 +8411,8 @@ static bool residency_audit_locked(int device) {
          }
          all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
      }
@@ -18045,7 +18056,7 @@ index 8a8e66029..95987403c 100644
      if (cov != cov_m || all != all_m) {
          GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                        "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
-@@ -8487,6 +8492,9 @@ int64_t moe_cache_resident_bytes(int device) {
+@@ -8494,6 +8499,9 @@ int64_t moe_cache_resident_bytes(int device) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return 0;
      }
@@ -18055,7 +18066,7 @@ index 8a8e66029..95987403c 100644
  bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
      if (gather_read != nullptr) {
          *gather_read = moe_cache_gather_read(device);
-@@ -8500,6 +8508,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
+@@ -8507,6 +8515,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
      // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
      // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
      // mirrors' comment.
@@ -18064,7 +18075,7 @@ index 8a8e66029..95987403c 100644
      if (covered != nullptr) { *covered = cov; }
      if (host != nullptr)    { *host    = all; }
      return all > 0;
-@@ -11583,6 +11593,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+@@ -11590,6 +11600,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                              t.prs_n = ne;
                          }
                          t.prs_host.assign(prs_new.begin(), prs_new.end());
@@ -18072,7 +18083,7 @@ index 8a8e66029..95987403c 100644
                          t.prs_arena = (void *) t.arena;
                          t.prs_slots = t.slots;
                          if (cudaMemcpyAsync(t.prs_dev, prs_new.data(), (size_t) ne * sizeof(int32_t),
-@@ -11664,6 +11675,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+@@ -11671,6 +11682,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
                  (void) cudaGetLastError();
                  return false;
              }
@@ -18080,7 +18091,7 @@ index 8a8e66029..95987403c 100644
              t.prs_arena = (void *) t.arena;
              t.prs_slots = t.slots;
              g_prs_rebuilds++;
-@@ -11746,6 +11758,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+@@ -11753,6 +11765,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
          }
  
          // Refresh the immutable snapshot when the cache wrote since we built it, or the arena moved.
@@ -18088,7 +18099,7 @@ index 8a8e66029..95987403c 100644
          if (t.prs_dev == nullptr || t.prs_n != t.n_experts) {
              if (t.prs_dev != nullptr) {
                  (void) cudaFree(t.prs_dev);
-@@ -11980,6 +11993,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
+@@ -11987,6 +12000,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
  // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
  static void pf_read_wait(std::atomic<int> & pending) {
      pf_pool_t * P = pf_pool();
@@ -18096,7 +18107,7 @@ index 8a8e66029..95987403c 100644
          pf_job_t * job = nullptr;
          {
              std::lock_guard<std::mutex> lk(P->m);
-@@ -11993,6 +12007,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
+@@ -12000,6 +12014,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
              continue;
          }
          std::unique_lock<std::mutex> lk(P->m);
@@ -18104,7 +18115,7 @@ index 8a8e66029..95987403c 100644
              P->done.wait_for(lk, std::chrono::milliseconds(1));
          }
      }
-@@ -13153,6 +13168,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -13160,6 +13175,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
      // pool so a run without `--host-experts pool` pays nothing.
      if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
@@ -18112,7 +18123,7 @@ index 8a8e66029..95987403c 100644
          g_pool_rank_done = true;
          pool_rank_from_prefill_locked();
      }
-@@ -15006,6 +15022,8 @@ static void report_locked() {
+@@ -15013,6 +15029,8 @@ static void report_locked() {
          // One census op per (layer, role, device) table per token; integer division loses at most
          // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
          // table set (which the model teardown has already freed by the time this report runs).

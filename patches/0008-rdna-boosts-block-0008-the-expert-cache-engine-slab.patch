@@ -1,4 +1,4 @@
-From 0627cece43632786016f653941316ad6df7ce826 Mon Sep 17 00:00:00 2001
+From bbe782f600e24cbc0bd064498906b9d0d383aeb0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/19] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -39,7 +39,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
  ggml/src/ggml-cuda/mmvq.cu                    |     5 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13266 +++++++++++++++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13273 +++++++++++++++-
  ggml/src/ggml-cuda/moe-expert-cache.h         |   326 +
  ggml/src/ggml-cuda/topk-moe.cu                |    25 +-
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
@@ -49,7 +49,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 14791 insertions(+), 27 deletions(-)
+ 28 files changed, 14798 insertions(+), 27 deletions(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -2032,10 +2032,10 @@ index 4849ff836..ad7f07ac6 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index dfdd6a33f..7903dea9b 100644
+index dfdd6a33f..c500af98e 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,52 +1,8813 @@
+@@ -1,52 +1,8820 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -5010,7 +5010,14 @@ index dfdd6a33f..7903dea9b 100644
 +                const int64_t ceiling_mib = shm_avail_res_mib > 0
 +                    ? shm_avail_res_mib
 +                    : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
-+                const int64_t res_mib  = shm_resident_mib > 0 ? shm_resident_mib : 0;
++                // The current device as a position in this library's device table, not the runtime ordinal:
++                // r401's per-arch filter renumbers them (ggml_cuda_get_device translates, INVARIANTS r511).
++                // On Windows WDDM/HIP, hipMemMap bills each GPU's VMM slab against host shared/non-local
++                // memory, while ggml_hip_win_shared_mem_budget only queries cur_dev's adapter. Add other
++                // devices' mapped slabs so multi-GPU SLAB=1 + pinned host pool stays under the WDDM cliff.
++                const int cur_dev = ggml_cuda_get_device();
++                const int64_t other_slab_mib = (int64_t) (ggml_cuda_slab_mapped_bytes_other(cur_dev) >> 20);
++                const int64_t res_mib  = (shm_resident_mib > 0 ? shm_resident_mib : 0) + other_slab_mib;
 +                const int64_t free_mib = ceiling_mib > res_mib ? (ceiling_mib - res_mib) : 0;
 +                const int64_t raw_cap  = (int64_t) ((double) free_mib * (double) pct_clamped / 100.0) * 1024 * 1024;
 +                // Keep >= 1 byte when ceiling_mib > 0 so pool_ram_cap_locked() > 0 stays armed even if
@@ -10852,7 +10859,7 @@ index dfdd6a33f..7903dea9b 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -58,13 +8819,4512 @@ void moe_cache_set_host_pool(bool on) {
+@@ -58,13 +8826,4512 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.

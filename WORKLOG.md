@@ -16,6 +16,53 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.003 (r515) -- PR #500 folded: shared async-copy device selection and the Windows WDDM per-GPU VMM slab budget (blocks `0001` + `0008` + `0012` + `0016`)
+
+**What landed.**  Contributor PR #500 (`@zhq445078388`, PR #498's follow-up; register form in `CONTRIBUTORS.md`)
+closes both `-sm tensor` + `GGML_CUDA_SLAB=1` blockers recorded in r511: (a) the shared async copy paths --
+`ggml_backend_cuda_get_tensor_async()` (the 2-D `n_copies <= 1` delegation target), `ggml_backend_cuda_set_tensor_async()`
+and `ggml_backend_cuda_cpy_tensor_async_impl()`'s same-physical / same-backend D2D branches -- never selected the
+owning device before `cudaMemcpyAsync`, so an owner-only WDDM VMM slab copied while another device was current
+access-violated (`0xC0000005`); (b) the contributor's direct `amdhip64_7.dll` probe shows `hipMemCreate(S)` costs 1x S
+commit and `hipMemMap(S)` another 1x S commit plus 1x S physical host RAM (and 1x S non-local aperture), so on
+Windows WDDM the slab is capped per GPU at the remaining devices' fair share of `min(35% TotalPhys - mapped_so_far,
+(avail_commit - 4 GiB)/2, avail_phys - 4 GiB)` (block `0012`), `ggml_cuda_slab_mapped_bytes_other()` is added to the
+pinned-pool WDDM clamp (blocks `0001` + `0008`), and `GGML_CUDA_SLAB` stays default `0` there with the rationale
+updated from the stale `hipMemSetAccess` note to the measured `hipMemMap` cost.  Hunk placement by owning line:
+`0001` the slab's `<windows.h>` include/comment/`ggml_cuda_slab_mapped_bytes_other()` + `ggml-cuda-vmm.h` prototype,
+`0008` the `pool_ram_cap_locked()` other-slabs term, `0012` the WDDM cap in `ggml_cuda_slab_init_locked()`, `0016`
+the four shared `ggml_cuda_set_device()` sites.
+
+**Assessment and correction.**  Every checkable claim reproduced or read true against the r514 tree (the three
+missing `set_device` sites, the `get_tensor_2d_async` `n_copies <= 1` delegation, the 2-D twins' existing
+set_device, and a clean zero-offset apply to the tip).  One defect was corrected at the fold: the submission passed a
+raw `cudaGetDevice()` runtime ordinal to `ggml_cuda_slab_mapped_bytes_other(exclude_device)`, which compares against
+the logical `g_slabs[]` index -- r401's per-arch filter renumbers them (the same logical/physical class r511 fixed),
+so the fold uses `ggml_cuda_get_device()`, the table-position translator.  The contributor's Windows arms (the
+accounting probe, symmetric 11.06 GiB slabs on `-sm tensor`, byte-identical 35B-A3B and Flash-Next IQ3_S greedy
+hashes `SLAB=0` vs `SLAB=1`, 3-arch compile of the changed TUs) are recorded as theirs; the shared code is neutral
+here.
+
+**Re-cut and trees.**  Blocks `0001`/`0008`/`0012`/`0016` amended, blocks `0002`-`0007`/`0009`-`0011`/`0013`-`0015`/
+`0017`/`0018`/`0300` replayed (their deltas are byte-identical to r514); optional `0100` re-cut on the new default
+tree (diff unchanged, sha256 `5488d1d612addbd4c61a8d6f282315a0504572eae7f31802e98bd84b907ad5be`, tree
+`2339889df03494eff08882e6c1bb935250de0fdd`).  Canonical derived tip `86bc68a30b4d587ebdef7529766aa7275fa2981d`,
+tree `392cda2ce714d90426ba522d4df1856223cc1d7c`; the record moved whole to
+`archive/work/win32-slab-smtensor-r511/`.
+
+**Gates on this box (gfx1201, ROCm 10.2).**  `validate-set.sh` **OK** (strict apply and tree match, optional strict
+apply/tree, Windows portability 1375 files, credit, rung reconciliation **0 unexplained** vs r514, closure **11** =
+baseline, block syntax **76** = baseline, tree hygiene); `gate-optional-build.sh` (gate 47) **PASS** (tree
+`2339889df`, all target, 16/16 shlibs, 402 s); whole-set `all` build at the tip (clean warnings) and
+`check-shlib-symbols.sh` **16/16**; coherence byte-identical to the r514 build on Qwen3.5-4B Q8_0 (`111 chars
+sha=7e6229b260f6`) and 9B Q8_0 (`280 chars sha=e695eadd5e3e`); `gate-prefill-logits.sh` **PASS mean KLD 0.000000 /
+same-top-p 100.000 %** against the recorded base; `gate-state-pipe.sh` **PASS** (pipe/copy0/pipe1/read1/sync all
+5/5 restored byte-identical, save+load 0.38x the sync arm, GPU journal clean).
+
+Record: `patches/README.md` (261214.003 amendments, blocks `0001`/`0008`/`0012`/`0016`), `DIAGNOSTIC.md` §1.3,
+`INVARIANTS.md` r515, `CONTRIBUTORS.md` (PR #500), `optional/two-lane-prefill/README.md`,
+`archive/work/win32-slab-smtensor-r511/`.
+
 ## 261214.002 (r514) -- the release actions: tag `v19-8e821c729-r514`, delivery push, fork re-cut (tip `f6f242392`, tree `d1e989c0`), images owed to the radiance worker
 
 **What was published.**  Delivery `main` at `fbb2d204` with the annotated tag `v19-8e821c729-r514` (pushed to

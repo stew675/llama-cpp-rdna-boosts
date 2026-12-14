@@ -5911,3 +5911,40 @@ Record: `WORKLOG.md` 261213.024; `patches/README.md` (the `261213.024` amendment
 
 Record: `WORKLOG.md` 261214.001/002; `patches/README.md` blocks `0003` / `0010` / `0012`; `DIAGNOSTIC.md` §59;
 `GREEDY-PURITY.md` §123; `benchmarks/2026-12-14-hc-mix-q6k-up.md`; `archive/work/hc-mix-q6k-r512/`.
+
+## r515 (2026-12-14, contributor PR #500) -- the Windows WDDM `-sm tensor` + `GGML_CUDA_SLAB=1` crash is a missing
+`ggml_cuda_set_device()` on the async copy paths, and a WDDM `hipMemMap` bills 1x host RAM + 2x commit
+
+1. **An async copy needs its owning device CURRENT, and three shared paths did not select it.**  The 2-D async
+   twins always called `ggml_cuda_set_device(cuda_ctx->device)`; `ggml_backend_cuda_get_tensor_async()` never did
+   before its D2H `cudaMemcpyAsync`, `ggml_backend_cuda_set_tensor_async()` only did it inside the small
+   upload-ring branch (leaving the fallback H2D unguarded), and `ggml_backend_cuda_cpy_tensor_async_impl()` lacked
+   it on the same-physical and same-backend D2D branches.  `ggml_backend_tensor_get_2d_async()` delegates
+   `n_copies <= 1` to the 1-D getter, so a `-sm tensor` readback from an owner-only VMM slab with another device
+   current access-violated (`0xC0000005` reading `0x0C`) inside `amdhip64_7.dll`.  All four sites now select their
+   own device (the fix is shared code; Linux gates are neutrality: coherence, `gate-prefill-logits` 0.000000 /
+   100.000 %, `gate-state-pipe` PASS).
+2. **On Windows WDDM/HIP, `hipMemMap` of a VMM slab costs 1x host RAM + 1x extra commit + 1x non-local aperture
+   on top of `hipMemCreate`'s 1x commit.**  The contributor's direct `amdhip64_7.dll` 10 GiB step probe
+   (Win11 / 64 GiB / 2x R9700 / ROCm 10.2): `hipMalloc` = 0 phys, 1x commit; `hipMemCreate` = 0 phys, 1x commit;
+   `hipMemMap` = +1x physical host RAM, +1x commit, +1x WDDM non-local, held until `hipMemAddressFree`.  So two
+   GPUs mapping ~28 GiB slabs exhaust commit and starve each other, and `pool_ram_cap_locked()`'s
+   `AvailableForReservation` clamp only saw the current adapter.  `GGML_CUDA_SLAB` therefore stays default `0` on
+   Windows WDDM, now for the measured cost rather than the r493/r506 `hipMemSetAccess` crash (the owner grant was
+   measured working here with `GGML_CUDA_SLAB=1` on 1 GPU, `-sm layer` and `-sm tensor`).
+3. **The WDDM cap is per device and its device index is the logical table position.**  Under
+   `_WIN32 && GGML_USE_HIP`, `ggml_cuda_slab_init_locked()` caps `want` and `va` at the remaining devices' fair
+   share of `min(35% TotalPhys - mapped_so_far, (avail_commit - 4 GiB)/2, avail_phys - 4 GiB)`;
+   `ggml_cuda_slab_mapped_bytes_other(exclude_device)` is added to the pinned-pool WDDM clamp.  The submission
+   passed a raw `cudaGetDevice()` runtime ordinal to that query, which compares against the logical `g_slabs[]`
+   index -- the same mismatch r511 fixed in the peer-copy query, since r401's per-arch filter renumbers them.  The
+   fold uses `ggml_cuda_get_device()`, the table-position translator, and records it in the block's comment.
+4. **Evidence model (r466/r479/r493/r506):** the Windows arms are the contributor's (the accounting probe, the
+   symmetric 11.06 GiB slab pair, byte-identical 35B-A3B and Flash-Next IQ3_S greedy hashes `SLAB=0` vs `SLAB=1`
+   on 1 GPU / `-sm layer` / `-sm tensor`, and the 3-arch compile of the changed TUs).  On this Linux box the
+   `_WIN32` blocks compile out (`validate-set.sh` green, rung reconciliation 0 unexplained, closure 11 =
+   baseline, block syntax 76 = baseline, `gate-optional-build` PASS on tree `2339889df`, the whole-set `all` build
+   clean, `check-shlib-symbols` 16/16), and the shared change is neutral in text and logits.
+
+Record: `WORKLOG.md` 261214.003; `patches/README.md` blocks `0001`/`0008`/`0012`/`0016`; `DIAGNOSTIC.md` §1.3;
+`CONTRIBUTORS.md` (PR #500); `archive/work/win32-slab-smtensor-r511/`.
