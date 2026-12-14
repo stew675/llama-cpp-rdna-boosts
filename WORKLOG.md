@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.018 (r522) -- the release actions: tag `v19-8e821c729-r522`, delivery push, fork re-cut (tip `4e0edbed6`, tree `4fd669ffb138`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r522` (tag object `439cc9d6f`, pointing at `090bb2f2`) on
+delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`4fd669ffb13828ffcdc0a1e661b9409ea3747f0d`, tip `4e0edbed6695a9ac1a2876ff4965c3d9fd8fb587`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100` tree
+on the new default is `cd53a4234606416911cbacc626529fee7b412930` (sha256
+`cf5b89e0e6c9b25c376e2f55bc458aa38f6c2305cee984de1415fa215e361909`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.017 on the same tree
+`4fd669ffb13828ffcdc0a1e661b9409ea3747f0d` (whole-set `all` build, `validate-set`, `check-shlib-symbols` 16/16,
+coherence `111 chars sha=7e6229b260f6`, canonical prefill-logit `0.000000 / 100.000 %`, `gate-optional-build`
+gate 47 on tree `cd53a4234606`, `check-gen-docs`, `check-windows-paths`, `build-containers.sh --check-module
+--force` covering all 11 arches, GPU-fault scan clean, Linux preprocessor neutrality and Windows-target parse,
+and gfx1100/gfx1151 single-TU cross-compiles), so the refresh owed the re-cut, the `.tree`/`.tip` equality and
+the push (release cycle rule 3): the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`4fd669ffb13828ffcdc0a1e661b9409ea3747f0d` / tip `4e0edbed6`, and pushed to the personal fork only.  Gate
+evidence remains recorded on that tree and optional tree in the ledger.  PR #504 was answered with the
+assessment and closed as folded.
+
 ## 261214.017 (r522) -- PR #504 folded: the remaining Windows WDDM blocking-site flush hooks (block `0016`)
 
 **What landed.**  Contributor PR #504 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) is the follow-up the
