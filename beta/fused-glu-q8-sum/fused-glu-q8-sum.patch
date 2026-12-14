@@ -1,0 +1,35 @@
+From 077bcc5a4988dd9c403d5c6921d86944ac3b37e0 Mon Sep 17 00:00:00 2001
+From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:44:36 -0600
+Subject: [PATCH 1/8] ggml-cuda: fused MoE gate/up+GLU stores the Q8_1 block
+ sum as d * sum(q)
+
+quantize_q8_1 stores d x (sum of the quantized values) since upstream 8fc037672; the fused 1-token kernel stored the raw float sum, so
+down types that read the stored sum (Q4_0/Q5_0 family) saw a different activation than the unfused path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/mmvq-moe.cu | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 03c5d41b4..a9e7a09cd 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -355,11 +355,11 @@ static __global__ void mul_mat_vec_q_moe(
+                 if (threadIdx.x < QK8_1) {
+                     const float xi = GGML_CUDA_NT_LOAD(&dst[channel_dst*stride_channel_dst + g*QK8_1 + threadIdx.x]);
+                     float amax = fabsf(xi);
+-                    float sum  = xi;
+                     amax = warp_reduce_max<QK8_1>(amax);
+-                    sum  = warp_reduce_sum<QK8_1>(sum);
+                     const float  d = amax / 127.0f;
+                     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++                    // d * (sum of the quantized values), as quantize_q8_1 stores it since upstream 8fc037672 (#31247)
++                    const float  sum = d * warp_reduce_sum<QK8_1, true>((int) q);
+                     block_q8_1 * ybase  = shared_expert ? fusion.shared_glu_q8 : fusion.glu_q8 + channel_dst*fusion.glu_q8_stride_channel;
+                     const uint32_t ystr = shared_expert ? fusion.shared_glu_q8_stride : fusion.glu_q8_stride_channel;
+                     block_q8_1 * y = ybase + g;
+-- 
+2.53.0
+
