@@ -1,0 +1,137 @@
+From 51575038c1f43947661a9d3f4548bfe139ae5513 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 09:54:48 +0800
+Subject: [PATCH] moe-expert-cache: attribute host-pool ceiling logs to
+ MOE_HOST_POOL_WIN32_SHM_PCT when tighter
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 64 ++++++++++++++++++++------
+ 1 file changed, 50 insertions(+), 14 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 95987403c..936777feb 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -559,6 +559,10 @@ int     g_pool_ram_pct     = 85;     // MOE_HOST_POOL_RAM_PCT: ceiling on the WH
+                                      //   ceiling allows; 85 % of MemAvailable pins ~2 GiB more of the set and
+                                      //   stays clear of swap (see ENVIRONMENT.md).
+ int64_t g_pool_ram_cap     = -1;     // bytes; -1 = not computed yet
++// Which ceiling set g_pool_ram_cap: 0 = MOE_HOST_POOL_RAM_PCT, 1 = MOE_HOST_POOL_WIN32_SHM_PCT,
++// 2 = Windows WDDM fallback 30% of MemAvailable (always 0 on non-Windows/non-HIP).
++int     g_pool_ram_cap_src = 0;
++int     g_pool_ram_cap_win32_pct = 0;
+ int64_t g_pool_ram_used    = 0;      // bytes pinned by the pools built so far
+ // wip/host-pool-speed W3: the ceiling's DISTRIBUTION.  The clamp used to shave the REGISTRATION-ORDER TAIL
+ // down to the one-slot floor, which starved the last ~14 tables of a 144-table model at RAM_PCT 70 and cost
+@@ -3358,6 +3362,8 @@ static int64_t pool_ram_cap_locked() {
+                 }
+                 if (shm_cap > 0 && (g_pool_ram_cap <= 0 || shm_cap < g_pool_ram_cap)) {
+                     g_pool_ram_cap = shm_cap;
++                    g_pool_ram_cap_src = 1;
++                    g_pool_ram_cap_win32_pct = pct_clamped;
+                     GGML_LOG_INFO("%s: Windows WDDM non-local reservation cap: %d%% of (%lld - %lld) MiB = %.1f MiB "
+                                   "(shared budget %lld MiB; MOE_HOST_POOL_WIN32_SHM_PCT; 0 disables)\n",
+                                   __func__, pct_clamped, (long long) ceiling_mib, (long long) res_mib,
+@@ -3368,6 +3374,7 @@ static int64_t pool_ram_cap_locked() {
+                 const int64_t fb_cap = (int64_t) ((double) avail * 0.30);
+                 if (fb_cap > 0 && (g_pool_ram_cap <= 0 || fb_cap < g_pool_ram_cap)) {
+                     g_pool_ram_cap = fb_cap;
++                    g_pool_ram_cap_src = 2;
+                     GGML_LOG_INFO("%s: Windows WDDM non-local query unavailable; fallback cap 30%% of "
+                                   "MemAvailable = %.1f MiB (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
+                                   __func__, (double) g_pool_ram_cap / (1024.0 * 1024.0));
+@@ -3379,6 +3386,16 @@ static int64_t pool_ram_cap_locked() {
+     return g_pool_ram_cap;
+ }
+ 
++static void pool_ram_cap_desc(char * out, size_t sz) {
++    if (g_pool_ram_cap_src == 1) {
++        snprintf(out, sz, "MOE_HOST_POOL_WIN32_SHM_PCT %d %% of WDDM non-local reservation", g_pool_ram_cap_win32_pct);
++    } else if (g_pool_ram_cap_src == 2) {
++        snprintf(out, sz, "Windows WDDM fallback cap 30 %% of MemAvailable (MOE_HOST_POOL_WIN32_SHM_PCT)");
++    } else {
++        snprintf(out, sz, "MOE_HOST_POOL_RAM_PCT %d %% of MemAvailable", g_pool_ram_pct);
++    }
++}
++
+ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned_total, const table_t & t) {
+     // Do NOT test `g_pool_ram_pct > 0` here (r495).  `MOE_HOST_POOL_RAM_PCT=0` means "no ceiling", and the two
+     // things that must still run for it are the ones that TELL the operator what that costs: `pool_ram_cap_locked()`
+@@ -3440,13 +3457,30 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
+             if (g_pool_ram_scale > 1.0) {
+                 g_pool_ram_scale = 1.0;
+             }
+-            GGML_LOG_INFO("%s: the host pool does not fit the RAM ceiling: planned %.1f MiB against %.1f MiB "
+-                          "(%d%% of MemAvailable), so EVERY table's slots are scaled by %.3f instead of "
+-                          "starving the tables that register last (MOE_HOST_POOL_FRAC is a percentage of the "
+-                          "model's HOST EXPERT SET, not of RAM; lower it, or raise MOE_HOST_POOL_RAM_PCT, to "
+-                          "size this deliberately)\n",
+-                          __func__, (double) planned_total / (1024.0 * 1024.0),
+-                          (double) g_pool_ram_cap / (1024.0 * 1024.0), g_pool_ram_pct, g_pool_ram_scale);
++            if (g_pool_ram_cap_src == 1) {
++                GGML_LOG_INFO("%s: the host pool does not fit the Windows WDDM non-local ceiling: planned %.1f MiB "
++                              "against %.1f MiB (%d%% of WDDM non-local reservation), so EVERY table's slots are "
++                              "scaled by %.3f instead of starving the tables that register last (MOE_HOST_POOL_FRAC "
++                              "is a percentage of the model's HOST EXPERT SET, not of the WDDM shared reservation; "
++                              "lower it, or raise MOE_HOST_POOL_WIN32_SHM_PCT, to size this deliberately)\n",
++                              __func__, (double) planned_total / (1024.0 * 1024.0),
++                              (double) g_pool_ram_cap / (1024.0 * 1024.0), g_pool_ram_cap_win32_pct, g_pool_ram_scale);
++            } else if (g_pool_ram_cap_src == 2) {
++                GGML_LOG_INFO("%s: the host pool does not fit the Windows WDDM fallback ceiling: planned %.1f MiB "
++                              "against %.1f MiB (30%% of MemAvailable), so EVERY table's slots are scaled by %.3f "
++                              "instead of starving the tables that register last (lower MOE_HOST_POOL_FRAC, or set "
++                              "MOE_HOST_POOL_WIN32_SHM_PCT=0, to size this deliberately)\n",
++                              __func__, (double) planned_total / (1024.0 * 1024.0),
++                              (double) g_pool_ram_cap / (1024.0 * 1024.0), g_pool_ram_scale);
++            } else {
++                GGML_LOG_INFO("%s: the host pool does not fit the RAM ceiling: planned %.1f MiB against %.1f MiB "
++                              "(%d%% of MemAvailable), so EVERY table's slots are scaled by %.3f instead of "
++                              "starving the tables that register last (MOE_HOST_POOL_FRAC is a percentage of the "
++                              "model's HOST EXPERT SET, not of RAM; lower it, or raise MOE_HOST_POOL_RAM_PCT, to "
++                              "size this deliberately)\n",
++                              __func__, (double) planned_total / (1024.0 * 1024.0),
++                              (double) g_pool_ram_cap / (1024.0 * 1024.0), g_pool_ram_pct, g_pool_ram_scale);
++            }
+         } else {
+             g_pool_ram_scale = 1.0;
+         }
+@@ -3502,7 +3536,7 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
+     const char * exch   = !g_pool_sink     ? "the arena exchange is OFF (MOE_HOST_POOL_SINK=0)"
+                         : (mirror||near_mirror) ? "the arena exchange is INERT for it (no reserve, no demote)"
+                                            : "the arena exchange is ENGAGED for it";
+-    char budget[256];
++    char budget[320];
+     if (g_pool_budget_explicit) {
+         // A RESOLVED budget in bytes: `MOE_HOST_POOL_MIB=N`, `-lme N`, or the bytes the loader resolved for
+         // `-lme auto` (it applies MOE_HOST_LIMIT_FRAC there, i.e. the RAM accounting already happened, on the
+@@ -3515,19 +3549,21 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
+     } else if (g_pool_total_bytes > 0) {
+         // DERIVED even though it arrived as bytes: `-lme auto`'s resolution.  The ceiling may still scale it,
+         // and the report below says so when it does.
+-        char scaled[96];
++        char scaled[144];
+         if (g_pool_ram_scale >= 0.0 && g_pool_ram_scale < 1.0) {
+-            snprintf(scaled, sizeof(scaled), ", scaled by %.3f by MOE_HOST_POOL_RAM_PCT %d %% of MemAvailable",
+-                     g_pool_ram_scale, g_pool_ram_pct);
++            char cap_desc[112];
++            pool_ram_cap_desc(cap_desc, sizeof(cap_desc));
++            snprintf(scaled, sizeof(scaled), ", scaled by %.3f by %s", g_pool_ram_scale, cap_desc);
+         } else {
+             snprintf(scaled, sizeof(scaled), ", under the RAM ceiling");
+         }
+         snprintf(budget, sizeof(budget), "a DERIVED budget of %.1f MiB (the loader's `-lme auto` resolution)%s",
+                  (double) g_pool_total_bytes / (1024.0 * 1024.0), scaled);
+     } else if (g_pool_ram_scale >= 0.0 && g_pool_ram_scale < 1.0) {
+-        snprintf(budget, sizeof(budget), "a derived budget of %.1f MiB, scaled by %.3f by "
+-                 "MOE_HOST_POOL_RAM_PCT %d %% of MemAvailable",
+-                 (double) planned_pool / (1024.0 * 1024.0), g_pool_ram_scale, g_pool_ram_pct);
++        char cap_desc[112];
++        pool_ram_cap_desc(cap_desc, sizeof(cap_desc));
++        snprintf(budget, sizeof(budget), "a derived budget of %.1f MiB, scaled by %.3f by %s",
++                 (double) planned_pool / (1024.0 * 1024.0), g_pool_ram_scale, cap_desc);
+     } else {
+         snprintf(budget, sizeof(budget), "a derived budget of %.1f MiB (MOE_HOST_POOL_FRAC/COV of the host "
+                  "expert set), under the RAM ceiling", (double) planned_pool / (1024.0 * 1024.0));
+-- 
+2.55.0.windows.5
+
