@@ -1,0 +1,126 @@
+From f9c1e053a3511fd12ff2e28866a5ca7fb6859460 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 13 Dec 2026 07:45:31 +0800
+Subject: [PATCH 2/2] kv-window: allow asymmetric K/V row sizes (K8V4/K8V5_1)
+ in kv_window_setup and attendance pool
+
+- The backend VMM region (ggml_backend_cuda_kv_region_grow_cells) and triple-buffer KV stage
+  ring (ggml_cuda_kv_stage_fill) already track each K and V tensor's cell stride (nb1)
+  independently, but kv_window_setup() and the attendance-pool geometry check rejected K8V4
+  because they required ck == cv across K and V.
+- Track uniform cell_k and uniform cell_v separately (cell_sum += ck + cv) so --kv-window and
+  K8V4 compose natively (9.8 KiB/cell vs 12.8 KiB/cell on Flash-Next: -23.5% spill bytes and
+  +30.8% more resident cells in the same VRAM window).
+---
+ src/llama-kv-region.cpp | 42 ++++++++++++++++++++++-------------------
+ 1 file changed, 23 insertions(+), 19 deletions(-)
+
+diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
+index 63d86857e..b832725ae 100644
+--- a/src/llama-kv-region.cpp
++++ b/src/llama-kv-region.cpp
+@@ -567,21 +567,23 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+             w = 0;
+         }
+         const uint32_t n_tail = (w != 0 && kv_size > w) ? kv_size - w : 0;
+-        size_t cell = 0;
+-        size_t n_tens = 0;
++        size_t cell_k = 0;
++        size_t cell_v = 0;
++        size_t cell_sum = 0;
+         bool   uniform = n_tail != 0;
+         for (uint32_t il = 0; uniform && il < n_layer; ++il) {
+             if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                 continue;
+             }
+             const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+-            const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : ck;
+-            if (cell == 0) {
+-                cell = ck;
++            const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
++            if (cell_k == 0) {
++                cell_k = ck;
++                cell_v = cv;
+             }
+-            uniform = ck == cell && cv == cell;
++            uniform = ck == cell_k && cv == cell_v;
+             if (uniform) {
+-                n_tens += (!is_mla && v_enabled) ? 2 : 1;
++                cell_sum += ck + cv;
+             }
+         }
+         size_t spill_cap_bytes = 0;   // > 0 when the RAM budget clamped the window
+@@ -596,7 +598,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+             // cells) until the worst case -- every tail cell of the context -- fits the RAM budget the
+             // backend's `LLAMA_KV_SPILL_RAM_PCT` ceiling allows.  This is the creation-time decision; the
+             // backend keeps a run-time check for RAM that disappears under a running process.
+-            const size_t cell_all = cell * n_tens * n_stream;              // one cell, every tensor
++            const size_t cell_all = cell_sum * n_stream;                   // one cell, every tensor
+             const size_t budget   = llama_kv_region_spill_budget(model.dev_layer(0));
+             const size_t spill_worst = (size_t) n_tail * cell_all;
+             if (budget != SIZE_MAX && spill_worst > budget) {
+@@ -626,7 +628,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                            "across layers); the KV stays fully resident\n", __func__);
+         } else if (w_eff < kv_size) {
+             const size_t tail = (size_t) kv_size - w_eff;
+-            const size_t cell_all = cell * n_tens * n_stream;   // one cell: every K/V tensor, every stream
++            const size_t cell_all = cell_sum * n_stream;        // one cell: every K/V tensor, every stream
+             const double spill_mib = (double) tail * cell_all / 1048576.0;
+             // How far ONE STEP actually reads into the spill.  A cache with an indexer attends at most its
+             // `top_k` entries per step regardless of depth, so only the attended subset of the tail is read;
+@@ -694,8 +696,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+             uint32_t page = 0;
+             bool     uniform_page = true;
+             bool     uniform_cell = true;
+-            size_t   cell = 0;
+-            size_t   n_tens = 0;
++            size_t   cell_k = 0;
++            size_t   cell_v = 0;
++            size_t   cell_sum = 0;
+             for (uint32_t il = 0; il < n_layer; ++il) {
+                 if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                     continue;
+@@ -711,13 +714,14 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                 uniform_page = uniform_page && r == page;
+ 
+                 const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+-                const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : ck;
+-                if (cell == 0) {
+-                    cell = ck;
++                const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
++                if (cell_k == 0) {
++                    cell_k = ck;
++                    cell_v = cv;
+                 }
+-                uniform_cell = uniform_cell && ck == cell && cv == cell;
++                uniform_cell = uniform_cell && ck == cell_k && cv == cell_v;
+                 if (uniform_cell) {
+-                    n_tens += (!is_mla && v_enabled) ? 2 : 1;
++                    cell_sum += ck + cv;
+                 }
+             }
+ 
+@@ -763,7 +767,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                 }
+             }
+             // the pinned mirror is bounded by the same ceiling as the windowed KV's spill: it is NON-SWAPPABLE RAM
+-            size_t mirror_worst = (size_t) kv_size * cell * n_tens;
++            size_t mirror_worst = (size_t) kv_size * cell_sum;
+             if (why == nullptr) {
+                 const size_t budget = llama_kv_region_spill_budget(model.dev_layer(0));
+                 if (budget != SIZE_MAX && mirror_worst > budget) {
+@@ -818,9 +822,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                                "mirror (~%.2f MiB/token at a 90%% hit rate); prefill reads the mirror over the "
+                                "PCIe link.%s  `--kv-attendance-pool off` keeps the KV fully in VRAM.\n",
+                                __func__,
+-                               (double) n_pages*page*cell*n_tens / 1048576.0, n_pages, page,
++                               (double) n_pages*page*cell_sum / 1048576.0, n_pages, page,
+                                (double) mirror_worst / 1048576.0,
+-                               (double) (width*cell*n_tens*0.10) / 1048576.0,
++                               (double) (width*cell_sum*0.10) / 1048576.0,
+                                dev_note.c_str());
+             }
+         }
+-- 
+2.55.0.windows.5
+
