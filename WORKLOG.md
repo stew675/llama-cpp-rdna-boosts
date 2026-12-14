@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.004 (r515) -- the release actions: tag `v19-8e821c729-r515`, delivery push, fork re-cut (tip `86bc68a30`, tree `392cda2c`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r515` on delivery `main` at `fccafd8d` (pushed to
+`origin`); the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --build --gates --push`
+re-cut it at `.base` and checked it against `release.json`: tree `392cda2ce714d90426ba522d4df1856223cc1d7c`,
+tip `86bc68a30b4d587ebdef7529766aa7275fa2981d` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same).  The optional `0100` tree on the new default is
+`2339889df03494eff08882e6c1bb935250de0fdd` (sha256
+`5488d1d612addbd4c61a8d6f282315a0504572eae7f31802e98bd84b907ad5be`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  `fork-refresh.sh --build --gates` PASS: shared-library symbols 16/16, coherence
+(`Qwen3.5-4B-Q8_0`, seed 42, `111 chars sha=7e6229b260f6`, identical to the r514 build), prefill logits mean KLD
+`0.000000` / same-top-p `100.000 %` against the recorded 27B Q8_0 base.  The full r515 promotion gate set, the fold
+correction and the contributor's Windows arms are in `261214.003` below; gate evidence is recorded on tree
+`392cda2ce714d90426ba522d4df1856223cc1d7c` (`validate-set`, `check-shlib-symbols`, `gate-prefill-logits`,
+`gate-state-pipe`, `coherence`) and on optional tree `2339889df` (`gate-optional-build`).
+
 ## 261214.003 (r515) -- PR #500 folded: shared async-copy device selection and the Windows WDDM per-GPU VMM slab budget (blocks `0001` + `0008` + `0012` + `0016`)
 
 **What landed.**  Contributor PR #500 (`@zhq445078388`, PR #498's follow-up; register form in `CONTRIBUTORS.md`)
