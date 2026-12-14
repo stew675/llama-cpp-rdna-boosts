@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.002 (r514) -- the release actions: tag `v19-8e821c729-r514`, delivery push, fork re-cut (tip `f6f242392`, tree `d1e989c0`), images owed to the radiance worker
+
+**What was published.**  Delivery `main` at `fbb2d204` with the annotated tag `v19-8e821c729-r514` (pushed to
+`origin`); the fork's `rdna-boosts` branch force-pushed after a re-cut at `.base` with `scripts/fork-refresh.sh
+--build --gates --push` and checked against `release.json`: tree `d1e989c0195902a39b6f78ebe840dc00d5a181e0`, tip
+`f6f242392ba4d7b2a0b5a67b1283a201f4d1949c`, `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same.  The optional `0100` tree on the new default is `d7190440ac0e914e6aa83d5d9266f7d230bc00e6` (sha256
+`735785ccf25aa384ff2f253fccdd8cd23ab94f49dc55287ecea25566af06e15a`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; its last poll before the push was 09:30 (`up to date (r513)`), so
+`scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  `fork-refresh.sh --build --gates` PASS: shared-library symbols 16/16, coherence
+(`Qwen3.5-9B-Q8_0`, seed 42, 116 chars `0fcee4c7c9cb`, identical to the r513 build), prefill logits mean KLD
+`0.000000` / same-top-p `100.000 %` against the base recorded from r513 at the canonical 27B Q4_K_M point (the
+recorded base is `~/.cache/rdna-boosts/gates/prefill-logit-gfx1100-Qwen3.8-27B-UD-Q4_K_M-rocm-10.2.0-gfx1100.kld`,
+PPL 5.9311).  The full r514 promotion gate set and measurements are in `261214.001` below.  The release tag's
+commit carries the r514 patch set, `release.json`, the docs/credit/archive/benchmark records and the amended
+`scripts/gate-hc-fusions.sh`; this entry is the post-tag release record, as at r513.
+
 ## 261214.001 (r514) -- PR #516 folded: the Q6_K hc-up fused mixer (a documented numeric arm) and the RDNA3_0 dense Q6_K short-K mmvq block (bit-identical), in blocks `0003` + `0010` + `0012`
 
 **What landed.**  Contributor PR #516 (`@briansp2020`, register form -- `CONTRIBUTORS.md`) adds two independent
