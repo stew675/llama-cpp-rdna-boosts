@@ -16,7 +16,7 @@
 #                 (an optional artifact is cut against the current default
 #                 tree, never against a working branch or a part-applied set).
 #                 <dir> defaults to the directory that already holds a
-#                 NNNN-*.patch.  Repeat the flag for 0100 and 0101.  Nothing in
+#                 NNNN-*.patch.  Repeat the flag for each artifact (0100 today).  Nothing in
 #                 optional/ is part of the default chain.
 #
 # The default series is exported with `git format-patch --start-number 0`
@@ -29,7 +29,7 @@
 # THE BLOCK NUMBERING (r383 -- a block is a LAYER): `00xx` is the official supported
 # set (19 blocks, 0000-0018), `03xx` is a TEMPORARY block that IS in the default apply (0300, the
 # `-sm relaxed-tensor` port) and `01xx` is an OPTIONAL block that is NOT
-# (0100 two-lane-prefill, 0101 mixed K/V).  The official count `v<N>` is the
+# (0100 two-lane-prefill today).  The official count `v<N>` is the
 # number of 00xx blocks; the default apply is 00xx + 03xx.  `release.json`
 # records both (`n_blocks` / `n_default`) -- see scripts/make-release.sh and
 # AGENTS.md.
@@ -178,7 +178,7 @@ for spec in "${OPTIONAL_SPECS[@]}"; do
     [ "$rest" != "$rev" ] && dir="${rest#*:}"
     case "$num" in
         [0-9][0-9][0-9][0-9]) ;;
-        *) echo "ERROR: --optional $spec: the block number must be four digits (0100, 0101)" >&2; exit 2 ;;
+        *) echo "ERROR: --optional $spec: the block number must be four digits (0100)" >&2; exit 2 ;;
     esac
     case "$num" in
         01[0-9][0-9]) ;;

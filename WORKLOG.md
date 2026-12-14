@@ -16,6 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.024 (r513) -- optional block `0101`'s CODE becomes the default set's (blocks `0004`+`0012`+`0014`), with the pair list UNTOUCHED: the artifact is gone, `0100` is the only optional block left
+
+**The maintainer's call.**  Promote the mixed-K/V **dispatch** and leave `GGML_CUDA_FA_QUANTS` exactly as it is:
+the pairs stay opt-in.  The reasoning is that `--kv-window` is how this delivery compacts a KV cache, so the
+alternative (more compiled pairs) is not wanted, while the dispatch costs nothing to carry.
+
+**Measured first, because "fold it in" has two very different prices** (cold `ggml-hip`, `-j 16`,
+`-DGGML_CCACHE=OFF`, gfx1201, 16 cores / 32 threads; the record is
+`benchmarks/2026-12-13-device-codegen-levers.md`'s family, measured for this decision):
+
+| configuration | device TUs | wall |
+|---|---:|---:|
+| default (7 diagonal pairs) | 319 | 392.1 s |
+| **`0101` applied, pair list unchanged** | **319** | same set -- **free** |
+| + `q8_0-q4_0` | 343 | 444.3 s (+13.3 %) |
+| + `q8_0-q4_0` + `q8_0-q5_1` | 367 | 503.0 s (+28.3 %) |
+
+`0101` never touched the quant list, so its pair TUs exist only when a build names them.  Folding the dispatch
+therefore costs **zero** device TUs, and promoting the pairs would have cost 24 per pair on every consumer's
+build and on each of the image's eleven arch libraries.  (This is the same axis `TODO` #473 closed in the entry
+below: the codegen is additive per instantiation, and the r508/r509 TU work bought *edit* scope, not *add* cost.)
+
+**Where the code went, and why three blocks.**  `0101` was cut against the tip, so each hunk was folded where its
+context lives: the **FA dispatch** (`fattn-rdna-policy.{cu,cuh}`, `fattn-tile.cu`, `fattn.cu`, the two
+`fattn-tile-instance-q8_0-{q4_0,q5_1}.cu` pair TUs and the `test-backend-ops` case) into **`0004`**; the **context
+gate** (`src/llama-context.cpp`'s mixed-pair exception) and the probe's `KVV` env into **`0012`**; the
+**generator** (`generate_cu_files.py`, which only has its typed-instance structure after `0014`'s refactor) into
+**`0014`**.  Two hunks needed hand resolution at the 0004/0012 states (the generator's pre-refactor form and the
+0012-era rejection block), and the fold's check is the TREE, not the diff: the folded tip is **`ba30d475`**,
+byte-identical to the r511 tree of "default + `0101`", and the cumulative tree with `0100` is **`e22b30a2`**,
+r511's own cumulative value -- two independent routes to the same pair of hashes.
+
+**What changes for a consumer: nothing behavioural.**  The dispatch is compiled; no mixed instance is, so the
+context gate still refuses every mixed pair on a release build and the default text/KLD path is untouched
+(measured: **mean KLD 0.000000 / same-top-p 100.000 %**, gate-prefill-logits at the canonical point).  What
+changes is the maintenance: the artifact no longer needs a per-release re-cut, a two-tree re-derivation and its
+own gate row, and a future pair decision is a one-line `GGML_CUDA_FA_QUANTS` change rather than a block or an
+artifact.
+
+**The artifact is deleted, not stubbed.**  `optional/mixed-kv/` is gone (`git rm -r`), `n_optional` is 2 -> 1, and
+`0100` is the only optional block.  `patches/FILE-SET-RETIREMENTS.tsv` carries the decision row (the rung
+reconciliation reports **0 unexplained, 1 explained by a decision row, 0 loss / 0 shrunk** against r512), and the
+credit register moved @mjohanning99's PR #312 row from `optional/mixed-kv` `co-author` to block `0004`
+`register` -- the r383 rule for a layer block.
+
+**Gates** (all PASS, evidence recorded against the trees they were run on):
+
+| gate | result |
+|---|---|
+| `validate-set` | `==> OK` -- 20 default + 1 optional checksums, strict `git am` on a fresh tarball, optional trees re-derived (`0100` alone -> `e22b30a2`) |
+| rung reconciliation (gate 38) | **0 unexplained** vs `v19-8e821c729-r512`; the artifact's disappearance is the decision row |
+| whole-set build at the tip | `all` target, 5 m 01 s warm-path (the folded FA TUs and their dependents recompiled) |
+| `gate-mixed-kv.sh --build` | **12/12** on the variant build (7 diagonals + the two mixed pairs): op matrix 7750/7750 default, 7734/7734 in the `MIXED=0` and `NATIVE=0` arms, W=1..8 purity for q8_0/q8_0 and both mixed pairs, three text arms, both refusals, journal clean |
+| `gate-prefill-logits` | **mean KLD 0.000000 / 100.000 %** -- the fold is inert without the pairs |
+| `check-offline-tests` (gate 49) | `OFFLINE_TESTS=PASS` -- the tree's own `test-kv-cache` still asserts the refusal outside the one native form |
+| `gate-optional-build` (gate 47) | `OPTIONAL_BUILD=PASS` on the cumulative tree `e22b30a2` (one artifact now), 16 libraries resolve |
+| `check-shlib-symbols` | **16/16** on the folded tree |
+| `check-credit` | 56 handles covered, 127 rows, **0 debt** |
+
+**Docs.**  `AGENTS.md` (the optional set is `0100` only; the gate row now says why a release build cannot run the
+mixed-KV gate), `README.md` / `MANIFESTS.md` (gate 7 rewritten: the path is default-set code reachable only on a
+build that lists the pair; gate 47 now covers one artifact), `patches/README.md` (the amendment section below the
+block index + block `0004`'s gate line), `optional/README.md`, `ENVIRONMENT.md` / `DIAGNOSTIC.md` (the
+`GGML_CUDA_FA_KV_MIXED` entry), `scripts/README.md` and the four gate/tooling headers.  PR #491 itself is NOT
+part of this change: its three patches are the *pair* decision (K8V4 promotion + the `qwen4exp` QSA lift + the
+`--kv-window` asymmetric geometry), and the maintainer reviews that separately.
+
 ## 261213.023 (r512) -- `TODO` #473 retires: all three build-cost levers measured, and none of them is a lever (the opt level is a PREFILL decision, and a TU split cannot shorten a build)
 
 **What the item asked and what it got.**  #473 named three levers on the per-TU device codegen cost: the

@@ -2,7 +2,7 @@
 # Offline-ctest check -- the r374 lesson (GitHub issue #382).
 #
 # WHY THIS EXISTS
-#   The delivery changes llama.cpp's RUNTIME policy in places (block 10 refuses a mixed K/V pair for every
+#   The delivery changes llama.cpp's RUNTIME policy in places (block 12 refuses a mixed K/V pair outside the
 #   model, with its own diagnostic; blocks add options to `common/arg.cpp`; block 12/14 change internal
 #   contracts), and upstream's own offline ctests encode the rules that were replaced.  Nothing in the release
 #   flow could see that: a build compiles, the ROCm gates run models, and `validate-set.sh` checks patch

@@ -35,7 +35,8 @@ tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREME
 ratchet of 32.
 
 The blocks are applied in filename order: the 19 official `0000`-`0018`, then the temporary `0300`.  The optional
-`0100`/`0101` are **not** in this set and never in the default apply — see [`../optional/README.md`](../optional/README.md).
+`0100` is **not** in this set and never in the default apply — see [`../optional/README.md`](../optional/README.md).
+(Optional `0101`, the mixed K/V cache types, was folded into block `0004` at r513 with its pair list unchanged.)
 
 ## Apply
 
@@ -93,6 +94,43 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261213.024 amendment: optional block `0101` (the mixed K/V cache dispatch) is folded into the FA family layer -- the CODE becomes default, the PAIR LIST does not (PR #312, @mjohanning99), blocks `0004` + `0012` + `0014`
+
+**What was decided and what it cost.**  The maintainer's call of 2026-12-13: promote `0101`'s *code* and leave
+`GGML_CUDA_FA_QUANTS` exactly as it is.  Measured before the fold (cold `ggml-hip`, `-j 16`, `-DGGML_CCACHE=OFF`,
+gfx1201, 16 cores / 32 threads), because the *code* and the *pairs* cost completely different things:
+
+| configuration | device TUs | wall |
+|---|---:|---:|
+| default (7 diagonal pairs) | 319 | 392.1 s |
+| `0101` applied, pair list unchanged | **319** | same set |
+| + `q8_0-q4_0` | 343 | 444.3 s (+13.3 %) |
+| + `q8_0-q4_0` + `q8_0-q5_1` | 367 | 503.0 s (+28.3 %) |
+
+The pair instances exist only when a build LISTS them (`0101` never touched the quant list), so folding the
+dispatch is **free** in build time and promoting the pairs is not: +24 TUs each on the default set, and the image
+builds eleven arch libraries.  The maintainer's stated direction is that `--kv-window` is how the delivery
+compacts a KV cache, not more pairs, so the pairs stay opt-in: a builder who wants them names them
+(`-DGGML_CUDA_FA_QUANTS=...;q8_0-q4_0;q8_0-q5_1`), and `scripts/gate-mixed-kv.sh --build` makes exactly that build.
+
+**Where the code went (and why three blocks).**  `0101` was cut against the tip, so its hunks were folded where
+their context lives rather than all into `0004`: the **FA dispatch** (`fattn-rdna-policy.{cu,cuh}`, `fattn-tile.cu`,
+`fattn.cu`, the two `fattn-tile-instance-q8_0-{q4_0,q5_1}.cu` pair TUs and the `test-backend-ops` case) into
+**`0004`**; the **context gate** (`src/llama-context.cpp`'s mixed-pair exception) and the probe's `KVV` env into
+**`0012`**; the **generator** (`generate_cu_files.py`, which only has its typed-instance structure after `0014`'s
+refactor) into **`0014`**.  The re-cut was `git commit --fixup` + `rebase --autosquash`, and its check is the tree:
+the folded tip is **`ba30d475`**, byte-identical to "r511 default + `0101`", so no line was lost or duplicated.
+
+**What it means for a build.**  The dispatch is compiled, the pair instances are not, so the context gate refuses
+every mixed pair in a release build -- i.e. the *behaviour* is unchanged for a consumer and the artifact stops
+being re-cut every release (it is deleted; `0100` is the only optional artifact now, `n_optional` 2 -> 1).  The
+switch `GGML_CUDA_FA_KV_MIXED` and the refusal semantics are catalogued in `DIAGNOSTIC.md` §8 / `ENVIRONMENT.md`.
+
+**Gates.**  `scripts/gate-mixed-kv.sh --build` (its own variant arm, unchanged in what it asserts; the header now
+says why a release build cannot run it), `scripts/gate-prefill-logits.sh` on the default path (the fold must be
+inert: the pairs are not compiled), `scripts/check-offline-tests.sh` (the tree's own `test-kv-cache` still asserts
+the refusal outside the one native form), `gate-block-closure` and the rung reconciliation (this is a re-cut).
 
 ### 261213.016 amendment: the delivery's NARROW `common.cuh` additions move into cone-sized headers (`S2` of `archive/work/fa-tu-decoupling/`, r509), blocks `0000` + `0001` + `0003` + `0006` + `0007` + `0011`
 
@@ -154,7 +192,7 @@ The header is now split three ways, and the split is what removes the coupling:
 | file | content |
 |---|---|
 | `fattn-rdna.cuh` | the **kernel-shape half** only: `GGML_CUDA_FA_Q8_CHUNK`, `enum fattn_kv_native_type`, `FATTN_KV_NATIVE_PER_OPERAND` and the `constexpr` `ggml_cuda_fattn_native_type_from_kernel<>` (the kernels read them in `if constexpr`) -- 685 -> 69 lines |
-| `fattn-rdna-policy.cuh` | **declarations** of the 10 predicates the launcher, the dispatcher and the optional `0101` call |
+| `fattn-rdna-policy.cuh` | **declarations** of the 10 predicates the launcher, the dispatcher and the mixed-K/V dispatch call |
 | `fattn-rdna-policy.cu` | the **bodies**, moved verbatim (578 of the 583 removed lines reappear byte-identical; the other 5 are two comments the move made wrong) |
 
 Measured after: a policy **body** edit rebuilds **1 object in 1.3 s**; a policy **API** edit (the declarations
@@ -186,10 +224,10 @@ default arm (80 `TILE` + 32 `MMA_F16`, `natK=1 natV=1`) and the band-forced arm 
 The re-cut was produced by `archive/work/fa-tu-decoupling/tools/{split-policy,recut-s1}.py`, whose `--self-test` proves the
 transformation byte-for-byte against the measured prototype, and whose tip is byte-equal to it.
 
-**The optional `0101` (mixed K/V) is re-cut in the same change** -- its four policy hunks move into the policy TU
-and `ggml_cuda_fattn_tile_kv_mixed_ok` becomes one **exported** definition (it was `static inline`, and
-`fattn-tile.cu` + `fattn.cu` call it from their own TUs; without that the artifact does not link).  See
-`optional/README.md` and `optional/mixed-kv/README.md`.
+**The optional `0101` (mixed K/V) was re-cut in the same change** -- its four policy hunks moved into the policy TU
+and `ggml_cuda_fattn_tile_kv_mixed_ok` became one **exported** definition (it was `static inline`, and
+`fattn-tile.cu` + `fattn.cu` call it from their own TUs; without that the artifact did not link).  That artifact is
+block `0004`'s code since r513 (see the amendment below), so the linkage change is the delivery's own now.
 
 ### 261213.011 amendment: upstream's two MoE-cache options are TRANSLATED onto the delivery's arena (issue #494, r507), blocks `0000` + `0012` + `0017`
 
@@ -1794,7 +1832,8 @@ degenerates while every op case passes.  The guard is now evaluated for both ops
 `MUL_MAT_ID`).  It can only *decline* a fold, and it is inert unless the few-row arm is live -- which is why gfx1151,
 outside the verify-band arch list, never saw the defect (`INVARIANTS.md` r416).
 
-**Gate** `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (with optional `0101`), `gate-prefill-logits.sh`,
+**Gate** `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (`--build`, its own variant arm -- the mixed K/V dispatch is this
+block's code since r513, compiled only when a build lists the pair), `gate-prefill-logits.sh`,
 `gate-kv-residency.sh` where the mask reads the pool, `test-backend-ops -o FLASH_ATTN_EXT`.
 
 **r405: the RDNA3_0 head-256 `q_lds` row (r372, upstream ggml-org/llama.cpp#31746) is arithmetic, not just

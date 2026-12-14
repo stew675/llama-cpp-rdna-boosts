@@ -5841,3 +5841,28 @@ Record: `WORKLOG.md` 261213.021; `patches/README.md` block `0016`; `CONTRIBUTORS
 
 Record: `WORKLOG.md` 261213.023; `benchmarks/2026-12-13-device-codegen-levers.md`; `BUILDING.md` -> *Build
 parallelism*.
+
+## r513 (2026-12-13, optional block `0101` promoted as CODE) -- an artifact's DISPATCH and its INSTANTIATED PAIRS are separate decisions, and only the second one costs build time
+
+1. **Folding a KV-pair artifact's code into a block is free; compiling its pairs is not.**  Measured cold
+   (`ggml-hip`, `-j 16`, `-DGGML_CCACHE=OFF`, gfx1201, 16c/32t): the delivery default compiles **319** device TUs
+   in 392.1 s; `0101`'s code applied with `GGML_CUDA_FA_QUANTS` unchanged also compiles **319** (the pair
+   instances exist only when a build LISTS the pair, which is what `0101`'s own CMake-free design bought);
+   `+q8_0-q4_0` is 343 TUs / 444.3 s (+13.3 %) and `+q8_0-q4_0;q8_0-q5_1` is 367 TUs / 503.0 s (+28.3 %).  So a
+   "promote block 0101" decision has two independent halves and must be costed as two -- the code half is zero
+   and the pair half is +24 TUs and ~+55 s wall per pair on EVERY consumer build, times the image's arch count.
+   This is the r512 fact applied: instantiation is additive, so the only price of a pair is the pair.
+2. **A KV-pair dispatch that no shipped build compiles needs its gate on a VARIANT build, and its refusal half on
+   the default one.**  `gate-mixed-kv.sh --build` makes its own `-DGGML_CUDA_FA_QUANTS=<7 diagonals>;pair;pair`
+   build (12/12 there, op matrix 7750/7750 and 7734/7734 in the two kill-switch arms, W=1..8 purity, both
+   refusals), and the part that a release build CAN see -- that every mixed pair outside the one native form is
+   still refused -- is `test-kv-cache`'s assertion, i.e. `scripts/check-offline-tests.sh` (gate 49).  A gate that
+   silently skipped on the shipped tree would be a vacuous PASS, so the pair-free half is placed where it runs.
+3. **The fold's oracle is the TREE, not the diff, when hunks land in different blocks.**  `0101`'s hunks went into
+   `0004` (the FA dispatch), `0012` (the context gate) and `0014` (the generator, whose typed-instance structure
+   only exists after that block), and two needed hand resolution at the earlier tree state.  The check that
+   nothing was lost: the folded tip is **`ba30d475`** -- byte-identical to r511's "default + `0101`" tree -- and
+   the cumulative tree with the optional `0100` is **`e22b30a2`**, r511's own cumulative value.  Two independent
+   routes to the same hashes is the proof; a diff review cannot give it.
+
+Record: `WORKLOG.md` 261213.024; `patches/README.md` (the `261213.024` amendment); `patches/FILE-SET-RETIREMENTS.tsv`.

@@ -23,7 +23,7 @@ moved: r401-r410 are amendments and deliveries on that tree, and each release's 
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the
 TQ1_0 / TQ2_0 (ternary) GPU path from r356 — the number was the two-arm server's until it was withdrawn at
 r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  The optional blocks
-(`optional/*/01xx-*.patch`: `0100` two-lane prefill, `0101` mixed K/V) are **not** part of this set:
+(`optional/*/01xx-*.patch`: `0100` two-lane prefill) are **not** part of this set:
 `--include-optional` applies them on top, in numeric order, and the checkout is then not the release tree.
 `scripts/validate-set.sh` is green (checksums and recorded counts, then the strict default apply on a
 fresh tarball (19/19, strict), tree equality, a conflict-marker/subject scan of every block tree, the optional artifacts
@@ -90,7 +90,7 @@ flow.
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout "$(jq -r .base /path/to/rdna-boosts/release.json)"
 bash /path/to/rdna-boosts/scripts/apply-all.sh .     # strict 18/18 default git am, tree checked vs release.json
-# optional blocks 0100/0101 on top (NOT the release tree): --include-optional / --include-optional-all
+# optional block 0100 on top (NOT the release tree): --include-optional / --include-optional-all
 ```
 
 `scripts/apply-all.sh` is the only supported flow.  **Do not `git apply` the concatenated series** — it
@@ -108,7 +108,7 @@ silently drops hunks (measured: 30 files / 2483 lines instead of 35 / 6094).  Th
    construction) — `scripts/fork-refresh.sh` does that comparison.  The `.tip` rule is in `AGENTS.md`.
    partially regenerated set fails here rather than at the build;
 5. `--include-optional` then steps through `optional/*/01xx-*.patch` in **numeric block order** (`0100`
-   before `0101`, not directory order) on top of the *verified* tree and asks `[y/N]` for each one (`N` is
+   order, not directory order) on top of the *verified* tree and asks `[y/N]` for each one (`N` is
    the default), applying the accepted ones with strict `git am`, one commit each (an optional artifact is
    cut against exactly this tree, so the script refuses a 3-way merge); `--include-optional-all` applies
    every one without asking, which is what a scripted or headless apply must use.  `--include-beta` then
@@ -122,7 +122,8 @@ silently drops hunks (measured: 30 files / 2483 lines instead of 35 / 6094).  Th
    policy with no instrument).
    **And since r367 the cumulative tree must BUILD**: `scripts/gate-optional-build.sh` (gate 47) is a release
    gate, because a tree that applies and re-verifies is not a tree that compiles -- issue #371 shipped a
-   non-compiling `0101` tree through r360-r366 with check 8 green.
+   non-compiling optional tree through r360-r366 with check 8 green (that artifact, `0101`, is block `0004`'s
+   code since r513).
 
 ## Release gates (all mandatory, recorded in the release's `WORKLOG.md` entry)
 
@@ -320,8 +321,12 @@ in CI.  The model-level gates are manual:
    content at the established one).  The gate prints each commit's build time and the run's total; a first
    block that takes minutes on an otherwise unchanged tree means the path was new.
 6. **GPU faults** — `scripts/check-gpu-faults.sh` on the run's journal + log (never grep a log by hand).
-7. **The mixed K/V cache (OPTIONAL block `0101`, NOT a default release gate)** — `scripts/gate-mixed-kv.sh`
-   runs on the **optional-applied build** (`apply-all.sh --include-optional-all`, then build that checkout):
+7. **The mixed K/V cache (block `0004`'s dispatch since r513, NOT a default release gate)** —
+   `scripts/gate-mixed-kv.sh` runs on **a build that LISTS the mixed pairs**, because a release build cannot reach
+   the path at all: the delivery's `GGML_CUDA_FA_QUANTS` default is seven diagonal pairs and the pair instances exist
+   only when a build names them, so the context gate refuses every mixed pair there.  `--build` makes that variant
+   build (`-DGGML_CUDA_FA_QUANTS=<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`) and without it the gate refuses a
+   default build rather than print a vacuous PASS.  The arms:
    `test-backend-ops -o FLASH_ATTN_EXT` in the default, `GGML_CUDA_FA_KV_MIXED=0` and `GGML_CUDA_FA_KV_NATIVE=0`
    arms (a clean N/N, no FAIL/NaN -- the count moves when upstream adds op cases: 7021 at r287, 7453 at r329);
    W=1..8 width purity **maxdiff 0** for q8_0/q8_0 and the three mixed pairs at the requested split; a real
@@ -331,9 +336,10 @@ in CI.  The model-level gates are manual:
    file is a FAIL, and `--no-refusals` is the only opt-out -- it counts the arms as SKIPPED and prints
    `PASS (INCOMPLETE)`, so a run cannot report `N/N` with an arm it did not exercise.
    It is a new kernel family, so a change to the tile `type_V`, `ggml_cuda_fattn_tile_type_V()`, the mixed
-   instance list or the band predicate re-runs it, and the artifact must be re-cut onto the current default
-   tree (`optional/mixed-kv/README.md`).  `validate-set.sh` check 8 is what keeps that artifact applicable;
-   the delivery's own gates do not cover a mixed pair.
+   instance list or the band predicate re-runs it.  **The refusal half is covered on the default build**:
+   `tests/test-kv-cache.cpp` asserts that a mixed pair which is not the one native form (K `q8_0` with V
+   `q4_0`/`q5_1`, every attention head 256 wide, not qwen4exp) is still refused, so `scripts/check-offline-tests.sh`
+   (gate 49) is the instrument for the context gate.
 8. **Idle-slot parking** — `scripts/gate-park-idle-slots.sh`: drives a park/unpark request sequence
    (a long prompt on slot 0, a short one on slot 1, a return to slot 0, a launch on slot 2) and requires the
    parking arm to be **byte-identical** to `LLAMA_SERVER_LAZY_IDLE_SLOTS=0`, with the moves traced and no
@@ -1352,7 +1358,9 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     (`EXTRA_CMAKE_FLAGS=...`, `build-rocm-fa12`), printing the command.  With the delivery default (the seven
     diagonal pairs since r443 retired `q4_1`/`q5_0`) the artifact now refuses the mixed pair -- the op takes the CPU backend -- so every arm there is
     vacuous, and before r421 that configuration reached a staging fallback that aborted with
-    `HSA_STATUS_ERROR_MEMORY_FAULT` and could wedge the process (`TODO` #421, retired; `optional/mixed-kv/README.md`).
+    `HSA_STATUS_ERROR_MEMORY_FAULT` and could wedge the process (`TODO` #421, retired).  Since r513 that artifact is
+    block `0004`'s code and the gate builds its own variant arm (`--build`), so this is the same refusal with one fewer
+    moving part.
 47. **An optional artifact's tree must BUILD, not only apply** (r367, `optional/mixed-kv` `0101`, GitHub issue #371) --
     `scripts/gate-optional-build.sh`.  `validate-set.sh` check 8 proves every `optional/*/01xx-*.patch` still applies
     strictly and produces `release.json.optional`/`.optional_tree`, but **nothing compiled an optional-applied tree**:
@@ -1365,7 +1373,8 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
     with `scripts/scratch-tree.sh`, asserts `release.json.optional_tree`, and builds the **`all` target once**; it
     prints `OPTIONAL_BUILD=PASS`.  **Non-vacuity**: run the PRE-fix artifact through the same scratch path and the
     build must fail (r367: the old `0101` reproduces the reporter's errors; the repaired one builds in 438 s).  The
-    artifact's own behaviour gate is separate and still `scripts/gate-mixed-kv.sh` on that build (`BUILD=<scratch>/bin`).
+    behaviour gate for the code that artifact carried is separate and is now `scripts/gate-mixed-kv.sh --build`, which
+    makes its own variant build rather than reusing this one (that artifact's code was folded into block `0004` at r513).
     Required for any re-cut of an artifact, any block amendment that touches a file an artifact patches (the r360
     collision class), and every release (`WORKLOG.md` 261126.005).
 
@@ -1389,7 +1398,7 @@ same pair reads 0.001354 KLD / 98.431 %, which is the rounding-level magnitude o
 proof.  Record: `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`.
 
 49. **The delivery must not break upstream's OFFLINE ctests** (r374, GitHub issue #382, blocks 10/12/14/16) --
-    `scripts/check-offline-tests.sh`.  The delivery replaces runtime policy in places (block 10 refuses a mixed K/V
+    `scripts/check-offline-tests.sh`.  The delivery replaces runtime policy in places (block 12 refuses a mixed K/V
     pair for EVERY model, with its own diagnostic, before the per-architecture FP8 check), adds options to
     `common/arg.cpp`, and changes internal contracts; upstream's offline ctests encode the rules that were replaced,
     and **nothing in the release flow ran `ctest`**: r368 shipped with `test-kv-cache` and `test-fp8-kv` failing on
@@ -1421,7 +1430,8 @@ proof.  Record: `benchmarks/2026-11-27-shexp-down-epilogue-rounding.md`.
     `RDNA3_0`) and it is DEFAULT ON, so three things need an instrument that no other gate has: (a) the arm must be
     provably the one that ran -- the one-shot INFO census (`padded GQA-6 tile fold ON`) must fire at `-lv 4` in the
     default arm and never in the `GGML_HIP_FA_TILE_GQA6_FOLD=0` arm; (b) the geometry test is a RUNTIME decision on
-    the operands (not a template parameter), so the optional `0101` mixed pair must never take it -- the gate's op
+    the operands (not a template parameter), so the mixed K/V pair (block `0004` since r513, compiled only when a
+    build lists it) must never take it -- the gate's op
     arms are `FLASH_ATTN_EXT -p 'hsk=256.*nr23=\[6,1\]'` in both; (c) the arch gate must REFUSE on RDNA4 (the band
     owns the decode depth there and the tile window below it is not attention-bound), which the gate reads as "no
     census" on gfx1201.  The numerics point is the DECODE WIDTH -- `gate-prefill-logits.sh --kv q8_0 --ub 1` against

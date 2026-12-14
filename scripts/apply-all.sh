@@ -10,7 +10,7 @@
 #   --include-optional   also apply the optional/<name>/01xx-*.patch artifacts, after the default blocks
 #                        and before the beta candidates (OPTIONAL: tracked as extra commits, and the
 #                        checkout is then NOT the release tree -- see optional/README.md).  They are
-#                        applied in NUMERIC block order (0100 before 0101), not directory order, and
+#                        applied in NUMERIC block order, not directory order, and
 #                        each is cut against the default tree.  Steps through them one by one and asks
 #                        [y/N] for each (default: N), so a consumer opts in to the specific feature they
 #                        want instead of the whole set.
@@ -203,7 +203,7 @@ echo "Applied tip: $(git rev-parse --short=9 HEAD) (this is the value for releas
 OPTIONAL_COUNT=0
 if [ "$INCLUDE_OPTIONAL" -ne 0 ]; then
     # 01xx only (the optional block range), ordered by the NUMERIC basename so 0100 is applied before
-    # 0101 regardless of directory name.  A plain path glob would sort by directory first.
+    # number regardless of directory name.  A plain path glob would sort by directory first.
     shopt -s nullglob
     _opt_files=( "$RDNA"/optional/*/01[0-9][0-9]-*.patch )
     shopt -u nullglob

@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
-# Mixed K/V cache gate -- OPTIONAL block 0101 (PR #312, @mjohanning99).
+# Mixed K/V cache gate -- block `0004`'s dispatch (PR #312, @mjohanning99; optional block `0101` from r288 to
+# r513, block 17 in r287, and folded into the FA family layer's code at r513 with the pair list unchanged).
 #
-# NOTE (r288): the mixed K/V cache types are an OPTIONAL artifact now, not a default delivery
-# block (they were block 17 in r287 and moved OUT of the default set by the r288 block-number
-# re-org).  Run this gate on a build of the OPTIONAL-APPLIED tree:
+# It is NOT a default release gate, and since r513 the reason is structural rather than a packaging choice:
+# the dispatch is in the default set but the mixed PAIRS are not in the delivery's `GGML_CUDA_FA_QUANTS`
+# default (seven diagonal pairs), so a release build compiles no mixed instance, the context gate refuses
+# every mixed pair, and every arm here would be vacuous.  This gate therefore needs a SECOND build of the
+# same tree with `-DGGML_CUDA_FA_QUANTS=<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`:
 #
-#   bash scripts/gate-optional-build.sh          # applies the optional tree at ~/llama-scratch and builds it
 #   bash scripts/gate-mixed-kv.sh --build        # builds the FA quant set the pair needs, then runs the arms
 #
-# It is NOT a default release gate; the delivery's own gates no longer cover the pair, so this
-# script is the artifact's gate and its README says so (optional/mixed-kv/README.md).
-#
-# The pair's tile TUs are not in the delivery's DEFAULT `GGML_CUDA_FA_QUANTS` list (the mixed pair is
-# unsupported unless the build lists it), so this gate needs a SECOND build of the same tree with
-# `-DGGML_CUDA_FA_QUANTS=<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`.  `--build` does that; without it the
-# gate refuses a default build rather than print a vacuous PASS.  The quant list names only LIVE types --
-# r443 retired `q4_1`/`q5_0`, so neither can be a diagonal or a mixed operand (a stale name is a configure error).
+# Without `--build` the gate refuses a default build rather than print a vacuous PASS.  The quant list names
+# only LIVE types -- r443 retired `q4_1`/`q5_0`, so neither can be a diagonal or a mixed operand (a stale name
+# is a configure error).
 #
 # WHY THIS EXISTS:
 #   Optional block 0101 lets a q8_0 K cache be paired with a q4_0 or q5_1 V cache on a model whose
@@ -136,7 +133,7 @@ t0="$(date '+%Y-%m-%d %H:%M:%S')"
 # f16-staging fallback ABORTED with `HSA_STATUS_ERROR_MEMORY_FAULT` in `dequantize_block<..., dequantize_q4_0>`
 # at head 256 on gfx1201 and the process then spun (measured 2026-12-04: 32 min at 100 % CPU).  So refuse a
 # default-quants build HERE: a vacuous PASS and a wedged run are both worse than no verdict
-# (`optional/mixed-kv/README.md`, "The build configuration this artifact needs").
+# (`MANIFESTS.md` gate 7 names the arms; the artifact that used to carry this code is gone).
 CACHE_DIR="$BUILD"
 [ -f "$CACHE_DIR/CMakeCache.txt" ] || CACHE_DIR="$(dirname "$BUILD")"
 if [ -f "$CACHE_DIR/CMakeCache.txt" ]; then
@@ -148,10 +145,10 @@ if [ -f "$CACHE_DIR/CMakeCache.txt" ]; then
     if [ -n "$missing" ]; then
         echo "gate-mixed-kv: this build cannot exercise the mixed K/V pairs -- GGML_CUDA_FA_QUANTS lacks$missing" >&2
         echo "  ($CACHE_DIR/CMakeCache.txt: GGML_CUDA_FA_QUANTS=$quants)" >&2
-        echo "  0101 refuses an uncompiled mixed pair (it is UNSUPPORTED, so the op takes the CPU backend), which" >&2
+        echo "  the context gate refuses an uncompiled mixed pair (it is UNSUPPORTED, so the op takes the CPU backend), which" >&2
         echo "  makes every arm here vacuous or failing." >&2
         if [ "$BUILDIT" = 0 ]; then
-            echo "  Pass --build to have this gate build the artifact's own configuration (it is a SECOND build:" >&2
+            echo "  Pass --build to have this gate build the mixed-pair configuration (it is a SECOND build:" >&2
             echo "  the pair's tile TUs are not in the delivery's default FA quant list, by design), or do it by hand:" >&2
             echo "    cd $LLAMA_SRC && EXTRA_CMAKE_FLAGS='-DGGML_CUDA_FA_QUANTS=$MIXED_QUANTS' \\" >&2
             echo "      BUILD_DIR=$MIXED_BUILD_DIR ~/bin/build-llama-rocm" >&2
@@ -184,7 +181,7 @@ pass() { CHECKS=$((CHECKS+1)); printf '  PASS  %s\n' "$*"; }
 fail() { CHECKS=$((CHECKS+1)); FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$*" >&2; }
 skip() { CHECKS=$((CHECKS+1)); SKIPPED=$((SKIPPED+1)); printf '  SKIP  %s\n' "$*"; }
 
-echo "==> mixed K/V gate (optional block 0101 -- run on the OPTIONAL-applied build)"
+echo "==> mixed K/V gate (block 0004's dispatch -- run on a build that LISTS the mixed pairs)"
 echo "    build=$BUILD"
 echo "    model=$MODEL"
 echo "    prompt=$PROMPT (P=$P ub=$UB)  device=$DEVICE split=${SPLIT:-none}"

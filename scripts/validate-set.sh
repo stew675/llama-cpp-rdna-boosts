@@ -5,7 +5,7 @@
 # release.json divides the delivery into three ranges (r288, see AGENTS.md):
 #   patches/00xx-*.patch   official supported blocks (16) -- `n_blocks`, what v<N> names
 #   patches/03xx-*.patch   TEMPORARY default-applied blocks (0300-0399) -- `n_temporary`
-#   optional/*/01xx-*.patch OPTIONAL artifacts (0100, 0101) -- `n_optional`, never default
+#   optional/*/01xx-*.patch OPTIONAL artifacts (0100 today) -- `n_optional`, never default
 # `n_default` is the default apply count (00xx + 03xx).
 #
 # Checks (no compiler, no Docker, ~1 minute):
@@ -223,7 +223,7 @@ repo_hits="$(git -C "$REPO_DIR" grep -I -l -e '^<<<<<<< ' -e '^=======$' -e '^>>
 # it (`optional/README.md`).  Nothing enforced that between releases until r285 (`TODO` #324): both
 # artifacts had drifted 40+ releases, so `apply-all.sh --include-optional` could not produce a verified
 # tree from either.  Since r288 the artifacts are 01xx blocks applied in NUMERIC order (0100 before
-# 0101) and each records the tree it produces alone; the cumulative order is the contract a consumer
+# 0101 was one until r513) and each records the tree it produces alone; the cumulative order is the contract a consumer
 # gets from `--include-optional-all`.
 shopt -s nullglob
 _opt_files=( "$REPO_DIR"/optional/*/01[0-9][0-9]-*.patch )

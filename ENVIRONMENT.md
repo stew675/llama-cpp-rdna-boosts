@@ -707,10 +707,11 @@ running these code paths and needs the same default/class discipline.
 `MOE_HOST_POOL_FILL_SRC`) was archived because §19 promoted its premise into the delivery, where `=file` is
 the artifact's arm as a diagnostic and `auto` is the shipped default.
 
-`optional/mixed-kv` (**block `0101`**) adds the mixed K/V cache types.  Its one variable is
-`GGML_CUDA_FA_KV_MIXED`, catalogued in §8 with a note that it is not in the default build; the artifact, its
-trees and its measurements are in `optional/mixed-kv/README.md`, and its gate is `scripts/gate-mixed-kv.sh` on
-the optional-applied build.
+The mixed K/V cache types are **block `0004`'s code since r513** (optional block `0101` before that), and their
+one variable is `GGML_CUDA_FA_KV_MIXED`, catalogued in §8.  **A default build does not compile the pairs**, so
+the path is unreachable until a build lists `q8_0-q4_0` / `q8_0-q5_1` in `GGML_CUDA_FA_QUANTS`; the gate is
+`scripts/gate-mixed-kv.sh --build`, which makes that variant build (`benchmarks/` has no entry for it because it
+is not a default configuration -- read `MANIFESTS.md` gate 7).
 
 `optional/two-lane-prefill` (**block `0100`** — two consecutive prefill ubatches on two backend schedulers):
 

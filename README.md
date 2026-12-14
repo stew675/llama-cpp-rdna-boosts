@@ -52,10 +52,9 @@ re-base; release `v19-8e821c729-r489`).  `release.json` is authoritative; the nu
 > Phase C arm) plus #411 (the FA instance-set prune, deferred to r401).
 
 - **19 official supported blocks `0000`-`0018`**
-- **2 optional blocks** that are NOT in the default set and are applied only with `--include-optional`
+- **1 optional block** that is NOT in the default set and is applied only with `--include-optional`
   (see [`optional/README.md`](optional/README.md))
   - `0100` (two-lane prefill): [`optional/two-lane-prefill/`](optional/two-lane-prefill/README.md)
-  - `0101` (mixed K/V cache types): [`optional/mixed-kv/`](optional/mixed-kv/README.md)
 - **temporary block `0300`**, applied last -- a local `-sm relaxed-tensor` relaxation for the MoE amax
   architectures, kept separate so it can be dropped; see
   [block 0300](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor)
@@ -80,7 +79,7 @@ bash <path-to-this-repo>/scripts/apply-all.sh --include-optional-all .   # every
 bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 20 default blocks + beta/*/*.patch
 ```
 
-- One-line summary of each block: [The patch blocks](#the-patch-blocks-official-0000-0018--temporary-0300--optional-01000101)
+- One-line summary of each block: [The patch blocks](#the-patch-blocks-official-0000-0018--temporary-0300--optional-0100)
 - What each block contains, its knobs and its purity notes: [`patches/README.md`](patches/README.md)
 - The folded `mmb`/QSA campaign: [block 06](archive/docs/patch-notes-history.md#block-06--mmb-and-mmf32-the-quantized-and-the-f32-prefill-gemm)
 - Every environment variable, with its default and class: [`ENVIRONMENT.md`](ENVIRONMENT.md) (the knobs)
@@ -184,7 +183,7 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 │                          #   apply with `apply-all.sh --include-beta`; currently: the two-arm server
 │                          #   (v2, replacing the withdrawn block 17) as three patch files -- KNOWN OPEN
 │                          #   DEFECT, it corrupts under heavy concurrent load (TODO #378); see beta/README.md
-├── optional/              # opt-in blocks 0100/0101 (NOT part of the default delivery; apply with
+├── optional/              # opt-in block 0100 (NOT part of the default delivery; apply with
 │                          #   `apply-all.sh --include-optional` and a [y/N] per artifact, numeric order)
 ├── upstream/              # upstream-PR candidates: one sub-directory each (README.md + patch) + index
 ├── third_party/radiance/  # Apache-2.0 attribution for block 03's libr4d-derived GDN kernels (LICENSE + NOTICE)
@@ -192,10 +191,10 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 └── archive/               # the rest: archive/work/ (closed experiments + the archived wip/ trees) + archive/docs/ (history)
 ```
 
-### The patch blocks: official `0000`-`0018` + temporary `0300` + optional `0100`/`0101`
+### The patch blocks: official `0000`-`0018` + temporary `0300` + optional `0100`
 
 One `git am` commit per row, applied in filename order: `0000`-`0018` then `0300`.  The optional
-`0100`/`0101` are **not** in this table and never in the default apply -- see
+`0100` is **not** in this table and never in the default apply -- see
 [`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
 highest-level feature the layer carries, its content is that layer plus whatever foundational
 infrastructure the feature needs, and one TU may receive hunks from several blocks.  Each row links the

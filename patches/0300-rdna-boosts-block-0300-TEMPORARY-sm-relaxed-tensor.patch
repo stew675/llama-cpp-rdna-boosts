@@ -1,4 +1,4 @@
-From 7a288164e5fb6ef1ba82ca2ead739bee4e7db917 Mon Sep 17 00:00:00 2001
+From c3f3308f173fa0552d73fa2f240524c52f158de7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:57 -0600
 Subject: [PATCH 19/19] rdna-boosts: block 0300: TEMPORARY: -sm relaxed-tensor
@@ -9,14 +9,14 @@ Subject: [PATCH 19/19] rdna-boosts: block 0300: TEMPORARY: -sm relaxed-tensor
  ggml/include/ggml-backend.h       |  3 +
  ggml/src/ggml-backend-meta.cpp    | 95 ++++++++++++++++++++++++++++++-
  include/llama.h                   |  9 +++
- src/llama-context.cpp             | 38 ++++++++++---
+ src/llama-context.cpp             | 42 ++++++++++----
  src/llama-impl.h                  |  7 +++
  src/llama-model.cpp               | 15 +++--
  src/llama-moe-cache.cpp           |  6 +-
  src/llama.cpp                     | 29 ++++------
  src/models/dflash2.cpp            |  2 +
  tools/llama-bench/llama-bench.cpp |  4 +-
- 12 files changed, 175 insertions(+), 41 deletions(-)
+ 12 files changed, 178 insertions(+), 42 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index bd6589760..d93595e59 100644
@@ -327,7 +327,7 @@ index 8a699da18..3991eb8b2 100644
  
      enum llama_load_mode {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e8aa48b72..9baa633f5 100644
+index aa5e3e5eb..316786da0 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -378,7 +378,10 @@ static void llama_context_set_fa_tensor_parallel_hint(const llama_model & model)
@@ -431,7 +431,7 @@ index e8aa48b72..9baa633f5 100644
          const bool use_meta_device =
              [&]() {
                  for (const auto & dev : model->devices) {
-@@ -6920,14 +6942,13 @@ llama_context * llama_init_from_model(
+@@ -6920,8 +6942,6 @@ llama_context * llama_init_from_model(
          }
      }
  
@@ -440,14 +440,20 @@ index e8aa48b72..9baa633f5 100644
      // Every model requires the same K and V cache types (rdna-boosts, 2026-09-11).  Upstream enforces
      // this for MLA and DeepSeek4 only; here it is general: every mixed pair measured 1.7-3.6x slower
      // than the same-type equivalent and never smaller, and the attention path - including the
-     // split/flash-attention one - assumes type_k == type_v, so a mixed configuration is rejected
-     // rather than accepted as a slow-but-valid one.  Both types default to f16, so only an explicit
-     // --cache-type-k (or --cache-type-v) can trigger this.
-+    if (params.type_k != params.type_v) {
+@@ -6945,8 +6965,11 @@ llama_context * llama_init_from_model(
+             kv_mixed_native = false;
+         }
+     }
++    if (params.type_k != params.type_v && !kv_mixed_native) {
          LLAMA_LOG_ERROR("%s: models require the same K and V cache types, got K=%s and V=%s; "
-                 "set --cache-type-v to match --cache-type-k (both default to f16)\n",
+-                "set --cache-type-v to match --cache-type-k (both default to f16)\n",
++                "set --cache-type-v to match --cache-type-k (both default to f16); the one mixed form is "
++                "K=q8_0 with V=q4_0, q5_0 or q5_1 on a model whose attention heads are all 256 wide and that does not use "
++                "the sparse (QSA) attention\n",
                  __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
-@@ -7032,7 +7053,6 @@ llama_context * llama_init_from_model(
+         return nullptr;
+     }
+@@ -7049,7 +7072,6 @@ llama_context * llama_init_from_model(
  
          return ctx;
      } catch (const std::exception & err) {

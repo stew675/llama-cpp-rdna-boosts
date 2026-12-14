@@ -12,7 +12,7 @@
 #        one-shot INFO census at `-lv 4` is the proof, and a census that fires on a build where the fold
 #        never launches (or never fires where it should) makes the whole thing unreadable;
 #     2. the geometry test is a runtime decision (K/V operand types, GQA ratio, width), not a template
-#        parameter, so the MIXED K/V pair of optional 0101 must NOT take it -- the fold's kernel has one
+#        parameter, so the MIXED K/V pair (block 0004 since r513) must NOT take it -- the fold's kernel has one
 #        K/V type and reads both operands as q8_0;
 #     3. the arch gate is RDNA3_0.  On RDNA4 the band owns the decode depths and the tile window below it
 #        is not attention-bound, so a fold there is a regression risk with no win; the gate proves the
