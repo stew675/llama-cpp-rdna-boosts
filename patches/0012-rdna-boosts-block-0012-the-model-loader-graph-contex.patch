@@ -1,4 +1,4 @@
-From 65113f99e83f443d0cbde787951d13f331fd2a34 Mon Sep 17 00:00:00 2001
+From f03023276a11b94fa6da9b00914477f47521de68 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -218,6 +218,11 @@ so tr_gather_bpt stayed 0 forever and every >=64-token prefill staged whole tabl
 measurement samples the previous graph at the next graph's start (one-graph delay, complete and still
 attributable); with the measured ratio active, a 150k-prefix 83/124/331-token append reads 705/754/1006 ms
 against 2042/2077/2129 ms before, while the 9884-token prefill still stages (ratio 1.21x, 6352 ms).
+
+r525 (contributor PR #514, @zhq445078388): the large-kernel geometry constants (8 blocks <= 6 MiB,
+16 above, 2 MiB stages, 64-block arrival-ring max) and the GGML_CUDA_AR_LARGE_KERNEL /
+GGML_CUDA_AR_LARGE_BLOCKS init reads land here with this rung's constant block; the behaviour is
+documented in block 0002, DIAGNOSTIC.md section 6 and ENVIRONMENT.md section 6.
 ---
  common/common.cpp                             |   13 +
  common/common.h                               |   24 +
@@ -236,7 +241,7 @@ against 2042/2077/2129 ms before, while the 9884-token prefill still stages (rat
  ggml/src/ggml-cpu/ggml-cpu.cpp                |   62 +
  ggml/src/ggml-cpu/llamafile/sgemm.cpp         |    1 +
  ggml/src/ggml-cpu/ops.cpp                     |   13 +-
- ggml/src/ggml-cuda/allreduce-hip.cu           |  195 +
+ ggml/src/ggml-cuda/allreduce-hip.cu           |  205 +
  ggml/src/ggml-cuda/allreduce.cuh              |    1 +
  ggml/src/ggml-cuda/argsort.cu                 |    1 +
  ggml/src/ggml-cuda/common.cuh                 |  106 +
@@ -375,7 +380,7 @@ against 2042/2077/2129 ms before, while the 9884-token prefill still stages (rat
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 156 files changed, 20971 insertions(+), 1720 deletions(-)
+ 156 files changed, 20981 insertions(+), 1720 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -4052,10 +4057,10 @@ index 02178f80e..a491a9846 100644
              return sc + (cp >= 0 && cp <= q_d[t + s*n_tps] ? 0.0f : -INFINITY);
          }
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 7058c7e7c..84fdf33f2 100644
+index c0082fc69..c2b8cbba1 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -89,17 +89,74 @@ struct ggml_cuda_ar_stage_control {
+@@ -89,17 +89,79 @@ struct ggml_cuda_ar_stage_control {
  // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
  // ensures each GPU/block's arrival slot lives on its own line, preventing
  // false-sharing stalls on the polling GPU.
@@ -4065,6 +4070,11 @@ index 7058c7e7c..84fdf33f2 100644
 +// disjoint slice of the data and synchronizes through its own arrival-token
 +// slot so multiple SMs can pump PCIe stores in parallel.
  static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
++static constexpr int    GGML_CUDA_AR_LARGE_SMALL_BLOCKS   = 8;
++static constexpr int    GGML_CUDA_AR_LARGE_DEFAULT_BLOCKS = 16;
++static constexpr size_t GGML_CUDA_AR_LARGE_SMALL_BYTES    = 6 * 1024 * 1024;
++static constexpr int    GGML_CUDA_AR_LARGE_MAX_BLOCKS     = 64;
++static constexpr size_t GGML_CUDA_AR_LARGE_STAGE_BYTES    = 2 * 1024 * 1024; // 2 MiB aggregate per full-duplex stage
  
  // WIP tuning instrumentation: max profiled calls (ring).  ~32 tokens of the
  // 27B at 2-5 ARs/layer/64 layers is plenty for a distribution.
@@ -4130,7 +4140,7 @@ index 7058c7e7c..84fdf33f2 100644
  static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
      static_cast<int>((GGML_CUDA_AR_COPY_MAX_BYTES + GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN - 1) /
                      GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
-@@ -107,6 +164,7 @@ static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
+@@ -107,6 +169,7 @@ static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
  
  
  template <typename T_dst, typename T_wire>
@@ -4138,7 +4148,7 @@ index 7058c7e7c..84fdf33f2 100644
          const T_dst  *              sendbuf,
          T_dst        *              recvbuf,
          T_wire       * __restrict__ host_wire_base,  // contiguous across ranks: (rank*POOL + slot) * BUF_ELEMS
-@@ -119,6 +177,7 @@ template <typename T_dst, typename T_wire>
+@@ -119,6 +182,7 @@ template <typename T_dst, typename T_wire>
          int64_t *                   prof_spin,
          int64_t *                   prof_start,  // WIP: wall_clock64 at kernel entry (block 0); NULL disables
          bool                        use_sleep,   // true: __builtin_amdgcn_s_sleep(1) poll; false: dummy asm spin
@@ -4146,7 +4156,7 @@ index 7058c7e7c..84fdf33f2 100644
          bool                        write_next_control,           // last chunk: publish control for the next call
          int         *               poison_dev,                   // host-mapped flag; written on a HARD timeout; NULL disables
          int         *               slow_dev,                     // host-mapped flag; written on a SOFT timeout (diagnostic); NULL disables
-@@ -127,6 +186,15 @@ template <typename T_dst, typename T_wire>
+@@ -127,6 +191,15 @@ template <typename T_dst, typename T_wire>
          T_wire       *              wire_write_base,              // where OUR wire data goes: == host_wire_base, or the peer's VRAM (P2P)
          int          *              arrival_write_base,           // where OUR arrival token goes: == arrival_base, or the peer's VRAM (P2P)
          bool                        p2p,                          // the read bases are this device's fine-grained VRAM, written by the peer
@@ -4162,7 +4172,7 @@ index 7058c7e7c..84fdf33f2 100644
  #if defined(RDNA4)
      const bool p2p_lite = p2p && lite;
  #else
-@@ -140,6 +208,11 @@ template <typename T_dst, typename T_wire>
+@@ -140,6 +213,11 @@ template <typename T_dst, typename T_wire>
      constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
      constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
      // Elements per rank slot in the contiguous host wire buffer (T_wire units).
@@ -4174,7 +4184,7 @@ index 7058c7e7c..84fdf33f2 100644
      const int tid       = threadIdx.x;
      const int nt        = blockDim.x;
      const int bid       = blockIdx.x;
-@@ -159,6 +232,12 @@ template <typename T_dst, typename T_wire>
+@@ -159,6 +237,12 @@ template <typename T_dst, typename T_wire>
      constexpr bool input_is_f32 = std::is_same<T_dst, float>::value;
      constexpr bool wire_is_bf16 = std::is_same<T_wire, nv_bfloat16>::value;
      const int * my_arrival = arrival_base +
@@ -4187,7 +4197,7 @@ index 7058c7e7c..84fdf33f2 100644
      bool stage_done = false;
      if (control != nullptr) {
          stage_done =
-@@ -215,6 +294,7 @@ template <typename T_dst, typename T_wire>
+@@ -215,6 +299,7 @@ template <typename T_dst, typename T_wire>
          s_ar_timeout = 0;
          s_ar_slow    = 0;
          // Arrival slots are contiguous per rank: ((slot*n + rank)*BLOCKS + bid).
@@ -4195,7 +4205,7 @@ index 7058c7e7c..84fdf33f2 100644
          int * my_slot = arrival_write_base + arr_int * ARRIVAL_INTS;
  
          if (prof_spin != nullptr && bid == 0) {
-@@ -236,6 +316,13 @@ template <typename T_dst, typename T_wire>
+@@ -236,6 +321,13 @@ template <typename T_dst, typename T_wire>
          for (int j = 0; j < n_devices; ++j) {
              if (j == rank) continue;
              const int * other_slot = arrival_base +
@@ -4209,7 +4219,7 @@ index 7058c7e7c..84fdf33f2 100644
              while (true) {
                  while (true) {
                      const bool arrived = ggml_cuda_ar_signal_get(other_slot) == token;
-@@ -348,8 +435,11 @@ template <typename T_dst, typename T_wire>
+@@ -348,8 +440,11 @@ template <typename T_dst, typename T_wire>
          // Precompute peer slot bases once (per rank, per call).
          const T_wire * host_peers[GGML_CUDA_MAX_DEVICES];
          int n_peers = 0;
@@ -4221,7 +4231,7 @@ index 7058c7e7c..84fdf33f2 100644
          for (int i = gtid; i < count_vec; i += gnt) {
              const int off = i * ELEMS_PER_VEC;
              T_wire own[ELEMS_PER_VEC];
-@@ -398,6 +488,7 @@ template <typename T_dst, typename T_wire>
+@@ -398,6 +493,7 @@ template <typename T_dst, typename T_wire>
              recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(acc);
          }
      }
@@ -4229,7 +4239,7 @@ index 7058c7e7c..84fdf33f2 100644
  
  // Fused-mode stage kernel (WIP): converts this device's shard (the subgraph's
  // last node output) to BF16 in a DEVICE scratch buffer and writes the copy-done
-@@ -422,6 +513,7 @@ static __global__ void ggml_cuda_ar_stage_kernel(
+@@ -422,6 +518,7 @@ static __global__ void ggml_cuda_ar_stage_kernel(
          int                         n_devices,
          int                         count) {
  
@@ -4237,7 +4247,7 @@ index 7058c7e7c..84fdf33f2 100644
      constexpr int    ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
  
      const int tid = threadIdx.x;
-@@ -429,6 +521,8 @@ static __global__ void ggml_cuda_ar_stage_kernel(
+@@ -429,6 +526,8 @@ static __global__ void ggml_cuda_ar_stage_kernel(
      const int slot  = ggml_cuda_ar_signal_get(&control->slot);
      const int token = ggml_cuda_ar_signal_get(&control->token);
  
@@ -4246,7 +4256,7 @@ index 7058c7e7c..84fdf33f2 100644
      const int gtid = bid * blockDim.x + tid;
      const int gnt  = gridDim.x * blockDim.x;
      for (int i = gtid; i < count; i += gnt) {
-@@ -444,6 +538,10 @@ static __global__ void ggml_cuda_ar_stage_kernel(
+@@ -444,6 +543,10 @@ static __global__ void ggml_cuda_ar_stage_kernel(
          // Signal EVERY block's arrival slot so the reduce can launch the full
          // block grid (fast phase-3) with uniform stage_done -- not just block 0.
          int * base = arrival_base +
@@ -4257,7 +4267,7 @@ index 7058c7e7c..84fdf33f2 100644
          __threadfence_system();
      }
  }
-@@ -463,6 +561,7 @@ struct ggml_cuda_ar_host_mapping {
+@@ -463,6 +566,7 @@ struct ggml_cuda_ar_host_mapping {
      uint8_t * host = nullptr;   // hipHostFree handle; also the H-side ptr for hipMemcpyAsync
      uint8_t * dev  = nullptr;   // device-side pointer for kernels / hipMemset
  
@@ -4265,7 +4275,7 @@ index 7058c7e7c..84fdf33f2 100644
          hipError_t rc = hipHostMalloc(reinterpret_cast<void **>(&host), bytes,
                                        hipHostMallocPortable | hipHostMallocMapped);
          if (rc != hipSuccess) {
-@@ -476,6 +575,7 @@ struct ggml_cuda_ar_host_mapping {
+@@ -476,6 +580,7 @@ struct ggml_cuda_ar_host_mapping {
              dev  = nullptr;
          }
          return rc;
@@ -4273,7 +4283,7 @@ index 7058c7e7c..84fdf33f2 100644
  
      void free() {
          if (host) {
-@@ -489,6 +589,11 @@ struct ggml_cuda_ar_host_mapping {
+@@ -489,6 +594,11 @@ struct ggml_cuda_ar_host_mapping {
  struct ggml_cuda_ar_pipeline {
      int      n_devices;
      int      devices[GGML_CUDA_MAX_DEVICES];
@@ -4285,7 +4295,7 @@ index 7058c7e7c..84fdf33f2 100644
      uint64_t call_count;
      bool     use_sleep;      // GGML_CUDA_AR_SLEEP: s_sleep poll vs dummy spin (WIP)
      bool     fused;          // GGML_CUDA_AR_FUSED: stage captured into subgraph graphs (WIP)
-@@ -506,13 +611,20 @@ struct ggml_cuda_ar_pipeline {
+@@ -506,13 +616,20 @@ struct ggml_cuda_ar_pipeline {
      // polls its own arrival slot, so the call waits for the slowest of them.  Fewer blocks there cut the per-call
      // latency (8 -> 2 blocks: ~3.7 us per AR on 2 x R9700 at one token; with MTP verify batches 4 blocks measured best).  Larger messages keep the full grid for bandwidth.
      int                      small_blocks;
@@ -4306,7 +4316,7 @@ index 7058c7e7c..84fdf33f2 100644
      hipStream_t              streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
      ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
      // Whether the slot's last user recorded ev_pool[*][slot].ker (acquire_slot syncs only then).  The chunked kernel
-@@ -749,6 +861,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1113,6 +1230,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
      // working alternative to a broken RCCL.  GGML_CUDA_AR_ALLOW_NON_RDNA4=0
      // restores the RDNA4-only gate.
      const bool allow_non_rdna4 = ggml_cuda_ar_env_u64("GGML_CUDA_AR_ALLOW_NON_RDNA4", 1) != 0;
@@ -4314,7 +4324,7 @@ index 7058c7e7c..84fdf33f2 100644
          hipDeviceProp_t prop;
          ggml_cuda_set_device(devices[i]);
          // `devices[]`/`p->devices[]` hold TABLE POSITIONS; the hip runtime API takes the physical ORDINAL,
-@@ -773,6 +886,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1137,6 +1255,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                            "(set =0 to fall back to the default path)\n",
                            __func__, arch);
          }
@@ -4322,12 +4332,17 @@ index 7058c7e7c..84fdf33f2 100644
  
      auto * p = new ggml_cuda_ar_pipeline{};
      p->n_devices        = n_devices;
-@@ -819,10 +933,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1183,10 +1302,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
      }
      p->prof_enabled     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_PROFILE", 0) != 0;
      p->small_blocks     = (int) std::min<uint64_t>(std::max<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BLOCKS", 4), 1), GGML_CUDA_AR_KERNEL_BLOCKS);
 +    p->small_bytes      = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BYTES", 64 * 1024);
      p->p2p_lite         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LITE", 1) != 0;
++    p->large_kernel     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_KERNEL", 1) != 0;
++    {
++        const uint64_t lb_env = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_BLOCKS", 0);
++        p->large_blocks = lb_env > 0 ? (int) std::min<uint64_t>(lb_env, GGML_CUDA_AR_LARGE_MAX_BLOCKS) : 0;
++    }
      if (p->prof_enabled) {
          GGML_LOG_WARN("%s: per-call profiling enabled (GGML_CUDA_AR_PROFILE=1); "
                        "this is WIP tuning instrumentation\n", __func__);
@@ -4335,7 +4350,7 @@ index 7058c7e7c..84fdf33f2 100644
              ggml_cuda_set_device(p->devices[i]);
              if (hipMalloc(reinterpret_cast<void **>(&p->prof_spin[i]),
                            GGML_CUDA_AR_PROF_MAX * 2 * sizeof(int64_t)) != hipSuccess ||
-@@ -832,9 +948,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1196,9 +1322,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                  ggml_cuda_ar_pipeline_free(p);
                  return nullptr;
              }
@@ -4347,7 +4362,7 @@ index 7058c7e7c..84fdf33f2 100644
          ggml_cuda_set_device(p->devices[i]);
  
          hipStream_t stream = nullptr;
-@@ -881,8 +999,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1245,8 +1373,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
              ggml_cuda_ar_pipeline_free(p);
              return nullptr;
          }
@@ -4359,7 +4374,7 @@ index 7058c7e7c..84fdf33f2 100644
          GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
      if (p->arrival.alloc(arrival_bytes) != hipSuccess) {
          GGML_LOG_ERROR("%s: alloc for arrival ring failed (%zu bytes)\n",
-@@ -946,6 +1067,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1321,6 +1452,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
      // kernel can write the next slot's data while the peer is still reading
      // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
      p->buf_bytes = GGML_CUDA_AR_MAX_BYTES;
@@ -4367,7 +4382,7 @@ index 7058c7e7c..84fdf33f2 100644
      if (p->host_wire.alloc(host_wire_total) != hipSuccess) {
          GGML_LOG_ERROR("%s: alloc for staging failed (%zu bytes)\n",
                         __func__, host_wire_total);
-@@ -955,6 +1077,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1330,6 +1462,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
  
      if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P", 0) != 0 && n_devices == 2 && !p->fused) {
          bool ok = true;
@@ -4375,7 +4390,7 @@ index 7058c7e7c..84fdf33f2 100644
              ggml_cuda_set_device(p->devices[i]);
              const hipError_t pe = hipDeviceEnablePeerAccess(ggml_cuda_get_physical_device(p->devices[1 - i]), 0);
              if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
-@@ -965,6 +1088,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1340,6 +1473,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                   hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_wire[i]), host_wire_total, hipDeviceMallocFinegrained) == hipSuccess &&
                   hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocFinegrained) == hipSuccess &&
                   hipMemset(p->p2p_arrival[i], 0, arrival_bytes) == hipSuccess;
@@ -4383,7 +4398,7 @@ index 7058c7e7c..84fdf33f2 100644
          p->p2p = ok;
          GGML_LOG_WARN("%s: P2P push all-reduce (GGML_CUDA_AR_P2P=1): %s\n", __func__,
                        ok ? "on (wire + arrival in each device's fine-grained VRAM)" : "unavailable, staying on host staging");
-@@ -977,6 +1101,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1352,6 +1486,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
          // host-side copies.  Initial values match the first acquire_slot
          // (call_count 0 -> slot 0, token 1; F32 input, BF16 wire).
          p->stage_control_host = { 0, 1, 1, 1 };
@@ -4391,7 +4406,7 @@ index 7058c7e7c..84fdf33f2 100644
              ggml_cuda_set_device(p->devices[i]);
              if (hipMalloc(reinterpret_cast<void **>(&p->stage_control_dev[i]),
                            sizeof(ggml_cuda_ar_stage_control)) != hipSuccess ||
-@@ -992,13 +1117,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1367,13 +1502,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                  ggml_cuda_ar_pipeline_free(p);
                  return nullptr;
              }
@@ -4409,7 +4424,7 @@ index 7058c7e7c..84fdf33f2 100644
          ggml_cuda_set_device(p->devices[i]);
          if (p->host_large[i].alloc(p->copy_bytes) != hipSuccess) {
              GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
-@@ -1012,6 +1141,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1392,6 +1531,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
              ggml_cuda_ar_pipeline_free(p);
              return nullptr;
          }
@@ -4417,7 +4432,7 @@ index 7058c7e7c..84fdf33f2 100644
  
      GGML_LOG_INFO("%s: initialized HIP AllReduce pipeline: %zu GPUs, "
                    "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
-@@ -1061,6 +1191,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -1448,6 +1588,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
          ggml_cuda_set_device(p->devices[0]);
          std::vector<double> us; us.reserve(p->prof_n);
          double total_us = 0;
@@ -4425,7 +4440,7 @@ index 7058c7e7c..84fdf33f2 100644
              float ms = 0;
              CUDA_CHECK(hipEventElapsedTime(&ms, p->prof_t0[i], p->prof_t1[i]));
              double d = (double) ms * 1e3;
-@@ -1068,17 +1199,23 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -1455,17 +1596,23 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
              total_us += d;
              CUDA_CHECK(hipEventDestroy(p->prof_t0[i]));
              CUDA_CHECK(hipEventDestroy(p->prof_t1[i]));
@@ -4449,7 +4464,7 @@ index 7058c7e7c..84fdf33f2 100644
          std::sort(hist.begin(), hist.end());
          for (auto & h : hist) {
              fprintf(stderr, "AR-PROFILE:   ne=%" PRId64 "  calls=%zu\n", h.first, h.second);
-@@ -1092,12 +1229,16 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -1479,12 +1626,16 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
              CUDA_CHECK(hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate,
                                                ggml_cuda_get_physical_device(p->devices[dev])));
              std::vector<double> sp_us; sp_us.reserve(p->prof_n);
@@ -4466,7 +4481,7 @@ index 7058c7e7c..84fdf33f2 100644
                  fprintf(stderr,
                      "AR-PROFILE:   dev%d spin: %zu calls, total %.1f ms, avg %.2f us | "
                      "min %.1f p50 %.1f p90 %.1f p99 %.1f max %.1f us (clock %d kHz)\n",
-@@ -1120,11 +1261,14 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -1507,11 +1658,14 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
                  CUDA_CHECK(hipMemcpy(start.data(), p->prof_start[dev], p->prof_n * sizeof(int64_t), hipMemcpyDeviceToHost));
                  CUDA_CHECK(hipMemcpy(spin.data(), p->prof_spin[dev], 2 * p->prof_n * sizeof(int64_t), hipMemcpyDeviceToHost));
                  std::vector<double> p1_us; p1_us.reserve(p->prof_n);
@@ -4481,7 +4496,7 @@ index 7058c7e7c..84fdf33f2 100644
                      fprintf(stderr,
                          "AR-PROFILE:   dev%d phase1(entry->signal): p25 %.1f p50 %.1f p75 %.1f "
                          "(min %.1f max %.1f) us (clock %d kHz)\n",
-@@ -1219,19 +1363,23 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -1611,19 +1765,23 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
  // for bit-equivalence between GPUs and we skip the otherwise-needed
  // post-conversion entirely.
  template <typename T_src, typename T_dst>
@@ -4505,7 +4520,7 @@ index 7058c7e7c..84fdf33f2 100644
      GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
  
      ggml_backend_cuda_context * cuda_ctx[2] = {};
-@@ -1305,12 +1453,16 @@ template <typename T_src, typename T_dst>
+@@ -1697,12 +1855,16 @@ template <typename T_src, typename T_dst>
              CUDA_CHECK(hipMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
          }
  
@@ -4522,7 +4537,7 @@ index 7058c7e7c..84fdf33f2 100644
      }
  
      // Stage 2: each GPU waits for each peer D2H chunk, pulls that chunk back to
-@@ -1331,12 +1483,16 @@ template <typename T_src, typename T_dst>
+@@ -1723,12 +1885,16 @@ template <typename T_src, typename T_dst>
              CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
          }
  
@@ -4539,7 +4554,7 @@ index 7058c7e7c..84fdf33f2 100644
  
          // Mark our reads of host_large[peer] complete so peer's next AR can
          // safely overwrite it.
-@@ -1369,6 +1525,7 @@ template <typename T_src, typename T_dst>
+@@ -1761,6 +1927,7 @@ template <typename T_src, typename T_dst>
      p->dev_tmp_kernel_done_valid = true;
  
      return true;
@@ -4547,7 +4562,7 @@ index 7058c7e7c..84fdf33f2 100644
  
  // Outer-level chunker: copy_impl handles up to copy_bytes per call (limited by
  // the host_large / dev_tmp allocation size).  When the full AR exceeds that,
-@@ -1390,6 +1547,8 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
+@@ -1782,6 +1949,8 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
      bool ok = true;
      for (int64_t outer_start = 0; outer_start < ne && ok; outer_start += outer_max_elems) {
          const int64_t outer_ne     = std::min(outer_max_elems, ne - outer_start);
@@ -4556,7 +4571,7 @@ index 7058c7e7c..84fdf33f2 100644
          T_src * src[GGML_CUDA_MAX_DEVICES] = {};
          T_dst * dst[GGML_CUDA_MAX_DEVICES] = {};
          for (int i = 0; i < p->n_devices; ++i) {
-@@ -1441,16 +1600,28 @@ bool ggml_cuda_ar_allreduce(
+@@ -1833,16 +2002,28 @@ bool ggml_cuda_ar_allreduce(
                        p->spin_timeout_ms, (unsigned long long) p->call_count);
      }
  
@@ -4585,7 +4600,7 @@ index 7058c7e7c..84fdf33f2 100644
      if (prof_on) {
          ggml_cuda_set_device(p->devices[0]);
          CUDA_CHECK(hipEventCreateWithFlags(&p->prof_t0[prof_idx], 0));
-@@ -1480,9 +1651,20 @@ bool ggml_cuda_ar_allreduce(
+@@ -1879,9 +2060,20 @@ bool ggml_cuda_ar_allreduce(
      // (chunked kernel path) and the combined add kernel (copy_engine path)
      // both accumulate into the F32 tensor data directly, so an inactive
      // shard's accumulator must start at zero.
@@ -4606,7 +4621,7 @@ index 7058c7e7c..84fdf33f2 100644
      ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];
      void * copy_src_ptr[GGML_CUDA_MAX_DEVICES] = {};
  
-@@ -1568,7 +1750,20 @@ bool ggml_cuda_ar_allreduce(
+@@ -2066,7 +2258,20 @@ bool ggml_cuda_ar_allreduce(
      } else {
          // host_buf carries T_wire-typed data; max_chunk_elems is the count that
          // fits in one host_buf at the wire size.

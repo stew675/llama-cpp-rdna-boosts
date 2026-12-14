@@ -1,4 +1,4 @@
-From 652a661fbc61e59e3b0b2c038a5586ccbad555e0 Mon Sep 17 00:00:00 2001
+From a6fb89b16b2e0de850b791ee819616114d06b0d0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -126,6 +126,10 @@ false, so it covers kv_stage_capture_begin and graphInstantiate).  19 call sites
 (submission body says 18 -- it counted the 18 hunks, one hunk carries two sites); every site is
 `#if defined(_WIN32) && defined(GGML_USE_HIP)` and `GGML_CUDA_WIN32_SITE_FLUSH` remains default on with the
 `GGML_CUDA_AR_WIN32_FLUSH` heuristic kept as the additive backstop.
+
+r525 (contributor PR #514, @zhq445078388): the raw all-reduce dispatcher skips the F32->BF16 bf16_tmp
+pre-conversion when the host-staged large kernel serves the call (the kernel converts inline and reads
+the F32 tensor; the inactive-shard zeroing above is unchanged).
 ---
  common/common.cpp                             |     1 -
  common/fit.cpp                                |     7 +
@@ -134,7 +138,7 @@ false, so it covers kv_stage_capture_begin and graphInstantiate).  19 call sites
  ggml/include/ggml-cuda.h                      |     1 +
  ggml/src/ggml-alloc.c                         |     2 +
  ggml/src/ggml-backend-meta.cpp                |    56 +-
- ggml/src/ggml-cuda/allreduce-hip.cu           |   825 +-
+ ggml/src/ggml-cuda/allreduce-hip.cu           |   827 +-
  ggml/src/ggml-cuda/allreduce-module.h         |    71 +
  ggml/src/ggml-cuda/allreduce.cuh              |   193 +
  ggml/src/ggml-cuda/fattn-common.cuh           |   208 +-
@@ -186,7 +190,7 @@ false, so it covers kv_stage_capture_begin and graphInstantiate).  19 call sites
  tools/server/server-slot-sched.cpp            |   221 +-
  tools/server/server-slot-sched.h              |    62 +
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 59 files changed, 17064 insertions(+), 4826 deletions(-)
+ 59 files changed, 17065 insertions(+), 4827 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -446,10 +450,10 @@ index 8d4144903..87090c51d 100644
          }
          if (comm_ctx != nullptr) {
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 84fdf33f2..29ffcf7bf 100644
+index c2b8cbba1..04e5b0e82 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -626,6 +626,14 @@ struct ggml_cuda_ar_pipeline {
+@@ -631,6 +631,14 @@ struct ggml_cuda_ar_pipeline {
      ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
      char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
      hipStream_t              streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
@@ -464,7 +468,7 @@ index 84fdf33f2..29ffcf7bf 100644
      ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
      // Whether the slot's last user recorded ev_pool[*][slot].ker (acquire_slot syncs only then).  The chunked kernel
      // path records it only with ker_events (GGML_CUDA_AR_KER_EVENTS=1) or pacing: its slot reuse is already
-@@ -835,9 +843,9 @@ static size_t ggml_cuda_ar_chunk_bytes(const ggml_cuda_ar_pipeline * p, size_t n
+@@ -1204,9 +1212,9 @@ static size_t ggml_cuda_ar_chunk_bytes(const ggml_cuda_ar_pipeline * p, size_t n
  }
  
  static void ggml_cuda_ar_wait_for_compute(
@@ -476,7 +480,7 @@ index 84fdf33f2..29ffcf7bf 100644
      CUDA_CHECK(hipStreamWaitEvent(p->streams[rank], ev.app));
  }
  
-@@ -845,7 +853,9 @@ static void ggml_cuda_ar_wait_for_compute(
+@@ -1214,7 +1222,9 @@ static void ggml_cuda_ar_wait_for_compute(
  // Init / free
  // ---------------------------------------------------------------------------
  
@@ -487,7 +491,7 @@ index 84fdf33f2..29ffcf7bf 100644
  
      if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
          GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices in [2, %d] (got %zu); "
-@@ -917,7 +927,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1286,7 +1296,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
      }
      p->pace             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_PACE", 0) != 0;
      p->ker_events       = ggml_cuda_ar_env_u64("GGML_CUDA_AR_KER_EVENTS", 0) != 0 || p->pace;
@@ -499,7 +503,7 @@ index 84fdf33f2..29ffcf7bf 100644
      for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
          p->ker_recorded[s] = true;   // pre-recorded at init
      }
-@@ -963,6 +976,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -1337,6 +1350,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
              return nullptr;
          }
          p->streams[i] = stream;
@@ -510,7 +514,7 @@ index 84fdf33f2..29ffcf7bf 100644
  
          for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
              bool ok =
-@@ -1365,7 +1382,6 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -1767,7 +1784,6 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
  template <typename T_src, typename T_dst>
  static bool ggml_cuda_ar_allreduce_copy_impl(
          ggml_cuda_ar_pipeline * p,
@@ -518,7 +522,7 @@ index 84fdf33f2..29ffcf7bf 100644
          T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
          T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
          const bool              compute[GGML_CUDA_MAX_DEVICES],
-@@ -1382,15 +1398,11 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+@@ -1784,15 +1800,11 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
      const size_t copy_chunks = (nbytes + chunk_bytes - 1) / chunk_bytes;
      GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
  
@@ -535,7 +539,7 @@ index 84fdf33f2..29ffcf7bf 100644
              if (!compute[i]) {
                  CUDA_CHECK(hipMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
              }
-@@ -1414,18 +1426,18 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+@@ -1816,18 +1828,18 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
          for (int i = 0; i < 2; ++i) {
              const int peer = 1 - i;
              ggml_cuda_set_device(p->devices[i]);
@@ -559,7 +563,7 @@ index 84fdf33f2..29ffcf7bf 100644
          }
          p->ker_recorded[slot] = true;
          p->dev_tmp_kernel_done_valid = true;
-@@ -1435,10 +1447,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+@@ -1837,10 +1849,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
      // Stage 1: both GPUs copy their local contribution to pinned host memory.
      for (int i = 0; i < 2; ++i) {
          ggml_cuda_set_device(p->devices[i]);
@@ -571,7 +575,7 @@ index 84fdf33f2..29ffcf7bf 100644
  
          // Wait for peer's H2D from our host_large[i] (recorded in the
          // previous AR's stage 2) to complete before we overwrite host_large[i].
-@@ -1501,14 +1510,14 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+@@ -1903,14 +1912,14 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
          // Hand off from AR stream (copy engine) to compute stream: compute
          // stream waits for all H2Ds to finish, then runs the add_kernel.
          CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
@@ -588,7 +592,7 @@ index 84fdf33f2..29ffcf7bf 100644
              dst_buf[i],
              reinterpret_cast<const T_src *>(p->dev_tmp[i]),
              (int) ne);
-@@ -1517,8 +1526,8 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+@@ -1919,8 +1928,8 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
          // Record dev_tmp-released on the compute stream so the next copy_impl
          // can wait for the kernel to finish before overwriting dev_tmp.  Also
          // record AR-done as ev.ker for acquire_slot's pool-wraparound sync.
@@ -599,7 +603,7 @@ index 84fdf33f2..29ffcf7bf 100644
      }
      p->ker_recorded[slot] = true;
      p->host_large_read_done_valid = true;
-@@ -1536,7 +1545,6 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+@@ -1938,7 +1947,6 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
  template <typename T_src, typename T_dst>
  static bool ggml_cuda_ar_allreduce_copy_outer(
          ggml_cuda_ar_pipeline * p,
@@ -607,7 +611,7 @@ index 84fdf33f2..29ffcf7bf 100644
          T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
          T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
          const bool              compute[GGML_CUDA_MAX_DEVICES],
-@@ -1556,25 +1564,33 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
+@@ -1958,25 +1966,33 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
              dst[i] = dst_buf[i] + outer_start;
          }
          ok = ggml_cuda_ar_allreduce_copy_impl<T_src, T_dst>(
@@ -649,7 +653,7 @@ index 84fdf33f2..29ffcf7bf 100644
  
      // Hard-cap recovery: if a previous chunked kernel waited past the HARD cap
      // (the peer is not merely late), the kernel set the host-mapped poison flag
-@@ -1600,7 +1616,7 @@ bool ggml_cuda_ar_allreduce(
+@@ -2002,7 +2018,7 @@ bool ggml_cuda_ar_allreduce(
                        p->spin_timeout_ms, (unsigned long long) p->call_count);
      }
  
@@ -658,7 +662,7 @@ index 84fdf33f2..29ffcf7bf 100644
  
      // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
      // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
-@@ -1618,8 +1634,7 @@ bool ggml_cuda_ar_allreduce(
+@@ -2020,8 +2036,7 @@ bool ggml_cuda_ar_allreduce(
  
      // --- WIP tuning instrumentation: bracket the call on device 0's compute
      // stream (the caller's stream; both paths' last work lands there).
@@ -668,7 +672,7 @@ index 84fdf33f2..29ffcf7bf 100644
      const bool prof_on = p->prof_enabled && p->prof_n < GGML_CUDA_AR_PROF_MAX;
      const size_t prof_idx = p->prof_n;
      if (prof_on) {
-@@ -1634,7 +1649,7 @@ bool ggml_cuda_ar_allreduce(
+@@ -2036,7 +2051,7 @@ bool ggml_cuda_ar_allreduce(
  
      bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
      for (int i = 0; i < n; ++i) {
@@ -677,7 +681,7 @@ index 84fdf33f2..29ffcf7bf 100644
      }
  
      // Decide between copy-engine and chunked kernel paths based on the working
-@@ -1654,10 +1669,8 @@ bool ggml_cuda_ar_allreduce(
+@@ -2063,10 +2078,8 @@ bool ggml_cuda_ar_allreduce(
      if (use_bf16) {
          for (int i = 0; i < n; ++i) {
              if (!compute_flag[i]) {
@@ -689,8 +693,12 @@ index 84fdf33f2..29ffcf7bf 100644
              }
          }
      }
-@@ -1671,19 +1684,17 @@ bool ggml_cuda_ar_allreduce(
-     if (use_copy_engine && use_bf16) {
+@@ -2077,22 +2090,20 @@ bool ggml_cuda_ar_allreduce(
+     ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];
+     void * copy_src_ptr[GGML_CUDA_MAX_DEVICES] = {};
+ 
+-    if (use_copy_engine && use_bf16) {
++    if (use_copy_engine && !use_large_kernel && use_bf16) {
          to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
          for (int i = 0; i < n; ++i) {
 -            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
@@ -713,7 +721,7 @@ index 84fdf33f2..29ffcf7bf 100644
              }
              copy_src_ptr[i] = bf16_tmp[i].get();
          }
-@@ -1701,7 +1712,7 @@ bool ggml_cuda_ar_allreduce(
+@@ -2209,7 +2220,7 @@ bool ggml_cuda_ar_allreduce(
  
          // Dispatch into copy_impl with explicit src/dst types.  When use_bf16
          // is on, the wire type is BF16 (src = bf16_tmp) and the accumulator
@@ -722,7 +730,7 @@ index 84fdf33f2..29ffcf7bf 100644
          // through BF16 for bit-equivalence and writes F32 directly, so no
          // post-conversion is needed.  Otherwise src == dst (same native type).
          if (use_bf16) {
-@@ -1710,37 +1721,37 @@ bool ggml_cuda_ar_allreduce(
+@@ -2218,37 +2229,37 @@ bool ggml_cuda_ar_allreduce(
              float       * dst[GGML_CUDA_MAX_DEVICES] = {};
              for (int i = 0; i < n; ++i) {
                  src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
@@ -768,7 +776,7 @@ index 84fdf33f2..29ffcf7bf 100644
                      break;
                  }
                  default:
-@@ -1787,11 +1798,9 @@ bool ggml_cuda_ar_allreduce(
+@@ -2295,11 +2306,9 @@ bool ggml_cuda_ar_allreduce(
                      }
                  }
                  ggml_cuda_set_device(p->devices[i]);
@@ -782,7 +790,7 @@ index 84fdf33f2..29ffcf7bf 100644
  
                  // Match RCCL/meta-backend semantics: inactive shards contribute
                  // zeros.  On the BF16 path the F32 tensor data was already
-@@ -1919,4 +1928,704 @@ bool ggml_cuda_ar_allreduce(
+@@ -2427,4 +2436,704 @@ bool ggml_cuda_ar_allreduce(
      return ok;
  }
  

@@ -1,4 +1,4 @@
-From e0d36ebc7a33b9984cd936ea8895aca8cedea3ac Mon Sep 17 00:00:00 2001
+From ab559918458d55388d7d4661159d5a3990c3b928 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/19] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -42,19 +42,35 @@ with more than 16 distinct small shapes does not permanently revert to flush-eve
 The hardcoded 65536-element small-shape threshold becomes a pool-relative byte threshold,
 `call_bytes <= buf_bytes/4` (256 KiB at default GGML_CUDA_AR_MAX_BYTES = 1 MiB), which keeps the identical
 cutoff for F32 activations and scales across F16/BF16 and staging sizes.  Still 100% inside `#ifdef _WIN32`.
+
+r525 (contributor PR #514, @zhq445078388, register in CONTRIBUTORS.md): the host-staged large-tensor
+all-reduce.  On non-P2P multi-GPU topologies the internal pipeline's large tensors (>= copy_threshold,
+!p2p_large, !fused) now run one full-duplex direct-mapped kernel over the existing host_large staging
+ring instead of the pairwise copy-engine chain (2 ranks) or the 8-block chunked kernel (3+ ranks).  The
+kernel (block 0003 carries its body) pipelines ~2 MiB stages across halves of each workgroup, uses the
+128-bit float4 path at 2 ranks and canonical rank order at 3+ ranks (bit-identical across ranks; the
+3-rank prefill-logit KLD vs the old chunked order is 0.000040 / 100% same-top-p), skips dev_tmp on 2
+ranks (block 0007 skips its allocation) and bf16_tmp pre-conversion (block 0016), and reports its
+served call/chunk count at -lv 4 teardown.  GGML_CUDA_AR_LARGE_KERNEL=0 restores the fallback; the
+default is on.  The Linux default auto chain never reaches the internal pipeline for large tensors
+(they go to the delivery's own copy-engine arm), so this path is reached on Windows' default internal
+chain, GGML_CUDA_ALLREDUCE=internal, and the collective module when P2P_LARGE is off.  The
+contributor's Windows WDDM arms (2x R9700, Qwen3.8-27B / Qwen4-35B-A3B) remain theirs; the delivery's
+Linux arms on gfx1201 are +5.1% pp512 for 2 GPUs and +7.8% for 3 GPUs over baseline, with the prefill-logit
+points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1636 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1774 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |   13 +
  ggml/src/ggml-cuda/fattn-common.cuh |    8 +
  ggml/src/ggml-cuda/fattn-tile.cuh   |    7 +-
- 5 files changed, 1685 insertions(+), 9 deletions(-)
+ 5 files changed, 1823 insertions(+), 9 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 837e53f80..56b3319b6 100644
+index 837e53f80..b3c6e1998 100644
 --- a/ggml/src/ggml-cuda/allreduce-hip.cu
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -1,3 +1,1639 @@
+@@ -1,3 +1,1777 @@
 +#include "allreduce.cuh"
 +
 +#if defined(GGML_USE_HIP)
@@ -590,6 +606,15 @@ index 837e53f80..56b3319b6 100644
 +    // memory; CPU never reads/writes -- only the kernel and hipMemset.
 +    // Indexed by the kernels via ((slot*n + rank)*BLOCKS + bid) * ARRIVAL_INTS.
 +    ggml_cuda_ar_host_mapping arrival;
++    // Host-staged large-tensor full-duplex kernel state (GGML_CUDA_AR_LARGE_KERNEL, default 1).
++    // Reuses host_large[rank].dev split into POOL_SIZE x (copy_bytes / POOL_SIZE) ring slots
++    // across all n_devices ranks (2..GGML_CUDA_MAX_DEVICES).
++    ggml_cuda_ar_host_mapping large_arrival;
++    int                       large_token  = 0;
++    bool                      large_kernel = true;
++    int                       large_blocks = 0; // 0 = auto (8 for <=6 MiB, 16 for >6 MiB); >0 = explicit override
++    uint64_t                  large_calls  = 0; // -lv 4 teardown census (non-vacuity: the path really ran)
++    uint64_t                  large_chunks = 0;
 +    // GGML_CUDA_AR_P2P=1: per-device fine-grained VRAM copies of host_wire / arrival (same layout); the peer
 +    // writes into them, the owner polls and reads them locally.
 +    bool      p2p = false;
@@ -903,6 +928,17 @@ index 837e53f80..56b3319b6 100644
 +        ggml_cuda_ar_pipeline_free(p);
 +        return nullptr;
 +    }
++    if (n_devices >= 2 && p->large_kernel && !p->p2p_large && !p->fused) {
++        const size_t large_arrival_bytes =
++            (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
++            GGML_CUDA_AR_LARGE_MAX_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
++        if (p->large_arrival.alloc(large_arrival_bytes) != hipSuccess ||
++            hipMemset(p->large_arrival.dev, 0, large_arrival_bytes) != hipSuccess) {
++            GGML_LOG_ERROR("%s: alloc/memset for large arrival ring failed\n", __func__);
++            ggml_cuda_ar_pipeline_free(p);
++            return nullptr;
++        }
++    }
 +
 +    // Bounded-spin deadlines, expressed in wall-clock ticks (wall_clock64(), a
 +    // constant-rate counter on gfx12), NOT in clock64() cycles.  On gfx1201
@@ -1008,6 +1044,13 @@ index 837e53f80..56b3319b6 100644
 +    GGML_LOG_INFO("%s: initialized HIP AllReduce pipeline: %zu GPUs, "
 +                  "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
 +                  __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
++    if (n_devices >= 2 && !p->p2p_large && !p->fused) {
++        GGML_LOG_INFO("%s: host-staged large-tensor path (%zu GPUs): %s\n", __func__, n_devices,
++                      p->large_kernel
++                        ? "full-duplex direct-mapped kernel (GGML_CUDA_AR_LARGE_KERNEL=0 restores fallback)"
++                        : (n_devices == 2 ? "copy-engine (GGML_CUDA_AR_LARGE_KERNEL=0)"
++                                          : "chunked kernel (GGML_CUDA_AR_LARGE_KERNEL=0)"));
++    }
 +#ifdef _WIN32
 +    // Pool-relative, model-independent small-shape threshold: 1/4 of one staging slot (256 KiB at
 +    // default GGML_CUDA_AR_MAX_BYTES = 1 MiB, matching the prior 65536-elem F32 cutoff while scaling
@@ -1187,9 +1230,14 @@ index 837e53f80..56b3319b6 100644
 +                      p->win32_flush_done, p->win32_flush_seen, p->win32_warm_n, p->win32_warm_evict);
 +    }
 +#endif
++    if (p->large_calls > 0) {
++        GGML_LOG_INFO("%s: host-staged large-tensor kernel: %" PRIu64 " call(s), %" PRIu64
++                      " chunk(s) served\n", __func__, p->large_calls, p->large_chunks);
++    }
 +    p->poison.free();
 +    p->slow.free();
 +    p->arrival.free();
++    p->large_arrival.free();
 +    delete p;
 +}
 +
@@ -1385,7 +1433,7 @@ index 837e53f80..56b3319b6 100644
 +            p, backends, src, dst, compute, outer_ne, outer_nbytes);
 +    }
 +    return ok;
-+}
+ }
 +
 +bool ggml_cuda_ar_allreduce(
 +        ggml_cuda_ar_pipeline * p,
@@ -1460,6 +1508,13 @@ index 837e53f80..56b3319b6 100644
 +        p->n_devices == 2 &&
 +        p->copy_threshold > 0 &&
 +        nbytes >= p->copy_threshold;
++    const bool use_large_kernel =
++        p->n_devices >= 2 &&
++        p->copy_threshold > 0 &&
++        nbytes >= p->copy_threshold &&
++        p->large_kernel && !p->p2p_large && !p->fused &&
++        p->large_arrival.dev != nullptr &&
++        (p->copy_bytes / GGML_CUDA_AR_POOL_SIZE) >= 65536;
 +
 +    // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
 +    // (chunked kernel path) and the combined add kernel (copy_engine path)
@@ -1491,7 +1546,106 @@ index 837e53f80..56b3319b6 100644
 +    }
 +
 +    bool ok = true;
-+    if (use_copy_engine) {
++    if (use_large_kernel) {
++        ++p->large_calls;
++        const size_t slot_bytes      = p->copy_bytes / GGML_CUDA_AR_POOL_SIZE;
++        const size_t max_chunk_elems = slot_bytes / type_size;
++        const size_t input_type_size = ggml_type_size(input_type);
++        constexpr int ARRIVAL_INTS   = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
++
++        for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += (int64_t) max_chunk_elems) {
++            const size_t rem         = (size_t) (ne - chunk_start);
++            const size_t chunk_elems = rem < max_chunk_elems ? rem : max_chunk_elems;
++            const auto [slot, _tok]  = ggml_cuda_ar_acquire_slot(p);
++            (void) _tok;
++            ++p->large_chunks;
++            const size_t chunk_wire_bytes = chunk_elems * type_size;
++            const int    n_blocks         = p->large_blocks > 0 ? p->large_blocks : (chunk_wire_bytes <= GGML_CUDA_AR_LARGE_SMALL_BYTES ? GGML_CUDA_AR_LARGE_SMALL_BLOCKS : GGML_CUDA_AR_LARGE_DEFAULT_BLOCKS);
++            const int n_stages = std::min<int>(std::max<int>(
++                (int)((chunk_wire_bytes + GGML_CUDA_AR_LARGE_STAGE_BYTES - 1) / GGML_CUDA_AR_LARGE_STAGE_BYTES),
++                2), 16);
++            const int base_tok = p->large_token;
++            p->large_token += (n_stages + 1);
++            const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
++
++            for (int i = 0; i < n; ++i) {
++                if (p->pace) {
++                    const int prev_slot = (slot + GGML_CUDA_AR_POOL_SIZE - 1) % GGML_CUDA_AR_POOL_SIZE;
++                    for (int j = 0; j < n; ++j) {
++                        if (j == i) continue;
++                        hipError_t e;
++                        do {
++                            e = hipEventQuery(p->ev_pool[j][prev_slot].ker);
++                        } while (e == hipErrorNotReady);
++                        GGML_ASSERT(e == hipSuccess);
++                    }
++                }
++                ggml_cuda_set_device(p->devices[i]);
++                hipStream_t stream = p->compute[i];
++                char * data = static_cast<char *>(ptrs[i]) + chunk_start * (int64_t) input_type_size;
++                if (!compute_flag[i] && !use_bf16) {
++                    CUDA_CHECK(hipMemsetAsync(data, 0, chunk_elems * input_type_size, stream));
++                }
++
++#define LAUNCH_LARGE_AR(T_dst, T_wire) do { \
++                ggml_cuda_ar_large_ring<T_wire> ring = {}; \
++                for (int j = 0; j < n; ++j) { \
++                    ring.wire[j] = reinterpret_cast<T_wire *>( \
++                        reinterpret_cast<char *>(p->host_large[j].dev) + (size_t)slot * slot_bytes); \
++                    ring.arr[j]  = reinterpret_cast<int *>(p->large_arrival.dev) + \
++                        ((size_t)(slot * n + j) * GGML_CUDA_AR_LARGE_MAX_BLOCKS) * ARRIVAL_INTS; \
++                } \
++                ggml_cuda_ar_large_kernel<T_dst, T_wire><<<dim3(n_blocks), dim3(256), 0, stream>>>( \
++                    reinterpret_cast<const T_dst *>(data), reinterpret_cast<T_dst *>(data), \
++                    ring, i, n, static_cast<int>(chunk_elems), base_tok, n_stages, \
++                    p->use_sleep, reinterpret_cast<int *>(p->poison.dev), reinterpret_cast<int *>(p->slow.dev), \
++                    p->spin_budget_cycles, p->spin_hard_budget_cycles); \
++            } while (0)
++
++                if (use_bf16) {
++                    GGML_ASSERT(input_type == GGML_TYPE_F32);
++                    LAUNCH_LARGE_AR(float, nv_bfloat16);
++                } else {
++                    switch (input_type) {
++                        case GGML_TYPE_F32:  LAUNCH_LARGE_AR(float,       float);       break;
++                        case GGML_TYPE_F16:  LAUNCH_LARGE_AR(half,        half);        break;
++                        case GGML_TYPE_BF16: LAUNCH_LARGE_AR(nv_bfloat16, nv_bfloat16); break;
++                        default: GGML_ASSERT(false);
++                    }
++                }
++#undef LAUNCH_LARGE_AR
++                CUDA_CHECK(hipGetLastError());
++                if (last_chunk && p->ker_events) {
++                    CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, stream));
++                }
++            }
++#ifdef _WIN32
++            if (!p->ker_events) {
++                // The default policy queues every rank for each chunk's spin barrier.  With
++                // GGML_CUDA_AR_WIN32_FLUSH=0 restore the r466 rule: queue only at the end of a
++                // multi-chunk AR (need_flush computed per AR, not per chunk).
++                const bool multi_chunk = !last_chunk || ne > (int64_t) max_chunk_elems;
++                const bool need_flush  = p->win32_flush_enabled || (multi_chunk && last_chunk);
++                if (need_flush) {
++                    for (int i = 0; i < n; ++i) {
++                        ggml_cuda_set_device(p->devices[i]);
++                        const hipError_t qerr = hipStreamQuery(p->compute[i]);
++                        if (qerr != hipSuccess && qerr != hipErrorNotReady && qerr != hipErrorStreamCaptureUnsupported) {
++                            CUDA_CHECK(qerr);
++                        }
++                    }
++                }
++                if (last_chunk) {
++                    ++p->win32_flush_seen;
++                    if (need_flush) {
++                        ++p->win32_flush_done;
++                    }
++                }
++            }
++#endif
++            p->ker_recorded[slot] = last_chunk && p->ker_events;
++        }
++    } else if (use_copy_engine) {
 +        // After up-front BF16 conversion, the tmp buffers already hold the
 +        // (possibly zeroed-for-inactive) data, so the inner path can treat
 +        // every shard as compute.
@@ -1691,7 +1845,7 @@ index 837e53f80..56b3319b6 100644
 +    // --- end WIP instrumentation ---
 +
 +    return ok;
- }
++}
 +
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu

@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.023 (r525) -- PR #514 folded: the host-staged full-duplex N-GPU large-tensor all-reduce (blocks `0002` + `0003` + `0007` + `0012` + `0016`)
+
+**What landed.**  Contributor PR #514 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds
+`ggml_cuda_ar_large_kernel` for the internal pipeline's large-tensor path (`>= copy_threshold`, `!p2p_large`,
+`!fused`): one full-duplex direct-mapped kernel over the existing `host_large` staging ring split into two 16 MiB
+planes, ~2 MiB pipeline stages across the lower/upper halves of a 256-thread block, 8 blocks at `<= 6 MiB` wire /
+16 above, `float4` at 2 ranks and canonical rank order at 3+ ranks, `dev_tmp` and `bf16_tmp` skipped,
+`GGML_CUDA_AR_LARGE_KERNEL=0` kill switch and `GGML_CUDA_AR_LARGE_BLOCKS` override (clamp 64).  The Linux default
+`auto` chain routes large tensors to the delivery's own copy-engine arm in `ggml-cuda.cu`, so the kernel is
+reached on Windows' default internal chain, `GGML_CUDA_ALLREDUCE=internal`, and the collective module with
+`GGML_CUDA_AR_P2P_LARGE=0`.
+
+**Assessment and corrections.**  The submission was cut at r513 and its init-log hunk context is moved by r521's
+PR #503 lines (rebased; the scope note's "disjoint" is only file-positional); the rebased change is `+511/-3`
+and the final file matches the tested scratch tree.  Every checkable claim reproduced; the Windows WDDM
+`llama-bench`/KLD arms and the custom 3/4-rank stress harness remain the contributor's (no Windows host here;
+three GPUs cannot exercise 4 ranks).  Five corrections folded: (1) both stages now fence every thread **before**
+the block barrier, then publish the arrival token (the submission's `__syncthreads(); __threadfence_system();
+signal` let tid 0 publish before other threads' system fences); (2) the upper-half broadcast uses
+`ggml_cuda_get_physical_warp_size()` and `ggml_cuda_shfl` (bare `__shfl` with the 32-lane `WARP_SIZE` is not
+Wave64-safe); (3) a `-lv 4` teardown census `host-staged large-tensor kernel: N call(s), M chunk(s) served`
+gives the path a non-vacuity oracle; (4) the new `_WIN32` queueing branch honours `GGML_CUDA_AR_WIN32_FLUSH=0`
+and counts AR calls rather than chunks; (5) wording: `+487/-3` (490 changed lines), ~16 KiB pinned arrival ring
+(not literally zero), `LARGE_KERNEL=0` keeps the unused `dev_tmp` skipped on 3+ ranks, and 3+ rank KLD vs the
+old association is 0.000040 (bit-identical across ranks, not to the old order).
+
+**Verified here (gfx1201, ROCm 10.2, tree `8ad9bbc1a685d71567389c00d7500a07cadcf5c2` / optional tree
+`a72d03fe3a89b2473856022722e2d2686b917e0f`).**  Greedy text identical to the pre-change build on 2 devices in the
+default `auto` chain (`71 chars sha=1de99b7e6ee6`) and on 2/3 devices under `GGML_CUDA_ALLREDUCE=internal`
+(also with `LARGE_KERNEL=0`, `LARGE_BLOCKS=1`/`64`, `BF16_THRESHOLD=0`); pinned internal prefill-logit points
+0.000000 / 100.000 % (2 devices) and 0.000040 / 100.000 % (3 devices); canonical default 1-device and 3-device
+`-sm tensor` prefill-logit points 0.000000 / 100.000 %; `llama-bench pp512` Qwen3.8-27B-Q4_K_M under internal
+2 devices 1953 -> 2078 t/s (+5.1 % vs copy-engine fallback; 1967 with `COPY_THRESHOLD=0`), 3 devices 1797 ->
+1937 t/s (+7.8 % vs chunked fallback); no GPU faults.  `validate-set.sh` **OK** (strict apply/tree, optional
+strict apply/tree, rung reconciliation 0 unexplained / 1 new define, closure 11 = baseline, block syntax 76 =
+baseline, credit 0 debt (139 rows), Windows portability clean, system-header closure and tree hygiene OK);
+whole-set `all` build clean; `check-shlib-symbols.sh` 16/16; `gate-optional-build.sh` (gate 47) PASS on optional
+tree `a72d03fe...` (`all` target, 16/16 shlibs); `check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6279
+paths); `build-containers.sh --check-module --force` covers all 11 image arches; gate evidence recorded on both
+trees.
+
+**Where it landed.**  Blocks `0002` (pipeline state, init/free, large branch), `0003` (kernel body at this rung's
+complete add-kernel anchor), `0007` (`dev_tmp` skip), `0012` (geometry constants + init reads), `0016` (`bf16_tmp`
+skip); no new block.  Docs `ENVIRONMENT.md` §6 (`GGML_CUDA_AR_LARGE_BLOCKS`), `DIAGNOSTIC.md` §6
+(`GGML_CUDA_AR_LARGE_KERNEL`, plus the `WIN32_FLUSH` note), `CONTRIBUTORS.md` (PR #514), `INVARIANTS.md` r525,
+`patches/README.md` 261214.023 + block notes; optional `0100` re-cut (sha256
+`133b82ec656e68772a782c2bccb1c2fe1a4301c4f5a9aa654b75a23bf297c14f`, tree `a72d03fe...`, strict `git am`);
+campaign archived whole at `archive/work/ar-host-fullduplex-large-r513/` (PR closed as folded).
+
 ## 261214.022 (r524) -- the release actions: tag `v19-8e821c729-r524`, delivery push, fork re-cut (tip `2a69f89b6`, tree `a0a279f91dc0`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r524` (tag object `4816e0ae1`, pointing at

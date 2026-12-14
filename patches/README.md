@@ -95,6 +95,48 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.023 amendment: the host-staged full-duplex N-GPU large-tensor all-reduce (contributor PR #514, register @zhq445078388), blocks `0002` + `0003` + `0007` + `0012` + `0016`
+
+**What it carries.**  Contributor PR #514 (`@zhq445078388`, register in `CONTRIBUTORS.md`; the PR's `wip/`
+campaign archived at `archive/work/ar-host-fullduplex-large-r513/`) adds `ggml_cuda_ar_large_kernel` for
+the internal pipeline's `>= copy_threshold`, `!p2p_large`, `!fused` path: one launch per up-to-16 MiB wire
+chunk over the existing `host_large` staging ring as two 16 MiB planes, with ~2 MiB full-duplex pipeline
+stages (lower half of the 256-thread block writes stage `s` D2H while the upper half reduces peers' stage
+`s-1`), 8 blocks `<= 6 MiB` wire / 16 above, 128-bit `float4` at 2 ranks and canonical rank order at 3+
+ranks (bit-identical across ranks).  It skips `dev_tmp` when it owns the large path (and on 3+ ranks where
+the pairwise copy-engine path is unreachable) and skips the `bf16_tmp` pre-conversion (the kernel casts
+inline); `GGML_CUDA_AR_LARGE_KERNEL=0` restores the fallback and `GGML_CUDA_AR_LARGE_BLOCKS` overrides the
+block count (clamped to 64, the arrival-ring width).  On Linux's default `auto` chain the large tensors go
+to the delivery's own copy-engine arm (`ggml_backend_cuda_comm_allreduce_ce`), so this kernel is reached on
+Windows' default internal chain, `GGML_CUDA_ALLREDUCE=internal`, and the collective module with
+`GGML_CUDA_AR_P2P_LARGE=0`; the init line and the `-lv 4` teardown census (`host-staged large-tensor kernel:
+N call(s), M chunk(s) served`) name the path and prove it fired.
+
+**What the fold verified and adjusted.**  The submission was cut at r513 and its init-log hunk context is
+moved by r521's PR #503 lines, so it is rebased onto r524; the file change is `+511/-3` after the fixes.
+Linux gfx1201/ROCm 10.2 (§`GGML_CUDA_ALLREDUCE=internal`): greedy text matches the pre-change build on 2
+and 3 devices (`71 chars sha=1de99b7e6ee6`), also with `LARGE_KERNEL=0`, `LARGE_BLOCKS=1`/`64` and
+`BF16_THRESHOLD=0`; prefill-logit points (Qwen3.5-9B-Q8_0, 8 chunks) read `0.000000 / 100.000 %` on 2
+devices and `0.000040 / 100.000 %` on 3 devices (canonical rank-order association change; ranks are
+bit-identical); `llama-bench pp512` on Qwen3.8-27B-Q4_K_M reads 1953 -> 2078 t/s (+5.1 %, 2 devices against
+the copy-engine fallback) and 1797 -> 1937 t/s (+7.8 %, 3 devices against the chunked fallback).  Four
+corrections were folded (`INVARIANTS.md` r525): (1) fence every thread before the block barrier, then
+publish the arrival token (the original `__syncthreads(); __threadfence_system(); signal` let tid 0 publish
+before the other threads' system fences); (2) use `ggml_cuda_get_physical_warp_size()` and
+`ggml_cuda_shfl` for the upper-half broadcast instead of bare `__shfl` with the 32-lane `WARP_SIZE` (not
+Wave64-safe); (3) add the teardown call/chunk census; (4) make the new `_WIN32` queueing branch honour
+`GGML_CUDA_AR_WIN32_FLUSH=0` and count AR calls, not chunks.  Wording corrected: `+487/-3` (490 changed
+lines), ~16 KiB (`POOL_SIZE * n * 64 * 64 B`) of pinned arrival ring rather than literally zero host RAM,
+and `LARGE_KERNEL=0` keeps the unused `dev_tmp` skipped on 3+ ranks.  The contributor's Windows WDDM
+`llama-bench`/KLD arms and 3/4-rank custom stress harness remain theirs.
+
+**Where it landed.**  Block `0002` (pipeline state, init/free, large-branch dispatch), block `0003` (the
+kernel body, at this rung's complete add-kernel anchor), block `0007` (the `dev_tmp` skip), block `0012`
+(the geometry constants and init reads) and block `0016` (the `bf16_tmp` skip) — no new block, closure 11,
+syntax 76, rung reconciliation 0 unexplained + 2 new envs.  `ENVIRONMENT.md` §6 (`GGML_CUDA_AR_LARGE_BLOCKS`)
+and `DIAGNOSTIC.md` §6 (`GGML_CUDA_AR_LARGE_KERNEL`) carry the knobs; the optional `0100` artifact is re-cut
+onto the new default tree.
+
 ### 261214.021 amendment: host-expert MoE mid-size prompt stall with MTP draft -- gate-consistent gather decision and one-graph-late gather sample (GitHub issue #523, @DanoPTT), block `0012`
 
 **What it fixes.**  Two scheduler transport-selector defects in `ggml/src/ggml-backend.cpp` behind the issue's
@@ -1859,6 +1901,8 @@ bit-identical greedy `sha256` against a copy-engine reference, neutrality on 1 G
 no Windows host exists in this repo's validation set.  `DIAGNOSTIC.md` §6; `INVARIANTS.md` r479; `WORKLOG.md`
 261211.004; the campaign moved whole to `archive/work/win32-wddm-ar-single-chunk-flush-r474/`.
 
+**r525 (contributor PR #514, @zhq445078388): the host-staged full-duplex large-tensor all-reduce.**  The pipeline now keeps a `large_arrival` ring and runs the large-tensor branch for `>= copy_threshold`, `!p2p_large`, `!fused`; `GGML_CUDA_AR_LARGE_KERNEL=0` restores the fallback, and the `-lv 4` teardown census names served calls/chunks.  The kernel body lives in block `0003`, the `dev_tmp` skip in `0007`, the constants/init reads in `0012` and the `bf16_tmp` skip in `0016`; docs in `DIAGNOSTIC.md` §6 / `ENVIRONMENT.md` §6, facts in `INVARIANTS.md` r525.
+
 ### `0003` — F2 · the quantize / dispatch API
 *+5684 / −665 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
 
@@ -1980,6 +2024,8 @@ probe maxdiff 0, identical same-seed greedy text on Qwen4 UD-IQ4_XS and Qwen3.6 
 dimension, so decode and verify take one arm.  `mmvq_rdna3_0_q6k_short_k()` is called from the dense dispatch's
 `small_m`; `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0` is the kill switch (the Q8_0/M small-M knob is unaffected).  Measured:
 the 256 x 8192 hc-up launch 20.7 -> 3.9 us on gfx1100, tg128 102.9 -> 112.8 (+9.6 %).  `DIAGNOSTIC.md` §59.
+
+**r525 (contributor PR #514, @zhq445078388): `ggml_cuda_ar_large_kernel` and its ring/wait/reduce helpers.**  The full-duplex large-tensor kernel body lands at this rung's complete add-kernel anchor; its dispatch is in block `0002`.  Fences precede the block barrier and the warp-leader broadcast uses the Wave64-safe `ggml_cuda_shfl`; `INVARIANTS.md` r525.
 
 ### `0004` — F3 · the FA family
 *+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*
@@ -2397,6 +2443,8 @@ than 256 rows, which is the `rs_replay` conv tail at the verify width.  Kill swi
 `hipStreamQuery` per rank's compute stream, registered only under `_WIN32 && GGML_USE_HIP`, and a no-op when the comm
 context has no internal pipeline (`ar_pipeline == nullptr`, i.e. every mixed-architecture set).  261209.009
 amendment.
+
+**r525 (contributor PR #514, @zhq445078388): `dev_tmp` is skipped when the host-staged large kernel owns the large path (and on 3+ ranks).**  `GGML_CUDA_AR_LARGE_KERNEL=0` restores the 2-rank allocation; `INVARIANTS.md` r525.
 
 ### `0008` — F3 · the expert-cache engine
 *+14574 / −24 · 28 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
@@ -3169,6 +3217,8 @@ arithmetic (a documented numeric arm -- `GREEDY-PURITY.md` §123, `DIAGNOSTIC.md
 Q6_K-hc model is re-baselined while prefill at ub > 8 stays the exact chain.  The CPU op/reference and the op oracle
 are updated in blocks `0010`/`0012`'s shared files so every backend stays consistent.
 
+**r525 (contributor PR #514, @zhq445078388): the large-kernel geometry constants and `GGML_CUDA_AR_LARGE_KERNEL` / `GGML_CUDA_AR_LARGE_BLOCKS` init reads.**  The behaviour is in block `0002`, `DIAGNOSTIC.md` §6 and `ENVIRONMENT.md` §6; `INVARIANTS.md` r525.
+
 ### `0013` — F5/F6 · the MTP draft family
 *+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*
 
@@ -3653,6 +3703,8 @@ and the 3-device mixed set **11.14** against **10.16** (both iGPU-bound, so a co
 the size of the win).  Which transport ran is in the census at `-lv 4`
 (`transport=multi-ar (libggml-multi-ar.so, ABI 1)` / `transport=mixedce (…absent or refused)`).
 `INVARIANTS.md` r463, `DIAGNOSTIC.md` section 46, `CONTAINERS.md`, `BUILDING.md`, `archive/work/mixed-ce-allreduce/`.
+
+**r525 (contributor PR #514, @zhq445078388): the raw dispatcher skips `bf16_tmp` pre-conversion when the host-staged large kernel serves the call.**  The kernel converts inline from the F32 tensor; `INVARIANTS.md` r525.
 
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
 *+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*

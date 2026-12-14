@@ -966,3 +966,10 @@ host-expert tier should not set it.
 It becomes a promotion candidate when it reaches `-sm tensor` (pairing inside the Meta device, or a tensor-split
 hazard analysis), when plain `-sm layer` can use it (the pair needs to coexist with, or replace, the scheduler's
 pipeline parallelism), or when the regressions above are gone.
+
+**r525 re-cut (contributor PR #514, @zhq445078388).**  The default tree gained the host-staged full-duplex
+large-tensor all-reduce in `allreduce-hip.cu` (blocks `0002`/`0003`/`0007`/`0012`/`0016`); this artifact
+does not touch that file, so its own diff is unchanged and it applied strictly on the new default tree
+(`git am`, no conflict).  Only the exported commit id line moved: sha256
+`133b82ec656e68772a782c2bccb1c2fe1a4301c4f5a9aa654b75a23bf297c14f`, applied tree alone (also cumulative;
+one artifact) `a72d03fe3a89b2473856022722e2d2686b917e0f`.

@@ -1,0 +1,613 @@
+From 57ea03395f7106e0646763860fd3f4898ed23113 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 14:18:25 +0800
+Subject: [PATCH] allreduce-hip: add full-duplex direct-mapped kernel for
+ host-staged N-GPU large tensors
+
+On non-P2P multi-GPU topologies (Windows WDDM or cross-root-complex Linux),
+large-tensor AllReduce (>= copy_threshold, default 1 MiB) previously either
+staged through pairwise ggml_cuda_ar_allreduce_copy_impl (n_devices == 2,
+serializing D2H and H2D half-duplex on a single stream with bf16_tmp and
+dev_tmp round-trips) or fell back to 8-block 1 MiB chunked ggml_cuda_ar_kernel
+(n_devices >= 3, 20 sequential launches and barriers for 20 MiB).
+
+Add ggml_cuda_ar_large_kernel (GGML_CUDA_AR_LARGE_KERNEL=1 default on; =0
+restores the untouched fallback path) for host-staged (!p->p2p_large,
+!p->fused) reductions >= copy_threshold across all n_devices in
+[2, GGML_CUDA_MAX_DEVICES]:
+- Reuses existing host_large[rank].dev split into POOL_SIZE x
+  (copy_bytes / POOL_SIZE) ring slots (0 extra host RAM; skips unused
+  dev_tmp VRAM allocation on both 2-GPU large_kernel and n_devices >= 3,
+  saving n_devices * 32 MiB VRAM, plus per-call bf16_tmp).
+- Adaptive block count (8 blocks for chunk_wire_bytes <= 6 MiB to halve
+  CU-wide L2 fence contention, 16 blocks for > 6 MiB; overridable via
+  GGML_CUDA_AR_LARGE_BLOCKS) with 256-byte-aligned slices and ~2 MiB
+  full-duplex pipeline stages (lower warps D2H stage s while upper warps
+  H2D+reduce stage s-1).
+- Fast 128-bit float4 specialization for n_devices == 2; canonical rank-order
+  summation (0 -> n_devices-1) for n_devices >= 3 so every rank produces
+  bit-identical results with zero cross-rank FP32 drift.
+- Wave32 (RDNA) and Wave64 (CDNA) portable; 0 B scratch spill (23..50 VGPRs).
+- Verified bit-exact on 2-GPU Qwen3.8-27B / Qwen4-35B-A3B (Mean KLD = 0.000000,
+  100.000% same top-p, identical greedy hashes) and via concurrent 3-rank and
+  4-rank hardware stress tests (0 cross-rank diffs, 0 CPU bit diffs).
+- Beats both stock default copy_impl (+29.8% to +77.3%) AND existing 8-block
+  chunked kernel COPY_THRESHOLD=0 (+1.7% to +26.2%) across all tested shapes.
+---
+ ggml/src/ggml-cuda/allreduce-hip.cu | 490 +++++++++++++++++++++++++++-
+ 1 file changed, 487 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index 49e815d2a..f83392a7e 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -95,6 +95,11 @@ static constexpr size_t GGML_CUDA_AR_ARRIVAL_STRIDE = 64;
+ // disjoint slice of the data and synchronizes through its own arrival-token
+ // slot so multiple SMs can pump PCIe stores in parallel.
+ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
++static constexpr int    GGML_CUDA_AR_LARGE_SMALL_BLOCKS   = 8;
++static constexpr int    GGML_CUDA_AR_LARGE_DEFAULT_BLOCKS = 16;
++static constexpr size_t GGML_CUDA_AR_LARGE_SMALL_BYTES    = 6 * 1024 * 1024;
++static constexpr int    GGML_CUDA_AR_LARGE_MAX_BLOCKS     = 64;
++static constexpr size_t GGML_CUDA_AR_LARGE_STAGE_BYTES    = 2 * 1024 * 1024; // 2 MiB aggregate per full-duplex stage
+ 
+ // WIP tuning instrumentation: max profiled calls (ring).  ~32 tokens of the
+ // 27B at 2-5 ARs/layer/64 layers is plenty for a distribution.
+@@ -663,6 +668,13 @@ struct ggml_cuda_ar_pipeline {
+     // memory; CPU never reads/writes -- only the kernel and hipMemset.
+     // Indexed by the kernels via ((slot*n + rank)*BLOCKS + bid) * ARRIVAL_INTS.
+     ggml_cuda_ar_host_mapping arrival;
++    // Host-staged large-tensor full-duplex kernel state (GGML_CUDA_AR_LARGE_KERNEL, default 1).
++    // Reuses host_large[rank].dev split into POOL_SIZE x (copy_bytes / POOL_SIZE) ring slots
++    // across all n_devices ranks (2..GGML_CUDA_MAX_DEVICES).
++    ggml_cuda_ar_host_mapping large_arrival;
++    int                       large_token  = 0;
++    bool                      large_kernel = true;
++    int                       large_blocks = 0; // 0 = auto (8 for <=6 MiB, 16 for >6 MiB); >0 = explicit override
+     // GGML_CUDA_AR_P2P=1: per-device fine-grained VRAM copies of host_wire / arrival (same layout); the peer
+     // writes into them, the owner polls and reads them locally.
+     bool      p2p = false;
+@@ -723,6 +735,356 @@ static __global__ void ggml_cuda_ar_add_kernel(
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Host-staged large-tensor full-duplex AllReduce kernel (N >= 2 GPUs, non-P2P).
++//
++// Each workgroup owns a contiguous, 256-byte-aligned vector slice of the tensor
++// split into K stages (~2 MiB aggregate per stage).  Stage 0 writes sub-slice 0
++// into mapped host memory (`host_large[rank].dev`) and signals; stages 1..K-1
++// run full-duplex inside each workgroup: lower half of warps (tid < 128) stream
++// sub-slice s out over PCIe (D2H) while upper half (tid >= 128) wait for all
++// peers' sub-slice s-1 and reduce in-place into recvbuf (H2D).  Stage K drains
++// sub-slice K-1.
++//
++// Safe for in-place sendbuf == recvbuf because sub-slice s-1 was written to
++// host_mine and fenced before stage s begins.  For N == 2 this runs the exact
++// 128-bit float4 fast path; for N >= 3 all ranks sum peers in canonical rank
++// order (0, 1, ..., n_devices-1) so every rank produces bit-identical results
++// with zero cross-rank FP32 associativity drift.
++// ---------------------------------------------------------------------------
++template <typename T_wire>
++struct ggml_cuda_ar_large_ring {
++    T_wire * wire[GGML_CUDA_MAX_DEVICES];
++    int    * arr [GGML_CUDA_MAX_DEVICES];
++};
++
++template <typename T_dst, typename T_wire>
++static __device__ __forceinline__ void ggml_cuda_ar_write_vec_range(
++        const T_dst * __restrict__ sendbuf,
++        T_wire      * __restrict__ host_mine,
++        int vec_begin, int vec_end, int lane_id, int stride) {
++    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
++    const bool aligned16 = (reinterpret_cast<uintptr_t>(sendbuf) & 15u) == 0;
++    for (int i = vec_begin + lane_id; i < vec_end; i += stride) {
++        const int off = i * ELEMS_PER_VEC;
++        T_wire wire[ELEMS_PER_VEC];
++        if constexpr (std::is_same<T_dst, float>::value && ELEMS_PER_VEC == 8) {
++            if (aligned16) {
++                const float4 a = *reinterpret_cast<const float4 *>(sendbuf + off);
++                const float4 b = *reinterpret_cast<const float4 *>(sendbuf + off + 4);
++                wire[0] = ggml_cuda_cast<T_wire>(a.x); wire[1] = ggml_cuda_cast<T_wire>(a.y);
++                wire[2] = ggml_cuda_cast<T_wire>(a.z); wire[3] = ggml_cuda_cast<T_wire>(a.w);
++                wire[4] = ggml_cuda_cast<T_wire>(b.x); wire[5] = ggml_cuda_cast<T_wire>(b.y);
++                wire[6] = ggml_cuda_cast<T_wire>(b.z); wire[7] = ggml_cuda_cast<T_wire>(b.w);
++            } else {
++                #pragma unroll
++                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                    wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
++                }
++            }
++        } else {
++            #pragma unroll
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
++            }
++        }
++        ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
++    }
++}
++
++template <typename T_dst, typename T_wire>
++static __device__ __forceinline__ void ggml_cuda_ar_reduce_vec_range_2(
++        const T_dst  * __restrict__ sendbuf,
++        T_dst        * __restrict__ recvbuf,
++        const T_wire * __restrict__ host_peer,
++        int vec_begin, int vec_end, int lane_id, int stride) {
++    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
++    const bool aligned16 = ((reinterpret_cast<uintptr_t>(sendbuf) | reinterpret_cast<uintptr_t>(recvbuf)) & 15u) == 0;
++    for (int i = vec_begin + lane_id; i < vec_end; i += stride) {
++        const int off = i * ELEMS_PER_VEC;
++        T_wire peer[ELEMS_PER_VEC];
++        ggml_cuda_memcpy_1<sizeof(peer)>(peer, &host_peer[off]);
++        if constexpr (std::is_same<T_dst, float>::value && ELEMS_PER_VEC == 8) {
++            if (aligned16) {
++                const float4 a = *reinterpret_cast<const float4 *>(sendbuf + off);
++                const float4 b = *reinterpret_cast<const float4 *>(sendbuf + off + 4);
++                float4 ra, rb;
++                ra.x = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(a.x)) + ggml_cuda_cast<float>(peer[0]);
++                ra.y = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(a.y)) + ggml_cuda_cast<float>(peer[1]);
++                ra.z = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(a.z)) + ggml_cuda_cast<float>(peer[2]);
++                ra.w = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(a.w)) + ggml_cuda_cast<float>(peer[3]);
++                rb.x = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(b.x)) + ggml_cuda_cast<float>(peer[4]);
++                rb.y = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(b.y)) + ggml_cuda_cast<float>(peer[5]);
++                rb.z = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(b.z)) + ggml_cuda_cast<float>(peer[6]);
++                rb.w = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(b.w)) + ggml_cuda_cast<float>(peer[7]);
++                *reinterpret_cast<float4 *>(recvbuf + off)     = ra;
++                *reinterpret_cast<float4 *>(recvbuf + off + 4) = rb;
++            } else {
++                #pragma unroll
++                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                    const float acc = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[off + k])) +
++                                      ggml_cuda_cast<float>(peer[k]);
++                    recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc);
++                }
++            }
++        } else {
++            #pragma unroll
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                const float acc = ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[off + k])) +
++                                  ggml_cuda_cast<float>(peer[k]);
++                recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc);
++            }
++        }
++    }
++}
++
++template <typename T_dst, typename T_wire>
++static __device__ __forceinline__ void ggml_cuda_ar_reduce_vec_range_n(
++        const T_dst  * __restrict__ sendbuf,
++        T_dst        * __restrict__ recvbuf,
++        const ggml_cuda_ar_large_ring<T_wire> & ring,
++        int rank, int n_devices,
++        int vec_begin, int vec_end, int lane_id, int stride) {
++    if (n_devices == 2) {
++        ggml_cuda_ar_reduce_vec_range_2<T_dst, T_wire>(
++            sendbuf, recvbuf, ring.wire[1 - rank], vec_begin, vec_end, lane_id, stride);
++        return;
++    }
++    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
++    const bool aligned16 = ((reinterpret_cast<uintptr_t>(sendbuf) | reinterpret_cast<uintptr_t>(recvbuf)) & 15u) == 0;
++    for (int i = vec_begin + lane_id; i < vec_end; i += stride) {
++        const int off = i * ELEMS_PER_VEC;
++        float acc[ELEMS_PER_VEC];
++        // Sum in canonical rank order 0..n_devices-1 so every rank yields bit-identical outputs.
++        for (int j = 0; j < n_devices; ++j) {
++            T_wire vals[ELEMS_PER_VEC];
++            if (j == rank) {
++                if constexpr (std::is_same<T_dst, float>::value && ELEMS_PER_VEC == 8) {
++                    if (aligned16) {
++                        const float4 a = *reinterpret_cast<const float4 *>(sendbuf + off);
++                        const float4 b = *reinterpret_cast<const float4 *>(sendbuf + off + 4);
++                        vals[0] = ggml_cuda_cast<T_wire>(a.x); vals[1] = ggml_cuda_cast<T_wire>(a.y);
++                        vals[2] = ggml_cuda_cast<T_wire>(a.z); vals[3] = ggml_cuda_cast<T_wire>(a.w);
++                        vals[4] = ggml_cuda_cast<T_wire>(b.x); vals[5] = ggml_cuda_cast<T_wire>(b.y);
++                        vals[6] = ggml_cuda_cast<T_wire>(b.z); vals[7] = ggml_cuda_cast<T_wire>(b.w);
++                    } else {
++                        #pragma unroll
++                        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                            vals[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
++                        }
++                    }
++                } else {
++                    #pragma unroll
++                    for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                        vals[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
++                    }
++                }
++            } else {
++                ggml_cuda_memcpy_1<sizeof(vals)>(vals, &ring.wire[j][off]);
++            }
++            if (j == 0) {
++                #pragma unroll
++                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                    acc[k] = ggml_cuda_cast<float>(vals[k]);
++                }
++            } else {
++                #pragma unroll
++                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                    acc[k] += ggml_cuda_cast<float>(vals[k]);
++                }
++            }
++        }
++        if constexpr (std::is_same<T_dst, float>::value && ELEMS_PER_VEC == 8) {
++            if (aligned16) {
++                const float4 ra = make_float4(acc[0], acc[1], acc[2], acc[3]);
++                const float4 rb = make_float4(acc[4], acc[5], acc[6], acc[7]);
++                *reinterpret_cast<float4 *>(recvbuf + off)     = ra;
++                *reinterpret_cast<float4 *>(recvbuf + off + 4) = rb;
++            } else {
++                #pragma unroll
++                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                    recvbuf[off + k] = acc[k];
++                }
++            }
++        } else {
++            #pragma unroll
++            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
++                recvbuf[off + k] = ggml_cuda_cast<T_dst>(acc[k]);
++            }
++        }
++    }
++}
++
++static __device__ __forceinline__ bool ggml_cuda_ar_wait_token_ge(
++        const int * arr_peer, int expect, bool use_sleep,
++        int * poison_dev, int * slow_dev,
++        uint64_t spin_budget_cycles, uint64_t spin_hard_budget_cycles) {
++    const uint64_t t_start = (spin_budget_cycles > 0 || spin_hard_budget_cycles > 0) ? wall_clock64() : 0;
++    bool warned = false;
++    uint32_t poll_cnt = 0;
++    while ((int)(ggml_cuda_ar_signal_get(arr_peer) - expect) < 0) {
++        if ((++poll_cnt & (GGML_CUDA_AR_SPIN_CHECK_DIV - 1)) == 0 && t_start != 0) {
++            const uint64_t elapsed = wall_clock64() - t_start;
++            if (spin_hard_budget_cycles > 0 && elapsed > spin_hard_budget_cycles) {
++                if (poison_dev != nullptr) { ggml_cuda_ar_signal_set(poison_dev, 1); __threadfence_system(); }
++                return false;
++            }
++            if (!warned && spin_budget_cycles > 0 && elapsed > spin_budget_cycles) {
++                warned = true;
++                if (slow_dev != nullptr) { ggml_cuda_ar_signal_set(slow_dev, 1); __threadfence_system(); }
++            }
++        }
++        if (use_sleep) {
++            __builtin_amdgcn_s_sleep(1);
++        } else {
++            __asm__ __volatile__("" ::: "memory");
++        }
++    }
++    return true;
++}
++
++template <typename T_wire>
++static __device__ __forceinline__ bool ggml_cuda_ar_wait_all_peers_ge(
++        const ggml_cuda_ar_large_ring<T_wire> & ring,
++        int rank, int n_devices, int bid, int expect, bool use_sleep,
++        int * poison_dev, int * slow_dev,
++        uint64_t spin_budget_cycles, uint64_t spin_hard_budget_cycles) {
++    constexpr int ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
++    for (int j = 0; j < n_devices; ++j) {
++        if (j == rank) continue;
++        const int * arr_peer = ring.arr[j] + (size_t)bid * ARRIVAL_INTS;
++        if (!ggml_cuda_ar_wait_token_ge(arr_peer, expect, use_sleep,
++                poison_dev, slow_dev, spin_budget_cycles, spin_hard_budget_cycles)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static __device__ __forceinline__ int ggml_cuda_ar_split_aligned(int begin, int total, int idx, int parts) {
++    if (idx <= 0) return begin;
++    if (idx >= parts) return begin + total;
++    int pos = begin + (int)(((int64_t)idx * total) / parts);
++    // Align internal boundaries to 16 vectors (256 B PCIe burst / 4 cache lines)
++    pos = (pos + 8) & ~15;
++    if (pos < begin) pos = begin;
++    if (pos > begin + total) pos = begin + total;
++    return pos;
++}
++
++template <typename T_dst, typename T_wire>
++static __global__ void ggml_cuda_ar_large_kernel(
++        const T_dst  *                  sendbuf,
++        T_dst        *                  recvbuf,
++        ggml_cuda_ar_large_ring<T_wire> ring,
++        int                             rank,
++        int                             n_devices,
++        int                             count,
++        int                             base_tok,
++        int                             n_stages,
++        bool                            use_sleep,
++        int          *                  poison_dev,
++        int          *                  slow_dev,
++        uint64_t                        spin_budget_cycles,
++        uint64_t                        spin_hard_budget_cycles) {
++    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
++    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
++
++    const int tid       = threadIdx.x;
++    const int bid       = blockIdx.x;
++    const int n_blocks  = gridDim.x;
++    const int count_vec = count / ELEMS_PER_VEC;
++    const int tail      = count_vec * ELEMS_PER_VEC;
++
++    const int vec_start  = ggml_cuda_ar_split_aligned(0, count_vec, bid, n_blocks);
++    const int vec_end    = ggml_cuda_ar_split_aligned(0, count_vec, bid + 1, n_blocks);
++    const int slice_vecs = vec_end - vec_start;
++
++    T_wire * host_mine = ring.wire[rank];
++    int    * arr_mine  = ring.arr[rank] + (size_t)bid * ARRIVAL_INTS;
++
++    __shared__ int s_timeout;
++    if (tid == 0) {
++        s_timeout = 0;
++    }
++    __syncthreads();
++
++    const int K = (n_stages >= 2 && slice_vecs >= n_stages * 16) ? n_stages : 1;
++
++    // Stage 0: write sub-slice 0 (plus tail for block 0)
++    const int s0_end = ggml_cuda_ar_split_aligned(vec_start, slice_vecs, 1, K);
++    ggml_cuda_ar_write_vec_range<T_dst, T_wire>(sendbuf, host_mine, vec_start, s0_end, tid, blockDim.x);
++    if (bid == 0 && tid < count - tail) {
++        host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
++    }
++    __syncthreads();
++    __threadfence_system();
++    if (tid == 0) {
++        ggml_cuda_ar_signal_set(arr_mine, base_tok + 1);
++    }
++
++    // Stages 1 .. K-1: lower half of warps stream stage s (D2H) while upper half
++    // wait for all peers' stage s-1 and reduce in-place into recvbuf (H2D).
++    for (int s = 1; s < K; ++s) {
++        const int ws = ggml_cuda_ar_split_aligned(vec_start, slice_vecs, s, K);
++        const int we = ggml_cuda_ar_split_aligned(vec_start, slice_vecs, s + 1, K);
++        const int rs = ggml_cuda_ar_split_aligned(vec_start, slice_vecs, s - 1, K);
++        const int re = ws;
++        if (tid < 128) {
++            ggml_cuda_ar_write_vec_range<T_dst, T_wire>(sendbuf, host_mine, ws, we, tid, 128);
++        } else {
++            const int rtid = tid - 128;
++            const int lane = tid & (WARP_SIZE - 1);
++            int ok = 1;
++            if (lane == 0) {
++                ok = ggml_cuda_ar_wait_all_peers_ge<T_wire>(ring, rank, n_devices, bid, base_tok + s,
++                    use_sleep, poison_dev, slow_dev, spin_budget_cycles, spin_hard_budget_cycles) ? 1 : 0;
++                if (!ok) {
++                    s_timeout = 1;
++                }
++            }
++            ok = __shfl(ok, 0);
++            if (ok) {
++                __threadfence_system();
++                ggml_cuda_ar_reduce_vec_range_n<T_dst, T_wire>(sendbuf, recvbuf, ring, rank, n_devices, rs, re, rtid, 128);
++            }
++        }
++        __syncthreads();
++        if (s_timeout != 0) {
++            return;
++        }
++        __threadfence_system();
++        if (tid == 0) {
++            ggml_cuda_ar_signal_set(arr_mine, base_tok + s + 1);
++        }
++    }
++
++    // Final stage K: wait for all peers' stage K-1 and reduce
++    if (tid == 0) {
++        if (!ggml_cuda_ar_wait_all_peers_ge<T_wire>(ring, rank, n_devices, bid, base_tok + K,
++                use_sleep, poison_dev, slow_dev, spin_budget_cycles, spin_hard_budget_cycles)) {
++            s_timeout = 1;
++        }
++    }
++    __syncthreads();
++    if (s_timeout != 0) {
++        return;
++    }
++    __threadfence_system();
++    const int last_rs = ggml_cuda_ar_split_aligned(vec_start, slice_vecs, K - 1, K);
++    ggml_cuda_ar_reduce_vec_range_n<T_dst, T_wire>(sendbuf, recvbuf, ring, rank, n_devices, last_rs, vec_end, tid, blockDim.x);
++    if (bid == 0 && tid < count - tail) {
++        float acc = 0.0f;
++        for (int j = 0; j < n_devices; ++j) {
++            const float v = (j == rank)
++                ? ggml_cuda_cast<float>(ggml_cuda_cast<T_wire>(sendbuf[tail + tid]))
++                : ggml_cuda_cast<float>(ring.wire[j][tail + tid]);
++            acc = (j == 0) ? v : (acc + v);
++        }
++        recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(acc);
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Pipeline structure
+ // ---------------------------------------------------------------------------
+@@ -942,6 +1304,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+     p->small_blocks     = (int) std::min<uint64_t>(std::max<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BLOCKS", 4), 1), GGML_CUDA_AR_KERNEL_BLOCKS);
+     p->small_bytes      = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_SMALL_BYTES", 64 * 1024);
+     p->p2p_lite         = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LITE", 1) != 0;
++    p->large_kernel     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_KERNEL", 1) != 0;
++    {
++        const uint64_t lb_env = ggml_cuda_ar_env_u64("GGML_CUDA_AR_LARGE_BLOCKS", 0);
++        p->large_blocks = lb_env > 0 ? (int) std::min<uint64_t>(lb_env, GGML_CUDA_AR_LARGE_MAX_BLOCKS) : 0;
++    }
+     if (p->prof_enabled) {
+         GGML_LOG_WARN("%s: per-call profiling enabled (GGML_CUDA_AR_PROFILE=1); "
+                       "this is WIP tuning instrumentation\n", __func__);
+@@ -1029,6 +1396,17 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+         ggml_cuda_ar_pipeline_free(p);
+         return nullptr;
+     }
++    if (n_devices >= 2 && p->large_kernel && !p->p2p_large && !p->fused) {
++        const size_t large_arrival_bytes =
++            (size_t)GGML_CUDA_AR_POOL_SIZE * n_devices *
++            GGML_CUDA_AR_LARGE_MAX_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
++        if (p->large_arrival.alloc(large_arrival_bytes) != hipSuccess ||
++            hipMemset(p->large_arrival.dev, 0, large_arrival_bytes) != hipSuccess) {
++            GGML_LOG_ERROR("%s: alloc/memset for large arrival ring failed\n", __func__);
++            ggml_cuda_ar_pipeline_free(p);
++            return nullptr;
++        }
++    }
+ 
+     // Bounded-spin deadlines, expressed in wall-clock ticks (wall_clock64(), a
+     // constant-rate counter on gfx12), NOT in clock64() cycles.  On gfx1201
+@@ -1146,7 +1524,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+             ggml_cuda_ar_pipeline_free(p);
+             return nullptr;
+         }
+-        if (hipMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != hipSuccess) {
++        // dev_tmp is only used by the pairwise (n_devices == 2) copy-engine path; skip when
++        // large_kernel owns all host-staged large ARs or when n_devices >= 3.
++        const bool need_dev_tmp = (n_devices == 2) &&
++                                  !(p->large_kernel && !p->p2p_large && !p->fused &&
++                                    (p->copy_bytes / GGML_CUDA_AR_POOL_SIZE) >= 65536);
++        if (need_dev_tmp && hipMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != hipSuccess) {
+             GGML_LOG_ERROR("%s: hipMalloc for copy scratch failed (%zu bytes) on device %d\n",
+                            __func__, p->copy_bytes, p->devices[i]);
+             ggml_cuda_ar_pipeline_free(p);
+@@ -1157,6 +1540,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+     GGML_LOG_INFO("%s: initialized HIP AllReduce pipeline: %zu GPUs, "
+                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
+                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
++    if (n_devices >= 2 && !p->p2p_large && !p->fused) {
++        GGML_LOG_INFO("%s: host-staged large-tensor path (%zu GPUs): %s\n", __func__, n_devices,
++                      p->large_kernel
++                        ? "full-duplex direct-mapped kernel (GGML_CUDA_AR_LARGE_KERNEL=0 restores fallback)"
++                        : (n_devices == 2 ? "copy-engine (GGML_CUDA_AR_LARGE_KERNEL=0)"
++                                          : "chunked kernel (GGML_CUDA_AR_LARGE_KERNEL=0)"));
++    }
+ #ifdef _WIN32
+     // WDDM only: name the queueing policy once, because the policy decides when a rank's launches are
+     // submitted and the teardown census below only says how often it fired.
+@@ -1352,6 +1742,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+     p->poison.free();
+     p->slow.free();
+     p->arrival.free();
++    p->large_arrival.free();
+     delete p;
+ }
+ 
+@@ -1647,6 +2038,13 @@ bool ggml_cuda_ar_allreduce_raw(
+         p->n_devices == 2 &&
+         p->copy_threshold > 0 &&
+         nbytes >= p->copy_threshold;
++    const bool use_large_kernel =
++        p->n_devices >= 2 &&
++        p->copy_threshold > 0 &&
++        nbytes >= p->copy_threshold &&
++        p->large_kernel && !p->p2p_large && !p->fused &&
++        p->large_arrival.dev != nullptr &&
++        (p->copy_bytes / GGML_CUDA_AR_POOL_SIZE) >= 65536;
+ 
+     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
+     // (chunked kernel path) and the combined add kernel (copy_engine path)
+@@ -1667,7 +2065,7 @@ bool ggml_cuda_ar_allreduce_raw(
+     ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];
+     void * copy_src_ptr[GGML_CUDA_MAX_DEVICES] = {};
+ 
+-    if (use_copy_engine && use_bf16) {
++    if (use_copy_engine && !use_large_kernel && use_bf16) {
+         to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+         for (int i = 0; i < n; ++i) {
+             // wip/slab-transient-absorption (step 2b): this scratch is held across the copy-engine
+@@ -1687,7 +2085,93 @@ bool ggml_cuda_ar_allreduce_raw(
+     }
+ 
+     bool ok = true;
+-    if (use_copy_engine) {
++    if (use_large_kernel) {
++        const size_t slot_bytes      = p->copy_bytes / GGML_CUDA_AR_POOL_SIZE;
++        const size_t max_chunk_elems = slot_bytes / type_size;
++        const size_t input_type_size = ggml_type_size(input_type);
++        constexpr int ARRIVAL_INTS   = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
++
++        for (int64_t chunk_start = 0; chunk_start < ne; chunk_start += (int64_t) max_chunk_elems) {
++            const size_t rem         = (size_t) (ne - chunk_start);
++            const size_t chunk_elems = rem < max_chunk_elems ? rem : max_chunk_elems;
++            const auto [slot, _tok]  = ggml_cuda_ar_acquire_slot(p);
++            (void) _tok;
++            const size_t chunk_wire_bytes = chunk_elems * type_size;
++            const int    n_blocks         = p->large_blocks > 0 ? p->large_blocks : (chunk_wire_bytes <= GGML_CUDA_AR_LARGE_SMALL_BYTES ? GGML_CUDA_AR_LARGE_SMALL_BLOCKS : GGML_CUDA_AR_LARGE_DEFAULT_BLOCKS);
++            const int n_stages = std::min<int>(std::max<int>(
++                (int)((chunk_wire_bytes + GGML_CUDA_AR_LARGE_STAGE_BYTES - 1) / GGML_CUDA_AR_LARGE_STAGE_BYTES),
++                2), 16);
++            const int base_tok = p->large_token;
++            p->large_token += (n_stages + 1);
++            const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
++
++            for (int i = 0; i < n; ++i) {
++                if (p->pace) {
++                    const int prev_slot = (slot + GGML_CUDA_AR_POOL_SIZE - 1) % GGML_CUDA_AR_POOL_SIZE;
++                    for (int j = 0; j < n; ++j) {
++                        if (j == i) continue;
++                        hipError_t e;
++                        do {
++                            e = hipEventQuery(p->ev_pool[j][prev_slot].ker);
++                        } while (e == hipErrorNotReady);
++                        GGML_ASSERT(e == hipSuccess);
++                    }
++                }
++                ggml_cuda_set_device(p->devices[i]);
++                hipStream_t stream = p->compute[i];
++                char * data = static_cast<char *>(ptrs[i]) + chunk_start * (int64_t) input_type_size;
++                if (!compute_flag[i] && !use_bf16) {
++                    CUDA_CHECK(hipMemsetAsync(data, 0, chunk_elems * input_type_size, stream));
++                }
++
++#define LAUNCH_LARGE_AR(T_dst, T_wire) do { \
++                ggml_cuda_ar_large_ring<T_wire> ring = {}; \
++                for (int j = 0; j < n; ++j) { \
++                    ring.wire[j] = reinterpret_cast<T_wire *>( \
++                        reinterpret_cast<char *>(p->host_large[j].dev) + (size_t)slot * slot_bytes); \
++                    ring.arr[j]  = reinterpret_cast<int *>(p->large_arrival.dev) + \
++                        ((size_t)(slot * n + j) * GGML_CUDA_AR_LARGE_MAX_BLOCKS) * ARRIVAL_INTS; \
++                } \
++                ggml_cuda_ar_large_kernel<T_dst, T_wire><<<dim3(n_blocks), dim3(256), 0, stream>>>( \
++                    reinterpret_cast<const T_dst *>(data), reinterpret_cast<T_dst *>(data), \
++                    ring, i, n, static_cast<int>(chunk_elems), base_tok, n_stages, \
++                    p->use_sleep, reinterpret_cast<int *>(p->poison.dev), reinterpret_cast<int *>(p->slow.dev), \
++                    p->spin_budget_cycles, p->spin_hard_budget_cycles); \
++            } while (0)
++
++                if (use_bf16) {
++                    GGML_ASSERT(input_type == GGML_TYPE_F32);
++                    LAUNCH_LARGE_AR(float, nv_bfloat16);
++                } else {
++                    switch (input_type) {
++                        case GGML_TYPE_F32:  LAUNCH_LARGE_AR(float,       float);       break;
++                        case GGML_TYPE_F16:  LAUNCH_LARGE_AR(half,        half);        break;
++                        case GGML_TYPE_BF16: LAUNCH_LARGE_AR(nv_bfloat16, nv_bfloat16); break;
++                        default: GGML_ASSERT(false);
++                    }
++                }
++#undef LAUNCH_LARGE_AR
++                CUDA_CHECK(hipGetLastError());
++                if (last_chunk && p->ker_events) {
++                    CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, stream));
++                }
++            }
++#ifdef _WIN32
++            if (!p->ker_events) {
++                ++p->win32_flush_seen;
++                ++p->win32_flush_done;
++                for (int i = 0; i < n; ++i) {
++                    ggml_cuda_set_device(p->devices[i]);
++                    const hipError_t qerr = hipStreamQuery(p->compute[i]);
++                    if (qerr != hipSuccess && qerr != hipErrorNotReady && qerr != hipErrorStreamCaptureUnsupported) {
++                        CUDA_CHECK(qerr);
++                    }
++                }
++            }
++#endif
++            p->ker_recorded[slot] = last_chunk && p->ker_events;
++        }
++    } else if (use_copy_engine) {
+         // After up-front BF16 conversion, the tmp buffers already hold the
+         // (possibly zeroed-for-inactive) data, so the inner path can treat
+         // every shard as compute.
+-- 
+2.55.0.windows.5
+

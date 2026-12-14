@@ -6299,3 +6299,42 @@ Record: `WORKLOG.md` 261214.019; `patches/README.md` (261214.019 + blocks `0012`
 
 Record: `WORKLOG.md` 261214.021; `patches/README.md` (261214.021 + block `0012`); `CONTRIBUTORS.md` (issue #523);
 `optional/two-lane-prefill/README.md`.
+
+## r525 (2026-12-14, contributor PR #514, @zhq445078388) -- the host-staged full-duplex N-GPU large-tensor all-reduce
+
+1. **What it is and where it can fire.**  `ggml_cuda_ar_large_kernel` replaces the internal pipeline's
+   large-tensor path (`>= copy_threshold`, `!p2p_large`, `!fused`): one launch per up-to-16 MiB wire chunk over
+   `host_large` as two 16 MiB planes, ~2 MiB full-duplex stages split across the lower/upper halves of a
+   256-thread block, 8 blocks (`<= 6 MiB` wire) or 16, `float4` at 2 ranks and canonical rank order at 3+.
+   `GGML_CUDA_AR_LARGE_KERNEL=0` restores the fallback; `GGML_CUDA_AR_LARGE_BLOCKS` overrides the count
+   (clamped to 64).  The Linux default `auto` chain routes large tensors to the delivery's own copy-engine arm
+   in `ggml-cuda.cu`, not the internal pipeline, so this kernel is reached on Windows' default internal chain,
+   `GGML_CUDA_ALLREDUCE=internal`, and the collective module when P2P_LARGE is off (`GGML_CUDA_AR_INIT_P2P_LARGE`
+   is on for the module, so the module's default stays the peer-pulled copy-engine path).
+2. **Arithmetic and non-vacuity.**  2 ranks are bit-identical to the previous copy-engine path (KLD
+   `0.000000 / 100.000 %` on the 3-device 9B tensor arm's 2-device sibling; greedy hash `1de99b7e6ee6`
+   unchanged).  3+ ranks sum in canonical rank order instead of own-first-then-peers, so they are bit-identical
+   **across ranks** but not bit-identical to the old chunked order: measured `0.000040 KLD / 100.000 %`
+   same-top-p on Qwen3.5-9B-Q8_0 3-device `-sm tensor` (within the 0.005 floor).  The `-lv 4` teardown line
+   `host-staged large-tensor kernel: N call(s), M chunk(s) served` is the path's census (63/63 on the
+   long-prompt arm, absent on a short-prompt arm that never reaches it); no GPU faults were recorded.
+3. **Review corrections folded (the submission's order was unsafe).**  (a) The stage fences were
+   `__syncthreads(); __threadfence_system(); signal`, so tid 0 could publish the arrival token before the other
+   threads' system fences ran; both stages now fence every thread, then barrier, then publish (the chunked
+   kernel's order).  (b) The upper-half broadcast used bare `__shfl(ok, 0)` with the 32-lane `WARP_SIZE`,
+   which is not Wave64-safe; it uses `ggml_cuda_get_physical_warp_size()` and `ggml_cuda_shfl`.  (c) The new
+   `_WIN32` queueing branch ignored `GGML_CUDA_AR_WIN32_FLUSH=0` and counted chunks as AR calls; it now counts
+   AR calls and honours the switch (the default queues every rank at every chunk's spin barrier; `=0` queues
+   only the end of a multi-chunk AR).
+4. **Claim corrections.**  The submission's `+490/-3` is `+487/-3` (490 changed lines); "0 extra host RAM"
+   is `POOL_SIZE * n * 64 * 64 B` (~16 KiB for 2 devices) of pinned arrival ring; `LARGE_KERNEL=0` restores
+   the fallback arithmetic but on 3+ ranks keeps the unused `dev_tmp` skipped.  The submission's Windows
+   WDDM `llama-bench` tables and custom 3/4-rank stress harness remain the contributor's (no Windows host here;
+   three GPUs here cannot exercise 4 ranks).
+5. **Measured here (gfx1201, ROCm 10.2, `GGML_CUDA_ALLREDUCE=internal`).**  `llama-bench pp512` on
+   Qwen3.8-27B-Q4_K_M: 2 devices 1953 -> 2078 t/s (+5.1 % vs copy-engine fallback; 1967 with
+   `COPY_THRESHOLD=0`), 3 devices 1797 -> 1937 t/s (+7.8 % vs chunked fallback).  Greedy text identical to
+   the pre-change build on 2 and 3 devices and with `LARGE_KERNEL=0`, `LARGE_BLOCKS=1/64` and
+   `BF16_THRESHOLD=0`.  The fold touches blocks `0002`, `0003`, `0007`, `0012` and `0016` (no new block;
+   closure 11, syntax 76); `GGML_CUDA_AR_LARGE_KERNEL` is `DIAGNOSTIC.md` §6 and
+   `GGML_CUDA_AR_LARGE_BLOCKS` is `ENVIRONMENT.md` §6.
