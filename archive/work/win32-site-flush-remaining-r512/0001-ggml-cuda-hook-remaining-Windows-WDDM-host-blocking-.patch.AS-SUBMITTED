@@ -1,0 +1,212 @@
+From 4293d6f8d99f195ed4013d71ad03705bfb16ec14 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 10:02:02 +0800
+Subject: [PATCH] ggml-cuda: hook remaining Windows WDDM host-blocking sites
+ for comm_flush
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 63 +++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ce37332ce..81d273344 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2330,6 +2330,9 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
+         if (padded_size > original_size) {
+             ggml_cuda_set_device(ctx->device);
+             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         }
+     }
+@@ -2500,6 +2503,10 @@ static ggml_cuda_async_input_origin & ggml_cuda_async_input_origin_locked(ggml_c
+ // synchronous path for this copy.
+ static bool ggml_cuda_async_input_arm_locked(ggml_cuda_async_input_dev & d, ggml_cuda_async_input_origin & o) {
+     if (d.ring == nullptr) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // Lock order: d.mtx (caller) -> g_win32_comm_mtx (flush); flush never takes d.mtx.
++        ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+         if (cudaMallocHost((void **) &d.ring, GGML_CUDA_ASYNC_INPUT_RING) != cudaSuccess) {
+             (void) cudaGetLastError();
+             d.ring = nullptr;
+@@ -3127,6 +3134,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+             }
+ #endif
+         }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         return true;
+     }
+@@ -3155,6 +3165,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+             }
+ #endif
+         }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         return true;
+     }
+@@ -3210,6 +3223,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+                 // to the entry device: the caller of `cpy_tensor_n` only requires a shared buft, so `dsts` may
+                 // span devices and the synchronize below would not cover this copy.
+                 ggml_cuda_set_device(dst_ctx_i->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++                ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+                 CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+                 ggml_cuda_set_device(dst_ctx->device);
+             } else {
+@@ -3219,6 +3235,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+         }
+     }
+ 
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+     return true;
+ }
+@@ -3998,6 +4017,10 @@ static bool ggml_cuda_kv_stage_seg_grow(ggml_cuda_kv_stage_seg & s, const size_t
+ 
+     char * base = nullptr;
+     const bool hostalloc = ggml_cuda_kv_stage_hostalloc();
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // On Windows both hostalloc and fallback branches call cudaMallocHost; flush before allocating.
++    ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+     if (hostalloc) {
+         if (cudaMallocHost((void **) &base, total) != cudaSuccess) {
+             (void) cudaGetLastError();
+@@ -4129,6 +4152,9 @@ static bool ggml_cuda_kv_stage_mirror_fill(ggml_backend_cuda_buffer_context * ct
+     // The spill is already in the region's host-location mapping, written by the slide's flip; the copy engine
+     // reads it (a D2H at slide time, where its 30 GB/s is irrelevant).  Device-sync first: the flip's own copy
+     // is on the compute stream, and this is not a stream-ordered read of it.
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+     if (cudaDeviceSynchronize() != cudaSuccess) {
+         (void) cudaGetLastError();
+         m.faults++;
+@@ -4404,6 +4430,9 @@ static bool ggml_cuda_kv_stage_ring_resize(ggml_cuda_kv_stage_ring * r, const si
+ 
+     ggml_cuda_set_device(device);
+     // Nothing may still be in flight from a slot we are about to free.
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+     if (cudaDeviceSynchronize() != cudaSuccess) {
+         (void) cudaGetLastError();
+         return false;
+@@ -4436,6 +4465,9 @@ static bool ggml_cuda_kv_stage_mirror_refresh(ggml_backend_cuda_buffer_context *
+         return false;
+     }
+     ggml_cuda_set_device(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+     if (cudaDeviceSynchronize() != cudaSuccess) {
+         (void) cudaGetLastError();
+         return false;
+@@ -5452,6 +5484,9 @@ static enum ggml_status ggml_backend_cuda_kv_region_init_tensor(ggml_backend_buf
+         if (padded_size > original_size &&
+                 ggml_cuda_kv_region_range_ok(ctx, tensor, original_size, padded_size - original_size)) {
+             ggml_cuda_set_device(ctx->device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+             CUDA_CHECK(cudaMemset((char *) tensor->data + original_size, 0, padded_size - original_size));
+         }
+     }
+@@ -5581,6 +5616,10 @@ static char * ggml_cuda_kv_region_dev_stage(int device, size_t need, std::unique
+     if (cap[device] >= need) {
+         return (char *) buf[device];
+     }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // Lock order: dev_stage mutex[device] -> g_win32_comm_mtx (flush); flush never takes dev_stage mutex.
++    ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+     if (buf[device] != nullptr) {
+         (void) cudaFree(buf[device]);
+         buf[device] = nullptr;
+@@ -5735,6 +5774,9 @@ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_
+     if (stride_tensor == size && stride_data == size) {
+         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, (n_copies - 1) * stride_data + size,
+                 cudaMemcpyHostToDevice, cudaStreamPerThread));
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+         return;
+     }
+@@ -5755,6 +5797,10 @@ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_
+                 CUDA_CHECK(cudaMemcpyAsync(stage, pin, n * size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+                 ggml_cuda_cpy_2d_rows((char *) tensor->data + offset + e0 * stride_tensor, stage, size, n, size,
+                         stride_tensor, cudaStreamPerThread);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++                // Lock order: pin_lock -> stg_lock -> g_win32_comm_mtx (flush); flush never takes either.
++                ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+                 CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+             }
+             return;
+@@ -5771,6 +5817,9 @@ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_
+         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset + e * stride_tensor, (const char *) data + e * stride_data,
+                 size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+     }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
+@@ -9795,6 +9844,9 @@ static void * ggml_cuda_host_malloc(size_t size) {
+         return nullptr;
+     }
+ 
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+     void * ptr = nullptr;
+     cudaError_t err = cudaMallocHost((void **) &ptr, size);
+     if (err != cudaSuccess) {
+@@ -12563,12 +12615,18 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+         const int k = cuda_ctx->splice_pin_idx++ % (int) ring.size();
+         auto & s = ring[k];
+         if (need > s.sz) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+             if (s.ev != nullptr) { (void) hipEventSynchronize(s.ev); (void) hipEventDestroy(s.ev); s.ev = nullptr; }
+             if (s.buf != nullptr) { (void) hipHostFree(s.buf); s.buf = nullptr; }
+             CUDA_CHECK(hipHostMalloc(&s.buf, need, hipHostMallocDefault));
+             CUDA_CHECK(hipEventCreateWithFlags(&s.ev, hipEventDisableTiming));
+             s.sz = need;
+         } else if (s.ev != nullptr) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+             CUDA_CHECK(hipEventSynchronize(s.ev));
+         }
+         // gather (modes 1..4); mode 5 returned above
+@@ -13979,6 +14037,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+             GGML_LOG_WARN("%s: device %d: capturing graph (n_tokens=%d)\n", __func__, cuda_ctx->device,
+                           (int) ggml_cuda_graph_n_tokens(cgraph));
+         }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // Drain pending peer AR launches before entering capture (where ggml_cuda_graph_capture_active()
++        // suppresses site flushes across kv_stage_capture_begin and cudaGraphInstantiate).
++        ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
+         {
+             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+-- 
+2.55.0.windows.5
+

@@ -6170,3 +6170,51 @@ threshold, folded into block `0002`
 
 Record: `WORKLOG.md` 261214.015; `patches/README.md` (261214.015 + block `0002`); `DIAGNOSTIC.md` §6;
 `CONTRIBUTORS.md` (PR #503); `optional/two-lane-prefill/README.md`; `archive/work/win32-ar-lru-threshold-r512/`.
+
+## r522 (2026-12-14, contributor PR #504) -- the remaining `_WIN32` blocking-site `comm_flush` hooks, folded additively into block `0016`
+
+1. **The r484 blocking-site flush engine gains the remaining sites the r484 review named.**  Contributor PR #504
+   adds 19 hook sites across 14 functions in `ggml/src/ggml-cuda/ggml-cuda.cu` (`+63/-0`, 18 hunks, all inside
+   `#if defined(_WIN32) && defined(GGML_USE_HIP)`): `buffer_init_tensor`'s padded memset,
+   `async_input_arm_locked`'s ring allocation, `buffer_cpy_tensor`'s and `buffer_cpy_tensor_n`'s
+   synchronizations, `kv_stage_seg_grow`, `kv_stage_mirror_fill`, `kv_stage_ring_resize`,
+   `kv_stage_mirror_refresh`, `kv_region_init_tensor`, `kv_region_dev_stage`, the three `rows_from_host`
+   synchronizations, `ggml_cuda_host_malloc`, `set_tensor_2d_async`'s splice-ring growth and event wait, and the
+   pre-capture entry immediately before `ggml_cuda_lock_counter.fetch_add(1)` (the wrapper's capture guard is
+   still false there, so the flush drains the comm domains before `kv_stage_capture_begin` and
+   `graphInstantiate`; a hook inside those would be vacuous because `lock_counter > 0`).  Both
+   `GGML_CUDA_WIN32_SITE_FLUSH` and `GGML_CUDA_AR_WIN32_FLUSH` stay default on, and the capture guard lives in
+   the wrapper.  No Linux code is reachable: every added line compiles out.
+2. **The submission's checkable claims reproduce, with two wording corrections.**  Base `v19-8e821c729-r512` tree
+   `bc285e2d67233afcdd3dad5cf93fc2f88c1775d2` -> `6d34eed7d9156c13ccd46b9496d7d2b44fd4dacf` exactly;
+   `+63/-0`, LF-only, sha256 `902963e6276201f0add404da5aed4ec51d7e9097910a58817c9dfd6e487b68d1`; it applies
+   cleanly at the r521 block-`0016` rung (`ggml-cuda.cu` is byte-identical from block `0016` to `0300`).  Linux
+   neutrality is the preprocessor instrument: both full-TU passes are byte-identical with source path and
+   diagnostic line numbers pinned (host
+   `27713c8ee26b9b9f9131b299fd4fafe2781448b7b0700f92b8173472471322cf` / device
+   `c578b5a53ea4854d4a250272663d600e8213fc556e2503019c6ab062e137d374`; 6 591 028 / 6 591 924 bytes).  The
+   Windows branch parses (`clang -D_WIN32 -U__linux__ -fms-extensions -fdeclspec -fsyntax-only`): the same 2
+   pre-existing errors and 695 warnings before and after, no diagnostic at any added line.  The submission's
+   `3-arch compile` claim does not exercise the branch on Linux; here the gfx1201 whole-set build is clean and
+   gfx1100/gfx1151 single-TU `ggml-cuda.cu` cross-compiles are `rc=0` with the same 5 pre-existing warning
+   locations.  (**Wording corrections:** the body says `18 hooks across 14 functions`; the patch has 18 hunks
+   carrying 19 sites, one hunk in `set_tensor_2d_async` carrying two.  And `the remaining mid-run host-blocking
+   sites` is the r484 list's set, not a proof of exhaustiveness -- staged `rows_from_host`'s
+   `ggml_cuda_pin_chunk` can allocate before a flush, and teardown/diagnostic helpers remain unhooked, which is
+   why the heuristic stays the additive backstop.)
+3. **Where it landed and gates.**  Folded into block `0016` (the r484 rung; blocks `0017`/`0018`/`0300` replayed
+   strictly and the folded tip tree equals the r521 tip with the submission applied); optional `0100` re-cut on
+   the new default tree (own diff unchanged, sha256 `cf5b89e0...`, tree `cd53a423...`, strict apply).  The
+   contributor's Windows live arms remain theirs (Windows 11, 2x R9700, Qwen4-35B-A3B Q4_K_M + MTP Q8_0: census
+   `19269 (alloc=102, sync=19167)` -> `19622 (alloc=111, sync=19511)`, `SITE=1, HEUR=0` graphs reused 100, pp
+   2150.4 / tg 127.9 t/s, clean greedy `060f9186146dd16d` == r512).  Verified on tree
+   `4fd669ffb13828ffcdc0a1e661b9409ea3747f0d` / optional tree `cd53a4234606416911cbacc626529fee7b412930`:
+   `validate-set.sh` OK (strict apply/tree, optional strict apply/tree, rung reconciliation 0 unexplained / 0 new
+   vs r521, closure 11, syntax 76, credit 0 debt, Windows portability clean), whole-set `all` build clean,
+   `check-shlib-symbols` 16/16, coherence `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits`
+   `0.000000 / 100.000 %`, `gate-optional-build` PASS, `check-gen-docs` ok, `check-windows-paths` safe (6273
+   paths), `check-module` covers all 11 arches, GPU-fault scan clean since the run window.
+
+Record: `WORKLOG.md` 261214.017; `patches/README.md` (261214.017 + block `0016`); `DIAGNOSTIC.md` §6;
+`CONTRIBUTORS.md` (PR #504); `optional/two-lane-prefill/README.md`;
+`archive/work/win32-site-flush-remaining-r512/`.
