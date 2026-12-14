@@ -95,6 +95,35 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.001 amendment: the Q6_K hc-up fused mixer, and the RDNA3_0 dense Q6_K short-K mmvq block (contributor PR #516, register @briansp2020), blocks `0003` + `0010` + `0012`
+
+**What it is.**  Qwen4-35B-A3B `UD-IQ4_XS` stores `hc_attn_up` / `hc_ffn_up` as Q6_K (256 x 8192) beside a Q8_0
+`hc_*_down_inject`, so the fused hc mixer -- Q8_0/BF16 up only -- fell back to the unfused chain for every mixer.
+Two independent halves, and only one changes any number:
+
+* **`0003` -- bit-identical.**  On RDNA3_0 a dense Q6_K weight with `K <= 512` takes the already-instantiated 1-warp
+  `small_m` mmvq block.  At that K a Q6_K row is at most two super-blocks, so the 8-warp ksplit block leaves warps
+  1..7 idle (K = 256: lanes 0..15; K = 512: lanes 0..31) and they only added `+0.0f`; the 1-warp block computes every
+  row with the same lanes, items and reduction.  W = 1..8 probe maxdiff **0** and identical same-seed greedy text on
+  Qwen4 UD-IQ4_XS and Qwen3.6 UD-IQ3_S (gfx1100); the 256 x 8192 launch drops 20.7 -> 3.9 us on gfx1100, tg128
+  102.9 -> 112.8 (+9.6 %).  `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0` restores the 8-warp block.
+* **`0010` + `0012` -- a NUMERIC ARM.**  `hc_mix_up_collapse_q8_rows8` gains a `Q6K` template arm (`vec_dot_q6_K_q8_1_vdr2`
+  for items 4g + p, the 1-warp mmvq butterfly); `build_hc_mix` admits the pair at low rank 256 when both hc weights
+  are in a non-host buffer and the up tensor is contiguous (`LLAMA_HC_MIX_Q6K=0` keeps the chain).  The shared op
+  constructor, `supports_op`, the CUDA op, the CPU reference and the combine+mix matcher all carry the same rank-256
+  shape predicate -- the CPU Q6_K-up branch is the delivery's addition (without it a CPU fallback aborts), and
+  `test-backend-ops` gains `HC_MIX` / `HC_COMBINE_MIX` Q6_K-up cases at nt = 1..8 (62/62 and 23/23, with and without
+  `GGML_CUDA_HC_MIX_PIPE=0`).  Measured on UD-IQ4_XS at ub = 8 against stock r513: mean KLD **0.022543 / 93.817 %**
+  (gfx1201), **0.023572 / 93.836 %** (gfx1100), **0.023945 / 93.824 %** (gfx1151), PPL 7.1738 -> 7.2054 / 7.2054 ->
+  7.1888 / 7.1932 -> 7.1863; 0001-only reads **-0.000000 / 100.000 %** on all three.  Width probe maxdiff 0 on
+  gfx1201/gfx1100/gfx1151 (the last with the D112 `GGML_CUDA_MMQ_FEW_WMMA=0` pin, `DIAGNOSTIC.md` §34 -- the stock
+  build needs it too).  Prefill at ub > 8 stays the exact chain and the canonical dense-27B prefill point is
+  unchanged.  `tg128`: gfx1100 102.9 -> 146.3 (+42 %), gfx1201 94.2 -> 119.1 (+27 %), gfx1151 55.3 -> 61.0 (+10 %).
+  The ub <= 8 Q6_K-hc point is **re-baselined**, not gate-passing: `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123,
+  `INVARIANTS.md` r514.  `scripts/gate-hc-fusions.sh` learns the Q6_K-up class too: the census arm requires a
+  `w_up=q6_K` line and the non-vacuity control uses `LLAMA_HC_MIX_Q6K=0` as its stand-down (the Q6_K arm has no
+  other switch); on a model with a Q8_0 `output_hc_up` head that head's line may remain, which is expected.
+
 ### 261213.024 amendment: optional block `0101` (the mixed K/V cache dispatch) is folded into the FA family layer -- the CODE becomes default, the PAIR LIST does not (PR #312, @mjohanning99), blocks `0004` + `0012` + `0014`
 
 **What was decided and what it cost.**  The maintainer's call of 2026-12-13: promote `0101`'s *code* and leave
@@ -1734,6 +1763,15 @@ MMQ band), @DanoPTT (the dense Q6_K VDR-4 dot), @tazmaniax (the issue-#403 isola
 one-block rounding difference that the r405 VDR-2 escape answers), @zhq445078388 (the RDNA4 dense K-quant large-batch
 route to hipBLASLt BF16, PR #476).
 
+**r514 (PR #516, register @briansp2020): RDNA3_0 dense Q6_K with K <= 512 takes the 1-warp mmvq block.**  At that K
+a Q6_K row is at most two super-blocks, so the 8-warp ksplit block leaves every warp but warp 0 idle (K = 256: lanes
+0..15; K = 512: lanes 0..31); the already-instantiated 1-warp `small_m` variant computes the same rows with the same
+lanes, items and warp reduction, the other warps only added `+0.0f` -- **bit-identical** at every width (W = 1..8
+probe maxdiff 0, identical same-seed greedy text on Qwen4 UD-IQ4_XS and Qwen3.6 UD-IQ3_S, gfx1100).  `K` is a weight
+dimension, so decode and verify take one arm.  `mmvq_rdna3_0_q6k_short_k()` is called from the dense dispatch's
+`small_m`; `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0` is the kill switch (the Q8_0/M small-M knob is unaffected).  Measured:
+the 256 x 8192 hc-up launch 20.7 -> 3.9 us on gfx1100, tg128 102.9 -> 112.8 (+9.6 %).  `DIAGNOSTIC.md` §59.
+
 ### `0004` — F3 · the FA family
 *+19902 / −730 · 1152 files · absorbed r382 05 (80 %), 03 (2 %)*
 
@@ -2320,6 +2358,23 @@ this box, so it is a review read and an accepted limitation, not a test.
 
 **r462 (PR #458, register @zhq445078388): the fused indexer's rotation is bit-identical to `ggml_rope_multi` (`TODO` #459 closed).**  `indexer-score.cu` rotates `(x0, x1)` by `theta` in two places — `indexer_score_kernel`'s pass 3 and `indexer_fill_kernel` — and neither carried the `#pragma clang fp contract(off)` that `rope.cu` has carried since issue #67, so clang fused `x0*cos - x1*sin` into FMA and the fused score and the derived-pool fill sat **1 ULP** off the per-op chain's `ggml_rope_multi` output on ~15 % of the rotated channels.  Over the QSA layers' hard `top_k` selection that flips borderline blocks: measured against the chain, the opt-in prefill pool read +0.0040 (f16) / +0.0055 (bf16) / +0.0061 (q8_0) mean KLD, which is why `LLAMA_QSA_PREFILL_POOL` shipped OPT-IN at r456.  Both rotation sites and `indexer_score_rope_yarn()` now scope the same pragma (leaving pass 4's `mmvf` contraction alone), and `indexer_score_rope_yarn()` gains the YaRN term `mscale *= 1.0f + 0.1f*logf(1.0f/freq_scale)` that `rope.cu` applies.  The block also gains the op's **CPU reference** (`ggml_compute_forward_indexer_fill`, multi-threaded over the rows `rng[from, lim)` selects, rows outside the range untouched) and the `INDEXER_FILL` `test-backend-ops` cases: full and incremental (`[32, 96)`) sentinel checks over six K types, multi-stream, and YaRN, plus whole-graph `vs_chain` cases at a 5e-8 (sub-1-ULP) limit on ROCm/CUDA.  Measured on gfx1201: `-o INDEXER_FILL` **22/22** on ROCm (every `vs_chain` case `err = 0`) and **22/22** on CPU; `-o INDEXER_TOPK` 14/14 and `-o FLASH_ATTN_QSA` 33/33 unchanged; and `LLAMA_QSA_PREFILL_POOL=1` against the chain now reads **mean KLD -0.000000 / same-top-p 100.000 %** at f16 AND at q8_0 (ctx 4096, chunks 2, `-device 0,1,2 -sm tensor -ncmoe 48`, Qwen4-35B-A3B Q8_0), where it failed the 0.005 limit before.  `INVARIANTS.md` r462, `WORKLOG.md` 261209.001.
 
+**r514 (PR #516, register @briansp2020): the fused hc mixer takes a Q6_K up weight at low rank 256.**  Qwen4
+UD-IQ4_XS stores `hc_attn_up` / `hc_ffn_up` as Q6_K (256 x 8192) beside a Q8_0 down/inject, so the Q8_0 arm declined
+and every mixer ran the unfused chain.  `hc_mix_up_collapse_q8_rows8` gains a `Q6K` template arm: the dot calls
+`vec_dot_q6_K_q8_1_vdr2` for items `4g + p` of each `(row, p)` thread and reduces in the 1-warp mmvq order; the QV
+prologue, collapse, Q8_1 epilogue, down dots and combine are the Q8_0 path's unchanged.  A Q6_K up always takes the
+rows8 kernel (the Q8_0 A/B knobs `GGML_CUDA_HC_MIX_PREQ` / `_UP_PRELOAD` / `_UP_FUSE` / `_UP_ROWS` do not apply to it);
+`LLAMA_HC_MIX_Q6K=0` keeps the chain.  Gates widened with the same rank-256 shape predicate: `supports_op`'s
+`GGML_OP_HC_MIX` case, `ggml_hc_mix`'s constructor (`ggml.c`), the **CPU Q6_K-up reference** in `ggml-cpu/ops.cpp`
+(so a CPU fallback does not abort), the combine+mix matcher (`ggml_cuda_hc_combine_mix_fusable`), and
+`test-backend-ops`' `HC_MIX` / `HC_COMBINE_MIX` Q6_K-up cases at nt = 1..8 (62/62 and 23/23 with `HC_MIX_PIPE=0`).
+`GGML_CUDA_HC_UP_CENSUS=1` now prints `w_up=<type>` at the END of its `hc up:` line (the existing
+`up= … nt= … pipe= …` field order is kept so `gate-hc-fusions.sh`'s parsers keep matching), and
+`scripts/gate-hc-fusions.sh` learns the class (`census` requires a `w_up=q6_K` line, `census_off` stands down with
+`LLAMA_HC_MIX_Q6K=0`).  **The fused mixer is its own arithmetic, not the chain's**: the Q6_K-hc class becomes a
+numeric arm of the same class as the shipped Q8_0 mixer -- see `GREEDY-PURITY.md` §123 and `DIAGNOSTIC.md` §59 for
+the 3-arch KLD/PPL/tg128 matrix (0.0225/0.0236/0.0239, +42/+27/+10 %).
+
 ### `0011` — F4 · the fusion extension
 *+5940 / −2682 · 22 files · absorbed r382 10 (20 %), 12 (8 %)*
 
@@ -2859,6 +2914,14 @@ by construction where it was one (`MANIFESTS.md` gate row 09, `INVARIANTS.md` r4
 `GGML_META_SS_VERIFY` keep their meaning (`DIAGNOSTIC.md` §51).  **Gates** `gate-seqpar.sh`, `gate-prefill-logits.sh`
 at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `[SSDEPTH]` probe, `[SSPROBE]`, and the
 `GGML_META_SS_VERIFY=1` sweeps.
+
+**r514 (PR #516, register @briansp2020): `build_hc_mix` admits the fused hc mixer for a Q6_K up weight at low rank
+256.**  The gate (`up_q6k`) requires `w_up` Q6_K, `ne[0] == 256`, `ne[1] == hc_dim`, contiguous at one Q6_K block
+(`nb[1] == ggml_row_size(Q6_K, 256)`), `w_down_f` rank 256, `hc == 4`, `n_embd % 32 == 0`, and both hc weights in a
+non-host buffer; `LLAMA_HC_MIX_Q6K=0` keeps the chain (the flag is read once per process).  The fused mixer is its own
+arithmetic (a documented numeric arm -- `GREEDY-PURITY.md` §123, `DIAGNOSTIC.md` §59), so the ub <= 8 point on a
+Q6_K-hc model is re-baselined while prefill at ub > 8 stays the exact chain.  The CPU op/reference and the op oracle
+are updated in blocks `0010`/`0012`'s shared files so every backend stays consistent.
 
 ### `0013` — F5/F6 · the MTP draft family
 *+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*

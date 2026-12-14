@@ -1425,3 +1425,9 @@ Both are read once, at the first GEMM of the process.  `ROCBLAS_DEVICE_MEMORY_SI
 documented here only because the delivery sets its default.  The verification is
 `scripts/gate-cublas-residency.sh` (gate 66); the kill switches and the before/after census are
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §58.
+
+## 59. (pointer) the Q6_K hc-up fused mixer and the RDNA3_0 Q6_K short-K mmvq block — diagnostics, not end-user variables
+
+`LLAMA_HC_MIX_Q6K`, `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` and the `GGML_CUDA_HC_UP_CENSUS=1` `w_up=` field are
+kill-switches and a census, not end-user tuning.  The 3-arch KLD/tg128 matrix, the numeric-arm/re-baseline note for
+the ub <= 8 Q6_K-hc point, and the two switches are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §59.

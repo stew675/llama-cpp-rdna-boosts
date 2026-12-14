@@ -102,7 +102,8 @@
 #   The arms cover both halves independently and the CUDA-side chain fusions.
 #
 #   The hc weight TYPE decides which mixer runs, so run this once per class:
-#     * a Q8_0 or BF16 hc_attn_down GGUF  -> the fused BF16/Q8_0 mixer (fused mix arm is real)
+#     * a Q8_0 or BF16 hc_attn_down GGUF  -> the fused BF16/Q8_0 mixer (fused mix arm is real); a Q6_K up
+#       weight (r514, UD-IQ4_XS) is also fused and takes the rows8 Q6_K arm, stood down by LLAMA_HC_MIX_Q6K=0
 #     * a post-#31028 MERGED hc_*_down_inject GGUF -> ALSO fused-capable since r303 (the op takes two
 #       row views of the merged tensor), so its class line says so instead of "chain"
 #     * any other quant (Q5_K, IQ4_NL, ...) -> the chain mixer (`mix_op` is INERT: the model never
@@ -581,8 +582,12 @@ done
 # A model whose up rows are neither 256 nor 320 has no expectation here and reports instead.
 # The BF16 arm (ggml_cuda_op_hc_mix_bf16, r441) prints `bf16-lowrank256` / `bf16-band320`; its stand-down
 # is the model switch, because no env var of the op's own declines to the chain.
+# A Q6_K up weight (r514, contributor PR #516: Qwen4 UD-IQ4_XS) always takes the rows8 kernel -- the Q8_0 A/B
+# knobs do not apply to it -- so its stand-down is `LLAMA_HC_MIX_Q6K=0` (the chain), not UP_PRELOAD; the model's
+# Q8_0 head mixer (output_hc_up) may still print its own line beside it.
 LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
 MIXER="$(types_of "$MODEL" | sed -n 's/^mixer: //p' | head -1)"
+UP_TYPE="$(types_of "$MODEL" | sed -n 's/^blk\.0\.hc_attn_up\.weight[[:space:]]*//p' | head -1)"
 census_case() { # $1 = arm name, $2 = env prefix
     local clog="$KEEPOUT/$1.log"
     # shellcheck disable=SC2086
@@ -593,6 +598,8 @@ census_case() { # $1 = arm name, $2 = env prefix
 }
 if [ "$MIXER" = bf16 ]; then
     CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 LLAMA_HC_MIX_BF16=0"
+elif [ "$UP_TYPE" = Q6_K ]; then
+    CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 LLAMA_HC_MIX_Q6K=0"
 else
     CENSUS_OFF="GGML_CUDA_HC_UP_CENSUS=1 GGML_CUDA_HC_UP_PRELOAD=0"
 fi
@@ -604,6 +611,7 @@ for cname in census census_off; do
     clog="$KEEPOUT/$cname.log"
     crc="$(cat "$KEEPOUT/$cname.rc" 2>/dev/null || echo 1)"
     kinds="$(sed -n 's/.*hc up: up=\([a-z0-9-]*\) nt=.*/\1/p' "$clog" | sort -u | tr '\n' ' ')"
+    q6k_kinds="$(sed -n 's/.*hc up: up=\([a-z0-9-]*\).*w_up=q6_K.*/\1/p' "$clog" | sort -u | tr '\n' ' ')"
     # what the class owes: 256 = the low-rank-256 admission (rows8 / the BF16 rank-256 replay, or the
     # reference-block emulation on a -DGGML_HIP_WARP_REDUCE_UPSTREAM build), 320 = the band path.  The
     # BF16 arm has its own two names; a chain-class model builds no GGML_OP_HC_MIX at all and reports.
@@ -618,6 +626,8 @@ for cname in census census_off; do
         verdict="ok"
         if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
         elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line: the census is not reachable)"
+        elif [ "$UP_TYPE" = Q6_K ] && [ -z "$q6k_kinds" ]; then
+            verdict="FAIL (no 'hc up:' line for w_up=q6_K: the Q6_K admission stopped matching)"
         elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
             verdict="FAIL (reads '${kinds% }', expected '$want' for mixer $MIXER lowrank $LOWRANK: the admission stopped matching)"
         elif [ -z "$want" ]; then
@@ -629,6 +639,13 @@ for cname in census census_off; do
         if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
         elif printf '%s' "$kinds" | grep -q 'bf16-'; then
             verdict="FAIL (reads '${kinds% }' with LLAMA_HC_MIX_BF16=0: the census is not tracking the decision)"
+        fi
+    elif [ "$UP_TYPE" = Q6_K ]; then
+        # Q6_K up rows: the stand-down is the model switch (the chain); the Q8_0 head (if any) may still print
+        verdict="ok"
+        if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
+        elif [ -n "$q6k_kinds" ]; then
+            verdict="FAIL (reads '${q6k_kinds% }' for w_up=q6_K with LLAMA_HC_MIX_Q6K=0: the census is not tracking the decision)"
         fi
     else
         # the kill switch: the fused shape must be gone.  256 falls to the generic per-token kernel,

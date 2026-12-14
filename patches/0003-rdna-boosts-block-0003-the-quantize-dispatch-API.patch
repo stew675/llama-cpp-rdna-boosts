@@ -1,4 +1,4 @@
-From 3e28bc5daa25b84ea197a566da03fb9b9d07eb08 Mon Sep 17 00:00:00 2001
+From 5e9b986d33042d49a359dcf5c9ee4959148a6ef7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/19] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -43,6 +43,16 @@ that stopped firing reads the same text.
 Co-authored-by: icocoon <17640822+icocoon@users.noreply.github.com>
 
 r483 (contributor PR #476, @zhq445078388): the RDNA4 dense K-quant large-batch route.  `ggml_cuda_should_use_mmq()` returned true unconditionally on RDNA4 (upstream #18537, measured at ub 512), so a dense Q4_K / Q6_K prefill GEMM ran MMQ's per-32-element 6-bit subblock unpack.  At ne11 >= 1536 the weight is now dequantized ONCE into BF16 and the GEMM handed to hipBLASLt, with the compute type chosen BF16 rather than the default F16 -- +4.0 % over F16 here, because the BF16 arm fills `ctx.bf16_src1_cache` for a shared RMSNorm src1.  The routing decision and the compute-type choice share ONE predicate (`ggml_cuda_rdna4_kquant_cublas()`), so `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` and `ROCBLAS_USE_HIPBLASLT=0` restore the pre-r483 arithmetic at both sites; the submitter's two-site version gated only the routing.  Untouched by construction and by measurement: Q8_0 and every other weight type, the decode/verify band (`ne11 >= 1536`), routed experts (`n_experts == 0`), and the ROCm Tensile fallback.  Measured on this delivery's line (gfx1201, ROCm 10.2, interleaved rounds): 27B Q6_K +21 % pp1536, +29 % pp2048, +30 % pp3072/4096, +29.8 % / +19.7 % on 2- and 3-GPU `-sm tensor` pp2048; 27B UD-Q4_K_M +2.4..3.3 % from pp2048 and ~0 at pp1536; 35B-A3B Q4_K_M +0.5 %; Gemma4-12B neutral; decode flat.  The submission's Windows / ROCm 10.0 numbers (+17.1 % Q4_K, +40.5 % Q6_K) do not transfer: on this line the hipBLASLt BF16 GEMM tops out where the delivery's Q4_K MMQ already is, which is why the Q4_K half is a small win and the Q6_K half is the value.  Gate: prefill-logit KLD 0.000486 / 99.02 % top-p against the MMQ arm at ctx 2048 -ub 2048 (same-kernel ub 2048 vs 256 control 0.000392), digit-identical over fresh processes; greedy text identical route-on vs off at -ub 512 AND -ub 2048; test-logits-width-probe RS=0 worst maxdiff 0 at P = 1024/4096 with the route engaged; test-backend-ops -o MUL_MAT 159/159 and 86/86 for q4_K / q6_K; the crossover probe (threshold lowered, not shipped) puts Q4_K's loss at 128..1024 (-24/-15/-9/-5 %) and Q6_K's at 512 (-7 %), +4.5 % at 1024 -> a shared 1536 floor is the right one.  `GGML_CUDA_RDNA4_CUBLAS_KQUANT` is a kill switch only (DIAGNOSTIC.md §54).
+
+r514 (contributor PR #516, register @briansp2020): RDNA3_0 dense Q6_K with K <= 512 takes the 1-warp mmvq
+block.  At that K a Q6_K row is at most two super-blocks, so the 8-warp ksplit block leaves every warp but
+warp 0 idle (K = 256: lanes 0..15; K = 512: lanes 0..31); the already-instantiated 1-warp small_m variant
+computes the same rows with the same lanes, items and warp reduction, the other warps only added +0.0f, so
+the output is bit-identical at every width (W = 1..8 probe maxdiff 0 and identical same-seed greedy text on
+Qwen4-35B-A3B UD-IQ4_XS and Qwen3.6-35B-A3B UD-IQ3_S, gfx1100).  The Qwen4 UD-IQ4_XS hc_attn_up /
+hc_ffn_up weights (Q6_K 256 x 8192) take it: the launch drops 20.7 -> 3.9 us on gfx1100 and tg128
+102.9 -> 112.8 (+9.6 %).  Shape-scoped on K (a weight dimension), so decode and verify take one arm.
+GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0 is the kill switch (DIAGNOSTIC.md section 59).
 ---
  ggml/include/ggml.h                           |   11 +
  ggml/src/ggml-backend-impl.h                  |   12 +
@@ -80,12 +90,12 @@ r483 (contributor PR #476, @zhq445078388): the RDNA4 dense K-quant large-batch r
  ggml/src/ggml-cuda/mmq.cuh                    |  478 ++++-
  ggml/src/ggml-cuda/mmvf.cu                    |  631 +++++-
  ggml/src/ggml-cuda/mmvf.cuh                   |    8 +-
- ggml/src/ggml-cuda/mmvq-rdna-params.cuh       |  155 ++
- ggml/src/ggml-cuda/mmvq-rdna.cuh              |  146 ++
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh       |  156 ++
+ ggml/src/ggml-cuda/mmvq-rdna.cuh              |  158 ++
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |   96 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |  389 ++++
  ggml/src/ggml-cuda/mmvq-wmma.cuh              |   20 +
- ggml/src/ggml-cuda/mmvq.cu                    | 1719 +++++++++++++++--
+ ggml/src/ggml-cuda/mmvq.cu                    | 1722 +++++++++++++++--
  ggml/src/ggml-cuda/mmvq.cuh                   |  139 ++
  ggml/src/ggml-cuda/moe-expert-cache.cu        |    1 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |   12 +
@@ -104,7 +114,7 @@ r483 (contributor PR #476, @zhq445078388): the RDNA4 dense K-quant large-batch r
  tests/test-backend-meta-plan.cpp              |    7 +
  tests/test-fp8.cpp                            |    5 +-
  tools/server/server-common.h                  |    5 +
- 60 files changed, 6109 insertions(+), 547 deletions(-)
+ 60 files changed, 6125 insertions(+), 547 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -4821,10 +4831,10 @@ index c07d0669a..3b5a6adec 100644
  
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 new file mode 100644
-index 000000000..067c5e13b
+index 000000000..055b2e2d1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,156 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -4919,6 +4929,7 @@ index 000000000..067c5e13b
 +    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_IQ4_XS && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
 +        return GGML_MMVQ_RDNA3_IQ4XS_WEIGHT_RPB;
 +    }
++    // (The 1-warp Q6_K short-K launches inherit these 2 rows; not separately measured.)
 +    // Q6_K (8-warp blocks) peaks at 2 rows: gfx1100 W = 4 kernel times vs 1 row, Qwen3.8-27B: lm_head 248320 x 5120
 +    // -18 %, attn_qkv 10240 x 5120 -14 %, ffn_down 5120 x 17408 -3 %; 4 rows is slower on the last two, 8 spills.
 +    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q6_K && ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
@@ -4982,10 +4993,10 @@ index 000000000..067c5e13b
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna.cuh b/ggml/src/ggml-cuda/mmvq-rdna.cuh
 new file mode 100644
-index 000000000..dd78da3e4
+index 000000000..850394d54
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-rdna.cuh
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,158 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -5072,7 +5083,7 @@ index 000000000..dd78da3e4
 +// wip/nwarps: RDNA3_0 per-shape nwarps for the dense mmvq *weight* kernel.
 +//
 +// GGML_CUDA_MMVQ_RDNA3_SMALL_M=<n>  DEFAULT 8192 (= the measured best policy);
-+// set it to 0 to restore the pre-2026-10-19 wide-block table (kill-switch: the
++// set it to 0 to restore the pre-2026-10-19 wide-block table (Q6_K short-K has its own switch) (kill-switch: the
 +// projection below then returns `false` for every shape, i.e. byte-identical to the
 +// delivery this block grew out of).
 +//   Q4_0/Q4_1/Q5_0/Q5_1 : always nwarps=1 (narrow block wins at every row count
@@ -5084,7 +5095,8 @@ index 000000000..dd78da3e4
 +//                         block wins (12B ffn_gate/up M = 15360: -2 % narrow), and
 +//                         below it the 27B's M = 48 / 1024 Q8_0 shapes (K = 5120)
 +//                         lose 0.6 % narrow, so neither is flipped.
-+//   Q6_K / IQ4_NL       : unchanged (the wide block wins: the 27B's Q6_K/IQ4_NL
++//   Q6_K, K <= 512      : nwarps=1 (mmvq_rdna3_0_q6k_short_k below; GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0 off)
++//   Q6_K / IQ4_NL       : otherwise unchanged (the wide block wins: the 27B's Q6_K/IQ4_NL
 +//                         shapes lose 0.6 % narrow)
 +//
 +// The knob is shape-scoped, not width-scoped: M is fixed per weight tensor, so all
@@ -5131,6 +5143,17 @@ index 000000000..dd78da3e4
 +        default:
 +            return false;
 +    }
++}
++
++// Q6_K short-K (K <= 512 columns, i.e. at most two Q6_K super-blocks per row; the 256-wide hc up
++// weights of Qwen4-35B-A3B UD-IQ4_XS): the 8-warp block leaves seven warps idle -- K = 256 is one
++// block per row, so (vdr 2) only lanes 0..15 of warp 0 hold a dot -- and gfx1100 spends ~20 us on a
++// 256 x 8192 weight.  The 1-warp block gives every row the same lanes, the same items and the same
++// warp reduction (the other warps only added +0.0 to it): bit-identical at every width, so the
++// fused launches that still pass only M stay exact against it.  GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0: off.
++static bool mmvq_rdna3_0_q6k_short_k(ggml_type type, int64_t ncols) {
++    static const bool on = [] { const char * s = getenv("GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K"); return !s || atoi(s) != 0; }();
++    return on && type == GGML_TYPE_Q6_K && ncols <= 2*QK_K;
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq-vecdot.cuh b/ggml/src/ggml-cuda/mmvq-vecdot.cuh
 index def3cb799..8cb0dc201 100644
@@ -5668,7 +5691,7 @@ index 54f2aa23f..a78472231 100644
 +// K-split kernel).  `GGML_CUDA_WMMA_MMVQ` is the contributor's environment alias and wins when it is set.
  void ggml_cuda_mmvq_wmma_set_min_cols(int n);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1dcfbe870..8ecaeb505 100644
+index 1dcfbe870..6705c9e89 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,12 +1,39 @@
@@ -6492,7 +6515,7 @@ index 1dcfbe870..8ecaeb505 100644
          mul_mat_vec_q_moe_launch<type>(
              vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
              stride_row_x, stride_col_y, stride_col_dst,
-@@ -1315,94 +1593,315 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1315,94 +1593,318 @@ static void mul_mat_vec_q_switch_ncols_dst(
      }
  
      switch (ncols_dst) {
@@ -6621,8 +6644,11 @@ index 1dcfbe870..8ecaeb505 100644
 +            // to a tensor: every width of it -- and every launch of it, fused or not
 +            // -- must take the same branch, or decode and the verify batch take
 +            // different K-split orders.
++            // A Q6_K weight with K <= 512 (mmvq_rdna3_0_q6k_short_k) takes the narrow block too: K is also a
++            // weight dimension, and at that K both blocks compute every row identically.
 +            const bool long_k = ncols_x >= 4096;
-+            const bool small_m = table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(type, nrows_x);
++            const bool small_m = table_id == MMVQ_PARAMETERS_RDNA3_0 &&
++                (mmvq_rdna3_0_small_m_weight(type, nrows_x) || mmvq_rdna3_0_q6k_short_k(type, ncols_x));
 +            const auto launch_ksplit_rpb = [&](auto ncols_tag, auto rpb_tag, auto long_k_tag, auto small_m_tag) {
 +                constexpr int  c_ncols_dst = decltype(ncols_tag)::value;
 +                constexpr int  c_rpb       = decltype(rpb_tag)::value;
@@ -6879,7 +6905,7 @@ index 1dcfbe870..8ecaeb505 100644
          } break;
          default:
              GGML_ABORT("fatal error");
-@@ -1580,20 +2079,23 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1580,20 +2082,23 @@ void ggml_cuda_mul_mat_vec_q(
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  
@@ -6907,7 +6933,7 @@ index 1dcfbe870..8ecaeb505 100644
  
          if (fusion->shared_up) {
              GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
-@@ -1631,9 +2133,22 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1631,9 +2136,22 @@ void ggml_cuda_mul_mat_vec_q(
          if (fusion->x_scale) {
              GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);
              GGML_ASSERT(ggml_is_contiguous(fusion->x_scale));
@@ -6931,7 +6957,7 @@ index 1dcfbe870..8ecaeb505 100644
          }
          if (fusion->gate_scale) {
              GGML_ASSERT(fusion->gate_scale->type == GGML_TYPE_F32);
-@@ -1643,10 +2158,95 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1643,10 +2161,95 @@ void ggml_cuda_mul_mat_vec_q(
          }
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
@@ -7029,7 +7055,7 @@ index 1dcfbe870..8ecaeb505 100644
          const size_t size_data  = ggml_nbytes(src0);
          const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
          if (size_alloc > size_data) {
-@@ -1657,12 +2257,18 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1657,12 +2260,18 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -7054,7 +7080,7 @@ index 1dcfbe870..8ecaeb505 100644
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1687,14 +2293,50 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1687,14 +2296,50 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -7107,7 +7133,7 @@ index 1dcfbe870..8ecaeb505 100644
  }
  
  void ggml_cuda_op_mul_mat_vec_q(
-@@ -1727,7 +2369,507 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1727,7 +2372,507 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
  }
@@ -7615,7 +7641,7 @@ index 1dcfbe870..8ecaeb505 100644
      // the weight scale is a matmul operand now, and the MUL / gate / GLU / bias arms do not apply it (#405); the
      // NVFP4 scale fold arm does (result *= x_scale[channel_x] on the reduced row, as ggml_cuda_op_mul_mat_scale's
      // post-multiply), so the plain scaled matmul may still take it. GGML_CUDA_MMVQ_SCALE_FOLD=0: separate pass again.
-@@ -1735,5 +2877,166 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1735,5 +2880,166 @@ void ggml_cuda_op_mul_mat_vec_q(
      if (ggml_cuda_mm_scaled(tensor) && !(scale_arm && scale_fold_on)) {
          return false;
      }

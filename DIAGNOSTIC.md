@@ -352,6 +352,7 @@ to match.
 | `GGML_CUDA_KV_FOLD_Q4_0` | on | kill-switch | Whether the fused rope + FWHT kernel also writes a **q4_0** K/V cache row.  `0` restores the separate `k_set_rows_quant`/`fwht_cuda` launches.  Wave32 devices only (the group quantizer ballots over one 32-lane wave).  Bit-identical. |
 | `GGML_CUDA_KV_FOLD_Q5_0`, `GGML_CUDA_KV_FOLD_IQ4_NL` | on | kill-switch | The same, for a **q5_0** / **iq4_nl** cache row.  Wave32 only.  Bit-identical. |
 | `GGML_CUDA_MMVQ_RDNA3_SMALL_M` | `8192`, RDNA3_0 only | kill-switch / tuning | Row-count `M` band for the dense mmvq weight kernel's narrow (1-warp) block.  `M` is a tensor property, so all widths of a tensor take one branch — and the three fusion kernels that reproduce a dense weight launch take the same value, which is the width-purity requirement (`GREEDY-PURITY.md` §19).  `0` restores the older wide-block table. |
+| `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` | on, RDNA3_0 only | kill-switch | `0` restores the 8-warp ksplit block for a dense Q6_K weight with `K <= 512`; the default takes the already-instantiated 1-warp `small_m` block, which computes every row with the same lanes, items and warp reduction (the idle warps only added +0.0f), so the output is bit-identical at every width.  K is a weight dimension, so all widths of a tensor take one arm.  §59. |
 | `GGML_PAIR_OFF` / `GGML_PAIR_DENSE_OFF` / `GGML_PAIR_ROUTED_OFF` / `GGML_PAIR_2X` | off | **A/B / bisect** | Paired-kernel variants: `PAIR_OFF` disables the gate+up pair fusion on both arms, `_DENSE_OFF` only the dense half, `_ROUTED_OFF` only the routed half.  The pair is the last owner of a gate+up pair (MMB's fused GLU and the triples are tried first), so on RDNA4 the routed switch is inert.  Pair and triple are bit-identical (`GREEDY-PURITY.md` §69). |
 | `GGML_CUDA_DISABLE_VERIFY_GRAPHS`, `GGML_HIP_GRAPH_FORCE_UPDATE` | off | diagnostic | HIP graph-capture controls. |
 | `GGML_CUDA_GRAPH_MAX_TOKENS` | **16** | kill-switch / tuning | The most tokens a graph may have and still take the HIP/CUDA graph path.  The band is a **token count, not "a verify"**: a fixed-width verify and a fixed-depth single-sequence draft both replay.  `8` restores the previous band.  Costs: a width that **moves** pays a capture per new width, and 9..16-row pre-fill ubatches are captured too.  Because a 9..16-row op with a native-capable K/V cache stages, the FA staging arena is no longer grown from inside a capture.  Gate `scripts/gate-graph-replay-width.sh`. |
@@ -367,6 +368,7 @@ to match.
 | `GGML_CUDA_BF16_PRODUCER` | **on** | kill-switch / diagnostic | Lets the qwen4exp prefill producers of the BF16 GEMM activations write the RNE BF16 copy of their output in the same pass, so the GEMM skips its own conversion.  The F32 output is always written too.  `0` disables both producers; `2` is a debug mode that re-converts every cache hit and compares element by element (it allocates and synchronises, so never time it).  Same gate conditions as the GEMM lookup, so decode is untouched. |
 | `LLAMA_HC_PIN_BLOCK_OUT` | off | kill-switch (**opt-in**) | `1` restores pinning every qwen4exp layer's `block_out` as a prefill graph output (costs ~1.9 GiB of the `-ub 2048` compute buffer). |
 | `LLAMA_HC_MIX_PLANAR` | on | kill-switch | `0` restores the interleaved HC_MIX output instead of the planar layout (both CUDA ops, BF16 and Q8_0).  Byte-identical either way. |
+| `LLAMA_HC_MIX_Q6K` | **on** | kill-switch | `0` keeps the unfused hc chain for a Q8_0-down / Q6_K-up `GGML_OP_HC_MIX` (Qwen4-35B-A3B UD-IQ4_XS; `build_hc_mix` checks the low-rank-256 shape and both hc weights in a non-host buffer).  A Q6_K up always takes the rows8 kernel, so the Q8_0 A/B knobs (`GGML_CUDA_HC_MIX_PREQ`, `_UP_PRELOAD`, `_UP_FUSE`, `_UP_ROWS`) do not apply to it.  §59. |
 | `LLAMA_CONV_TAIL_CONT` | off | kill-switch (**opt-in**) | `1` restores the `cont` + `cpy` conv-state tail copy instead of the direct strided 2D memcpy. |
 | `LLAMA_SHARE_SLOT_REV` | **on** | kill-switch | The conv-state store's rollback index is built once per graph per device and each conv layer takes its tail as a view; `0` restores upstream's per-layer chain (3 nodes and 3 launches per conv layer per graph).  Bit-identical.  The cost it removes is per **launch**, so it is worth most where a launch is expensive (`GGML_CUDA_DISABLE_GRAPHS=1`, Windows).  Gate `scripts/gate-slot-rev-share.sh`. |
 | `GGML_CUDA_ASYNC_INPUT` | **on** | **kill-switch** | Async graph-input uploads: a `set_tensor` of ≤ 1 MiB into a COMPUTE buffer stages through a per-device 16 MiB pinned ring with a done-event ordering, so the host does not block on every copy; any setup failure falls back to the synchronous path.  `=0` also restores the pre-r90 direct copy from the caller's pointer for the two `set_tensor_*_async` paths.  The ring snapshots through a pinned buffer **unconditionally** — the pre-r90 defect was a copy from a CPU split's output that the next ubatch rewrote.  The 1 MiB limit is `GGML_BACKEND_ASYNC_SNAPSHOT_MAX`, and the scheduler gates its own async path on the same value (§2). |
@@ -1660,7 +1662,7 @@ end-user tunable: the switch only stands the pipelining down.
 | variable | default | class | what `=0` restores |
 |---|---|---|---|
 | `GGML_CUDA_HC_MIX_PIPE` | unset / `1` = on | **kill-switch** | the four pre-r475 kernels: the combine without its loads-first instantiation or the `w_down` prefetch, the down dots with a runtime `blocks_per_row` loop and no `w_up` prefetch, and `v`'s Q8_1 in the down launch's finisher blocks.  Same text, every time (measured: the kill-switch arm is stock to 0.03 % and one text). |
-| `GGML_CUDA_HC_UP_CENSUS=1` | unset | **census** | the `hc up:` line now ends `pipe=… kn=… pfc=… bpr=… pf=… qv=…`.  It is the ONLY oracle for this path: every value here is bit-identical to the kernels it replaces, so a shape gate that silently stops matching reads the same text. |
+| `GGML_CUDA_HC_UP_CENSUS=1` | unset | **census** | the `hc up:` line keeps its field order and gains `w_up=<type>` after `qv=` (r514): `up=… nt=… n_embd=… hc_lr=… rpb_up=… blocks_up=… fuse=… pipe=… kn=… pfc=… bpr=… pf=… qv=… w_up=…`.  It is the ONLY oracle for this path: every value here is bit-identical to the kernels it replaces, so a shape gate that silently stops matching reads the same text. |
 
 **Why RDNA4 is in the gate (r475).**  The candidate (PR #462) came in gated on RDNA3_0 only, on a 2 x R9700
 `-sm tensor` arm that read ~1 % slower **with the draft acceptance moving** (2161/2514 vs 2163/2508).  Moving
@@ -2275,3 +2277,53 @@ take at least the control's bytes, the greedy text must be identical across all 
 must not lose more than 5 %.  A build with no census line at all is the pre-change binary and **fails** (verified by
 rebuilding without the change); a build with the census whose arm never reaches cuBLAS is a SKIP, never a vacuous
 pass.
+
+## 59. The Q6_K hc-up fused mixer and the RDNA3_0 Q6_K short-K mmvq block (contributor PR #516, register @briansp2020) — blocks `0003` / `0010` / `0012`, r514
+
+**What it is.**  Qwen4-35B-A3B `UD-IQ4_XS` stores `hc_attn_up` / `hc_ffn_up` as **Q6_K** (256 x 8192) beside a Q8_0
+`hc_*_down_inject`, so the fused hc mixer (which admitted only Q8_0 or BF16 up weights) fell back to the unfused chain
+for every mixer.  Two changes:
+
+* **block `0003`** — on RDNA3_0 a dense Q6_K weight with `K <= 512` takes the 1-warp `small_m` mmvq block.  At that K
+a Q6_K row is at most two super-blocks, so the 8-warp ksplit block leaves warps 1..7 idle (K = 256: lanes 0..15;
+K = 512: lanes 0..31) and they only added +0.0f: the output is **bit-identical at every width** (W = 1..8 probe
+maxdiff 0, identical same-seed greedy text on Qwen4 UD-IQ4_XS and Qwen3.6 UD-IQ3_S, gfx1100), and the 256 x 8192
+launch drops 20.7 -> 3.9 us on gfx1100.  K is a weight dimension, so decode and verify take one arm.
+* **blocks `0010` / `0012`** — the fused hc mixer takes a Q6_K up at low rank 256 (`hc_mix_up_collapse_q8_rows8<NT,
+QV, true>` calls `vec_dot_q6_K_q8_1_vdr2` for items 4g + p and reduces in the 1-warp mmvq order), admitted by
+`build_hc_mix` when both hc weights are in a non-host buffer and the up tensor is contiguous at the rank-256 shape.
+The shared op constructor, `supports_op`, the CUDA/CPU op and the combine+mix matcher all accept the pair with the
+same shape predicate, the **CPU reference has a Q6_K-up branch too** (so every backend stays consistent), and
+`test-backend-ops -o HC_MIX` / `-o HC_COMBINE_MIX` carry Q6_K-up cases at `nt = 1..8`.
+
+**The fused mixer is a NUMERIC ARM, not a rounding-level no-op.**  It is the same arithmetic class the delivered Q8_0
+fused mixer already runs (0.0226 / 93.9 % vs its own chain on UD-Q4_K_XL).  On UD-IQ4_XS the Q6_K-hc class's own
+divergence from its unfused chain is measured at **ub = 8** (the decode/verify band; prefill at ub > 8 stays the exact
+chain, and the canonical dense-27B prefill point is untouched):
+
+| arch | mean KLD vs stock r513 | same-top p | PPL stock -> fused | width probe W=1..8 |
+|---|---:|---:|---|---|
+| gfx1201 | 0.022543 ± 0.000498 | 93.817 % | 7.1738 -> 7.2054 | PASS maxdiff 0 |
+| gfx1100 | 0.023572 ± 0.000598 | 93.836 % | 7.2054 -> 7.1888 | PASS maxdiff 0 |
+| gfx1151 | 0.023945 ± 0.000552 | 93.824 % | 7.1932 -> 7.1863 | PASS maxdiff 0 with `GGML_CUDA_MMQ_FEW_WMMA=0` (D112, §34) |
+
+The ub <= 8 point on a Q6_K-hc model is therefore **re-baselined** from r513: mean KLD 0.0225-0.0239 against the
+chain, over the 0.005 / 98 % absolute limits (`GREEDY-PURITY.md` §123).  The `LLAMA_HC_MIX_Q6K=0` arm reads
+0.000000 / 100.000 % and is bit-identical.  `llama-bench -fa 1 -ctk q8_0 -ctv q8_0` (2 reps), base -> PR default ->
+0001-only: gfx1100 102.94 -> 146.31 (+42 %) / 112.84, gfx1201 94.17 -> 119.13 (+27 %) / 94.10, gfx1151 55.26 ->
+60.99 (+10 %) / 55.25; pp128 flat on all three.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_HC_MIX_Q6K` | unset / `1` = on | **kill-switch** | `0` keeps the unfused hc chain for the Q8_0-down / Q6_K-up pair |
+| `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` | unset / `1` = on, RDNA3_0 only | **kill-switch** | `0` restores the 8-warp ksplit block for dense Q6_K K <= 512 (inert on every other arch) |
+| `GGML_CUDA_HC_UP_CENSUS=1` | unset | **census** | the `hc up:` line now carries `w_up=<type>` beside the existing `pipe/kn/pfc/bpr/pf/qv` set, so the Q6_K arm is visible |
+
+**Notes.**  On gfx1151 the stock r513 build fails the unpinned width probe on this model too (W 1-2 / 3-5 / 6-8
+regimes) — that is the D112 RDNA3_5-only few-row MMQ WMMA exception (§34), not this change: with
+`GGML_CUDA_MMQ_FEW_WMMA=0` base, 0001-only and PR default all PASS (base == 0001-only hashes; PR default differs only
+by the fused mixer).  The canonical `gate-prefill-logits.sh` point (dense 27B) has no qwen4exp hc mixer and reads
+0.000000 / 100.000 %; the reaching point is the ub <= 8 one above and `gate-hc-fusions.sh` on a Q6_K-hc file (the
+`mix_op` arm is its numeric/anchored arm).  `gate-hc-fusions.sh` also learns the class: its `census` arm requires a
+`w_up=q6_K` `hc up:` line and its non-vacuity control uses `LLAMA_HC_MIX_Q6K=0` as the stand-down (the Q6_K arm has
+no `UP_PRELOAD` path); on UD-IQ4_XS the Q8_0 `output_hc_up` head may still print its own line in that arm.

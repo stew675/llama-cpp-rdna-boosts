@@ -5875,3 +5875,39 @@ Record: `WORKLOG.md` 261213.024; `patches/README.md` (the `261213.024` amendment
    the balanced computation in `0012` and the `if` line (plus its extended message) in `0300`, after which the tip
    tree is unchanged and the ratchet returns to 76.  So: correct by the RUNG that owns the construct, verify with
    the syntax ratchet AND the tree hash -- each catches what the other cannot.
+
+## r514 (2026-12-14, contributor PR #516) — the Q6_K hc-up fused mixer is a NUMERIC ARM, and the RDNA3_0 Q6_K short-K mmvq block is bit-identical
+
+1. **Two halves, two classifications.**  PR #516 adds (a) a **bit-identical** RDNA3_0 dispatch rule (block `0003`): a
+   dense Q6_K weight with `K <= 512` takes the 1-warp `small_m` mmvq block — at that K the 8-warp ksplit block leaves
+   warps 1..7 idle (K=256: lanes 0..15; K=512: lanes 0..31) and they only added `+0.0f`, so the 1-warp block computes
+   every row with the same lanes, items and reduction (W=1..8 probe maxdiff 0, identical same-seed greedy text on
+   Qwen4 UD-IQ4_XS and Qwen3.6 UD-IQ3_S, gfx1100; `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K=0` restores the 8-warp block);
+   and (b) the **fused hc mixer for a Q6_K up weight** at low rank 256 (blocks `0010`/`0012`), which is a numeric arm
+   of the same class as the shipped Q8_0 fused mixer.  `LLAMA_HC_MIX_Q6K=0` keeps the unfused chain.
+2. **The ub <= 8 Q6_K-hc point is re-baselined; the canonical prefill point is not.**  On UD-IQ4_XS (base r513 vs PR
+   default, `llama-perplexity -c 512 -b 512 -ub 8 --chunks 64`) the fused mixer reads mean KLD **0.022543 / 93.817 %**
+   (gfx1201), **0.023572 / 93.836 %** (gfx1100) and **0.023945 / 93.824 %** (gfx1151), PPL 7.1738 -> 7.2054 /
+   7.2054 -> 7.1888 / 7.1932 -> 7.1863; the 0001-only arm reads **-0.000000 / 100.000 %** on all three.  This is a
+   re-baseline (over the 0.005 / 98 % absolute limits, the same magnitude as the Q8_0 fused mixer's 0.0226 / 93.9 %
+   against its chain), not a rounding-level change, and prefill at ub > 8 (and the canonical dense-27B point) keep the
+   exact chain.  Width purity W=1..8 maxdiff 0 on all three arches.  tg128: gfx1100 102.94 -> 146.31 (+42 %), gfx1201
+   94.17 -> 119.13 (+27 %), gfx1151 55.26 -> 60.99 (+10 %); 0001-only +9.6 % on gfx1100 and inert on the other two.
+3. **gfx1151's unpinned width probe fails on the stock r513 build too — D112's few-row MMQ WMMA exception, not this
+   change.**  `DIAGNOSTIC.md` §34's RDNA3_5-only few-row WMMA kernel is width-dependent by accepted decision (W 1-2 /
+   3-5 / 6-8 regimes); with `GGML_CUDA_MMQ_FEW_WMMA=0` base, 0001-only and PR default all PASS, base == 0001-only
+   hashes, and PR default differs only by the fused mixer.  A gfx1151 width arm for this model must pin that switch.
+   `gate-hc-fusions.sh` also learns the Q6_K-up class: its `census` arm requires a `w_up=q6_K` line, and its
+   stand-down control is `LLAMA_HC_MIX_Q6K=0` (the Q6_K arm has no `UP_PRELOAD` path; a Q8_0 head may still print).
+4. **A shared op constructor that admits a new type pair owes the CPU reference and the op oracle.**  `ggml_hc_mix`
+   is shared (`ggml.c`), so allowing Q8_0-down / Q6_K-up there without a Q6_K-up branch in `ggml-cpu/ops.cpp` aborts on
+   any backend that falls back to the CPU (the PR's text assumed the CPU op still asserts matching types).  The fold
+   adds the CPU Q6_K-up reference (using `ggml_get_type_traits(Q6_K)->to_float` per block), the `test-backend-ops`
+   `HC_MIX` / `HC_COMBINE_MIX` Q6_K-up cases at nt = 1..8 (62/62 and 23/23, with and without
+   `GGML_CUDA_HC_MIX_PIPE=0`), and the rank-256 shape predicate (`ne[0] == QK_K`, `src[2]->ne[1] == QK_K`, `hc == 4`,
+   `w_up->ne[1] == 4*n_embd`) on `supports_op`, `ggml_cuda_hc_combine_mix_fusable` and `build_hc_mix` (the latter also
+   checks `nb[1] == ggml_row_size(Q6_K, 256)`).  `ggml_hc_mix` accepts the pair; the CUDA kernel and the CPU reference are
+   the oracle.
+
+Record: `WORKLOG.md` 261214.001/002; `patches/README.md` blocks `0003` / `0010` / `0012`; `DIAGNOSTIC.md` §59;
+`GREEDY-PURITY.md` §123; `benchmarks/2026-12-14-hc-mix-q6k-up.md`; `archive/work/hc-mix-q6k-r512/`.
