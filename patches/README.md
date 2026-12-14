@@ -95,6 +95,28 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.015 amendment: the Windows WDDM all-reduce heuristic's 16-slot LRU and pool-relative byte threshold (contributor PR #503, register @zhq445078388), block `0002`
+
+**What it carries.**  Two follow-ups to r479's `#ifdef _WIN32` single-chunk AR flush heuristic in
+`ggml/src/ggml-cuda/allreduce-hip.cu` (`+49/-23`, one file, 100% inside `_WIN32`): the 16-slot small-shape warmup
+table gains `last_use` and evicts the least-recently-used slot when full (counted in the `-lv 4` teardown census as
+`LRU eviction(s)`), instead of leaving unseen shapes on flush-every-call; and the hardcoded `65536` element threshold
+becomes `call_bytes <= buf_bytes/4` (`256 KiB` at the default `GGML_CUDA_AR_MAX_BYTES = 1 MiB`, the identical cutoff
+on F32 activations and scaling across F16/BF16 and staging sizes).  The init log now names the KiB threshold and
+the 16-slot LRU; nothing changes on Linux (all lines compile out).
+
+**What the fold verified.**  The submission named r512 (canonical tree `bc285e2d6`, resulting tree `1d6a6c9ad`);
+`allreduce-hip.cu` is byte-identical from r512 through r520, so the patch applies zero-offset at the r520 tree.
+Every checkable claim reproduced: base tree `bc285e2d6`, resulting tree `1d6a6c9ad`, `+49/-23`, LF-only, sha256
+`93b1cf77...`, and the whole change inside `_WIN32`.  Linux neutrality is the preprocessor instrument (both passes
+byte-equal with file/line pinned: host `bfd25552...`, device `343ef997...`), and the Windows branch parses cleanly
+(`clang -D_WIN32 -U__linux__ -fsyntax-only`, 0 diagnostics from this file).  The contributor's 3-arch compile claim
+does not exercise the `_WIN32` branch on Linux; the Windows-target parse and preprocessor proof are the delivery's
+evidence.  Their Windows arms (Qwen4-35B-A3B Q4_K_M + MTP Q8_0, 2x R9700: flush counts `497/8481` main + `421/719`
+draft identical to r512, 0 LRU evictions, clean greedy `060f9186146dd16d`) remain theirs.  Folded into block `0002`
+(the rung owning the r466/r479 code); optional `0100` re-cut on the new default tree (own diff unchanged, sha256
+`4e61a7ba...`, tree `65f72b48...`).
+
 ### 261214.013 amendment: the host-pool ceiling log attribution (contributor PR #502, register @zhq445078388), block `0008`
 
 **What it carries.**  When the Windows `MOE_HOST_POOL_WIN32_SHM_PCT` ceiling (or the 30 %-of-`MemAvailable` WDDM
@@ -1744,14 +1766,24 @@ subset, so the multi-chunk case cannot regress.
 *every rank submitted before the host can block*; this change establishes it at the shape boundaries above, so a
 mid-graph block on one rank in flush-free steady state is still uncovered.  The mechanism-level answer is to flush at
 the blocking site (the compute pool's allocation path, the synchronous copies) — a follow-up, tracked as an invariant
-rather than a TODO item (`INVARIANTS.md` r479 item 2).  The `65536`/`256`/`16` constants are sized for
-`n_embd = 5120`; a run with more than 16 distinct small shapes reverts to flushing every call for the shapes it
-cannot track (the safe direction, at the ~36 % that flushing everything costs).
+rather than a TODO item (`INVARIANTS.md` r479 item 2).  The original `65536`/`256`/`16` constants were sized for
+`n_embd = 5120`, with a model-dependent element cutoff and a full table that left unseen shapes on flush-every-call;
+r521 replaces both with a pool-relative byte threshold and a 16-slot LRU (below).
+
+**r521 (contributor PR #503, @zhq445078388): the table IS an LRU and the threshold is pool-relative bytes.**  The
+16-slot warmup table now tracks `last_use` and evicts the least-recently-used slot on a miss (counted in the `-lv 4`
+teardown census as `LRU eviction(s)`), so a long-lived server with more than 16 distinct small shapes does not
+permanently revert to flush-every-call for untracked shapes (under more than 16 simultaneously cycling shapes a miss
+still re-enters the 256-call warmup and flushes, which is the safe direction).  The hardcoded `65536` element
+threshold becomes `call_bytes <= buf_bytes/4` — `256 KiB` at the default `GGML_CUDA_AR_MAX_BYTES = 1 MiB`, the same
+cutoff for F32 activations and scaling across F16/BF16 and staging sizes.  Still 100% inside `#ifdef _WIN32`, proved
+neutral on Linux by the preprocessor in both passes (file/line pinned).
 
 **Two additions of this repo's**, both inside the same `#ifdef _WIN32` regions: `GGML_CUDA_AR_WIN32_FLUSH=0` restores
 the r466 rule exactly (the A/B arm, and the only way to grade the policy on the platform that compiles it), and the
-`-lv 4` flush census names the policy once at init plus `N flush(es) over M AR call(s), K small shape(s) tracked` at
-teardown — the non-vacuity check, because two arms that both silently stopped flushing read the same text.
+`-lv 4` flush census names the policy once at init plus `N flush(es) over M AR call(s), K small shape(s) tracked
+(E LRU eviction(s))` at teardown — the non-vacuity check, because two arms that both silently stopped flushing read
+the same text.
 
 **Verification is neutrality plus a compile of the Windows branch, and that is all this box can do.**  Nothing here
 compiles the change: the TU's preprocessed token stream is **identical** before and after in both the host and the

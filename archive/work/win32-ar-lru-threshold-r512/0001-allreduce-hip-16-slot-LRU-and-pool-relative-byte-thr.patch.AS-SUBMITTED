@@ -1,0 +1,145 @@
+From bd3af3d8a2f6c31f22015232d2fac07ae0221caf Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Mon, 14 Dec 2026 09:57:24 +0800
+Subject: [PATCH] allreduce-hip: 16-slot LRU and pool-relative byte threshold
+ for Windows WDDM AR flush
+
+---
+ ggml/src/ggml-cuda/allreduce-hip.cu | 72 ++++++++++++++++++++---------
+ 1 file changed, 49 insertions(+), 23 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
+index 49e815d2a..29ffcf7bf 100644
+--- a/ggml/src/ggml-cuda/allreduce-hip.cu
++++ b/ggml/src/ggml-cuda/allreduce-hip.cu
+@@ -683,16 +683,21 @@ struct ggml_cuda_ar_pipeline {
+     uint64_t spin_budget_cycles;      // soft budget in wall_clock64() ticks
+     uint64_t spin_hard_budget_cycles; // hard budget in wall_clock64() ticks
+ #ifdef _WIN32
+-    // Per-shape warmup tracker for WDDM submission flushing: small shapes (<= 65536 elems)
++    // Per-shape LRU warmup tracker for WDDM submission flushing: small shapes (call payload
++    // <= win32_small_bytes, derived as buf_bytes/4 = 256 KiB at default 1 MiB staging slot)
+     // flush during their first 256 AR calls (covering cold hipMalloc/workspace allocation in
+     // deep multi-layer graphs) and on shape transitions, then run flush-free in steady state.
++    // A 16-slot LRU avoids permanently degrading to flush-every-call when a long-lived server
++    // sees more than 16 distinct small shapes.
+     struct win32_shape_warm {
+-        int64_t  ne    = 0;
+-        uint32_t calls = 0;
++        int64_t  ne       = 0;
++        uint32_t calls    = 0;
++        uint64_t last_use = 0;
+     };
+-    win32_shape_warm win32_warm[16] = {};
+-    int              win32_warm_n   = 0;
+-    int64_t          win32_last_ne  = 0;
++    win32_shape_warm win32_warm[16]     = {};
++    int              win32_warm_n       = 0;
++    int64_t          win32_last_ne      = 0;
++    size_t           win32_small_bytes  = 0;
+     // GGML_CUDA_AR_WIN32_FLUSH=0 restores the r466 rule exactly -- queue every rank at the end of a
+     // MULTI-CHUNK all-reduce and at no other point -- which is the A/B arm for the policy above.  The two
+     // counters are the census and the non-vacuity check: the shape history is a heuristic, so an arm that
+@@ -700,6 +705,7 @@ struct ggml_cuda_ar_pipeline {
+     bool     win32_flush_enabled = true;
+     uint64_t win32_flush_seen    = 0;   // AR calls that reached the queueing site
+     uint64_t win32_flush_done    = 0;   // ...of which this many queued every rank
++    uint64_t win32_warm_evict    = 0;   // LRU evictions from the 16-slot small-shape table
+ #endif
+ };
+ 
+@@ -1158,13 +1164,21 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
+                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
+                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
+ #ifdef _WIN32
++    // Pool-relative, model-independent small-shape threshold: 1/4 of one staging slot (256 KiB at
++    // default GGML_CUDA_AR_MAX_BYTES = 1 MiB, matching the prior 65536-elem F32 cutoff while scaling
++    // cleanly across dtypes and staging sizes).
++    p->win32_small_bytes = p->buf_bytes / 4;
+     // WDDM only: name the queueing policy once, because the policy decides when a rank's launches are
+     // submitted and the teardown census below only says how often it fired.
+-    GGML_LOG_INFO("%s: Windows WDDM queueing: %s\n", __func__, p->win32_flush_enabled
+-                  ? "every rank at a prefill-sized (> 65536 elems) or transitioned shape and at the first "
+-                    "256 AR calls of each small shape; steady-state decode is flush-free "
+-                    "(GGML_CUDA_AR_WIN32_FLUSH=0 restores the multi-chunk-only rule)"
+-                  : "OFF (GGML_CUDA_AR_WIN32_FLUSH=0) -- only a multi-chunk all-reduce queues the ranks");
++    if (p->win32_flush_enabled) {
++        GGML_LOG_INFO("%s: Windows WDDM queueing: every rank at a prefill-sized (> %zu KiB, buf_bytes/4) "
++                      "or transitioned shape and at the first 256 AR calls of each small shape (16-slot LRU); "
++                      "steady-state decode is flush-free (GGML_CUDA_AR_WIN32_FLUSH=0 restores the "
++                      "multi-chunk-only rule)\n", __func__, p->win32_small_bytes / 1024);
++    } else {
++        GGML_LOG_INFO("%s: Windows WDDM queueing: OFF (GGML_CUDA_AR_WIN32_FLUSH=0) -- only a multi-chunk "
++                      "all-reduce queues the ranks\n", __func__);
++    }
+ #endif
+ 
+     return p;
+@@ -1344,9 +1358,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+     // expects the queueing to fire reads its number here; `nullptr` today means two policies read one text.
+     if (p->win32_flush_seen > 0) {
+         GGML_LOG_INFO("%s: Windows WDDM queueing: policy=%s, %" PRIu64 " flush(es) over %" PRIu64
+-                      " AR call(s), %d small shape(s) tracked\n",
++                      " AR call(s), %d small shape(s) tracked (%" PRIu64 " LRU eviction(s))\n",
+                       __func__, p->win32_flush_enabled ? "heuristic" : "multi-chunk-only",
+-                      p->win32_flush_done, p->win32_flush_seen, p->win32_warm_n);
++                      p->win32_flush_done, p->win32_flush_seen, p->win32_warm_n, p->win32_warm_evict);
+     }
+ #endif
+     p->poison.free();
+@@ -1846,15 +1860,18 @@ bool ggml_cuda_ar_allreduce_raw(
+             // explicitly queried.  A mid-graph synchronous op on rank 0 (e.g. cold Tensile/hipBLASLt
+             // workspace hipMalloc or an auto-flush on a deep 64-layer graph) can submit rank 0's AR
+             // kernels while rank 1's single-chunk AR launches are still buffered, deadlocking both
+-            // ranks until spin_hard_ms.  Flush multi-chunk / prefill shapes (> 65536 elems), shape
+-            // transitions, and the first 256 calls of each small shape (covering cold allocation);
+-            // steady-state decode and small MTP verify batches remain flush-free.
++            // ranks until spin_hard_ms.  Flush multi-chunk / prefill shapes (> win32_small_bytes),
++            // shape transitions, and the first 256 calls of each small shape (tracked in a 16-slot
++            // LRU); steady-state decode and small MTP verify batches remain flush-free.
+             // GGML_CUDA_AR_WIN32_FLUSH=0 restores the r466 rule exactly (the multi-chunk AR and nothing else).
+             if (last_chunk && !p->ker_events) {
++                const size_t call_bytes = (size_t) ne * input_type_size;
+                 bool need_flush = ne > (int64_t) max_chunk_elems;
+                 if (p->win32_flush_enabled) {
+-                    need_flush = need_flush || ne > 65536 || ne != p->win32_last_ne;
+-                    if (ne <= (int64_t) max_chunk_elems && ne <= 65536) {
++                    const bool is_small = ne <= (int64_t) max_chunk_elems && call_bytes <= p->win32_small_bytes;
++                    need_flush = need_flush || !is_small || ne != p->win32_last_ne;
++                    if (is_small) {
++                        const uint64_t stamp = p->win32_flush_seen + 1;
+                         int idx = -1;
+                         for (int k = 0; k < p->win32_warm_n; ++k) {
+                             if (p->win32_warm[k].ne == ne) {
+@@ -1862,14 +1879,23 @@ bool ggml_cuda_ar_allreduce_raw(
+                                 break;
+                             }
+                         }
+-                        if (idx < 0 && p->win32_warm_n < 16) {
+-                            idx = p->win32_warm_n++;
++                        if (idx < 0) {
++                            if (p->win32_warm_n < 16) {
++                                idx = p->win32_warm_n++;
++                            } else {
++                                idx = 0;
++                                for (int k = 1; k < 16; ++k) {
++                                    if (p->win32_warm[k].last_use < p->win32_warm[idx].last_use) {
++                                        idx = k;
++                                    }
++                                }
++                                ++p->win32_warm_evict;
++                            }
+                             p->win32_warm[idx].ne    = ne;
+                             p->win32_warm[idx].calls = 0;
+                         }
+-                        if (idx < 0) {
+-                            need_flush = true;
+-                        } else if (p->win32_warm[idx].calls < 256) {
++                        p->win32_warm[idx].last_use = stamp;
++                        if (p->win32_warm[idx].calls < 256) {
+                             ++p->win32_warm[idx].calls;
+                             need_flush = true;
+                         }
+-- 
+2.55.0.windows.5
+

@@ -4499,8 +4499,9 @@ the code fact behind each, the corrections to the submission's account, the arms
    needs a host block *and* an unsubmitted peer, so a run with no mid-graph block cannot produce it whatever the
    queueing policy.
 2. **The fix ships as a HEURISTIC, and the record must name the window it closes.**  Under `_WIN32` the chunked path
-   now also queues every rank at a prefill-sized shape (`ne > 65536`), at a shape transition, and at the first 256
-   AR calls of each small shape — chosen because a per-AR `hipStreamQuery` costs ~95 us on WDDM and measured ~36 %
+   now also queues every rank at a prefill-sized shape (`ne > 65536` originally; since r521
+   `call_bytes > buf_bytes/4`), at a shape transition, and at the first 256 AR calls of each small shape — chosen
+   because a per-AR `hipStreamQuery` costs ~95 us on WDDM and measured ~36 %
    of steady-state decode.  The invariant a spin barrier actually needs is **every rank submitted before the host
    can block** (r466 item 2); this establishes it at the shape boundaries above, so the reported cold-start class is
    closed and a mid-graph block on one rank in flush-free steady state is **not**.  The mechanism-level answer is to
@@ -4508,14 +4509,15 @@ the code fact behind each, the corrections to the submission's account, the arms
    follow-up, recorded here rather than filed as an item.  `GGML_CUDA_AR_WIN32_FLUSH=0` restores the r466 rule
    exactly and is the A/B arm; the `-lv 4` flush census is the non-vacuity check, because two arms that both
    silently stopped flushing read the same text.
-3. **The constants are model-tuned, and the table has a cliff.**  `65536` is 13 tokens at `n_embd = 5120`
-   (verified: `Qwen3.8-27B` is arch `qwen35`, `embedding_length 5120`, `block_count 65`; 1 token = 5120, 13 = 66560,
-   17 = 87040, and a 1-GiB `GGML_CUDA_AR_COPY_THRESHOLD` puts `max_chunk_elems` at 536 870 912, so those are
-   single-chunk exactly as the submission says).  On a smaller-`n_embd` model a 13-token prompt is "small" and gets
-   only the transition flush; more than **16** distinct small shapes (a small-`n_embd` server with varying
-   prompt-chunk lengths) reverts to flushing every call for the shapes it cannot track.  That is the safe direction,
-   it is visible in the census, and its cost is the same ~36 % that flushing everything pays — so the shipped
-   default cannot be slower than the r466 rule by more than that, and cannot be less safe.
+3. **The constants were model-tuned and the table had a cliff — both replaced at r521.**  `65536` is 13 tokens at
+   `n_embd = 5120` (verified: `Qwen3.8-27B` is arch `qwen35`, `embedding_length 5120`, `block_count 65`; 1 token =
+   5120, 13 = 66560, 17 = 87040, and a 1-GiB `GGML_CUDA_AR_COPY_THRESHOLD` puts `max_chunk_elems` at 536 870 912, so
+   those are single-chunk exactly as the submission says).  At r479, on a smaller-`n_embd` model a 13-token prompt was
+   "small" and got only the transition flush, and more than **16** distinct small shapes reverted to flushing every
+   call for untracked shapes.  **r521** replaces the hardcoded element threshold with a pool-relative byte threshold
+   (`call_bytes <= buf_bytes/4`, 256 KiB at default `GGML_CUDA_AR_MAX_BYTES = 1 MiB`) and makes the 16-slot table an
+   LRU (`last_use`, evicted slot counted as `LRU eviction(s)`), so the same cutoff holds for F32 activations and
+   scales across F16/BF16 and staging sizes; see r521.
 4. **A change wholly inside `#ifdef _WIN32` is neutral on Linux BY CONSTRUCTION, and the instrument is the
    preprocessor, not a gate.**  The proof is one command per pass: preprocess the TU before and after
    (`clang -E` for the host pass, `+ -Xclang -fcuda-is-device` for the device pass), mask the file name and the
@@ -6130,3 +6132,41 @@ Record: `WORKLOG.md` 261214.011; `patches/README.md` (261214.011 + block `0012`)
 
 Record: `WORKLOG.md` 261214.013; `patches/README.md` (261214.013 amendment + block `0008`); `CONTRIBUTORS.md`
 (PR #502); `optional/two-lane-prefill/README.md`; `archive/work/win32-host-pool-log-wording-r512/`.
+
+## r521 (2026-12-14, contributor PR #503) -- the `_WIN32` all-reduce heuristic's 16-slot LRU and pool-relative byte
+threshold, folded into block `0002`
+
+1. **Small-shape tracking is a 16-slot LRU and the threshold is pool-relative bytes.**  The `_WIN32` AR queueing
+   heuristic's `win32_shape_warm` gains `last_use` (stamped from `win32_flush_seen + 1`) and on a miss with all 16
+   slots occupied evicts the minimum-`last_use` slot, resetting its 256-call warmup; `win32_warm_evict` is reported
+   as `LRU eviction(s)` in the `-lv 4` teardown census.  The hardcoded `65536` element threshold becomes
+   `call_bytes <= buf_bytes/4` (`call_bytes = ne * input_type_size`, `256 KiB` at default
+   `GGML_CUDA_AR_MAX_BYTES = 1 MiB`): identical cutoff for F32 (`65536 * 4 B = 262 144 B`) and a byte-based one for
+   F16/BF16 and any staging size.  Every hunk is 100% inside `#ifdef _WIN32`.
+2. **The submission's claims reproduced, with one claim clarified.**  Base `v19-8e821c729-r512` tree
+   `bc285e2d67233afcdd3dad5cf93fc2f88c1775d2`; applying the patch to it produces
+   `1d6a6c9ad08ba52aea79712a7ee14687f3d7bac3` exactly; `+49/-23`, LF-only, sha256
+   `93b1cf77720888ad321a0637f06ab065941d47365ac76a824a0624e4fbd17520`; `allreduce-hip.cu` is byte-identical
+   r512..r520 so it applies zero-offset at r520.  The **“3-arch compile”** claim does not exercise the changed
+   lines on Linux (the branch compiles out); this repo's evidence is instead the preprocessor proof in both passes
+   with file/line pinned (host `bfd25552...`, device `343ef997...`, raw diff only `__LINE__` in
+   `ggml_abort`/`ggml_cuda_error`) and a Windows-target parse (`clang -D_WIN32 -U__linux__ -fsyntax-only`, 0
+   diagnostics from the file, rc=0).  The contributor's Windows arms remain theirs (Qwen4-35B-A3B Q4_K_M + MTP
+   Q8_0, 2x R9700: flush counts `497/8481` main + `421/719` draft identical to r512, 4 small shapes, 0 LRU
+   evictions, greedy `060f9186146dd16d` byte-identical to r512).
+3. **The LRU's limit is the warmup on a miss, not a correctness gap.**  With more than 16 *simultaneously* cycling
+   distinct small shapes, each miss evicts a slot and re-enters the 256-call warmup, so those calls still flush;
+   the change removes the *permanent* flush-every-call state for shapes that recur within the LRU window, and the
+   census names evictions.  No code correction was needed; the fold keeps the submitted patch body unchanged and
+   amends only the block `0002` message with an r521 paragraph.
+4. **Where it landed and gates.**  Block `0002` amended (blocks `0003`-`0300` replayed cleanly); optional `0100`
+   re-cut on the new default tree (own diff unchanged, sha256 `4e61a7ba...`, tree `65f72b48...`, strict apply).
+   Verified on tree `b626ca2b2ebd` / optional tree `65f72b48...`: `validate-set.sh` OK (strict apply/tree, optional
+   strict apply/tree, rung reconciliation 0 unexplained / 0 new, closure 11, syntax 76, credit 0 debt, Windows
+   portability clean), whole-set `all` build clean, `check-shlib-symbols` 16/16, coherence `111 chars
+   sha=7e6229b260f6` == r520, canonical `gate-prefill-logits` `0.000000 / 100.000 %`, `gate-optional-build` PASS,
+   `check-gen-docs` ok, `check-windows-paths` safe (6270 paths), `check-module` covers all 11 arches, GPU-fault
+   scan clean.
+
+Record: `WORKLOG.md` 261214.015; `patches/README.md` (261214.015 + block `0002`); `DIAGNOSTIC.md` §6;
+`CONTRIBUTORS.md` (PR #503); `optional/two-lane-prefill/README.md`; `archive/work/win32-ar-lru-threshold-r512/`.

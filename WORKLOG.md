@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.015 (r521) -- PR #503 folded: the Windows WDDM all-reduce heuristic's 16-slot LRU and pool-relative byte threshold (block `0002`)
+
+**What landed.**  Contributor PR #503 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) is the follow-up the r479
+review comment #7620761426 asked for in `ggml/src/ggml-cuda/allreduce-hip.cu` (`+49/-23`, single file, 100% inside
+`#ifdef _WIN32`): the 16-slot `win32_shape_warm` table gains `last_use` and evicts the least-recently-used slot when
+full (counted in the `-lv 4` teardown census as `LRU eviction(s)`), instead of permanently degrading unseen shapes to
+flush-every-call; and the hardcoded `65536` element threshold becomes `call_bytes <= buf_bytes/4` (`256 KiB` at the
+default `GGML_CUDA_AR_MAX_BYTES = 1 MiB`), the same cutoff for F32 activations and scaling across F16/BF16 and
+staging sizes.  The init log names the KiB threshold and the 16-slot LRU; nothing changes on Linux or CUDA.  The fold
+needed no code correction; the patch body is the submission's unchanged and block `0002`'s message gains an r521
+paragraph.
+
+**Assessment and verification here (tree `b626ca2b2ebd`, gfx1201, ROCm 10.2).**  Every checkable claim reproduced:
+base `v19-8e821c729-r512` tree `bc285e2d6` -> `1d6a6c9ad` exactly, `+49/-23`, LF-only, sha256
+`93b1cf77720888ad321a0637f06ab065941d47365ac76a824a0624e4fbd17520`, and `allreduce-hip.cu` is byte-identical from
+r512 through r520 so the patch applies zero-offset at the r520 tree.  The submission's `3-arch compile` claim does not
+exercise the changed lines on Linux; the delivery's evidence is the r479 preprocessor instrument plus a Windows-target
+parse: both preprocessed passes are byte-identical with file/line pinned (host `bfd25552...`, device `343ef997...`;
+raw diff only `__LINE__` in `ggml_abort`/`ggml_cuda_error`), and `clang -D_WIN32 -U__linux__ -fsyntax-only` reads 0
+diagnostics from the file.  The contributor's Windows arms remain theirs (2x R9700, Qwen4-35B-A3B Q4_K_M + MTP Q8_0:
+flush counts `497/8481` main + `421/719` draft identical to r512, 4 small shapes tracked, 0 LRU evictions, clean greedy
+`060f9186146dd16d` == r512).
+
+**Gates (tree `b626ca2b2ebd` / optional tree `65f72b48`).**  `validate-set.sh` **OK** (strict apply/tree, optional
+strict apply/tree, rung reconciliation **0 unexplained, 0 new** vs r520, closure **11** = baseline, block syntax
+**76** = baseline, credit 0 debt (135 rows), Windows portability 1375 files + inserted lines clean, system-header
+closure and tree hygiene OK); whole-set `all` build clean; `check-shlib-symbols.sh` **16/16**; coherence
+`111 chars sha=7e6229b260f6` == r520; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**;
+`gate-optional-build.sh` (gate 47) **PASS** on optional tree `65f72b4839cce74659dc9ea10c2550317b8f269f` (`all`
+target, 16/16 shlibs); `check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6270 paths);
+`build-containers.sh --check-module --force` covers all 11 image arches (`gfx1030`..`gfx1201`);
+`check-gpu-faults.sh --since "20 minutes ago"` clean.  Gate evidence recorded on trees `b626ca2b2ebd` and
+`65f72b48`.
+
+**Re-cut and trees.**  Block `0002` amended (blocks `0003`-`0300` replayed cleanly); optional `0100` re-cut onto the
+new default tree (own diff unchanged, only exported commit id / index lines / sha256 moved): sha256
+`4e61a7ba497ffd521e4a3960a528f956bc53fdd4ab833cf8c14bfcfc51d9d4c1`, tree
+`65f72b4839cce74659dc9ea10c2550317b8f269f` (also cumulative); `release.json` re-derived to
+`v19-8e821c729-r521` (deterministic tip `347704a17`, tree `b626ca2b2ebd68cba05c70a61b5a12ed2aba2c4d`).
+`DIAGNOSTIC.md` §6 updated for the byte threshold, LRU and census suffix.  The submission's record moved whole to
+`archive/work/win32-ar-lru-threshold-r512/` (README, `.AS-SUBMITTED`, RESOLUTION).
+
+Record: `patches/README.md` (261214.015 amendment + block `0002`), `DIAGNOSTIC.md` §6, `INVARIANTS.md` r521,
+`CONTRIBUTORS.md` (PR #503), `optional/two-lane-prefill/README.md`, `archive/work/win32-ar-lru-threshold-r512/`.
+
 ## 261214.014 (r520) -- the release actions: tag `v19-8e821c729-r520`, delivery push, fork re-cut (tip `b267e7d39`, tree `b6c30a5c0a7d`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r520` (tag object `1905646dd`, pointing at `cf877587`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree `b6c30a5c0a7d336d2c6a229aa6b4c567ff2433c9`, tip `b267e7d39bb0232f6eda0de3333dea4d46845276` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100` tree on the new default is `5782bcf3e45c14acfecc3b3ec6e78d1de6c4e316` (sha256 `e2398385c1106af30861dd23b60d4e4405e960c7f584510b893ce33064064af6`).  The `radiance` watcher polls for the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
