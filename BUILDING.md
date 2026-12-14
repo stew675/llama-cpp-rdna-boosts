@@ -294,6 +294,34 @@ without its state is not comparable with another session's, even on the same box
 butterfly. `GGML_CUDA_AR_MIXED_CE_WIRE=fp32` selects the fp32 wire. You do not need any of them to run the
 delivery. Each one exists to test or to bisect.
 
+## Build parallelism: what `-j` to use, and where the time goes
+
+Almost all of a HIP build is **device code generation, one translation unit at a time**: with no `-fgpu-rdc` there
+is no cross-TU device link, so each `.cu` code-generates its own whole device IR at `-O3` and the cost is additive
+across the 319 TUs. Measured cold (empty build directory, `-DGGML_CCACHE=OFF`, `ggml-hip` target, 16 cores / 32
+threads, 91 GiB RAM, gfx1201) — the full table and the arm-by-arm method are in
+`benchmarks/2026-12-13-device-codegen-levers.md`:
+
+| `-j` | wall | CPU | note |
+|---:|---:|---:|---|
+| 8 | 739 s | 5 734 s | starved |
+| **16 (physical cores)** | **392 s** | **5 892 s** | the sane default |
+| 24 | 368 s | 7 861 s | 6 % less wall, 33 % more CPU (SMT contention) |
+| 24, `TMPDIR` on a real disk | 373 s | 7 866 s | no difference |
+
+* **`-j` = your physical core count** is the default to use. A wider `-j` buys a few percent of wall clock and
+  costs a third more CPU and power; it is legitimate when wall clock is the only thing that matters (a one-shot
+  image build), which is why `-j$(nproc)` in the container build is deliberate.
+* **`TMPDIR` does not need to leave tmpfs.** Each TU writes a transient image, but the in-flight total stayed
+  ~2 GiB and the build never used more than 20 GiB of RAM on a 91 GiB box — the staging filesystem is not a
+  constraint at any sane `-j`.
+* **Keep the device optimization level at the default (`-O3`).** `-O1` cuts ~24 % off a cold build and costs
+  **−80 % dense / −68 % MoE prefill** (the hand-unrolled quantized GEMM loses its schedule; decode is
+  unaffected and the logits are bit-identical, so no text gate can see it).
+* **Splitting a kernel TU into smaller TUs does not shorten the total build** — the codegen is additive (measured
+  +1.3 % for a 2-way and +5.3 % for a 4-way split of the widest TU), because there is no superlinear late-link
+  term to reclaim. It is an *incremental rebuild* lever (what one edit recompiles), not a cold-build one.
+
 ## See also
 
 | doc | what it answers |
@@ -304,3 +332,4 @@ delivery. Each one exists to test or to bisect.
 | `INVARIANTS.md` r401 | why the per-architecture split exists, and the 2 GiB ceiling |
 | `INVARIANTS.md` r453-r467 | the mixed-split history: the RCCL ring, `mixedce`, the collective module |
 | `MANIFESTS.md` | the gates that a change owes |
+| `benchmarks/2026-12-13-device-codegen-levers.md` | the `-j` curve, the device opt-level A/B and the TU-split measurement behind the section above |

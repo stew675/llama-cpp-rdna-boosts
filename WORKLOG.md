@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261213.023 (r512) -- `TODO` #473 retires: all three build-cost levers measured, and none of them is a lever (the opt level is a PREFILL decision, and a TU split cannot shorten a build)
+
+**What the item asked and what it got.**  #473 named three levers on the per-TU device codegen cost: the
+`-j`/memory curve (zero risk), a device opt-level A/B (perf ladder owed), and monolithic-TU splitting
+(structural).  All three are now measured on the r511 tree and the item closes with numbers:
+`benchmarks/2026-12-13-device-codegen-levers.md`.
+
+**The premise is refuted first, because the premise is what made lever 1 look free.**  The item predicted ~48 GB
+of RSS at `-j 24` against 46 GiB of RAM and a 1.8 GiB tmpfs image per TU competing with the page cache.  Cold
+`ggml-hip`, 319 TUs, `-DGGML_CCACHE=OFF`: `-j 8` 739.3 s / 5 734 s CPU, **`-j 16` 392.1 s / 5 892 s**,
+`-j 24` 368.3 s / **7 861 s**, and `-j 24` with `TMPDIR` on xfs 373.1 s / 7 866 s.  Peak RAM 20 GiB with
+**70 GiB still available**, in-flight tmpfs images ~2 GiB in total.  So `-j` is not memory-bound and `TMPDIR` does
+not need to leave tmpfs; the only real effect is **SMT** -- `-j` = the physical core count (16 here) gives the
+same wall within 6 % for a quarter less CPU.  The image build's `-j$(nproc)` is measured-safe, so nothing in
+`.devops/` changes; the guidance went to `BUILDING.md` -> *Build parallelism*.
+
+**Lever 2 is the decisive one, and it is a refutation.**  `-O1` (via the item's own allowed form,
+`-DCMAKE_HIP_FLAGS_RELEASE="-O1 -DNDEBUG"`) cuts the cold backend **392.1 -> 298.7 s (-23.8 %)**, and costs
+**dense pp512 8386.59 -> 1628.19 t/s (-80.6 %)**, pp2048 7332.61 -> 1568.20, **MoE 35B-A3B pp512 4240.91 ->
+1348.39 (-68.2 %)**, tg128 -2.6 % / -1.9 %.  The op oracle localises it: `MUL_MAT` q8_0 prefill shapes read
+**82.85 -> 12.57** and **79.53 -> 12.86 TFLOPS** (mmq -- `-O1` does not run LLVM's loop unroller, so the
+hand-unrolled GEMM loses its schedule) while the decode shape (`n=1`, mmvf) is unchanged at 930.28 -> 928.56
+GFLOPS.  **And the arithmetic does not move**: the prefill-logit gate reads **mean KLD 0.000000 / same-top-p
+100.000 %** against a base recorded from the `-O3` build, and same-seed greedy text is identical
+(`b065f37593b3`, 147 chars, both arms).  That is the finding worth keeping: an opt-level change can be decisive
+for performance and **invisible to every text gate** -- the oracle is `llama-bench` or an op-level census.
+`-O2`'s 7 % (item-measured 239.4 vs 256.7 s per TU, identical object size) is not a lever and still owes the
+ladder, so the device opt level stays `-O3`.
+
+**Lever 3 is refuted too, and the shape is the interesting part.**  `mmvf.cu` split along its 32-case
+`ncols_dst` dispatch, same command line, cold: whole **257.8 s**; halves 90.4 + 170.7 = **261.1 s (+1.3 %)**;
+quarters 38.2 + 58.1 + 79.6 + 95.6 = **271.5 s (+5.3 %)**.  The cost is **additive** with a ~4.6 s per-TU fixed
+overhead, so this backend's device LTO has no superlinear term to reclaim: a split buys incremental rebuild
+scope and tail parallelism (longest piece 95.6 s against 258 s), and at `-j 16` the cold build sits only 24 s
+above its `sum/j` bound, so the tail was not even binding.  The 32 cases are **reachable**
+(`MMVF_MAX_BATCH_SIZE_FLAT` = 8 x the 4-column hc/flat form), so this is not an `#411`-class dead-instance prune
+either.
+
+**Also checked, so nobody re-derives it.**  There is no cross-TU device link (no `-fgpu-rdc`), so "one fat chonk"
+is per-TU O3 codegen, not a link of 319 objects: dynamic loading changes nothing about the compile cost, and the
+one place the tree already splits libraries (`GGML_BACKEND_DL`'s per-arch `libggml-hip-<arch>.so`, shape B) splits
+at the *backend* boundary, which is a deployment shape rather than a codegen one.
+
+**Delivery change: none to `patches/`.**  `BUILDING.md` gains the measured parallelism/opt-level guidance and a
+pointer to the record; `INVARIANTS.md` r512 carries the five facts; `TODO.md` loses the row and its section (the
+item is retired, not parked: `#474` is still the next free handle).  Re-entry for the axis: a compiler-side change
+to how the device LTO step is scheduled (a `ThinLTO` device path needs `-fgpu-rdc`, i.e. a whole-program device
+link this build does not have), or an opt level that does not disable unrolling.
+
 ## 261213.022 (r511) -- the release actions: tag `v19-8e821c729-r511`, delivery push, fork re-cut (tip `0a1b92307`, tree `bc285e2d`), images verified
 
 **What was published.**  Delivery `main` at `7d49c304` with tag `v19-8e821c729-r511`; the fork's `rdna-boosts`

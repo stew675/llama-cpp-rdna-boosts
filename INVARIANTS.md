@@ -5806,3 +5806,38 @@ access-violating in a D2H `ggml_cuda_rows_to_host`, plus an OOM at the default r
 a separate, Windows-only finding with no Linux instrument.
 
 Record: `WORKLOG.md` 261213.021; `patches/README.md` block `0016`; `CONTRIBUTORS.md` (PR #498).
+
+## r512 (2026-12-13, `TODO` #473 retired) -- the device codegen cost is per-TU and ADDITIVE, so a TU split cannot shorten a build; the opt level is a prefill question, not a build-time one
+
+1. **There is no cross-TU device link in this backend, so "the fat chonk" is not a link.**  With no `-fgpu-rdc`,
+   every `.cu` code-generates its own whole device IR in one `clang-linker-wrapper` pass
+   (`--device-compiler=amdgpu-amd-amdhsa=-O3 -flto=full`); the step looks like a link and IS the TU's O3 codegen.
+   The backend is already 319 independent TUs compiled in parallel, and the cost is per TU.
+2. **The codegen cost is ADDITIVE, so splitting a monolithic TU does not reduce total work.**  `mmvf.cu` (the
+   widest: 32 `ncols_dst` shapes) split by that dispatch axis, same command line, cold: whole **257.8 s**;
+   halves 90.4 + 170.7 = **261.1 s** (+1.3 %); quarters 38.2 + 58.1 + 79.6 + 95.6 = **271.5 s** (+5.3 %).  The
+   premium is a per-TU fixed overhead of ~4.6 s (host pass + wrapper step).  A TU split buys *incremental rebuild
+   scope* and *tail parallelism* (longest piece 95.6 s against 258 s) and **nothing on a total build** -- and at
+   `-j 16` the cold build's wall (392 s) sits only 24 s above its `sum/j` bound (368 s), so the tail was not the
+   binding constraint.  Do not quote "LTO is superlinear in IR size" as a reason to split this backend.
+3. **A lower device opt level trades a quarter of the build for most of the PREFILL.**  `-O1` (via
+   `-DCMAKE_HIP_FLAGS_RELEASE="-O1 -DNDEBUG"`, which the driver propagates as `--device-compiler=…=-O1`): cold
+   `ggml-hip` 392.1 s → **298.7 s** (−23.8 % wall, −24.8 % CPU), while `llama-bench` reads density pp512
+   **8386.59 → 1628.19 t/s** (−80.6 %) and pp2048 7332.61 → 1568.20, MoE 35B-A3B pp512 **4240.91 → 1348.39**
+   (−68.2 %), tg128 only −2.6 % / −1.9 %.  The op oracle names it: `MUL_MAT` q8_0 prefill shapes fall
+   **82.85 → 12.57** and **79.53 → 12.86 TFLOPS** (mmq, the hand-unrolled GEMM loses LLVM's unroller at `-O1`)
+   while the decode shape (mmvf, `n=1`) is unchanged (930.28 → 928.56 GFLOPS).  **And it moves no arithmetic**:
+   `gate-prefill-logits.sh` against an `-O3` base reads **mean KLD 0.000000 / same-top-p 100.000 %** and same-seed
+   greedy text is identical (`b065f37593b3`) -- so this class of change can be *decisive for performance and
+   invisible to every text gate*; the oracle is `llama-bench` (or an op-level census), never a hash.
+4. **`-j` is not memory-bound on a 16c/32t, 91 GiB box, and `TMPDIR` does not need to leave tmpfs.**  Cold
+   `ggml-hip`: `-j 8` 739.3 s / 5 734 s CPU; **`-j 16` 392.1 s / 5 892 s**; `-j 24` 368.3 s / 7 861 s; `-j 24`
+   with `TMPDIR` on xfs 373.1 s / 7 866 s.  Peak RAM 20 GiB with 70 GiB still available, and the in-flight
+   `.hipfb` images peaked at ~2 GiB of tmpfs in total (the widest TU's per-process peak is 2.04 GB).  The only
+   real effect is SMT: `-j` = the physical core count gives the same wall within 6 % for a quarter less CPU.
+   A wide `-j` is legitimate when wall clock alone matters (the image build's `-j$(nproc)` is measured-safe).
+5. **`mmvf.cu`'s 32 `ncols_dst` cases are REACHABLE**, so that axis is not an `#411`-class dead-instance prune:
+   `MMVF_MAX_BATCH_SIZE_FLAT` is `MMVF_MAX_BATCH_SIZE` (8) × the 4-column hc/flat form, i.e. 32.
+
+Record: `WORKLOG.md` 261213.023; `benchmarks/2026-12-13-device-codegen-levers.md`; `BUILDING.md` -> *Build
+parallelism*.
