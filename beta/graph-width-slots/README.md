@@ -21,7 +21,7 @@ scheduler (`sched_alt`) works.
 | `graph-width-slots.patch` | `llama_context::wslot_for/wslot_select` and the decode hook; 3 files (`llama-context.{h,cpp}`, `llama-context-seams.cpp`), +112/−3 | `f576baec53f1271b7c4be84046af4fbb313cded30271ae4520f65366751e8c6e` |
 
 `git am` on the r513 tip (`4dcf295bd`) -> tree **`209477bb9ba264d2f53f8ef8d29a65174dc19773`**.  `apply-all.sh
---include-beta` (all seven candidates) -> **`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified 2026-12-13).
+--include-beta` (all seven candidates) -> **`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified 2026-12-14).
 
 ## A/B (2026-12-13, all candidates stacked, r509 cut; the r513 cut gives the same text and speed)
 
