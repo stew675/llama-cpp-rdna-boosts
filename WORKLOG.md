@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.024 (r525) -- the release actions: tag `v19-8e821c729-r525`, delivery push, fork re-cut (tip `4a377288c`, tree `8ad9bbc1a685`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r525` (tag object `906901574`, pointing at
+`b488fed8`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`8ad9bbc1a685d71567389c00d7500a07cadcf5c2`, tip `4a377288c7372b6ed4deab8a682a051d8b12c642`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100`
+tree on the new default is `a72d03fe3a89b2473856022722e2d2686b917e0f` (sha256
+`133b82ec656e68772a782c2bccb1c2fe1a4301c4f5a9aa654b75a23bf297c14f`).  The `radiance` watcher polls for the tag
+and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.023 on the same tree
+`8ad9bbc1a685d71567389c00d7500a07cadcf5c2` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, coherence `71 chars sha=1de99b7e6ee6` == r524 on 2 devices, pinned internal prefill-logit `0.000000`
+2 devices and `0.000040` 3 devices, canonical default prefill-logit `0.000000 / 100.000 %` on 1 and 3 devices,
+`gate-optional-build` gate 47 PASS on optional tree `a72d03fe...`, `check-gen-docs`, `check-windows-paths` 6279
+paths, `check-windows-portability`, `check-credit` 0 debt (139 rows), `build-containers --check-module --force`
+covering all 11 image arches, GPU-fault scan clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality
+and the push: the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`8ad9bbc1a685d71567389c00d7500a07cadcf5c2` / tip `4a377288c`, and pushed to the personal fork only.  Gate
+evidence recorded on that tree and optional tree in the ledger.  PR #514 was answered with the assessment and
+the five fold corrections, then closed as folded.
+
 ## 261214.023 (r525) -- PR #514 folded: the host-staged full-duplex N-GPU large-tensor all-reduce (blocks `0002` + `0003` + `0007` + `0012` + `0016`)
 
 **What landed.**  Contributor PR #514 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds
