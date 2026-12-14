@@ -95,6 +95,50 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.019 amendment: bounded banded ping-pong state streaming, the compact 2-D host splice and the Windows VMM `ROCm_Host` / foreign-pinned fixes (contributor PR #522, register @zhq445078388), blocks `0012` + `0014`
+
+**What it carries.**  Contributor PR #522 (`@zhq445078388`, register in `CONTRIBUTORS.md`) lifts the
+`LLAMA_STATE_ASYNC_MAX_MIB` hard refusal cliff: states above the cap now stream through the existing
+per-device packed pinned stage in bounded bands, each device's band budget `<= max_bytes / (slots * devices)`,
+splitting oversized individual slices along rows or 64-byte-aligned 1-D chunks; two slots ping-pong on the
+existing 8 per-backend events, with a single-slot/per-band-sync fallback for eventless backends.  `LLAMA_STATE_BANDED`
+(default on, `0` restores the pre-change refusal above the cap) is the kill-switch.  The per-row
+`llama_state_copy_piece` vector (2.32 M structs / ~56 MiB on a 36K 27B slot) becomes a compact 2-D slice
+descriptor (~832 structs), contiguous runs collapse to 1-D, and a scoped worker pool is reused across a flush's
+bands/groups; the host-copy streaming rule is unchanged (x86 NT stores, `LLAMA_STATE_COPY_THREADS=0` plain
+memcpy).  The `ggml-cuda.cu` half binds the target device before `cudaMallocHost` in
+`ggml_backend_cuda_host_buffer_type_alloc_buffer` / `ggml_cuda_pin_chunk` (the per-device `ROCm_Host` context
+now carries `&dev_ids[device]`), and under `_WIN32 && GGML_USE_HIP` bounces foreign-device pinned pointers on
+owner-only VMM (`--kv-window`) regions through the device's own pin chunk in the host setters/getter, the
+KV-region row helpers and the 2-D getter call site.
+
+**What the fold verified and adjusted.**  Base `v19-8e821c729-r517` tree
+`8447a0230d2f99b8237ead959406c9b6977eec86` -> the submission's claimed patched tree
+`f68bbe932f951cebe61a43f5deb8d06e8dcee577` reproduced exactly (`+750/-269`, 4 files); it rebases onto r522
+with only the block-`0016` flush-hook context at `rows_from_host` moved (the patch text otherwise carries).
+Three adjustments were folded: (1) the band `dev_cap` floor was lowered from 1 MiB to 64 B so
+`n_slots * sum_j(max_dev_need[j]) <= max_bytes` holds for every positive `LLAMA_STATE_ASYNC_MAX_MIB` (the
+1 MiB floor could exceed a small cap on a multi-device split); (2) the cap is documented as bounding the
+**staged bytes**, not the pinned allocation, because `state_stage_dev` still rounds each region up to its
+16 MiB grow-only granule (their own stress row shows `MAX_MIB=16` pinned 32 MiB on 2 devices) -- the
+submission's "strictly <= MAX_MIB pinned" wording was corrected; (3) the Win32 foreign-pinned bounce was made
+unconditional in the rows_to_host/from_host fallback paths too (their patch only redirected the tight branch
+and the staging branch, so a declined staging path or `GGML_CUDA_STAGE_PIN=0` still issued the WDDM aborting
+DMA).  The contributor's Windows arms remain theirs; Linux was gated here: `gate-state-pipe.sh` (canonical,
+`-sm layer`, 1 GPU, `KV_WINDOW=4096`, and the new `banded`/`banded0` arms) all PASS byte-identical to
+`LLAMA_STATE_ASYNC=0`; a 27B Q4_K_M 2-device `-sm tensor` 20 350-token state (1 406.5 MiB) streams in
+12 bands at `MAX_MIB=256` with save ~97 ms / restore ~97 ms against the synchronous arm's ~197 ms / ~220 ms
+(the pre-r523 path), matching the unbounded `MAX_MIB=2048` arm (~95 / ~101 ms) at ~256 MiB pinned instead of
+~1.4 GiB; a Qwen4-35B-A3B `KV_WINDOW=4096` 505 MiB state splits into 5 bands with 11 mirrored slices and
+restores byte-identically; `test-backend-meta-plan` 26/26, `test-llama-context` 17 pass / 1 skip / 1 known
+`rf` failure (same set as before; 2-device `-sm tensor`).
+
+**Where it landed.**  `src/llama-context.cpp`/`.h`, `src/llama-state-pipe.cpp`, the pin/host-buffer pieces and
+the Win32 setter/getter guard in block `0012`; the KV-region row helpers and 2-D getter call site in block
+`0014`; block `0016` replayed with its r522 flush hooks carried forward.  No new block; closure stays at 11 and
+syntax at 76.  `LLAMA_STATE_BANDED` is a `DIAGNOSTIC.md` §4 kill-switch and `ENVIRONMENT.md` §4's
+`LLAMA_STATE_ASYNC_MAX_MIB` row carries the cap semantics.
+
 ### 261214.017 amendment: the remaining `_WIN32` blocking-site `comm_flush` hooks (contributor PR #504, register @zhq445078388), block `0016`
 
 **What it carries.**  A single-file `#if defined(_WIN32) && defined(GGML_USE_HIP)` follow-up to r484's blocking-site flush engine in `ggml/src/ggml-cuda/ggml-cuda.cu` (`+63/-0`, 18 hunks, 100% inside the guard): 19 hook sites across 14 functions -- `buffer_init_tensor`'s padded memset, `async_input_arm_locked`'s ring allocation, `buffer_cpy_tensor`'s and `buffer_cpy_tensor_n`'s synchronizations, the KV stage `seg_grow` / `mirror_fill` / `ring_resize` / `mirror_refresh`, `kv_region_init_tensor`, `kv_region_dev_stage`, the three `rows_from_host` synchronizations, `ggml_cuda_host_malloc`, `set_tensor_2d_async`'s splice-ring growth and event wait, and the pre-capture entry immediately before `ggml_cuda_lock_counter.fetch_add(1)` (where the wrapper's capture guard is still false, so it drains before `kv_stage_capture_begin` and `graphInstantiate`).  `GGML_CUDA_WIN32_SITE_FLUSH` stays default on and `GGML_CUDA_AR_WIN32_FLUSH` stays default on as the additive backstop.
@@ -2749,6 +2793,8 @@ outside the spans is tokenized exactly as before and the characters are untouche
 byte-level-BPE vocab.  One call, one prefix decision, every vocab type.  Consumer: block `0016`'s tool-text path.
 Spans must not overlap; the call asserts they lie inside the text and are ordered.  `INVARIANTS.md` r499.
 
+**r523 amendment (contributor PR #522, @zhq445078388) -- bounded banded state streaming and per-device ROCm_Host binding.**  States above `LLAMA_STATE_ASYNC_MAX_MIB` stream in bounded bands (2-slot ping-pong on the existing 8 events; `LLAMA_STATE_BANDED=0` restores the hard refusal), the host splice is a compact 2-D descriptor with a scoped worker pool and the streaming-copy rule preserved, the pin chunk and per-device `ROCm_Host` allocation bind their device, and the Win32 foreign-pinned bounce covers the setters/getter (the KV-region row half is in block `0014`).  `patches/README.md` 261214.019 above; `INVARIANTS.md` r523; gate `scripts/gate-state-pipe.sh` adds `banded`/`banded0`.
+
 **r490 amendment (`TODO` #455) -- an INTEGRATED device is refused as a SECONDARY rank of a row split.**
 `llama_tensor_split_igpu_rank_ok()` runs in `llama_prepare_model_devices` (both device paths: the explicit `-dev`
 array and the auto-collected list) and fails the load when a `-sm tensor` / `-sm relaxed-tensor` split's rank >= 1 is
@@ -3232,6 +3278,8 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 | 370 | `src/llama-expert-tier.cpp` | the expert tier's host side (shared with `0015`) |
 | 236+48+17 | `tests/test-speculative-adaptive.cpp`, `test-spec-type-exclusion.cpp`, `test-arg-parser.cpp` | the streamed-KV/draft-ring tests |
 | 169 | `common/common.h` | the placement params |
+
+**r523 amendment (contributor PR #522, @zhq445078388) -- the KV-region row helpers' Windows foreign-pinned bounce.**  `ggml_backend_cuda_kv_region_rows_to_host` gains the buffer/tensor/offset arguments so the tight case can route through the host getter's bounce, `rows_from_host` refuses the direct tight DMA for a foreign pinned pointer and falls back to the bouncing setter, and `ggml_cuda_rows_to_host`'s per-row fallback stages through the device's own pin chunk on Windows; the helper is defined in block `0012`.  Inert on Linux; `INVARIANTS.md` r523 and `patches/README.md` 261214.019 above.
 
 **Knobs** `--kv-window [auto|N]`, `--kv-attendance-pool` (`--kv-region-pool`), `--spec-draft-kv-window`,
 `LLAMA_KV_*` (the padding/canary/debug arms), `GGML_LF_FAST_TOPK*`, `GGML_SCHED_STAGE_FILL_*` where the fill runs.

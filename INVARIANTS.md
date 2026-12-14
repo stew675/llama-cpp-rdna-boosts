@@ -6218,3 +6218,55 @@ Record: `WORKLOG.md` 261214.015; `patches/README.md` (261214.015 + block `0002`)
 Record: `WORKLOG.md` 261214.017; `patches/README.md` (261214.017 + block `0016`); `DIAGNOSTIC.md` §6;
 `CONTRIBUTORS.md` (PR #504); `optional/two-lane-prefill/README.md`;
 `archive/work/win32-site-flush-remaining-r512/`.
+
+## r523 (2026-12-14, contributor PR #522) -- bounded banded state streaming, compact 2-D splice and Windows VMM host binding, folded into blocks `0012` + `0014`
+
+1. **The state copy no longer has a `LLAMA_STATE_ASYNC_MAX_MIB` cliff.**  Contributor PR #522
+   (`@zhq445078388`, register in `CONTRIBUTORS.md`) replaces the hard refusal above the cap with
+   bounded bands through the existing per-device packed pinned stage: `state_stage_dev_begin` can plan
+   without allocating, `llama_state_build_bands` splits oversized slices on row or 64-byte-aligned 1-D
+   boundaries, packs bands to a per-device budget `<= max_bytes / (n_slots * n_dev)`, and runs 2-slot
+   ping-pong on the existing 8 per-backend events (single slot + per-band sync when a backend has no
+   events).  `LLAMA_STATE_BANDED=0` restores the pre-r523 refusal for A/B.  The host splice is a
+   compact 2-D descriptor with contiguous runs collapsed to 1-D and a scoped worker pool reused across
+   the flush, preserving the r152 streaming-copy rule.  On the host side the per-device `ROCm_Host`
+   buffer type carries `&dev_ids[device]` and the allocator/pin chunk call `ggml_cuda_set_device`
+   before `cudaMallocHost`; under `_WIN32 && GGML_USE_HIP`, foreign-device pinned pointers on
+   owner-only VMM (`--kv-window`) regions bounce through the owning device's pin chunk in the setter,
+   getter, KV-region row helpers and their fallbacks.
+2. **Every checkable claim reproduced; three corrections were folded.**  Applying the submitted patch
+   (`+750/-269`, 4 files) to r517 tree `8447a0230d2f99b8` gives its claimed patched tree
+   `f68bbe932f951ceb` exactly; it rebases onto r522 with only the block-`0016` `rows_from_host`
+   flush-hook context moved.  Corrections: (a) the band `dev_cap` floor is now 64 B instead of 1 MiB,
+   so the staged-byte bound `n_slots * sum_j(max_dev_need[j]) <= max_bytes` holds for every positive
+   MiB-granular `LLAMA_STATE_ASYNC_MAX_MIB` (the 1 MiB floor could exceed a small cap on a
+   multi-device split); (b) the cap bounds the **staged bytes**, not the pinned allocation, because
+   `state_stage_dev` still rounds each grow-only region up to 16 MiB -- the submission's "strictly <=
+   MAX_MIB pinned" wording was corrected (their own `MAX_MIB=16` row shows 32 MiB pinned on 2
+   devices); (c) the Win32 foreign-pinned bounce now covers the per-row `rows_to_host` fallback and
+   the `rows_from_host` fallback (`GGML_CUDA_STAGE_PIN=0` / oversized rows / declined staging) as well
+   as the tight and staging paths, so the "all four VMM transfer paths" claim is true rather than only
+   true on the default bounce branch.
+3. **Linux is a real win, not a Windows-only story.**  Measured here (gfx1201, ROCm 10.2, 2x R9700,
+   `-sm tensor`, Qwen3.8-27B-Q4_K_M, 20 350-token prompt = 1 406.5 MiB state): `MAX_MIB=256` streams in
+   12 bands / 2 slots with save ~97 ms / restore ~97 ms vs the synchronous pre-r523 path ~197 ms /
+   ~220 ms, matching unbounded `MAX_MIB=2048` (~95 / ~101 ms) at ~256 MiB staged instead of ~1.4 GiB.
+   Qwen4-35B-A3B `KV_WINDOW=4096` restores a 505.0 MiB state (5 bands, 11 mirrored slices)
+   byte-identically; canonical, `-sm layer`, 1-GPU and `KV_WINDOW=4096` gate arms are byte-identical
+   to `LLAMA_STATE_ASYNC=0`.  `gate-state-pipe.sh` now has `banded`/`banded0` arms with a census check
+   (max 28 bands at `MAX_MIB=16`, kill-switch emits no band census).
+4. **Where it landed and gates.**  Blocks `0012` + `0014` amended (block `0016` replayed with its
+   r522 flush hooks preserved; no new block, closure 11, syntax 76, rung reconciliation 0 unexplained /
+   1 new env `LLAMA_STATE_BANDED`).  Verified on tree `7bf277680f20441042d037f3d9d12f1ab67ddf64` /
+   optional tree `86992f564d0013f81ad6d87a6e4d7af7251564e2`: `validate-set.sh` OK, whole-set `all`
+   build clean, `check-shlib-symbols` 16/16, coherence `111 chars sha=7e6229b260f6`, canonical
+   `gate-prefill-logits` 0.000000 / 100.000 %, `gate-state-pipe` PASS canonical and `KV_WINDOW=4096`,
+   `gate-ckpt-reuse` PASS, `test-backend-meta-plan` 26/26, `test-llama-context` unchanged (17 pass / 1
+   skip / 1 known `rf` failure), `gate-optional-build` PASS, `check-gen-docs` ok, `check-windows-paths`
+   safe, `build-containers --check-module --force` covers 11 arches, GPU-fault scan clean.  The
+   contributor's Windows live arms remain theirs.
+
+Record: `WORKLOG.md` 261214.019; `patches/README.md` (261214.019 + blocks `0012`/`0014`);
+`ENVIRONMENT.md` §4; `DIAGNOSTIC.md` §4; `CONTRIBUTORS.md` (PR #522);
+`optional/two-lane-prefill/README.md`; `archive/work/state-pipe-banded-streaming-r517/`.
+

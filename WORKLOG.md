@@ -16,6 +16,58 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.019 (r523) -- PR #522 folded: bounded banded ping-pong state streaming, compact 2-D host splice and per-device `ROCm_Host` / Win32 VMM fixes (blocks `0012` + `0014`)
+
+**What landed.**  Contributor PR #522 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) is the
+follow-up to the state-pipe streaming work: states above `LLAMA_STATE_ASYNC_MAX_MIB` now stream through
+the existing per-device packed pinned stage in bounded bands (2-slot ping-pong on the existing 8
+per-backend events, oversized slices split on row/64-byte boundaries, `LLAMA_STATE_BANDED=0` kill
+switch), the per-row `llama_state_copy_piece` vector becomes compact 2-D slice descriptors with a
+scoped per-flush worker pool, the per-device `ROCm_Host` allocator/pin chunk bind their device before
+`cudaMallocHost`, and under `_WIN32 && GGML_USE_HIP` foreign-device pinned pointers on owner-only VMM
+(`--kv-window`) regions bounce through the owning device's pin chunk in the setter/getter and the
+KV-region row helpers including their fallbacks.
+
+**Assessment and corrections.**  Base `v19-8e821c729-r517` tree `8447a0230d2f99b8237ead959406c9b6977eec86`
+-> the submission's claimed patched tree `f68bbe932f951cebe61a43f5deb8d06e8dcee577` reproduced exactly
+(`+750/-269`, 4 files); it rebased onto r522 with only the block-`0016` `rows_from_host` flush-hook
+context moved.  Three corrections were folded: (1) band `dev_cap` floor lowered from 1 MiB to 64 B so
+`n_slots * sum_j(max_dev_need[j]) <= max_bytes` holds for every positive MiB-granular cap; (2) the cap
+documented as bounding the **staged bytes**, not the pinned allocation (per-region 16 MiB rounding;
+their own stress row shows `MAX_MIB=16` -> 32 MiB pinned on 2 devices); (3) the Win32 foreign-pinned
+bounce made unconditional in the per-row `rows_to_host` fallback and the `rows_from_host` fallback
+(`GGML_CUDA_STAGE_PIN=0`, oversized rows, declined staging), not only the tight/staging branches.  The
+contributor's Windows live arms remain theirs (Windows 11 WDDM, 2x R9700, ROCm 10.0: Qwen3.8-27B
+36.3K/61K states, Qwen4-35B-A3B resident/windowed, byte-identical greedy vs `LLAMA_STATE_ASYNC=0`,
+warm wins, 3-arch compile).
+
+**Linux verification (gfx1201, ROCm 10.2, tree `7bf277680f20441042d037f3d9d12f1ab67ddf64`).**
+Canonical 2-device tensor state gate PASS (all seven arms, including `banded` forced multi-band max 28
+bands at `MAX_MIB=16` and `banded0` bypass census), `KV_WINDOW=4096` PASS, `-sm layer` and 1-GPU
+banded PASS; 27B Q4_K_M 20 350-token state (1 406.5 MiB) streams in 12 bands at `MAX_MIB=256` with save
+~97 ms / restore ~97 ms vs synchronous ~197 / ~220 ms, matching unbounded `MAX_MIB=2048` (~95 / ~101
+ms) at ~256 MiB staged instead of ~1.4 GiB; Qwen4-35B-A3B `KV_WINDOW=4096` restores a 505.0 MiB state
+(5 bands, 11 mirrored slices) byte-identically; `test-backend-meta-plan` 26/26; `test-llama-context`
+unchanged (17 pass / 1 skip / 1 known `rf` failure on 2-device tensor).
+
+**Fold and gates.**  Block `0012` carries the state-pipe/context changes, the host buffer/pin device
+binding and the Win32 setter/getter guard; block `0014` carries the KV-region row helpers and the
+2-D getter call-site signature update; block `0016` replayed with its r522 flush hooks preserved;
+no new block (closure 11, syntax 76, rung reconciliation 0 unexplained / 1 new env
+`LLAMA_STATE_BANDED`).  `scripts/gate-state-pipe.sh` gained `banded`/`banded0` arms with a log-census
+non-vacuity check.  Gates on tree `7bf277680f20` / optional tree `86992f564d0013`: `validate-set.sh` OK
+(strict apply/tree, optional strict apply/tree, credit 0 debt (137 rows), Windows portability clean,
+system-header closure and tree hygiene OK), whole-set `all` build clean, `check-shlib-symbols.sh`
+16/16, coherence `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits.sh` **0.000000 /
+100.000 %**, `gate-state-pipe.sh` PASS canonical and `KV_WINDOW=4096`, `gate-ckpt-reuse.sh` PASS,
+`gate-optional-build.sh` (gate 47) PASS on optional tree `86992f56` (all target, 16/16 shlibs),
+`check-gen-docs.sh` ok, `check-windows-paths.sh` safe (6276 paths), `build-containers.sh --check-module
+--force` covers 11 arches, GPU-fault scan clean.  Docs: `ENVIRONMENT.md` §4, `DIAGNOSTIC.md` §4
+(`LLAMA_STATE_BANDED`, `LLAMA_STATE_TIMING` band fields), `patches/README.md` 261214.019 + blocks
+`0012`/`0014`, `INVARIANTS.md` r523, `CONTRIBUTORS.md` PR #522, optional `0100` re-cut (sha256
+`54b08fa0...`, tree `86992f56...`), archived campaign at
+`archive/work/state-pipe-banded-streaming-r517/`.
+
 ## 261214.018 (r522) -- the release actions: tag `v19-8e821c729-r522`, delivery push, fork re-cut (tip `4e0edbed6`, tree `4fd669ffb138`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r522` (tag object `439cc9d6f`, pointing at `090bb2f2`) on

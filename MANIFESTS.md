@@ -405,14 +405,17 @@ in CI.  The model-level gates are manual:
    running.  Every one of those kernels is bit-identical, so this census is the only oracle for the decision.
 
 10. **Batched state save / restore** — `scripts/gate-state-pipe.sh`: drives the server's **in-memory prompt
-   cache** (`--cache-ram`), i.e. the path a real chat turn pays for, in four arms (`LLAMA_STATE_PIPE_GROUPS=8`,
-   `=1`, `LLAMA_STATE_ASYNC_READ=0`, and `LLAMA_STATE_ASYNC=0`), and requires (a) every arm's restored greedy
+   cache** (`--cache-ram`), i.e. the path a real chat turn pays for, in seven arms (`LLAMA_STATE_PIPE_GROUPS=8`,
+   `=1`, `LLAMA_STATE_ASYNC_READ=0`, `copy0`, `banded` (`LLAMA_STATE_ASYNC_MAX_MIB=16`), `banded0` (the same cap
+   with `LLAMA_STATE_BANDED=0`), and `LLAMA_STATE_ASYNC=0`), and requires (a) every arm's restored greedy
    text to be byte-identical to the **synchronous** arm cycle by cycle, (b) the arm that differs in one
    direction only to reproduce the other (`read1` isolates the save bytes, `pipe` the restore), (c) the run to
-   have actually restored (`prompt_n` <= 32), (d) no abort and no GPU fault, and (e) the batched save+load
+   have actually restored (`prompt_n` <= 32), (d) no abort and no GPU fault, (e) the batched save+load
    (`prompt cache update took`) within `SAVE_SLOW_X` (3x) of the synchronous arm's -- r286's HARD 4, added
    because a region-backed buffer's per-row 2-D state copies made every batched arm **114x** slower than the
-   synchronous one on a windowed split (4 686 ms vs 41 ms) while the text stayed byte-identical.  Required for
+   synchronous one on a windowed split (4 686 ms vs 41 ms) while the text stayed byte-identical -- and (f) the
+   banded arms carry `LLAMA_STATE_TIMING=1` so the census must show `banded` really split into >1 bands and
+   `banded0` issued no band census (the text alone cannot see a vacuous band arm).  Required for
    any change to `llama_io_write_host` / `llama_io_read_host`, `state_stage_dev`, the state pipelining or its events,
    and **with `KV_WINDOW=<cells>` set** for anything that touches a region-backed buffer (r286, issue #313:
    the window's 2-D directions are 1-D only, in both the buffer interface and the async one).  **No

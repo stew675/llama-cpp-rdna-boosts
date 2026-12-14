@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Batched state save / restore gate (LLAMA_STATE_ASYNC, LLAMA_STATE_ASYNC_READ, LLAMA_STATE_PIPE_GROUPS,
-# LLAMA_STATE_COPY_THREADS).
+# LLAMA_STATE_COPY_THREADS, LLAMA_STATE_ASYNC_MAX_MIB, LLAMA_STATE_BANDED).
 #
 # WHY THIS EXISTS
 #   The batched checkpoint copy (r96/PR #189 save, r119/PR #209 restore, block 12) routes a sequence state
@@ -41,6 +41,11 @@
 #           either direction moves the restored text, because a corrupted KV/GDN cell changes the logits.
 #           `copy0` (LLAMA_STATE_COPY_THREADS=0: the plain single-threaded memcpy, everything else the same)
 #           isolates the threaded streaming copy against the rest of the batched path.
+#           `banded` (LLAMA_STATE_ASYNC_MAX_MIB=16) forces the bounded multi-band ping-pong path above
+#           the configured cap, compared cycle-by-cycle to `sync`; `banded0` (the same cap plus
+#           LLAMA_STATE_BANDED=0) is its kill-switch arm and must reproduce `sync` without entering the
+#           band path.  Both carry LLAMA_STATE_TIMING=1 so the log census proves `banded` really split
+#           into >1 bands and `banded0` did not (the text alone cannot see a vacuous arm).
 #   INFO  the restored text against a FRESH `cache_prompt:false` prefill of the same prompt, reported as the
 #           number of leading tokens that agree.  It is not gated: the restore prefills only the suffix (one
 #           small ubatch) while the fresh run prefills the whole prompt (512-token ubatches), and that shape
@@ -241,13 +246,17 @@ if [ -n "$KV_WINDOW" ]; then
     export LLAMA_KV_RESIDENT_CELLS="$KV_WINDOW"
 fi
 
-run_arm pipe  env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" || { echo "==> FAIL: the pipelining arm did not run"; exit 1; }
-run_arm copy0 env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" LLAMA_STATE_COPY_THREADS=0 \
+run_arm pipe    env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" || { echo "==> FAIL: the pipelining arm did not run"; exit 1; }
+run_arm copy0   env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" LLAMA_STATE_COPY_THREADS=0 \
     || { echo "==> FAIL: the plain-memcpy copy arm did not run"; exit 1; }
-run_arm pipe1 env LLAMA_STATE_PIPE_GROUPS=1        || { echo "==> FAIL: the unpipelined arm did not run"; exit 1; }
-run_arm read1 env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" LLAMA_STATE_ASYNC_READ=0 \
+run_arm pipe1   env LLAMA_STATE_PIPE_GROUPS=1        || { echo "==> FAIL: the unpipelined arm did not run"; exit 1; }
+run_arm read1   env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" LLAMA_STATE_ASYNC_READ=0 \
     || { echo "==> FAIL: the save-only (synchronous restore) arm did not run"; exit 1; }
-run_arm sync  env LLAMA_STATE_ASYNC=0              || { echo "==> FAIL: the synchronous arm did not run"; exit 1; }
+run_arm banded  env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" LLAMA_STATE_ASYNC_MAX_MIB=16 LLAMA_STATE_TIMING=1 \
+    || { echo "==> FAIL: the banded-streaming arm did not run"; exit 1; }
+run_arm banded0 env LLAMA_STATE_PIPE_GROUPS="$GROUPS_ARM" LLAMA_STATE_ASYNC_MAX_MIB=16 LLAMA_STATE_BANDED=0 LLAMA_STATE_TIMING=1 \
+    || { echo "==> FAIL: the banded kill-switch arm did not run"; exit 1; }
+run_arm sync    env LLAMA_STATE_ASYNC=0 || { echo "==> FAIL: the synchronous arm did not run"; exit 1; }
 
 # a build without the batched path (or a state above LLAMA_STATE_ASYNC_MAX_MIB) never enters the code under
 # test: then every arm is the same code and the gate proves nothing.  Say so instead of passing silently.
@@ -260,7 +269,7 @@ fi
 
 fails=0
 
-for arm in pipe copy0 pipe1 read1 sync; do
+for arm in pipe copy0 pipe1 read1 banded banded0 sync; do
     log="$KEEPOUT/$arm/log.txt"
     if grep -qE "GGML_ASSERT|terminate called|Segmentation fault|what\(\):" "$log"; then
         echo "FAIL  $arm: the server aborted:"
@@ -276,12 +285,13 @@ if [ "$FAULTS" -eq 1 ]; then
         out="$("$REPO_DIR/scripts/check-gpu-faults.sh" "${since_args[@]}" \
                  --log "$KEEPOUT/pipe/log.txt" --log "$KEEPOUT/copy0/log.txt" \
                  --log "$KEEPOUT/pipe1/log.txt" \
-                 --log "$KEEPOUT/read1/log.txt" --log "$KEEPOUT/sync/log.txt" 2>&1)"
+                 --log "$KEEPOUT/read1/log.txt" --log "$KEEPOUT/banded/log.txt" \
+                 --log "$KEEPOUT/banded0/log.txt" --log "$KEEPOUT/sync/log.txt" 2>&1)"
         if [ $? -ne 0 ]; then
             echo "FAIL  GPU faults:"; echo "$out" | sed 's/^/      /'
             fails=$((fails + 1))
         else
-            echo "PASS  GPU faults: kernel journal and all five server logs clean"
+            echo "PASS  GPU faults: kernel journal and all seven server logs clean"
         fi
     else
         echo "WARN  scripts/check-gpu-faults.sh not found: faults not checked"
@@ -293,7 +303,7 @@ import json, statistics, sys
 
 root, suffix_max, save_slow_x = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 arms = {}
-for a in ("pipe", "copy0", "pipe1", "read1", "sync"):
+for a in ("pipe", "copy0", "pipe1", "read1", "banded", "banded0", "sync"):
     try:
         arms[a] = json.load(open("%s/%s/steps.json" % (root, a)))
     except Exception as e:
@@ -368,6 +378,24 @@ for a, r in arms.items():
         print("INFO  %s: restored text agrees with a fresh prefill for %s leading token(s)"
               % (a, "/".join(str(x) for x in n_agree)))
 
+# HARD 1b: the banded arm must really have split into >1 bands and the kill-switch arm must not have
+import re
+try:
+    b_log  = open("%s/banded/log.txt"  % root, errors="replace").read()
+    b0_log = open("%s/banded0/log.txt" % root, errors="replace").read()
+    bands = [int(x) for x in re.findall(r"(\d+) band\(s\)", b_log)]
+    if not any(x > 1 for x in bands):
+        print("FAIL  banded: no multi-band census (bands seen: %s); the arm was vacuous (state too small or cap ignored)"
+              % (sorted(set(bands)) or "none")); fails += 1
+    else:
+        print("PASS  banded: forced multi-band at MAX_MIB=16 (max bands %d)" % max(bands))
+    if re.search(r"\d+ band\(s\)", b0_log):
+        print("FAIL  banded0: LLAMA_STATE_BANDED=0 still issued a band census"); fails += 1
+    else:
+        print("PASS  banded0: LLAMA_STATE_BANDED=0 bypassed the band path")
+except Exception as e:
+    print("FAIL  banded: census check could not read the logs (%s)" % e); fails += 1
+
 # INFO: the measured request's prompt_ms (restore + suffix prefill), and the server's own save+load trace
 print()
 print("timing (median for the restored request, prompt_ms):")
@@ -393,7 +421,7 @@ if "pipe" in med and "copy0" in med:
 print()
 print("server save+load trace (median of 'prompt cache update took', ms):")
 save_med = {}
-for a in ("pipe", "copy0", "pipe1", "read1", "sync"):
+for a in ("pipe", "copy0", "pipe1", "read1", "banded", "banded0", "sync"):
     try:
         vals = [float(l.split("took")[1].split("ms")[0])
                 for l in open("%s/%s/log.txt" % (root, a), errors="replace")
@@ -410,7 +438,7 @@ for a in ("pipe", "copy0", "pipe1", "read1", "sync"):
 # directions = 114x the synchronous arm), and both arms run the same requests back to back, so the ratio is
 # stable enough to gate.  HARD 3 already separates a *torn* copy from a slow one.
 if "sync" in save_med:
-    for a in ("pipe", "copy0", "pipe1", "read1"):
+    for a in ("pipe", "copy0", "pipe1", "read1", "banded", "banded0"):
         if a not in save_med or save_med["sync"] <= 0:
             continue
         ratio = save_med[a] / save_med["sync"]

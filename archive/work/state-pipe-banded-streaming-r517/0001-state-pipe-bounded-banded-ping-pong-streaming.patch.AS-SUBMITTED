@@ -1,0 +1,1344 @@
+From be417457daf3bedd8acc07a030d2c31a7503495c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Tue, 15 Dec 2026 03:26:02 +0800
+Subject: [PATCH] state-pipe: bounded banded ping-pong streaming, compact 2-D
+ host splice, and per-device ROCm_Host / Win32 VMM fixes
+
+1. Lift the LLAMA_STATE_ASYNC_MAX_MIB (default 256 MiB) hard refusal cliff in
+   llama_io_write_host::flush_async() and llama_io_read_host::flush_async(): states
+   larger than max_bytes now stream in bounded bands (with 2-slot ping-pong overlap
+   reusing the existing 8 per-backend events), strictly capping total pinned host
+   staging at <= LLAMA_STATE_ASYNC_MAX_MIB even for multi-GiB 64K-1M contexts.
+   Oversized individual slices are split along row or 64-byte-aligned 1-D boundaries.
+   LLAMA_STATE_BANDED=0 restores the pre-change refusal above max_bytes for A/B gating.
+2. Replace the flat per-row llama_state_copy_piece vector (which materialized 2.32M
+   structs / ~56 MiB on a 36K 27B slot) with compact 2-D slice descriptors (~832
+   structs) and a scoped per-flush worker pool, removing per-group thread spawn
+   overhead and enabling NT stores on large strided 2-D slices.
+3. Fix ggml_backend_cuda_host_buffer_type_alloc_buffer() and ggml_cuda_pin_chunk()
+   to bind the target device via ggml_cuda_set_device() before cudaMallocHost(), and
+   add a Win32 HIP guard bouncing foreign-device pinned pointers on owner-only VMM
+   --kv-window regions (fixes device-1 hipErrorLaunchFailure on windowed -sm tensor
+   saves and mirrored qwen4exp cache_idx restores).
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  72 ++-
+ src/llama-context.cpp           | 921 +++++++++++++++++++++++---------
+ src/llama-context.h             |   3 +-
+ src/llama-state-pipe.cpp        |  23 +-
+ 4 files changed, 750 insertions(+), 269 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8f2ba6e2b..a4a2fffdf 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2802,10 +2802,13 @@ static char * ggml_cuda_pin_chunk(int device, std::unique_lock<std::mutex> & loc
+     static void *     buf[GGML_CUDA_MAX_DEVICES] = {};
+     static bool       failed[GGML_CUDA_MAX_DEVICES] = {};
+     lock = std::unique_lock<std::mutex>(mutex[device]);
+-    if (buf[device] == nullptr && !failed[device] && cudaMallocHost(&buf[device], ggml_cuda_pin_chunk_bytes) != cudaSuccess) {
+-        (void) cudaGetLastError();
+-        buf[device]    = nullptr;
+-        failed[device] = true;
++    if (buf[device] == nullptr && !failed[device]) {
++        ggml_cuda_set_device(device);
++        if (cudaMallocHost(&buf[device], ggml_cuda_pin_chunk_bytes) != cudaSuccess) {
++            (void) cudaGetLastError();
++            buf[device]    = nullptr;
++            failed[device] = true;
++        }
+     }
+     return (char *) buf[device];
+ }
+@@ -2836,6 +2839,19 @@ static bool ggml_cuda_host_ptr_pageable(const void * ptr) {
+     }
+     return attr.type != cudaMemoryTypeHost && attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged;
+ }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// On Windows WDDM/HIP, a VMM region (`--kv-window`) only grants OWNER access, and `hipMemcpyAsync` between a
++// device's VMM VA and a `hipHostMalloc` buffer allocated on a DIFFERENT device aborts with `unspecified launch
++// failure` (e.g. mirrored `cache_idx` restore from device 0's state stage onto device 1's VMM region).
++static bool ggml_cuda_win32_host_ptr_foreign(int device, const void * ptr) {
++    cudaPointerAttributes attr;
++    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    return attr.type == cudaMemoryTypeHost && attr.device != ggml_cuda_get_physical_device(device);
++}
++#endif
+ #else
+ // vendors/musa.h has no cudaPointerGetAttributes/cudaMemoryType* aliases; keep the MUSA transport direct rather
+ // than add untested defines (the bounce is a ROCm win).  The threshold also makes the call sites short-circuit.
+@@ -2866,8 +2882,12 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+     // graph input) still copies directly, so both the host-pinned and the bounce path are correct.
+     std::unique_lock<std::mutex> lock;
+     char * pin = nullptr;
+-    if (size >= ggml_cuda_bounce_min() &&
+-        ggml_cuda_host_ptr_pageable(data) && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
++    const bool need_bounce =
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        (ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) ||
++#endif
++        (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data));
++    if (need_bounce && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
+         for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
+             const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
+             memcpy(pin, (const char *) data + done, n);
+@@ -2891,8 +2911,12 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+     // see ggml_cuda_bounce_min (the server's context checkpoint save)
+     std::unique_lock<std::mutex> lock;
+     char * pin = nullptr;
+-    if (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data) &&
+-        (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
++    const bool need_bounce =
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        (ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) ||
++#endif
++        (size >= ggml_cuda_bounce_min() && ggml_cuda_host_ptr_pageable(data));
++    if (need_bounce && (pin = ggml_cuda_pin_chunk(ctx->device, lock)) != nullptr) {
+         for (size_t done = 0; done < size; done += ggml_cuda_pin_chunk_bytes) {
+             const size_t n = std::min(ggml_cuda_pin_chunk_bytes, size - done);
+             CUDA_CHECK(cudaMemcpyAsync(pin, (const char *) tensor->data + offset + done, n, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+@@ -5719,9 +5743,21 @@ static void ggml_cuda_rows_to_host(int device, const char * name, const char * s
+     ggml_cuda_d2h_census(name, "per-row", device, size, n_copies, stride_tensor, stride_data, sync);
+ }
+ 
+-static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_context * ctx, const char * name,
++static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_context * ctx,
++        ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset,
+         const char * src, void * data, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+-    ggml_cuda_rows_to_host(ctx->device, name, src, data, size, n_copies, stride_tensor, stride_data,
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (stride_tensor == size && stride_data == size &&
++        ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data)) {
++        ggml_backend_cuda_buffer_get_tensor(buffer, tensor, data, offset, (n_copies - 1) * stride_tensor + size);
++        return;
++    }
++#else
++    GGML_UNUSED(buffer);
++    GGML_UNUSED(tensor);
++    GGML_UNUSED(offset);
++#endif
++    ggml_cuda_rows_to_host(ctx->device, tensor->name, src, data, size, n_copies, stride_tensor, stride_data,
+             cudaStreamPerThread, /*sync =*/ true);
+ }
+ 
+@@ -5732,7 +5768,12 @@ static void ggml_backend_cuda_kv_region_rows_to_host(ggml_backend_cuda_buffer_co
+ static void ggml_backend_cuda_kv_region_rows_from_host(ggml_backend_cuda_buffer_context * ctx,
+         ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
+         size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data, size_t offset) {
+-    if (stride_tensor == size && stride_data == size) {
++    const bool tight_ok = stride_tensor == size && stride_data == size
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        && !(ctx->vmm_region != nullptr && ggml_cuda_win32_host_ptr_foreign(ctx->device, data))
++#endif
++        ;
++    if (tight_ok) {
+         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, (n_copies - 1) * stride_data + size,
+                 cudaMemcpyHostToDevice, cudaStreamPerThread));
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -5819,7 +5860,7 @@ static void ggml_backend_cuda_kv_region_get_tensor_2d(ggml_backend_buffer_t buff
+                     __func__, ctx->device, n_copies, size);
+         }
+     }
+-    ggml_backend_cuda_kv_region_rows_to_host(ctx, tensor->name, (const char *) tensor->data + offset, data, size, n_copies, stride_tensor, stride_data);
++    ggml_backend_cuda_kv_region_rows_to_host(ctx, buffer, tensor, offset, (const char *) tensor->data + offset, data, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+ // `clear` must not memset the VA reservation: only the mapped units exist.  Every mapped unit is already zero
+@@ -9809,6 +9850,9 @@ static void * ggml_cuda_host_malloc(size_t size) {
+ }
+ 
+ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    if (buft != nullptr && buft->context != nullptr) {
++        ggml_cuda_set_device(*(const int *) buft->context);
++    }
+     void * ptr = ggml_cuda_host_malloc(size);
+ 
+     if (ptr == nullptr) {
+@@ -9856,9 +9900,11 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type_dev(int dev
+     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
+ 
+     static struct ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
++    static int  dev_ids[GGML_CUDA_MAX_DEVICES];
+     static bool init[GGML_CUDA_MAX_DEVICES] = {};
+ 
+     if (!init[device]) {
++        dev_ids[device] = device;
+         bufts[device] = {
+             /* .iface    = */ {
+                 /* .get_name            = */ ggml_backend_cuda_host_buffer_type_name,
+@@ -9871,7 +9917,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type_dev(int dev
+                 /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+             },
+             /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+-            /* .context  = */ nullptr,
++            /* .context  = */ &dev_ids[device],
+         };
+         init[device] = true;
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 316786da0..808046c35 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,5 +1,6 @@
+ // Fold (r96, PR #189): std::find in llama_state_sync_all.
+ #include <algorithm>
++#include <condition_variable>
+ #include <mutex>
+ 
+ #include "llama-context.h"
+@@ -4931,13 +4932,33 @@ private:
+ // checkpoint size (never more than LLAMA_STATE_ASYNC_MAX_MIB) in pinned host memory for its lifetime.  They are the
+ // context's only staging, so state saves and restores on the same context must not run concurrently; the llama state
+ // API is not documented as thread-safe, and this makes that concrete.
+-static bool llama_state_async_enabled(size_t total) {
+-    static const bool on = [] { const char * e = getenv("LLAMA_STATE_ASYNC"); return e == nullptr || atoi(e) != 0; }();
++static size_t llama_state_async_max_bytes() {
+     static const size_t max_bytes = [] {
+         const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");
+-        return (size_t) (e != nullptr ? atoll(e) : 256) << 20;
++        const long long v = e != nullptr ? atoll(e) : 256;
++        return v > 0 ? ((size_t) v << 20) : 0;
++    }();
++    return max_bytes;
++}
++
++// Banded streaming for states above LLAMA_STATE_ASYNC_MAX_MIB (default on; 0 = restore the pre-banded hard refusal
++// above max_bytes for A/B gating).  Streams arbitrarily large states (multi-GiB 32K-1M contexts) through the existing
++// per-device packed pinned regions in bounded bands whose total pinned footprint never exceeds LLAMA_STATE_ASYNC_MAX_MIB.
++static bool llama_state_banded_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_STATE_BANDED");
++        return e == nullptr || atoi(e) != 0;
+     }();
+-    return on && total > 0 && total <= max_bytes;
++    return on;
++}
++
++static bool llama_state_async_enabled(size_t total) {
++    static const bool on = [] { const char * e = getenv("LLAMA_STATE_ASYNC"); return e == nullptr || atoi(e) != 0; }();
++    const size_t max_bytes = llama_state_async_max_bytes();
++    if (!on || total == 0 || max_bytes == 0) {
++        return false;
++    }
++    return total <= max_bytes || llama_state_banded_enabled();
+ }
+ 
+ // Pipelined batched state copies (fold r151, PR #233).  The batched copy ran the host memcpy into/out of the
+@@ -4955,12 +4976,14 @@ static bool llama_state_async_enabled(size_t total) {
+ // backend with no events (the CPU backend, a device whose iface has no `event_new`) makes the whole copy take
+ // the single `llama_state_sync_all` path, exactly as before.  The restore side needs no events: it queues each
+ // group's `set_async` and keeps the one-per-backend sync at the end.
+-static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & sizes, size_t total) {
+-    static const size_t n_groups = [] {
++static std::vector<size_t> llama_state_pipe_groups(const std::vector<size_t> & sizes, size_t total,
++        size_t max_groups = llama_context::n_state_pipe_events) {
++    static const size_t n_groups_env = [] {
+         const char * e = getenv("LLAMA_STATE_PIPE_GROUPS");
+         const long v = e != nullptr ? atol(e) : 8;
+         return (size_t) std::max(1L, std::min(v, (long) llama_context::n_state_pipe_events));
+     }();
++    const size_t n_groups = std::max<size_t>(1, std::min(n_groups_env, max_groups));
+     std::vector<size_t> first = {0};
+     const size_t g = std::min(n_groups, sizes.size());
+     size_t acc = 0;
+@@ -5009,10 +5032,10 @@ static int llama_state_copy_threads(size_t total) {
+     return total >= llama_state_copy_min_total ? n : 0;
+ }
+ 
+-// one contiguous run, self-fencing (so a worker thread needs nothing else)
+-static void llama_state_copy_run(uint8_t * dst, const uint8_t * src, size_t n) {
++// one contiguous run without per-run sfence (caller emits a single sfence after its slice batch)
++static bool llama_state_copy_run_nofence(uint8_t * dst, const uint8_t * src, size_t n, size_t stream_min) {
+ #ifdef LLAMA_STATE_COPY_STREAM
+-    if (n >= llama_state_copy_min_piece) {
++    if (n >= stream_min) {
+         size_t i = 0;
+         // aligned to a cache line, not just to the store width: a run that starts mid-line makes the two half-lines
+         // each carry a partial write-combining buffer, which is slower than the memcpy it replaced
+@@ -5029,63 +5052,309 @@ static void llama_state_copy_run(uint8_t * dst, const uint8_t * src, size_t n) {
+             _mm_stream_si128((__m128i *) (dst + i + 32), c);
+             _mm_stream_si128((__m128i *) (dst + i + 48), d);
+         }
+-        _mm_sfence();   // non-temporal stores are unordered until the fence: the bytes must be visible to the
+-                        // device DMA (restore) or to the state API's caller (save) before this returns
+         if (i < n) {
+             memcpy(dst + i, src + i, n - i);
+         }
+-        return;
++        return true;
+     }
++#else
++    (void) stream_min;
+ #endif
+     memcpy(dst, src, n);
++    return false;
+ }
+ 
+-// a contiguous run to copy, with its stage offset resolved
+-struct llama_state_copy_piece {
++// compact 2-D host splice descriptor: represents an entire slice (potentially tens of thousands of KV rows) in one
++// struct rather than materializing one per-row struct (~56 MiB for a 36K-token 27B slot).  Contiguous slices
++// (`dst_pitch == row_bytes && src_pitch == row_bytes`) are collapsed to `n_rows == 1` on push.
++struct llama_state_copy_slice {
+     uint8_t       * dst;
+     const uint8_t * src;
+-    size_t          n;
++    size_t          row_bytes;
++    size_t          n_rows;
++    size_t          dst_pitch;
++    size_t          src_pitch;
+ };
+ 
+-// copy pieces [i0, i1) of `pcs` over `n_threads` threads, split by cumulative bytes (the pieces differ in size by
+-// two orders of magnitude, so an even piece count would be an uneven byte count)
+-static void llama_state_copy_pieces(const std::vector<llama_state_copy_piece> & pcs, size_t i0, size_t i1, int n_threads) {
+-    if (n_threads == 0) {   // LLAMA_STATE_COPY_THREADS=0: the pre-r152 path, one plain memcpy per piece
+-        for (size_t i = i0; i < i1; ++i) {
+-            memcpy(pcs[i].dst, pcs[i].src, pcs[i].n);
+-        }
++static void llama_state_copy_slice_push(std::vector<llama_state_copy_slice> & out,
++        uint8_t * dst, const uint8_t * src, size_t row_bytes, size_t n_rows, size_t dst_pitch, size_t src_pitch) {
++    if (row_bytes == 0 || n_rows == 0) {
+         return;
+     }
+-    auto copy_range = [&pcs](size_t a, size_t b) {
+-        for (size_t i = a; i < b; ++i) {
+-            llama_state_copy_run(pcs[i].dst, pcs[i].src, pcs[i].n);
+-        }
+-    };
+-    if (n_threads <= 1 || i1 - i0 < 2) {
+-        copy_range(i0, i1);
+-        return;
++    if (n_rows > 1 && dst_pitch == row_bytes && src_pitch == row_bytes) {
++        const size_t total = n_rows * row_bytes;
++        out.push_back({ dst, src, total, 1, total, total });
++    } else {
++        out.push_back({ dst, src, row_bytes, n_rows, dst_pitch, src_pitch });
+     }
+-    size_t total = 0;
++}
++
++// copy the byte partition [b_beg, b_end) across `slices[i0..i1)` using whole-row boundaries for 2-D slices and
++// 64-byte-aligned boundaries for 1-D slices so adjacent workers never overlap or leave gaps.
++static void llama_state_copy_slices_range(const std::vector<llama_state_copy_slice> & slices,
++        size_t i0, size_t i1, size_t b_beg, size_t b_end, bool use_stream) {
++#ifdef LLAMA_STATE_COPY_STREAM
++    const size_t stream_1d_min = use_stream ? llama_state_copy_min_piece : SIZE_MAX;
++    // strided rows (e.g. 544 B/row on a 2-GPU tensor split) benefit from NT stores when the slice itself is large
++    const size_t stream_2d_min = use_stream ? 256u : SIZE_MAX;
++#else
++    const size_t stream_1d_min = SIZE_MAX;
++    const size_t stream_2d_min = SIZE_MAX;
++    (void) use_stream;
++#endif
++    bool did_stream = false;
++    size_t pos = 0;
+     for (size_t i = i0; i < i1; ++i) {
+-        total += pcs[i].n;
++        const auto & s = slices[i];
++        const size_t sb = s.n_rows * s.row_bytes;
++        const size_t s_end = pos + sb;
++        if (s_end > b_beg && pos < b_end) {
++            const size_t lo = pos < b_beg ? b_beg - pos : 0;
++            const size_t hi = s_end > b_end ? b_end - pos : sb;
++            if (s.n_rows == 1) {
++                const size_t lo_adj = lo == 0  ? 0  : std::min(sb, (lo + 63) & ~size_t(63));
++                const size_t hi_adj = hi == sb ? sb : std::min(sb, (hi + 63) & ~size_t(63));
++                if (hi_adj > lo_adj) {
++                    did_stream |= llama_state_copy_run_nofence(s.dst + lo_adj, s.src + lo_adj, hi_adj - lo_adj, stream_1d_min);
++                }
++            } else {
++                const size_t r0 = lo == 0  ? 0        : lo / s.row_bytes;
++                const size_t r1 = hi == sb ? s.n_rows : hi / s.row_bytes;
++                const size_t row_stream_min = (use_stream && sb >= 65536u) ? stream_2d_min : SIZE_MAX;
++                for (size_t k = r0; k < r1; ++k) {
++                    did_stream |= llama_state_copy_run_nofence(
++                            s.dst + k*s.dst_pitch, s.src + k*s.src_pitch, s.row_bytes, row_stream_min);
++                }
++            }
++        }
++        pos = s_end;
++        if (pos >= b_end) {
++            break;
++        }
+     }
+-    std::vector<size_t> first = { i0 };
+-    size_t acc = 0;
+-    for (size_t i = i0; i < i1 && first.size() < (size_t) n_threads; ++i) {
+-        acc += pcs[i].n;
+-        if (acc * n_threads >= total * first.size() && i + 1 < i1) {
+-            first.push_back(i + 1);
++#ifdef LLAMA_STATE_COPY_STREAM
++    if (did_stream) {
++        _mm_sfence();   // non-temporal stores are unordered until the fence: visible before returning to DMA or caller
++    }
++#else
++    (void) did_stream;
++#endif
++}
++
++// scoped worker pool for one flush_async(): spawns (n_threads - 1) workers once per flush rather than per (band, group)
++// so a multi-band state save/restore does not pay dozens of OS thread creations and joins, and leaves zero background
++// threads alive once the flush returns.
++class llama_state_copy_pool {
++public:
++    explicit llama_state_copy_pool(int n_threads) : n_threads_(std::max(1, n_threads)) {
++        if (n_threads_ > 1) {
++            workers_.reserve((size_t) (n_threads_ - 1));
++            for (int w = 1; w < n_threads_; ++w) {
++                workers_.emplace_back([this, w]() { worker_main(w); });
++            }
+         }
+     }
+-    first.push_back(i1);
+-    std::vector<std::thread> workers;
+-    for (size_t w = 1; w + 1 < first.size(); ++w) {
+-        workers.emplace_back(copy_range, first[w], first[w + 1]);
++
++    ~llama_state_copy_pool() {
++        if (!workers_.empty()) {
++            {
++                std::lock_guard<std::mutex> lk(mtx_);
++                stop_ = true;
++            }
++            cv_work_.notify_all();
++            for (auto & th : workers_) {
++                th.join();
++            }
++        }
++    }
++
++    void run(const std::vector<llama_state_copy_slice> & slices, size_t i0, size_t i1, int n_threads) {
++        if (i0 >= i1) {
++            return;
++        }
++        if (n_threads == 0) {   // LLAMA_STATE_COPY_THREADS=0: plain single-threaded memcpy (copy0 A/B arm)
++            size_t total = 0;
++            for (size_t i = i0; i < i1; ++i) {
++                total += slices[i].n_rows * slices[i].row_bytes;
++            }
++            llama_state_copy_slices_range(slices, i0, i1, 0, total, /*use_stream=*/false);
++            return;
++        }
++        size_t total = 0;
++        for (size_t i = i0; i < i1; ++i) {
++            total += slices[i].n_rows * slices[i].row_bytes;
++        }
++        const int active = std::min(n_threads_, std::max(1, n_threads));
++        if (active <= 1 || total < (64u << 10)) {
++            llama_state_copy_slices_range(slices, i0, i1, 0, total, /*use_stream=*/true);
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> lk(mtx_);
++            job_slices_ = &slices;
++            job_i0_     = i0;
++            job_i1_     = i1;
++            job_total_  = total;
++            job_active_ = active;
++            pending_    = active - 1;
++            ++job_gen_;
++        }
++        cv_work_.notify_all();
++        llama_state_copy_slices_range(slices, i0, i1, 0, total / (size_t) active, /*use_stream=*/true);
++        std::unique_lock<std::mutex> lk(mtx_);
++        cv_done_.wait(lk, [this]() { return pending_ == 0; });
+     }
+-    copy_range(first[0], first[1]);
+-    for (auto & th : workers) {
+-        th.join();   // the join is also what makes a worker's streamed stores visible to the caller
++
++private:
++    void worker_main(int w) {
++        uint64_t seen = 0;
++        while (true) {
++            const std::vector<llama_state_copy_slice> * slices = nullptr;
++            size_t i0 = 0, i1 = 0, total = 0;
++            int active = 1;
++            {
++                std::unique_lock<std::mutex> lk(mtx_);
++                cv_work_.wait(lk, [this, seen]() { return stop_ || job_gen_ != seen; });
++                if (stop_) {
++                    return;
++                }
++                seen   = job_gen_;
++                slices = job_slices_;
++                i0     = job_i0_;
++                i1     = job_i1_;
++                total  = job_total_;
++                active = job_active_;
++            }
++            if (w < active) {
++                const size_t b_beg = (total * (size_t) w) / (size_t) active;
++                const size_t b_end = (total * (size_t) (w + 1)) / (size_t) active;
++                llama_state_copy_slices_range(*slices, i0, i1, b_beg, b_end, /*use_stream=*/true);
++                std::lock_guard<std::mutex> lk(mtx_);
++                if (--pending_ == 0) {
++                    cv_done_.notify_one();
++                }
++            }
++        }
+     }
++
++    int                      n_threads_ = 1;
++    std::vector<std::thread> workers_;
++    std::mutex               mtx_;
++    std::condition_variable  cv_work_;
++    std::condition_variable  cv_done_;
++    bool                     stop_       = false;
++    uint64_t                 job_gen_    = 0;
++    int                      pending_    = 0;
++    int                      job_active_ = 1;
++    const std::vector<llama_state_copy_slice> * job_slices_ = nullptr;
++    size_t                   job_i0_     = 0;
++    size_t                   job_i1_     = 0;
++    size_t                   job_total_  = 0;
++};
++
++// Bounded band plan for streaming arbitrary-size states through fixed-budget per-device pinned regions.
++// Each device j holds at most `max_dev_need[j]` bytes per slot, and `n_slots * sum_j(max_dev_need[j]) <= max_bytes`
++// by construction (splitting oversized individual slices along rows or 64-byte-aligned 1-D chunks).
++struct llama_state_band_plan {
++    std::vector<llama_context::state_stage_slice> slices;
++    std::vector<ggml_backend_t>                   readers;
++    std::vector<ggml_tensor *>                    simple_t;
++    std::vector<size_t>                           band_first;    // slice start index of each band (size = n_bands + 1)
++    std::vector<size_t>                           max_dev_need;  // per-device max bytes needed in any single band
++    size_t                                        n_slots = 1;   // 1 = single slot; 2 = ping-pong double buffer
++};
++
++static llama_state_band_plan llama_state_build_bands(
++        std::vector<llama_context::state_stage_slice> && slices_in,
++        std::vector<ggml_backend_t> && readers_in,
++        std::vector<ggml_tensor *> && simple_t_in,
++        const std::vector<size_t> & needs_in,
++        size_t total, size_t max_bytes, size_t n_slots_want) {
++    llama_state_band_plan plan;
++    const size_t n_dev = needs_in.size();
++    if (total <= max_bytes) {
++        plan.slices       = std::move(slices_in);
++        plan.readers      = std::move(readers_in);
++        plan.simple_t     = std::move(simple_t_in);
++        plan.band_first   = { 0, plan.slices.size() };
++        plan.max_dev_need = needs_in;
++        plan.n_slots      = 1;
++        return plan;
++    }
++
++    const size_t n_slots = std::max<size_t>(1, n_slots_want);
++    const size_t dev_cap = std::max<size_t>(1u << 20, max_bytes / (n_slots * std::max<size_t>(1, n_dev)));
++
++    plan.slices.reserve(slices_in.size());
++    plan.readers.reserve(readers_in.size());
++    plan.simple_t.reserve(simple_t_in.size());
++
++    // Step 1: split any individual slice larger than `dev_cap` along rows (or 64B-aligned byte chunks if 1 row > cap)
++    for (size_t si = 0; si < slices_in.size(); ++si) {
++        const auto & sl = slices_in[si];
++        const size_t sb = sl.n_rows * sl.size;
++        if (sb <= dev_cap) {
++            plan.slices.push_back(sl);
++            plan.readers.push_back(readers_in[si]);
++            plan.simple_t.push_back(simple_t_in[si]);
++        } else if (sl.size <= dev_cap) {
++            const size_t max_rows = std::max<size_t>(1, dev_cap / sl.size);
++            for (size_t r0 = 0; r0 < sl.n_rows; r0 += max_rows) {
++                const size_t cr = std::min(max_rows, sl.n_rows - r0);
++                auto sub = sl;
++                sub.src_off += r0 * sl.src_pitch;
++                sub.dst_off += r0 * sl.dst_pitch;
++                sub.n_rows   = cr;
++                plan.slices.push_back(sub);
++                plan.readers.push_back(readers_in[si]);
++                plan.simple_t.push_back(simple_t_in[si]);
++            }
++        } else {
++            const size_t chunk_cap = std::max<size_t>(64, dev_cap & ~size_t(63));
++            for (size_t r0 = 0; r0 < sl.n_rows; ++r0) {
++                for (size_t off = 0; off < sl.size; off += chunk_cap) {
++                    const size_t cb = std::min(chunk_cap, sl.size - off);
++                    auto sub = sl;
++                    sub.src_off   = sl.src_off + r0 * sl.src_pitch + off;
++                    sub.dst_off   = sl.dst_off + r0 * sl.dst_pitch + off;
++                    sub.size      = cb;
++                    sub.src_pitch = cb;
++                    sub.dst_pitch = cb;
++                    sub.n_rows    = 1;
++                    plan.slices.push_back(sub);
++                    plan.readers.push_back(readers_in[si]);
++                    plan.simple_t.push_back(simple_t_in[si]);
++                }
++            }
++        }
++    }
++
++    // Step 2: pack sub-slices into bands, bounding every device's usage per band to <= dev_cap
++    plan.band_first.push_back(0);
++    plan.max_dev_need.assign(n_dev, 0);
++    std::vector<size_t> cur_need(n_dev, 0);
++    size_t cur_total = 0;
++    for (size_t i = 0; i < plan.slices.size(); ++i) {
++        auto & sub = plan.slices[i];
++        const size_t nb = sub.n_rows * sub.size;
++        if (cur_total > 0 && cur_need[sub.device] + nb > dev_cap) {
++            for (size_t j = 0; j < n_dev; ++j) {
++                plan.max_dev_need[j] = std::max(plan.max_dev_need[j], cur_need[j]);
++                cur_need[j] = 0;
++            }
++            cur_total = 0;
++            plan.band_first.push_back(i);
++        }
++        sub.pack_off = cur_need[sub.device];
++        cur_need[sub.device] += nb;
++        cur_total += nb;
++    }
++    for (size_t j = 0; j < n_dev; ++j) {
++        plan.max_dev_need[j] = std::max(plan.max_dev_need[j], cur_need[j]);
++    }
++    plan.band_first.push_back(plan.slices.size());
++    plan.n_slots = (plan.band_first.size() - 1 > 1) ? n_slots : 1;
++    return plan;
+ }
+ 
+ static void llama_state_sync_all(const std::vector<ggml_backend_t> & bks) {
+@@ -5228,165 +5497,245 @@ public:
+             return false;
+         }
+ 
++        const size_t max_bytes   = llama_state_async_max_bytes();
++        const bool   need_banded = total > max_bytes;
++
+         std::vector<llama_context::state_stage_window> wins(winfos.size());
+         std::vector<size_t> data_offsets(winfos.size());
+         for (size_t i = 0; i < winfos.size(); ++i) {
+             wins[i] = { winfos[i].tensor, winfos[i].offset, winfos[i].size };
+             data_offsets[i] = winfos[i].data_offset;
+         }
+-        std::vector<llama_context::state_stage_slice> slices;
+-        std::vector<size_t> needs;
+-        std::vector<ggml_backend_t> readers;
+-        std::vector<ggml_tensor *> simple_t;
+-        if (!lctx->state_stage_dev_begin(wins, slices, needs, readers, simple_t) || slices.empty()) {
++        std::vector<llama_context::state_stage_slice> slices_raw;
++        std::vector<size_t> needs_raw;
++        std::vector<ggml_backend_t> readers_raw;
++        std::vector<ggml_tensor *> simple_t_raw;
++        if (!lctx->state_stage_dev_begin(wins, slices_raw, needs_raw, readers_raw, simple_t_raw, /*alloc_regions=*/!need_banded) || slices_raw.empty()) {
+             return false;
+         }
+-        const size_t n_dev = needs.size();
++
++        const size_t n_dev_raw = needs_raw.size();
++        // Check whether all reader backends support events so multi-band saves can ping-pong across 2 disjoint slots
++        // (slot 0 uses event indices [0..half_ev), slot 1 uses [half_ev..2*half_ev), zero extra events or pinned RAM).
++        const size_t half_ev = llama_context::n_state_pipe_events / 2;
++        bool can_ping_pong = need_banded && half_ev >= 2 && max_bytes >= 2 * std::max<size_t>(1, n_dev_raw) * (1u << 20);
++        if (can_ping_pong) {
++            std::vector<ggml_backend_t> probe_bks;
++            for (ggml_backend_t bk : readers_raw) {
++                if (std::find(probe_bks.begin(), probe_bks.end(), bk) == probe_bks.end()) {
++                    probe_bks.push_back(bk);
++                    for (size_t e = 0; e < 2 * half_ev; ++e) {
++                        if (lctx->state_pipe_event(bk, e) == nullptr) {
++                            can_ping_pong = false;
++                            break;
++                        }
++                    }
++                    if (!can_ping_pong) {
++                        break;
++                    }
++                }
++            }
++        }
++
++        llama_state_band_plan plan = llama_state_build_bands(
++                std::move(slices_raw), std::move(readers_raw), std::move(simple_t_raw),
++                needs_raw, total, max_bytes, /*n_slots_want=*/can_ping_pong ? 2 : 1);
++        const size_t n_dev   = plan.max_dev_need.size();
++        const size_t n_bands = plan.band_first.size() - 1;
++
++        std::vector<size_t> slot_stride(n_dev, 0);
+         std::vector<uint8_t *> reg(n_dev, nullptr);
+         for (size_t j = 0; j < n_dev; ++j) {
+-            if (needs[j] == 0) {
++            if (plan.max_dev_need[j] == 0) {
+                 continue;
+             }
+-            if ((reg[j] = lctx->state_stage_dev(j, needs[j])) == nullptr) {
++            slot_stride[j] = (plan.max_dev_need[j] + 63) & ~size_t(63);
++            const size_t req_bytes = plan.n_slots > 1 ? plan.n_slots * slot_stride[j] : plan.max_dev_need[j];
++            if ((reg[j] = lctx->state_stage_dev(j, req_bytes)) == nullptr) {
+                 return false;
+             }
+         }
+-        // every slice's reader was resolved (and the buffers validated) by state_stage_dev_begin, before a byte was
+-        // pinned; the de-duplicated list is what the one-per-backend sync and the fallback below walk
+-        std::vector<ggml_backend_t> all_readers;
+-        for (const ggml_backend_t & bk : readers) {
+-            if (std::find(all_readers.begin(), all_readers.end(), bk) == all_readers.end()) {
+-                all_readers.push_back(bk);
++
++        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
++        const int n_copy_threads = llama_state_copy_threads(total);
++        llama_state_copy_pool copy_pool(n_copy_threads > 1 ? n_copy_threads : 0);
++
++        const int64_t t_start = ggml_time_us();
++        int64_t us_enq_total  = 0;
++        int64_t us_copy_total = 0;
++        size_t  n_grp_total   = 0;
++        size_t  n_copy_slices_total = 0;
++
++        struct save_slot_state {
++            bool   active = false;
++            bool   piped  = false;
++            size_t n_grp  = 0;
++            std::vector<llama_state_copy_slice> copy_slices;
++            std::vector<size_t>                 copy_grp;
++            std::vector<std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>>> grp_ev;
++        };
++        std::array<save_slot_state, 2> slot_st;
++        std::vector<size_t> bsizes;
++        std::vector<ggml_backend_t> band_readers;
++        const size_t max_grp_per_band = plan.n_slots > 1 ? half_ev : llama_context::n_state_pipe_events;
++
++        auto enqueue_band = [&](size_t b) {
++            const size_t s0   = plan.band_first[b];
++            const size_t s1   = plan.band_first[b + 1];
++            const size_t n_bs = s1 - s0;
++            const size_t slot = plan.n_slots > 1 ? (b & 1) : 0;
++            auto & st = slot_st[slot];
++            st.active = false;
++            if (n_bs == 0) {
++                return;
+             }
+-        }
+ 
+-        std::vector<size_t> sizes(winfos.size());
+-        for (size_t i = 0; i < winfos.size(); ++i) {
+-            sizes[i] = winfos[i].size;
+-        }
+-        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
+-        const size_t n_grp = grp.size() - 1;
+-        // a group's slices are contiguous (they are in window order)
+-        std::vector<size_t> slice_grp(n_grp + 1, 0);
+-        {
+-            size_t sp = 0;
+-            for (size_t g = 0; g < n_grp; ++g) {
+-                slice_grp[g] = sp;
+-                while (sp < slices.size() && slices[sp].window < grp[g + 1]) {
+-                    sp++;
++            bsizes.resize(n_bs);
++            size_t band_bytes = 0;
++            band_readers.clear();
++            for (size_t k = 0; k < n_bs; ++k) {
++                const auto & sl = plan.slices[s0 + k];
++                bsizes[k] = sl.n_rows * sl.size;
++                band_bytes += bsizes[k];
++                ggml_backend_t bk = plan.readers[s0 + k];
++                if (std::find(band_readers.begin(), band_readers.end(), bk) == band_readers.end()) {
++                    band_readers.push_back(bk);
++                }
++            }
++
++            const std::vector<size_t> grp = llama_state_pipe_groups(bsizes, band_bytes, max_grp_per_band);
++            const size_t n_grp = grp.size() - 1;
++            n_grp_total += n_grp;
++
++            const size_t ev_base = plan.n_slots > 1 ? slot * half_ev : 0;
++            st.grp_ev.assign(n_grp, {});
++            bool piped = (plan.n_slots > 1) || (n_grp > 1);
++            for (size_t g = 0; piped && g < n_grp; ++g) {
++                for (size_t k = grp[g]; piped && k < grp[g + 1]; ++k) {
++                    ggml_backend_t bk = plan.readers[s0 + k];
++                    bool seen = false;
++                    for (const auto & be : st.grp_ev[g]) {
++                        seen = seen || be.first == bk;
++                    }
++                    if (!seen) {
++                        ggml_backend_event_t ev = lctx->state_pipe_event(bk, ev_base + g);
++                        piped = ev != nullptr;
++                        st.grp_ev[g].emplace_back(bk, ev);
++                    }
+                 }
+             }
+-            slice_grp[n_grp] = sp;
+-        }
+-        // one event per (device backend, group): the same rule the single-region path used, where the backend was the
+-        // split backend for every window of the group
+-        std::vector<std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>>> grp_ev(n_grp);
+-        bool piped = n_grp > 1;
+-        for (size_t g = 0; piped && g < n_grp; ++g) {
+-            for (size_t si = slice_grp[g]; piped && si < slice_grp[g + 1]; ++si) {
+-                bool seen = false;
+-                for (const auto & be : grp_ev[g]) {
+-                    seen = seen || be.first == readers[si];
++
++            const int64_t t_enq = ggml_time_us();
++            for (size_t g = 0; g < n_grp; ++g) {
++                for (size_t k = grp[g]; k < grp[g + 1]; ++k) {
++                    const size_t si = s0 + k;
++                    const auto & sl = plan.slices[si];
++                    uint8_t * stage_dst = reg[sl.device] + slot * slot_stride[sl.device] + sl.pack_off;
++                    // destination pitch == size: the tight 1-D copy whose source the device owns
++                    ggml_backend_tensor_get_2d_async(plan.readers[si], plan.simple_t[si], stage_dst,
++                            sl.src_off, sl.size, sl.n_rows, sl.src_pitch, sl.size);
+                 }
+-                if (!seen) {
+-                    ggml_backend_event_t ev = lctx->state_pipe_event(readers[si], g);
+-                    piped = ev != nullptr;
+-                    grp_ev[g].emplace_back(readers[si], ev);
++                if (piped) {
++                    for (const auto & be : st.grp_ev[g]) {
++                        ggml_backend_event_record(be.second, be.first);
++                    }
+                 }
+             }
+-        }
+-        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
+-        const int64_t t_enq = ggml_time_us();
+-        for (size_t g = 0; g < n_grp; ++g) {
+-            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
+-                const auto & sl = slices[si];
+-                // destination pitch == size: the tight 1-D copy whose source the device owns
+-                ggml_backend_tensor_get_2d_async(readers[si], simple_t[si], reg[sl.device] + sl.pack_off,
+-                        sl.src_off, sl.size, sl.n_rows, sl.src_pitch, sl.size);
+-            }
+-            if (piped) {
+-                for (const auto & be : grp_ev[g]) {
+-                    ggml_backend_event_record(be.second, be.first);
++            if (!piped) {
++                llama_state_sync_all(band_readers);
++            }
++
++            // compact 2-D host splice descriptors (zero per-row vector materialization)
++            st.copy_slices.clear();
++            st.copy_slices.reserve(n_bs);
++            st.copy_grp.assign(n_grp + 1, 0);
++            for (size_t g = 0; g < n_grp; ++g) {
++                st.copy_grp[g] = st.copy_slices.size();
++                for (size_t k = grp[g]; k < grp[g + 1]; ++k) {
++                    const auto & sl = plan.slices[s0 + k];
++                    const uint8_t * src = reg[sl.device] + slot * slot_stride[sl.device] + sl.pack_off;
++                    uint8_t * dst = base_ptr + data_offsets[sl.window] + sl.dst_off;
++                    llama_state_copy_slice_push(st.copy_slices, dst, src, sl.size, sl.n_rows, sl.dst_pitch, sl.size);
+                 }
+             }
+-        }
+-        if (!piped) {
+-            llama_state_sync_all(all_readers);
+-        }
++            st.copy_grp[n_grp] = st.copy_slices.size();
++            n_copy_slices_total += st.copy_slices.size();
++            st.piped  = piped;
++            st.n_grp  = n_grp;
++            st.active = true;
++            us_enq_total += (ggml_time_us() - t_enq);
++        };
+ 
+-        // the splice: one contiguous copy per (piece, row), because the caller's blob interleaves the devices
+-        std::vector<llama_state_copy_piece> pcs;
+-        {
+-            size_t n_rows_total = 0;
+-            for (const auto & sl : slices) {
+-                n_rows_total += sl.n_rows;
+-            }
+-            pcs.reserve(n_rows_total);
+-        }
+-        std::vector<size_t> pcs_grp(n_grp + 1, 0);
+-        for (size_t g = 0; g < n_grp; ++g) {
+-            pcs_grp[g] = pcs.size();
+-            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
+-                const auto & sl = slices[si];
+-                const uint8_t * src = reg[sl.device] + sl.pack_off;
+-                uint8_t * dst = base_ptr + data_offsets[sl.window] + sl.dst_off;
+-                for (size_t k = 0; k < sl.n_rows; ++k) {
+-                    pcs.push_back({ dst + k*sl.dst_pitch, src + k*sl.size, sl.size });
++        auto drain_band = [&](size_t b) {
++            const size_t slot = plan.n_slots > 1 ? (b & 1) : 0;
++            auto & st = slot_st[slot];
++            if (!st.active) {
++                return;
++            }
++            const int64_t t_copy = ggml_time_us();
++            for (size_t g = 0; g < st.n_grp; ++g) {
++                if (st.piped) {
++                    for (const auto & be : st.grp_ev[g]) {
++                        ggml_backend_event_synchronize(be.second);
++                    }
+                 }
++                copy_pool.run(st.copy_slices, st.copy_grp[g], st.copy_grp[g + 1], n_copy_threads);
+             }
+-        }
+-        pcs_grp[n_grp] = pcs.size();
++            st.active = false;
++            us_copy_total += (ggml_time_us() - t_copy);
++        };
+ 
+-        const int n_copy_threads = llama_state_copy_threads(total);
+-        const int64_t t_copy = ggml_time_us();
+-        for (size_t g = 0; g < n_grp; ++g) {
+-            if (piped) {
+-                for (const auto & be : grp_ev[g]) {
+-                    ggml_backend_event_synchronize(be.second);
++        if (plan.n_slots > 1) {
++            if (n_bands > 0) {
++                enqueue_band(0);
++            }
++            for (size_t b = 0; b < n_bands; ++b) {
++                if (b + 1 < n_bands) {
++                    enqueue_band(b + 1);
+                 }
++                drain_band(b);
++            }
++        } else {
++            for (size_t b = 0; b < n_bands; ++b) {
++                enqueue_band(b);
++                drain_band(b);
+             }
+-            llama_state_copy_pieces(pcs, pcs_grp[g], pcs_grp[g + 1], n_copy_threads);
+         }
++
+         if (st_timing) {
+-            // THE REACH, per class.  Every piece falls in exactly one of three classes and the census names the copy
+-            // form each one must produce, so a future change cannot make the campaign's claim vacuous silently:
+-            //   * `tight`   -- a multi-row piece whose device rows are contiguous (src_pitch == size): the backend's
+-            //                  tight branch, ONE queued copy (what this campaign exists to produce);
+-            //   * `one-row`  -- one row (or one chunk): the n_copies <= 1 fallback, also ONE queued copy;
+-            //   * `strided`  -- a multi-row piece whose device rows are themselves strided: one copy per row.  The
+-            //                  split makes these un-tightenable (INVARIANTS r379-wip), so the number is expected to be
+-            //                  0 on every shape the delivery validates and is reported, never hidden.
+             size_t n_aligned = 0, n_tight = 0, n_one = 0, n_strided = 0, n_strided_rows = 0;
+             for (const auto & w : winfos) {
+                 n_aligned += llama_state_copy_window_ok(w.tensor, w.offset, w.size) ? 1 : 0;
+             }
+-            for (const auto & sl : slices) {
+-                // NOTE: the REGION's pitch is `size` by construction (the copy call below passes it), so the packing
+-                // cannot be checked here -- `sl.dst_pitch` is the CALLER's window pitch, which is expected to differ.
+-                // What can be wrong is the classification, and that is what the line reports.
++            size_t pinned_sum = 0;
++            for (size_t j = 0; j < n_dev; ++j) {
++                pinned_sum += plan.n_slots > 1 ? plan.n_slots * slot_stride[j] : plan.max_dev_need[j];
++            }
++            for (const auto & sl : plan.slices) {
+                 if (sl.n_rows == 1) {
+                     n_one++;
+                 } else if (sl.src_pitch == sl.size) {
+                     n_tight++;
+                 } else {
+                     n_strided++;
+-                    n_strided_rows += sl.n_rows;   // the copies a strided piece actually issues
++                    n_strided_rows += sl.n_rows;
+                 }
+             }
+-            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) in %zu region(s): "
+-                           "tight %zu + one-row %zu + strided %zu; per-row copies expected %zu; host-copy %zu piece(s), "
+-                           "row-aligned %zu/%zu\n", winfos.size(), total / 1048576.0, slices.size(), n_dev,
+-                           n_tight, n_one, n_strided, n_strided_rows, pcs.size(), n_aligned, winfos.size());
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) in %zu region(s) (%zu band(s), "
++                           "%zu slot(s), max_need %.1f MiB): tight %zu + one-row %zu + strided %zu; per-row copies expected %zu; "
++                           "host-copy %zu slice(s), row-aligned %zu/%zu\n",
++                           winfos.size(), total / 1048576.0, plan.slices.size(), n_dev, n_bands, plan.n_slots,
++                           pinned_sum / 1048576.0, n_tight, n_one, n_strided, n_strided_rows,
++                           n_copy_slices_total, n_aligned, winfos.size());
+             if (n_tight + n_one == 0) {
+-                // a flush with nothing tight and nothing one-row has not tested this destination's premise
+                 LLAMA_LOG_WARN("%s: VACUOUS arm: none of this flush's %zu pieces is tight or one-row, so the "
+-                        "packed destination changed nothing here\n", __func__, slices.size());
++                        "packed destination changed nothing here\n", __func__, plan.slices.size());
+             }
+             const int64_t t_end = ggml_time_us();
+-            LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu group(s): enqueue %.2f ms, copy+wait %.2f ms "
+-                           "(%.1f GiB/s), total %.2f ms\n", winfos.size(), total / 1048576.0, n_grp,
+-                           (t_copy - t_enq) / 1e3, (t_end - t_copy) / 1e3,
+-                           total / 1073741824.0 / std::max(1e-6, (t_end - t_copy) / 1e6), (t_end - t_enq) / 1e3);
++            LLAMA_LOG_INFO("state get: %zu pieces, %.1f MiB in %zu band(s) (%zu group(s)): enqueue %.2f ms, copy+wait %.2f ms "
++                           "(%.1f GiB/s), total %.2f ms\n", winfos.size(), total / 1048576.0, n_bands, n_grp_total,
++                           us_enq_total / 1e3, us_copy_total / 1e3,
++                           total / 1073741824.0 / std::max(1e-6, (t_end - t_start) / 1e6), (t_end - t_start) / 1e3);
+         }
+         return true;
+     }
+@@ -5492,135 +5841,217 @@ public:
+             return false;
+         }
+ 
++        const size_t max_bytes   = llama_state_async_max_bytes();
++        const bool   need_banded = total > max_bytes;
++
+         std::vector<llama_context::state_stage_window> wins(rinfos.size());
+         std::vector<size_t> data_offsets(rinfos.size());
+         for (size_t i = 0; i < rinfos.size(); ++i) {
+             wins[i] = { rinfos[i].tensor, rinfos[i].offset, rinfos[i].size };
+             data_offsets[i] = rinfos[i].data_offset;
+         }
+-        std::vector<llama_context::state_stage_slice> slices;
+-        std::vector<size_t> needs;
+-        std::vector<ggml_backend_t> readers;
+-        std::vector<ggml_tensor *> simple_t;
+-        if (!lctx->state_stage_dev_begin(wins, slices, needs, readers, simple_t) || slices.empty()) {
++        std::vector<llama_context::state_stage_slice> slices_raw;
++        std::vector<size_t> needs_raw;
++        std::vector<ggml_backend_t> readers_raw;
++        std::vector<ggml_tensor *> simple_t_raw;
++        if (!lctx->state_stage_dev_begin(wins, slices_raw, needs_raw, readers_raw, simple_t_raw, /*alloc_regions=*/!need_banded) || slices_raw.empty()) {
+             return false;
+         }
+-        const size_t n_dev = needs.size();
++
++        const size_t n_dev = needs_raw.size();
++        // Check whether all write backends (including mirrored targets) support events for 2-slot ping-pong overlap
++        bool can_ping_pong = need_banded && max_bytes >= 2 * std::max<size_t>(1, n_dev) * (1u << 20);
++        if (can_ping_pong) {
++            std::vector<ggml_backend_t> probe_bks;
++            auto check_bk = [&](ggml_backend_t bk) {
++                if (bk == nullptr) {
++                    return;
++                }
++                if (std::find(probe_bks.begin(), probe_bks.end(), bk) == probe_bks.end()) {
++                    probe_bks.push_back(bk);
++                    if (lctx->state_pipe_event(bk, 0) == nullptr || lctx->state_pipe_event(bk, 1) == nullptr) {
++                        can_ping_pong = false;
++                    }
++                }
++            };
++            for (size_t si = 0; can_ping_pong && si < slices_raw.size(); ++si) {
++                check_bk(readers_raw[si]);
++                if (slices_raw[si].mirrored && n_dev > 1) {
++                    const ggml_backend_t meta_bk = lctx->state_backend(rinfos[slices_raw[si].window].tensor);
++                    for (size_t dj = 0; can_ping_pong && dj < n_dev; ++dj) {
++                        if (dj == slices_raw[si].device || meta_bk == nullptr) {
++                            continue;
++                        }
++                        ggml_backend_t      dev_bk = nullptr;
++                        const ggml_tensor * st     = nullptr;
++                        if (ggml_backend_meta_split_reader(meta_bk, rinfos[slices_raw[si].window].tensor, dj, &dev_bk, &st) && st != nullptr) {
++                            check_bk(dev_bk);
++                        }
++                    }
++                }
++            }
++        }
++
++        llama_state_band_plan plan = llama_state_build_bands(
++                std::move(slices_raw), std::move(readers_raw), std::move(simple_t_raw),
++                needs_raw, total, max_bytes, /*n_slots_want=*/can_ping_pong ? 2 : 1);
++        const size_t n_bands = plan.band_first.size() - 1;
++
++        std::vector<size_t> slot_stride(n_dev, 0);
+         std::vector<uint8_t *> reg(n_dev, nullptr);
+         for (size_t j = 0; j < n_dev; ++j) {
+-            if (needs[j] == 0) {
++            if (plan.max_dev_need[j] == 0) {
+                 continue;
+             }
+-            if ((reg[j] = lctx->state_stage_dev(j, needs[j])) == nullptr) {
++            slot_stride[j] = (plan.max_dev_need[j] + 63) & ~size_t(63);
++            const size_t req_bytes = plan.n_slots > 1 ? plan.n_slots * slot_stride[j] : plan.max_dev_need[j];
++            if ((reg[j] = lctx->state_stage_dev(j, req_bytes)) == nullptr) {
+                 return false;
+             }
+         }
+-        std::vector<ggml_backend_t> all_readers;
+-        for (const ggml_backend_t & bk : readers) {
+-            if (std::find(all_readers.begin(), all_readers.end(), bk) == all_readers.end()) {
+-                all_readers.push_back(bk);
++
++        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
++        const int n_copy_threads = llama_state_copy_threads(total);
++        llama_state_copy_pool copy_pool(n_copy_threads > 1 ? n_copy_threads : 0);
++
++        std::vector<ggml_backend_t> all_writers;
++        std::vector<ggml_backend_t> band_writers;
++        std::array<std::vector<std::pair<ggml_backend_t, ggml_backend_event_t>>, 2> slot_pending;
++        std::vector<size_t> bsizes;
++        std::vector<llama_state_copy_slice> copy_slices;
++        std::vector<size_t> copy_grp;
++        size_t n_grp_total = 0;
++        size_t n_copy_slices_total = 0;
++
++        const int64_t t_pack = ggml_time_us();
++        for (size_t b = 0; b < n_bands; ++b) {
++            const size_t s0   = plan.band_first[b];
++            const size_t s1   = plan.band_first[b + 1];
++            const size_t n_bs = s1 - s0;
++            if (n_bs == 0) {
++                continue;
+             }
+-        }
++            const size_t slot = plan.n_slots > 1 ? (b & 1) : 0;
+ 
+-        std::vector<size_t> sizes(rinfos.size());
+-        for (size_t i = 0; i < rinfos.size(); ++i) {
+-            sizes[i] = rinfos[i].size;
+-        }
+-        const std::vector<size_t> grp = llama_state_pipe_groups(sizes, total);
+-        const size_t n_grp = grp.size() - 1;
+-        std::vector<size_t> slice_grp(n_grp + 1, 0);
+-        {
+-            size_t sp = 0;
+-            for (size_t g = 0; g < n_grp; ++g) {
+-                slice_grp[g] = sp;
+-                while (sp < slices.size() && slices[sp].window < grp[g + 1]) {
+-                    sp++;
++            // Wait for any previous band that read from this slot before overwriting it
++            if (!slot_pending[slot].empty()) {
++                for (const auto & be : slot_pending[slot]) {
++                    ggml_backend_event_synchronize(be.second);
+                 }
++                slot_pending[slot].clear();
+             }
+-            slice_grp[n_grp] = sp;
+-        }
+ 
+-        // the inverse splice: every piece's rows come out of the caller's interleaved blob into its device's region
+-        std::vector<llama_state_copy_piece> pcs;
+-        {
+-            size_t n_rows_total = 0;
+-            for (const auto & sl : slices) {
+-                n_rows_total += sl.n_rows;
+-            }
+-            pcs.reserve(n_rows_total);
+-        }
+-        std::vector<size_t> pcs_grp(n_grp + 1, 0);
+-        for (size_t g = 0; g < n_grp; ++g) {
+-            pcs_grp[g] = pcs.size();
+-            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
+-                const auto & sl = slices[si];
+-                uint8_t * dst = reg[sl.device] + sl.pack_off;
+-                const uint8_t * src = base_ptr + data_offsets[sl.window] + sl.dst_off;
+-                for (size_t k = 0; k < sl.n_rows; ++k) {
+-                    pcs.push_back({ dst + k*sl.size, src + k*sl.dst_pitch, sl.size });
++            bsizes.resize(n_bs);
++            size_t band_bytes = 0;
++            for (size_t k = 0; k < n_bs; ++k) {
++                const auto & sl = plan.slices[s0 + k];
++                bsizes[k] = sl.n_rows * sl.size;
++                band_bytes += bsizes[k];
++            }
++            const std::vector<size_t> grp = llama_state_pipe_groups(bsizes, band_bytes);
++            const size_t n_grp = grp.size() - 1;
++            n_grp_total += n_grp;
++
++            // compact inverse 2-D host splice descriptors into this slot of each device's pinned region
++            copy_slices.clear();
++            copy_slices.reserve(n_bs);
++            copy_grp.assign(n_grp + 1, 0);
++            for (size_t g = 0; g < n_grp; ++g) {
++                copy_grp[g] = copy_slices.size();
++                for (size_t k = grp[g]; k < grp[g + 1]; ++k) {
++                    const auto & sl = plan.slices[s0 + k];
++                    uint8_t * dst = reg[sl.device] + slot * slot_stride[sl.device] + sl.pack_off;
++                    const uint8_t * src = base_ptr + data_offsets[sl.window] + sl.dst_off;
++                    llama_state_copy_slice_push(copy_slices, dst, src, sl.size, sl.n_rows, sl.size, sl.dst_pitch);
+                 }
+             }
+-        }
+-        pcs_grp[n_grp] = pcs.size();
++            copy_grp[n_grp] = copy_slices.size();
++            n_copy_slices_total += copy_slices.size();
+ 
+-        static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
+-        const int n_copy_threads = llama_state_copy_threads(total);
+-        const int64_t t_pack = ggml_time_us();
+-        for (size_t g = 0; g < n_grp; ++g) {
+-            llama_state_copy_pieces(pcs, pcs_grp[g], pcs_grp[g + 1], n_copy_threads);
+-            for (size_t si = slice_grp[g]; si < slice_grp[g + 1]; ++si) {
+-                const auto & sl = slices[si];
+-                uint8_t * src = reg[sl.device] + sl.pack_off;
+-                const size_t n_dev_write = sl.mirrored ? n_dev : 1;   // a replicated run must reach every copy
+-                for (size_t dj = 0; dj < n_dev_write; ++dj) {
+-                    const size_t j = sl.mirrored ? dj : sl.device;
+-                    ggml_backend_t       wbk = readers[si];
+-                    ggml_tensor *        wt  = simple_t[si];
+-                    if (sl.mirrored && j != sl.device) {
+-                        // a separate local for the meta backend: passing `&wb` as BOTH the backend and the out-param
+-                        // is correct in C++ but reads like an aliasing bug on the one path whose predecessor was one
+-                        const ggml_backend_t meta_bk = lctx->state_backend(rinfos[sl.window].tensor);
+-                        ggml_backend_t       dev_bk  = nullptr;
+-                        const ggml_tensor *  st      = nullptr;
+-                        if (meta_bk == nullptr ||
+-                            !ggml_backend_meta_split_reader(meta_bk, rinfos[sl.window].tensor, j, &dev_bk, &st) ||
+-                            st == nullptr) {
+-                            continue;   // no such slice on this device: nothing to repair there
++            band_writers.clear();
++            auto track_writer = [&](ggml_backend_t wbk) {
++                if (std::find(band_writers.begin(), band_writers.end(), wbk) == band_writers.end()) {
++                    band_writers.push_back(wbk);
++                }
++                if (std::find(all_writers.begin(), all_writers.end(), wbk) == all_writers.end()) {
++                    all_writers.push_back(wbk);
++                }
++            };
++
++            for (size_t g = 0; g < n_grp; ++g) {
++                copy_pool.run(copy_slices, copy_grp[g], copy_grp[g + 1], n_copy_threads);
++                for (size_t k = grp[g]; k < grp[g + 1]; ++k) {
++                    const size_t si = s0 + k;
++                    const auto & sl = plan.slices[si];
++                    uint8_t * src = reg[sl.device] + slot * slot_stride[sl.device] + sl.pack_off;
++                    const size_t n_dev_write = sl.mirrored ? n_dev : 1;   // a replicated run must reach every copy
++                    for (size_t dj = 0; dj < n_dev_write; ++dj) {
++                        const size_t j = sl.mirrored ? dj : sl.device;
++                        ggml_backend_t       wbk = plan.readers[si];
++                        ggml_tensor *        wt  = plan.simple_t[si];
++                        if (sl.mirrored && j != sl.device) {
++                            const ggml_backend_t meta_bk = lctx->state_backend(rinfos[sl.window].tensor);
++                            ggml_backend_t       dev_bk  = nullptr;
++                            const ggml_tensor *  st      = nullptr;
++                            if (meta_bk == nullptr ||
++                                !ggml_backend_meta_split_reader(meta_bk, rinfos[sl.window].tensor, j, &dev_bk, &st) ||
++                                st == nullptr) {
++                                continue;   // no such slice on this device: nothing to repair there
++                            }
++                            wbk = dev_bk;
++                            wt  = const_cast<ggml_tensor *>(st);
++                        }
++                        track_writer(wbk);
++                        if (sl.src_pitch == sl.size || sl.n_rows == 1) {
++                            // contiguous inside the device's own slice: one 1-D upload, no gather, no 2-D form
++                            ggml_backend_tensor_set_async(wbk, wt, src, sl.src_off, sl.n_rows * sl.size);
++                        } else {
++                            ggml_backend_tensor_set_2d_async(wbk, wt, src, sl.src_off, sl.size,
++                                    sl.n_rows, sl.src_pitch, sl.size);
+                         }
+-                        wbk = dev_bk;
+-                        wt  = const_cast<ggml_tensor *>(st);
+                     }
+-                    if (sl.src_pitch == sl.size || sl.n_rows == 1) {
+-                        // contiguous inside the device's own slice: one 1-D upload, no gather, no 2-D form
+-                        ggml_backend_tensor_set_async(wbk, wt, src, sl.src_off, sl.n_rows * sl.size);
+-                    } else {
+-                        ggml_backend_tensor_set_2d_async(wbk, wt, src, sl.src_off, sl.size,
+-                                sl.n_rows, sl.src_pitch, sl.size);
++                }
++            }
++
++            if (n_bands > 1) {
++                if (plan.n_slots > 1) {
++                    for (ggml_backend_t wbk : band_writers) {
++                        ggml_backend_event_t ev = lctx->state_pipe_event(wbk, slot);
++                        GGML_ASSERT(ev != nullptr);
++                        ggml_backend_event_record(ev, wbk);
++                        slot_pending[slot].emplace_back(wbk, ev);
+                     }
++                } else {
++                    llama_state_sync_all(band_writers);
+                 }
+             }
+         }
++
+         if (st_timing) {
+-            size_t n_aligned = 0, n_1d = 0, n_2d = 0, n_mirror = 0;
++            size_t n_aligned = 0, n_1d = 0, n_2d = 0, n_mirror = 0, pinned_sum = 0;
+             for (const auto & r : rinfos) {
+                 n_aligned += llama_state_copy_window_ok(r.tensor, r.offset, r.size) ? 1 : 0;
+             }
+-            for (const auto & sl : slices) {
+-                n_mirror  += sl.mirrored ? 1 : 0;
++            for (size_t j = 0; j < n_dev; ++j) {
++                pinned_sum += plan.n_slots > 1 ? plan.n_slots * slot_stride[j] : plan.max_dev_need[j];
++            }
++            for (const auto & sl : plan.slices) {
++                n_mirror += sl.mirrored ? 1 : 0;
+                 if (sl.src_pitch == sl.size || sl.n_rows == 1) {
+                     n_1d++;
+                 } else {
+                     n_2d++;
+                 }
+             }
+-            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) in %zu region(s): "
+-                           "1-D %zu + 2-D %zu, replicated %zu; host-copy %zu piece(s), row-aligned %zu/%zu "
+-                           "(restore)\n", rinfos.size(), total / 1048576.0, slices.size(), n_dev, n_1d, n_2d,
+-                           n_mirror, pcs.size(), n_aligned, rinfos.size());
+-            LLAMA_LOG_INFO("state set: %zu pieces, %.1f MiB in %zu group(s): pack+enqueue %.2f ms\n", rinfos.size(),
+-                           total / 1048576.0, n_grp, (ggml_time_us() - t_pack) / 1e3);
++            LLAMA_LOG_INFO("state stage: %zu windows, %.1f MiB, per-device %zu piece(s) in %zu region(s) (%zu band(s), "
++                           "%zu slot(s), max_need %.1f MiB): 1-D %zu + 2-D %zu, replicated %zu; host-copy %zu slice(s), "
++                           "row-aligned %zu/%zu (restore)\n",
++                           rinfos.size(), total / 1048576.0, plan.slices.size(), n_dev, n_bands, plan.n_slots,
++                           pinned_sum / 1048576.0, n_1d, n_2d, n_mirror, n_copy_slices_total, n_aligned, rinfos.size());
++            LLAMA_LOG_INFO("state set: %zu pieces, %.1f MiB in %zu band(s) (%zu group(s)): pack+enqueue %.2f ms\n",
++                           rinfos.size(), total / 1048576.0, n_bands, n_grp_total, (ggml_time_us() - t_pack) / 1e3);
+         }
+-        llama_state_sync_all(all_readers);   // the regions are reused by the next state copy on this context
++        llama_state_sync_all(all_writers);   // the regions are reused by the next state copy on this context
+         return true;
+     }
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b3e4cecf7..7ac4e1ec1 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -231,7 +231,8 @@ struct llama_context {
+     bool    state_stage_dev_begin(const std::vector<state_stage_window> & wins,
+                                   std::vector<state_stage_slice> & slices, std::vector<size_t> & needs,
+                                   std::vector<ggml_backend_t> & readers,
+-                                  std::vector<ggml_tensor *> & simple_tensors);
++                                  std::vector<ggml_tensor *> & simple_tensors,
++                                  bool alloc_regions = true);
+     uint8_t * state_stage_dev(size_t j, size_t size);   // grow-only region j, at least `size` bytes
+     // events for the pipelined batched state copies (llama_state_pipe_groups): one per group, created on first use
+     static constexpr size_t n_state_pipe_events = 8;
+diff --git a/src/llama-state-pipe.cpp b/src/llama-state-pipe.cpp
+index 9e851dfb4..8baf33e22 100644
+--- a/src/llama-state-pipe.cpp
++++ b/src/llama-state-pipe.cpp
+@@ -100,7 +100,8 @@ uint8_t * llama_context::state_stage_dev(size_t j, size_t size) {
+ 
+ bool llama_context::state_stage_dev_begin(const std::vector<state_stage_window> & wins,
+         std::vector<state_stage_slice> & slices, std::vector<size_t> & needs,
+-        std::vector<ggml_backend_t> & readers, std::vector<ggml_tensor *> & simple_tensors) {
++        std::vector<ggml_backend_t> & readers, std::vector<ggml_tensor *> & simple_tensors,
++        bool alloc_regions) {
+     const size_t n_dev = state_stage_dev_count();
+     slices.clear();
+     readers.clear();
+@@ -148,11 +149,11 @@ bool llama_context::state_stage_dev_begin(const std::vector<state_stage_window>
+             simple_tensors.push_back(w.tensor);
+             total += w.size;
+         }
+-        if (needs[0] == 0 || state_stage_dev(0, needs[0]) == nullptr) {
++        if (needs[0] == 0 || (alloc_regions && state_stage_dev(0, needs[0]) == nullptr)) {
+             return decline("the region could not be allocated", nullptr);
+         }
+         static const bool st_timing_nosplit = getenv("LLAMA_STATE_TIMING") != nullptr;
+-        if (st_timing_nosplit) {
++        if (alloc_regions && st_timing_nosplit) {
+             LLAMA_LOG_INFO("state stage: not a split, 1 region, %zu whole-window piece(s) (state %.1f MiB)\n",
+                     slices.size(), total / 1048576.0);
+         }
+@@ -229,12 +230,14 @@ bool llama_context::state_stage_dev_begin(const std::vector<state_stage_window>
+         simple_tensors.push_back(const_cast<ggml_tensor *>(simple_t));
+     }
+ 
+-    for (size_t j = 0; j < n_dev; j++) {
+-        if (needs[j] == 0) {
+-            continue;   // a device with no piece: nothing to hold for this flush (it keeps whatever it had)
+-        }
+-        if (state_stage_dev(j, needs[j]) == nullptr) {
+-            return decline("a region could not be allocated", nullptr);
++    if (alloc_regions) {
++        for (size_t j = 0; j < n_dev; j++) {
++            if (needs[j] == 0) {
++                continue;   // a device with no piece: nothing to hold for this flush (it keeps whatever it had)
++            }
++            if (state_stage_dev(j, needs[j]) == nullptr) {
++                return decline("a region could not be allocated", nullptr);
++            }
+         }
+     }
+ 
+@@ -243,7 +246,7 @@ bool llama_context::state_stage_dev_begin(const std::vector<state_stage_window>
+     // copy (MIRRORED, a single-chunk row split, or any window of a non-split flush); a multi-piece window is the one
+     // whose stride a per-device destination can or cannot remove, so the histogram is what makes the arms readable.
+     static const bool st_timing = getenv("LLAMA_STATE_TIMING") != nullptr;
+-    if (st_timing) {
++    if (alloc_regions && st_timing) {
+         const ggml_backend_dev_t dev = model.dev_output();
+         std::string line;
+         for (size_t j = 0; j < n_dev && j < buf_state_stage_dev.size(); j++) {
+-- 
+2.55.0.windows.5
+
