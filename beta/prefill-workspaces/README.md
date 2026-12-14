@@ -18,7 +18,7 @@ each context one block per kernel, sized once for the cache's full length.
 | `prefill-workspaces.patch` | 4 files (`common.cuh`, `fattn-qsa3.cu`, `indexer-topk.cu`, `ggml-cuda.cu`), +152/−27 | `8ef12b6d84b67917b5080e1137d55116e85321bc133f46166e605bc3e4642931` |
 
 `git am` on the r513 tip (`4dcf295bd`) -> tree **`915b917b56ede252a604c496decb6389feda9230`**.  `apply-all.sh
---include-beta` (all seven candidates) -> **`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified 2026-12-13).
+--include-beta` (all seven candidates) -> **`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified 2026-12-14).
 
 ## A/B (2026-12-13, all candidates stacked, r509 cut; the r513 cut gives the same text and speed)
 
