@@ -517,6 +517,31 @@ to a build without the arm (same logit file sha256, `mean KLD -0.000000`).
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the cost-record gate (`scripts/gate-mmb-i8.sh`)
 are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.5.*
 
+### 10.5 `GGML_CUDA_MMB_Q80_I8` — RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill (default ON, exact)
+
+**On by default on RDNA4 (`gfx1200`/`gfx1201`), exact arithmetic.**  Routes `Q8_0` dense prefill GEMMs and the
+fused dense `gate+up+SwiGLU` lane through `v_wmma_i32_16x16x16_iu8` reading the native 68-byte `block_q8_0`
+pairs directly (zero rotation, zero weight-staging buffer), with MMQ's exact Q8_1 per-32 activation
+quantization cached per graph and the exact per-32 scale application.  It replaces stock MMQ on the same
+shapes: the only difference is the FP32 split-K reduction order, so the prefill-logit gate reads mean KLD
+`0.000000` / same-top-p `100.000 %` on the canonical 27B `Q8_0` point and one greedy hash spans the default,
+the kill switch and the master-off arm.  Decode and the verify band are untouched (`T < 128` never
+launches).  Admission: `Q8_0` dense weights, `K >= 64` and `K % 64 == 0`, `M >= 128`,
+`T >= GGML_CUDA_MMB_Q80_I8_MIN_T` (128), contiguous, non-compute weight buffer, 4-byte-aligned data; RDNA4
+only (inert on `gfx1100`/`gfx1151`).  Subordinate to `GGML_CUDA_MMB=0` and to the opt-in
+`GGML_CUDA_MMB_I8=1` / `GGML_CUDA_MMB_FP8=1` arms.  Measured on this box (`Qwen3.8-27B Q8_0`,
+`ROCBLAS_USE_HIPBLASLT=0`): pp2048/pp4096 `+7.7..+9.5 %` on 1-3 devices (`-sm tensor`), pp128/pp256
+`+28 %`/`+13 %`, decode flat.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_Q80_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the exact Q8_0 dense path and restores stock MMQ; the census and every other decision stay unchanged. |
+| `GGML_CUDA_MMB_Q80_I8_GLU` | **`1`** | kill-switch / tuning | `=0` keeps the standalone dense Q8_0 GEMMs and disables only the fused dense `gate+up+SwiGLU` lane (the census then reads `glu=0 glu_pairs=0` with `dense` doubled). |
+| `GGML_CUDA_MMB_Q80_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the arm.  Below it the prompt stays completely inert (no launch, no census line), which keeps the whole decode/verify band on the pre-existing kernels. |
+
+*The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.6.*
+
 ---
 
 ## 11. Diagnostics and profiling

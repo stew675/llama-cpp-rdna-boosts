@@ -635,6 +635,42 @@ instrument record the number it would otherwise refuse.  It pins `ROCBLAS_USE_HI
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.4.*
 
+### 10.6 `GGML_CUDA_MMB_Q80_I8` — kill-switch order, census, and op/gate coverage (block `0006`)
+
+**Kill-switch order.**  `GGML_CUDA_MMB_Q80_I8=0` restores stock MMQ and prints no `MMB_Q80_CENSUS` line.
+`GGML_CUDA_MMB_Q80_I8_GLU=0` keeps the standalone dense GEMMs and stops only the fused `gate+up+SwiGLU` lane
+(`glu=0 glu_pairs=0`, `dense` doubles).  `GGML_CUDA_MMB=0` stops the arm as well (`mmb=0 gemms=0` with
+`mmb_off > 0`).  The opt-in arms take precedence: `GGML_CUDA_MMB_I8=1` and `GGML_CUDA_MMB_FP8=1` select their
+own census lines instead (the Q8_0 arm is subordinate to both), and with both on `I8` wins as above.  The arm
+stands down while a graph capture is active (`ggml_backend_cuda_context::capturing`), like its siblings;
+`MIN_T` keeps it out of the <= 16-row captured graphs by default.
+
+**Census (`GGML_CUDA_MMB_LOG=1`).**  No variable of its own: one `MMB_Q80_CENSUS` line per device at context
+teardown, silent when `Q80_I8=0`, `MMB_LOG=0`, or the arm is not this process's selected dense arm:
+
+```
+MMB_Q80_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=397 dense=271 glu_pairs=63 act_cvt=254
+  act_hit=80 fallback=96(mmb_off=0,non_rdna4=0,shape=96(m_lt_128=96,k_not_mult=0,noncontig=0,rows=0),short_t=1612)
+```
+
+`gemms` counts launches (`dense + 2*glu_pairs`); `act_cvt`/`act_hit` are the per-graph activation quantizations
+and cache hits (the buffer is released at graph begin/yield like the FP8/I8 caches); `fallback` names why a
+Q8_0 GEMM was declined (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_128`/`k_not_mult`/`noncontig`/`rows`
+split, `short_t` for `T < min_t`, which is the decode/verify band's non-vacuity evidence).  A model with no
+Q8_0 dense GEMM is silent on this arm; `short_t > 0` is always there on a decode run.
+
+**Op and gate coverage.**  `tests/test-backend-ops.cpp` carries three `MUL_MAT` Q8_0 cases that reach the arm
+(`m=193,n=257,k=320` partial M/T/K; `m=128,n=128,k=64` aligned minimum; `m=300,n=500,k=512`), so the CPU
+reference is an oracle for the partial tiles rather than only the model-shaped runs; the release
+prefill-logit gate (`scripts/gate-prefill-logits.sh`, default arm against the recorded canonical 27B Q8_0
+base) and the coherence gate are the model-level purity arms.  The sibling cost-record gates
+`gate-mmb-fp8.sh` / `gate-mmb-i8.sh` pin their own census lines' silence on the default arm and their arms'
+subordination; `GGML_CUDA_MMB_Q80_I8=0` is the exact-fallback A/B arm for `gate-prefill-logits.sh --ab`.
+
+---
+
+*The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.5.*
+
 ---
 
 ## 11. Diagnostics and profiling

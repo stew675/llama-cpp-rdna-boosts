@@ -5979,3 +5979,36 @@ the default; the r505 f16 arm stays an opt-in
 Record: `WORKLOG.md` 261214.005; `patches/README.md` (261214.005 amendment + block `0006`); `DIAGNOSTIC.md` §53;
 `ENVIRONMENT.md` §53; `CONTRIBUTORS.md` (PR #499); `benchmarks/2026-12-14-pr499-iq-moe-i8.md`;
 `archive/work/rdna4-iq-moe-i8-exact-r511/`.
+
+## r517 (2026-12-14, contributor PR #501) -- an exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill tile is a reduction-order change, so it becomes the default; the direct block loader and its partial tiles are the contract
+
+1. **Exact per-32 integer arithmetic is not a precision arm.**  The new RDNA4 dense `Q8_0` path in `mmb.cu`
+   reads the native 68-byte `block_q8_0` pairs straight into `LD = 72` LDS (no rotation, no weight staging),
+   quantizes F32 activations with MMQ's exact Q8_1 per-32 rule (cached per graph), and accumulates
+   `fmaf((float) iacc * dA, dB, acc)` per 32-K block through `v_wmma_i32_16x16x16_iu8`.  Against the recorded
+   r516 canonical 27B `Q8_0` base the prefill-logit gate reads **mean KLD 0.000000 / same-top-p 100.000 %**;
+   one greedy hash spans default / `Q80_I8=0` / `Q80_I8_GLU=0` / `MMB=0` (`153 chars sha=d03d0bc727a8` on the
+   5,298-token prose prompt) and the coherence arm is unchanged (`111 chars sha=7e6229b260f6`).  Only the FP32
+   split-K reduction order differs, so it is **default ON** on RDNA4 (`GGML_CUDA_MMB_Q80_I8=0` restores stock
+   MMQ, `_GLU=0` stops only the fused lane, `_MIN_T` defaults 128), subordinate to `GGML_CUDA_MMB=0` and to
+   the opt-in `MMB_I8=1` / `MMB_FP8=1` arms.  Speed: pp2048/pp4096 **+7.9 %/+7.7 %** 1 device, **+9.5 %/+9.0 %**
+   2 devices `-sm tensor`, **+8.1 %/+7.5 %** 3 devices; decode flat.
+2. **The op oracle must reach the new default path, including partial tiles.**  `test-backend-ops`'s existing
+   default `Q8_0` `MUL_MAT` cases are below `T = 128` or `M = 128`, so the PR's default path was reached by
+   **zero** cases (`MMB_Q80_CENSUS gemms=0` over the old filter).  The fold adds three `MUL_MAT` Q8_0 cases in
+   `tests/test-backend-ops.cpp` -- `m=193,n=257,k=320` (partial M/T/K), `m=128,n=128,k=64`, `m=300,n=500,k=512`
+   -- and the census reaches 3 launches on them; all `type_a=q8_0` cases read **127/127** against CPU.
+3. **A default-on arm's teardown census may not share a text-hash run with `MMB_LOG=1`.**  `MMB_Q80_CENSUS` is a
+   raw stderr line printed at context teardown; with `MMB_LOG=1` on the default arm it lands between the generated
+   text and the `[ Prompt: ... ]` footer, so `extract-generated.py` -- which drops only llama log-prefixed lines --
+   includes it in the hash (`329` vs `108` chars).  `gate-mmb-fp8.sh` hashed an `FP8=0 MMB_LOG=1` arm to prove the
+   default path was untouched; it now runs the text arm and the `MMB_LOG=1` census arm **separately** (AGENTS.md
+   Verify), and `gate-mmb-fp8` / `gate-mmb-i8` still pin only their own census line's silence.
+4. **RDNA4-guarded and runtime inert elsewhere.**  `gfx1100` / `gfx1151` single-TU cross-compiles are clean
+   (`rc=0`, 0 warnings); on `halo` (gfx1151) and `fingon` (gfx1100) the default text equals the kill-switch arm
+   (`108 chars b2db551df1f9`, `116 chars 0fcee4c7c9cb`) with no `MMB_Q80_CENSUS` line (the generic non-RDNA4
+   MMB dense path serves Q8_0 there).
+
+Record: `WORKLOG.md` 261214.007; `patches/README.md` (261214.007 amendment + block `0006`); `DIAGNOSTIC.md` §10.6;
+`ENVIRONMENT.md` §10.5; `CONTRIBUTORS.md` (PR #501); `benchmarks/2026-12-14-pr501-q80-i8-dense.md`;
+`archive/work/rdna4-q80-exact-i8-dense-r511/`.

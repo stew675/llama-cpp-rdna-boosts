@@ -95,6 +95,34 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.007 amendment: the RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill becomes the DEFAULT (contributor PR #501, register @zhq445078388), block `0006`
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (+653 lines) gains a default-on RDNA4 dense prefill path for
+`Q8_0` weights and a fused dense `gate+up+SwiGLU` tile: a 128-W / 128-X (GEMM) and 64-Wg / 64-Wu / 128-X
+(fused GLU) wave-uniform splitter reading the native 68-byte `block_q8_0` pairs directly into bank-conflict-free
+`LD = 72` LDS (zero rotation, zero weight-staging buffer), `J_MAJOR` `wmma(A, B)` scale reuse, per-graph cached
+exact MMQ D4 per-32 activation quantization, and `v_wmma_i32_16x16x16_iu8` with the exact per-32 integer
+products and `fmaf((float) iacc * dA, dB, acc)` accumulation.  It is **EXACT arithmetic** (the only difference
+from stock MMQ is the FP32 split-K reduction order), so it is the **default** on RDNA4:
+`GGML_CUDA_MMB_Q80_I8=0` restores stock MMQ, `GGML_CUDA_MMB_Q80_I8_GLU=0` stops only the fused lane, and
+`GGML_CUDA_MMB_Q80_I8_MIN_T` (default 128) is the admission width.  Subordinate to `GGML_CUDA_MMB=0` and to
+the opt-in `GGML_CUDA_MMB_I8=1` / `GGML_CUDA_MMB_FP8=1` arms; `Q8_0` dense weights only, `K >= 64 && K % 64 ==
+0`, `M >= 128`, contiguous non-compute weight buffer, RDNA4 (`gfx1200`/`gfx1201`) only.
+
+**Measured on this box (gfx1201, 3x R9700, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`).**  Canonical prefill-logit gate
+on `Qwen3.8-27B Q8_0`: **mean KLD 0.000000 / same-top-p 100.000 %** against the recorded 27B base; one greedy
+hash spans default / `Q80_I8=0` / `Q80_I8_GLU=0` / `MMB=0` (`153 chars sha=d03d0bc727a8`, 5,298-token prose
+prompt) and the coherence gate reads `111 chars sha=7e6229b260f6` (identical to r516).  `test-backend-ops`
+`MUL_MAT -p type_a=q8_0` **127/127**, the census reaches 3 launches on the three new cases (including
+`m=193,n=257,k=320` partial tiles); the folded add is three `MUL_MAT` Q8_0 cases in
+`tests/test-backend-ops.cpp` (**the submission carried none**, and its fp8/i8 predecessors' default cases
+could not reach the new path).  `llama-bench` pp2048/pp4096: **+7.9 %/+7.7 %** 1 device, **+9.5 %/+9.0 %**
+2 devices `-sm tensor`, **+8.1 %/+7.5 %** 3 devices; pp128/pp256 **+28 %/+13 %** 1 device; decode flat.  Census
+`MMB_Q80_CENSUS` is non-vacuous and subordinate to the two opt-in arms; gfx1100/gfx1151 single-TU
+cross-compiles clean, 0 warnings, and runtime inert (default text == kill switch, no q80 census).  The fold
+adds the tests, docs (§10.5/§10.6), credit row, benchmark record and archived campaign; **no code correction
+was needed to the submitted patch**.
+
 ### 261214.005 amendment: the routed-expert IQ / Q2_0 exact INT8-WMMA path becomes the default (contributor PR #499, register @zhq445078388), block `0006`
 
 **What it carries.**  `mmq-moe-kq-f16.cu` (+1339 / −73, block `0006` only, the file blob unchanged since r511) gains an
@@ -2010,7 +2038,19 @@ on 27B and 0.0185 on a 4B `Q8_0`, so it is gated by `scripts/gate-mmb-fp8.sh` (a
 gate) and never enters the default.  Its glue hunks sit in blocks `0007`, `0011`, `0012` and `0016` because
 those blocks own the code they sit in; `mmb.cu`, `mmb.cuh` and the rest of it are here.
 
+**r517 (contributor PR #501, @zhq445078388): the RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill is the
+DEFAULT.**  `mmb.cu` gains an exact-arithmetic dense GEMM and fused dense `gate+up+SwiGLU` for `Q8_0` (native
+`block_q8_0` pairs read directly, no rotation, no weight staging, per-graph cached MMQ D4 per-32 activations,
+exact per-32 integer products).  `GGML_CUDA_MMB_Q80_I8=0` restores stock MMQ, `GGML_CUDA_MMB_Q80_I8_GLU=0`
+stops the fused lane, `GGML_CUDA_MMB_Q80_I8_MIN_T` (128) is the admission width; subordinate to
+`GGML_CUDA_MMB=0` and to the opt-in `MMB_I8=1` / `MMB_FP8=1` arms.  The canonical prefill-logit gate reads
+**0.000000 / 100.000 %** and one greedy hash spans every switch arm; three `test-backend-ops` `MUL_MAT` Q8_0
+cases cover the partial M/T/K tiles (127/127).  Speed: pp2048/pp4096 **+7.7..+9.5 %** on 1-3 devices, decode
+flat.  Record: `benchmarks/2026-12-14-pr501-q80-i8-dense.md`; `INVARIANTS.md` r517; `DIAGNOSTIC.md` §10.6 /
+`ENVIRONMENT.md` §10.5; `CONTRIBUTORS.md` (PR #501).
+
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
+`GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
 `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`), `GGML_CUDA_MOE_KQ_F16_GLU`,

@@ -16,6 +16,73 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.007 (r517) -- PR #501 folded: the RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill becomes the DEFAULT (block `0006`)
+
+**What landed.**  Contributor PR #501 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds a native RDNA4
+exact per-32 `Q8_1 x Q8_0` INT8-WMMA dense GEMM and fused dense `gate+up+SwiGLU` tile to `ggml/src/ggml-cuda/mmb.cu`
+(+648 / −5, block `0006` only; the r511/r516 blob `971085507` is unchanged at that rung, and the PR patch applies
+strictly to the r516 file).  It reads the native 68-byte `block_q8_0` pairs directly into bank-conflict-free
+`LD = 72` LDS (zero rotation, zero weight-staging buffer), uses `J_MAJOR` `wmma(A, B)` scale reuse and the per-graph
+cached exact MMQ D4 per-32 activation quantizer, and accumulates exact per-32 integer products with
+`fmaf((float) iacc * dA, dB, acc)`.  **Default ON on RDNA4** (`GGML_CUDA_MMB_Q80_I8=0` restores stock MMQ;
+`GGML_CUDA_MMB_Q80_I8_GLU=0` stops only the fused lane; `GGML_CUDA_MMB_Q80_I8_MIN_T=128`), subordinate to
+`GGML_CUDA_MMB=0` and to the opt-in `MMB_I8=1` / `MMB_FP8=1` arms.  The fold adds three `test-backend-ops`
+`MUL_MAT` Q8_0 cases in block `0006` that reach the arm including partial M/T/K tiles.
+
+**Assessment of the submission, all on this box (gfx1201, 3x R9700, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`).**  Every
+checkable claim reproduced; no code correction was needed to the submitted patch.
+
+* Strict apply at the block `0006` rung; block `0006` amended with the payload, the three op cases and a message
+  paragraph; blocks `0007`-`0300` replayed strictly; new tip tree `8447a0230d2f99b8237ead959406c9b6977eec86` is
+  exactly r516's tree plus the PR's `mmb.cu` (+648 / −5) and the three tests (+5 lines).
+* Canonical prefill-logit gate (`Qwen3.8-27B Q8_0`, base recorded from r516): **mean KLD 0.000000 / same-top-p
+  100.000 %** (their Windows arm reported max KLD `0.000054` / `99.961 %` top-p — split-K reduction order).
+* Greedy text (`scripts/extract-generated.py`, no `-lv`): coherence `Qwen3.5-4B Q8_0` **111 chars sha=7e6229b260f6**
+  (identical to r516); 27B prose 5,298 tokens, `-n 32 --top-k 1`, default / `Q80_I8=0` / `Q80_I8_GLU=0` / `MMB=0`
+  one hash **153 chars sha=d03d0bc727a8**; 308-token prose same four arms **86 chars sha=58be9129f5c4**.
+* `test-backend-ops test -o MUL_MAT -p 'type_a=q8_0'`: **127/127** (the old run's cases never reached the path:
+  census `gemms=0`; the three folded cases read `gemms=3 dense=3` and cover `m=193,n=257,k=320` partial tiles,
+  `m=128,n=128,k=64` minimum and `m=300,n=500,k=512`).
+* Census/kill-switch matrix (308-token prompt, `GGML_CUDA_MMB_LOG=1 -lv 4`): default `gemms=397 dense=271
+  glu_pairs=63 act_cvt=254 act_hit=80 fallback=96(m_lt_128=96)`; `GLU=0` `dense=397 glu_pairs=0 glu=0`; `MMB=0`
+  `gemms=0 mmb_off=304`; `Q80_I8=0` silent; `I8=1` / `FP8=1` emit their own `MMB_I8_CENSUS` / `MMB_FP8_CENSUS`
+  (`gemms=397`) and win over q80 (both -> I8).
+* Speed (`llama-bench -ngl 99 -fa 1 -b 2048 -ub 2048 -r 3`): 1 device pp128/pp256/pp512/pp2048/pp4096
+  **+28.2 / +12.8 / +8.3 / +7.9 / +7.7 %**, tg32 flat (20.48 vs 20.49); 2 devices `-sm tensor` pp2048/pp4096
+  **+9.5 / +9.0 %**; 3 devices `-sm tensor` **+8.1 / +7.5 %**.
+* gfx1100 / gfx1151 single-TU cross-compiles of `mmb.cu`: `rc=0`, **0 warnings**.  Runtime inert on both:
+  `halo` (gfx1151, Qwen3.5-4B Q8_0 prose) default == `Q80_I8=0` (`108 chars sha=b2db551df1f9`), no q80 census;
+  `fingon` (gfx1100, Qwen3.5-9B Q8_0 coherence) default == kill switch (`116 chars sha=0fcee4c7c9cb`), no q80 census
+  (the generic non-RDNA4 MMB dense path still serves Q8_0 there).
+* **One gate adjustment found by the fold**: `scripts/gate-mmb-fp8.sh` hashed an `FP8=0 MMB_LOG=1` arm as a text
+  arm; with the new default-on arm emitting its raw `MMB_Q80_CENSUS` teardown line under `MMB_LOG=1`, that line
+  landed inside the extracted text span (329 vs 108 chars).  The gate now runs the `FP8=0` text identity arm and
+  the `MMB_LOG=1` census arm **separately** (AGENTS.md Verify: hash and census are two runs); the gate passes.
+
+**The fold.**  Chain re-cut at `~/llama.cpp` (amended block `0006` + strict replay `0007`-`0300`), optional `0100`
+re-cut on the new default (sha256 `c1eb4aa7efaa6fcb96d55ff8ff29de027c54d59659b716aaf8b8d725053a0069`, tree
+`da1161c8ff77ddd017ec4ddfce1bb0dcafc22232`), `release.json` re-derived (derived tip `73cf3bf6e`, tree
+`8447a0230d2f99b8237ead959406c9b6977eec86`); `v19-8e821c729-r517`.  Docs: `patches/README.md` (261214.007
+amendment + block `0006`), `DIAGNOSTIC.md` §10.6, `ENVIRONMENT.md` §10.5, `INVARIANTS.md` r517, `CONTRIBUTORS.md`
+(PR #501), `benchmarks/2026-12-14-pr501-q80-i8-dense.md`, `scripts/README.md` (the `gate-mmb-fp8` two-run note),
+`optional/two-lane-prefill/README.md`, and the archived campaign in `archive/work/rdna4-q80-exact-i8-dense-r511/`.
+
+**Gates (tree `8447a0230d`, gfx1201, ROCm 10.2).**  `validate-set.sh` **OK** (strict apply/tree, optional strict
+apply/tree `da1161c8f`, rung reconciliation **0 unexplained, 3 new envs**, closure **11** = baseline, block syntax
+**76** = baseline, Windows portability 1375 files, credit 0 debt); `gate-optional-build.sh` (gate 47) **PASS** on
+tree `da1161c8f` (all target, 16/16 shlibs); whole-set `all` build clean; `check-shlib-symbols` **16/16**;
+coherence `111 chars sha=7e6229b260f6` = r516; canonical prefill-logits **0.000000 / 100.000 %**; `test-backend-ops
+MUL_MAT -p type_a=q8_0` **127/127**; `gate-mmb-i8.sh --skip-kld --no-faults` **13 passed / 0 failed**;
+`gate-mmb-fp8.sh --skip-kld --no-faults` **PASS** (after the two-run fix); `check-gen-docs.sh` ok;
+`check-gpu-faults.sh --since '4 hours ago'` clean; `build-containers.sh --check-module` covers every image arch.
+Gate evidence recorded on tree `8447a0230d` (`validate-set`, `check-shlib-symbols`, `coherence`,
+`gate-prefill-logits`, `test-backend-ops-mul-mat-q8`, `gate-mmb-i8`, `gate-mmb-fp8`, `check-gen-docs`) and on
+optional tree `da1161c8f` (`gate-optional-build`).
+
+Record: `patches/README.md` (261214.007 amendment, block `0006`), `DIAGNOSTIC.md` §10.6, `ENVIRONMENT.md` §10.5,
+`INVARIANTS.md` r517, `CONTRIBUTORS.md` (PR #501), `benchmarks/2026-12-14-pr501-q80-i8-dense.md`,
+`archive/work/rdna4-q80-exact-i8-dense-r511/`.
+
 ## 261214.006 (r516) -- the release actions: tag `v19-8e821c729-r516`, delivery push, fork re-cut (tip `3ff0c4859`, tree `c15d4453`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r516` on delivery `main` at `e5658e00` (pushed to `origin`);

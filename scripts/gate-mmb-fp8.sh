@@ -296,12 +296,18 @@ if [ -n "$BASELINE_CLI" ] && [ -x "$BASELINE_CLI" ]; then
     fi
 fi
 
-# Explicit GGML_CUDA_MMB_FP8=0 + GGML_CUDA_MMB_LOG=1 must match default AND print NO MMB_FP8_CENSUS
+# Explicit GGML_CUDA_MMB_FP8=0 must match default AND (a separate MMB_LOG=1 run) print NO MMB_FP8_CENSUS.
+# Two runs, two questions: the default Q8_0 path emits its own raw MMB_Q80_CENSUS line at teardown under
+# MMB_LOG=1, and a raw diagnostic line inside a hashed text run would pollute the extracted text (AGENTS.md
+# Verify: hash with no -lv/census, then repeat for the numbers).
+r0_txt="$(run_cli "fp8-off-txt" "$LLAMA_CLI" "$MODEL" "$GPU" "" "$PROMPT_TEXT" 0 GGML_CUDA_MMB_FP8=0)"
 r0="$(run_cli "fp8-off-log" "$LLAMA_CLI" "$MODEL" "$GPU" "" "$PROMPT_TEXT" 0 GGML_CUDA_MMB_FP8=0 GGML_CUDA_MMB_LOG=1)"
-if failed "$r0"; then
-    fail "GGML_CUDA_MMB_FP8=0 arm did not complete ($r0)"
-elif [ "$(sha_of "$r0")" != "$def_sha" ]; then
-    fail "GGML_CUDA_MMB_FP8=0 sha=$(sha_of "$r0") != default sha=$def_sha"
+if failed "$r0_txt"; then
+    fail "GGML_CUDA_MMB_FP8=0 arm did not complete ($r0_txt)"
+elif [ "$(sha_of "$r0_txt")" != "$def_sha" ]; then
+    fail "GGML_CUDA_MMB_FP8=0 sha=$(sha_of "$r0_txt") != default sha=$def_sha"
+elif failed "$r0"; then
+    fail "GGML_CUDA_MMB_FP8=0 MMB_LOG=1 arm did not complete ($r0)"
 elif [ "$(census_count "$KEEPOUT/fp8-off-log.log")" != "0" ]; then
     fail "GGML_CUDA_MMB_FP8=0 emitted MMB_FP8_CENSUS (must restore old census)"
 else
