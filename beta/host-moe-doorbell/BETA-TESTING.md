@@ -40,9 +40,9 @@ git checkout 8e821c729
 bash "$DELIVERY/scripts/apply-all.sh" --include-beta .
 ```
 
-It must report **applied tree `cdbacd92c5c02d85fb8801de40c218d109317389`** (r473 + all seven candidates).  If the tree
+It must report **applied tree `30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (r473 + all seven candidates).  If the tree
 is different, stop and report it.  To test this candidate alone, `git am` its two files on the r513 tip instead:
-tree `1b25b59a14c633541547b9ca8eefbd2422d83867`.
+tree `5db3626ce6c9791994d9405a72452b6db8fef0df`.
 
 ## 2. Build (all targets)
 

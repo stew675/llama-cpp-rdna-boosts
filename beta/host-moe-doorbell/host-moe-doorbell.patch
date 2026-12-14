@@ -1,6 +1,6 @@
-From 7815c8027f728cb59207d87935ded1271d70faef Mon Sep 17 00:00:00 2001
+From efbfadf17c4bf145f4679d6b99b9de89091c97bd Mon Sep 17 00:00:00 2001
 From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 21:44:36 -0600
+Date: Sun, 13 Dec 2026 23:56:19 -0600
 Subject: [PATCH 3/8] ggml-cuda: host-expert MoE without the per-layer round
  trip, with expert placement (GGML_CUDA_HOST_MOE=1, default off)
 
@@ -19,7 +19,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |   10 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    8 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   43 +-
- ggml/src/ggml-cuda/host-moe.cu                | 2410 +++++++++++++++++
+ ggml/src/ggml-cuda/host-moe.cu                | 2436 +++++++++++++++++
  ggml/src/ggml-cuda/host-moe.cuh               |   58 +
  src/llama-context.cpp                         |   13 +
  src/llama-graph.cpp                           |    9 +
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/llama-model-loader.cpp                    |    1 +
  src/models/qwen4exp.cpp                       |   55 +-
  tools/server/server-context.cpp               |   13 +
- 16 files changed, 2759 insertions(+), 5 deletions(-)
+ 16 files changed, 2785 insertions(+), 5 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/host-moe.cu
  create mode 100644 ggml/src/ggml-cuda/host-moe.cuh
 
@@ -336,10 +336,10 @@ index ce37332ce..5a24fb5a7 100644
  
 diff --git a/ggml/src/ggml-cuda/host-moe.cu b/ggml/src/ggml-cuda/host-moe.cu
 new file mode 100644
-index 000000000..52500915f
+index 000000000..468666c8c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/host-moe.cu
-@@ -0,0 +1,2410 @@
+@@ -0,0 +1,2436 @@
 +#include "host-moe.cuh"
 +
 +#include "ggml-backend-impl.h"
@@ -802,6 +802,13 @@ index 000000000..52500915f
 +static void hm_pin_others() {
 +    const char * oc = getenv("GGML_CUDA_HOST_MOE_OTHER_CPUS");
 +    if (oc == nullptr) {
++        return;
++    }
++    // widths between the doorbell's and the bank upload's (9-511 without a placement map) run the CPU split on the
++    // CPU backend's own threads, which this would squeeze onto these few CPUs (QFN 32-token read 21 vs 117 t/s)
++    if (hm_env_i("GGML_OP_OFFLOAD_MIN_BATCH", 32) > hm_max_tok() + 1) {
++        fprintf(stderr, "host-moe: GGML_CUDA_HOST_MOE_OTHER_CPUS ignored: %lld-%lld token batches run the CPU split\n",
++                (long long) hm_max_tok() + 1, (long long) hm_env_i("GGML_OP_OFFLOAD_MIN_BATCH", 32) - 1);
 +        return;
 +    }
 +    cpu_set_t other;
@@ -1354,28 +1361,35 @@ index 000000000..52500915f
 +    }
 +}
 +
-+// start: read the non-resident experts into RAM while the budget allows (they are cold, stamp 1)
++// start: read the non-resident experts into RAM while the budget allows (they are cold, stamp 1), and map the ones
++// already cached (tracked) into this process too: otherwise the first prompts take a minor fault per 4 KiB page
++// (~170K on a 2048-token QFN read) and a disk read for every page the cache lost
 +static void hm_ram_preload(hm_engine * e, double floor_gib) {
 +    const int64_t t0 = hm_now_us();
-+    size_t n = 0;
++    size_t n = 0, m = 0;
++    bool full = false;
 +    for (hm_layer * L : e->layers) {
 +        if (L == nullptr) continue;
 +        for (int64_t x = 0; x < L->n_exp; x++) {
-+            if (L->touch[x].load(std::memory_order_relaxed) != 0) continue;
-+            if (hm_ram_room(e, floor_gib) < (int64_t) L->per_exp) {
-+                fprintf(stderr, "host-moe: RAM tier preload stopped at the budget: %.2f GiB in %.1f s\n", n / 1073741824.0, (hm_now_us() - t0) / 1e6);
-+                return;
-+            }
 +            if (L->map_h[x] >= 0) continue;   // racy against a swap: at worst one expert read for nothing
++            const bool tracked = L->touch[x].load(std::memory_order_relaxed) != 0;
++            if (!tracked && (full || hm_ram_room(e, floor_gib) < (int64_t) L->per_exp)) {
++                full = true;   // new reads stop at the budget; cached ones are still mapped
++                continue;
++            }
 +            for (const ggml_tensor * w : L->banks) {
 +                hm_drop_range((const char *) w->data + (size_t) x * w->nb[2], w->nb[2], 3);
 +            }
 +            uint32_t z = 0;
-+            L->touch[x].compare_exchange_strong(z, 1, std::memory_order_relaxed);
-+            n += L->per_exp;
++            if (tracked || !L->touch[x].compare_exchange_strong(z, 1, std::memory_order_relaxed)) {
++                m += L->per_exp;
++            } else {
++                n += L->per_exp;
++            }
 +        }
 +    }
-+    fprintf(stderr, "host-moe: RAM tier preload done: %.2f GiB in %.1f s\n", n / 1073741824.0, (hm_now_us() - t0) / 1e6);
++    fprintf(stderr, "host-moe: RAM tier preload done%s: %.2f GiB read in, %.2f GiB cached mapped, %.1f s\n",
++            full ? " (new reads stopped at the budget)" : "", n / 1073741824.0, m / 1073741824.0, (hm_now_us() - t0) / 1e6);
 +}
 +
 +static void hm_populate(hm_layer * L, int64_t x) {
@@ -2021,6 +2035,18 @@ index 000000000..52500915f
 +    }
 +    if (hm_adapt_on()) {
 +        hm_adapt_start(device);
++    } else if (hm_env_i("GGML_CUDA_HOST_MOE_RAM_PRELOAD", 1) != 0) {
++        // no RAM tier without dynamic placement, but the first prompts would still page every non-resident expert
++        // in one fault at a time (QFN 2048-token read from a cold cache: 505 vs 880 t/s warm): read them in now
++        bool files = true;
++        for (const hm_layer * L : e->layers) {
++            for (size_t b = 0; L != nullptr && b < L->banks.size(); b++) {
++                files = files && hm_file_backed(L->banks[b]->data);
++            }
++        }
++        if (files) {
++            std::thread(hm_ram_preload, e, hm_env_f("GGML_CUDA_HOST_MOE_RAM_FLOOR_GIB", 6.0)).detach();
++        }
 +    }
 +    if (hm_res_cached_mib() >= 0) {
 +        fprintf(stderr, "host-moe dbg: after placement: resident host pages cached %.0f MiB\n", hm_res_cached_mib());

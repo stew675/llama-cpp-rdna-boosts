@@ -7,6 +7,9 @@ thread computes the misses, and a second captured kernel waits for the result on
 of every host layer also get a VRAM copy that follows the routing (dynamic placement), so most expert reads never
 reach the CPU.
 
+> **2026-12-14: prompt-read fix** (cold-start page faults; see *A/B*): QFN cold 2048-token read 412 -> 834 t/s, logits
+> identical at widths 1/4/256/512.
+>
 > **Status (2026-12-13): beta candidate, RE-CUT against r513** (`v19-8e821c729-r513`, tree `ba30d475`; r513 smoke 2026-12-13 vs the r509 cut: identical decode text, draft acceptance and image fingerprint, same speed; r509 checks 2026-12-13, all seven candidates stacked, QFN: KLD gate vs the r473 cut 0 at widths 1/4/256/512 (placement and doorbell-only arms, explicit and companion defaults; run on `752d4ccb9`, before the guard-only audit fixups), then on the final tree: decode text md5 `b315f659`, wide-read fingerprint `bc428b8b` and image fingerprint `e4590df507bd` all equal to the r473 cut; no agentic pass on r509; this candidate is what those checks exercise).  Earlier: re-cut against r473 on 2026-12-10 (`v19-8e821c729-r473`, tree `857a9298`).  **KLD
 > gate and decode A/B passed on r473 (2026-12-11), and so did an agentic pass on r473 (2026-12-11, below).**  Unless a number says
 > r473, it was measured on the dev commits named next to it (r419/r437/r462 cuts of the same code).  r473 gate (QFN,
@@ -25,13 +28,13 @@ reach the CPU.
 
 | file | what | sha256 |
 |---|---|---|
-| `host-moe-doorbell.patch` | **the candidate**: doorbell path, scheduler hook, gate+up pair, stall fix, host-expert preload, static and dynamic placement, RAM tier, many-block staging copy, routed-only bank fills, skip-empty posts, thread pinning, shared expert inside the CPU wait + single poller, MWAITX dispatcher wait, companion defaults (now incl. `GPU_PINNED_MIN_XFER_SIZE`).  16 files, +2760/−5 | `f994400eaf9af24abdab83d0a65456973376640d0f115067a018f0ddece55b96` |
+| `host-moe-doorbell.patch` | **the candidate**: doorbell path, scheduler hook, gate+up pair, stall fix, host-expert preload, static and dynamic placement, RAM tier, many-block staging copy, routed-only bank fills, skip-empty posts, thread pinning, shared expert inside the CPU wait + single poller, MWAITX dispatcher wait, companion defaults (now incl. `GPU_PINNED_MIN_XFER_SIZE`).  16 files, +2760/−5 | `d5a26c2adde78934274e954fdc8d95331ff8067c8a42b6115632f799295b587c` |
 | `loader-host-buft-0.patch` | **a delivery-level fix it carries** (sorts after the candidate): `LLAMA_TENSOR_HOST_BUFT=0` also skips the `-sm layer` host-expert redirect.  1 file, +7/−5.  At promotion it goes to the loader's owning block, or is dropped if the maintainer prefers another spelling | `8528cd795340493898261f94ab594f59488038100f99f38d93be6054bf409f2a` |
 | `doorbell_test.hip` | standalone probe for `BETA-TESTING.md` step 0 | — |
 
-`git am` of both files on the r513 tip (`4dcf295bd`) gives tree **`1b25b59a14c633541547b9ca8eefbd2422d83867`**
-(candidate alone: `033920d2`).  `apply-all.sh --include-beta` on base `8e821c729` applies all seven candidates and
-gives **`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified on a fresh checkout, 2026-12-13).  Each candidate
+`git am` of both files on the r513 tip (`4dcf295bd`) gives tree **`5db3626ce6c9791994d9405a72452b6db8fef0df`**
+(candidate alone: `0a2a7c5b`).  `apply-all.sh --include-beta` on base `8e821c729` applies all seven candidates and
+gives **`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified on a fresh checkout, 2026-12-14, after the prompt-read fix).  Each candidate
 also applies on its own.
 
 ## Why
@@ -106,7 +109,7 @@ Placement provides that: VRAM that `-ncmoe` would leave idle holds the experts t
 | `GGML_CUDA_HOST_MOE_DEFER_WAIT`, `_POLL1` | `1` | D | −2.7% per verify step, output identical |
 | `LLAMA_SHEXP_IN_WAIT` | = `MAX_TOK` | D, if `DEFER_WAIT` is on | above `MAX_TOK` the reorder would move the CPU split path's routed SwiGLU to the GPU (an extra hop per layer and a last-bit SiLU rounding change) |
 | `GGML_OP_OFFLOAD_MIN_BATCH` | max(512, `MAX_TOK`+1) | D | whole-bank uploads start right after the doorbell's width: 512 with placement (no gap, no overlap); 512 without it, so 9-511 tokens take the CPU split path as in every doorbell-only run |
-| `GPU_PINNED_MIN_XFER_SIZE` | `4096` | D | HIP runtime variable, set before HIP init (`ggml_cuda_info()` runs right after the hook).  Without it HIP keeps the pages behind pageable copies >= 1 MiB pinned: 4.8-4.9 GiB of expert copies stayed pinned after page-out, vs 0.1-0.6 GiB with it (2026-12-13) |
+| `GPU_PINNED_MIN_XFER_SIZE` | `4096` | D | HIP runtime variable, set before HIP init (`ggml_cuda_info()` runs right after the hook).  Without it HIP keeps the pages behind pageable copies >= 1 MiB pinned: 4.8-4.9 GiB of expert copies stayed pinned after page-out, vs 0.1-0.6 GiB with it (2026-12-13).  Cost: without a map, whole-bank uploads of 2048+-token reads are ~7% slower than with HIP's own pinning (`=1`: QFN doorbell only, 861 vs 800 t/s); with a map `=1` is slower (2048: 842 vs 873).  `=1` is an opt-in only without placement, and pins the host experts for the life of the process |
 | `GGML_CUDA_HOST_MOE_MAX_TOK` | `511` | P | 9-511-token reads through the doorbell with the resident experts |
 | `GGML_SCHED_STAGE` | `0` | P | all fills pruned to routed experts: 1024-token reads +26%, 2-4K +5%, 120K +5%, −550 MiB VRAM |
 | `GGML_CUDA_HOST_MOE_ADAPT`, `_ADAPT_RATE_LO`, `_ADAPT_RATE_HI` | `1`, `1.0`, `10` | P | dynamic placement with the adaptive swap rate |
@@ -120,12 +123,12 @@ Placement provides that: VRAM that `-ncmoe` would leave idle holds the experts t
 | `GGML_CUDA_HOST_MOE_RESIDENT` | unset | opt-in | placement map file (aborts if unreadable).  To start without a trace, list every expert per host layer in index order and let `_ADAPT` learn |
 | `GGML_CUDA_HOST_MOE_RESIDENT_SAVE` | unset | option | write the learned map here (every `_RESIDENT_SAVE_STEPS`, 2000, and at exit).  Point it at the `RESIDENT` file to carry the map across restarts; leave it unset for benches |
 | `GGML_CUDA_HOST_MOE_FREE_GIB` | `2.15` | tuning (machine) | VRAM left free after placement (default 1.5 before the r509 cut; 2.15 is the only value validated).  It depends on card, context, KV type and workspaces.  Reference: 2.15 at `-c 131072`, q8_0 KV, MTP draft, mmproj on the CPU (peak ~32.2 of 32 GiB in agentic use) |
-| `GGML_CUDA_HOST_MOE_TEAM_CPUS`, `_OTHER_CPUS` | unset | tuning (machine) | pin the expert team (and keep other threads off those cores).  Reference (9950X3D): `0-5,8-13` / `6,7,14,15,22,23,30,31`, decode ~1.5-2% |
+| `GGML_CUDA_HOST_MOE_TEAM_CPUS`, `_OTHER_CPUS` | unset | tuning (machine) | pin the expert team (and keep other threads off those cores).  Reference (9950X3D): `0-5,8-13` / `6,7,14,15,22,23,30,31`, decode ~1.5-2%.  `_OTHER_CPUS` is ignored (with a warning) while some widths run the CPU split, i.e. without a placement map (9-511 tokens): it moved the CPU backend's threads onto those CPUs (QFN 32-token read 17 vs 105 t/s) |
 | `GGML_CUDA_HOST_MOE_MWAITX` | on where the CPU has MONITORX | kill switch / tuning | the armed dispatcher waits in `MONITORX`/`MWAITX` on its request line (C0, timer `100000` TSC ticks) instead of a pause spin; the GPU's write wakes it.  `=0` = pause spin; `=N` = timer.  CPUID-gated at run time (AMD, `0x80000001` ECX bit 29); other CPUs keep the spin.  x86-64 only |
 | `GGML_CUDA_HOST_MOE_THREADS` | 3/4 of `hardware_concurrency / 2` | tuning | the dispatcher's CPU team.  The default assumes 2-way SMT (3/4 of the physical cores there); with SMT off or absent it is 3/8 of the cores, so set it.  Measured on a 16-core 9950X3D only (12 beat 16 by ~7%) |
 | `GGML_CUDA_HOST_MOE_SPIN_US` | `200000` | tuning | dispatcher spin before it sleeps |
 | `_ADAPT_EVERY`, `_SWAPS`, `_GAIN`, `_DECAY`, `_MINC`, `_MAX_TOK`, `_RATE`, `_HIT_POS`, `_FAST_ENTER`, `_FAST_EXIT`, `_BEST_DECAY`, `_PLATEAU`, `_DROP` | see `host-moe.cu` | tuning | dynamic-placement controller |
-| `_RAM_FLOOR_GIB` (6), `_RAM_PRELOAD` (1), `_RAM_READAHEAD` (2), `_FILL_SLOT_MIB` (64), `_FILL_THREADS` (8), `_RESIDENT_K`, `_RESIDENT_DROP` | | tuning / A/B | RAM tier and bank fill |
+| `_RAM_FLOOR_GIB` (6), `_RAM_PRELOAD` (1), `_RAM_READAHEAD` (2), `_FILL_SLOT_MIB` (64), `_FILL_THREADS` (8), `_RESIDENT_K`, `_RESIDENT_DROP` | | tuning / A/B | RAM tier and bank fill.  `_RAM_PRELOAD`: with a placement map, read the non-resident experts into RAM (up to `_RAM_FLOOR_GIB` of headroom) and map the cached ones, in the background after placement, with or without `_ADAPT` |
 | `_PAIR`, `_SKIP_EMPTY`, `_DEFER_LOOK` (8), `_POLL_BACKOFF` (0), `_FILL_BOUNCE`, `_FILL_ALLRES`, `_FILL_NOPAD`, `_FILL_POISON`, `_ADAPT_CHECK` | | A/B / test hook | kill switches and gate hooks |
 | `_STATS`, `_ADAPT_LOG`, `_FILL_TIME`, `_DUMP`, `_CACHE_DBG` | | diagnostic | stderr statistics |
 | `LLAMA_PLE_COLD` | on | kill switch | see *Not behind the switch* |
@@ -150,9 +153,44 @@ Qwen4-35B-A3B (unsloth Q8_0 / UD-Q4_K_XL, Q8_0 MTP head).
 | Qwen4 Q8_0, accuracy | KLD vs the plain `-ncmoe 12` CPU split, widths 1 and 4 | doorbell only 0.00097 (99.3% same top); doorbell + placement 0.0113 / 0.0119 (97.2% / 96.3%), about the same as plain upstream with 24 more expert layers on the CPU (0.0116, 96.7%) |
 | Qwen4 Q8_0, MTP draft acceptance on the 3000-token bench text | plain upstream at `-ncmoe 12` / `20` / `36` | plain 96.4% / 98.9% / 92.6%; doorbell only (`-ncmoe 12`) 90.9%, doorbell + placement 92.3%.  On one text, any change of CPU/GPU split moves acceptance by points; the doorbell arms sit at or just below plain's range |
 
-Prompt reads of 2048+ tokens are slower than the plain CPU split on all three; 32-512-token reads are faster on Qwen4, while
-on QFN only 128 is (32 and 512 are slower).  **This prompt-processing regression is under investigation** (see the
-tracking issue); until it is understood, `GGML_CUDA_HOST_MOE=1` trades long-prompt speed for decode speed.
+**The prompt-read losses above (2048+ tokens) were first-touch page faults, fixed in this cut (2026-12-14).**  The
+doorbell only ever reads *routed* experts, so a freshly started server paged its host experts in during its first
+prompts: from disk, and with one minor fault per 4 KiB page even when the page cache held them (QFN 2048-token read:
+4,500 major + ~170K minor faults, 2.4 GiB from disk; the same read repeated on the same server: none, and as fast as
+plain).  Plain uploads every host bank whole for any batch at or above the op-offload threshold (its 300-token warm-up is),
+so it pays the same cost in its warm-up and never in the reads.  The RAM tier's preload, which would have read them in, ran only with dynamic placement
+(`ADAPT=1`), and the A/B above ran `ADAPT=0` with plain and stack servers alternating (every stack server started
+cold).  Now the preload runs whenever a placement map is loaded and also maps the experts already in the page cache.
+Without a map (doorbell only) there is no preload: its first wide read still pages the banks in (QFN `-ncmoe 32`
+cold 2048: 253 vs plain 852 t/s; warm 800).
+Same rules, every server started from an evicted page cache, reads from text no warm-up touched (QFN, t/s):
+
+| arm | cold 2048 | cold 8192 | warm 32 | warm 128 | warm 512 | warm 2048 | warm 8192 |
+|---|---|---|---|---|---|---|---|
+| plain r509 `-ncmoe 32`, CPU experts | 852 | 875 | 111-113 | 74 | 273 | 855-857 | 877 |
+| this candidate before the fix, `ADAPT=0` | 412 | 704 | 102 | 155 | 256 | 826-827 | 829-834 |
+| this candidate before the fix, `ADAPT=1` (the defaults) | 817 | 834 | 104 | 157 | 264 | 865 | 849 |
+| this candidate, `ADAPT=0` | **834** | **842** | 104 | 159 | 264 | **871-875** | 855-862 |
+| this candidate, `ADAPT=1` (the defaults) | 831 | 845 | 105-107 | 158 | 267 | 865-870 | 856-862 |
+
+cold = a 300-token warm-up, then the reads; warm = after an 8192-token warm-up on other text.  Rerun of the A/B row above
+on the fixed code (same method: no eviction, reads right after the start, rounds 2-3): decode **73.8 vs 44.9 t/s
+(+64%)**, reads 32: 113-122 vs 106-131, 128: 180 vs 75, 512: 293 vs 276, 2048: 793 vs 863 (−8%; was −41%), 8192:
+825 vs 886 (−7%; was −15%); those reads start before the ~10 s preload is done (likely the rest of the gap; not
+separately measured).  Logits are identical with
+and without the fix at widths 1/4/256/512.  What is left: a cold start still costs more in total (QFN: 22 s load,
+because placement reads the resident experts, + 5.6 s warm-up + 15.8 s of reads, vs plain 8 + 8 + 16 s), and the
+first reads race the ~10 s preload (36.6 GiB on QFN); warm 512/8192 reads are 2-3% slower than plain at `-ncmoe 48`
+(48 routed-expert fills instead of plain's 32 whole-bank uploads), at the same split (`-ncmoe 32` + map) they are level
+or faster.  Plain at `-ncmoe 48` (every expert on the host, no placement) did not finish a 300-token warm-up in 20
+minutes on this 60 GB box (cause not diagnosed).  Qwen4-35B-A3B, same method, before -> after the
+fix, plain alongside: Q8_0 cold 2048 1,624 -> 2,269 (plain 2,393), warm 2048 2,381-2,434 -> 2,485-2,532 (plain
+2,415-2,423); UD-Q4_K_XL cold 2048 1,602-1,619 -> 2,197-2,259 (plain 2,242-2,252), warm 2,302-2,311 -> 2,341-2,351
+(plain 2,266-2,270).  Warm 8192 stays 7-8% below plain at `-ncmoe 41` (Q8_0 2,299-2,340 vs 2,512-2,530; UD-Q4
+2,195-2,207 vs 2,362-2,364): that is the layout, not the doorbell: at plain's split (`-ncmoe 12` + map) it is −2%
+(2,461-2,484), and per 2048-token ubatch the 41 placed banks cost ~410 ms of fills (timed with `_FILL_TIME`, which serialises them) (6.3 GiB host -> device at ~19 GB/s
+plus 21.5 GiB of resident copies on the device).  Warm 32-512-token reads on Qwen4 swing ~20% between runs of the same
+build (two modes, e.g. Q8_0 128 tokens ~810 or ~950 t/s); both modes are 3x plain at 128.
 
 **Placement A/Bs need `GGML_CUDA_HOST_MOE_RESIDENT_K` pinned:** k = (free VRAM − `FREE_GIB`) / bytes per expert, so a few MiB
 of difference between two builds can move k by one and change the greedy text (the
@@ -188,8 +226,9 @@ The numbers below are from dev commits or earlier cuts, as named (the per-beta A
 
 ## Limits
 
-* **Prompt processing regression, under investigation:** prompt reads of 2048+ tokens are 11-41% slower than the
-  plain CPU-expert split (QFN and Qwen4, A/B above), and on QFN 32- and 512-token reads are slower too.
+* **Cold start:** the first prompts after a start can still be slower than plain's while the preload (~10 s for
+  36.6 GiB on QFN) is running; without a placement map there is no preload and the first wide read pages the banks in; and placement itself reads the resident experts at load (QFN: 22 vs 8 s).  With a page
+  cache smaller than the non-resident experts the preload stops at `_RAM_FLOOR_GIB` and the rest are read on first use.
 * **HIP on Linux only** (fine-grained coherent host memory, system-scope atomics, `/proc`, `madvise`, `mincore`).
   CUDA and HIP on Windows compile stubs (`scripts/check-windows-portability.sh` and `check-system-headers.py` clean
   on the r509 cut; neither build was run).  MWAITX needs no `-march`: the functions carry `target("mwaitx")` (checked

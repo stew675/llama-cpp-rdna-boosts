@@ -47,15 +47,16 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-`host-moe-doorbell` (two patch files, in filename order) applies on the r513 tip (`4dcf295bd`) and gives tree **`1b25b59a14c633541547b9ca8eefbd2422d83867`** (verified 2026-12-13).  It is
+`host-moe-doorbell` (two patch files, in filename order) applies on the r513 tip (`4dcf295bd`) and gives tree **`5db3626ce6c9791994d9405a72452b6db8fef0df`** (verified 2026-12-14).  It is
 one of seven candidates sent as separate PRs; applied together with `apply-all.sh --include-beta` they give tree
-`cdbacd92c5c02d85fb8801de40c218d109317389`.
+`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`.
 
 * **`host-moe-doorbell`**: CPU-expert decode without the per-layer round trip (`GGML_CUDA_HOST_MOE=1`, default
   off), with expert placement in VRAM (static and dynamic, `GGML_CUDA_HOST_MOE_RESIDENT`), a RAM tier and an MWAITX
   dispatcher wait.  The switch sets its companion variables.  Decode vs the plain CPU-expert split:
-  QFN +62%, Qwen4-35B-A3B Q8_0 +37%, UD-Q4_K_XL at 1M context +22% (prompt reads of 2048+ tokens are slower; that
-  regression is under investigation).  Two patch files (the candidate, then a carried loader fix).
+  QFN +62%, Qwen4-35B-A3B Q8_0 +37%, UD-Q4_K_XL at 1M context +22% (the 2048+-token prompt-read loss first
+  reported here was cold-start page faults, fixed 2026-12-14 for placement; warm 2048-token reads are level with
+  plain, 8192 within 2-8% from the all-host layout).  Two patch files (the candidate, then a carried loader fix).
   [`README`](host-moe-doorbell/README.md), [`BETA-TESTING`](host-moe-doorbell/BETA-TESTING.md).
 
 
