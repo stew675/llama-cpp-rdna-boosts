@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.008 (r517) -- the release actions: tag `v19-8e821c729-r517`, delivery push, fork re-cut (tip `73cf3bf6e`, tree `8447a023`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r517` on delivery `main` at `0df46df0` (pushed to `origin`);
+the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and
+checked it against `release.json`: tree `8447a0230d2f99b8237ead959406c9b6977eec86`, tip
+`73cf3bf6ecbfa749bbb351f27f1792922a1a62a3` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same).  The optional `0100` tree on the new default is `da1161c8ff77ddd017ec4ddfce1bb0dcafc22232` (sha256
+`c1eb4aa7efaa6fcb96d55ff8ff29de027c54d59659b716aaf8b8d725053a0069`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.007 on the same tree
+`8447a0230d2f99b8237ead959406c9b6977eec86` (whole-set `all` build, `validate-set`, `check-shlib-symbols` 16/16,
+coherence `111 chars sha=7e6229b260f6`, canonical prefill-logit `0.000000 / 100.000 %`, `test-backend-ops`
+`MUL_MAT -p type_a=q8_0` 127/127, `gate-mmb-i8` 13/13, `gate-mmb-fp8` PASS, `check-gen-docs`, optional build gate 47
+on tree `da1161c8f`, GPU-fault scan clean, `build-containers.sh --check-module` covering every image arch), so the
+refresh owed the re-cut, the `.tree`/`.tip` equality and the push (release cycle rule 3): `fork-refresh.sh --push`
+re-applied all 20 patches strictly at `8e821c729`, matched tree `8447a0230d2f99b8237ead959406c9b6977eec86` / tip
+`73cf3bf6e`, and pushed to the personal fork only.  Gate evidence remains recorded on that tree in the ledger.
+
 ## 261214.007 (r517) -- PR #501 folded: the RDNA4 exact per-32 Q8_1 x Q8_0 INT8-WMMA dense prefill becomes the DEFAULT (block `0006`)
 
 **What landed.**  Contributor PR #501 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds a native RDNA4
