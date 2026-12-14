@@ -1,0 +1,3166 @@
+From 7815c8027f728cb59207d87935ded1271d70faef Mon Sep 17 00:00:00 2001
+From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:44:36 -0600
+Subject: [PATCH 3/8] ggml-cuda: host-expert MoE without the per-layer round
+ trip, with expert placement (GGML_CUDA_HOST_MOE=1, default off)
+
+Doorbell path for decode-width host-expert MUL_MAT_IDs, the dispatcher stall fix, the host-expert preload, static and
+dynamic expert placement in VRAM (GGML_CUDA_HOST_MOE_RESIDENT, _ADAPT) with its RAM tier, the many-block staging copy,
+skip-empty posts, optional thread pinning, the shared expert inside the CPU wait with a single host poller, the armed
+dispatcher waiting in MWAITX where the CPU has MONITORX (GGML_CUDA_HOST_MOE_MWAITX=0 = pause spin), and the companion
+defaults GGML_CUDA_HOST_MOE=1 sets (now including GPU_PINNED_MIN_XFER_SIZE=4096).  Linux + HIP only.
+See beta/host-moe-doorbell/README.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-backend-impl.h                  |    4 +
+ ggml/src/ggml-backend.cpp                     |   14 +-
+ ggml/src/ggml-cpu/ggml-cpu.cpp                |   22 +
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |   10 +
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    8 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |   43 +-
+ ggml/src/ggml-cuda/host-moe.cu                | 2410 +++++++++++++++++
+ ggml/src/ggml-cuda/host-moe.cuh               |   58 +
+ src/llama-context.cpp                         |   13 +
+ src/llama-graph.cpp                           |    9 +
+ src/llama-graph.h                             |    4 +
+ src/llama-mmap.cpp                            |   96 +
+ src/llama-mmap.h                              |    4 +
+ src/llama-model-loader.cpp                    |    1 +
+ src/models/qwen4exp.cpp                       |   55 +-
+ tools/server/server-context.cpp               |   13 +
+ 16 files changed, 2759 insertions(+), 5 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/host-moe.cu
+ create mode 100644 ggml/src/ggml-cuda/host-moe.cuh
+
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index 237625378..24322dc47 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -448,6 +448,10 @@ extern "C" {
+         // APPENDED at the very end, so the other backends' positional initializers stay valid (NULL).
+         int (*moe_cache_pass_view)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                    const struct ggml_tensor * weight_cpy, void * slot, size_t size);
++        // GGML_CUDA_HOST_MOE (appended, see above): true if the backend runs this routed MUL_MAT_ID against its
++        // HOST expert weights in place (the CPU computes it behind a device-side doorbell).  The scheduler then
++        // neither copies the weights into the split nor cuts a split for them.  Side-effect free.  NULL = never.
++        bool (*host_moe_serves)(ggml_backend_t backend, const struct ggml_tensor * node);
+     };
+ 
+     struct ggml_backend {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index cdd03b47f..2aed62944 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1957,6 +1957,12 @@ static struct ggml_tensor * ggml_backend_sched_graph_input(struct ggml_tensor *
+     return NULL;
+ }
+ 
++// GGML_CUDA_HOST_MOE: the backend reads this node's host expert weights in place, so they need no copy and no cut
++static bool sched_host_moe_serves(ggml_backend_sched_t sched, int backend_id, const struct ggml_tensor * node) {
++    ggml_backend_t be = sched->backends[backend_id];
++    return node->op == GGML_OP_MUL_MAT_ID && be->iface.host_moe_serves != NULL && be->iface.host_moe_serves(be, node);
++}
++
+ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
+     ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+     ggml_backend_buffer_type_t buft = NULL;
+@@ -2402,7 +2408,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             // `MOE_EXPERT_CACHE_MIB=0` (streamed) arm of 35B-A3B Q8_0 reads different text from the
+             // arena arm, while r327 -- which has this condition -- reads one text on both.
+             int  next_moe_layer = -1;
+-            if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
++            const bool host_moe = node_backend_id == cur_backend_id && sched_host_moe_serves(sched, cur_backend_id, node);
++            if (node_backend_id == cur_backend_id && split->n_inputs > 0 && !host_moe) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+@@ -2469,7 +2476,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             // routed op together.  Start the split AT the op instead -- the router stays in the
+             // previous split and the ids are ready, which is the shape every other config has.
+             // `next_moe_layer` keeps the layer's gate/up/down in the split that starts here.
+-            if (!need_new_split && node_backend_id == cur_backend_id &&
++            if (!need_new_split && node_backend_id == cur_backend_id && !host_moe &&
+                 node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL) {
+                 const int L = sched_host_weight_layer(node);
+                 if (L >= 0) {
+@@ -2519,7 +2526,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
+                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
+ 
+-                if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
++                if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
++                    !(j == 0 && sched_host_moe_serves(sched, cur_backend_id, node))) {
+                     // create a copy of the input in the split's backend
+                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
+                         ggml_backend_t backend = sched->backends[cur_backend_id];
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index cab06b0f1..8589a8720 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -982,7 +982,29 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
+     GGML_UNUSED(reg);
+ }
+ 
++// host-moe: pin this backend's worker team, one thread per listed CPU in list order (strict), through a persistent
++// threadpool (the OpenMP region applies each worker's mask).  Returns false if the threadpool cannot be made.
++static bool ggml_backend_cpu_set_team_cpus(ggml_backend_t backend, const int * cpus, int n) {
++    struct ggml_threadpool_params p = ggml_threadpool_params_default(n);
++    memset(p.cpumask, 0, sizeof(p.cpumask));
++    for (int i = 0; i < n; i++) {
++        if (cpus[i] >= 0 && cpus[i] < GGML_MAX_N_THREADS) {
++            p.cpumask[cpus[i]] = true;
++        }
++    }
++    p.strict_cpu = true;
++    struct ggml_threadpool * tp = ggml_threadpool_new(&p);
++    if (tp == nullptr) {
++        return false;
++    }
++    ggml_backend_cpu_set_threadpool(backend, tp);   // shortcut: never freed, like the doorbell engine that owns it
++    return true;
++}
++
+ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_cpu_set_team_cpus") == 0) {
++        return (void *)ggml_backend_cpu_set_team_cpus;
++    }
+     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
+         return (void *)fct;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index fc9b2ef62..b9dda42ce 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -1,6 +1,7 @@
+ // MoE expert-cache callbacks + op-offload staging hooks (block 06/09) and the FA/H2D staging
+ // accounting.  Split out of ggml-cuda.cu (an upstream hub).
+ 
++#include "host-moe.cuh"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
+ #include "common.cuh"
+ #include "ggml-backend-impl.h"
+@@ -106,6 +107,11 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+         return;
+     }
+     cudaStream_t s = cuda_ctx->copy_stream();
++    // host-moe placement: a placed bank's resident experts come from VRAM, not from their dropped host pages
++    if (ggml_cuda_host_moe_fill(dst, data, size, nullptr, s)) {
++        CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
++        return;
++    }
+     // wip/host-expert-master-drop (TODO #55): a POOL-BACKED host expert master is PAGEABLE, and a pageable
+     // `cudaMemcpyAsync` is staged through a shared internal bounce (back-to-back copies tear -- measured as
+     // nondeterministic greedy text).  Stage it through the pool / the per-table pinned bounce instead.
+@@ -396,6 +402,10 @@ bool ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const gg
+         const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok) {
+     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_cuda_set_device(ctx->device);
++    if (weight != nullptr && weight_cpy != nullptr &&
++        ggml_cuda_host_moe_fill(weight_cpy->data, weight->data, ggml_nbytes(weight), used, ctx->stream())) {
++        return true;
++    }
+     return moe_cache_prefill_stream(weight, weight_cpy, used, n_expert, n_tok, ctx->stream(), ctx->device);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index ba304ff8c..abf6f5700 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -6,6 +6,7 @@
+ 
+ #include <climits>   // INT_MAX (the FILL/PAD fusion's index bound)
+ #include "ggml-impl.h"
++#include "host-moe.cuh"
+ #include "ggml-moe-weighted-reduction.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-cuda/allreduce.cuh"
+@@ -3909,6 +3910,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         cuda_ctx->mwr_fold_experts = nullptr;
+         return 0;
+     }
++    // GGML_CUDA_HOST_MOE: a doorbell node's expert table is not on the device, so no fusion may read it --
++    // neither one that starts at it nor the swiglu -> routed-down fold that consumes the next node
++    if (ggml_cuda_host_moe_is_node(cgraph->nodes[i]) ||
++        (cgraph->nodes[i]->op == GGML_OP_GLU && i + 1 < cgraph->n_nodes && ggml_cuda_host_moe_is_node(cgraph->nodes[i + 1]))) {
++        cuda_ctx->mwr_fold_experts = nullptr;
++        return ggml_cuda_host_moe_try_pair(*cuda_ctx, cgraph, i);   // the gate+up pair as one CPU job, else 0
++    }
+     // MoE down + weighted reduction fold (owned by moe-weighted-reduction.cu): arms the down MUL_MAT_ID, fuses no node
+     ggml_cuda_mwr_fold_mark(*cuda_ctx, cgraph, i);
+     // a skipped GDN norm whose gate node was passed (taken by another fusion) or left in an earlier graph
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ce37332ce..5a24fb5a7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -141,6 +141,7 @@
+ #include "ggml-cuda-vmm.h"
+ #include "ggml-cuda-vmm-region.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
++#include "host-moe.cuh"
+ #include "ggml-cuda-arena.cuh"
+ #include "gtt-expert-store.cuh"
+ 
+@@ -11553,6 +11554,12 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+ 
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
+ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    // GGML_CUDA_HOST_MOE: the expert table stayed in host RAM; the CPU computes the op behind a doorbell
++    if (ggml_cuda_host_moe_is_node(dst)) {
++        ggml_cuda_host_moe_compute(ctx, dst);
++        return true;
++    }
++
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const ggml_tensor * ids  = dst->src[2];
+@@ -11850,6 +11857,16 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     return false;
+ }
+ 
++void ggml_cuda_host_moe_mul_mat_id_on(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * src0, ggml_tensor * ids) {
++    ggml_tensor * saved_s0 = dst->src[0];
++    ggml_tensor * saved_s2 = dst->src[2];
++    dst->src[0] = src0;
++    dst->src[2] = ids;
++    ggml_cuda_mul_mat_id(ctx, dst);
++    dst->src[0] = saved_s0;
++    dst->src[2] = saved_s2;
++}
++
+ // epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
+ #define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
+ static __global__ void mul_mat_scale_dense(float * dst, const float * scale,
+@@ -13412,6 +13429,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
+         if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
++            ggml_cuda_host_moe_flush_wait(*cuda_ctx, nullptr, -1);   // branch streams must see a deferred doorbell result
+             concurrent_event = &stream_ctx.concurrent_events[node];
+ 
+             is_concurrent_event_active = true;
+@@ -13527,6 +13545,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+             } gdn_gather_index_reset{cuda_ctx};
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
++                // a deferred doorbell wait, before its first reader (always inside a concurrent region: branch streams)
++                ggml_cuda_host_moe_flush_wait(*cuda_ctx, is_concurrent_event_active ? nullptr : cgraph, i);
+ #ifdef USE_CUDA_GRAPH
+                 // fused nodes are skipped together, so a cut never splits a fusion
+                 // a concurrent region must join before its capture can end
+@@ -13619,6 +13639,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 if (t_f) { g_fuse_us += ggml_time_us() - t_f; g_fuse_calls++; }
+ 
+                 if (nodes_to_skip != 0) {
++                    ggml_cuda_host_moe_check_fused(*cuda_ctx, cgraph, i, nodes_to_skip);
+                     if (op_timing) {
+                         CUDA_CHECK(cudaEventRecord(op_ev1[i], cuda_ctx->stream()));
+                         op_nodes.emplace_back(node, i, true);
+@@ -13643,7 +13664,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     if (node->src[j] != nullptr) {
+                         assert(node->src[j]->buffer);
+                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
++                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
++                               (j == 0 && ggml_cuda_host_moe_is_node(node)));   // GGML_CUDA_HOST_MOE: host weights in place
+                     }
+                 }
+ #else
+@@ -13671,6 +13693,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     try_launch_concurrent_event(node);
+                }
+             }
++            ggml_cuda_host_moe_flush_wait(*cuda_ctx, nullptr, -1);   // nothing deferred crosses the end of a graph
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+@@ -13807,6 +13830,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
++    ggml_cuda_host_moe_arm(cuda_ctx->device);
++    ggml_cuda_host_moe_adapt(cuda_ctx->device, cuda_ctx->stream());
+     ggml_cuda_async_input_wait(cuda_ctx->device, cuda_ctx->stream());
+     const ggml_cuda_async_input_done_guard async_input_done { cuda_ctx->device, cuda_ctx->stream() };
+ 
+@@ -13995,6 +14020,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                                         use_cuda_graph ? graph : nullptr);
+     cuda_ctx->capturing = false;
+     if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }
++    // again after the launch: a graph (re)capture can outlast the spin window armed above
++    ggml_cuda_host_moe_arm(cuda_ctx->device);
+ 
+     ggml_cuda_mmb_compute_done();
+     return GGML_STATUS_SUCCESS;
+@@ -15215,6 +15242,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .stage_release           = */ ggml_backend_cuda_stage_release,
+     /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
+     /* .moe_cache_pass_view     = */ ggml_backend_cuda_moe_cache_pass_view,
++    /* .host_moe_serves         = */ ggml_backend_cuda_host_moe_serves,
+ };
+ 
+ // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
+@@ -16176,6 +16204,11 @@ static bool ggml_cuda_moe_host_offload() {
+ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+ 
++    // GGML_CUDA_HOST_MOE: a decode-width routed op on a plain host expert bank stays in the GPU's split
++    if (ggml_cuda_host_moe_offload_op(op)) {
++        return true;
++    }
++
+     // wip/moe-expert-cache: a cache-managed MoE op has its resident experts on the device even at
+     // a one-token decode (where `get_op_batch_size` is 1), so offload it so the slot-remap
+     // consumer can read the compact arena.  ONLY within the decode band: above it the cache is not
+@@ -17251,6 +17284,12 @@ static void * ggml_backend_cuda_comm_rank_stream(ggml_backend_t backend) {
+ 
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++    if (strcmp(name, "ggml_backend_cuda_host_moe_init") == 0) {
++        return (void *) ggml_backend_cuda_host_moe_init;
++    }
++    if (strcmp(name, "ggml_backend_cuda_host_moe_place") == 0) {
++        return (void *) ggml_backend_cuda_host_moe_place;
++    }
+     if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
+         return (void *) ggml_backend_cuda_kv_pool_mirror_buft_for_dev;
+     }
+@@ -17362,6 +17401,8 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+         static std::mutex mutex;
+         std::lock_guard<std::mutex> lock(mutex);
+         if (!initialized) {
++            // before anything below (or in libllama) caches one of the variables it sets
++            ggml_cuda_host_moe_env_defaults();
+             ggml_backend_cuda_reg_context * ctx = new ggml_backend_cuda_reg_context;
+             const int min_batch_size = ggml_cuda_op_offload_min_batch();
+ 
+diff --git a/ggml/src/ggml-cuda/host-moe.cu b/ggml/src/ggml-cuda/host-moe.cu
+new file mode 100644
+index 000000000..52500915f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/host-moe.cu
+@@ -0,0 +1,2410 @@
++#include "host-moe.cuh"
++
++#include "ggml-backend-impl.h"
++#include "ggml-impl.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <tuple>
++#include <unordered_set>
++#include <vector>
++#if defined(__linux__)
++#include <dirent.h>
++#include <sched.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++// Linux only: the path uses /proc, madvise, mincore and fsync; elsewhere (CUDA, HIP on Windows) it compiles the stubs
++#if defined(GGML_USE_HIP) && defined(__linux__)
++
++#if !defined(__HIP_DEVICE_COMPILE__) && defined(__x86_64__)
++#include <cpuid.h>
++#include <x86intrin.h>
++#define HM_TARGET_MWAITX __attribute__((target("mwaitx")))   // only executed after the CPUID check
++#else
++#define HM_TARGET_MWAITX
++#endif
++
++// ---------------------------------------------------------------------------------------------------------------
++// switches
++
++static bool hm_env_on() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_HOST_MOE");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++// widest ubatch served (decode and MTP verify windows); wider ones keep the CPU split / upload paths
++static int64_t hm_max_tok() {
++    static const int64_t n = [] {
++        const char * e = getenv("GGML_CUDA_HOST_MOE_MAX_TOK");
++        const int v = e != nullptr ? atoi(e) : 8;
++        return (int64_t) (v > 0 ? v : 8);
++    }();
++    return n;
++}
++
++// The armed dispatcher waits in MONITORX/MWAITX on the request line instead of a pause spin: the GPU's write to the
++// line wakes it, the timer (TSC ticks) bounds each wait.  Default on where the CPU has MONITORX (AMD, CPUID
++// 0x80000001 ECX bit 29): -6 W CPU package on a 9950X3D at the same speed and output (2026-12-11).  Elsewhere, and
++// with GGML_CUDA_HOST_MOE_MWAITX=0, the pause spin as before.  GGML_CUDA_HOST_MOE_MWAITX=<ticks> sets the timer.
++static uint32_t hm_mwaitx_ticks() {
++    static const uint32_t n = [] {
++        const char * e = getenv("GGML_CUDA_HOST_MOE_MWAITX");
++        uint32_t v = e != nullptr ? (uint32_t) atoll(e) : 100000;
++#if !defined(__HIP_DEVICE_COMPILE__) && defined(__x86_64__)
++        unsigned a, b, c, d;
++        if (v != 0 && !(__get_cpuid(0x80000001, &a, &b, &c, &d) && (c & (1u << 29)))) {
++            if (e != nullptr) {
++                GGML_LOG_WARN("host-moe: GGML_CUDA_HOST_MOE_MWAITX set but the CPU has no MONITORX, pause spin kept\n");
++            }
++            v = 0;
++        }
++#else
++        v = 0;
++#endif
++        return v;
++    }();
++    return n;
++}
++
++// how long the dispatcher keeps spinning after the last graph launch before it sleeps
++static int64_t hm_spin_us() {
++    static const int64_t n = [] {
++        const char * e = getenv("GGML_CUDA_HOST_MOE_SPIN_US");
++        return (int64_t) (e != nullptr ? atoll(e) : 200000);
++    }();
++    return n;
++}
++
++static int64_t hm_env_i(const char * name, int64_t def) {
++    const char * e = getenv(name);
++    return e != nullptr ? atoll(e) : def;
++}
++
++static double hm_env_f(const char * name, double def) {
++    const char * e = getenv(name);
++    return e != nullptr ? atof(e) : def;
++}
++
++// Defaults that go with GGML_CUDA_HOST_MOE=1, set into the environment before any reader caches them (the
++// readers sit in ggml-cuda, ggml-base and libllama).  A variable the user set is never touched.  The values are
++// the ones every gate and agentic pass ran with (QFN, R9700); see the beta README for what each one does.
++void ggml_cuda_host_moe_env_defaults() {
++    if (!hm_env_on()) {
++        return;
++    }
++    std::string set;
++    auto def = [&set](const char * name, const char * value) {
++        if (getenv(name) == nullptr) {
++            setenv(name, value, 0);
++            set += std::string(set.empty() ? "" : " ") + name + "=" + value;
++        }
++    };
++    const char * res = getenv("GGML_CUDA_HOST_MOE_RESIDENT");
++    if (res != nullptr && res[0] != '\0') {
++        // expert placement: 9-511 token reads go through the doorbell with the resident experts, wider ones
++        // through the routed-only bank fill; the op-offload threshold has to start right after it
++        def("GGML_CUDA_HOST_MOE_MAX_TOK",     "511");
++        def("GGML_SCHED_STAGE",               "0");
++        def("GGML_CUDA_HOST_MOE_ADAPT",       "1");
++        def("GGML_CUDA_HOST_MOE_ADAPT_RATE_LO", "1.0");
++        def("GGML_CUDA_HOST_MOE_ADAPT_RATE_HI", "10");
++    }
++    // rdna-boosts features that would take the host experts away from the doorbell
++    def("MOE_EXPERT_CACHE_MIB",   "0");
++    def("MOE_HOST_POOL_MIB",      "0");
++    def("LLAMA_TENSOR_HOST_BUFT", "0");
++    def("GGML_CUDA_HOST_MOE_DEFER_WAIT", "1");
++    def("GGML_CUDA_HOST_MOE_POLL1",      "1");
++    const char * mt = getenv("GGML_CUDA_HOST_MOE_MAX_TOK");
++    const int    n  = mt != nullptr && atoi(mt) > 0 ? atoi(mt) : 8;
++    // whole-bank uploads start right after the doorbell's width, but never below 512 (9-511 tokens without
++    // placement take the CPU split path, as every doorbell-only measurement ran)
++    def("GGML_OP_OFFLOAD_MIN_BATCH", std::to_string(std::max(512, n + 1)).c_str());
++    // the shared-expert reorder must stop at the doorbell's width: above it the CPU split path would move the
++    // routed SwiGLU to the GPU (an extra hop per layer and a last-bit rounding change)
++    const char * dw = getenv("GGML_CUDA_HOST_MOE_DEFER_WAIT");
++    if (dw != nullptr && atoi(dw) != 0) {
++        def("LLAMA_SHEXP_IN_WAIT", std::to_string(n).c_str());
++    }
++    // ROCBLAS_USE_HIPBLASLT is left to the user (upstream's default: on).  For this path =0 is recommended; see the
++    // beta README: r509's dense Q4_K/Q6_K hipBLASLt route moves QFN prefill logits (KLD 0.004) for no measured gain.
++    // HIP pins the pages behind a pageable copy of >= 1 MiB and never unpins them, so the RAM tier's page-outs
++    // free nothing and host RAM fills up.  HIP reads it at runtime init, which comes after this hook.
++    def("GPU_PINNED_MIN_XFER_SIZE", "4096");
++    if (!set.empty()) {
++        GGML_LOG_WARN("host-moe: defaults set (unset by the user): %s\n", set.c_str());
++    }
++}
++
++// dynamic placement: swap experts between VRAM and host as the routing changes (needs GGML_CUDA_HOST_MOE_RESIDENT)
++static bool hm_adapt_on() {
++    static const bool on = hm_env_i("GGML_CUDA_HOST_MOE_ADAPT", 0) != 0;
++    return on;
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// state
++
++// One channel per device, in fine-grained (coherent) pinned memory.  The GPU writes req/job, the CPU writes
++// done/err; each side's words sit on their own cache line.
++struct hm_chan {
++    uint32_t req;
++    uint32_t job;
++    uint32_t ntok;       // the request's token count (one CPU job serves every width)
++    uint32_t pad0[13];
++    uint32_t done;
++    uint32_t err;
++    uint32_t pad1[14];
++};
++
++// staging per token served (QFN: src1 <= 25.6 KB, dst <= 102 KB per token), at least the old fixed sizes
++static size_t hm_bytes(size_t per_tok, size_t min) { return std::max(min, per_tok * (size_t) hm_max_tok()); }
++#define HM_SRC1_BYTES hm_bytes(64u  << 10, 4u  << 20)
++#define HM_IDS_BYTES  hm_bytes(256,        64u << 10)
++#define HM_DST_BYTES  hm_bytes(128u << 10, 8u  << 20)
++static constexpr int    HM_MAX_JOBS   = 8192;
++
++// One descriptor per request, so a post that does not wait (no misses: GGML_CUDA_HOST_MOE_SKIP_EMPTY) cannot be
++// overwritten or skipped before the dispatcher reads it: the GPU can run ahead by any number of such posts.
++static constexpr uint32_t HM_RING     = 256;   // > the 96 posts of one QFN step
++static constexpr int      HM_RING_IDS = 128;   // routed ids kept per slot (n_used x n_tok; counting widths only)
++struct hm_slot {
++    uint32_t seq, job, ntok, noreply, n;   // n = ids in raw (0 = too many to keep)
++    uint32_t pad[3];
++    int32_t  raw[HM_RING_IDS];
++};
++
++struct hm_dev {
++    std::atomic<hm_chan *> chan { nullptr };   // published to the dispatcher after the staging below
++    float    * st_src1 = nullptr;              // host-visible staging (same address on the device: UVA)
++    int32_t  * st_ids  = nullptr;              // the CPU's ids: -1 where the expert is VRAM-resident
++    int32_t  * gpu_ids = nullptr;              // device: the resident slot of each id (0 for a miss: computed, then overwritten)
++    int32_t  * st_raw  = nullptr;              // host-visible: the routed ids unmasked (dynamic placement counts them)
++    float    * st_dst  = nullptr;
++    float    * st_dst2 = nullptr;              // the second output of a gate+up pair
++    uint32_t * seq     = nullptr;              // device memory: [0] request counter, [1] post arrivals, [2] last post skipped
++    hm_slot  * ring    = nullptr;              // host-visible: one descriptor per request (see hm_slot)
++    uint32_t   served  = 0;                    // dispatcher only: last request it answered
++    // GGML_CUDA_HOST_MOE_DEFER_WAIT=1: the wait kernel of the last post is launched just before the first node that
++    // reads its outputs (or the next doorbell node / the end of the graph), so independent nodes (the shared expert
++    // with LLAMA_SHEXP_IN_WAIT=1) run on the GPU while the CPU computes the misses
++    struct pending_wait {
++        bool active = false;
++        const ggml_tensor * dst = nullptr, * dst2 = nullptr;
++        int nb = 0; int64_t n = 0, n2 = 0;
++    } pend;
++};
++
++struct hm_job {
++    ggml_context * ctx = nullptr;
++    ggml_cgraph  * gf  = nullptr;
++    int            layer = -1;      // dynamic placement: counts routed ids of a layer's down job only
++    bool           count = false;
++};
++
++// The VRAM-resident experts of one host expert bank (static placement, GGML_CUDA_HOST_MOE_RESIDENT).  The GPU
++// computes the rows routed to these, the CPU the rest.
++struct hm_res {
++    char    * data = nullptr;   // k experts, w->nb[2] apart, in heat order
++    int32_t * map  = nullptr;   // device: expert -> slot, -1 if not resident (shared by the layer's banks)
++    int64_t   k    = 0;
++};
++
++// Dynamic placement (GGML_CUDA_HOST_MOE_ADAPT=1): one layer's banks share one expert -> slot map, so a swap flips
++// gate, up and down together.
++static constexpr int HM_MAX_LAYERS = 256;
++static constexpr int HM_MAX_EXP    = 1024;
++struct hm_layer {
++    std::vector<const ggml_tensor *> banks;          // the layer's placed host banks
++    std::vector<hm_res *>            res;            // their resident copies (same order)
++    int32_t *                        map_d = nullptr; // device map
++    int32_t *                        map_h = nullptr; // pinned shadow, the source of the map upload
++    std::vector<int32_t>             slot_exp;       // slot -> expert
++    size_t                           per_exp = 0;    // bytes of one expert over the banks
++    int64_t                          n_exp   = 0;
++    float                            cnt[HM_MAX_EXP] = {};               // adapter thread only
++    float                            slow[HM_MAX_EXP] = {};              // adapter: long-memory heat, for the saved map
++    std::atomic<uint32_t>            raw[HM_MAX_EXP];                    // dispatcher adds, adapter takes
++    // RAM tier: when the host copy of a non-resident expert was last read (hm_stamp), 1 = preloaded and not yet
++    // read, 0 = not in RAM as far as we know (paged out by us, or never read)
++    std::atomic<uint32_t>            touch[HM_MAX_EXP];
++    std::atomic<uint32_t>            seen[HM_MAX_EXP];   // last host read, kept when paged out (refill order)
++};
++
++struct hm_swap {
++    int    layer;
++    int    victim;
++    int    cand;
++    size_t off;   // in the bounce buffer: the candidate's bytes, bank after bank
++};
++
++struct hm_engine {
++    ggml_backend_t cpu = nullptr;
++    hm_dev         dev[GGML_CUDA_MAX_DEVICES];
++
++    // shortcut: keyed by weight pointer and placed once per process (never freed); an in-process model reload would
++    // leak the copies and could match stale pointers -- free + re-place on model free if reloads ever matter
++    std::map<const ggml_tensor *, hm_res> res;   // written once by hm_place, before any graph that uses it
++    bool placed   = false;
++    uint64_t rows_all  = 0;                      // stats: routed rows / rows the CPU computed
++    uint64_t rows_miss = 0;
++
++    // dynamic placement
++    hm_layer *              layers[HM_MAX_LAYERS] = {};
++    std::atomic<uint64_t>   steps { 0 };         // dispatcher: decode steps seen (layer wrap of counted jobs)
++    std::atomic<uint64_t>   positions { 0 };     // dispatcher: sum of those steps' widths (verified positions)
++    int                     last_layer = -1;
++    std::atomic<uint64_t>   win_rows { 0 }, win_hits { 0 };   // reset by the adapt log line
++    std::atomic<uint64_t>   ad_rows { 0 }, ad_hits { 0 };     // reset by the adaptive rate each window
++    uint64_t                fast_pos = 0;                     // adapter: positions spent at the fast rate
++    std::map<int, std::vector<int32_t>> order0;               // the loaded resident map (hm_place), for the save
++    std::mutex              save_mtx;
++    char *                  bounce = nullptr;    // pinned: the next batch's candidate bytes
++    size_t                  bounce_bytes = 0;
++    std::vector<hm_swap>    batch;               // written by the adapter, read by the main thread when ready
++    std::atomic<int>        batch_state { 0 };   // 0 adapter owns, 1 ready to apply, 2 applied (event pending)
++    cudaEvent_t             batch_ev = nullptr;
++    cudaStream_t            stream   = nullptr;  // the stream the doorbell nodes run on (hm_launch)
++    uint64_t                n_swaps  = 0, n_batches = 0, n_batch_timed = 0;
++    double                  t_apply_ms = 0;      // stats: GPU time of applied batches (adapter thread)
++    cudaEvent_t             apply_ev0 = nullptr, apply_ev1 = nullptr;   // timing-enabled, only with STATS
++    cudaEvent_t             stage_ev = nullptr;  // the last >= 512-token bank fill that reads the resident slots
++    bool                    staged   = false;
++    uint64_t                n_fill = 0, fill_h2d = 0, fill_res = 0, n_fill_pruned = 0;   // stats: bank fills, host bytes, resident bytes, fills given used bits (stage refused)
++    double                  t_h2d_ms = 0, t_res_ms = 0;               // GGML_CUDA_HOST_MOE_FILL_TIME=1 (serialises!)
++    uint64_t                n_unaligned = 0, n_runs = 0;
++    // RAM tier (adapter thread unless atomic)
++    std::atomic<bool>       ram_on { false };    // banks are file mappings: their pages can be paged out and re-read
++    std::atomic<uint64_t>   pop_bytes { 0 }, pop_us { 0 };   // victims read back into RAM (mostly from disk)
++    uint64_t                out_bytes = 0;       // non-resident experts paged out to stay under the budget
++    std::atomic<uint64_t>   refill_bytes { 0 };  // read back after pressure eased
++    std::atomic<uint64_t>   ra_bytes { 0 };      // read ahead of >= 512-token fills
++    std::mutex              ra_mtx;
++    std::condition_variable ra_cv;
++    std::vector<int>        ra_q;                // layers to read ahead
++    int                     ra_last = -1;        // main thread: the layer of the last fill
++    double                  ram_floor = 6.0;     // GiB, GGML_CUDA_HOST_MOE_RAM_FLOOR_GIB
++
++    hm_job *         jobs[HM_MAX_JOBS] = {};
++    std::atomic<int> n_jobs { 0 };
++    std::map<std::tuple<const void *, const void *, int, int64_t, int64_t, int64_t, int64_t, int64_t>, int> job_index;   // main thread
++
++    std::unordered_set<const ggml_tensor *> approved;   // host expert weights offload_op accepted (main thread)
++
++    std::mutex              mtx;
++    std::condition_variable cv;
++    std::atomic<int64_t>    armed_until { 0 };
++    std::atomic<bool>       sleeping    { false };
++    std::thread             thr;
++
++    // stats (dispatcher only), printed at exit with GGML_CUDA_HOST_MOE_STATS=1
++    uint64_t n_served = 0, n_noreply = 0, n_lost = 0;   // answered trips; posts with no misses (no answer); ring laps
++    int64_t  cpu_us   = 0;
++    int64_t  gap_us   = 0;   // done -> next request, gaps under 2 ms (inside a token: the GPU side of the trip)
++    uint64_t n_gap    = 0;
++    int64_t  t_done   = 0;
++    int64_t  job_gap[HM_MAX_JOBS] = {};
++    uint64_t job_n[HM_MAX_JOBS]   = {};
++    uint64_t n_mwx      = 0;   // MWAITX waits
++    uint64_t n_mwx_wake = 0;   // ... that ended with a new request already posted
++    int64_t  mwx_tsc    = 0;   // TSC ticks spent in them
++    int64_t  mwx_tsc_wake = 0; // ... in the ones that ended on a request (~half the timer = woken by the write)
++};
++
++// shortcut: the engine is created once and never freed (its thread lives until exit); fine for one process
++// serving one model, revisit if contexts with different CPU devices come and go.
++static hm_engine * g_hm = nullptr;
++static bool        g_hm_deferred = false;   // the server places after its last context is up (set before the engine exists)
++static std::mutex  g_hm_init_mtx;
++
++static int64_t hm_now_us() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++// RAM tier time stamps: ms since the first call, + 2 (0 and 1 are states, see hm_layer::touch)
++static uint32_t hm_stamp() {
++    static const int64_t t0 = hm_now_us();
++    return (uint32_t) ((hm_now_us() - t0) / 1000) + 2;
++}
++
++static void hm_stats_print() {
++    if (g_hm != nullptr && g_hm->n_served > 0) {
++        fprintf(stderr, "host-moe: %llu round trips, CPU compute %.1f us each, GPU side between trips %.1f us (%llu gaps)\n",
++                      (unsigned long long) g_hm->n_served, (double) g_hm->cpu_us / g_hm->n_served,
++                      g_hm->n_gap ? (double) g_hm->gap_us / g_hm->n_gap : 0.0, (unsigned long long) g_hm->n_gap);
++        if (g_hm->n_noreply || g_hm->n_lost) {
++            fprintf(stderr, "host-moe: %llu posts without misses (no CPU answer), %llu lost to ring laps\n",
++                    (unsigned long long) g_hm->n_noreply, (unsigned long long) g_hm->n_lost);
++        }
++        const char * kinds[] = { "gate", "up", "down", "other" };
++        double g[4] = {}; uint64_t c[4] = {};
++        for (int j = 0; j < g_hm->n_jobs.load(); j++) {
++            const char * nm = g_hm->jobs[j]->gf->nodes[0]->src[0]->name;
++            const int k = strstr(nm, "gate_up") ? 3 : strstr(nm, "gate") ? 0 : strstr(nm, "_up") ? 1 : strstr(nm, "down") ? 2 : 3;
++            g[k] += g_hm->job_gap[j]; c[k] += g_hm->job_n[j];
++        }
++        for (int k = 0; k < 4; k++) if (c[k]) fprintf(stderr, "host-moe: before %-5s gap %7.1f us (%llu)\n", kinds[k], g[k] / c[k], (unsigned long long) c[k]);
++        if (g_hm->n_fill) {
++            fprintf(stderr, "host-moe: %llu bank fills >= prefill width (%llu pruned): %.2f GiB from host, %.2f GiB from resident slots\n",
++                    (unsigned long long) g_hm->n_fill, (unsigned long long) g_hm->n_fill_pruned, g_hm->fill_h2d / 1073741824.0, g_hm->fill_res / 1073741824.0);
++            fprintf(stderr, "host-moe: fills: %llu H2D runs, %llu banks with an unaligned expert stride/base; timed: H2D %.1f ms, resident D2D %.1f ms\n",
++                    (unsigned long long) g_hm->n_runs, (unsigned long long) g_hm->n_unaligned, g_hm->t_h2d_ms, g_hm->t_res_ms);
++        }
++        if (g_hm->rows_all) {
++            fprintf(stderr, "host-moe: routed rows %llu, served from VRAM %.1f%%\n", (unsigned long long) g_hm->rows_all,
++                    100.0 * (double) (g_hm->rows_all - g_hm->rows_miss) / (double) g_hm->rows_all);
++        }
++        if (g_hm->n_swaps) {
++            const uint64_t st = g_hm->steps.load(), ps = g_hm->positions.load();
++            fprintf(stderr, "host-moe: adapt %llu steps, %llu positions, %llu swaps (%.2f per position) in %llu batches, "
++                            "GPU apply %.2f ms per batch, %.0f%% of positions at the fast rate\n",
++                    (unsigned long long) st, (unsigned long long) ps, (unsigned long long) g_hm->n_swaps,
++                    ps ? (double) g_hm->n_swaps / ps : 0.0, (unsigned long long) g_hm->n_batches,
++                    g_hm->n_batch_timed ? g_hm->t_apply_ms / g_hm->n_batch_timed : 0.0, ps ? 100.0 * (double) g_hm->fast_pos / ps : 0.0);
++        }
++        if (g_hm->n_mwx) {
++            fprintf(stderr, "host-moe: mwaitx %llu waits, %.0f ticks each; %llu ended on a request, %.0f ticks each\n",
++                    (unsigned long long) g_hm->n_mwx, (double) g_hm->mwx_tsc / g_hm->n_mwx, (unsigned long long) g_hm->n_mwx_wake,
++                    g_hm->n_mwx_wake ? (double) g_hm->mwx_tsc_wake / g_hm->n_mwx_wake : 0.0);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// the CPU side
++
++// one cached CPU graph serves every width: set the token count of its activations, ids and outputs
++static void hm_job_set_width(hm_job * job, int64_t n) {
++    ggml_tensor * b = job->gf->nodes[0]->src[1];
++    ggml_tensor * c = job->gf->nodes[0]->src[2];
++    if (c->ne[1] == n) {
++        return;
++    }
++    b->ne[2] = n; b->nb[3] = b->nb[2] * n;
++    c->ne[1] = n; c->nb[2] = c->nb[3] = c->nb[1] * n;
++    for (int k = 0; k < job->gf->n_nodes; k++) {
++        ggml_tensor * out = job->gf->nodes[k];
++        out->ne[2] = n; out->nb[3] = out->nb[2] * n;
++    }
++}
++
++// a post without misses: count its routing for dynamic placement exactly as an answered trip would (all hits)
++static void hm_count_noreply(hm_engine * e, const hm_slot & sl) {
++    static const int64_t count_tok = hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_MAX_TOK", 8);
++    e->n_noreply++;
++    static const bool stats = getenv("GGML_CUDA_HOST_MOE_STATS") != nullptr;
++    if (stats) {
++        e->rows_all += sl.n;   // all hits (the "served from VRAM" line); n = 0 when the ids did not fit the slot
++    }
++    const uint32_t j = sl.job;
++    if (!hm_adapt_on() || j >= (uint32_t) e->n_jobs.load(std::memory_order_acquire) || !e->jobs[j]->count ||
++        sl.n == 0 || (int64_t) sl.ntok > count_tok) {
++        return;
++    }
++    const hm_job * jb = e->jobs[j];
++    hm_layer *     L  = jb->layer >= 0 && jb->layer < HM_MAX_LAYERS ? e->layers[jb->layer] : nullptr;
++    if (L == nullptr) {
++        return;
++    }
++    for (uint32_t i = 0; i < sl.n; i++) {
++        const int32_t x = sl.raw[i];
++        if (x >= 0 && x < L->n_exp) {
++            L->raw[x].fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    e->win_rows.fetch_add(sl.n, std::memory_order_relaxed);
++    e->win_hits.fetch_add(sl.n, std::memory_order_relaxed);
++    e->ad_rows.fetch_add(sl.n, std::memory_order_relaxed);
++    e->ad_hits.fetch_add(sl.n, std::memory_order_relaxed);
++    if (jb->layer <= e->last_layer) {
++        e->steps.fetch_add(1, std::memory_order_relaxed);
++        e->positions.fetch_add((uint64_t) sl.ntok, std::memory_order_relaxed);
++    }
++    e->last_layer = jb->layer;
++}
++
++// "0-5,8-13" -> {0..5, 8..13}
++static std::vector<int> hm_parse_cpus(const char * s) {
++    std::vector<int> v;
++    while (s != nullptr && *s) {
++        char * end = nullptr;
++        const long a = strtol(s, &end, 10);
++        long b = a;
++        if (*end == '-') {
++            b = strtol(end + 1, &end, 10);
++        }
++        for (long c = a; c <= b; c++) {
++            v.push_back((int) c);
++        }
++        s = *end == ',' ? end + 1 : nullptr;
++    }
++    return v;
++}
++
++// GGML_CUDA_HOST_MOE_OTHER_CPUS: after the first job (the pinned team exists), move every thread that is not pinned
++// to a single CPU (main, HIP runtime, HTTP, ...) onto these CPUs, away from the team's cores and their SMT siblings.
++static void hm_pin_others() {
++    const char * oc = getenv("GGML_CUDA_HOST_MOE_OTHER_CPUS");
++    if (oc == nullptr) {
++        return;
++    }
++    cpu_set_t other;
++    CPU_ZERO(&other);
++    for (int c : hm_parse_cpus(oc)) {
++        CPU_SET(c, &other);
++    }
++    int moved = 0;
++    if (DIR * dir = opendir("/proc/self/task")) {
++        while (struct dirent * de = readdir(dir)) {
++            const pid_t tid = (pid_t) atoi(de->d_name);
++            cpu_set_t cur;
++            if (tid <= 0 || sched_getaffinity(tid, sizeof(cur), &cur) != 0 || CPU_COUNT(&cur) == 1) {
++                continue;   // a team thread (pinned to one CPU)
++            }
++            moved += sched_setaffinity(tid, sizeof(other), &other) == 0;
++        }
++        closedir(dir);
++    }
++    fprintf(stderr, "host-moe: %d non-team threads moved to CPUs %s\n", moved, oc);
++}
++
++HM_TARGET_MWAITX static void hm_dispatch_loop(hm_engine * e) {
++    static const bool stats = getenv("GGML_CUDA_HOST_MOE_STATS") != nullptr;
++    const uint32_t mwx = hm_mwaitx_ticks();
++    for (;;) {
++        bool any = false;
++        int  n_live = 0;
++        hm_dev * live = nullptr;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            hm_chan * c = e->dev[d].chan.load(std::memory_order_acquire);
++            if (c == nullptr) {
++                continue;
++            }
++            n_live++;
++            live = &e->dev[d];
++            const uint32_t s = __atomic_load_n(&c->req, __ATOMIC_ACQUIRE);
++            if (s == e->dev[d].served) {
++                continue;
++            }
++            // requests the GPU posted without waiting (no misses) since the last answer: count them, answer none.
++            // Only the newest request can need an answer: the GPU does not post again until it has one.
++            const hm_slot * ring = e->dev[d].ring;
++            for (uint32_t q = e->dev[d].served + 1; q != s; q++) {
++                const hm_slot & sl = ring[q % HM_RING];
++                if (s - q >= HM_RING || __atomic_load_n(&sl.seq, __ATOMIC_RELAXED) != q || !sl.noreply) {
++                    e->n_lost++;   // lapped (stats only: no output depends on it)
++                    continue;
++                }
++                hm_count_noreply(e, sl);
++            }
++            {
++                const hm_slot & sl = ring[s % HM_RING];
++                if (__atomic_load_n(&sl.seq, __ATOMIC_RELAXED) == s && sl.noreply) {
++                    hm_count_noreply(e, sl);
++                    e->dev[d].served = s;
++                    any = true;
++                    continue;
++                }
++            }
++            const uint32_t j = __atomic_load_n(&c->job, __ATOMIC_RELAXED);
++            if (j < (uint32_t) e->n_jobs.load(std::memory_order_acquire)) {
++                hm_job_set_width(e->jobs[j], __atomic_load_n(&c->ntok, __ATOMIC_RELAXED));
++            }
++            const int64_t t0 = stats ? hm_now_us() : 0;
++            if (stats && e->t_done > 0 && t0 - e->t_done < 2000) {
++                e->gap_us += t0 - e->t_done;
++                e->n_gap++;
++                if (j < HM_MAX_JOBS) { e->job_gap[j] += t0 - e->t_done; e->job_n[j]++; }
++            }
++            if (stats && j < (uint32_t) e->n_jobs.load(std::memory_order_acquire)) {
++                const ggml_tensor * ids = e->jobs[j]->gf->nodes[0]->src[2];
++                const int32_t * p = (const int32_t *) ids->data;
++                for (int64_t i = 0; i < ids->ne[0] * ids->ne[1]; i++) {
++                    e->rows_miss += p[i] >= 0;
++                }
++                e->rows_all += ids->ne[0] * ids->ne[1];
++                static FILE * dump = getenv("GGML_CUDA_HOST_MOE_DUMP") ? fopen(getenv("GGML_CUDA_HOST_MOE_DUMP"), "w") : nullptr;
++                if (dump) {
++                    fprintf(dump, "%s %lld %lld", e->jobs[j]->gf->nodes[0]->src[0]->name, (long long) ids->ne[0], (long long) ids->ne[1]);
++                    for (int64_t i = 0; i < ids->ne[0] * ids->ne[1]; i++) fprintf(dump, " %d", p[i]);
++                    fputc('\n', dump);
++                }
++            }
++            const ggml_status st = j < (uint32_t) e->n_jobs.load(std::memory_order_acquire) ?
++                ggml_backend_graph_compute(e->cpu, e->jobs[j]->gf) : GGML_STATUS_FAILED;
++            static bool others_pinned = false;
++            if (!others_pinned) {
++                others_pinned = true;
++                hm_pin_others();
++            }
++            if (stats) {
++                e->t_done  = hm_now_us();
++                e->cpu_us += e->t_done - t0;
++                e->n_served++;
++            }
++            if (st != GGML_STATUS_SUCCESS) {
++                __atomic_store_n(&c->err, s, __ATOMIC_RELAXED);
++            }
++            // dynamic placement: count before "done" (the GPU rewrites the staging once it sees it)
++            static const int64_t count_tok = hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_MAX_TOK", 8);
++            if (hm_adapt_on() && j < (uint32_t) e->n_jobs.load(std::memory_order_acquire) && e->jobs[j]->count) {
++                const hm_job * jb = e->jobs[j];
++                const ggml_tensor * ids = jb->gf->nodes[0]->src[2];
++                hm_layer * L = jb->layer >= 0 && jb->layer < HM_MAX_LAYERS ? e->layers[jb->layer] : nullptr;
++                if (L != nullptr && e->ram_on.load(std::memory_order_relaxed)) {
++                    // RAM tier: the CPU just read these experts' host copies (masked ids: misses only), at any width
++                    const uint32_t t = hm_stamp();
++                    const int32_t * p = (const int32_t *) ids->data;
++                    for (int64_t i = 0; i < ids->ne[0] * ids->ne[1]; i++) {
++                        if (p[i] >= 0 && p[i] < L->n_exp) {
++                            L->touch[p[i]].store(t, std::memory_order_relaxed);
++                            L->seen[p[i]].store(t, std::memory_order_relaxed);
++                        }
++                    }
++                }
++                if (L != nullptr && ids->ne[1] <= count_tok) {
++                    const int64_t n = ids->ne[0] * ids->ne[1];
++                    uint64_t miss = 0;
++                    for (int64_t i = 0; i < n; i++) {
++                        const int32_t x = e->dev[d].st_raw[i];
++                        if (x >= 0 && x < L->n_exp) {
++                            L->raw[x].fetch_add(1, std::memory_order_relaxed);
++                        }
++                        miss += ((const int32_t *) ids->data)[i] >= 0;
++                    }
++                    e->win_rows.fetch_add(n, std::memory_order_relaxed);
++                    e->win_hits.fetch_add(n - miss, std::memory_order_relaxed);
++                    e->ad_rows.fetch_add(n, std::memory_order_relaxed);
++                    e->ad_hits.fetch_add(n - miss, std::memory_order_relaxed);
++                    if (jb->layer <= e->last_layer) {
++                        e->steps.fetch_add(1, std::memory_order_relaxed);
++                        e->positions.fetch_add((uint64_t) ids->ne[1], std::memory_order_relaxed);
++                    }
++                    e->last_layer = jb->layer;
++                }
++            }
++            __atomic_store_n(&c->done, s, __ATOMIC_RELEASE);
++            e->dev[d].served = s;
++            any = true;
++        }
++        if (any) {
++            continue;
++        }
++        if (hm_now_us() < e->armed_until.load(std::memory_order_relaxed)) {
++#if !defined(__HIP_DEVICE_COMPILE__) && defined(__x86_64__)
++            // one monitor covers one line: only with a single live channel
++            if (mwx != 0 && n_live == 1) {
++                hm_chan * c = live->chan.load(std::memory_order_relaxed);
++                _mm_monitorx(&c->req, 0, 0);
++                if (__atomic_load_n(&c->req, __ATOMIC_ACQUIRE) == live->served) {   // re-check after arming
++                    const uint64_t t0 = stats ? __rdtsc() : 0;
++                    _mm_mwaitx(2 /* timer on */, 0xf0 /* stay in C0: C1 saved no more power (2026-12-11) */, mwx);
++                    if (stats) {
++                        e->mwx_tsc += __rdtsc() - t0;
++                        e->n_mwx++;
++                        const uint64_t dt = __rdtsc() - t0;
++                        if (__atomic_load_n(&c->req, __ATOMIC_RELAXED) != live->served) {
++                            e->n_mwx_wake++;
++                            e->mwx_tsc_wake += dt;
++                        }
++                    }
++                }
++                continue;
++            }
++#endif
++            __builtin_ia32_pause();
++            continue;
++        }
++        std::unique_lock<std::mutex> lock(e->mtx);
++        e->sleeping.store(true);
++        // short: a request that arrives while asleep (a missed arm) waits at most this long
++        e->cv.wait_for(lock, std::chrono::milliseconds(2), [e] {
++            return hm_now_us() < e->armed_until.load(std::memory_order_relaxed);
++        });
++        e->sleeping.store(false);
++    }
++}
++
++void ggml_backend_cuda_host_moe_init(ggml_backend_dev_t cpu_dev, int n_threads) {
++    if (!hm_env_on() || cpu_dev == nullptr) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_hm_init_mtx);
++    if (g_hm != nullptr) {
++        return;
++    }
++    ggml_backend_t cpu = ggml_backend_dev_init(cpu_dev, nullptr);
++    if (cpu == nullptr) {
++        GGML_LOG_WARN("%s: could not create the CPU backend, host-moe stays off\n", __func__);
++        return;
++    }
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(cpu_dev);
++    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
++    // The dispatcher's team competes with the main thread (now busy-waiting the whole token) and the HIP runtime:
++    // on a 16-core 9950X3D 12 threads beat 16 by ~7% (8: -6%, 14/15: same as 12).  Default 3/4 of the physical
++    // cores (hardware_concurrency / 2, the same SMT assumption as the CPU backend's MoE cap); env overrides.
++    const int hw  = (int) std::thread::hardware_concurrency();
++    int       def = std::max(1, (hw / 2) * 3 / 4);
++    if (const char * e = getenv("GGML_CUDA_HOST_MOE_THREADS")) {
++        def = std::max(1, atoi(e));
++    }
++    n_threads = n_threads > 0 ? std::min(n_threads, def) : def;
++    if (set_n_threads != nullptr) {
++        set_n_threads(cpu, n_threads);
++    }
++    // GGML_CUDA_HOST_MOE_TEAM_CPUS=0-5,8-13: pin the expert team, one thread per CPU (the dispatcher is thread 0)
++    if (const char * tc = getenv("GGML_CUDA_HOST_MOE_TEAM_CPUS")) {
++        std::vector<int> cpus = hm_parse_cpus(tc);
++        typedef bool (*set_team_t)(ggml_backend_t, const int *, int);
++        auto set_team = (set_team_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu_dev), "ggml_backend_cpu_set_team_cpus");
++        if ((int) cpus.size() < n_threads || set_team == nullptr || !set_team(cpu, cpus.data(), n_threads)) {
++            GGML_LOG_WARN("%s: GGML_CUDA_HOST_MOE_TEAM_CPUS=%s not applied (need >= %d CPUs)\n", __func__, tc, n_threads);
++        } else {
++            GGML_LOG_INFO("%s: expert team pinned to %s\n", __func__, tc);
++        }
++    }
++    hm_engine * e = new hm_engine();
++    e->cpu = cpu;
++    e->thr = std::thread(hm_dispatch_loop, e);
++    e->thr.detach();
++    g_hm = e;
++    if (getenv("GGML_CUDA_HOST_MOE_STATS") != nullptr) {
++        atexit(hm_stats_print);
++    }
++    GGML_LOG_INFO("%s: host-expert MoE via doorbell: on (<= %lld tokens, %d CPU threads)\n",
++                  __func__, (long long) hm_max_tok(), n_threads);
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// scheduler hooks
++
++static bool hm_plain_host_weight(const ggml_tensor * w) {
++    if (w == nullptr || w->buffer == nullptr || w->view_src != nullptr) {
++        return false;
++    }
++    if (ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++        !ggml_backend_buffer_is_host(w->buffer)) {
++        return false;
++    }
++    // a device-owned host type (pinned / mapped expert tiers) is the delivery's GPU path, not this one
++    return ggml_backend_buft_get_device(w->buffer->buft) == nullptr ||
++           ggml_backend_dev_type(ggml_backend_buft_get_device(w->buffer->buft)) == GGML_BACKEND_DEVICE_TYPE_CPU;
++}
++
++static bool hm_node_ok(const ggml_tensor * op) {
++    const ggml_tensor * src1 = op->src[1];
++    const ggml_tensor * ids  = op->src[2];
++    if (op->type != GGML_TYPE_F32 || src1 == nullptr || ids == nullptr || src1->type != GGML_TYPE_F32 ||
++        ids->type != GGML_TYPE_I32 || src1->nb[0] != sizeof(float) || src1->ne[3] != 1 || ids->ne[2] != 1 ||
++        op->src[3] != nullptr || ggml_get_src_scale(op, 0) != nullptr || !ggml_is_contiguous(op)) {
++        return false;
++    }
++    // staging is sized for the widest ubatch served
++    const int64_t n_tok = hm_max_tok();
++    return (size_t) (src1->ne[0] * src1->ne[1] * n_tok) * sizeof(float)   <= HM_SRC1_BYTES &&
++           (size_t) (ids->ne[0] * n_tok) * sizeof(int32_t)                 <= HM_IDS_BYTES  &&
++           (size_t) (op->ne[0] * op->ne[1] * n_tok) * sizeof(float)        <= HM_DST_BYTES;
++}
++
++bool ggml_cuda_host_moe_offload_op(const ggml_tensor * op) {
++    if (g_hm == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->ne[2] > hm_max_tok() ||
++        !hm_plain_host_weight(op->src[0]) || !hm_node_ok(op)) {
++        return false;
++    }
++    g_hm->approved.insert(op->src[0]);
++    return true;
++}
++
++bool ggml_cuda_host_moe_is_node(const ggml_tensor * dst) {
++    // offload_op accepted this weight's node shape; the width check keeps prefill on its own paths
++    return g_hm != nullptr && dst->op == GGML_OP_MUL_MAT_ID && dst->ne[2] <= hm_max_tok() &&
++           hm_plain_host_weight(dst->src[0]) && g_hm->approved.count(dst->src[0]) != 0;
++}
++
++bool ggml_backend_cuda_host_moe_serves(ggml_backend_t backend, const ggml_tensor * node) {
++    GGML_UNUSED(backend);
++    return ggml_cuda_host_moe_is_node(node);
++}
++
++static void hm_place(int device);
++static double hm_res_cached_mib();
++
++void ggml_cuda_host_moe_arm(int device) {
++    hm_engine * e = g_hm;
++    if (e == nullptr) {
++        return;
++    }
++    if (!e->placed && !g_hm_deferred) {
++        hm_place(device);
++    }
++    static int n_dbg = 0;
++    if (e->placed && n_dbg < 6) {
++        const double c = hm_res_cached_mib();
++        if (c >= 0) fprintf(stderr, "host-moe dbg: graph %d: resident host pages cached %.0f MiB\n", n_dbg, c);
++        n_dbg++;
++    }
++    hm_chan * c = e->dev[device].chan.load(std::memory_order_relaxed);
++    if (c != nullptr && __atomic_load_n(&c->err, __ATOMIC_RELAXED) != 0) {
++        GGML_ABORT("host-moe: round trip %u failed on device %d (CPU compute error, or the GPU wait timed out)",
++                   c->err, device);
++    }
++    e->armed_until.store(hm_now_us() + hm_spin_us(), std::memory_order_relaxed);
++    if (e->sleeping.load(std::memory_order_relaxed)) {
++        std::lock_guard<std::mutex> lock(e->mtx);
++        e->cv.notify_one();
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// the GPU side
++
++static hm_dev & hm_dev_get(int device) {
++    hm_dev & d = g_hm->dev[device];
++    if (d.chan.load(std::memory_order_relaxed) != nullptr) {
++        return d;
++    }
++    ggml_cuda_set_device(device);
++    void * p = nullptr;
++    const size_t bytes = sizeof(hm_chan) + HM_SRC1_BYTES + 2 * HM_IDS_BYTES + 2 * HM_DST_BYTES + HM_RING * sizeof(hm_slot);
++    CUDA_CHECK(hipHostMalloc(&p, bytes, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
++    memset(p, 0, bytes);
++    char * base = (char *) p;
++    d.st_src1 = (float   *) (base + sizeof(hm_chan));
++    d.st_ids  = (int32_t *) (base + sizeof(hm_chan) + HM_SRC1_BYTES);
++    d.st_dst  = (float   *) (base + sizeof(hm_chan) + HM_SRC1_BYTES + HM_IDS_BYTES);
++    d.st_dst2 = (float   *) (base + sizeof(hm_chan) + HM_SRC1_BYTES + HM_IDS_BYTES + HM_DST_BYTES);
++    d.st_raw  = (int32_t *) (base + sizeof(hm_chan) + HM_SRC1_BYTES + HM_IDS_BYTES + 2 * HM_DST_BYTES);
++    d.ring    = (hm_slot *) (base + sizeof(hm_chan) + HM_SRC1_BYTES + 2 * HM_IDS_BYTES + 2 * HM_DST_BYTES);
++    // [0] request counter, [1] k_hm_post arrivals, [2] skipped, [3] answered (POLL1: block 0 saw done), [4] timed out
++    CUDA_CHECK(cudaMalloc((void **) &d.seq, 5 * sizeof(uint32_t)));
++    CUDA_CHECK(cudaMemset(d.seq, 0, 5 * sizeof(uint32_t)));
++    CUDA_CHECK(cudaMalloc((void **) &d.gpu_ids, HM_IDS_BYTES));
++    CUDA_CHECK(cudaDeviceSynchronize());
++    d.chan.store((hm_chan *) p, std::memory_order_release);
++    return d;
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// static expert placement: the hottest k experts of every host layer get a VRAM copy
++//
++// GGML_CUDA_HOST_MOE_RESIDENT=FILE   one line per layer: "<layer> <expert> <expert> ...", hottest first
++// GGML_CUDA_HOST_MOE_FREE_GIB=G      VRAM to leave free when placing (default 1.5); k is the same for every layer
++// GGML_CUDA_HOST_MOE_RESIDENT_K=K    fixed k instead (0: place nothing, for A/B)
++
++static int hm_layer_of(const ggml_tensor * w) {
++    int il = -1;
++    return sscanf(w->name, "blk.%d.", &il) == 1 ? il : -1;
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// dynamic placement (GGML_CUDA_HOST_MOE_ADAPT=1):
++// the dispatcher counts every routed id of a layer's down job at decode widths; every ADAPT_EVERY steps the
++// adapter thread pairs the hottest non-resident expert of each layer with its coldest resident one while the
++// gain holds, keeps the top ADAPT_SWAPS pairs over all layers, decays the counts, and copies the candidates'
++// host bytes into a pinned bounce buffer.  The main thread then enqueues, before its next graph and on the
++// doorbell's own stream, the slot copies and the map uploads, so every earlier graph has finished with the old
++// slot contents and every later one sees the new map.  The next batch waits for that copy's event.
++//
++// GGML_CUDA_HOST_MOE_ADAPT_EVERY (4 steps), _ADAPT_SWAPS (24), _ADAPT_GAIN (1.5), _ADAPT_DECAY (0.7),
++// _ADAPT_MINC (2), _ADAPT_MAX_TOK (8: widths counted), _ADAPT_LOG (500 steps: windowed VRAM hit rate on stderr),
++// _ADAPT_CHECK=1 (read every landed slot back and compare it with the host bytes; slow, for gates),
++// _ADAPT_DROP (pageout|cold|none, default pageout: what happens to an admitted expert's host pages),
++// _ADAPT_RATE (0: off; R > 0: R swaps per verified position, so swaps and victim disk reads scale with tokens, not
++// steps; credit carries over up to _ADAPT_SWAPS, which stays the per-window cap and sizes the bounce).
++//
++// RAM tier (on when every placed bank is a file mapping): the host copies of the non-resident experts are a cache
++// over the model file too.  Admitted experts' host pages are paged out; the adapter keeps the non-resident ones it
++// knows to be in RAM (hm_layer::touch) within MemAvailable - GGML_CUDA_HOST_MOE_RAM_FLOOR_GIB (6) by paging out the
++// least recently read.  At start a background thread reads the non-resident experts into RAM
++// under the same budget (_RAM_PRELOAD=0 off).  The adapt log line reports the tracked RAM set against mincore.
++
++static void hm_drop_range(const char * p, size_t n, int how) {
++#if defined(__linux__)
++    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
++    const uintptr_t a  = ((uintptr_t) p + pg - 1) & ~(pg - 1);
++    const uintptr_t b  = ((uintptr_t) p + n) & ~(pg - 1);
++    if (b <= a) {
++        return;
++    }
++    if (how == 1) {
++        madvise((void *) a, b - a, MADV_COLD);
++    } else if (how == 2) {
++        madvise((void *) a, b - a, MADV_PAGEOUT);
++    }
++    if (how == 3) {
++        madvise((void *) a, b - a, MADV_POPULATE_READ);   // a victim's host bytes, before the CPU needs them again
++    }
++#else
++    GGML_UNUSED(p); GGML_UNUSED(n); GGML_UNUSED(how);
++#endif
++}
++
++// RAM tier helpers
++static int64_t hm_meminfo_bytes(const char * key) {
++    int64_t v = -1;
++    if (FILE * f = fopen("/proc/meminfo", "r")) {
++        char line[256];
++        const size_t n = strlen(key);
++        while (fgets(line, sizeof(line), f)) {
++            if (strncmp(line, key, n) == 0 && line[n] == ':') {
++                v = atoll(line + n + 1) * 1024;
++                break;
++            }
++        }
++        fclose(f);
++    }
++    return v;
++}
++
++static double hm_psi_some10() {
++    double v = -1;
++    if (FILE * f = fopen("/proc/pressure/memory", "r")) {
++        if (fscanf(f, "some avg10=%lf", &v) != 1) v = -1;
++        fclose(f);
++    }
++    return v;
++}
++
++// does p lie in a file mapping (/proc/self/maps: non-zero inode)?  PAGEOUT on anonymous memory would swap.
++static bool hm_file_backed(const void * p) {
++    bool ok = false;
++    if (FILE * f = fopen("/proc/self/maps", "r")) {
++        char line[1024];
++        while (fgets(line, sizeof(line), f)) {
++            unsigned long a, b, inode = 0;
++            if (sscanf(line, "%lx-%lx %*s %*s %*s %lu", &a, &b, &inode) == 3 && (uintptr_t) p >= a && (uintptr_t) p < b) {
++                ok = inode != 0;
++                break;
++            }
++        }
++        fclose(f);
++    }
++    return ok;
++}
++
++// bytes of expert x's host pages (page-aligned interiors, as hm_drop_range treats them) in the page cache
++static size_t hm_cached_bytes(const hm_layer * L, int64_t x, std::vector<unsigned char> & v) {
++    size_t n = 0;
++#if defined(__linux__)
++    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
++    for (const ggml_tensor * w : L->banks) {
++        const uintptr_t p = (uintptr_t) w->data + (size_t) x * w->nb[2];
++        const uintptr_t a = (p + pg - 1) & ~(pg - 1);
++        const uintptr_t b = (p + w->nb[2]) & ~(pg - 1);
++        if (b <= a) continue;
++        v.resize((b - a) / pg);
++        if (mincore((void *) a, b - a, v.data()) == 0) {
++            for (unsigned char c : v) n += (c & 1) * pg;
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(x); GGML_UNUSED(v);
++#endif
++    return n;
++}
++
++// bytes of expert x's host pages mapped in this process (/proc/self/pagemap bit 63); a cached page that is not
++// mapped is only page cache (readahead spill, say), which MADV_PAGEOUT does not reach but the kernel reclaims first
++static size_t hm_mapped_bytes(const hm_layer * L, int64_t x) {
++    size_t n = 0;
++#if defined(__linux__)
++    static const int fd = open("/proc/self/pagemap", O_RDONLY);
++    if (fd < 0) return 0;
++    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
++    std::vector<uint64_t> v;
++    for (const ggml_tensor * w : L->banks) {
++        const uintptr_t p = (uintptr_t) w->data + (size_t) x * w->nb[2];
++        const uintptr_t a = (p + pg - 1) & ~(pg - 1);
++        const uintptr_t b = (p + w->nb[2]) & ~(pg - 1);
++        if (b <= a) continue;
++        v.resize((b - a) / pg);
++        if (pread(fd, v.data(), v.size() * 8, (off_t) (a / pg * 8)) == (ssize_t) (v.size() * 8)) {
++            for (uint64_t e : v) n += (e >> 63) * pg;
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(x);
++#endif
++    return n;
++}
++
++// adapter thread, while the main thread does not write map_h (batch_state != 1)
++static size_t hm_ram_tracked(const hm_engine * e) {
++    size_t n = 0;
++    for (const hm_layer * L : e->layers) {
++        if (L == nullptr) continue;
++        for (int64_t x = 0; x < L->n_exp; x++) {
++            n += (L->map_h[x] < 0 && L->touch[x].load(std::memory_order_relaxed) > 0) ? L->per_exp : 0;
++        }
++    }
++    return n;
++}
++
++// non-expert memory the kernel could still hand out (MemAvailable counts our own expert pages as reclaimable)
++static int64_t hm_ram_room(const hm_engine * e, double floor_gib) {
++    return hm_meminfo_bytes("MemAvailable") - (int64_t) hm_ram_tracked(e) - (int64_t) (floor_gib * 1073741824.0);
++}
++
++// over budget: page out the least recently read non-resident experts until the room is back above margin
++static void hm_ram_enforce(hm_engine * e, double floor_gib) {
++    static const int64_t margin = 512ll << 20;
++    int64_t room = hm_ram_room(e, floor_gib);
++    if (room >= 0) {
++        return;
++    }
++    struct ent { uint32_t t; int il; int x; };
++    std::vector<ent> v;
++    for (int il = 0; il < HM_MAX_LAYERS; il++) {
++        const hm_layer * L = e->layers[il];
++        if (L == nullptr) continue;
++        for (int64_t x = 0; x < L->n_exp; x++) {
++            const uint32_t t = L->touch[x].load(std::memory_order_relaxed);
++            if (L->map_h[x] < 0 && t > 0) v.push_back({ t, il, (int) x });
++        }
++    }
++    std::sort(v.begin(), v.end(), [](const ent & a, const ent & b) { return a.t < b.t; });
++    for (size_t i = 0; i < v.size() && room < margin; i++) {
++        hm_layer * L = e->layers[v[i].il];
++        for (const ggml_tensor * w : L->banks) {
++            hm_drop_range((const char *) w->data + (size_t) v[i].x * w->nb[2], w->nb[2], 2);
++        }
++        L->touch[v[i].x].store(0, std::memory_order_relaxed);
++        e->out_bytes += L->per_exp;
++        room += (int64_t) L->per_exp;
++    }
++}
++
++// mincore -> touch: an expert counts as in RAM if at least half its pages are cached.  Returns the cached bytes of
++// non-resident experts (before the resync) and of the residents' host copies.
++static void hm_ram_resync(hm_engine * e, size_t & nonres, size_t & res, size_t * res_mapped = nullptr) {
++    std::vector<unsigned char> v;
++    nonres = res = 0;
++    if (res_mapped) *res_mapped = 0;
++    for (hm_layer * L : e->layers) {
++        if (L == nullptr) continue;
++        for (int64_t x = 0; x < L->n_exp; x++) {
++            const uint32_t t = L->touch[x].load(std::memory_order_relaxed);
++            const size_t c = hm_cached_bytes(L, x, v);
++            if (L->map_h[x] >= 0) {
++                res += c;
++                if (res_mapped && c > 0) *res_mapped += hm_mapped_bytes(L, x);
++                continue;
++            }
++            nonres += c;
++            uint32_t want = 2 * c >= L->per_exp ? (t > 0 ? t : 1) : 0;
++            uint32_t cur  = t;
++            L->touch[x].compare_exchange_strong(cur, want, std::memory_order_relaxed);   // lost race: a fresh read wins
++        }
++    }
++}
++
++// start: read the non-resident experts into RAM while the budget allows (they are cold, stamp 1)
++static void hm_ram_preload(hm_engine * e, double floor_gib) {
++    const int64_t t0 = hm_now_us();
++    size_t n = 0;
++    for (hm_layer * L : e->layers) {
++        if (L == nullptr) continue;
++        for (int64_t x = 0; x < L->n_exp; x++) {
++            if (L->touch[x].load(std::memory_order_relaxed) != 0) continue;
++            if (hm_ram_room(e, floor_gib) < (int64_t) L->per_exp) {
++                fprintf(stderr, "host-moe: RAM tier preload stopped at the budget: %.2f GiB in %.1f s\n", n / 1073741824.0, (hm_now_us() - t0) / 1e6);
++                return;
++            }
++            if (L->map_h[x] >= 0) continue;   // racy against a swap: at worst one expert read for nothing
++            for (const ggml_tensor * w : L->banks) {
++                hm_drop_range((const char *) w->data + (size_t) x * w->nb[2], w->nb[2], 3);
++            }
++            uint32_t z = 0;
++            L->touch[x].compare_exchange_strong(z, 1, std::memory_order_relaxed);
++            n += L->per_exp;
++        }
++    }
++    fprintf(stderr, "host-moe: RAM tier preload done: %.2f GiB in %.1f s\n", n / 1073741824.0, (hm_now_us() - t0) / 1e6);
++}
++
++static void hm_populate(hm_layer * L, int64_t x) {
++    for (const ggml_tensor * w : L->banks) {
++        hm_drop_range((const char *) w->data + (size_t) x * w->nb[2], w->nb[2], 3);
++    }
++}
++
++// after memory pressure eases: read back the most recently used paged-out experts, at most 64 MiB per 250 ms
++// (~256 MB/s), while the room stays above 2 GiB (the budget pages out below 0, so the two cannot chase each other)
++static void hm_ram_refill_loop(hm_engine * e, double floor_gib) {
++    static const int64_t gap  = 2ll << 30;
++    static const size_t  step = 64u << 20;
++    for (;;) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++        int64_t room = hm_ram_room(e, floor_gib);
++        if (room <= gap) {
++            continue;
++        }
++        struct ent { uint32_t t; hm_layer * L; int x; };
++        std::vector<ent> v;
++        for (hm_layer * L : e->layers) {
++            if (L == nullptr) continue;
++            for (int64_t x = 0; x < L->n_exp; x++) {
++                const uint32_t t = L->seen[x].load(std::memory_order_relaxed);
++                if (t > 0 && L->map_h[x] < 0 && L->touch[x].load(std::memory_order_relaxed) == 0) v.push_back({ t, L, (int) x });
++            }
++        }
++        std::sort(v.begin(), v.end(), [](const ent & a, const ent & b) { return a.t > b.t; });
++        size_t done = 0;
++        for (size_t i = 0; i < v.size() && done < step && room > gap; i++) {
++            hm_populate(v[i].L, v[i].x);
++            uint32_t z = 0;
++            v[i].L->touch[v[i].x].compare_exchange_strong(z, v[i].t, std::memory_order_relaxed);   // keeps its LRU place
++            done += v[i].L->per_exp;
++            room -= (int64_t) v[i].L->per_exp;
++        }
++        e->refill_bytes += done;
++    }
++}
++
++static void hm_ram_start_thread(hm_engine * e, double floor_gib, bool preload) {
++    if (preload) {
++        hm_ram_preload(e, floor_gib);
++    }
++    hm_ram_refill_loop(e, floor_gib);
++}
++
++// >= 512-token prompts: while the fill of layer il runs, read the paged-out non-resident experts of the next layers
++// into RAM on another thread, so the fill's copies do not wait on disk one fault at a time
++static void hm_ram_readahead_loop(hm_engine * e) {
++    for (;;) {
++        int il;
++        {
++            std::unique_lock<std::mutex> lk(e->ra_mtx);
++            e->ra_cv.wait(lk, [e] { return !e->ra_q.empty(); });
++            il = e->ra_q.front();
++            e->ra_q.erase(e->ra_q.begin());
++        }
++        hm_layer * L = il >= 0 && il < HM_MAX_LAYERS ? e->layers[il] : nullptr;
++        if (L == nullptr) continue;
++        for (int64_t x = 0; x < L->n_exp; x++) {
++            if (L->map_h[x] < 0 && L->touch[x].load(std::memory_order_relaxed) == 0) {
++                if (hm_ram_room(e, e->ram_floor) < (int64_t) L->per_exp) {
++                    break;   // over budget: the fill reads what it needs itself, read-ahead must not push past the floor
++                }
++                hm_populate(L, x);
++                const uint32_t t = hm_stamp();
++                L->touch[x].store(t, std::memory_order_relaxed);
++                e->ra_bytes += L->per_exp;
++            }
++        }
++    }
++}
++
++static void hm_ram_readahead(hm_engine * e, int il) {
++    static const int depth = (int) hm_env_i("GGML_CUDA_HOST_MOE_RAM_READAHEAD", 2);
++    if (!e->ram_on.load(std::memory_order_relaxed) || depth <= 0 || il == e->ra_last) {
++        return;
++    }
++    e->ra_last = il;
++    static bool started = false;
++    if (!started) {
++        started = true;
++        std::thread(hm_ram_readahead_loop, e).detach();
++    }
++    std::lock_guard<std::mutex> lk(e->ra_mtx);
++    for (int d = 1; d <= depth; d++) {
++        if (std::find(e->ra_q.begin(), e->ra_q.end(), il + d) == e->ra_q.end()) {
++            e->ra_q.push_back(il + d);
++        }
++    }
++    e->ra_cv.notify_one();
++}
++
++// GGML_CUDA_HOST_MOE_RESIDENT_SAVE=FILE: write the learned map in the RESIDENT format (layer, then every expert,
++// hottest first: this server's residents by long-memory heat, then the rest by heat, ties in the loaded order).  Layers
++// without dynamic placement keep their loaded line.  Production points it at the RESIDENT file itself; benches leave
++// it unset so every run starts from the same map.  Written every _RESIDENT_SAVE_STEPS (2000) steps and at exit, via
++// FILE.tmp + rename, and only after 500 decode steps (a short-lived server keeps the old map).
++static void hm_save_map(hm_engine * e) {
++    const char * path = getenv("GGML_CUDA_HOST_MOE_RESIDENT_SAVE");
++    if (path == nullptr || e->order0.empty() || e->steps.load() < 500) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(e->save_mtx);
++    const std::string tmp = std::string(path) + ".tmp";
++    FILE * f = fopen(tmp.c_str(), "w");
++    if (f == nullptr) {
++        fprintf(stderr, "host-moe: cannot write %s\n", tmp.c_str());
++        return;
++    }
++    for (const auto & [il, v0] : e->order0) {
++        const hm_layer * L = il >= 0 && il < HM_MAX_LAYERS ? e->layers[il] : nullptr;
++        std::vector<int32_t> v = v0;
++        if (L != nullptr) {
++            std::vector<int32_t> rank(L->n_exp, (int32_t) v0.size());
++            for (size_t i = 0; i < v0.size(); i++) {
++                if (v0[i] >= 0 && v0[i] < L->n_exp) rank[v0[i]] = (int32_t) i;
++            }
++            // sort a snapshot: the adapter keeps updating slow[] (and the main thread map_h) while the exit save runs,
++            // and a comparator over changing values is undefined behaviour in std::sort
++            std::vector<char>  res(L->n_exp);
++            std::vector<float> heat(L->n_exp);
++            v.clear();
++            for (int64_t x = 0; x < L->n_exp; x++) {
++                v.push_back((int32_t) x);
++                res[x]  = L->map_h[x] >= 0;
++                heat[x] = L->slow[x];
++            }
++            std::sort(v.begin(), v.end(), [&res, &heat, &rank](int32_t a, int32_t b) {
++                if (res[a] != res[b]) return res[a] > res[b];
++                if (heat[a] != heat[b]) return heat[a] > heat[b];
++                return rank[a] < rank[b];
++            });
++        }
++        fprintf(f, "%d", il);
++        for (int32_t x : v) fprintf(f, " %d", x);
++        fputc('\n', f);
++    }
++    const bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
++    fclose(f);
++    if (!ok || rename(tmp.c_str(), path) != 0) {
++        fprintf(stderr, "host-moe: saving the learned map to %s failed\n", path);
++        return;
++    }
++    fprintf(stderr, "host-moe: learned map saved to %s at step %llu\n", path, (unsigned long long) e->steps.load());
++}
++
++static void hm_save_map_exit() {
++    if (g_hm != nullptr) hm_save_map(g_hm);
++}
++
++static void hm_adapt_loop(hm_engine * e, int device) {
++    const int64_t every  = std::max<int64_t>(1, hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_EVERY", 4));
++    const int64_t nswaps = std::max<int64_t>(1, hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_SWAPS", 24));
++    const double  gain   = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_GAIN", 1.5);
++    const double  decay  = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_DECAY", 0.7);
++    const double  minc   = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_MINC", 2.0);
++    const int64_t logn   = hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_LOG", 500);
++    const bool    check  = hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_CHECK", 0) != 0;
++    const char *  dropv  = getenv("GGML_CUDA_HOST_MOE_ADAPT_DROP");
++    const bool    ram    = e->ram_on.load();
++    const int     drop   = !ram ? 0 : !dropv || !strcmp(dropv, "pageout") ? 2 : !strcmp(dropv, "cold") ? 1 : 0;
++    const double  rfloor = hm_env_f("GGML_CUDA_HOST_MOE_RAM_FLOOR_GIB", 6.0);
++    const double  rate   = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_RATE", 0.0);   // swaps per verified position; 0: ADAPT_SWAPS per window
++    // adaptive rate: _ADAPT_RATE_LO and _ADAPT_RATE_HI both > 0 (a fixed _ADAPT_RATE wins; HI >= ~6 = the _ADAPT_SWAPS
++    // window cap, today's rate); hit rate = EWMA over _ADAPT_HIT_POS (250) verified positions; fast (rate HI) once it
++    // falls _ADAPT_FAST_ENTER (5) points below its best, until it is back within _ADAPT_FAST_EXIT (2) of that best or
++    // has gained < 1 point in _ADAPT_PLATEAU (450) positions (a lower ceiling: new kind of work, which then becomes the
++    // best); a new server starts fast and leaves on the plateau.  Best decays _ADAPT_BEST_DECAY (0.005) points per
++    // position, so a lasting lower ceiling stops re-entering fast mode.
++    const double  rate_lo    = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_RATE_LO", 0.0);
++    const double  rate_hi    = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_RATE_HI", 0.0);
++    const bool    auto_rate  = rate <= 0 && rate_lo > 0 && rate_hi > 0;
++    const double  hit_pos    = std::max(1.0, hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_HIT_POS", 250.0));
++    const double  fast_enter = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_FAST_ENTER", 5.0);
++    const double  fast_exit  = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_FAST_EXIT", 2.0);
++    const double  best_decay = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_BEST_DECAY", 0.005);
++    const double  plateau    = hm_env_f("GGML_CUDA_HOST_MOE_ADAPT_PLATEAU", 450.0);
++    double        hit = -1, best = 0, peak = 0, target = 200.0;   // target 200: at start only the plateau ends fast mode
++    bool          fast = true;   // a new server starts from a stored map: recover first
++    uint64_t      peak_ps = 0;
++    double        credit = 0;
++    uint64_t      last_pos = 0;
++    int64_t       next_ram = 0;
++    e->ram_floor = rfloor;
++    if (ram) {
++        size_t nr = 0, r = 0;
++        const int64_t t0 = hm_now_us();
++        hm_ram_resync(e, nr, r);
++        fprintf(stderr, "host-moe: RAM tier on: floor %.1f GiB; non-resident cached %.2f GiB, "
++                        "resident host copies cached %.2f GiB (mincore %.0f ms)\n", rfloor,
++                nr / 1073741824.0, r / 1073741824.0, (hm_now_us() - t0) / 1e3);
++        std::thread(hm_ram_start_thread, e, rfloor, hm_env_i("GGML_CUDA_HOST_MOE_RAM_PRELOAD", 1) != 0).detach();
++    }
++    ggml_cuda_set_device(device);
++    cudaStream_t chk = nullptr;
++    if (check) {
++        CUDA_CHECK(cudaStreamCreateWithFlags(&chk, cudaStreamNonBlocking));
++    }
++    std::vector<char> rb;
++    uint64_t next = every, next_log = logn, n_checked = 0;
++    const uint64_t save_steps = (uint64_t) std::max<int64_t>(0, hm_env_i("GGML_CUDA_HOST_MOE_RESIDENT_SAVE_STEPS", 2000));
++    uint64_t next_save = save_steps;
++    std::vector<hm_swap> landed;
++    for (;;) {
++        // the last batch's copies must have landed before the bounce and the maps' shadows are reused
++        if (e->batch_state.load(std::memory_order_acquire) == 2) {
++            CUDA_CHECK(cudaEventSynchronize(e->batch_ev));
++            if (e->apply_ev1 != nullptr) {
++                float ms = 0;
++                if (hipEventElapsedTime(&ms, e->apply_ev0, e->apply_ev1) == cudaSuccess) {
++                    e->t_apply_ms += ms;
++                    e->n_batch_timed++;
++                }
++                (void) cudaGetLastError();
++            }
++            for (const hm_swap & s : landed) {
++                hm_layer * L = e->layers[s.layer];
++                const int slot = L->map_h[s.cand];
++                GGML_ASSERT(slot >= 0 && L->map_h[s.victim] < 0 && L->slot_exp[slot] == s.cand);
++                for (size_t b = 0; b < L->banks.size(); b++) {
++                    const size_t eb = L->banks[b]->nb[2];
++                    const char * host = (const char *) L->banks[b]->data + (size_t) s.cand * eb;
++                    if (check) {
++                        rb.resize(eb);
++                        CUDA_CHECK(cudaMemcpyAsync(rb.data(), L->res[b]->data + (size_t) slot * eb, eb, cudaMemcpyDeviceToHost, chk));
++                        CUDA_CHECK(cudaStreamSynchronize(chk));
++                        GGML_ASSERT(memcmp(rb.data(), host, eb) == 0 && "host-moe: a swapped slot differs from its host expert");
++                    }
++                    hm_drop_range(host, eb, drop);
++                }
++                if (drop == 2) {
++                    L->touch[s.cand].store(0, std::memory_order_relaxed);
++                }
++            }
++            if (check) {
++                for (int il = 0; il < HM_MAX_LAYERS; il++) {   // bijection: k residents, each slot's expert maps back to it
++                    const hm_layer * L = e->layers[il];
++                    if (L == nullptr) continue;
++                    int64_t nres = 0;
++                    for (int64_t x = 0; x < L->n_exp; x++) {
++                        nres += L->map_h[x] >= 0;
++                    }
++                    GGML_ASSERT(nres == (int64_t) L->slot_exp.size());
++                    for (size_t s = 0; s < L->slot_exp.size(); s++) {
++                        GGML_ASSERT(L->map_h[L->slot_exp[s]] == (int32_t) s);
++                    }
++                }
++                n_checked += landed.size();
++            }
++            landed.clear();
++            e->batch_state.store(0, std::memory_order_release);
++        }
++        // RAM budget, also while no decode steps run (a prompt read, idle, another process growing)
++        if (ram && hm_now_us() >= next_ram && e->batch_state.load(std::memory_order_acquire) != 1) {
++            hm_ram_enforce(e, rfloor);
++            next_ram = hm_now_us() + 200000;
++        }
++        const uint64_t st = e->steps.load(std::memory_order_relaxed);
++        if (save_steps > 0 && st >= next_save && e->batch_state.load(std::memory_order_acquire) != 1) {   // map_h stable
++            hm_save_map(e);
++            next_save = st + save_steps;
++        }
++        if (logn > 0 && st >= next_log && e->batch_state.load(std::memory_order_acquire) != 1) {
++            // map consistency: device map vs the host shadow, and k residents per layer (always on: cheap, at log time)
++            {
++                std::vector<int32_t> md;
++                int bad_layers = 0, bad_count = 0;
++                for (int il = 0; il < HM_MAX_LAYERS; il++) {
++                    const hm_layer * L = e->layers[il];
++                    if (L == nullptr) continue;
++                    md.resize(L->n_exp);
++                    // own non-blocking stream: a legacy-stream copy fails while the main thread captures a graph
++                    static cudaStream_t mst = [] { cudaStream_t x; CUDA_CHECK(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking)); return x; }();
++                    CUDA_CHECK(cudaMemcpyAsync(md.data(), L->map_d, L->n_exp * sizeof(int32_t), cudaMemcpyDeviceToHost, mst));
++                    CUDA_CHECK(cudaStreamSynchronize(mst));
++                    int64_t nres = 0;
++                    for (int64_t x = 0; x < L->n_exp; x++) nres += L->map_h[x] >= 0;
++                    if (memcmp(md.data(), L->map_h, L->n_exp * sizeof(int32_t)) != 0) bad_layers++;
++                    if (nres != (int64_t) L->slot_exp.size()) bad_count++;
++                }
++                if (bad_layers || bad_count) {
++                    fprintf(stderr, "host-moe: MAP INCONSISTENT at step %llu: %d layers map_d != map_h, %d layers with a wrong resident count\n",
++                            (unsigned long long) st, bad_layers, bad_count);
++                }
++            }
++            const uint64_t r = e->win_rows.exchange(0), h = e->win_hits.exchange(0);
++            fprintf(stderr, "host-moe: adapt step %llu (%llu positions): VRAM hits %.1f%% over the last %lld steps, %llu swaps so far%s\n",
++                    (unsigned long long) st, (unsigned long long) e->positions.load(), r ? 100.0 * h / r : 0.0, (long long) logn, (unsigned long long) e->n_swaps,
++                    check ? " (checked)" : "");
++            if (ram) {
++                const size_t tracked = hm_ram_tracked(e);
++                size_t nr = 0, rc = 0, rm = 0;
++                const int64_t t0 = hm_now_us();
++                hm_ram_resync(e, nr, rc, &rm);
++                fprintf(stderr, "host-moe: RAM tier: tracked %.2f GiB, mincore %.2f GiB (%.0f ms), resident host copies %.2f GiB (%.2f mapped); "
++                                "MemAvailable %.2f GiB, PSI some10 %.2f; victims read %.2f GiB in %.1f s, paged out %.2f GiB, "
++                                "refilled %.2f GiB, read ahead %.2f GiB\n",
++                        tracked / 1073741824.0, nr / 1073741824.0, (hm_now_us() - t0) / 1e3, rc / 1073741824.0, rm / 1073741824.0,
++                        hm_meminfo_bytes("MemAvailable") / 1073741824.0, hm_psi_some10(), e->pop_bytes.load() / 1073741824.0,
++                        e->pop_us.load() / 1e6, e->out_bytes / 1073741824.0,
++                        e->refill_bytes.load() / 1073741824.0, e->ra_bytes.load() / 1073741824.0);
++            }
++            next_log = st + logn;
++        }
++        if (st < next || e->batch_state.load(std::memory_order_acquire) != 0) {
++            std::this_thread::sleep_for(std::chrono::microseconds(500));
++            continue;
++        }
++        next = st + every;
++
++        // choose
++        struct pick { double g; int layer, cand, victim; };
++        std::vector<pick> picks;
++        for (int il = 0; il < HM_MAX_LAYERS; il++) {
++            hm_layer * L = e->layers[il];
++            if (L == nullptr) continue;
++            float * c = L->cnt;
++            for (int64_t x = 0; x < L->n_exp; x++) {
++                const float add = (float) L->raw[x].exchange(0, std::memory_order_relaxed);
++                c[x] += add;
++                L->slow[x] = L->slow[x] * 0.999f + add;   // half-life ~700 windows (~6K tokens with MTP)
++            }
++            std::vector<int> cands, vics(L->slot_exp.begin(), L->slot_exp.end());
++            for (int64_t x = 0; x < L->n_exp; x++) {
++                if (L->map_h[x] < 0 && c[x] >= minc) cands.push_back((int) x);
++            }
++            const size_t m = std::min(cands.size(), (size_t) nswaps);
++            std::partial_sort(cands.begin(), cands.begin() + m, cands.end(), [c](int a, int b) { return c[a] > c[b]; });
++            std::partial_sort(vics.begin(), vics.begin() + std::min(vics.size(), m), vics.end(), [c](int a, int b) { return c[a] < c[b]; });
++            for (size_t i = 0; i < m && i < vics.size(); i++) {
++                if (c[cands[i]] < c[vics[i]] + gain) break;
++                picks.push_back({ c[cands[i]] - c[vics[i]], il, cands[i], vics[i] });
++            }
++            for (int64_t x = 0; x < L->n_exp; x++) {
++                c[x] *= (float) decay;
++            }
++        }
++        size_t allow = (size_t) nswaps;
++        if (rate > 0 || auto_rate) {
++            // budget per verified position, not per step: an MTP step verifies ~2.3-2.7 positions, a no-MTP step 1
++            const uint64_t ps = e->positions.load(std::memory_order_relaxed);
++            double r = rate;
++            if (auto_rate) {
++                // fast while the hit rate is recovering (below its slowly decaying best), slow once it is back
++                const uint64_t rr = e->ad_rows.exchange(0, std::memory_order_relaxed), hh = e->ad_hits.exchange(0, std::memory_order_relaxed);
++                if (rr > 0) {
++                    const double h = 100.0 * (double) hh / (double) rr;
++                    const double dp = (double) (ps - last_pos);   // positions, so MTP and no-MTP average over the same tokens
++                    const double a = std::min(1.0, dp / hit_pos);
++                    hit  = hit < 0 ? h : hit + a * (h - hit);
++                    best = std::max(hit, best - best_decay * dp);
++                    if (hit >= peak + 1.0) {
++                        peak    = hit;
++                        peak_ps = ps;
++                    }
++                    bool f = fast;
++                    if (fast) {
++                        // back near the hit rate seen before the drop, or no 1-point gain for _ADAPT_PLATEAU positions
++                        f = !(hit >= target - fast_exit || (double) (ps - peak_ps) > plateau);
++                        if (!f && hit < target - fast_exit) {
++                            best = hit;   // plateaued below the old best: this work's ceiling is lower, take it as the new best
++                        }
++                    } else if (hit < best - fast_enter) {
++                        f       = true;
++                        target  = best;
++                        peak    = hit;
++                        peak_ps = ps;
++                    }
++                    if (f != fast && logn > 0) {
++                        fprintf(stderr, "host-moe: adapt step %llu: swap rate %s (hits %.1f%%, best %.1f%%)\n",
++                                (unsigned long long) st, f ? "fast" : "slow", hit, best);
++                    }
++                    fast = f;
++                }
++                r = fast ? rate_hi : rate_lo;
++                if (fast) e->fast_pos += ps - last_pos;
++            }
++            credit = std::min(credit + r * (double) (ps - last_pos), (double) nswaps);
++            last_pos = ps;
++            allow = (size_t) credit;
++        }
++        if (picks.empty() || allow == 0) {
++            continue;
++        }
++        std::sort(picks.begin(), picks.end(), [](const pick & a, const pick & b) { return a.g > b.g; });
++        picks.resize(std::min(picks.size(), allow));
++
++        // stage: candidate bytes into the bounce; the victim's host bytes back into RAM before it leaves VRAM
++        if (ram) {
++            hm_ram_enforce(e, rfloor);   // make room before reading victims back
++        }
++        e->batch.clear();
++        size_t off = 0;
++        for (const pick & p : picks) {
++            hm_layer * L = e->layers[p.layer];
++            if (off + L->per_exp > e->bounce_bytes) break;
++            e->batch.push_back({ p.layer, p.victim, p.cand, off });
++            const int64_t t0 = hm_now_us();
++            for (const ggml_tensor * w : L->banks) {
++                const size_t eb = w->nb[2];
++                memcpy(e->bounce + off, (const char *) w->data + (size_t) p.cand * eb, eb);
++                hm_drop_range((const char *) w->data + (size_t) p.victim * eb, eb, 3);
++                off += eb;
++            }
++            L->seen[p.victim].store(hm_stamp(), std::memory_order_relaxed);
++            if (L->touch[p.victim].exchange(hm_stamp(), std::memory_order_relaxed) == 0) {
++                e->pop_bytes += L->per_exp;
++            }
++            e->pop_us += hm_now_us() - t0;
++        }
++        if (e->batch.empty()) {
++            continue;
++        }
++        landed = e->batch;
++        credit = std::max(0.0, credit - (double) e->batch.size());
++        e->batch_state.store(1, std::memory_order_release);
++    }
++}
++
++static void hm_adapt_start(int device) {
++    hm_engine * e = g_hm;
++    size_t per = 0;
++    for (const hm_layer * L : e->layers) {
++        per = L ? std::max(per, L->per_exp) : per;
++    }
++    if (per == 0) {
++        return;
++    }
++    e->bounce_bytes = per * (size_t) std::max<int64_t>(1, hm_env_i("GGML_CUDA_HOST_MOE_ADAPT_SWAPS", 24));
++    bool files = true;
++    for (const hm_layer * L : e->layers) {
++        for (size_t b = 0; L != nullptr && b < L->banks.size(); b++) {
++            files = files && hm_file_backed(L->banks[b]->data);
++        }
++    }
++    if (!files) {
++        fprintf(stderr, "host-moe: expert banks are not all file mappings (no mmap?): RAM tier off, admitted experts' host pages kept\n");
++    }
++    e->ram_on.store(files);
++    CUDA_CHECK(hipHostMalloc((void **) &e->bounce, e->bounce_bytes, hipHostMallocDefault));
++    CUDA_CHECK(cudaEventCreateWithFlags(&e->batch_ev, cudaEventDisableTiming));
++    if (getenv("GGML_CUDA_HOST_MOE_STATS") != nullptr) {
++        CUDA_CHECK(hipEventCreate(&e->apply_ev0));
++        CUDA_CHECK(hipEventCreate(&e->apply_ev1));
++    }
++    if (getenv("GGML_CUDA_HOST_MOE_RESIDENT_SAVE") != nullptr) {
++        atexit(hm_save_map_exit);
++    }
++    std::thread(hm_adapt_loop, e, device).detach();
++    fprintf(stderr, "host-moe: dynamic placement on (bounce %.0f MiB)\n", e->bounce_bytes / 1048576.0);
++}
++
++// main thread, before a graph and outside capture: apply a ready batch on the doorbell's stream
++void ggml_cuda_host_moe_adapt(int device, cudaStream_t stream) {
++    GGML_UNUSED(device);
++    hm_engine * e = g_hm;
++    if (e == nullptr || e->batch_state.load(std::memory_order_acquire) != 1 || stream != e->stream) {
++        return;
++    }
++    // a bank fill on the copy stream may still read the slots this batch overwrites: try again before the next graph
++    if (e->staged && cudaEventQuery(e->stage_ev) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return;
++    }
++    if (e->apply_ev0 != nullptr) {
++        CUDA_CHECK(cudaEventRecord(e->apply_ev0, stream));
++    }
++    bool dirty[HM_MAX_LAYERS] = {};
++    for (const hm_swap & s : e->batch) {
++        hm_layer * L = e->layers[s.layer];
++        const int slot = L->map_h[s.victim];
++        GGML_ASSERT(slot >= 0 && L->map_h[s.cand] < 0);
++        size_t off = s.off;
++        for (size_t b = 0; b < L->banks.size(); b++) {
++            const size_t eb = L->banks[b]->nb[2];
++            CUDA_CHECK(cudaMemcpyAsync(L->res[b]->data + (size_t) slot * eb, e->bounce + off, eb, cudaMemcpyHostToDevice, stream));
++            off += eb;
++        }
++        L->map_h[s.victim] = -1;
++        L->map_h[s.cand]   = slot;
++        L->slot_exp[slot]  = s.cand;
++        dirty[s.layer] = true;
++    }
++    for (int il = 0; il < HM_MAX_LAYERS; il++) {
++        if (dirty[il]) {
++            hm_layer * L = e->layers[il];
++            CUDA_CHECK(cudaMemcpyAsync(L->map_d, L->map_h, L->n_exp * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
++        }
++    }
++    if (e->apply_ev1 != nullptr) {
++        CUDA_CHECK(cudaEventRecord(e->apply_ev1, stream));
++    }
++    CUDA_CHECK(cudaEventRecord(e->batch_ev, stream));
++    e->n_swaps += e->batch.size();
++    e->n_batches++;
++    e->batch_state.store(2, std::memory_order_release);
++}
++
++static void hm_place(int device) {
++    hm_engine * e = g_hm;
++    e->placed = true;
++    const char * path = getenv("GGML_CUDA_HOST_MOE_RESIDENT");
++    if (path == nullptr || path[0] == '\0' || e->approved.empty()) {   // empty = unset, as in the env defaults
++        return;
++    }
++    std::map<int, std::vector<int32_t>> & order = e->order0;
++    if (FILE * f = fopen(path, "r")) {
++        char line[1 << 14];
++        while (fgets(line, sizeof(line), f)) {
++            char * p = line;
++            char * q = nullptr;
++            const long il = strtol(p, &q, 10);
++            if (q == p) {
++                continue;
++            }
++            std::vector<int32_t> & v = order[(int) il];
++            for (p = q;; p = q) {
++                const long x = strtol(p, &q, 10);
++                if (q == p) {
++                    break;
++                }
++                v.push_back((int32_t) x);
++            }
++        }
++        fclose(f);
++    } else {
++        GGML_ABORT("host-moe: cannot read GGML_CUDA_HOST_MOE_RESIDENT=%s", path);
++    }
++
++    // equal count per layer: k = budget / (bytes of one expert summed over every placed bank)
++    std::vector<const ggml_tensor *> banks;
++    size_t per_k = 0;
++    int64_t n_exp = INT64_MAX;
++    for (const ggml_tensor * w : e->approved) {
++        auto it = order.find(hm_layer_of(w));
++        if (it != order.end()) {
++            banks.push_back(w);
++            per_k += w->nb[2];
++            n_exp = std::min({ n_exp, w->ne[2], (int64_t) it->second.size() });
++        }
++    }
++    if (banks.empty()) {
++        GGML_LOG_WARN("%s: no host expert bank has a line in %s, nothing placed\n", __func__, path);
++        return;
++    }
++    ggml_cuda_set_device(device);
++    CUDA_CHECK(cudaDeviceSynchronize());
++    size_t free0 = 0, total = 0;
++    CUDA_CHECK(cudaMemGetInfo(&free0, &total));
++    const char * ek = getenv("GGML_CUDA_HOST_MOE_RESIDENT_K");
++    const char * ef = getenv("GGML_CUDA_HOST_MOE_FREE_GIB");
++    const size_t keep = (size_t) ((ef ? atof(ef) : 2.15) * (1u << 30));
++    // per bank: k experts + 1 MiB slack past the last one (kernels may read a padded tail row)
++    const size_t slack = banks.size() * (1u << 20);
++    int64_t k = ek ? atoll(ek) : (free0 > keep + slack ? (int64_t) ((free0 - keep - slack) / per_k) : 0);
++    k = std::max<int64_t>(0, std::min(k, n_exp));
++    if (k == 0) {
++        fprintf(stderr, "%s: %.2f GiB free, nothing placed\n", __func__, free0 / 1073741824.0);
++        return;
++    }
++
++    const int64_t t0 = ggml_time_us();
++    // copy through our own pinned bounce: a pageable cudaMemcpy straight from the mapping leaves the pages pinned or
++    // registered by the runtime, and MADV_PAGEOUT then drops none of them (measured: 22.8 GiB still cached)
++    size_t bmax = 0;
++    for (const ggml_tensor * w : banks) {
++        bmax = std::max(bmax, (size_t) w->nb[2]);
++    }
++    char * bounce[2] = {};
++    CUDA_CHECK(hipHostMalloc((void **) &bounce[0], bmax, hipHostMallocDefault));
++    CUDA_CHECK(hipHostMalloc((void **) &bounce[1], bmax, hipHostMallocDefault));
++    cudaEvent_t bev[2];
++    CUDA_CHECK(cudaEventCreateWithFlags(&bev[0], cudaEventDisableTiming));
++    CUDA_CHECK(cudaEventCreateWithFlags(&bev[1], cudaEventDisableTiming));
++    cudaStream_t pst;
++    CUDA_CHECK(cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking));
++    int bi = 0;
++    for (const ggml_tensor * w : banks) {
++        const std::vector<int32_t> & v = order[hm_layer_of(w)];
++        hm_res r;
++        r.k = k;
++        const size_t eb = w->nb[2];
++        CUDA_CHECK(cudaMalloc((void **) &r.data, k * eb + (1u << 20)));
++        CUDA_CHECK(cudaMemset(r.data + k * eb, 0, 1u << 20));
++        std::vector<int32_t> map(w->ne[2], -1);
++        for (int64_t s = 0; s < k; s++) {
++            GGML_ASSERT(v[s] >= 0 && v[s] < w->ne[2] && map[v[s]] < 0);
++            map[v[s]] = (int32_t) s;
++            CUDA_CHECK(cudaEventSynchronize(bev[bi]));   // this bounce's previous upload has landed
++            memcpy(bounce[bi], (const char *) w->data + v[s] * eb, eb);
++            CUDA_CHECK(cudaMemcpyAsync(r.data + s * eb, bounce[bi], eb, cudaMemcpyHostToDevice, pst));
++            CUDA_CHECK(cudaEventRecord(bev[bi], pst));
++            bi ^= 1;
++        }
++#if defined(__linux__)
++        // the host copies of resident experts are the cold tier now: nothing reads them at decode or at widths up to
++        // GGML_CUDA_HOST_MOE_MAX_TOK, so give their page cache to the experts the CPU does read.
++        // shortcut: assumes the bank is a file mapping (mmap load, --no-repack); on anonymous memory PAGEOUT would swap.
++        // The >= 512-token upload path still reads whole banks and faults them back in.
++        static const bool drop = [] { const char * x = getenv("GGML_CUDA_HOST_MOE_RESIDENT_DROP"); return !x || atoi(x) != 0; }();
++        if (drop) {
++            const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
++            for (int64_t s = 0; s < k; s++) {
++                const uintptr_t a = ((uintptr_t) w->data + v[s] * eb + pg - 1) & ~(pg - 1);
++                const uintptr_t b = ((uintptr_t) w->data + (v[s] + 1) * eb) & ~(pg - 1);
++                if (b > a) {
++                    madvise((void *) a, b - a, MADV_PAGEOUT);
++                }
++            }
++        }
++#endif
++        // one map per layer: its banks share slot order and k, so a dynamic swap flips them together
++        const int il = hm_layer_of(w);
++        GGML_ASSERT(il >= 0 && il < HM_MAX_LAYERS && w->ne[2] <= HM_MAX_EXP);
++        hm_layer *& L = e->layers[il];
++        if (L == nullptr) {
++            L = new hm_layer();
++            for (auto & x : L->raw) {
++                x.store(0, std::memory_order_relaxed);
++            }
++            for (auto & x : L->touch) {
++                x.store(0, std::memory_order_relaxed);
++            }
++            for (auto & x : L->seen) {
++                x.store(0, std::memory_order_relaxed);
++            }
++            L->n_exp = w->ne[2];
++            L->slot_exp.assign(v.begin(), v.begin() + k);
++            CUDA_CHECK(cudaMalloc((void **) &L->map_d, w->ne[2] * sizeof(int32_t)));
++            CUDA_CHECK(cudaMemcpy(L->map_d, map.data(), w->ne[2] * sizeof(int32_t), cudaMemcpyHostToDevice));
++            CUDA_CHECK(hipHostMalloc((void **) &L->map_h, w->ne[2] * sizeof(int32_t), hipHostMallocDefault));
++            memcpy(L->map_h, map.data(), w->ne[2] * sizeof(int32_t));
++        }
++        GGML_ASSERT(L->n_exp == w->ne[2] && memcmp(L->map_h, map.data(), w->ne[2] * sizeof(int32_t)) == 0);
++        r.map = L->map_d;
++        e->res[w] = r;
++        L->banks.push_back(w);
++        L->res.push_back(&e->res[w]);
++        L->per_exp += eb;
++    }
++    if (hm_adapt_on()) {
++        hm_adapt_start(device);
++    }
++    if (hm_res_cached_mib() >= 0) {
++        fprintf(stderr, "host-moe dbg: after placement: resident host pages cached %.0f MiB\n", hm_res_cached_mib());
++    }
++    CUDA_CHECK(cudaStreamSynchronize(pst));
++    CUDA_CHECK(cudaStreamDestroy(pst));
++    CUDA_CHECK(cudaEventDestroy(bev[0]));
++    CUDA_CHECK(cudaEventDestroy(bev[1]));
++    CUDA_CHECK(hipHostFree(bounce[0]));
++    CUDA_CHECK(hipHostFree(bounce[1]));
++    size_t free1 = 0;
++    CUDA_CHECK(cudaMemGetInfo(&free1, &total));
++    // graphs captured before this have no resident launches baked in
++    ggml_cuda_graph_mem_freed(device);
++    // stderr: the server's log level hides GGML_LOG_INFO from the backend here
++    fprintf(stderr, "%s: %d expert banks, %lld of %lld experts each in VRAM (%.2f GiB, %.1f s); free %.2f -> %.2f GiB\n",
++                  __func__, (int) banks.size(), (long long) k, (long long) n_exp, (double) k * per_k / 1073741824.0,
++                  (ggml_time_us() - t0) / 1e6, free0 / 1073741824.0, free1 / 1073741824.0);
++}
++
++// diagnostic (GGML_CUDA_HOST_MOE_CACHE_DBG=1): MiB of the resident experts' host pages in the page cache
++static double hm_res_cached_mib() {
++    static const bool on = getenv("GGML_CUDA_HOST_MOE_CACHE_DBG") != nullptr;
++    if (!on || g_hm == nullptr) {
++        return -1;
++    }
++    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
++    std::vector<unsigned char> v;
++    size_t n = 0;
++    for (int il = 0; il < HM_MAX_LAYERS; il++) {
++        const hm_layer * L = g_hm->layers[il];
++        if (L == nullptr) continue;
++        for (const ggml_tensor * w : L->banks) {
++            const size_t eb = w->nb[2];
++            for (int32_t x : L->slot_exp) {
++                const uintptr_t a = ((uintptr_t) w->data + x * eb + pg - 1) & ~(pg - 1);
++                const uintptr_t b = ((uintptr_t) w->data + (x + 1) * eb) & ~(pg - 1);
++                if (b <= a) continue;
++                v.resize((b - a) / pg);
++                if (mincore((void *) a, b - a, v.data()) == 0) {
++                    for (unsigned char c : v) n += c & 1;
++                }
++            }
++        }
++    }
++    return n * (double) pg / 1048576.0;
++}
++
++// >= 512 tokens: the scheduler fills a whole device copy of a host bank (staging ring or input_cpy).  For a placed
++// bank only the non-resident experts come from host memory (a resident expert's host pages were dropped at
++// placement, and reading them back pulled the bank in from disk); the resident ones are copied from their slots.
++// Only routed residents are copied (`used`, by value: no upload, no lifetime); an all-ones mask copies them all.
++struct hm_used { uint32_t w[32]; };   // up to 1024 experts per bank
++
++static __global__ void k_hm_fill_res(char * dst, const char * res, const int32_t * map, const int64_t n_exp, const size_t eb,
++                                     const hm_used used) {
++    const int64_t x = blockIdx.y;
++    if (x >= n_exp || (x < 1024 && !(used.w[x / 32] & (1u << (x % 32))))) {   // > 1024 experts: never pruned
++        return;
++    }
++    const int32_t slot = map[x];
++    if (slot < 0) {
++        return;
++    }
++    const char * src = res + (size_t) slot * eb;
++    char *       out = dst + (size_t) x * eb;
++    const size_t n16 = eb / 16;
++    const bool   al  = ((uintptr_t) src % 16 == 0) && ((uintptr_t) out % 16 == 0);
++    if (al) {
++        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x * blockDim.x) {
++            ((int4 *) out)[i] = ((const int4 *) src)[i];
++        }
++    }
++    for (size_t i = (al ? n16 * 16 : 0) + (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < eb; i += (size_t) gridDim.x * blockDim.x) {
++        out[i] = src[i];
++    }
++}
++
++// The non-resident runs of a fill go through a pinned ring: worker threads gather them, then pinned H2D copies
++// run at link speed while the next slot is gathered (the same bytes as small pageable copies ran at ~13.5 GB/s).
++// Off by default (measured slower than the pageable runs at 1024+); GGML_CUDA_HOST_MOE_FILL_BOUNCE=1 on; _FILL_THREADS (8, incl. the caller), _FILL_SLOT_MIB (64).
++struct hm_gather {
++    static constexpr int NSLOT = 4;
++    struct cp  { const char * src; size_t boff, n; };
++    struct dma { size_t boff, doff, n; };
++    size_t      slot_bytes = 0;
++    char *      slot[NSLOT] = {};
++    cudaEvent_t ev[NSLOT]   = {};
++    bool        busy_slot[NSLOT] = {};
++    int         cur  = 0;
++    size_t      fill = 0;
++    std::vector<cp>  cps;
++    std::vector<dma> dmas;
++
++    std::vector<std::thread> th;
++    std::mutex              m;
++    std::condition_variable cv, cv_done;
++    uint64_t                gen  = 0;
++    int                     left = 0;
++    std::atomic<size_t>     next { 0 };
++
++    void work() {
++        const char * base = slot[cur];
++        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < cps.size();) {
++            memcpy((char *) base + cps[i].boff, cps[i].src, cps[i].n);
++        }
++    }
++    void init() {
++        slot_bytes = (size_t) std::max<int64_t>(4, hm_env_i("GGML_CUDA_HOST_MOE_FILL_SLOT_MIB", 64)) << 20;
++        for (int i = 0; i < NSLOT; i++) {
++            CUDA_CHECK(hipHostMalloc((void **) &slot[i], slot_bytes, hipHostMallocDefault));
++            CUDA_CHECK(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
++        }
++        const int64_t n = std::max<int64_t>(1, hm_env_i("GGML_CUDA_HOST_MOE_FILL_THREADS", 8));
++        for (int64_t t = 1; t < n; t++) {
++            th.emplace_back([this] {
++                uint64_t seen = 0;
++                for (;;) {
++                    {
++                        std::unique_lock<std::mutex> lk(m);
++                        cv.wait(lk, [&] { return gen != seen; });
++                        seen = gen;
++                    }
++                    work();
++                    std::lock_guard<std::mutex> lk(m);
++                    if (--left == 0) {
++                        cv_done.notify_one();
++                    }
++                }
++            });
++            th.back().detach();
++        }
++    }
++    // gather the current slot's pieces and queue its copies
++    void flush(char * dst, cudaStream_t s) {
++        if (dmas.empty()) {
++            return;
++        }
++        if (busy_slot[cur]) {
++            CUDA_CHECK(cudaEventSynchronize(ev[cur]));
++        }
++        next.store(0, std::memory_order_relaxed);
++        {
++            std::lock_guard<std::mutex> lk(m);
++            left = (int) th.size();
++            gen++;
++        }
++        cv.notify_all();
++        work();
++        {
++            std::unique_lock<std::mutex> lk(m);
++            cv_done.wait(lk, [&] { return left == 0; });
++        }
++        for (const dma & d : dmas) {
++            CUDA_CHECK(cudaMemcpyAsync(dst + d.doff, slot[cur] + d.boff, d.n, cudaMemcpyHostToDevice, s));
++        }
++        CUDA_CHECK(cudaEventRecord(ev[cur], s));
++        busy_slot[cur] = true;
++        cur = (cur + 1) % NSLOT;
++        fill = 0;
++        cps.clear();
++        dmas.clear();
++    }
++    void add(const char * src, char * dst, size_t off, size_t n, cudaStream_t s) {
++        while (n > 0) {
++            const size_t take = std::min(n, slot_bytes - fill);
++            dmas.push_back({ fill, off, take });
++            for (size_t k = 0; k < take; k += 1u << 20) {
++                cps.push_back({ src + off + k, fill + k, std::min<size_t>(1u << 20, take - k) });
++            }
++            fill += take; off += take; n -= take;
++            if (fill == slot_bytes) {
++                flush(dst, s);
++            }
++        }
++    }
++};
++
++bool ggml_cuda_host_moe_fill(void * dst, const void * data, size_t size, const void * used_bits, cudaStream_t s) {
++    hm_engine * e = g_hm;
++    if (e == nullptr || e->res.empty()) {
++        return false;
++    }
++    const ggml_tensor * w = nullptr;
++    const hm_res *      r = nullptr;
++    for (const auto & kv : e->res) {   // shortcut: linear over ~150 banks per call; a data -> bank map if it shows
++        if (kv.first->data == data) {
++            w = kv.first;
++            r = &kv.second;
++            break;
++        }
++    }
++    if (w == nullptr || size != ggml_nbytes(w)) {
++        return false;
++    }
++    if (e->n_fill < 4 || e->n_fill % 144 == 0) {
++        const double c = hm_res_cached_mib();
++        if (c >= 0) fprintf(stderr, "host-moe dbg: fill %llu (%s, used %s): resident host pages cached %.0f MiB\n",
++                            (unsigned long long) e->n_fill, w->name, used_bits ? "bits" : "all", c);
++    }
++    hm_layer *       L  = e->layers[hm_layer_of(w)];
++    const size_t     eb = w->nb[2];
++    const int64_t    n  = w->ne[2];
++    if (e->n_swaps > 0) {
++        CUDA_CHECK(cudaStreamWaitEvent(s, e->batch_ev, 0));   // the slots and the map as of the last applied swap batch
++    }
++    hm_ram_readahead(e, hm_layer_of(w));
++
++    static const bool timed = getenv("GGML_CUDA_HOST_MOE_FILL_TIME") != nullptr;
++    static cudaEvent_t te[3];
++    if (timed && te[0] == nullptr) {
++        for (auto & ev : te) CUDA_CHECK(hipEventCreate(&ev));
++    }
++    if (timed) CUDA_CHECK(cudaEventRecord(te[0], s));
++    // GGML_CUDA_HOST_MOE_FILL_ALLRES=1: copy every resident (the pre-D behaviour, A/B)
++    static const bool all_res = hm_env_i("GGML_CUDA_HOST_MOE_FILL_ALLRES", 0) != 0;
++    const bool prune_res = used_bits != nullptr && !all_res && n <= 1024;
++    auto routed = [&](int64_t x) {
++        return used_bits == nullptr || (((const uint32_t *) used_bits)[x / 32] & (1u << (x % 32))) != 0;
++    };
++    auto need = [&](int64_t x) {
++        return L->map_h[x] < 0 && routed(x);
++    };
++    auto copied_res = [&](int64_t x) {
++        return L->map_h[x] >= 0 && (!prune_res || routed(x));
++    };
++    static const bool bounce = hm_env_i("GGML_CUDA_HOST_MOE_FILL_BOUNCE", 0) != 0;
++    static hm_gather * g = nullptr;
++    if (bounce && g == nullptr) {
++        g = new hm_gather();   // shortcut: never freed, like the engine
++        g->init();
++    }
++    // test switch: 0xFF (fp16 NaN scales) over the whole bank first, so any byte a kernel reads but no fill wrote shows
++    static const bool poison = hm_env_i("GGML_CUDA_HOST_MOE_FILL_POISON", 0) != 0;
++    if (poison) {
++        CUDA_CHECK(cudaMemsetAsync(dst, 0xFF, size, s));
++    }
++    for (int64_t x = 0; x < n;) {
++        if (!need(x)) {
++            x++;
++            continue;
++        }
++        int64_t y = x;
++        while (y + 1 < n && need(y + 1)) {
++            y++;
++        }
++        // as the scheduler's own copy: a little past the run (no NaNs in the padding an MMQ tile may read)
++        const size_t bytes = y == n - 1 ? size - (size_t) x * eb : (size_t) (y - x + 1) * eb + std::min<size_t>(eb, 512);
++        if (e->ram_on.load(std::memory_order_relaxed)) {
++            const uint32_t t = hm_stamp();
++            for (int64_t z = x; z <= y; z++) {
++                L->touch[z].store(t, std::memory_order_relaxed);
++                L->seen[z].store(t, std::memory_order_relaxed);
++            }
++        }
++        if (bounce) {
++            g->add((const char *) data, (char *) dst, (size_t) x * eb, bytes, s);
++        } else {
++            CUDA_CHECK(cudaMemcpyAsync((char *) dst + (size_t) x * eb, (const char *) data + (size_t) x * eb, bytes,
++                                       cudaMemcpyHostToDevice, s));
++        }
++        e->fill_h2d += bytes;
++        e->n_runs++;
++
++        x = y + 1;
++    }
++    if (bounce) {
++        g->flush((char *) dst, s);
++    }
++    // MMQ reads up to 512 bytes past a used expert (row padding, times zero src1). After a resident expert that
++    // padding is the start of the next one; if that one is neither resident nor uploaded (pruned fill) it holds
++    // stale bytes, and NaN * 0 = NaN. Zero it. Never overlaps a write: the next one is neither uploaded nor copied.
++    hm_used used;
++    int64_t n_res = 0;
++    for (int64_t x = 0; x < 1024; x++) {
++        if (x % 32 == 0) used.w[x / 32] = 0;
++        if (x < n && copied_res(x)) {
++            used.w[x / 32] |= 1u << (x % 32);
++            n_res++;
++        }
++    }
++    if (used_bits != nullptr) {
++        if (e->n_fill_pruned++ % 1440 == 0) {   // every 10 wide batches: the staged path was refused (VRAM tight)
++            fprintf(stderr, "host-moe: pruned bank fill %llu (stage buffer refused, serial path)\n", (unsigned long long) e->n_fill_pruned);
++        }
++        for (int64_t x = 0; x + 1 < n; x++) {
++            static const bool nopad = hm_env_i("GGML_CUDA_HOST_MOE_FILL_NOPAD", 0) != 0;   // test switch: negative control for POISON
++            if (!nopad && copied_res(x) && routed(x) && !need(x + 1) && !copied_res(x + 1)) {
++                CUDA_CHECK(cudaMemsetAsync((char *) dst + (size_t) (x + 1) * eb, 0, std::min<size_t>(eb, 512), s));
++            }
++        }
++    }
++    if (!prune_res) {   // shortcut: > 1024 experts or no routing -> copy every resident (mask all ones)
++        for (auto & wd : used.w) wd = ~0u;
++        n_res = r->k;
++    }
++    e->n_fill++;
++    e->fill_res += (size_t) n_res * eb;
++
++    if (timed) CUDA_CHECK(cudaEventRecord(te[1], s));
++    e->n_unaligned += (eb % 16 != 0 || (uintptr_t) dst % 16 != 0 || (uintptr_t) r->data % 16 != 0);
++    k_hm_fill_res<<<dim3(64, (unsigned) n), 256, 0, s>>>((char *) dst, r->data, L->map_d, n, eb, used);
++    CUDA_CHECK(cudaGetLastError());
++    if (timed) {
++        CUDA_CHECK(cudaEventRecord(te[2], s));
++        CUDA_CHECK(cudaEventSynchronize(te[2]));
++        float a = 0, b = 0;
++        CUDA_CHECK(hipEventElapsedTime(&a, te[0], te[1]));
++        CUDA_CHECK(hipEventElapsedTime(&b, te[1], te[2]));
++        e->t_h2d_ms += a;
++        e->t_res_ms += b;
++    }
++    if (e->stage_ev == nullptr) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&e->stage_ev, cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaEventRecord(e->stage_ev, s));
++    e->staged = true;
++    return true;
++}
++
++// registry proc "ggml_backend_cuda_host_moe_place": now = false defers placement (it otherwise happens at the first
++// graph compute); now = true places at once.  The server defers through its warmup and draft context, so the
++// "GiB to leave free" is measured after startup.
++void ggml_backend_cuda_host_moe_place(bool now) {
++    if (!now) {
++        g_hm_deferred = true;
++        return;
++    }
++    if (g_hm != nullptr && !g_hm->placed) {
++        // shortcut: one GPU (device 0 = where -ncmoe's host banks are served); multi-GPU needs a bank -> device map
++        hm_place(0);
++    }
++}
++
++// A job is one CPU graph: dst, or the gate+up pair (dst, dst2) that shares src1 and ids -- one OpenMP region and
++// one doorbell for both.
++static int hm_job_get(const ggml_tensor * dst, const ggml_tensor * dst2, const hm_dev & d) {
++    const ggml_tensor * w    = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const ggml_tensor * ids  = dst->src[2];
++    const auto key = std::make_tuple((const void *) w, (const void *) (dst2 ? dst2->src[0] : nullptr), (int) ids->ne[0],
++                                     src1->ne[0], src1->ne[1], (int64_t) 0, dst->ne[0], dst->ne[1]);   // any width: ne[2] set per request
++    auto it = g_hm->job_index.find(key);
++    if (it != g_hm->job_index.end()) {
++        return it->second;
++    }
++    const int j = g_hm->n_jobs.load(std::memory_order_relaxed);
++    GGML_ASSERT(j < HM_MAX_JOBS);
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 12 + ggml_graph_overhead_custom(8, false),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    hm_job * job = new hm_job();
++    job->ctx = ggml_init(params);
++
++    ggml_tensor * b = ggml_new_tensor_3d(job->ctx, GGML_TYPE_F32, src1->ne[0], src1->ne[1], src1->ne[2]);
++    b->data = d.st_src1;
++    ggml_tensor * c = ggml_new_tensor_2d(job->ctx, GGML_TYPE_I32, ids->ne[0], ids->ne[1]);
++    c->data = d.st_ids;
++
++    job->gf = ggml_new_graph_custom(job->ctx, 8, false);
++    const ggml_tensor * dsts[2] = { dst, dst2 };
++    float *             outs[2] = { d.st_dst, d.st_dst2 };
++    for (int k = 0; k < 2 && dsts[k] != nullptr; k++) {
++        const ggml_tensor * wk = dsts[k]->src[0];
++        // the expert bank itself, in place (its buffer stays the host one, so the CPU backend sees the same weight)
++        ggml_tensor * a = ggml_new_tensor(job->ctx, wk->type, GGML_MAX_DIMS, wk->ne);
++        memcpy(a->nb, wk->nb, sizeof(a->nb));
++        a->data   = wk->data;
++        a->buffer = wk->buffer;
++        a->extra  = wk->extra;
++        ggml_set_name(a, wk->name);
++
++        ggml_tensor * out = ggml_mul_mat_id(job->ctx, a, b, c);
++        memcpy(out->op_params, dsts[k]->op_params, sizeof(out->op_params));
++        out->data = outs[k];
++        GGML_ASSERT(ggml_are_same_shape(out, dsts[k]));
++        ggml_build_forward_expand(job->gf, out);
++    }
++
++    job->layer = hm_layer_of(w);
++    job->count = dst2 == nullptr && strstr(w->name, "ffn_down_exps") != nullptr;
++    g_hm->jobs[j] = job;
++    g_hm->n_jobs.store(j + 1, std::memory_order_release);
++    g_hm->job_index[key] = j;
++    return j;
++}
++
++// many blocks: each copies its share of src1 into the staging (contiguous; float4 when the rows allow), the last
++// block to arrive stages the ids and rings.  One block copied at ~2 GB/s, a serial ~12 us per token on the down
++// trip.  Per-expert src1 rows (ne11 > 1: the down trip) of VRAM-resident experts are not copied: the CPU skips
++// their ids (-1) and the GPU computes them from the device-side src1.
++static __global__ void k_hm_post(hm_chan * chan, uint32_t * seq, const uint32_t job,
++        const char * src1, const int64_t ne10, const int64_t ne11, const int64_t ne12, const size_t nb11, const size_t nb12,
++        float * st_src1, const bool vec,
++        const char * ids, const int64_t n_used, const int64_t n_tok, const size_t ids_nb0, const size_t ids_nb1,
++        int32_t * st_ids, const int32_t * map, int32_t * gpu_ids, int32_t * st_raw, hm_slot * ring, const bool can_skip) {
++    const int64_t stride   = (int64_t) gridDim.x * blockDim.x;
++    const bool    skip_res = map != nullptr && ne11 > 1;
++    const auto    resident = [&](const int64_t row) {   // row = i1 + ne11*i2 of src1
++        return skip_res && map[*(const int32_t *) (ids + (row % ne11) * ids_nb0 + (row / ne11) * ids_nb1)] >= 0;
++    };
++    if (vec) {
++        const int64_t r4 = ne10 / 4;
++        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < r4 * ne11 * ne12; i += stride) {
++            const int64_t row = i / r4;
++            if (resident(row)) {
++                continue;
++            }
++            ((float4 *) st_src1)[i] = *(const float4 *) (src1 + (i % r4) * sizeof(float4) + (row % ne11) * nb11 + (row / ne11) * nb12);
++        }
++    } else {
++        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < ne10 * ne11 * ne12; i += stride) {
++            const int64_t row = i / ne10;
++            if (resident(row)) {
++                continue;
++            }
++            st_src1[i] = *(const float *) (src1 + (i % ne10) * sizeof(float) + (row % ne11) * nb11 + (row / ne11) * nb12);
++        }
++    }
++    __threadfence_system();
++    __syncthreads();
++    __shared__ bool last;
++    if (threadIdx.x == 0) {
++        last = atomicAdd(&seq[1], 1u) == gridDim.x - 1;
++    }
++    __syncthreads();
++    if (!last) {
++        return;
++    }
++    __threadfence();   // acquire: the other blocks' copies are ordered before their arrivals
++    __shared__ int nmiss;
++    if (threadIdx.x == 0) {
++        nmiss = 0;
++    }
++    __syncthreads();
++    const uint32_t s    = *seq + 1;
++    hm_slot *      sl   = &ring[s % HM_RING];
++    const int64_t  nids = n_used * n_tok;
++    for (int64_t i = threadIdx.x; i < nids; i += blockDim.x) {
++        const int32_t e = *(const int32_t *) (ids + (i % n_used) * ids_nb0 + (i / n_used) * ids_nb1);
++        // resident: the GPU computes the row and the CPU skips it (-1); a miss gets slot 0 on the GPU, overwritten
++        const int32_t slot = map ? map[e] : -1;
++        st_ids[i] = slot >= 0 ? -1 : e;
++        st_raw[i] = e;
++        if (map) {
++            gpu_ids[i] = slot >= 0 ? slot : 0;
++        }
++        if (slot < 0) {
++            atomicAdd(&nmiss, 1);
++        }
++        if (nids <= HM_RING_IDS) {
++            sl->raw[i] = e;
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        // no miss: the CPU has nothing to compute; it still gets the ids (placement heat), but nobody waits for it
++        const uint32_t skip = can_skip && map != nullptr && nmiss == 0;
++        sl->seq     = s;
++        sl->job     = job;
++        sl->ntok    = (uint32_t) n_tok;
++        sl->noreply = skip;
++        sl->n       = nids <= HM_RING_IDS ? (uint32_t) nids : 0;
++        seq[2]      = skip;
++    }
++    __threadfence_system();
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        seq[1] = 0;
++        *seq = s;
++        __hip_atomic_store(&chan->job, job, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++        __hip_atomic_store(&chan->ntok, (uint32_t) n_tok, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++        __hip_atomic_store(&chan->req, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++}
++
++// every block: wait for the CPU's answer to this device's last request, then copy its share of the result
++static __global__ void k_hm_wait(hm_chan * chan, uint32_t * seq, const int32_t * st_ids, const int64_t ne0,
++        const float * st_dst, float * dst, const int64_t n, const float * st_dst2, float * dst2, const int64_t n2,
++        const bool poll1, const int backoff) {
++    if (seq[2] != 0) {
++        return;   // the post had no misses: every row is the GPU's own, and the CPU sends no answer
++    }
++    __shared__ int ok;
++    if (poll1 && blockIdx.x != 0) {
++        // GGML_CUDA_HOST_MOE_POLL1=1: only block 0 polls the host over PCIe; the other blocks poll its note in VRAM
++        if (threadIdx.x == 0) {
++            const uint32_t s = *seq;
++            while (__hip_atomic_load(&seq[3], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != s) {
++                __builtin_amdgcn_s_sleep(2);
++            }
++            ok = __hip_atomic_load(&seq[4], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != s;
++        }
++    } else if (threadIdx.x == 0) {
++        const uint32_t s = *seq;
++        int  spins = 0;
++        ok = 1;
++        while (__hip_atomic_load(&chan->done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != s) {
++            // each poll is a PCIe read (~1-2 us): 2^23 polls is >10 s, far past any CPU expert op
++            if (++spins > (1 << 23)) {
++                __hip_atomic_store(&chan->err, s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++                ok = 0;
++                break;
++            }
++            // GGML_CUDA_HOST_MOE_POLL_BACKOFF=N: after N polls, sleep ~16x longer between polls (fewer PCIe reads)
++            if (backoff > 0 && spins > backoff) {
++                __builtin_amdgcn_s_sleep(32);
++            } else {
++                __builtin_amdgcn_s_sleep(2);
++            }
++        }
++        if (poll1) {
++            if (!ok) {
++                __hip_atomic_store(&seq[4], s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++            }
++            __hip_atomic_store(&seq[3], s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
++        }
++    }
++    __syncthreads();
++    if (!ok) {
++        return;
++    }
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
++        // only the rows the CPU computed (one row per routed id); -1 rows are the GPU's own resident result
++        if (st_ids[i / ne0] < 0) {
++            continue;
++        }
++        // system scope: the line was written by the CPU, a plain load may hit a stale GPU cache line
++        dst[i] = __hip_atomic_load(st_dst + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n2; i += (int64_t) gridDim.x * blockDim.x) {
++        if (st_ids[i / ne0] < 0) {
++            continue;
++        }
++        dst2[i] = __hip_atomic_load(st_dst2 + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++}
++
++static bool hm_poll1() {
++    static const bool on = hm_env_i("GGML_CUDA_HOST_MOE_POLL1", 0) != 0;
++    return on;
++}
++
++static int hm_poll_backoff() {
++    static const int n = (int) hm_env_i("GGML_CUDA_HOST_MOE_POLL_BACKOFF", 0);
++    return n;
++}
++
++static bool hm_skip_empty() {
++    static const bool on = hm_env_i("GGML_CUDA_HOST_MOE_SKIP_EMPTY", 1) != 0;
++    return on;
++}
++
++static void hm_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * dst2) {
++    const ggml_tensor * src1 = dst->src[1];
++    const ggml_tensor * ids  = dst->src[2];
++    if (ctx.curr_stream_no != 0) {
++        GGML_ABORT("host-moe: %s scheduled on a branch stream; the doorbell serves one stream per device", dst->name);
++    }
++    if (dst->ne[2] > hm_max_tok() || !hm_node_ok(dst) || (dst2 != nullptr && !hm_node_ok(dst2))) {
++        GGML_ABORT("host-moe: %s cannot be served (its expert table is not on the device)", dst->name);
++    }
++
++    hm_dev & d = hm_dev_get(ctx.device);
++    const int j = hm_job_get(dst, dst2, d);
++    hm_chan * chan = d.chan.load(std::memory_order_relaxed);
++    cudaStream_t stream = ctx.stream();
++    g_hm->stream = stream;
++
++    GGML_ASSERT(dst2 == nullptr || dst2->ne[0] == dst->ne[0]);   // k_hm_wait masks both by dst's row length
++    // the VRAM-resident experts, if this bank was placed (a pair's gate and up share the layer's map)
++    auto r1 = g_hm->res.find(dst->src[0]);
++    const hm_res * res  = r1 != g_hm->res.end() ? &r1->second : nullptr;
++    const hm_res * res2 = nullptr;
++    if (dst2 != nullptr) {
++        auto r2 = g_hm->res.find(dst2->src[0]);
++        res2 = r2 != g_hm->res.end() ? &r2->second : nullptr;
++        GGML_ASSERT((res == nullptr) == (res2 == nullptr) && (res == nullptr || res->k == res2->k));
++    }
++
++    // one block per 1024 floats of src1 (k_hm_post's last block rings), up to 256
++    const int64_t n1  = ggml_nelements(src1);
++    const bool    vec = src1->ne[0] % 4 == 0 && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && (uintptr_t) src1->data % 16 == 0;
++    k_hm_post<<<(int) std::min<int64_t>(256, (n1 + 1023) / 1024), 256, 0, stream>>>(chan, d.seq, (uint32_t) j,
++        (const char *) src1->data, src1->ne[0], src1->ne[1], src1->ne[2], src1->nb[1], src1->nb[2], d.st_src1, vec,
++        (const char *) ids->data, ids->ne[0], ids->ne[1], ids->nb[0], ids->nb[1], d.st_ids,
++        res ? res->map : nullptr, d.gpu_ids, d.st_raw, d.ring, hm_skip_empty());
++    CUDA_CHECK(cudaGetLastError());
++
++    // while the CPU computes the misses, the GPU computes every row from the resident copies
++    if (res != nullptr) {
++        ggml_tensor idsc = *ids;
++        idsc.data  = d.gpu_ids;
++        idsc.nb[0] = sizeof(int32_t);
++        idsc.nb[1] = ids->ne[0] * sizeof(int32_t);
++        idsc.nb[2] = idsc.nb[3] = idsc.nb[1] * ids->ne[1];
++        const hm_res * rs[2]   = { res, res2 };
++        ggml_tensor *  dsts[2] = { dst, dst2 };
++        for (int k = 0; k < 2 && dsts[k] != nullptr; k++) {
++            ggml_tensor w = *dsts[k]->src[0];
++            w.data   = rs[k]->data;
++            w.ne[2]  = rs[k]->k;
++            w.nb[3]  = w.nb[2] * w.ne[2];
++            w.buffer = nullptr;   // not a host bank any more (no doorbell re-entry), and no buffer-size padding clear
++            w.extra  = nullptr;
++            ggml_cuda_host_moe_mul_mat_id_on(ctx, dsts[k], &w, &idsc);
++        }
++    }
++
++    const int64_t n  = ggml_nelements(dst);
++    const int64_t n2 = dst2 ? ggml_nelements(dst2) : 0;
++    const int     nb = (int) std::min<int64_t>(256, (std::max(n, n2) + 1023) / 1024);
++    static const bool defer = hm_env_i("GGML_CUDA_HOST_MOE_DEFER_WAIT", 0) != 0;
++    GGML_ASSERT(!d.pend.active);
++    d.pend = { true, dst, dst2, nb, n, n2 };
++    if (!defer) {
++        ggml_cuda_host_moe_flush_wait(ctx, nullptr, -1);
++    }
++}
++
++// t reads x (directly, or through a chain of views)
++static bool hm_reads(const ggml_tensor * t, const ggml_tensor * x) {
++    for (int j = 0; t != nullptr && x != nullptr && j < GGML_MAX_SRC; j++) {
++        for (const ggml_tensor * s = t->src[j]; s != nullptr; s = s->view_src) {
++            if (s == x) return true;
++        }
++    }
++    return false;
++}
++
++static bool hm_reads_pend(const hm_dev & d, const ggml_tensor * t) {
++    return hm_reads(t, d.pend.dst) || hm_reads(t, d.pend.dst2);
++}
++
++// Before node i (cgraph == nullptr: unconditionally): launch the pending wait if node i is a doorbell node, reads the
++// pending outputs, or a fusion starting at i could take a node that does.  A fused kernel computes a dataflow group,
++// so a later node k joins a fusion at i only if it reads a node of [i, k): such a k that also reads the pending outputs
++// flushes here.  A reader with no input from [i, k) is left for its own turn (it cannot be fused into node i's kernel),
++// which is what keeps the independent shared expert inside the CPU window.  ggml_cuda_host_moe_check_fused() asserts
++// after every fusion that this held.
++void ggml_cuda_host_moe_flush_wait(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (g_hm == nullptr) {
++        return;
++    }
++    hm_dev & d = g_hm->dev[ctx.device];
++    if (!d.pend.active) {
++        return;
++    }
++    if (cgraph != nullptr) {
++        static const int look = (int) hm_env_i("GGML_CUDA_HOST_MOE_DEFER_LOOK", 8);   // nodes past i a fusion may take
++        bool need = ggml_cuda_host_moe_is_node(cgraph->nodes[i]) || hm_reads_pend(d, cgraph->nodes[i]);
++        for (int k = i + 1; !need && k < std::min(cgraph->n_nodes, i + 1 + look); k++) {
++            if (!hm_reads_pend(d, cgraph->nodes[k])) {
++                continue;
++            }
++            for (int m = i; !need && m < k; m++) {
++                need = hm_reads(cgraph->nodes[k], cgraph->nodes[m]);
++            }
++        }
++        if (!need) {
++            return;
++        }
++    }
++    const hm_dev::pending_wait w = d.pend;
++    d.pend.active = false;
++    // the main stream: hm_launch() posts there only, and a branch stream never reads a doorbell result (the caller
++    // flushes before a concurrent region starts)
++    k_hm_wait<<<w.nb, 256, 0, ctx.stream(ctx.device, 0)>>>(d.chan.load(std::memory_order_relaxed), d.seq, d.st_ids,
++        w.dst->ne[0], d.st_dst, (float *) w.dst->data, w.n, d.st_dst2, w.dst2 ? (float *) w.dst2->data : nullptr, w.n2,
++        hm_poll1(), hm_poll_backoff());
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// after a fusion launched nodes i..i+n_fused: none of them may have read the outputs of a still-pending wait
++void ggml_cuda_host_moe_check_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_fused) {
++    if (g_hm == nullptr || !g_hm->dev[ctx.device].pend.active) {
++        return;
++    }
++    const hm_dev & d = g_hm->dev[ctx.device];
++    for (int k = i; k <= i + n_fused && k < cgraph->n_nodes; k++) {
++        if (hm_reads_pend(d, cgraph->nodes[k])) {
++            GGML_ABORT("host-moe: fused node %d (%s) read the outputs of %s before their wait was launched",
++                       k, cgraph->nodes[k]->name, d.pend.dst->name);
++        }
++    }
++}
++
++void ggml_cuda_host_moe_compute(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    hm_launch(ctx, dst, nullptr);
++}
++
++int ggml_cuda_host_moe_try_pair(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
++    static const bool off = [] { const char * e = getenv("GGML_CUDA_HOST_MOE_PAIR"); return e != nullptr && atoi(e) == 0; }();
++    if (off || i + 1 >= cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * a = cgraph->nodes[i];
++    ggml_tensor * b = cgraph->nodes[i + 1];
++    // the routed gate and up of one layer: two doorbell nodes on the same activations and routing
++    if (!ggml_cuda_host_moe_is_node(a) || !ggml_cuda_host_moe_is_node(b) || a->src[1] != b->src[1] ||
++        a->src[2] != b->src[2] || b->src[1] == a || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++        return 0;
++    }
++    hm_launch(ctx, a, b);
++    return 1;
++}
++
++#else // !(GGML_USE_HIP && __linux__)
++
++// shortcut: the doorbell uses HIP fine-grained memory and system-scope atomics; a CUDA port needs
++// cudaHostAllocMapped + cuda::atomic_ref, until then the path is off on CUDA.
++void ggml_cuda_host_moe_env_defaults() {}
++bool ggml_cuda_host_moe_offload_op(const ggml_tensor *) { return false; }
++bool ggml_backend_cuda_host_moe_serves(ggml_backend_t, const ggml_tensor *) { return false; }
++bool ggml_cuda_host_moe_is_node(const ggml_tensor *) { return false; }
++void ggml_cuda_host_moe_compute(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("host-moe: HIP only"); }
++int ggml_cuda_host_moe_try_pair(ggml_backend_cuda_context &, ggml_cgraph *, int) { return 0; }
++void ggml_cuda_host_moe_arm(int) {}
++void ggml_cuda_host_moe_flush_wait(ggml_backend_cuda_context &, const ggml_cgraph *, int) {}
++void ggml_cuda_host_moe_check_fused(ggml_backend_cuda_context &, const ggml_cgraph *, int, int) {}
++bool ggml_cuda_host_moe_fill(void *, const void *, size_t, const void *, cudaStream_t) { return false; }
++void ggml_cuda_host_moe_adapt(int, cudaStream_t) {}
++void ggml_backend_cuda_host_moe_init(ggml_backend_dev_t, int) {}
++void ggml_backend_cuda_host_moe_place(bool) {}
++
++#endif // GGML_USE_HIP && __linux__
+diff --git a/ggml/src/ggml-cuda/host-moe.cuh b/ggml/src/ggml-cuda/host-moe.cuh
+new file mode 100644
+index 000000000..b0a69dc35
+--- /dev/null
++++ b/ggml/src/ggml-cuda/host-moe.cuh
+@@ -0,0 +1,58 @@
++#pragma once
++
++// Host-expert MoE without the per-layer round trip (GGML_CUDA_HOST_MOE=1, default off).
++//
++// A routed MUL_MAT_ID whose expert bank is in a plain CPU buffer (-ncmoe with LLAMA_TENSOR_HOST_BUFT=0)
++// normally runs as a CPU split at decode widths: the host synchronizes the GPU, copies the activations out,
++// computes, copies the result back and launches the next GPU split, once per routed op.  Here the op stays
++// on the GPU stream instead: a captured kernel writes the activations and ids to pinned memory and rings a
++// doorbell, a CPU dispatcher thread computes the op with the ggml CPU backend (the same kernels the CPU
++// split runs), and a second captured kernel waits on the GPU for the result.  The host never synchronizes
++// inside the token.
++
++#include "common.cuh"
++
++// first thing in the backend registration: with GGML_CUDA_HOST_MOE=1, set the companion variables the user left
++// unset (no-op otherwise)
++void ggml_cuda_host_moe_env_defaults();
++
++// offload_op: true for a host-expert MUL_MAT_ID this path can serve at this width
++bool ggml_cuda_host_moe_offload_op(const ggml_tensor * op);
++
++// true if dst is a routed MUL_MAT_ID this path serves (src[0] is the host expert bank, not a device copy)
++bool ggml_cuda_host_moe_is_node(const ggml_tensor * dst);
++
++// backend iface `host_moe_serves`: the scheduler then neither copies the weights nor cuts a split for them
++bool ggml_backend_cuda_host_moe_serves(ggml_backend_t backend, const ggml_tensor * node);
++
++// enqueue the doorbell round trip for dst on the current stream
++void ggml_cuda_host_moe_compute(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// the gate+up pair at nodes i, i+1 as one CPU job; returns the nodes to skip (1) or 0.  GGML_CUDA_HOST_MOE_PAIR=0: off
++int ggml_cuda_host_moe_try_pair(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
++// GGML_CUDA_HOST_MOE_DEFER_WAIT: launch the deferred doorbell wait before node i if needed (cgraph nullptr: always)
++void ggml_cuda_host_moe_flush_wait(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++// aborts if the fusion just launched at node i (n_fused more nodes) read the outputs of a still-pending wait
++void ggml_cuda_host_moe_check_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int n_fused);
++
++// once per backend graph compute: wakes the dispatcher and reports a timed-out round trip
++void ggml_cuda_host_moe_arm(int device);
++
++// before a graph, outside capture: apply a ready dynamic-placement batch if stream is the doorbell's stream
++void ggml_cuda_host_moe_adapt(int device, cudaStream_t stream);
++
++// >= 512 tokens: fill dst, a device copy of the host bank at data (size bytes), on stream s: non-resident experts
++// (only those set in used_bits, if given) from host memory, resident ones from their VRAM slots.  False if data
++// is not a placed bank.
++bool ggml_cuda_host_moe_fill(void * dst, const void * data, size_t size, const void * used_bits, cudaStream_t s);
++
++// registry proc "ggml_backend_cuda_host_moe_init": the CPU device the dispatcher computes on (from libllama;
++// ggml-hip links only ggml-base) and its thread count.  No-op unless GGML_CUDA_HOST_MOE=1.
++void ggml_backend_cuda_host_moe_init(ggml_backend_dev_t cpu_dev, int n_threads);
++
++// registry proc "ggml_backend_cuda_host_moe_place": static expert placement (GGML_CUDA_HOST_MOE_RESIDENT).
++// now = false defers it past the first graph computes; now = true places at once.
++void ggml_backend_cuda_host_moe_place(bool now);
++
++// in ggml-cuda.cu: the device MUL_MAT_ID of dst with its src[0]/src[2] replaced (the resident experts and slots)
++void ggml_cuda_host_moe_mul_mat_id_on(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * src0, ggml_tensor * ids);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 59527159a..eb15e147f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1074,6 +1074,19 @@ llama_context::llama_context(
+             }
+         }
+ 
++        // GGML_CUDA_HOST_MOE: the GPU backend's doorbell dispatcher computes host-expert ops on its own CPU
++        // backend instance (ggml-cuda links only ggml-base, so it is handed the CPU device here)
++        for (auto & backend : backends) {
++            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
++            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++            if (reg && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                auto host_moe_init = (void (*)(ggml_backend_dev_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_moe_init");
++                if (host_moe_init) {
++                    host_moe_init(ggml_backend_get_device(backend_cpu), cparams.n_threads);
++                }
++            }
++        }
++
+         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
+ 
+         // graph outputs buffer
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index ce7e9ebf0..aca4016d1 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2737,6 +2737,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+             }
+         }
+ 
++        if (moe_side != nullptr) {
++            ggml_build_forward_expand(gf, cur);
++            if (up != nullptr) {
++                ggml_build_forward_expand(gf, up);
++            }
++            ggml_build_forward_expand(gf, moe_side);
++            moe_side = nullptr;
++        }
++
+         const bool has_gate = gate_exps || gate_up_exps;
+ 
+         switch (type_op) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b003d3b91..c9cd981cd 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1198,6 +1198,10 @@ struct llm_graph_kq_derived {
+ struct llm_graph_context {
+     const llama_model & model;
+ 
++    // LLAMA_SHEXP_IN_WAIT: build_moe_ffn expands this right after the routed experts' gate/up, ahead of their GLU, so a
++    // doorbell backend (GGML_CUDA_HOST_MOE_DEFER_WAIT) runs it while the CPU computes the misses; reset by that call
++    mutable ggml_tensor * moe_side = nullptr;
++
+     const llama_hparams & hparams;
+     const llama_cparams & cparams;
+     const llama_ubatch  & ubatch;
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 276675afe..fedbacafd 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -9,6 +9,8 @@
+ #include <stdexcept>
+ #include <cerrno>
+ #include <algorithm>
++#include <atomic>
++#include <thread>
+ 
+ #ifdef __has_include
+     #if __has_include(<unistd.h>)
+@@ -756,8 +758,11 @@ struct llama_mmap::impl {
+         }
+ 
+         mapped_fragments.emplace_back(0, file->size());
++        not_lazy = ranges_complement(lazy_ranges, file->size());
+     }
+ 
++    llama_mmap::ranges not_lazy; // what preload_mapped() may read: lazy ranges are paged in on use, by design
++
+     static void align_range(size_t * first, size_t * last, size_t page_size) {
+         size_t offset_in_page = *first & (page_size - 1);
+         size_t offset_to_page = offset_in_page == 0 ? 0 : page_size - offset_in_page;
+@@ -822,7 +827,92 @@ struct llama_mmap::impl {
+         mapped_fragments = std::move(new_mapped_fragments);
+     }
+ 
++    void preload_mapped() {
++#ifdef __linux__
++        if (preloader.joinable()) {
++            return;
++        }
++        llama_mmap::ranges frags;
++        size_t total = 0;
++        for (const auto & m : mapped_fragments) {
++            for (const auto & r : not_lazy) {
++                const size_t lo = std::max(m.first, r.first);
++                const size_t hi = std::min(m.second, r.second);
++                if (lo < hi) {
++                    frags.emplace_back(lo, hi);
++                    total += hi - lo;
++                }
++            }
++        }
++        if (frags.empty()) {
++            return;
++        }
++        // host-moe expert placement drops the host pages of VRAM-resident experts; a preload would read them back
++        // shortcut: keyed on the placement switch; a real fix preloads only what placement leaves host-side
++        if (getenv("GGML_CUDA_HOST_MOE_RESIDENT") != nullptr) {
++            LLAMA_LOG_INFO("%s: not preloading: host-moe expert placement owns the host expert pages\n", __func__);
++            return;
++        }
++        // a model mapped on purpose because it does not fit in RAM must not be read whole: that only churns the page
++        // cache.  One budget for the process (90% of MemAvailable at the first call), spent by every mapping in turn.
++        // shortcut: the budget is never refilled, so a later model in the same process may skip its preload.
++        static size_t budget = [] {
++            size_t kib = 0;
++            if (FILE * f = fopen("/proc/meminfo", "r")) {
++                char line[256];
++                while (fgets(line, sizeof(line), f) && sscanf(line, "MemAvailable: %zu kB", &kib) != 1) {}
++                fclose(f);
++            }
++            return kib * 1024 / 10 * 9;
++        }();
++        if (total > budget) {
++            LLAMA_LOG_INFO("%s: not preloading %.1f MiB of host-resident weights: more than the %.1f MiB of available memory left\n",
++                    __func__, total / 1048576.0, budget / 1048576.0);
++            return;
++        }
++        budget -= total;
++        LLAMA_LOG_INFO("%s: reading %.1f MiB of host-resident weights into the page cache in the background\n", __func__, total / 1048576.0);
++        // MADV_POPULATE_READ, not MADV_WILLNEED / POSIX_FADV_WILLNEED: those read next to nothing here (XFS on dm-crypt,
++        // measured).  Populating the page tables also keeps the pages: a page cached but not yet mapped is dropped by
++        // the POSIX_FADV_DONTNEED another loader of the same file (the MTP head's) issues for the ranges it releases.
++        // In 64 MiB steps, so the destructor can stop it before unmapping.
++        preloader = std::thread([this, frags] {
++            const size_t step = 64u << 20;
++            for (const auto & frag : frags) {
++                for (size_t off = frag.first; off < frag.second && !preload_stop.load(); off += step) {
++                    const size_t len = std::min(step, frag.second - off);
++#if defined(__linux__)
++                    if (madvise((char *) addr + off, len, MADV_POPULATE_READ) != 0) {
++                        return;
++                    }
++#else
++                    // not Linux: no MADV_POPULATE_READ -- touch one byte per page instead
++                    const size_t page = sysconf(_SC_PAGESIZE);
++                    for (size_t p = 0; p < len; p += page) {
++                        (void) *(volatile const char *) ((const char *) addr + off + p);
++                    }
++#endif
++                }
++            }
++        });
++#endif
++    }
++
++    std::thread       preloader;
++    std::atomic<bool> preload_stop{false};
++
+     ~impl() {
++        preload_stop = true;
++        if (preloader.joinable()) {
++            preloader.join();
++        }
++#ifdef __linux__
++        // at shutdown the pages stay cached (a quick reload of the same model) but go to the back of the LRU, so the
++        // next model's fresh pages win over them
++        for (const auto & frag : mapped_fragments) {
++            madvise((char *) addr + frag.first, frag.second - frag.first, MADV_COLD);
++        }
++#endif
+         for (const auto & frag : mapped_fragments) {
+             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
+                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+@@ -947,6 +1037,12 @@ void * llama_mmap::addr() const { return pimpl->addr; }
+ 
+ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+ 
++void llama_mmap::preload_mapped() {
++#if defined(_POSIX_MAPPED_FILES) && defined(__linux__)
++    pimpl->preload_mapped();
++#endif
++}
++
+ #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
+ const bool llama_mmap::SUPPORTED  = true;
+ #else
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index d8b4f8b06..03fa1871b 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -63,6 +63,10 @@ struct llama_mmap {
+ 
+     void unmap_fragment(size_t first, size_t last);
+ 
++    // after the load: read the ranges that stay mapped (the host-resident weights) into the page cache in the
++    // background, so the first requests do not fault them in from disk one op at a time
++    void preload_mapped();
++
+     static const bool SUPPORTED;
+ 
+ private:
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 3821e2bf0..9dfe9feca 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -2793,6 +2793,7 @@ bool llama_model_loader::load_all_data(
+                 if (pos < mapping->size()) {
+                     mapping->unmap_fragment(pos, mapping->size());
+                 }
++                mapping->preload_mapped();
+             }
+         }
+         if (progress_callback) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 331b520bd..54a04d2a0 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -3270,6 +3270,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     return cur;
+ }
+ 
++// LLAMA_SHEXP_IN_WAIT=N: reorder for ubatches of up to N tokens. Set it to the doorbell's GGML_CUDA_HOST_MOE_MAX_TOK:
++// a wider batch takes the CPU split path, where the reorder only changes rounding (KLD 0.0025 at 256 tokens, 2026-12-09)
++static int64_t shexp_in_wait_max() {
++    static const int64_t n = [] { const char * e = getenv("LLAMA_SHEXP_IN_WAIT"); return e != nullptr ? (int64_t) atoi(e) : 0; }();
++    return n;
++}
++
++// the layer's routed experts are in a host buffer (-ncmoe / a doorbell bank): only there is a CPU wait to hide
++static bool exps_on_host(const llama_layer & l) {
++    const ggml_tensor * t = l.ffn_gate_exps ? l.ffn_gate_exps : l.ffn_gate_up_exps ? l.ffn_gate_up_exps : l.ffn_up_exps;
++    return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer);
++}
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * cur_full,
+         bool reduce_scatter) {
+     // a fully dense file has no routed experts: a plain SILU FFN instead of the MoE below
+@@ -3289,6 +3302,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+     // activation is quantized once for both instead of again after the segment boundary.  Node order only;
+     // LLAMA_SHEXP_FIRST=0 restores the old order (A/B).
+     static const bool shexp_first = [] { const char * e = getenv("LLAMA_SHEXP_FIRST"); return e == nullptr || atoi(e) != 0; }();
++    const bool in_wait = cur_full == nullptr && n_tokens <= shexp_in_wait_max() && exps_on_host(model.layers[il]);
+     ggml_tensor * ffn_shexp = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+         ffn_shexp =
+@@ -3299,11 +3313,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+                 NULL,
+                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+         cb(ffn_shexp, "ffn_shexp", il);
+-        if (shexp_first) {
++        if (shexp_first && !in_wait) {
+             ggml_build_forward_expand(gf, ffn_shexp);
+         }
+     }
+ 
++    // LLAMA_SHEXP_IN_WAIT=1: the whole shared-expert branch (with its sigmoid gate) sits between the routed gate/up and
++    // their GLU in node order, so with GGML_CUDA_HOST_MOE_DEFER_WAIT it runs inside the CPU's round trip
++    ggml_tensor * shexp_done = nullptr;
++    if (in_wait && ffn_shexp != nullptr) {
++        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
++        cb(shared_gate, "shared_expert_gate", il);
++        shared_gate = ggml_sigmoid(ctx0, shared_gate);
++        cb(shared_gate, "shared_expert_gate_sigmoid", il);
++        shexp_done = ggml_mul(ctx0, ffn_shexp, shared_gate);
++        cb(shexp_done, "ffn_shexp_gated", il);
++        moe_side = shexp_done;
++    }
++
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur_full ? cur_full : cur,
+             model.layers[il].ffn_gate_inp,
+@@ -3325,6 +3352,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         ggml_build_forward_expand(gf, moe_out);
+     }
+ 
++    moe_side = nullptr;   // unused if build_moe_ffn did not reach the routed gate/up
++    if (shexp_done != nullptr) {
++        cur = ggml_add(ctx0, moe_out, shexp_done);
++        cb(cur, "ffn_out", il);
++        return cur;
++    }
++
+     // shared experts, as in the Qwen3Next reference
+     if (ffn_shexp != nullptr) {
+         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+@@ -3632,6 +3666,25 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+                 w.join();
+             }
+         }
++#if defined(__linux__)
++        // the rows just read are the coldest bytes of the model per byte of RAM: put them at the tail of the LRU so
++        // memory pressure takes them before the host experts' pages (LLAMA_PLE_COLD=0 off)
++        static const bool ple_cold = [] { const char * e = getenv("LLAMA_PLE_COLD"); return e == nullptr || atoi(e) != 0; }();
++        if (ple_cold) {
++            const long page = sysconf(_SC_PAGESIZE);
++            const uintptr_t base = (uintptr_t) tab->data;
++            const uintptr_t mask = ~((uintptr_t) page - 1);
++            uintptr_t prev_page = 0;
++            for (const int32_t r : idx) {
++                const uintptr_t a0 = (base + (size_t) r * row_size) & mask;
++                const uintptr_t a1 = base + (size_t) r * row_size + row_size;
++                if (a0 != prev_page) {
++                    madvise((void *) a0, a1 - a0, MADV_COLD);
++                    prev_page = a0;
++                }
++            }
++        }
++#endif
+         // a silent optimisation makes a later arm vacuous (the r225/r238 rule), so name the split when asked
+         static const bool gather_debug = [] { const char * e = getenv("LLAMA_PLE_DEBUG"); return e != nullptr && atoi(e) != 0; }();
+         if (gather_debug) {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6124b1f3a..96e951ad4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1584,7 +1584,17 @@ private:
+         }
+     }
+ 
++    static void host_moe_place(bool now) {
++        for (size_t r = 0; r < ggml_backend_reg_count(); r++) {
++            auto fn = (void (*)(bool)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(r), "ggml_backend_cuda_host_moe_place");
++            if (fn) {
++                fn(now);
++            }
++        }
++    }
++
+     bool load_model(common_params & params) {
++        host_moe_place(false);
+         load_progress_data load_progress_text  (this, "text_model");
+         load_progress_data load_progress_mmproj(this, "mmproj_model");
+         load_progress_data load_progress_spec  (this, "spec_model");
+@@ -1967,6 +1977,9 @@ private:
+ 
+             slot.reset();
+         }
++        // GGML_CUDA_HOST_MOE_RESIDENT: place the VRAM-resident experts now that the draft context and slots exist,
++        // so "GiB to leave free" is measured after startup
++        host_moe_place(true);
+ 
+         {
+             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
+-- 
+2.53.0
+

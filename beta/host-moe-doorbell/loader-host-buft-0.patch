@@ -1,0 +1,49 @@
+From f56cd5ac571ca172a54a9ebc0a5ccee5ce5c9b02 Mon Sep 17 00:00:00 2001
+From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:44:36 -0600
+Subject: [PATCH 4/8] loader: LLAMA_TENSOR_HOST_BUFT=0 also skips the -sm layer
+ host-expert redirect
+
+With LLAMA_TENSOR_HOST_BUFT=0 the -ncmoe experts were still redirected into the
+layer device's pinned host buffer by the -sm layer branch, so the scheduler gave
+them to the GPU and the CPU never computed them. Hoist the switch so it covers
+both branches; the experts then stay in a CPU buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-model-loader.cpp | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 9dfe9feca..b7e6214c2 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1837,7 +1837,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                         // host buffer for every layer would route every expert op to device 0 under
+                         // `-sm layer` (the other GPUs idle on the expert half).  Prefer the host buffer of
+                         // the device this layer is assigned to.
+-                        if (op == GGML_OP_MUL_MAT_ID && buft_list_layer != nullptr && !buft_list_layer->empty()) {
++                        // LLAMA_TENSOR_HOST_BUFT=0 also skips this -sm layer redirect, so the experts
++                        // stay in a CPU buffer and the CPU computes them (upstream --moe-cache-cpu-share needs that).
++                        static const bool tensor_host_buft = [] {
++                            const char * e = getenv("LLAMA_TENSOR_HOST_BUFT");
++                            return e == nullptr || atoi(e) != 0;
++                        }();
++                        if (tensor_host_buft && op == GGML_OP_MUL_MAT_ID && buft_list_layer != nullptr && !buft_list_layer->empty()) {
+                             ggml_backend_dev_t layer_dev = buft_list_layer->front().first;
+                             ggml_backend_buffer_type_t layer_host_buft = host_expert_buft(layer_dev, tensor_name);
+                             if (layer_host_buft != nullptr &&
+@@ -1852,10 +1858,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                         // (the split upload / UVA), and it must also be recognised as host memory for the
+                         // loader's byte accounting and the MoE expert cache -- so prefer a real device's
+                         // pinned host buffer type.  LLAMA_TENSOR_HOST_BUFT=0 restores the CPU_REPACK path.
+-                        static const bool tensor_host_buft = [] {
+-                            const char * e = getenv("LLAMA_TENSOR_HOST_BUFT");
+-                            return e == nullptr || atoi(e) != 0;
+-                        }();
+                         if (buft == nullptr && tensor_host_buft && op == GGML_OP_MUL_MAT_ID) {
+                             for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+                                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+-- 
+2.53.0
+
