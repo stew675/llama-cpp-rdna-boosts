@@ -1,8 +1,11 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r420 (2026-12-03).**  The last candidate, `qwen4-pr33626`, was **promoted to the temporary delivery
-> block `0301` at r420** -- cut against that release's tree, authored by upstream PR #33626's own author with the
-> PR's `Co-authored-by:` trailers, and deleted at the next re-base, which carries all of it (`TODO` #426).  Before
+> **One candidate, `mmproj-mmap`, cut against r513 (2026-12-13), contributed by Andrew Ward (`ioctlLR`); listed below.**
+> r513 smoke 2026-12-13 vs the r509 cut: identical decode text, draft acceptance and image fingerprint, same speed.
+> R509 checks 2026-12-13, all seven candidates stacked, QFN: KLD gate vs the r473 cut 0 at widths 1/4/256/512 (placement and doorbell-only arms, explicit and companion defaults; run on `752d4ccb9`, before the guard-only audit fixups), then on the final tree: decode text md5 `b315f659`, wide-read fingerprint `bc428b8b` and image fingerprint `e4590df507bd` all equal to the r473 cut; no agentic pass on r509.  Which candidate's own path those checks reach is in each README.  Each README names the release or dev commit its numbers come from.   A/B (QFN and Qwen4-35B-A3B) in its README.
+> History: **EMPTY at r420 (2026-12-03)**: the last candidate, `qwen4-pr33626`, was **promoted to the temporary
+> delivery block `0301` at r420** -- cut against that release's tree, authored by upstream PR #33626's own author with
+> the PR's `Co-authored-by:` trailers, and deleted at the next re-base, which carries all of it (`TODO` #426).  Before
 > it, the two-arm server was archived, FROZEN, to
 > [`../archive/work/prefill-decode-arms/artifact-r382/`](../archive/work/prefill-decode-arms/artifact-r382/README.md)
 > by the maintainer's decision (2026-12-13): that artifact was frozen on 2026-11-23, its r382 cut no longer applies
@@ -44,7 +47,14 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-**None.**
+`mmproj-mmap` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`e3712d6a2ea9eeb434d63b0ae3a5f22d4d743871`** (verified 2026-12-13).  It is
+one of seven candidates sent as separate PRs; applied together with `apply-all.sh --include-beta` they give tree
+`cdbacd92c5c02d85fb8801de40c218d109317389`.
+
+* **`mmproj-mmap`**: a CPU-resident multimodal projector is mapped from its file instead of read into anonymous
+  memory (BF16 mmproj: RssAnon −0.85 GiB, output identical).  Default on where it applies, `MTMD_MMAP=0` = off.
+  [`README`](mmproj-mmap/README.md), [`BETA-TESTING`](mmproj-mmap/BETA-TESTING.md).
+
 
 ### Pointers kept for old links (not candidates)
 
