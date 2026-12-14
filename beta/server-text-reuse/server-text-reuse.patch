@@ -1,0 +1,146 @@
+From 091702d38580b2ef5c5da77d13cff21bc0ce1e88 Mon Sep 17 00:00:00 2001
+From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:44:36 -0600
+Subject: [PATCH 7/8] server: reuse cached tokens that spell the same text as a
+ re-sent prompt
+
+When a generated turn comes back re-tokenized differently, splice in the slot's cached tokens wherever they spell the
+same bytes (special tokens by vocab attribute), so a recurrent model keeps its prompt cache.  Runs with an mmproj
+loaded too, skipping only when real media lies after the common prefix.  LLAMA_SERVER_TEXT_REUSE=0 = off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/server/server-context.cpp | 110 ++++++++++++++++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 96e951ad4..6c3a96fb2 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2237,6 +2237,114 @@ private:
+         return nullptr;
+     }
+ 
++    // A generated turn comes back as text and is tokenized canonically, but the model may have sampled another split
++    // of the same bytes ("Z"+"Near" for "ZN"+"ear", a multi-byte character in other byte pieces).  The token prefix
++    // then ends inside that turn, and a model with recurrent state falls back to the checkpoint before it and
++    // re-reads the whole turn.  Where the idle slot's tokens spell the same bytes up to a token boundary of the new
++    // prompt, take the slot's tokens for that stretch.  No re-tokenization: the rest keeps the request's own tokens.
++    // Special tokens must match by id.  LLAMA_SERVER_TEXT_REUSE=0 turns it off.
++    void align_task_tokens(server_task & task) const {
++        static const bool on = [] { const char * e = getenv("LLAMA_SERVER_TEXT_REUSE"); return e == nullptr || atoi(e) != 0; }();
++        // not `has_mtmd`: that flag means "the model has an mmproj", set on EVERY prompt when one is loaded; the
++        // splice only has to stay out of real media, which the check after the token prefix below does
++        if (!on || task.tokens.empty()) {
++            return;
++        }
++        const server_slot * best = nullptr;
++        size_t p = 0;
++        for (const server_slot & slot : slots) {
++            if (slot.is_processing() || (task.id_slot != -1 && slot.id != task.id_slot)) {
++                continue;
++            }
++            const size_t lcp = slot.prompt.tokens.get_common_prefix(task.tokens);
++            if (best == nullptr || lcp > p) {
++                best = &slot;
++                p    = lcp;
++            }
++        }
++        if (best == nullptr) {
++            return;
++        }
++        // copies through operator[]: get_tokens() asserts !has_mtmd, which every prompt of an mmproj server has
++        const auto as_vec = [](const server_tokens & st) {
++            llama_tokens v(st.size());
++            for (size_t i = 0; i < v.size(); ++i) {
++                v[i] = st[i];
++            }
++            return v;
++        };
++        const llama_tokens c = as_vec(best->prompt.tokens);
++        const llama_tokens n = as_vec(task.tokens);
++        if (p >= c.size() || p >= n.size()) {
++            return;
++        }
++        // media (LLAMA_TOKEN_NULL placeholders) inside the common prefix is fine: it is kept as is below
++        if (std::find(c.begin() + p, c.end(), LLAMA_TOKEN_NULL) != c.end() ||
++            std::find(n.begin() + p, n.end(), LLAMA_TOKEN_NULL) != n.end()) {
++            return;
++        }
++        // by attribute, not by an empty plain-text piece: a USER_DEFINED token (</think>, <tool_call>) renders as text
++        const auto is_special = [&](llama_token t) {
++            return (llama_vocab_get_attr(vocab, t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
++        };
++
++        // the new tail as bytes, with each token's start offset
++        std::string tail;
++        std::unordered_map<size_t, size_t> start_of; // byte offset -> index in n
++        std::vector<size_t> special_at;              // byte offsets of the new tail's special tokens
++        for (size_t i = p; i < n.size(); ++i) {
++            start_of[tail.size()] = i;
++            if (is_special(n[i])) {
++                special_at.push_back(tail.size());
++            }
++            tail += common_token_to_piece(ctx_tgt, n[i], true);
++        }
++
++        size_t off = 0, q = p, j = p;
++        size_t s = 0; // first entry of special_at at or after off
++        for (size_t i = p; i < c.size(); ++i) {
++            const std::string piece = common_token_to_piece(ctx_tgt, c[i], true);
++            if (piece.empty() || tail.compare(off, piece.size(), piece) != 0) {
++                break;
++            }
++            while (s < special_at.size() && special_at[s] < off) {
++                ++s;
++            }
++            // a special token on either side must be the same token at the same place
++            const bool new_special_inside = s < special_at.size() && special_at[s] < off + piece.size();
++            if (is_special(c[i]) || new_special_inside) {
++                const auto it = start_of.find(off);
++                if (it == start_of.end() || n[it->second] != c[i]) {
++                    break;
++                }
++            }
++            off += piece.size();
++            const auto it = start_of.find(off);
++            if (it != start_of.end()) {
++                q = i + 1;
++                j = it->second;
++            } else if (off == tail.size()) {
++                q = i + 1;
++                j = n.size();
++            }
++        }
++        if (q <= p) {
++            return;
++        }
++        // in place: the prefix [0, p) keeps its media chunks and the task keeps its has_mtmd flag
++        const llama_tokens mid(c.begin() + p, c.begin() + q);
++        const llama_tokens rest(n.begin() + j, n.end());
++        const size_t n_old = n.size();
++        task.tokens.keep_first(p);
++        for (const llama_token t : mid) {
++            task.tokens.push_back(t);
++        }
++        for (const llama_token t : rest) {
++            task.tokens.push_back(t);
++        }
++        SRV_INF("text reuse: token prefix %zu -> %zu of %zu cached (prompt %zu -> %zu tokens)\n", p, q, c.size(), n_old, task.tokens.size());
++    }
++
+     std::vector<server_slot_info> get_slot_infos() const {
+         std::vector<server_slot_info> res;
+         for (const server_slot & slot : slots) {
+@@ -3769,6 +3877,8 @@ private:
+ 
+                     const int id_task = task.id;
+ 
++                    align_task_tokens(task);
++
+                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+-- 
+2.53.0
+
