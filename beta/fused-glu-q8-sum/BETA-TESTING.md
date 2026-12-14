@@ -14,7 +14,7 @@ MODEL=/path/to/moe.gguf                    # an MoE whose ffn_down is Q5_0/Q4_0 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp "$LLAMA" && cd "$LLAMA"
 git checkout 8e821c729
-bash "$DELIVERY/scripts/apply-all.sh" --include-beta .     # applied tree cdbacd92c5c02d85fb8801de40c218d109317389
+bash "$DELIVERY/scripts/apply-all.sh" --include-beta .     # applied tree 30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b
 cmake -B build -DGGML_HIP=ON -DGPU_TARGETS=<arch> -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ```
 

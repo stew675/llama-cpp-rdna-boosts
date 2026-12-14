@@ -20,7 +20,7 @@ dot product reads that stored sum then saw a slightly different activation than 
 
 `git am` on the r513 tip (`4dcf295bd`) -> tree **`bc08fe83aad50d28c2f60ef013721ea7d110ad08`**.
 `apply-all.sh --include-beta` applies it first (filename order), then the other six candidates, and gives
-**`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified on a fresh checkout, 2026-12-13).
+**`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified on a fresh checkout, 2026-12-14).
 
 ## The change
 

@@ -47,9 +47,9 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-`fused-glu-q8-sum` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`bc08fe83aad50d28c2f60ef013721ea7d110ad08`** (verified 2026-12-13).  It is
+`fused-glu-q8-sum` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`bc08fe83aad50d28c2f60ef013721ea7d110ad08`** (verified 2026-12-14).  It is
 one of seven candidates sent as separate PRs; applied together with `apply-all.sh --include-beta` they give tree
-`cdbacd92c5c02d85fb8801de40c218d109317389`.
+`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`.
 
 * **`fused-glu-q8-sum`**: block 06's fused 1-token MoE gate/up+GLU kernel stores the Q8_1 block sum as d x sum(q),
   as `quantize_q8_1` does.  Down types that read the stored sum (Q4_0/Q5_0 family) saw a different activation
