@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.020 (r523) -- the release actions: tag `v19-8e821c729-r523`, delivery push, fork re-cut (tip `ab96cba76`, tree `7bf277680f20`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r523` (tag object `8262895f4`, pointing at
+`1fb592e1`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`7bf277680f20441042d037f3d9d12f1ab67ddf64`, tip `ab96cba764241269c073599bf04990b188a2a4b1`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional
+`0100` tree on the new default is `86992f564d0013f81ad6d87a6e4d7af7251564e2` (sha256
+`54b08fa012e338dcfedd4080b6003d1dffbd6fbf1a5020d7368425e6a75c4db0`).  The `radiance` watcher polls for
+the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed
+once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.019 on the same tree
+`7bf277680f20441042d037f3d9d12f1ab67ddf64` (whole-set `all` build, `validate-set`, `check-shlib-symbols`
+16/16, coherence `111 chars sha=7e6229b260f6`, canonical prefill-logit `0.000000 / 100.000 %`,
+`gate-state-pipe` PASS canonical and `KV_WINDOW=4096` including the new `banded`/`banded0` arms,
+`gate-ckpt-reuse` PASS, `gate-optional-build` gate 47 on tree `86992f56`, `check-gen-docs`,
+`check-windows-paths` safe 6276 paths, `build-containers.sh --check-module --force` covering all 11
+arches, GPU-fault scan clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality and the push
+(release cycle rule 3): the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`7bf277680f20441042d037f3d9d12f1ab67ddf64` / tip `ab96cba76`, and pushed to the personal fork only.
+Gate evidence remains recorded on that tree and optional tree in the ledger.  PR #522 was answered with
+the assessment and the three fold corrections, then closed as folded.
+
 ## 261214.019 (r523) -- PR #522 folded: bounded banded ping-pong state streaming, compact 2-D host splice and per-device `ROCm_Host` / Win32 VMM fixes (blocks `0012` + `0014`)
 
 **What landed.**  Contributor PR #522 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) is the
