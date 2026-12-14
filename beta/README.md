@@ -47,9 +47,9 @@ move happens with a "refuted" status.  A finished candidate leaves `beta/`; no s
 
 ## Current candidates
 
-`server-text-reuse` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`7bace646d71442b0830114493257eec4e604e444`** (verified 2026-12-13).  It is
+`server-text-reuse` (one patch file) applies on the r513 tip (`4dcf295bd`) and gives tree **`7bace646d71442b0830114493257eec4e604e444`** (verified 2026-12-14).  It is
 one of seven candidates sent as separate PRs; applied together with `apply-all.sh --include-beta` they give tree
-`cdbacd92c5c02d85fb8801de40c218d109317389`.
+`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`.
 
 * **`server-text-reuse`**: the server keeps its prompt cache when a generated turn comes back tokenized
   differently, also with an mmproj loaded.  Default on, `LLAMA_SERVER_TEXT_REUSE=0` = off.

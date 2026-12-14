@@ -21,7 +21,7 @@ read again.  This patch takes the slot's cached tokens wherever they spell the s
 | `textreuse_test.py` | self-check against a running server (stdlib only): forces a non-canonical split, re-sends the text, checks what was evaluated | — |
 
 `git am` on the r513 tip (`4dcf295bd`) -> tree **`7bace646d71442b0830114493257eec4e604e444`**.
-`apply-all.sh --include-beta` applies it last of the seven candidates and gives **`cdbacd92c5c02d85fb8801de40c218d109317389`** (verified on a fresh checkout, 2026-12-13).
+`apply-all.sh --include-beta` applies it last of the seven candidates and gives **`30dae08e1db5dcff7e6bf977da57ed6d8eb72d9b`** (verified on a fresh checkout, 2026-12-14).
 
 ## Why
 
