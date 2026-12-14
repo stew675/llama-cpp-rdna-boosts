@@ -1,0 +1,239 @@
+From 1882236aa444d8f4f7424e90c599e7424f1b94ed Mon Sep 17 00:00:00 2001
+From: Andrew Ward <1795310+ioctlLR@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:44:36 -0600
+Subject: [PATCH 2/8] llama: per-width graph slots for a target context's
+ decode/verify band (default on, LLAMA_GRAPH_WIDTH_SLOTS=0 = off)
+
+An MTP verify's width follows draft acceptance, so with one graph slot most steps rebuild, re-split and re-allocate.
+Each width 1-4 gets its own scheduler and graph result, swapped in only while a decode runs (single device, no
+pipeline parallelism).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-context-seams.cpp | 64 +++++++++++++++++++++++++++++++++++++
+ src/llama-context.cpp       | 32 +++++++++++++++++--
+ src/llama-context.h         | 19 +++++++++++
+ 3 files changed, 112 insertions(+), 3 deletions(-)
+
+diff --git a/src/llama-context-seams.cpp b/src/llama-context-seams.cpp
+index 28232a4a2..ef7b3fbce 100644
+--- a/src/llama-context-seams.cpp
++++ b/src/llama-context-seams.cpp
+@@ -68,6 +68,70 @@ void llama_context::sched_alt_select(bool alt) {
+     sched_alt_in_use = alt;
+ }
+ 
++int llama_context::wslot_for(const llama_ubatch & ubatch) const {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_GRAPH_WIDTH_SLOTS");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    // a target context only (a draft keeps sched_alt), one device (the Meta view slot is a bool), no pipeline
++    if (!on || cparams.ctx_other != nullptr || cparams.pipeline_parallel || model.devices.size() != 1) {
++        return -1;
++    }
++    if (ubatch.n_tokens < 1 || ubatch.n_tokens > (uint32_t) N_WSLOT) {
++        return -1;
++    }
++    return (int) ubatch.n_tokens - 1;
++}
++
++void llama_context::wslot_select(int w) {
++    if (w == wslot_in_use) {
++        return;
++    }
++    if (wslot_in_use >= 0) {
++        // the main scheduler and its reuse state come back into `sched`
++        std::swap(sched, sched_w[wslot_in_use]);
++        std::swap(gf_res_prev_active, gf_res_w_active[wslot_in_use]);
++        wslot_in_use = -1;
++    }
++    if (w < 0) {
++        return;
++    }
++    if (!sched_w[w]) {
++        ggml_backend_sched_ptr sched_main = std::move(sched);
++        sched_new({
++            /*.max_nodes  =*/ (size_t) gf_res_reserve->get_max_nodes(),
++            /*.parallel   =*/ cparams.pipeline_parallel,
++            /*.op_offload =*/ cparams.op_offload,
++        });
++        sched_w[w] = std::move(sched);
++        sched      = std::move(sched_main);
++    }
++    std::swap(sched, sched_w[w]);
++    std::swap(gf_res_prev_active, gf_res_w_active[w]);
++    wslot_in_use = w;
++}
++
++void llama_context::wslot_invalidate(bool drop_scheds) {
++    if (drop_scheds) {
++        wslot_select(-1);
++        for (auto & s : sched_w) {
++            s.reset();
++        }
++        for (auto & r : gf_res_w) {
++            r.reset();   // recreated at the (possibly new) reserved node count
++        }
++        wslot_logged_bytes.fill(0);
++    } else {
++        for (auto & r : gf_res_w) {
++            if (r) {
++                r->reset();
++            }
++        }
++    }
++    // while a slot is swapped in, gf_res_w_active[slot] holds the MAIN reuse state: clearing all is right either way
++    gf_res_w_active.fill(nullptr);
++}
++
+ bool llama_context::sched_alt_for(const llama_ubatch & ubatch) const {
+     if (cparams.ctx_other == nullptr) {
+         return false;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 316786da0..59527159a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1704,6 +1704,7 @@ void llama_context::sched_reserve() {
+ 
+     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
+ 
++    wslot_invalidate(true);   // before touching gf_res_prev_active: it swaps the main scheduler back in
+     gf_res_prev_active = nullptr;
+ 
+     GGML_ASSERT(!sched_alt_in_use);
+@@ -2024,6 +2025,7 @@ bool llama_context::memory_update(bool optimize) {
+         }
+         gf_res_prev_active = nullptr;
+         gf_res_prev_active_alt = nullptr;
++        wslot_invalidate(false);
+ 
+         if (!mctx->apply()) {
+             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+@@ -3169,8 +3171,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+     const bool alt = sched_alt_for(ubatch);
+     sched_alt_select(alt);
++    const int wslot = wslot_for(ubatch);
++    wslot_select(wslot);
+ 
+-    auto * res = get_gf_res_prev(alt);
++    auto * res = wslot >= 0 ? get_gf_res_w(wslot) : get_gf_res_prev(alt);
+     auto * gf  = res->get_gf();
+ 
+     // the new graph parameters
+@@ -3251,6 +3255,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         }
+ 
+         gf_res_prev_active = res;
++
++        if (wslot >= 0) {
++            size_t bytes = 0;
++            for (auto * be : backend_ptrs) {
++                bytes += ggml_backend_sched_get_buffer_size(sched.get(), be);
++            }
++            if (bytes > wslot_logged_bytes[wslot]) {
++                LLAMA_LOG_INFO("%s: width slot %d (%u tokens): compute buffers %.1f MiB\n", __func__, wslot,
++                               ubatch.n_tokens, bytes / 1048576.0);
++                wslot_logged_bytes[wslot] = bytes;
++            }
++        }
+     }
+ 
+     // set the input data for the input tensors
+@@ -3280,7 +3296,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+     // the draft context's second scheduler is swapped into `sched` only while this call runs
+     struct sched_alt_restore {
+         llama_context * ctx;
+-        ~sched_alt_restore() { ctx->sched_alt_select(false); }
++        ~sched_alt_restore() { ctx->wslot_select(-1); ctx->sched_alt_select(false); }
+     } sched_alt_restore_ { this };
+ 
+     if (batch_inp.tokens.empty()) {
+@@ -3556,7 +3572,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // the draft context's second scheduler is swapped into `sched` only while this call runs
+     struct sched_alt_restore {
+         llama_context * ctx;
+-        ~sched_alt_restore() { ctx->sched_alt_select(false); }
++        ~sched_alt_restore() { ctx->wslot_select(-1); ctx->sched_alt_select(false); }
+     } sched_alt_restore_ { this };
+ 
+     if (!memory) {
+@@ -4562,6 +4578,14 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+ // The slot index is the scheduler's, not upstream's `n_outputs > 0`: `sched_alt_for()` returns
+ // `n_outputs > 0` for an MTP draft (so that axis is preserved) and the batch kind for a DFlash draft, whose
+ // two graphs both carry no outputs.  A slot is created lazily at the reserved node count.
++llm_graph_result * llama_context::get_gf_res_w(int w) {
++    auto & res = gf_res_w[w];
++    if (!res) {
++        res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
++    }
++    return res.get();
++}
++
+ llm_graph_result * llama_context::get_gf_res_prev(bool alt) {
+     auto & res = gf_res_prev[alt];
+     if (!res) {
+@@ -4646,6 +4670,7 @@ ggml_cgraph * llama_context::graph_reserve(
+     }
+     gf_res_prev_active = nullptr;
+     gf_res_prev_active_alt = nullptr;
++    wslot_invalidate(false);
+ 
+     // store the n_outputs as it is, and restore it afterwards
+     // TODO: not sure if needed, might simplify in the future by removing this
+@@ -6712,6 +6737,7 @@ void llama_context::opt_epoch_iter(
+             // the optimizer graph is allocated outside sched, so the next decode must rebuild
+             gf_res_prev_active = nullptr;
+             gf_res_prev_active_alt = nullptr;
++            wslot_invalidate(false);
+             res->reset();
+ 
+             auto * gf = model.build_graph(gparams);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b3e4cecf7..97c64c4ca 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -380,6 +380,7 @@ public:
+ 
+ private:
+     llm_graph_result * get_gf_res_prev(bool alt);
++    llm_graph_result * get_gf_res_w(int w);
+ 
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+@@ -409,6 +410,16 @@ private:
+     // swap the second scheduler (and its graph-reuse state) in or out of `sched`, creating it on first use
+     void sched_alt_select(bool alt);
+ 
++    // Per-width graph slots for a TARGET context's decode/verify band (default on; LLAMA_GRAPH_WIDTH_SLOTS=0 = off).
++    // An MTP verify's width (1..N_WSLOT tokens) follows draft acceptance, so with one graph slot most steps rebuild,
++    // re-split and re-allocate (~2.7 ms of host work per rebuild on Qwen3.8-Flash-Next + host-moe, GPU idle meanwhile).
++    // Each width gets its own scheduler + graph result, swapped into `sched` only while a decode runs, exactly as
++    // `sched_alt` is for a draft context.  Single device, no pipeline parallelism (the Meta view slot is per bool).
++    static constexpr int N_WSLOT = 4;
++    int  wslot_for(const llama_ubatch & ubatch) const;   // slot index for this ubatch, -1 = the main slot
++    void wslot_select(int w);                            // -1 restores the main scheduler
++    void wslot_invalidate(bool drop_scheds);             // forget every slot's graph (and its scheduler)
++
+     // The Meta backend keeps, per (buffer, view slot), a rotating pair of view containers, and a graph must be
+     // built AND resolved under the same slot (see `g_meta_view_slot` in ggml-backend-meta.cpp).  Each CONTEXT
+     // owns a pair -- `meta_slot_base` and `meta_slot_base + 1` -- from a process-wide counter assigned once at
+@@ -639,6 +650,14 @@ private:
+     llm_graph_result * gf_res_prev_active = nullptr;
+     llm_graph_result * gf_res_prev_active_alt = nullptr; // the reuse state of the scheduler not in `sched`
+ 
++    // width slots (see wslot_for): scheduler + graph result + reuse state per width.  `wslot_in_use` is the one
++    // swapped into `sched`; while it is, sched_w[wslot_in_use] / gf_res_w_active[wslot_in_use] hold the MAIN ones
++    std::array<ggml_backend_sched_ptr, N_WSLOT> sched_w;
++    std::array<llm_graph_result_ptr, N_WSLOT>   gf_res_w;
++    std::array<llm_graph_result *, N_WSLOT>     gf_res_w_active {};
++    std::array<size_t, N_WSLOT>                 wslot_logged_bytes {};
++    int wslot_in_use = -1;
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 
+-- 
+2.53.0
+
