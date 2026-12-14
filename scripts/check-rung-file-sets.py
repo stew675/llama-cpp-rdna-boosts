@@ -98,7 +98,7 @@ def die(msg: str) -> None:
 
 RE_DIFF = re.compile(r'^diff --git ("?)a/(.*?)("?) ("?)b/(.*?)("?)$')
 RE_DEFINE = re.compile(r'^\s*#\s*define\s+([A-Za-z_]\w*)')
-RE_ENV = re.compile(r'\bgetenv\w*\s*\(\s*"([^"]+)"')
+RE_ENV = re.compile(r'\b(?:getenv\w*|GGML_ENV_(?:STR|INT|FLAG))\s*\(\s*"([^"]+)"')
 RE_OPTION = re.compile(r'"(--[A-Za-z0-9][A-Za-z0-9_-]*)"')
 # The subject writes the block as `00`..`16` (official) or `0300` (temporary); the patch FILE prefix
 # normalises both to four digits (`0000`..`0016`, `0300`) -- see scripts/make-patches.sh.

@@ -247,6 +247,7 @@ text — the target verifies either way — so a text hash cannot tell them apar
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CPU_DISABLE_TINY_GRAPH_SINGLE_THREAD` | off | diagnostic | Disables the single-thread path for tiny graphs. |
+| `GGML_SCHED_PAUSE_CPU_SPLIT` | `1` = on (Windows only) | **kill-switch / A/B** | Pauses the CPU threadpool immediately at a CPU -> non-CPU (GPU) split handoff in `ggml_backend_sched_compute_splits()` (covering both direct and `callback_eval` paths) so spinning CPU workers do not contend with the GPU split's synchronous copy, kernel submit, or host-staged AllReduce; `0` restores the post-graph pause. Compiled out on non-Windows (`#ifdef _WIN32`). |
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §5.*
 

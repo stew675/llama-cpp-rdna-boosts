@@ -6050,3 +6050,44 @@ Record: `WORKLOG.md` 261214.007; `patches/README.md` (261214.007 amendment + blo
 
 Record: `WORKLOG.md` 261214.009; `patches/README.md` (261214.009 amendment + block `0016`); `DIAGNOSTIC.md` §1.3;
 `CONTRIBUTORS.md` (PR #505); `archive/work/win32-vmm-region-peer-copy-r512/`.
+
+## r519 (2026-12-14, contributor PR #518) -- the Windows/hybrid-CPU scheduler fix is a `#ifdef _WIN32`-only change proved neutral on Linux by the preprocessor and folded into block `0012`
+
+1. **A change wholly inside `#ifdef _WIN32` is neutral here by construction, and no Linux gate is evidence for it.**
+   The PR adds 137 lines across `ggml/src/ggml-cpu/ggml-cpu.cpp`, `ggml/src/ggml-cpu/ggml-cpu.c` and
+   `ggml/src/ggml-backend.cpp`, all inside `_WIN32` regions.  On this box the three TUs' full preprocessed token
+   streams (all includes, `__LINE__` and `__FILE__` pinned) before and after are byte-identical
+   (`4b7c9a0ee257c6fa` / `14a8809ab5e37828` / `840b981b990be859`), and a Windows-target
+   `clang --target=x86_64-w64-windows-gnu -fsyntax-only` check over the modified TUs reads 0 errors and 0 new
+   warnings.  What can be checked here is neutrality plus that the Windows branch parses; the behavioural arms are
+   the contributor's (r466/r479/r482/r518 evidence model), recorded as theirs: `> 16 MiB` census lines on 27B
+   (`83 902 464 bytes`) and 35B-A3B (`33 570 816 bytes`), decoupling from `GGML_CPU_MOE_OFFLOAD_THREADS=0`, KLD
+   `-0.000000 / 100.000 %` same top-p vs unmodified r515, greedy parity under `--prio 2 --cpu-mask 0xFF
+   --cpu-strict 1`, and the warm speed/jitter tables.
+2. **The gather cap is independent of the MoE cap, and its threshold is the same `max_bytes` the tiny-graph rule
+   uses.**  On Windows only, `ggml_backend_cpu_graph_n_threads()` caps a pure-gather split (all nodes `GET_ROWS` or
+   empty, total output bytes `> 16 MiB`) at `min(4, max(1, hardware_concurrency()/2))` threads, honouring only
+   `GGML_CPU_GATHER_THREADS` (`0` = uncapped) and emitting a one-shot INFO census line.
+   `GGML_CPU_MOE_OFFLOAD_THREADS` no longer changes gather threading and its `=0` warning no longer fires for a
+   non-MoE graph.  The gather cap is folded in block `0012` because that is the rung that owns both the
+   `max_bytes`/`total_bytes` declarations and the scheduler's `compute_splits` seam, so the proc export and caller
+   stay in one rung; closure and block syntax are unchanged.
+3. **The idle-worker poll and the paused single-thread bypass preserve priority and affinity.**  A secondary worker
+   polls only if it ran the previous graph (`was_active`), so an unused worker sleeps instead of spinning the poll
+   budget.  When `n_threads == 1 && threadpool->pause`, `ggml_graph_compute()` increments `n_graph` with a
+   single-thread mask without waking the N-1 paused workers, and applies `threadpool->prio` and
+   `workers[0].cpumask` exactly as the kickoff path does; `--prio`, `--cpu-mask` and `--cpu-strict` therefore keep
+   their effect on single-thread CPU splits.  The pause flag stays set (the next multi-thread kickoff resumes it).
+4. **The scheduler pause covers both compute branches and has one kill switch.**  In
+   `ggml_backend_sched_compute_splits()`, after a CPU split whose next split is non-CPU, the CPU threadpool is paused
+   immediately (after the `if (!sched->callback_eval) ... else ...` block), so spinning workers do not contend with
+   the GPU split's synchronous copy, kernel submission or host-staged all-reduce.  `GGML_SCHED_PAUSE_CPU_SPLIT=0`
+   restores the post-graph pause; `ggml_backend_cpu_pause_threadpool` is exported under `_WIN32` and looked up
+   through the CPU backend's proc-address table; `GGML_ENV_STR` is used in `ggml-backend.cpp`.
+5. **The optional `0100` artifact moved with the tree.**  Inserting the pause hunk in `ggml-backend.cpp` moved the
+   context of the artifact's hunk there; it was re-applied with `git am -3` (auto-merge clean, own diff unchanged),
+   applies strictly on the new default tree, and its exported sha256/tree are `e03cc15b...` /
+   `a75ea94962fdbd3ea005f63efd4ea348385e4f3a`.
+
+Record: `WORKLOG.md` 261214.011; `patches/README.md` (261214.011 + block `0012`); `ENVIRONMENT.md` §5;
+`DIAGNOSTIC.md` §5; `CONTRIBUTORS.md` (PR #518); `archive/work/win32-cpu-gather-handoff-r515/`.

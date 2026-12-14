@@ -1,4 +1,4 @@
-From 7e8aaf805cffd26e0ff9b5825f8170b67b7f4c50 Mon Sep 17 00:00:00 2001
+From 50e99e2f21730e26fa9803fbd45a88a054e1b939 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/19] rdna-boosts: block 0012: the model/loader/graph/context
@@ -215,10 +215,10 @@ section 59 and GREEDY-PURITY.md section 123); prefill at ubatch > 8 stays the ex
  ggml/src/ggml-alloc.c                         |   11 +-
  ggml/src/ggml-backend-impl.h                  |  206 ++
  ggml/src/ggml-backend-meta.cpp                |  889 +++--
- ggml/src/ggml-backend.cpp                     |  221 +-
+ ggml/src/ggml-backend.cpp                     |  243 +-
  ggml/src/ggml-cpu/arch/x86/quants.c           |    4 +
- ggml/src/ggml-cpu/ggml-cpu.c                  |    1 +
- ggml/src/ggml-cpu/ggml-cpu.cpp                |    3 +
+ ggml/src/ggml-cpu/ggml-cpu.c                  |   57 +
+ ggml/src/ggml-cpu/ggml-cpu.cpp                |   62 +
  ggml/src/ggml-cpu/llamafile/sgemm.cpp         |    1 +
  ggml/src/ggml-cpu/ops.cpp                     |   13 +-
  ggml/src/ggml-cuda/allreduce-hip.cu           |  195 ++
@@ -360,7 +360,7 @@ section 59 and GREEDY-PURITY.md section 123); prefill at ubatch > 8 stays the ex
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 156 files changed, 20297 insertions(+), 1676 deletions(-)
+ 156 files changed, 20434 insertions(+), 1676 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -3124,7 +3124,7 @@ index 212c92d0e..8d4144903 100644
  
  static const ggml_backend_i ggml_backend_meta_i = {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 3f3f4f519..cdd03b47f 100644
+index 3f3f4f519..9bfb3d4e7 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -216,12 +216,19 @@ size_t ggml_backend_buft_get_compute_margin_pct(ggml_backend_buffer_type_t buft)
@@ -3617,14 +3617,36 @@ index 3f3f4f519..cdd03b47f 100644
                      return ec;
                  }
  
-@@ -4385,15 +4585,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -4385,15 +4585,46 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  j0 = j1;
              }
 +            if (sched->pipe_on) {
 +                sched_pipe_unrepoint(sched, sched->pipe_cur);
 +            }
++        }
++#ifdef _WIN32
++        // Windows / hybrid-CPU: pause CPU workers immediately on a CPU -> non-CPU (GPU) split
++        // handoff (covering both the direct and callback_eval branches above) so spinning CPU
++        // worker threads do not contend with the GPU split's synchronous input copy, kernel
++        // submission, or host-staged multi-GPU AllReduce.
++        {
++            static const bool pause_cpu_handoff = []() {
++                const char * e = GGML_ENV_STR("GGML_SCHED_PAUSE_CPU_SPLIT");
++                return e == nullptr || atoi(e) != 0;
++            }();
++            if (pause_cpu_handoff && split_id + 1 < sched->n_splits &&
++                    ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++                    ggml_backend_dev_type(ggml_backend_get_device(sched->backends[splits[split_id + 1].backend_id])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend));
++                using pause_cpu_fn_t = void (*)(ggml_backend_t);
++                auto * pause_cpu_fn = (pause_cpu_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_pause_threadpool");
++                if (pause_cpu_fn != nullptr) {
++                    pause_cpu_fn(split_backend);
++                }
++            }
          }
++#endif
  
          // the deferred half of the prefetch: the next split's host-destined inputs that THIS split produces,
          // queued stream-ordered after its compute, then the one event the next split waits on
@@ -3659,7 +3681,7 @@ index 83698aa0c..4317ed860 100644
      return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(acc), _mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b))));
  }
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 0465a6e9c..1de856ec2 100644
+index 0465a6e9c..5b3ca067a 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -2229,6 +2229,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
@@ -3670,11 +3692,112 @@ index 0465a6e9c..1de856ec2 100644
                      GGML_ASSERT(offs + ggml_nbytes(tensor) <= ggml_nbytes(src));
                      memcpy(tensor->data, (const char *) src->data + offs, ggml_nbytes(tensor));
                  }
+@@ -3442,6 +3443,26 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
+     return state->pending;
+ }
+ 
++#ifdef _WIN32
++static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state, bool allow_poll) {
++    struct ggml_threadpool * threadpool = state->threadpool;
++
++    if (allow_poll && ggml_graph_compute_poll_for_work(state)) {
++        ggml_graph_compute_thread_sync(state);
++        return state->pending;
++    }
++
++    ggml_mutex_lock_shared(&threadpool->mutex);
++    while (!ggml_graph_compute_thread_ready(state)) {
++        // No new work. Wait for the signal.
++        GGML_PRINT_DEBUG("thread #%d waiting for work (sleeping)\n", state->ith);
++        ggml_cond_wait(&threadpool->cond, &threadpool->mutex);
++    }
++    ggml_mutex_unlock_shared(&threadpool->mutex);
++
++    return state->pending;
++}
++#else
+ static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state) {
+     struct ggml_threadpool * threadpool = state->threadpool;
+ 
+@@ -3460,6 +3481,7 @@ static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state *
+ 
+     return state->pending;
+ }
++#endif
+ 
+ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+@@ -3470,9 +3492,15 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
+         ggml_thread_apply_affinity(state->cpumask);
+     }
+ 
++#ifdef _WIN32
++    bool was_active = false;
++#endif
+     while (true) {
+         // Check if we need to sleep
+         while (threadpool->pause) {
++#ifdef _WIN32
++            was_active = false;
++#endif
+             GGML_PRINT_DEBUG("thread #%d inside pause loop\n", state->ith);
+             ggml_mutex_lock_shared(&threadpool->mutex);
+             if (threadpool->pause) {
+@@ -3488,11 +3516,22 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
+         // Check if there is new work
+         // The main thread is the only one that can dispatch new work
+ 
++#ifdef _WIN32
++        ggml_graph_compute_check_for_work(state, was_active);
++        if (state->pending) {
++            state->pending = false;
++            was_active = true;
++            ggml_graph_compute_thread(state);
++        } else {
++            was_active = false;
++        }
++#else
+         ggml_graph_compute_check_for_work(state);
+         if (state->pending) {
+             state->pending = false;
+             ggml_graph_compute_thread(state);
+         }
++#endif
+     }
+ 
+     return (thread_ret_t) 0;
+@@ -3668,8 +3707,26 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+         n_threads = threadpool->n_threads;
+     }
+ 
++#ifdef _WIN32
++    // Windows / hybrid-CPU: when n_threads == 1 and secondary workers are paused, run directly
++    // on the calling thread without waking and broadcasting to N-1 idle workers, while still
++    // applying the threadpool's configured priority and main-thread CPU affinity.
++    if (n_threads == 1 && threadpool->pause) {
++        ggml_thread_apply_priority(threadpool->prio);
++        if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
++            ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
++        }
++        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
++        n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | 1;
++        atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_release);
++    } else {
++        // Kick all threads to start the new graph
++        ggml_graph_compute_kickoff(threadpool, n_threads);
++    }
++#else
+     // Kick all threads to start the new graph
+     ggml_graph_compute_kickoff(threadpool, n_threads);
++#endif
+ 
+     // This is a work thread too
+     ggml_graph_compute_thread(&threadpool->workers[0]);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 35e36e674..cab06b0f1 100644
+index 35e36e674..5f34cea5d 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -301,10 +301,13 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
+@@ -301,17 +301,30 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
      // gather on a CPU split) never qualifies; the split graphs this targets are 1-7 nodes
      // of a few hundred KiB each
      constexpr int    max_nodes = 32;
@@ -3685,9 +3808,96 @@ index 35e36e674..cab06b0f1 100644
      }
  
 +    size_t total_bytes = 0;
++#ifdef _WIN32
++    bool gather_only = (cgraph->n_nodes > 0);
++#endif
      for (int i = 0; i < cgraph->n_nodes; i++) {
          const struct ggml_tensor * node = cgraph->nodes[i];
++#ifdef _WIN32
++        if (node->op != GGML_OP_GET_ROWS && !ggml_op_is_empty(node->op)) {
++            gather_only = false;
++        }
++#endif
          if (!ggml_is_view(node)) {
+             total_bytes += ggml_nbytes(node);
++#ifndef _WIN32
+             if (total_bytes > max_bytes) {
+                 return n_threads;
+             }
++#endif
+         }
+ 
+         for (int j = 0; j < GGML_MAX_SRC; j++) {
+@@ -327,13 +340,50 @@ static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, i
+                 continue;
+             }
+             total_bytes += ggml_nbytes(src);
++#ifndef _WIN32
+             if (total_bytes > max_bytes) {
+                 return n_threads;
+             }
++#endif
++        }
++    }
++
++#ifdef _WIN32
++    if (total_bytes <= max_bytes) {
++        return 1;
++    }
++
++    // Windows / hybrid-CPU: large prefill embedding lookup splits (pure GET_ROWS > 16 MiB, e.g.
++    // T >= 448 at n_embd=5120 or T >= 1024 at n_embd=2048) otherwise jump straight from 1 thread
++    // to all N logical cores, causing barrier preemption convoys on a ~0.5 ms memory gather.
++    // Derive the default cap independently from hardware_concurrency() and honor only
++    // GGML_CPU_GATHER_THREADS (0 = uncapped), completely decoupled from GGML_CPU_MOE_OFFLOAD_THREADS.
++    if (gather_only) {
++        static const int gather_cap = []() -> int {
++            const char * e = getenv("GGML_CPU_GATHER_THREADS");
++            if (e != nullptr) {
++                return atoi(e);
++            }
++            const unsigned hw = std::thread::hardware_concurrency();
++            const int half = hw > 0 ? std::max(1, (int) (hw / 2)) : 4;
++            return std::min(4, half);
++        }();
++        if (gather_cap > 0 && gather_cap < n_threads) {
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                GGML_LOG_INFO("%s: Windows pure-gather split (%zu bytes > %zu): using %d of %d threads "
++                              "(GGML_CPU_GATHER_THREADS overrides; 0 = uncapped)\n",
++                              __func__, total_bytes, max_bytes, gather_cap, n_threads);
++            }
++            return gather_cap;
+         }
+     }
+ 
++    return n_threads;
++#else
+     return 1;
++#endif
+ }
+ 
+ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+@@ -1014,6 +1064,18 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (strcmp(name, "ggml_threadpool_pause") == 0) {
+         return (void *)ggml_threadpool_pause;
+     }
++#ifdef _WIN32
++    if (strcmp(name, "ggml_backend_cpu_pause_threadpool") == 0) {
++        return (void *) +[](ggml_backend_t backend_cpu) {
++            if (backend_cpu != NULL && ggml_backend_is_cpu(backend_cpu)) {
++                auto * ctx = (struct ggml_backend_cpu_context *) backend_cpu->context;
++                if (ctx->threadpool != NULL) {
++                    ggml_threadpool_pause(ctx->threadpool);
++                }
++            }
++        };
++    }
++#endif
+     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
+         return (void *)ggml_backend_cpu_set_threadpool;
+     }
 diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
 index 1797e9f89..e122682c7 100644
 --- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
