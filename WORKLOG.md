@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.006 (r516) -- the release actions: tag `v19-8e821c729-r516`, delivery push, fork re-cut (tip `3ff0c4859`, tree `c15d4453`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r516` on delivery `main` at `e5658e00` (pushed to `origin`);
+the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push` re-cut it at `.base` and checked
+it against `release.json`: tree `c15d44534190f2fa29e979a7a703a8178c8df771`, tip
+`3ff0c485969abc48caa4e67268f5dff050f0d409` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same).  The optional `0100` tree on the new default is `58595f8ea03f39660b291f5c098892324490e1bc` (sha256
+`292a636d16014c20efa7873d988c74849f990a13d01c18e8fbd3ab318f059b17`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  `fork-refresh.sh --build --gates` PASS on the same tree: shared-library symbols 16/16,
+coherence (`Qwen3.5-4B-Q8_0`, seed 42, `111 chars sha=7e6229b260f6`, identical to the r515 build), prefill logits
+mean KLD `0.000000` / same-top-p `100.000 %` against the recorded 27B Q8_0 base.  The full r516 promotion gate set
+and PR #499 assessment are in `261214.005` above; gate evidence is recorded on tree
+`c15d44534190f2fa29e979a7a703a8178c8df771` (`validate-set`, `check-shlib-symbols`, `coherence`, `gate-prefill-logits`,
+`test-backend-ops-mul-mat-id`, `test-logits-width-probe`, `mtp-4axis`) and on optional tree `58595f8ea`
+(`gate-optional-build`).
+
 ## 261214.005 (r516) -- PR #499 folded: the routed-expert IQ/Q2_0 exact INT8-WMMA path becomes the DEFAULT (block `0006`)
 
 **What landed.**  Contributor PR #499 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds an exact-integer
