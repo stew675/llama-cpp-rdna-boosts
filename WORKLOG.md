@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.004 (r529) -- the release actions: tag `v19-8e821c729-r529`, delivery push, fork re-cut (tip `b1c7b1856`, tree `089a3b37dc5301`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r529` (tag object `5c160a1c`, pointing at
+`1dfef44c`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`089a3b37dc5301bdb0f72b0defb4d48b3962ce9d`, tip `b1c7b18564e469abc281ad2c1985c6215b3b71a8`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100`
+tree on the new default is `d10796193322d81b78de5fb61830f72b0af49cdd` (sha256
+`9af08b9c51c8efe6d8452b4f4cec1d182ff5a30c34b798ced97218c57c363457`).  The `radiance` watcher polls for the tag
+and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.003 on the same tree
+`089a3b37dc5301bdb0f72b0defb4d48b3962ce9d` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6293 paths,
+`gate-mmb-fp8 --skip-kld` PASS, `gate-mmb-i8 --skip-kld` PASS 14/0/4, `test-backend-ops` MUL_MAT_ID 1527/1527 /
+MUL_MAT Q8_0 127/127 / Q4_K MMB_I8 159/159 / MMB_FP8 158/159 (expected NMSE), coherence 111 chars
+sha=`7e6229b260f6`, canonical `gate-prefill-logits` 0.000000 / 100.000 %, `gate-optional-build` gate 47 PASS on
+optional tree `d10796193322d81b78de5fb61830f72b0af49cdd`, gfx1100/gfx1151 single-TU compiles clean, GPU-fault
+scan clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality and the push: the re-cut applied all 20
+patches strictly at `8e821c729`, matched tree `089a3b37dc5301bdb0f72b0defb4d48b3962ce9d` / tip `b1c7b1856`, and
+pushed to the personal fork only.  Gate evidence recorded on that tree and optional tree in the ledger.  PR #527
+was answered with the assessment (including the claim-2 overstatement note), folded, and closed.
+
 ## 261215.003 (r529) -- PR #527 folded: key and capacity fixes for the RDNA4 quantized dense activation caches (block `0006`)
 
 **What landed.**  Contributor PR #527 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) fixes three defects
