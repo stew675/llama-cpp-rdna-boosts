@@ -16,6 +16,75 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.011 (r533) -- PR #530 folded: the RDNA4 exact per-32 `Q8_1 x IQ3_S` INT8-WMMA dense prefill becomes the default, RDNA4-scoped (block `0006`)
+
+**What landed.**  Contributor PR #530 (`@zhq445078388`, register in `CONTRIBUTORS.md`) adds the default-on
+RDNA4 exact per-32 `Q8_1 x IQ3_S` INT8-WMMA dense GEMM and fused dense `gate+up+SwiGLU` in `mmb.cu` (block
+`0006` only): a `block_iq3_s` super-block (110 B = 256 values, 8 x 32-element sub-blocks) is read a 64-element
+quarter at a time -- `iq3s_grid[512]` staged once per workgroup into 2 KiB of LDS, the 16 `qs` + 2 `qh` bytes
+selecting the exact integer grid magnitudes, the 8 `signs` bytes applied as branchless two's-complement
+(`(grid ^ (lsb * 0xFF)) + lsb`), one `scales` nibble pair for the per-32 `d * (1 + 2*ls)` -- and
+`v_wmma_i32_16x16x16_iu8` runs against PR #501's exact per-32 `Q8_1` activation quantizer/cache with
+`fmaf((float) iacc * dA, dB, acc)`.  It replaces RDNA4's 7-bit BF16 IQ3_S dense path, which on a 12 008.30 MiB
+IQ3_S requant (`Qwen3.8-27B`, 440 IQ3_S + 65 Q4_K + `output.weight` Q6_K + 360 F32, sha256 `f104c1aa...`) at
+`-c 2048 --chunks 8 -ub 2048` (`prompts/kld-corpus-35b-in-domain.txt`) read **mean KLD 0.031992 / same-top-p
+96.579 %** against stock MMQ (limit 0.005 / 98.0 %; base PPL 3.1250, base sha256 `c510fea7...`).  The fold
+**removes `IQ3_S` from the RDNA4 `mmb_dense_tmask()`** and adds a `mmb_dense_type_ok()` RDNA4 guard (the r532
+Q5_0 pattern; `mmb_wtype_mask()` is untouched because the routed IQ3_S path is a separate exact path), so
+`GGML_CUDA_MMB_IQ3S_I8=0`, the opt-in `MMB_I8`/`MMB_FP8` arms, `M < 16`, `K % 256 != 0`, a raised `MIN_T` and
+every alignment decline go to stock MMQ, never the BF16 tile.  Knobs: `GGML_CUDA_MMB_IQ3S_I8` (default 1),
+`_IQ3S_I8_GLU` (1), `_IQ3S_I8_MIN_T` (128); census `MMB_IQ3S_CENSUS` under `GGML_CUDA_MMB_LOG=1`; admission
+`M >= 16`, `K % 256 == 0`, `T >= 128`, contiguous, non-compute weight buffer, 2B weight / 4B src1+dst
+alignment, RDNA4 only.
+
+**Assessment and accuracy.**  The submitted code needed no functional correction and its core claims reproduce
+on gfx1201 / ROCm 10.2 to the digit: premise r532 default vs `MMB=0` **0.031992 / 96.579 %**; r533 default
+**-0.000000 / 99.988 %** (submission 99.988 +/- 0.012 %), `IQ3S_I8=0` **-0.000000 / 100.000 %**, fused-vs-
+unfused (`IQ3S_I8_GLU=0`, chunks 4) **-0.000000 / 100.000 %**; the local 27B UD-IQ3_S point reads premise
+0.011106 / 98.167 % and fix **-0.000000 / 100.000 %**.  `test-backend-ops`: `MUL_MAT type_a=iq3_s` **60/60**
+default (`gemms=4 dense_128=1 dense_64=3`) and **60/60** at `MIN_T=16` (`gemms=10 dense_128=1 dense_64=9`),
+`MUL_MAT_FUSION type=iq3_s` 1/1 (`glu_pairs=1`), `MUL_MAT q8_0` 127/127, `iq4_nl` 97/97, `q5_0` 67/67,
+`MUL_MAT_ID` 1527/1527.  Two fold corrections: the submission's 56/56 default never reached the new dense
+kernels (cases below `min_t=128`), so four `MUL_MAT type_a=iq3_s` cases with `K=256` were added reaching both
+tile geometries at the default (`m=48,n=257`; `m=193,n=257`; `m=128,n=128`; `m=1024,n=1024`), and the
+kill-switch/declined shapes now fall to stock MMQ rather than the BF16 tile.  `llama-bench`
+pp512/2048/4096 (`-ub 2048`, 2 interleaved rounds): r532 BF16 1136/1225/1203 t/s, MMQ 1405/1406/1379 t/s,
+r533 exact **1453/1483/1458 t/s** = **+27.9 / +21.1 / +21.2 %** vs r532 and **+3.4 / +5.5 / +5.8 %** vs MMQ
+(the contribution's vs-BF16 claim +24..32 % reproduces; their vs-MMQ +5.4..7.3 % is against their slower
+ROCm 10.0 MMQ baseline).
+
+**RDNA3/RDNA3_5 (unchanged, RDNA4-scoped per the r532 decision).**  The change compiles and `MUL_MAT
+type_a=iq3_s` reads 60/60 with the exact arm inert on gfx1100 (`fingon`) and gfx1151 (`halo`) (census
+`gemms=0 non_rdna4=3`).  On non-RDNA4 `mmb_dense_flag()` defaults true and `mmb_dense_tmask()` is `~0ull`, so
+the generic BF16 dense IQ3_S path is unchanged there and is the same deferred precision debt as Q5_0, noted
+in `wip/rdna3-mmb-bf16-precision/` for a follow-up session.  No `TODO.md` item created.
+
+**Where it landed / trees.**  Block `0006` only (blocks `0007`-`0300` replayed strictly; closure 11, block
+syntax 76); `release.json` re-derived to `v19-8e821c729-r533` (deterministic tip `e243ee075`, default tree
+`c50a7e49690ba89bce74975834285ee070f22d6b`).  Optional `0100` re-cut on the new default tree: sha256
+`e2b66f4e4b4b5c846e04ceaf186e0c34b77334ea37f96d40b05c457ff85000a0`, tree
+`5845786d11ceff059f1657e3100587c448826628`.  Submission archived at
+`archive/work/fix-mmb-bf16-iq3s-exact-i8-r527/` (README, `.AS-SUBMITTED`, RESOLUTION).
+
+**Gates on tree `c50a7e49690ba89bce74975834285ee070f22d6b` / optional tree
+`5845786d11ceff059f1657e3100587c448826628`, gfx1201, ROCm 10.2.**  `validate-set.sh` **OK** (strict
+apply/tree, optional strict apply/tree, rung reconciliation **0 unexplained / 3 new envs**, closure **11** =
+baseline, block syntax **76** = baseline, credit 0 debt 146 rows, Windows portability/system headers/hygiene
+OK); whole-set `all` build clean; `check-shlib-symbols.sh` **16/16**; `check-offline-tests.sh` PASS (4
+environment-exempt); `check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6306 paths);
+`gate-optional-build.sh` (gate 47) **PASS** on optional tree `5845786d...` (`all`, 16/16 shlibs); coherence
+`111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; IQ3_S point
+**-0.000000 / 99.988 %** default and **-0.000000 / 100.000 %** under `IQ3S_I8=0`; UD-IQ3_S **-0.000000 /
+100.000 %**; fused chain -0.000000 / 100.000 %; `gate-mmb-fp8.sh --skip-kld` PASS (default
+`108 chars sha=97799798a6b1`); `gate-mmb-i8.sh --skip-kld` PASS (14 passed / 0 failed / 4 skipped); GPU-fault
+scan clean (today's window; the journal's only faults are pre-existing 2026-12-12 entries).  Gate evidence
+recorded for both trees in the ledger.  The contributor's Windows/gfx1201 arms remain theirs.
+
+Record: `patches/README.md` (261215.011 amendment + block `0006`), `INVARIANTS.md` r533, `CONTRIBUTORS.md`
+(PR #530), `ENVIRONMENT.md` §10.8, `DIAGNOSTIC.md` §10.9, `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`,
+`wip/rdna3-mmb-bf16-precision/README.md`, `optional/two-lane-prefill/README.md`,
+`archive/work/fix-mmb-bf16-iq3s-exact-i8-r527/`.
+
 ## 261215.010 (r532) -- the release actions: tag `v19-8e821c729-r532`, delivery push, fork re-cut (tip `c22670445`, tree `32f296b87f2671b52f68353abeb079e78be9d174`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r532` (tag object

@@ -599,6 +599,35 @@ session on those architectures.
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.8.*
 
+### 10.8 `GGML_CUDA_MMB_IQ3S_I8` — RDNA4 exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill (default ON, exact)
+
+**On by default on RDNA4 (`gfx1200`/`gfx1201`), exact arithmetic.**  Routes `IQ3_S` dense prefill GEMMs and the
+fused dense `gate+up+SwiGLU` lane through `v_wmma_i32_16x16x16_iu8`: a `block_iq3_s` super-block (110 B = 256
+values, 8 x 32-element sub-blocks) is read a 64-element quarter at a time -- `iq3s_grid[512]` staged once per
+workgroup into 2 KiB of LDS, the 16 `qs` + 2 `qh` bytes selecting the exact integer grid magnitudes, the 8
+`signs` bytes applied as branchless two's-complement (`(grid ^ (lsb * 0xFF)) + lsb`), one `scales` nibble pair
+giving the per-32 `d * (1 + 2*ls)` -- and the activations quantized with the same exact per-32 `Q8_1`
+rule/cache as §10.5.  It replaces the RDNA4 7-bit BF16 IQ3_S dense path, which on a 27B IQ3_S GDN model at
+`-c 2048 --chunks 8 -ub 2048` read **mean KLD 0.031992 / same-top-p 96.579 %** against stock MMQ (the
+prefill-logit limit is 0.005 / 98.0 %).  RDNA4 also removes `IQ3_S` from the generic MMB dense set
+(`mmb_dense_tmask()`) with a `mmb_dense_type_ok()` RDNA4 guard, so every IQ3_S dense shape the exact path
+declines (including `M < 16`, `K % 256 != 0`, a raised `MIN_T`, the opt-in `MMB_I8`/`MMB_FP8` arms and
+`GGML_CUDA_MMB_IQ3S_I8=0`) goes to **stock MMQ**, never the BF16 tile; the routed IQ3_S path is a separate
+exact path and stays in `mmb_wtype_mask()`.  Admission: `IQ3_S` dense weights, `M >= 16`, `K >= 256` and
+`K % 256 == 0`, `T >= GGML_CUDA_MMB_IQ3S_I8_MIN_T` (128), contiguous, non-compute weight buffer, 2-byte-aligned
+weight data and 4-byte-aligned src1/dst; RDNA4 only.  Subordinate to `GGML_CUDA_MMB=0` and to the opt-in
+`GGML_CUDA_MMB_I8=1` / `GGML_CUDA_MMB_FP8=1` arms.  **RDNA3/RDNA3_5 are unchanged** in this release: their
+generic BF16 dense IQ3_S path is the same recorded precision debt (`wip/rdna3-mmb-bf16-precision/`).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_IQ3S_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the exact IQ3_S dense path; on RDNA4 IQ3_S then falls to stock MMQ (the BF16 tile is never engaged); the census and every other decision stay unchanged. |
+| `GGML_CUDA_MMB_IQ3S_I8_GLU` | **`1`** | kill-switch / tuning | `=0` keeps the standalone dense IQ3_S GEMMs and disables only the fused dense `gate+up+SwiGLU` lane (the census then reads `glu=0 glu_pairs=0` with `dense` doubled). |
+| `GGML_CUDA_MMB_IQ3S_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the arm.  Below it the prompt stays completely inert (no launch, no census line), which keeps the whole decode/verify band on the pre-existing kernels. |
+
+*The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.9.*
+
 ---
 
 ## 11. Diagnostics and profiling

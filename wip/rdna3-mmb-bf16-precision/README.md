@@ -64,6 +64,19 @@ against `GGML_CUDA_MMB=0`: mean KLD **0.002015** (under the 0.005 mean limit) an
 (a per-type audit of every RDNA3/3.5 generic dense type, or an exact kernel per type, or a documented
 acceptance with a re-calibrated limit — the maintainer's call).
 
+## Finding 3 — IQ3_S dense is the same class, and the RDNA4 exact kernel already exists (r533)
+
+PR #530 (r533) landed the RDNA4 exact per-32 `Q8_1 x IQ3_S` INT8-WMMA dense path
+(`mmb_iq3s_i8_supported_mm` + `mmb_iq3s_exact_gemm_kernel<128,128>/<64,64>` + `mmb_iq3s_exact_glu_kernel`,
+`GGML_CUDA_MMB_IQ3S_I8[_GLU|_MIN_T]`, `MMB_IQ3S_CENSUS`).  On RDNA4 the failing BF16 dense IQ3_S path
+(0.031992 / 96.579 % vs MMQ on a 27B IQ3_S requant; 0.011106 on UD-IQ3_S) is replaced and `IQ3_S` is removed
+from the RDNA4 `mmb_dense_tmask()` with a `mmb_dense_type_ok()` guard.  **Non-RDNA4 is unchanged**: there
+`mmb_dense_flag()` defaults true and `mmb_dense_tmask()` is `~0ull`, so the generic BF16 dense tile still
+serves IQ3_S (and the rest of the quantized types) -- the same class as Finding 1/2.  The RDNA4 kernel is not
+directly reusable on gfx11 for the same reason as Q5_0 Option B (the gfx11 WMMA fragment layout differs); a
+follow-up on these boxes should decide IQ3_S together with Q5_0 and Q6_K.  Measured on gfx1100/gfx1151 at
+r533: the change **compiles and is inert** (`MUL_MAT type_a=iq3_s` 60/60, census `gemms=0 non_rdna4=3`).
+
 ## What a fix touches
 
 All in `ggml/src/ggml-cuda/mmb.cu` (block `0006`) unless an exact kernel is added:

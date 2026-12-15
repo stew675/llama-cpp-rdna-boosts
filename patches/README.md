@@ -95,7 +95,64 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261215.011 amendment: exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill and fused SwiGLU, RDNA4-scoped (contributor PR #530, register @zhq445078388), block `0006`
+
+**What it carries.**  Contributor PR #530 (`@zhq445078388`, register in `CONTRIBUTORS.md`; archived at
+`archive/work/fix-mmb-bf16-iq3s-exact-i8-r527/`) adds the default-on RDNA4 exact per-32 `Q8_1 x IQ3_S`
+INT8-WMMA dense path: `mmb_iq3s_exact_gemm_kernel<128,128>` / `<64,64>` and `mmb_iq3s_exact_glu_kernel`.  A
+`block_iq3_s` super-block (110 B = 256 values, 8 x 32-element sub-blocks) is read a 64-element quarter at a
+time: `iq3s_grid[512]` is staged once per workgroup into 2 KiB of LDS, the 16 `qs` + 2 `qh` bytes select the
+exact integer grid magnitudes, the 8 `signs` bytes are applied as branchless two's-complement
+(`(grid ^ (lsb * 0xFF)) + lsb`), and one `scales` nibble pair gives the per-32 `d * (1 + 2*ls)`; it runs
+`v_wmma_i32_16x16x16_iu8` against the exact per-32 `Q8_1` activation quantizer/cache PR #501 added, with the
+same `fmaf((float) iacc * dA, dB, acc)` accumulation.  It replaces RDNA4's 7-bit BF16 IQ3_S dense path, which
+on a 27B IQ3_S GDN requant (`-c 2048 --chunks 8 -ub 2048`, corpus `prompts/kld-corpus-35b-in-domain.txt`) read
+**mean KLD 0.031992 / same-top-p 96.579 %** against stock MMQ (limit 0.005 / 98.0 %; base PPL 3.1250).
+Admission: IQ3_S dense weights, `M >= 16`, `K >= 256` and `K % 256 == 0`, `T >= GGML_CUDA_MMB_IQ3S_I8_MIN_T`
+(128), contiguous, non-compute weight buffer, 2-byte-aligned weight data and 4-byte-aligned src1/dst; RDNA4
+only, subordinate to `GGML_CUDA_MMB=0` and to the opt-in `MMB_I8=1` / `MMB_FP8=1` arms.  Knobs:
+`GGML_CUDA_MMB_IQ3S_I8` (default `1`), `_IQ3S_I8_GLU` (default `1`), `_IQ3S_I8_MIN_T` (default `128`); census
+`MMB_IQ3S_CENSUS` under `GGML_CUDA_MMB_LOG=1`.  The fold also removes `IQ3_S` from the RDNA4
+`mmb_dense_tmask()` and adds a `mmb_dense_type_ok()` RDNA4 guard, so every IQ3_S dense shape the exact path
+declines goes to stock MMQ, never the BF16 tile; `GGML_CUDA_MMB_IQ3S_I8=0` therefore restores stock MMQ on
+RDNA4.  `mmb_wtype_mask()` is not changed (the routed IQ3_S path is separate and already exact).
+
+**Assessment.**  The submitted code needed no functional correction; core claims reproduce on gfx1201 /
+ROCm 10.2, with the numbers and point matched exactly: premise and fix at ctx 2048 / chunks 8 / ub 2048 on a
+12 008.30 MiB IQ3_S requant (440 IQ3_S + 65 Q4_K + `output.weight` Q6_K + 360 F32, sha256 `f104c1aa...`) read
+r532 default vs `MMB=0` **0.031992 / 96.579 %** (base PPL 3.1250, base sha256 `c510fea7...`); r533 default vs
+the same base **-0.000000 / 99.988 %** (submitted: 99.988 ± 0.012 %), `IQ3S_I8=0` (now MMQ) **-0.000000 /
+100.000 %**, fused-vs-unfused (`IQ3S_I8_GLU=0`, chunks 4) **-0.000000 / 100.000 %**; the local 27B UD-IQ3_S
+reads **-0.000000 / 100.000 %** (premise 0.011106 there).  `llama-bench` pp512/pp2048/pp4096 (2 interleaved
+rounds, `-ub 2048`, `ROCBLAS_USE_HIPBLASLT=0`) read **+27.9 % / +21.1 % / +21.2 %** vs r532's BF16 path and
+**+3.4 % / +5.5 % / +5.8 %** vs stock MMQ on one R9700 — the vs-BF16 claim reproduces (the contributor's
++24..32 %), while the vs-MMQ row is smaller here than their +5.4..7.3 % (their MMQ baseline was slower on
+ROCm 10.0).  `test-backend-ops` `MUL_MAT type_a=iq3_s` **60/60** default (`gemms=4 dense_128=1 dense_64=3`)
+and **60/60** at `MIN_T=16` (`gemms=10 dense_128=1 dense_64=9`), `MUL_MAT_FUSION iq3_s` 1/1 (`glu_pairs=1`).
+The submission's 56/56 `MUL_MAT type_a=iq3_s` default run never reached the new dense kernels (its cases are
+below the floor); the fold adds four `MUL_MAT type_a=iq3_s` cases with `K = 256` reaching both tile geometries
+at `min_t=128`.
+
+**RDNA3/RDNA3_5 scope finding (unchanged, RDNA4-scoped).**  The exact path is RDNA4-only; on gfx1100 (`fingon`)
+and gfx1151 (`halo`) the change compiles and `MUL_MAT type_a=iq3_s` reads 60/60 with the arm inert (`gemms=0
+non_rdna4=3`).  The generic BF16 dense IQ3_S path there is the same deferred precision debt as r532's Q5_0
+finding, carried in `wip/rdna3-mmb-bf16-precision/`.
+
+**Where it landed / verified.**  Block `0006` only (blocks `0007`-`0300` replayed strictly; closure 11, block
+syntax 76); release `v19-8e821c729-r533` derived tip `e243ee075`, default tree
+`c50a7e49690ba89bce74975834285ee070f22d6b`, optional `0100` tree
+`5845786d11ceff059f1657e3100587c448826628` (sha256
+`e2b66f4e4b4b5c846e04ceaf186e0c34b77334ea37f96d40b05c457ff85000a0`).  `validate-set.sh` OK (strict
+apply/tree, optional strict apply/tree, rung 0 unexplained / 3 new env vars, closure 11, syntax 76, credit 0
+debt, Windows portability/system headers/hygiene OK); whole-set `all` build clean; `check-shlib-symbols.sh`
+16/16; `check-offline-tests.sh` PASS; `check-gen-docs.sh` ok; `check-windows-paths.sh` safe;
+`gate-optional-build.sh` PASS (all, 16/16 shlibs); coherence `111 chars sha=7e6229b260f6`; canonical
+`gate-prefill-logits.sh` 0.000000 / 100.000 %; IQ3_S point -0.000000 / 99.988 % default and -0.000000 /
+100.000 % under `IQ3S_I8=0`; `gate-mmb-fp8.sh --skip-kld` PASS; `gate-mmb-i8.sh --skip-kld` PASS; GPU-fault
+scan clean.  The contributor's Windows/gfx1201 arms remain theirs.
+
 ### 261215.009 amendment: exact per-32 Q8_1 x Q5_0 INT8-WMMA dense prefill and fused SwiGLU, RDNA4-scoped (contributor PR #529, register @zhq445078388), block `0006`
+
 
 **What it carries.**  Contributor PR #529 (`@zhq445078388`, register in `CONTRIBUTORS.md`; archived at
 `archive/work/fix-mmb-bf16-q50-exact-i8-r527/`) adds the default-on RDNA4 exact per-32 `Q8_1 x Q5_0`
@@ -2565,8 +2622,25 @@ fused chain the same; the fold adds four `MUL_MAT` Q5_0 cases that reach both ti
 recorded in `wip/rdna3-mmb-bf16-precision/`.  Record: `benchmarks/2026-12-15-pr529-q50-i8-dense.md`;
 `INVARIANTS.md` r532; `DIAGNOSTIC.md` §10.8 / `ENVIRONMENT.md` §10.7; `CONTRIBUTORS.md` (PR #529).
 
+**r533 (contributor PR #530, @zhq445078388): the RDNA4 exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill is
+the DEFAULT, and IQ3_S leaves the RDNA4 generic MMB dense set.**  `mmb.cu` gains an exact-arithmetic dense GEMM
+and fused dense `gate+up+SwiGLU` for `IQ3_S`: `iq3s_grid[512]` staged in 2 KiB of LDS, each 64-element quarter
+read from the 2B-aligned `block_iq3_s` fields (`qs`/`qh`/`signs`/`scales`), the sign bits applied as branchless
+two's-complement `(grid ^ (lsb * 0xFF)) + lsb`, the exact per-32 Q8_1 activations from PR #501, `<128,128>` /
+`<64,64>` tiles.  It replaces RDNA4's 7-bit BF16 IQ3_S dense path (mean KLD 0.031992 / 96.579 % vs MMQ at
+`-c 2048 --chunks 8 -ub 2048`).  `GGML_CUDA_MMB_IQ3S_I8=0` restores stock MMQ on RDNA4 (IQ3_S is dropped from
+the RDNA4 dense set plus a `mmb_dense_type_ok` RDNA4 guard; `mmb_wtype_mask` is untouched because the routed
+IQ3_S path is already exact), `GGML_CUDA_MMB_IQ3S_I8_GLU=0` stops the fused lane, `GGML_CUDA_MMB_IQ3S_I8_MIN_T`
+(128) is the admission width; subordinate to `GGML_CUDA_MMB=0` and the opt-in `MMB_I8=1`/`MMB_FP8=1` arms.
+The IQ3_S point reads **-0.000000 / 99.988 %** default and **-0.000000 / 100.000 %** under `IQ3S_I8=0` and the
+fused chain; the fold adds four `MUL_MAT` IQ3_S cases (K = 256) that reach both tile geometries at the default
+`min_t` (60/60).  Speed: **+27.9 % / +21.1 % / +21.2 %** pp512/2048/4096 vs r532's BF16 path (**+3.4 / +5.5 /
++5.8 %** vs stock MMQ).  RDNA3/RDNA3_5 are unchanged (generic BF16 dense IQ3_S is the same debt in
+`wip/rdna3-mmb-bf16-precision/`).  Record: `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`; `INVARIANTS.md`
+r533; `DIAGNOSTIC.md` §10.9 / `ENVIRONMENT.md` §10.8; `CONTRIBUTORS.md` (PR #530).
+
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
-`GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ4NL_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_Q50_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,
+`GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ4NL_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_Q50_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ3S_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
 `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`), `GGML_CUDA_MOE_KQ_F16_GLU`,

@@ -6644,3 +6644,47 @@ Record: `WORKLOG.md` 261215.007; `DIAGNOSTIC.md` §34/§34.2; `ENVIRONMENT.md` �
 Record: `WORKLOG.md` 261215.009; `DIAGNOSTIC.md` §10.8; `ENVIRONMENT.md` §10.7; `patches/README.md` (261215.009
 + block `0006`); `benchmarks/2026-12-15-pr529-q50-i8-dense.md`; `wip/rdna3-mmb-bf16-precision/README.md`;
 `CONTRIBUTORS.md` (PR #529).
+
+## r533 (2026-12-15) — the RDNA4 IQ3_S dense path is the exact per-32 Q8_1 x IQ3_S INT8-WMMA (`IQ3S_I8`), and IQ3_S leaves the RDNA4 generic MMB dense set
+
+1. **The defect.**  On r532 a 27B IQ3_S requant (12 008.30 MiB, 440 IQ3_S + 65 Q4_K + `output.weight` Q6_K +
+   360 F32, sha256 `f104c1aa...`) at `-c 2048 --chunks 8 -ub 2048` (`prompts/kld-corpus-35b-in-domain.txt`,
+   `ROCBLAS_USE_HIPBLASLT=0`, 1 device) read r532 default (RDNA4 `mmb_dense_tmask` IQ3_S 7-bit BF16 tile) vs
+   stock MMQ (`GGML_CUDA_MMB=0`) **mean KLD 0.031992 / same-top-p 96.579 %** (base PPL 3.1250, base sha256
+   `c510fea7...`) — FAIL against the 0.005 / 98.0 % prefill-logit limit.  The contributor's submitted point and
+   numbers reproduce to the digit; the local 27B UD-IQ3_S file reads 0.011106 at the same point.
+2. **The fix and the kill-switch semantics.**  RDNA4 serves IQ3_S dense through `mmb_iq3s_i8_supported_mm` +
+   `mmb_iq3s_exact_gemm_kernel<128,128>`/`<64,64>` + `mmb_iq3s_exact_glu_kernel` (exact per-32 `Q8_1 x IQ3_S`:
+   `iq3s_grid[512]` staged in 2 KiB LDS, 64-element quarters read from 2B-aligned `block_iq3_s` fields, the
+   four sign bits applied as `(grid ^ (lsb * 0xFF)) + lsb`, the per-32 `Q8_1` activation cache from PR #501;
+   `M >= 16`, `K % 256 == 0`, `T >= IQ3S_I8_MIN_T=128`, 2B-aligned weights / 4B-aligned src1+dst, RDNA4 only).
+   IQ3_S is removed from RDNA4's `mmb_dense_tmask()` and refused by a `mmb_dense_type_ok()` RDNA4 guard, so
+   **no RDNA4 IQ3_S dense shape ever enters the BF16 dense tile**: `GGML_CUDA_MMB_IQ3S_I8=0`, the opt-in
+   `MMB_I8=1`/`MMB_FP8=1` arms, `M < 16`, a raised `MIN_T` and every alignment/contiguity decline all land on
+   stock MMQ.  `mmb_wtype_mask()` is untouched (the routed IQ3_S path is separate and already exact).  On the
+   IQ3_S point the r533 default reads **-0.000000 / 99.988 %** (the submission's 0.000000 / 99.988 ± 0.012 %),
+   `IQ3S_I8=0` and the fused-vs-unfused chain (`IQ3S_I8_GLU=0`, chunks 4) both read **-0.000000 / 100.000 %**
+   against the MMQ base; on UD-IQ3_S the default reads -0.000000 / 100.000 %.
+3. **The submission's op tests did not reach the dense kernels; the fold adds the oracle.**  The submitted
+   `MUL_MAT type_a=iq3_s` 56/56 default never reached the new dense kernels (its cases are below `min_t=128`;
+   the `MIN_T=16` arm reached `dense_64=6`).  The fold adds four `MUL_MAT type_a=iq3_s` cases with `K=256`
+   (`m=48,n=257`; `m=193,n=257`; `m=128,n=128`; `m=1024,n=1024`) reaching both tile geometries at the default:
+   **60/60** default (`gemms=4 dense_128=1 dense_64=3`) and **60/60** at `MIN_T=16` (`gemms=10 dense_128=1
+   dense_64=9`, `fallback=1 m_lt_16=1`), `MUL_MAT_FUSION iq3_s` 1/1 (`glu_pairs=1`).
+4. **Speed on gfx1201.**  2 interleaved `llama-bench` rounds (pp512/2048/4096, `-ub 2048`): r532 BF16 IQ3_S
+   1136/1225/1203 t/s, stock MMQ 1405/1406/1379 t/s, r533 exact **1453/1483/1458 t/s** — **+27.9 / +21.1 /
+   +21.2 %** vs r532 and **+3.4 / +5.5 / +5.8 %** vs MMQ.  The contributor's vs-BF16 claim (+24..32 %)
+   reproduces; their vs-MMQ row (+5.4..7.3 %) is against their slower ROCm 10.0 MMQ baseline.
+5. **RDNA3/RDNA3_5 are unchanged (RDNA4-scoped).**  The exact path is RDNA4-only (compiled and 60/60 on
+   gfx1100 `fingon` and gfx1151 `halo`, census `gemms=0 non_rdna4=3`); on non-RDNA4 `mmb_dense_flag()` defaults
+   true and `mmb_dense_tmask()` is `~0ull`, so the generic BF16 dense tile still serves IQ3_S there and the same
+   precision class applies.  It is the same deferred campaign `wip/rdna3-mmb-bf16-precision/` (the r532
+   decision), not fixed here.
+6. **Rule.**  A default-on approximate dense path that fails the prefill-logit limit is replaced by exact
+   arithmetic on the arch where it is fixed, with the type removed from that arch's dense set so the old tile
+   is not merely hidden behind a kill switch; a submitted op test must actually reach the new kernel at the
+   default floor (a 56/56 that never launches it is vacuous).
+
+Record: `WORKLOG.md` 261215.011; `DIAGNOSTIC.md` §10.9; `ENVIRONMENT.md` §10.8; `patches/README.md` (261215.011
++ block `0006`); `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`;
+`archive/work/fix-mmb-bf16-iq3s-exact-i8-r527/`; `CONTRIBUTORS.md` (PR #530).

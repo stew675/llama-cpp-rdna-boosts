@@ -776,6 +776,52 @@ against the MMQ base (base PPL 2.4852, base sha256 `648fcb27...`).  The canonica
 
 *The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.7.*
 
+### 10.9 `GGML_CUDA_MMB_IQ3S_I8` — kill-switch order, census, and op/gate coverage (block `0006`)
+
+**Kill-switch order.**  `GGML_CUDA_MMB_IQ3S_I8=0` disables the exact IQ3_S dense path and prints no
+`MMB_IQ3S_CENSUS` line; on RDNA4 IQ3_S then falls to stock MMQ (it is removed from the RDNA4 generic MMB dense
+set, so the old BF16 tile is never engaged).  `GGML_CUDA_MMB_IQ3S_I8_GLU=0` keeps the standalone dense IQ3_S
+GEMMs and stops only the fused `gate+up+SwiGLU` lane (`glu=0 glu_pairs=0`, `dense` doubles).
+`GGML_CUDA_MMB=0` stops the arm as well (`mmb=0 gemms=0` with `mmb_off > 0`).  The opt-in arms take precedence:
+`GGML_CUDA_MMB_I8=1` and `GGML_CUDA_MMB_FP8=1` select their own census lines instead (the IQ3_S arm is
+subordinate to both, and IQ3_S then falls to MMQ on RDNA4).  The arm stands down while a graph capture is
+active (`ggml_backend_cuda_context::capturing`), like its siblings; `MIN_T` keeps it out of the <= 16-row
+captured graphs by default.
+
+**Census (`GGML_CUDA_MMB_LOG=1`).**  No variable of its own: one `MMB_IQ3S_CENSUS` line per device at context
+teardown, silent when `IQ3S_I8=0`, `MMB_LOG=0`, or the arm is not this process's selected dense arm:
+
+```
+MMB_IQ3S_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=4 dense_128=1 dense_64=3 glu_pairs=0
+  fallback=0(mmb_off=0,non_rdna4=0,shape=0(m_lt_16=0,k_not_mult=0,noncontig=0,rows=0),short_t=48)
+```
+
+`gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why an IQ3_S GEMM was declined
+(`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
+`T < min_t`).  **RDNA3/RDNA3_5 are unchanged** in this release: the exact path is RDNA4-only and their generic
+BF16 dense IQ3_S path is the recorded precision debt in `wip/rdna3-mmb-bf16-precision/` (do not read this section
+as a fix there).  On those boxes the `non_rdna4` fallback line prints for a prompt in `[128, mmb_min_t)` (the
+same pattern as `MMB_IQ4NL_CENSUS` / `MMB_Q80_CENSUS`), so "silent on non-RDNA4" holds on a long prompt only.
+
+**Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` IQ3_S cases that reach the arm at
+the default `min_t` (`m=48,n=257,k=256` and `m=193,n=257,k=256` for the `<64,64>` tile and partial M/T;
+`m=128,n=128,k=256` the aligned minimum; `m=1024,n=1024,k=256` the `<128,128>` tile past the `nsm*2` workgroup
+threshold -- `K` must be a multiple of 256, unlike the 64-value IQ4_NL/Q5_0 cases) plus the submission's
+`MUL_MAT_FUSION` IQ3_S fused-GLU case.  `MUL_MAT type_a=iq3_s` reads 60/60 default
+(`gemms=4 dense_128=1 dense_64=3`) and 60/60 with `MIN_T=16` (`gemms=10 dense_128=1 dense_64=9`, `fallback=1`
+with `m_lt_16=1`), `MUL_MAT_FUSION iq3_s` 1/1 (`glu_pairs=1`); on gfx1100/gfx1151 the same `MUL_MAT` run reads
+60/60 with the arm inert (`gemms=0`, `non_rdna4=3`).  The submission's `MUL_MAT type_a=iq3_s` 56/56 default
+never reached the dense kernels (its cases are below `min_t=128`, or `T < 128`) -- the four added cases are the
+oracle for the tiles.  The model-level point is `gate-prefill-logits.sh` on a 12 008.30 MiB IQ3_S requant
+(`--ctx 2048 --chunks 8 --ub 2048`, corpus `prompts/kld-corpus-35b-in-domain.txt`): r532 default vs
+`GGML_CUDA_MMB=0` read 0.031992 / 96.579 % (FAIL); r533 default, `IQ3S_I8=0` and fused-vs-unfused
+(`IQ3S_I8_GLU=0`, chunks 4) all read **-0.000000 / 100.000 %** against the MMQ base (base PPL 3.1250, base
+sha256 `c510fea7...`; default same-top-p 99.988 %).  The local 27B UD-IQ3_S reads -0.000000 / 100.000 % too.
+
+---
+
+*The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.8.*
+
 ---
 
 ## 11. Diagnostics and profiling
