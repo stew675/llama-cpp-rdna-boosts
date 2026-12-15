@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.028 (r527) -- the release actions: tag `v19-8e821c729-r527`, delivery push, fork re-cut (tip `415f9eaf8`, tree `11718c9d8415`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r527` (tag object `93030ad55`, pointing at
+`eadb83b0`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`11718c9d8415fb70fe3b5f7be407e942ecc3f523`, tip `415f9eaf82eadbd1429e802946dc794e7824b9ea`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100`
+tree on the new default is `dd42d89113418b0fa115fb10e028581934a1bbf7` (sha256
+`668eddf8132c770f04f46d0ad877d8d98828d5b63feb329f28dad54fc9872eac`).  The `radiance` watcher polls for the tag
+and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.027 on the same tree
+`11718c9d8415fb70fe3b5f7be407e942ecc3f523` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6285 paths,
+`gate-mixed-kv` 13/13 on the mixed-quant build, `gate-kv-window-split` PASS, `gate-kv-residency` window-only
+19/19 and pool-only PASS with `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"`, `gate-prefill-logits`
+0.000000 / 100.000 %, coherence 111 chars sha=`7e6229b260f6`, `gate-optional-build` gate 47 PASS on optional tree
+`dd42d89113418b0fa115fb10e028581934a1bbf7`, GPU-fault scan clean), so the refresh owed the re-cut, the
+`.tree`/`.tip` equality and the push: the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`11718c9d8415fb70fe3b5f7be407e942ecc3f523` / tip `415f9eaf8`, and pushed to the personal fork only.  Gate
+evidence recorded on that tree and optional tree in the ledger.  PR #520 was answered with the assessment and the
+attendance-pool assert correction, then closed as folded.
+
 ## 261214.027 (r527) -- PR #520 folded: mixed-KV FA host/scratch sizing and asymmetric K/V cell geometry in the KV window and attendance pool (blocks `0004` + `0014` + `0016`)
 
 **What landed.**  Contributor PR #520 (`@zhq445078388`, register form in `CONTRIBUTORS.md`, archived at
