@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.016 (r535) -- the release actions: tag `v20-8e821c729-r535`, delivery push, fork re-cut (tip `fd8be1651`, tree `2c85882f1d818ce5844432949b2b2c53526c0cb0`), images left to the worker
+
+**What was published.**  The annotated tag `v20-8e821c729-r535` (tag object `91500d30d493c61dc4d614399fb8ed98631e0c86`,
+pointing at `f26a04d8b85cc06732ebb698459c7cc82083003e`) on delivery `main`, pushed to `origin`; the fork's
+`rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it
+against `release.json`: tree `2c85882f1d818ce5844432949b2b2c53526c0cb0`, tip
+`fd8be16510abb1049e9c139c07b24b9134143b2e` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same).  Optional `0100` is retired (`n_optional` 0, `optional_tree` empty); the artifact
+is archived at `archive/work/two-lane-prefill/`.  The `radiance` watcher polls for the tag and builds the ROCm
+10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates on tree `2c85882f1d818ce5844432949b2b2c53526c0cb0` / tip `fd8be1651`.**  Whole-set `all` build clean;
+`validate-set.sh` OK (21/21 strict, tree match, 0 optional, promotion decision row, closure 11, block syntax 76);
+`check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` generator clean; `check-windows-paths.sh` 6318;
+`check-windows-portability.sh` OK; `check-offline-tests.sh` PASS (4 env-exempt); `gate-two-lane-prefill.sh`
+(gate 67) PASS 15/15 (engaged text `86b7f9b5aa80` default == `-tlp`, refusals on tensor/host/moe-cache host
+tier, GPU journal clean); coherence 4B `1c5d32ac537d`; canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %;
+`gate-optional-build.sh` SKIP (0 artifacts); `check-credit.sh --strict` 0 debt; GPU-fault scan clean.  The refresh
+owed the deterministic re-cut, `.tree`/`.tip` equality and the push (no second build on the same tree).
+
 ## 261215.015 (r535) -- optional `0100` (two-lane prefill) promoted to official block `0019`: off by default behind `--two-lane-prefill` / `-tlp`, and the CLI WARN visible without `-lv`
 
 **What landed.**  `optional/two-lane-prefill/` (`0100`) became official delivery block **`0019`** in the default
