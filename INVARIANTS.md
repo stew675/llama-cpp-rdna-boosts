@@ -6459,3 +6459,43 @@ Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`)
    prefill text `73 chars sha=86b7f9b5aa80` twice with `MOE_KQ_CENSUS f16=156 f16_declined=0 f16_glu=78`,
    gfx1100/gfx1151 single-TU compiles clean, GPU-fault scan clean.  The contributor's Windows/gfx1201 arms remain
    theirs; the non-RDNA4 gate arms are owed on those boxes per the gates' own SKIP notes.
+
+## r529 (2026-12-15, contributor PR #527, @zhq445078388) -- the RDNA4 quantized dense activation cache is keyed by shape and converter kind, and a reused pool buffer keeps its original capacity
+
+1. **What the cache is and why the key matters.**  `mmb_fp8_activation()` (opt-in `MMB_FP8`),
+   `mmb_i8_activation()` (opt-in `MMB_I8`) and `mmb_q80_i8_activation()` (default-on `MMB_Q80_I8`) all store
+   their converted-activation buffers in the shared per-context list `g_mmb_fp8_act`, cleared at graph
+   end/begin.  Matching an entry only on `(root, src1->data, n_bytes)` is not a valid key: both the Q8_1 per-32
+   arm (`n_pairs = (K>>6)*T`) and the FWHT-256 arm (`n_scales = (K>>8)*T`) derive `total_bytes` from `T*K`
+   alone, so two reshaped views of the same root at the same data pointer with equal products (e.g.
+   `[K=256,T=512]` vs `[K=512,T=256]`) collide and reuse bytes laid out for the other shape; the list is also
+   shared by three converters with different scale layouts.  `mmb_fp8_act_entry` now carries `K`, `T` and
+   `kind` (`MMB_ACT_FP8` / `MMB_ACT_I8_FWHT256` / `MMB_ACT_Q8_1_PER32`) and requires all of them on lookup.
+   (`kind` is currently also mutually exclusive at runtime by predicate ordering; recording it is the cache's
+   own contract.)
+2. **Pool buffer capacity is separate from the tensor's byte count.**  On eviction the oldest entry's buffer is
+   reused when `cap_bytes >= total_bytes`; the re-pushed entry must keep the buffer's ORIGINAL capacity, not
+   overwrite it with the new smaller `total_bytes`.  The previous code wrote the smaller size back, so a
+   buffer allocated for a large activation permanently recorded the smaller size after serving a smaller one
+   and was killed on the next larger activation.  `cap_bytes` equals the size the buffer was created with and
+   the `pool_stack_push()` registration is unchanged.
+3. **`view_src` unwrapping is defence-in-depth, not a separate reachable bug.**  `ggml_new_tensor_impl()`
+   flattens a nested view to its root at creation (`if (view_src->view_src) { view_offs += ...; view_src =
+   view_src->view_src; }`), so ordinary graph views already have a one-hop `view_src`.  The new
+   `mmb_fp8_act_root()` walks the chain with the same `while (r && r->view_src)` form used by GDN/dsv4/MMB
+   sites, which is safe against locally constructed view slices.  The submission's claim of a reproduced
+   nested-view bug is overstated on that point; the code is kept.
+4. **Where it landed / gates on tree `089a3b37dc5301bdb0f72b0defb4d48b3962ce9d` (optional tree
+   `d10796193322d81b78de5fb61830f72b0af49cdd`).**  Block `0006` only (blocks `0007`-`0300` replayed strictly;
+   closure 11, block syntax 76 unchanged); optional `0100` re-cut sha256
+   `9af08b9c51c8efe6d8452b4f4cec1d182ff5a30c34b798ced97218c57c363457`.  `validate-set.sh` OK, whole-set `all`
+   build clean, `check-shlib-symbols` 16/16, `check-offline-tests` PASS (4 environment-exempt),
+   `check-gen-docs` ok, `check-windows-paths` 6293, `gate-optional-build` PASS (all, 16/16 shlibs), coherence
+   `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits` 0.000000 / 100.000 %, `test-backend-ops
+   MUL_MAT_ID` 1527/1527, `MUL_MAT Q8_0` 127/127, `MUL_MAT Q4_K` `MMB_I8=1` 159/159 and `MMB_FP8=1` 158/159
+   (expected E4M3 NMSE 0.001336 > 0.0005), `gate-mmb-fp8.sh --skip-kld` PASS (default `108 chars
+   sha=97799798a6b1`, `FP8=1` `gemms=1191 glu_pairs=189 act_cvt=762 act_hit=240`), `gate-mmb-i8.sh --skip-kld`
+   PASS 14/0/4 (default `sha=f89b858b7fbd`, `I8=1` `gemms=397 glu_pairs=63 act_cvt=254 act_hit=80`), gfx1100 and
+   gfx1151 single-TU compiles of `mmb.cu` clean (0 warnings), GPU-fault scan clean.  The contributor's
+   Windows/gfx1201 arms remain theirs; the non-RDNA4 runtime gate arms remain skipped on this gfx1201 box (the
+   changed code is RDNA4-gated and compiles clean for both other arches).

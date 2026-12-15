@@ -1,0 +1,208 @@
+From 797f8e275e168091769bf42ea44189a21fdfc53f Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Tue, 15 Dec 2026 15:14:26 +0800
+Subject: [PATCH 1/1] mmb: key RDNA4 quantized activation cache on (root, data,
+ K, T, kind) and preserve cap_bytes
+
+---
+ ggml/src/ggml-cuda/mmb.cu | 71 ++++++++++++++++++++++++++++++---------
+ 1 file changed, 55 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 26672518e..82052b573 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1611,13 +1611,28 @@ static mmb_ctx_state & mmb_state() {
+ //   Q6_K  -> mmb_dq_row_q6k() (2-byte-aligned 210 B block, `sh = high ? 4 : 0` nibble split);
+ //   Q8_0  -> ggml's dequantize_row_q8_0 layout (f16 d + 32 int8), no local helper.
+ // =============================================================================================
++enum mmb_act_kind : uint8_t {
++    MMB_ACT_FP8        = 1,
++    MMB_ACT_I8_FWHT256 = 2,
++    MMB_ACT_Q8_1_PER32 = 3,
++};
+ struct mmb_fp8_act_entry {
+     const ggml_tensor * root;
+     const void * data;
+-    size_t n_bytes;
++    int K;
++    int T;
++    mmb_act_kind kind;
++    size_t cap_bytes;
+     size_t scale_off;
+     ggml_cuda_pool_alloc<uint8_t> * buf;
+ };
++static const ggml_tensor * mmb_fp8_act_root(const ggml_tensor * t) {
++    const ggml_tensor * r = t;
++    while (r && r->view_src) {
++        r = r->view_src;
++    }
++    return r;
++}
+ struct mmb_fp8_wscale_key {
+     int device;
+     const ggml_backend_buffer_t buffer;
+@@ -2926,17 +2941,19 @@ static mmb_fp8_wscale_val mmb_fp8_get_wscale(ggml_backend_cuda_context & ctx, co
+ 
+ static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
+-    const ggml_tensor * root = src1->view_src ? src1->view_src : src1;
++    const ggml_tensor * root = mmb_fp8_act_root(src1);
+     const size_t x_bytes = (size_t) T * (size_t) K;
+     const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
+     const size_t total_bytes = scale_off + (size_t) T * sizeof(float);
+     ggml_cuda_pool_alloc<uint8_t> * reused = nullptr;
++    size_t reused_cap = 0;
+     ggml_cuda_pool_alloc<uint8_t> * evicted = nullptr;
+     {
+         std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
+         auto & vec = g_mmb_fp8_act[&ctx];
+         for (auto & e : vec) {
+-            if (e.buf && e.root == root && e.data == src1->data && e.n_bytes == total_bytes) {
++            if (e.buf && e.root == root && e.data == src1->data &&
++                e.K == K && e.T == T && e.kind == MMB_ACT_FP8) {
+                 const uint8_t * base = e.buf->get();
+                 if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+                     g_mmb_fp8_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
+@@ -2947,14 +2964,20 @@ static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
+         if (vec.size() >= 4) {
+             auto old = vec.front();
+             vec.erase(vec.begin());
+-            if (old.buf && old.n_bytes >= total_bytes) reused = old.buf;
+-            else evicted = old.buf;
++            if (old.buf && old.cap_bytes >= total_bytes) {
++                reused = old.buf;
++                reused_cap = old.cap_bytes;
++            } else {
++                evicted = old.buf;
++            }
+         }
+     }
+     if (evicted) ctx.pool_stack_kill(evicted);
+     ggml_cuda_pool_alloc<uint8_t> * buf = reused;
++    size_t buf_cap = reused_cap;
+     if (!buf) {
+         buf = new ggml_cuda_pool_alloc<uint8_t>(ctx.pool(), total_bytes);
++        buf_cap = total_bytes;
+         ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
+     }
+     uint8_t * base = buf->get();
+@@ -2969,7 +2992,7 @@ static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
+     CUDA_CHECK(cudaGetLastError());
+     {
+         std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
+-        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, total_bytes, scale_off, buf });
++        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, K, T, MMB_ACT_FP8, buf_cap, scale_off, buf });
+     }
+     if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+         g_mmb_fp8_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
+@@ -3439,18 +3462,20 @@ __global__ void mmb_i8_blk256_glu_kernel(
+ 
+ static std::pair<const uint8_t *, const float *> mmb_i8_activation(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
+-    const ggml_tensor * root = src1->view_src ? src1->view_src : src1;
++    const ggml_tensor * root = mmb_fp8_act_root(src1);
+     const size_t x_bytes = (size_t) T * (size_t) K;
+     const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
+     const size_t n_scales = (size_t)(K >> 8) * (size_t) T;
+     const size_t total_bytes = scale_off + n_scales * sizeof(float);
+     ggml_cuda_pool_alloc<uint8_t> * reused = nullptr;
++    size_t reused_cap = 0;
+     ggml_cuda_pool_alloc<uint8_t> * evicted = nullptr;
+     {
+         std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
+         auto & vec = g_mmb_fp8_act[&ctx];
+         for (auto & e : vec) {
+-            if (e.buf && e.root == root && e.data == src1->data && e.n_bytes == total_bytes) {
++            if (e.buf && e.root == root && e.data == src1->data &&
++                e.K == K && e.T == T && e.kind == MMB_ACT_I8_FWHT256) {
+                 const uint8_t * base = e.buf->get();
+                 if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+                     g_mmb_fp8_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
+@@ -3461,14 +3486,20 @@ static std::pair<const uint8_t *, const float *> mmb_i8_activation(
+         if (vec.size() >= 4) {
+             auto old = vec.front();
+             vec.erase(vec.begin());
+-            if (old.buf && old.n_bytes >= total_bytes) reused = old.buf;
+-            else evicted = old.buf;
++            if (old.buf && old.cap_bytes >= total_bytes) {
++                reused = old.buf;
++                reused_cap = old.cap_bytes;
++            } else {
++                evicted = old.buf;
++            }
+         }
+     }
+     if (evicted) ctx.pool_stack_kill(evicted);
+     ggml_cuda_pool_alloc<uint8_t> * buf = reused;
++    size_t buf_cap = reused_cap;
+     if (!buf) {
+         buf = new ggml_cuda_pool_alloc<uint8_t>(ctx.pool(), total_bytes);
++        buf_cap = total_bytes;
+         ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
+     }
+     uint8_t * base = buf->get();
+@@ -3478,7 +3509,7 @@ static std::pair<const uint8_t *, const float *> mmb_i8_activation(
+     CUDA_CHECK(cudaGetLastError());
+     {
+         std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
+-        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, total_bytes, scale_off, buf });
++        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, K, T, MMB_ACT_I8_FWHT256, buf_cap, scale_off, buf });
+     }
+     if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+         g_mmb_fp8_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
+@@ -3963,18 +3994,20 @@ __global__ void mmb_q80_exact_glu_kernel(
+ 
+ static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
+-    const ggml_tensor * root = src1->view_src ? src1->view_src : src1;
++    const ggml_tensor * root = mmb_fp8_act_root(src1);
+     const size_t x_bytes = (size_t) T * (size_t) K;
+     const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
+     const size_t n_pairs = (size_t) (K >> 6) * (size_t) T;
+     const size_t total_bytes = scale_off + n_pairs * sizeof(float2);
+     ggml_cuda_pool_alloc<uint8_t> * reused = nullptr;
++    size_t reused_cap = 0;
+     ggml_cuda_pool_alloc<uint8_t> * evicted = nullptr;
+     {
+         std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
+         auto & vec = g_mmb_fp8_act[&ctx];
+         for (auto & e : vec) {
+-            if (e.buf && e.root == root && e.data == src1->data && e.n_bytes == total_bytes) {
++            if (e.buf && e.root == root && e.data == src1->data &&
++                e.K == K && e.T == T && e.kind == MMB_ACT_Q8_1_PER32) {
+                 const uint8_t * base = e.buf->get();
+                 if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+                     g_mmb_q80_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
+@@ -3985,14 +4018,20 @@ static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
+         if (vec.size() >= 4) {
+             auto old = vec.front();
+             vec.erase(vec.begin());
+-            if (old.buf && old.n_bytes >= total_bytes) reused = old.buf;
+-            else evicted = old.buf;
++            if (old.buf && old.cap_bytes >= total_bytes) {
++                reused = old.buf;
++                reused_cap = old.cap_bytes;
++            } else {
++                evicted = old.buf;
++            }
+         }
+     }
+     if (evicted) ctx.pool_stack_kill(evicted);
+     ggml_cuda_pool_alloc<uint8_t> * buf = reused;
++    size_t buf_cap = reused_cap;
+     if (!buf) {
+         buf = new ggml_cuda_pool_alloc<uint8_t>(ctx.pool(), total_bytes);
++        buf_cap = total_bytes;
+         ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
+     }
+     uint8_t * base = buf->get();
+@@ -4002,7 +4041,7 @@ static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
+     CUDA_CHECK(cudaGetLastError());
+     {
+         std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
+-        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, total_bytes, scale_off, buf });
++        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, K, T, MMB_ACT_Q8_1_PER32, buf_cap, scale_off, buf });
+     }
+     if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
+         g_mmb_q80_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
