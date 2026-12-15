@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.008 (r531) -- the release actions: tag `v19-8e821c729-r531`, delivery push, fork re-cut (tip `62f686e9c`, tree `efa0f4585c9a`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r531` (tag object `0d3a1f125b9aef0d666cef73a786dcdc2db18bb7`,
+pointing at `ac80aacc`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`efa0f4585c9a535b1a337433cf417014ceb2c4a4`, tip `62f686e9ccfbd9e5c1fb2228611233b2ae83e5ed`.  The optional `0100`
+tree on the new default is `38085ddd37d58b3e52e2f7304b1288957cd45342` (sha256
+`5b69a9954b19ef0d04b9e44b6689ecfa3b9886938114d84e3793da3b67491c27`).  The `radiance` watcher polls for the tag
+and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.007 on the same tree
+`efa0f4585c9a535b1a337433cf417014ceb2c4a4` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6300 paths,
+`gate-optional-build` gate 47 PASS on optional tree `38085ddd37d58b3e52e2f7304b1288957cd45342` (`all`, 16/16 shlibs),
+`test-backend-ops` `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl 449/449, width probe PASS maxdiff 0 on gfx1151/gfx1100/gfx1201,
+coherence 111 chars sha=`7e6229b260f6`, canonical `gate-prefill-logits` 0.000000 / 99.990 % PASS, GPU-fault scan
+clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality and the push: the re-cut applied all 20 patches
+strictly at `8e821c729`, matched tree `efa0f4585c9a535b1a337433cf417014ceb2c4a4` / tip `62f686e9c`, and pushed to
+the personal fork only.
+
 ## 261215.007 (r531) -- the RDNA3_5 few-row MMQ WMMA exception is removed and the arm is deleted (block `0007`)
 
 **What was wrong.**  D112's exception enabled upstream's few-row MMQ WMMA arm on RDNA3_5 only, while its per-type
