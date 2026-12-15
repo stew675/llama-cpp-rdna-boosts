@@ -95,6 +95,44 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261215.001 amendment: explicit pointer-alignment guards for the RDNA4 MoE and MMB predicates (contributor PR #526, register @zhq445078388), block `0006`
+
+**What it carries.**  Contributor PR #526 (`@zhq445078388`, register in `CONTRIBUTORS.md`; archived at
+`archive/work/rdna4-align-guards-r527/`) adds base-pointer alignment checks to the delivery's RDNA4 MMB and
+routed-expert predicates so a misaligned view falls back to MMQ instead of issuing an unaligned vector load:
+`mmb_fp8_supported_mm()` / `mmb_i8_supported_mm()` check `src0->data` against the layout's vector width
+(16 B Q4_K/Q5_K, 4 B IQ4_XS/Q8_0/IQ4_NL, 2 B Q6_K for FP8; 8 B Q4_K/Q5_K/IQ4_XS, 2 B Q6_K/Q8_0/IQ4_NL for I8),
+`src1->data` 16 B (the float4 activation conversion) and `dst->data` 4 B; `mmb_q80_i8_supported_mm()` makes its
+4 B `src0->data` check null-safe and adds the 4 B `src1`/`dst` checks.  `mkqf_glu_shape_ok()` /
+`mkqf_mul_mat_id()` check `src1->data` 16 B (float4), the weight base/row/expert strides (16 B Q4_K/Q5_K
+`const int4 *`, 2 B Q6_K/IQ/Q2_0 `__builtin_assume_aligned(b, 2)`) and `dst`/`glu_dst` 16 B (the float4
+write-back).  Normal aligned GGUF weights and pool activations are unchanged; a misaligned view is declined and
+MMQ serves the op.
+
+**Corrections folded.**  Two guard widths in the submission were narrower than the kernels they guard:
+(1) `mmb_fp8_supported_mm()` checked `src1->data` 4 B, while `mmb_cvt_f32_fp8_row_{1,2}pass_kernel` dereferences
+it as `const float4 *` (16 B); the fold checks 16 B.  (2) `mkqf_mul_mat_id()` / `mkqf_glu_shape_ok()` checked
+`dst`/`glu_dst` 4 B, while the kernels' write-back takes a `float4` store whenever `(stride_col_dst | i0) & 3 ==
+0` — a condition that does not include the base pointer — so a 4-aligned base would still take the misaligned
+vector store; the fold checks 16 B.  The submission's prose kernel names (`mmb_i8_fwht_act_kernel`,
+`mkqf_f32_to_f16_*`) are the tree's `mmb_i8_cvt_f32_fwht256_kernel`, `mmb_cvt_f32_fp8_row_*`,
+`mkqf_rows_to_f16` / `mkqf_flat_to_f16`.
+
+**Where it landed / verified.**  Both files' code lives in block `0006` (no later block's hunk moved); the block
+`0006` commit carries the guards, blocks `0007`-`0300` replayed strictly, and closure stayed 11.  On this box
+(gfx1201, ROCm 10.2): whole-set `all` build clean; `check-shlib-symbols` 16/16; `test-backend-ops` `MUL_MAT_ID`
+**1527/1527**, `MUL_MAT -p type_a=q8_0` **127/127**, `MUL_MAT -p type_a=q4_K` `MMB_I8=1` **159/159** (census
+`gemms=1 dense=1(q4k=1)`) and `MMB_FP8=1` **158/159** (the expected E4M3 NMSE `0.001336 > 0.0005` case, census
+`gemms=1`); `gate-mmb-fp8.sh --skip-kld` PASS (default `108 chars sha=97799798a6b1`, `FP8=1` `gemms=1191
+glu_pairs=189`, `MMB=0` restore, 2/2 and 3/3-rank census, short prompt inert); `gate-mmb-i8.sh --skip-kld` PASS
+14/0/4 (default `sha=f89b858b7fbd`, `I8=1` `gemms=397 glu_pairs=63`, multi-GPU text identity, short prompt
+inert); coherence `111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; a
+Qwen3.6-35B-A3B-UD-Q4_K_M prefill arm reads `73 chars sha=86b7f9b5aa80` twice with `MOE_KQ_CENSUS int8=0 ...
+f16=156 f16_declined=0 f16_glu=78`; gfx1100 and gfx1151 single-TU compiles of both changed TUs clean; GPU-fault
+scan clean.  Optional `0100` re-cut on the new default tree: sha256
+`305a2ea50b1009a9c72bd1846e98f3d930b43e7b4d2cfc81937f2829dd006cfa`, tree
+`0006c9ceef9f24698e34a8a147822120b3f898c8`.
+
 ### 261214.025 amendment: native mixed K/V in QSA/QSA3, the compiled-pair context gate and the FLASH_ATTN_QSA op oracle (contributor PR #519, register @zhq445078388), block `0012` (+ `0300` error line)
 
 **What it carries.**  Contributor PR #519 (`@zhq445078388`, register in `CONTRIBUTORS.md`; the PR's `wip/`

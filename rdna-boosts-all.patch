@@ -78503,10 +78503,10 @@ index b5a5b1491..49601eec4 100644
 +}
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..26672518e
+index 000000000..43e302bf0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,5803 @@
+@@ -0,0 +1,5838 @@
 +#include "common.cuh"
 +#include "common-rdna-host.cuh"
 +#include "mmb.cuh"
@@ -80304,6 +80304,33 @@ index 000000000..26672518e
 +static int64_t mmb_fp8_k_align(const ggml_type t) {
 +    return (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL) ? 64 : 256;
 +}
++// Minimum base-pointer alignment each layout's vector loads require: Q4_K/Q5_K dereference uint4
++// (16 B); IQ4_XS/Q8_0/IQ4_NL use uint32_t loads (4 B); Q6_K uses uint16_t / offset-aligned 32-bit
++// loads (2 B).  The predicates already require contiguity and a K multiple of the type's k_align, so
++// the row stride is a multiple of the same width.  A view can still start at a misaligned byte
++// offset; reject it here so the caller falls back to MMQ instead of issuing an unaligned load.
++static size_t mmb_fp8_walign(const ggml_type t) {
++    switch (t) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:   return 16u; // 144/176 B super-blocks, uint4 loads
++        case GGML_TYPE_IQ4_XS:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_IQ4_NL: return 4u;  // uint32_t loads
++        case GGML_TYPE_Q6_K:   return 2u;  // 210 B super-blocks, 16-bit / offset-aligned 32-bit loads
++        default:               return 16u;
++    }
++}
++static size_t mmb_i8_walign(const ggml_type t) {
++    switch (t) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_IQ4_XS: return 8u;  // 144/176/136 B super-blocks, uint2 loads
++        case GGML_TYPE_Q6_K:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_IQ4_NL: return 2u;  // uint16_t loads
++        default:               return 16u;
++    }
++}
 +// `capturing` is ggml_backend_cuda_context::capturing, the caller's own state: the arm ALLOCATES lazily on
 +// first use (a cudaMalloc for the per-row weight scales in mmb_fp8_get_wscale(), a pool_stack block for the
 +// per-graph activation buffer), and cudaMalloc/cudaFree are illegal inside a stream capture.  The default
@@ -80321,6 +80348,9 @@ index 000000000..26672518e
 +    if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 +    if (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
++    if (src0->data != nullptr && ((uintptr_t) src0->data & (mmb_fp8_walign(src0->type) - 1u)) != 0u) return false;
++    if (src1->data != nullptr && ((uintptr_t) src1->data & 15u) != 0u) return false; // mmb_cvt_f32_fp8_row_* reads float4
++    if (dst->data  != nullptr && ((uintptr_t) dst->data  & 3u) != 0u) return false;
 +    const int64_t K = src0->ne[0], M = src0->ne[1];
 +    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
 +    const int64_t k_align = mmb_fp8_k_align(src0->type);
@@ -80349,6 +80379,9 @@ index 000000000..26672518e
 +    if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 +    if (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
++    if (src0->data != nullptr && ((uintptr_t) src0->data & (mmb_i8_walign(src0->type) - 1u)) != 0u) return false;
++    if (src1->data != nullptr && ((uintptr_t) src1->data & 15u) != 0u) return false; // mmb_i8_cvt_f32_fwht256_kernel reads float4
++    if (dst->data  != nullptr && ((uintptr_t) dst->data  & 3u) != 0u) return false;
 +    const int64_t K = src0->ne[0], M = src0->ne[1];
 +    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
 +    if (K < 256 || (K % 256) != 0 || M < 128) return false;
@@ -80379,7 +80412,9 @@ index 000000000..26672518e
 +    if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 +    if (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
-+    if (((uintptr_t) src0->data & 3u) != 0u) return false;
++    if (src0->data != nullptr && ((uintptr_t) src0->data & 3u) != 0u) return false;
++    if (src1->data != nullptr && ((uintptr_t) src1->data & 3u) != 0u) return false;
++    if (dst->data  != nullptr && ((uintptr_t) dst->data  & 3u) != 0u) return false;
 +    const int64_t K = src0->ne[0], M = src0->ne[1];
 +    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
 +    if (K < 64 || (K % 64) != 0 || M < 128) return false;
@@ -85246,10 +85281,10 @@ index 9a5a6a405..f8b77c612 100644
              x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
 diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
 new file mode 100644
-index 000000000..f159dd006
+index 000000000..f87cbfba9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
-@@ -0,0 +1,3973 @@
+@@ -0,0 +1,3994 @@
 +// Routed-expert k-quant GEMM in f16: the Q4_K / Q5_K / Q6_K expert matrices of a MUL_MAT_ID batch on RDNA4 in place of the
 +// q8_1 quantize and the routed MMQ kernel.  Each wave reads its own weight rows straight into registers and dequantizes them to
 +// f16 there: a Q4_K / Q5_K value is put in the mantissa of the half 1024 + q (0x6400 | q) and w = (q) * (d*sc) + (-dmin*m) in one
@@ -88992,6 +89027,20 @@ index 000000000..f159dd006
 +    };
 +}
 +
++static size_t mkqf_walign(const ggml_type t) {
++    // Q4_K (144 B) and Q5_K (176 B) loaders dereference 16-byte `const int4 *`;
++    // Q6_K and all IQ/Q2_0 loaders use `__builtin_assume_aligned(b, 2)`.
++    return (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) ? 16u : 2u;
++}
++
++static bool mkqf_weight_aligned(const ggml_tensor * w) {
++    const size_t wa = mkqf_walign(w->type);
++    if (w->data != nullptr && ((uintptr_t) w->data & (wa - 1u)) != 0u) {
++        return false;
++    }
++    return (w->nb[1] & (wa - 1u)) == 0u && (w->nb[2] & (wa - 1u)) == 0u;
++}
++
 +static bool mkqf_glu_shape_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
 +        const ggml_tensor * glu_dst) {
 +    if (glu_dst == nullptr || !ggml_cuda_moe_kq_f16_glu_enabled()) {
@@ -88999,7 +89048,8 @@ index 000000000..f159dd006
 +    }
 +    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1];
 +    if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 || ne11 != 1 ||
-+            src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0) {
++            src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0 ||
++            (src1->data != nullptr && ((uintptr_t) src1->data & 15u) != 0u)) {
 +        return false;
 +    }
 +    const int64_t n_experts = src0s[0]->ne[2];
@@ -89011,11 +89061,13 @@ index 000000000..f159dd006
 +    const int64_t k_align = mkqf_type_uses_128(wg->type) ? 128 : 256;
 +    if (!ggml_cuda_moe_kq_f16_type_ok(wg->type) || ne10 % k_align != 0 ||
 +            wg->type != wu->type || wg->ne[0] != ne10 || wg->ne[3] != 1 ||
-+            !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu)) {
++            !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu) ||
++            !mkqf_weight_aligned(wg) || !mkqf_weight_aligned(wu)) {
 +        return false;
 +    }
 +    if (glu_dst->type != GGML_TYPE_F32 || glu_dst->nb[0] != sizeof(float) ||
-+            glu_dst->nb[2] != n_expert_used * glu_dst->nb[1]) {
++            glu_dst->nb[2] != n_expert_used * glu_dst->nb[1] ||
++            (glu_dst->data != nullptr && ((uintptr_t) glu_dst->data & 15u) != 0u)) {
 +        return false;
 +    }
 +    return true;
@@ -89031,7 +89083,8 @@ index 000000000..f159dd006
 +        ggml_tensor * glu_dst) {
 +    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
 +    if (src1->type != GGML_TYPE_F32 || src1->ne[3] != 1 || src1->nb[0] != sizeof(float) ||
-+            (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0) {
++            (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0 ||
++            src1->data == nullptr || ((uintptr_t) src1->data & 15u) != 0u) {
 +        return false;
 +    }
 +    const int64_t n_experts = src0s[0]->ne[2];
@@ -89040,7 +89093,8 @@ index 000000000..f159dd006
 +    }
 +    const bool fused_glu = n == 2 && glu_dst != nullptr;
 +    if (fused_glu) {
-+        if (!mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst)) {
++        if (!mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst) ||
++                src0s[0]->data == nullptr || src0s[1]->data == nullptr || glu_dst->data == nullptr) {
 +            return false;
 +        }
 +    } else {
@@ -89049,7 +89103,9 @@ index 000000000..f159dd006
 +            const ggml_tensor * d = dsts[i];
 +            const int64_t k_align = mkqf_type_uses_128(w->type) ? 128 : 256;
 +            if (!ggml_cuda_moe_kq_f16_type_ok(w->type) || ne10 % k_align != 0 || w->ne[0] != ne10 ||
-+                    w->ne[2] != n_experts || w->ne[3] != 1 || d->nb[2] != n_expert_used*d->nb[1] || d->nb[0] != sizeof(float)) {
++                    w->ne[2] != n_experts || w->ne[3] != 1 || d->nb[2] != n_expert_used*d->nb[1] || d->nb[0] != sizeof(float) ||
++                    w->data == nullptr || !mkqf_weight_aligned(w) ||
++                    d->data == nullptr || ((uintptr_t) d->data & 15u) != 0u) {
 +                return false;
 +            }
 +        }

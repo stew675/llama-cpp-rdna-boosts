@@ -6419,3 +6419,43 @@ Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`)
    quarantine-control environment fact from r518); `gate-prefill-logits.sh` 0.000000 / 100.000 %;
    `gate-optional-build.sh` (gate 47) PASS on the optional tree (`all`, 16/16 shlibs); GPU-fault scan clean.
    The contributor's Windows arms remain theirs.
+
+
+## r528 (2026-12-15, contributor PR #526, @zhq445078388) -- the RDNA4 MMB and routed-expert predicates encode each layout's vector-load width, and the write-back's 16-byte store is part of the predicate
+
+1. **What the alignment guards are, and why they are correctness not tuning.**  The RDNA4 MMB dense kernels and the
+   routed-expert k-quant kernels dereference weight blocks through vector types (`uint4` / `uint2` / `uint32_t` /
+   `uint16_t` / `const int4 *` / `__builtin_assume_aligned(b, 2)`) and read `src1` through `const float4 *`; the
+   admission predicates assumed 16-byte or 32-byte aligned GGUF weights and pool activations, which normal model
+   tensors are, but an arbitrary-offset `ggml_view_*` is not.  The predicates now check the base pointer (and, for
+   the routed-expert weight, the row/expert strides) against the width the kernels actually issue:
+   `mmb_fp8_supported_mm()` — `src0->data` 16 B for Q4_K/Q5_K (`uint4`), 4 B for IQ4_XS/Q8_0/IQ4_NL (`uint32_t`),
+   2 B for Q6_K (`uint16_t` / the offset-aligned 32-bit loads in `mmb_ld8_u32_2b`), `src1->data` 16 B, `dst->data`
+   4 B; `mmb_i8_supported_mm()` — `src0->data` 8 B for Q4_K/Q5_K/IQ4_XS (`uint2`), 2 B for Q6_K/Q8_0/IQ4_NL
+   (`uint16_t`), `src1->data` 16 B (`mmb_i8_cvt_f32_fwht256_kernel` reads `float4`), `dst->data` 4 B;
+   `mmb_q80_i8_supported_mm()` — `src0`/`src1`/`dst` 4 B with null-safe checks; `mkqf_glu_shape_ok()` /
+   `mkqf_mul_mat_id()` — `src1->data` 16 B, weight base/`nb[1]`/`nb[2]` 16 B for Q4_K/Q5_K and 2 B for
+   Q6_K/IQ/Q2_0, and `dst`/`glu_dst` 16 B.  The predicates already require contiguity and a K multiple of the
+   type's k-alignment, so checking the base pointer covers the row stride for the dense arms; the routed-expert
+   weight can be a strided view, so its strides are checked explicitly.  A declined misaligned view falls back to
+   MMQ; non-RDNA4 is inert by construction (the arch check returns before the guards).
+2. **The submission's two guard widths were too narrow, and the fold corrected both.**  (a) `mmb_fp8_supported_mm()`
+   checked `src1->data` at 4 B, but `mmb_cvt_f32_fp8_row_1pass_kernel` / `_2pass_kernel` cast it to
+   `const float4 *` — 16 B is required, matching what the `mmb_i8` arm already checked for
+   `mmb_i8_cvt_f32_fwht256_kernel`.  (b) `mkqf_mul_mat_id()` and `mkqf_glu_shape_ok()` checked `dst` / `glu_dst` at
+   4 B, but the write-back takes a `float4` store when `(stride_col_dst | i0) & 3 == 0`; that predicate checks
+   the stride and the row offset, not the base pointer, so a 4-aligned base would still issue a misaligned
+   `float4` store — the guard is 16 B.  (The submission's prose names `mmb_i8_fwht_act_kernel` and
+   `mkqf_f32_to_f16_*` are the tree's `mmb_i8_cvt_f32_fwht256_kernel`, `mmb_cvt_f32_fp8_row_*`,
+   `mkqf_rows_to_f16` / `mkqf_flat_to_f16`.)
+3. **Where it landed / gates on tree `b86a93f3a3385b60e1a1de45e2f3781c08392f52` (optional tree
+   `0006c9ceef9f24698e34a8a147822120b3f898c8`).**  Block `0006` only (both TUs' code lives there; closure 11,
+   block syntax 76); `validate-set.sh` OK, whole-set `all` build clean, `check-shlib-symbols` 16/16,
+   `check-offline-tests` PASS (4 environment-exempt), `check-gen-docs` ok, `check-windows-paths` 6289,
+   `gate-optional-build` PASS (all, 16/16 shlibs), coherence `111 chars sha=7e6229b260f6`, canonical
+   `gate-prefill-logits` 0.000000 / 100.000 %, `test-backend-ops MUL_MAT_ID` 1527/1527, `MUL_MAT Q8_0` 127/127,
+   `MUL_MAT Q4_K` `MMB_I8=1` 159/159 and `MMB_FP8=1` 158/159 (expected E4M3 NMSE 0.001336 > 0.0005),
+   `gate-mmb-fp8.sh --skip-kld` PASS, `gate-mmb-i8.sh --skip-kld` PASS (14/0/4), Qwen3.6-35B-A3B-UD-Q4_K_M
+   prefill text `73 chars sha=86b7f9b5aa80` twice with `MOE_KQ_CENSUS f16=156 f16_declined=0 f16_glu=78`,
+   gfx1100/gfx1151 single-TU compiles clean, GPU-fault scan clean.  The contributor's Windows/gfx1201 arms remain
+   theirs; the non-RDNA4 gate arms are owed on those boxes per the gates' own SKIP notes.
