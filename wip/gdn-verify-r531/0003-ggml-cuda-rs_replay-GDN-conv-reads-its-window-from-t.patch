@@ -1,0 +1,651 @@
+From b6ecf7809507ea9cb861e0d6f29104b96ac4d0d7 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 6 Dec 2026 16:15:12 +0000
+Subject: [PATCH 3/8] ggml-cuda: rs_replay GDN conv reads its window from the
+ cache row
+
+build_conv_state_replay gathers the history row (G1 = GET_ROWS(conv_states_all, s_copy), the whole [C*n_hist] row) and then
+the window (G2 = GET_ROWS(hist, win_cols), [C, 3]): two k_get_rows_float per GDN layer per verify step, 72 launches per step
+over 2 GPUs on Flash-Next.  When the window form and its tail store are both taken, G1 and G2 now launch nothing and the
+window-form conv launch reads win(c, j) straight from the cache row: row s_copy[0], history column win_cols[j], channel c,
+with s_copy and win_cols read on the device (a third GDN_CONV_STATE form, gdn_conv_direct_kernel<..., from_row = true>).
+Each thread loads its channel's three values into registers before token tile 0 writes that channel's tail columns, which
+may be the same row (kv_head == s_copy[0]); rows are channels first, so no thread touches another's.  The same floats the
+two copies produced, the same arithmetic: bit-identical.
+
+One decision, recorded.  ggml_cuda_gdn_conv_row_decide runs once, at G1 in the graph loop where the gather deferrals are
+decided (a function of the graph, its data pointers and the gather index), and records {G1, G2, the tail CONCAT / CPY, the
+CONT} in ctx.gdn_row_rec.  G2 is skipped on the record; ggml_cuda_try_fuse sends the recorded tail CONCAT and CONT straight
+to their folds ahead of every other fusion; the CONCAT must pend its store and the CONT must launch the row form (both
+assert); the launch clears the record, and a record still outstanding at the end of the graph (or at the next one) aborts.
+The batched GET_ROWS fusion leaves G1 to the graph loop (the decision counts as a deferral) and stops at a recorded G2.  The
+gather index gains a window-gather reader kind (G2 still sets other_reader, so the other deferrals do not change) and the
+readers of each window: G2 must be G1's only non-view reader, and the CONT and the tail CONCAT G2's only ones.
+
+Scope: RDNA4 / RDNA3_0, one sequence, one row id, the history is the whole row (n_blk == 1, G1 a GET_ROWS), the window form
+with its tail store taken (nw > 0, T <= 128: one token tile), no node between G1 and the CONT writes the cache but the folded
+tail CPY, no other tail store of that shape between them, and the tail destination has the window's channel layout within
+its row.  Every address comes from the device tensors (row base and stride from G1->src[0], the history's offset and column
+stride from hist; -sm tensor), never from model constants.  The q / k norm fold checks its outputs against the cache, s_copy
+and win_cols instead of the dead window.  Anything else declines and the gathers run as before.
+
+Lifetime: win_cols is an input only (s_copy is a graph output), so after G2 its block was free to reuse.  graph_optimize now
+holds win_cols and s_copy until the conv output and through the norm pair, for the same structure the decision requires
+(ggml_cuda_gdn_conv_row_pattern; with the norm fold the decision also requires its hold), and the decision refuses when any
+node written from G2 through the launch's last node overlaps them.
+
+GGML_CUDA_GDN_CONV_REPLAY_ROW=0: off.  GGML_CUDA_GDN_CONV_REPLAY_ROW_LOG=1: one line per graph evaluation, the number of
+history gathers folded and declined (with the first decline's reason code).
+---
+ ggml/src/ggml-cuda/common.cuh             |  16 ++
+ ggml/src/ggml-cuda/gdn-conv.cu            | 206 +++++++++++++++++++++-
+ ggml/src/ggml-cuda/gdn-conv.cuh           |  18 ++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  |  48 ++++-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |  15 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu           |  40 +++++
+ 6 files changed, 335 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 3f3811e42e..1b4eb89bcc 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1897,6 +1897,22 @@ struct ggml_backend_cuda_context {
+     // an rs_replay conv tail store skipped at its CONCAT (ggml_cuda_gdn_conv_tail_try_fuse) that the window-form conv launch
+     // has not written yet; must be nullptr again by the next skip and at the next graph evaluation
+     const ggml_tensor * gdn_tail_pending = nullptr;
++    // an rs_replay GDN conv whose window is read straight from the cache row (ggml_cuda_gdn_conv_row_decide), decided once
++    // at the history gather g1: g1 and the window gather g2 launch nothing, the tail CONCAT must pend its store, and the
++    // CONT must launch the window form in the row form, which clears it.  g1 == nullptr: none outstanding (also required
++    // at the next graph evaluation).
++    struct gdn_conv_row_rec {
++        const ggml_tensor * g1       = nullptr; // GET_ROWS(conv_states_all, s_copy): the history row
++        const ggml_tensor * g2       = nullptr; // GET_ROWS(hist, win_cols): the window
++        const ggml_tensor * tail_cc  = nullptr; // the tail store's CONCAT and CPY
++        const ggml_tensor * tail_cpy = nullptr;
++        const ggml_tensor * cont     = nullptr; // the window form's CONT(TRANSPOSE(window))
++        const ggml_tensor * cache    = nullptr; // g1->src[0]
++        const ggml_tensor * ids      = nullptr; // g1->src[1] (s_copy)
++        const ggml_tensor * cols     = nullptr; // g2->src[1] (win_cols)
++        size_t  offs = 0;                       // the history within the row, bytes
++        int64_t cs   = 0;                       // the history's column stride, floats
++    } gdn_row_rec;
+     // the graph loop's GDN gather deferral state, so that a fusion that takes several GET_ROWS nodes
+     // (ggml_cuda_get_rows_batch_try_fuse) can ask the same questions for a later node it would take:
+     // the per-graph index (ggml_cuda_gdn_gather_index *), its mode, -1 when the deferral is off
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 7f2e2eccbe..fef689f51c 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -3,6 +3,7 @@
+ #include "mmvq.cuh"
+ #include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
+ #include "convert.cuh"             // ggml_cuda_cast (the gate / beta rows of gdn_conv_gate_beta_kernel, as mmvf.cu)
++#include "ggml-cuda-try-fuse.cuh"  // ggml_cuda_gdn_gather_index (the replay-row decision)
+ #include <cstdlib>
+ #include <algorithm>
+ #include <mutex>
+@@ -56,6 +57,10 @@ struct gdn_conv_snap_args {
+     float * tail_dst;
+     int     tail_col0;
+     int     tail_n;
++    // the replay-row form (ggml_cuda_gdn_conv_row_decide): the window's history column ids (win_cols, on the device) and the
++    // history's column stride in floats; the row itself is `state` + state_ids[0] * state_row
++    const int32_t * row_cols;
++    int64_t         row_cs;
+ };
+ 
+ // The GDN q / k l2 norms (RMS_NORM + SCALE over 128-wide heads, rms_norm_scale_pair_f32<256>) folded into the conv: channels
+@@ -69,7 +74,9 @@ struct gdn_conv_norm_args {
+ };
+ 
+ // state_t: the state is read as the [C, 3] window it is the transpose of (element (c, j) at j*C + c), not as [3, C]
+-template <bool apply_silu, int TT, bool fuse_norm = false, bool state_t = false>
++// from_row: the window is read from the cache row itself (the replay-row form): element (c, j) at row_cols[j]*row_cs + c of the
++// row state_ids[0], the same float the history gather and the window gather would have copied there
++template <bool apply_silu, int TT, bool fuse_norm = false, bool state_t = false, bool from_row = false>
+ // `state` is NOT __restrict__: a snapshot destination may be the state row itself (gdn_conv_dst_is_state), and this thread
+ // reads its three taps out of `state` before the snapshot writes below may land on them.  The reads are ordered ahead of
+ // the writes inside one thread, but __restrict__ licenses the compiler to sink the loads past the stores.
+@@ -78,7 +85,8 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
+         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs) {
+ #define GDN_CONV_BX blockIdx.x
+ #define GDN_CONV_BY blockIdx.y
+-#define GDN_CONV_STATE(c, j) (state_t ? state[(size_t) (j) * C + (c)] : state[(c) * 3 + (j)])
++#define GDN_CONV_STATE(c, j) (from_row ? state[(size_t) snap.row_cols[j] * snap.row_cs + (c)] : \
++                              (state_t ? state[(size_t) (j) * C + (c)] : state[(c) * 3 + (j)]))
+ #include "gdn-conv-body.inc"
+ #undef GDN_CONV_BX
+ #undef GDN_CONV_BY
+@@ -514,6 +522,25 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+             GGML_ASSERT(m.T <= TT); // one token tile: blockIdx.y == 0 covers every channel once
+             snap.tail_dst = (float *) m.tail_dst->data; snap.tail_col0 = m.tail_col0; snap.tail_n = m.tail_n;
+         }
++        if (m.row_cache != nullptr) {
++            // the replay-row form: the window straight from the cache row s_copy[0], its columns win_cols (both read on the
++            // device).  Each thread loads its channel's three values before tile 0 writes that channel's tail columns, which
++            // may be the same row (kv_head == s_copy[0]): channels first, so no other thread touches them.
++            GGML_ASSERT(m.tail_n > 0 && m.T <= TT && m.row_ids != nullptr && m.row_cols != nullptr);
++            const float *   row_state = (const float *) ((const char *) m.row_cache->data + m.row_offs);
++            const int32_t * row_ids   = (const int32_t *) m.row_ids->data;
++            const int64_t   row_nb1   = (int64_t) (m.row_cache->nb[1] / sizeof(float));
++            snap.row_cols = (const int32_t *) m.row_cols->data; snap.row_cs = m.row_cs;
++            if (norm) {
++                gdn_conv_direct_kernel<true, TT, true, false, true><<<grid, 256, 0, ctx.stream()>>>(row_state, (const float *) m.x->data,
++                    (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, *norm, row_ids, row_nb1, m.xs);
++            } else {
++                gdn_conv_direct_kernel<true, TT, false, false, true><<<grid, 256, 0, ctx.stream()>>>(row_state, (const float *) m.x->data,
++                    (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, gdn_conv_norm_args{}, row_ids, row_nb1, m.xs);
++            }
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
+         if (norm) {
+             gdn_conv_direct_kernel<true, TT, true, true><<<grid, 256, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+                 (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, *norm, nullptr, 0, m.xs);
+@@ -797,7 +824,8 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+     // (state_ids), so the dead GET_ROWS output may legitimately hold the SCALE outputs, and the cache tensor is then the
+     // buffer that must not be aliased.  This is the CPY-snapshot verify shape (2..16 tokens, one sequence); the rollback
+     // SET_ROWS store takes its own path (gdn-conv-store.cu) and never reaches this matcher.
+-    const ggml_tensor * state_read = m.from_win ? m.state_win : m.state;
++    // The replay-row form reads the cache row (and the row / column ids) instead of the window, whose gather never runs.
++    const ggml_tensor * state_read = m.from_win ? (m.row_cache ? m.row_cache : m.state_win) : m.state;
+     if (ctx != nullptr && !m.from_win) {
+         const ggml_tensor * root = m.state;
+         while (root->view_src != nullptr) root = root->view_src;
+@@ -810,6 +838,7 @@ static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+         for (const ggml_tensor * src : { m.x, m.state, m.w, (const ggml_tensor *) m.conv_out }) {
+             if (overlap(d, src == m.state ? state_read : src)) return -1;
+         }
++        if (m.from_win && m.row_cache && (overlap(d, m.row_ids) || overlap(d, m.row_cols))) return -1;
+     }
+     na.dst0 = (float *) cgraph->nodes[j + 1]->data;
+     na.dst1 = (float *) cgraph->nodes[j2 + 1]->data;
+@@ -876,8 +905,9 @@ int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last) {
+ // The window-form decision at CONT node i (a pure function of the graph and its data pointers, so the tail store's CPY
+ // earlier in the graph and the CONT itself decide the same way): gm matched, gm.from_win set, and `last` = the number of
+ // nodes to skip after i (through the q / k norm pair when it folds into na, else through the SILU).
++// row != nullptr: the replay-row form (its row_* fields are taken into gm, and the norm fold is checked against what it reads).
+ static bool gdn_conv_win_decide(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & gm,
+-        gdn_conv_norm_args & na, int & last, bool & with_norm) {
++        gdn_conv_norm_args & na, int & last, bool & with_norm, const ggml_cuda_gdn_conv_match * row = nullptr) {
+     with_norm = false;
+     if (i < 0 || i >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_CONT) return false;
+     int j = i + 1;
+@@ -886,6 +916,10 @@ static bool gdn_conv_win_decide(ggml_backend_cuda_context & ctx, const ggml_cgra
+             gm.cont_idx != i || gm.conv_idx != j + 1) {
+         return false;
+     }
++    if (row != nullptr) {
++        gm.row_cache = row->row_cache; gm.row_ids = row->row_ids; gm.row_cols = row->row_cols;
++        gm.row_offs  = row->row_offs;  gm.row_cs  = row->row_cs;
++    }
+     gm.from_win = true;
+     const int nl = gdn_conv_norm_match(cgraph, gm, na, &ctx);
+     if (nl > 0 && gdn_conv_norm_wave_ok(gm)) {
+@@ -903,6 +937,13 @@ static bool gdn_conv_win_decide(ggml_backend_cuda_context & ctx, const ggml_cgra
+     return true;
+ }
+ 
++// a recorded replay-row form as the row_* fields of a match (all nullptr when none is recorded)
++static ggml_cuda_gdn_conv_match gdn_conv_row_of(const ggml_backend_cuda_context::gdn_conv_row_rec & r) {
++    ggml_cuda_gdn_conv_match m;
++    m.row_cache = r.cache; m.row_ids = r.ids; m.row_cols = r.cols; m.row_offs = r.offs; m.row_cs = r.cs;
++    return m;
++}
++
+ static bool gdn_conv_tail_on() {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_REPLAY_TAIL"); return e == nullptr || atoi(e) != 0; }();
+     return on;
+@@ -973,15 +1014,22 @@ static bool gdn_conv_tail_match(const ggml_cgraph * cgraph, ggml_cuda_gdn_conv_m
+ int ggml_cuda_gdn_conv_tail_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool disable_conv_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_CONV_FUSION"); return e != nullptr && std::atoi(e); }();
+     const ggml_tensor * cc = cgraph->nodes[i];
++    // the store of a recorded replay-row conv (ggml_cuda_gdn_conv_row_decide): it must pend, its window was never gathered
++    const bool row_rec = ctx.gdn_row_rec.g1 != nullptr && ctx.gdn_row_rec.tail_cc == cc;
+     if (disable_conv_fusion || !gdn_conv_tail_on() || cc->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cc, 0) != 1 ||
+             !cc->src[0] || cc->src[0]->op != GGML_OP_VIEW || !cc->src[0]->view_src || cc->src[0]->view_src->op != GGML_OP_GET_ROWS) {
++        GGML_ASSERT(!row_rec && "a replay-row conv's tail store must pend");
+         return 0;
+     }
+     if (!ctx.gdn_deferred_gathers.empty()) {
+         const ggml_tensor * root = cc->src[0]->view_src->src[0];
+         while (root && root->view_src) root = root->view_src;
+-        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) return 0;
++        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) {
++            GGML_ASSERT(!row_rec && "a replay-row conv's tail store must pend");
++            return 0;
++        }
+     }
++    const ggml_cuda_gdn_conv_match row = gdn_conv_row_of(ctx.gdn_row_rec);
+     for (int k = i + 1; k < cgraph->n_nodes && k <= i + 64; ++k) {
+         if (cgraph->nodes[k]->op != GGML_OP_CONT || cgraph->nodes[k]->src[0] == nullptr ||
+                 cgraph->nodes[k]->src[0]->view_src != cc->src[0]->view_src) continue;
+@@ -989,18 +1037,153 @@ int ggml_cuda_gdn_conv_tail_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+         gdn_conv_norm_args na;
+         int last = 0, cc_idx = -1, cpy_idx = -1;
+         bool with_norm = false;
+-        if (!gdn_conv_win_decide(ctx, cgraph, k, gm, na, last, with_norm) || !gdn_conv_tail_match(cgraph, gm, cc_idx, cpy_idx) || cc_idx != i) {
++        if (!gdn_conv_win_decide(ctx, cgraph, k, gm, na, last, with_norm, row_rec ? &row : nullptr) ||
++                !gdn_conv_tail_match(cgraph, gm, cc_idx, cpy_idx) || cc_idx != i) {
++            GGML_ASSERT(!row_rec && "a replay-row conv's tail store must pend");
+             return 0;
+         }
+         if (ctx.gdn_tail_pending != nullptr) {
++            GGML_ASSERT(!row_rec && "a replay-row conv's tail store must pend");
+             return 0; // another store is still waiting for its conv: this one runs as is
+         }
++        GGML_ASSERT(!row_rec || (cgraph->nodes[k] == ctx.gdn_row_rec.cont && cgraph->nodes[cpy_idx] == ctx.gdn_row_rec.tail_cpy));
+         ctx.gdn_tail_pending = cgraph->nodes[cpy_idx];
+         return cpy_idx - i;
+     }
++    GGML_ASSERT(!row_rec && "a replay-row conv's tail store must pend");
+     return 0;
+ }
+ 
++// GGML_CUDA_GDN_CONV_REPLAY_ROW=0: the replay-row form off (the window and history gathers run, as before)
++static bool gdn_conv_row_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_REPLAY_ROW"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++bool ggml_cuda_gdn_conv_row_pattern(const ggml_cuda_gdn_conv_match & gm, const ggml_tensor *& g1, const ggml_tensor *& cols,
++        const ggml_tensor *& ids) {
++    const ggml_tensor * g2 = gm.state_win;
++    if (g2 == nullptr || g2->op != GGML_OP_GET_ROWS || g2->src[0] == nullptr || g2->src[1] == nullptr ||
++            g2->src[1]->type != GGML_TYPE_I32) {
++        return false;
++    }
++    const ggml_tensor * r = g2->src[0];
++    while (r->view_src != nullptr) r = r->view_src;
++    if (r->op != GGML_OP_GET_ROWS || r->src[0] == nullptr || r->src[1] == nullptr || r->src[0]->type != GGML_TYPE_F32 ||
++            r->src[1]->type != GGML_TYPE_I32) {
++        return false;
++    }
++    g1 = r; cols = g2->src[1]; ids = r->src[1];
++    return true;
++}
++
++// The replay-row form of the rs_replay window form.  build_conv_state_replay gathers the history row G1 = GET_ROWS(cache,
++// s_copy), then the window G2 = GET_ROWS(reshape(G1), win_cols); the window-form launch (at the CONT) reads G2 and writes the
++// tail store into the cache row.  Here G1 and G2 launch nothing and that launch reads win(c, j) from the cache row s_copy[0],
++// history column win_cols[j], channel c, both ids read on the device: the same floats the two copies would have produced.
++// Decided ONCE, here at G1 (the first of G1, G2, the tail CONCAT and the CONT in node order), and recorded: G2 is skipped on
++// the record, the tail CONCAT must pend and the CONT must launch in the row form (both assert), the launch clears it.
++// Conditions: one sequence, one row id, the history is the whole row (n_blk == 1), the window form with its tail store taken
++// (nw > 0, one token tile), the gather index shows G2 as G1's only reader and G2's only readers as that CONT and that CONCAT, no
++// node between G1 and the CONT writes the cache except the folded tail CPY, the alloc deps of graph_optimize hold win_cols /
++// s_copy (the same structure: ggml_cuda_gdn_conv_row_pattern), and nothing written up to the launch's last node overlaps them.
++bool ggml_cuda_gdn_conv_row_decide(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int g1_idx,
++        const ggml_cuda_gdn_gather_index & idx, ggml_backend_cuda_context::gdn_conv_row_rec * rec, int * why) {
++    static const bool disable_conv_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_CONV_FUSION"); return e != nullptr && std::atoi(e); }();
++    if (why) *why = 0;
++    const auto fail = [why](int c) { if (why) *why = c; return false; };
++    const ggml_tensor * g1 = cgraph->nodes[g1_idx];
++    const auto g = idx.gathers.find(g1);
++    if (g == idx.gathers.end() || g->second.n_win != 1) {
++        return false;   // not a history gather of the window form
++    }
++    if (!gdn_conv_row_on() || !gdn_conv_tail_on() || !gdn_conv_enabled() || disable_conv_fusion) return fail(1);
++    if (ctx.gdn_row_rec.g1 != nullptr || ctx.gdn_tail_pending != nullptr) return fail(2);
++    if (g->second.n_gdn != 0 || g->second.n_concat != 0 || g->second.other_nonwin || g->second.win <= g1_idx) return fail(3);
++    const int g2_idx = g->second.win;
++    const ggml_tensor * g2 = cgraph->nodes[g2_idx];
++    const auto wi = idx.wins.find(g2);
++    if (wi == idx.wins.end() || wi->second.n_cont != 1 || wi->second.n_concat != 1 || wi->second.other ||
++            wi->second.cont <= g2_idx || wi->second.concat <= g2_idx) return fail(4);
++    const int cont_idx = wi->second.cont;
++    const int cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (!GGML_CUDA_CC_IS_RDNA4(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc)) return fail(5);
++
++    // scope and addresses, all from the device tensors (-sm tensor: never from model constants)
++    const ggml_tensor * cache = g1->src[0];
++    const ggml_tensor * ids   = g1->src[1];
++    const ggml_tensor * hist  = g2->src[0];
++    const ggml_tensor * cols  = g2->src[1];
++    if (g1->type != GGML_TYPE_F32 || !ggml_is_contiguous(g1) || g1->ne[1] != 1 || g1->ne[2] != 1 || g1->ne[3] != 1 ||
++            cache->type != GGML_TYPE_F32 || cache->nb[0] != sizeof(float) || cache->ne[0] != g1->ne[0] || cache->ne[2] != 1 ||
++            cache->ne[3] != 1 || cache->nb[1] % sizeof(float) != 0 ||
++            ids->type != GGML_TYPE_I32 || ids->ne[0] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) return fail(6);
++    if (g2->type != GGML_TYPE_F32 || !ggml_is_contiguous(g2) || g2->ne[1] != 3 || g2->ne[2] != 1 || g2->ne[3] != 1 ||
++            cols->type != GGML_TYPE_I32 || cols->nb[0] != sizeof(int32_t) || cols->ne[0] != 3 || cols->ne[1] != 1 || cols->ne[2] != 1 ||
++            cols->ne[3] != 1 || hist->type != GGML_TYPE_F32 || hist->nb[0] != sizeof(float) || hist->ne[0] != g2->ne[0] ||
++            hist->ne[2] != 1 || hist->ne[3] != 1 || hist->nb[1] % sizeof(float) != 0) return fail(6);
++    // the history is the whole row (n_blk == 1), from its start
++    if ((const char *) hist->data != (const char *) g1->data || hist->ne[0] * hist->ne[1] != g1->ne[0] ||
++            hist->nb[1] != (size_t) hist->ne[0] * sizeof(float)) return fail(7);
++    ggml_cuda_gdn_conv_match row;
++    row.row_cache = cache; row.row_ids = ids; row.row_cols = cols;
++    row.row_offs  = 0;     row.row_cs  = (int64_t) (hist->nb[1] / sizeof(float));
++
++    // the window form at the CONT, with its tail store
++    ggml_cuda_gdn_conv_match gm;
++    gdn_conv_norm_args na;
++    int last = 0;
++    bool with_norm = false;
++    if (!gdn_conv_win_decide(ctx, cgraph, cont_idx, gm, na, last, with_norm, &row)) return fail(8);
++    const ggml_tensor * p_g1 = nullptr, * p_cols = nullptr, * p_ids = nullptr;
++    if (gm.state_win != g2 || !ggml_cuda_gdn_conv_row_pattern(gm, p_g1, p_cols, p_ids) || p_g1 != g1 || p_cols != cols ||
++            p_ids != ids || gm.C != hist->ne[0]) return fail(9);
++    int cc_idx = -1, cpy_idx = -1;
++    if (!gdn_conv_tail_match(cgraph, gm, cc_idx, cpy_idx) || cc_idx != wi->second.concat || gm.tail_n < 1 || gm.T > 128) return fail(10);
++    // the tail CONCAT must be inside the scan ggml_cuda_gdn_conv_tail_try_fuse makes for its CONT (64 nodes): farther, it
++    // could not pend, and a record would abort instead of declining
++    if (cont_idx - cc_idx > 64) return fail(10);
++    // the graph loop skips nodes without the COMPUTE flag: every node the record names must run
++    for (const int k : { g2_idx, cc_idx, cpy_idx, cont_idx }) {
++        if ((cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) return fail(9);
++    }
++    // the tail destination has the window's channel layout within its row (the same cache tensor)
++    const ggml_tensor * cache_root = cache;
++    while (cache_root->view_src != nullptr) cache_root = cache_root->view_src;
++    const ggml_tensor * dst_root = gm.tail_dst;
++    while (dst_root->view_src != nullptr) dst_root = dst_root->view_src;
++    const ptrdiff_t dst_offs = (const char *) gm.tail_dst->data - (const char *) cache->data;
++    if (dst_root != cache_root || gm.tail_dst->nb[0] != hist->nb[0] || gm.tail_dst->nb[1] != hist->nb[1] || dst_offs < 0 ||
++            (size_t) dst_offs % cache->nb[1] != row.row_offs) return fail(11);
++    // the alloc deps graph_optimize registered for this structure: through the conv output, and through the norm pair it folds
++    if (with_norm && ggml_cuda_gdn_conv_norm_hold_until(cgraph, gm) == nullptr) return fail(12);
++    // the row is read at the CONT instead of at G1: nothing in between may write the cache, but the store the launch takes
++    const auto wr = idx.writers.find(cache_root);
++    if (wr != idx.writers.end()) {
++        for (const int j : wr->second) {
++            if (j > g1_idx && j < cont_idx && j != cpy_idx) return fail(13);
++        }
++    }
++    // one pending tail store at a time: no other store of that shape between G1 and the CONT
++    for (int k = g1_idx + 1; k < cont_idx; ++k) {
++        const ggml_tensor * t = cgraph->nodes[k];
++        if (k != cc_idx && t->op == GGML_OP_CONCAT && ggml_get_op_params_i32(t, 0) == 1 && t->src[0] &&
++                t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src && t->src[0]->view_src->op == GGML_OP_GET_ROWS) return fail(14);
++    }
++    // win_cols / s_copy are read at the launch: nothing written from G2 through its last node may overlap them
++    for (int k = g2_idx + 1; k <= cont_idx + last && k < cgraph->n_nodes; ++k) {
++        const ggml_tensor * t = cgraph->nodes[k];
++        if (ggml_is_empty(t) || ggml_cuda_is_view_or_noop(t)) continue;
++        if (gdn_conv_overlap(t, cols) || gdn_conv_overlap(t, ids)) return fail(15);
++    }
++    if (rec != nullptr) {
++        rec->g1 = g1; rec->g2 = g2; rec->tail_cc = cgraph->nodes[cc_idx]; rec->tail_cpy = cgraph->nodes[cpy_idx];
++        rec->cont = cgraph->nodes[cont_idx];
++        rec->cache = cache; rec->ids = ids; rec->cols = cols; rec->offs = row.row_offs; rec->cs = row.row_cs;
++    }
++    return true;
++}
++
+ // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
+ // when fused, 0 otherwise.  A/B / bisect kill switch: GGML_CUDA_DISABLE_CONV_FUSION=1.
+ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+@@ -1020,7 +1203,11 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+         gdn_conv_norm_args na;
+         int last = 0;
+         bool with_norm = false;
+-        if (!gdn_conv_win_decide(ctx, cgraph, i, gm, na, last, with_norm)) {
++        // a recorded replay-row conv (ggml_cuda_gdn_conv_row_decide) launches here, in the row form, without deciding again
++        const bool row_rec = ctx.gdn_row_rec.g1 != nullptr && ctx.gdn_row_rec.cont == node;
++        const ggml_cuda_gdn_conv_match row = gdn_conv_row_of(ctx.gdn_row_rec);
++        if (!gdn_conv_win_decide(ctx, cgraph, i, gm, na, last, with_norm, row_rec ? &row : nullptr)) {
++            GGML_ASSERT(!row_rec && "a replay-row conv must launch the window form at its CONT");
+             GGML_ASSERT(ctx.gdn_tail_pending == nullptr && "a skipped GDN conv tail store needs its window-form conv launch");
+             return 0;
+         }
+@@ -1030,9 +1217,14 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+         if (gdn_conv_tail_on() && gdn_conv_tail_match(cgraph, gm, cc_idx, cpy_idx) && ctx.gdn_tail_pending == cgraph->nodes[cpy_idx]) {
+             ctx.gdn_tail_pending = nullptr;
+         } else {
++            GGML_ASSERT(!row_rec && "a replay-row conv needs its pended tail store");
+             GGML_ASSERT(ctx.gdn_tail_pending == nullptr && "a skipped GDN conv tail store needs its window-form conv launch");
+             gm.tail_n = 0;
+         }
++        if (row_rec) {
++            GGML_ASSERT(gm.state_win == ctx.gdn_row_rec.g2 && cgraph->nodes[cpy_idx] == ctx.gdn_row_rec.tail_cpy && gm.tail_n > 0);
++            ctx.gdn_row_rec = {};
++        }
+         ggml_cuda_gdn_conv_direct(ctx, gm, with_norm ? &na : nullptr);
+         return last;
+     }
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index 2639ad78e7..f18582da03 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -28,6 +28,13 @@ struct ggml_cuda_gdn_conv_match {
+     // of [window | x], from column tail_col0, written channel-first to tail_dst (the cache row); tail_n == 0: none
+     ggml_tensor * tail_dst = nullptr;
+     int tail_col0 = 0, tail_n = 0;
++    // the replay-row form of the window form (ggml_cuda_gdn_conv_row_decide; row_cache != nullptr): window element (c, j) is
++    // read from the cache row row_ids[0] of row_cache, history column row_cols[j], channel c -- the ids read on the device
++    const ggml_tensor * row_cache = nullptr;
++    const ggml_tensor * row_ids   = nullptr;
++    const ggml_tensor * row_cols  = nullptr;
++    size_t  row_offs = 0;                 // the history within the row, bytes
++    int64_t row_cs   = 0;                 // the history's column stride, floats
+ };
+ bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+@@ -40,6 +47,17 @@ int  ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+ int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
+ int  ggml_cuda_gdn_conv_tail_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
++// The replay-row form's structure (graph_optimize and the decision alike, no data pointers): the window-form match gm's window is
++// GET_ROWS(hist, cols) and hist a reshape of the history gather g1 = GET_ROWS(cache, ids).  Fills g1 / cols / ids.
++bool ggml_cuda_gdn_conv_row_pattern(const ggml_cuda_gdn_conv_match & gm, const ggml_tensor *& g1, const ggml_tensor *& cols,
++        const ggml_tensor *& ids);
++// The replay-row decision at the history gather g1 (node g1_idx): a function of the graph, its data pointers and the gather index,
++// plus "no record outstanding".  rec != nullptr: records it on success.  why (optional): 0 = no window gather reads g1, else the
++// first failed condition.
++struct ggml_cuda_gdn_gather_index;
++bool ggml_cuda_gdn_conv_row_decide(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int g1_idx,
++        const ggml_cuda_gdn_gather_index & idx, ggml_backend_cuda_context::gdn_conv_row_rec * rec, int * why = nullptr);
++
+ // the merged gate / beta chain right after the conv fold's last node (no-op nodes between): its MUL_MAT index, or -1
+ int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last);
+ // the gate / beta chain's last node when the conv + gate / beta one launch may take it (graph_optimize holds the conv's inputs until it)
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 64c5cdc4da..d91fc945d7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -476,6 +476,7 @@ bool ggml_cuda_gdn_state_gather_deferrable(const ggml_cgraph * cgraph, int node_
+ 
+ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_gather_index & idx) {
+     idx.gathers.clear();
++    idx.wins.clear();
+     idx.writers.clear();
+     idx.built = true;
+     for (int j = 0; j < cgraph->n_nodes; ++j) {
+@@ -513,6 +514,23 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
+                 }
+             }
+             for (int k = 0; k < n_read; ++k) {
++                // a reader of a window gather (every reader, before the GDN / CONCAT exemptions below)
++                auto iw = idx.wins.find(read[k]);
++                if (iw != idx.wins.end()) {
++                    const ggml_tensor * s0 = n->src[0];
++                    const bool own_s1 = n->src[1] != nullptr && root_of(n->src[1]) == read[k];
++                    if (k == 0 && n->view_src == nullptr && n->op == GGML_OP_CONT && s0->op == GGML_OP_TRANSPOSE &&
++                            s0->view_src == read[k]) {
++                        iw->second.cont = j;
++                        iw->second.n_cont++;
++                    } else if (k == 0 && n->view_src == nullptr && n->op == GGML_OP_CONCAT && s0->op == GGML_OP_VIEW &&
++                            s0->view_src == read[k] && !own_s1) {
++                        iw->second.concat = j;
++                        iw->second.n_concat++;
++                    } else {
++                        iw->second.other = true;
++                    }
++                }
+                 if (read[k] == gdn_root) {
+                     continue;
+                 }
+@@ -524,6 +542,15 @@ void ggml_cuda_gdn_gather_index_build(const ggml_cgraph * cgraph, ggml_cuda_gdn_
+                 auto it = idx.gathers.find(read[k]);
+                 if (it != idx.gathers.end()) {
+                     it->second.other_reader = true;
++                    // the rs_replay window gather GET_ROWS(view of the gathered row, column ids): ggml_cuda_gdn_conv_row_decide
++                    if (k == 0 && n->op == GGML_OP_GET_ROWS && n->view_src == nullptr && n->src[1] != nullptr &&
++                            root_of(n->src[1]) != read[k]) {
++                        it->second.win = j;
++                        it->second.n_win++;
++                        idx.wins.emplace(n, ggml_cuda_gdn_gather_index::win_info{});
++                    } else {
++                        it->second.other_nonwin = true;
++                    }
+                 }
+             }
+         }
+@@ -3463,7 +3490,7 @@ static bool get_rows_batch_deferrable(ggml_backend_cuda_context * ctx, const ggm
+         ggml_cuda_gdn_gather_index_build(cgraph, idx);
+     }
+     return ggml_cuda_gdn_state_gather_deferrable(cgraph, j, idx) || ggml_cuda_gdn_conv_gather_deferrable(cgraph, j, idx) ||
+-           ggml_cuda_gdn_store_gather_deferrable(cgraph, j, idx);
++           ggml_cuda_gdn_store_gather_deferrable(cgraph, j, idx) || ggml_cuda_gdn_conv_row_decide(*ctx, cgraph, j, idx, nullptr);
+ }
+ 
+ static int ggml_cuda_get_rows_batch_try_fuse(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
+@@ -3483,6 +3510,10 @@ static int ggml_cuda_get_rows_batch_try_fuse(ggml_backend_cuda_context * ctx, co
+         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+             break;
+         }
++        // the window gather of a recorded replay-row conv launches nothing (ggml_cuda_gdn_conv_row_decide)
++        if (t == ctx->gdn_row_rec.g2) {
++            break;
++        }
+         if (get_rows_batch_member_ok(t) && t->src[1] == g0->src[1] && !get_rows_batch_deferrable(ctx, cgraph, j)) {
+             mem[n++] = j;
+             continue;
+@@ -3902,6 +3933,21 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+ 
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ 
++    // a recorded replay-row conv (ggml_cuda_gdn_conv_row_decide): its tail CONCAT and its CONT go straight to their folds,
++    // ahead of every other fusion, and both must take them (the window was never gathered)
++    if (cuda_ctx->gdn_row_rec.g1 != nullptr) {
++        if (cgraph->nodes[i] == cuda_ctx->gdn_row_rec.tail_cc) {
++            const int n = ggml_cuda_gdn_conv_tail_try_fuse(*cuda_ctx, cgraph, i);
++            GGML_ASSERT(n > 0 && "a replay-row conv's tail store must pend");
++            return n;
++        }
++        if (cgraph->nodes[i] == cuda_ctx->gdn_row_rec.cont) {
++            const int n = ggml_cuda_gdn_conv_try_fuse(*cuda_ctx, cgraph, i);
++            GGML_ASSERT(n > 0 && cuda_ctx->gdn_row_rec.g1 == nullptr && "a replay-row conv must launch at its CONT");
++            return n;
++        }
++    }
++
+     if (ggml_cuda_fusion_disabled()) {
+         return 0;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
+index 1187e04a44..73ecd56b40 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh
+@@ -29,8 +29,23 @@ struct ggml_cuda_gdn_gather_index {
+         bool other_reader = false; // a non-view node other than that GDN reads the gathered rows
+         int  concat       = -1;    // index of the GDN conv CONCAT whose state (src[0]) roots at the gather
+         int  n_concat     = 0;
++        // the rs_replay window gather: a GET_ROWS whose source (src[0]) roots at the gather.  It still sets other_reader
++        // (the deferrals above stay as they were); other_nonwin: a non-view reader other than that GDN and the window gathers
++        int  win          = -1;
++        int  n_win        = 0;
++        bool other_nonwin = false;
++    };
++    // the non-view readers of a window gather (above): the window form's CONT (through its TRANSPOSE) and the tail store's
++    // CONCAT (through a VIEW, its src[0])
++    struct win_info {
++        int  cont     = -1;
++        int  n_cont   = 0;
++        int  concat   = -1;
++        int  n_concat = 0;
++        bool other    = false;
+     };
+     std::unordered_map<const ggml_tensor *, gather_info>      gathers; // keyed by the candidate GET_ROWS
++    std::unordered_map<const ggml_tensor *, win_info>         wins;    // keyed by the window GET_ROWS
+     std::unordered_map<const ggml_tensor *, std::vector<int>> writers; // cache root -> non-view nodes rooted at it
+     bool built = false;
+ };
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 97acc7fcf8..761850407e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13658,6 +13658,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+             } use_counts_reset{cuda_ctx};
+             cuda_ctx->gdn_deferred_gathers.clear();
+             GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
++            GGML_ASSERT(cuda_ctx->gdn_row_rec.g1 == nullptr && "a recorded replay-row GDN conv was never launched");
++            // GGML_CUDA_GDN_CONV_REPLAY_ROW_LOG=1: one line per graph evaluation, how many history gathers took the replay-row
++            // form (ggml_cuda_gdn_conv_row_decide) and how many declined (with the first reason)
++            static const bool gdn_row_log = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_REPLAY_ROW_LOG"); return e != nullptr && atoi(e) != 0; }();
++            int gdn_row_fold = 0, gdn_row_decl = 0, gdn_row_why = 0;
+             cuda_ctx->gdn_gather_index_cur = &gdn_gather_index;
+             cuda_ctx->gdn_gather_mode_cur  = fuse_gdn_state_gather ? gdn_gather_index_mode : -1;
+             struct gdn_gather_index_reset_t {
+@@ -13719,6 +13724,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                // the window gather of a recorded replay-row conv: the conv launch reads the cache row itself
++                if (node == cuda_ctx->gdn_row_rec.g2) {
++                    continue;
++                }
++
+                 if (fuse_gdn_state_gather && node->op == GGML_OP_GET_ROWS &&
+                     ggml_cuda_gdn_gather_candidate(cgraph, i) != nullptr) {
+                     bool deferrable;
+@@ -13745,6 +13755,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                         cuda_ctx->gdn_deferred_gathers.push_back(node);
+                         continue;
+                     }
++                    // the history gather of an rs_replay GDN conv whose window-form launch reads the cache row itself: decided
++                    // and recorded here, once (G2, the tail store and the CONT follow the record)
++                    if (gdn_gather_index_mode != 0) {
++                        int why = 0;
++                        if (ggml_cuda_gdn_conv_row_decide(*cuda_ctx, cgraph, i, gdn_gather_index, &cuda_ctx->gdn_row_rec, &why)) {
++                            gdn_row_fold++;
++                            continue;
++                        }
++                        if (why != 0) {
++                            if (gdn_row_decl++ == 0) gdn_row_why = why;
++                        }
++                    }
+                 }
+ 
+                 if (op_timing) {
+@@ -13811,6 +13833,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                }
+             }
+             GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
++            GGML_ASSERT(cuda_ctx->gdn_row_rec.g1 == nullptr && "a recorded replay-row GDN conv was never launched");
++            if (gdn_row_log && gdn_row_fold + gdn_row_decl > 0) {
++                fprintf(stderr, "gdn_conv_row: device %d nodes %d: %d folded, %d declined (first reason %d)\n", cuda_ctx->device,
++                        cgraph->n_nodes, gdn_row_fold, gdn_row_decl, gdn_row_why);
++            }
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+@@ -14941,12 +14968,25 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                     if (gm.state_win) {
+                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state_win), gm.conv_out);
+                     }
++                    // the replay-row form (ggml_cuda_gdn_conv_row_decide) reads s_copy and win_cols at the launch, after the
++                    // window gather (win_cols' last graph reader): the same structure as the decision requires
++                    const ggml_tensor * row_g1 = nullptr, * row_cols = nullptr, * row_ids = nullptr;
++                    const bool row = ggml_cuda_gdn_conv_row_pattern(gm, row_g1, row_cols, row_ids);
++                    const auto root_of = [](const ggml_tensor * t) { while (t->view_src) t = t->view_src; return const_cast<ggml_tensor *>(t); };
++                    if (row) {
++                        params->add_alloc_dep(params->user_data, root_of(row_cols), gm.conv_out);
++                        params->add_alloc_dep(params->user_data, root_of(row_ids), gm.conv_out);
++                    }
+                     if (ggml_tensor * until = ggml_cuda_gdn_conv_norm_hold_until(cgraph, gm)) {
+                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
+                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
+                         if (gm.state_win) {
+                             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state_win), until);
+                         }
++                        if (row) {
++                            params->add_alloc_dep(params->user_data, root_of(row_cols), until);
++                            params->add_alloc_dep(params->user_data, root_of(row_ids), until);
++                        }
+                     }
+                     // the conv + merged gate / beta one launch writes that chain's outputs at the conv
+                     if (ggml_tensor * until = ggml_cuda_gdn_conv_gate_beta_hold_until(cgraph, gm)) {
+-- 
+2.53.0
+

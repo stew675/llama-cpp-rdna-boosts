@@ -1,0 +1,324 @@
+From 4a080bfa90cbd1f8cc2a60ceb90ab3778407f1e9 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 19:53:54 -0800
+Subject: [PATCH 2/8] ggml-cuda: rs_replay GDN conv tail store written by the
+ window-form conv launch
+
+build_conv_state_replay stores the committed conv tail as CPY(CONCAT(VIEW(win, last nw cols), VIEW(x), 1), hist_dst)
+before the conv in node order: a concat_non_cont plus a copy into the cache row per GDN layer per step (~3 us on
+gfx1100).  The window-form direct conv launch (at the CONT) now writes those columns of [window | x] straight into
+the cache row in its token tile 0 (the pattern of the snapshot loop, channel-first destination), and the CONCAT and
+CPY launch nothing.  Pure copies, so bit-identical.
+
+One decision at both nodes: the store-side entry (at the tail CONCAT, ahead of the batched copy) and the CONT
+branch call the same window-form predicate (gdn_conv_win_decide) and the same tail matcher (gdn_conv_tail_match),
+both functions of the graph and its data pointers.  The skip leaves ctx.gdn_tail_pending set; the launch clears it,
+and a pending store that was never written aborts at the next skip, at a declining CONT, or at the next graph
+evaluation.  The matcher requires the window part (nw > 0), one token tile, a cache-row destination that overlaps
+neither the window, x nor conv_out, and no node between the store and the CONT touching the row, the window or x.
+GGML_CUDA_GDN_CONV_REPLAY_TAIL=0: off.
+---
+ ggml/src/ggml-cuda/common.cuh            |   3 +
+ ggml/src/ggml-cuda/gdn-conv-body.inc     |   5 +
+ ggml/src/ggml-cuda/gdn-conv.cu           | 169 ++++++++++++++++++++---
+ ggml/src/ggml-cuda/gdn-conv.cuh          |   5 +
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |   5 +
+ ggml/src/ggml-cuda/ggml-cuda.cu          |   2 +
+ 6 files changed, 171 insertions(+), 18 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 1bc7c92dff..3f3811e42e 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1894,6 +1894,9 @@ struct ggml_backend_cuda_context {
+ 
+     // GET_ROWS state gathers skipped in the current graph evaluation; the GDN reading them loads the cache rows itself
+     std::vector<const ggml_tensor *> gdn_deferred_gathers;
++    // an rs_replay conv tail store skipped at its CONCAT (ggml_cuda_gdn_conv_tail_try_fuse) that the window-form conv launch
++    // has not written yet; must be nullptr again by the next skip and at the next graph evaluation
++    const ggml_tensor * gdn_tail_pending = nullptr;
+     // the graph loop's GDN gather deferral state, so that a fusion that takes several GET_ROWS nodes
+     // (ggml_cuda_get_rows_batch_try_fuse) can ask the same questions for a later node it would take:
+     // the per-graph index (ggml_cuda_gdn_gather_index *), its mode, -1 when the deferral is off
+diff --git a/ggml/src/ggml-cuda/gdn-conv-body.inc b/ggml/src/ggml-cuda/gdn-conv-body.inc
+index a22843f854..68e59af21f 100644
+--- a/ggml/src/ggml-cuda/gdn-conv-body.inc
++++ b/ggml/src/ggml-cuda/gdn-conv-body.inc
+@@ -25,6 +25,11 @@
+                 snap.dst[s][c * 3 + j] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c];
+             }
+         }
++        // the rs_replay tail store (the window form only): column j of the committed tail = [window | x] column tail_col0 + j
++        for (int j = 0; j < snap.tail_n; ++j) {
++            const int jp = snap.tail_col0 + j;
++            snap.tail_dst[(size_t) j * C + c] = (jp < 3) ? st(jp) : x[(size_t) (jp - 3) * xs + c];
++        }
+     }
+     float wr[4];
+ #pragma unroll
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 4ac75e00df..7f2e2eccbe 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -52,6 +52,10 @@ struct gdn_conv_snap_args {
+     float * dst[ggml_cuda_gdn_conv_match::SNAP_MAX];
+     int     col[ggml_cuda_gdn_conv_match::SNAP_MAX];
+     int     n;
++    // the rs_replay tail store (ggml_cuda_gdn_conv_match::tail_*), window form only
++    float * tail_dst;
++    int     tail_col0;
++    int     tail_n;
+ };
+ 
+ // The GDN q / k l2 norms (RMS_NORM + SCALE over 128-wide heads, rms_norm_scale_pair_f32<256>) folded into the conv: channels
+@@ -506,6 +510,10 @@ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
+     if (m.from_win) {
+         // the window form: no snapshot, so never a deferred gather (that one needs m.snap)
+         GGML_ASSERT(!m.snap && m.state_win != nullptr);
++        if (m.tail_n > 0) {
++            GGML_ASSERT(m.T <= TT); // one token tile: blockIdx.y == 0 covers every channel once
++            snap.tail_dst = (float *) m.tail_dst->data; snap.tail_col0 = m.tail_col0; snap.tail_n = m.tail_n;
++        }
+         if (norm) {
+             gdn_conv_direct_kernel<true, TT, true, true><<<grid, 256, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+                 (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, *norm, nullptr, 0, m.xs);
+@@ -865,6 +873,134 @@ int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last) {
+     return j < cgraph->n_nodes && ggml_cuda_gate_beta_merged_pattern(cgraph, j) ? j : -1;
+ }
+ 
++// The window-form decision at CONT node i (a pure function of the graph and its data pointers, so the tail store's CPY
++// earlier in the graph and the CONT itself decide the same way): gm matched, gm.from_win set, and `last` = the number of
++// nodes to skip after i (through the q / k norm pair when it folds into na, else through the SILU).
++static bool gdn_conv_win_decide(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & gm,
++        gdn_conv_norm_args & na, int & last, bool & with_norm) {
++    with_norm = false;
++    if (i < 0 || i >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_CONT) return false;
++    int j = i + 1;
++    while (j < cgraph->n_nodes && j < i + 4 && gdn_conv_noop(cgraph->nodes[j])) ++j; // the CONCAT within 4 nodes, as gdn_conv_check looks back
++    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_CONCAT || !ggml_cuda_gdn_conv_match_at_concat(cgraph, j, gm) ||
++            gm.cont_idx != i || gm.conv_idx != j + 1) {
++        return false;
++    }
++    gm.from_win = true;
++    const int nl = gdn_conv_norm_match(cgraph, gm, na, &ctx);
++    if (nl > 0 && gdn_conv_norm_wave_ok(gm)) {
++        return false; // the prefill wave form reads the transposed state (m.state): the CONT runs and the CONCAT takes it
++    }
++    if (nl > 0) {
++        last = nl - i;
++        with_norm = true;
++        return true;
++    }
++    if (gm.T == 1) {
++        return false; // decode takes the direct conv only with the norm fold (gdn_conv_decode_ok): leave it to the CONCAT
++    }
++    last = (j + 2) - i; // through the SILU
++    return true;
++}
++
++static bool gdn_conv_tail_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_CONV_REPLAY_TAIL"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++// build_conv_state_replay's tail store for the window-form match gm: CPY(CONCAT(VIEW(win, last nw cols), VIEW(x, T cols), 1),
++// hist_dst) somewhere before the CONT (cc_idx, cpy_idx).  Fills gm.tail_*.  Live data pointers: compute time only.  Takes only
++// the form with a window part (nw > 0, a verify / decode ubatch); every node between the CPY and the CONT must leave the
++// cache row, the window and x alone.
++static bool gdn_conv_tail_match(const ggml_cgraph * cgraph, ggml_cuda_gdn_conv_match & gm, int & cc_idx, int & cpy_idx) {
++    gm.tail_n = 0;
++    if (!gm.from_win || gm.state_win == nullptr || gm.cont_idx < 0 || gm.T > 128) return false;
++    const ggml_tensor * win = gm.state_win;
++    const int64_t C = gm.C, T = gm.T;
++    cpy_idx = -1;
++    for (int k = gm.cont_idx - 1; k >= 0 && k >= gm.cont_idx - 64; --k) {
++        const ggml_tensor * t = cgraph->nodes[k];
++        if (t->op == GGML_OP_CPY && t->src[0] && t->src[0]->op == GGML_OP_CONCAT && t->src[0]->src[0] &&
++                t->src[0]->src[0]->op == GGML_OP_VIEW && t->src[0]->src[0]->view_src == win) {
++            cpy_idx = k;
++            break;
++        }
++    }
++    if (cpy_idx < 0) return false;
++    const ggml_tensor * cpy = cgraph->nodes[cpy_idx];
++    const ggml_tensor * cc  = cpy->src[0];
++    const ggml_tensor * dst = cpy->src[1];
++    const ggml_tensor * vw  = cc->src[0];
++    const ggml_tensor * vx  = cc->src[1];
++    cc_idx = -1;
++    for (int k = cpy_idx - 1; k >= 0 && k >= cpy_idx - 4; --k) {
++        if (cgraph->nodes[k] == cc) { cc_idx = k; break; }
++        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) break;
++    }
++    if (cc_idx < 0 || ggml_get_op_params_i32(cc, 0) != 1 || ggml_node_get_use_count(cgraph, cc_idx) != 1 ||
++            (cc->flags & GGML_TENSOR_FLAG_OUTPUT) || cc->type != GGML_TYPE_F32) return false;
++    for (int k = cc_idx + 1; k < cpy_idx; ++k) {
++        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) return false;
++    }
++    const int64_t nw = vw->ne[1];
++    // window part: the last nw columns of win; x part: all T columns of x (nw > 0 means n_from_x == T)
++    if (nw < 1 || nw > 3 || vw->ne[0] != C || vw->ne[2] != 1 || vw->ne[3] != 1 || vw->nb[0] != sizeof(float) ||
++            vw->nb[1] != win->nb[1] || vw->view_offs != (size_t) (3 - nw) * win->nb[1]) return false;
++    if (!vx || vx->type != GGML_TYPE_F32 || vx->ne[0] != C || vx->ne[1] != T || vx->ne[2] != 1 || vx->ne[3] != 1 ||
++            vx->nb[0] != sizeof(float) || vx->nb[1] != gm.x->nb[1] || vx->data != gm.x->data) return false;
++    const int64_t n_dst = nw + T;
++    if (cc->ne[0] != C || cc->ne[1] != n_dst || cc->ne[2] != 1 || cc->ne[3] != 1) return false;
++    if (!dst || dst->type != GGML_TYPE_F32 || dst->ne[0] != C || dst->ne[1] != n_dst || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++            dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t) C*sizeof(float) || !dst->data) return false;
++    // the history is a gathered copy: the window never lives in the cache
++    if (gdn_conv_overlap(dst, win) || gdn_conv_overlap(dst, gm.x) || gdn_conv_overlap(dst, gm.conv_out)) return false;
++    // nothing between the store and the CONT reads or writes the cache row, or writes the window or x
++    for (int k = cpy_idx + 1; k < gm.cont_idx; ++k) {
++        const ggml_tensor * t = cgraph->nodes[k];
++        if (ggml_cuda_is_view_or_noop(t)) continue;
++        if (t->op == GGML_OP_CONT) return false; // a CONT in between would meet the pending store first (the CONT branch)
++        if (gdn_conv_overlap(t, dst) || gdn_conv_overlap(t, win) || gdn_conv_overlap(t, gm.x)) return false;
++        for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
++            if (gdn_conv_overlap(t->src[s], dst)) return false;
++        }
++    }
++    gm.tail_dst = const_cast<ggml_tensor *>(dst); gm.tail_col0 = (int) (3 - nw); gm.tail_n = (int) n_dst;
++    return true;
++}
++
++// At the tail store's CONCAT: when the window-form conv launch at the CONT ahead will write it, the CONCAT and the CPY (and
++// the no-op nodes between) launch nothing.  Returns the number of nodes skipped after i.
++int ggml_cuda_gdn_conv_tail_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool disable_conv_fusion = [] { const char * e = getenv("GGML_CUDA_DISABLE_CONV_FUSION"); return e != nullptr && std::atoi(e); }();
++    const ggml_tensor * cc = cgraph->nodes[i];
++    if (disable_conv_fusion || !gdn_conv_tail_on() || cc->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cc, 0) != 1 ||
++            !cc->src[0] || cc->src[0]->op != GGML_OP_VIEW || !cc->src[0]->view_src || cc->src[0]->view_src->op != GGML_OP_GET_ROWS) {
++        return 0;
++    }
++    if (!ctx.gdn_deferred_gathers.empty()) {
++        const ggml_tensor * root = cc->src[0]->view_src->src[0];
++        while (root && root->view_src) root = root->view_src;
++        if (std::find(ctx.gdn_deferred_gathers.begin(), ctx.gdn_deferred_gathers.end(), root) != ctx.gdn_deferred_gathers.end()) return 0;
++    }
++    for (int k = i + 1; k < cgraph->n_nodes && k <= i + 64; ++k) {
++        if (cgraph->nodes[k]->op != GGML_OP_CONT || cgraph->nodes[k]->src[0] == nullptr ||
++                cgraph->nodes[k]->src[0]->view_src != cc->src[0]->view_src) continue;
++        ggml_cuda_gdn_conv_match gm;
++        gdn_conv_norm_args na;
++        int last = 0, cc_idx = -1, cpy_idx = -1;
++        bool with_norm = false;
++        if (!gdn_conv_win_decide(ctx, cgraph, k, gm, na, last, with_norm) || !gdn_conv_tail_match(cgraph, gm, cc_idx, cpy_idx) || cc_idx != i) {
++            return 0;
++        }
++        if (ctx.gdn_tail_pending != nullptr) {
++            return 0; // another store is still waiting for its conv: this one runs as is
++        }
++        ctx.gdn_tail_pending = cgraph->nodes[cpy_idx];
++        return cpy_idx - i;
++    }
++    return 0;
++}
++
+ // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
+ // when fused, 0 otherwise.  A/B / bisect kill switch: GGML_CUDA_DISABLE_CONV_FUSION=1.
+ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+@@ -881,27 +1017,24 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+         // the rs_replay window form (gdn_conv_check): the direct conv runs HERE, reading the window the CONT would transpose,
+         // and the CONT, the no-op nodes after it, the CONCAT, SSM_CONV and SILU launch nothing.  Deciding at the CONT keeps it
+         // one decision: if this declines, the CONT runs and the CONCAT takes its usual path over the materialized state.
+-        int j = i + 1;
+-        while (j < cgraph->n_nodes && j < i + 4 && gdn_conv_noop(cgraph->nodes[j])) ++j; // the CONCAT within 4 nodes, as gdn_conv_check looks back
+-        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_CONCAT || !ggml_cuda_gdn_conv_match_at_concat(cgraph, j, gm) ||
+-                gm.cont_idx != i || gm.conv_idx != j + 1) {
+-            return 0;
+-        }
+-        gm.from_win = true;
+         gdn_conv_norm_args na;
+-        const int last = gdn_conv_norm_match(cgraph, gm, na, &ctx);
+-        if (last > 0 && gdn_conv_norm_wave_ok(gm)) {
+-            return 0; // the prefill wave form reads the transposed state (m.state): the CONT runs and the CONCAT takes it
+-        }
+-        if (last > 0) {
+-            ggml_cuda_gdn_conv_direct(ctx, gm, &na);
+-            return last - i;
++        int last = 0;
++        bool with_norm = false;
++        if (!gdn_conv_win_decide(ctx, cgraph, i, gm, na, last, with_norm)) {
++            GGML_ASSERT(ctx.gdn_tail_pending == nullptr && "a skipped GDN conv tail store needs its window-form conv launch");
++            return 0;
+         }
+-        if (gm.T == 1) {
+-            return 0; // decode takes the direct conv only with the norm fold (gdn_conv_decode_ok): leave it to the CONCAT
++        int cc_idx = -1, cpy_idx = -1;
++        // the store was skipped at its CONCAT only when the same match held there (an earlier fusion may have taken that
++        // node instead: then the store already ran and the kernel must not write it again)
++        if (gdn_conv_tail_on() && gdn_conv_tail_match(cgraph, gm, cc_idx, cpy_idx) && ctx.gdn_tail_pending == cgraph->nodes[cpy_idx]) {
++            ctx.gdn_tail_pending = nullptr;
++        } else {
++            GGML_ASSERT(ctx.gdn_tail_pending == nullptr && "a skipped GDN conv tail store needs its window-form conv launch");
++            gm.tail_n = 0;
+         }
+-        ggml_cuda_gdn_conv_direct(ctx, gm);
+-        return (j + 2) - i; // through the SILU
++        ggml_cuda_gdn_conv_direct(ctx, gm, with_norm ? &na : nullptr);
++        return last;
+     }
+     if (node->op == GGML_OP_CONCAT && !ctx.gdn_deferred_gathers.empty() && !ggml_cuda_gdn_conv_match_at_concat(cgraph, i, gm)) {
+         const ggml_tensor * root = node->src[0];
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index 5dcd5c2400..2639ad78e7 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -24,6 +24,10 @@ struct ggml_cuda_gdn_conv_match {
+     const ggml_tensor * state_win = nullptr;
+     int  cont_idx = -1;
+     bool from_win = false;
++    // the rs_replay tail store taken into the window-form launch (ggml_cuda_gdn_conv_tail_try_fuse): the last tail_n columns
++    // of [window | x], from column tail_col0, written channel-first to tail_dst (the cache row); tail_n == 0: none
++    ggml_tensor * tail_dst = nullptr;
++    int tail_col0 = 0, tail_n = 0;
+ };
+ bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+@@ -34,6 +38,7 @@ struct gdn_conv_norm_args;
+ void ggml_cuda_gdn_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * norm = nullptr);
+ int  ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
++int  ggml_cuda_gdn_conv_tail_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
+ // the merged gate / beta chain right after the conv fold's last node (no-op nodes between): its MUL_MAT index, or -1
+ int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index ba304ff8ca..64c5cdc4da 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -3993,6 +3993,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (ggml_cuda_gdn_conv_snap_try_fuse(cgraph, i)) {
+         return 1;
+     }
++    // rs_replay conv tail store (CONCAT + CPY into the cache row) written by the window-form conv launch at its CONT
++    // (GGML_CUDA_GDN_CONV_REPLAY_TAIL=0: off); ahead of the batched copy, which would otherwise take the CPY
++    if (const int n_gdn_tail = ggml_cuda_gdn_conv_tail_try_fuse(*cuda_ctx, cgraph, i)) {
++        return n_gdn_tail;
++    }
+ 
+     // batched copy (GGML_CUDA_FUSE_CPY_BATCH=0: off): consecutive same-layout f32 copies as one launch
+     if (const int n_cpy_batch = ggml_cuda_cpy_batch_try_fuse(*cuda_ctx, cgraph, i)) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index bc2c4bae39..97acc7fcf8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13657,6 +13657,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 ~use_counts_reset_t() { c->use_counts_cur = nullptr; }
+             } use_counts_reset{cuda_ctx};
+             cuda_ctx->gdn_deferred_gathers.clear();
++            GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
+             cuda_ctx->gdn_gather_index_cur = &gdn_gather_index;
+             cuda_ctx->gdn_gather_mode_cur  = fuse_gdn_state_gather ? gdn_gather_index_mode : -1;
+             struct gdn_gather_index_reset_t {
+@@ -13809,6 +13810,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     try_launch_concurrent_event(node);
+                }
+             }
++            GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
+         }
+ 
+ #ifdef USE_CUDA_GRAPH
+-- 
+2.53.0
+

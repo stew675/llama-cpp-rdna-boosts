@@ -1,0 +1,631 @@
+From 17ddf8036c878d77094c8651eb3a4fb9e8f11f81 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 7 Dec 2026 07:55:16 -0800
+Subject: [PATCH 6/8] ggml-cuda: the GDN window-form conv launch also runs the
+ Q8_0 merged gate / beta rows (MTP verify)
+
+At an MTP verify width (2..4 tokens) Qwen4-35B-A3B UD-Q4_K_XL runs its merged Q8_0 ssm_beta_alpha gate / beta chain as
+ssm_gate_beta_fused_q8_0<8, T> right after the window-form direct conv (with its q / k norm fold): one more launch per
+GDN layer and verify step.  Both read inputs that are ready at the conv's CONT, and neither reads the other.  The F32
+front fold (gdn_conv_front_gb_kernel) only takes separate F32 alpha / beta projections, so it declined here (reason 2).
+
+gdn_conv_front_q8gb_kernel runs both: blocks [0, C/256) the conv body (gdn-conv-body.inc, as the F32 front kernel),
+blocks [C/256, C/256 + H) the rows through ssm_gate_beta_q8_0_row, which ssm_gate_beta_fused_q8_0 now calls too (moved
+unchanged into ssm-gate-beta-q8.cuh with the softplus / sigmoid helpers; the block (32, 8) is the 256 threads, warp =
+tid / 32).  ggml_cuda_op_ssm_gate_beta can fill a ggml_cuda_gate_beta_q8_rows instead of launching (the Q8_1 input
+quantized or found in the cache, nothing else), and ggml_cuda_gate_beta_merged_try_fuse takes that defer for 2..4 tokens
+on RDNA3_0 / RDNA4 when the plain launch would use the 8-warp block (one row per block on both; RDNA4 takes 8
+warps for Q8_0 below K 4096).  gdn_conv_front_q8gb_try makes the F32 front fold's checks
+(the chain is the one graph_optimize held, its inputs are not produced from the CONT on, its outputs overlap nothing
+the conv reads or writes, the chain reads, or each other) and runs when the F32 one declines.  graph_optimize holds the
+conv's inputs, its output, the CONCAT and the chain's input until the SIGMOID when the chain is Q8_0 on RDNA3_0 /
+RDNA4
+(ggml_cuda_gdn_conv_front_q8gb_chain).  The GDN_FRONT_GB_LOG census counts it; reasons 6..10 are its declines.
+
+Every arm first checks that the graph evaluation has a merged gate / beta chain at all (ctx.gdn_merged_gb, one pass
+over the nodes per evaluation; graph_optimize makes the same pass for its hold), so a model without that form
+pays no matching cost (Flash-Next on 2 x R9700 lost ~1 % decode to the scans before this check).
+
+GGML_CUDA_GDN_FRONT_Q8GB=0: off (run time and graph_optimize alike).
+
+gfx1100, Qwen4-35B-A3B UD-Q4_K_XL server: every verify graph folds 30 / 30.  A temporary check re-ran
+ssm_gate_beta_fused_q8_0<8, T> on the same inputs after each fused launch and compared bitwise: MTP-2 18000 launches /
+3.46M values, MTP-3 15000 / 3.84M values, 0 mismatches.  MTP-2 / MTP-3 1K-token greedy identical to the unfused run.
+---
+ ggml/src/ggml-cuda/gdn-conv.cu          | 197 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/gdn-conv.cuh         |   2 +
+ ggml/src/ggml-cuda/ggml-cuda.cu         |  21 +++
+ ggml/src/ggml-cuda/mmvq.cu              | 107 +++++--------
+ ggml/src/ggml-cuda/mmvq.cuh             |  23 ++-
+ ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh |  84 ++++++++++
+ 6 files changed, 363 insertions(+), 71 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
+
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 9f9528e434..14e5dca2a1 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -4,6 +4,7 @@
+ #include "mmvf.cuh"                // ggml_cuda_gate_beta_f32_rows (the window form's gate / beta rows)
+ #include "ggml-cuda-gdn-arms.cuh"   // ggml_cuda_ssm_prescan_match_at (the pre-scan owns the node we step aside for)
+ #include "convert.cuh"             // ggml_cuda_cast (the gate / beta rows of gdn_conv_gate_beta_kernel, as mmvf.cu)
++#include "ssm-gate-beta-q8.cuh"     // ssm_gate_beta_q8_0_row (the Q8_0 merged gate / beta rows of gdn_conv_front_q8gb_kernel)
+ #include "ggml-cuda-try-fuse.cuh"  // ggml_cuda_gdn_gather_index (the replay-row decision)
+ #include <cstdlib>
+ #include <algorithm>
+@@ -970,6 +971,30 @@ int ggml_cuda_gdn_conv_front_gb_chain(const ggml_cgraph * cgraph, const ggml_cud
+     return m.T > 1 ? gdn_front_gb_next(cgraph, m.conv_idx + 1) : -1;
+ }
+ 
++// GGML_CUDA_GDN_FRONT_Q8GB=0: the window-form conv + Q8_0 merged gate / beta one launch off (run time and graph_optimize alike)
++static bool gdn_front_q8gb_on() {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_Q8GB"); return e == nullptr || atoi(e) != 0; }();
++    return on;
++}
++
++// The Q8_0 merged gate / beta chain (qwen4exp ssm_beta_alpha) the window-form launch at the CONT may take, from the structure
++// alone: right after the q / k norm pair (ggml_cuda_gdn_conv_gate_beta_next), 2..4 tokens (an MTP verify; one token takes
++// gdn_conv_gate_beta_kernel or the plain launch).  graph_optimize holds the conv's inputs, its output, the CONCAT and the
++// chain's input until the chain's SIGMOID (node returned + 7).  -1: none.
++int ggml_cuda_gdn_conv_front_q8gb_chain(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m) {
++    if (!gdn_front_q8gb_on() || m.state_win == nullptr || m.cont_idx < 0 || m.T < 2 || m.T > 4 || m.C % 256 != 0) {
++        return -1;
++    }
++    int j, j2, nk;
++    float eps, scale;
++    const int nl = gdn_conv_norm_pair(cgraph, m, j, j2, nk, eps, scale);
++    if (nl <= 0) {
++        return -1;
++    }
++    const int k = ggml_cuda_gdn_conv_gate_beta_next(cgraph, nl);
++    return k >= 0 && cgraph->nodes[k]->src[0] != nullptr && cgraph->nodes[k]->src[0]->type == GGML_TYPE_Q8_0 ? k : -1;
++}
++
+ // The window-form conv (gdn_conv_direct_kernel<true, TT, fuse_norm, true, from_row>'s body, the same source) and the F32
+ // gate / beta rows of the chain after it in ONE launch.  Blocks [0, nconv) are the conv, blocks [nconv, nconv + 2*nrows) the
+ // rows exactly as mul_mat_vec_f<float, float, NC, 256, false, false, true> computes them (the same K loop and unrolls, the
+@@ -1364,6 +1389,36 @@ bool ggml_cuda_gdn_conv_row_decide(ggml_backend_cuda_context & ctx, const ggml_c
+     return true;
+ }
+ 
++// The window-form conv (the same body as gdn_conv_front_gb_kernel) and the Q8_0 merged gate / beta rows of the chain after it in
++// ONE launch.  Blocks [0, nconv) are the conv, blocks [nconv, nconv + H) the rows exactly as ssm_gate_beta_fused_q8_0<8, NC>
++// computes them (ssm_gate_beta_q8_0_row, the same source; its block (32, 8) is this block's 256 threads, warp = tid / 32).
++// Blocks past nconv + H are grid-stall padding.
++template <int TT, bool fuse_norm, bool from_row, int NC>
++static __global__ void __launch_bounds__(256) gdn_conv_front_q8gb_kernel(const float * state, const float * __restrict__ x,
++        const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
++        const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs,
++        const int nconv, const ggml_cuda_gate_beta_q8_rows gb) {
++    if ((int) blockIdx.x < nconv) {
++        constexpr bool apply_silu = true;
++        constexpr bool state_t    = true;
++#define GDN_CONV_BX blockIdx.x
++#define GDN_CONV_BY blockIdx.y
++#define GDN_CONV_STATE(c, j) (from_row ? state[(size_t) snap.row_cols[j] * snap.row_cs + (c)] : \
++                              (state_t ? state[(size_t) (j) * C + (c)] : state[(c) * 3 + (j)]))
++#include "gdn-conv-body.inc"
++#undef GDN_CONV_STATE
++#undef GDN_CONV_BX
++#undef GDN_CONV_BY
++        return;
++    }
++    const int r = (int) blockIdx.x - nconv;
++    if (r >= gb.nrows) {
++        return;   // grid-stall padding
++    }
++    ssm_gate_beta_q8_0_row<8, NC>(r, (int) threadIdx.x / 32, (int) threadIdx.x % 32, gb.x_alpha, gb.x_beta, gb.y, gb.dt, gb.a,
++                                  gb.dst_gate, gb.dst_beta, gb.nrows, gb.ncols_x, gb.stride_col_y);
++}
++
+ // The window-form conv launch at CONT node i (match gm, norm fold na or nullptr, fused through node i + last) together with
+ // the F32 gate / beta chain after it and its beta SIGMOID: returns the SIGMOID's index, or 0 with *why set (nothing
+ // launched; the caller launches the conv alone and the chain runs as before).  Called after the tail store and the
+@@ -1517,6 +1572,136 @@ static int gdn_conv_front_gb_try(ggml_backend_cuda_context & ctx, const ggml_cgr
+     return a + 8;
+ }
+ 
++// The window-form conv launch at CONT node i together with the Q8_0 merged gate / beta chain after it (2..4 tokens, RDNA3_0 / RDNA4):
++// returns the chain's SIGMOID index, or 0 with *why set (6..10; nothing launched -- the chain's Q8_1 input may have been
++// quantized, which its own launch then finds cached).  The same decision shape as gdn_conv_front_gb_try: the chain is the one
++// ggml_cuda_gdn_conv_front_q8gb_chain finds (graph_optimize held everything until the SIGMOID), none of its inputs is produced
++// from the CONT up to it, and its two outputs (the gate MUL's and the SIGMOID's tensors) overlap nothing the conv reads or
++// writes, nothing the chain reads, nor each other.
++static int gdn_conv_front_q8gb_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++        const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * na, int last, int & why) {
++    why = 6;
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!ctx.gdn_merged_gb || !gdn_front_q8gb_on() || !m.from_win || m.snap || m.T < 2 || m.T > 4 || m.C % 256 != 0 || na == nullptr ||
++            !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc))) {
++        return 0;
++    }
++    why = 7;
++    const int a = ggml_cuda_gdn_conv_gate_beta_next(cgraph, i + last);
++    if (a < 0 || ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, m) != a) {
++        return 0;
++    }
++    const ggml_tensor * ba  = cgraph->nodes[a];
++    const ggml_tensor * av  = cgraph->nodes[a + 1];
++    const ggml_tensor * add = cgraph->nodes[a + 2];
++    const ggml_tensor * sp  = cgraph->nodes[a + 3];
++    const ggml_tensor * mul = cgraph->nodes[a + 4];
++    const ggml_tensor * sg  = cgraph->nodes[a + 7];
++    const ggml_tensor * W   = ba->src[0];
++    const ggml_tensor * dt  = add->src[0] == av ? add->src[1] : add->src[0];
++    const ggml_tensor * sa  = mul->src[0] == sp ? mul->src[1] : mul->src[0];
++    const auto root_of = [](const ggml_tensor * t) { while (t->view_src) t = t->view_src; return t; };
++    // the chain's inputs are ready at the CONT: none is produced from the CONT up to the chain
++    why = 8;
++    {
++        const ggml_tensor * ins[4] = { root_of(ba->src[1]), root_of(W), root_of(dt), root_of(sa) };
++        for (int k = i; k < a; ++k) {
++            for (const ggml_tensor * t : ins) {
++                if (cgraph->nodes[k] == t) {
++                    return 0;
++                }
++            }
++        }
++    }
++    // the outputs, written at the CONT now: nothing the conv reads or writes, nothing the chain reads, not each other
++    why = 9;
++    if ((mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (sg->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++            mul->data == nullptr || sg->data == nullptr) {
++        return 0;
++    }
++    {
++        const size_t nnorm = (size_t) na->nk*128*m.T*sizeof(float);
++        const auto ov = [](const void * p, size_t np, const void * q, size_t nq) {
++            const uintptr_t p0 = (uintptr_t) p, q0 = (uintptr_t) q;
++            return p != nullptr && q != nullptr && p0 < q0 + nq && q0 < p0 + np;
++        };
++        const ggml_tensor * reads[] = { m.x, m.w, m.row_cache ? m.row_cache : m.state_win, m.row_ids, m.row_cols, m.tail_dst,
++                                        m.conv_out, W, dt, sa };
++        for (const ggml_tensor * o : { mul, sg }) {
++            for (const ggml_tensor * t : reads) {
++                if (t != nullptr && t->data != nullptr && gdn_conv_overlap(o, t)) {
++                    return 0;
++                }
++            }
++            if (ov(o->data, ggml_nbytes(o), na->dst0, nnorm) || ov(o->data, ggml_nbytes(o), na->dst1, nnorm)) {
++                return 0;
++            }
++        }
++        if (gdn_conv_overlap(mul, sg)) {
++            return 0;
++        }
++        // the chain's leaves against what the conv writes (the plain order ran the conv first)
++        for (const ggml_tensor * in : { (const ggml_tensor *) ba->src[1], W, dt, sa }) {
++            if (gdn_conv_overlap(in, m.conv_out) || (m.tail_dst && gdn_conv_overlap(in, m.tail_dst)) ||
++                    ov(in->data, ggml_nbytes(in), na->dst0, nnorm) || ov(in->data, ggml_nbytes(in), na->dst1, nnorm)) {
++                return 0;
++            }
++        }
++    }
++    // last: the chain's own checks, the 8-warp block, and its Q8_1 input (quantized now if not cached)
++    why = 10;
++    ggml_cuda_gate_beta_q8_rows gb;
++    if (ggml_cuda_gate_beta_merged_try_fuse(ctx, cgraph, a, nullptr, &gb) != 7 || gb.ncols != (int) m.T ||
++            gb.dst_gate != (float *) mul->data || gb.dst_beta != (float *) sg->data) {
++        return 0;
++    }
++    why = 0;
++
++    constexpr int TT = 128;
++    GGML_ASSERT(m.T <= TT);   // one token tile: grid.y == 1
++    gdn_conv_snap_args snap{};
++    if (m.tail_n > 0) {
++        snap.tail_dst = (float *) m.tail_dst->data; snap.tail_col0 = m.tail_col0; snap.tail_n = m.tail_n;
++    }
++    const float *   state     = (const float *) m.state_win->data;
++    const int32_t * state_ids = nullptr;
++    int64_t         state_row = 0;
++    if (m.row_cache != nullptr) {
++        // the replay-row form, as ggml_cuda_gdn_conv_direct
++        GGML_ASSERT(m.tail_n > 0 && m.row_ids != nullptr && m.row_cols != nullptr);
++        state     = (const float *) ((const char *) m.row_cache->data + m.row_offs);
++        state_ids = (const int32_t *) m.row_ids->data;
++        state_row = (int64_t) (m.row_cache->nb[1] / sizeof(float));
++        snap.row_cols = (const int32_t *) m.row_cols->data; snap.row_cs = m.row_cs;
++    }
++    const int nconv = (int) (m.C / 256);
++    dim3 grid((unsigned) (nconv + gb.nrows), 1, 1);
++    const dim3 block(256, 1, 1);
++    if (ggml_cuda_grid_stall_pad(grid, block, "gdn_conv_front_q8gb")) {
++        grid.x++;
++    }
++    grid.x += ggml_cuda_rdna3_wave_stall_pad(grid, block);
++    const gdn_conv_norm_args nrm = *na;
++    const auto launch = [&](auto nc_tag) {
++        constexpr int NC = decltype(nc_tag)::value;
++        if (m.row_cache) {
++            gdn_conv_front_q8gb_kernel<TT, true, true, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb);
++        } else {
++            gdn_conv_front_q8gb_kernel<TT, true, false, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
++                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb);
++        }
++    };
++    switch (gb.ncols) {
++        case 2: launch(std::integral_constant<int, 2>{}); break;
++        case 3: launch(std::integral_constant<int, 3>{}); break;
++        case 4: launch(std::integral_constant<int, 4>{}); break;
++        default: GGML_ABORT("fatal error");
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return a + 7;
++}
++
+ // Depthwise causal conv1d fusion entry point (GDN).  Returns the number of graph nodes to skip
+ // when fused, 0 otherwise.  A/B / bisect kill switch: GGML_CUDA_DISABLE_CONV_FUSION=1.
+ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+@@ -1564,6 +1749,18 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+             ctx.gdn_fgb_fold++;
+             return sg - i;
+         }
++        // else the Q8_0 merged gate / beta chain (qwen4exp) in the same launch (its decline reason 8..10 replaces the F32
++        // arm's when the Q8_0 chain was found; 6..7 keep the F32 reason)
++        if (why <= 2) {
++            int why_q8 = 0;
++            if (const int sg = gdn_conv_front_q8gb_try(ctx, cgraph, i, gm, with_norm ? &na : nullptr, last, why_q8)) {
++                ctx.gdn_fgb_fold++;
++                return sg - i;
++            }
++            if (why_q8 >= 8) {
++                why = why_q8;
++            }
++        }
+         if (ctx.gdn_fgb_decl++ == 0) {
+             ctx.gdn_fgb_why = why;
+         }
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index 1007a58538..8788bb2551 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -65,3 +65,5 @@ ggml_tensor * ggml_cuda_gdn_conv_gate_beta_hold_until(const ggml_cgraph * cgraph
+ // the F32 gate / beta chain (separate ssm_alpha / ssm_beta, then the beta SIGMOID) the window-form launch at the CONT may
+ // also run: its MUL_MAT index (the SIGMOID is + 8), or -1.  Structure only (graph_optimize holds the conv's inputs until it)
+ int ggml_cuda_gdn_conv_front_gb_chain(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
++// the Q8_0 merged gate / beta chain the same launch may take at 2..4 tokens (its SIGMOID is node returned + 7), or -1
++int ggml_cuda_gdn_conv_front_q8gb_chain(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f4e08432b9..29a3e3724a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -14924,6 +14924,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                 break;
+             }
+         }
++        // the conv + Q8_0 gate / beta hold below only for a graph with a merged gate / beta chain (see ctx.gdn_merged_gb)
++        bool gdn_merged_gb_opt = false;
++        for (int k = 0; k < cgraph->n_nodes && !gdn_merged_gb_opt; ++k) {
++            gdn_merged_gb_opt = cgraph->nodes[k]->op == GGML_OP_MUL_MAT && ggml_cuda_gate_beta_merged_pattern(cgraph, k);
++        }
+         for (int i = 0; i < cgraph->n_nodes; ++i) {
+             // The shared-expert gate chain folded into the combine+mix (ggml_cuda_hc_shexp_fold_try_fuse): its inputs
+             // (y, x, r) are read by the combine, so they stay alive until it and cannot alias the combine's output.
+@@ -15015,6 +15020,22 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                         params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
+                         params->add_alloc_dep(params->user_data, root_of(cgraph->nodes[fa]->src[1]), until);
+                     }
++                    // the same launch with the Q8_0 merged gate / beta chain (qwen4exp, 2..4 tokens; gdn_conv_front_q8gb_try)
++                    if (const int qa = gdn_merged_gb_opt && (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++                                                             GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) ?
++                                ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, gm) : -1; qa >= 0) {
++                        ggml_tensor * until = cgraph->nodes[qa + 7];
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), until);
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state_win), until);
++                        if (row) {
++                            params->add_alloc_dep(params->user_data, root_of(row_cols), until);
++                            params->add_alloc_dep(params->user_data, root_of(row_ids), until);
++                        }
++                        params->add_alloc_dep(params->user_data, gm.conv_out, until);
++                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], until);
++                        params->add_alloc_dep(params->user_data, root_of(cgraph->nodes[qa]->src[1]), until);
++                    }
+                     // the conv + merged gate / beta one launch writes that chain's outputs at the conv
+                     if (ggml_tensor * until = ggml_cuda_gdn_conv_gate_beta_hold_until(cgraph, gm)) {
+                         params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x_root), until);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 7f83b5ba37..6df7d30546 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -10,6 +10,7 @@
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "ssm-gate-beta-q8.cuh"   // the Q8_0 merged gate / beta row, shared with the GDN conv launch
+ 
+ #include <cstdint>
+ #include <map>
+@@ -2244,19 +2245,6 @@ void ggml_cuda_mul_mat_vec_q(
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+ }
+ 
+-// This MUST be unary.cu's `op_softplus` verbatim: `logf(1.0f + expf(x))` is NOT `log1pf(expf(x))` (log1p is
+-// exact for a small argument, log(1+y) loses the low bits), and the fused SSM kernels are contractually
+-// bit-identical to the ADD -> SOFTPLUS -> MUL chain they replace (issue #265: the last-ulp difference was a
+-// 0.000562 KLD / 99.0 % top-p divergence at `-ub 4`, i.e. at the width an MTP verify batch actually runs, and
+-// it moved the target's greedy text as well).  GREEDY-PURITY.md §81.
+-static __device__ __forceinline__ float ssm_op_softplus(float x) {
+-    return (x > 20.0f) ? x : log1pf(expf(x));
+-}
+-
+-static __device__ __forceinline__ float ssm_op_sigmoid(float x) {
+-    return 1.0f / (1.0f + expf(-x));
+-}
+-
+ // Fused SSM gate/beta projections: two Q8_0 matmuls over the same input, plus
+ // the gating chain. gate = softplus(alpha*x + dt) * a; beta = sigmoid(beta*x).
+ // Grid: (nrows, 1), block: (warp_size, nwarps), nwarps per row. Each workgroup
+@@ -2268,67 +2256,15 @@ static __global__ void ssm_gate_beta_fused_q8_0(
+         const float * dt, const float * ssm_a,
+         float * dst_gate, float * dst_beta,
+         const int nrows, const int ncols_x, const int stride_col_y) {
+-    const int row = blockIdx.x;
+-    constexpr int warp_size = 32;
+-    const int tid = warp_size*threadIdx.y + threadIdx.x;
+-    constexpr int qk = 32; // Q8_0 block size
+-    constexpr int qi = QI8_0; // int32 per Q8_0 block
+-    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+-    const int blocks_per_row_x = ncols_x / qk;
+-
+-    const block_q8_0 * w_alpha = (const block_q8_0 *) vx_alpha + (int64_t) row * blocks_per_row_x;
+-    const block_q8_0 * w_beta  = (const block_q8_0 *) vx_beta  + (int64_t) row * blocks_per_row_x;
+-
+-    float sum_alpha[ncols] = { 0.0f };
+-    float sum_beta[ncols]  = { 0.0f };
+-    const int blocks_per_iter = vdr * nwarps*warp_size / qi;
+-    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+-        const int kby = kbx; // qk == QK8_1
+-        const int kqs = vdr * (tid % (qi/vdr));
+-#pragma unroll
+-        for (int j = 0; j < ncols; ++j) {
+-            sum_alpha[j] += vec_dot_q8_0_q8_1(w_alpha, &y[j*stride_col_y + kby], kbx, kqs);
+-            sum_beta[j]  += vec_dot_q8_0_q8_1(w_beta,  &y[j*stride_col_y + kby], kbx, kqs);
+-        }
+-    }
+-
+-    // cross-warp reduction, same order as mul_mat_vec_q
+-    __shared__ float sh_alpha[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
+-    __shared__ float sh_beta[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
+-    if (threadIdx.y > 0) {
+-#pragma unroll
+-        for (int j = 0; j < ncols; ++j) {
+-            sh_alpha[threadIdx.y-1][j][threadIdx.x] = sum_alpha[j];
+-            sh_beta[threadIdx.y-1][j][threadIdx.x] = sum_beta[j];
+-        }
+-    }
+-    __syncthreads();
+-    if (threadIdx.y > 0) {
+-        return;
+-    }
+-#pragma unroll
+-    for (int j = 0; j < ncols; ++j) {
+-        for (int l = 0; l < nwarps-1; ++l) {
+-            sum_alpha[j] += sh_alpha[l][j][threadIdx.x];
+-            sum_beta[j]  += sh_beta[l][j][threadIdx.x];
+-        }
+-        sum_alpha[j] = warp_reduce_sum<warp_size>(sum_alpha[j]);
+-        sum_beta[j]  = warp_reduce_sum<warp_size>(sum_beta[j]);
+-
+-        if (threadIdx.x == 0) {
+-            dst_gate[j*nrows + row] = ssm_op_softplus(sum_alpha[j] + dt[row]) * ssm_a[row];
+-            dst_beta[j*nrows + row] = ssm_op_sigmoid(sum_beta[j]);
+-        }
+-    }
+-
+-    GGML_UNUSED(nrows);
++    ssm_gate_beta_q8_0_row<nwarps, ncols>(blockIdx.x, threadIdx.y, threadIdx.x, vx_alpha, vx_beta, y, dt, ssm_a,
++                                          dst_gate, dst_beta, nrows, ncols_x, stride_col_y);
+ }
+ 
+ void ggml_cuda_op_ssm_gate_beta(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
+         const ggml_tensor * dt, const ggml_tensor * ssm_a,
+-        ggml_tensor * dst_gate, ggml_tensor * dst_beta, int64_t m_rows) {
++        ggml_tensor * dst_gate, ggml_tensor * dst_beta, int64_t m_rows, ggml_cuda_gate_beta_q8_rows * defer) {
+     GGML_ASSERT(src0_alpha->type == GGML_TYPE_Q8_0 && src0_beta->type == GGML_TYPE_Q8_0);
+     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst_gate->type == GGML_TYPE_F32 && dst_beta->type == GGML_TYPE_F32);
+     GGML_ASSERT(src0_alpha->ne[0] == src0_beta->ne[0] && src0_alpha->ne[1] == src0_beta->ne[1]);
+@@ -2388,6 +2324,22 @@ void ggml_cuda_op_ssm_gate_beta(
+     const dim3 block_dims(32, nwarps);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+     const int stride_col_y = ne10_padded / QK8_1;
++    if (defer != nullptr) {
++        // the rows another launch computes (the caller checked the 8-warp block): the Q8_1 input is ready from here on
++        GGML_ASSERT(nwarps == 8);
++        defer->x_alpha      = src0_alpha->data;
++        defer->x_beta       = src0_beta->data;
++        defer->y            = (const block_q8_1 *) src1_q8_1;
++        defer->dt           = (const float *) dt->data;
++        defer->a            = (const float *) ssm_a->data;
++        defer->dst_gate     = (float *) dst_gate->data;
++        defer->dst_beta     = (float *) dst_beta->data;
++        defer->nrows        = nrows;
++        defer->ncols_x      = (int) src1->ne[0];
++        defer->stride_col_y = stride_col_y;
++        defer->ncols        = ncols;
++        return;
++    }
+     const auto launch = [&](auto nwarps_c, auto ncols_c) {
+         constexpr int NW = decltype(nwarps_c)::value;
+         constexpr int NC = decltype(ncols_c)::value;
+@@ -3513,7 +3465,7 @@ bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i) {
+ }
+ 
+ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+-                                        ggml_cuda_gate_beta_bf16_rows * defer) {
++                                        ggml_cuda_gate_beta_bf16_rows * defer, ggml_cuda_gate_beta_q8_rows * defer_q8) {
+     static const bool fuse_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+     if (!ggml_cuda_gate_beta_merged_pattern(cgraph, i)) {
+         return 0;
+@@ -3572,6 +3524,9 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
+                              ggml_cuda_mmvf_block_size(W->ne[0], cc, warp_size) != 256)) {
+         return 0;
+     }
++    if (defer_q8 != nullptr && W->type != GGML_TYPE_Q8_0) {
++        return 0;   // the Q8_0 rows only
++    }
+     if (W->type == GGML_TYPE_Q8_0) {
+         // the plain merged MUL_MAT's mmvq launch: decode, and the verify band unless GGML_CUDA_FUSE_GATE_BETA_VERIFY=0;
+         // a batch the few-row MMQ would take is not that launch
+@@ -3579,6 +3534,20 @@ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const g
+                 !ggml_cuda_should_use_mmvq(W->type, cc, T)) {
+             return 0;
+         }
++        if (defer_q8 != nullptr) {
++            // the conv launch's rows: 2..4 tokens, RDNA3_0 or RDNA4, 32-wide warps, and the 8-warp block the plain launch
++            // would take (ggml_cuda_op_ssm_gate_beta's selector: one row per block on both, 8 warps for Q8_0 below K 4096 on
++            // RDNA4), decided before anything is quantized
++            const auto table   = get_device_table_id(cc);
++            const bool small_m = table == MMVQ_PARAMETERS_RDNA3_0 && mmvq_rdna3_0_small_m_weight(GGML_TYPE_Q8_0, W->ne[1]);
++            if (T < 2 || T > 4 || !(GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) ||
++                    (table != MMVQ_PARAMETERS_RDNA3_0 && table != MMVQ_PARAMETERS_RDNA4) ||
++                    warp_size != 32 || calc_nwarps_weight(GGML_TYPE_Q8_0, (int) T, table, y->ne[0] >= 4096, small_m) != 8) {
++                return 0;
++            }
++            ggml_cuda_op_ssm_gate_beta(ctx, &w_alpha, &w_beta, y, dt, ssm_a, mul, sg, /*m_rows =*/ W->ne[1], defer_q8);
++            return 7;
++        }
+         ggml_cuda_op_ssm_gate_beta(ctx, &w_alpha, &w_beta, y, dt, ssm_a, mul, sg, /*m_rows =*/ W->ne[1]);
+         what = "q8_0";
+     } else if (W->type == GGML_TYPE_BF16 || W->type == GGML_TYPE_F32) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index b09ccddca0..d761bd2dee 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -29,7 +29,8 @@ void ggml_cuda_op_ssm_gate_beta(
+     const ggml_tensor * src0_alpha, const ggml_tensor * src0_beta, const ggml_tensor * src1,
+     const ggml_tensor * dt, const ggml_tensor * ssm_a,
+     ggml_tensor * dst_gate, ggml_tensor * dst_beta,
+-    int64_t m_rows = 0);   // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
++    int64_t m_rows = 0,    // 0: src0_alpha's rows; else the rows of the merged weight the plain launch covers
++    struct ggml_cuda_gate_beta_q8_rows * defer = nullptr);   // see ggml_cuda_gate_beta_q8_rows
+ 
+ // The merged ssm_beta_alpha (qwen4exp) gate / beta chain in one launch; returns 7 when fused.
+ // The BF16 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_gate_beta_kernel): rows
+@@ -47,10 +48,28 @@ struct ggml_cuda_gate_beta_bf16_rows {
+     int           ncols2     = 0;
+     int64_t       stride_row = 0;   // elements (BF16) between weight rows
+ };
++// The Q8_0 arm of the merged gate / beta launch as rows another launch computes (gdn_conv_front_q8gb_kernel): row r of
++// ssm_gate_beta_fused_q8_0<8, ncols> (ssm_gate_beta_q8_0_row), y the Q8_1 copy of the input, which is written (or found in
++// the quantize cache) when this is filled.
++struct ggml_cuda_gate_beta_q8_rows {
++    const void       * x_alpha      = nullptr;
++    const void       * x_beta       = nullptr;
++    const block_q8_1 * y            = nullptr;
++    const float      * dt           = nullptr;
++    const float      * a            = nullptr;
++    float            * dst_gate     = nullptr;
++    float            * dst_beta     = nullptr;
++    int                nrows        = 0;   // H
++    int                ncols_x      = 0;   // K
++    int                stride_col_y = 0;   // Q8_1 blocks per token
++    int                ncols        = 0;   // tokens
++};
+ // defer != nullptr: one token, BF16 weights and a 256-thread mul_mat_vec_f block only; fills *defer and launches nothing
+ // (returns the same node count), and returns 0 wherever the plain call would take another arm.
++// defer_q8 != nullptr: Q8_0 weights, 2..4 tokens, RDNA3_0 / RDNA4, the 8-warp block only; fills *defer_q8 the same way.
+ int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+-                                        ggml_cuda_gate_beta_bf16_rows * defer = nullptr);
++                                        ggml_cuda_gate_beta_bf16_rows * defer = nullptr,
++                                        ggml_cuda_gate_beta_q8_rows * defer_q8 = nullptr);
+ // structure of that chain at i (graph_optimize keeps its input alive until the SIGMOID)
+ bool ggml_cuda_gate_beta_merged_pattern(const ggml_cgraph * cgraph, int i);
+ 
+diff --git a/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh b/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
+new file mode 100644
+index 0000000000..e3ca373a45
+--- /dev/null
++++ b/ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
+@@ -0,0 +1,84 @@
++#pragma once
++// The Q8_0 merged GDN gate / beta row (ssm_gate_beta_fused_q8_0): one row of both projections for all ncols tokens, shared by
++// that kernel (one row per block, block (32, nwarps)) and the window-form conv launch that runs the rows as extra blocks
++// (gdn_conv_front_q8gb_kernel, block (256, 1)): the same source, so the same per-row arithmetic.  wid / lid are the warp and
++// the lane of the 32 * nwarps threads working on the row.
++#include "common.cuh"
++#include "vecdotq.cuh"
++
++// This MUST be unary.cu's `op_softplus` verbatim: `logf(1.0f + expf(x))` is NOT `log1pf(expf(x))` (log1p is
++// exact for a small argument, log(1+y) loses the low bits), and the fused SSM kernels are contractually
++// bit-identical to the ADD -> SOFTPLUS -> MUL chain they replace (issue #265: the last-ulp difference was a
++// 0.000562 KLD / 99.0 % top-p divergence at `-ub 4`, i.e. at the width an MTP verify batch actually runs, and
++// it moved the target's greedy text as well).  GREEDY-PURITY.md §81.
++static __device__ __forceinline__ float ssm_op_softplus(float x) {
++    return (x > 20.0f) ? x : log1pf(expf(x));
++}
++
++static __device__ __forceinline__ float ssm_op_sigmoid(float x) {
++    return 1.0f / (1.0f + expf(-x));
++}
++
++// Each workgroup computes one row of both outputs for all ncols tokens; each token keeps the single-token accumulation
++// order, so the verify band matches decode bit for bit.
++template <int nwarps, int ncols>
++static __device__ __forceinline__ void ssm_gate_beta_q8_0_row(
++        const int row, const int wid, const int lid,
++        const void * vx_alpha, const void * vx_beta, const block_q8_1 * y,
++        const float * dt, const float * ssm_a,
++        float * dst_gate, float * dst_beta,
++        const int nrows, const int ncols_x, const int stride_col_y) {
++    constexpr int warp_size = 32;
++    const int tid = warp_size*wid + lid;
++    constexpr int qk = 32; // Q8_0 block size
++    constexpr int qi = QI8_0; // int32 per Q8_0 block
++    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
++    const int blocks_per_row_x = ncols_x / qk;
++
++    const block_q8_0 * w_alpha = (const block_q8_0 *) vx_alpha + (int64_t) row * blocks_per_row_x;
++    const block_q8_0 * w_beta  = (const block_q8_0 *) vx_beta  + (int64_t) row * blocks_per_row_x;
++
++    float sum_alpha[ncols] = { 0.0f };
++    float sum_beta[ncols]  = { 0.0f };
++    const int blocks_per_iter = vdr * nwarps*warp_size / qi;
++    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
++        const int kby = kbx; // qk == QK8_1
++        const int kqs = vdr * (tid % (qi/vdr));
++#pragma unroll
++        for (int j = 0; j < ncols; ++j) {
++            sum_alpha[j] += vec_dot_q8_0_q8_1(w_alpha, &y[j*stride_col_y + kby], kbx, kqs);
++            sum_beta[j]  += vec_dot_q8_0_q8_1(w_beta,  &y[j*stride_col_y + kby], kbx, kqs);
++        }
++    }
++
++    // cross-warp reduction, same order as mul_mat_vec_q
++    __shared__ float sh_alpha[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
++    __shared__ float sh_beta[nwarps > 1 ? nwarps-1 : 1][ncols][warp_size];
++    if (wid > 0) {
++#pragma unroll
++        for (int j = 0; j < ncols; ++j) {
++            sh_alpha[wid-1][j][lid] = sum_alpha[j];
++            sh_beta[wid-1][j][lid] = sum_beta[j];
++        }
++    }
++    __syncthreads();
++    if (wid > 0) {
++        return;
++    }
++#pragma unroll
++    for (int j = 0; j < ncols; ++j) {
++        for (int l = 0; l < nwarps-1; ++l) {
++            sum_alpha[j] += sh_alpha[l][j][lid];
++            sum_beta[j]  += sh_beta[l][j][lid];
++        }
++        sum_alpha[j] = warp_reduce_sum<warp_size>(sum_alpha[j]);
++        sum_beta[j]  = warp_reduce_sum<warp_size>(sum_beta[j]);
++
++        if (lid == 0) {
++            dst_gate[j*nrows + row] = ssm_op_softplus(sum_alpha[j] + dt[row]) * ssm_a[row];
++            dst_beta[j*nrows + row] = ssm_op_sigmoid(sum_beta[j]);
++        }
++    }
++
++    GGML_UNUSED(nrows);
++}
+-- 
+2.53.0
+

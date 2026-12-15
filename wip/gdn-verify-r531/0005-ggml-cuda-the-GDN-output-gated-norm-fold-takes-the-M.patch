@@ -1,0 +1,136 @@
+From b66684f73c3244dfe3440434f8fee47370e4f55b Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 7 Dec 2026 07:40:23 -0800
+Subject: [PATCH 5/8] ggml-cuda: the GDN output gated norm fold takes the MTP
+ verify width
+
+At an MTP verify width the rs_replay pending-row stores (views, reshapes and CPYs into the cache leaves, which the GDN
+launch performs itself) sit between the GATED_DELTA_NET node and its RMS_NORM: on Qwen4-35B-A3B the norm is 20 nodes
+after the GDN, past the arm's 8-node search, so the last-CTA norm finisher never ran at T > 1 on the replay path and the
+standalone unary_gated_q8_1_norm_kernel launched once per GDN layer and verify step.
+
+Past the first 8 nodes the arm now steps over those stores only (view-like ops and non-output CPYs whose destination
+root is a leaf), up to 32 nodes, on RDNA3_0 and RDNA4 (where the replay launch with the finisher at T > 1 was measured); a store it
+stepped over must not write the gate operand's or the norm weight's root.  The first 8 nodes are scanned exactly as
+before.  The finisher and the take are
+unchanged; the replay kernel already passes the request.
+
+Every arm first checks that the graph evaluation has a merged gate / beta chain at all (ctx.gdn_merged_gb, one pass
+over the nodes per evaluation; graph_optimize makes the same pass for its hold), so a model without that form
+pays no matching cost (Flash-Next on 2 x R9700 lost ~1 % decode to the scans before this check).
+
+GGML_CUDA_GDN_NG_REPLAY=0: the first 8 nodes only, as before.
+
+gfx1100, Qwen4-35B-A3B UD-Q4_K_XL server MTP-2, same binary on vs off: width probes (UD, Q4_K_M, W 1..8) identical;
+MTP-2 / MTP-3 1K-token greedy identical (acceptance too); Q4_K_M and Qwen3.6 plain decode identical; 0 faults.
+-30 launches per verify step; the GDN kernel takes +2.4 us (the finisher runs the 3 token rows serially), so alone
+decode is flat (sky 170.1 / 170.1, hash table 158.6 / 158.6 t/s).
+---
+ ggml/src/ggml-cuda/common.cuh            |  5 +++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 47 ++++++++++++++++++++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu          |  4 ++
+ 3 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 881626c86b..a501b42d59 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1916,6 +1916,11 @@ struct ggml_backend_cuda_context {
+     // the window-form conv + F32 gate / beta one launch (gdn-conv.cu) in the current graph evaluation: launches that took the
+     // chain, launches that did not, and the first decline's reason (GGML_CUDA_GDN_FRONT_GB_LOG=1 prints them per graph)
+     int gdn_fgb_fold = 0, gdn_fgb_decl = 0, gdn_fgb_why = 0;
++    // the current graph evaluation has a merged GDN gate / beta chain (qwen4exp's ssm_beta_alpha,
++    // ggml_cuda_gate_beta_merged_pattern) somewhere: one pass per evaluation, so the verify-width GDN folds that only
++    // exist for that form (the NG replay scan, the conv + Q8_0 gate / beta launch, its gather copies) cost nothing on
++    // other models (Flash-Next's separate F32 alpha / beta projections)
++    bool gdn_merged_gb = false;
+     // the graph loop's GDN gather deferral state, so that a fusion that takes several GET_ROWS nodes
+     // (ggml_cuda_get_rows_batch_try_fuse) can ask the same questions for a later node it would take:
+     // the per-graph index (ggml_cuda_gdn_gather_index *), its mode, -1 when the deferral is off
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index d91fc945d7..a55c448e0f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2264,13 +2264,41 @@ static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggm
+     }
+     const int64_t S_v = gdn->src[2]->ne[0];
+     const int64_t H   = gdn->src[2]->ne[1];
+-    int rn_idx = -1;
+-    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; ++j) {
++    // At an MTP verify width the rs_replay pending-row stores (views, reshapes and CPYs into cache leaves, which the
++    // GDN launch itself performs) sit between the GDN and its norm: past the first 8 nodes the scan only steps over
++    // those, up to 32 nodes (RDNA3_0 and RDNA4, where the replay launch with the finisher at T > 1 was measured, and only in
++    // a graph with the merged gate / beta form, ctx.gdn_merged_gb; the gate operand and the norm weight must not be what a
++    // store writes).  GGML_CUDA_GDN_NG_REPLAY=0: the first 8 nodes only, as
++    // before.
++    static const bool replay_scan_env = [] { const char * e = getenv("GGML_CUDA_GDN_NG_REPLAY"); return e == nullptr || atoi(e) != 0; }();
++    const int  replay_cc   = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    const bool replay_scan = replay_scan_env && cuda_ctx->gdn_merged_gb && (GGML_CUDA_CC_IS_RDNA3_0(replay_cc) || GGML_CUDA_CC_IS_RDNA4(replay_cc));
++    int  rn_idx = -1;
++    bool stores = true;   // every node after the GDN so far is a view-like op or a CPY into a cache leaf
++    const ggml_tensor * store_roots[32];
++    int n_store_roots = 0;
++    for (int j = i + 1; j < cgraph->n_nodes && j <= (replay_scan ? i + 32 : i + 8); ++j) {
+         const ggml_tensor * t  = cgraph->nodes[j];
+         const ggml_tensor * xn = t->src[0];
+         if (t->op == GGML_OP_RMS_NORM && xn != nullptr && xn->view_src == gdn && xn->view_offs == 0 &&
+                 xn->ne[0] == 128 && xn->ne[1] == H && xn->nb[1] == 128*sizeof(float) && xn->nb[2] == (size_t) (128*H)*sizeof(float)) {
+-            rn_idx = j;
++            if (j <= i + 8 || stores) {
++                rn_idx = j;
++            }
++            break;
++        }
++        if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE &&
++                t->op != GGML_OP_NONE) {
++            const ggml_tensor * dr = t->op == GGML_OP_CPY ? t->src[1] : nullptr;
++            while (dr != nullptr && dr->view_src != nullptr) {
++                dr = dr->view_src;
++            }
++            stores = stores && dr != nullptr && dr->op == GGML_OP_NONE && !(t->flags & GGML_TENSOR_FLAG_OUTPUT);
++            if (stores && j > i + 8) {
++                store_roots[n_store_roots++] = dr;
++            }
++        }
++        if (!stores && j >= i + 8) {
+             break;
+         }
+     }
+@@ -2310,6 +2338,19 @@ static void ggml_cuda_gdn_ng_arm(ggml_backend_cuda_context * cuda_ctx, const ggm
+                 z->type != GGML_TYPE_F32 || z->nb[0] != sizeof(float) || z->ne[0] != 128 || z->ne[1] != H) {
+             return;
+         }
++        // a store the scan stepped over (past the first 8 nodes) must not write the gate operand or the norm weight:
++        // the plain norm reads them after it, the finisher before
++        {
++            const ggml_tensor * wr = nm->src[1];
++            while (wr != nullptr && wr->view_src != nullptr) {
++                wr = wr->view_src;
++            }
++            for (int k = 0; k < n_store_roots; ++k) {
++                if (store_roots[k] == zr || store_roots[k] == wr) {
++                    return;
++                }
++            }
++        }
+         ggml_cuda_gdn_ng_request req;
+         req.gdn = gdn;
+         req.rn  = rn;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index b75a9cb1a2..f4e08432b9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13667,6 +13667,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+             // gate / beta chain (gdn_conv_front_gb_try) and how many did not (with the first reason)
+             static const bool gdn_fgb_log = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_GB_LOG"); return e != nullptr && atoi(e) != 0; }();
+             cuda_ctx->gdn_fgb_fold = cuda_ctx->gdn_fgb_decl = cuda_ctx->gdn_fgb_why = 0;
++            cuda_ctx->gdn_merged_gb = false;
++            for (int k = 0; k < cgraph->n_nodes && !cuda_ctx->gdn_merged_gb; ++k) {
++                cuda_ctx->gdn_merged_gb = cgraph->nodes[k]->op == GGML_OP_MUL_MAT && ggml_cuda_gate_beta_merged_pattern(cgraph, k);
++            }
+             cuda_ctx->gdn_gather_index_cur = &gdn_gather_index;
+             cuda_ctx->gdn_gather_mode_cur  = fuse_gdn_state_gather ? gdn_gather_index_mode : -1;
+             struct gdn_gather_index_reset_t {
+-- 
+2.53.0
+
