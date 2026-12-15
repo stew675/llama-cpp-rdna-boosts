@@ -10,9 +10,9 @@ default apply:
 
 | range | meaning | default apply? | in `v<N>`? |
 |---|---|---|---|
-| `00xx` | official supported blocks (`0000`-`0017`) | yes | **yes — `N` = the count** |
+| `00xx` | official supported blocks (`0000`-`0019`) | yes | **yes — `N` = the count** |
 | `03xx` | TEMPORARY blocks (`0300` the `-sm relaxed-tensor` port; `0301`, the Qwen4 model family, retired at the r444 re-base) | yes, after the `00xx` blocks | no |
-| `01xx` | **optional** block (this directory: `0100` only since r513) | no — `--include-optional` only | no |
+| `01xx` | **optional** block (this directory; **empty since r535**, when `0100` was promoted to block `0019`) | no — `--include-optional` only | no |
 
 So an artifact here is **optional block `01xx`**, applied in **numeric order** after the verified default
 tree.  `release.json` records `n_blocks` (official), `n_temporary`, `n_default` (the apply count) and
@@ -22,7 +22,8 @@ tree.  `release.json` records `n_blocks` (official), `n_temporary`, `n_default` 
 the delivery blocks, awaiting a reporter's test, which will be promoted or archived.  `optional/` is a
 *finished* artifact: it has been reviewed and is kept on purpose, but it does **not** earn a default block
 because it has no validated win on the delivery's own configurations, or because the maintainer has
-decided the default set should not carry it.  The three cases that land here:
+decided the default set should not carry it.  **No artifact currently lives here** (the last, `0100` two-lane
+prefill, was promoted to block `0019` at r535).  The three cases that land here:
 
 * the feature needs hardware the delivery does not validate (a heterogeneous GPU pair), or
 * it is unreachable in the splits the delivery validates (`-sm tensor` is one backend — see
@@ -88,10 +89,10 @@ at r513: `0101`'s code was folded into block `0004` and the artifact was deleted
 
 | artifact | block | what | status |
 |---|---|---|---|
-| `two-lane-prefill/` | **`0100`** | `LLAMA_PREFILL_LANES=2`: two consecutive prefill ubatches on two backend schedulers with interleaved splits, plus the sub-ubatch split that makes a single wide batch pair (from PRs #268/#279/#296/#301, @slavap).  The MTP (nextn) **target** also pairs; a **draft** context (MTP via `ctx_type`, DFlash/EAGLE3 via `ctx_other`) is refused at the arm gate | **optional**, r288 re-cut (mechanical: the r285 diff applied strictly, unchanged).  Measured on the r285 cut: **+25.6 % prefill** (35B-A3B Q8_0, the 5 298-token prose prompt, `-sm layer -ot`, 3 pairs logged: 5426.6 → 6815.6 t/s), **+23.4 % MoE pp2048, +47.9 % at the default `-ub 512`, +22.3 % dense 27B prefill, +29.2 % on an MTP target** (r259 record, 3 x R9700 gfx1201); nil decode, text identical in every arm, default path **KLD 0.000697 / 98.784 %**.  The gain needs both halves.  Costs: a second compute-buffer set (~1.4 GiB/armed context), ~8 % on a second context (r229), **−6.1 % at `-npl 8`**, −0.9 % on a layer-input draft's target, and on the **host-expert tier** (`-ncmoe`) **−11.8 % at a wide ubatch** (+5.6 % at `-ub 512`; the r285 re-check reads −13.6 %) -- leave the knob off there.  **Since r502 the host-expert tier is REFUSED, not just discouraged** (`host_experts = 1`, and upstream's `--moe-cache-mib` engine too, `moe_cache = 1`): the pair shares its backends, so the routed expert engine's arena/slot maps/in-place admission are shared between the lanes, which is a measured -11.8 % *and* an assert with real GPU page faults when the refusal is removed (`INVARIANTS.md` r502).  Gate: `scripts/gate-two-lane-prefill.sh` (gate 67, `--self-test` = the pre-r502 build); the reachable layout still reads +17.1 % (7240/7189 -> 8447/8380 t/s).  **`-sm layer -ts a,b,c` no longer works on this tree** (the loader puts the whole model on one card; the layout is `-sm layer -ot <pattern>` alone).  Tree alone (r502) `4fae0d012cf63890eb8b854cb38b2a25a2695677`; cumulative with `0101` `fae273d43a1beee0e566e9d30a1e03e0307d4016` |
+| — | — | **no optional artifacts at r535** | `0100` (two-lane prefill) was **promoted to official block `0019`** and archived at `archive/work/two-lane-prefill/`; its activation is now `--two-lane-prefill` / `-tlp` (default off).  `0101` (mixed K/V cache types) was folded into block `0004` at r513. |
 
-`release.json.optional_tree` is `0100`'s own tree now that `0101` is block `0004`'s code (r513); read `release.json`
-for the current value -- the row above carries the tree of the re-cut it was written at.
+`release.json.n_optional` is `0` and `optional_tree` is empty while this directory has no artifacts; read
+`release.json` for the current value.
 
 **The cumulative tree is BUILT once per release since r367** (`scripts/gate-optional-build.sh`, gate 47):
 `validate-set.sh` check 8 proves each artifact still applies and produces its recorded tree, but a tree is not a

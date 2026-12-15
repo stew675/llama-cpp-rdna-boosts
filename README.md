@@ -3,7 +3,7 @@
 ## Summary Overview
 
 - **What It Is**: Upstream [llama.cpp](https://github.com/ggml-org/llama.cpp) at the pinned commit in
-  [`release.json`](release.json) plus 20 RDNA-targeted patches (19 official blocks + the temporary `0300`).
+  [`release.json`](release.json) plus 21 RDNA-targeted patches (20 official blocks + the temporary `0300`).
   Not a divergent fork: the series is re-cut onto each new upstream base.  Resyncs to upstream happen weekly.
 - **Hardware**: `gfx1100` (RDNA3), `gfx1150`/`gfx1151` (RDNA3.5) and `gfx1200`/`gfx1201` (RDNA4) are
   supported, `gfx1030` (RDNA2) is best effort. See [Supported architectures](#supported-architectures).
@@ -36,25 +36,24 @@ support, and an attention-memory campaign that frees several GiB of VRAM.
 the tuning values and the options, with their defaults — and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) holds the
 kill-switches, A/B arms and diagnostics, which you only reach for when something is wrong or you are bisecting.
 
-It ships as **20 default patches** for a clean llama.cpp checkout at the fork point named in
+It ships as **21 default patches** for a clean llama.cpp checkout at the fork point named in
 [`release.json`](release.json) — **`8e821c729`** at the time of writing (upstream master, the 2026-12-06
-re-base; release `v19-8e821c729-r489`).  `release.json` is authoritative; the number here is a convenience.
+re-base; release `v20-8e821c729-r535`).  `release.json` is authoritative; the number here is a convenience.
 
 > **r400 is the break release.** Two things changed at once and no earlier number describes them: the block set was
 > **restructured into layers** at r383 (a block now names the highest feature it carries and may hand hunks from one
 > file to several blocks, so per-block notes are layer notes), and r400 re-bases the whole set onto upstream's
 > `81a22ceb7` — 190 commits, taking the delivery from `d35dc4d9e` to a snapshot five weeks newer (a later
 > re-base, `v18-8e821c729-r450`, moved the live fork point to `8e821c729`; take it from `release.json`).  Files, block
-> numbering (19 official + the temporary `0300`) and the optional artifacts are unchanged, and every `-n 20`
+> numbering (then 19 official + the temporary `0300`; block `0019` was added at r535) and the optional artifacts are unchanged, and every `-n 20`
 > coherence anchor still reproduces exactly; the release record is the top of [`WORKLOG.md`](WORKLOG.md), the MTP gate
 > is [`benchmarks/2026-12-01-r400-mtp-4axis.md`](benchmarks/2026-12-01-r400-mtp-4axis.md), and the two obligations the
 > cut carries are `TODO` #414/#415 (upstream's `test-quant-type-selection` snapshot and the recurrent-state-depth
 > Phase C arm) plus #411 (the FA instance-set prune, deferred to r401).
 
-- **19 official supported blocks `0000`-`0018`**
-- **1 optional block** that is NOT in the default set and is applied only with `--include-optional`
-  (see [`optional/README.md`](optional/README.md))
-  - `0100` (two-lane prefill): [`optional/two-lane-prefill/`](optional/two-lane-prefill/README.md)
+- **20 official supported blocks `0000`-`0019`**
+- **0 optional blocks at r535**: `0100` (two-lane prefill) was promoted to official block `0019` and
+  archived at `archive/work/two-lane-prefill/`; `optional/` is empty (see [`optional/README.md`](optional/README.md))
 - **temporary block `0300`**, applied last -- a local `-sm relaxed-tensor` relaxation for the MoE amax
   architectures, kept separate so it can be dropped; see
   [block 0300](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor)
@@ -69,17 +68,17 @@ is applied whole.
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout 8e821c729   # release.json .base is authoritative
-bash <path-to-this-repo>/scripts/apply-all.sh .   # creates branch rdna-boosts (19 commits)
+bash <path-to-this-repo>/scripts/apply-all.sh .   # creates branch rdna-boosts (21 commits)
 
 # OPT-IN, not part of the delivery: optional artifacts on top (NOT the release tree)
 bash <path-to-this-repo>/scripts/apply-all.sh --include-optional .       # asks [y/N] per artifact
 bash <path-to-this-repo>/scripts/apply-all.sh --include-optional-all .   # every artifact, no prompt
 
 # OPT-IN, not part of the delivery: a beta candidate on top (NOT the release tree -- beta testing only)
-bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 20 default blocks + beta/*/*.patch
+bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 21 default blocks + beta/*/*.patch
 ```
 
-- One-line summary of each block: [The patch blocks](#the-patch-blocks-official-0000-0018--temporary-0300--optional-0100)
+- One-line summary of each block: [The patch blocks](#the-patch-blocks-official-0000-0019--temporary-0300)
 - What each block contains, its knobs and its purity notes: [`patches/README.md`](patches/README.md)
 - The folded `mmb`/QSA campaign: [block 06](archive/docs/patch-notes-history.md#block-06--mmb-and-mmf32-the-quantized-and-the-f32-prefill-gemm)
 - Every environment variable, with its default and class: [`ENVIRONMENT.md`](ENVIRONMENT.md) (the knobs)
@@ -99,8 +98,8 @@ bash <path-to-this-repo>/scripts/apply-all.sh --include-beta .   # 20 default bl
 Frozen deliveries are published as GitHub Releases and tagged in this repo
 (the tag is the release identity: `v<blocks>-<fork-point>-r<N>`, e.g. **`v18-919794500-r377`**; the block
 count in the tag is the **official** `00xx` count, so `v15-*` tags are the 15-block releases up to r177,
-`v16-*` the 16-official-block releases from r178 on, `v18-*` the 18-official-block releases up to r468, and `v19-*` the current 19.  The temporary `0300` and
-the optional `01xx` blocks are never counted (`AGENTS.md`).  `r1` is the
+`v16-*` the 16-official-block releases from r178 on, `v18-*` the 18-official-block releases up to r468, `v19-*` the 19-official-block releases through r534, and
+`v20-*` the current 20.  The temporary `0300` and the optional `01xx` blocks are never counted (`AGENTS.md`).  `r1` is the
 re-base of the set onto that fork point and every later `rN` is a dated change recorded in
 [`WORKLOG.md`](WORKLOG.md), newest first, with the earlier days in [`archive/worklog/`](archive/worklog/)).
 
@@ -161,8 +160,8 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 ├── COMMUNITY-CONFIG.md    # running a model bigger than VRAM (`-ncmoe` + the expert cache; per-shape tables)
 ├── CONTRIBUTORS.md        # the credit register: who owns what (co-authored-by / reported-by per block)
 ├── NOTICE                 # licence scope of the applied tree (block 03's Apache-2.0 kernels)
-├── rdna-boosts-all.patch  # convenience: the entire 20-patch default net as ONE patch
-├── patches/               # the delivery set: official 0000-0018 + temporary 0300 (one `git am` block each)
+├── rdna-boosts-all.patch  # convenience: the entire 21-patch default net as ONE patch
+├── patches/               # the delivery set: official 0000-0019 + temporary 0300 (one `git am` block each)
 │   ├── README.md          # the per-block reference: what each block is, its knobs, its purity notes
 │   └── FILE-SET-RETIREMENTS.tsv # re-base decision rows: a deliberate retirement a block may lose (gate 38)
 ├── scripts/               # apply / regenerate / validate / publish tooling; index: scripts/README.md
@@ -183,19 +182,19 @@ of the box; a source build sets its own `-DAMDGPU_TARGETS`.
 │                          #   apply with `apply-all.sh --include-beta`; currently: the two-arm server
 │                          #   (v2, replacing the withdrawn block 17) as three patch files -- KNOWN OPEN
 │                          #   DEFECT, it corrupts under heavy concurrent load (TODO #378); see beta/README.md
-├── optional/              # opt-in block 0100 (NOT part of the default delivery; apply with
-│                          #   `apply-all.sh --include-optional` and a [y/N] per artifact, numeric order)
+├── optional/              # no optional artifacts at r535 (0100 promoted to block 0019; apply-all still
+│                          #   accepts `--include-optional` for any future 01xx artifact)
 ├── upstream/              # upstream-PR candidates: one sub-directory each (README.md + patch) + index
 ├── third_party/radiance/  # Apache-2.0 attribution for block 03's libr4d-derived GDN kernels (LICENSE + NOTICE)
 ├── utilities/             # measurement/reporting tools, never applied (e.g. storage-oracle/); see utilities/README.md
 └── archive/               # the rest: archive/work/ (closed experiments + the archived wip/ trees) + archive/docs/ (history)
 ```
 
-### The patch blocks: official `0000`-`0018` + temporary `0300` + optional `0100`
+### The patch blocks: official `0000`-`0019` + temporary `0300`
 
-One `git am` commit per row, applied in filename order: `0000`-`0018` then `0300`.  The optional
-`0100` is **not** in this table and never in the default apply -- see
-[`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
+One `git am` commit per row, applied in filename order: `0000`-`0019` then `0300`.
+**There are no optional artifacts at r535** -- `0100` was promoted to block `0019` and archived at
+`archive/work/two-lane-prefill/`; see [`optional/README.md`](optional/README.md).  **Since r383 a block is a LAYER**: the label names the
 highest-level feature the layer carries, its content is that layer plus whatever foundational
 infrastructure the feature needs, and one TU may receive hunks from several blocks.  Each row links the
 block's section in [`patches/README.md`](patches/README.md), which lists what that block **adds** (its
@@ -223,6 +222,8 @@ under the r382 numbering, are in
 | [`0015`](patches/README.md#0015--f6--the-uma-gtt-expert-store) | **F6** | the UMA GTT expert store and the `-lme` host-expert budget, which sizes an APU's store and a discrete GPU's pinned per-expert pool. |
 | [`0016`](patches/README.md#0016--f6--the-server) | **F6** | the server: the prompt admission policy (max-min fair share, `-ib`, the skew, the duty cycle), the KV admission and full stop, and idle-slot parking. |
 | [`0017`](patches/README.md#0017--f6f7--the-cliargs-surface-and-the-catalogues) | **F6/F7** | the CLI/args surface (one `add_opt()` line per option, the `-of` tag table), the two catalogues (`ENVIRONMENT.md`, `DIAGNOSTIC.md`) and the three generated docs. |
+| [`0018`](patches/README.md#0018--f7--the-load-time-model-scan) | **F7** | the load-time model scan (GGUF tail/padding/metadata + chat template), opt-in, and the CPU multimodal-projector file mapping (`MTMD_MMAP`). |
+| [`0019`](patches/README.md#0019--f5f6--the-two-lane-prefill) | **F5/F6** | the two-lane prefill: a second backend scheduler with interleaved consecutive prefill ubatches, the sub-ubatch split, `--two-lane-prefill` / `-tlp` (**default off**), and the arm gate's refusals/warnings. |
 | [`0300`](patches/README.md#0300--f0f1--temporary--sm-relaxed-tensor) | **F0/F1** | **TEMPORARY**: `-sm relaxed-tensor`, a tensor split that also admits a replicated tensor whose values differ per device (`flint`/`mellum`/`mistral4`).  In the default apply but **not an official block**; deleting the patch returns the tree to `-sm tensor`. |
 
 ### Patch Organization Layers (What does F0 - F7 mean)

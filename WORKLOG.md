@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.015 (r535) -- optional `0100` (two-lane prefill) promoted to official block `0019`: off by default behind `--two-lane-prefill` / `-tlp`, and the CLI WARN visible without `-lv`
+
+**What landed.**  `optional/two-lane-prefill/` (`0100`) became official delivery block **`0019`** in the default
+set (20 official blocks `0000`-`0019` + temporary `0300` = 21 default patches, release
+`v20-8e821c729-r535`, tree `2c85882f1d818ce5844432949b2b2c53526c0cb0`, tip `fd8be1651`).  This removes the
+second full build of the optional tree that every PR/release validation was paying (gate 47 now prints
+`OPTIONAL_BUILD=SKIP` with `optional/` empty) and puts the code on the one default-tree gate ladder.  The
+feature stays **off by default** and is activated by the new `--two-lane-prefill` / `-tlp` command-line option
+(`llama_context_params.two_lane_prefill` -> `cparams.two_lane_prefill`; generated docs regenerated in block
+`0019`); the old `LLAMA_PREFILL_LANES` env var is retired.  When requested on a layout that cannot pair, the arm
+gate prints `--two-lane-prefill (-tlp) ignored (...)` to stderr (visible at llama-cli's default verbosity, not
+filtered as a library `WARN`), and stays single-lane.
+
+**Finding fixed in the same change.**  `scripts/gate-two-lane-prefill.sh`'s `refused-moecache` arm still
+asserted `moe_cache = 1` for `--moe-cache-mib` on a device-resident model, but since r507 that option translates
+to `MOE_EXPERT_CACHE_MIB_TOTAL` and leaves `cparams.moe_cache_size = 0`; the pair armed with a 0 MiB budget (no
+arena) and the arm failed 2/14.  The arm now runs `--moe-cache-mib 8192` on the cache-managed host tier (above
+the 2048 MiB/device floor) and asserts `host_experts = 1`; the C-API `moe_cache = 1` branch remains in the arm
+gate.  The archived artifact record is `archive/work/two-lane-prefill/`; `FILE-SET-RETIREMENTS.tsv` carries the
+promotion decision row, and `CONTRIBUTORS.md` credits `@slavap` against block `0019` (the patch keeps their
+`Co-authored-by:` trailer).
+
+**Gates on tree `2c85882f1d818ce5844432949b2b2c53526c0cb0` / tip `fd8be1651` (gfx1201, ROCm 10.2).**
+`validate-set.sh` **OK** (21/21 strict, tree equality, 0 optional, rung reconciliation explained by the promotion
+row, closure 11, block syntax 76); whole-set `all` build clean; `check-shlib-symbols.sh` **16/16**;
+`check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6318 paths); `check-windows-portability.sh` OK;
+`gate-optional-build.sh` **SKIP** (0 artifacts); `gate-two-lane-prefill.sh` (gate 67) **PASS 15/15** -- engaged
+layout `-sm layer -ot` with census `two-lane prefill enabled` + `pair decided: ... interleaved=1`, greedy text
+`86b7f9b5aa80` across default and `-tlp`, refusals on `-sm tensor` (`n_gpu = 1`), host-expert
+(`host_experts = 1`) and `--moe-cache-mib` host tier, GPU journal clean; coherence 4B
+`-p "The capital of France is" -n 20` = `1c5d32ac537d` (default off); canonical `gate-prefill-logits.sh`
+**0.000000 / 100.000 %**; `check-offline-tests.sh` PASS (4 env-exempt); `release.json` re-derived (`v20-...`, `n_blocks` 20, `n_default` 21, `n_optional` 0, `optional_tree` empty).
+
+Record: `patches/README.md` (261215.015 + block `0019`), `MANIFESTS.md` gate 67, `ENVIRONMENT.md` §61,
+`DIAGNOSTIC.md` §61, `INVARIANTS.md` r535, `CONTRIBUTORS.md`, `archive/work/two-lane-prefill/`,
+`scripts/gate-two-lane-prefill.sh`, `scripts/gate-optional-build.sh`, `scripts/make-release.sh`,
+`optional/README.md`.
+
 ## 261215.014 (r534) -- the release actions: tag `v19-8e821c729-r534`, delivery push, fork re-cut (tip `beb7a4736`, tree `28373e3bb6b358620b86332fab63cfcd2ca73aef`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r534` (tag object `1ee99c7ff4fe51249417a969a0c3158e47a969f5`, pointing at `1554ef029e`) on

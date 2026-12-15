@@ -16,7 +16,7 @@
 #                 (an optional artifact is cut against the current default
 #                 tree, never against a working branch or a part-applied set).
 #                 <dir> defaults to the directory that already holds a
-#                 NNNN-*.patch.  Repeat the flag for each artifact (0100 today).  Nothing in
+#                 NNNN-*.patch.  Repeat the flag for each artifact (optional/ is empty at r535).  Nothing in
 #                 optional/ is part of the default chain.
 #
 # The default series is exported with `git format-patch --start-number 0`
@@ -27,9 +27,9 @@
 # second temporary block exports as `0301-...` without touching this script.
 #
 # THE BLOCK NUMBERING (r383 -- a block is a LAYER): `00xx` is the official supported
-# set (19 blocks, 0000-0018), `03xx` is a TEMPORARY block that IS in the default apply (0300, the
+# set (20 blocks, 0000-0019), `03xx` is a TEMPORARY block that IS in the default apply (0300, the
 # `-sm relaxed-tensor` port) and `01xx` is an OPTIONAL block that is NOT
-# (0100 two-lane-prefill today).  The official count `v<N>` is the
+# (optional/ is empty at r535; 0100 was promoted to block 0019).  The official count `v<N>` is the
 # number of 00xx blocks; the default apply is 00xx + 03xx.  `release.json`
 # records both (`n_blocks` / `n_default`) -- see scripts/make-release.sh and
 # AGENTS.md.
@@ -110,7 +110,7 @@ fi
 
 TIP_FULL="$(git rev-parse "$TIP")"
 
-# ---- the default chain: the official 0000-0018 + the temporary 0300 ----------
+# ---- the default chain: the official 0000-0019 + the temporary 0300 ----------
 # The chain layout is a contract: every `00xx` block comes first, then the
 # temporary `03xx` blocks (apply-all.sh applies 03xx last), and the chain ends
 # with a 03xx commit.  A 01xx block is optional and never belongs in this chain.

@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Two-lane prefill gate -- OPTIONAL block 0100 (`optional/two-lane-prefill/`).
+# Two-lane prefill gate -- delivery block `0019` (`--two-lane-prefill` / `-tlp`).
 #
-# NOTE (r288): two-lane prefill is an OPTIONAL artifact, not a delivery block.  Run this gate on a build of
-# the OPTIONAL-APPLIED tree:
+# NOTE (r535): two-lane prefill was PROMOTED from optional block `0100` into the default delivery as
+# official block `0019`.  Run this gate on the normal default build:
 #
-#   bash scripts/gate-optional-build.sh                     # applies the optional tree at ~/llama-scratch + builds it
-#   bash scripts/gate-two-lane-prefill.sh                   # this gate, on that build
+#   bash scripts/gate-two-lane-prefill.sh                   # this gate, on the delivery build
 #
-# It is NOT a default release gate: the delivery's own gates never reach this code (the artifact is not in
-# `patches/`), so this script is the artifact's gate and its README says so.
+# It is the feature's gate: the arm gate refuses the layouts that cannot pair, and the enabled path is
+# reached only by the `--two-lane-prefill` / `-tlp` option (default off).
 #
 # WHY THIS EXISTS (TODO #390, r502)
 #   The pair shares its BACKENDS between the two lanes (`sched_a->backends[i] == sched_b->backends[i]`), so
@@ -20,7 +19,7 @@
 #   rewrite the ids a consumer reads.
 #
 #   That is why the pair is REFUSED on a host-expert / cache-managed tier by the arm gate
-#   (`LLAMA_PREFILL_LANES ignored (... host_experts = 1)`, widened at r502 so upstream's `--moe-cache-mib`
+#   (`--two-lane-prefill (-tlp) ignored (... host_experts = 1)`, widened at r502 so upstream's `--moe-cache-mib`
 #   engine counts too).  The refusal is not caution: with it removed (the r502 negative control) the tier
 #   reads -11.8 % at `-ub 2048` (6107/6123 vs 6907/6933 t/s, pinned) and the bench shapes ABORT
 #   (`GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's ids readback) with real GPU page faults in the
@@ -30,14 +29,17 @@
 #
 # WHAT IT CHECKS
 #   arm `engaged`          the ONE reachable layout (`-sm layer` + any `-ot`, which disables the scheduler's
-#                          pipeline parallelism) with `LLAMA_PREFILL_LANES=2`
+#                          pipeline parallelism) with `--two-lane-prefill` / `-tlp`
 #                            HARD  the census reads `two-lane prefill enabled` AND
 #                                  `pair decided: splits a=N b=N, interleaved=1`
 #                            HARD  greedy text (no `-lv`) is ONE hash across lanes 1 and 2
 #   arm `refused-tensor`   `-sm tensor`: `ignored (n_gpu = 1, ...)`, no enable line
 #   arm `refused-hostexp`  `-ncmoe N`: `ignored (... host_experts = 1)`, no enable line, and the greedy text is
 #                          the single-lane text (the refusal must not change the answer)
-#   arm `refused-moecache` `--moe-cache-mib` on a device-resident model: `moe_cache = 1` (the r502 widening)
+#   arm `refused-moecache` `--moe-cache-mib` + `-ncmoe`: since r507 `--moe-cache-mib` translates to
+#                          `MOE_EXPERT_CACHE_MIB_TOTAL` (it no longer sets `cparams.moe_cache_size`, so the
+#                          upstream engine is C-API-only and `moe_cache = 1` is not reachable from the CLI); the
+#                          cache-managed host tier it sizes is still refused with `host_experts = 1`
 #   HARD  `scripts/check-gpu-faults.sh --since` is clean over the gate's own window: an arm that faults but
 #         still prints the expected line is the defect, not a pass
 #   --self-test            the build under test is the PRE-FIX artifact (no refusal).  The gate must REJECT it
@@ -51,9 +53,10 @@
 #     --device LIST      HIP_VISIBLE_DEVICES (default: 0,1,2 -- a pair needs >= 2 non-CPU backends)
 #     --ngen N           generated tokens per text arm (default: 16)
 #     --ncmoe N          the host-expert arm's `-ncmoe` (default: 40)
-#     --moe-cache-mib N  the upstream-cache arm's `--moe-cache-mib` (default: 1024)
-#     --build DIR        build directory holding bin/llama-cli (default: ~/llama-scratch/build-rocm-optional,
-#                        i.e. gate 47's optional build; override with --build or BUILD=)
+#     --moe-cache-mib N  the cache-managed host-tier arm's `--moe-cache-mib` (default: 8192; must clear the
+#                        2048 MiB/device floor on the device count)
+#     --build DIR        build directory holding bin/llama-cli (default: ~/llama.cpp/build-rocm;
+#                        override with --build or BUILD=)
 #     --self-test        expect the PRE-FIX (no-refusal) artifact and require the gate to reject it
 #     --keep             keep the logs (they are printed on failure)
 #     --no-faults        skip the kernel-journal check (a box with no readable journal)
@@ -65,13 +68,13 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 
-BUILD="${BUILD:-$HOME/llama-scratch/build-rocm-optional}"
+BUILD="${BUILD:-$HOME/llama.cpp/build-rocm}"
 MODEL="${MODEL:-/llm/models/Qwen3.6/35B-A3B/Q8_0/Qwen3.6-35B-A3B-Q8_0.gguf}"
 PROMPT="${PROMPT:-$REPO/prompts/prose-rdna-boosts.txt}"
 DEVICE="${DEVICE:-0,1,2}"
 NGEN="${NGEN:-16}"
 NCMOE="${NCMOE:-40}"
-MOECACHE_MIB="${MOECACHE_MIB:-1024}"
+MOECACHE_MIB="${MOECACHE_MIB:-8192}"
 CTX="${CTX:-8192}"
 B="${B:-2048}"
 UB="${UB:-2048}"
@@ -104,7 +107,7 @@ done
 
 die() { echo "ERROR: $*" >&2; exit 2; }
 CLI="$BUILD/bin/llama-cli"
-[ -x "$CLI" ] || die "llama-cli not executable: $CLI (set --build or BUILD=; gate 47 builds it at ~/llama-scratch/build-rocm-optional)"
+[ -x "$CLI" ] || die "llama-cli not executable: $CLI (set --build or BUILD=; build the delivery set first)"
 [ -f "$MODEL" ] || die "model not found: $MODEL (set --model)"
 [ -f "$PROMPT" ] || die "prompt not found: $PROMPT (set --prompt)"
 [ -x "$HERE/extract-generated.py" ] || die "missing $HERE/extract-generated.py"
@@ -121,7 +124,7 @@ ok()   { NCHECK=$((NCHECK+1)); echo "  ok   $*"; }
 bad()  { NCHECK=$((NCHECK+1)); NFAIL=$((NFAIL+1)); echo "  FAIL $*"; }
 note() { echo "  ...  $*"; }
 
-echo "==> two-lane prefill gate (optional block 0100, TODO #390 / r502)"
+echo "==> two-lane prefill gate (delivery block 0019, TODO #390 / r502)"
 echo "    cli    = $CLI"
 echo "    model  = $MODEL"
 echo "    prompt = $PROMPT (sha256=$(sha256sum "$PROMPT" | awk '{print substr($1,1,16)}')...)"
@@ -141,12 +144,19 @@ run() {
     # HSA_DISABLE_COREDUMP_ON_EXCEPTION: a GPU fault otherwise writes a `gpucore.<pid>.gpu` in the CWD -- 60-72
     # GiB, per fault (it filled this box's /home once).  The fault itself is still caught (the journal check),
     # only the dump is off; run the gate from a directory you do not mind a dump in.
-    timeout "$TIMEOUT" env HIP_VISIBLE_DEVICES="$DEVICE" $PIN LLAMA_PREFILL_LANES="$lanes" \
+    local tlp=()
+    case "$lanes" in
+        2|long)  tlp=( --two-lane-prefill ) ;;
+        short)   tlp=( -tlp ) ;;
+        0|1)     ;;
+        *) die "run(): unknown lanes value '$lanes'" ;;
+    esac
+    timeout "$TIMEOUT" env HIP_VISIBLE_DEVICES="$DEVICE" $PIN \
         GGML_SCHED_PAIR_DEBUG=1 HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
         "$CLI" -m "$MODEL" -f "$PROMPT" -ngl 99 -fa on \
             -c "$CTX" -b "$B" -ub "$UB" -n "$NGEN" --seed 42 --temp 0 \
             --threads "$THREADS" --no-warmup --single-turn --no-display-prompt \
-            "${lv[@]}" "$@" >"$out" 2>&1 || rc=$?
+            "${lv[@]}" "${tlp[@]}" "$@" >"$out" 2>&1 || rc=$?
     printf '%s\n' "$rc" > "$LOGDIR/$name.rc"
     echo "$out"
 }
@@ -162,7 +172,7 @@ rc_ok() { [ "$(cat "$LOGDIR/$1.rc" 2>/dev/null || echo 99)" = "0" ]; }
 
 # --- arm 1: the reachable layout ENGAGES -------------------------------------------------------------
 LAYOUT_OT=( -sm layer -ot "$OT" )
-echo "-- arm engaged: -sm layer -ot '$OT', lanes 2 (census) + text lanes 1 vs 2"
+echo "-- arm engaged: -sm layer -ot '$OT', --two-lane-prefill census + text default vs -tlp"
 log=$(run engaged-census 2 1 "${LAYOUT_OT[@]}")
 rc_ok engaged-census || bad "engaged/census: llama-cli exited $(cat "$LOGDIR/engaged-census.rc") -- see $log"
 have "$log" "two-lane prefill enabled" \
@@ -173,12 +183,12 @@ grep -qE "pair decided: splits a=[0-9]+ b=[0-9]+, interleaved=1" "$log" \
     || bad "engaged/census: no interleaved pair decision ($(grep -m1 'pair decided' "$log" || echo 'none; is the batch wide enough to split?'))"
 
 log1=$(run engaged-l1 1 0 "${LAYOUT_OT[@]}")
-log2=$(run engaged-l2 2 0 "${LAYOUT_OT[@]}")
+log2=$(run engaged-l2 short 0 "${LAYOUT_OT[@]}")
 h1=$(hash_of "$log1"); h2=$(hash_of "$log2")
 if rc_ok engaged-l1 && rc_ok engaged-l2 && [ -n "$h1" ] && [ "$h1" = "$h2" ]; then
-    ok "engaged/text: lanes 1 == lanes 2 ($h1)"
+    ok "engaged/text: default == -tlp ($h1)"
 else
-    bad "engaged/text: lanes 1 ($h1, rc $(cat "$LOGDIR/engaged-l1.rc" 2>/dev/null)) != lanes 2 ($h2, rc $(cat "$LOGDIR/engaged-l2.rc" 2>/dev/null))"
+    bad "engaged/text: default ($h1, rc $(cat "$LOGDIR/engaged-l1.rc" 2>/dev/null)) != -tlp ($h2, rc $(cat "$LOGDIR/engaged-l2.rc" 2>/dev/null))"
 fi
 
 # --- arms 2-4: the layouts that must be REFUSED ------------------------------------------------------
@@ -190,7 +200,7 @@ refusal_arm() {
     cen=$(run "$name-census" 2 1 "$@")
     rc_ok "$name-census" && ok "$name/census: run completed" || bad "$name/census: llama-cli exited $(cat "$LOGDIR/$name-census.rc")"
     have "$cen" "$want" && ok "$name/census: '$want'" \
-        || bad "$name/census: no '$want' line (the pair was not refused: $(grep -m1 'LLAMA_PREFILL_LANES' "$cen" || echo 'no LLAMA_PREFILL_LANES line at all'))"
+        || bad "$name/census: no '$want' line (the pair was not refused: $(grep -m1 'two-lane-prefill' "$cen" || echo 'no two-lane-prefill refusal line at all'))"
     hasnt "$cen" "two-lane prefill enabled" && ok "$name/census: no 'two-lane prefill enabled'" \
         || bad "$name/census: the pair ARMED on a layout it must refuse"
     if [ "$text_oracle" = "1" ]; then
@@ -199,21 +209,21 @@ refusal_arm() {
         local a b
         a=$(hash_of "$te1"); b=$(hash_of "$te2")
         if rc_ok "$name-l1" && rc_ok "$name-l2" && [ -n "$a" ] && [ "$a" = "$b" ]; then
-            ok "$name/text: lanes 1 == lanes 2 ($a)"
+            ok "$name/text: default == requested ($a)"
         else
-            bad "$name/text: lanes 1 ($a) != lanes 2 ($b)"
+            bad "$name/text: default ($a) != requested ($b)"
         fi
     fi
 }
 
-echo "-- arm refused-tensor: -sm tensor (one Meta backend), lanes 2"
+echo "-- arm refused-tensor: -sm tensor (one Meta backend), --two-lane-prefill"
 refusal_arm refused-tensor "n_gpu = 1" 0 -sm tensor
 
-echo "-- arm refused-hostexp: -ncmoe $NCMOE, lanes 2"
+echo "-- arm refused-hostexp: -ncmoe $NCMOE, --two-lane-prefill"
 refusal_arm refused-hostexp "host_experts = 1" 1 -sm layer -ncmoe "$NCMOE" -ot "$OT"
 
-echo "-- arm refused-moecache: --moe-cache-mib $MOECACHE_MIB (upstream engine, device-resident experts), lanes 2"
-refusal_arm refused-moecache "moe_cache = 1" 0 -sm layer -ot "$OT" --moe-cache-mib "$MOECACHE_MIB"
+echo "-- arm refused-moecache: --moe-cache-mib $MOECACHE_MIB + -ncmoe $NCMOE (cache-managed host tier), --two-lane-prefill"
+refusal_arm refused-moecache "host_experts = 1" 1 -sm layer -ncmoe "$NCMOE" -ot "$OT" --moe-cache-mib "$MOECACHE_MIB"
 
 # --- the fault check: an arm that faults but prints the right line is the defect ---------------------
 if [ "$FAULTS" -eq 1 ]; then
@@ -245,7 +255,7 @@ fi
 
 if [ "$NFAIL" -eq 0 ]; then
     echo "PASS: $NCHECK/$NCHECK checks -- the pair engages in the one reachable layout and is REFUSED on the"
-    echo "      tensor, host-expert and upstream-MoE-cache tiers, with the text oracle clean and no GPU fault."
+    echo "      tensor, host-expert and cache-managed tiers, with the text oracle clean and no GPU fault."
     exit 0
 fi
 echo "FAIL: $NFAIL of $NCHECK checks failed.  Logs: $LOGDIR (kept)"

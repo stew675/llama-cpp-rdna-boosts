@@ -290,6 +290,10 @@ if [ "$n_optional" -gt 0 ]; then
     echo "ERROR: on the default tree)." >&2
     exit 1
   fi
+else
+  # No optional artifacts in this release: drop any inherited cumulative tree so release.json cannot
+  # carry a stale optional_tree (r535: 0100 promoted to official block 0019).
+  optional_all_tree=""
 fi
 
 jq -n \

@@ -952,12 +952,9 @@ text against a build of the release that had it, plus `test-backend-ops` at the 
 
 ---
 
-## 18. Optional artifacts (`optional/`) — **not part of the delivery**
+## 18. Optional artifacts (`optional/`) — **empty at r535**
 
-| variable | default | class | what it does |
-|---|---|---|---|
-| `GGML_SCHED_PAIR_DEBUG` | `0` | diagnostic (value) | `1` logs each pair decision; `>= 2` also runs the cache-hazard self-test; `>= 3` logs per-lane GPU event spans (the only consumer of `ggml_backend_event_elapsed_time`, and it makes the backend create timing events — that cost is why it is not the default). |
-| `GGML_SCHED_PAIR_HAZARD` | on | diagnostic (value) | `0` keeps only the split-name guard and skips the cache-hazard analysis of the two lanes.  A/B only: the analysis is what makes a mis-matched pair run one-after-the-other instead of racing on the KV cache. |
+*No artifact is currently in `optional/`; the two-lane prefill that used to be here is block `0019` (§61).*
 
 *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §18.*
 
@@ -2609,3 +2606,16 @@ kill-switch arm's by >= 80 % of the mapped MiB (>= `MIN_SAVING_MIB`, default 64 
 same, and a generated misaligned GGUF (`general.alignment` 16, data section 16 mod 32) must load through the read
 path with the same text rather than abort.  A build without the mapping line is the pre-r534 binary and FAILS; a
 pre-correction `BUGGY_CLI` on the misaligned fixture must fail (exit 134, the abort the correction prevents).
+
+## 61. The two-lane prefill (`--two-lane-prefill` / `-tlp`, block `0019`, r535) — diagnostics and A/B arms
+
+The option is **off by default** and lives in the CLI surface (`ENVIRONMENT.md` §61).  Its diagnostics:
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_SCHED_PAIR_DEBUG` | `0` | diagnostic (value) | `1` logs each pair decision; `>= 2` also runs the cache-hazard self-test; `>= 3` logs per-lane GPU event spans (the only consumer of `ggml_backend_event_elapsed_time`, and it makes the backend create timing events — that cost is why it is not the default). |
+| `GGML_SCHED_PAIR_HAZARD` | on | diagnostic (value) | `0` keeps only the split-name guard and skips the cache-hazard analysis of the two lanes.  A/B only: the analysis is what makes a mis-matched pair run one-after-the-other instead of racing on the KV cache. |
+
+A requested run that cannot pair logs `--two-lane-prefill (-tlp) ignored (...)` to stderr (visible without `-lv`);
+the refusal reasons are `n_gpu`, `pipeline_parallel`, `draft`, `host_experts`, `moe_cache` and `no_alloc`.
+Gate: `scripts/gate-two-lane-prefill.sh` (gate 67).

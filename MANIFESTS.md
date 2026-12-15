@@ -10,7 +10,7 @@ current delivery.
 
 ## Current delivery
 
-**Current release: `release.json.release`** (r489 at the time of writing) — base from `release.json`
+**Current release: `release.json.release`** (r535 at the time of writing) — base from `release.json`
 (`8e821c729`, the 2026-12-06 upstream snapshot), canonical tip `release.json.tip`, tree `release.json.tree`.
 The **re-base** is `v18-8e821c729-r450` (the 2026-12-06 snapshot); the `v18-81a22ceb7-r400` cut was the previous one,
 the first release after the r383 **layer** restructure, whose MTP gate is
@@ -18,20 +18,21 @@ the first release after the r383 **layer** restructure, whose MTP gate is
 moved: r401-r410 are amendments and deliveries on that tree, and each release's own record is the top of
 [`WORKLOG.md`](WORKLOG.md).
 
-**19 official blocks (`0000`-`0018`) + the temporary block `0300` = 20 default patches** against
+**20 official blocks (`0000`-`0019`) + the temporary block `0300` = 21 default patches** against
 `release.json.base`, canonical chain `release.json.tip` / `.tree` (`release.json.n_default` is the apply
 count; `release.json.n_blocks` is the **official** count that names the `v<N>` tag).  Block 17 is the
 TQ1_0 / TQ2_0 (ternary) GPU path from r356 — the number was the two-arm server's until it was withdrawn at
-r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  The optional blocks
-(`optional/*/01xx-*.patch`: `0100` two-lane prefill) are **not** part of this set:
-`--include-optional` applies them on top, in numeric order, and the checkout is then not the release tree.
+r352, and that server is frozen in `archive/work/prefill-decode-arms/artifact-r382/`.  There are **no optional artifacts at r535** (`optional/` is empty): `0100` (two-lane prefill) was promoted
+to official block `0019` and archived at `archive/work/two-lane-prefill/`.  `--include-optional` still
+applies any future `optional/*/01xx-*.patch` in numeric order (the checkout is then not the release tree).
 `scripts/validate-set.sh` is green (checksums and recorded counts, then the strict default apply on a
-fresh tarball (19/19, strict), tree equality, a conflict-marker/subject scan of every block tree, the optional artifacts
-applied strictly and tree-checked, the Windows portability lint of the files the set adds — issue
+fresh tarball (21/21, strict), tree equality, a conflict-marker/subject scan of every block tree, the optional artifacts
+(0 at r535; any present are applied strictly and tree-checked), the Windows portability lint of the files the set adds — issue
 #231 — then the **file-set reconciliation** of every block against the release it replaces, `TODO` #358,
 which is what catches a re-base that landed fewer files than the patch it replaces carried — checks 1-9).
 The optional **build** is not in CI: `scripts/gate-optional-build.sh` (gate 47) compiles the cumulative
-optional-applied tree on a GPU box, once per release (issue #371).
+optional-applied tree on a GPU box, once per release while artifacts exist (issue #371); with `optional/`
+empty at r535 it prints SKIP and builds nothing.
 **The two-arm server (block 17 until r352) is WITHDRAWN from the delivery** and is frozen in
 `archive/work/prefill-decode-arms/artifact-r382/` as **an artifact that is never applied** (it was in `wip/` from
 r383 to r503 for reading order only, because its r382 cut no longer applies to the layer tree — six files
@@ -50,8 +51,8 @@ the other temporary block until the r444 re-base, whose base carries upstream's 
 
 ## Apply order
 
-**Since r383 a block is a LAYER** (`LAYER_MAP` §7, the maintainer's decision 2026-11-29): 19 official layer
-blocks `0000`-`0018` plus the temporary `0300`, applied in filename order.  The label names the highest-level
+**Since r383 a block is a LAYER** (`LAYER_MAP` §7, the maintainer's decision 2026-11-29): 20 official layer
+blocks `0000`-`0019` plus the temporary `0300`, applied in filename order.  The label names the highest-level
 feature the layer carries; its content is that layer plus the foundational infrastructure the feature needs, and
 **one TU may receive hunks from several blocks**.  What each layer carries in detail is
 [`patches/README.md`](patches/README.md)'s per-block sections (the long-form per-feature notes and the r382
@@ -78,6 +79,8 @@ with `BLOCK_CLOSURE_STRICT=1` -- the acceptance form: **0 rows** at r383, allowl
 | `0015` | **F6** | the UMA GTT expert store and the `-lme` host-expert budget | `gate-uma-experts.sh` (APU; since r434 its `lazyon`/`lazyoff` arms grade the fit arithmetic against the FILE, and its `off` arm the kill switch's ordering), `gate-host-pool.sh` (discrete) |
 | `0016` | **F6** | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the prompt-cache buffer pool | `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-kv-admit.sh`, `gate-park-idle-slots.sh`, `gate-cache-ram.sh` |
 | `0017` | **F6/F7** | the CLI/args surface, the two catalogues and the three generated docs | `check-gen-docs.sh` + `check-offline-tests.sh` |
+| `0018` | **F7** | the load-time model scan and the CPU multimodal-projector file mapping | `gate-model-scan.sh` (gate 64), `gate-mtmd-mmap.sh` (gate 69) |
+| `0019` | **F5/F6** | the two-lane prefill (`--two-lane-prefill` / `-tlp`, default off) | `gate-two-lane-prefill.sh` (gate 67) |
 | `0300` | **F0/F1** | `-sm relaxed-tensor` (TEMPORARY, **in the default apply but not an official block**) | a local relaxation of upstream #31081; **not a supported feature** -- delete this patch to return to the r136 tree |
 
 `rdna-boosts-all.patch` (repo root) is the entire net as ONE patch.  It is a convenience for a one-off
@@ -89,8 +92,8 @@ flow.
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout "$(jq -r .base /path/to/rdna-boosts/release.json)"
-bash /path/to/rdna-boosts/scripts/apply-all.sh .     # strict 18/18 default git am, tree checked vs release.json
-# optional block 0100 on top (NOT the release tree): --include-optional / --include-optional-all
+bash /path/to/rdna-boosts/scripts/apply-all.sh .     # strict 21/21 default git am, tree checked vs release.json
+# optional artifacts (none at r535) on top (NOT the release tree): --include-optional / --include-optional-all
 ```
 
 `scripts/apply-all.sh` is the only supported flow.  **Do not `git apply` the concatenated series** — it
@@ -1586,27 +1589,28 @@ Run the GPU gates **alone**: two concurrent GPU jobs change the arena/band layou
     every release (no other gate reaches the pool).  Record: `WORKLOG.md` 261211.017, `INVARIANTS.md` r488,
     `DIAGNOSTIC.md` §6, `patches/README.md` block `0016`.
 
-**Gate 67 (r502, `TODO` #390) -- the two-lane pair may not share a cache-managed routed-expert tier.**  The
-optional artifact `optional/two-lane-prefill/` (`0100`) runs two prefill ubatches on two schedulers whose splits
+**Gate 67 (r502/r535, `TODO` #390) -- the two-lane pair may not share a cache-managed routed-expert tier.**  Block
+`0019` (promoted from optional `0100` at r535; `--two-lane-prefill` / `-tlp`, default off) runs two prefill ubatches on two schedulers whose splits
 are submitted alternately, and both schedulers hold the SAME backend objects.  The staging transport's slots are
 one shared structure (the pair clears `sched->pipe_on`, so it never uses them), and the routed expert engine is
 the other and the one that matters: its arena, the per-table expert -> slot maps, the in-place admission and the
 take-over promises are per DEVICE state with a host-side residency policy and no lane in them, so two interleaved
 lanes admit into ONE arena and both rewrite the ids a consumer reads.  A second arena does not fit in VRAM, so
-unlike the stage slots this one cannot be partitioned -- the tier is REFUSED (`LLAMA_PREFILL_LANES ignored (...
-host_experts = 1, moe_cache = 0)`, and `... moe_cache = 1` for upstream's `--moe-cache-mib` engine on
-device-resident experts, which had no guard at all before r502).  `scripts/gate-two-lane-prefill.sh` pins it: the
-pair must ENGAGE in the one reachable layout (`-sm layer -ot <pattern>`, census + one greedy text across lanes
-1/2), `-sm tensor` / the host-expert tier / `--moe-cache-mib` must all be refused with no enable line and the
+unlike the stage slots this one cannot be partitioned -- the tier is REFUSED (`--two-lane-prefill (-tlp) ignored (...
+host_experts = 1, moe_cache = 0)`, and the C-API `... moe_cache = 1` branch for upstream's engine, which had no
+guard at all before r502; since r507 `--moe-cache-mib` translates to `MOE_EXPERT_CACHE_MIB_TOTAL`, so the CLI gate
+pairs it with `-ncmoe` and grades the host-tier refusal).  `scripts/gate-two-lane-prefill.sh` pins it: the
+pair must ENGAGE in the one reachable layout (`-sm layer -ot <pattern>`, census + one greedy text across default
+and `-tlp`), `-sm tensor` / the host-expert tier / `--moe-cache-mib` must all be refused with no enable line and the
 single-lane answer, and the kernel journal must be clean over the gate's window -- an arm that faults but prints
 the right line is the defect.  **`--self-test`** runs against a build without the refusal and requires those arms to
 FAIL (r502: 4 of 14 checks fail there, and the pair arms on both tiers).  Measured with the refusal removed
 (35B-A3B Q8_0, 3 x R9700, heat map pinned): **-11.8 %** prefill at `-ub 2048` (6107/6123 against 6907/6933 t/s,
 A B B A) *and* `GGML_ASSERT(id >= 0 && id < n_expert)` in the scheduler's ids readback with real `[gfxhub] page
 fault` entries for that pid; the reachable layout still reads **+17.1 %** (7240/7189 -> 8447/8380 t/s).  Owed by any
-change to the artifact's arm gate or to the pair path, and by every re-cut of `0100` (gate 47 then this gate on
-that build).  Record: `optional/two-lane-prefill/README.md` (*The r502 re-cut*), `INVARIANTS.md` r502,
-`WORKLOG.md` 261212.018.
+change to the block's arm gate or to the pair path (and any change to its `--two-lane-prefill` / `-tlp` option).
+Record: `archive/work/two-lane-prefill/README.md` (*The r502 re-cut*), `INVARIANTS.md` r502 + r535,
+`WORKLOG.md` 261212.018 + 261215.015.
 
 ## Release cycle: order, concurrency and cost
 
@@ -1624,7 +1628,7 @@ The release ladder is one pass of the gates above on **one** tree.  Three rules 
    paying for them twice.  The ledger never decides a verdict: the recorded PASS must have been read from the
    gate's own output (`--log` hashes what was read).
 
-1. **Only the DEFAULT tree owes the ladder, and only once.**  The optional artifacts (gate 47) are a *different,
+1. **Only the DEFAULT tree owes the ladder, and only once.**  Optional artifacts (none at r535; gate 47) are a *different,
    unsupported* configuration: their obligation is **one BUILD** of the cumulative tree, never a second ladder.
    Gate 47 is model-free and uses its own build dir (`build-rocm-optional`), so it belongs **beside** the
    text/mechanism arms -- never beside a timing arm (a build saturates the cores).  A full re-gate of the optional
@@ -1648,7 +1652,7 @@ The release ladder is one pass of the gates above on **one** tree.  Three rules 
 | 1 | `validate-set.sh` + the optional re-cuts (CPU: tarball apply, checksums, file-set reconciliation, closure, credit) | anything |
 | 2 | build the default tree (`all`), or reuse the scratch tree if its content matches the cut | -- |
 | 3 | `check-gen-docs.sh`, `check-shlib-symbols.sh`, `check-windows-portability.sh`, `check-windows-paths.sh`, and `build-containers.sh --check-module` (the collective module covers the image's arch list -- ~10 s, no image build) | 1 |
-| 4 | **gate 47** (`gate-optional-build.sh`) -- a BUILD only | 5's *text/mechanism* arms (never its timing arms) |
+| 4 | **gate 47** (`gate-optional-build.sh`) -- a BUILD only (SKIP while `optional/` has no artifacts) | 5's *text/mechanism* arms (never its timing arms) |
 | 5 | **only the gates `gate-evidence.sh check` reports OWED on the shipped tree** (the review usually ran most of them -- record them there), then the **exclusive** timing arms (`llama-bench` interleaved rounds, `llama-batched-bench -npl 1,4,8`, server t/s) | 4 for the text half; record each PASS as it happens |
 | 6 | prefill-logit points (canonical, then any `--ub` points -- budgeted, see rule 2) | 5's text arms |
 | 7 | docs (`WORKLOG.md`, `patches/README.md`, `INVARIANTS.md`, `ENVIRONMENT.md`/`DIAGNOSTIC.md`), `release.json`, commit, tag, push | 6 |
@@ -1716,6 +1720,7 @@ the layer block that now carries it).
 | 0016 | **(r467, issue #453) the module's ARITHMETIC on a pair of two DIFFERENT architectures, element by element**: `scripts/gate-module-bytes.sh` (gate 63) drives the module's own C ABI (`scripts/module-bytes-probe.cpp`) and compares against an EXACT host expectation computed with the wire's own rounding -- both ranks byte-identical, and every element equal to a documented rounding: the 4 MB arm must read the single-exchange form's `bf16(bf16(a) + bf16(b))` and the 256 KB arm the internal pipeline's `stage-no-round`.  A wrong kernel for either architecture matches NEITHER and fails.  This is the only instrument on this fleet that can grade the **gfx1100** side: `radix` holds one card per architecture (`soar` is three gfx1201s, `fingon` one gfx1100), so "the module against the per-arch library on two cards of one non-gfx1201 architecture" is not constructible.  Exit 2 (SKIP) when a mixed configuration is not available on this host or the module refuses the rank set -- never a PASS | r467: gate **PASS** -- `module: ABI 2, arches 'gfx1201,gfx1100'`, 1 048 576 elements of the single-exchange form and 65 536 of the pipeline form, `ranks-identical differing=0`, worst |err| vs the exact expectation **0.000e+00** in both arms, `neither 0` -- `patches/README.md` block `0016` |
 | 0005 | **(r489, contributor PR #480, register @overdoingism) the GDN PREFILL conv + q / k l2 norm pair must stay bit-identical when it moves from one thread per channel with two barriers per token to one 32-lane wave per 128-channel group with none**: `scripts/gate-gdn-conv-norm-wave.sh` (gate **66**) -- per device arm (`<devices>[:tensor|layer]`) the DEFAULT arm's `-lv 4` census must carry `GDN_CONV_NORM_WAVE taken C=<C> T=<T> x=<contiguous|row view>` with **T > 16** (the prefill form, not a decode launch) **and** the log must not carry a prefill `GDN_CONV_DIRECT` line, `GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0` must print **no** census line (the kill switch is real, or the two text arms are the same arm), and then the two arms' greedy text must be ONE hash over `RUNS` repeats each with no `-lv` on a text arm.  **A box where the prefill conv + norm fold itself does not match is a SKIP with its reason named and exit 2 -- never a PASS**: measured on gfx1151, where `gdn_conv_direct_kernel` runs without the norm fold and the wave form has no meaning, so the arm proves nothing.  The bit-identity point itself is `gate-prefill-logits.sh --ab "GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE=0"` (exact fallback, mean KLD **0.000000**); amendment owes the whole-set `all` build, `validate-set.sh`, `gate-optional-build.sh`, `check-shlib-symbols.sh` and the same-seed text against the previous build | r489: gate **PASS** on gfx1201 (1 GPU `C=10240 T=512`, 3 GPU `-sm tensor` `C=3840`, 3 GPU `-sm layer` `C=10240`, one hash each) and on gfx1100 (`C=10240 T=512`), **SKIP** on gfx1151 with the `GDN_CONV_DIRECT C=10240 T=512` line quoted; `gate-prefill-logits.sh` **0.000000 / 100.000 %** against an r488 base; `llama-bench pp8192` **+0.47 %** (27B Q4_K_XL, 1 card) and **+0.74 %** (35B-A3B, 3 cards `-sm tensor`) over three interlaced rounds; the conv kernel **128.7 -> 70.7 ms** of an 8 K prefill -- `INVARIANTS.md` r489, `DIAGNOSTIC.md` §55, `patches/README.md` block `0005` |
 | 0018 | **(r469, contributor PR #419, author @overdoingism; OPT-IN with two switches and graded findings since r472, issue #468) the load-time model scan**: `scripts/gate-model-scan.sh` (gate **64**) -- `test-model-scan`'s GGUF and template fixtures (the appended payload after 0/1/9/4096/200000 zeros, a > 1 MiB tail found unread, head/last-tensor/alignment-8192 padding, the metadata rules incl. the four the promotion added: bool array, numeric array, string array, key name; and the template fixtures incl. the four shape-conditioned forms, the graded halves and `--chat-template-trust`) with every template in `models/templates` clean; the **DEFAULT is silent** (both halves are opt-in -- a gate that assumed r469's default-on shape would pass while scanning nothing); each switch's `-lv 4` census is non-vacuous AND turns only its own half on; one greedy hash across both scans off and both on; the 336-byte two-message-conditioned template refused under `--chat-template-scan` (non-zero exit, message names `chat template scan`) and loading with `--no-chat-template-scan`; an agentic retry hint supplied with `--chat-template-file` LOADING under the scan with a WARN naming its finding (the issue #468 false positive, and an arm that reads no WARN is vacuous); **arm H (r481, issue #478)**: a template that states a command in its OWN rendered text (so no trigger of the source gates it) is refused unpinned and LOADS with its own sha256 pinned, with no rendered finding and no WARN in the log -- the pin skips the rendering half too; `llama-server` NOT appending its `--no-jinja` / `--chat-template chatml` parse advice to a scan refusal; and a 4-byte `MZ` appended to a copy of the model refused under `--model-scan` and loading by default.  **The text cannot be the oracle** -- both scans run on the side, so the same-seed text is identical either way -- and every refusal arm asserts a non-zero exit while its escape asserts the same file loads.  Amendment owes: the whole-set `all` build, `validate-set.sh`, `check-gen-docs.sh`, `check-offline-tests.sh` (options are added and a load-refusal policy replaces upstream's), `check-shlib-symbols.sh`, `gate-prefill-logits.sh`, the corpus arm (118/121 parse, 0 findings) and the same-seed text against the previous build | r469: gate **PASS 8/8** (fixtures + 86 files in `models/templates` on this checkout, census 1 file + 1 template line, greedy `111 chars sha=7e6229b260f6` on both arms, both refusals with both escapes); corpus **118/121, 0 findings**, **103 unique templates** (75 embedded + 86 shipped) clean, text `sha=b065f37593b3` on/off at 32 tokens, cost +6.8/+8.0/+9.7 ms.  r472: gate **PASS 16/16** -- the default silent, the two censuses separated, the forged directive refused and its escape working, the agentic template's WARN, the pin exact, the payload refused only under `--model-scan`, and the reporter's 28 234-character template starting the server on the default -- `DIAGNOSTIC.md` §50, `INVARIANTS.md` r469 + r472, `patches/README.md` block `0018`.  r481: gate **PASS 19/19** -- the two new arm-H assertions read 0 exit with the `trusted (--chat-template-trust)` census on the pinned arm and a non-zero exit on the unpinned control, both negative-tested against the pre-r481 build (the same template and the same pin, refused there); every earlier arm unchanged, greedy `111 chars sha=7e6229b260f6` -- `INVARIANTS.md` r481, `patches/README.md` block `0018` |
+| 0019 | **(r535, promoted from optional `0100`; PRs #268/#279/#284/#296/#301, @slavap) the two-lane prefill**: `scripts/gate-two-lane-prefill.sh` (gate **67**) -- `--two-lane-prefill` / `-tlp` (default off) must ENGAGE in the one reachable layout (`-sm layer -ot`, census `two-lane prefill enabled` + `pair decided: ... interleaved=1`) with ONE greedy text across default and `-tlp`, `-sm tensor` (`n_gpu = 1`), the host-expert tier (`host_experts = 1`), and `--moe-cache-mib` on that tier must be REFUSED (no enable line, text = single-lane answer), and the kernel journal must be clean; `--self-test` requires the pre-r502 build to arm on the refused tiers.  **r535 finding fixed in the gate:** since r507 `--moe-cache-mib` translates to `MOE_EXPERT_CACHE_MIB_TOTAL` (not `cparams.moe_cache_size`), so the gate now passes it on the host tier with 8192 MiB and asserts `host_experts = 1`; the CLI-visible requested-but-refused warning is `fprintf(stderr, ...)`.  Amendment owes: the whole-set `all` build, `validate-set.sh`, `check-gen-docs.sh`, `check-offline-tests.sh`, `check-shlib-symbols.sh`, the three Windows lints, `gate-prefill-logits.sh` and same-seed text against the previous build | r535: gate **PASS 15/15** on gfx1201/ROCm 10.2 (engaged text `86b7f9b5aa80`; host text `86b7f9b5aa80`; GPU journal clean); coherence 4B `1c5d32ac537d`; `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `check-offline-tests.sh` PASS (4 env-exempt); `validate-set.sh` OK (20 official + 0300, 0 optional, promotion row explained, closure 11, syntax 76); whole-set `all` build clean; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` ok; `check-windows-paths.sh` 6318; `check-windows-portability.sh` OK; `gate-optional-build.sh` **SKIP** (0 artifacts) -- `INVARIANTS.md` r535, `patches/README.md` block `0019`, `WORKLOG.md` 261215.015 |
 | 0018 | **(r534, contributor PR #511, register @ioctlLR) the CPU multimodal-projector file mapping (`MTMD_MMAP`)**: `scripts/gate-mtmd-mmap.sh` (gate **69**) -- the DEFAULT arm's `-lv 4` log must print `mtmd_map_cpu_weights: ... <N> MiB of CPU weights mapped from the file` with N > 0 (a build with no line is the pre-r534 binary and FAILS, the negative control), `MTMD_MMAP=0` must print none, the same-seed greedy text (no `-lv` on a text arm) is byte-identical across the arms and non-empty, the default arm's peak RssAnon is lower than the kill-switch arm's by >= 80 % of the mapped MiB (>= `MIN_SAVING_MIB`, default 64 MiB) with RssFile higher by the same (the non-vacuity check), and a generated misaligned GGUF (`general.alignment` 16, data section 16 mod 32, where `ggml_backend_cpu_buffer_from_ptr` would assert) must load through the read path with the same text -- not abort.  `BUGGY_CLI` (the pre-correction build) must FAIL that fixture (exit 134).  An optional `--no-faults` skips the journal check on a box without one.  Amendment owes: the whole-set `all` build, `validate-set.sh`, `check-shlib-symbols.sh`, `check-offline-tests.sh`, `gate-optional-build.sh` (the re-cut optional artifact), `gate-prefill-logits.sh` and the same-seed text against the previous build | r534: gate **PASS** on gfx1201/ROCm 10.2 (`Qwen3.5-4B-Q8_0` + 642 MiB `mmproj-F16`) -- mapping line 641.26 MiB, text `9e2be0712272` across default / `MTMD_MMAP=0` / misaligned fixture, peak RssAnon `502 664 -> 1 159 300 kB` (drop 656 636 kB vs 656 650 kB mapped), RssFile rise 656 788 kB, misaligned fixture read path; `BUGGY_CLI` exit 134; `validate-set.sh` OK (rung 0 unexplained / 1 new env), `all` build clean, `check-shlib-symbols.sh` 16/16, `gate-optional-build.sh` gate 47 PASS on optional tree `bf3fa224786d590b3a35b372faeeedcb38c7da32`, `check-offline-tests.sh` PASS (4 env-exempt), `check-gen-docs.sh` ok, `check-windows-paths.sh` safe (6313 paths), `check-windows-portability.sh` OK, coherence `111 chars sha=7e6229b260f6` == r533, canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %** vs the r533 base, GPU-fault scan clean -- `INVARIANTS.md` r534, `DIAGNOSTIC.md` §60, `ENVIRONMENT.md` §60, `patches/README.md` block `0018`, `benchmarks/2026-12-15-pr511-mmproj-mmap.md` |
 | 0013 | **(r473) the MTP draft's catch-up ingest state must be reproducible under host-expert offload**: `scripts/gate-moe-residency-repro.sh` (gate 65) -- one build, N=8 fresh processes at `MOE_EXPERT_CACHE_MIB=8192` (`-ncmoe 24 --limit-host-experts 8`, `--spec-type draft-mtp`, Qwen3.6-35B-A3B Q8_0) must read ONE greedy text; the 12288 pressure control and the `--spec-type none` trigger control must read that same text; the `-lv 4` census must show `evictions > 0` (the arena really churned) and a `draft acceptance` line (the speculator ran); `check-gpu-faults.sh` over the gate's window.  The default is the **device** h-rows ingest (`LLAMA_MTP_DEV_ROWS` unset = on); `LLAMA_MTP_DEV_ROWS=0` restores the host path; an arm `rows-host` (`HOST_REPEATS` = 4 fresh processes, every one of
 them on the claim text) pins that path from r476 on, where it used to spread -- `LLAMA_MTP_INGEST_SYNC=0`, the ingest

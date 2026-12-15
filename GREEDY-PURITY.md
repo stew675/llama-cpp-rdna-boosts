@@ -19,9 +19,9 @@ is worth keeping moves it to that archive under its own number rather than growi
 > schemes appear below, and every reference is written in the one in force when its entry was written.
 >
 > * **r383 onward (current).**  Use it for all new text and for every *prescriptive* pointer (where a knob,
->   a kernel or a gate lives today): 19 official layer blocks `0000`-`0018` plus the temporary **`0300`**
->   and **`0301`** (Qwen4, r420),
->   and the optional blocks `0100` (two-lane prefill) / `0101` (mixed K/V cache types).  Entries written
+>   a kernel or a gate lives today): 20 official layer blocks `0000`-`0019` plus the temporary **`0300`**
+>   and **`0301`** (Qwen4, r420); `optional/` is empty at r535 (`0100` two-lane prefill is block `0019`;
+>   `0101` mixed K/V cache types is block `0004`).  Entries written
 >   since r383 use it -- §114's block `0004` is the FA family layer, §115's block `0012` the
 >   model/loader/graph seams layer.
 > * **r288 .. r382** (a block is still a feature group; `00`-`16` + `0300`).  This is the numbering nearly

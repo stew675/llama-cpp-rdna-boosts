@@ -34,8 +34,9 @@ tree is byte-identical -- and each move is a decision row in [`FILE-SET-RETIREME
 `scripts/check-block-syntax.py` (ratchet **76**, was 422) and the blocks' closure reads **11** inversions against a
 ratchet of 32.
 
-The blocks are applied in filename order: the 19 official `0000`-`0018`, then the temporary `0300`.  The optional
-`0100` is **not** in this set and never in the default apply — see [`../optional/README.md`](../optional/README.md).
+The blocks are applied in filename order: the 20 official `0000`-`0019`, then the temporary `0300`.  **There are
+no optional artifacts at r535** — `0100` was promoted to official block `0019` and archived at
+`../archive/work/two-lane-prefill/`; `optional/` is empty (see [`../optional/README.md`](../optional/README.md)).
 (Optional `0101`, the mixed K/V cache types, was folded into block `0004` at r513 with its pair list unchanged.)
 
 ## Apply
@@ -43,8 +44,8 @@ The blocks are applied in filename order: the 19 official `0000`-`0018`, then th
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout "$(jq -r .base /path/to/rdna-boosts/release.json)"
-bash /path/to/rdna-boosts/scripts/apply-all.sh .                    # branch rdna-boosts, 20 commits
-bash /path/to/rdna-boosts/scripts/apply-all.sh --include-optional . # + a [y/N] per optional 01xx artifact
+bash /path/to/rdna-boosts/scripts/apply-all.sh .                    # branch rdna-boosts, 21 commits
+bash /path/to/rdna-boosts/scripts/apply-all.sh --include-optional . # + a [y/N] per optional 01xx artifact (none today)
 ```
 
 All blocks with **`git am`**, in order.  `git apply` on the concatenated series silently drops hunks; the manual
@@ -90,10 +91,44 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +12815 / −837 | 56 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +795 / −51 | 16 | old 12 6 %, 03 8 % |
 | `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded**, and since r534 **the CPU multimodal-projector file mapping (`MTMD_MMAP`)** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
+| `0019` | F5/F6 | the two-lane prefill (`--two-lane-prefill` / `-tlp`, **default off**): a second scheduler and interleaved consecutive prefill ubatches, the sub-ubatch split, per-lane output extraction, and the arm gate's refusals/warnings | +1301 / −131 | 17 | promoted from optional `0100` at r535 (PRs #268/#279/#284/#296/#301, @slavap) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261215.015 amendment: optional block `0100` (two-lane prefill) is promoted to official block `0019`, `--two-lane-prefill` / `-tlp`
+
+**What landed.**  The optional two-lane prefill artifact (`optional/two-lane-prefill/0100`), active since PRs
+#268/#279/#284/#296/#301 (`@slavap`, co-author), becomes official block **`0019`** in the default delivery.
+It keeps the same implementation (a second backend scheduler, consecutive wide prefill ubatches paired with
+interleaved splits, the sub-ubatch split, per-lane output extraction, and the arm gate) but is now **off by
+default** and activated by the new `--two-lane-prefill` / `-tlp` command-line option
+(`llama_context_params.two_lane_prefill`); the old `LLAMA_PREFILL_LANES` env var is no longer read.  If the
+option is requested on a layout that cannot pair, `sched_reserve()` prints a WARN naming
+`--two-lane-prefill (-tlp) ignored (...)` to stderr and stays single-lane.  The remaining tuning/diagnostic env
+vars (`LLAMA_LANES_SPLIT_MIN`, `LLAMA_LANES_SPLIT_FRAC`, `GGML_SCHED_PAIR_DEBUG`, `GGML_SCHED_PAIR_HAZARD`) stay.
+
+**Gate 67 finding fixed in the same change.**  `scripts/gate-two-lane-prefill.sh` still asserted `moe_cache = 1`
+for `--moe-cache-mib` on a device-resident model; since r507 that option translates to
+`MOE_EXPERT_CACHE_MIB_TOTAL` and leaves `cparams.moe_cache_size = 0`, so the pair armed (with no arena: budget 0)
+and the old arm failed.  The arm now passes `--moe-cache-mib` on the cache-managed host tier and asserts the
+`host_experts = 1` refusal with a 8192 MiB total clearing the 2048 MiB/device floor; the `moe_cache = 1` branch
+stays in the arm gate for the C API.  Gate 67 passes 15/15 on gfx1201 (`-sm layer -ot`, text
+`86b7f9b5aa80` across default and `-tlp`, no GPU fault).
+
+**Where it landed.**  Block `0019` only (`0000`-`0018` unchanged, `0300` re-cut onto it; 17 files, +1301/-131,
+including the three generated docs).  Optional `0100` is archived whole at `archive/work/two-lane-prefill/`
+(`n_optional` 1 -> 0, `optional_tree` cleared); `FILE-SET-RETIREMENTS.tsv` carries the promotion decision.
+Generated docs (`tools/{cli,completion,server}/README.md`) are regenerated in block `0019` (the last official
+block that touches `common/arg.cpp`).
+
+**Gates on tree `2c85882f1d818ce5844432949b2b2c53526c0cb0` / tip `fd8be1651` (gfx1201, ROCm 10.2).**
+`validate-set.sh` **OK** (strict apply/tree, 0 optional, rung reconciliation explained by the promotion row,
+closure 11, block syntax 76); whole-set `all` build clean; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6318 paths); `check-windows-portability.sh` OK;
+`gate-two-lane-prefill.sh` **PASS 15/15**; coherence 4B `-p "The capital of France is" -n 20` = `1c5d32ac537d`
+(default off); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; GPU-fault scan clean.
 
 ### 261215.013 amendment: the CPU multimodal-projector file mapping (`MTMD_MMAP`, contributor PR #511, register @ioctlLR), block `0018`
 
@@ -4356,6 +4391,40 @@ that half is a review read, recorded as an accepted limitation).  The other seve
 **Credit** @ngxson (Xuan-Son Nguyen) — upstream PR #33626, whole-cloth; upstream's commit is their authorship, and
 the retired block carried their `From:` line with the PR's three `Co-authored-by:` trailers
 ([`../CONTRIBUTORS.md`](../CONTRIBUTORS.md), form `register` since r444).
+
+### `0019` — F5/F6 · the two-lane prefill
+
+*+1301 / −131 · 17 files · promoted from optional `0100` at r535 (PRs #268/#279/#284/#296/#301, @slavap, co-author)*
+
+**Off by default; enable with `--two-lane-prefill` / `-tlp`.**  A second backend scheduler with its own compute
+buffers; consecutive wide prefill ubatches are prepared on two lanes and submitted with interleaved splits
+(`a0 b0 a1 b1 …`), plus the sub-ubatch split that lets one wide batch pair.  The arm gate requires `>= 2`
+non-CPU backends, no pipeline parallelism (`-sm layer` + any `-ot` is the reachable layout), a target context
+(never a draft) and no cache-managed routed-expert tier (`-ncmoe` / `-lme` / `--host-experts` /
+`--moe-cache-mib`).  A requested run that cannot activate prints a WARN naming the reasons and stays single-lane.
+
+| lines | file | what it is |
+|---:|---|---|
+| 713 | `ggml/src/ggml-backend.cpp` | the second scheduler, eager copies/async inputs, the pair path + hazard guard |
+| 581+34 | `src/llama-context.cpp`, `src/llama-context.h` | the arm gate, sub-ubatch split, two-lane decode loop and per-lane output extraction |
+| 44 | `ggml/src/ggml-cuda/ggml-cuda.cu` | event elapsed-time hook for the `GGML_SCHED_PAIR_DEBUG>=3` diagnostic |
+| 13+4+1 | `common/arg.cpp`, `common/common.h`, `common/common.cpp` | `-tlp, --two-lane-prefill` → `llama_context_params.two_lane_prefill` |
+| 5+2 | `include/llama.h`, `src/llama-cparams.h` | the public field/query and the resolved lane count |
+| 20+9+1+1+1 | `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend-impl.h`, `ggml-backend-meta.cpp`, `ggml-cpu.cpp`, `ggml-rpc.cpp` | scheduler pair API and the backend hooks it needs |
+| 3 | `tools/{cli,completion,server}/README.md` | generated docs line for the option |
+
+**Knobs** `LLAMA_LANES_SPLIT_MIN` / `LLAMA_LANES_SPLIT_FRAC` (`ENVIRONMENT.md` §61) and `GGML_SCHED_PAIR_DEBUG`
+/ `GGML_SCHED_PAIR_HAZARD` (`DIAGNOSTIC.md` §61).  The old `LLAMA_PREFILL_LANES` env var is retired.
+
+**Notes** the pair shares every backend object between its lanes, so any per-DEVICE routed-expert state (arena,
+slot maps, in-place admission, take-over promises) cannot be split between lanes — the host-expert and
+cache-managed tiers are refused rather than tuned (measured -11.8 % and an assert with GPU page faults when the
+refusal is removed, `INVARIANTS.md` r502).  The requested-but-refused WARN is `fprintf(stderr, ...)` so it is
+visible at `llama-cli`'s default verbosity.  Since r507 `--moe-cache-mib` translates to
+`MOE_EXPERT_CACHE_MIB_TOTAL` (the upstream engine is C-API-only), so gate 67 grades the host-tier refusal with
+that option and keeps the C-API `moe_cache = 1` branch documented.
+
+**Gate** `scripts/gate-two-lane-prefill.sh` (gate 67, 15/15 on gfx1201; `--self-test` on the pre-r502 build).
 
 ### `0300` — F0/F1 · TEMPORARY, `-sm relaxed-tensor`
 *+175 / −41 · 12 files · absorbed r382 0300 (100 %)*

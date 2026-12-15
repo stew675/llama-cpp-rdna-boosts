@@ -1,3 +1,11 @@
+# ARCHIVED (r535) — promoted to delivery block `0019`
+
+Two-lane prefill was promoted from `optional/two-lane-prefill/` (`0100`) to official delivery block
+`0019` at r535.  Its activation is now the `--two-lane-prefill` / `-tlp` command-line option (default off;
+the old `LLAMA_PREFILL_LANES` env var is no longer read), and a requested run that cannot activate logs a
+WARN naming the refusal reasons.  The patch and this historical record are kept here for provenance only
+and are never applied.
+
 **the r534 re-cut** (default tree `28373e3bb6b358620b86332fab63cfcd2ca73aef`, tip `beb7a4736`, base `8e821c729`, contributor PR #511: the block `0018` CPU multimodal-projector file mapping `MTMD_MMAP`): the artifact touches none of the files PR #511 changes, so its own diff is unchanged and only the exported commit id and the sha256 move: sha256 `fa2f5c0abce5691e4bfeb6154f38301afab6c86c2a75827f99d07b8beee4f453`, applied tree alone on the new default tree `bf3fa224786d590b3a35b372faeeedcb38c7da32` (also the cumulative tree, one artifact), `git am` STRICT on it; `scripts/gate-optional-build.sh` (gate 47) **PASSes** on that tree (`all`, 16/16 shlibs) and `scripts/validate-set.sh` re-derives all trees.
 
 **the r533 re-cut** (default tree `c50a7e49690ba89bce74975834285ee070f22d6b`, tip `e243ee075`, base `8e821c729`, contributor PR #530: the RDNA4 exact per-32 `Q8_1 x IQ3_S` INT8-WMMA dense path in block `0006`): the artifact touches none of the files PR #530 changes, so its own diff is unchanged and only the exported commit id and the sha256 move: sha256 `e2b66f4e4b4b5c846e04ceaf186e0c34b77334ea37f96d40b05c457ff85000a0`, applied tree alone on the new default tree `5845786d11ceff059f1657e3100587c448826628` (also the cumulative tree, one artifact), `git am` STRICT on it; `scripts/gate-optional-build.sh` (gate 47) **PASSes** on that tree (`all`, 16/16 shlibs) and `scripts/validate-set.sh` re-derives all trees.

@@ -807,12 +807,13 @@ wrap, so it is a conscious opt-in.
 
 ---
 
-## 18. Optional artifacts (`optional/`) — **not part of the delivery**
+## 18. Optional artifacts (`optional/`) — **empty at r535**
 
 Optional blocks `01xx` exist only in a checkout made with `scripts/apply-all.sh --include-optional`
 (`[y/N]` per artifact) or `--include-optional-all`; the default delivery never reads them, and `release.json`
-records their sha256 and produced trees.  They are catalogued here because a consumer who applies one is
-running these code paths and needs the same default/class discipline.
+records their sha256 and produced trees.  **There are no optional artifacts at r535**: the last one, `0100`
+(two-lane prefill), was promoted to official block `0019` and is catalogued in §61; `0101` (mixed K/V cache
+types) was folded into block `0004` at r513 and is in §8.
 
 **No artifact defines a fill/source variable.**  The one that did (`optional/host-pool-fill-src`,
 `MOE_HOST_POOL_FILL_SRC`) was archived because §19 promoted its premise into the delivery, where `=file` is
@@ -828,13 +829,7 @@ context creation instead of accepting it and falling back to CPU.  Since r527 th
 `scripts/gate-mixed-kv.sh --build`, which makes that variant build (`benchmarks/` has no entry for it because it is not
 a default configuration -- read `MANIFESTS.md` gate 7).
 
-`optional/two-lane-prefill` (**block `0100`** — two consecutive prefill ubatches on two backend schedulers):
-
-| variable | default | class | what it does |
-|---|---|---|---|
-| `LLAMA_PREFILL_LANES` | `1` | opt-in (value) | `2` enables the two-lane prefill.  Anything else, an unreachable layout, or a **draft context** logs one WARN and stays single-lane.  **Read and refused under `-sm tensor` (one backend) and under plain `-sm layer`** (pipeline parallelism on), so `-sm layer` + any `-ot` is the only reachable layout.  A **target** context arms even with `nextn` rows; a **draft** context never arms.  Arming a layer-input draft's target costs prefill even though nothing pairs there. |
-| `LLAMA_LANES_SPLIT_MIN` | `1024` | opt-in (value) | Minimum batch size in tokens for the sub-ubatch split; `0` disables the split (whole-ubatch pairing only).  The split is gated exactly like the pair. |
-| `LLAMA_LANES_SPLIT_FRAC` | `0.55` | tuning (value) | Fraction of the batch the first sub-ubatch takes (clamped to [0.1, 0.9], rounded up to 64). |
+*No artifact is currently in `optional/`; the two-lane prefill that used to be here is block `0019` (§61).*
 
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §18.*
 
@@ -1551,3 +1546,20 @@ the ub <= 8 Q6_K-hc point, and the two switches are [`DIAGNOSTIC.md`](DIAGNOSTIC
 `MTMD_MMAP` (default on; `=0` restores the read path) is a kill switch and A/B arm for the block `0018` CPU
 projector file mapping.  The mechanism, the mapping log line, the measured RssAnon/RssFile delta and
 `scripts/gate-mtmd-mmap.sh` (gate 69) are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §60.
+
+## 61. The two-lane prefill (block `0019`, r535) — `--two-lane-prefill` / `-tlp`
+
+**Off by default; enable with the command-line option `--two-lane-prefill` (short `-tlp`).**  The old
+`LLAMA_PREFILL_LANES` env var is retired.  The option runs consecutive prefill ubatches on two backend schedulers
+with interleaved splits.  It is eligible only on a `-sm layer` split with >= 2 non-CPU backends, no pipeline
+parallelism (e.g. any `-ot` override), a target context (never a draft) and no cache-managed routed-expert
+tier (`-ncmoe` / `-lme` / `--host-experts` / `--moe-cache-mib`); when requested on any other layout it prints
+`--two-lane-prefill (-tlp) ignored (...)` to stderr and stays single-lane.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_LANES_SPLIT_MIN` | `1024` | tuning (value) | Minimum batch size in tokens for the sub-ubatch split; `0` disables the split (whole-ubatch pairing only).  The split is gated exactly like the pair.  Only read when the option is on. |
+| `LLAMA_LANES_SPLIT_FRAC` | `0.55` | tuning (value) | Fraction of the batch the first sub-ubatch takes (clamped to [0.1, 0.9], rounded up to 64).  Only read when the option is on. |
+
+*The diagnostics and A/B arms for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §61; the option's help is
+in the generated `tools/{cli,server,completion}/README.md`.*

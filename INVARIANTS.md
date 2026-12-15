@@ -6718,3 +6718,38 @@ Record: `WORKLOG.md` 261215.011; `DIAGNOSTIC.md` §10.9; `ENVIRONMENT.md` §10.8
 Record: `WORKLOG.md` 261215.013; `DIAGNOSTIC.md` §60; `ENVIRONMENT.md` §60; `patches/README.md` (261215.013
 + block `0018`); `benchmarks/2026-12-15-pr511-mmproj-mmap.md`; `archive/work/mmproj-mmap/`;
 `upstream/mmproj-mmap/`; `CONTRIBUTORS.md` (PR #511).
+
+## r535 (2026-12-15) — optionally-compiled code is still paid for every PR: optional `0100` (two-lane prefill) becomes block `0019`, off by default behind `--two-lane-prefill` / `-tlp`
+
+1. **Promotion, and the option.**  Two-lane prefill was optional block `0100` (`optional/two-lane-prefill/`),
+   which forced every PR/release validation to build the optional-applied tree a second time (gate 47).  It is
+   now official block **`0019`** in the default delivery (20 official + temporary `0300` = 21 patches, release
+   `v20-...`), **off by default**, activated by the new `--two-lane-prefill` / `-tlp` CLI option
+   (`llama_context_params.two_lane_prefill` -> `cparams.two_lane_prefill`); `LLAMA_PREFILL_LANES` is retired.
+   The arm gate in `llama_context::sched_reserve()` sets `prefill_lanes = 2` only when requested AND
+   `n_gpu >= 2`, no pipeline parallelism, not a draft, `no_alloc` false, and no host-expert/cache-managed tier;
+   any requested-but-ineligible context prints `--two-lane-prefill (-tlp) ignored (...)` to stderr so it is
+   visible at llama-cli's default verbosity (the old `LLAMA_LOG_WARN` was filtered without `-lv`).
+2. **The gate arm was stale since r507.**  `scripts/gate-two-lane-prefill.sh` expected `moe_cache = 1` for
+   `--moe-cache-mib` on a device-resident model, but r507 made that option translate to
+   `MOE_EXPERT_CACHE_MIB_TOTAL` and leave `cparams.moe_cache_size = 0`; the pair therefore armed with budget 0
+   (no arena, `MOE expert cache: ... budget 0 MiB/device`) and the arm failed 2/14.  Fixed: the arm now runs
+   `--moe-cache-mib 8192` on the cache-managed host tier (clearing the 2048 MiB/device floor) and asserts
+   `host_experts = 1`; the C-API `moe_cache = 1` branch remains in the arm gate for callers that set
+   `llama_context_params.moe_cache_size` directly.
+3. **Rule.**  An option that activates a shared-scheduler feature must print its refusal visibly when requested
+   on an ineligible layout; a gate arm that names a CLI flag which has since been translated to another
+   mechanism is vacuous or misleading — re-anchor it on the tier the translation actually reaches.
+4. **Tree and gates.**  Default tree `2c85882f1d818ce5844432949b2b2c53526c0cb0` / tip `fd8be1651` (deterministic
+   apply at `8e821c729`).  `validate-set.sh` OK (21/21 strict, 0 optional, promotion decision row in
+   `FILE-SET-RETIREMENTS.tsv`, closure 11, block syntax 76); `all` build clean; `check-shlib-symbols.sh` 16/16;
+   `check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6318); `check-windows-portability.sh` OK;
+   `gate-optional-build.sh` SKIP (0 artifacts); `gate-two-lane-prefill.sh` **PASS 15/15** (engaged census +
+   `pair decided: ... interleaved=1`, text `86b7f9b5aa80` across default and `-tlp`, refusals on tensor / host /
+   moe-cache host tier, GPU journal clean); coherence 4B `-p "The capital of France is" -n 20` = `1c5d32ac537d`
+   (default off); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `check-offline-tests.sh` PASS;
+   generated docs regenerated in block `0019`.
+
+Record: `WORKLOG.md` 261215.015; `patches/README.md` (261215.015 + block `0019`); `MANIFESTS.md` gate 67;
+`ENVIRONMENT.md` §61; `DIAGNOSTIC.md` §61; `archive/work/two-lane-prefill/`;
+`scripts/gate-two-lane-prefill.sh`; `CONTRIBUTORS.md` (@slavap).

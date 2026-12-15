@@ -80,8 +80,9 @@ while IFS= read -r _p; do OPT_PATCHES+=("$_p"); done < <(
         | LC_ALL=C sort -n | cut -f2-)
 N_OPT="${#OPT_PATCHES[@]}"
 if [ "$N_OPT" -eq 0 ]; then
-    echo "ERROR: no optional artifacts under optional/*/01xx-*.patch -- nothing to build" >&2
-    exit 2
+    echo "==> optional-artifact build gate: optional/ holds no 01xx artifacts (the only one, 0100, was promoted to"
+    echo "    official block 0019 at r535) -- nothing to build; OPTIONAL_BUILD=SKIP (no artifacts)"
+    exit 0
 fi
 [ -n "$EXPECT_TREE" ] || { echo "ERROR: no cumulative optional tree (release.json.optional_tree is empty; pass --expect-tree)" >&2; exit 2; }
 
