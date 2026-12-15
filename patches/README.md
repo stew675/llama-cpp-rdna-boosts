@@ -95,6 +95,58 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261215.005 amendment: exact per-32 Q8_1 x IQ4_NL INT8-WMMA dense prefill and fused SwiGLU becomes the default (contributor PR #528, register @zhq445078388), block `0006`
+
+**What it carries.**  Contributor PR #528 (`@zhq445078388`, register in `CONTRIBUTORS.md`; archived at
+`archive/work/fix-pr492-pr497-iq4nl-exact-i8-r527/`) adds the default-on RDNA4 exact per-32 `Q8_1 x IQ4_NL`
+INT8-WMMA dense path: `mmb_iq4nl_exact_gemm_kernel<128,128>` / `<64,64>` and
+`mmb_iq4nl_exact_glu_kernel`, reading the native 18-byte `block_iq4_nl` (d + 16 packed nibbles) directly,
+unpacking the `kvalues_iq4nl` codebook through 3x `v_perm_b32` into signed int8, and running
+`v_wmma_i32_16x16x16_iu8` against the exact per-32 `Q8_1` activation quantizer/cache PR #501 added, with the
+same `fmaf((float) iacc * dA, dB, acc)` accumulation.  It intercepts ahead of the RDNA4 `mmb_tall_shape`
+7-bit BF16 path (an IQ4_NL GDN recurrent gate projection M=48 K=5120 T>=2048 read mean KLD 0.016157 / max KLD
+19.05 against stock MMQ on the contributor's 15.01 GiB all-IQ4_NL requant).  Admission: IQ4_NL dense weights,
+`M >= 16`, `K >= 64` and `K % 64 == 0`, `T >= GGML_CUDA_MMB_IQ4NL_I8_MIN_T` (128), contiguous, non-compute
+weight buffer, 4-byte-aligned data; RDNA4 only, subordinate to `GGML_CUDA_MMB=0` and to the opt-in
+`MMB_I8=1` / `MMB_FP8=1` arms.  Knobs: `GGML_CUDA_MMB_IQ4NL_I8` (default `1`), `_IQ4NL_I8_GLU` (default `1`),
+`_IQ4NL_I8_MIN_T` (default `128`); census `MMB_IQ4NL_CENSUS` under `GGML_CUDA_MMB_LOG=1`.  The submission's
+test change was one `MUL_MAT_FUSION` IQ4_NL case; the fold adds four `MUL_MAT type_a=iq4_nl` cases (`m=48` and
+`m=193`, both `n=257,k=320` for the `<64,64>` tile and partial tiles; `m=128,n=128,k=64` aligned minimum; and
+`m=1024,n=1024,k=64` for the `<128,128>` tile past the `nsm*2` workgroup threshold), because at the default
+`min_t` the pre-existing eval cases never reached the dense kernels (`gemms=0` before the fold).
+
+**Assessment notes (claims measured, not assumed).**  The submitted code needed no functional correction:
+exactness, text identity, census and speed all reproduce here on gfx1201 / ROCm 10.2.  Two claims are stated
+narrower in this record: (1) the tall-shape BF16 regression requires an IQ4_NL `ssm_alpha`/`ssm_beta` -- the
+local 16.24 GiB `Qwen3.8-27B-IQ4_NL` keeps those weights F32, so its default-vs-`MMB=0` KLD at -c 2048/chunks 4
+reads 0.000000 and the regression is the contributor's 15.01 GiB requant's; (2) `MMB_IQ4NL_CENSUS` is silent on
+a long prompt on gfx1100/gfx1151 (where the generic non-RDNA4 MMB dense path handles the long prompt), but a
+prompt in `[128, mmb_min_t)` prints the `non_rdna4` fallback line, exactly as `MMB_Q80_CENSUS` already does.
+The `M >= 16` floor also leaves the M=4 HC-inject shape (Qwen3.8-Flash-Next IQ4_NL) on its pre-existing path,
+matching `tall_min_m=16`; it is documented, not a defect.
+
+**Where it landed / verified.**  Block `0006` only (blocks `0007`-`0300` replayed strictly, closure 11, block
+syntax 76); on tree `f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f` (optional `0100` tree
+`b4bf0a2971eb7b142d77b93cf9e5db76368a021d`, sha256
+`9bba6661966a41c89005eb8c742ff3e033e2bd05f2940a1b3a731b3fdc2bb56e`): `validate-set.sh` OK (strict apply/tree,
+optional strict apply/tree, rung 0 unexplained/0 new, closure 11, syntax 76, credit 0 debt, Windows
+portability/system headers/hygiene OK), whole-set `all` build clean, `check-shlib-symbols` 16/16,
+`check-offline-tests` PASS (4 environment-exempt), `check-gen-docs` ok, `check-windows-paths` 6296,
+`gate-optional-build` PASS (all, 16/16 shlibs), coherence `111 chars sha=7e6229b260f6`, canonical
+`gate-prefill-logits` 0.000000 / 100.000 %, IQ4_NL point (`ctx 512 / chunks 10 / ub 512`, `Qwen3.8-27B-IQ4_NL`)
+**0.000000 / 100.000 %** against `GGML_CUDA_MMB_IQ4NL_I8=0` (base PPL 7.4023, base sha256 `109c7b14...`),
+fused-vs-unfused chain **0.000001 / 100.000 %** (chunks 4, against `_GLU=0`), one greedy hash (`171 chars
+sha=c04477909872`) across default / `_IQ4NL_I8=0` / `_GLU=0` / `MMB=0`, `test-backend-ops MUL_MAT IQ4_NL`
+**97/97** default (census `gemms=4 dense_128=1 dense_64=3`) and **97/97** at `MIN_T=16` (`gemms=13 dense_128=3
+dense_64=10`, `fallback=2` includes `m_lt_16=1`), `MUL_MAT_FUSION iq4_nl` 1/1, `MUL_MAT Q8_0` 127/127,
+`MUL_MAT_ID` 1527/1527, `gate-mmb-fp8.sh --skip-kld` PASS (default `108 chars sha=97799798a6b1`, `FP8=1`
+`gemms=1191 glu_pairs=189`), `gate-mmb-i8.sh --skip-kld` PASS (14 passed/0 failed/4 skipped, default
+`sha=f89b858b7fbd`, `I8=1` `gemms=397 glu_pairs=63`), `llama-bench` pp512/pp2048/pp4096 **+4.5 %** 1 device
+with `ROCBLAS_USE_HIPBLASLT=0` on the standard 27B IQ4_NL file (its 257 IQ4_NL layers are mixed with Q6_K/Q8_0),
+gfx1100/gfx1151 `mmb.cu` compiles clean (0 warnings) and runtime inert (default text == `_IQ4NL_I8=0` on both
+boxes; long-prompt census silent; short-prompt `non_rdna4` fallback noted above), GPU-fault scan clean.  The
+contributor's Windows/gfx1201 arms remain theirs.
+
 ### 261215.003 amendment: activation-cache key, root and capacity fixes for the RDNA4 quantized dense arms (contributor PR #527, register @zhq445078388), block `0006`
 
 **What it carries.**  Contributor PR #527 (`@zhq445078388`, register in `CONTRIBUTORS.md`; archived at
@@ -2397,8 +2449,20 @@ cases cover the partial M/T/K tiles (127/127).  Speed: pp2048/pp4096 **+7.7..+9.
 flat.  Record: `benchmarks/2026-12-14-pr501-q80-i8-dense.md`; `INVARIANTS.md` r517; `DIAGNOSTIC.md` §10.6 /
 `ENVIRONMENT.md` §10.5; `CONTRIBUTORS.md` (PR #501).
 
+**r530 (contributor PR #528, @zhq445078388): the RDNA4 exact per-32 Q8_1 x IQ4_NL INT8-WMMA dense prefill is
+the DEFAULT.**  `mmb.cu` gains an exact-arithmetic dense GEMM and fused dense `gate+up+SwiGLU` for `IQ4_NL`
+(native `block_iq4_nl` nibble codebook unpacked through 3x `v_perm_b32` to signed int8, the exact per-32 Q8_1
+activations from PR #501, `<128,128>` / `<64,64>` tiles).  `GGML_CUDA_MMB_IQ4NL_I8=0` restores stock MMQ,
+`GGML_CUDA_MMB_IQ4NL_I8_GLU=0` stops the fused lane, `GGML_CUDA_MMB_IQ4NL_I8_MIN_T` (128) is the admission
+width; subordinate to `GGML_CUDA_MMB=0` and to the opt-in `MMB_I8=1` / `MMB_FP8=1` arms.  The IQ4_NL point reads
+**0.000000 / 100.000 %** against the kill switch and the fused chain 0.000001 / 100.000 %; one greedy hash spans
+four arms; the fold adds four `MUL_MAT` IQ4_NL cases that reach both tile geometries at the default `min_t`
+(97/97).  Speed: **+4.5 %** pp512..pp4096 on the standard 27B IQ4_NL file (the contributor's all-IQ4_NL requant
+measured +9.7..11.2 %).  Record: `benchmarks/2026-12-15-pr528-iq4nl-i8-dense.md`; `INVARIANTS.md` r530;
+`DIAGNOSTIC.md` §10.7 / `ENVIRONMENT.md` §10.6; `CONTRIBUTORS.md` (PR #528).
+
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
-`GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,
+`GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ4NL_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
 `GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`), `GGML_CUDA_MOE_KQ_F16_GLU`,

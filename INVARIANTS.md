@@ -6499,3 +6499,59 @@ Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`)
    gfx1151 single-TU compiles of `mmb.cu` clean (0 warnings), GPU-fault scan clean.  The contributor's
    Windows/gfx1201 arms remain theirs; the non-RDNA4 runtime gate arms remain skipped on this gfx1201 box (the
    changed code is RDNA4-gated and compiles clean for both other arches).
+
+## r530 (2026-12-15, contributor PR #528, @zhq445078388) -- an exact per-32 `Q8_1 x IQ4_NL` INT8-WMMA dense path is default-on on RDNA4, and it must intercept the tall-shape BF16 path before `mmb_tall_shape` decides
+
+1. **What the arm is and why it is default-on.**  `mmb_iq4nl_exact_gemm_kernel<128,128>` / `<64,64>` and
+   `mmb_iq4nl_exact_glu_kernel` (mmb.cu, block `0006`) read the native 18-byte `block_iq4_nl` (`d` + 16 packed
+   nibbles), unpack `kvalues_iq4nl[16]` through 3x `v_perm_b32` into signed int8, and run
+   `v_wmma_i32_16x16x16_iu8` against the exact per-32 `Q8_1` activation quantizer/cache PR #501 added
+   (`mmb_q80_i8_activation`, kind `MMB_ACT_Q8_1_PER32`), accumulating with `fmaf((float) iacc * dA, dB, acc)`.
+   The arithmetic is exact per-32 integer, so the only difference from stock MMQ is the FP32 split-K reduction
+   order.  Admission: `IQ4_NL` dense weights, `M >= 16`, `K >= 64` and `K % 64 == 0`,
+   `T >= GGML_CUDA_MMB_IQ4NL_I8_MIN_T` (128), contiguous, non-compute weight buffer, 4-byte-aligned data;
+   RDNA4 only.  Knobs `GGML_CUDA_MMB_IQ4NL_I8` (default 1, kill switch restores stock MMQ),
+   `GGML_CUDA_MMB_IQ4NL_I8_GLU` (default 1), `GGML_CUDA_MMB_IQ4NL_I8_MIN_T` (default 128); census
+   `MMB_IQ4NL_CENSUS` under `GGML_CUDA_MMB_LOG=1`.  Subordinate to `GGML_CUDA_MMB=0` and the opt-in
+   `MMB_I8=1` / `MMB_FP8=1` arms.
+2. **It must intercept ahead of `mmb_tall_shape`, and the regression claim needs an IQ4_NL tall weight.**
+   On RDNA4 `mmb_tall_shape` admits an `IQ4_NL` dense GEMM at `M <= 384, K >= 4096, T >= 2048` into the
+   7-bit BF16 tile; an IQ4_NL GDN recurrent gate projection (`M=48, K=5120`) took that path and read mean KLD
+   `0.016157` / max `19.05` against stock MMQ on the contributor's 15.01 GiB all-IQ4_NL requant.  The standard
+   local 16.24 GiB `Qwen3.8-27B-IQ4_NL` keeps `ssm_alpha`/`ssm_beta` **F32**, so its default-vs-`MMB=0` KLD at
+   `-c 2048 --chunks 4 -ub 2048` reads `0.000000` and the regression is NOT a standard-file property: it needs a
+   file whose tall `IQ4_NL` weights were actually quantized.  The new arm's predicate is checked before the
+   generic tall/dense path in `ggml_cuda_mmb_supported_mm`, so `M >= 16` shapes are intercepted; `M < 16`
+   (the qwen4exp `hc_*_inject` M=4, below the tall tile's `tall_min_m=16`) is deliberately declined and keeps
+   its pre-existing path.
+3. **Measured here (gfx1201, 3x R9700, ROCm 10.2; canonical point ctx 512 / chunks 10 / `-ub 512` on
+   `Qwen3.8-27B-IQ4_NL`).**  `gate-prefill-logits.sh --ab "GGML_CUDA_MMB_IQ4NL_I8=0"`: mean KLD **0.000000** /
+   same-top-p **100.000 %** (base PPL 7.4023, base sha256 `109c7b14...`); fused vs unfused
+   (`--ab "GGML_CUDA_MMB_IQ4NL_I8_GLU=0"`, chunks 4) **0.000001 / 100.000 %**; one greedy hash (`171 chars
+   sha=c04477909872`) across default / `_IQ4NL_I8=0` / `_GLU=0` / `MMB=0`; `llama-bench` pp512/pp2048/pp4096
+   **+4.5 %** on the standard file (its 257 IQ4_NL layers are mixed with Q6_K/Q8_0; the contributor's
+   all-IQ4_NL file measured +9.7..11.2 %).  `test-backend-ops MUL_MAT type_a=iq4_nl` **97/97** default
+   (`gemms=4 dense_128=1 dense_64=3`) and **97/97** with `MIN_T=16` (`gemms=13 dense_128=3 dense_64=10`,
+   `fallback=2` with `m_lt_16=1,k_not_mult=1`); `MUL_MAT_FUSION iq4_nl` 1/1; `MUL_MAT Q8_0` 127/127;
+   `MUL_MAT_ID` 1527/1527.
+4. **The submission's one test case left the dense kernels unreached at the default `min_t`; the fold added
+   four.**  At `MIN_T=128` the pre-existing IQ4_NL `MUL_MAT` eval cases never reach the arm (`gemms=0` before the
+   fold), so the submission's only added case (one `MUL_MAT_FUSION iq4_nl`, which reaches the fused lane) gave
+   no oracle for either dense tile.  The fold adds `m=48,n=257,k=320` and `m=193,n=257,k=320` (`<64,64>`, partial
+   M/T), `m=128,n=128,k=64` (aligned minimum) and `m=1024,n=1024,k=64` (`<128,128>`, 64 workgroups past the
+   `nsm*2` threshold); the two tile geometries are now both exercised at the default.
+5. **`MMB_IQ4NL_CENSUS` is NOT silent on every non-RDNA4 prompt.**  On gfx1100/gfx1151 a long prompt is served
+   by the generic non-RDNA4 MMB dense path and prints no line, but a prompt in `[128, mmb_min_t)` is declined at
+   the `non_rdna4` fallback and the census prints `non_rdna4>0` -- the same pattern as `MMB_Q80_CENSUS`.  Runtime
+   inertness was verified on both boxes (default text == `_IQ4NL_I8=0`), and `mmb.cu` compiles clean on
+   gfx1100/gfx1151.
+6. **Where it landed / gates on tree `f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f` (optional tree
+   `b4bf0a2971eb7b142d77b93cf9e5db76368a021d`, sha256
+   `9bba6661966a41c89005eb8c742ff3e033e2bd05f2940a1b3a731b3fdc2bb56e`).**  Block `0006` only (blocks
+   `0007`-`0300` replayed strictly; closure 11, block syntax 76).  `validate-set.sh` OK; whole-set `all` build
+   clean; `check-shlib-symbols` 16/16; `check-offline-tests` PASS (4 environment-exempt); `check-gen-docs` ok;
+   `check-windows-paths` 6296; `gate-optional-build` PASS (all, 16/16 shlibs); coherence `111 chars
+   sha=7e6229b260f6`; canonical `gate-prefill-logits` 0.000000 / 100.000 %; `gate-mmb-fp8.sh --skip-kld` PASS
+   (default `108 chars sha=97799798a6b1`, `FP8=1` `gemms=1191 glu_pairs=189`); `gate-mmb-i8.sh --skip-kld` PASS
+   14/0/4 (default `sha=f89b858b7fbd`, `I8=1` `gemms=397 glu_pairs=63`); gfx1100/gfx1151 compile + runtime
+   inert; GPU-fault scan clean.  The contributor's Windows/gfx1201 arms remain theirs.

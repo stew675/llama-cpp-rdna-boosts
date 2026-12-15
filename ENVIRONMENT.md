@@ -544,6 +544,34 @@ only (inert on `gfx1100`/`gfx1151`).  Subordinate to `GGML_CUDA_MMB=0` and to th
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.6.*
 
+### 10.6 `GGML_CUDA_MMB_IQ4NL_I8` — RDNA4 exact per-32 Q8_1 x IQ4_NL INT8-WMMA dense prefill (default ON, exact)
+
+**On by default on RDNA4 (`gfx1200`/`gfx1201`), exact arithmetic.**  Routes `IQ4_NL` dense prefill GEMMs and the
+fused dense `gate+up+SwiGLU` lane through `v_wmma_i32_16x16x16_iu8`: the native 18-byte `block_iq4_nl`
+(`d` + 16 packed nibbles) is read directly, its 16-entry `kvalues_iq4nl` codebook unpacked through 3x
+`v_perm_b32` into signed int8, and the activations quantized with the same exact per-32 `Q8_1` rule/cache as
+§10.5.  It replaces stock MMQ on the same shapes (the only difference is the FP32 split-K reduction order) and
+intercepts ahead of the RDNA4 `mmb_tall_shape` 7-bit BF16 path, which a ~15 GiB all-IQ4_NL 27B requant took for
+its GDN `ssm_alpha`/`ssm_beta` projections (M=48 K=5120 T>=2048: mean KLD 0.016157 / max KLD 19.05 against
+stock MMQ).  Measured here on this box (`Qwen3.8-27B-IQ4_NL`, ctx 512 / chunks 10 / `-ub 512`): prefill-logit
+**mean KLD 0.000000 / same-top-p 100.000 %** against the kill-switch stock MMQ, fused-vs-unfused chain
+**0.000001 / 100.000 %**, one greedy hash across default / `_IQ4NL_I8=0` / `_GLU=0` / `MMB=0`; `llama-bench`
+pp512/pp2048/pp4096 **+4.5 %** on the standard file (the contributor's all-IQ4_NL requant measured
++9.7..11.2 %).  Admission: `IQ4_NL` dense weights, `M >= 16`, `K >= 64` and `K % 64 == 0`,
+`T >= GGML_CUDA_MMB_IQ4NL_I8_MIN_T` (128), contiguous, non-compute weight buffer, 4-byte-aligned data; RDNA4
+only (inert on `gfx1100`/`gfx1151`).  Subordinate to `GGML_CUDA_MMB=0` and to the opt-in
+`GGML_CUDA_MMB_I8=1` / `GGML_CUDA_MMB_FP8=1` arms.  The `M >= 16` floor matches the tall tile's
+`tall_min_m`, so a `M=4` HC-inject shape stays on its pre-existing path.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_IQ4NL_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the exact IQ4_NL dense path and restores stock MMQ; the census and every other decision stay unchanged. |
+| `GGML_CUDA_MMB_IQ4NL_I8_GLU` | **`1`** | kill-switch / tuning | `=0` keeps the standalone dense IQ4_NL GEMMs and disables only the fused dense `gate+up+SwiGLU` lane (the census then reads `glu=0 glu_pairs=0` with `dense` doubled). |
+| `GGML_CUDA_MMB_IQ4NL_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the arm.  Below it the prompt stays completely inert (no launch, no census line), which keeps the whole decode/verify band on the pre-existing kernels. |
+
+*The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.7.*
+
 ---
 
 ## 11. Diagnostics and profiling

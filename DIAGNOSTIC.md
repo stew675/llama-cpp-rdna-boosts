@@ -689,6 +689,48 @@ subordination; `GGML_CUDA_MMB_Q80_I8=0` is the exact-fallback A/B arm for `gate-
 
 *The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.5.*
 
+### 10.7 `GGML_CUDA_MMB_IQ4NL_I8` — kill-switch order, census, and op/gate coverage (block `0006`)
+
+**Kill-switch order.**  `GGML_CUDA_MMB_IQ4NL_I8=0` restores stock MMQ and prints no `MMB_IQ4NL_CENSUS` line.
+`GGML_CUDA_MMB_IQ4NL_I8_GLU=0` keeps the standalone dense IQ4_NL GEMMs and stops only the fused
+`gate+up+SwiGLU` lane (`glu=0 glu_pairs=0`, `dense` doubles).  `GGML_CUDA_MMB=0` stops the arm as well
+(`mmb=0 gemms=0` with `mmb_off > 0`).  The opt-in arms take precedence: `GGML_CUDA_MMB_I8=1` and
+`GGML_CUDA_MMB_FP8=1` select their own census lines instead (the IQ4_NL arm is subordinate to both).  The arm
+stands down while a graph capture is active (`ggml_backend_cuda_context::capturing`), like its siblings;
+`MIN_T` keeps it out of the <= 16-row captured graphs by default.  `M >= 16` is the admission floor (the tall
+tile's `tall_min_m`), so an `M=4` HC-inject GEMM is declined (`shape(m_lt_16)` when `MIN_T` is lowered) and
+keeps its pre-existing path; `K` must be a multiple of 64, `T >= min_t`.
+
+**Census (`GGML_CUDA_MMB_LOG=1`).**  No variable of its own: one `MMB_IQ4NL_CENSUS` line per device at context
+teardown, silent when `IQ4NL_I8=0`, `MMB_LOG=0`, or the arm is not this process's selected dense arm:
+
+```
+MMB_IQ4NL_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=240 dense_128=146 dense_64=0 glu_pairs=47
+  fallback=0(mmb_off=0,non_rdna4=0,shape=0(m_lt_16=0,k_not_mult=0,noncontig=0,rows=0),short_t=854)
+```
+
+`gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why an IQ4_NL GEMM was declined
+(`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
+`T < min_t`).  On a **non-RDNA4** box a long prompt is served by the generic MMB dense path there and prints
+nothing, but a prompt in `[128, mmb_min_t)` prints the `non_rdna4` fallback line -- the same pattern as
+`MMB_Q80_CENSUS`; the arm is runtime-inert there (default text == `_IQ4NL_I8=0`).  `short_t > 0` is always
+there on a decode run, and a short-only run emits no line (so a sub-`MIN_T` prompt is silent).
+
+**Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` IQ4_NL cases that reach the arm at
+the default `min_t` (`m=48,n=257,k=320` and `m=193,n=257,k=320` for the `<64,64>` tile and partial M/T;
+`m=128,n=128,k=64` the aligned minimum; `m=1024,n=1024,k=64` the `<128,128>` tile past the `nsm*2` workgroup
+threshold) plus one `MUL_MAT_FUSION` IQ4_NL fused-GLU case; `MUL_MAT type_a=iq4_nl` reads 97/97 default and 97/97
+with `MIN_T=16` (`gemms=4`/`13`), `MUL_MAT_FUSION iq4_nl` 1/1, `MUL_MAT Q8_0` 127/127, `MUL_MAT_ID` 1527/1527.
+The model-level oracle is `gate-prefill-logits.sh --ab "GGML_CUDA_MMB_IQ4NL_I8=0"` on
+`Qwen3.8-27B-IQ4_NL` (mean KLD 0.000000 / 100.000 %) and the fused chain against
+`"GGML_CUDA_MMB_IQ4NL_I8_GLU=0"` (0.000001 / 100.000 % at ctx 512/chunks 4); the coherence/text arm is one
+greedy hash across default / `_IQ4NL_I8=0` / `_GLU=0` / `MMB=0`.  The sibling cost-record gates
+`gate-mmb-fp8.sh` / `gate-mmb-i8.sh` still pass their default/census/subordination arms on the new tree.
+
+---
+
+*The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.6.*
+
 ---
 
 ## 11. Diagnostics and profiling
