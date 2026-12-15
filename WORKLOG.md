@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.026 (r526) -- the release actions: tag `v19-8e821c729-r526`, delivery push, fork re-cut (tip `ac660891e`, tree `75fa909ec488`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r526` (tag object `c3246bc05`, pointing at
+`0aa2138f`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`:
+tree `75fa909ec48800e66180fd51a787c78a68a9b6f6`, tip `ac660891e382513b8224eebf74b655d9028466cb`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional
+`0100` tree on the new default is `4ccb96c10f287abb0d9de31d50223dc79ad4ed28` (sha256
+`f90f4018dd21966a5b7f1ac4989ae65d42ad79bec1d234ac2860687c27577e34`).  The `radiance` watcher polls for
+the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once
+it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261214.025 on the same tree
+`75fa909ec48800e66180fd51a787c78a68a9b6f6` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6282 paths,
+`gate-mixed-kv` 14/14 on the mixed-quant build, `gate-prefill-logits` 0.000000 / 100.000 %,
+`gate-qsa-multiseq-purity` 15/15 checks, coherence 111 chars sha=`7e6229b260f6`, `gate-optional-build`
+gate 47 PASS on optional tree `4ccb96c1...`, GPU-fault scan clean), so the refresh owed the re-cut, the
+`.tree`/`.tip` equality and the push: the re-cut applied all 20 patches strictly at `8e821c729`, matched
+tree `75fa909ec48800e66180fd51a787c78a68a9b6f6` / tip `ac660891e`, and pushed to the personal fork only.
+Gate evidence recorded on that tree and optional tree in the ledger.  PR #519 was answered with the
+assessment and the two fold corrections (K=Q8_0 scope on the V pack path; `-lv 2` on the gate's CPU-fallback
+check), then closed as folded.
+
 ## 261214.025 (r526) -- PR #519 folded: native mixed K/V in QSA/QSA3, the compiled-pair context gate and the FLASH_ATTN_QSA op oracle (block `0012` + `0300`)
 
 **What landed.**  Contributor PR #519 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds native mixed
