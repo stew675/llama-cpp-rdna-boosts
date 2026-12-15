@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.023 (r539) -- PR #535 folded: Win32 WDDM multi-GPU shared-memory accounting and live TDR headroom guards across blocks `0007`/`0008`/`0012`
+
+**What landed.**  Contributor PR #535 (`@zhq445078388`, register in `CONTRIBUTORS.md`) is promoted into the
+existing layer blocks (no new block).  Block `0007` (`wddm-mem.cu`): `ggml_hip_win_shared_mem_budget()` walks
+all visible discrete HIP adapters (dedup by LUID, skip integrated), separates the mirrored pinned/shared base
+from per-adapter local-VRAM SYSMEM overflow (`base_shared = max_d(max(ap_res_d - spill_d, vmi_nonlocal_d))`,
+`resident = max(max_d(ap_res_d), base_shared + sum_d(spill_d))`), and queries both LOCAL and NON_LOCAL VMI.
+Block `0008` (`moe-expert-cache.cu`): `win32_wddm_shm_pct()`, `win32_extra_slab_mib()` (`sum_d - max_d` for
+`GGML_CUDA_SLAB=1`), `win32_wddm_pin_headroom_ok()` (live hard ceiling `ceiling - min(ceiling/8, 2560)` MiB,
+50 ms refusal cache), `pool_ram_cap_locked()`'s fixed reserve `min(ceiling/5, 4096)` MiB before the percentage,
+the explicit-budget WARN, and the `device_guard` placement ahead of the clamp.  Block `0012`: the
+`table_pool_locked` auto-pool headroom refusal and clean `g_pinned_off_why`; the bounce-ring
+`bounce_drain_oldest_locked()` drain/reuse plus `seq` reuse update; and the span-ring `raw_bytes`/`reading`
+bookkeeping, fit preference, deferred `g_span_used` and error drain.  All `_WIN32 && GGML_USE_HIP` checks
+compile out on Linux/CUDA; the ring bookkeeping is shared code.  `MOE_HOST_POOL_WIN32_SHM_PCT=0` remains the
+sole opt-out; `MOE_HOST_POOL_RAM_PCT=0` no longer silently disables the live guard.
+
+**Review corrections.**  The submission's three `std::min<int64_t>` calls reintroduced the issue-#217
+Windows HIP codegen clash in `moe-expert-cache.cu` (the file's documented `moe_cache_min_i64` rule; the
+MANIFESTS block-09 grep expects 0) -- converted to `moe_cache_min_i64`, and the two stale
+`std::max<int64_t>` sites the r400 re-cut had put back in the same file to `moe_cache_max_i64`; the grep now
+reads 0.  `ENVIRONMENT.md` §1.2.1 and `DIAGNOSTIC.md` §1.3 were updated for the reserve/hard-ceiling arithmetic
+and the multi-adapter accounting.
+
+**Where it landed / trees.**  Block amendments only: `0007`, `0008`, `0012` (blocks `0000`-`0006`, `0009`-`0011`,
+`0013`-`0019`, `0300` replay strictly; closure 11 = baseline, block syntax 76 = baseline, rung reconciliation
+0 unexplained / 0 new).  `release.json` re-derived to `v20-8e821c729-r539` (deterministic tip `2842736e9`,
+default tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8`).
+
+**Assessment and accuracy.**  The PR's Windows claims (three-arm crash ablation, five-arm external-pin sweep
+with bit-exact greedy hashes `8a9f404cfc91cb96`, 1M-context 8-slot server arms, 22.15/22.26 GiB knife edge)
+are the contributor's (Windows 11, 2x R9700 gfx1201, 64 GiB, ROCm 10.0); no Windows host is in this repo's
+validation set.  Its reachability/hygiene claims reproduce here: the patch applies cleanly on r538, the
+`_WIN32 && GGML_USE_HIP` blocks compile out, and the shared ring edits are neutral and correct in the
+mechanism gates below.  The one defect found was the issue-#217 helper rule, fixed in the fold.
+
+**Gates on tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8` / tip `2842736e9` (gfx1201, ROCm 10.2 unless
+noted).**  Whole-set `all` build clean; `validate-set.sh` **OK** (21/21 strict apply/tree match, 0 optional,
+rung reconciliation 0 unexplained, closure 11, block syntax 76, credit OK, Windows/system-header/hygiene OK);
+`check-shlib-symbols.sh` **16/16**; `check-gen-docs.sh` ok; `check-offline-tests.sh` **PASS** (4 env-exempt);
+`check-windows-paths.sh` safe (6344 paths); `gate-host-pool.sh` **61/61** (every arm one hash per geometry,
+`pinlate` latch arm reaches the new bounce reuse, GPU journal clean); coherence 4B Q8_0 `-n 20` **100 chars
+`1c5d32ac537d`**, 3-GPU `-sm tensor` `-n 24` **111 chars `7e6229b260f6`**, 27B UD-Q4_K_XL `90 chars
+`d45e2221805a``, Flash-Next host-expert pool `147 chars` `e8e834bc572a` -- all equal to the r538 build; canonical
+`gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p 100.000 %**; GPU-fault scan clean.  Cross-arch:
+gfx1100 (`fingon`) and gfx1151 (`halo`) trees built clean and read coherent greedy text (`ad1333a99867` 27B
+Q4_K_M on gfx1100; `1c5d32ac537d` 4B Q8_0 on gfx1151); `halo` `gate-uma-experts.sh --quick` **60/60** (the
+span-ring prefill path: 11 258 coalesced spans, `pfverify` equal, `inplace`/`read`/eviction arms) and
+`gate-prefill-logits.sh` **mean KLD 0.000000 / 99.990 %**; `fingon` 27B coherence `ad1333a99867`.
+
+Record: `patches/README.md` (261215.023), `INVARIANTS.md` r539, `ENVIRONMENT.md` §1.2.1, `DIAGNOSTIC.md`
+§1.3, `benchmarks/2026-12-15-pr535-wddm-headroom.md`, `archive/work/win32-wddm-tdr-headroom-r535/`,
+`CONTRIBUTORS.md` (PR #535); the release actions follow in 261215.024.
+
 ## 261215.022 (r538) -- the release actions: tag `v20-8e821c729-r538`, delivery push, fork re-cut (tip `e1d2e370f`, tree `0c1715b4e5dafebc6c137ff0c1b48f7fa89f1db7`), PR #534 closed as folded
 
 **What was published.**  The annotated tag `v20-8e821c729-r538` on delivery commit `60333d72` on delivery

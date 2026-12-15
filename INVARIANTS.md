@@ -6843,3 +6843,43 @@ Record: `WORKLOG.md` 261215.019; `patches/README.md` 261215.019; `benchmarks/202
 Record: `WORKLOG.md` 261215.021; `patches/README.md` 261215.021; `DIAGNOSTIC.md` §62; `ENVIRONMENT.md` §62;
 `benchmarks/2026-12-15-pr534-gdn-verify.md`; `archive/work/gdn-verify-r531/`; `CONTRIBUTORS.md` (PR #534).
 
+
+
+## r539 (2026-12-15, contributor PR #535, @zhq445078388) — the WDDM pinned host pool accounts for every adapter's shared usage and enforces a live hard ceiling; the ring bookkeeping is neutral on Linux
+
+1. **Shared usage on WDDM is mirrored across adapters; local-VRAM spill is not.**  Hardware probing on
+   2x R9700 showed `hipHostMalloc` mirrors identically in every discrete adapter's `VMI.NON_LOCAL` and
+   `seg.Aperture`, while dedicated VRAM overflow (`VMI.LOCAL.CurrentUsage > Budget`) demoted to SYSMEM appears
+   only on the overflowing adapter.  `ggml_hip_win_shared_mem_budget()` therefore computes
+   `base_shared = max_d(max(ap_res_d - vram_spill_d, vmi_nonlocal_d))` and
+   `resident = max(max_d(ap_res_d), base_shared + sum_d(vram_spill_d))`, reducing to the previous
+   `max(ap_res, vmi_nonlocal)` on a single non-overflowing device.  `win32_extra_slab_mib()` adds
+   `sum_d(slab_d) - max_d(slab_d)` so `GGML_CUDA_SLAB=1` slabs are not double-counted against that `max_d`.
+2. **A proportional WDDM margin needs a fixed reserve and a live ceiling.**  On the reporter's 64 GiB box
+   `AvailableForReservation` is 24 002 MiB while the measured TDR cliff is 22.26 GiB, and the bounce/span rings
+   and ROCm/DWM staging take another ~1.3-2.5 GiB.  `pool_ram_cap_locked()` now deducts
+   `reserve = min(ceiling/5, 4096)` MiB before applying `MOE_HOST_POOL_WIN32_SHM_PCT` (default 70), and
+   `win32_wddm_pin_headroom_ok()` enforces a live hard ceiling
+   `ceiling - min(ceiling/8, 2560)` MiB before auto-sized pool / bounce / span pinned growth (50 ms cache on
+   recent refusals only; fresh query before any allowed allocation).  `MOE_HOST_POOL_WIN32_SHM_PCT=0` disables
+   all of it; an explicit `-lme N` / `MOE_HOST_POOL_MIB=N` stays honoured with one WARN.
+3. **The platform-independent ring edits are bookkeeping, not arithmetic.**  `bounce_acquire()` updates `seq`
+   on reuse and drains/reuses the oldest entry when `g_pinned_off` latches mid-run or growth is refused;
+   `span_buf_t` carries `raw_bytes` and `reading` (a background host read has no recorded event yet),
+   `span_buf_acquire()` prefers an already-fitting idle/busy entry and refuses growth above the hard ceiling
+   without bumping `g_span_used`, and `pf_read_spans_locked()` drains remaining in-flight read batches on
+   error.  `table_pool_locked()` moves its `device_guard` ahead of `pool_clamp_slots_to_ram()`.
+   Verified neutral on gfx1201 / ROCm 10.2: 4B Q8_0 `1c5d32ac537d` (1 GPU) and `7e6229b260f6` (3-GPU tensor),
+   27B UD-Q4_K_XL `d45e2221805a`, Flash-Next host-pool `e8e834bc572a` all equal the r538 build; canonical
+   `gate-prefill-logits` 0.000000 / 100.000 %; `gate-host-pool` 61/61; gfx1151 `gate-uma-experts --quick`
+   60/60 (span-ring prefill path, 11 258 spans, `pfverify` equal) and `gate-prefill-logits` 0.000000 / 99.990 %;
+   gfx1100/gfx1151 builds clean and coherent text; GPU journal clean.
+4. **The `moe-expert-cache.cu` `std::min/max<int64_t>` rule (issue #217) is load-bearing and easy to break.**
+   The submission's three new `std::min<int64_t>` and two stale `std::max<int64_t>` sites were converted to
+   `moe_cache_min_i64` / `moe_cache_max_i64`; the block-09 verification grep now reads 0.  The Windows arms
+   (three-arm crash ablation, five-arm external-pin sweep with bit-exact hashes, 1M-context 8-slot server arms,
+   22.15 GiB pass / 22.26 GiB TDR knife edge) remain the contributor's (r466/r479/r493 evidence model).
+
+Record: `WORKLOG.md` 261215.023; `patches/README.md` 261215.023; `ENVIRONMENT.md` §1.2.1; `DIAGNOSTIC.md` §1.3;
+`benchmarks/2026-12-15-pr535-wddm-headroom.md`; `archive/work/win32-wddm-tdr-headroom-r535/`;
+`CONTRIBUTORS.md` (PR #535).

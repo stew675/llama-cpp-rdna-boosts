@@ -136,6 +136,15 @@ negative arm (`INVARIANTS.md` r518).
 
 **The Windows WDDM slab cap (r515).**  Under `#if defined(_WIN32) && defined(GGML_USE_HIP)` the slab's `want`/`va` are capped per device against available host commit/2 and physical RAM (a 4 GiB safety margin) and 35% of TotalPhys across all GPUs; when the cap binds `-lv 4` prints `capping WDDM VMM slab <want> -> <cap> GiB (avail phys ..., avail commit ..., N device(s) remaining; hipMemMap uses 1x phys + 2x commit)`.  The pinned-pool WDDM reservation cap adds `ggml_cuda_slab_mapped_bytes_other(ggml_cuda_get_device())` -- the device-table position, not the runtime ordinal -- so a multi-GPU slab pair and the pool stay under the shared cliff.  Inert on Linux/CUDA.
 
+**The Windows WDDM pinned-pool headroom guards (r539, PR #535).**  `ggml_hip_win_shared_mem_budget()`
+walks every visible discrete adapter (a mirrored pinned/shared base from `max_d` plus each adapter's
+local-VRAM overflow from `sum_d`), and `win32_wddm_pin_headroom_ok()` enforces a live hard ceiling of
+`AvailableForReservation - min(AvailableForReservation/8, 2560)` MiB before the auto-sized pool
+(`table_pool_locked`), bounce-ring growth (`bounce_acquire`) and coalesced span-ring growth
+(`span_buf_ensure` / `span_buf_acquire`).  The guard is disabled only by `MOE_HOST_POOL_WIN32_SHM_PCT=0`
+(which also disables the prospective cap); `MOE_HOST_POOL_RAM_PCT=0` leaves it live unless that switch is
+also `0`.  Inert on Linux/CUDA; the Windows arms are the contributor's (r539 evidence model).
+
 **The slab's fit test, and which term gives way (r440).**  A slab that cannot be created prints the whole
 arithmetic (free VRAM, reserve, headroom, draft/aux, work, arena floor, transport) and the `MIN_ARENA_MIB` value
 that *would* have fitted; there is no variable here, only the one-shot message, so a report that quotes it has

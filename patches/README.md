@@ -54,6 +54,58 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261215.023 amendment: WDDM multi-GPU shared-memory accounting and live TDR headroom guards (contributor PR #535, register @zhq445078388), blocks `0007` + `0008` + `0012`
+
+**What it carries.**  A follow-up to PR #484's Windows WDDM pinned-pool cap: on multi-GPU Windows WDDM
+(2x R9700) shared usage must account for every discrete adapter, and late pinned growth must stop below a
+live hard ceiling rather than rely on a proportional margin.
+
+* **Block `0007` (`wddm-mem.cu`).**  `ggml_hip_win_shared_mem_budget()` walks all visible discrete HIP
+  adapters (dedup by LUID, skip `prop.integrated != 0`): `wddm_query_vmi()` adds the LOCAL group query and
+  `wddm_query_aperture_stats()` keeps the aperture sum.  `base_shared = max_d(max(ap_res_d - vram_spill_d,
+  vmi_nonlocal_d))` separates the mirrored pinned/shared usage from `total_vram_spill = sum_d(vram_spill_d)`,
+  and `resident = max(max_d(ap_res_d), base_shared + total_vram_spill)` (identical to the old
+  `max(ap_res, vmi_nonlocal)` on one non-overflowing adapter).  `wddm_luid()` caches `prop.integrated`.
+* **Block `0008` (`moe-expert-cache.cu`).**  `win32_wddm_shm_pct()` (default 70), `win32_extra_slab_mib()`
+  (`sum_d(slab_d) - max_d(slab_d)` for `GGML_CUDA_SLAB=1`) and `win32_wddm_pin_headroom_ok()` (live hard
+  ceiling `ceiling - min(ceiling/8, 2560)` MiB, 50 ms cache on recent refusals only).  `pool_ram_cap_locked()`
+  deducts `reserve = min(ceiling/5, 4096)` MiB before the percentage, `pool_clamp_slots_to_ram()`'s explicit
+  budget WARN names the hard ceiling and resident bytes, and `table_pool_locked()` moves `device_guard` ahead
+  of the clamp.  The two stale `std::max<int64_t>` sites are converted to `moe_cache_max_i64` (issue #217).
+* **Block `0012` (`moe-expert-cache.cu`, the rung that owns these regions' current shape).**  The
+  `table_pool_locked()` auto-pool refusal (`win32_wddm_pin_headroom_ok(alloc_bytes)`, clean
+  `g_pinned_off_why`, no duplicate `cudaHostAlloc` WARN), the bounce-ring `bounce_drain_oldest_locked()` helper
+  and its latch/headroom reuse paths plus `seq` update, and all span-ring bookkeeping: `span_buf_t::raw_bytes`
+  and `reading`, `span_buf_ensure()`'s headroom refusal before freeing/reallocating, `span_buf_acquire()`'s
+  fit preference / drain preference / deferred `g_span_used`, and `pf_read_spans_locked()`'s `reading` flag,
+  reordered submissions and error drain.  All `_WIN32 && GGML_USE_HIP` checks are compiled out on Linux/CUDA;
+  the ring bookkeeping is shared code.
+
+**Review correction (block `0008`).**  The submission's three new `std::min<int64_t>` calls reintroduced the
+issue-#217 Windows HIP codegen clash in `moe-expert-cache.cu`, which has the explicit `moe_cache_min_i64` /
+`moe_cache_max_i64` rule (issue #217; `MANIFESTS.md` block-09 verify grep expects 0).  Converted all three to
+`moe_cache_min_i64`, and the two stale `std::max<int64_t>` sites the r400 re-cut had put back in the same file
+to `moe_cache_max_i64`; the grep now reads 0.  `MOE_HOST_POOL_WIN32_SHM_PCT=0` remains the one opt-out and
+`MOE_HOST_POOL_RAM_PCT=0` no longer disables the live headroom guard with it (the WARN text says so).
+
+**Verified here (gfx1201 / ROCm 10.2, tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8`, tip `2842736e9`).**
+Whole-set `all` build clean; `validate-set.sh` OK (strict 21/21, closure 11 = baseline, block syntax 76 =
+baseline, rung reconciliation 0 unexplained); `check-shlib-symbols` 16/16; `check-offline-tests` PASS (4
+env-exempt); `check-windows-portability`/`check-windows-paths`/system headers clean; `check-gen-docs` ok.
+Neutrality: coherence 4B Q8_0 `1c5d32ac537d` (1 GPU) and `7e6229b260f6` (3 GPU tensor), 27B UD-Q4_K_XL
+`d45e2221805a` and Flash-Next host-expert `e8e834bc572a` all equal the r538 build; canonical
+`gate-prefill-logits.sh` **mean KLD 0.000000 / same-top-p 100.000 %**; `gate-host-pool.sh` **61/61** (including
+the `pinlate` latch arm reaching the new bounce reuse path); GPU journal clean.  Cross-arch: gfx1100 (`fingon`)
+and gfx1151 (`halo`) trees built clean; `halo` `gate-uma-experts.sh --quick` **60/60** (the span-ring prefill
+path: 11 258 coalesced spans, `pfverify` equal, in-place arm) and `gate-prefill-logits.sh` **0.000000 /
+99.990 %**; gfx1100/gfx1151 coherent greedy text.  The Windows arms (three-arm crash ablation, five-arm
+external-pin sweep with bit-exact hashes, 1M-context 8-slot server arms, 22.15/22.26 GiB knife edge) are the
+contributor's (r466/r479/r493 evidence model).
+
+Record: `WORKLOG.md` 261215.023; `INVARIANTS.md` r539; `ENVIRONMENT.md` §1.2.1; `DIAGNOSTIC.md` §1.3;
+`benchmarks/2026-12-15-pr535-wddm-headroom.md`; `archive/work/win32-wddm-tdr-headroom-r535/`;
+`CONTRIBUTORS.md` (PR #535).
+
 ### 261215.021 amendment: the GDN MTP verify-step launch folds (contributor PR #534, register @briansp2020), blocks `0007` + `0010` + `0011` + `0012` + `0016`
 
 **What it carries.**  On the `rs_replay` GDN path with `--spec-type draft-mtp` (Qwen4-35B-A3B and Flash-Next),

@@ -1,4 +1,4 @@
-From f1c60b862a259809db2f01d9b162d3af8f2fba17 Mon Sep 17 00:00:00 2001
+From bf391d7f1d929b7ce1c430c9fd59326f3c3133c9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -39,7 +39,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
  ggml/src/ggml-cuda/mmvq.cu                    |     5 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13309 +++++++++++++++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13401 +++++++++++++++-
  ggml/src/ggml-cuda/moe-expert-cache.h         |   326 +
  ggml/src/ggml-cuda/topk-moe.cu                |    25 +-
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
@@ -49,7 +49,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 14834 insertions(+), 27 deletions(-)
+ 28 files changed, 14926 insertions(+), 27 deletions(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -2032,10 +2032,10 @@ index d7eed5f8f..e5835ca56 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index dfdd6a33f..8763a627f 100644
+index dfdd6a33f..0062ee52d 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,52 +1,8856 @@
+@@ -1,52 +1,8948 @@
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
 +#include "moe-expert-cache.h"
@@ -4956,19 +4956,107 @@ index dfdd6a33f..8763a627f 100644
 +// `planned_total` is the pre-ceiling pinned size the caller was aiming for (FRAC / MIB / cov plan), i.e. the
 +// denominator the ceiling is compared against.  It is a process-wide number, so the scale is too.
 +// The `MOE_HOST_POOL_RAM_PCT` ceiling in bytes, measured once (0 = no ceiling: disabled, or no MemAvailable).
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// On Windows WDDM ROCm (measured on 64 GiB host, 2x R9700, ROCm 10.0), hipHostMalloc(portable|mapped)
++// pins non-evictable pages in the WDDM NON_LOCAL (SYSMEM) segment and does not always fail cleanly for
++// g_pinned_off to latch: D3DKMT NON_LOCAL AvailableForReservation reports ~24002 MiB (23.44 GiB on a
++// 64 GiB / 47.7 GiB shared budget), while empirical pass is 22.15 GiB and TDR trips at 22.26 GiB
++// (~1.18 GiB below AvailableForReservation; hipErrorLaunchFailure poisons the HIP context after ~19 s).
++static int win32_wddm_shm_pct() {
++    static const int pct = env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70);
++    return pct > 100 ? 100 : pct;
++}
++
++// Multi-GPU VMM slab accounting paired with multi-adapter `ggml_hip_win_shared_mem_budget()`.
++// `ggml_hip_win_shared_mem_budget()` takes `max_d` across discrete adapters for non-spill aperture /
++// NON_LOCAL bytes, so at most one adapter's slab (`max_slab`) is already reflected in `shm_resident_mib`.
++// Add only the remaining devices' slabs (`sum_d(S_d) - max_d(S_d)`) to avoid 2x overcounting under
++// `GGML_CUDA_SLAB=1` with asymmetric slab sizes across GPUs.  Returns 0 immediately when no slab is live.
++static int64_t win32_extra_slab_mib() {
++    const size_t total = ggml_cuda_slab_mapped_bytes_other(-1);
++    if (total == 0) {
++        return 0;
++    }
++    const int n_dev = ggml_backend_cuda_get_device_count();
++    size_t max_slab = 0;
++    for (int d = 0; d < n_dev && d < GGML_CUDA_MAX_DEVICES; ++d) {
++        const size_t other = ggml_cuda_slab_mapped_bytes_other(d);
++        const size_t own   = total > other ? (total - other) : 0;
++        if (own > max_slab) {
++            max_slab = own;
++        }
++    }
++    return (int64_t) ((total > max_slab ? (total - max_slab) : 0) >> 20);
++}
++
++// Live WDDM headroom check before any implicit pinned growth (auto-sized pool, bounce ring, span ring).
++// Keeps at least `cliff_reserve_mib` (12.5% of ceiling, up to 2560 MiB -- 1352 MiB / 1.32 GiB below the
++// 22.26 GiB empirical TDR cliff on a 64 GiB host) free below AvailableForReservation so growth stops cleanly
++// and reuses/falls back before crossing the TDR cliff.  Caller holds `g_mutex` and a `device_guard`.
++// A short 50 ms cache applies ONLY to recent refusals so burst stalls do not hammer D3DKMT under `g_mutex`;
++// any request that might be allowed always runs a fresh D3DKMT query.
++static bool win32_wddm_pin_headroom_ok(size_t need_bytes,
++                                       int64_t * out_ceil_mib      = nullptr,
++                                       int64_t * out_hard_ceil_mib = nullptr,
++                                       int64_t * out_res_mib       = nullptr) {
++    if (win32_wddm_shm_pct() <= 0 || need_bytes == 0) {
++        return true;
++    }
++    const int64_t need_mib = (int64_t) ((need_bytes + (1ull << 20) - 1) >> 20);
++    static int64_t s_refused_us   = 0;
++    static int64_t s_refused_ceil = 0;
++    static int64_t s_refused_hard = 0;
++    static int64_t s_refused_res  = 0;
++    const int64_t now_us = ggml_time_us();
++    if (s_refused_us > 0 && now_us - s_refused_us < 50000 && s_refused_res + need_mib > s_refused_hard) {
++        if (out_ceil_mib      != nullptr) { *out_ceil_mib      = s_refused_ceil; }
++        if (out_hard_ceil_mib != nullptr) { *out_hard_ceil_mib = s_refused_hard; }
++        if (out_res_mib       != nullptr) { *out_res_mib       = s_refused_res; }
++        return false;
++    }
++    int64_t shm_budget_mib = -1, shm_avail_res_mib = -1, shm_resident_mib = -1;
++    if (!ggml_hip_win_shared_mem_budget(&shm_budget_mib, &shm_avail_res_mib, &shm_resident_mib)) {
++        return true;
++    }
++    const int64_t ceiling_mib = shm_avail_res_mib > 0
++        ? shm_avail_res_mib
++        : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
++    if (ceiling_mib <= 0) {
++        return true;
++    }
++    const int64_t cliff_reserve_mib = moe_cache_min_i64(ceiling_mib / 8, 2560);
++    const int64_t hard_ceil_mib     = ceiling_mib > cliff_reserve_mib ? (ceiling_mib - cliff_reserve_mib) : 0;
++    const int64_t extra_slab_mib    = win32_extra_slab_mib();
++    const int64_t res_mib           = (shm_resident_mib > 0 ? shm_resident_mib : 0) + extra_slab_mib;
++    if (out_ceil_mib      != nullptr) { *out_ceil_mib      = ceiling_mib; }
++    if (out_hard_ceil_mib != nullptr) { *out_hard_ceil_mib = hard_ceil_mib; }
++    if (out_res_mib       != nullptr) { *out_res_mib       = res_mib; }
++    if (res_mib + need_mib > hard_ceil_mib) {
++        s_refused_us   = now_us;
++        s_refused_ceil = ceiling_mib;
++        s_refused_hard = hard_ceil_mib;
++        s_refused_res  = res_mib;
++        return false;
++    }
++    s_refused_us = 0;
++    return true;
++}
++#endif
++
 +static int64_t pool_ram_cap_locked() {
 +#if defined(_WIN32) && defined(GGML_USE_HIP)
-+    // An unrelated switch must not silently take the platform CRASH guard with it: the WDDM non-local cap is a
-+    // ceiling a pinned `hipHostMalloc` needs, and `MOE_HOST_POOL_RAM_PCT=0` ("no ceiling") returns below before
-+    // it is ever computed.  Say so once -- the failure mode is a TDR, not a refused allocation.
++    // An unrelated switch must not silently take the platform CRASH guard with it: `MOE_HOST_POOL_RAM_PCT=0`
++    // disables upfront proportional pool scaling (including the Windows non-local sizing cap), while the live
++    // WDDM hard ceiling still stops pinned growth before the TDR cliff unless `MOE_HOST_POOL_WIN32_SHM_PCT=0`
++    // is also set.  Say so once.
 +    {
 +        static bool warned = false;
-+        if (!warned && g_pool_ram_pct <= 0 && env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70) > 0) {
++        if (!warned && g_pool_ram_pct <= 0 && win32_wddm_shm_pct() > 0) {
 +            warned = true;
-+            GGML_LOG_WARN("%s: MOE_HOST_POOL_RAM_PCT=0 disables this ceiling AND the Windows non-local "
-+                          "reservation cap that goes with it; a pinned pool grown past WDDM "
-+                          "AvailableForReservation can stall and trip a GPU TDR (keep the RAM percentage above "
-+                          "0, or set MOE_HOST_POOL_WIN32_SHM_PCT=0 to opt out of the cap deliberately)\n",
++            GGML_LOG_WARN("%s: MOE_HOST_POOL_RAM_PCT=0 disables upfront proportional pool scaling (including "
++                          "the Windows non-local sizing cap), so early tables may fill up to the live WDDM hard "
++                          "ceiling and starve later tables; keep MOE_HOST_POOL_RAM_PCT > 0 for even scaling, or "
++                          "set MOE_HOST_POOL_WIN32_SHM_PCT=0 to disable the live TDR guard as well\n",
 +                          __func__);
 +        }
 +    }
@@ -4999,50 +5087,48 @@ index dfdd6a33f..8763a627f 100644
 +                          __func__, g_pool_ram_pct, (double) g_pool_ram_cap / (1024.0 * 1024.0));
 +        }
 +#if defined(_WIN32) && defined(GGML_USE_HIP)
-+        // On Windows WDDM ROCm (measured on 64 GiB host, 2x R9700, ROCm 10.0), hipHostMalloc(portable|mapped)
-+        // pins non-evictable pages in the WDDM NON_LOCAL (SYSMEM) segment and does not always fail cleanly for
-+        // g_pinned_off to latch: pushing pinned usage past D3DKMT NON_LOCAL AvailableForReservation (~24.0 GiB on
-+        // 64 GiB / 47.7 GiB shared budget; empirical pass at 22.15 GiB, TDR at 22.26 GiB) stalls ~19 s and trips
-+        // GPU TDR (hipErrorLaunchFailure, poisoning the HIP context). Clamp the pinned host pool to a safe
-+        // fraction (default 70%) of (AvailableForReservation - resident), leaving headroom for ROCm's pinned
-+        // staging/ring buffers and other processes (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables).
-+        const int shm_pct = env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70);
++        // Reserve a fixed WDDM floor (20% of ceiling, up to 4096 MiB) BEFORE scaling by
++        // MOE_HOST_POOL_WIN32_SHM_PCT: the empirical TDR cliff sits ~1.18 GiB below AvailableForReservation
++        // (22.26 GiB vs 23.44 GiB / 24002 MiB on 64 GiB hosts), and MoE's own pinned bounce/span rings plus
++        // ROCm/DWM staging consume another ~2-3 GiB.  A purely proportional 30% margin shrinks below that
++        // fixed overhead whenever external shared usage (e.g. a large KV pool mirror) is already high.
++        const int shm_pct = win32_wddm_shm_pct();
 +        if (shm_pct > 0) {
-+            const int pct_clamped = shm_pct > 100 ? 100 : shm_pct;
++            const int pct_clamped = shm_pct;
 +            int64_t shm_budget_mib = -1, shm_avail_res_mib = -1, shm_resident_mib = -1;
 +            if (ggml_hip_win_shared_mem_budget(&shm_budget_mib, &shm_avail_res_mib, &shm_resident_mib)) {
 +                const int64_t ceiling_mib = shm_avail_res_mib > 0
 +                    ? shm_avail_res_mib
 +                    : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
-+                // The current device as a position in this library's device table, not the runtime ordinal:
-+                // r401's per-arch filter renumbers them (ggml_cuda_get_device translates, INVARIANTS r511).
-+                // On Windows WDDM/HIP, hipMemMap bills each GPU's VMM slab against host shared/non-local
-+                // memory, while ggml_hip_win_shared_mem_budget only queries cur_dev's adapter. Add other
-+                // devices' mapped slabs so multi-GPU SLAB=1 + pinned host pool stays under the WDDM cliff.
-+                const int cur_dev = ggml_cuda_get_device();
-+                const int64_t other_slab_mib = (int64_t) (ggml_cuda_slab_mapped_bytes_other(cur_dev) >> 20);
-+                const int64_t res_mib  = (shm_resident_mib > 0 ? shm_resident_mib : 0) + other_slab_mib;
-+                const int64_t free_mib = ceiling_mib > res_mib ? (ceiling_mib - res_mib) : 0;
++                // `ggml_hip_win_shared_mem_budget()` now aggregates across all visible discrete adapters
++                // taking `max_d` of non-spill aperture / NON_LOCAL bytes, so at most one adapter's VMM slab
++                // is reflected in `shm_resident_mib`.  Add `win32_extra_slab_mib()` (`sum - max`) so multi-GPU
++                // `GGML_CUDA_SLAB=1` stays under the WDDM cliff without double-counting asymmetric slabs.
++                const int64_t extra_slab_mib = win32_extra_slab_mib();
++                const int64_t reserve_mib    = moe_cache_min_i64(ceiling_mib / 5, 4096);
++                const int64_t safe_ceil_mib  = ceiling_mib > reserve_mib ? (ceiling_mib - reserve_mib) : 0;
++                const int64_t res_mib  = (shm_resident_mib > 0 ? shm_resident_mib : 0) + extra_slab_mib;
++                const int64_t free_mib = safe_ceil_mib > res_mib ? (safe_ceil_mib - res_mib) : 0;
 +                const int64_t raw_cap  = (int64_t) ((double) free_mib * (double) pct_clamped / 100.0) * 1024 * 1024;
 +                // Keep >= 1 byte when ceiling_mib > 0 so pool_ram_cap_locked() > 0 stays armed even if
-+                // external shared usage has already exhausted AvailableForReservation (0 means disabled).
++                // external shared usage has already exhausted safe WDDM headroom (0 means disabled).
 +                const int64_t shm_cap  = ceiling_mib > 0 ? (raw_cap > 0 ? raw_cap : 1) : 0;
 +                if (free_mib <= 0) {
 +                    // The cap is in force and there is nothing left to pin.  Without this line the pool would
 +                    // collapse to a single slot with no explanation -- the numbers are in the log either way.
-+                    GGML_LOG_WARN("%s: the WDDM non-local segment group has no reservation headroom left "
-+                                  "(%lld MiB available for reservation, %lld MiB in shared use): the auto-sized "
-+                                  "pinned host pool is effectively disabled for this run "
-+                                  "(MOE_HOST_POOL_WIN32_SHM_PCT)\n",
-+                                  __func__, (long long) ceiling_mib, (long long) res_mib);
++                    GGML_LOG_WARN("%s: the WDDM non-local segment group has no safe reservation headroom left "
++                                  "(%lld MiB available for reservation - %lld MiB cliff/ring reserve, %lld MiB in "
++                                  "shared use): the auto-sized pinned host pool is effectively disabled for this "
++                                  "run (MOE_HOST_POOL_WIN32_SHM_PCT)\n",
++                                  __func__, (long long) ceiling_mib, (long long) reserve_mib, (long long) res_mib);
 +                }
 +                if (shm_cap > 0 && (g_pool_ram_cap <= 0 || shm_cap < g_pool_ram_cap)) {
 +                    g_pool_ram_cap = shm_cap;
 +                    g_pool_ram_cap_src = 1;
 +                    g_pool_ram_cap_win32_pct = pct_clamped;
-+                    GGML_LOG_INFO("%s: Windows WDDM non-local reservation cap: %d%% of (%lld - %lld) MiB = %.1f MiB "
-+                                  "(shared budget %lld MiB; MOE_HOST_POOL_WIN32_SHM_PCT; 0 disables)\n",
-+                                  __func__, pct_clamped, (long long) ceiling_mib, (long long) res_mib,
++                    GGML_LOG_INFO("%s: Windows WDDM non-local reservation cap: %d%% of (%lld - %lld reserve - %lld resident) "
++                                  "MiB = %.1f MiB (shared budget %lld MiB; MOE_HOST_POOL_WIN32_SHM_PCT; 0 disables)\n",
++                                  __func__, pct_clamped, (long long) ceiling_mib, (long long) reserve_mib, (long long) res_mib,
 +                                  (double) g_pool_ram_cap / (1024.0 * 1024.0), (long long) shm_budget_mib);
 +                }
 +            } else if (avail > 0) {
@@ -5107,13 +5193,19 @@ index dfdd6a33f..8763a627f 100644
 +            int64_t shm_budget = -1, shm_avail_res = -1, shm_resident = -1;
 +            if (g_pool_total_bytes > 0 &&
 +                ggml_hip_win_shared_mem_budget(&shm_budget, &shm_avail_res, &shm_resident) && shm_avail_res > 0) {
-+                const int64_t budget_mib = g_pool_total_bytes / (1024 * 1024);
-+                if (budget_mib > shm_avail_res) {
-+                    GGML_LOG_WARN("%s: the explicit host-pool budget (%lld MiB) is honoured in full, but this "
-+                                  "adapter's WDDM non-local AvailableForReservation is %lld MiB: a pinned pool "
-+                                  "grown past that can stall and trip a GPU TDR rather than fail the allocation "
-+                                  "(keep it under, or make one GPU visible)\n",
-+                                  __func__, (long long) budget_mib, (long long) shm_avail_res);
++                const int64_t extra_slab    = win32_extra_slab_mib();
++                const int64_t res_mib       = (shm_resident > 0 ? shm_resident : 0) + extra_slab;
++                const int64_t cliff_reserve = moe_cache_min_i64(shm_avail_res / 8, 2560);
++                const int64_t hard_ceil     = shm_avail_res > cliff_reserve ? (shm_avail_res - cliff_reserve) : 0;
++                const int64_t budget_mib    = g_pool_total_bytes / (1024 * 1024);
++                if (budget_mib + res_mib > hard_ceil) {
++                    GGML_LOG_WARN("%s: the explicit host-pool budget (%lld MiB) is honoured in full, but with "
++                                  "%lld MiB already in shared use this exceeds the Windows WDDM non-local safety "
++                                  "ceiling (%lld MiB of %lld MiB AvailableForReservation): a pinned pool grown "
++                                  "past the cliff can stall and trip a GPU TDR rather than fail the allocation "
++                                  "(lower -lme / MOE_HOST_POOL_MIB, or make one GPU visible)\n",
++                                  __func__, (long long) budget_mib, (long long) res_mib,
++                                  (long long) hard_ceil, (long long) shm_avail_res);
 +                }
 +            }
 +        }
@@ -5473,6 +5565,7 @@ index dfdd6a33f..8763a627f 100644
 +    // -> exchange INERT)" while the exchange was in fact ENGAGED (gap 4.7 % > the 4 % disengage band).  The
 +    // clamp is identical for every table (`g_pool_ram_scale` is decided once, from the process-wide plan), so
 +    // the first table's resolved count is already the process-wide answer.
++    device_guard pdg(t.device);
 +    slots = pool_clamp_slots_to_ram(slots, t.host_bytes, planned_pool, t);
 +    if (g_pool_sink && slots >= t.n_experts) {
 +        g_sink_mirror_tables++;   // a full mirror: no exchange, no reserve, no demotions
@@ -5486,7 +5579,6 @@ index dfdd6a33f..8763a627f 100644
 +                  g_pool_total_bytes > 0 ? "MOE_HOST_POOL_MIB" : "MOE_HOST_POOL_FRAC of the host expert bytes",
 +                  n_hosts, (long long) (host_total >> 20), t.layer, t.role.c_str(), slots, t.n_experts,
 +                  t.host_bytes, (double) ((int64_t) slots * (int64_t) t.host_bytes) / (1024.0 * 1024.0));
-+    device_guard pdg(t.device);
 +    host_pool_t p;
 +    if (slots >= 1 && pinned_alloc_fault(/*grow*/ false)) {
 +        // Diagnostic `MOE_HOST_POOL_PIN_FAULT` (issue #278): the platform refuses the pinned pool, exactly as
@@ -10895,7 +10987,7 @@ index dfdd6a33f..8763a627f 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -58,13 +8862,4512 @@ void moe_cache_set_host_pool(bool on) {
+@@ -58,13 +8954,4512 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.
@@ -13405,7 +13497,7 @@ index dfdd6a33f..8763a627f 100644
 +        // `n_used * n_tok` (32 768 int32 = 128 KiB at `-ub 4096`, ~19 MiB across the 147 tables of the field
 +        // config).  PER TABLE, deliberately: the scheduler issues every table's input work before the split's
 +        // graph runs, so one shared buffer would be overwritten while an earlier table's op still reads it.
-+        const int64_t cap = std::max<int64_t>(n, (int64_t) n_experts * 8);
++        const int64_t cap = moe_cache_max_i64(n, (int64_t) n_experts * 8);
 +        if (cudaStreamSynchronize(st) != cudaSuccess) {
 +            (void) cudaGetLastError();
 +            return decline("the stream would not drain to grow the remap staging");
@@ -14905,7 +14997,7 @@ index dfdd6a33f..8763a627f 100644
 +                      __func__, (long long) g_fill_read_calls, g_fill_read_us / 1000.0,
 +                      (long long) g_fill_memcpy_calls, g_fill_memcpy_us / 1000.0, tb,
 +                      tb * 1024.0 / (double) (g_fill_read_calls + g_fill_memcpy_calls),
-+                      tb * 1024.0 / (double) std::max<int64_t>((g_fill_read_us + g_fill_memcpy_us) / 1000000, 1));
++                      tb * 1024.0 / (double) moe_cache_max_i64((g_fill_read_us + g_fill_memcpy_us) / 1000000, 1));
 +        // rNNN: the PLACEMENT queue's own line.  It is separate because its wall time is deliberately less than the
 +        // sum of its reads (that is the whole point), and because `%lld` reads of a batched fill are counted by the
 +        // line above while their time is not -- a placement fill must never be read as demand latency.
