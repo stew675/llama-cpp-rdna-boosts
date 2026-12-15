@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.002 (r528) -- the release actions: tag `v19-8e821c729-r528`, delivery push, fork re-cut (tip `aaf5f0e64`, tree `b86a93f3a3385`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r528` (tag object `c512e737`, pointing at
+`a2755657`) on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`b86a93f3a3385b60e1a1de45e2f3781c08392f52`, tip `aaf5f0e64c02075f2e9ce30064351931b0d25615`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100`
+tree on the new default is `0006c9ceef9f24698e34a8a147822120b3f898c8` (sha256
+`305a2ea50b1009a9c72bd1846e98f3d930b43e7b4d2cfc81937f2829dd006cfa`).  The `radiance` watcher polls for the tag
+and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.001 on the same tree
+`b86a93f3a3385b60e1a1de45e2f3781c08392f52` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6289 paths,
+`gate-mmb-fp8 --skip-kld` PASS, `gate-mmb-i8 --skip-kld` PASS 14/0/4, `test-backend-ops` MUL_MAT_ID 1527/1527 /
+MUL_MAT Q8_0 127/127 / Q4_K MMB_I8 159/159 / MMB_FP8 158/159 (expected NMSE), coherence 111 chars
+sha=`7e6229b260f6`, canonical `gate-prefill-logits` 0.000000 / 100.000 %, `gate-optional-build` gate 47 PASS on
+optional tree `0006c9ceef9f24698e34a8a147822120b3f898c8`, gfx1100/gfx1151 single-TU compiles clean, GPU-fault
+scan clean), so the refresh owed the re-cut, the `.tree`/`.tip` equality and the push: the re-cut applied all 20
+patches strictly at `8e821c729`, matched tree `b86a93f3a3385b60e1a1de45e2f3781c08392f52` / tip `aaf5f0e64`, and
+pushed to the personal fork only.  Gate evidence recorded on that tree and optional tree in the ledger.  PR #526
+was answered with the assessment and the two guard-width corrections, then closed as folded.
+
 ## 261215.001 (r528) -- PR #526 folded: explicit pointer-alignment guards for the RDNA4 MoE and MMB predicates (block `0006`)
 
 **What landed.**  Contributor PR #526 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds explicit
