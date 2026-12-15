@@ -31381,10 +31381,10 @@ index 000000000..17b846364
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
 new file mode 100644
-index 000000000..982fdfcce
+index 000000000..ed66ecb49
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,683 @@
 +// RDNA/ROCm flash-attention policy layer -- the BODIES.  See fattn-rdna-policy.cuh for why they live in
 +// a translation unit of their own (a policy edit must not recompile the 171 flash-attention instance
 +// translation units) and wip/fa-tu-decoupling/ for the campaign and its measurements.
@@ -31739,7 +31739,11 @@ index 000000000..982fdfcce
 +    v.type  = type_v;
 +    v.nb[0] = ggml_type_size(type_v);
 +    // F16/F32 and the bf16 arm reach the kernel's own T_KV; a quantized pair reaches a native dequant
-+    // arm only when both operands name the SAME type (the tile kernel has one K/V type parameter).
++    // arm only when both operands name the SAME type (the tile kernel has one K/V type parameter),
++    // except for a compiled mixed K/V pair (q8_0 K with q4_0/q5_1 V) whose tile/MMA instances read both natively.
++    if (type_k != type_v && ggml_cuda_fattn_kv_mixed_native(&k, &v) && ggml_cuda_fattn_tile_kv_mixed_compiled(type_v)) {
++        return true;
++    }
 +    const ggml_type tile = ggml_cuda_fattn_tile_type(&k, &v, cc);
 +    return tile == type_k && tile == type_v;
 +}
@@ -32052,7 +32056,7 @@ index 000000000..982fdfcce
 +    // whole-cache conversion dominates (that staged case only appears under GGML_CUDA_FA_KV_NATIVE=0).
 +    const int  kv_native = ggml_cuda_fattn_kv_native_type(K);
 +    const bool kv_quant  = (kv_native != FATTN_KV_NATIVE_NONE && kv_native == ggml_cuda_fattn_kv_native_type(V)) ||
-+        ggml_cuda_fattn_kv_mixed_native(K, V);
++        (ggml_cuda_fattn_kv_mixed_native(K, V) && ggml_cuda_fattn_tile_kv_mixed_compiled(V->type));
 +    const bool kv_f16    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 +    const bool kv_ok     = kv_quant || kv_f16;
 +
@@ -35345,7 +35349,7 @@ index 0ea46cc9a..e5e3cca95 100644
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q8_0)
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f19ed6203..b05bdc046 100644
+index f19ed6203..b5f22500e 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -4,6 +4,31 @@
@@ -36044,7 +36048,7 @@ index f19ed6203..b05bdc046 100644
      return tile_kernel;
  }
  
-@@ -899,11 +1188,42 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -899,11 +1188,49 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      bool need_f16_V = false;
  
      switch (kernel) {
@@ -36066,25 +36070,32 @@ index f19ed6203..b05bdc046 100644
 +            // which stages BOTH operands through the classic conversion -- so the scratch is
 +            // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
 +            // dispatch's GGML_CUDA_FA_<T>_<T> guards test.
-+            const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc,
-+                                                                    ggml_flash_attn_ext_bias_is_indexed(dst));
-+            const bool      tile_ok   = ggml_cuda_fattn_type_pair_compiled(tile_type);
-+            need_f16_K = !tile_ok || K->type != tile_type;
-+            need_f16_V = !tile_ok || V->type != tile_type;
++            const bool      indexed_bias = ggml_flash_attn_ext_bias_is_indexed(dst);
++            const ggml_type tile_type    = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc, indexed_bias);
++            if (!indexed_bias && ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
++                need_f16_K = false;
++                need_f16_V = false;
++            } else {
++                const bool tile_ok = ggml_cuda_fattn_type_pair_compiled(tile_type);
++                need_f16_K = !tile_ok || K->type != tile_type;
++                need_f16_V = !tile_ok || V->type != tile_type;
++            }
 +        } break;
 +        case BEST_FATTN_KERNEL_MMA_F16: {
 +            // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
 +            // the kernel's typed arm, so the F16 staging copy (and the whole-cache conversion pass) is
 +            // skipped for that operand.  D104: the instance the dispatcher selects is the operands'
 +            // own pair when that pair is compiled, and a compiled instance's arms are per operand --
-+            // so an operand is read natively only when the pair is DIAGONAL, that diagonal pair is
-+            // compiled, and the operand passes ggml_cuda_fattn_kv_native_type's predicates.  Every
-+            // other combination is the f16-f16 fallback with the classic F16 conversion, which writes
-+            // into THIS scratch, so the scratch must exist for both operands then.  Getting that wrong
-+            // is a write past the node's allocation: the sentinel clobber the 7581-case
-+            // FLASH_ATTN_EXT matrix found on a mixed f16-q8_0 pair at nb=35.
++            // so an operand is read natively only when the pair is compiled (either diagonal or a
++            // compiled mixed pair like q8_0-q4_0 / q8_0-q5_1), and the operand passes
++            // ggml_cuda_fattn_kv_native_type's predicates.  Every other combination is the f16-f16
++            // fallback with the classic F16 conversion, which writes into THIS scratch, so the scratch
++            // must exist for both operands then.  Getting that wrong is a write past the node's
++            // allocation: the sentinel clobber the 7581-case FLASH_ATTN_EXT matrix found on a mixed
++            // f16-q8_0 pair at nb=35.
 +            const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
-+            const bool native_pair = K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type);
++            const bool native_pair = (K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type)) ||
++                                     ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
 +            need_f16_K = !(native_pair && ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_NONE);
 +            need_f16_V = !(native_pair && (V_is_K_view ? ggml_cuda_fattn_kv_native_type(K)
 +                                                       : ggml_cuda_fattn_kv_native_type(V)) != FATTN_KV_NATIVE_NONE);
@@ -36092,7 +36103,7 @@ index f19ed6203..b05bdc046 100644
          case BEST_FATTN_KERNEL_VEC: {
              const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
              need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
-@@ -913,15 +1233,64 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -913,15 +1240,64 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              break;
      }
  
@@ -36159,7 +36170,7 @@ index f19ed6203..b05bdc046 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
-@@ -936,6 +1305,140 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -936,6 +1312,140 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
      }
  }
  
@@ -77832,10 +77843,10 @@ index dcffe3e60..356d83030 100644
 +void ggml_cuda_op_fill_pad(ggml_backend_cuda_context & ctx, const ggml_tensor * fill, const ggml_tensor * pad);
 diff --git a/ggml/src/ggml-cuda/kv-pool.cu b/ggml/src/ggml-cuda/kv-pool.cu
 new file mode 100644
-index 000000000..d63497e48
+index 000000000..b3e71660d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/kv-pool.cu
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,411 @@
 +#include "kv-pool.cuh"
 +#include "common.cuh"
 +
@@ -78173,8 +78184,11 @@ index 000000000..d63497e48
 +    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
 +    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
 +    GGML_ASSERT(tbl->type == GGML_TYPE_I32 && inv->type == GGML_TYPE_I32 && ctr->type == GGML_TYPE_I32);
-+    GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type);
++    // K and V may carry different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
++    // mirror and pool copy must agree, and both operands share the cell grid.
 +    GGML_ASSERT(mirror_k->type == pool_k->type);
++    GGML_ASSERT(mirror_v->type == pool_v->type);
++    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
 +    GGML_ASSERT(wids == nullptr || wids->type == GGML_TYPE_I64);
 +    GGML_ASSERT(ctr->ne[0] >= 12);
 +
@@ -78191,6 +78205,8 @@ index 000000000..d63497e48
 +    GGML_ASSERT(n_ids > 0 && n_pages > 0 && n_blocks > 0);
 +    GGML_ASSERT((int64_t) pool_k->ne[1] >= (int64_t) n_pages*page_cells);
 +    GGML_ASSERT((int64_t) mirror_k->ne[1] >= (int64_t) n_blocks*page_cells);
++    GGML_ASSERT((int64_t) pool_v->ne[1] >= (int64_t) n_pages*page_cells);
++    GGML_ASSERT((int64_t) mirror_v->ne[1] >= (int64_t) n_blocks*page_cells);
 +    // the fill copies 4-byte words
 +    GGML_ASSERT(mirror_k->nb[1] % 4 == 0 && pool_k->nb[1] % 4 == 0);
 +    GGML_ASSERT(mirror_v->nb[1] % 4 == 0 && pool_v->nb[1] % 4 == 0);
@@ -143475,7 +143491,7 @@ index 05bf41d99..5a741261e 100644
  };
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index dff1f3197..803510d9c 100644
+index dff1f3197..ddce31f1c 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1099,6 +1099,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -143660,7 +143676,7 @@ index dff1f3197..803510d9c 100644
  void ggml_flash_attn_ext_set_sinks(
          struct ggml_tensor * a,
          struct ggml_tensor * sinks) {
-@@ -5726,6 +5833,488 @@ void ggml_flash_attn_ext_add_indexed_bias(
+@@ -5726,6 +5833,491 @@ void ggml_flash_attn_ext_add_indexed_bias(
      ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
  }
  
@@ -143836,8 +143852,11 @@ index dff1f3197..803510d9c 100644
 +    GGML_ASSERT(use->type == GGML_TYPE_I32 && use->ne[0] >= inv->ne[0]);
 +    GGML_ASSERT(wids == NULL || wids->type == GGML_TYPE_I64 || wids->type == GGML_TYPE_I32);
 +
-+    GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type);
++    // K and V may have different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
++    // mirror and pool copy must agree, and the two operands share the cell grid.
 +    GGML_ASSERT(mirror_k->type == pool_k->type);
++    GGML_ASSERT(mirror_v->type == pool_v->type);
++    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
 +    GGML_ASSERT(mirror_k->ne[0] == pool_k->ne[0]);
 +    GGML_ASSERT(mirror_v->ne[0] == pool_v->ne[0]);
 +    GGML_ASSERT(tbl->ne[0] > 0 && inv->ne[0] > 0);  // one table entry per block, one inverse entry per slot
@@ -144149,7 +144168,7 @@ index dff1f3197..803510d9c 100644
  // ggml_flash_attn_back
  
  struct ggml_tensor * ggml_flash_attn_back(
-@@ -6876,6 +7465,91 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6876,6 +7468,91 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -144241,7 +144260,7 @@ index dff1f3197..803510d9c 100644
  ////////////////////////////////////////////////////////////////////////////////
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
-@@ -7935,6 +8609,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
+@@ -7935,6 +8612,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
      return cgraph->n_nodes;
  }
  
@@ -144252,7 +144271,7 @@ index dff1f3197..803510d9c 100644
  void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
      GGML_ASSERT(cgraph->size > cgraph->n_nodes);
      cgraph->nodes[cgraph->n_nodes] = tensor;
-@@ -8028,19 +8706,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8028,19 +8709,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                  const int *                outputs,
                                  int                        num_outputs) {
      GGML_ASSERT(outputs && num_outputs > 0);
@@ -144282,7 +144301,7 @@ index dff1f3197..803510d9c 100644
              return false;
          }
  
-@@ -8049,6 +8737,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8049,6 +8740,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -144290,7 +144309,7 @@ index dff1f3197..803510d9c 100644
              return false;
          }
  
-@@ -8063,6 +8752,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8063,6 +8755,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (subgraph_uses != ggml_node_get_use_count(cgraph, node_idxs[i])) {
@@ -144298,7 +144317,7 @@ index dff1f3197..803510d9c 100644
              return false;
          }
  
-@@ -8071,6 +8761,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8071,6 +8764,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          struct ggml_tensor * view_src = node->view_src;
          while (view_src) {
              if (ggml_node_list_find_tensor(cgraph, node_idxs, count, view_src) == -1 && !ggml_is_constant(view_src)) {
@@ -155114,10 +155133,10 @@ index 000000000..56828a1a8
 +}
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
 new file mode 100644
-index 000000000..63d86857e
+index 000000000..365b37eb7
 --- /dev/null
 +++ b/src/llama-kv-region.cpp
-@@ -0,0 +1,1484 @@
+@@ -0,0 +1,1489 @@
 +// The KV cache's region providers -- see `llama-kv-region.h` for what this file is and why it is its own TU
 +// (patch-restructure T5; split into one TU per block at T7).  Moved VERBATIM out of `src/llama-kv-cache.cpp`;
 +// no behaviour changed.  This file is block 14's; the two other groups T5 had parked here moved to their own
@@ -155603,8 +155622,9 @@ index 000000000..63d86857e
 +    // and a token always attends the newest cells from VRAM.  The spill grows with the used extent up to
 +    // (kv_size - W) cells, i.e. the VRAM the cache never commits is what the expert arena gets.
 +    //   Default W = kv_size -> no spill, i.e. today's fully resident cache (the opt-in is what spills).
-+    //   One W covers every tensor, so the cell geometry has to be uniform across the layers this cache holds
-+    //   (K and V included).  Anything else DECLINES the window -- no spill, today's fit-or-fail -- not a guess.
++    //   One W covers every tensor, so each operand's cell geometry has to be uniform across the layers this
++    //   cache holds (K and V may differ -- e.g. the mixed K=q8_0 / V=q4_0|q5_1 pair).  Anything else DECLINES
++    //   the window -- no spill, today's fit-or-fail -- not a guess.
 +    if (llama_kv_region_enabled() && other == nullptr && !v_trans && !no_alloc) {
 +        uint32_t w = llama_kv_region_resident_cells_requested();
 +        // A window needs a per-device VMM region buffer type, and the backend answers for it through the
@@ -155687,21 +155707,23 @@ index 000000000..63d86857e
 +            w = 0;
 +        }
 +        const uint32_t n_tail = (w != 0 && kv_size > w) ? kv_size - w : 0;
-+        size_t cell = 0;
-+        size_t n_tens = 0;
++        size_t cell_k = 0;
++        size_t cell_v = 0;
++        size_t cell_sum = 0;
 +        bool   uniform = n_tail != 0;
 +        for (uint32_t il = 0; uniform && il < n_layer; ++il) {
 +            if (!hparams.has_kv(il) || (filter && !filter(il))) {
 +                continue;
 +            }
 +            const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
-+            const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : ck;
-+            if (cell == 0) {
-+                cell = ck;
++            const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
++            if (cell_k == 0) {
++                cell_k = ck;
++                cell_v = cv;
 +            }
-+            uniform = ck == cell && cv == cell;
++            uniform = ck == cell_k && cv == cell_v;
 +            if (uniform) {
-+                n_tens += (!is_mla && v_enabled) ? 2 : 1;
++                cell_sum += ck + cv;
 +            }
 +        }
 +        size_t spill_cap_bytes = 0;   // > 0 when the RAM budget clamped the window
@@ -155716,7 +155738,7 @@ index 000000000..63d86857e
 +            // cells) until the worst case -- every tail cell of the context -- fits the RAM budget the
 +            // backend's `LLAMA_KV_SPILL_RAM_PCT` ceiling allows.  This is the creation-time decision; the
 +            // backend keeps a run-time check for RAM that disappears under a running process.
-+            const size_t cell_all = cell * n_tens * n_stream;              // one cell, every tensor
++            const size_t cell_all = cell_sum * n_stream;                   // one cell, every tensor
 +            const size_t budget   = llama_kv_region_spill_budget(model.dev_layer(0));
 +            const size_t spill_worst = (size_t) n_tail * cell_all;
 +            if (budget != SIZE_MAX && spill_worst > budget) {
@@ -155746,7 +155768,7 @@ index 000000000..63d86857e
 +                           "across layers); the KV stays fully resident\n", __func__);
 +        } else if (w_eff < kv_size) {
 +            const size_t tail = (size_t) kv_size - w_eff;
-+            const size_t cell_all = cell * n_tens * n_stream;   // one cell: every K/V tensor, every stream
++            const size_t cell_all = cell_sum * n_stream;        // one cell: every K/V tensor, every stream
 +            const double spill_mib = (double) tail * cell_all / 1048576.0;
 +            // How far ONE STEP actually reads into the spill.  A cache with an indexer attends at most its
 +            // `top_k` entries per step regardless of depth, so only the attended subset of the tail is read;
@@ -155814,8 +155836,9 @@ index 000000000..63d86857e
 +            uint32_t page = 0;
 +            bool     uniform_page = true;
 +            bool     uniform_cell = true;
-+            size_t   cell = 0;
-+            size_t   n_tens = 0;
++            size_t   cell_k = 0;
++            size_t   cell_v = 0;
++            size_t   cell_sum = 0;
 +            for (uint32_t il = 0; il < n_layer; ++il) {
 +                if (!hparams.has_kv(il) || (filter && !filter(il))) {
 +                    continue;
@@ -155831,13 +155854,14 @@ index 000000000..63d86857e
 +                uniform_page = uniform_page && r == page;
 +
 +                const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
-+                const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : ck;
-+                if (cell == 0) {
-+                    cell = ck;
++                const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
++                if (cell_k == 0) {
++                    cell_k = ck;
++                    cell_v = cv;
 +                }
-+                uniform_cell = uniform_cell && ck == cell && cv == cell;
++                uniform_cell = uniform_cell && ck == cell_k && cv == cell_v;
 +                if (uniform_cell) {
-+                    n_tens += (!is_mla && v_enabled) ? 2 : 1;
++                    cell_sum += ck + cv;
 +                }
 +            }
 +
@@ -155883,7 +155907,7 @@ index 000000000..63d86857e
 +                }
 +            }
 +            // the pinned mirror is bounded by the same ceiling as the windowed KV's spill: it is NON-SWAPPABLE RAM
-+            size_t mirror_worst = (size_t) kv_size * cell * n_tens;
++            size_t mirror_worst = (size_t) kv_size * cell_sum;
 +            if (why == nullptr) {
 +                const size_t budget = llama_kv_region_spill_budget(model.dev_layer(0));
 +                if (budget != SIZE_MAX && mirror_worst > budget) {
@@ -155938,9 +155962,9 @@ index 000000000..63d86857e
 +                               "mirror (~%.2f MiB/token at a 90%% hit rate); prefill reads the mirror over the "
 +                               "PCIe link.%s  `--kv-attendance-pool off` keeps the KV fully in VRAM.\n",
 +                               __func__,
-+                               (double) n_pages*page*cell*n_tens / 1048576.0, n_pages, page,
++                               (double) n_pages*page*cell_sum / 1048576.0, n_pages, page,
 +                               (double) mirror_worst / 1048576.0,
-+                               (double) (width*cell*n_tens*0.10) / 1048576.0,
++                               (double) (width*cell_sum*0.10) / 1048576.0,
 +                               dev_note.c_str());
 +            }
 +        }

@@ -341,7 +341,11 @@ in CI.  The model-level gates are manual:
    instance list, the QSA/QSA3 pack path or the context gate re-runs it.  **The refusal half is covered on the
    default build**: `tests/test-kv-cache.cpp` asserts that a mixed pair outside the native form is still refused,
    and the r526 compiled-pair gate (`llama_kv_mixed_pair_supported()`) refuses an uncompiled pair on every model
-   including qwen4exp, so `scripts/check-offline-tests.sh` (gate 49) is the default-build instrument.
+   including qwen4exp, so `scripts/check-offline-tests.sh` (gate 49) is the default-build instrument.  **Since r527**
+   the mixed-pair build also covers the FA allocator/host-stage fix (the F16 scratch is not reserved for a compiled
+   mixed pair; `--fit` reserves no staging arena) and the asymmetric `--kv-window` / `--kv-attendance-pool` geometry
+   (each operand's cell stride tracked separately; mixed-pair window spill and pool text parity were verified on the
+   variant build -- the default path is byte-identical, so the default-build gates above remain the oracle for it).
 8. **Idle-slot parking** — `scripts/gate-park-idle-slots.sh`: drives a park/unpark request sequence
    (a long prompt on slot 0, a short one on slot 1, a return to slot 0, a launch on slot 2) and requires the
    parking arm to be **byte-identical** to `LLAMA_SERVER_LAZY_IDLE_SLOTS=0`, with the moves traced and no

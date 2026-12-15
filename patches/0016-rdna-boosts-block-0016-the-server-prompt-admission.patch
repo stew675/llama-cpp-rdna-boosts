@@ -1,4 +1,4 @@
-From d25ff199c533438834a990c6cce9f801e4fc9250 Mon Sep 17 00:00:00 2001
+From 173f3421837dc5c8ad387bc361507b25a28fb297 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/19] rdna-boosts: block 0016: the server: prompt admission,
@@ -130,6 +130,11 @@ false, so it covers kv_stage_capture_begin and graphInstantiate).  19 call sites
 r525 (contributor PR #514, @zhq445078388): the raw all-reduce dispatcher skips the F32->BF16 bf16_tmp
 pre-conversion when the host-staged large kernel serves the call (the kernel converts inline and reads
 the F32 tensor; the inactive-shard zeroing above is unchanged).
+
+r527 (contributor PR #520, @zhq445078388, register in CONTRIBUTORS.md): `ggml_cuda_flash_attn_ext_get_alloc_size()`
+no longer reserves the whole-cache F16 staging scratch for a compiled mixed K/V pair the tile instance
+reads natively (`BEST_FATTN_KERNEL_TILE`, non-indexed) or the MMA instance reads natively
+(`BEST_FATTN_KERNEL_MMA_F16`), matching the launcher's own `need_f16_K/V`.
 ---
  common/common.cpp                             |     1 -
  common/fit.cpp                                |     7 +
@@ -146,7 +151,7 @@ the F32 tensor; the inactive-shard zeroing above is unchanged).
  ggml/src/ggml-cuda/fattn-rdna-policy.cu       |    15 +-
  ggml/src/ggml-cuda/fattn-rdna.cuh             |    14 +-
  ggml/src/ggml-cuda/fattn-tile.cuh             |    78 +-
- ggml/src/ggml-cuda/fattn.cu                   |   106 +-
+ ggml/src/ggml-cuda/fattn.cu                   |   133 +-
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |    82 +-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |   442 +-
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |   129 +-
@@ -190,7 +195,7 @@ the F32 tensor; the inactive-shard zeroing above is unchanged).
  tools/server/server-slot-sched.cpp            |   221 +-
  tools/server/server-slot-sched.h              |    62 +
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 59 files changed, 17065 insertions(+), 4827 deletions(-)
+ 59 files changed, 17082 insertions(+), 4837 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -2914,7 +2919,7 @@ index 49acd1d7f..e6401837e 100644
      NO_DEVICE_CODE;
  #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
 diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
-index 938c21697..982fdfcce 100644
+index 26062c29a..ed66ecb49 100644
 --- a/ggml/src/ggml-cuda/fattn-rdna-policy.cu
 +++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
 @@ -139,8 +139,6 @@ static inline bool ggml_cuda_fattn_kv_layout_ok(const ggml_tensor * t, const ggm
@@ -3211,7 +3216,7 @@ index 8a865d559..cfd137e7b 100644
      if (Q->ne[1] <= 8) {
          // Speculative verify batches (n_q = n_draft+1 <= 8) must produce the same
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index ecb2563a6..b05bdc046 100644
+index ecb2563a6..b5f22500e 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -152,7 +152,10 @@ void ggml_cuda_flash_attn_ext_compact_mask(
@@ -3450,15 +3455,49 @@ index ecb2563a6..b05bdc046 100644
      // If there are no tensor cores available, the generic tile kernel is used.
      //
      // The former VEC fallback here (upstream: VEC for n_q == 1 with no GQA opt, and for
-@@ -1177,6 +1201,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1177,23 +1201,32 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              // which stages BOTH operands through the classic conversion -- so the scratch is
              // reserved for both then.  ggml_cuda_fattn_type_pair_compiled is the same set the
              // dispatch's GGML_CUDA_FA_<T>_<T> guards test.
-+            const ggml_type tile_type = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc,
-+                                                                    ggml_flash_attn_ext_bias_is_indexed(dst));
-             const bool      tile_ok   = ggml_cuda_fattn_type_pair_compiled(tile_type);
-             need_f16_K = !tile_ok || K->type != tile_type;
-             need_f16_V = !tile_ok || V->type != tile_type;
+-            const bool      tile_ok   = ggml_cuda_fattn_type_pair_compiled(tile_type);
+-            need_f16_K = !tile_ok || K->type != tile_type;
+-            need_f16_V = !tile_ok || V->type != tile_type;
++            const bool      indexed_bias = ggml_flash_attn_ext_bias_is_indexed(dst);
++            const ggml_type tile_type    = ggml_cuda_fattn_tile_type_op(K, V, ggml_cuda_info().devices[device].cc, indexed_bias);
++            if (!indexed_bias && ggml_cuda_fattn_tile_kv_mixed_ok(K, V)) {
++                need_f16_K = false;
++                need_f16_V = false;
++            } else {
++                const bool tile_ok = ggml_cuda_fattn_type_pair_compiled(tile_type);
++                need_f16_K = !tile_ok || K->type != tile_type;
++                need_f16_V = !tile_ok || V->type != tile_type;
++            }
+         } break;
+         case BEST_FATTN_KERNEL_MMA_F16: {
+             // V4 / block 15: a q8_0 (dequantized) or bf16 (converted) K/V cache is read natively by
+             // the kernel's typed arm, so the F16 staging copy (and the whole-cache conversion pass) is
+             // skipped for that operand.  D104: the instance the dispatcher selects is the operands'
+             // own pair when that pair is compiled, and a compiled instance's arms are per operand --
+-            // so an operand is read natively only when the pair is DIAGONAL, that diagonal pair is
+-            // compiled, and the operand passes ggml_cuda_fattn_kv_native_type's predicates.  Every
+-            // other combination is the f16-f16 fallback with the classic F16 conversion, which writes
+-            // into THIS scratch, so the scratch must exist for both operands then.  Getting that wrong
+-            // is a write past the node's allocation: the sentinel clobber the 7581-case
+-            // FLASH_ATTN_EXT matrix found on a mixed f16-q8_0 pair at nb=35.
++            // so an operand is read natively only when the pair is compiled (either diagonal or a
++            // compiled mixed pair like q8_0-q4_0 / q8_0-q5_1), and the operand passes
++            // ggml_cuda_fattn_kv_native_type's predicates.  Every other combination is the f16-f16
++            // fallback with the classic F16 conversion, which writes into THIS scratch, so the scratch
++            // must exist for both operands then.  Getting that wrong is a write past the node's
++            // allocation: the sentinel clobber the 7581-case FLASH_ATTN_EXT matrix found on a mixed
++            // f16-q8_0 pair at nb=35.
+             const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+-            const bool native_pair = K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type);
++            const bool native_pair = (K->type == V->type && ggml_cuda_fattn_type_pair_compiled(K->type)) ||
++                                     ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
+             need_f16_K = !(native_pair && ggml_cuda_fattn_kv_native_type(K) != FATTN_KV_NATIVE_NONE);
+             need_f16_V = !(native_pair && (V_is_K_view ? ggml_cuda_fattn_kv_native_type(K)
+                                                        : ggml_cuda_fattn_kv_native_type(V)) != FATTN_KV_NATIVE_NONE);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 index 8ab02d00c..e56728742 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu

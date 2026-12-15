@@ -6374,3 +6374,48 @@ Record: `WORKLOG.md` 261214.021; `patches/README.md` (261214.021 + block `0012`)
 
 Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`); `CONTRIBUTORS.md` (PR #519);
 `DIAGNOSTIC.md` §8; `MANIFESTS.md` gate 7; `optional/two-lane-prefill/README.md`; `archive/work/qsa-mixed-kv-r515/`.
+
+
+## r527 (2026-12-14, contributor PR #520, @zhq445078388) -- mixed-KV FA host/scratch sizing and asymmetric K/V cell geometry in the KV window and attendance pool
+
+1. **A compiled mixed pair reads both K and V natively, so the host-stage query and the F16-scratch sizing must both say so.**
+   `ggml_cuda_fattn_kv_pair_native_host()` required `tile == type_k && tile == type_v`, which a mixed pair can never
+   satisfy (the tile type is K's q8_0 while V is q4_0/q5_1); it now returns true for a compiled mixed pair (the
+   `--fit` / memory-breakdown staging reserve is 0 for it).  `ggml_cuda_flash_attn_ext_get_alloc_size()` reserved a
+   whole-cache F16 scratch for a pair its TILE (non-indexed) or MMA instance reads natively; it now skips it when
+   `ggml_cuda_fattn_tile_kv_mixed_ok(K, V)` holds, matching the launcher's `need_f16_K/V`.  The band predicate's
+   mixed term carries the same `ggml_cuda_fattn_tile_kv_mixed_compiled(V->type)` guard as
+   `ggml_cuda_flash_attn_ext_supported()`.  Measured on gfx1201/ROCm 10.2 with the mixed-quant build: `test-backend-ops
+   -o FLASH_ATTN_EXT` 7750/7750 default (mixed0/native0 7734/7734), `FLASH_ATTN_QSA` 53/53, width purity `maxdiff 0`
+   on q8_0/q8_0 and both mixed pairs, greedy text on all three, and no GPU fault.
+2. **`--kv-window` and the attendance pool accept asymmetric K/V cell strides.**  `kv_window_setup()` rejected a cache
+   unless every operand had the same row size (`ck == cell && cv == cell`), even though the VMM region growth
+   (`ggml_backend_cuda_kv_region_grow_cells`) and the KV stage ring already used each tensor's own `nb1`.  It now
+   tracks uniform `cell_k` and `cell_v` separately and accumulates `cell_sum += ck + cv` per layer (`cell_all =
+   cell_sum * n_stream`), with the same separate tracking in the attendance-pool geometry check.  Verified on
+   gfx1201: a Qwen3.8-27B-Q4_K_M `q8_0/q4_0` cache at `-c 24576 --kv-window 4096` enabled the window (1088 B K / 576 B
+   V per cell), made 64 host mapping flips with no `refusing to flip`, and read the same greedy text as the no-window
+   arm (`52 chars sha=b3de97c70c88`); Qwen3.6-35B-A3B and Qwen4-35B-A3B-UD-Q4_K_XL on 2 devices `-sm layer` also
+   enabled it.  Default/coherence path unchanged (`111 chars sha=7e6229b260f6`; canonical prefill-logit 0.000000 /
+   100.000 %).
+3. **The submitted attendance-pool relaxation needed its assert correction.**  `ggml_kv_pool()` (`ggml.c`) and
+   `ggml_cuda_kv_pool()` (`kv-pool.cu`) still asserted `mirror_k->type == mirror_v->type && pool_k->type ==
+   pool_v->type`, so the moment the pool geometry check accepted a mixed pair the graph build aborted
+   (`GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type) failed` at `ggml.c:6008`).  The
+   fill and verify kernels already copy/check each operand with its own row stride, so the asserts now require
+   `mirror_k->type == pool_k->type` and `mirror_v->type == pool_v->type` plus the shared cell grid (and the V-side
+   `ne[1]`/4-byte-row checks).  Verified on Qwen4-35B-A3B-UD-Q4_K_XL (`-sm layer`, 2 devices, `-ctk q8_0 -ctv q4_0`,
+   `LLAMA_QSA_DENSE_DECODE_UNTIL=0 LLAMA_QSA_DENSE_SHORTCUT=0 --kv-attendance-pool on`): `ATTENDANCE POOL ENABLED`,
+   675 claims / 62976 ids / 238 resolves, no `KVPOOL_BAD`, same greedy text as the pool-off arm (`128 chars
+   sha=46abf3608b8f`).
+4. **Gates on tree `11718c9d8415fb70fe3b5f7be407e942ecc3f523` (optional tree
+   `dd42d89113418b0fa115fb10e028581934a1bbf7`).**  `validate-set.sh` OK (strict apply/tree, optional strict apply/tree,
+   rung reconciliation 0 unexplained / 0 new, closure 11 = baseline, block syntax 76 = baseline, credit 0 debt,
+   Windows portability/system-header/hygiene OK); whole-set `all` build clean; `check-shlib-symbols.sh` 16/16;
+   `check-offline-tests.sh` PASS (4 environment-exempt); `check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6285
+   paths); `gate-mixed-kv.sh` 13/13 (`FLASH_ATTN_EXT` 3 arms, `FLASH_ATTN_QSA` 53/53, width/text/refusal/qwen4exp);
+   `gate-kv-window-split.sh` PASS; `gate-kv-residency.sh --window-only` PASS 19/19 and `--pool-only` PASS on the
+   default path (run with `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"` -- the documented gfx1201/ROCm 10.2
+   quarantine-control environment fact from r518); `gate-prefill-logits.sh` 0.000000 / 100.000 %;
+   `gate-optional-build.sh` (gate 47) PASS on the optional tree (`all`, 16/16 shlibs); GPU-fault scan clean.
+   The contributor's Windows arms remain theirs.

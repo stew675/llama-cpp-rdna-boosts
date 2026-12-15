@@ -1,4 +1,4 @@
-From 128723bde7a93a13c649ae6f15dd7cd085fee524 Mon Sep 17 00:00:00 2001
+From 7cd7a0e500d197a26df09148c45bbe1b29e67e67 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/19] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -8,6 +8,13 @@ The RDNA3_0 head-256 row is kept as the default: it is +0.7 / +2.7 / +4.9 % pref
 Suggested-by: Chris Webb <chris@spinthewebb.com>
 
 Co-authored-by: yikuaier <445078388@qq.com>
+
+r527 (contributor PR #520, @zhq445078388, register in CONTRIBUTORS.md): the mixed K/V FA host-stage
+query and band predicate recognise a compiled mixed pair.  `ggml_cuda_fattn_kv_pair_native_host()`
+now answers true for a compiled K=q8_0 / V=q4_0|q5_1 pair (its tile/MMA instances read both operands
+natively, so no F16 staging arena is reserved by --fit / memory breakdown), and
+`ggml_cuda_fattn_band_wmma_applies()` carries the same compiled-pair guard as
+`ggml_cuda_flash_attn_ext_supported()`.  The F16-scratch allocator half is in block 0016.
 ---
  ggml/CMakeLists.txt                           |   15 +-
  ggml/cmake/common.cmake                       |    5 +-
@@ -17,7 +24,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/fattn-qsa.cu               |  774 +++++++++
  ggml/src/ggml-cuda/fattn-qsa.cuh              |   24 +
  ggml/src/ggml-cuda/fattn-qsa3.cu              |  889 ++++++++++
- ggml/src/ggml-cuda/fattn-rdna-policy.cu       |  646 +++++++
+ ggml/src/ggml-cuda/fattn-rdna-policy.cu       |  650 ++++++++
  ggml/src/ggml-cuda/fattn-rdna-policy.cuh      |   13 +
  ggml/src/ggml-cuda/fattn-rdna.cuh             |   50 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   | 1199 +++++++++++++
@@ -1166,7 +1173,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-kv-cache.h                          |   13 +
  src/llama-kv-mask.cpp                         |  265 +++
  tests/test-backend-ops.cpp                    |   52 +
- 1157 files changed, 20289 insertions(+), 746 deletions(-)
+ 1157 files changed, 20293 insertions(+), 746 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-bf16-bf16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
  create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-band-bf16-f16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu
@@ -7879,7 +7886,7 @@ index e3102c9de..17e36a3ee 100644
 +    CUDA_CHECK(cudaGetLastError());
 +}
 diff --git a/ggml/src/ggml-cuda/fattn-rdna-policy.cu b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
-index 136847c18..c03363d40 100644
+index 136847c18..0b0290199 100644
 --- a/ggml/src/ggml-cuda/fattn-rdna-policy.cu
 +++ b/ggml/src/ggml-cuda/fattn-rdna-policy.cu
 @@ -12,6 +12,255 @@
@@ -8138,7 +8145,7 @@ index 136847c18..c03363d40 100644
  bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
      switch (type) {
          case GGML_TYPE_F16:     return GGML_CUDA_FA_F16_F16;
-@@ -21,5 +270,402 @@ bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
+@@ -21,5 +270,406 @@ bool ggml_cuda_fattn_type_pair_compiled(const ggml_type type) {
  }
  
  // The ggml_type a native code stands for (FATTN_KV_NATIVE_NONE -> F16, i.e. the staged type).
@@ -8218,7 +8225,11 @@ index 136847c18..c03363d40 100644
 +    v.type  = type_v;
 +    v.nb[0] = ggml_type_size(type_v);
 +    // F16/F32 and the bf16 arm reach the kernel's own T_KV; a quantized pair reaches a native dequant
-+    // arm only when both operands name the SAME type (the tile kernel has one K/V type parameter).
++    // arm only when both operands name the SAME type (the tile kernel has one K/V type parameter),
++    // except for a compiled mixed K/V pair (q8_0 K with q4_0/q5_1 V) whose tile/MMA instances read both natively.
++    if (type_k != type_v && ggml_cuda_fattn_kv_mixed_native(&k, &v) && ggml_cuda_fattn_tile_kv_mixed_compiled(type_v)) {
++        return true;
++    }
 +    const ggml_type tile = ggml_cuda_fattn_tile_type(&k, &v, cc);
 +    return tile == type_k && tile == type_v;
 +}
@@ -8529,7 +8540,7 @@ index 136847c18..c03363d40 100644
 +    // whole-cache conversion dominates (that staged case only appears under GGML_CUDA_FA_KV_NATIVE=0).
 +    const int  kv_native = ggml_cuda_fattn_kv_native_type(K);
 +    const bool kv_quant  = (kv_native != FATTN_KV_NATIVE_NONE && kv_native == ggml_cuda_fattn_kv_native_type(V)) ||
-+        ggml_cuda_fattn_kv_mixed_native(K, V);
++        (ggml_cuda_fattn_kv_mixed_native(K, V) && ggml_cuda_fattn_tile_kv_mixed_compiled(V->type));
 +    const bool kv_f16    = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 +    const bool kv_ok     = kv_quant || kv_f16;
 +

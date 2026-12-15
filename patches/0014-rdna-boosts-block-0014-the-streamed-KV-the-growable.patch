@@ -1,4 +1,4 @@
-From 08dafbd3671ef35f38ff4316425a70639ef082a6 Mon Sep 17 00:00:00 2001
+From acfb71e89456f5189ff98cedeac5203cdb3b5a26 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/19] rdna-boosts: block 0014: the streamed KV: the growable
@@ -29,6 +29,15 @@ will actually draft, and each cost the target real work for a drafter that was n
 Reported-by: martino2k6 <martino2k6@users.noreply.github.com>
 r523 (contributor PR #522, @zhq445078388, register in CONTRIBUTORS.md): the Win32 foreign-pinned bounce
 and device binding in the KV-region row helpers (rows_to_host/from_host and the 2-D read call site).
+
+r527 (contributor PR #520, @zhq445078388, register in CONTRIBUTORS.md): the streamed KV's window and
+attendance pool accept asymmetric K/V cell geometry.  `kv_window_setup()` tracks uniform `cell_k` and
+`cell_v` separately and sums `ck + cv` per layer, so --kv-window composes natively with a compiled
+mixed K=q8_0 / V=q4_0|q5_1 cache (the VMM region growth and the KV stage ring already handled each
+tensor's own `nb1`); the attendance-pool geometry check does the same, and `ggml_kv_pool()` /
+`ggml_cuda_kv_pool()` now assert per-operand mirror/pool type agreement and the shared cell grid
+instead of requiring K and V to share a type.  The fill/verify kernels already copy each operand with
+its own row stride.
 ---
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  532 ++-
@@ -46,14 +55,16 @@ and device binding in the KV-region row helpers (rows_to_host/from_host and the 
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   41 +-
  ggml/src/ggml-cuda/ggml-cuda.cu               | 3017 ++++++++++++++++-
+ ggml/src/ggml-cuda/kv-pool.cu                 |    7 +-
  .../template-instances/generate_cu_files.py   |   31 +-
+ ggml/src/ggml.c                               |    5 +-
  src/llama-expert-gtt.cpp                      |   54 +
  src/llama-expert-tier.cpp                     |  371 ++
  src/llama-graph.cpp                           |   17 +
  src/llama-kv-cache.cpp                        |    4 +
  src/llama-kv-cache.h                          |   20 +
  src/llama-kv-park.cpp                         |    4 +
- src/llama-kv-region.cpp                       |  687 ++++
+ src/llama-kv-region.cpp                       |  734 +++-
  src/llama-kv-region.h                         |   40 +
  src/llama-memory-hybrid-idx.cpp               |   39 +
  src/llama-memory-hybrid.cpp                   |    5 +
@@ -65,7 +76,7 @@ and device binding in the KV-region row helpers (rows_to_host/from_host and the 
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7167 insertions(+), 91 deletions(-)
+ 37 files changed, 7203 insertions(+), 114 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -6900,6 +6911,32 @@ index c78b12c0d..87625774a 100644
      }
      if (strcmp(name, "ggml_backend_cuda_fattn_stage_bound") == 0) {
          return (void *) ggml_backend_cuda_fattn_stage_bound;
+diff --git a/ggml/src/ggml-cuda/kv-pool.cu b/ggml/src/ggml-cuda/kv-pool.cu
+index d63497e48..b3e71660d 100644
+--- a/ggml/src/ggml-cuda/kv-pool.cu
++++ b/ggml/src/ggml-cuda/kv-pool.cu
+@@ -335,8 +335,11 @@ void ggml_cuda_kv_pool(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+     GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
+     GGML_ASSERT(tbl->type == GGML_TYPE_I32 && inv->type == GGML_TYPE_I32 && ctr->type == GGML_TYPE_I32);
+-    GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type);
++    // K and V may carry different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
++    // mirror and pool copy must agree, and both operands share the cell grid.
+     GGML_ASSERT(mirror_k->type == pool_k->type);
++    GGML_ASSERT(mirror_v->type == pool_v->type);
++    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
+     GGML_ASSERT(wids == nullptr || wids->type == GGML_TYPE_I64);
+     GGML_ASSERT(ctr->ne[0] >= 12);
+ 
+@@ -353,6 +356,8 @@ void ggml_cuda_kv_pool(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(n_ids > 0 && n_pages > 0 && n_blocks > 0);
+     GGML_ASSERT((int64_t) pool_k->ne[1] >= (int64_t) n_pages*page_cells);
+     GGML_ASSERT((int64_t) mirror_k->ne[1] >= (int64_t) n_blocks*page_cells);
++    GGML_ASSERT((int64_t) pool_v->ne[1] >= (int64_t) n_pages*page_cells);
++    GGML_ASSERT((int64_t) mirror_v->ne[1] >= (int64_t) n_blocks*page_cells);
+     // the fill copies 4-byte words
+     GGML_ASSERT(mirror_k->nb[1] % 4 == 0 && pool_k->nb[1] % 4 == 0);
+     GGML_ASSERT(mirror_v->nb[1] % 4 == 0 && pool_v->nb[1] % 4 == 0);
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 index cc8b4bc17..47bb2efb4 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
@@ -6963,6 +7000,23 @@ index cc8b4bc17..47bb2efb4 100755
                  # volume -- the priority accepts it).  The delivery grouped per head as well, because
                  # its UNTYPED TU duplicated the whole kernel chain once per K/V type (8-case files
                  # ~200 s each); a typed TU instantiates one pair, so the heads can share it again.
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 803510d9c..ddce31f1c 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6005,8 +6005,11 @@ struct ggml_tensor * ggml_kv_pool(
+     GGML_ASSERT(use->type == GGML_TYPE_I32 && use->ne[0] >= inv->ne[0]);
+     GGML_ASSERT(wids == NULL || wids->type == GGML_TYPE_I64 || wids->type == GGML_TYPE_I32);
+ 
+-    GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type);
++    // K and V may have different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
++    // mirror and pool copy must agree, and the two operands share the cell grid.
+     GGML_ASSERT(mirror_k->type == pool_k->type);
++    GGML_ASSERT(mirror_v->type == pool_v->type);
++    GGML_ASSERT(mirror_k->ne[1] == mirror_v->ne[1] && pool_k->ne[1] == pool_v->ne[1]);
+     GGML_ASSERT(mirror_k->ne[0] == pool_k->ne[0]);
+     GGML_ASSERT(mirror_v->ne[0] == pool_v->ne[0]);
+     GGML_ASSERT(tbl->ne[0] > 0 && inv->ne[0] > 0);  // one table entry per block, one inverse entry per slot
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
 index 30d98179e..9c2e17223 100644
 --- a/src/llama-expert-gtt.cpp
@@ -7592,7 +7646,7 @@ index d5e60d278..56828a1a8 100644
      // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
      // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
-index 9b5a9e6c3..63d86857e 100644
+index 9b5a9e6c3..365b37eb7 100644
 --- a/src/llama-kv-region.cpp
 +++ b/src/llama-kv-region.cpp
 @@ -1,4 +1,20 @@
@@ -7741,7 +7795,67 @@ index 9b5a9e6c3..63d86857e 100644
  llama_kv_pool_grow_fn llama_kv_pool_mirror_grow_hook() {
      static llama_kv_pool_grow_fn fn = nullptr;
      static bool done = false;
-@@ -530,7 +633,24 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -380,8 +483,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+     // and a token always attends the newest cells from VRAM.  The spill grows with the used extent up to
+     // (kv_size - W) cells, i.e. the VRAM the cache never commits is what the expert arena gets.
+     //   Default W = kv_size -> no spill, i.e. today's fully resident cache (the opt-in is what spills).
+-    //   One W covers every tensor, so the cell geometry has to be uniform across the layers this cache holds
+-    //   (K and V included).  Anything else DECLINES the window -- no spill, today's fit-or-fail -- not a guess.
++    //   One W covers every tensor, so each operand's cell geometry has to be uniform across the layers this
++    //   cache holds (K and V may differ -- e.g. the mixed K=q8_0 / V=q4_0|q5_1 pair).  Anything else DECLINES
++    //   the window -- no spill, today's fit-or-fail -- not a guess.
+     if (llama_kv_region_enabled() && other == nullptr && !v_trans && !no_alloc) {
+         uint32_t w = llama_kv_region_resident_cells_requested();
+         // A window needs a per-device VMM region buffer type, and the backend answers for it through the
+@@ -464,21 +568,23 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+             w = 0;
+         }
+         const uint32_t n_tail = (w != 0 && kv_size > w) ? kv_size - w : 0;
+-        size_t cell = 0;
+-        size_t n_tens = 0;
++        size_t cell_k = 0;
++        size_t cell_v = 0;
++        size_t cell_sum = 0;
+         bool   uniform = n_tail != 0;
+         for (uint32_t il = 0; uniform && il < n_layer; ++il) {
+             if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                 continue;
+             }
+             const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+-            const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : ck;
+-            if (cell == 0) {
+-                cell = ck;
++            const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
++            if (cell_k == 0) {
++                cell_k = ck;
++                cell_v = cv;
+             }
+-            uniform = ck == cell && cv == cell;
++            uniform = ck == cell_k && cv == cell_v;
+             if (uniform) {
+-                n_tens += (!is_mla && v_enabled) ? 2 : 1;
++                cell_sum += ck + cv;
+             }
+         }
+         size_t spill_cap_bytes = 0;   // > 0 when the RAM budget clamped the window
+@@ -493,7 +599,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+             // cells) until the worst case -- every tail cell of the context -- fits the RAM budget the
+             // backend's `LLAMA_KV_SPILL_RAM_PCT` ceiling allows.  This is the creation-time decision; the
+             // backend keeps a run-time check for RAM that disappears under a running process.
+-            const size_t cell_all = cell * n_tens * n_stream;              // one cell, every tensor
++            const size_t cell_all = cell_sum * n_stream;                   // one cell, every tensor
+             const size_t budget   = llama_kv_region_spill_budget(model.dev_layer(0));
+             const size_t spill_worst = (size_t) n_tail * cell_all;
+             if (budget != SIZE_MAX && spill_worst > budget) {
+@@ -523,14 +629,31 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                            "across layers); the KV stays fully resident\n", __func__);
+         } else if (w_eff < kv_size) {
+             const size_t tail = (size_t) kv_size - w_eff;
+-            const size_t cell_all = cell * n_tens * n_stream;   // one cell: every K/V tensor, every stream
++            const size_t cell_all = cell_sum * n_stream;        // one cell: every K/V tensor, every stream
+             const double spill_mib = (double) tail * cell_all / 1048576.0;
+             // How far ONE STEP actually reads into the spill.  A cache with an indexer attends at most its
+             // `top_k` entries per step regardless of depth, so only the attended subset of the tail is read;
              // a dense cache reads the whole spilled prefix.  Dividing the whole spill by the link rate (what
              // this message used to do) overstates a QSA model's cost by an order of magnitude
              // (wip/adaptive-kv-stream-comparison PROGRESS.md §S3.2).
@@ -7766,7 +7880,7 @@ index 9b5a9e6c3..63d86857e 100644
              LLAMA_LOG_WARN("%s: WINDOWED KV ENABLED: the newest %zu of up to %u cells stay in VRAM, everything "
                             "older spills to pinned system RAM (%.1f KiB per cell%s: one cell of EVERY K/V tensor "
                             "in the cache, which is what the spill below is counted in).  The spill grows with the "
-@@ -542,6 +662,8 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -542,6 +665,8 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                             __func__, w_eff, kv_size,
                             (double) cell_all / 1024.0, n_stream > 1 ? ", per stream" : "",
                             spill_mib,
@@ -7775,7 +7889,60 @@ index 9b5a9e6c3..63d86857e 100644
                             cost.any ? cost.text.c_str()
                                      : "the in-place read rate could not be calibrated on this device",
                             kv_meta ? "  On this tensor split every device keeps its own slice of the window (one "
-@@ -711,8 +833,37 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -572,8 +697,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+             uint32_t page = 0;
+             bool     uniform_page = true;
+             bool     uniform_cell = true;
+-            size_t   cell = 0;
+-            size_t   n_tens = 0;
++            size_t   cell_k = 0;
++            size_t   cell_v = 0;
++            size_t   cell_sum = 0;
+             for (uint32_t il = 0; il < n_layer; ++il) {
+                 if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                     continue;
+@@ -589,13 +715,14 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                 uniform_page = uniform_page && r == page;
+ 
+                 const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+-                const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : ck;
+-                if (cell == 0) {
+-                    cell = ck;
++                const size_t cv = (!is_mla && v_enabled) ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
++                if (cell_k == 0) {
++                    cell_k = ck;
++                    cell_v = cv;
+                 }
+-                uniform_cell = uniform_cell && ck == cell && cv == cell;
++                uniform_cell = uniform_cell && ck == cell_k && cv == cell_v;
+                 if (uniform_cell) {
+-                    n_tens += (!is_mla && v_enabled) ? 2 : 1;
++                    cell_sum += ck + cv;
+                 }
+             }
+ 
+@@ -641,7 +768,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                 }
+             }
+             // the pinned mirror is bounded by the same ceiling as the windowed KV's spill: it is NON-SWAPPABLE RAM
+-            size_t mirror_worst = (size_t) kv_size * cell * n_tens;
++            size_t mirror_worst = (size_t) kv_size * cell_sum;
+             if (why == nullptr) {
+                 const size_t budget = llama_kv_region_spill_budget(model.dev_layer(0));
+                 if (budget != SIZE_MAX && mirror_worst > budget) {
+@@ -696,9 +823,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                                "mirror (~%.2f MiB/token at a 90%% hit rate); prefill reads the mirror over the "
+                                "PCIe link.%s  `--kv-attendance-pool off` keeps the KV fully in VRAM.\n",
+                                __func__,
+-                               (double) n_pages*page*cell*n_tens / 1048576.0, n_pages, page,
++                               (double) n_pages*page*cell_sum / 1048576.0, n_pages, page,
+                                (double) mirror_worst / 1048576.0,
+-                               (double) (width*cell*n_tens*0.10) / 1048576.0,
++                               (double) (width*cell_sum*0.10) / 1048576.0,
+                                dev_note.c_str());
+             }
+         }
+@@ -711,8 +838,37 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
  // Whole member definitions with no file-local dependency: they read members and the provider above, nothing
  // else, so the move costs no interface at all.
  
@@ -7813,7 +7980,7 @@ index 9b5a9e6c3..63d86857e 100644
      // The dense decode arm would read `O(depth)` KV bytes per step over the link whenever the cells the
      // graph is about to read are NOT device-resident, so this is the placement question, not the plan one:
      // `kv_region` is set only where the per-layer buffer type was actually taken (see `offload` above), and
-@@ -722,70 +873,597 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -722,70 +878,597 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
      // wip/kv-residency (TODO #118) B-A: an ACTIVE ATTENDANCE POOL streams too -- the cell-indexed cache is the
      // pinned host mirror there, so the DENSE decode arm would read `O(depth)` bytes per step over the link.
      // The pool exists to serve the sparse arm, so the pool turning the dense arm off is part of its contract.
@@ -8411,7 +8578,7 @@ index 9b5a9e6c3..63d86857e 100644
  
  //
  // the last whole function of this block: `get_n_kv_used` (the windowed KV's spill boundary and the pinned-RAM
-@@ -793,5 +1471,14 @@ ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggm
+@@ -793,5 +1476,14 @@ ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggm
  // T5, moved VERBATIM; T7: the context's derived-mask forwards (block 05) left for `llama-kv-mask.cpp`.
  //
  

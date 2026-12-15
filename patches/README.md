@@ -131,6 +131,47 @@ QSA graph/context seams); the block `0300` error line carries the new mixed-form
 closure 11, block syntax 76.  `DIAGNOSTIC.md` §8 (`GGML_CUDA_FA_KV_MIXED`), `ENVIRONMENT.md` and `MANIFESTS.md`
 gate 7 are corrected for the compiled-pair refusal; optional `0100` is re-cut on the new default tree.
 
+### 261214.027 amendment: mixed-KV FA host/scratch sizing and asymmetric K/V cell geometry in the KV window and attendance pool (contributor PR #520, register @zhq445078388), blocks `0004` + `0014` + `0016`
+
+**What it carries.**  Contributor PR #520 (`@zhq445078388`, register in `CONTRIBUTORS.md`; the PR's `wip/`
+campaign archived at `archive/work/mixed-kv-alloc-and-window-r515/`) closes the two functional gaps the r526
+mixed-KV fold left open.  (1) The FA host-stage query `ggml_cuda_fattn_kv_pair_native_host()` now answers true
+for a compiled mixed K=`q8_0` / V=`q4_0|q5_1` pair (so `--fit` / memory breakdown reserves no F16 staging arena
+for it); `ggml_cuda_flash_attn_ext_get_alloc_size()` skips the whole-cache F16 staging scratch when the TILE
+(non-indexed) or MMA instance reads both operands natively; `ggml_cuda_fattn_band_wmma_applies()` carries the
+same compiled-pair guard as `ggml_cuda_flash_attn_ext_supported()`.  (2) `kv_window_setup()` tracks uniform
+`cell_k` and `cell_v` separately and sums `ck + cv` per layer (`cell_all = cell_sum * n_stream`), so `--kv-window`
+composes natively with the asymmetric cache (the VMM region growth and the KV stage ring already tracked each
+tensor's own `nb1`); the attendance-pool geometry check does the same.
+
+**What the fold verified and adjusted.**  The submission applies cleanly at r526 and its `--kv-window` claim
+reproduced on gfx1201/ROCm 10.2: before the fold a mixed `q8_0/q4_0` cache logged `the windowed KV is unavailable
+for this cache (non-uniform K/V cell geometry across layers)`; after it Qwen3.8-27B Q4_K_M (`-ctk q8_0 -ctv q4_0
+-c 24576 --kv-window 4096`, long prompt) logged `WINDOWED KV ENABLED`, slid 64 mappings to host across the two
+different tensor strides (1088 B K / 576 B V per cell) with no `refusing to flip`, and read the same greedy text
+as the no-window arm (`52 chars sha=b3de97c70c88`); Qwen3.6-35B-A3B (`-sm layer`, 2 devices) and
+Qwen4-35B-A3B-UD-Q4_K_XL (`-sm layer`, 2 devices) both enabled the asymmetric window too.  **One correction was
+required**: the submitted attendance-pool geometry relaxation let a mixed pair reach the pool, whose
+`ggml_kv_pool()` and `ggml_cuda_kv_pool()` still asserted K and V share a type (`ggml.c:6008`), aborting at graph
+build (`GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type == pool_v->type) failed`).  The pool copy and
+verify kernels already carried each operand's own row stride, so the fold replaces that assertion with per-operand
+`mirror == pool` type checks plus a shared cell-grid check (and adds the V-side `ne[1]`/layout asserts), and corrects
+the `kv_window_setup` comment.  Verified on Qwen4-35B-A3B-UD-Q4_K_XL (`-sm layer`, 2 devices, `-ctk q8_0 -ctv
+q4_0`, `LLAMA_QSA_DENSE_DECODE_UNTIL=0 LLAMA_QSA_DENSE_SHORTCUT=0 --kv-attendance-pool on`): `ATTENDANCE POOL
+ENABLED`, 675 claims / 62976 ids / 238 resolves, no `KVPOOL_BAD`, same greedy text as the pool-off arm (`128 chars
+sha=46abf3608b8f`).  The contributor's Windows arms (Windows 11 WDDM, gfx1201, `Qwen3.8-27B-Q4_K_M` and
+`Qwen4-35B-A3B-Q4_K_M`, `--kv-window 4096`, zero CPU fallback) remain theirs; the fold also confirms the default
+path is inert (the mixed pairs are not compiled by default).
+
+**Where it landed.**  `fattn-rdna-policy.cu`'s host query / band predicate in block `0004` (the FA family that
+owns the mixed dispatch); the `fattn.cu` scratch sizing in block `0016` (the rung that owns the current
+`tile_type_op`/`alloc_size` shape); the `llama-kv-region.cpp` window/pool geometry and the `ggml.c` /
+`kv-pool.cu` per-operand assert fix in block `0014` (the streamed-KV layer).  No new block; closure 11, block
+syntax 76.  `release.json` re-derived to `v19-8e821c729-r527` (deterministic tip `415f9eaf8`, tree
+`11718c9d8415fb70fe3b5f7be407e942ecc3f523`); optional `0100` re-cut on that tree (sha256
+`668eddf8132c770f04f46d0ad877d8d98828d5b63feb329f28dad54fc9872eac`, tree
+`dd42d89113418b0fa115fb10e028581934a1bbf7`).
+
 ### 261214.023 amendment: the host-staged full-duplex N-GPU large-tensor all-reduce (contributor PR #514, register @zhq445078388), blocks `0002` + `0003` + `0007` + `0012` + `0016`
 
 **What it carries.**  Contributor PR #514 (`@zhq445078388`, register in `CONTRIBUTORS.md`; the PR's `wip/`
@@ -2203,6 +2244,8 @@ model uses) straight to `ggml_flash_attn_qsa_set_packed()` for F16, BF16 and Q8_
 at GQA 12 and GQA 8 (`n_tps` 128 and 192) plus a GQA=8 Q8_0 VEC control.  `-o FLASH_ATTN_QSA` is **33/33** on gfx1201
 and **25/25** under `GGML_CUDA_QSA3=0`, so the eight packed cases really ran.  `INVARIANTS.md` r462.
 
+**r527 (contributor PR #520, @zhq445078388):** the mixed-K/V FA host-stage query and band predicate recognise a compiled mixed pair.  `ggml_cuda_fattn_kv_pair_native_host()` returns true for a compiled K=q8_0 / V=q4_0|q5_1 pair (no F16 staging arena reserved by `--fit`), and `ggml_cuda_fattn_band_wmma_applies()` carries the compiled-pair guard matching `ggml_cuda_flash_attn_ext_supported()`; the scratch-allocation half is in block `0016`.  `INVARIANTS.md` r527.
+
 ### `0005` — F3 · the GDN family
 *+4260 / −19 · 19 files · absorbed r382 03 (84 %), 12 (6 %)*
 
@@ -3469,6 +3512,8 @@ last block that touched each file); both stay, and the fit-path assignment
 `common/common.cpp` line.  A block that deletes a line another block adds is what the first cut of this re-cut read
 like — do not reintroduce it.
 
+**r527 (contributor PR #520, @zhq445078388):** the streamed KV's window and attendance pool accept asymmetric K/V cell geometry.  `kv_window_setup()` tracks uniform `cell_k` and `cell_v` separately (`cell_sum += ck + cv`), so `--kv-window` composes with a compiled mixed K=q8_0 / V=q4_0|q5_1 cache (the VMM region growth and KV stage ring already handled per-tensor `nb1`); the attendance-pool geometry check does the same.  `ggml_kv_pool()` / `ggml_cuda_kv_pool()` now assert per-operand mirror/pool type agreement plus the shared cell grid instead of requiring K and V to share a type (the fill/verify kernels already use each operand's own row stride).  `INVARIANTS.md` r527.
+
 ### `0015` — F6 · the UMA GTT expert store
 *+919 / −0 · 5 files · absorbed r382 15 (13 %), 09 (5 %)*
 
@@ -3743,6 +3788,8 @@ the size of the win).  Which transport ran is in the census at `-lv 4`
 `INVARIANTS.md` r463, `DIAGNOSTIC.md` section 46, `CONTAINERS.md`, `BUILDING.md`, `archive/work/mixed-ce-allreduce/`.
 
 **r525 (contributor PR #514, @zhq445078388): the raw dispatcher skips `bf16_tmp` pre-conversion when the host-staged large kernel serves the call.**  The kernel converts inline from the F32 tensor; `INVARIANTS.md` r525.
+
+**r527 (contributor PR #520, @zhq445078388):** `ggml_cuda_flash_attn_ext_get_alloc_size()` no longer reserves the whole-cache F16 staging scratch for a compiled mixed K/V pair the TILE (non-indexed) or MMA instance reads natively, matching the launcher's own `need_f16_K/V`.  `INVARIANTS.md` r527.
 
 ### `0017` — F6/F7 · the CLI/args surface and the catalogues
 *+791 / −7 · 16 files · absorbed r382 12 (6 %), 03 (8 %)*

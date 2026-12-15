@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.027 (r527) -- PR #520 folded: mixed-KV FA host/scratch sizing and asymmetric K/V cell geometry in the KV window and attendance pool (blocks `0004` + `0014` + `0016`)
+
+**What landed.**  Contributor PR #520 (`@zhq445078388`, register form in `CONTRIBUTORS.md`, archived at
+`archive/work/mixed-kv-alloc-and-window-r515/`) adds the two fixes the r526 mixed-KV fold left open:
+`ggml_cuda_fattn_kv_pair_native_host()` answers true for a compiled mixed K=`q8_0` / V=`q4_0|q5_1` pair (no F16
+staging arena reserved by `--fit`/memory breakdown); `ggml_cuda_flash_attn_ext_get_alloc_size()` skips the
+whole-cache F16 scratch when the TILE (non-indexed) or MMA instance reads both operands natively;
+`ggml_cuda_fattn_band_wmma_applies()` carries the compiled-pair guard; and `kv_window_setup()` / the
+attendance-pool geometry check track uniform `cell_k` and `cell_v` separately (`cell_sum += ck + cv`), so
+`--kv-window` and the pool compose with an asymmetric mixed cache.  Default `GGML_CUDA_FA_QUANTS` unchanged.
+
+**Assessment and corrections.**  The submission applies cleanly at r526 and every checkable claim reproduced on
+gfx1201/ROCm 10.2; the contributor's Windows arms remain theirs.  One correction was required: the submitted
+attendance-pool geometry relaxation let a mixed pair reach `ggml_kv_pool()`/`ggml_cuda_kv_pool()`, which still
+asserted same-type K/V and aborted at graph build (`GGML_ASSERT(mirror_k->type == mirror_v->type && pool_k->type ==
+pool_v->type) failed` at `ggml.c:6008`).  The fill/verify kernels already used each operand's own row stride, so
+the fold replaces that assert with per-operand mirror/pool type checks plus the shared cell grid (and V-side
+`ne[1]`/layout asserts), and corrects the `kv_window_setup` comment.  Verified here: before the fold a mixed
+`q8_0/q4_0` cache declined `--kv-window` with the non-uniform geometry warning; after it Qwen3.8-27B Q4_K_M
+(`-c 24576 --kv-window 4096`, long prompt) enabled the window at 1088 B K / 576 B V per cell, made 64 host mapping
+flips with no `refusing to flip`, and matched the no-window greedy text (`52 chars sha=b3de97c70c88`); Qwen3.6-35B-A3B
+and Qwen4-35B-A3B-UD-Q4_K_XL on 2 devices `-sm layer` also enabled it.  The mixed-pair attendance pool on Qwen4
+(`-sm layer`, 2 devices, `LLAMA_QSA_DENSE_DECODE_UNTIL=0 LLAMA_QSA_DENSE_SHORTCUT=0 --kv-attendance-pool on`)
+enabled with 675 claims / 62976 ids / 238 resolves, no `KVPOOL_BAD`, and matched the pool-off greedy text (`128 chars
+sha=46abf3608b8f`).
+
+**Where it landed / trees.**  Block `0004` carries the `fattn-rdna-policy.cu` host query and band guard; block `0016`
+the `fattn.cu` scratch sizing (the rung owning its current `tile_type_op`/alloc-size shape); block `0014` the
+`llama-kv-region.cpp` geometry, the `ggml.c`/`kv-pool.cu` per-operand asserts and the comment fix.  No new block;
+closure 11, block syntax 76.  Optional `0100` re-cut on the new default tree: sha256
+`668eddf8132c770f04f46d0ad877d8d98828d5b63feb329f28dad54fc9872eac`, tree
+`dd42d89113418b0fa115fb10e028581934a1bbf7`.  `release.json` re-derived to `v19-8e821c729-r527` (deterministic tip
+`415f9eaf8`, tree `11718c9d8415fb70fe3b5f7be407e942ecc3f523`).
+
+**Gates on tree `11718c9d8415fb70fe3b5f7be407e942ecc3f523` / optional tree
+`dd42d89113418b0fa115fb10e028581934a1bbf7`, gfx1201, ROCm 10.2.**  `validate-set.sh` OK (strict apply/tree,
+optional strict apply/tree, rung reconciliation 0 unexplained / 0 new, closure 11 = baseline, block syntax 76 =
+baseline, credit 0 debt (140 rows), Windows portability/system-header/hygiene OK); whole-set `all` build clean;
+`check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gen-docs.sh` ok;
+`check-windows-paths.sh` safe (6285 paths); `gate-mixed-kv.sh` 13/13 (`FLASH_ATTN_EXT` 7750/7750 default,
+mixed0/native0 7734/7734, `FLASH_ATTN_QSA` 53/53, width purity, text, refusal, qwen4exp positive); coherence
+`111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %; `gate-kv-window-split.sh`
+PASS; `gate-kv-residency.sh --window-only` PASS 19/19 and `--pool-only` PASS (with
+`SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"`, the documented r518 gfx1201/ROCm 10.2 quarantine-control
+environment fact); `gate-optional-build.sh` gate 47 PASS on optional tree (`all`, 16/16 shlibs); GPU-fault scan
+clean.  Record: `patches/README.md` (261214.027 + blocks `0004`/`0014`/`0016`), `INVARIANTS.md` r527,
+`CONTRIBUTORS.md` (PR #520), `ENVIRONMENT.md`, `MANIFESTS.md` gate 7, `optional/two-lane-prefill/README.md`,
+`archive/work/mixed-kv-alloc-and-window-r515/`.
+
 ## 261214.026 (r526) -- the release actions: tag `v19-8e821c729-r526`, delivery push, fork re-cut (tip `ac660891e`, tree `75fa909ec488`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r526` (tag object `c3246bc05`, pointing at
