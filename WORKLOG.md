@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.012 (r533) -- the release actions: tag `v19-8e821c729-r533`, delivery push, fork re-cut (tip `e243ee075`, tree `c50a7e49690ba89bce74975834285ee070f22d6b`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r533` (tag object
+`48a8b09e32a1d72eafc1b58d5ba1807481ce0b45`, pointing at `f18dcc63`) on delivery `main`, pushed to `origin`; the
+fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and
+checked it against `release.json`: tree `c50a7e49690ba89bce74975834285ee070f22d6b`, tip
+`e243ee075eb52eea037d845ba2ea6fc071efd46f` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same).  The optional `0100` tree on the new default is
+`5845786d11ceff059f1657e3100587c448826628` (sha256
+`e2b66f4e4b4b5c846e04ceaf186e0c34b77334ea37f96d40b05c457ff85000a0`).  The GitHub `Release patch set` workflow
+completed success and created the release `v19-8e821c729-r533`; the `Validate delivery set` runs were still in
+progress at record time.  The `radiance` watcher picked up the tag at 08:10 (`new release
+v19-8e821c729-r533 (last built: v19-8e821c729-r532); building (attempt 1/3)`) and builds the ROCm 10.2 images
+off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.011 on the same tree
+`c50a7e49690ba89bce74975834285ee070f22d6b` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6306 paths,
+`gate-optional-build` gate 47 PASS on optional tree `5845786d11ceff059f1657e3100587c448826628` (`all`, 16/16
+shlibs), `test-backend-ops` `MUL_MAT iq3_s` 60/60 default and 60/60 `MIN_T=16`, fusion iq3_s 1/1, q8_0 127/127,
+iq4_nl 97/97, q5_0 67/67, `MUL_MAT_ID` 1527/1527, `gate-mmb-fp8 --skip-kld` PASS, `gate-mmb-i8 --skip-kld` PASS
+14/0/4, coherence `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits` 0.000000 / 100.000 %, IQ3_S
+point -0.000000 / 99.988 % default and -0.000000 / 100.000 % under `IQ3S_I8=0`, UD-IQ3_S -0.000000 / 100.000 %,
+fused chain -0.000000 / 100.000 %, GPU-fault scan clean over today's window), so the refresh owed the re-cut, the
+`.tree`/`.tip` equality and the push: the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`c50a7e49690ba89bce74975834285ee070f22d6b` / tip `e243ee075`, and pushed to the personal fork only.  Gate
+evidence recorded on both trees in the ledger.  The `fingon`/`halo` trees were restored clean after the
+cross-arch compile/inertness checks.
+
 ## 261215.011 (r533) -- PR #530 folded: the RDNA4 exact per-32 `Q8_1 x IQ3_S` INT8-WMMA dense prefill becomes the default, RDNA4-scoped (block `0006`)
 
 **What landed.**  Contributor PR #530 (`@zhq445078388`, register in `CONTRIBUTORS.md`) adds the default-on
