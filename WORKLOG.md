@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.006 (r530) -- the release actions: tag `v19-8e821c729-r530`, delivery push, fork re-cut (tip `b694b6ded`, tree `f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r530` (tag object `65f0892578a2127d1f91c6d658c8fe1cccad71e1`,
+pointing at `c772e82a`) on delivery `main`, pushed to `origin`; the GitHub `Release patch set` workflow completed
+success and created the release `v19-8e821c729-r530`.  The fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f`, tip `b694b6deddea1b180274907b7952f6febe69cc5a`
+(`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100`
+tree on the new default is `b4bf0a2971eb7b142d77b93cf9e5db76368a021d` (sha256
+`9bba6661966a41c89005eb8c742ff3e033e2bd05f2940a1b3a731b3fdc2bb56e`).  The `radiance` watcher polls for the tag
+and builds the ROCm 10.2 images off-host (it was still on the r529 build when r530 was pushed, so r530 is
+queued); `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.005 on the same tree
+`f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths` 6296 paths,
+`test-backend-ops` MUL_MAT IQ4_NL 97/97 default and `MIN_T=16`, MUL_MAT_FUSION iq4_nl 1/1, Q8_0 127/127,
+MUL_MAT_ID 1527/1527; IQ4_NL point KLD 0.000000 / 100.000 %, fused chain 0.000001 / 100.000 %; `gate-mmb-fp8
+--skip-kld` PASS, `gate-mmb-i8 --skip-kld` PASS 14/0/4; coherence 111 chars sha=`7e6229b260f6`; canonical
+`gate-prefill-logits` 0.000000 / 100.000 %; `gate-optional-build` gate 47 PASS on optional tree
+`b4bf0a2971eb7b142d77b93cf9e5db76368a021d`, gfx1100/gfx1151 compile + runtime inert, GPU-fault scan clean), so
+the refresh owed the re-cut, the `.tree`/`.tip` equality and the push: the re-cut applied all 20 patches strictly
+at `8e821c729`, matched tree `f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f` / tip `b694b6ded`, and pushed to the
+personal fork only.  Gate evidence recorded on both trees in the ledger.  PR #528 was answered with the
+assessment (accepted, with the tall-weight and non-RDNA4 census scope notes), folded, and closed.
+
 ## 261215.005 (r530) -- PR #528 folded: the RDNA4 exact per-32 `Q8_1 x IQ4_NL` INT8-WMMA dense prefill becomes the default (block `0006`)
 
 **What landed.**  Contributor PR #528 (`@zhq445078388`, register in `CONTRIBUTORS.md`) adds the default-on
