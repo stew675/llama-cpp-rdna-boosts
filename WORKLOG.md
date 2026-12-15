@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.022 (r538) -- the release actions: tag `v20-8e821c729-r538`, delivery push, fork re-cut (tip `e1d2e370f`, tree `0c1715b4e5dafebc6c137ff0c1b48f7fa89f1db7`), PR #534 closed as folded
+
+**What was published.**  The annotated tag `v20-8e821c729-r538` on delivery commit `60333d72` on delivery
+`main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push
+--yes` re-cut it at `.base` (`8e821c729`) and checked it against `release.json`: tree
+`0c1715b4e5dafebc6c137ff0c1b48f7fa89f1db7`, tip `e1d2e370ffcdbec9ee98d58c6e0f241f643e1dca` (`gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same, lease replaced `4928650e8`).
+PR #534 answered with the fold summary and closed as folded; campaign archived at
+`archive/work/gdn-verify-r531/`; contributor row added in `CONTRIBUTORS.md`.  The `radiance` watcher polls
+for the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed
+once it reports.
+
 ## 261215.021 (r538) -- PR #534 folded: the GDN MTP verify-step launch folds across blocks `0007`/`0010`/`0011`/`0012`/`0016`
 
 **What landed.**  Contributor PR #534 (`@briansp2020`, register in `CONTRIBUTORS.md`) is promoted into the
