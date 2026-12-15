@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.025 (r540-wip) -- issue #538 checkpoint: solo KV compaction and `--spec-type none` reset; mixed-batch GDN state residual open
+
+**Reproduced on gfx1201 (ROCm 10.2, 27B Q5_K_XL, `-np 2 --kv-unified`, `draft-mtp n3`).**  (1) The reporter's 3.69 t/s
+collapse and the later solo divergence both reproduce: with their
+`LLAMA_SERVER_PREFILL_FAIR=0 LLAMA_SERVER_PREFILL_DUTY=0 LLAMA_ARG_INTERACTIVE_BATCH_SIZE=0` a decode slot sharing a
+32-step prompt step reads 4.7 t/s, while the shipped defaults read 56 t/s (their env disables the default-on bounds).
+(2) After slot 1's resident prompt occupies the unified cache, the next slot 0 request's cells are offset and its
+output/prefill differ from a clean session; a solo transition now compacts the sequence's cells to `[0,n)` in
+position order (`llama_memory_seq_compact`, hooked in `park_idle_slots_for_launch`/non-lazy clear path), restoring
+the clean hash `62a34168c9551` and 993 vs 1008 t/s prefill.  (3) `--spec-type draft-mtp --spec-type none` now
+clears the earlier type (parser test covers both orders and combination).  (4) **Open residual:** with
+`--no-kv-unified` too, a prompt whose first chunk is co-batched with the other slot's MTP verify rows takes a
+different chunked/sequential GDN state than solo (`a0917555b05b5` clean vs `9806428e34ea6` overlapped;
+`GGML_CUDA_GDN_CHUNKED=0` makes both read `9806428e34ea6`).  An attempted `split_equal` isolation + prompt-budget
+alignment did not remove it and was reverted.
+
+**Checkpoint state.**  Test tree `~/llama.cpp` branch `wip/issue-538` commit `346b596a2` (built in `build-rocm`),
+diff [`wip/issue-538/issue-538.patch`](wip/issue-538/issue-538.patch), notes and next steps
+[`wip/issue-538/README.md`](wip/issue-538/README.md).  `test-arg-parser` PASS; no delivery patch or release was cut.
+
 ## 261215.024 (r539) -- the release actions: tag `v20-8e821c729-r539`, delivery push, fork re-cut (tip `2842736e9`, tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8`), PR #535 closed as folded
 
 **What was published.**  The annotated tag `v20-8e821c729-r539` on delivery commit

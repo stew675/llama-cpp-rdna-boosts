@@ -1,0 +1,508 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 1bfbdcace..789b37e46 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -4835,7 +4835,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         [](common_params & params, const std::string & value) {
+             const auto types_str = string_split<std::string>(value, ',');
+             auto types = common_speculative_types_from_names(types_str);
+-            params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
++            // `none` clears whatever an earlier occurrence (or LLAMA_ARG_SPEC_TYPE) selected; a non-none list
++            // drops the default placeholder and combines with earlier non-none occurrences, so both
++            // `--spec-type draft-mtp --spec-type none` and `--spec-type none --spec-type draft-mtp` behave as
++            // the last flag says.
++            if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
++                params.speculative.types = std::move(types);
++                return;
++            }
++            auto & cur = params.speculative.types;
++            cur.erase(std::remove(cur.begin(), cur.end(), COMMON_SPECULATIVE_TYPE_NONE), cur.end());
++            cur.insert(cur.end(), types.begin(), types.end());
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+     add_opt(common_arg(
+diff --git a/common/common.cpp b/common/common.cpp
+index 651194ae6..6939e74e2 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2153,6 +2153,14 @@ bool common_memory::can_park() const {
+     return llama_memory_can_park(llama_get_memory(ctx_tgt));
+ }
+ 
++bool common_memory::seq_compact(llama_seq_id seq_id) const {
++    if (!ctx_tgt) {
++        return false;
++    }
++    llama_synchronize(ctx_tgt);
++    return llama_memory_seq_compact(llama_get_memory(ctx_tgt), seq_id);
++}
++
+ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
+     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
+     if (ctx_dft) {
+diff --git a/common/common.h b/common/common.h
+index 5b0b1fff6..97061f71c 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1291,6 +1291,9 @@ struct common_memory {
+ 
+     // llama_memory_can_park() of the target context
+     bool can_park() const;
++
++    // llama_memory_seq_compact() on the target context (synchronized first).  The draft context is left as it is.
++    bool seq_compact(llama_seq_id seq_id) const;
+ };
+ 
+ //
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index bdc9c7e7f..dc0531f23 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -169,6 +169,12 @@ LLAMA_API bool llama_memory_seq_park(llama_memory_t mem, llama_seq_id seq_id, bo
+ // attention cells, that cache as well.  A memory without an attention cache: true.
+ LLAMA_API bool llama_memory_can_park(llama_memory_t mem);
+ 
++// Compaction (unified KV cache): move the cells of a sequence into the low cells [0, n) in position order,
++// preserving every (position, value) pair.  This is the layout a request gets when it runs alone from an
++// empty cache, so a request that runs alone after a concurrent one sees the same cell indices again.
++// Returns false, changing nothing, when the move is not possible (a split cache, shared cells, no room).
++LLAMA_API bool llama_memory_seq_compact(llama_memory_t mem, llama_seq_id seq_id);
++
+ // Turn the KV cache attention rotation on or off for the contexts created from this model.
+ // Useful for testing purposes.
+ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 3268880e2..423f3e7cd 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -179,6 +179,13 @@ public:
+     bool seq_unpark(llama_seq_id seq_id);
+     bool seq_parked(llama_seq_id seq_id) const;
+ 
++    // compaction (unified cache only): move the cells of an unparked sequence into the low cells [0, n) in
++    // position order, removing holes and the history-dependent offset a concurrent neighbour left behind.
++    // The sequence keeps every (position, value) pair; only the cell indices change.  Returns false, changing
++    // nothing, when the target range is not clear or the sequence's cells cannot be moved.
++    bool can_compact(llama_seq_id seq_id) const;
++    bool seq_compact(llama_seq_id seq_id);
++
+     // whether this cache supports parking at all: one stream, cells it does not share, V not transposed, no sliding window
+     bool can_park() const;
+     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
+index 56828a1a8..9b2b331c5 100644
+--- a/src/llama-kv-park.cpp
++++ b/src/llama-kv-park.cpp
+@@ -326,6 +326,213 @@ bool llama_kv_cache::seq_parked(llama_seq_id seq_id) const {
+     return parked.count(seq_id) > 0;
+ }
+ 
++
++bool llama_kv_cache::can_compact(llama_seq_id seq_id) const {
++    if (!can_park()) {
++        return false;
++    }
++    if (kv_region || kv_pool_page != 0) {
++        return false;
++    }
++    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || seq_to_stream[seq_id] != 0) {
++        return false;
++    }
++    if (parked.count(seq_id) > 0) {
++        return false;
++    }
++
++    const auto & cells = v_cells[0];
++    const auto & sp    = cells.seq_pos_get(seq_id);
++    const uint32_t n   = sp.size();
++    if (n == 0) {
++        return true;
++    }
++
++    const uint32_t bound = parked.empty() ? cells.size() : park_bound();
++    if (n > bound) {
++        return false;
++    }
++
++    // every cell of the sequence must belong to it alone and sit below the parked region
++    for (const auto & [pos, i] : sp) {
++        GGML_UNUSED(pos);
++        if (i >= bound || cells.seq_count(i) != 1) {
++            return false;
++        }
++    }
++
++    // the low target range [0, n) must hold only this sequence's own cells or free cells
++    for (uint32_t i = 0; i < n; ++i) {
++        if (!cells.is_empty(i) && !cells.seq_has(i, seq_id)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++bool llama_kv_cache::seq_compact(llama_seq_id seq_id) {
++    if (!can_compact(seq_id)) {
++        return false;
++    }
++
++    auto & cells = v_cells[0];
++    const auto & sp = cells.seq_pos_get(seq_id);
++    const uint32_t n = sp.size();
++    if (n == 0) {
++        return true;
++    }
++
++    const uint32_t bound = parked.empty() ? cells.size() : park_bound();
++
++    std::vector<uint32_t> src;
++    src.reserve(n);
++    for (const auto & [pos, i] : sp) {
++        GGML_UNUSED(pos);
++        src.push_back(i);
++    }
++
++    bool identity = true;
++    bool inc      = true;
++    bool all_ge   = true;
++    bool all_le   = true;
++    for (uint32_t k = 0; k < n; ++k) {
++        if (src[k] != k) {
++            identity = false;
++        }
++        if (k > 0 && src[k] <= src[k - 1]) {
++            inc = false;
++        }
++        if (src[k] < k) {
++            all_ge = false;
++        }
++        if (src[k] > k) {
++            all_le = false;
++        }
++    }
++
++    if (identity) {
++        return true;
++    }
++
++    if (!(inc && (all_ge || all_le))) {
++        // the cell-by-cell fallback needs one free scratch cell outside the compacted range; refuse before
++        // changing anything when the cache has none
++        bool all_inside = true;
++        for (uint32_t k = 0; k < n; ++k) {
++            if (src[k] >= n) {
++                all_inside = false;
++                break;
++            }
++        }
++        if (all_inside && bound <= n) {
++            return false;
++        }
++    }
++
++    if (inc && (all_ge || all_le)) {
++        // monotonic: gather runs with consecutive source and target indices and move each run as a block
++        struct run_t { uint32_t src0; uint32_t dst0; uint32_t len; };
++        std::vector<run_t> runs;
++        for (uint32_t k = 0; k < n; ) {
++            uint32_t len = 1;
++            while (k + len < n && src[k + len] == src[k] + len) {
++                ++len;
++            }
++            runs.push_back({ src[k], k, len });
++            k += len;
++        }
++        if (all_ge) {
++            for (const auto & r : runs) {
++                park_move(r.src0, r.dst0, r.len);
++            }
++        } else {
++            for (size_t i = runs.size(); i-- > 0; ) {
++                park_move(runs[i].src0, runs[i].dst0, runs[i].len);
++            }
++        }
++    } else {
++        // general permutation: fill the chains that end in an empty target cell, then rotate the cycles
++        // through one free scratch cell (cell-by-cell moves; only non-monotonic layouts take this path)
++        const uint32_t csize = cells.size();
++        std::vector<int64_t> cell_tgt(csize, -1);
++        std::vector<uint32_t> src_cell(n, 0);
++        for (uint32_t k = 0; k < n; ++k) {
++            cell_tgt[src[k]] = (int64_t) k;
++            src_cell[k]      = src[k];
++        }
++
++        bool progress = true;
++        while (progress) {
++            progress = false;
++            for (uint32_t t = 0; t < n; ++t) {
++                if (cells.is_empty(t)) {
++                    const uint32_t s = src_cell[t];
++                    if (s == t || cell_tgt[s] != (int64_t) t) {
++                        continue;
++                    }
++                    park_move(s, t, 1);
++                    cell_tgt[s] = -1;
++                    cell_tgt[t] = (int64_t) t;
++                    src_cell[t] = t;
++                    progress    = true;
++                }
++            }
++        }
++
++        // find a free scratch cell outside the compacted range
++        uint32_t tmp = csize;
++        for (uint32_t i = n; i < bound; ++i) {
++            if (cells.is_empty(i)) {
++                tmp = i;
++                break;
++            }
++        }
++        if (tmp == csize) {
++            return false;
++        }
++
++        for (uint32_t t = 0; t < n; ++t) {
++            if (cell_tgt[t] == (int64_t) t || cell_tgt[t] < 0) {
++                continue;
++            }
++            // t is in a cycle: move t to the scratch cell, then chase the inverse mapping until the data
++            // for the first vacated target is in tmp and moves into the last vacated target
++            const uint32_t c0 = t;
++            const uint32_t c1 = (uint32_t) cell_tgt[c0];
++            park_move(c0, tmp, 1);
++            cell_tgt[c0] = -1;
++            cell_tgt[tmp] = (int64_t) c1;
++            src_cell[c1] = tmp;
++
++            uint32_t cur = c0;
++            while (true) {
++                const uint32_t s = src_cell[cur];
++                if (s == tmp) {
++                    park_move(tmp, cur, 1);
++                    cell_tgt[tmp] = -1;
++                    cell_tgt[cur] = (int64_t) cur;
++                    src_cell[cur] = cur;
++                    break;
++                }
++                park_move(s, cur, 1);
++                cell_tgt[s]   = -1;
++                cell_tgt[cur] = (int64_t) cur;
++                src_cell[cur] = cur;
++                cur = s;
++            }
++        }
++    }
++
++    v_heads[0] = n < cells.size() ? n : 0;
++
++    if (llama_kv_park_debug()) {
++        LLAMA_LOG_WARN("%s: seq %d compacted to [0, %u)\n", __func__, seq_id, n);
++    }
++
++    return true;
++}
++
+ bool llama_kv_cache::can_park() const {
+     // shared cells (another cache reads them), a transposed V, or a sliding-window cache, which reuses the cells that fall
+     // out of a sequence's window -- another sequence's included -- so it cannot keep cells off limits
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index ed461c293..e7b6f0425 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -613,6 +613,41 @@ bool llama_memory_hybrid_idx::seq_park(llama_seq_id seq_id, bool park) {
+     return true;
+ }
+ 
++
++bool llama_memory_hybrid_idx::can_compact(llama_seq_id seq_id) const {
++    if (!get_mem_attn()->can_compact(seq_id)) {
++        return false;
++    }
++    if (mem_idx == nullptr) {
++        return true;
++    }
++    if (!attn_idx_in_step(seq_id)) {
++        return false;
++    }
++    return mem_idx->can_compact(seq_id);
++}
++
++bool llama_memory_hybrid_idx::seq_compact(llama_seq_id seq_id) {
++    if (!get_mem_attn()->can_compact(seq_id)) {
++        return false;
++    }
++    if (mem_idx == nullptr) {
++        return get_mem_attn()->seq_compact(seq_id);
++    }
++    if (!attn_idx_in_step(seq_id) || !mem_idx->can_compact(seq_id)) {
++        return false;
++    }
++    if (!get_mem_attn()->seq_compact(seq_id)) {
++        return false;
++    }
++    if (!mem_idx->seq_compact(seq_id)) {
++        return false;
++    }
++    mem_idx_stale_set(-1, 0);
++    pool_invalidate_all();
++    return true;
++}
++
+ void llama_memory_hybrid_idx::set_input_qsa(
+         ggml_tensor * cell_blk,
+         ggml_tensor * blk_cells,
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index 4084d3f4f..9f6477488 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -89,6 +89,9 @@ public:
+     bool can_park() const;
+     bool seq_park(llama_seq_id seq_id, bool park);
+ 
++    bool can_compact(llama_seq_id seq_id) const;
++    bool seq_compact(llama_seq_id seq_id);
++
+     // The model's indexer pool size.
+     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+ 
+diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
+index 192ea0ca8..d24bcb5cf 100644
+--- a/src/llama-memory.cpp
++++ b/src/llama-memory.cpp
+@@ -178,6 +178,37 @@ static bool llama_memory_attn_caches(llama_memory_t mem, std::vector<llama_kv_ca
+     return true;
+ }
+ 
++bool llama_memory_seq_compact(llama_memory_t mem, llama_seq_id seq_id) {
++    if (mem == nullptr) {
++        return true;
++    }
++    if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
++        return hyb_idx->seq_compact(seq_id);
++    }
++
++    std::vector<llama_kv_cache *> kvs;
++    if (!llama_memory_attn_caches(mem, kvs)) {
++        return false;
++    }
++    for (auto * kv : kvs) {
++        if (kv != nullptr && !kv->can_compact(seq_id)) {
++            return false;
++        }
++    }
++    bool any = false;
++    for (auto * kv : kvs) {
++        if (kv != nullptr) {
++            any = true;
++            if (!kv->seq_compact(seq_id)) {
++                return false;
++            }
++        }
++    }
++    GGML_UNUSED(any);
++    return true;
++}
++
++
+ bool llama_memory_can_park(llama_memory_t mem) {
+     // a hybrid whose second cache mirrors the attention cells parks both or not at all
+     if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+index e4c0e5990..814d7e981 100644
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -332,6 +332,28 @@ static void test(void) {
+     assert(std::find(spec_params.speculative.types.begin(), spec_params.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != spec_params.speculative.types.end());
+ 
++    // a later `--spec-type none` clears an earlier selection, and a later non-none selection clears none
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "none"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE});
++        assert(!p.speculative.has_mtp());
++    }
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "none", "--spec-type", "draft-mtp"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP});
++        assert(p.speculative.has_mtp());
++    }
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "ngram-mod"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD});
++    }
++
+     argv = {"binary_name", "-lm", "none"};
+     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 6124b1f3a..9dea41242 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2403,6 +2403,32 @@ private:
+         prompt_cache->states.splice(prompt_cache->states.end(), held);
+     }
+ 
++    // after the idle slots have been parked/cleared: when exactly ONE slot is processing (a request running
++    // alone), compact its cells back to the low contiguous layout it would have from an empty cache.  A
++    // concurrent neighbour leaves its cells with gaps/offset; without this the next solo request inherits that
++    // history-dependent placement (GREEDY-PURITY.md §38), and its KV extent/query split differs from a clean run.
++    void compact_solo_slot() {
++        if (!params_base.kv_unified) {
++            return;
++        }
++        server_slot * only = nullptr;
++        for (auto & slot : slots) {
++            if (!slot.is_processing() || slot.prompt.n_tokens() == 0) {
++                continue;
++            }
++            if (only != nullptr) {
++                return; // more than one slot is running: leave the cells alone
++            }
++            only = &slot;
++        }
++        if (only == nullptr) {
++            return;
++        }
++        if (only->mem.seq_compact(only->id)) {
++            SLT_DBG(*only, "%s", "compacted the solo slot's KV cells to the low contiguous layout\n");
++        }
++    }
++
+     // park_idle_slots: the idle slots go up first, so the low cells are free, then the slots that run come down
+     void park_idle_slots_for_launch() {
+         if (park_supported < 0) {
+@@ -2443,6 +2469,8 @@ private:
+                 }
+             }
+         }
++
++        compact_solo_slot();
+     }
+ 
+     // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
+@@ -3822,6 +3850,9 @@ private:
+                     // stay one body.
+                     if (!lazy_idle_slots) {
+                         cache_idle_slots();
++                        if (park_idle_slots) {
++                            compact_solo_slot();
++                        }
+                     }
+                 } break;
+             case SERVER_TASK_TYPE_CANCEL:
+@@ -4914,6 +4945,7 @@ private:
+                     b = budget;
+                 }
+             }
++
+         }
+ 
+         // next, batch any pending prompts without exceeding n_batch
