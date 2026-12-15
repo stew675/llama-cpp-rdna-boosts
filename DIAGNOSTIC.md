@@ -731,6 +731,51 @@ greedy hash across default / `_IQ4NL_I8=0` / `_GLU=0` / `MMB=0`.  The sibling co
 
 *The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.6.*
 
+### 10.8 `GGML_CUDA_MMB_Q50_I8` — kill-switch order, census, and op/gate coverage (block `0006`)
+
+**Kill-switch order.**  `GGML_CUDA_MMB_Q50_I8=0` disables the exact Q5_0 dense path and prints no
+`MMB_Q50_CENSUS` line; on RDNA4 Q5_0 then falls to stock MMQ (it is removed from the RDNA4 generic MMB
+weight-type and dense sets, so the old BF16 tile is never engaged).  `GGML_CUDA_MMB_Q50_I8_GLU=0` keeps the
+standalone dense Q5_0 GEMMs and stops only the fused `gate+up+SwiGLU` lane (`glu=0 glu_pairs=0`, `dense` doubles).
+`GGML_CUDA_MMB=0` stops the arm as well (`mmb=0 gemms=0` with `mmb_off > 0`).  The opt-in arms take precedence:
+`GGML_CUDA_MMB_I8=1` and `GGML_CUDA_MMB_FP8=1` select their own census lines instead (the Q5_0 arm is subordinate
+to both, and Q5_0 then falls to MMQ on RDNA4).  The arm stands down while a graph capture is active
+(`ggml_backend_cuda_context::capturing`), like its siblings; `MIN_T` keeps it out of the <= 16-row captured
+graphs by default.
+
+**Census (`GGML_CUDA_MMB_LOG=1`).**  No variable of its own: one `MMB_Q50_CENSUS` line per device at context
+teardown, silent when `Q50_I8=0`, `MMB_LOG=0`, or the arm is not this process's selected dense arm:
+
+```
+MMB_Q50_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=4 dense_128=1 dense_64=3 glu_pairs=0
+  fallback=0(mmb_off=0,non_rdna4=0,shape=0(m_lt_16=0,k_not_mult=0,noncontig=0,rows=0),short_t=56)
+```
+
+`gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why a Q5_0 GEMM was declined
+(`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
+`T < min_t`).  **RDNA3/RDNA3_5 are unchanged** in this release: the exact path is RDNA4-only and their generic
+BF16 dense Q5_0 path is the recorded precision debt in `wip/rdna3-mmb-bf16-precision/` (do not read this section
+as a fix there).
+
+**Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` Q5_0 cases that reach the arm at
+the default `min_t` (`m=48,n=257,k=320` and `m=193,n=257,k=320` for the `<64,64>` tile and partial M/T;
+`m=128,n=128,k=64` the aligned minimum; `m=1024,n=1024,k=64` the `<128,128>` tile past the `nsm*2` workgroup
+threshold) plus the submission's `MUL_MAT_FUSION` Q5_0 fused-GLU case.  `MUL_MAT type_a=q5_0` reads 67/67 default
+(`gemms=4 dense_128=1 dense_64=3`) and 67/67 with `MIN_T=16` (`gemms=9 dense_128=1 dense_64=8`, `fallback=2` with
+`m_lt_16=1,k_not_mult=1`), `MUL_MAT_FUSION q5_0` 1/1 (`glu_pairs=1`), `MUL_MAT Q8_0` 127/127, `MUL_MAT IQ4_NL`
+97/97, `MUL_MAT_ID` 1527/1527.  The submission's `MUL_MAT type_a=q5_0` 63/63 default never reached the dense
+kernels (its cases are below `min_t=128`) — the four added cases are the oracle for the tiles.  The model-level
+point is `gate-prefill-logits.sh` on the 18.08 GiB Q5_0 requant (`--ctx 2048 --chunks 8 --ub 2048`, corpus
+`prompts/kld-corpus-35b-in-domain.txt`): r531 default vs `GGML_CUDA_MMB=0` read 0.016190 / 97.654 % (FAIL);
+r532 default, `Q50_I8=0` and fused-vs-unfused (`Q50_I8_GLU=0`, chunks 4) all read **-0.000000 / 100.000 %**
+against the MMQ base (base PPL 2.4852, base sha256 `648fcb27...`).  The canonical
+`gate-prefill-logits.sh` Q8_0 point reads 0.000000 / 100.000 %; `gate-mmb-fp8.sh --skip-kld` and
+`gate-mmb-i8.sh --skip-kld` pass on the new tree; coherence reads `111 chars sha=7e6229b260f6`.
+
+---
+
+*The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.7.*
+
 ---
 
 ## 11. Diagnostics and profiling

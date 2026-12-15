@@ -78503,10 +78503,10 @@ index b5a5b1491..49601eec4 100644
 +}
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..3cb7962b6
+index 000000000..c18c0d869
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,6459 @@
+@@ -0,0 +1,7041 @@
 +#include "common.cuh"
 +#include "common-rdna-host.cuh"
 +#include "mmb.cuh"
@@ -80236,6 +80236,21 @@ index 000000000..3cb7962b6
 +};
 +static mmb_iq4nl_census_t g_mmb_iq4nl_census[GGML_CUDA_MAX_DEVICES];
 +
++struct mmb_q50_census_t {
++    std::atomic<uint64_t> dense_128{0};
++    std::atomic<uint64_t> dense_64{0};
++    std::atomic<uint64_t> glu_q50{0};
++    std::atomic<uint64_t> fb_mmb_off{0};
++    std::atomic<uint64_t> fb_non_rdna4{0};
++    std::atomic<uint64_t> fb_shape{0};
++    std::atomic<uint64_t> fb_shape_m{0};
++    std::atomic<uint64_t> fb_shape_k{0};
++    std::atomic<uint64_t> fb_shape_contig{0};
++    std::atomic<uint64_t> fb_shape_rows{0};
++    std::atomic<uint64_t> fb_short_t{0};
++};
++static mmb_q50_census_t g_mmb_q50_census[GGML_CUDA_MAX_DEVICES];
++
 +static void mmb_fp8_buf_del(void * p) { delete (ggml_cuda_pool_alloc<uint8_t> *) p; }
 +
 +static void mmb_fp8_clear_ctx_act(const ggml_backend_cuda_context * ctx) {
@@ -80335,6 +80350,18 @@ index 000000000..3cb7962b6
 +}
 +static bool mmb_iq4nl_i8_glu_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_IQ4NL_I8_GLU"); return e ? atoi(e) : 1; }();
++    return v != 0;
++}
++static bool mmb_q50_i8_enabled() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_Q50_I8"); return e ? atoi(e) : 1; }();
++    return v != 0;
++}
++static int mmb_q50_i8_min_t() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_Q50_I8_MIN_T"); const int x = e ? atoi(e) : 128; return x > 0 ? x : 128; }();
++    return v;
++}
++static bool mmb_q50_i8_glu_enabled() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_Q50_I8_GLU"); return e ? atoi(e) : 1; }();
 +    return v != 0;
 +}
 +static bool mmb_fp8_wtype_ok(const ggml_type t) {
@@ -80493,6 +80520,40 @@ index 000000000..3cb7962b6
 +    if (K < 64 || (K % 64) != 0 || M < 16) return false;
 +    if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) return false;
 +    if (T < mmb_iq4nl_i8_min_t() || T > INT32_MAX / 4) return false;
++    return true;
++#else
++    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(device); GGML_UNUSED(capturing);
++    return false;
++#endif
++}
++
++// Default-on RDNA4 exact per-32 Q8_1 x Q5_0 INT8-WMMA (v_wmma_i32_16x16x16_iu8) dense GEMM & fused SwiGLU.
++// Replaces RDNA4's 7-bit BF16 Q5_0 dense path (which exceeded prefill KLD limits on GDN layers at T=2048:
++// Mean KLD 0.016190, Max KLD 12.355, Same top p 97.654% vs MMQ) with exact per-32 signed 5-bit integer
++// arithmetic matching stock MMQ (Mean KLD 0.000000). Reuses PR #501's exact per-32 Q8_1 cache.  On RDNA4
++// Q5_0 is removed from the generic MMB weight-type/dense sets (r532), so any shape this path declines goes
++// to stock MMQ, never the BF16 tile.  RDNA3/RDNA3_5 are unchanged: their generic BF16 dense Q5_0 path is a
++// recorded precision debt in wip/rdna3-mmb-bf16-precision/ (not fixed here).
++// Subordinate to opt-in GGML_CUDA_MMB_I8=1 / GGML_CUDA_MMB_FP8=1 and GGML_CUDA_MMB=0.
++static bool mmb_q50_i8_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device = -1, bool capturing = false) {
++#if defined(GGML_USE_HIP)
++    if (capturing || !mmb_q50_i8_enabled() || mmb_i8_enabled() || mmb_fp8_enabled() || !src0 || !src1 || !dst) return false;
++    if (!mmb_enabled_for_device(device)) return false;
++    const int dev = mmb_fp8_resolve_device(device);
++    if (dev < 0 || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc)) return false;
++    if (src0->type != GGML_TYPE_Q5_0) return false;
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
++    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
++    if (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
++    if (src0->data != nullptr && ((uintptr_t) src0->data & 3u) != 0u) return false;
++    if (src1->data != nullptr && ((uintptr_t) src1->data & 3u) != 0u) return false;
++    if (dst->data  != nullptr && ((uintptr_t) dst->data  & 3u) != 0u) return false;
++    const int64_t K = src0->ne[0], M = src0->ne[1];
++    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
++    if (K < 64 || (K % 64) != 0 || M < 16) return false;
++    if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) return false;
++    if (T < mmb_q50_i8_min_t() || T > INT32_MAX / 4) return false;
 +    return true;
 +#else
 +    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(device); GGML_UNUSED(capturing);
@@ -83102,6 +83163,432 @@ index 000000000..3cb7962b6
 +    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
++
++static_assert(sizeof(block_q5_0) == 22 && offsetof(block_q5_0, d) == 0 &&
++              offsetof(block_q5_0, qh) == 2 && offsetof(block_q5_0, qs) == 6,
++              "block_q5_0 layout must be 2B half d + 4B qh + 16B qs");
++
++#if defined(RDNA4)
++// Unpack 4 packed Q5_0 nibbles (lo or hi) + 4 high bits (hb4 in bits 0..3) into 4 exact signed int8 in [-16, +15].
++// For u = nib | (bit << 4): u - 16 equals nib (when bit==1) or nib | 0xF0 (when bit==0).
++static __device__ __forceinline__ uint32_t mmb_q50_i4(const uint32_t q4, const bool hi_nib, const uint32_t hb4) {
++    const uint32_t nib = (hi_nib ? (q4 >> 4) : q4) & 0x0F0F0F0Fu;
++    const uint32_t b = ((hb4 & 1u) << 4) | ((hb4 & 2u) << 11) | ((hb4 & 4u) << 18) | ((hb4 & 8u) << 25);
++    return nib | (((~b) & 0x10101010u) * 0xFu);
++}
++#endif
++
++// Exact per-32 Q8_1 x Q5_0 RDNA4 INT8-WMMA dense GEMM (BK=64 = 2 block_q5_0 = 44B = 11 u32/row, LD=72).
++// Parameterized for <128, 128> (NT=256) and <64, 64> (NT=128) for narrow/tall-M saturation.
++template <int BM, int BN>
++__launch_bounds__(BM + BN, 2)
++__global__ void mmb_q50_exact_gemm_kernel(
++        const uint32_t * __restrict__ W_u32,
++        const uint8_t  * __restrict__ X,
++        const float2   * __restrict__ Sx,
++        float          * __restrict__ D,
++        int M, int K, int T, int ld_d) {
++#if defined(RDNA4)
++    static_assert((BM == 128 && BN == 128) || (BM == 64 && BN == 64), "supported Q5_0 exact tile geometries");
++    constexpr int BK = 64, LD = BK + 8;
++    constexpr int WN_COLS = BN / 2;
++    constexpr int TN = WN_COLS / 16;
++
++    const int n_m = gridDim.x, n_n = gridDim.y, linear = blockIdx.y * n_m + blockIdx.x;
++    constexpr int SWZ = 8;
++    const int grp = linear / (SWZ * n_n), first_m = grp * SWZ;
++    const int cur_swz = (first_m + SWZ <= n_m) ? SWZ : (n_m - first_m);
++    const int rem = linear - grp * SWZ * n_n;
++    const int m0 = (first_m + (rem % cur_swz)) * BM, n0 = (rem / cur_swz) * BN;
++
++    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
++    const int w_m = wid >> 1, w_n = wid & 1;
++
++    __shared__ uint8_t As[BM * LD], Bs[BN * LD];
++    __shared__ float sw_s[2][BM], sx_s[2][BN];
++
++    const bool is_w = (tid < BM);
++    const int r = is_w ? tid : (tid - BM);
++    const int row_m = m0 + r;
++    const int row_t = n0 + r;
++    const bool valid = is_w ? (row_m < M) : (row_t < T);
++    const int nb64 = K >> 6;
++    const size_t w_row_u32 = (size_t) row_m * (size_t) nb64 * 11u;
++    const size_t x_row_off = (size_t) row_t * (size_t) K;
++
++    v8f acc[2][TN];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++#pragma unroll
++        for (int j = 0; j < TN; ++j) {
++            acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
++        }
++    }
++
++    mmb_u32x4_a4 p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, p2 = {0, 0, 0, 0}, p3 = {0, 0, 0, 0};
++    uint32_t p4 = 0, p5 = 0;
++    if (valid) {
++        if (is_w) {
++            const uint32_t * wp = W_u32 + w_row_u32;
++            p0 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp);
++            p1 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 4);
++            p2 = {wp[8], wp[9], wp[10], 0u};
++        } else {
++            const uint4 * xp = reinterpret_cast<const uint4 *>(X + x_row_off);
++            const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
++            p0 = {x0.x, x0.y, x0.z, x0.w};
++            p1 = {x1.x, x1.y, x1.z, x1.w};
++            p2 = {x2.x, x2.y, x2.z, x2.w};
++            p3 = {x3.x, x3.y, x3.z, x3.w};
++            const float2 sc = Sx[row_t];
++            p4 = __float_as_uint(sc.x);
++            p5 = __float_as_uint(sc.y);
++        }
++    }
++
++    for (int kb = 0; kb < nb64; ++kb) {
++        if (is_w) {
++            sw_s[0][r] = __half2float(__ushort_as_half((unsigned short) (p0[0] & 0xFFFFu)));
++            sw_s[1][r] = __half2float(__ushort_as_half((unsigned short) (p1[1] >> 16)));
++            const uint32_t qh0 = (p0[0] >> 16) | (p0[1] << 16);
++            const uint32_t q00 = (p0[1] >> 16) | (p0[2] << 16);
++            const uint32_t q01 = (p0[2] >> 16) | (p0[3] << 16);
++            const uint32_t q02 = (p0[3] >> 16) | (p1[0] << 16);
++            const uint32_t q03 = (p1[0] >> 16) | (p1[1] << 16);
++            const uint32_t qh1 = p1[2];
++            uint2 * a_dst = reinterpret_cast<uint2 *>(As + r * LD);
++            a_dst[0] = make_uint2(mmb_q50_i4(q00, false, qh0),        mmb_q50_i4(q01, false, qh0 >> 4));
++            a_dst[1] = make_uint2(mmb_q50_i4(q02, false, qh0 >> 8),   mmb_q50_i4(q03, false, qh0 >> 12));
++            a_dst[2] = make_uint2(mmb_q50_i4(q00, true,  qh0 >> 16),  mmb_q50_i4(q01, true,  qh0 >> 20));
++            a_dst[3] = make_uint2(mmb_q50_i4(q02, true,  qh0 >> 24),  mmb_q50_i4(q03, true,  qh0 >> 28));
++            a_dst[4] = make_uint2(mmb_q50_i4(p1[3], false, qh1),      mmb_q50_i4(p2[0], false, qh1 >> 4));
++            a_dst[5] = make_uint2(mmb_q50_i4(p2[1], false, qh1 >> 8), mmb_q50_i4(p2[2], false, qh1 >> 12));
++            a_dst[6] = make_uint2(mmb_q50_i4(p1[3], true,  qh1 >> 16),mmb_q50_i4(p2[0], true,  qh1 >> 20));
++            a_dst[7] = make_uint2(mmb_q50_i4(p2[1], true,  qh1 >> 24),mmb_q50_i4(p2[2], true,  qh1 >> 28));
++        } else {
++            sx_s[0][r] = __uint_as_float(p4);
++            sx_s[1][r] = __uint_as_float(p5);
++            uint2 * b_dst = reinterpret_cast<uint2 *>(Bs + r * LD);
++            b_dst[0] = make_uint2(p0[0], p0[1]);
++            b_dst[1] = make_uint2(p0[2], p0[3]);
++            b_dst[2] = make_uint2(p1[0], p1[1]);
++            b_dst[3] = make_uint2(p1[2], p1[3]);
++            b_dst[4] = make_uint2(p2[0], p2[1]);
++            b_dst[5] = make_uint2(p2[2], p2[3]);
++            b_dst[6] = make_uint2(p3[0], p3[1]);
++            b_dst[7] = make_uint2(p3[2], p3[3]);
++        }
++        __syncthreads();
++
++        if (kb + 1 < nb64 && valid) {
++            const int kb_next = kb + 1;
++            if (is_w) {
++                const uint32_t * wp = W_u32 + w_row_u32 + (size_t) kb_next * 11u;
++                p0 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp);
++                p1 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 4);
++                p2 = {wp[8], wp[9], wp[10], 0u};
++            } else {
++                const uint4 * xp = reinterpret_cast<const uint4 *>(X + x_row_off + (size_t) kb_next * 64u);
++                const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
++                p0 = {x0.x, x0.y, x0.z, x0.w};
++                p1 = {x1.x, x1.y, x1.z, x1.w};
++                p2 = {x2.x, x2.y, x2.z, x2.w};
++                p3 = {x3.x, x3.y, x3.z, x3.w};
++                const float2 sc = Sx[(size_t) kb_next * T + row_t];
++                p4 = __float_as_uint(sc.x);
++                p5 = __float_as_uint(sc.y);
++            }
++        }
++
++#pragma clang loop unroll(disable)
++        for (int ib = 0; ib < 2; ++ib) {
++            const int k_off = ib * 32;
++            float dBv[TN];
++            mmb_fp8_v2i b0[TN], b1[TN];
++#pragma unroll
++            for (int in = 0; in < TN; ++in) {
++                dBv[in] = sx_s[ib][w_n * WN_COLS + in * 16 + l16];
++                const int bo = (w_n * WN_COLS + in * 16 + l16) * LD + k_off + 8 * hi;
++                b0[in] = *reinterpret_cast<const mmb_fp8_v2i *>(Bs + bo);
++                b1[in] = *reinterpret_cast<const mmb_fp8_v2i *>(Bs + bo + 16);
++            }
++#pragma unroll
++            for (int im = 0; im < 2; ++im) {
++                const int ao = (w_m * 32 + im * 16 + l16) * LD + k_off + 8 * hi;
++                const mmb_fp8_v2i a0 = *reinterpret_cast<const mmb_fp8_v2i *>(As + ao);
++                const mmb_fp8_v2i a1 = *reinterpret_cast<const mmb_fp8_v2i *>(As + ao + 16);
++                mmb_i8_v8i c[TN];
++#pragma unroll
++                for (int in = 0; in < TN; ++in) {
++                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                    c[in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0[in], z, false);
++                }
++#pragma unroll
++                for (int in = 0; in < TN; ++in) {
++                    c[in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1[in], c[in], false);
++                }
++                const float4 dA_lo = *reinterpret_cast<const float4 *>(&sw_s[ib][w_m * 32 + im * 16 + 8 * hi]);
++                const float4 dA_hi = *reinterpret_cast<const float4 *>(&sw_s[ib][w_m * 32 + im * 16 + 8 * hi + 4]);
++                const float dA[8] = {dA_lo.x, dA_lo.y, dA_lo.z, dA_lo.w, dA_hi.x, dA_hi.y, dA_hi.z, dA_hi.w};
++#pragma unroll
++                for (int in = 0; in < TN; ++in) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        acc[im][in][e] = fmaf((float) c[in][e] * dA[e], dBv[in], acc[im][in][e]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int in = 0; in < TN; ++in) {
++        const int t = n0 + w_n * WN_COLS + in * 16 + l16;
++        if (t < T) {
++#pragma unroll
++            for (int im = 0; im < 2; ++im) {
++                const int mb = m0 + w_m * 32 + im * 16 + 8 * hi;
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int m = mb + e;
++                    if (m < M) {
++                        D[(size_t) t * ld_d + m] = acc[im][in][e];
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W_u32); GGML_UNUSED(X); GGML_UNUSED(Sx); GGML_UNUSED(D);
++    GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(T); GGML_UNUSED(ld_d);
++#endif
++}
++
++// Fused gate+up+SwiGLU exact per-32 Q8_1 x Q5_0 INT8-WMMA (BM=64, BN=128, BK=64, LD=72, NT=256).
++__launch_bounds__(256, 2)
++__global__ void mmb_q50_exact_glu_kernel(
++        const uint32_t * __restrict__ Wg_u32,
++        const uint32_t * __restrict__ Wu_u32,
++        const uint8_t  * __restrict__ X,
++        const float2   * __restrict__ Sx,
++        float          * __restrict__ D_glu,
++        int M, int K, int T, int ld_d) {
++#if defined(RDNA4)
++    constexpr int BM = 64, BN = 128, BK = 64, LD = BK + 8;
++    const int n_m = gridDim.x, n_n = gridDim.y, linear = blockIdx.y * n_m + blockIdx.x;
++    constexpr int SWZ = 8;
++    const int grp = linear / (SWZ * n_n), first_m = grp * SWZ;
++    const int cur_swz = (first_m + SWZ <= n_m) ? SWZ : (n_m - first_m);
++    const int rem = linear - grp * SWZ * n_n;
++    const int m0 = (first_m + (rem % cur_swz)) * BM, n0 = (rem / cur_swz) * BN;
++    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
++    const int w_m = wid >> 1, w_n = wid & 1;
++
++    __shared__ uint8_t As_g[BM * LD], As_u[BM * LD], Bs[BN * LD];
++    __shared__ float swg_s[2][BM], swu_s[2][BM], sx_s[2][BN];
++
++    const bool is_x  = (tid >= 128);
++    const bool is_up = (!is_x && tid >= 64);
++    const int r_w = tid & 63;
++    const int r_t = tid - 128;
++    const int row_m = m0 + r_w;
++    const int row_t = n0 + r_t;
++    const bool valid = is_x ? (row_t < T) : (row_m < M);
++    const int nb64 = K >> 6;
++    const uint32_t * W_base = is_up ? Wu_u32 : Wg_u32;
++    const size_t w_row_u32 = (size_t) row_m * (size_t) nb64 * 11u;
++    const size_t x_row_off = (size_t) row_t * (size_t) K;
++
++    v8f acc_g[4], acc_u[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        acc_g[j] = {0, 0, 0, 0, 0, 0, 0, 0};
++        acc_u[j] = {0, 0, 0, 0, 0, 0, 0, 0};
++    }
++
++    mmb_u32x4_a4 p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, p2 = {0, 0, 0, 0}, p3 = {0, 0, 0, 0};
++    uint32_t p4 = 0, p5 = 0;
++    if (valid) {
++        if (!is_x) {
++            const uint32_t * wp = W_base + w_row_u32;
++            p0 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp);
++            p1 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 4);
++            p2 = {wp[8], wp[9], wp[10], 0u};
++        } else {
++            const uint4 * xp = reinterpret_cast<const uint4 *>(X + x_row_off);
++            const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
++            p0 = {x0.x, x0.y, x0.z, x0.w};
++            p1 = {x1.x, x1.y, x1.z, x1.w};
++            p2 = {x2.x, x2.y, x2.z, x2.w};
++            p3 = {x3.x, x3.y, x3.z, x3.w};
++            const float2 sc = Sx[row_t];
++            p4 = __float_as_uint(sc.x);
++            p5 = __float_as_uint(sc.y);
++        }
++    }
++
++    for (int kb = 0; kb < nb64; ++kb) {
++        if (!is_x) {
++            float * sw_dst0 = is_up ? swu_s[0] : swg_s[0];
++            float * sw_dst1 = is_up ? swu_s[1] : swg_s[1];
++            sw_dst0[r_w] = __half2float(__ushort_as_half((unsigned short) (p0[0] & 0xFFFFu)));
++            sw_dst1[r_w] = __half2float(__ushort_as_half((unsigned short) (p1[1] >> 16)));
++            const uint32_t qh0 = (p0[0] >> 16) | (p0[1] << 16);
++            const uint32_t q00 = (p0[1] >> 16) | (p0[2] << 16);
++            const uint32_t q01 = (p0[2] >> 16) | (p0[3] << 16);
++            const uint32_t q02 = (p0[3] >> 16) | (p1[0] << 16);
++            const uint32_t q03 = (p1[0] >> 16) | (p1[1] << 16);
++            const uint32_t qh1 = p1[2];
++            uint2 * a_dst = reinterpret_cast<uint2 *>((is_up ? As_u : As_g) + r_w * LD);
++            a_dst[0] = make_uint2(mmb_q50_i4(q00, false, qh0),        mmb_q50_i4(q01, false, qh0 >> 4));
++            a_dst[1] = make_uint2(mmb_q50_i4(q02, false, qh0 >> 8),   mmb_q50_i4(q03, false, qh0 >> 12));
++            a_dst[2] = make_uint2(mmb_q50_i4(q00, true,  qh0 >> 16),  mmb_q50_i4(q01, true,  qh0 >> 20));
++            a_dst[3] = make_uint2(mmb_q50_i4(q02, true,  qh0 >> 24),  mmb_q50_i4(q03, true,  qh0 >> 28));
++            a_dst[4] = make_uint2(mmb_q50_i4(p1[3], false, qh1),      mmb_q50_i4(p2[0], false, qh1 >> 4));
++            a_dst[5] = make_uint2(mmb_q50_i4(p2[1], false, qh1 >> 8), mmb_q50_i4(p2[2], false, qh1 >> 12));
++            a_dst[6] = make_uint2(mmb_q50_i4(p1[3], true,  qh1 >> 16),mmb_q50_i4(p2[0], true,  qh1 >> 20));
++            a_dst[7] = make_uint2(mmb_q50_i4(p2[1], true,  qh1 >> 24),mmb_q50_i4(p2[2], true,  qh1 >> 28));
++        } else {
++            sx_s[0][r_t] = __uint_as_float(p4);
++            sx_s[1][r_t] = __uint_as_float(p5);
++            uint2 * b_dst = reinterpret_cast<uint2 *>(Bs + r_t * LD);
++            b_dst[0] = make_uint2(p0[0], p0[1]);
++            b_dst[1] = make_uint2(p0[2], p0[3]);
++            b_dst[2] = make_uint2(p1[0], p1[1]);
++            b_dst[3] = make_uint2(p1[2], p1[3]);
++            b_dst[4] = make_uint2(p2[0], p2[1]);
++            b_dst[5] = make_uint2(p2[2], p2[3]);
++            b_dst[6] = make_uint2(p3[0], p3[1]);
++            b_dst[7] = make_uint2(p3[2], p3[3]);
++        }
++        __syncthreads();
++
++        if (kb + 1 < nb64 && valid) {
++            const int kb_next = kb + 1;
++            if (!is_x) {
++                const uint32_t * wp = W_base + w_row_u32 + (size_t) kb_next * 11u;
++                p0 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp);
++                p1 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 4);
++                p2 = {wp[8], wp[9], wp[10], 0u};
++            } else {
++                const uint4 * xp = reinterpret_cast<const uint4 *>(X + x_row_off + (size_t) kb_next * 64u);
++                const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
++                p0 = {x0.x, x0.y, x0.z, x0.w};
++                p1 = {x1.x, x1.y, x1.z, x1.w};
++                p2 = {x2.x, x2.y, x2.z, x2.w};
++                p3 = {x3.x, x3.y, x3.z, x3.w};
++                const float2 sc = Sx[(size_t) kb_next * T + row_t];
++                p4 = __float_as_uint(sc.x);
++                p5 = __float_as_uint(sc.y);
++            }
++        }
++
++#pragma clang loop unroll(disable)
++        for (int ib = 0; ib < 2; ++ib) {
++            const int k_off = ib * 32;
++            const int ro = (w_m * 16 + l16) * LD + k_off + 8 * hi;
++            mmb_i8_v8i cg[4], cu[4];
++            {
++                const mmb_fp8_v2i ag = *reinterpret_cast<const mmb_fp8_v2i *>(As_g + ro);
++                const mmb_fp8_v2i au = *reinterpret_cast<const mmb_fp8_v2i *>(As_u + ro);
++#pragma unroll
++                for (int in = 0; in < 4; ++in) {
++                    const mmb_fp8_v2i b = *reinterpret_cast<const mmb_fp8_v2i *>(Bs + (w_n * 64 + in * 16 + l16) * LD + k_off + 8 * hi);
++                    mmb_i8_v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
++                    cg[in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, ag, true, b, z, false);
++                    cu[in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, au, true, b, z, false);
++                }
++            }
++            {
++                const mmb_fp8_v2i ag = *reinterpret_cast<const mmb_fp8_v2i *>(As_g + ro + 16);
++                const mmb_fp8_v2i au = *reinterpret_cast<const mmb_fp8_v2i *>(As_u + ro + 16);
++#pragma unroll
++                for (int in = 0; in < 4; ++in) {
++                    const mmb_fp8_v2i b = *reinterpret_cast<const mmb_fp8_v2i *>(Bs + (w_n * 64 + in * 16 + l16) * LD + k_off + 16 + 8 * hi);
++                    cg[in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, ag, true, b, cg[in], false);
++                    cu[in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, au, true, b, cu[in], false);
++                }
++            }
++            const float dBv[4] = {
++                sx_s[ib][w_n * 64 + 0  + l16], sx_s[ib][w_n * 64 + 16 + l16],
++                sx_s[ib][w_n * 64 + 32 + l16], sx_s[ib][w_n * 64 + 48 + l16]
++            };
++            {
++                const float4 dg_lo = *reinterpret_cast<const float4 *>(&swg_s[ib][w_m * 16 + 8 * hi]);
++                const float4 dg_hi = *reinterpret_cast<const float4 *>(&swg_s[ib][w_m * 16 + 8 * hi + 4]);
++                const float dg[8] = {dg_lo.x, dg_lo.y, dg_lo.z, dg_lo.w, dg_hi.x, dg_hi.y, dg_hi.z, dg_hi.w};
++#pragma unroll
++                for (int in = 0; in < 4; ++in) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        acc_g[in][e] = fmaf((float) cg[in][e] * dg[e], dBv[in], acc_g[in][e]);
++                    }
++                }
++            }
++            {
++                const float4 du_lo = *reinterpret_cast<const float4 *>(&swu_s[ib][w_m * 16 + 8 * hi]);
++                const float4 du_hi = *reinterpret_cast<const float4 *>(&swu_s[ib][w_m * 16 + 8 * hi + 4]);
++                const float du[8] = {du_lo.x, du_lo.y, du_lo.z, du_lo.w, du_hi.x, du_hi.y, du_hi.z, du_hi.w};
++#pragma unroll
++                for (int in = 0; in < 4; ++in) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        acc_u[in][e] = fmaf((float) cu[in][e] * du[e], dBv[in], acc_u[in][e]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int in = 0; in < 4; ++in) {
++        const int t = n0 + w_n * 64 + in * 16 + l16;
++        if (t < T) {
++            const int mb = m0 + w_m * 16 + 8 * hi;
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int m = mb + e;
++                if (m < M) {
++                    D_glu[(size_t) t * ld_d + m] = acc_u[in][e] * ggml_cuda_op_silu_single(acc_g[in][e]);
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED(Wg_u32); GGML_UNUSED(Wu_u32); GGML_UNUSED(X); GGML_UNUSED(Sx); GGML_UNUSED(D_glu);
++    GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(T); GGML_UNUSED(ld_d);
++#endif
++}
++
++static void mmb_dense_q50_i8_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++                                    const ggml_tensor * src1, ggml_tensor * dst) {
++    GGML_ASSERT(ctx.device >= 0 && ctx.device < ggml_cuda_info().device_count &&
++                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
++    cudaStream_t stream = ctx.stream();
++    const int K = (int) src0->ne[0], M = (int) src0->ne[1];
++    const int T = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
++    const auto act = mmb_q80_i8_activation(ctx, src1, K, T, stream);
++    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++    const int wg128 = ((M + 127) / 128) * ((T + 127) / 128);
++    if (M >= 128 && wg128 >= nsm * 2) {
++        const dim3 grid((M + 127) / 128, (T + 127) / 128);
++        if (ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_q50_census[ctx.device].dense_128.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_q50_exact_gemm_kernel<128, 128><<<grid, 256, 0, stream>>>(
++            reinterpret_cast<const uint32_t *>(src0->data), act.first, act.second, (float *) dst->data, M, K, T, M);
++    } else {
++        const dim3 grid((M + 63) / 64, (T + 63) / 64);
++        if (ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_q50_census[ctx.device].dense_64.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_q50_exact_gemm_kernel<64, 64><<<grid, 128, 0, stream>>>(
++            reinterpret_cast<const uint32_t *>(src0->data), act.first, act.second, (float *) dst->data, M, K, T, M);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
 +#endif
 +
 +// ---------------------------------------------------------------------------------------------
@@ -83634,9 +84121,14 @@ index 000000000..3cb7962b6
 +// are large DENSE wins on RDNA4 -- interleaved r=3, pp8192/pp32768 (ub 4096), MMB vs the delivery
 +// MMQ: 27B Q4_1 +6.9 %/+6.1 %, 27B Q5_0 +14.1 %/+12.7 %; 9B +8.0 %/+7.1 % and +14.4 %/+12.8 %;
 +// 4B +5.1 %/+4.2 % and +10.4 %/+8.7 %.  Q4_0 is the odd one out and LOSES (4B -2.9 %/-1.9 %,
-+// 9B -0.6 %/-0.3 %, 27B -2.4 %/-1.6 %).  So RDNA4 accepts the IQ family plus Q4_1 + Q5_0 only
-+// (Q4_0/MXFP4/NVFP4 stay excluded; the Q4_1/Q5_0 result is the delivery's MMQ path being weak on
-+// those two, not the MMB kernel being better in general).  See the 2026-09-23 record in
++// 9B -0.6 %/-0.3 %, 27B -2.4 %/-1.6 %).
++// r532: Q5_0 is REMOVED from the RDNA4 sets (wtype mask and dense mask): the BF16 dense tile read
++// mean KLD 0.016190 / same-top-p 97.654 % vs MMQ on a 27B Q5_0 GDN model at T=2048 (limit 0.005 /
++// 98 %) and is replaced by the exact per-32 Q8_1 x Q5_0 INT8-WMMA path (mmb_q50_i8); shapes it
++// declines keep stock MMQ.  RDNA3/RDNA3_5 keep the generic BF16 dense Q5_0 path for now -- that
++// precision debt is recorded in wip/rdna3-mmb-bf16-precision/.  So RDNA4 accepts the IQ family
++// plus Q4_1 only (Q4_0/MXFP4/NVFP4 stay excluded; the Q4_1 result is the delivery's MMQ path being
++// weak on it, not the MMB kernel being better in general).  See the 2026-09-23 record in
 +// wip/closing-the-gap/.
 +// So the accepted set is ARCH-SCOPED, and the five hardcoded copies of it (dense/routed/mm/mmid/glu)
 +// collapse into one mask here.  The graph's MMQ-fusion stand-down goes through these same
@@ -83679,7 +84171,7 @@ index 000000000..3cb7962b6
 +        fprintf(stderr, "MMB: GGML_CUDA_MMB_TYPES=%s -> %d weight type(s)\n", e, cnt);
 +        return mask;
 +    }
-+    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1) | (1ull << GGML_TYPE_Q5_0);
++    const uint64_t RDNA4_SET = IQ_FAMILY | (1ull << GGML_TYPE_Q4_1);
 +    /* r121: per-device arch policy (was devices[0], frozen at the primary). */
 +    return GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ? RDNA4_SET : (IQ_FAMILY | K_AND_Q8 | Q4Q5 | IQ2);
 +}
@@ -83693,9 +84185,10 @@ index 000000000..3cb7962b6
 +//   IQ3_XXS, IQ4_NL                    break-even at the same geometry     (not enabled)
 +//   IQ4_XS  mmb_dense 0.919 s  vs  delivery MMQ 0.829 s   -> MMB LOSES +10.9 %  (not enabled)
 +//
-+// 2026-09-23 (gfx1201): Q4_1 and Q5_0 are added to the RDNA4 dense set (the Q4_1/Q5_0 dense tile
-+// beats the delivery MMQ by +6..+14 % on 4B/9B/27B -- see the wtype-mask note above).  IQ3_S keeps
-+// its S10 slot; Q4_0/MXFP4/NVFP4/IQ2 stay out.
++// 2026-09-23 (gfx1201): Q4_1 (and Q5_0, until r532) were added to the RDNA4 dense set (the
++// Q4_1/Q5_0 dense tile beat the delivery MMQ by +6..+14 % on 4B/9B/27B -- see the wtype-mask note
++// above).  Q5_0 is removed at r532 for the precision reason recorded there; the exact Q8_1 x Q5_0
++// path serves it instead.  IQ3_S keeps its S10 slot; Q4_0/MXFP4/NVFP4/IQ2 stay out.
 +//
 +// and the whole-model interleaved A/B agrees (27B UD-IQ3_S: IQ3_S-only +0.5..+1.0 % prefill, the
 +// whole IQ family +0.04 % -- IQ4_XS cancels the win).  So RDNA4 enables only the measured winner;
@@ -83727,13 +84220,14 @@ index 000000000..3cb7962b6
 +    }
 +    /* r121: per-device arch policy (was devices[0], frozen at the primary). */
 +    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-+        return (1ull << GGML_TYPE_IQ3_S) | (1ull << GGML_TYPE_Q4_1) | (1ull << GGML_TYPE_Q5_0);
++        return (1ull << GGML_TYPE_IQ3_S) | (1ull << GGML_TYPE_Q4_1);
 +    }
 +    return ~0ull;   // elsewhere the pre-S10 behaviour stands: mmb_dense_flag() alone gates it
 +}
 +// The generic quantized dense tile GEMM may run for this weight type: arch policy (mmb_dense_flag)
 +// OR the per-type S10 winner.  The HC tall-M tile (mmb_tall_shape) is model-specific and separate.
 +static bool mmb_dense_type_ok(const ggml_type t) {
++    if (t == GGML_TYPE_Q5_0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) return false;   // exact path or MMQ only on RDNA4 (r532)
 +    if (mmb_dense_flag()) return true;
 +    return (uint64_t) t < 64 && ((mmb_dense_tmask() >> t) & 1ull) != 0;
 +}
@@ -83911,6 +84405,7 @@ index 000000000..3cb7962b6
 +    if (mmb_fp8_supported_mm(src0, src1, dst, device, capturing)) return true;
 +    if (mmb_q80_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
 +    if (mmb_iq4nl_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
++    if (mmb_q50_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
 +    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
 +    if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
@@ -83963,6 +84458,7 @@ index 000000000..3cb7962b6
 +    if (mmb_fp8_supported_mm(src0, src1, dst)) return false;
 +    if (mmb_q80_i8_supported_mm(src0, src1, dst)) return false;
 +    if (mmb_iq4nl_i8_supported_mm(src0, src1, dst)) return false;
++    if (mmb_q50_i8_supported_mm(src0, src1, dst)) return false;
 +    if (src0->type != GGML_TYPE_F32) return true;
 +    return mmb_tiny_m_f32_ok(src0->ne[0], src0->ne[1]);
 +}
@@ -84000,6 +84496,10 @@ index 000000000..3cb7962b6
 +    }
 +    if (mmb_iq4nl_i8_supported_mm(src0, src1, dst, ctx.device)) {
 +        mmb_dense_iq4nl_i8_launch(ctx, src0, src1, dst);
++        return;
++    }
++    if (mmb_q50_i8_supported_mm(src0, src1, dst, ctx.device)) {
++        mmb_dense_q50_i8_launch(ctx, src0, src1, dst);
 +        return;
 +    }
 +#endif
@@ -84494,6 +84994,7 @@ index 000000000..3cb7962b6
 +    const bool use_fp8 = !use_i8 && mmb_fp8_enabled();
 +    const bool use_q80_i8   = !use_i8 && !use_fp8 && gw->type == GGML_TYPE_Q8_0   && mmb_q80_i8_enabled();
 +    const bool use_iq4nl_i8 = !use_i8 && !use_fp8 && gw->type == GGML_TYPE_IQ4_NL && mmb_iq4nl_i8_enabled();
++    const bool use_q50_i8 = !use_i8 && !use_fp8 && gw->type == GGML_TYPE_Q5_0 && mmb_q50_i8_enabled();
 +    if (use_i8) {
 +        if (!mmb_i8_glu_enabled()) return false;
 +    } else if (use_fp8) {
@@ -84502,6 +85003,8 @@ index 000000000..3cb7962b6
 +        if (!mmb_q80_i8_glu_enabled()) return false;
 +    } else if (use_iq4nl_i8) {
 +        if (!mmb_iq4nl_i8_glu_enabled()) return false;
++    } else if (use_q50_i8) {
++        if (!mmb_q50_i8_glu_enabled()) return false;
 +    } else {
 +        return false;
 +    }
@@ -84525,6 +85028,11 @@ index 000000000..3cb7962b6
 +        if (glu->data != nullptr && ((uintptr_t) glu->data & 3u) != 0u) return false;
 +        return mmb_iq4nl_i8_supported_mm(gw, src1, glu->src[0], device, capturing) &&
 +               mmb_iq4nl_i8_supported_mm(uw, src1, glu->src[1], device, capturing);
++    }
++    if (use_q50_i8) {
++        if (glu->data != nullptr && ((uintptr_t) glu->data & 3u) != 0u) return false;
++        return mmb_q50_i8_supported_mm(gw, src1, glu->src[0], device, capturing) &&
++               mmb_q50_i8_supported_mm(uw, src1, glu->src[1], device, capturing);
 +    }
 +    return mmb_q80_i8_supported_mm(gw, src1, glu->src[0], device, capturing) &&
 +           mmb_q80_i8_supported_mm(uw, src1, glu->src[1], device, capturing);
@@ -84563,6 +85071,18 @@ index 000000000..3cb7962b6
 +            g_mmb_iq4nl_census[ctx.device].glu_iq4nl.fetch_add(1, std::memory_order_relaxed);
 +        }
 +        mmb_iq4nl_exact_glu_kernel<<<grid, 256, 0, stream>>>(
++            reinterpret_cast<const uint32_t *>(Wg), reinterpret_cast<const uint32_t *>(Wu),
++            act.first, act.second, D, M, K, T, M);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    if (!mmb_i8_enabled() && !mmb_fp8_enabled() && mmb_q50_i8_enabled() && gw->type == GGML_TYPE_Q5_0) {
++        const auto act = mmb_q80_i8_activation(ctx, src1, K, T, stream);
++        const dim3 grid((M + 63) / 64, (T + 127) / 128);
++        if (ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_q50_census[ctx.device].glu_q50.fetch_add(1, std::memory_order_relaxed);
++        }
++        mmb_q50_exact_glu_kernel<<<grid, 256, 0, stream>>>(
 +            reinterpret_cast<const uint32_t *>(Wg), reinterpret_cast<const uint32_t *>(Wu),
 +            act.first, act.second, D, M, K, T, M);
 +        CUDA_CHECK(cudaGetLastError());
@@ -84734,6 +85254,38 @@ index 000000000..3cb7962b6
 +            }
 +            return;
 +        }
++        if (src0->type == GGML_TYPE_Q5_0 && mmb_q50_i8_enabled() && src0->ne[2] == 1 && src0->ne[3] == 1 &&
++            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++            src0->buffer != nullptr && ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++            const int64_t K = src0->ne[0], M = src0->ne[1];
++            const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
++            auto & c5 = g_mmb_q50_census[device];
++            if (T < mmb_q50_i8_min_t() || T > INT32_MAX / 4) {
++                c5.fb_short_t.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (!mmb_enabled_for_device(device)) {
++                c5.fb_mmb_off.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (device >= ggml_cuda_info().device_count || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) {
++                c5.fb_non_rdna4.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (K < 64 || (K % 64) != 0 || M < 16 ||
++                src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T ||
++                !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
++                (src0->data != nullptr && ((uintptr_t) src0->data & 3u) != 0u) ||
++                (src1->data != nullptr && ((uintptr_t) src1->data & 3u) != 0u) ||
++                (dst->data  != nullptr && ((uintptr_t) dst->data  & 3u) != 0u)) {
++                c5.fb_shape.fetch_add(1, std::memory_order_relaxed);
++                if (M < 16) c5.fb_shape_m.fetch_add(1, std::memory_order_relaxed);
++                if (K < 64 || (K % 64) != 0) c5.fb_shape_k.fetch_add(1, std::memory_order_relaxed);
++                if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) c5.fb_shape_rows.fetch_add(1, std::memory_order_relaxed);
++                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) c5.fb_shape_contig.fetch_add(1, std::memory_order_relaxed);
++            }
++            return;
++        }
 +        if (!mmb_q80_i8_enabled()) return;
 +        if (src0->type != GGML_TYPE_Q8_0 || src0->ne[2] != 1 || src0->ne[3] != 1) return;
 +        if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return;
@@ -84900,6 +85452,36 @@ index 000000000..3cb7962b6
 +                        (unsigned long long) ifb, (unsigned long long) ifm, (unsigned long long) ifa,
 +                        (unsigned long long) ifs, (unsigned long long) ifsm, (unsigned long long) ifsk,
 +                        (unsigned long long) ifsc, (unsigned long long) ifsr, (unsigned long long) ifst);
++            }
++        }
++    }
++    {
++        auto & c5 = g_mmb_q50_census[device];
++        const uint64_t d128 = c5.dense_128.exchange(0, std::memory_order_relaxed);
++        const uint64_t d64  = c5.dense_64.exchange(0, std::memory_order_relaxed);
++        const uint64_t qg   = c5.glu_q50.exchange(0, std::memory_order_relaxed);
++        const uint64_t fm   = c5.fb_mmb_off.exchange(0, std::memory_order_relaxed);
++        const uint64_t fa   = c5.fb_non_rdna4.exchange(0, std::memory_order_relaxed);
++        const uint64_t fs   = c5.fb_shape.exchange(0, std::memory_order_relaxed);
++        const uint64_t fsm  = c5.fb_shape_m.exchange(0, std::memory_order_relaxed);
++        const uint64_t fsk  = c5.fb_shape_k.exchange(0, std::memory_order_relaxed);
++        const uint64_t fsc  = c5.fb_shape_contig.exchange(0, std::memory_order_relaxed);
++        const uint64_t fsr  = c5.fb_shape_rows.exchange(0, std::memory_order_relaxed);
++        const uint64_t fst  = c5.fb_short_t.exchange(0, std::memory_order_relaxed);
++        if (!use_i8 && !use_fp8 && mmb_q50_i8_enabled() && mmb_dbg()) {
++            const uint64_t qgemms = d128 + d64 + 2 * qg;
++            const uint64_t qfb = fm + fa + fs;
++            if (qgemms > 0 || qfb > 0) {
++                fprintf(stderr,
++                        "MMB_Q50_CENSUS dev=%d mmb=%d glu=%d min_t=%d exact_per32=1 gemms=%llu "
++                        "dense_128=%llu dense_64=%llu glu_pairs=%llu "
++                        "fallback=%llu(mmb_off=%llu,non_rdna4=%llu,shape=%llu(m_lt_16=%llu,k_not_mult=%llu,"
++                        "noncontig=%llu,rows=%llu),short_t=%llu)\n",
++                        device, (int) mmb_enabled_for_device(device), (int) mmb_q50_i8_glu_enabled(), mmb_q50_i8_min_t(),
++                        (unsigned long long) qgemms, (unsigned long long) d128, (unsigned long long) d64, (unsigned long long) qg,
++                        (unsigned long long) qfb, (unsigned long long) fm, (unsigned long long) fa,
++                        (unsigned long long) fs, (unsigned long long) fsm, (unsigned long long) fsk,
++                        (unsigned long long) fsc, (unsigned long long) fsr, (unsigned long long) fst);
 +            }
 +        }
 +    }
@@ -170072,7 +170654,7 @@ index 000000000..cc4426605
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b2cd823df..a0b13e549 100644
+index b2cd823df..156fed3d8 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -87,7 +87,13 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
@@ -171358,7 +171940,7 @@ index b2cd823df..a0b13e549 100644
      // The SYCL backend picks between one and two output rows per subgroup by row count when there
      // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
      // sides of that boundary, including an odd row count above it for the row-pair tail.
-@@ -14037,6 +14984,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14037,6 +14984,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
@@ -171375,10 +171957,19 @@ index b2cd823df..a0b13e549 100644
 +    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 193, 257, 320, {1, 1}, {1, 1}));
 +    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 128, 64,  {1, 1}, {1, 1}));
 +    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
++
++    // RDNA4 exact per-32 Q8_1 x Q5_0 INT8-WMMA dense prefill (block 0006, default on): the 64-row
++    // tile (M < 128) with partial M/T, the aligned minimum, and the 128-row tile past the nsm*2
++    // workgroup threshold -- the shapes a real Q5_0 model runs.  At the default min_t=128 the
++    // pre-existing Q5_0 eval cases never reach the dense kernels (their T is below the floor).
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 48, 257, 320, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 193, 257, 320, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 128, 128, 64,  {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_0, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
  
      // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
      for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
-@@ -14179,6 +15139,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14179,6 +15148,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
@@ -171392,7 +171983,7 @@ index b2cd823df..a0b13e549 100644
  
  #if 0
      {
-@@ -14523,7 +15490,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14523,7 +15499,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
  
@@ -171405,7 +171996,7 @@ index b2cd823df..a0b13e549 100644
      for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
          for (int n : {9, 16, 33, 64}) {
              test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
-@@ -14534,6 +15505,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14534,6 +15514,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 1025, 10, false, 64, 33, 256, 0, true));
          test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 2050, 10, true, 64, 33, 256));
      }
@@ -171413,7 +172004,7 @@ index b2cd823df..a0b13e549 100644
  
      for (ggml_type type_a : all_types) {
          test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
-@@ -14599,6 +15571,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14599,6 +15580,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              test_cases.emplace_back(new test_mul_mat_id_skip_all(type_a, GGML_TYPE_F32, 8, 4, false, 96, n, 512, 0, false, true));
          }
      }
@@ -171430,7 +172021,7 @@ index b2cd823df..a0b13e549 100644
      // BF16 src1, CUDA takes MMVF for these
      for (int n : {1, 2, 8}) {
          test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
-@@ -14615,7 +15597,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14615,7 +15606,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
  
      for (int bs : {1, 4, 512}) {
@@ -171439,7 +172030,7 @@ index b2cd823df..a0b13e549 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  // test with mul after (ffn_moe_weighted)
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1, true));
-@@ -15016,6 +15998,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15016,6 +16007,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2049, 2, 1, 3}, order));
          test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2, 8, 8192, 1}, order)); // bailingmoe2 (group selection)
          test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {2048, 512, 1, 1}, order)); // test CUDA dispatching to radix sort for nrows > = 1 in graph mode
@@ -171450,7 +172041,7 @@ index b2cd823df..a0b13e549 100644
      }
  
      for (int n = 1; n < 5; ++n) {
-@@ -15082,6 +16068,47 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15082,6 +16077,47 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_topk_qsa(256,  2048,  4, 2, 2000));
      test_cases.emplace_back(new test_topk_qsa(64,   256,   2, 1, 200));  // small k: unfused fallback
  
@@ -171498,7 +172089,7 @@ index b2cd823df..a0b13e549 100644
  
      // exhaustive top_k tests
      //for (int i = 1; i < 9999; ++i) {
-@@ -15320,6 +16347,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15320,6 +16356,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -171514,7 +172105,7 @@ index b2cd823df..a0b13e549 100644
      // KV-head counts that do not divide the device count
      for (int hs : { 128, 256, 512, }) {
          for (int nh : { 1, 2, 6, }) {
-@@ -15331,8 +16367,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15331,8 +16376,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -171525,7 +172116,7 @@ index b2cd823df..a0b13e549 100644
              if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
              if (hsk ==  96 && (hsv !=  64 && hsv !=  96)) continue; // MiniCPM3
              if (hsk == 192 && (hsv != 128 && hsv != 192)) continue;
-@@ -15344,7 +16380,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15344,7 +16389,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                      for (float max_bias : { 0.0f, 8.0f }) {
                          if (!mask && max_bias > 0.0f) continue;
                          for (float logit_softcap : {0.0f, 10.0f}) {
@@ -171535,7 +172126,7 @@ index b2cd823df..a0b13e549 100644
                              for (int nh : { 1, 4 }) {
                                  if (nh == 1 && hsk != 320 && hsk != 576) continue;
                                  for (int nr3 : { 1, 3, }) {
-@@ -15363,7 +16400,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15363,7 +16409,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                  for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_BF16, GGML_PREC_UNDEFINED}) {
                                                      if (hsk != 128 && prec != GGML_PREC_F32) continue;
                                                      for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
@@ -171546,7 +172137,7 @@ index b2cd823df..a0b13e549 100644
                                                          // DeepSeek MLA: the V cache is a sub-view of the K cache
                                                          const bool v_is_view_of_k = hsk == 576;
                                                          test_cases.emplace_back(new test_flash_attn_ext(
-@@ -15387,6 +16426,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15387,6 +16435,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -171567,7 +172158,7 @@ index b2cd823df..a0b13e549 100644
      // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -15422,6 +16475,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15422,6 +16484,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -171600,7 +172191,7 @@ index b2cd823df..a0b13e549 100644
      test_cases.emplace_back(new test_flash_attn_ext( 96,  64, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(128,  96, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
-@@ -15536,9 +16615,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15536,9 +16624,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
      test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
  
@@ -171627,7 +172218,7 @@ index b2cd823df..a0b13e549 100644
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
-@@ -15640,11 +16736,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15640,11 +16745,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // Folded CM2 rows: large GQA groups, padded masks, permuted Q, and padded head dimensions.
@@ -171647,7 +172238,7 @@ index b2cd823df..a0b13e549 100644
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // GQA with more query tokens than tile rows still uses split_k; one KV head so devices with few cores split too
-@@ -15667,6 +16766,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15667,6 +16775,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
  
@@ -171701,15 +172292,16 @@ index b2cd823df..a0b13e549 100644
      // FLASH_ATTN_EXT MMA, swizzled K/V tiles, power-of-two stride: nbatch_K2 = 32, 64, 128, 256.
      test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, 4096,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 4096,  8, true,  true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -15812,6 +16958,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15812,6 +16967,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K,   GGML_GLU_OP_SWIGLU_OAI,   150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU_CLAMP, 150,  6912, 256, false, 1, 1, false, false, true, false, { 2, 3 }));
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,       150, 40960, 512, false, 1, 1, false, false, true, false, { 1, 1 }));
 +    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_NL, GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_0,   GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
      // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
-@@ -15884,6 +17031,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15884,6 +17041,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                      test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                      test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
@@ -171717,7 +172309,7 @@ index b2cd823df..a0b13e549 100644
                      // rows at and just past the limit where one block still covers all rows
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
-@@ -15949,6 +17097,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15949,6 +17107,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));
@@ -171739,7 +172331,7 @@ index b2cd823df..a0b13e549 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));
-@@ -15978,8 +17141,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15978,8 +17151,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  65, 2, 2, true,  true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 257, 1, 1, false, true));
@@ -171750,7 +172342,7 @@ index b2cd823df..a0b13e549 100644
  
      // MMA-eligible GDN shapes: whole heads, value slices, tails, and the HIP prefill threshold.
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 1, 1));
-@@ -16000,45 +17163,74 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16000,45 +17173,74 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  512, 2, 2));
  
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 257, 2, 2, true));
@@ -171847,7 +172439,7 @@ index b2cd823df..a0b13e549 100644
  
  #if 0
      // these tests are disabled to save execution time, sbut they can be handy for debugging
-@@ -16049,6 +17241,59 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16049,6 +17251,59 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_falcon(2));
  #endif
  
@@ -171907,7 +172499,7 @@ index b2cd823df..a0b13e549 100644
      // lightning_indexer
      for (int kv : { 256 }) {
          for (int bs : { 1, 512 }) {
-@@ -16068,6 +17313,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16068,6 +17323,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -171925,7 +172517,7 @@ index b2cd823df..a0b13e549 100644
      return test_cases;
  }
  #ifdef _MSC_VER
-@@ -16077,6 +17333,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16077,6 +17343,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  // Test cases for performance evaluation: should be representative of real-world use cases
  static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      std::vector<std::unique_ptr<test_case>> test_cases;
@@ -171936,7 +172528,7 @@ index b2cd823df..a0b13e549 100644
  
      test_cases.emplace_back(new test_timestep_embedding());
      test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
-@@ -16122,6 +17382,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16122,6 +17392,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      // Qwen3.8-Flash-Next pooled indexer prefill.
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
      test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
@@ -171970,7 +172562,7 @@ index b2cd823df..a0b13e549 100644
      // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
      // note: same bytes either way, so a backend that indexes them differently shows it here
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
-@@ -16212,6 +17499,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16212,6 +17509,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, { 17408, n_tokens, 1, 1 }, 0.1f));
      }
  
@@ -172019,7 +172611,7 @@ index b2cd823df..a0b13e549 100644
      // Conv2d: K=CRS=NPQ=4096 matmul performance
      uint32_t                        iwh_idx  = 0;
      uint32_t                        kwh_idx  = 1;
-@@ -16455,6 +17784,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16455,6 +17794,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -172050,7 +172642,7 @@ index b2cd823df..a0b13e549 100644
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
-@@ -16462,8 +17815,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16462,8 +17825,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
  
      // qwen3-30b-a3b
@@ -172061,7 +172653,7 @@ index b2cd823df..a0b13e549 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 128, 8, false, 768, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
-@@ -16471,8 +17824,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16471,8 +17834,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -172072,7 +172664,7 @@ index b2cd823df..a0b13e549 100644
              for (ggml_type type_b : {GGML_TYPE_F32}) {
                  test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
                  test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));
-@@ -16536,6 +17889,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16536,6 +17899,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -172090,7 +172682,7 @@ index b2cd823df..a0b13e549 100644
      // sparse decode at long context
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
-@@ -16611,10 +17975,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16611,10 +17985,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
  
      // Padded masks also exercise mask-opt with folded CM2 rows.
      for (int hs : {128, 256}) {
@@ -172105,7 +172697,7 @@ index b2cd823df..a0b13e549 100644
      }
  
      for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {
-@@ -16809,6 +18173,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16809,6 +18183,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 512, 1));  // 4h PP-512
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
@@ -172121,7 +172713,7 @@ index b2cd823df..a0b13e549 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1, 1, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 256, 1, 1, false, true));
-@@ -16829,6 +18202,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16829,6 +18212,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
  
@@ -172135,7 +172727,7 @@ index b2cd823df..a0b13e549 100644
      // lightning_indexer
      for (int kv : { 256, 4096, 65536 }) {
          for (int bs : { 1, 512, 2048 }) {
-@@ -16860,6 +18240,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16860,6 +18250,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      }
  
  

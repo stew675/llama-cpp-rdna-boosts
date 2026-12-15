@@ -16,6 +16,75 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.009 (r532) -- PR #529 folded: the RDNA4 exact per-32 `Q8_1 x Q5_0` INT8-WMMA dense prefill becomes the default, RDNA4-scoped (block `0006`)
+
+**What landed.**  Contributor PR #529 (`@zhq445078388`, register in `CONTRIBUTORS.md`) adds the default-on
+RDNA4 exact per-32 `Q8_1 x Q5_0` INT8-WMMA dense GEMM and fused dense `gate+up+SwiGLU` in `mmb.cu` (block `0006`
+only): `mmb_q50_exact_gemm_kernel<128,128>` / `<64,64>` and `mmb_q50_exact_glu_kernel` read two native 22-byte
+`block_q5_0` blocks (44 B = 11 `uint32_t`, 4B-aligned for `K % 64 == 0`), unpack the exact signed 5-bit integers
+(`[-16, +15]`) with the `qh` high bits in registers, and run `v_wmma_i32_16x16x16_iu8` against PR #501's exact
+per-32 `Q8_1` activation quantizer/cache.  It replaces RDNA4's 7-bit BF16 Q5_0 dense path, which on a 27B Q5_0
+GDN requant at `-c 2048 --chunks 8 -ub 2048` (`prompts/kld-corpus-35b-in-domain.txt`) read **mean KLD 0.016190 /
+same-top-p 97.654 %** against stock MMQ (limit 0.005 / 98.0 %; base PPL 2.4852, base sha256 `648fcb27...`).
+The fold also **removes `Q5_0` from the RDNA4 `mmb_wtype_mask()` / `mmb_dense_tmask()` sets** and adds a
+`mmb_dense_type_ok()` RDNA4 guard, so every declined shape (`GGML_CUDA_MMB_Q50_I8=0`, opt-in
+`MMB_I8=1`/`MMB_FP8=1`, `M < 16`, raised `MIN_T`, alignment declines) goes to stock MMQ, never the BF16 tile;
+`Q50_I8=0` therefore restores stock MMQ on RDNA4.  Knobs: `GGML_CUDA_MMB_Q50_I8` (default 1),
+`GGML_CUDA_MMB_Q50_I8_GLU` (default 1), `GGML_CUDA_MMB_Q50_I8_MIN_T` (default 128); census `MMB_Q50_CENSUS`
+under `GGML_CUDA_MMB_LOG=1`; subordinate to `GGML_CUDA_MMB=0` and the opt-in I8/FP8 arms; admission `M >= 16`,
+`K % 64 == 0`, `T >= 128`, contiguous, non-compute weight buffer, 4B-aligned, RDNA4 only.
+
+**Assessment and accuracy.**  The submitted code needed no functional correction and core claims reproduce on
+gfx1201 / ROCm 10.2 at the contributor's own point, to the digit: r531 default vs `MMB=0` **0.016190 / 97.654 %**;
+r532 default vs the same base **-0.000000 / 100.000 %**; `Q50_I8=0` (now MMQ) **-0.000000 / 100.000 %**;
+fused-vs-unfused (`Q50_I8_GLU=0`, chunks 4) **-0.000000 / 100.000 %**; canonical Q8_0 point 0.000000 / 100.000 %.
+`test-backend-ops`: `MUL_MAT q5_0` **67/67** default (`gemms=4 dense_128=1 dense_64=3`) and **67/67** at
+`MIN_T=16` (`gemms=9`), `MUL_MAT_FUSION q5_0` 1/1 (`glu_pairs=1`), `MUL_MAT q8_0` 127/127, `iq4_nl` 97/97,
+`MUL_MAT_ID` 1527/1527.  `llama-bench` pp512/2048/4096 (2 interleaved rounds): r531 BF16 1147/1235/1212 t/s,
+MMQ 1449/1460/1435, r532 exact **1568/1584/1541 t/s** = **+36.7 / +28.3 / +27.1 %** vs r531 and **+8.2 / +8.5 /
++7.4 %** vs MMQ — the vs-BF16 claim (+28.6..38.8 %) reproduces; the vs-MMQ row is smaller than the submission's
++30 % because local ROCm 10.2 MMQ is faster than their ROCm 10.0 baseline.  Two fold corrections: the
+submission's 63/63 `MUL_MAT q5_0` default was below `min_t=128` and never reached the new kernels (the fold adds
+four `MUL_MAT type_a=q5_0` cases mirroring the IQ4_NL four, reaching both tile geometries at the default), and
+the submission left the BF16 Q5_0 tile reachable behind its kill switch (now removed from the RDNA4 sets).
+
+**RDNA3/RDNA3_5 finding (measured, deferred by the maintainer).**  The same defect reproduces on gfx1100
+(`fingon`) and gfx1151 (`halo`): r531 default vs `MMB=0` at the same point reads **0.015982 / 96.848 % FAIL** on
+both (base PPL 2.5097, base sha256 `1a152bba...`, identical on both).  On non-RDNA4 `mmb_dense_flag()` defaults
+true and `mmb_dense_tmask()` is `~0ull`, so the generic BF16 dense tile covers every quantized type; on this
+mixed file `Q6_K output.weight` alone leaves a separate **0.002015 / 97.923 %** residual vs MMQ (Q5_0 and Q6_K
+excluded reads **-0.000005 / 100.000 %**).  Routing Q5_0 to MMQ there would cost pp512/2048/4096 **-0.9 / -3.5 /
+-3.4 %** on gfx1100 and **-19.8 / -8.7 / -8.9 %** on gfx1151.  The maintainer's decision (2026-12-15): r532 is
+**RDNA4-scoped** (non-RDNA4 behaviour unchanged), and both gfx11 findings are recorded in the new campaign
+`wip/rdna3-mmb-bf16-precision/` for a follow-up session on those architectures directly (remote trees restored
+clean; no `TODO.md` item created).
+
+**Where it landed / trees.**  Block `0006` only (blocks `0007`-`0300` replayed strictly; closure 11, block syntax
+76 unchanged); `release.json` re-derived to `v19-8e821c729-r532` (deterministic tip `c22670445`, default tree
+`32f296b87f2671b52f68353abeb079e78be9d174`).  Optional `0100` re-cut on the new default tree: sha256
+`f218fa26175b4c37cb5f05703ca5f717b41544bb35cfe8108a9da7f6abd91d98`, tree
+`489c4b3de768a7cf6b3e89e176f426342736cb05`.  Submission archived at
+`archive/work/fix-mmb-bf16-q50-exact-i8-r527/` (README, `.AS-SUBMITTED`, RESOLUTION).
+
+**Gates on tree `32f296b87f2671b52f68353abeb079e78be9d174` / optional tree
+`489c4b3de768a7cf6b3e89e176f426342736cb05`, gfx1201, ROCm 10.2.**  `validate-set.sh` **OK** (strict apply/tree,
+optional strict apply/tree, rung reconciliation **0 unexplained / 0 new**, closure **11** = baseline, block
+syntax **76** = baseline, credit 0 debt 145 rows, Windows portability/system headers/hygiene OK); whole-set `all`
+build clean; `check-shlib-symbols.sh` **16/16**; `check-offline-tests.sh` PASS (4 environment-exempt);
+`check-gen-docs.sh` ok; `check-windows-paths.sh` safe (6301 paths); `gate-optional-build.sh` (gate 47) **PASS**
+on optional tree `489c4b3de768a7cf6b3e89e176f426342736cb05` (`all`, 16/16 shlibs); coherence `111 chars
+sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; Q5_0 point **-0.000000 /
+100.000 %** default and under `Q50_I8=0`, fused chain **-0.000000 / 100.000 %** (chunks 4); `test-backend-ops`
+`MUL_MAT` q5_0 **67/67** default and **67/67** `MIN_T=16`, `MUL_MAT_FUSION` q5_0 1/1, `MUL_MAT` q8_0 127/127 /
+iq4_nl 97/97, `MUL_MAT_ID` 1527/1527; `gate-mmb-fp8.sh --skip-kld` PASS (default `108 chars sha=97799798a6b1`);
+`gate-mmb-i8.sh --skip-kld` PASS (14 passed / 0 failed / 4 skipped); GPU-fault scan clean.  The contributor's
+Windows/gfx1201 arms remain theirs.
+
+Record: `patches/README.md` (261215.009 amendment + block `0006`), `INVARIANTS.md` r532, `CONTRIBUTORS.md`
+(PR #529), `ENVIRONMENT.md` §10.7, `DIAGNOSTIC.md` §10.8, `benchmarks/2026-12-15-pr529-q50-i8-dense.md`,
+`wip/rdna3-mmb-bf16-precision/README.md` + `wip/CAMPAIGNS.md`, `optional/two-lane-prefill/README.md`,
+`archive/work/fix-mmb-bf16-q50-exact-i8-r527/`.
+
 ## 261215.008 (r531) -- the release actions: tag `v19-8e821c729-r531`, delivery push, fork re-cut (tip `62f686e9c`, tree `efa0f4585c9a`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r531` (tag object `0d3a1f125b9aef0d666cef73a786dcdc2db18bb7`,

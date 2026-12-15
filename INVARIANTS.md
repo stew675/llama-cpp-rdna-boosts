@@ -6597,3 +6597,50 @@ Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`)
 Record: `WORKLOG.md` 261215.007; `DIAGNOSTIC.md` §34/§34.2; `ENVIRONMENT.md` §34;
 `patches/README.md` (261215.007 + block `0007`); `patches/FILE-SET-RETIREMENTS.tsv`;
 `benchmarks/2026-12-15-few-row-wmma-removed.md`.
+
+## r532 (2026-12-15) — the RDNA4 Q5_0 dense path is the exact per-32 Q8_1 x Q5_0 INT8-WMMA (`Q50_I8`), and Q5_0 leaves the RDNA4 generic MMB sets
+
+1. **The defect.**  On r531 a 27B Q5_0 GDN requant (18.08 GiB, 505 tensors Q5_0, `output.weight` Q6_K) at
+   `-c 2048 --chunks 8 -ub 2048` (`prompts/kld-corpus-35b-in-domain.txt`, `ROCBLAS_USE_HIPBLASLT=0`, 1 device)
+   read r531 default (RDNA4 `mmb_dense_tmask` Q5_0 7-bit BF16 tile) vs stock MMQ (`GGML_CUDA_MMB=0`) **mean KLD
+   0.016190 / same-top-p 97.654 %** (base PPL 2.4852, base sha256 `648fcb27...`) — FAIL against the 0.005 / 98.0 %
+   prefill-logit limit.  The contributor's submitted point and fix numbers reproduce exactly.
+2. **The fix and the kill-switch semantics.**  RDNA4 serves Q5_0 dense through `mmb_q50_i8_supported_mm` +
+   `mmb_q50_exact_gemm_kernel<128,128>`/`<64,64>` + `mmb_q50_exact_glu_kernel` (exact per-32 `Q8_1 x Q5_0`, the
+   per-32 `Q8_1` activation cache from r517/PR #501; `M >= 16`, `K % 64 == 0`, `T >= Q50_I8_MIN_T=128`,
+   4B-aligned, RDNA4 only).  Q5_0 is removed from RDNA4's `mmb_wtype_mask()` and `mmb_dense_tmask()` and refused
+   by a `mmb_dense_type_ok()` RDNA4 guard, so **no RDNA4 Q5_0 shape ever enters the BF16 dense tile**:
+   `GGML_CUDA_MMB_Q50_I8=0`, the opt-in `MMB_I8=1`/`MMB_FP8=1` arms, `M < 16`, a raised `MIN_T` and every
+   alignment/contiguity decline all land on stock MMQ.  On the Q5_0 point the r532 default, `Q50_I8=0` and the
+   fused-vs-unfused chain (`Q50_I8_GLU=0`, chunks 4) all read **-0.000000 / 100.000 %** against the MMQ base; the
+   canonical Q8_0 point reads 0.000000 / 100.000 %.
+3. **The submission's op test was vacuous; the fold adds the oracle.**  The submitted `MUL_MAT type_a=q5_0`
+   63/63 default run never reached the dense kernels (every case is below `min_t=128`).  The fold adds four
+   `MUL_MAT type_a=q5_0` cases reaching both tile geometries at the default (`m=48,n=257,k=320`;
+   `m=193,n=257,k=320`; `m=128,n=128,k=64`; `m=1024,n=1024,k=64`): 67/67 default (`gemms=4 dense_128=1
+   dense_64=3`) and 67/67 at `MIN_T=16` (`gemms=9 dense_128=1 dense_64=8`, `fallback=2` with
+   `m_lt_16=1,k_not_mult=1`), `MUL_MAT_FUSION q5_0` 1/1 (`glu_pairs=1`), `MUL_MAT q8_0` 127/127, `iq4_nl` 97/97,
+   `MUL_MAT_ID` 1527/1527.
+4. **Speed on gfx1201.**  2 interleaved `llama-bench` rounds (pp512/2048/4096, `-ub 2048`, `ROCBLAS_USE_HIPBLASLT=0`):
+   r531 BF16 Q5_0 1147/1235/1212 t/s, stock MMQ 1449/1460/1435 t/s, r532 exact **1568/1584/1541 t/s** —
+   **+36.7 / +28.3 / +27.1 %** vs r531 and **+8.2 / +8.5 / +7.4 %** vs MMQ.  The contributor's vs-MMQ row
+   (+30 %+) is their slower MMQ baseline; the vs-BF16 row reproduces.
+5. **The defect is real on gfx1100/gfx1151 too, and deliberately NOT fixed in r532.**  r531 default vs `MMB=0`
+   at the same point reads **0.015982 / 96.848 %** on both `fingon` (gfx1100) and `halo` (gfx1151) (base PPL
+   2.5097, base sha256 `1a152bba...`, identical on both); Q5_0-and-Q6_K excluded gives `-0.000005 / 100.000 %`.
+   On non-RDNA4, `mmb_dense_flag()` defaults true and `mmb_dense_tmask()` is `~0ull`, so the generic BF16 dense
+   tile covers **every** quantized type: on this mixed file the `Q6_K output.weight` alone leaves a separate
+   0.002015 / 97.923 % residual against MMQ.  Routing Q5_0 to MMQ there would cost pp512/2048/4096 **-0.9 /
+   -3.5 / -3.4 %** on gfx1100 and **-19.8 / -8.7 / -8.9 %** on gfx1151.  The maintainer's decision (2026-12-15):
+   r532 stays RDNA4-scoped; non-RDNA4 behaviour is unchanged and both findings live in the new campaign
+   `wip/rdna3-mmb-bf16-precision/` for a follow-up session on those boxes directly.  Do not read the r532 fix as
+   covering RDNA3/RDNA3_5.
+6. **Rule.**  A default-on approximate dense path that fails the prefill-logit limit is replaced by exact
+   arithmetic (or MMQ) on the arch where it is fixed, with the type removed from that arch's generic MMB sets so
+   the old tile is not merely hidden behind a kill switch; a same-arch claim must be validated on every arch in
+   scope, and a wider arch's old path is recorded as debt rather than silently removed when there is no exact
+   replacement.
+
+Record: `WORKLOG.md` 261215.009; `DIAGNOSTIC.md` §10.8; `ENVIRONMENT.md` §10.7; `patches/README.md` (261215.009
++ block `0006`); `benchmarks/2026-12-15-pr529-q50-i8-dense.md`; `wip/rdna3-mmb-bf16-precision/README.md`;
+`CONTRIBUTORS.md` (PR #529).

@@ -572,6 +572,33 @@ only (inert on `gfx1100`/`gfx1151`).  Subordinate to `GGML_CUDA_MMB=0` and to th
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.7.*
 
+### 10.7 `GGML_CUDA_MMB_Q50_I8` — RDNA4 exact per-32 Q8_1 x Q5_0 INT8-WMMA dense prefill (default ON, exact)
+
+**On by default on RDNA4 (`gfx1200`/`gfx1201`), exact arithmetic.**  Routes `Q5_0` dense prefill GEMMs and the
+fused dense `gate+up+SwiGLU` lane through `v_wmma_i32_16x16x16_iu8`: two native 22-byte `block_q5_0` blocks
+(44 B = 11 `uint32_t`, 4B-aligned for `K % 64 == 0`) are read directly, the exact signed 5-bit integers
+(`[-16, +15]`, with the `qh` high bits) unpacked in registers, and the activations quantized with the same exact
+per-32 `Q8_1` rule/cache as §10.5.  It replaces the RDNA4 7-bit BF16 Q5_0 dense path, which on a 27B Q5_0 GDN
+model at `-c 2048 --chunks 8 -ub 2048` read **mean KLD 0.016190 / same-top-p 97.654 %** against stock MMQ (the
+prefill-logit limit is 0.005 / 98.0 %).  RDNA4 also removes `Q5_0` from the generic MMB weight-type/dense sets
+with a `mmb_dense_type_ok()` RDNA4 guard, so every Q5_0 shape the exact path declines (including `M < 16`, a
+raised `MIN_T`, the opt-in `MMB_I8`/`MMB_FP8` arms and `GGML_CUDA_MMB_Q50_I8=0`) goes to **stock MMQ**, never the
+BF16 tile.  Admission: `Q5_0` dense weights, `M >= 16`, `K >= 64` and `K % 64 == 0`,
+`T >= GGML_CUDA_MMB_Q50_I8_MIN_T` (128), contiguous, non-compute weight buffer, 4-byte-aligned data; RDNA4 only.
+Subordinate to `GGML_CUDA_MMB=0` and to the opt-in `GGML_CUDA_MMB_I8=1` / `GGML_CUDA_MMB_FP8=1` arms.
+**RDNA3/RDNA3_5 are unchanged** in this release: their generic BF16 dense Q5_0 path is a recorded precision
+debt (`wip/rdna3-mmb-bf16-precision/`), measured 0.015982 / 96.848 % on both boxes and deferred to a follow-up
+session on those architectures.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMB_Q50_I8` | **`1` (on)** | kill-switch (default-on) | `=0` disables the exact Q5_0 dense path; on RDNA4 Q5_0 then falls to stock MMQ (the BF16 tile is never engaged); the census and every other decision stay unchanged. |
+| `GGML_CUDA_MMB_Q50_I8_GLU` | **`1`** | kill-switch / tuning | `=0` keeps the standalone dense Q5_0 GEMMs and disables only the fused dense `gate+up+SwiGLU` lane (the census then reads `glu=0 glu_pairs=0` with `dense` doubled). |
+| `GGML_CUDA_MMB_Q50_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the arm.  Below it the prompt stays completely inert (no launch, no census line), which keeps the whole decode/verify band on the pre-existing kernels. |
+
+*The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.8.*
+
 ---
 
 ## 11. Diagnostics and profiling
