@@ -16,6 +16,17 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.018 (r536) -- the release actions: tag `v20-8e821c729-r536`, delivery push, fork re-cut (tip `985d2555b`, tree `2fa66cfbeca06bafc69c8b26ca50c772f461f204`), images left to the worker
+
+**What was published.**  The annotated tag `v20-8e821c729-r536` (on delivery commit `4c2c4d9b`) on delivery
+`main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push
+--yes` re-cut it at `.base` and checked it against `release.json`: tree
+`2fa66cfbeca06bafc69c8b26ca50c772f461f204`, tip
+`985d2555bc1b9ff8a3f4a04d9d2bdb314af9aa3d`.  PR #515 answered with the assessment and closed as folded;
+submission archived at `archive/work/hc-gatemix-general-r513/`; contributor row added in `CONTRIBUTORS.md`.
+The `radiance` watcher polls for the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh
+--verify-only` is owed once it reports.
+
 ## 261215.017 (r536) -- PR #515 folded: generalized `hc_gate_mix` with exact per-32 RDNA4 INT8-WMMA `IQ4_NL`/`Q8_0` default-on, BF16 opt-in, RDNA3/3.5 neutral at `mmb_min_t()` (block `0012`)
 
 **What landed.**  Contributor PR #515 (`@zhq445078388`, register in `CONTRIBUTORS.md`) is folded into block
