@@ -16,6 +16,10 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.020 (r537) -- the release actions: tag `v20-8e821c729-r537`, delivery push, fork re-cut (tip `4928650e8`, tree `4d96652f49af6b4b9699a6b3498e2927714c83eb`), PR #513 closed as folded
+
+**What was published.**  The annotated tag `v20-8e821c729-r537` on delivery commit `a0f7e4d17d6543a3a7f97c4e4cfacbb4ef106e7a` on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` (`8e821c729`) and checked it against `release.json`: tree `4d96652f49af6b4b9699a6b3498e2927714c83eb`, tip `4928650e8b605f3bed57ad21b7de694f7e640c57` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same, and the lease replaced `985d2555b`).  PR #513 answered with the assessment and closed as folded; submission archived at `archive/work/fused-glu-q8-sum/`; contributor row added in `CONTRIBUTORS.md`.  The `radiance` watcher polls for the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
 ## 261215.019 (r537) -- PR #513 folded: the fused MoE gate/up+GLU Q8_1 block sum is `d * sum(q)`, plus the same-class sweep over every delivery Q8_1 writer (blocks `0003`/`0004`/`0006`/`0007`/`0010`/`0011`)
 
 **What landed.**  Contributor PR #513 (`@ioctlLR` / Andrew Ward, `beta/fused-glu-q8-sum/`, register in
