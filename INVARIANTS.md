@@ -1490,7 +1490,7 @@ The r383 re-base's base (`db1165480`) carries upstream `8d19519d4` (`#32224`), w
 
 The third row matters as much as the second: the re-based **rung** tree is not band-pure for a second reason that is not the arm (the delivery's band-uniformity work is not applied at R06), so this is a rung probe, not proof that gating the arm made the band pure — `bin-r382` is the pure reference.  What the arm is worth, op-level (`test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'`, gfx1201, q4_K, µs/run, arm off -> arm on): n=3 74.9 -> 54.7, n=4 91.6 -> 54.9, n=6 126.1 -> 55.5, **n=8 164.4 -> 56.2 (2.9x)**, n=16 68.4 -> 58.6, n=1-2 / n=17 unchanged (window 3..16) — **2-3x on exactly the widths a draft/verify batch uses**.  So the arm is kept behind `GGML_CUDA_MMQ_FEW_WMMA=1` rather than deleted: the open question (`TODO` #398) is whether it can become the band's **single** arm by extending selection to W=1, satisfying invariant 1 by the *uniform* choice.
 
-The rule: **an upstream default that changes a kernel family inside the decode/verify band is not adopted because it landed, is tuned, or is faster — the band takes one arm (invariant 1) and a measured kernel loss is repaid structurally (invariant 5) rather than paid for in purity.**  The arm is off by default and reachable only through `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §34); the delivery's band is unchanged — MMVQ/MMQ plus the opt-in `--wmma-verify` family.
+The rule: **an upstream default that changes a kernel family inside the decode/verify band is not adopted because it landed, is tuned, or is faster — the band takes one arm (invariant 1) and a measured kernel loss is repaid structurally (invariant 5) rather than paid for in purity.**  The arm was off by default and reachable only through `GGML_CUDA_MMQ_FEW_WMMA=1` (`DIAGNOSTIC.md` §34); the delivery's band is unchanged — MMVQ/MMQ plus the opt-in `--wmma-verify` family.  **r531 deleted the RDNA WMMA arm and its variable outright** (D112's RDNA3_5 exception was the last live exception; `INVARIANTS.md` r531); NVIDIA's non-WMMA few-row path is unchanged.
 
 1. **A re-base's base is part of the change under test.**  This came from no delivery block; it arrived with the 247 upstream commits, so every rung from R00 carried it and it would have shipped in r383.  The rung ladder sees it only if a *band-purity* instrument runs on the ladder's tree — a text arm can agree on both arms because the divergence is a reduction order inside a near-tie, which is why the width probe, not the speculator gate, is the instrument.
 2. **`MUL_MAT_ID` is unreachable for this arm on AMD** (`ggml_cuda_mmq_few_min_ncols()` returns 0 whenever the op has ids), while block 06's MMB covers `>= 512` tokens: disjoint by **shape**, not backend — the block-06 comment that said "`mmq-few.cu` is compiled out under HIP" is wrong after `#32224` and was corrected.  Whether the arm can be made band-pure (selected from W=1) is `TODO` #398.
@@ -1945,7 +1945,8 @@ Record: `scripts/gate-hc-base-copy.sh` (section D, negative-tested on r413; MANI
    MMQ does 9..16 adaptively).  Upstream's minima assume upstream's MMVQ.  So the restriction now reads
    "measured, not unknown" — and the *policy* reason above it is unchanged: the arm is a width-dependent
    kernel family inside the decode/verify band, i.e. an exception to `GREEDY-PURITY.md` invariant 1 that D112
-   accepted for the arch it was tuned on only (`DIAGNOSTIC.md` §34).
+   accepted for the arch it was tuned on only (`DIAGNOSTIC.md` §34); **r531 removed the exception and deleted the
+   RDNA WMMA arm outright** (`INVARIANTS.md` r531).
 5. **The instrument the row owed.**  The op matrix now carries the model's own shape space (60 `MUL_MAT` cases:
    4 types × n = {3, 4, 8, 9, 16} × the 27B `m`/`k` shapes), in both the eval and the perf list, so the
    *shapes* half of `r386-wip` is closed.  The elision half cannot be reached by an op case at all: it needs
@@ -5895,10 +5896,11 @@ Record: `WORKLOG.md` 261213.024; `patches/README.md` (the `261213.024` amendment
    against its chain), not a rounding-level change, and prefill at ub > 8 (and the canonical dense-27B point) keep the
    exact chain.  Width purity W=1..8 maxdiff 0 on all three arches.  tg128: gfx1100 102.94 -> 146.31 (+42 %), gfx1201
    94.17 -> 119.13 (+27 %), gfx1151 55.26 -> 60.99 (+10 %); 0001-only +9.6 % on gfx1100 and inert on the other two.
-3. **gfx1151's unpinned width probe fails on the stock r513 build too — D112's few-row MMQ WMMA exception, not this
-   change.**  `DIAGNOSTIC.md` §34's RDNA3_5-only few-row WMMA kernel is width-dependent by accepted decision (W 1-2 /
+3. **gfx1151's unpinned width probe failed on the stock r513 build too — D112's few-row MMQ WMMA exception, not this
+   change.**  `DIAGNOSTIC.md` §34's RDNA3_5-only few-row WMMA kernel was width-dependent by accepted decision (W 1-2 /
    3-5 / 6-8 regimes); with `GGML_CUDA_MMQ_FEW_WMMA=0` base, 0001-only and PR default all PASS, base == 0001-only
-   hashes, and PR default differs only by the fused mixer.  A gfx1151 width arm for this model must pin that switch.
+   hashes, and PR default differs only by the fused mixer.  **r531 removed the exception and deleted the arm**, so the
+   stock build is now pure unpinned there too (`INVARIANTS.md` r531).
    `gate-hc-fusions.sh` also learns the Q6_K-up class: its `census` arm requires a `w_up=q6_K` line, and its
    stand-down control is `LLAMA_HC_MIX_Q6K=0` (the Q6_K arm has no `UP_PRELOAD` path; a Q8_0 head may still print).
 4. **A shared op constructor that admits a new type pair owes the CPU reference and the op oracle.**  `ggml_hc_mix`
@@ -6555,3 +6557,43 @@ Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`)
    (default `108 chars sha=97799798a6b1`, `FP8=1` `gemms=1191 glu_pairs=189`); `gate-mmb-i8.sh --skip-kld` PASS
    14/0/4 (default `sha=f89b858b7fbd`, `I8=1` `gemms=397 glu_pairs=63`); gfx1100/gfx1151 compile + runtime
    inert; GPU-fault scan clean.  The contributor's Windows/gfx1201 arms remain theirs.
+
+
+## r531 (2026-12-15) — the RDNA3_5 few-row MMQ WMMA exception is removed and the arm is deleted (no tombstone)
+
+1. **The exception and the reproducer.**  D112 made upstream's few-row WMMA arm default-on for RDNA3_5 only
+   (`mmq_few_use_wmma()`), a deliberate exception to `GREEDY-PURITY.md` invariant 1: the per-type windows start at
+   3/6/7 columns, so a W=1..5 decode takes MMVQ while a W=6..8 verify takes WMMA.  On the r530 tree an **unpinned**
+   `test-logits-width-probe` (`GGML_CUDA_MMB=0`, `P=512`, `ubatch=512`) on gfx1151 reads `Qwen3.6-27B-Q6_K`
+   **FAIL worst 0.172496** flat / **0.262796** boundary, and `Qwen3.8-27B-UD-Q4_K_XL` under the old default (`=1`)
+   **FAIL 0.621185**.  It survived because the canonical width-probe model is `Qwen3.8-27B-Q8_0`, which the arm never
+   serves (Q4_K/Q5_K/Q6_K/IQ4_NL only), and the r514 K-quant gfx1151 run pinned `GGML_CUDA_MMQ_FEW_WMMA=0`.  r419 had
+   fixed the *other* gfx1151 band impurity (`mmvq` Q8_0 cap), not this one.
+2. **The uniform extension was measured and rejected.**  Lowering the RDNA3_5 minima to 1 makes the probe width-pure
+   (PASS maxdiff 0 on both K-quant models) but the WMMA tile computes eight columns even when one is used:
+   `test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'` n=1 goes ~52 -> ~103 µs on the 27B shapes and `llama-bench`
+   tg64 on `Qwen3.8-27B-UD-Q4_K_XL` drops **7.25 -> 5.39 t/s** (~25 %).  A 2x decode loss is not repaid by the n=8
+   verify win (invariant 5).
+3. **The fix is deletion, not another default-off arm.**  The RDNA WMMA code is removed from the applied tree:
+   `mmq-few.cu`'s `AMD_WMMA_AVAILABLE` device body, `mul_mat_q_few_wmma` kernel, launchers, `mmq_few_wmma_ncols_range`,
+   `mmq_few_use_wmma` and the three dispatch branches; `quantize.cu`/`quantize.cuh`'s WMMA `wmma` template arms,
+   `quantize_mmq_few_wmma_q8_1_cuda` and `MMQ_FEW_WMMA_*` layouts/constants; and the `GGML_CUDA_MMQ_FEW_WMMA` env
+   override (a leftover export is ignored; the env's retirement is a decision row in
+   `patches/FILE-SET-RETIREMENTS.tsv`).  On AMD `ggml_cuda_mmq_few_min_ncols()` now returns 0 at the
+   `ampere_mma_available` gate, so the band is the delivery's uniform MMVQ/MMQ family.  NVIDIA's non-WMMA few-row path
+   and the MUSA stub are untouched.
+4. **Measured across all three arches on the applied r531 tree.**  gfx1151: probe PASS maxdiff 0 on both K-quant
+   models; `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl **449/449**; MTP `draft-mtp n_max 7` on 27B `UD-Q4_K_XL` **24.3 -> 26.8-26.9
+   t/s** arm-on -> arm-off (Qwen3.6-27B Q6_K MTP neutral).  gfx1100 (`fingon`, RX 7900 XTX): `Qwen3.8-27B-UD-Q4_K_M`
+   probe **PASS maxdiff 0**, `MUL_MAT` **449/449**.  gfx1201 (`radix`, R9700): `Qwen3.8-27B-Q6_K` probe **PASS
+   maxdiff 0**, `MUL_MAT` **449/449**.  A leftover `GGML_CUDA_MMQ_FEW_WMMA=1` is ignored and the probe stays PASS.  The
+   remote builds were restored clean after testing.  RDNA3_0/RDNA4 default behaviour did not change (they were already
+   off).
+5. **Rule.**  An accepted per-arch exception is still an impurity: measure both uniform choices (extend the window to
+   W=1, or remove the arm) and take the one that satisfies invariant 1 without losing invariant 5; do not leave a
+   default-off tombstone or a permanent pin.  A width-purity gate must run an unpinned K-quant probe on every arch —
+   an RDNA-only K-quant arm is invisible to the canonical Q8_0 probe.
+
+Record: `WORKLOG.md` 261215.007; `DIAGNOSTIC.md` §34/§34.2; `ENVIRONMENT.md` §34;
+`patches/README.md` (261215.007 + block `0007`); `patches/FILE-SET-RETIREMENTS.tsv`;
+`benchmarks/2026-12-15-few-row-wmma-removed.md`.

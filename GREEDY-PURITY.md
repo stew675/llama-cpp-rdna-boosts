@@ -227,7 +227,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§117** | a "bit-identical" fold is a claim about the EMITTED per-launch arithmetic, so its instrument is a per-call byte compare against the launches it replaces -- not text, not perplexity, not the prefill logits -- and the portability of that claim is per ARCH (the contraction is decided per kernel and per device pass), which is what an arch-gated default set means: gfx1151 compared equal and is on, RDNA2/CDNA and the non-AMD backends are off with `=1` as the escape hatch.  Two corollaries: a reorder that exists to FEED a matcher belongs to that matcher's switch (a kill switch that leaves the reorder running is a different graph under a name that says it is stock), and the fold's value must pass an empty `asm` before an F16 cache cast or the compiler folds the product into the conversion and rounds once where the standalone path rounds twice | doctrine + fix (r428, block `0011`, contributor PR #402; `scripts/gate-gemma4-decode-fusions.sh`, `benchmarks/2026-12-04-gemma4-decode2-fusions.md`) |
 | **§116** | a graph-shape matcher is code that DIES SILENTLY: upstream re-expressing the same chain (a per-expert scale moved onto the matmul operand) makes the matcher dead code, a bit-identical fusion that stops matching reads the same text as one that runs -- so the census is the claim -- and a fusion that reuses its input's memory needs its OWN alias rule, because the general no-overlap checker does not protect it, it disables it | doctrine + fix (r411, block `0011`, contributor PR #396; `scripts/gate-gemma4-decode-fusions.sh`) |
 | **§122** | a fused TWO-DESTINATION arm owes the `-1` slot its zero in every destination it writes (an unwritten one reads back NaN), and "no test can select this arm" must be checked against the test matrix — `-o MUL_MAT_FUSION` selects the routed MMQ pair on its `skip=1, 17-token` row | doctrine + fix (r491, blocks `0011`/`0012`; `TODO` #405 retired) |
-| **§123** | the fused hc mixer for a Q6_K up weight is a **NUMERIC ARM** against the unfused chain, not a rounding-level no-op: the Q6_K-hc class's ub<=8 point is re-baselined (mean KLD 0.0225-0.0239 / same-top-p ~93.8 %, the same class as the shipped Q8_0 mixer's 0.0226 / 93.9 %), its oracle is width purity (W=1..8 maxdiff 0; pin `GGML_CUDA_MMQ_FEW_WMMA=0` on gfx1151 for the pre-existing D112 few-row exception) plus the distribution check, and a shared op constructor that admits a new type pair owes the CPU reference and `test-backend-ops` oracle | doctrine + fix (r514, blocks `0003`/`0010`/`0012`, contributor PR #516; `DIAGNOSTIC.md` §59) |
+| **§123** | the fused hc mixer for a Q6_K up weight is a **NUMERIC ARM** against the unfused chain, not a rounding-level no-op: the Q6_K-hc class's ub<=8 point is re-baselined (mean KLD 0.0225-0.0239 / same-top-p ~93.8 %, the same class as the shipped Q8_0 mixer's 0.0226 / 93.9 %), its oracle is width purity (W=1..8 maxdiff 0 on all three arches: gfx1201, gfx1100 and gfx1151) plus the distribution check, and a shared op constructor that admits a new type pair owes the CPU reference and `test-backend-ops` oracle | doctrine + fix (r514, blocks `0003`/`0010`/`0012`, contributor PR #516; `DIAGNOSTIC.md` §59) |
 
 ---
 
@@ -3944,10 +3944,8 @@ is bit-identical: at `K <= 512` the 8-warp ksplit block leaves warps 1..7 idle a
 class's default logits at the decode/verify band (here ub <= 8): the change is a **numeric arm / re-baseline**, not a
 purity failure and not a gate-passing rounding-level result — judge it by width purity and the distribution check, and
 record the numbers (`DIAGNOSTIC.md` §59, `INVARIANTS.md` r514).  (2) **Width purity is the hard oracle**: W = 1..8
-`test-logits-width-probe` maxdiff **0** on gfx1201, gfx1100 and gfx1151; on gfx1151 the probe must pin
-`GGML_CUDA_MMQ_FEW_WMMA=0`, because D112's RDNA3_5-only few-row MMQ WMMA exception (`DIAGNOSTIC.md` §34) makes the
-stock build width-dependent there too (same 1-2 / 3-5 / 6-8 regimes before the PR), and the pinned base == 0001-only
-while the PR default differs only by the fused mixer.  (3) **The verification gate is not the canonical one**: the
+`test-logits-width-probe` maxdiff **0** on gfx1201, gfx1100 and gfx1151 (base == 0001-only hashes; the PR default
+differs only by the fused mixer).  (3) **The verification gate is not the canonical one**: the
 dense-27B `gate-prefill-logits.sh` point has no qwen4exp hc mixer and reads 0.000000 / 100.000 %; the reaching point is
 the ub <= 8 one on a Q6_K-hc file and `gate-hc-fusions.sh`'s `mix_op` numeric/anchored arm.  (4) **A shared op
 constructor that admits a new type pair owes the CPU reference and the op oracle**: `ggml_hc_mix`'s constructor is
@@ -3963,7 +3961,7 @@ and the kernel assert.  (5) The two halves have **separate kill switches**: `LLA
 |---|---:|---:|---|---|---|
 | gfx1201 | 0.022543 ± 0.000498 | 93.817 % | 7.1738 -> 7.2054 | PASS 0 | 94.17 -> 119.13 (+27 %) (94.10) |
 | gfx1100 | 0.023572 ± 0.000598 | 93.836 % | 7.2054 -> 7.1888 | PASS 0 | 102.94 -> 146.31 (+42 %) (112.84) |
-| gfx1151 | 0.023945 ± 0.000552 | 93.824 % | 7.1932 -> 7.1863 | PASS 0 (pin §34) | 55.26 -> 60.99 (+10 %) (55.25) |
+| gfx1151 | 0.023945 ± 0.000552 | 93.824 % | 7.1932 -> 7.1863 | PASS 0 | 55.26 -> 60.99 (+10 %) (55.25) |
 
 The `LLAMA_HC_MIX_Q6K=0` arm reads mean KLD **-0.000000 / 100.000 %** on every arch (0001 bit-identical: the
 width-probe hashes and 256-token greedy text equal stock's).  Prefill at ub > 8 is the exact chain and unchanged.

@@ -16,6 +16,59 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.007 (r531) -- the RDNA3_5 few-row MMQ WMMA exception is removed and the arm is deleted (block `0007`)
+
+**What was wrong.**  D112's exception enabled upstream's few-row MMQ WMMA arm on RDNA3_5 only, while its per-type
+column windows (Q4_K/Q5_K from 3, Q6_K from 5, IQ4_NL from 6) made it a width-dependent kernel family inside the
+decode/verify band: W=1..5 decode took MMVQ and W=6..8 verify took WMMA, violating `GREEDY-PURITY.md` invariant 1.
+On the r530 tree an **unpinned** `test-logits-width-probe` (`GGML_CUDA_MMB=0`, `P=512`, `ubatch=512`) on gfx1151 read
+`Qwen3.6-27B-Q6_K` **FAIL worst 0.172496** flat / **0.262796** boundary, and `Qwen3.8-27B-UD-Q4_K_XL` under the old
+default **FAIL 0.621185**.  It had slipped the routine gates because the canonical probe model is
+`Qwen3.8-27B-Q8_0` (the arm only serves Q4_K/Q5_K/Q6_K/IQ4_NL) and the r514 K-quant gfx1151 arm pinned
+`GGML_CUDA_MMQ_FEW_WMMA=0`.
+
+**Why the arm is deleted, not defaulted off or extended.**  The uniform extension (lowering the RDNA3_5 minima to 1)
+makes the probe width-pure (PASS maxdiff 0 on both K-quant models) but the WMMA kernel computes an eight-column tile
+even at W=1: `test-backend-ops perf -o MUL_MAT -p 'type_a=q4_K'` n=1 goes ~52 -> ~103 µs on the 27B shapes and
+`llama-bench` tg64 on `Qwen3.8-27B-UD-Q4_K_XL` drops **7.25 -> 5.39 t/s** (~25 %).  A 2x decode loss is not repaid by
+the n=8 verify win (invariant 5).  So the RDNA WMMA arm is deleted outright, no tombstone and no env override:
+`mmq-few.cu`'s `AMD_WMMA_AVAILABLE` body, `mul_mat_q_few_wmma` kernel, launchers, `mmq_few_wmma_ncols_range`,
+`mmq_few_use_wmma` and the three dispatch branches; `quantize.cu`/`quantize.cuh`'s `wmma` template arms,
+`quantize_mmq_few_wmma_q8_1_cuda` and `MMQ_FEW_WMMA_*` constants/layout; and the `GGML_CUDA_MMQ_FEW_WMMA` variable
+(a leftover export is ignored).  On AMD `ggml_cuda_mmq_few_min_ncols()` now returns 0 at the `ampere_mma_available`
+gate, so the band is the delivery's uniform MMVQ/MMQ family.  NVIDIA's non-WMMA few-row MMQ and the MUSA stub are
+untouched; the 60 model-shape `MUL_MAT` cases stay as generic op coverage.
+
+**Where it landed / trees.**  Block `0007` only; its `mmq-few.cu` added-line count falls 32 -> 1 because the block now
+deletes upstream's arm rather than adding the policy override, and the env var retires — both are decision rows in
+`patches/FILE-SET-RETIREMENTS.tsv` for the r530 transition.  `release.json` re-derived to `v19-8e821c729-r531`
+(deterministic tip `62f686e9c`, tree `efa0f4585c9a535b1a337433cf417014ceb2c4a4`); optional `0100` re-cut on the new
+default tree (sha256 `5b69a9954b19ef0d04b9e44b6689ecfa3b9886938114d84e3793da3b67491c27`, tree
+`38085ddd37d58b3e52e2f7304b1288957cd45342`).
+
+**Validated on all three architectures on the applied r531 tree** (remote trees built, tested, then restored clean):
+- **gfx1151** (local 8060S): unpinned width probe **PASS maxdiff 0** on `Qwen3.6-27B-Q6_K` and
+  `Qwen3.8-27B-UD-Q4_K_XL` (a retired `GGML_CUDA_MMQ_FEW_WMMA=1` is ignored and stays PASS); `MUL_MAT`
+  q4_K/q5_K/q6_K/iq4_nl **449/449**; MTP `draft-mtp n_max 7` on 27B `UD-Q4_K_XL` **24.3 -> 26.8-26.9 t/s**
+  arm-on -> deleted (Qwen3.6-27B Q6_K MTP neutral 14.7 vs 15.0).
+- **gfx1100** (`fingon`, RX 7900 XTX): width probe `Qwen3.8-27B-UD-Q4_K_M` **PASS maxdiff 0** (retired env ignored:
+  PASS), `MUL_MAT` **449/449**.
+- **gfx1201** (`radix` / 192.168.50.105, R9700): width probe `Qwen3.8-27B-Q6_K` **PASS maxdiff 0** (retired env
+  ignored: PASS), `MUL_MAT` **449/449**.
+
+**Gates on tree `efa0f4585c9a535b1a337433cf417014ceb2c4a4` / optional tree
+`38085ddd37d58b3e52e2f7304b1288957cd45342`, gfx1151, ROCm 10.2.**  `validate-set.sh` OK (strict apply/tree, optional
+strict apply/tree, rung reconciliation 0 unexplained / 2 explained retirement rows, closure 11 = baseline, block
+syntax 76 = baseline, credit 0 debt (144 rows), Windows portability/system-header/hygiene OK); whole-set `all` build
+clean; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 environment-exempt); `check-gen-docs.sh` ok;
+`check-windows-paths.sh` safe (6300 paths); `gate-optional-build.sh` gate 47 PASS on optional tree (all, 16/16
+shlibs); coherence `111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` 0.000000 / 99.990 % PASS; GPU-fault
+scan clean.  `GREEDY-PURITY.md` carries no reference to the removed exception; the history is here and in
+`DIAGNOSTIC.md` §34.2 / `INVARIANTS.md` r531 / `benchmarks/2026-12-15-few-row-wmma-removed.md`.  Files touched:
+`patches/0007...`, `rdna-boosts-all.patch`, `release.json`, `patches/FILE-SET-RETIREMENTS.tsv`, `patches/README.md`,
+`optional/two-lane-prefill/*`, `DIAGNOSTIC.md`, `ENVIRONMENT.md`, `INVARIANTS.md`, `GREEDY-PURITY.md` (cleanup),
+`benchmarks/2026-12-15-few-row-wmma-removed.md`.
+
 ## 261215.006 (r530) -- the release actions: tag `v19-8e821c729-r530`, delivery push, fork re-cut (tip `b694b6ded`, tree `f3f4a34bb6d65ea3b6379dc5de8171b336e8f00f`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r530` (tag object `65f0892578a2127d1f91c6d658c8fe1cccad71e1`,

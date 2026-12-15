@@ -95,6 +95,37 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261215.007 amendment: the RDNA3_5 few-row MMQ WMMA exception is removed and the RDNA WMMA arm is deleted (no tombstone), block `0007`
+
+**What it removes.**  D112's RDNA3_5-only few-row MMQ WMMA arm (`mmq_few_use_wmma()` default-on there) was the one
+remaining live `GREEDY-PURITY.md` invariant-1 exception: its per-type column windows (3/6/7 start) split the W=1..8
+band between MMVQ decode and WMMA verify.  On the r530 tree the **unpinned** width probe fails on gfx1151
+(`Qwen3.6-27B-Q6_K` FAIL 0.172496 flat / 0.262796 boundary; `Qwen3.8-27B-UD-Q4_K_XL` under the old default FAIL
+0.621185), and it escaped the routine gates because the canonical probe model is `Q8_0` (the arm only serves
+Q4_K/Q5_K/Q6_K/IQ4_NL) and the r514 K-quant arm pinned `GGML_CUDA_MMQ_FEW_WMMA=0`.
+
+The uniform alternative was measured and rejected: lowering the RDNA3_5 minima to 1 gives PASS maxdiff 0 on both
+K-quant models, but the WMMA tile computes eight columns even at W=1 — `test-backend-ops perf MUL_MAT` q4_K n=1 goes
+~52 -> ~103 µs and `llama-bench` tg64 on 27B `UD-Q4_K_XL` falls **7.25 -> 5.39 t/s** (~25 %).  So the arm is
+deleted instead of shipped default-off: `mmq-few.cu`'s `AMD_WMMA_AVAILABLE` body, kernel, launchers, column range,
+policy and three dispatch branches; `quantize.cu`/`quantize.cuh`'s `wmma` template arms,
+`quantize_mmq_few_wmma_q8_1_cuda` and the `MMQ_FEW_WMMA_*` constants/layout; and the `GGML_CUDA_MMQ_FEW_WMMA`
+variable.  NVIDIA's non-WMMA few-row path and the MUSA stub are untouched; on AMD `ggml_cuda_mmq_few_min_ncols()`
+returns 0 at the `ampere_mma_available` gate.
+
+**Validated on all three arches (on the applied r531 tree; remote builds restored clean after testing).**  gfx1151:
+both K-quant probes **PASS maxdiff 0**; `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl **449/449**; MTP `draft-mtp n_max 7` on 27B
+`UD-Q4_K_XL` **24.3 -> 26.8-26.9 t/s** arm-on -> arm-off (Q6_K MTP neutral).  gfx1100 (`fingon`, RX 7900 XTX):
+`Qwen3.8-27B-UD-Q4_K_M` probe PASS maxdiff 0 and `MUL_MAT` **449/449**; gfx1201 (`radix`, R9700):
+`Qwen3.8-27B-Q6_K` probe PASS maxdiff 0 and `MUL_MAT` **449/449**.  A leftover `GGML_CUDA_MMQ_FEW_WMMA=1` is
+ignored and the probe stays PASS.  RDNA3_0/RDNA4 default behaviour was already off and is unchanged.
+
+**Where it landed.**  Block `0007` only (the block that owns `mmq-few.cu` and the policy comment); its added-line
+count in `mmq-few.cu` falls 32 -> 1 because it now deletes upstream's arm rather than adding the policy comment, and
+the env var retires — both are decision rows in `FILE-SET-RETIREMENTS.tsv` for the r530 transition.  Optional `0100`
+was re-cut on the new default tree.  Facts: `INVARIANTS.md` r531; `DIAGNOSTIC.md` §34.2;
+`ENVIRONMENT.md` §34; `benchmarks/2026-12-15-few-row-wmma-removed.md`.
+
 ### 261215.005 amendment: exact per-32 Q8_1 x IQ4_NL INT8-WMMA dense prefill and fused SwiGLU becomes the default (contributor PR #528, register @zhq445078388), block `0006`
 
 **What it carries.**  Contributor PR #528 (`@zhq445078388`, register in `CONTRIBUTORS.md`; archived at
@@ -552,8 +583,8 @@ Two independent halves, and only one changes any number:
   `GGML_CUDA_HC_MIX_PIPE=0`).  Measured on UD-IQ4_XS at ub = 8 against stock r513: mean KLD **0.022543 / 93.817 %**
   (gfx1201), **0.023572 / 93.836 %** (gfx1100), **0.023945 / 93.824 %** (gfx1151), PPL 7.1738 -> 7.2054 / 7.2054 ->
   7.1888 / 7.1932 -> 7.1863; 0001-only reads **-0.000000 / 100.000 %** on all three.  Width probe maxdiff 0 on
-  gfx1201/gfx1100/gfx1151 (the last with the D112 `GGML_CUDA_MMQ_FEW_WMMA=0` pin, `DIAGNOSTIC.md` §34 -- the stock
-  build needs it too).  Prefill at ub > 8 stays the exact chain and the canonical dense-27B prefill point is
+  gfx1201/gfx1100/gfx1151 (the r514 gfx1151 run used the D112 `GGML_CUDA_MMQ_FEW_WMMA=0` pin, `DIAGNOSTIC.md` §34;
+  r531 deleted the exception and the arm, so the stock build is pure unpinned -- §34.2).  Prefill at ub > 8 stays the exact chain and the canonical dense-27B prefill point is
   unchanged.  `tg128`: gfx1100 102.9 -> 146.3 (+42 %), gfx1201 94.2 -> 119.1 (+27 %), gfx1151 55.3 -> 61.0 (+10 %).
   The ub <= 8 Q6_K-hc point is **re-baselined**, not gate-passing: `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123,
   `INVARIANTS.md` r514.  `scripts/gate-hc-fusions.sh` learns the Q6_K-up class too: the census arm requires a
@@ -1946,7 +1977,8 @@ So on a shape the few-row window takes (upstream's `8d19519d4`) it answered "MMQ
 elided the dense SWIGLU output, and the few-row kernel then read a tensor nobody wrote -- the RDNA4 corruption that
 `r386-wip`/D112 blamed on the kernel itself (`INVARIANTS.md` r416, `benchmarks/2026-12-03-r406-few-row-wmma.md`).  One
 `ggml_cuda_should_use_mmq_few()` term, placed where the dispatch computes it (after `mmf`, before the MMVQ dense-band
-promotion); default-neutral unless a `03xx`/env arm turns the few-row path on.
+promotion); default-neutral on AMD.  r531 deleted the RDNA WMMA arm and its env; the predicate still models
+NVIDIA's few-row path (and r416's model-shape `MUL_MAT` cases remain).
 
 **r430 (PR #429, co-author @briansp2020): the gfx1100 wave-band pad.**  A *second* pad helper beside
 `ggml_cuda_grid_stall_pad`, not a change to it: `ggml_cuda_rdna3_wave_stall_pad()` detects the narrow band of launch
@@ -2320,7 +2352,8 @@ the verify band's **pre-filled Q8_1** chain (`ggml_cuda_should_fuse_mul_q8_1()` 
 folded: the fold elides the src1 producer, `mmq_few_wmma`/`mul_mat_q_few` load that tensor from memory, and the run
 degenerates while every op case passes.  The guard is now evaluated for both ops (`src[2]` only when the op is
 `MUL_MAT_ID`).  It can only *decline* a fold, and it is inert unless the few-row arm is live -- which is why gfx1151,
-outside the verify-band arch list, never saw the defect (`INVARIANTS.md` r416).
+outside the verify-band arch list, never saw the defect at r416 (`INVARIANTS.md` r416); r531 deleted the RDNA WMMA
+arm, leaving the guard covering NVIDIA's few-row path.
 
 **Gate** `gate-gqa6-fold.sh`, `gate-mixed-kv.sh` (`--build`, its own variant arm -- the mixed K/V dispatch is this
 block's code since r513, compiled only when a build lists the pair), `gate-prefill-logits.sh`,
@@ -2558,6 +2591,13 @@ description.
 ### `0007` — F3 · the small kernels
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
+**r531: the RDNA few-row MMQ WMMA arm is deleted (no tombstone).**  The block owns `mmq-few.cu` and carried D112's
+RDNA3_5-only default-on policy override; r531 reproduced the unpinned gfx1151 width-probe failure, measured that the
+uniform W=1 extension costs ~25 % decode, and deleted the arm, its quantizer WMMA layouts/helpers and the
+`GGML_CUDA_MMQ_FEW_WMMA` variable (retirement row in `FILE-SET-RETIREMENTS.tsv`).  NVIDIA's non-WMMA few-row path is
+untouched.  Details and the all-arch gate table: 261215.007 amendment above; `DIAGNOSTIC.md` §34.2; `INVARIANTS.md`
+r531.
+
 **r442 (contributor PR #438, @briansp2020): a pipeline fill waits on its OWN backend's slot, not on the
 buffer's previous filler.**  This block owns the scheduler's fill helper (`sched_pipe_issue`, where the ring slot
 is asked from the backend's `stage_buffer` hook), and the wait that precedes that ask named
@@ -2696,7 +2736,9 @@ policy comment in `mmq-few.cu` claimed the kernel was **wrong on RDNA4**; that v
 RDNA4 fragment layout are correct: `MUL_MAT` **2936/2936** with the arm forced on for all four types on gfx1201 and
 gfx1100, coherent text) and the comment now records the two real reasons the arm ships on RDNA3_5 only: the band-purity
 exception D112 accepted for that arch, and the measured window (1.07-1.54x slower at n = 3..4 against this delivery's
-MMVQ, 0.43-0.80x at n = 8, level at n = 9..16).  `tests/test-backend-ops.cpp` gains the **60 model-shape `MUL_MAT`
+MMVQ, 0.43-0.80x at n = 8, level at n = 9..16).  **r531 supersedes the "ships on RDNA3_5 only" decision**: it
+removed the exception and deleted the RDNA WMMA arm/quantizer layouts/env outright (no tombstone; the 60 model-shape
+cases stay as generic `MUL_MAT` coverage).  `tests/test-backend-ops.cpp` gains the **60 model-shape `MUL_MAT`
 cases** the row owed (4 types x n = 3/4/8/9/16 x the 27B `m`/`k`, the ffn transposes included; eval **and** perf list),
 so a wrong few-row launch is visible without a model run.  Also here: `test_flash_attn_ext`'s constructor now
 initialises its members in DECLARATION order (`mask_heads`/`mask_padded` before `derived`/`derived_hole`/`mask_hole`),

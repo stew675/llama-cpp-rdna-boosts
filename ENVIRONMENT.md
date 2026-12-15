@@ -1207,14 +1207,13 @@ on a single device; gfx1100 head-256 prefill (the RDNA3_0 row) **+6.3 % at 32768
 
 ---
 
-## 34. Upstream's RDNA few-row MMQ WMMA, off inside the decode/verify band (block 07, r383)
+## 34. Upstream's RDNA few-row MMQ WMMA — REMOVED in r531 (was off inside the decode/verify band, block 07, r383)
 
-Nothing to opt in to or tune: the arm is a **width-dependent kernel family**, which a decode/verify band may
-not contain (`GREEDY-PURITY.md` invariant 1), so it is off and the A/B/bisect switch that restores it
-(`GGML_CUDA_MMQ_FEW_WMMA=1`) lives in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34 with the width-probe numbers
-(`width_purity` FAIL 0.189196 with the arm on, PASS with it off).  The delivery's own band — MMVQ/MMQ, plus
-the opt-in `--wmma-verify` family (`ENVIRONMENT.md` §17) — is unchanged by this section: it only removes
-upstream's arm from the selection, so every width takes exactly the kernel the shipped build took.
+Nothing to opt in to or tune: the arm was a **width-dependent kernel family**, which a decode/verify band may
+not contain (`GREEDY-PURITY.md` invariant 1), so it was off by default and **removed outright in r531** — the RDNA
+WMMA code and its diagnostic variable `GGML_CUDA_MMQ_FEW_WMMA` are deleted (no tombstone; a leftover export is
+ignored).  The removal numbers on all three arches are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34.2; the delivery's own
+band — MMVQ/MMQ, plus the opt-in `--wmma-verify` family (`ENVIRONMENT.md` §17) — is unchanged.
 
 ---
 
@@ -1255,12 +1254,11 @@ attribute a difference to that rescale. It is default-unset (the rescaling is ON
 depends on it; it also changes which `-sm` modes an amax architecture can take. This section exists only because
 the two catalogues share section numbers; it carries no end-user variable.
 
-## 37. (pointer) `GGML_CUDA_MMQ_FEW_WMMA` — a diagnostic arm, not an end-user variable
+## 37. (pointer) `GGML_CUDA_MMQ_FEW_WMMA` — RETIRED diagnostic, not an end-user variable
 
-`GGML_CUDA_MMQ_FEW_WMMA` is catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34 (and its §34.1): it selects the
-upstream few-row MMQ WMMA arm, which the delivery ships on RDNA3_5 only (`DECISIONS.md` D112), and it exists to bisect
-a decode/verify-band difference or to test the RDNA4 layout (`TODO` #406).  Never a deployment setting.  This section
-exists only because the two catalogues share section numbers; it carries no end-user variable.
+`GGML_CUDA_MMQ_FEW_WMMA` is **not read** since r531: the RDNA few-row MMQ WMMA arm it selected was deleted with the
+variable (`DIAGNOSTIC.md` §34.2, `INVARIANTS.md` r531), so a leftover export is ignored.  This section exists only
+because the two catalogues share section numbers; it carries no end-user variable.
 
 ## 38. (pointer) `MOE_GATHER_MASK_FINE` — a diagnostic arm, not an end-user variable
 
