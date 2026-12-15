@@ -1545,3 +1545,9 @@ documented here only because the delivery sets its default.  The verification is
 `LLAMA_HC_MIX_Q6K`, `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` and the `GGML_CUDA_HC_UP_CENSUS=1` `w_up=` field are
 kill-switches and a census, not end-user tuning.  The 3-arch KLD/tg128 matrix, the numeric-arm/re-baseline note for
 the ub <= 8 Q6_K-hc point, and the two switches are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §59.
+
+## 60. (pointer) the CPU multimodal-projector file mapping — a kill switch, not an end-user variable
+
+`MTMD_MMAP` (default on; `=0` restores the read path) is a kill switch and A/B arm for the block `0018` CPU
+projector file mapping.  The mechanism, the mapping log line, the measured RssAnon/RssFile delta and
+`scripts/gate-mtmd-mmap.sh` (gate 69) are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §60.

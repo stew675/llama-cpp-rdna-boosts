@@ -89,11 +89,54 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +962 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +12815 / −837 | 56 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +795 / −51 | 16 | old 12 6 %, 03 8 % |
-| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
+| `0018` | F7 | the load-time model scan: data a GGUF loader never reads (tail, padding, metadata) and a chat template that injects commands; **opt-in since r472, one switch per half, the template half graded**, and since r534 **the CPU multimodal-projector file mapping (`MTMD_MMAP`)** | +1767 / −24 | 28 | new in r469 (PR #419), amended r472 (issue #468) and r481 (issue #478) |
 | `0300` | F0/F1 | **TEMPORARY**: `-sm relaxed-tensor` (a local relaxation of upstream #31081); not an official block | +175 / −41 | 12 | old 0300 100 % |
 
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
+
+### 261215.013 amendment: the CPU multimodal-projector file mapping (`MTMD_MMAP`, contributor PR #511, register @ioctlLR), block `0018`
+
+**What it carries.**  Contributor PR #511 (`@ioctlLR`, merged to record their commits; archived at
+`archive/work/mmproj-mmap/`) maps a CPU-resident mmproj (`--no-mmproj-offload`) from its file instead of reading it
+into anonymous memory.  `mtmd_map_cpu_weights()` in `tools/mtmd/mtmd-model.cpp` (called from `load_tensors` before the
+allocation) applies when the projector's buffer type is the CPU device's default buffer type and that device can wrap
+a host pointer (`buffer_from_host_ptr`), Linux/macOS only: it computes the span of every tensor, `mmap`s the file
+(`PROT_READ | PROT_WRITE, MAP_PRIVATE`), points a CPU host-pointer buffer (`CPU_Mapped`) at `base + lo`, allocates
+every tensor into it, and holds the mapping in `std::shared_ptr<void> mtmd_model::data_map` (declared before
+`ctx_data` and `buf`, so `munmap` is last).  Every tensor needs a file offset and an offset on the buffer type's
+alignment; anything else — a GPU-offloaded projector, another OS, a tensor with no offset, a misaligned GGUF —
+falls back to the read path.  `MTMD_MMAP=0` is the kill switch; the mapping is logged by an mtmd INFO line
+(`mtmd_map_cpu_weights: <file>: <N> MiB of CPU weights mapped from the file`), visible at `-lv 4`.
+
+**Assessment and corrections.**  The submitted patch applies cleanly (r513 cut; also on r533 and on unadulterated
+`8e821c729`), its README sha256 matches, and the claim reproduces on gfx1201/ROCm 10.2: on Qwen3.5-4B Q8_0 + a
+642 MiB `mmproj-F16` the mapping line reads 641.26 MiB, the server's peak RssAnon drops 1 525 168 -> 868 512 kB
+(-641.3 MiB = the mapped size), RssFile rises 927 668 -> 1 584 268 kB, the greedy reply is identical and the encode
+time unchanged (8.59 vs 8.57 s).  **One real defect, in the path the submission marked "Not run": the misalignment
+fallback aborted.**  `ggml_backend_dev_buffer_from_host_ptr(dev, base + lo, ...)` was called before any alignment
+check, and `ggml_backend_cpu_buffer_from_ptr()` asserts `(uintptr_t) ptr % TENSOR_ALIGNMENT == 0` (32); a legal GGUF
+with `general.alignment=16` and its data section 16 mod 32 (built here from the mmproj, data offset 18032) died in
+`ggml_backend_cpu_buffer_from_ptr` <- `load_tensors` with exit 134 instead of falling back.  The fold checks
+`it->second % align != 0` for every tensor and `(uintptr_t)(base + lo) % align != 0` before creating the buffer, so
+the file falls back to the read path.  Two smaller fold corrections: the mapped path completes `progress_callback`
+at 1.0 (the read loop drives it to 1.0; the mapped path left the server's mmproj load progress at 0), and the
+mapped arm logs its own DBG line instead of the "no_alloc is set" one.
+
+**Where it landed.**  Block `0018` only (blocks `0000`-`0017` unchanged; `0300` replayed strictly; the diff is
+`tools/mtmd/mtmd-model.{cpp,h}` only, which is block `0018`'s last-toucher territory; closure 11, block syntax 76
+unchanged; rung reconciliation 0 lost / 1 new env `MTMD_MMAP`).
+
+**Gates.**  `scripts/gate-mtmd-mmap.sh` (gate 69, new): the default arm must print the mapping line, `MTMD_MMAP=0`
+must not, the greedy text is identical across the arms, the default arm's peak RssAnon is lower by >= 80 % of the
+mapped MiB (>= 64 MiB) with RssFile higher by the same, and a generated misaligned GGUF (alignment 16, data
+section 16 mod 32) must load through the read path with the same text.  A build with no mapping line fails; the
+submitted pre-correction build fails the fallback arm (exit 134).  Result on the release tree: see `WORKLOG.md`
+261215.013 and `benchmarks/2026-12-15-pr511-mmproj-mmap.md`.
+
+**Credit** @ioctlLR (Andrew Ward): the mapping, the CPU host-pointer buffer use, the `data_map` lifetime and the
+`MTMD_MMAP` kill switch (PR #511); the fold corrections are the delivery's.  `CONTRIBUTORS.md` row, `register`
+form; the upstream candidate is `upstream/mmproj-mmap/`.
 
 ### 261215.011 amendment: exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill and fused SwiGLU, RDNA4-scoped (contributor PR #530, register @zhq445078388), block `0006`
 
@@ -4172,7 +4215,7 @@ that `LLAMA_MTP_VOCAB_FALLBACK=0` stands it down; the three generated docs are r
 
 ### `0018` — F7 · the load-time model scan
 *+1767 / −24 · 28 files · new in r469 (contributor PR #419, @overdoingism; author), amended r472 (issue #468),
-amended r481 (issue #478)*
+amended r481 (issue #478), amended r534 (contributor PR #511, @ioctlLR: the CPU multimodal-projector file mapping)*
 
 A load-time **policy** layer: two scans that refuse what no other gate can see, because the payload lives where the
 loader never looks and the template renders text the user never sees.  **Both are opt-in since r472, with a switch
@@ -4192,6 +4235,7 @@ feature to turn on for everyone (a consumer who wants it opts in; a consumer who
 | 2+6 | `tools/tts/tts.cpp`, `examples/diffusion/diffusion-cli.cpp` | the two call sites that used the function's default and so would not have scanned under the default flip |
 | 569+0 | `tests/test-model-scan.cpp`, `tests/CMakeLists.txt` | the fixtures: GGUF (tail/padding/metadata incl. this block's four added rules) and templates (the wild forms, the shapes) |
 | 3+3+3 | `tools/cli/README.md`, `tools/completion/README.md`, `tools/server/README.md` | **generated** from `common/arg.cpp` (the three scan rows) |
+| +109 / +2 | `tools/mtmd/mtmd-model.cpp`, `tools/mtmd/mtmd-model.h` | the CPU multimodal-projector file mapping (r534, PR #511): `mtmd_map_cpu_weights()`, the alignment check before the host-pointer buffer, the `data_map` member, the mapped-path progress completion; `MTMD_MMAP=0` off (`DIAGNOSTIC.md` §60) |
 
 **The file rules.**  `gguf_init_from_file` already requires contiguous tensors, so unread data has three places.
 `gguf_init_from_file_scan()` / `gguf_init_from_file_ptr_scan()` parse and scan on the parser's **own reader**, before
@@ -4267,6 +4311,23 @@ graded finding split, the two switches, `--chat-template-trust` and the server c
 @DanoPTT's report (issue #468); the per-template probe of the r481 amendment is @overdoingism's own report and
 proposed fix (issue #478).  See `CONTRIBUTORS.md`.  `utilities/model-scan/` keeps the pre-flight form (Python,
 whole-tree scanning) and the same rules.
+
+**r534 amendment (contributor PR #511, @ioctlLR) — the CPU multimodal-projector file mapping (`MTMD_MMAP`).**  With
+the projector on the CPU (`--no-mmproj-offload`), `load_tensors()` maps the mmproj file (`mmap(PROT_READ|PROT_WRITE,
+MAP_PRIVATE)`) and points a CPU host-pointer buffer (`CPU_Mapped`) at the tensor span instead of reading the weights
+into anonymous memory: the pages are file-backed and reclaimable.  It applies only when the buffer type is the CPU
+device's default one, the device can wrap a host pointer, and every tensor has a file offset on the buffer type's
+alignment (32); anything else falls back to the read path, and non-Linux/macOS builds keep it.  The alignment check
+runs **before** `ggml_backend_dev_buffer_from_host_ptr()` (which asserts a 32-byte-aligned pointer in
+`ggml_backend_cpu_buffer_from_ptr()`): a legal GGUF with `general.alignment=16` and its data section off the 32-byte
+boundary must fall back, not abort (the submission marked that path "Not run"; it aborted, exit 134, and the fold
+corrects it).  `mtmd_model::data_map` (declared before `ctx_data` and `buf`) unmaps last; the mapped path completes
+`progress_callback` at 1.0.  `MTMD_MMAP=0` restores the read path; the INFO line `mtmd_map_cpu_weights: <file>: <N>
+MiB of CPU weights mapped from the file` is `-lv 4` (`DIAGNOSTIC.md` §60, `ENVIRONMENT.md` §60).  Measured on
+gfx1201/ROCm 10.2: 641.26 MiB mapped for a 642 MiB `mmproj-F16`, peak RssAnon -641.3 MiB and RssFile +641.3 MiB,
+identical greedy text, encode time unchanged.  **Gate** `scripts/gate-mtmd-mmap.sh` (gate 69): mapping line presence
+vs `MTMD_MMAP=0`, one greedy text, RssAnon/RssFile deltas, and the misaligned-GGUF fallback.  **Credit** @ioctlLR
+(Andrew Ward, PR #511, `register`); the upstream candidate is `upstream/mmproj-mmap/`.
 
 ### `0301` — RETIRED at r444, the Qwen4 model family
 *was +462 / −17 in 9 files · upstream PR #33626 (squashed upstream as `74e7f4465`)*

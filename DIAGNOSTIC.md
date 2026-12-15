@@ -2574,3 +2574,38 @@ by the fused mixer).  r531 removed that exception and deleted the arm (§34.2), 
 `mix_op` arm is its numeric/anchored arm).  `gate-hc-fusions.sh` also learns the class: its `census` arm requires a
 `w_up=q6_K` `hc up:` line and its non-vacuity control uses `LLAMA_HC_MIX_Q6K=0` as the stand-down (the Q6_K arm has
 no `UP_PRELOAD` path); on UD-IQ4_XS the Q8_0 `output_hc_up` head may still print its own line in that arm.
+
+## 60. The CPU multimodal-projector file mapping (`MTMD_MMAP`) — block `0018`, r534
+
+With the projector on the CPU (`--no-mmproj-offload`), `mtmd` read the projector's weights into an anonymous
+buffer: ~641 MiB for a 642 MiB F16 mmproj (~0.9 GiB for a BF16 one) that the kernel can never reclaim, counted in
+the process's `RssAnon` for its lifetime.  Block `0018` maps the file instead (`mtmd_map_cpu_weights()` in
+`tools/mtmd/mtmd-model.cpp`): `mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE)` of the mmproj, a CPU host-pointer buffer
+(type `CPU_Mapped`) over the tensor span, one `ggml_backend_tensor_alloc` per tensor, and
+`std::shared_ptr<void> mtmd_model::data_map` (declared before `ctx_data` and `buf`) to unmap last.  The pages are
+file-backed and reclaimable, and the weights are byte-identical to the read path -- there is no numerics change.
+
+**Where it applies.**  Only when the projector's buffer type is the CPU device's default buffer type, that device
+can wrap a host pointer (`buffer_from_host_ptr`), and the build is Linux or macOS.  Every tensor must have a file
+offset on the buffer type's alignment (32 bytes on CPU), checked **before** the host-pointer buffer is created:
+`ggml_backend_cpu_buffer_from_ptr()` asserts a `TENSOR_ALIGNMENT`-aligned pointer, so a legal GGUF whose
+`general.alignment` is 16 (or 8) and whose data section is off the 32-byte boundary falls back to the read path
+instead of aborting.  A GPU-offloaded projector, another OS, a tensor with no file offset and any misaligned
+layout take the read path unchanged, and the read path's `progress_callback` sequence is completed on the mapped
+path (one `1.0` call; a `false` return cancels).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `MTMD_MMAP` | unset / `1` = on | **kill-switch** | `0` reads the projector's weights into memory as before r534; any non-zero value leaves the mapping on |
+
+The mapping is reported by an mtmd INFO line, visible at `-lv 4`:
+`mtmd_map_cpu_weights: <file>: <N> MiB of CPU weights mapped from the file (MTMD_MMAP=0: read into memory)`.
+At the default verbosity `RssAnon`/`RssFile` in `/proc/<pid>/status` is the visible evidence (RssAnon drops by the
+mapped size, RssFile rises by the same).
+
+**Gate.**  `scripts/gate-mtmd-mmap.sh` (gate 69) -- the default arm must print the mapping line, `MTMD_MMAP=0`
+must not, the same-seed greedy text is identical across the arms, the default arm's peak RssAnon is lower than the
+kill-switch arm's by >= 80 % of the mapped MiB (>= `MIN_SAVING_MIB`, default 64 MiB) with RssFile higher by the
+same, and a generated misaligned GGUF (`general.alignment` 16, data section 16 mod 32) must load through the read
+path with the same text rather than abort.  A build without the mapping line is the pre-r534 binary and FAILS; a
+pre-correction `BUGGY_CLI` on the misaligned fixture must fail (exit 134, the abort the correction prevents).

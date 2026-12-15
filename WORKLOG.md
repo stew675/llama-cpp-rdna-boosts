@@ -16,6 +16,66 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.013 (r534) -- PR #511 folded: the CPU multimodal-projector file mapping (`MTMD_MMAP`) becomes block `0018`, with the alignment correction
+
+**What landed.**  Contributor PR #511 (`@ioctlLR` / Andrew Ward, one of seven beta candidates from one RDNA4 box,
+tracking issue #506) maps a CPU-resident multimodal projector (`--no-mmproj-offload`) from its file instead of
+reading its weights into anonymous memory.  `mtmd_map_cpu_weights()` in `tools/mtmd/mtmd-model.cpp` (called from
+`load_tensors`) computes the tensor span, `mmap`s the mmproj (`PROT_READ + PROT_WRITE, MAP_PRIVATE`), points a
+CPU host-pointer buffer (`CPU_Mapped`) at `base + lo`, allocates every tensor into it, and holds the mapping in
+`std::shared_ptr<void> mtmd_model::data_map` (declared before `ctx_data`/`buf`, so `munmap` is last).  It applies
+only when the projector's buffer type is the CPU device's default one, that device can wrap a host pointer, and
+every tensor's file offset sits on the buffer type's alignment (32) — Linux/macOS only; everything else keeps
+the read path.  `MTMD_MMAP=0` is the kill switch; the mapping is an mtmd INFO line at `-lv 4`
+(`mtmd_map_cpu_weights: <file>: <N> MiB of CPU weights mapped from the file`).  The PR was merged via GitHub
+merge commit `9be8634c4` so the contributor's commits stay in `main`, and `beta/mmproj-mmap/` was retired whole
+to `archive/work/mmproj-mmap/` (README, BETA-TESTING, `mmproj-mmap.patch.AS-SUBMITTED`, RESOLUTION).
+
+**Assessment and accuracy.**  The submitted patch (sha256 `02019337...`, matches its README) applies cleanly on
+r513, r533, r534 and (dry-run) unadulterated `8e821c729`, and its claim reproduces on gfx1201 / ROCm 10.2 at the
+contributor's own point generalized to this box (`Qwen3.5-4B-Q8_0` + a 642 MiB `mmproj-F16`, one 1280x720 image):
+mapped RssAnon `868 512 kB` / RssFile `1 584 268 kB` against `MTMD_MMAP=0` `1 525 168 kB` / `927 668 kB` =
+**-641.3 MiB RssAnon, +641.3 MiB RssFile** = the 641.26 MiB the log reports, byte-identical reply, encode time
+unchanged (8587.9 vs 8565.8 ms), no write into the mapping (RssAnon flat across the request).  **One real defect,
+in the path the submission marked "Not run": the misalignment fallback aborted.**  `mtmd_map_cpu_weights()`
+called `ggml_backend_dev_buffer_from_host_ptr(dev, base + lo, ...)` before checking alignment, and
+`ggml_backend_cpu_buffer_from_ptr()` asserts `(uintptr_t)ptr % TENSOR_ALIGNMENT == 0` (32): a legal GGUF with
+`general.alignment=16` and its data section 16 mod 32 (built here from the mmproj, data offset 18032) died in
+`ggml_backend_cpu_buffer_from_ptr` <- `load_tensors` with exit 134 instead of falling back.  The fold reads
+`align` first, rejects every tensor whose absolute offset is `not % align` (and re-checks `base + lo` after the
+mmap) before creating the buffer, so the file falls back to the read path.  Two smaller corrections: the mapped
+path completes `progress_callback` at 1.0 (the read loop drives it there; the submitted mapped path left the
+server's mmproj load progress at 0), and logs its own mapped DBG line instead of "no_alloc is set".
+
+**Where it landed / trees.**  Block `0018` only (blocks `0000`-`0017` unchanged, `0300` replayed strictly; the
+diff is `tools/mtmd/mtmd-model.{cpp,h}` only — block `0018`'s last-toucher territory; closure 11, block syntax
+76 unchanged; rung reconciliation 0 lost / 1 new env `MTMD_MMAP`).  `release.json` re-derived to
+`v19-8e821c729-r534` (deterministic tip `beb7a4736`, default tree
+`28373e3bb6b358620b86332fab63cfcd2ca73aef`).  Optional `0100` re-cut on the new default tree: sha256
+`fa2f5c0abce5691e4bfeb6154f38301afab6c86c2a75827f99d07b8beee4f453`, tree
+`bf3fa224786d590b3a35b372faeeedcb38c7da32` (own diff unchanged, only exported commit id/sha256 moved).  New gate
+`scripts/gate-mtmd-mmap.sh` (gate 69), registered in `MANIFESTS.md` and `scripts/README.md`; upstream candidate
+`upstream/mmproj-mmap/`; submission archived at `archive/work/mmproj-mmap/`.
+
+**Gates on tree `28373e3bb6b358620b86332fab63cfcd2ca73aef` / optional tree
+`bf3fa224786d590b3a35b372faeeedcb38c7da32`, gfx1201, ROCm 10.2.**  `validate-set.sh` **OK** (strict
+apply/tree, optional strict apply/tree, rung reconciliation **0 unexplained / 0 loss / 1 new env**, closure **11**
+= baseline, block syntax **76** = baseline, credit 0 debt 147 rows, Windows portability/system headers/hygiene
+OK); whole-set `all` build clean; `check-shlib-symbols.sh` **16/16**; `gate-mtmd-mmap.sh` (gate 69) **PASS**
+(mapping line 641.26 MiB, text `9e2be0712272` across default / `MTMD_MMAP=0` / misaligned fixture, peak RssAnon
+drop 656 636 kB vs 656 650 kB mapped, RssFile rise 656 788 kB, misaligned fixture read path, `BUGGY_CLI`
+exit 134); `check-offline-tests.sh` PASS (4 environment-exempt, 1 stale-cache refresh); `check-gen-docs.sh` ok
+(manual generator run on the tree: no drift); `check-windows-paths.sh` safe (6313 paths);
+`check-windows-portability.sh` OK (1375 files scanned); `gate-optional-build.sh` (gate 47) **PASS** on optional
+tree `bf3fa224786d590b3a35b372faeeedcb38c7da32` (`all`, 16/16 shlibs); coherence `111 chars
+sha=7e6229b260f6` == r533; canonical `gate-prefill-logits.sh` (base recorded from the r533 build `e243ee075`,
+PPL 5.9325, sha256 `ce8bb26f...`) **0.000000 / 100.000 %**; GPU-fault scan clean.
+
+Record: `patches/README.md` (261215.013 amendment + block `0018`), `DIAGNOSTIC.md` §60, `ENVIRONMENT.md` §60,
+`INVARIANTS.md` r534, `CONTRIBUTORS.md` (PR #511), `benchmarks/2026-12-15-pr511-mmproj-mmap.md`,
+`archive/work/mmproj-mmap/`, `upstream/mmproj-mmap/`, `scripts/gate-mtmd-mmap.sh`, `MANIFESTS.md`,
+`scripts/README.md`, `optional/two-lane-prefill/README.md`.
+
 ## 261215.012 (r533) -- the release actions: tag `v19-8e821c729-r533`, delivery push, fork re-cut (tip `e243ee075`, tree `c50a7e49690ba89bce74975834285ee070f22d6b`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r533` (tag object

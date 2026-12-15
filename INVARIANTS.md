@@ -6688,3 +6688,33 @@ Record: `WORKLOG.md` 261215.009; `DIAGNOSTIC.md` §10.8; `ENVIRONMENT.md` §10.7
 Record: `WORKLOG.md` 261215.011; `DIAGNOSTIC.md` §10.9; `ENVIRONMENT.md` §10.8; `patches/README.md` (261215.011
 + block `0006`); `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`;
 `archive/work/fix-mmb-bf16-iq3s-exact-i8-r527/`; `CONTRIBUTORS.md` (PR #530).
+
+## r534 (2026-12-15) — the CPU multimodal projector is mapped from its file (`MTMD_MMAP`), and the alignment check must precede the host-pointer buffer
+
+1. **The mechanism and its accounting.**  With the projector on the CPU (`--no-mmproj-offload`), block `0018` maps
+   the mmproj file (`mtmd_map_cpu_weights()`; `mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE)`, a `CPU_Mapped` buffer
+   from `ggml_backend_dev_buffer_from_host_ptr`, one `ggml_backend_tensor_alloc` per tensor; `data_map` declared
+   before `ctx_data`/`buf` so it unmaps last).  Measured on gfx1201/ROCm 10.2 (Qwen3.5-4B Q8_0 + 642 MiB
+   `mmproj-F16`, one image): mapped RssAnon `868 512 kB` / RssFile `1 584 268 kB` against `MTMD_MMAP=0` RssAnon
+   `1 525 168 kB` / RssFile `927 668 kB` = **-641.3 MiB RssAnon, +641.3 MiB RssFile** (the log reads 641.26 MiB
+   mapped), identical greedy text (`9e2be0712272`), encode time unchanged (8.59 vs 8.57 s).  A mapped page is not
+   written by any mtmd code (RssAnon stays flat across the image request).
+2. **The alignment check runs BEFORE the buffer is created.**  `ggml_backend_cpu_buffer_from_ptr()` asserts
+   `(uintptr_t) ptr % TENSOR_ALIGNMENT == 0` (32).  The submitted patch called
+   `ggml_backend_dev_buffer_from_host_ptr(dev, base + lo, ...)` before checking alignment, so a legal GGUF with
+   `general.alignment=16` and its data section 16 mod 32 (reproduced here: `mmproj-F16` rewritten to alignment 16,
+   data offset 18032) aborted in `ggml_backend_cpu_buffer_from_ptr` <- `load_tensors` with exit 134 instead of
+   falling back.  `mtmd_map_cpu_weights()` now rejects `it->second % align != 0` for every tensor (and re-checks
+   `(uintptr_t)(base + lo) % align != 0`) before creating the buffer; the file falls back to the read path and
+   loads with the same text.
+3. **Progress and DBG.**  The mapped path completes `progress_callback` at 1.0 (the read loop drives it to 1.0;
+   the submitted mapped path returned without a call, leaving the server's mmproj load progress at 0), and logs its
+   own mapped DBG line instead of the `no_alloc is set` one.
+4. **Rule.**  A loader that hands an mmap'd pointer to `ggml_backend_dev_buffer_from_host_ptr()` must validate the
+   buffer type's alignment before the call, not after: the CPU implementation asserts on the pointer, so a legal
+   GGUF with a smaller `general.alignment` is a crash rather than a fallback, and no text or rate gate can see it.
+   The oracle is `scripts/gate-mtmd-mmap.sh` (gate 69).
+
+Record: `WORKLOG.md` 261215.013; `DIAGNOSTIC.md` §60; `ENVIRONMENT.md` §60; `patches/README.md` (261215.013
++ block `0018`); `benchmarks/2026-12-15-pr511-mmproj-mmap.md`; `archive/work/mmproj-mmap/`;
+`upstream/mmproj-mmap/`; `CONTRIBUTORS.md` (PR #511).
