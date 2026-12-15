@@ -1,8 +1,11 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r534 (2026-12-15).**  The last candidate, `mmproj-mmap`, was **promoted into block `0018` at r534**
-> (contributor PR #511, `@ioctlLR`, merged and folded with the alignment-before-buffer correction; credit in
-> `CONTRIBUTORS.md`, the submission archived whole at [`../archive/work/mmproj-mmap/`](../archive/work/mmproj-mmap/README.md)).
+> **EMPTY at r537 (2026-12-15).**  The last candidate, `fused-glu-q8-sum`, was **promoted into block `0006` at r537**
+> (contributor PR #513, `@ioctlLR`, folded with the same-class Q8_1 block-sum corrections; credit in
+> `CONTRIBUTORS.md`, the submission archived at [`../archive/work/fused-glu-q8-sum/`](../archive/work/fused-glu-q8-sum/README.md)).
+> Before it, **EMPTY at r534 (2026-12-15)**: the last candidate, `mmproj-mmap`, was **promoted into block `0018` at r534**
+> (contributor PR #511, `@ioctlLR`, merged and folded with the alignment-before-buffer correction; archiving at
+> [`../archive/work/mmproj-mmap/`](../archive/work/mmproj-mmap/README.md)).
 > Before it, **EMPTY at r420 (2026-12-03)**: the last candidate, `qwen4-pr33626`, was **promoted to the temporary delivery
 > block `0301` at r420** -- cut against that release's tree, authored by upstream PR #33626's own author with the
 > PR's `Co-authored-by:` trailers, and deleted at the next re-base, which carries all of it (`TODO` #426).  Before

@@ -25618,7 +25618,7 @@ index 2d0b3cfea..02393c44d 100644
  
  void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index b54802f9e..99a1fb618 100644
+index b54802f9e..e31aa4418 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -5,11 +5,82 @@
@@ -26690,7 +26690,7 @@ index b54802f9e..99a1fb618 100644
      ggml_cuda_pdl_lc();
      const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
      const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
-@@ -1302,15 +2195,152 @@ static __global__ void flash_attn_combine_results(
+@@ -1302,15 +2195,150 @@ static __global__ void flash_attn_combine_results(
          VKQ_denominator += KQ_max_scale * meta[l].y;
      }
  
@@ -26726,17 +26726,16 @@ index b54802f9e..99a1fb618 100644
 +
 +                    const float xi = reg[e];
 +                    float amax = fabsf(xi);
-+                    float sum  = xi;
 +
 +                    amax = warp_reduce_max<QK8_1>(amax);
-+                    sum  = warp_reduce_sum<QK8_1>(sum);
 +
 +                    const float  d = amax / 127.0f;
 +                    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++                    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
 +
 +                    q8[ib].qs[iqs] = q;
 +                    if (iqs == 0) {
-+                        q8[ib].ds = make_half2(d, sum);
++                        q8[ib].ds = make_half2(d, d * sum);
 +                    }
 +                }
 +            }
@@ -26752,14 +26751,13 @@ index b54802f9e..99a1fb618 100644
 +        block_q8_1 * y = q8 + i_cont / QK8_1;
 +        const int iqs = i_cont % QK8_1;
 +        float amax = fabsf(v);
-+        float sum  = v;
 +        amax = warp_reduce_max<QK8_1>(amax);
-+        sum  = warp_reduce_sum<QK8_1>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++        const int sum = warp_reduce_sum<QK8_1, true>((int) q);
 +        y->qs[iqs] = q;
 +        if (iqs == 0) {
-+            y->ds = make_half2(d, sum);
++            y->ds = make_half2(d, d * sum);
 +        }
 +    }
 +}
@@ -26846,7 +26844,7 @@ index b54802f9e..99a1fb618 100644
  ) {
      constexpr int ncols = ncols1 * ncols2;
  
-@@ -1324,14 +2354,19 @@ void launch_fattn(
+@@ -1324,14 +2352,19 @@ void launch_fattn(
      const ggml_tensor * sinks   = dst->src[4];
      const ggml_tensor * kv_rows = dst->src[5];
  
@@ -26869,7 +26867,7 @@ index b54802f9e..99a1fb618 100644
      ggml_tensor * KQV = dst;
  
      GGML_ASSERT(Q->type == GGML_TYPE_F32);
-@@ -1349,12 +2384,220 @@ void launch_fattn(
+@@ -1349,12 +2382,220 @@ void launch_fattn(
      const int cc  = ggml_cuda_info().devices[id].cc;
      const int nsm = ggml_cuda_info().devices[id].nsm;
  
@@ -27094,7 +27092,7 @@ index b54802f9e..99a1fb618 100644
  
      const char * K_data = (const char *) K->data;
      size_t nb11 = K->nb[1];
-@@ -1366,12 +2609,23 @@ void launch_fattn(
+@@ -1366,12 +2607,23 @@ void launch_fattn(
      size_t nb22 = V->nb[2];
      size_t nb23 = V->nb[3];
  
@@ -27121,7 +27119,7 @@ index b54802f9e..99a1fb618 100644
          if (ggml_is_contiguously_allocated(K)) {
              // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
              const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-@@ -1402,7 +2656,7 @@ void launch_fattn(
+@@ -1402,7 +2654,7 @@ void launch_fattn(
          K_data = (char *) K_f16;
      }
  
@@ -27130,7 +27128,7 @@ index b54802f9e..99a1fb618 100644
          if (V_is_K_view) {
              V_data = K_data;
              nb21   = nb11;
-@@ -1412,8 +2666,13 @@ void launch_fattn(
+@@ -1412,8 +2664,13 @@ void launch_fattn(
              const size_t bs = ggml_blck_size(V->type);
              const size_t ts = ggml_type_size(V->type);
  
@@ -27146,7 +27144,7 @@ index b54802f9e..99a1fb618 100644
              if (ggml_is_contiguously_allocated(V)) {
                  const to_fp16_rows_cuda_t to_fp16_rows = kv_rows && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                      ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-@@ -1476,7 +2735,7 @@ void launch_fattn(
+@@ -1476,7 +2733,7 @@ void launch_fattn(
      // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
      //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
      // The scan reads ncols1 mask rows per tile, including the last tile.
@@ -27155,7 +27153,7 @@ index b54802f9e..99a1fb618 100644
          n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
      if (scan_mask) {
          const int64_t s31 = mask->nb[1] / sizeof(half2);
-@@ -1501,9 +2760,162 @@ void launch_fattn(
+@@ -1501,9 +2758,162 @@ void launch_fattn(
          nb23 = 0;
      }
  
@@ -27318,7 +27316,7 @@ index b54802f9e..99a1fb618 100644
      GGML_ASSERT(max_blocks_per_sm > 0);
      int parallel_blocks = max_blocks_per_sm;
  
-@@ -1511,7 +2923,10 @@ void launch_fattn(
+@@ -1511,7 +2921,10 @@ void launch_fattn(
      const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
  
      dim3 blocks_num;
@@ -27330,7 +27328,7 @@ index b54802f9e..99a1fb618 100644
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
          const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
  
-@@ -1538,7 +2953,29 @@ void launch_fattn(
+@@ -1538,7 +2951,29 @@ void launch_fattn(
          blocks_num.y = 1;
          blocks_num.z = 1;
  
@@ -27361,7 +27359,7 @@ index b54802f9e..99a1fb618 100644
              const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
              // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
              // Only do this if the occupancy loss from rounding is acceptable.
-@@ -1554,33 +2991,79 @@ void launch_fattn(
+@@ -1554,33 +2989,79 @@ void launch_fattn(
              blocks_num.x = nblocks_stream_k;
          }
  
@@ -27458,7 +27456,7 @@ index b54802f9e..99a1fb618 100644
          }
  
          blocks_num.x = ntiles_x;
-@@ -1616,18 +3099,255 @@ void launch_fattn(
+@@ -1616,18 +3097,255 @@ void launch_fattn(
  
      GGML_ASSERT(block_dim.x % warp_size == 0);
  
@@ -27718,7 +27716,7 @@ index b54802f9e..99a1fb618 100644
          int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
          K->ne[0], n_kv, K->ne[2], K->ne[3],
          int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
-@@ -1636,58 +3356,81 @@ void launch_fattn(
+@@ -1636,58 +3354,81 @@ void launch_fattn(
          mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
          mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
          mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
@@ -39782,7 +39780,7 @@ index c214fe56e..000000000
 -// add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 -void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 diff --git a/ggml/src/ggml-cuda/fwht.cu b/ggml/src/ggml-cuda/fwht.cu
-index 0ee3da6a3..ea4821ec9 100644
+index 0ee3da6a3..0aa2d8348 100644
 --- a/ggml/src/ggml-cuda/fwht.cu
 +++ b/ggml/src/ggml-cuda/fwht.cu
 @@ -5,9 +5,11 @@
@@ -39799,7 +39797,7 @@ index 0ee3da6a3..ea4821ec9 100644
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
  
      const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
-@@ -24,42 +26,36 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
+@@ -24,42 +26,35 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
      const int lane = threadIdx.x;
  
      ggml_cuda_pdl_sync();
@@ -39828,7 +39826,6 @@ index 0ee3da6a3..ea4821ec9 100644
 -    }
 +            const float xi = reg[i];
 +            float amax = fabsf(xi);
-+            float sum  = xi;
  
 -#pragma unroll
 -    for (int h = warp_size; h < N; h *= 2) {
@@ -39840,16 +39837,16 @@ index 0ee3da6a3..ea4821ec9 100644
 -                const float x = reg[j + k];
 -                const float y = reg[j + k + step];
 +            amax = warp_reduce_max<QK8_1>(amax);
-+            sum  = warp_reduce_sum<QK8_1>(sum);
  
 -                reg[j + k]        = x + y;
 -                reg[j + k + step] = x - y;
 +            const float  d = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++            const int sum = warp_reduce_sum<QK8_1, true>((int) q);
 +
 +            y[ib].qs[iqs] = q;
 +            if (iqs == 0) {
-+                y[ib].ds = make_half2(d, sum);
++                y[ib].ds = make_half2(d, d * sum);
              }
          }
      }
@@ -39861,7 +39858,7 @@ index 0ee3da6a3..ea4821ec9 100644
  }
  
  // Wide blocks: one row per thread block instead of per warp, so each thread keeps N/NT
-@@ -144,7 +140,7 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
+@@ -144,7 +139,7 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
  }
  
  template <typename T>
@@ -39870,7 +39867,7 @@ index 0ee3da6a3..ea4821ec9 100644
      const int     n    = src->ne[0];
      const int64_t rows = ggml_nrows(src);
  
-@@ -166,22 +162,39 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -166,22 +161,39 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
  
      switch (n) {
          case 64:
@@ -39914,7 +39911,7 @@ index 0ee3da6a3..ea4821ec9 100644
      {
          constexpr int nt = GGML_CUDA_FWHT_BLOCK_NT;
  
-@@ -222,7 +235,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
+@@ -222,7 +234,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
             ggml_are_same_shape(b, op);
  }
  
@@ -39923,7 +39920,7 @@ index 0ee3da6a3..ea4821ec9 100644
      GGML_ASSERT(ggml_are_same_shape(src, dst));
      if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
          return false;
-@@ -233,9 +246,9 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
+@@ -233,9 +245,9 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
  
      switch (src->type) {
          case GGML_TYPE_F32:
@@ -45115,10 +45112,10 @@ index 000000000..b613c2431
 +ggml_tensor * ggml_cuda_gdn_conv_gate_beta_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
 diff --git a/ggml/src/ggml-cuda/gdn-norm-gate.cuh b/ggml/src/ggml-cuda/gdn-norm-gate.cuh
 new file mode 100644
-index 000000000..4987efee2
+index 000000000..57365c9cb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gdn-norm-gate.cuh
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,60 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -45168,16 +45165,15 @@ index 000000000..4987efee2
 +    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
 +
 +    float amax = fabsf(v);
-+    float sum = v;
 +    amax = warp_reduce_max<32>(amax);
-+    sum  = warp_reduce_sum<32>(sum);
 +
 +    const float  d = amax / 127.0f;
 +    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++    const int sum = warp_reduce_sum<32, true>((int) q);
 +
 +    y[ib].qs[lane] = q;
 +    if (lane == 0) {
-+        y[ib].ds = make_half2(d, sum);
++        y[ib].ds = make_half2(d, d * sum);
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
@@ -71809,10 +71805,10 @@ index 000000000..ae7567213
 +void ggml_cuda_gtt_store_free();
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
 new file mode 100644
-index 000000000..e31214e08
+index 000000000..d0c0af69e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
-@@ -0,0 +1,2868 @@
+@@ -0,0 +1,2859 @@
 +// Fused hyper-connection mixer tail for qwen4exp (decode/verify band).
 +//
 +// Replaces the unfused decode chain (SCALE, SILU, MUL_MAT up, SIGMOID, MUL,
@@ -71930,14 +71926,13 @@ index 000000000..e31214e08
 +    const int n_groups = n_embd / 32;
 +    const auto quant_group = [&](const int g, const float xv) {
 +        float amax = fabsf(xv);
-+        float sum  = xv;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xv / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].qs[lane] = q;
 +        if (lane == 0) {
-+            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, sum);
++            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, d * isum);
 +        }
 +    };
 +    if (in_regs) {
@@ -72184,15 +72179,14 @@ index 000000000..e31214e08
 +            const int g = tid/32 + k*32;
 +            const float xv = xr[k];
 +            float amax = fabsf(xv);
-+            float sum  = xv;
 +            amax = warp_reduce_max<32>(amax);
-+            sum  = warp_reduce_sum<32>(sum);
 +            const float  d = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xv / d);
++            const int isum = warp_reduce_sum<32, true>((int) q);
 +            xo[tid + k*1024] = xv;
 +            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].qs[lane] = q;
 +            if (lane == 0) {
-+                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, sum);
++                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, d * isum);
 +            }
 +        }
 +        return;
@@ -72253,14 +72247,13 @@ index 000000000..e31214e08
 +        if (g < n_groups) {
 +            const float xv = xr[k];
 +            float amax = fabsf(xv);
-+            float sum  = xv;
 +            amax = warp_reduce_max<32>(amax);
-+            sum  = warp_reduce_sum<32>(sum);
 +            const float  d = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xv / d);
++            const int isum = warp_reduce_sum<32, true>((int) q);
 +            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].qs[lane] = q;
 +            if (lane == 0) {
-+                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, sum);
++                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, d * isum);
 +            }
 +        }
 +    }
@@ -72372,14 +72365,13 @@ index 000000000..e31214e08
 +    const int lane = threadIdx.x;
 +    const float x = ggml_cuda_op_silu_single(GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]) * inv_hc);
 +    float amax = fabsf(x);
-+    float sum  = x;
 +    amax = warp_reduce_max<32>(amax);
-+    sum  = warp_reduce_sum<32>(sum);
 +    const float  d = amax / 127.0f;
 +    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++    const int isum = warp_reduce_sum<32, true>((int) q);
 +    y_v[t*blocks_up + kb].qs[lane] = q;
 +    if (lane == 0) {
-+        y_v[t*blocks_up + kb].ds = make_half2(d, sum);
++        y_v[t*blocks_up + kb].ds = make_half2(d, d * isum);
 +        // this block made the group's 32nd and last increment: reset the counter for the next launch, so a
 +        // persistent (zero-once) counter buffer needs no memset per call
 +        done[t*blocks_up + kb] = 0;
@@ -72531,14 +72523,13 @@ index 000000000..e31214e08
 +    for (int t = 0; t < NT; ++t) {
 +        const float x = ggml_cuda_op_silu_single((BPR > 0 ? lov[t] : GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane])) * inv_hc);
 +        float amax = fabsf(x);
-+        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y_v[t*blocks_up + kb].qs[lane] = q;
 +        if (lane == 0) {
-+            y_v[t*blocks_up + kb].ds = make_half2(d, sum);
++            y_v[t*blocks_up + kb].ds = make_half2(d, d * isum);
 +        }
 +    }
 +    if (lane == 0) {
@@ -72571,14 +72562,13 @@ index 000000000..e31214e08
 +        const int col = kb*32 + lane;
 +        const float x = ggml_cuda_op_silu_single(lo_t[col] * inv_hc);
 +        float amax = fabsf(x);
-+        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y_t[kb].qs[lane] = q;
 +        if (lane == 0) {
-+            y_t[kb].ds = make_half2(d, sum);
++            y_t[kb].ds = make_half2(d, d * isum);
 +        }
 +    }
 +    if (!PRE) {
@@ -72717,14 +72707,13 @@ index 000000000..e31214e08
 +        }
 +        const float x = ggml_cuda_op_silu_single(xl[j] * inv_hc);
 +        float amax = fabsf(x);
-+        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y_s[tk].qs[lane] = q;
 +        if (lane == 0) {
-+            y_s[tk].ds = make_half2(d, sum);
++            y_s[tk].ds = make_half2(d, d * isum);
 +        }
 +    }
 +    __syncthreads();
@@ -73317,14 +73306,13 @@ index 000000000..e31214e08
 +            if (gi < NT*BPR) {
 +                const float x = ggml_cuda_op_silu_single(lov[m] * inv_hc);
 +                float amax = fabsf(x);
-+                float sum  = x;
 +                amax = warp_reduce_max<32>(amax);
-+                sum  = warp_reduce_sum<32>(sum);
 +                const float  d = amax / 127.0f;
 +                const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++                const int isum = warp_reduce_sum<32, true>((int) q);
 +                y_s[gi].qs[lane] = q;
 +                if (lane == 0) {
-+                    y_s[gi].ds = make_half2(d, sum);
++                    y_s[gi].ds = make_half2(d, d * isum);
 +                }
 +            }
 +        }
@@ -73761,15 +73749,14 @@ index 000000000..e31214e08
 +            for (int t = 0; t < nt; ++t) {
 +                const float xi = dst[t*dst_stride_t + g*QK8_1 + lane];
 +                float amax = fabsf(xi);
-+                float sum  = xi;
 +                amax = warp_reduce_max<QK8_1>(amax);
-+                sum  = warp_reduce_sum<QK8_1>(sum);
 +                const float  d = amax / 127.0f;
 +                const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++                const int isum = warp_reduce_sum<QK8_1, true>((int) q);
 +                block_q8_1 * y = q8 + t*q8_stride_t + g;
 +                y->qs[lane] = q;
 +                if (lane == 0) {
-+                    y->ds = make_half2(d, sum);
++                    y->ds = make_half2(d, d * isum);
 +                }
 +            }
 +            if (lane == 0) {
@@ -96377,7 +96364,7 @@ index 000000000..9cb9f8b8c
 +    }
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
 new file mode 100644
-index 000000000..03c5d41b4
+index 000000000..a9e7a09cd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
 @@ -0,0 +1,554 @@
@@ -96738,11 +96725,11 @@ index 000000000..03c5d41b4
 +                if (threadIdx.x < QK8_1) {
 +                    const float xi = GGML_CUDA_NT_LOAD(&dst[channel_dst*stride_channel_dst + g*QK8_1 + threadIdx.x]);
 +                    float amax = fabsf(xi);
-+                    float sum  = xi;
 +                    amax = warp_reduce_max<QK8_1>(amax);
-+                    sum  = warp_reduce_sum<QK8_1>(sum);
 +                    const float  d = amax / 127.0f;
 +                    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++                    // d * (sum of the quantized values), as quantize_q8_1 stores it since upstream 8fc037672 (#31247)
++                    const float  sum = d * warp_reduce_sum<QK8_1, true>((int) q);
 +                    block_q8_1 * ybase  = shared_expert ? fusion.shared_glu_q8 : fusion.glu_q8 + channel_dst*fusion.glu_q8_stride_channel;
 +                    const uint32_t ystr = shared_expert ? fusion.shared_glu_q8_stride : fusion.glu_q8_stride_channel;
 +                    block_q8_1 * y = ybase + g;
@@ -118317,7 +118304,7 @@ index 000000000..a753d3e76
 +void ggml_cuda_op_norm_gated(ggml_backend_cuda_context & ctx, const ggml_cuda_norm_gated_match & m);
 +int  ggml_cuda_norm_rows_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index f6462713c..327bd7869 100644
+index f6462713c..d3332045d 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
 @@ -1,6 +1,19 @@
@@ -118924,7 +118911,7 @@ index f6462713c..327bd7869 100644
  void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * src0 = dst->src[0];
      const float * src0_d = (const float *)src0->data;
-@@ -791,6 +1162,204 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -791,6 +1162,203 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
      group_norm_f32_cuda(src0_d, dst_d, num_groups * src0->ne[3], eps, group_size, ggml_nelements(src0), stream);
  }
  
@@ -118992,14 +118979,13 @@ index f6462713c..327bd7869 100644
 +        const int ib = col / QK8_1;
 +        const int lane = col % QK8_1;
 +        float amax = fabsf(xi);
-+        float sum  = xi;
 +        amax = warp_reduce_max(amax);
-+        sum  = warp_reduce_sum(sum);
 +        const float d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++        const int sum = warp_reduce_sum<32, true>((int) q);
 +        y[ib].qs[lane] = q;
 +        if (lane == 0) {
-+            y[ib].ds = make_half2(d, sum);
++            y[ib].ds = make_half2(d, d * sum);
 +        }
 +    }
 +}
@@ -119129,7 +119115,7 @@ index f6462713c..327bd7869 100644
  void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * src0 = dst->src[0];
      cudaStream_t stream = ctx.stream();
-@@ -841,6 +1410,39 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
+@@ -841,6 +1409,39 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
      rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
  }
  
@@ -119169,7 +119155,7 @@ index f6462713c..327bd7869 100644
  void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
      const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
      float eps = 0.0f;
-@@ -865,6 +1467,19 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -865,6 +1466,19 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
      GGML_ASSERT(mul_src->type == GGML_TYPE_F32);
      GGML_ASSERT(eps >= 0.0f);
  
@@ -119189,7 +119175,7 @@ index f6462713c..327bd7869 100644
      const int64_t ne00 = rms_norm_src->ne[0];
      const int64_t ne01 = rms_norm_src->ne[1];
      const int64_t ne02 = rms_norm_src->ne[2];
-@@ -895,7 +1510,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -895,7 +1509,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
                                mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
                                /*add_s00*/ 0, 0, 0,
                                0, 0, 0, 0,
@@ -119198,7 +119184,7 @@ index f6462713c..327bd7869 100644
      });
  }
  
-@@ -1032,3 +1647,787 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -1032,3 +1646,785 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
  
      l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
  }
@@ -119555,14 +119541,13 @@ index f6462713c..327bd7869 100644
 +            const int ib   = col / QK8_1;
 +            const int lane = col % QK8_1;
 +            float amax = fabsf(xi);
-+            float sum  = xi;
 +            amax = warp_reduce_max(amax);
-+            sum  = warp_reduce_sum(sum);
 +            const float dq = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : roundf(xi / dq);
++            const int sum = warp_reduce_sum<32, true>((int) q);
 +            y4[ib].qs[lane] = q;
 +            if (lane == 0) {
-+                y4[ib].ds = make_half2(dq, sum);
++                y4[ib].ds = make_half2(dq, dq * sum);
 +            }
 +        }
 +    }
@@ -119830,14 +119815,13 @@ index f6462713c..327bd7869 100644
 +                const int ib   = col / QK8_1;
 +                const int lane = col % QK8_1;
 +                float amax = fabsf(xi);
-+                float sum  = xi;
 +                amax = warp_reduce_max(amax);
-+                sum  = warp_reduce_sum(sum);
 +                const float dq = amax / 127.0f;
 +                const int8_t q = amax == 0.0f ? 0 : roundf(xi / dq);
++                const int sum = warp_reduce_sum<32, true>((int) q);
 +                yq[ib].qs[lane] = q;
 +                if (lane == 0) {
-+                    yq[ib].ds = make_half2(dq, sum);
++                    yq[ib].ds = make_half2(dq, dq * sum);
 +                }
 +            }
 +        }
@@ -120344,7 +120328,7 @@ index 000000000..f188a78f9
 +void ggml_cuda_ple_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_ple_conv_match & m);
 +int  ggml_cuda_ple_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index 0e6723ab5..8480c5b11 100644
+index 0e6723ab5..646e74b00 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
 @@ -535,22 +535,22 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
@@ -120378,7 +120362,7 @@ index 0e6723ab5..8480c5b11 100644
      ggml_cuda_pdl_sync();
  
      int64_t base_idx;
-@@ -565,72 +565,95 @@ static __global__ void quantize_mmq_q8_1(
+@@ -565,72 +565,97 @@ static __global__ void quantize_mmq_q8_1(
  
      block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
  
@@ -120422,7 +120406,10 @@ index 0e6723ab5..8480c5b11 100644
 -    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
 -        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
 -    }
--
++        for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
++            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
++        }
+ 
 -    const float d_inv = 127.0f / amax;
 -    char4 q;
 -    q.x = roundf(xi.x*d_inv);
@@ -120430,29 +120417,6 @@ index 0e6723ab5..8480c5b11 100644
 -    q.z = roundf(xi.z*d_inv);
 -    q.w = roundf(xi.w*d_inv);
 -    const float d = 1.0f / d_inv;
-+        for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
-+        }
- 
--    float sum = 0.0f;
--    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
--        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
-+        float sum;
-+        if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-+            sum = xi.x + xi.y + xi.z + xi.w;
- 
--        // Calculate sums across vals_per_sum/4 threads.
-+            // Calculate sums across vals_per_sum/4 threads.
- #pragma unroll
--        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
--            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
-+            for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-+                sum += ggml_cuda_shfl_xor(sum, offset, WARP_SIZE);
-+            }
-         }
- 
--        sum = d * float(sum_q);
--    }
 +        const float d_inv = 127.0f / amax;
 +        char4 q;
 +        q.x = roundf(xi.x*d_inv);
@@ -120460,6 +120424,28 @@ index 0e6723ab5..8480c5b11 100644
 +        q.z = roundf(xi.z*d_inv);
 +        q.w = roundf(xi.w*d_inv);
 +        const float d = 1.0f / d_inv;
+ 
+-    float sum = 0.0f;
+-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+-        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++        float sum = 0.0f;
++        if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
++            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+ 
+-        // Calculate sums across vals_per_sum/4 threads.
++            // Calculate sums across vals_per_sum/4 threads.
+ #pragma unroll
+-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+-            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
+-        }
++            for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
++                sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
++            }
+ 
+-        sum = d * float(sum_q);
+-    }
++            sum = d * float(sum_q);
++        }
  
 -    // write the block once (normal) or to each of the token's compact rows (scatter)
 -    const int nwrite = scatter ? n_expert_used : 1;
@@ -120527,7 +120513,7 @@ index 0e6723ab5..8480c5b11 100644
              }
          }
      }
-@@ -677,26 +700,28 @@ template <typename src_t>
+@@ -677,26 +702,28 @@ template <typename src_t>
  static void quantize_mmq_q8_1_cuda(
          const src_t * x, const int32_t * ids, void * vy, const ggml_type type_src0,
          const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -120561,7 +120547,7 @@ index 0e6723ab5..8480c5b11 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -706,14 +731,14 @@ static void quantize_mmq_q8_1_cuda(
+@@ -706,14 +733,14 @@ static void quantize_mmq_q8_1_cuda(
  void quantize_mmq_q8_1_cuda(
          const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, const ggml_type type_src0,
          const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -120579,7 +120565,7 @@ index 0e6723ab5..8480c5b11 100644
  static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {
      // the 32 values of a sub-block are held by 8 threads
      float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
-@@ -736,19 +761,6 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
+@@ -736,19 +763,6 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
      const int s = iu / QK8_1; // sub-block
      const int k = iu % QK8_1; // first value in sub-block
  
@@ -120599,7 +120585,7 @@ index 0e6723ab5..8480c5b11 100644
      ((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4))[2*(s % 2) + k/16] = *(const int *) &q;
      if (k == 0) {
          int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
-@@ -762,7 +774,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
+@@ -762,7 +776,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
  
  // Each thread quantizes 4 values of one column, see quantize.cuh for the layouts.
  // nvfp4_order: the 4 values of a thread are 2m, 2m + 8, 2m + 1, 2m + 9 of 16 values, the values of 2 bytes of block_nvfp4.
@@ -120608,7 +120594,7 @@ index 0e6723ab5..8480c5b11 100644
  static __global__ void quantize_mmq_few_q8_1(
          const src_t * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
          const int ne1, const int ne2) {
-@@ -778,7 +790,6 @@ static __global__ void quantize_mmq_few_q8_1(
+@@ -778,7 +792,6 @@ static __global__ void quantize_mmq_few_q8_1(
  
      const int64_t i2 = blockIdx.z % ne2;
      const int64_t i3 = blockIdx.z / ne2;
@@ -120616,7 +120602,7 @@ index 0e6723ab5..8480c5b11 100644
      float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
      if ((int) blockIdx.x < ne1) {
          const src_t * xc = x + i3*s03 + i2*s02 + blockIdx.x*s01;
-@@ -792,16 +803,9 @@ static __global__ void quantize_mmq_few_q8_1(
+@@ -792,16 +805,9 @@ static __global__ void quantize_mmq_few_q8_1(
          }
      }
  
@@ -120634,7 +120620,7 @@ index 0e6723ab5..8480c5b11 100644
  }
  
  // MUL_MAT_ID: block x is the (token, slot) entry, ids are as in mm_ids_helper. Each block finds the pair of its entry in shared memory, block (0, 0) also writes all pairs.
-@@ -899,34 +903,32 @@ static __global__ void quantize_mmq_few_id_q8_1(
+@@ -899,34 +905,32 @@ static __global__ void quantize_mmq_few_id_q8_1(
  
      const int r = rank(blockIdx.x, e);
      int4 * yg = vy + (int64_t(pair0[e] + r/MMQ_FEW_NCOLS)*(ne00/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
@@ -120679,7 +120665,7 @@ index 0e6723ab5..8480c5b11 100644
                  x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
              break;
          default:
-@@ -1092,15 +1094,7 @@ void quantize_mmq_few_q8_1_cuda(
+@@ -1092,15 +1096,7 @@ void quantize_mmq_few_q8_1_cuda(
          const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const bool nvfp4_order, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
          const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
      quantize_launch_typed(x, type_src1, [&](auto * x_t) {
@@ -120696,7 +120682,7 @@ index 0e6723ab5..8480c5b11 100644
      });
  }
  
-@@ -1134,6 +1128,10 @@ static void quantize_mmq_few_id_q8_1_cuda(
+@@ -1134,6 +1130,10 @@ static void quantize_mmq_few_id_q8_1_cuda(
      }
  }
  
@@ -120707,7 +120693,7 @@ index 0e6723ab5..8480c5b11 100644
  void quantize_mmq_few_id_q8_1_cuda(
          const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
          const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
-@@ -1144,30 +1142,132 @@ void quantize_mmq_few_id_q8_1_cuda(
+@@ -1144,30 +1144,132 @@ void quantize_mmq_few_id_q8_1_cuda(
      });
  }
  
@@ -120845,7 +120831,7 @@ index 0e6723ab5..8480c5b11 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -1177,9 +1277,9 @@ static void quantize_scatter_mmq_q8_1_cuda(
+@@ -1177,9 +1279,9 @@ static void quantize_scatter_mmq_q8_1_cuda(
  void quantize_scatter_mmq_q8_1_cuda(
          const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
          const int64_t ne00, const int64_t stride_token, const int64_t ne0,
@@ -143181,7 +143167,7 @@ index 000000000..1cd38146d
 +void ggml_cuda_mul_mat_tq_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mm, int n, ggml_tensor * glu,
 +                              ggml_tensor * add);
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index 260b90e03..1cc9d99bb 100644
+index 260b90e03..1d589c974 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
 @@ -1,5 +1,18 @@
@@ -143512,7 +143498,7 @@ index 260b90e03..1cc9d99bb 100644
      ggml_cuda_pdl_lc();
      const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
  
-@@ -333,14 +534,198 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
+@@ -333,14 +534,197 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst,
      const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
  
      ggml_cuda_pdl_sync();
@@ -143562,16 +143548,15 @@ index 260b90e03..1cc9d99bb 100644
 +    const int64_t ib = (i / row_len) * blocks_per_row + (i % row_len) / QK8_1;
 +
 +    float amax = fabsf(v);
-+    float sum = v;
 +    amax = warp_reduce_max<32>(amax);
-+    sum  = warp_reduce_sum<32>(sum);
 +
 +    const float  d = amax / 127.0f;
 +    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++    const int sum = warp_reduce_sum<32, true>((int) q);
 +
 +    y[ib].qs[lane] = q;
 +    if (lane == 0) {
-+        y[ib].ds = make_half2(d, sum);
++        y[ib].ds = make_half2(d, d * sum);
 +    }
 +}
 +
@@ -143714,7 +143699,7 @@ index 260b90e03..1cc9d99bb 100644
  }
  
  template <float (*op)(float)>
-@@ -402,6 +787,41 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -402,6 +786,41 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
              src1_p += swapped ? 0 : nc;
          }
  
@@ -143756,7 +143741,7 @@ index 260b90e03..1cc9d99bb 100644
          unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
      }
  }
-@@ -721,7 +1141,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -721,7 +1140,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
  /* fused unary + mul */
  
  template <float (*op)(float)>
@@ -143765,7 +143750,7 @@ index 260b90e03..1cc9d99bb 100644
      // unary_node: UNARY op applied to unary_node->src[0]
      // mul_node:   MUL(a, b) where one of a/b is unary_node
      // Output goes to mul_node->data
-@@ -749,28 +1169,39 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
+@@ -749,28 +1168,39 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
      if (unary_src->type == GGML_TYPE_F16) {
          unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                               (half *) mul_node->data, k, nc,
@@ -143811,7 +143796,7 @@ index 260b90e03..1cc9d99bb 100644
              break;
          default:
              GGML_ABORT("Unsupported unary op for fused unary+mul");
-@@ -794,3 +1225,107 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
+@@ -794,3 +1224,107 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
          unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
      }
  }

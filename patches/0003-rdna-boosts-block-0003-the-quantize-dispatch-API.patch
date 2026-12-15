@@ -1,4 +1,4 @@
-From 98d76e14b327e8b1955a5abe0f803af93ffef684 Mon Sep 17 00:00:00 2001
+From 1f68216fbb2348c543b8be37a0162bb71f747e31 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -77,7 +77,7 @@ Wave64-safe ggml_cuda_shfl/physical warp size, and a teardown census names the p
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    5 +
  ggml/src/ggml-cuda/fattn-tile.cuh             |    1 +
  ggml/src/ggml-cuda/fusion-predicates.cuh      |   39 +
- ggml/src/ggml-cuda/fwht.cu                    |   10 +-
+ ggml/src/ggml-cuda/fwht.cu                    |   13 +-
  ggml/src/ggml-cuda/fwht.cuh                   |    8 +
  .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |    5 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    1 +
@@ -107,7 +107,7 @@ Wave64-safe ggml_cuda_shfl/physical warp size, and a teardown census names the p
  ggml/src/ggml-cuda/moe-expert-cache.cu        |    1 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |   12 +
  ggml/src/ggml-cuda/ple-conv.cu                |    2 +
- ggml/src/ggml-cuda/quantize.cu                |  259 ++-
+ ggml/src/ggml-cuda/quantize.cu                |  261 ++-
  ggml/src/ggml-cuda/quantize.cuh               |   32 +-
  .../template-instances/generate_cu_files.py   |    1 +
  ggml/src/ggml-cuda/topk-moe.cu                |    3 +
@@ -121,7 +121,7 @@ Wave64-safe ggml_cuda_shfl/physical warp size, and a teardown census names the p
  tests/test-backend-meta-plan.cpp              |    7 +
  tests/test-fp8.cpp                            |    5 +-
  tools/server/server-common.h                  |    5 +
- 60 files changed, 6480 insertions(+), 547 deletions(-)
+ 60 files changed, 6483 insertions(+), 549 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -1345,25 +1345,31 @@ index 000000000..a4493aee4
 +        // but must not overlap the gate (read by every thread of a row) or partially overlap x / y
 +}
 diff --git a/ggml/src/ggml-cuda/fwht.cu b/ggml/src/ggml-cuda/fwht.cu
-index 1f447100e..ea4821ec9 100644
+index 1f447100e..0aa2d8348 100644
 --- a/ggml/src/ggml-cuda/fwht.cu
 +++ b/ggml/src/ggml-cuda/fwht.cu
-@@ -40,9 +40,14 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
+@@ -40,14 +40,18 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
              const int64_t ib     = i_cont / QK8_1;
              const int     iqs    = i_cont % QK8_1;
  
 +            const float xi = reg[i];
 +            float amax = fabsf(xi);
-+            float sum  = xi;
 +
              amax = warp_reduce_max<QK8_1>(amax);
-             sum  = warp_reduce_sum<QK8_1>(sum);
+-            sum  = warp_reduce_sum<QK8_1>(sum);
  
 +            const float  d = amax / 127.0f;
              const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++            const int sum = warp_reduce_sum<QK8_1, true>((int) q);
  
              y[ib].qs[iqs] = q;
-@@ -230,7 +235,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
+             if (iqs == 0) {
+-                y[ib].ds = make_half2(d, sum);
++                y[ib].ds = make_half2(d, d * sum);
+             }
+         }
+     }
+@@ -230,7 +234,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
             ggml_are_same_shape(b, op);
  }
  
@@ -1372,7 +1378,7 @@ index 1f447100e..ea4821ec9 100644
      GGML_ASSERT(ggml_are_same_shape(src, dst));
      if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
          return false;
-@@ -241,9 +246,8 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
+@@ -241,9 +245,8 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
  
      switch (src->type) {
          case GGML_TYPE_F32:
@@ -8374,7 +8380,7 @@ index 6e55f40d7..f427345c1 100644
  }
  bool ggml_cuda_ple_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m) { return ple_conv_check(cgraph, i, m); }
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index edc5d3535..71c702ce1 100644
+index edc5d3535..0ec75eda5 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
 @@ -535,23 +535,20 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
@@ -8406,24 +8412,42 @@ index edc5d3535..71c702ce1 100644
      ggml_cuda_pdl_sync();
  
      int64_t base_idx;
-@@ -566,74 +563,95 @@ static __global__ void quantize_mmq_q8_1(
+@@ -566,74 +563,97 @@ static __global__ void quantize_mmq_q8_1(
  
      block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
  
 -    const int64_t k_block = i0 / QK8_1_MMQ; // column block in the channel
 -    const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
-+    for (int chunk = 0; chunk < n_chunks; ++chunk) {
-+        const int64_t i0 = ((first_chunk + chunk)*blockDim.x + threadIdx.x)*4;
-+        if (i0 >= ne0) {
-+            break;
-+        }
- 
+-
 -    // Load 4 floats per thread and calculate max. abs. value between them:
 -    const float4 xi = i0 < ne00 ? quantize_load4(x, (base_idx + i00)/4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 -    float amax = fabsf(xi.x);
 -    amax = fmaxf(amax, fabsf(xi.y));
 -    amax = fmaxf(amax, fabsf(xi.z));
 -    amax = fmaxf(amax, fabsf(xi.w));
+-
+-    // Exchange max. abs. value between vals_per_scale/4 threads.
+-#pragma unroll
+-    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
+-        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
+-    }
+-
+-    const float d_inv = 127.0f / amax;
+-    char4 q;
+-    q.x = roundf(xi.x*d_inv);
+-    q.y = roundf(xi.y*d_inv);
+-    q.z = roundf(xi.z*d_inv);
+-    q.w = roundf(xi.w*d_inv);
+-    const float d = 1.0f / d_inv;
++    for (int chunk = 0; chunk < n_chunks; ++chunk) {
++        const int64_t i0 = ((first_chunk + chunk)*blockDim.x + threadIdx.x)*4;
++        if (i0 >= ne0) {
++            break;
++        }
+ 
+-    float sum = 0.0f;
+-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+-        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 +        const int64_t i00 = i0;
 +        const int64_t k_block = i0 / QK8_1_MMQ; // column block in the channel
 +        const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
@@ -8444,46 +8468,17 @@ index edc5d3535..71c702ce1 100644
 +        amax = fmaxf(amax, fabsf(xi.z));
 +        amax = fmaxf(amax, fabsf(xi.w));
  
--    // Exchange max. abs. value between vals_per_scale/4 threads.
-+        // Exchange max. abs. value between vals_per_scale/4 threads.
- #pragma unroll
--    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
--        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
--    }
--
--    const float d_inv = 127.0f / amax;
--    char4 q;
--    q.x = roundf(xi.x*d_inv);
--    q.y = roundf(xi.y*d_inv);
--    q.z = roundf(xi.z*d_inv);
--    q.w = roundf(xi.w*d_inv);
--    const float d = 1.0f / d_inv;
-+        for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
-+        }
- 
--    float sum = 0.0f;
--    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
--        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
-+        float sum;
-+        if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-+            sum = xi.x + xi.y + xi.z + xi.w;
- 
 -        // Calculate sums across vals_per_sum/4 threads.
-+            // Calculate sums across vals_per_sum/4 threads.
++        // Exchange max. abs. value between vals_per_scale/4 threads.
  #pragma unroll
 -        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
 -            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
-+            for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-+                sum += ggml_cuda_shfl_xor(sum, offset, WARP_SIZE);
-+            }
++        for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
++            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
          }
  
 -        sum = d * float(sum_q);
 -    }
--
--    // write the block once (normal) or to each of the token's compact rows (scatter)
--    const int nwrite = scatter ? n_expert_used : 1;
 +        const float d_inv = 127.0f / amax;
 +        char4 q;
 +        q.x = roundf(xi.x*d_inv);
@@ -8492,8 +8487,13 @@ index edc5d3535..71c702ce1 100644
 +        q.w = roundf(xi.w*d_inv);
 +        const float d = 1.0f / d_inv;
  
-+        // write the block once (normal) or to each of the token's compact rows (scatter)
-+        const int nwrite = scatter ? n_expert_used : 1;
+-    // write the block once (normal) or to each of the token's compact rows (scatter)
+-    const int nwrite = scatter ? n_expert_used : 1;
++        float sum = 0.0f;
++        if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
++            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+ 
++            // Calculate sums across vals_per_sum/4 threads.
  #pragma unroll
 -    for (int slot = 0; slot < nwrite; ++slot) {
 -        int64_t ib;
@@ -8503,11 +8503,19 @@ index edc5d3535..71c702ce1 100644
 -        } else {
 -            const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
 -            ib = ib0 + k_block*ne1 + blockIdx.x;
--        }
--
++            for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
++                sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
++            }
++
++            sum = d * float(sum_q);
+         }
+ 
 -        // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
 -        char4 * yqs4 = (char4 *) y[ib].qs;
 -        yqs4[iqs/4] = q;
++        // write the block once (normal) or to each of the token's compact rows (scatter)
++        const int nwrite = scatter ? n_expert_used : 1;
++#pragma unroll
 +        for (int slot = 0; slot < nwrite; ++slot) {
 +            int64_t ib;
 +            if constexpr (scatter) {
@@ -8557,7 +8565,7 @@ index edc5d3535..71c702ce1 100644
              }
          }
      }
-@@ -680,27 +698,28 @@ template <typename src_t>
+@@ -680,27 +700,28 @@ template <typename src_t>
  static void quantize_mmq_q8_1_cuda(
          const src_t * x, const int32_t * ids, void * vy, const ggml_type type_src0,
          const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -8591,7 +8599,7 @@ index edc5d3535..71c702ce1 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -1155,36 +1174,126 @@ void quantize_mmq_few_id_q8_1_cuda(
+@@ -1155,36 +1176,126 @@ void quantize_mmq_few_id_q8_1_cuda(
  // Dense SWIGLU -> mmq down-projection feed (any ds layout): quantize silu(gate) * up without
  // materializing the GLU output.  2-D only (ne2 == ne3 == 1); same grid and chunking as
  // quantize_mmq_q8_1_cuda, so the blocks land exactly where the unfused quantize writes them.
@@ -8723,7 +8731,7 @@ index edc5d3535..71c702ce1 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -1194,9 +1303,9 @@ static void quantize_scatter_mmq_q8_1_cuda(
+@@ -1194,9 +1305,9 @@ static void quantize_scatter_mmq_q8_1_cuda(
  void quantize_scatter_mmq_q8_1_cuda(
          const void * x, const ggml_type type_src1, const int32_t * ids_src1_inv, void * vy, const ggml_type type_src0,
          const int64_t ne00, const int64_t stride_token, const int64_t ne0,

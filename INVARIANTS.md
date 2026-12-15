@@ -6789,3 +6789,29 @@ Record: `WORKLOG.md` 261215.015; `patches/README.md` (261215.015 + block `0019`)
 Record: `WORKLOG.md` 261215.017; `patches/README.md` (261215.017 + block `0012`); `ENVIRONMENT.md` §10.9;
 `DIAGNOSTIC.md` §10.10; `benchmarks/2026-12-15-pr515-hc-gatemix-general.md`;
 `archive/work/hc-gatemix-general-r513/`; `CONTRIBUTORS.md` (PR #515).
+
+## r537 (2026-12-15, contributor PR #513, @ioctlLR) — every Q8_1 block writer stores `ds.y = d * sum(q)`; the raw float sum diverges from `quantize_q8_1` and the CPU reference
+
+1. **The rule.**  `block_q8_1.ds.y` is `d * (integer sum of the quantized int8 values)`, as
+   `quantize_row_q8_1_ref` and CUDA `quantize_q8_1`/`quantize_mmq_q8_1` store it since upstream `8fc037672`
+   (#31247).  A fusion that publishes Q8_1 blocks for a matmul must reproduce that form, not the pre-#31247 raw
+   float sum: down types that read the stored correction (`Q4_0`/`Q5_0`/`IQ1_S`, and the MMQ `Q4_K`/`Q5_K` min
+   term) see a different activation otherwise.
+2. **PR #513's defect and fix.**  `mul_mat_vec_q_moe` (`mmvq-moe.cu`, block `0006`) wrote the raw float sum in
+   the 1-token fused MoE gate/up+GLU Q8_1 publish.  On Qwen3.8-Flash-Next UD-IQ4_XS (Q5_0 `ffn_down_exps` in
+   33/48 layers), the BETA-TESTING recipe read mean KLD **0.014080 / 94.118 %** before and **0.000001 /
+   100.000 %** after (max 0.000052).  The fix is `d * warp_reduce_sum<QK8_1, true>((int) q)`.
+3. **The same-class audit.**  The same raw-sum form was still present in the delivery's own Q8_1 writers and
+   in the delivery's amended `quantize_mmq_q8_1`, which had reverted upstream's fixed form:
+   `quantize_mmq_q8_1` and `fwht.cu` (block `0003`), two `fattn-common.cuh` publishes (block `0004`),
+   `gdn-norm-gate.cuh`/`norm.cu`/`unary.cu` (block `0007`), nine `hc-mix.cu` writers (block `0010`) and two
+   `norm.cu` gemma4-norm writers (block `0011`).  All were corrected in r537; the four `hc-mix.cu` epilogues
+   that already used `d * isum` were untouched.
+4. **The oracle and the anchor move.**  The fused-vs-unfused KLD point is the class oracle (the raw sum is
+   invisible to a build whose weights only read `ds.x`); `scripts/gate-hc-fusions.sh`'s fused-mixer anchors
+   moved on the correction and were re-derived together for `local` and `meta` split states.
+5. **Scope.**  The base upstream's untouched `quantize_q8_1_to_shared` helper still stores the raw sum in the
+   FA vec path; it predates the delivery and was left as upstream (recorded here, not changed).
+
+Record: `WORKLOG.md` 261215.019; `patches/README.md` 261215.019; `benchmarks/2026-12-15-pr513-q8_1-sum.md`;
+`archive/work/fused-glu-q8-sum/`; `CONTRIBUTORS.md` (PR #513).

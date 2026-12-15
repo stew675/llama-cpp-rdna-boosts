@@ -378,6 +378,15 @@ unset n sw arm
 #     `-sm layer` : true chain 453 f242246a382b | the four hard arms all 453 (identical)
 #                   dsv4_pre_op 453 f242246a382b | dsv4_post_op 444 7ea23f309705
 #                   all_ops 459 9f8819c4c2c5 | ops_no_post 453 f242246a382b
+# RE-ANCHORED 2026-12-15 (r537): the Q8_1 block-sum correction (`ds.y = d * sum(q)`, upstream #31247)
+# repair restored every delivery Q8_1 writer to quantize_q8_1's arithmetic, which moves the fused-mixer
+# class's text (the Q8_1 consumers read the corrected sum).  Both states were re-derived together from a
+# full `SOFT_EXPECT=""` run per state on the r537 tree:
+#   `-sm tensor`: chain/mix/comb/both_ops/cuda_fuse_off 438 f346d80be400 | dsv4_pre 435 24065b62aaa1
+#                 dsv4_post 443 613e8584cff1 | all_ops 436 01e567764365 | ops_no_post 447 67c702f37641
+#   `-sm layer` : chain/comb_op/cuda_fuse_off 436 01e567764365 | mix_op/both_ops 438 f346d80be400
+#                 dsv4_pre 443 d9198ab910b6 | dsv4_post 443 613e8584cff1 | all_ops 436 5fa243ee997e
+#                 ops_no_post 438 f346d80be400
 # RE-ANCHORED 2026-12-01 (after r400) for the `fusedmixer` rows: the default MODEL moved to the STEW675-IQ4_NL file
 # (`TODO` #369), and an anchor set is per (class, split state), not per file -- so the class's rows had to be
 # re-derived for the file the gate now runs.  Both states were re-derived TOGETHER from a full `SOFT_EXPECT=""` run
@@ -422,8 +431,8 @@ anchors_for() { # $1 = hc class, $2 = split state (meta|local)
     case "$1/$2" in
         # re-derived 2026-11-21 (r328) from the RELEASED r327 binaries, which read these values byte for
         # byte -- see the "RE-ANCHORED" note in the header.  `chain_chain` is anchored as well now.
-        fusedmixer/meta)  echo "chain_chain=01e567764365 mix_op=ea0ee188bd5e dsv4_pre_op=24065b62aaa1 dsv4_post_op=01e567764365 all_ops=24065b62aaa1 ops_no_post=24065b62aaa1" ;;
-        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=01e567764365 dsv4_pre_op=24065b62aaa1 dsv4_post_op=5fa243ee997e all_ops=f346d80be400 ops_no_post=01e567764365" ;;
+        fusedmixer/meta)  echo "chain_chain=f346d80be400 mix_op=f346d80be400 dsv4_pre_op=24065b62aaa1 dsv4_post_op=613e8584cff1 all_ops=01e567764365 ops_no_post=67c702f37641" ;;
+        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=f346d80be400 dsv4_pre_op=d9198ab910b6 dsv4_post_op=613e8584cff1 all_ops=5fa243ee997e ops_no_post=f346d80be400" ;;
         iq4nl/meta)       echo "dsv4_pre_op=7ea23f309705 dsv4_post_op=9b4b033b33f7 all_ops=a5d0ec7b809d ops_no_post=7ea23f309705" ;;
         iq4nl/local)      echo "dsv4_pre_op=f242246a382b dsv4_post_op=7ea23f309705 all_ops=9f8819c4c2c5 ops_no_post=f242246a382b" ;;
         *)                echo "" ;;

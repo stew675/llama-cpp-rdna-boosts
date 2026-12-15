@@ -1,4 +1,4 @@
-From 4dc6124c4591c9232f9739db85c15522d0bcc5c5 Mon Sep 17 00:00:00 2001
+From 8d740b6640c7c5b84714ff9b8a86275ca22bbf08 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/20] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -106,7 +106,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/gdn-conv.cu                |   56 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |    2 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   51 +-
- ggml/src/ggml-cuda/hc-mix.cu                  | 2859 +++++++++++++++++
+ ggml/src/ggml-cuda/hc-mix.cu                  | 2850 +++++++++++++++++
  ggml/src/ggml-cuda/hc-mix.cuh                 |   22 +
  ggml/src/ggml-cuda/hyperconn.cu               | 1213 +++++++
  ggml/src/ggml-cuda/hyperconn.cuh              |   73 +
@@ -124,7 +124,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/models/qwen4exp.cpp                       |  202 +-
  tests/test-backend-ops.cpp                    |  226 +-
  tools/llama-bench/llama-bench.cpp             |    1 +
- 33 files changed, 7243 insertions(+), 77 deletions(-)
+ 33 files changed, 7234 insertions(+), 77 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index eaa4d2350..4cb320505 100644
@@ -577,7 +577,7 @@ index 60ba42e4f..6527966e5 100644
  
  void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 874972bef..96ea9474a 100644
+index 5a0abb834..6a41f212e 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -1403,6 +1403,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
@@ -983,10 +983,10 @@ index 6b488710a..0e334121f 100644
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
          case GGML_OP_OPT_STEP_ADAMW:
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
-index 3afd9db9b..1445fc5a7 100644
+index 3afd9db9b..7ca07016b 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cu
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
-@@ -1,6 +1,2865 @@
+@@ -1,6 +1,2856 @@
 +// Fused hyper-connection mixer tail for qwen4exp (decode/verify band).
 +//
 +// Replaces the unfused decode chain (SCALE, SILU, MUL_MAT up, SIGMOID, MUL,
@@ -1103,14 +1103,13 @@ index 3afd9db9b..1445fc5a7 100644
 +    const int n_groups = n_embd / 32;
 +    const auto quant_group = [&](const int g, const float xv) {
 +        float amax = fabsf(xv);
-+        float sum  = xv;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xv / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].qs[lane] = q;
 +        if (lane == 0) {
-+            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, sum);
++            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, d * isum);
 +        }
 +    };
 +    if (in_regs) {
@@ -1357,15 +1356,14 @@ index 3afd9db9b..1445fc5a7 100644
 +            const int g = tid/32 + k*32;
 +            const float xv = xr[k];
 +            float amax = fabsf(xv);
-+            float sum  = xv;
 +            amax = warp_reduce_max<32>(amax);
-+            sum  = warp_reduce_sum<32>(sum);
 +            const float  d = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xv / d);
++            const int isum = warp_reduce_sum<32, true>((int) q);
 +            xo[tid + k*1024] = xv;
 +            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].qs[lane] = q;
 +            if (lane == 0) {
-+                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, sum);
++                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, d * isum);
 +            }
 +        }
 +        return;
@@ -1426,14 +1424,13 @@ index 3afd9db9b..1445fc5a7 100644
 +        if (g < n_groups) {
 +            const float xv = xr[k];
 +            float amax = fabsf(xv);
-+            float sum  = xv;
 +            amax = warp_reduce_max<32>(amax);
-+            sum  = warp_reduce_sum<32>(sum);
 +            const float  d = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xv / d);
++            const int isum = warp_reduce_sum<32, true>((int) q);
 +            y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].qs[lane] = q;
 +            if (lane == 0) {
-+                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, sum);
++                y[(int64_t) t*y_stride_t + (int64_t) c*n_groups + g].ds = make_half2(d, d * isum);
 +            }
 +        }
 +    }
@@ -1545,14 +1542,13 @@ index 3afd9db9b..1445fc5a7 100644
 +    const int lane = threadIdx.x;
 +    const float x = ggml_cuda_op_silu_single(GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]) * inv_hc);
 +    float amax = fabsf(x);
-+    float sum  = x;
 +    amax = warp_reduce_max<32>(amax);
-+    sum  = warp_reduce_sum<32>(sum);
 +    const float  d = amax / 127.0f;
 +    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++    const int isum = warp_reduce_sum<32, true>((int) q);
 +    y_v[t*blocks_up + kb].qs[lane] = q;
 +    if (lane == 0) {
-+        y_v[t*blocks_up + kb].ds = make_half2(d, sum);
++        y_v[t*blocks_up + kb].ds = make_half2(d, d * isum);
 +        // this block made the group's 32nd and last increment: reset the counter for the next launch, so a
 +        // persistent (zero-once) counter buffer needs no memset per call
 +        done[t*blocks_up + kb] = 0;
@@ -1704,14 +1700,13 @@ index 3afd9db9b..1445fc5a7 100644
 +    for (int t = 0; t < NT; ++t) {
 +        const float x = ggml_cuda_op_silu_single((BPR > 0 ? lov[t] : GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane])) * inv_hc);
 +        float amax = fabsf(x);
-+        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y_v[t*blocks_up + kb].qs[lane] = q;
 +        if (lane == 0) {
-+            y_v[t*blocks_up + kb].ds = make_half2(d, sum);
++            y_v[t*blocks_up + kb].ds = make_half2(d, d * isum);
 +        }
 +    }
 +    if (lane == 0) {
@@ -1744,14 +1739,13 @@ index 3afd9db9b..1445fc5a7 100644
 +        const int col = kb*32 + lane;
 +        const float x = ggml_cuda_op_silu_single(lo_t[col] * inv_hc);
 +        float amax = fabsf(x);
-+        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y_t[kb].qs[lane] = q;
 +        if (lane == 0) {
-+            y_t[kb].ds = make_half2(d, sum);
++            y_t[kb].ds = make_half2(d, d * isum);
 +        }
 +    }
 +    if (!PRE) {
@@ -1890,14 +1884,13 @@ index 3afd9db9b..1445fc5a7 100644
 +        }
 +        const float x = ggml_cuda_op_silu_single(xl[j] * inv_hc);
 +        float amax = fabsf(x);
-+        float sum  = x;
 +        amax = warp_reduce_max<32>(amax);
-+        sum  = warp_reduce_sum<32>(sum);
 +        const float  d = amax / 127.0f;
 +        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
 +        y_s[tk].qs[lane] = q;
 +        if (lane == 0) {
-+            y_s[tk].ds = make_half2(d, sum);
++            y_s[tk].ds = make_half2(d, d * isum);
 +        }
 +    }
 +    __syncthreads();
@@ -2490,14 +2483,13 @@ index 3afd9db9b..1445fc5a7 100644
 +            if (gi < NT*BPR) {
 +                const float x = ggml_cuda_op_silu_single(lov[m] * inv_hc);
 +                float amax = fabsf(x);
-+                float sum  = x;
 +                amax = warp_reduce_max<32>(amax);
-+                sum  = warp_reduce_sum<32>(sum);
 +                const float  d = amax / 127.0f;
 +                const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++                const int isum = warp_reduce_sum<32, true>((int) q);
 +                y_s[gi].qs[lane] = q;
 +                if (lane == 0) {
-+                    y_s[gi].ds = make_half2(d, sum);
++                    y_s[gi].ds = make_half2(d, d * isum);
 +                }
 +            }
 +        }
@@ -2934,15 +2926,14 @@ index 3afd9db9b..1445fc5a7 100644
 +            for (int t = 0; t < nt; ++t) {
 +                const float xi = dst[t*dst_stride_t + g*QK8_1 + lane];
 +                float amax = fabsf(xi);
-+                float sum  = xi;
 +                amax = warp_reduce_max<QK8_1>(amax);
-+                sum  = warp_reduce_sum<QK8_1>(sum);
 +                const float  d = amax / 127.0f;
 +                const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++                const int isum = warp_reduce_sum<QK8_1, true>((int) q);
 +                block_q8_1 * y = q8 + t*q8_stride_t + g;
 +                y->qs[lane] = q;
 +                if (lane == 0) {
-+                    y->ds = make_half2(d, sum);
++                    y->ds = make_half2(d, d * isum);
 +                }
 +            }
 +            if (lane == 0) {

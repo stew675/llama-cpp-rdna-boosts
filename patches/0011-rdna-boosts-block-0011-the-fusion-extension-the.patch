@@ -1,4 +1,4 @@
-From 64077ae8698359d85092111b4ccbd328622bbda9 Mon Sep 17 00:00:00 2001
+From 2a37e5f3d3e3d2f3a010d6b9bec8c3f46accf029 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -45,13 +45,13 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  ggml/src/ggml-cuda/mmvf.cu                |   11 +-
  ggml/src/ggml-cuda/mmvq.cu                |  184 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   26 +-
- ggml/src/ggml-cuda/norm.cu                |  585 +++
+ ggml/src/ggml-cuda/norm.cu                |  583 +++
  ggml/src/ggml-cuda/norm.cuh               |    6 +
  ggml/src/ggml-cuda/rope.cu                |   76 +
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  src/llama-model.cpp                       |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 23 files changed, 6016 insertions(+), 2682 deletions(-)
+ 23 files changed, 6014 insertions(+), 2682 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cu
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
@@ -8406,7 +8406,7 @@ index 9120852ff..b09ccddca 100644
  void ggml_cuda_op_ssm_conv_l2_gatebeta(
      ggml_backend_cuda_context & ctx,
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index 735cb596f..f7d4536f4 100644
+index 6b44e369b..8b9b0d4b2 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
 @@ -3,8 +3,12 @@
@@ -8422,7 +8422,7 @@ index 735cb596f..f7d4536f4 100644
  static __device__ __forceinline__ uint16_t norm_f2bf(float f) {
      uint32_t u = __float_as_uint(f);
      u += 0x7fffu + ((u >> 16) & 1u);
-@@ -1670,11 +1674,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1669,11 +1673,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
  
  // RMS_NORM at node i is one of the two FFN input norms that graph_optimize moved behind gemma4's router norm
  // (ggml-cuda.cu, the norm hub reorder): RMS_NORM(h) SCALE MUL [RMS_NORM(h) MUL] then this one, h = its input.
@@ -8463,7 +8463,7 @@ index 735cb596f..f7d4536f4 100644
          const ggml_tensor * n = cgraph->nodes[j];
          const ggml_tensor * n_src1 = n->src[1];
          while (n_src1 != nullptr && n_src1->view_src != nullptr) {
-@@ -1685,7 +1718,28 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1684,7 +1717,28 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
              continue;
          }
          const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
@@ -8492,7 +8492,7 @@ index 735cb596f..f7d4536f4 100644
  int ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
      static const bool disable_l2_norm_pair = [] { const char * e = getenv("GGML_CUDA_DISABLE_L2_NORM_PAIR"); return e != nullptr && std::atoi(e); }();
      if (disable_l2_norm_pair || i + 2 >= cgraph->n_nodes ||
-@@ -1832,3 +1886,534 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
+@@ -1831,3 +1885,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
  // the scalar wide form of rms_norm_f32 (same block size, same per-thread column order, same block_reduce, same expressions),
  // and y1 / y2 pass through an empty asm so the compiler cannot contract their products into the next add differently from
  // the separate launches, which read them from memory.  Bit-identical to those launches.  ncols <= 4*block_size.
@@ -8596,14 +8596,13 @@ index 735cb596f..f7d4536f4 100644
 +            const int ib   = col / QK8_1;
 +            const int lane = col % QK8_1;
 +            float amax = fabsf(xi);
-+            float sum  = xi;
 +            amax = warp_reduce_max(amax);
-+            sum  = warp_reduce_sum(sum);
 +            const float dq = amax / 127.0f;
 +            const int8_t q = amax == 0.0f ? 0 : roundf(xi / dq);
++            const int sum = warp_reduce_sum<32, true>((int) q);
 +            y4[ib].qs[lane] = q;
 +            if (lane == 0) {
-+                y4[ib].ds = make_half2(dq, sum);
++                y4[ib].ds = make_half2(dq, dq * sum);
 +            }
 +        }
 +    }
@@ -8871,14 +8870,13 @@ index 735cb596f..f7d4536f4 100644
 +                const int ib   = col / QK8_1;
 +                const int lane = col % QK8_1;
 +                float amax = fabsf(xi);
-+                float sum  = xi;
 +                amax = warp_reduce_max(amax);
-+                sum  = warp_reduce_sum(sum);
 +                const float dq = amax / 127.0f;
 +                const int8_t q = amax == 0.0f ? 0 : roundf(xi / dq);
++                const int sum = warp_reduce_sum<32, true>((int) q);
 +                yq[ib].qs[lane] = q;
 +                if (lane == 0) {
-+                    yq[ib].ds = make_half2(dq, sum);
++                    yq[ib].ds = make_half2(dq, dq * sum);
 +                }
 +            }
 +        }

@@ -54,6 +54,37 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261215.019 amendment: Q8_1 block-sum correction across the delivery (`ds.y = d * sum(q)`), including PR #513 folded into block `0006` (register @ioctlLR)
+
+**What it carries.**  Upstream `8fc037672` (#31247) made `quantize_q8_1` (and `quantize_mmq_q8_1`) store the
+block's correction sum as `d * sum(q)`, matching the CPU reference `quantize_row_q8_1_ref`.  The delivery's
+own Q8_1 writers, and its amended `quantize_mmq_q8_1`, had kept the pre-#31247 raw float sum; down types whose
+dot product reads `ds.y` (the Q4_0/Q5_0 family and the MMQ K-quant min term) therefore diverged from the
+unfused path.  The correction makes every writer match `quantize_q8_1` bit for bit:
+
+* block `0006` (**PR #513**, @ioctlLR): `mul_mat_vec_q_moe` (`mmvq-moe.cu`) stores
+  `d * warp_reduce_sum<QK8_1, true>((int) q)` for the 1-token fused MoE gate/up+GLU Q8_1 publish (routed and
+  shared-expert lanes).
+* block `0003`: `quantize_mmq_q8_1` restored to upstream's `int sum_q` / `sum = d * float(sum_q)`;
+  `fwht.cu`'s `has_q8_1` publish corrected.
+* block `0004`: two `fattn-common.cuh` fused FA-combine Q8_1 publishes corrected.
+* block `0007`: `gdn-norm-gate.cuh`'s shared `gdn_ng_q8_1`, `norm.cu`'s `rms_norm_q8_1_f32`, `unary.cu`'s
+  `unary_gated_q8_1_op_kernel`.
+* block `0010`: nine `hc-mix.cu` Q8_1 writers (the four collapse/mix epilogues that already used the
+  `d * isum` form were left unchanged).
+* block `0011`: `norm.cu`'s `rms_norm3_f32` next-layer norm and `rms_norm_hub_f32`.
+
+**Measured on gfx1201 / ROCm 10.2 (tree `4d96652f49af6b4b9699a6b3498e2927714c83eb`, tip `4928650e8`).**  On
+Qwen3.8-Flash-Next UD-IQ4_XS (`ffn_down_exps.weight` Q5_0 in 33/48 layers), the PR's BETA-TESTING recipe
+(`-ncmoe 32 -c 512 -b 1 -ub 1 --chunks 2`, CPU-expert env, base `GGML_CUDA_MOE_GLU_Q8=0`) reads
+**mean KLD 0.014080 / max 0.316683 / same-top 94.118 %** before the fix and **0.000001 / 0.000052 /
+100.000 %** after (PR claim 0.014080 -> 0.000000 / max ~0.00005 / 100 %).  `scripts/gate-hc-fusions.sh`
+fused-mixer anchors were re-derived for both split states (the Q8_1 correction moves that class's text; old
+rows kept in the script history); `gate-gdn-norm-gate.sh --kld`, `gate-gemma4-decode-fusions.sh`,
+`gate-lora-fusion.sh`, canonical `gate-prefill-logits.sh` (0.000000 / 100.000 %), coherence and the GPU-fault
+scan all pass.  Record: `WORKLOG.md` 261215.019; `INVARIANTS.md` r537;
+`benchmarks/2026-12-15-pr513-q8_1-sum.md`; `archive/work/fused-glu-q8-sum/`; `CONTRIBUTORS.md` (PR #513).
+
 ### 261215.017 amendment: generalized `hc_gate_mix` with exact per-32 RDNA4 INT8-WMMA (`IQ4_NL`/`Q8_0`), default-on exact + opt-in BF16, and default-on neutral RDNA3/3.5 at `mmb_min_t()` (contributor PR #515, register @zhq445078388), block `0012`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` / `mmb.cuh` / `hyperconn.cu` / `tests/test-backend-ops.cpp`:

@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.019 (r537) -- PR #513 folded: the fused MoE gate/up+GLU Q8_1 block sum is `d * sum(q)`, plus the same-class sweep over every delivery Q8_1 writer (blocks `0003`/`0004`/`0006`/`0007`/`0010`/`0011`)
+
+**What landed.**  Contributor PR #513 (`@ioctlLR` / Andrew Ward, `beta/fused-glu-q8-sum/`, register in
+`CONTRIBUTORS.md`) is folded into block `0006` as the 2-line correction in `mmvq-moe.cu`: the 1-token fused
+MoE gate/up+GLU kernel's Q8_1 publish used the raw float sum while `quantize_q8_1` stores
+`d * sum(q)` since upstream `8fc037672` (#31247), so down types that read `ds.y` (Q4_0/Q5_0 family) saw a
+different activation from the unfused path.  The same-class audit found the raw sum still in the delivery's
+amended `quantize_mmq_q8_1` (block `0003`, upstream's `int sum_q` form had been lost at the r400/r450 re-cut),
+`fwht.cu` (0003), two `fattn-common.cuh` publishes (0004), `gdn-norm-gate.cuh`/`norm.cu`/`unary.cu` (0007),
+nine `hc-mix.cu` writers (0010; four already-correct epilogues untouched), and two `norm.cu` gemma4 norms
+(0011).  All now store `d * warp_reduce_sum<..., true>((int) q)` / the restored `d * float(sum_q)`.  The
+fused-mixer anchors in `scripts/gate-hc-fusions.sh` moved on the correction and were re-derived for both split
+states (old rows kept in the script history).
+
+**Assessment and accuracy.**  PR #513's claims are accurate on gfx1201 / ROCm 10.2: Qwen3.8-Flash-Next
+UD-IQ4_XS has Q5_0 `ffn_down_exps` in 33/48 layers, and the PR's BETA-TESTING recipe reproduces **0.014080 /
+max 0.316683 / same-top 94.118 %** unpatched and **0.000001 / max 0.000052 / same top 100.000 %** with the fix
+(submitted 0.014080 -> 0.000000, max ~0.00005, 100 %).  The PR's patch applies cleanly on r536; the beta
+submission is archived at `archive/work/fused-glu-q8-sum/`.
+
+**Where it landed / trees.**  Block amendments only: `0003`, `0004`, `0006`, `0007`, `0010`, `0011` (blocks
+`0000`-`0002`, `0005`, `0008`-`0009`, `0012`-`0019`, `0300` replay strictly; closure 11, block syntax 76
+unchanged; rung reconciliation 0 unexplained).  `release.json` re-derived to `v20-8e821c729-r537`
+(deterministic tip `4928650e8`, default tree `4d96652f49af6b4b9699a6b3498e2927714c83eb`).
+
+**Gates on tree `4d96652f49af6b4b9699a6b3498e2927714c83eb` / tip `4928650e8` (gfx1201, ROCm 10.2).**
+`validate-set.sh` **OK** (21/21 strict apply/tree match, 0 optional, rung 0 unexplained, closure 11, block
+syntax 76, credit OK, Windows/system-header/hygiene OK); whole-set `all` build clean; `check-shlib-symbols.sh`
+**16/16**; `check-gen-docs.sh` ok; `check-offline-tests.sh` PASS (4 env-exempt); `gate-optional-build.sh` SKIP
+(0 artifacts); coherence 4B 1 GPU `-n 20` **100 chars `1c5d32ac537d`**, `-n 24` **`7e6229b260f6`**, 3 GPU
+`-sm tensor` `-n 24` **`7e6229b260f6`**, 27B UD-Q4_K_XL `-n 32` **171 chars `53b3ada3a8ca`**; canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-gdn-norm-gate.sh --kld` **PASS** (both models, all
+ubatch arms, prefill KLD -0.000000 / 100.000 % at -ub 1/-ub 4); `gate-gemma4-decode-fusions.sh` **PASS**
+(both splits, all hard arms identical, exact-fallback KLD 0.000000); `gate-lora-fusion.sh` **PASS**;
+`gate-hc-fusions.sh` **PASS** local and `-sm tensor` (re-derived anchors; hard arms identical); 
+`gate-spec-purity.sh --no-probe` **PASS** (plain == draft-mtp on q8_0/bf16, all four axes); `llama-batched-bench
+-npp 16 -ntg 32 -npl 1,4,8` B=1 28.80 / B=4 101.21 / B=8 150.80 t/s; GPU-fault scan clean.  Cross-arch:
+`fingon` (gfx1100) and `halo` (gfx1151) apply strictly to the tree, build `llama-cli`/`llama-perplexity`
+clean, and read coherent greedy text (`7deda6ee90ff` 27B Q5_0 on fingon, `268aa5777066` 4B Q8_0 on halo).
+
+Record: `patches/README.md` (261215.019), `INVARIANTS.md` r537,
+`benchmarks/2026-12-15-pr513-q8_1-sum.md`, `archive/work/fused-glu-q8-sum/`, `CONTRIBUTORS.md` (PR #513),
+`scripts/gate-hc-fusions.sh` (anchor history).
+
 ## 261215.018 (r536) -- the release actions: tag `v20-8e821c729-r536`, delivery push, fork re-cut (tip `985d2555b`, tree `2fa66cfbeca06bafc69c8b26ca50c772f461f204`), images left to the worker
 
 **What was published.**  The annotated tag `v20-8e821c729-r536` (on delivery commit `4c2c4d9b`) on delivery
