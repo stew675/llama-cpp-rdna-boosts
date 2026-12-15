@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.014 (r534) -- the release actions: tag `v19-8e821c729-r534`, delivery push, fork re-cut (tip `beb7a4736`, tree `28373e3bb6b358620b86332fab63cfcd2ca73aef`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r534` (tag object `1ee99c7ff4fe51249417a969a0c3158e47a969f5`, pointing at `1554ef029e`) on
+delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after
+`scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and checked it against `release.json`: tree
+`28373e3bb6b358620b86332fab63cfcd2ca73aef`, tip `beb7a4736367657c6a01c453d9d1d3cf5b413d65` (`gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same).  The optional `0100` tree on the
+new default is `bf3fa224786d590b3a35b372faeeedcb38c7da32` (sha256
+`fa2f5c0abce5691e4bfeb6154f38301afab6c86c2a75827f99d07b8beee4f453`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.013 on the same tree
+`28373e3bb6b358620b86332fab63cfcd2ca73aef` (whole-set `all` build clean, `validate-set` OK, `check-shlib-symbols`
+16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs` ok, `check-windows-paths` 6313 paths,
+`check-windows-portability` OK, `gate-optional-build` gate 47 PASS on optional tree
+`bf3fa224786d590b3a35b372faeeedcb38c7da32` (`all`, 16/16 shlibs), `gate-mtmd-mmap` gate 69 PASS including the
+`BUGGY_CLI` exit-134 negative control, coherence `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits`
+0.000000 / 100.000 % against the r533 base, GPU-fault scan clean), so the refresh owed the re-cut, the
+`.tree`/`.tip` equality and the push: the re-cut applied all 20 patches strictly at `8e821c729`, matched tree
+`28373e3bb6b358620b86332fab63cfcd2ca73aef` / tip `beb7a4736`, and pushed to the personal fork only; the fork
+checkout's generated docs match `llama-gen-docs` (`check-gen-docs.sh` ok on `~/llama.cpp`).  Note: `main` had
+moved by one commit between the fold and the push (`e9fdbb5e`, the r533 image-report update); the fold commit was
+rebased onto it (new id `1554ef029e`) and the tag moved onto the rebased commit before publishing.
+
+**PR #511.**  Merged via GitHub merge commit `9be8634c4` (recording `@ioctlLR`'s commits on `main`), then answered
+with the assessment (accepted with the alignment-before-buffer correction and the mapped-path progress
+completion; folded into block `0018`), and `beta/mmproj-mmap/` retired to `archive/work/mmproj-mmap/`.
+
 ## 261215.013 (r534) -- PR #511 folded: the CPU multimodal-projector file mapping (`MTMD_MMAP`) becomes block `0018`, with the alignment correction
 
 **What landed.**  Contributor PR #511 (`@ioctlLR` / Andrew Ward, one of seven beta candidates from one RDNA4 box,
