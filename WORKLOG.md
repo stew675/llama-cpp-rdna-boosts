@@ -16,6 +16,19 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.024 (r539) -- the release actions: tag `v20-8e821c729-r539`, delivery push, fork re-cut (tip `2842736e9`, tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8`), PR #535 closed as folded
+
+**What was published.**  The annotated tag `v20-8e821c729-r539` on delivery commit
+`0b9462c881c73e8ae700cbf1ff5ea41075880d46` on delivery `main`, pushed to `origin`; the fork's `rdna-boosts`
+branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` (`8e821c729`) and
+checked it against `release.json`: tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8`, tip
+`2842736e9f0a713d355476994e85d703b80dc8f1` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same, lease replaced `e1d2e370f`).  PR #535 answered with the fold summary and the
+issue-#217 helper correction and closed as folded; submission archived at
+`archive/work/win32-wddm-tdr-headroom-r535/`; contributor row added in `CONTRIBUTORS.md`.  The `radiance`
+watcher polls for the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only`
+is owed once it reports.
+
 ## 261215.023 (r539) -- PR #535 folded: Win32 WDDM multi-GPU shared-memory accounting and live TDR headroom guards across blocks `0007`/`0008`/`0012`
 
 **What landed.**  Contributor PR #535 (`@zhq445078388`, register in `CONTRIBUTORS.md`) is promoted into the
