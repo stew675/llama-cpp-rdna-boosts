@@ -785,6 +785,66 @@ else
     echo "  shexp fold census: ok [${shexp_on_kinds% }] (silent with the switch off)"
 fi
 
+# ---- the long-prompt hc_gate_mix prefill census (T >= 256, LLAMA_HC_GATEMIX=0/1/2) ---------------
+# The short 13-token PROMPT above never crosses the T >= 256 prefill threshold of `hc_gate_mix`.
+# Drive a deterministic ~360-token prompt (-ub 512, -n 1, -lv 4) across three explicit modes:
+#   mode=2 (opt-in)  : must emit `hc_gate_mix:` on RDNA3/3.5/4 for IQ4_NL/Q8_0/BF16 hc_*_up models
+#   mode=1 (default) : must never admit F32 xn (`f32_xn_2d=0, f32_xn_3d=0` or silent when HC16=0)
+#   mode=0 (off)     : must stay completely silent (zero `hc_gate_mix:` lines)
+echo
+GM_PROMPT_FILE="$KEEPOUT/gatemix_prompt.txt"
+python3 - "$GM_PROMPT_FILE" << 'PY'
+import sys
+line = "The quick brown fox jumps over the lazy dog while testing prefill hyperconnection gating. "
+open(sys.argv[1], "w", encoding="utf-8").write(line * 24 + "\n")
+PY
+gatemix_run() {
+    HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" timeout "$TIME_LIMIT" "$LLAMA_CLI" -m "$MODEL" \
+        -c "$CTX" -ub 512 $EXTRA_ARGS -f "$GM_PROMPT_FILE" -n 1 --seed 42 --temp 0 \
+        --no-display-prompt --single-turn -lv 4 "$@"
+}
+LLAMA_HC_GATEMIX=2 gatemix_run > "$KEEPOUT/gatemix_m2.log" 2>&1; GM_M2_RC=$?
+LLAMA_HC_GATEMIX=1 gatemix_run > "$KEEPOUT/gatemix_m1.log" 2>&1; GM_M1_RC=$?
+LLAMA_HC_GATEMIX=0 gatemix_run > "$KEEPOUT/gatemix_m0.log" 2>&1; GM_M0_RC=$?
+gm_m2_line="$(grep -m1 'hc_gate_mix:' "$KEEPOUT/gatemix_m2.log" 2>/dev/null || true)"
+gm_m1_line="$(grep -m1 'hc_gate_mix:' "$KEEPOUT/gatemix_m1.log" 2>/dev/null || true)"
+gm_m0_line="$(grep -m1 'hc_gate_mix:' "$KEEPOUT/gatemix_m0.log" 2>/dev/null || true)"
+gm_arch=0
+case "$pipe_arch_dev" in
+    gfx110[0-2]|gfx115[0-9]|gfx120[0-9]) gm_arch=1 ;;
+esac
+gm_up_type="$(types_of "$MODEL" 2>/dev/null | awk '/blk\.0\.hc_attn_up\.weight/{print $2; exit}')"
+gm_wtype_ok=0
+case "$gm_up_type" in
+    IQ4_NL|Q8_0|BF16) gm_wtype_ok=1 ;;
+esac
+echo "long-prompt hc_gate_mix census (device ${pipe_arch_dev:-unknown}, blk.0 hc_attn_up=${gm_up_type:-unknown}):"
+if [ "$GM_M2_RC" -ne 0 ] || [ "$GM_M1_RC" -ne 0 ] || [ "$GM_M0_RC" -ne 0 ]; then
+    echo "FAIL: a long-prompt hc_gate_mix arm exited (m2=$GM_M2_RC m1=$GM_M1_RC m0=$GM_M0_RC)"; fails=$((fails+1))
+else
+    if [ -n "$gm_m0_line" ]; then
+        echo "FAIL: LLAMA_HC_GATEMIX=0 still logged '$gm_m0_line' -- kill switch did not silence hc_gate_mix"; fails=$((fails+1))
+    else
+        echo "  mode=0 (off): silent"
+    fi
+    if [ -n "$gm_m1_line" ] && ! printf '%s' "$gm_m1_line" | grep -q 'f32_xn_2d=0, f32_xn_3d=0'; then
+        echo "FAIL: LLAMA_HC_GATEMIX=1 admitted F32 xn ('$gm_m1_line') -- generalized path must stay opt-in (mode=2)"; fails=$((fails+1))
+    else
+        echo "  mode=1 (default): ${gm_m1_line:-silent (legacy IQ4_NL+xn16 only)}"
+    fi
+    if [ "$gm_arch" = 1 ] && [ "$gm_wtype_ok" = 1 ]; then
+        if [ -z "$gm_m2_line" ]; then
+            echo "FAIL: LLAMA_HC_GATEMIX=2 logged no 'hc_gate_mix:' line on ${pipe_arch_dev} (${gm_up_type})"; fails=$((fails+1))
+        else
+            echo "  mode=2 (opt-in): ok [$gm_m2_line]"
+        fi
+    elif [ -n "$gm_m2_line" ]; then
+        echo "  mode=2 (opt-in): ok [$gm_m2_line]"
+    else
+        echo "  mode=2 (opt-in): reported (arch=${pipe_arch_dev:-unknown} wtype=${gm_up_type:-unknown} not in IQ4_NL/Q8_0/BF16 RDNA3/4 set)"; warns=$((warns+1))
+    fi
+fi
+
 echo
 # the kernel journal, scoped to this gate's own window (#294)
 if [ "$FAULTS" -eq 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then

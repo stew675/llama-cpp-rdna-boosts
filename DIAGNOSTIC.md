@@ -689,6 +689,34 @@ subordination; `GGML_CUDA_MMB_Q80_I8=0` is the exact-fallback A/B arm for `gate-
 
 *The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.5.*
 
+### 10.7 `LLAMA_HC_GATEMIX` — teardown census, debug switch, and long-prompt gate arm (block `0006` / `0010`)
+
+**Teardown census (`-lv 4`).**  Whenever at least one `hc_gate_mix` launch ran on a device, context teardown
+logs one `GGML_LOG_INFO` line per device (completely silent when `calls == 0`, including `LLAMA_HC_GATEMIX=0`
+and default `LLAMA_HC_GATEMIX=1` without `HC16`):
+
+```
+hc_gate_mix: dev=0 mode=2 calls=640 (bf16_xn=0, f32_xn_2d=640, f32_xn_3d=0, i8_exact=320) wtype=(iq4_nl=0, q8_0=320, bf16=320)
+```
+
+`mode` is resolved per device via `mmb_gatemix_mode_for_device(device)`; `bf16_xn` / `f32_xn_2d` / `f32_xn_3d`
+split launches by `xn` layout; `i8_exact` counts RDNA4 exact per-32 `Q8_1 x {IQ4_NL, Q8_0}` INT8-WMMA launches;
+`wtype=(iq4_nl, q8_0, bf16)` counts admitted weight layouts.
+
+**Debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`).**  Logs up to the first 4 fired launches (`HC_GATEMIX FIRED ... path=i8_exact|bf16`)
+plus every admission refusal inside `ggml_cuda_hc_gate_mix()` (`reject head/wtype/align/xn/shape` with tensor name).
+
+**Op and gate coverage.**  `tests/test-backend-ops.cpp` adds 6 `DSV4_HC_PRE` `test_hc_gate_mix` cases
+(`IQ4_NL`, `Q8_0`, `BF16` x 2D view and contiguous 3D F32 `xn` at `T=263`): under default `LLAMA_HC_GATEMIX=1`
+the census stays silent and tests pass via unfused fallback; under `LLAMA_HC_GATEMIX=2` all 6 fire
+(`i8_exact=4` on RDNA4) and pass; under `LLAMA_HC_GATEMIX=0` the census stays silent.
+`scripts/gate-hc-fusions.sh` adds a long-prompt (`T >= 256`, `-ub 512`, `-n 1`, `-lv 4`) census section checking
+`mode=2` firing, `mode=1` `f32_xn` silence, and `mode=0` complete silence.
+
+---
+
+*The default-on and opt-in catalogue rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.6.*
+
 ---
 
 ## 11. Diagnostics and profiling

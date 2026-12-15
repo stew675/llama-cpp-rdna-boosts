@@ -544,6 +544,33 @@ only (inert on `gfx1100`/`gfx1151`).  Subordinate to `GGML_CUDA_MMB=0` and to th
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.6.*
 
+### 10.6 `LLAMA_HC_GATEMIX` — fused hyper-connection gate + mix prefill (`hc_gate_mix`, opt-in generalized mode `=2`)
+
+Fuses the `qwen4exp` prefill `hc_*_up` projection and `DSV4_HC_PRE` (or unfused sigmoid/mul/collapse/scale
+chain) into one kernel launch.
+
+- `LLAMA_HC_GATEMIX=0`: off on all architectures; teardown census stays silent.
+- `LLAMA_HC_GATEMIX=1` (**shipping default** on RDNA3.5 `gfx1151` and RDNA4 `gfx1201`; opt-in on RDNA3.0
+  `gfx1100`): legacy `r527` behavior only (`IQ4_NL` weights + cached BF16 `xn16` + 2D `xn` + `T >= mmb_min_t()`,
+  MMB slot 3, legacy non-FMA epilogue).  Generalized admission is **off** at `mode=1` on every architecture.
+- `LLAMA_HC_GATEMIX=2` (**explicit opt-in** on all RDNA3/3.5/4 architectures): enables generalized admission
+  for `IQ4_NL`, `Q8_0`, and `BF16` weights (`K % 64 == 0`, `E % 32 == 0`, `hc == 4`), direct contiguous 2D
+  `[hc*E, T]` or 3D `[E, hc, T]` F32 `xn`, and `T >= min(mmb_min_t(), 256)`.  On RDNA4 (`gfx1201`) with live
+  F32 `xn`, `IQ4_NL` and `Q8_0` take the exact per-32 `Q8_1 x INT8` WMMA path (`hc_gate_mix_i8_kernel`,
+  matching MMQ / `GGML_CUDA_MMB_Q80_I8` accumulation order), while `BF16` takes `hc_gate_mix_kernel` (matching
+  `mmb_bf16_dense` WMMA order).  Under `ROCBLAS_USE_HIPBLASLT=0`, all three types match stock `r527` to
+  `0.000000` mean KLD / `100.000 %` same-top-p on `Qwen4-35B-A3B` / `Heretic` / `Flash-Next`; under shipping
+  default (`ROCBLAS_USE_HIPBLASLT=1`), `BF16` weights switch from hipBLASLt's reduction order to
+  `mmb_wmma_bf16`'s (within the model's own `HLT=1 vs HLT=0` and `-ub 256 vs -ub 512` variance), so `mode=2`
+  stays opt-in.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_HC_GATEMIX` | **`1`** (RDNA3.5/RDNA4), **`0`** (RDNA3.0) | opt-in (`=2`) / kill-switch (`=0`) | `=0` off; `=1` legacy `IQ4_NL+xn16` only (`r527` behavior); `=2` opt-in generalized `IQ4_NL`/`Q8_0`/`BF16` + live F32 `xn` at `T >= 256` (exact per-32 INT8-WMMA for `IQ4_NL`/`Q8_0` on RDNA4). |
+
+*The teardown `hc_gate_mix:` census line, debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`), and long-prompt gate arm
+are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.7.*
+
 ---
 
 ## 11. Diagnostics and profiling
