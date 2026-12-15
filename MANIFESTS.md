@@ -324,22 +324,24 @@ in CI.  The model-level gates are manual:
 7. **The mixed K/V cache (block `0004`'s dispatch since r513, NOT a default release gate)** —
    `scripts/gate-mixed-kv.sh` runs on **a build that LISTS the mixed pairs**, because a release build cannot reach
    the path at all: the delivery's `GGML_CUDA_FA_QUANTS` default is seven diagonal pairs and the pair instances exist
-   only when a build names them, so the context gate refuses every mixed pair there.  `--build` makes that variant
-   build (`-DGGML_CUDA_FA_QUANTS=<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`) and without it the gate refuses a
-   default build rather than print a vacuous PASS.  The arms:
+   only when a build names them, so the compiled-pair context gate refuses every mixed pair there.  `--build` makes
+   that variant build (`-DGGML_CUDA_FA_QUANTS=<the 7 default diagonals>;q8_0-q4_0;q8_0-q5_1`) and without it the gate
+   refuses a default build rather than print a vacuous PASS.  The arms:
    `test-backend-ops -o FLASH_ATTN_EXT` in the default, `GGML_CUDA_FA_KV_MIXED=0` and `GGML_CUDA_FA_KV_NATIVE=0`
-   arms (a clean N/N, no FAIL/NaN -- the count moves when upstream adds op cases: 7021 at r287, 7453 at r329);
-   W=1..8 width purity **maxdiff 0** for q8_0/q8_0 and the three mixed pairs at the requested split; a real
-   load + greedy decode per pair; and the non-256-head and qwen4exp refusals (a mixed pair that loads on those
-   is a FAIL).  **The two refusal arms always run** since r330: their models are defaulted (Ling-3.0-tiny and
-   Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS on this box, overridable with `--other-model`/`--qsa-model`), a missing
-   file is a FAIL, and `--no-refusals` is the only opt-out -- it counts the arms as SKIPPED and prints
+   arms (a clean N/N, no FAIL/NaN -- the count moves when upstream adds op cases: 7021 at r287, 7453 at r329), plus
+   since r526 `test-backend-ops -o FLASH_ATTN_QSA` (53/53: the 33 diagonal cases and 20 mixed K=`q8_0` V=`q4_0|q5_1`
+   cases covering VEC and QSA3 packed-block paths); W=1..8 width purity **maxdiff 0** for q8_0/q8_0 and the mixed
+   pairs at the requested split; a real load + greedy decode per pair; the non-256-head refusal; and a **positive**
+   qwen4exp QSA/QSA3 arm (Qwen3.8-Flash-Next GSQ-RCO-IQ3_XXS, `q8_0/q4_0` and `q8_0/q5_1` accepted with zero CPU
+   FlashAttention fallback -- the `-lv 2` WARN check is non-vacuous because llama-cli's default threshold hides
+   WARNs).  The non-256 refusal default is Ling-3.0-tiny, overridable with `--other-model`; a missing file is a
+   FAIL, and `--no-refusals` is the only opt-out -- it counts the refusal arm as SKIPPED and prints
    `PASS (INCOMPLETE)`, so a run cannot report `N/N` with an arm it did not exercise.
    It is a new kernel family, so a change to the tile `type_V`, `ggml_cuda_fattn_tile_type_V()`, the mixed
-   instance list or the band predicate re-runs it.  **The refusal half is covered on the default build**:
-   `tests/test-kv-cache.cpp` asserts that a mixed pair which is not the one native form (K `q8_0` with V
-   `q4_0`/`q5_1`, every attention head 256 wide, not qwen4exp) is still refused, so `scripts/check-offline-tests.sh`
-   (gate 49) is the instrument for the context gate.
+   instance list, the QSA/QSA3 pack path or the context gate re-runs it.  **The refusal half is covered on the
+   default build**: `tests/test-kv-cache.cpp` asserts that a mixed pair outside the native form is still refused,
+   and the r526 compiled-pair gate (`llama_kv_mixed_pair_supported()`) refuses an uncompiled pair on every model
+   including qwen4exp, so `scripts/check-offline-tests.sh` (gate 49) is the default-build instrument.
 8. **Idle-slot parking** — `scripts/gate-park-idle-slots.sh`: drives a park/unpark request sequence
    (a long prompt on slot 0, a short one on slot 1, a return to slot 0, a launch on slot 2) and requires the
    parking arm to be **byte-identical** to `LLAMA_SERVER_LAZY_IDLE_SLOTS=0`, with the moves traced and no

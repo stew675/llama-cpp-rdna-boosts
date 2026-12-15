@@ -736,9 +736,11 @@ the artifact's arm as a diagnostic and `auto` is the shipped default.
 
 The mixed K/V cache types are **block `0004`'s code since r513** (optional block `0101` before that), and their
 one variable is `GGML_CUDA_FA_KV_MIXED`, catalogued in §8.  **A default build does not compile the pairs**, so
-the path is unreachable until a build lists `q8_0-q4_0` / `q8_0-q5_1` in `GGML_CUDA_FA_QUANTS`; the gate is
-`scripts/gate-mixed-kv.sh --build`, which makes that variant build (`benchmarks/` has no entry for it because it
-is not a default configuration -- read `MANIFESTS.md` gate 7).
+the path is unreachable until a build lists `q8_0-q4_0` / `q8_0-q5_1` in `GGML_CUDA_FA_QUANTS`; since r526 the
+context gate probes the assigned device's FlashAttention support and refuses an uncompiled mixed pair at
+context creation instead of accepting it and falling back to CPU.  The gate is `scripts/gate-mixed-kv.sh --build`,
+which makes that variant build (`benchmarks/` has no entry for it because it is not a default configuration --
+read `MANIFESTS.md` gate 7).
 
 `optional/two-lane-prefill` (**block `0100`** — two consecutive prefill ubatches on two backend schedulers):
 

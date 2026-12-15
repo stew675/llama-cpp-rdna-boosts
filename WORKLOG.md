@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261214.025 (r526) -- PR #519 folded: native mixed K/V in QSA/QSA3, the compiled-pair context gate and the FLASH_ATTN_QSA op oracle (block `0012` + `0300`)
+
+**What landed.**  Contributor PR #519 (`@zhq445078388`, register form in `CONTRIBUTORS.md`) adds native mixed
+K=`q8_0` / V=`q4_0|q5_1` support to qwen4exp's QSA/QSA3 path: `flash_attn_qsa` templated on
+`<D,type_K,type_V>` with a native K=Q8_0 / V=dequant staging arm, `qsa3_pack_values_{q4_0,q5_1}_kernel` and the
+pack-view predicate, `ggml_flash_attn_qsa_set_packed()`'s V-type allowance, separate `type_k`/`type_v` in the
+qwen4exp QSA/QSA3 predicates and pack builders, and `llama_kv_mixed_pair_supported()` in `src/llama-context.cpp`
+which probes each KV layer's assigned device via `ggml_backend_dev_supports_op()` for FLASH_ATTN_EXT (and
+FLASH_ATTN_QSA on qwen4exp) so an uncompiled mixed pair is refused at context creation instead of silently
+placed on the CPU (QWEN4EXP exclusion lifted; MLA/DEEPSEEK32/DEEPSEEK4/DEEPSEEK41 retained).
+`tests/test-backend-ops.cpp` adds 20 mixed `FLASH_ATTN_QSA` cases (VEC and QSA3 packed, GQA 8/12) — 53/53 on
+both default and mixed-quant builds.  `scripts/gate-mixed-kv.sh` adds `FLASH_ATTN_QSA` to arm 1 and turns the
+qwen4exp arm into a positive mixed-KV check.  Default `GGML_CUDA_FA_QUANTS` is unchanged (no mixed pair compiled).
+
+**Assessment and corrections.**  Every checkable claim reproduced on gfx1201/ROCm 10.2; the contributor's
+Windows arms remain theirs and the README's mixed-model arms were submitted as tested with #520 (QSA support
+is self-contained; verified without #520).  Two corrections folded: (1) the direct V `q4_0`/`q5_1` QSA3 pack
+is restricted to K=`q8_0` (the mixed pair) in `qwen4exp.cpp`/`fattn-qsa3.cu`/`ggml.c`, matching the test
+helper and keeping the diagonal `q4_0/q4_0`/`q5_1/q5_1` paths on their F16-cast V packs; (2) the new
+`qsa_mixed` gate arm runs `-lv 2` so its `assigned to device CPU` WARN check is non-vacuous (llama-cli's
+default ERROR threshold hides the WARN; confirmed on unpatched r525).  Docs corrected: `DIAGNOSTIC.md` §8's
+`GGML_CUDA_FA_KV_MIXED` row (a `=0` arm now makes the pair unsupported and the context refuses, not only an
+A/B staging arm), `MANIFESTS.md` gate 7 and `ENVIRONMENT.md`; contributor row, `INVARIANTS.md` r526,
+`patches/README.md` 261214.025 + block `0012`; the wip campaign archived at
+`archive/work/qsa-mixed-kv-r515/`.
+
+**Where it landed / tree.**  All six code files' current shapes live in block `0012` (the QSA template and
+QSA graph/context seams are there) and the mixed-form error line in block `0300`; no new block.  The r526
+default tree is `75fa909ec48800e66180fd51a787c78a68a9b6f6` (canonical tip `ac660891e`); optional `0100` was
+re-cut on it (`git am` STRICT): sha256 `f90f4018dd21966a5b7f1ac4989ae65d42ad79bec1d234ac2860687c27577e34`, tree
+`4ccb96c10f287abb0d9de31d50223dc79ad4ed28`.  Gates run on the tree: `validate-set.sh`, whole-set `all` build,
+`check-shlib-symbols.sh`, `check-offline-tests.sh`, `check-gen-docs.sh`, `check-windows-paths.sh`,
+`gate-mixed-kv.sh --build`, `gate-prefill-logits.sh`, coherence, optional gate 47 build, GPU-fault scan — see
+the release-actions entry for the verdicts.
+
 ## 261214.024 (r525) -- the release actions: tag `v19-8e821c729-r525`, delivery push, fork re-cut (tip `4a377288c`, tree `8ad9bbc1a685`), images left to the worker
 
 **What was published.**  The annotated tag `v19-8e821c729-r525` (tag object `906901574`, pointing at

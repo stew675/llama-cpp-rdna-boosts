@@ -26,23 +26,28 @@
 #
 # THE ARMS (all required unless --quick):
 #   1. test-backend-ops -o FLASH_ATTN_EXT, three settings: the default (native read), the staged
-#      kill-switch (GGML_CUDA_FA_KV_MIXED=0) and all-staged (GGML_CUDA_FA_KV_NATIVE=0).  It builds
+#      kill-switch (GGML_CUDA_FA_KV_MIXED=0) and all-staged (GGML_CUDA_FA_KV_NATIVE=0), plus
+#      test-backend-ops -o FLASH_ATTN_QSA (the op-matrix oracle covering mixed K=q8_0 / V=q4_0|q5_1
+#      on both the VEC decode/verify path and the QSA3 packed-block WMMA pack kernels).  It builds
 #      mixed pairs directly, which bypasses the context gate -- that is how the original NaN was
-#      found -- so it is the oracle for the tile contract.
+#      found -- so it is the oracle for both the tile and QSA contracts.
 #   2. W=1..8 width purity (test-logits-width-probe) for q8_0/q8_0 and each mixed pair, at the
 #      requested split.  Every row must be bit-identical to W=8 (maxdiff 0): a mixed pair is a new
 #      kernel family, and the verify width may not select a different reduction order.
 #   3. A real load + greedy decode for q8_0/q8_0 (the same-type control) and each mixed pair, so the
 #      context gate, the graph and the launcher are exercised together (the op test never builds a
 #      KV cache).
-#   4. The refusals: the same mixed pair on a model whose heads are not 256-wide, and on a qwen4exp
-#      model (its QSA op asserts K->type == V->type), must fail at context creation with the
-#      "models require the same K and V cache types" message.  a refusal that does not fire is a FAIL.
-#      **Both arms ALWAYS run**: the two models are defaulted (override with --other-model /
-#      --qsa-model), a MISSING file is a FAIL, and --no-refusals is the only way to skip them --
-#      which counts them as SKIPPED and denies the run a clean "N/N PASS" verdict (see the summary).
-#      Before r330 the two arms were opt-in and an unpassed model was a silent no-op that was not
-#      counted, so a run could report 12/12 with arm 4 never exercised (r328's own record did).
+#   4. The non-256 refusal and the qwen4exp QSA/QSA3 mixed-KV arm:
+#      - A model whose heads are not 256-wide (--other-model) must still fail at context creation
+#        with the "models require the same K and V cache types" message; a refusal that does not
+#        fire is a FAIL.
+#      - A qwen4exp model (--qsa-model) now supports native mixed K=q8_0 with V=q4_0 or q5_1 in
+#        both QSA decode and QSA3 packed prefill (when the pair is compiled into GGML_CUDA_FA_QUANTS),
+#        so this arm exercises the supported mixed pairs on --qsa-model and verifies that context
+#        creation succeeds with no CPU FlashAttention fallback and produces greedy tokens.
+#      **Both models are DEFAULTED** (override with --other-model / --qsa-model): a MISSING file is
+#      a FAIL, and --no-refusals skips the refusal check (counted as SKIPPED, denying a clean
+#      "N/N PASS" verdict).
 #   5. check-gpu-faults.sh over the gate's own window.
 #
 # USAGE:
@@ -54,9 +59,9 @@
 #     --p N / --ub N     width-probe prompt / ubatch (default: 1500 / 512)
 #     --other-model FILE a model whose attention heads are NOT all 256-wide, for the refusal arm
 #                        (default: the Ling-3.0-tiny on this box)
-#     --qsa-model FILE   a qwen4exp model, for the QSA refusal arm (default: Qwen3.8-Flash-Next
+#     --qsa-model FILE   a qwen4exp model, for the QSA/QSA3 mixed-KV arm (default: Qwen3.8-Flash-Next
 #                        GSQ-RCO-IQ3_XXS)
-#     --no-refusals      skip both refusal arms on purpose; they are counted as SKIPPED and the
+#     --no-refusals      skip the non-256 refusal arm on purpose; it is counted as SKIPPED and the
 #                        verdict is printed as PASS (INCOMPLETE)
 #     --quick            skip 1's staged arms and 2's individual pairs (the fast smoke)
 #     --no-faults        skip the kernel-journal check (a box with no readable journal)
@@ -213,6 +218,22 @@ if [ "$QUICK" = 0 ]; then
         [ "$FAIL" = 0 ] || { echo "    log: $log"; break; }
         rm -f "$log"
     done
+    if [ "$FAIL" = 0 ]; then
+        log="$(mktemp)"
+        if HIP_VISIBLE_DEVICES="$FIRST_DEV" timeout 1800 \
+                "$OPS" test -o FLASH_ATTN_QSA >"$log" 2>&1; then
+            line="$(grep -oE '[0-9]+/[0-9]+ tests passed' "$log" | tail -1)"
+            if [ -n "$line" ] && ! grep -qE 'FAIL|NaN' "$log" && \
+                    awk -F'[/ ]' '{exit !($1 == $2 && $1 > 0)}' <<<"$line"; then
+                pass "FLASH_ATTN_QSA (mixed K8V4/K8V5_1 + QSA3 pack oracle) $line"
+            else
+                fail "FLASH_ATTN_QSA: no clean N/N pass (${line:-none})"
+            fi
+        else
+            fail "FLASH_ATTN_QSA exited non-zero (log $log)"
+        fi
+        [ "$FAIL" = 0 ] && rm -f "$log" || echo "    log: $log"
+    fi
 fi
 
 # ---- 2. width purity for the same-type control and each reachable pair --------
@@ -258,11 +279,11 @@ for kvv in $text_pairs; do
     rm -f "$log"
 done
 
-# ---- 4. the refusals that must still fire ------------------------------------
+# ---- 4. non-256 refusal and qwen4exp QSA/QSA3 mixed-KV arm -------------------
 refusal() {
     local model="$1" why="$2"
     if [ ! -f "$model" ]; then
-        fail "refusal ($why): no model $model -- pass --other-model / --qsa-model, or --no-refusals to skip this arm on purpose"
+        fail "refusal ($why): no model $model -- pass --other-model, or --no-refusals to skip this arm on purpose"
         return
     fi
     log="$(mktemp)"
@@ -276,13 +297,41 @@ refusal() {
     fi
     rm -f "$log"
 }
+qsa_mixed() {
+    local model="$1"
+    if [ ! -f "$model" ]; then
+        fail "qwen4exp QSA mixed-KV: no model $model -- pass --qsa-model"
+        return
+    fi
+    local qsa_pairs="q4_0 q5_1"
+    [ "$QUICK" = 1 ] && qsa_pairs="q4_0"
+    local args=()
+    [ -n "$SPLIT" ] && args=(-sm "$SPLIT")
+    for kvv in $qsa_pairs; do
+        log="$(mktemp)"
+        if HIP_VISIBLE_DEVICES="$DEVICE" timeout 900 "$CLI" -m "$model" -ngl 99 "${args[@]}" \
+                -fa on --cache-type-k q8_0 --cache-type-v "$kvv" -c 8192 \
+                -f "$PROMPT" -n 32 --seed 42 --temp 0 --no-display-prompt --single-turn -lv 2 \
+                >"$log" 2>&1; then
+            if grep -q 'models require the same K and V cache types' "$log"; then
+                fail "qwen4exp QSA q8_0/$kvv was refused (should be accepted; log $log)"
+            elif grep -q 'flash attention is assigned to device CPU' "$log"; then
+                fail "qwen4exp QSA q8_0/$kvv silently fell back to CPU flash attention (log $log)"
+            else
+                pass "qwen4exp QSA q8_0/$kvv (32 greedy tokens, GPU native)"
+            fi
+        else
+            fail "qwen4exp QSA q8_0/$kvv exited non-zero (log $log)"
+        fi
+        [ "$FAIL" = 0 ] && rm -f "$log" || { echo "    log: $log"; break; }
+    done
+}
 if [ "$NO_REFUSALS" = 1 ]; then
     skip "refusal (heads not 256-wide) -- --no-refusals"
-    skip "refusal (qwen4exp QSA) -- --no-refusals"
 else
     refusal "$OTHER_MODEL" "heads not 256-wide"
-    refusal "$QSA_MODEL"   "qwen4exp QSA"
 fi
+qsa_mixed "$QSA_MODEL"
 
 # ---- 5. the kernel journal ---------------------------------------------------
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then

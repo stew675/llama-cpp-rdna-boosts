@@ -6338,3 +6338,39 @@ Record: `WORKLOG.md` 261214.021; `patches/README.md` (261214.021 + block `0012`)
    `BF16_THRESHOLD=0`.  The fold touches blocks `0002`, `0003`, `0007`, `0012` and `0016` (no new block;
    closure 11, syntax 76); `GGML_CUDA_AR_LARGE_KERNEL` is `DIAGNOSTIC.md` §6 and
    `GGML_CUDA_AR_LARGE_BLOCKS` is `ENVIRONMENT.md` §6.
+
+## r526 (2026-12-14, contributor PR #519, @zhq445078388) -- native mixed K/V in QSA/QSA3 and the compiled-pair context gate
+
+1. **QSA/QSA3 mixed pairs are real native arms, and the default pair list is untouched.**  `flash_attn_qsa` is
+   templated on `<D, type_K, type_V>` with a native K=Q8_0 / V=`q4_0|q5_1` dequant staging arm;
+   `qsa3_pack_values_{q4_0,q5_1}_kernel` packs natural V views directly for the F16 QSA3 blocks.  The pack path is
+   restricted to the **mixed** pair (K=Q8_0, V=`q4_0|q5_1`): diagonal `q4_0/q4_0` and `q5_1/q5_1` qwen4exp
+   prefill paths keep their graph F16-cast V pack (the submission's production code allowed direct V packing for
+   any K, disagreeing with its own test helper and changing diagonal behavior without an oracle; the fold
+   restored the K=Q8_0 restriction across `qwen4exp.cpp`, `fattn-qsa3.cu` and `ggml.c`).  `GGML_CUDA_FA_QUANTS`
+   stays seven diagonal pairs; `test-backend-ops -o FLASH_ATTN_QSA` is **53/53** (33 diagonal + 20 mixed cases:
+   VEC D=128/256, GQA 8/12 and QSA3 packed WMMA GQA 8/12) on both the default and the mixed-pair builds.
+2. **The context gate now refuses an uncompiled mixed pair instead of silently running it on CPU.**
+   `llama_kv_mixed_pair_supported()` builds minimal FLASH_ATTN_EXT (and, for qwen4exp, FLASH_ATTN_QSA) probe
+   tensors and asks each KV layer's assigned device via `ggml_backend_dev_supports_op()`.  On the default build
+   `-ctk q8_0 -ctv q4_0|q5_1` is cleanly refused at context creation on Qwen3.8-27B and Qwen4-35B-A3B with the
+   `"models require the same K and V cache types"` message (previously Qwen3.8-27B was accepted and every FA node
+   was placed on the CPU; Qwen4-35B-A3B was refused by the old QWEN4EXP check).  On a build that lists the pair,
+   both models run both mixed pairs with zero `assigned to device CPU` at `-lv 2`; `GGML_CUDA_FA_KV_MIXED=0`
+   makes the pair unsupported and the context is refused (so `DIAGNOSTIC.md` §8's old "gate still accepts, =0 is
+   only an A/B staging arm" text was stale and is corrected).
+3. **A log-grep gate arm must raise the verbosity the message lives at.**  The submission's new
+   `scripts/gate-mixed-kv.sh` qwen4exp arm grepped for the `resolve_fused_ops` device-mismatch warning while
+   running `llama-cli` at its default ERROR threshold, so the check was vacuous (measured on unpatched r525:
+   the WARN is absent with no `-lv` and present at `-lv 2`).  The arm now passes `-lv 2`.  This is the same
+   AGENTS.md `-lv` mapping that hides library INFO/WARN below level 2/4.
+4. **Where it landed / what did not change.**  All six files' final shapes live in block `0012` (the QSA kernel
+   template and QSA graph/context seams are already there); the block `0300` error line carries the new
+   compiled-pair message.  No new block; closure 11, block syntax 76.  The mixed real-model measurements in the
+   submission's README were run together with #520; the QSA mixed support is self-contained without #520 and
+   #520's alloc/host fixes are separate.  `scripts/gate-mixed-kv.sh --build`, `check-shlib-symbols.sh`,
+   `check-offline-tests.sh`, `gate-prefill-logits.sh`, the whole-set `all` build, coherence and the optional
+   `0100` re-cut are the gates.
+
+Record: `WORKLOG.md` 261214.025; `patches/README.md` (261214.025 + block `0012`); `CONTRIBUTORS.md` (PR #519);
+`DIAGNOSTIC.md` §8; `MANIFESTS.md` gate 7; `optional/two-lane-prefill/README.md`; `archive/work/qsa-mixed-kv-r515/`.

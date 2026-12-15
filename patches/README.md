@@ -95,6 +95,42 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 Block `0004`'s file count is `template-instances/*.cu` (the FA instantiations); `0008`'s `+14569` is the expert
 cache's engine core; `0012` is the seam layer, so it carries the largest file set after the instances.
 
+### 261214.025 amendment: native mixed K/V in QSA/QSA3, the compiled-pair context gate and the FLASH_ATTN_QSA op oracle (contributor PR #519, register @zhq445078388), block `0012` (+ `0300` error line)
+
+**What it carries.**  Contributor PR #519 (`@zhq445078388`, register in `CONTRIBUTORS.md`; the PR's `wip/`
+campaign archived at `archive/work/qsa-mixed-kv-r515/`) adds native mixed K=`q8_0` / V=`q4_0|q5_1` support to
+the qwen4exp sparse-attention path and an op-matrix oracle for it.  `flash_attn_qsa` is templated on
+`<D, type_K, type_V>` with a native K=Q8_0 / V=dequant staging arm; `fattn-qsa3.cu` adds
+`qsa3_pack_values_{q4_0,q5_1}_kernel` and the pack-view predicate serves V Q4_0/Q5_1 **only when K is Q8_0**
+(the mixed pair), so the diagonal q4_0/q4_0 and q5_1/q5_1 qwen4exp prefill paths keep their F16-cast V packs;
+`ggml_flash_attn_qsa_set_packed()` allows packed V Q4_0/Q5_1 only for K=Q8_0; `qwen4exp.cpp` separates
+`type_k`/`type_v` in the QSA/QSA3 predicates and pack builders; `llama_kv_mixed_pair_supported()` probes each
+KV layer's assigned device via `ggml_backend_dev_supports_op()` for FLASH_ATTN_EXT (and FLASH_ATTN_QSA on
+qwen4exp) so an uncompiled mixed pair is **refused at context creation** instead of accepted and silently
+placed on the CPU, lifting the QWEN4EXP exclusion while retaining MLA/DeepSeek32/DeepSeek4/DeepSeek41.
+`tests/test-backend-ops.cpp` extends `test_flash_attn_qsa` with independent `type_K`/`type_V` and adds 20
+mixed cases (VEC D=128/256/GQA 8/12 and QSA3 packed WMMA GQA 8/12, 53/53 both arms against the CPU reference).
+`scripts/gate-mixed-kv.sh` adds `FLASH_ATTN_QSA` to arm 1 and converts the qwen4exp arm to positive mixed-KV
+verification; its CPU-fallback check runs with `-lv 2` because the `resolve_fused_ops` device-mismatch line is
+a WARN that llama-cli's default ERROR threshold hides (found on review).  The default `GGML_CUDA_FA_QUANTS`
+list is unchanged: no mixed pair is compiled by default.
+
+**What the fold verified and adjusted.**  The submission was cut at r515 and applies cleanly to r525; the
+review folded two corrections: (1) the K=Q8_0 restriction on the V Q4_0/Q5_1 pack path (the submitted
+production code allowed it for any K, which silently changed the diagonal q4_0/q4_0 and q5_1/q5_1 paths and
+disagreed with its own test helper); (2) the `-lv 2` gate fix above.  On gfx1201/ROCm 10.2 the default build
+passes `FLASH_ATTN_QSA` 53/53 and refuses `q8_0/q4_0`/`q8_0/q5_1` on Qwen3.8-27B and Qwen4-35B-A3B with the
+same-K/V message; the mixed-pair build passes 53/53 and both models accept both mixed pairs with zero CPU
+fallback (`-lv 2`), while `GGML_CUDA_FA_KV_MIXED=0` is cleanly refused.  The contributor's Windows arms remain
+theirs.  The mixed real-model arms were submitted as tested together with PR #520; #519's QSA support is
+self-contained (verified without #520) and #520's alloc/host fixes remain a separate PR.
+
+**Where it landed.**  The QSA/QSA3 kernel templates, qwen4exp predicates/pack builders, context-gate probe
+and `test-backend-ops` cases sit in block `0012` (the block that already owns the templated QSA kernel and the
+QSA graph/context seams); the block `0300` error line carries the new mixed-form message.  No new block;
+closure 11, block syntax 76.  `DIAGNOSTIC.md` §8 (`GGML_CUDA_FA_KV_MIXED`), `ENVIRONMENT.md` and `MANIFESTS.md`
+gate 7 are corrected for the compiled-pair refusal; optional `0100` is re-cut on the new default tree.
+
 ### 261214.023 amendment: the host-staged full-duplex N-GPU large-tensor all-reduce (contributor PR #514, register @zhq445078388), blocks `0002` + `0003` + `0007` + `0012` + `0016`
 
 **What it carries.**  Contributor PR #514 (`@zhq445078388`, register in `CONTRIBUTORS.md`; the PR's `wip/`
@@ -3218,6 +3254,8 @@ Q6_K-hc model is re-baselined while prefill at ub > 8 stays the exact chain.  Th
 are updated in blocks `0010`/`0012`'s shared files so every backend stays consistent.
 
 **r525 (contributor PR #514, @zhq445078388): the large-kernel geometry constants and `GGML_CUDA_AR_LARGE_KERNEL` / `GGML_CUDA_AR_LARGE_BLOCKS` init reads.**  The behaviour is in block `0002`, `DIAGNOSTIC.md` §6 and `ENVIRONMENT.md` §6; `INVARIANTS.md` r525.
+
+**r526 (contributor PR #519, @zhq445078388): native mixed K=q8_0 / V=q4_0|q5_1 in QSA/QSA3 and the compiled-pair context gate.**  `flash_attn_qsa` is templated on `<D,type_K,type_V>` (native K=Q8_0 / V=dequant arm); `qsa3_pack_values_{q4_0,q5_1}_kernel` and the pack-view predicate accept V Q4_0/Q5_1 only with K=Q8_0 (the mixed pair; diagonal V packs keep their F16 cast); `ggml_flash_attn_qsa_set_packed()` allows those V types only for K=Q8_0; `qwen4exp.cpp` separates `type_k`/`type_v` in the QSA/QSA3 predicates and pack builders; `llama_kv_mixed_pair_supported()` probes the assigned device(s) via `ggml_backend_dev_supports_op()` (FLASH_ATTN_EXT, and FLASH_ATTN_QSA on qwen4exp) so an uncompiled pair is refused at context creation instead of falling back to CPU, lifting the QWEN4EXP exclusion while retaining MLA/DeepSeek32/DeepSeek4/DeepSeek41; `test-backend-ops` adds 20 mixed `FLASH_ATTN_QSA` cases (53/53 default and mixed builds).  The mixed-form error text is block `0300`'s; `INVARIANTS.md` r526, `DIAGNOSTIC.md` §8, `MANIFESTS.md` gate 7.
 
 ### `0013` — F5/F6 · the MTP draft family
 *+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*
