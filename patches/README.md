@@ -54,6 +54,34 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261215.021 amendment: the GDN MTP verify-step launch folds (contributor PR #534, register @briansp2020), blocks `0007` + `0010` + `0011` + `0012` + `0016`
+
+**What it carries.**  On the `rs_replay` GDN path with `--spec-type draft-mtp` (Qwen4-35B-A3B and Flash-Next),
+eight bit-identical launch folds move the verify step's small launches into the window-form conv launch and
+the GDN launch's norm finisher: (1) the direct conv reads the `CONT` window transposed and launches at the
+`CONT`; (2) it writes the tail store into the cache row; (3) the replay-row form reads the window straight
+from the cache row (history and window gathers elided); (4) the F32 gate/beta rows plus beta SIGMOID run in
+the same launch; (5) the output gated norm scan reaches past the verify-width replay stores; (6) the Q8_0
+merged gate/beta rows run in the same launch; (7)/(8) the pending-input gather batch is copied by the Q8_0
+or F32 conv launch.  The dispatch surface is in block `0011` (`get_rows_batch`, the merged gate/beta defer
+arguments), `mmvf.cu`/`mmvf.cuh` in block `0010`, `ssm-gate-beta-q8.cuh` and the Q8_0 row helper in block
+`0007`, the GDN conv/replay-row and fold kernels in block `0012`, and the graph hooks/holds in block `0016`.
+Every fold has a default-on kill switch (`DIAGNOSTIC.md` §62).
+
+**Verified.**  Gate 70 (`scripts/gate-gdn-verify-folds.sh`) PASS on gfx1201: Qwen4 Q4_K_XL MTP-3 census
+`gdn_conv_row` 30 folded, `gdn_front_gb` 30 folded / 30 batches copied, `gdn_ng` fired; every kill switch
+dropped its own count to 0; default == all-off text `cdeb518282f5`; Flash-Next UD-IQ4_XS 2x R9700 `-sm tensor
+--n-cpu-moe 24`: F32 fold/copy fired, `FRONT_GB` and `FRONT_GB_ROWS` stood down, default == all-off
+`69fa796f489b`; GPU faults clean.  Same-seed MTP text also matched the r537 build on Qwen4 Q4_K_XL (1 and 2
+GPU tensor, 64 and long prompt) and Flash-Next (2 GPU tensor).  `test-logits-width-probe` on Qwen4 Q4_K_XL
+and (gfx1100) IQ4_XS read `maxdiff_vs_W8=0` on every line and identical on/off hashes; gfx1100 and gfx1151
+build clean and read identical on/off MTP text (gfx1151 inert for the arch-gated folds, wave prefill
+unchanged).  Local 2-GPU tensor MTP-3 generation `207.2` vs `200.2` t/s (+3.5 %, 2 rounds); contributor's
+gfx1100/RDNA4 single-card claims are in the archived campaign.  Whole-set `all` build, `validate-set.sh`,
+`check-shlib-symbols.sh`, `gate-gdn-conv-norm-wave.sh`, `gate-gdn-norm-gate.sh`/`gate-gdn-epi.sh` regression
+arms and the release ladder are recorded in `WORKLOG.md` 261215.021 and `benchmarks/2026-12-15-pr534-gdn-verify.md`.
+Record: `archive/work/gdn-verify-r531/`, `CONTRIBUTORS.md` (PR #534), `DIAGNOSTIC.md` §62, `ENVIRONMENT.md` §62.
+
 ### 261215.019 amendment: Q8_1 block-sum correction across the delivery (`ds.y = d * sum(q)`), including PR #513 folded into block `0006` (register @ioctlLR)
 
 **What it carries.**  Upstream `8fc037672` (#31247) made `quantize_q8_1` (and `quantize_mmq_q8_1`) store the

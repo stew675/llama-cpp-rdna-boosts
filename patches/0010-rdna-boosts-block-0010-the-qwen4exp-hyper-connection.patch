@@ -1,4 +1,4 @@
-From 8d740b6640c7c5b84714ff9b8a86275ca22bbf08 Mon Sep 17 00:00:00 2001
+From 90d4e55e574cd7922d1a7a51102d9372e8d2fb6f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/20] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -116,7 +116,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/indexer-topk.cuh           |    5 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |  189 +-
  ggml/src/ggml-cuda/mmb.cu                     |    3 +
- ggml/src/ggml-cuda/mmvf.cu                    |   39 +-
+ ggml/src/ggml-cuda/mmvf.cu                    |   63 +-
  ggml/src/ggml-cuda/mmvf.cuh                   |    2 +
  .../template-instances/generate_cu_files.py   |    4 +
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
@@ -124,7 +124,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/models/qwen4exp.cpp                       |  202 +-
  tests/test-backend-ops.cpp                    |  226 +-
  tools/llama-bench/llama-bench.cpp             |    1 +
- 33 files changed, 7234 insertions(+), 77 deletions(-)
+ 33 files changed, 7258 insertions(+), 77 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index eaa4d2350..4cb320505 100644
@@ -7536,7 +7536,7 @@ index faa7ee19f..27abc549e 100644
  static void mmb_routed_kernel_dispatch(const ggml_tensor * w, dim3 gbig, dim3 gsmall, cudaStream_t stream,
          const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 8b47be384..b8f55da29 100644
+index 3927e05fb..f219b1c08 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -2,6 +2,7 @@
@@ -7595,7 +7595,38 @@ index 8b47be384..b8f55da29 100644
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
  
-@@ -1607,6 +1616,10 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1518,6 +1527,30 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+             !ggml_cuda_should_use_mmvf(wb, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false)) {
+         return 0;
+     }
++    if (defer != nullptr) {
++        // the launch below for the F32 pair: mul_mat_vec_f<float, float, y->ne[1], 256, false, false, true> on a 32-wide warp
++        // (the vb arm never takes a gate / beta launch), the projection's flat shape [nr, T] as dst
++        const int64_t s_y = y->nb[1] / sizeof(float);
++        const int64_t s_d = alpha_w->nb[1] / sizeof(float);
++        if (wa->type != GGML_TYPE_F32 || warp_size != 32 || y->ne[1] > 4 || wa->ne[0] % 2 != 0 || s_y % 2 != 0 ||
++                (wa->nb[1] / sizeof(float)) % 2 != 0 || ggml_cuda_mmvf_block_size(wa->ne[0], cc, warp_size) != 256) {
++            return 0;
++        }
++        defer->x_alpha        = (const float *) wa->data;
++        defer->x_beta         = (const float *) wb->data;
++        defer->y              = (const float *) y->data;
++        defer->dst_alpha      = (float *) gate_mul->data;
++        defer->dst_beta       = (float *) beta_w->data;
++        defer->dt             = (const float *) dt->data;
++        defer->a              = (const float *) ssm_a->data;
++        defer->nrows          = (int) nr;
++        defer->ncols2         = (int) (wa->ne[0] / 2);
++        defer->ncols_dst      = (int) y->ne[1];
++        defer->stride_row     = (int) (wa->nb[1] / sizeof(float));
++        defer->stride_col_y2  = (int) (s_y / 2);
++        defer->stride_col_dst = (int) s_d;
++        return 7;
++    }
+     ggml_cuda_mm_fusion_args_device gb{};
+     gb.gb_x2    = wb->data;
+     gb.gb_dst2  = (float *) beta_w->data;
+@@ -1608,6 +1641,10 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      if (!disjoint(add, y) || !disjoint(add, w)) {
          return 0;
      }
@@ -7607,10 +7638,10 @@ index 8b47be384..b8f55da29 100644
      sa.sma_x      = (const float *) x->data;
      sa.sma_y      = (const float *) r->data;
 diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
-index 3b5a6adec..f0dd51bd2 100644
+index dc18bff9a..8a3f5f112 100644
 --- a/ggml/src/ggml-cuda/mmvf.cuh
 +++ b/ggml/src/ggml-cuda/mmvf.cuh
-@@ -21,3 +21,5 @@ void ggml_cuda_op_mul_mat_vec_f(
+@@ -44,3 +44,5 @@ void ggml_cuda_op_mul_mat_vec_f(
      const int64_t src1_padded_row_size, cudaStream_t stream);
  
  bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id);

@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.021 (r538) -- PR #534 folded: the GDN MTP verify-step launch folds across blocks `0007`/`0010`/`0011`/`0012`/`0016`
+
+**What landed.**  Contributor PR #534 (`@briansp2020`, register in `CONTRIBUTORS.md`) is promoted into the
+existing layer blocks (no new block): the rs_replay window-form GDN conv launched at the CONT, its cache-row
+tail store, the replay-row window read, the F32 and Q8_0 gate/beta fold (the Q8_0 row helper shared in a new
+`ssm-gate-beta-q8.cuh`), the pending-input gather copies and the verify-width output-norm scan.  Eight default-on
+kill switches and two censuses are documented in `DIAGNOSTIC.md` §62 / `ENVIRONMENT.md` §62; gate 70
+(`scripts/gate-gdn-verify-folds.sh`) is added.  The submission's campaign moved whole to
+`archive/work/gdn-verify-r531/`.
+
+**Verified.**  Gate 70 PASS on gfx1201 (Qwen4 Q4_K_XL MTP-3: `gdn_conv_row` 30 folded, `gdn_front_gb` 30
+folded / 30 batches copied, `gdn_ng` fired; every switch stood down to 0; text `cdeb518282f5` ON == all-off;
+Flash-Next IQ4_XS 2x R9700 `-sm tensor --n-cpu-moe 24`: F32 fold/copy fired, `FRONT_GB`/`FRONT_GB_ROWS` stood
+down, text `69fa796f489b`; GPU faults clean).  Same-seed MTP text matched the r537 build on Qwen4 Q4_K_XL
+(1 GPU, 2 GPU tensor, long prompt) and Flash-Next (2 GPU tensor).  `test-logits-width-probe` on Qwen4 Q4_K_XL
+and gfx1100 IQ4_XS read `maxdiff_vs_W8=0` on every line and identical ON/OFF hashes; gfx1100 and gfx1151 trees
+built clean and read identical ON/OFF MTP text (gfx1151 arch-inert; long-prompt wave prefill identical).
+Local 2-GPU tensor Qwen4 Q4_K_XL MTP-3 `llama-cli` generation 207.2 vs 200.2 t/s (+3.5 %, two rounds).
+Whole-set `all` build, `validate-set.sh`, `check-shlib-symbols.sh`, `check-windows-portability.sh`,
+`check-credit.sh`, `gate-gdn-conv-norm-wave.sh`, `gate-gdn-norm-gate.sh` and `gate-prefill-logits.sh` recorded in
+`benchmarks/2026-12-15-pr534-gdn-verify.md`; the release actions follow in 261215.022.
+
 ## 261215.020 (r537) -- the release actions: tag `v20-8e821c729-r537`, delivery push, fork re-cut (tip `4928650e8`, tree `4d96652f49af6b4b9699a6b3498e2927714c83eb`), PR #513 closed as folded
 
 **What was published.**  The annotated tag `v20-8e821c729-r537` on delivery commit `a0f7e4d17d6543a3a7f97c4e4cfacbb4ef106e7a` on delivery `main`, pushed to `origin`; the fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` (`8e821c729`) and checked it against `release.json`: tree `4d96652f49af6b4b9699a6b3498e2927714c83eb`, tip `4928650e8b605f3bed57ad21b7de694f7e640c57` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same, and the lease replaced `985d2555b`).  PR #513 answered with the assessment and closed as folded; submission archived at `archive/work/fused-glu-q8-sum/`; contributor row added in `CONTRIBUTORS.md`.  The `radiance` watcher polls for the tag and builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.

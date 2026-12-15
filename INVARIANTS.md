@@ -6815,3 +6815,31 @@ Record: `WORKLOG.md` 261215.017; `patches/README.md` (261215.017 + block `0012`)
 
 Record: `WORKLOG.md` 261215.019; `patches/README.md` 261215.019; `benchmarks/2026-12-15-pr513-q8_1-sum.md`;
 `archive/work/fused-glu-q8-sum/`; `CONTRIBUTORS.md` (PR #513).
+
+## r538 (2026-12-15, contributor PR #534, @briansp2020) — the GDN MTP verify-step launch folds are bit-identical and arch-gated
+
+1. **What it is.**  On the `rs_replay` GDN path (`--spec-type draft-mtp`) eight launch folds move the transposing
+   `CONT`, the history/window gathers, the cache-row tail store, the separate-F32 or merged-Q8_0 gate/beta chain,
+   the pending-input gather batch and the output gated norm into the window-form conv launch or the GDN launch's
+   norm finisher.  All are default-on with per-fold kill switches (`DIAGNOSTIC.md` §62).
+2. **Where it sits.**  The `mmvf.cu`/`mmvf.cuh` defer argument is block `0003`; the shared `ssm_gate_beta_q8_0_row`
+   header and `ssm-gate-beta-q8.cuh` are block `0007`; the `get_rows_batch` defer paths, merged gate/beta defer and
+   `GGML_CUDA_GDN_NG_REPLAY` scan are block `0011`; the GDN conv/replay-row/fold kernels and `GGML_CUDA_GDN_FRONT_*`
+   chains are block `0012`; the graph-evaluate/optimize censuses and holds are block `0016`.  Closure stays at 11.
+3. **Exactness and scope.**  The Q8_0 row helper is the same source for the standalone `ssm_gate_beta_fused_q8_0`
+   and the conv launch; the F32 rows replicate `mul_mat_vec_f<float,float,NC,256,false,false,true>`'s K loop,
+   reductions and epilogues (batched cross-warp exchange for NC>1, butterlies for NC==1); the tail store and
+   replay-row loads read the same floats before writing the same cache columns.  The F32/Q8_0 front folds,
+   replay-row form and F32/Q8_0 rows are RDNA3_0/RDNA4 gated; the window form can reach other backends only at
+   `T >= 256` through the existing conv fusion, and it declines wherever the prefill wave form holds (the wave
+   kernel reads the `CONT` output the window form leaves unwritten).
+4. **Oracles.**  `scripts/gate-gdn-verify-folds.sh` (gate 70): the default census must show the row/Q8_0/norm
+   folds firing, every kill switch must drop its own counter to 0, and default == all-off MTP text and Flash-Next
+   F32 arms must agree.  Measured gfx1201: Qwen4 Q4_K_XL MTP-3 row 30, Q8_0 front 30 folded / 30 batches copied,
+   `gdn_ng` fired, every switch stood down, text `cdeb518282f5`; Flash-Next 2x R9700 tensor F32 fold/copy fired,
+   text `69fa796f489b`; GPU faults clean.  gfx1100 build + MTP text identical on/off + width probe maxdiff 0;
+   gfx1151 build clean + MTP/long-prompt text identical (folds arch-inert there, wave prefill unchanged); local
+   2-GPU MTP-3 rate +3.5 % (207.2 vs 200.2 t/s).
+Record: `WORKLOG.md` 261215.021; `patches/README.md` 261215.021; `DIAGNOSTIC.md` §62; `ENVIRONMENT.md` §62;
+`benchmarks/2026-12-15-pr534-gdn-verify.md`; `archive/work/gdn-verify-r531/`; `CONTRIBUTORS.md` (PR #534).
+

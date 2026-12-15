@@ -1,0 +1,275 @@
+From e4aa604d780b98a3faf29c4db36fd7299f665292 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 8 Dec 2026 17:12:05 +0000
+Subject: [PATCH 8/8] ggml-cuda: the rs_replay GDN pending-input gathers ride
+ the window-form conv + F32 gate / beta launch
+
+On a GDN layer with separate F32 ssm_alpha / ssm_beta projections (Flash-Next UD-IQ4_XS) the rs_replay
+pending-input gather (pk / pv / pgb on s_copy, one k_get_rows_batch_f32 launch per GDN layer and step) ran
+ahead of the window-form conv launch that already runs the F32 gate / beta rows (gdn_conv_front_gb_kernel):
+36 launches per step on Flash-Next. The Q8_0 merged chain already takes these copies in its conv launch;
+the record side required that chain.
+
+The batch is now also recorded for the F32 chain (ggml_cuda_gdn_conv_front_cont_after(..., q8 = false),
+up to its beta SIGMOID) and gdn_conv_front_gb_try copies it in trailing blocks of its launch, one block per
+1024-column chunk of a member row, after the same overlap checks as the Q8_0 arm (destinations against
+everything the launch reads or writes, sources and ids against everything it writes, the norm outputs
+when folded); otherwise the copies launch right ahead of it. A plain F32 copy: bit-identical.
+
+GGML_CUDA_GDN_FRONT_GB_ROWS=0: off (the batch launches as before).
+
+Flash-Next UD-IQ4_XS, 2x R9700 -sm tensor, MTP-3, same binary on vs off: greedy, 512-token set, 4K
+prompts, depth texts and the 101K-token prompt identical; no-MTP decode identical; every conv launch
+takes its batch; decode +0.3 % (4.4K prompt) / +0.9 % (101K prompt).
+---
+ ggml/src/ggml-cuda/common.cuh            |   2 +-
+ ggml/src/ggml-cuda/gdn-conv.cu           | 104 +++++++++++++++++++----
+ ggml/src/ggml-cuda/gdn-conv.cuh          |   7 +-
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  14 +--
+ 4 files changed, 101 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 56d4178f43..c5e013e14e 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1929,7 +1929,7 @@ struct ggml_backend_cuda_context {
+         size_t  offs = 0;                       // the history within the row, bytes
+         int64_t cs   = 0;                       // the history's column stride, floats
+     } gdn_row_rec;
+-    // the pending-input gathers a GET_ROWS batch left to the window-form conv + Q8_0 gate / beta launch at `cont`
++    // the pending-input gathers a GET_ROWS batch left to the window-form conv + Q8_0 / F32 gate / beta launch at `cont`
+     // (ggml_cuda_get_rows_batch_try_fuse): that launch copies them, or the CONT launches them first when it does not take
+     // them; any later node launches them if the CONT was passed (ggml_cuda_try_fuse).  cont == nullptr: none outstanding
+     // (also required at the next graph evaluation).
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 5cb1c4b630..ca6d6335ff 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -995,7 +995,7 @@ int ggml_cuda_gdn_conv_front_q8gb_chain(const ggml_cgraph * cgraph, const ggml_c
+     return k >= 0 && cgraph->nodes[k]->src[0] != nullptr && cgraph->nodes[k]->src[0]->type == GGML_TYPE_Q8_0 ? k : -1;
+ }
+ 
+-int ggml_cuda_gdn_conv_front_q8gb_cont_after(const ggml_cgraph * cgraph, int from, int * until) {
++int ggml_cuda_gdn_conv_front_cont_after(const ggml_cgraph * cgraph, int from, int * until, bool q8) {
+     for (int k = from + 1; k < cgraph->n_nodes && k <= from + 16; ++k) {
+         if (cgraph->nodes[k]->op != GGML_OP_CONT) {
+             continue;
+@@ -1007,11 +1007,11 @@ int ggml_cuda_gdn_conv_front_q8gb_cont_after(const ggml_cgraph * cgraph, int fro
+                 gm.cont_idx != k || gm.conv_idx != j + 1) {
+             return -1;
+         }
+-        const int qa = ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, gm);
++        const int qa = q8 ? ggml_cuda_gdn_conv_front_q8gb_chain(cgraph, gm) : ggml_cuda_gdn_conv_front_gb_chain(cgraph, gm);
+         if (qa < 0) {
+             return -1;
+         }
+-        *until = qa + 7;
++        *until = qa + (q8 ? 7 : 8);
+         return k;
+     }
+     return -1;
+@@ -1027,7 +1027,7 @@ template <int TT, bool fuse_norm, bool from_row, int NC>
+ static __global__ void __launch_bounds__(256) gdn_conv_front_gb_kernel(const float * state, const float * __restrict__ x,
+         const float * __restrict__ w, float * __restrict__ y, const int C, const int T, const gdn_conv_snap_args snap,
+         const gdn_conv_norm_args norm, const int32_t * __restrict__ state_ids, const int64_t state_row, const int64_t xs,
+-        const int nconv, const ggml_cuda_gate_beta_f32_rows gb) {
++        const int nconv, const ggml_cuda_gate_beta_f32_rows gb, const ggml_cuda_rows_copy_args rc, const int rc_nch) {
+     if ((int) blockIdx.x < nconv) {
+         constexpr bool apply_silu = true;
+         constexpr bool state_t    = true;
+@@ -1043,7 +1043,24 @@ static __global__ void __launch_bounds__(256) gdn_conv_front_gb_kernel(const flo
+     }
+     const int r = (int) blockIdx.x - nconv;
+     if (r >= 2*gb.nrows) {
+-        return;   // grid-stall padding
++        // then the pending-input gather copies (one block per 1024-column chunk of a member row), as k_get_rows_batch_f32
++        // copies them -- the Q8_0 kernel's copy blocks
++        constexpr int chunk = 1024;
++        const int b = r - 2*gb.nrows;
++        if (b >= rc.n*(int) rc.nrows*rc_nch) {
++            return;   // grid-stall padding
++        }
++        const int     m  = b / ((int) rc.nrows*rc_nch);
++        const int     q  = b % ((int) rc.nrows*rc_nch);
++        const int64_t rr = q / rc_nch;
++        const int64_t c0 = (int64_t) (q % rc_nch) * chunk;
++        const float * s  = (const float *) (rc.src[m] + (int64_t) rc.ids[rr] * rc.nb01[m]);
++        float *       d  = (float *) (rc.dst[m] + rr * rc.nb1[m]);
++        const int64_t c1 = rc.ncols[m] < c0 + chunk ? rc.ncols[m] : c0 + chunk;
++        for (int64_t c = c0 + threadIdx.x; c < c1; c += blockDim.x) {
++            d[c] = s[c];
++        }
++        return;
+     }
+     constexpr int warp_size  = 32;
+     constexpr int block_size = 256;
+@@ -1468,7 +1485,8 @@ static __global__ void __launch_bounds__(256) gdn_conv_front_q8gb_kernel(const f
+ // for these 1..4 tokens, and the chain's two outputs must not overlap anything the conv reads or writes (the window or the
+ // cache row and its ids, x, the conv weights, conv_out, the norm outputs, the tail store), the chain's inputs, or each other.
+ static int gdn_conv_front_gb_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+-        const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * na, int last, int & why) {
++        const ggml_cuda_gdn_conv_match & m, const gdn_conv_norm_args * na, int last, int & why,
++        const ggml_cuda_rows_copy_args * rc_in, int & rc_taken) {
+     why = 1;
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     if (!gdn_front_gb_on() || !m.from_win || m.snap || m.T < 1 || m.T > 4 || m.C % 256 != 0 ||
+@@ -1559,6 +1577,45 @@ static int gdn_conv_front_gb_try(ggml_backend_cuda_context & ctx, const ggml_cgr
+     }
+     why = 0;
+ 
++    // the pending-input gather copies a GET_ROWS batch left to this launch (ggml_cuda_get_rows_batch_try_fuse), as the Q8_0
++    // arm takes them: their destinations overlap nothing the launch reads or writes (nor each other: checked at the batch),
++    // and their sources and ids nothing it writes.  Not accepted: they launch right ahead of this launch, as in the plain order.
++    ggml_cuda_rows_copy_args rc{};
++    if (rc_in != nullptr) {
++        const ggml_tensor * touched[] = { m.x, m.w, m.row_cache ? m.row_cache : m.state_win, m.row_ids, m.row_cols, m.tail_dst,
++                                          m.conv_out, cgraph->nodes[a]->src[0], cgraph->nodes[a + 6]->src[0] };
++        const ggml_tensor * written[] = { m.tail_dst, m.conv_out };
++        const struct { const void * p; size_t n; } touched_p[] = {
++            { gb.y, ny }, { gb.dt, gb.nrows*sizeof(float) }, { gb.a, gb.nrows*sizeof(float) },
++            { gb.dst_alpha, nout }, { gb.dst_beta, nout }, { na ? na->dst0 : nullptr, nnorm }, { na ? na->dst1 : nullptr, nnorm } };
++        const struct { const void * p; size_t n; } written_p[] = {
++            { gb.dst_alpha, nout }, { gb.dst_beta, nout }, { na ? na->dst0 : nullptr, nnorm }, { na ? na->dst1 : nullptr, nnorm } };
++        const size_t nids = (size_t) rc_in->nrows*sizeof(int32_t);
++        bool ok = rc_in->n > 0;
++        for (int k = 0; ok && k < rc_in->n; ++k) {
++            const size_t nd = (size_t) ((rc_in->nrows - 1)*rc_in->nb1[k] + rc_in->ncols[k]*(int64_t) sizeof(float));
++            for (const ggml_tensor * t : touched) {
++                ok = ok && !ovt(rc_in->dst[k], nd, t);
++            }
++            for (const auto & tp : touched_p) {
++                ok = ok && !ov(rc_in->dst[k], nd, tp.p, tp.n);
++            }
++            for (const ggml_tensor * t : written) {
++                ok = ok && !ovt(rc_in->src[k], rc_in->srcn[k], t) && !ovt(rc_in->ids, nids, t);
++            }
++            for (const auto & wp : written_p) {
++                ok = ok && !ov(rc_in->src[k], rc_in->srcn[k], wp.p, wp.n) && !ov(rc_in->ids, nids, wp.p, wp.n);
++            }
++        }
++        if (ok) {
++            rc = *rc_in;
++            rc_taken = 2;
++        } else {
++            ggml_cuda_rows_copy_launch(*rc_in, ctx.stream());
++            rc_taken = 1;
++        }
++    }
++
+     constexpr int TT = 128;
+     GGML_ASSERT(m.T <= TT);   // one token tile: grid.y == 1
+     gdn_conv_snap_args snap{};
+@@ -1577,7 +1634,11 @@ static int gdn_conv_front_gb_try(ggml_backend_cuda_context & ctx, const ggml_cgr
+         snap.row_cols = (const int32_t *) m.row_cols->data; snap.row_cs = m.row_cs;
+     }
+     const int nconv = (int) (m.C / 256);
+-    dim3 grid((unsigned) (nconv + 2*gb.nrows), 1, 1);
++    int rc_nch = 1;   // 1024-column chunks per member row (the widest member)
++    for (int k = 0; k < rc.n; ++k) {
++        rc_nch = std::max(rc_nch, (int) ((rc.ncols[k] + 1023) / 1024));
++    }
++    dim3 grid((unsigned) (nconv + 2*gb.nrows + rc.n*rc.nrows*rc_nch), 1, 1);
+     const dim3 block(256, 1, 1);
+     if (ggml_cuda_grid_stall_pad(grid, block, "gdn_conv_front_gb")) {
+         grid.x++;
+@@ -1588,16 +1649,16 @@ static int gdn_conv_front_gb_try(ggml_backend_cuda_context & ctx, const ggml_cgr
+         constexpr int NC = decltype(nc_tag)::value;
+         if (na && m.row_cache) {
+             gdn_conv_front_gb_kernel<TT, true, true, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+-                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb);
++                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         } else if (na) {
+             gdn_conv_front_gb_kernel<TT, true, false, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+-                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb);
++                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         } else if (m.row_cache) {
+             gdn_conv_front_gb_kernel<TT, false, true, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+-                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb);
++                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         } else {
+             gdn_conv_front_gb_kernel<TT, false, false, NC><<<grid, block, 0, ctx.stream()>>>(state, (const float *) m.x->data,
+-                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb);
++                (const float *) m.w->data, (float *) m.conv_out->data, (int) m.C, (int) m.T, snap, nrm, state_ids, state_row, m.xs, nconv, gb, rc, rc_nch);
+         }
+     };
+     switch (gb.ncols_dst) {
+@@ -1854,12 +1915,21 @@ int ggml_cuda_gdn_conv_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
+                 ctx.gdn_grb_rec = {};
+             }
+         };
+-        // the F32 gate / beta chain after the conv (and its beta SIGMOID) in the same launch (not with a pending batch: its
+-        // chain is the Q8_0 one)
+-        int why = grb ? 2 : 0;
+-        if (const int sg = grb ? 0 : gdn_conv_front_gb_try(ctx, cgraph, i, gm, with_norm ? &na : nullptr, last, why)) {
+-            ctx.gdn_fgb_fold++;
+-            return sg - i;
++        // the F32 gate / beta chain after the conv (and its beta SIGMOID) in the same launch, with the pending batch's copies
++        // when the batch was recorded for this chain (GGML_CUDA_GDN_FRONT_GB_ROWS)
++        int why = 0;
++        {
++            int grb_taken = 0;
++            if (const int sg = gdn_conv_front_gb_try(ctx, cgraph, i, gm, with_norm ? &na : nullptr, last, why,
++                                                     grb ? &ctx.gdn_grb_rec.a : nullptr, grb_taken)) {
++                if (grb) {
++                    GGML_ASSERT(grb_taken > 0 && ctx.gdn_grb_rec.until == sg);
++                    ctx.gdn_grb_fold += grb_taken == 2 ? 1 : 0;
++                    ctx.gdn_grb_rec = {};
++                }
++                ctx.gdn_fgb_fold++;
++                return sg - i;
++            }
+         }
+         // else the Q8_0 merged gate / beta chain (qwen4exp) in the same launch (its decline reason 8..10 replaces the F32
+         // arm's when the Q8_0 chain was found; 6..7 keep the F32 reason)
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index f65e97c53c..93212608e9 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -67,6 +67,7 @@ ggml_tensor * ggml_cuda_gdn_conv_gate_beta_hold_until(const ggml_cgraph * cgraph
+ int ggml_cuda_gdn_conv_front_gb_chain(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+ // the Q8_0 merged gate / beta chain the same launch may take at 2..4 tokens (its SIGMOID is node returned + 7), or -1
+ int ggml_cuda_gdn_conv_front_q8gb_chain(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+-// the CONT of the window-form conv whose launch may also take the Q8_0 merged gate / beta chain, within 16 nodes after node
+-// `from` (structure; the device checked by the caller): its index, and *until the chain's SIGMOID index; -1: none
+-int ggml_cuda_gdn_conv_front_q8gb_cont_after(const ggml_cgraph * cgraph, int from, int * until);
++// the CONT of the window-form conv whose launch may also take the gate / beta chain after it -- the Q8_0 merged one (q8) or
++// the separate F32 pair (!q8) -- within 16 nodes after node `from` (structure; the device checked by the caller): its index,
++// and *until the chain's SIGMOID index; -1: none
++int ggml_cuda_gdn_conv_front_cont_after(const ggml_cgraph * cgraph, int from, int * until, bool q8);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 00d706e6a5..377f3411c6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -3485,8 +3485,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
+ // Only view / no-op / empty nodes may sit between members (an empty FILL is a rollback state that is not cleared this step; a
+ // non-empty one stops the scan, its write must land first), no member may be a gather the graph loop would defer, and no
+ // member's dst may overlap any member's src or the ids.  GGML_CUDA_FUSE_GET_ROWS_BATCH=0: off.
+-// (the window-form conv + Q8_0 gate / beta launch takes the copies instead when the layer's CONT is right ahead: recorded in
+-// ctx.gdn_grb_rec, GGML_CUDA_GDN_FRONT_Q8GB_ROWS=0: never)
++// (the window-form conv + Q8_0 or F32 gate / beta launch takes the copies instead when the layer's CONT is right ahead:
++// recorded in ctx.gdn_grb_rec, GGML_CUDA_GDN_FRONT_Q8GB_ROWS=0 / GGML_CUDA_GDN_FRONT_GB_ROWS=0: never)
+ static __global__ void k_get_rows_batch_f32(const ggml_cuda_rows_copy_args a, const int32_t * __restrict__ ids, const int64_t nrows) {
+     const int m = blockIdx.y;
+     if (m >= a.n) {
+@@ -3605,11 +3605,15 @@ static int ggml_cuda_get_rows_batch_try_fuse(ggml_backend_cuda_context * ctx, co
+     // nothing from here through that chain's SIGMOID reads a destination or writes a source or the ids (the GDN that reads
+     // the destinations comes after).  Recorded; the CONT launches them itself if its launch does not take them.
+     static const bool q8gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_Q8GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
++    // The window-form conv + separate F32 gate / beta launch (Flash-Next) takes them the same way when there is no Q8_0
++    // merged chain: GGML_CUDA_GDN_FRONT_GB_ROWS=0: never.
++    static const bool f32gb_rows = [] { const char * e = getenv("GGML_CUDA_GDN_FRONT_GB_ROWS"); return e == nullptr || atoi(e) != 0; }();
+     int until = -1;
+     const int  grb_cc = ggml_cuda_info().devices[ctx->device].cc;
+-    const int ci = q8gb_rows && ctx->gdn_merged_gb && (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) &&
+-                   ctx->gdn_grb_rec.cont == nullptr ?
+-        ggml_cuda_gdn_conv_front_q8gb_cont_after(cgraph, mem[n - 1], &until) : -1;
++    const bool grb_arch = (GGML_CUDA_CC_IS_RDNA3_0(grb_cc) || GGML_CUDA_CC_IS_RDNA4(grb_cc)) && ctx->gdn_grb_rec.cont == nullptr;
++    const int ci = !grb_arch ? -1 :
++        ctx->gdn_merged_gb ? (q8gb_rows  ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, true)  : -1) :
++                             (f32gb_rows ? ggml_cuda_gdn_conv_front_cont_after(cgraph, mem[n - 1], &until, false) : -1);
+     if (ci > 0) {
+         bool clear = true;
+         for (int k = mem[n - 1] + 1; clear && k <= until && k < cgraph->n_nodes; ++k) {
+-- 
+2.53.0
+

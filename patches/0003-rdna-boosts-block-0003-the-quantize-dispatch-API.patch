@@ -1,4 +1,4 @@
-From 1f68216fbb2348c543b8be37a0162bb71f747e31 Mon Sep 17 00:00:00 2001
+From 376895640f59bfcf863f089ee3e37cfbd396ff84 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -95,8 +95,8 @@ Wave64-safe ggml_cuda_shfl/physical warp size, and a teardown census names the p
  ggml/src/ggml-cuda/mmq-vec-dot.cuh            |   71 +-
  ggml/src/ggml-cuda/mmq.cu                     |  674 ++++++-
  ggml/src/ggml-cuda/mmq.cuh                    |  478 ++++-
- ggml/src/ggml-cuda/mmvf.cu                    |  631 +++++-
- ggml/src/ggml-cuda/mmvf.cuh                   |    8 +-
+ ggml/src/ggml-cuda/mmvf.cu                    |  634 +++++-
+ ggml/src/ggml-cuda/mmvf.cuh                   |   33 +-
  ggml/src/ggml-cuda/mmvq-rdna-params.cuh       |  156 ++
  ggml/src/ggml-cuda/mmvq-rdna.cuh              |  158 ++
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |   96 +
@@ -121,7 +121,7 @@ Wave64-safe ggml_cuda_shfl/physical warp size, and a teardown census names the p
  tests/test-backend-meta-plan.cpp              |    7 +
  tests/test-fp8.cpp                            |    5 +-
  tools/server/server-common.h                  |    5 +
- 60 files changed, 6483 insertions(+), 549 deletions(-)
+ 60 files changed, 6509 insertions(+), 551 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -4380,7 +4380,7 @@ index 0da0decc7..e7eeeaffa 100644
 +int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 2aafb562f..6bdb780d5 100644
+index 2aafb562f..2033c0086 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -4,6 +4,7 @@
@@ -5010,10 +5010,11 @@ index 2aafb562f..6bdb780d5 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = src1->nb[1] / ts_src1;
-@@ -1030,8 +1435,164 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
+@@ -1030,8 +1435,165 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
              return false;
      }
  }
+-int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 +
 +// GDN gate/beta with BF16 projections (qwen4exp), decode and verify band (GGML_CUDA_FUSE_GATE_BETA_BF16=0: off); also F32
 +// projections (e.g. unsloth UD-IQ4_XS stores ssm_alpha/ssm_beta F32; GGML_CUDA_FUSE_GATE_BETA_F32=0: off) -- the same kernel
@@ -5023,7 +5024,8 @@ index 2aafb562f..6bdb780d5 100644
 +// alpha rows before the store.  Each row runs the instantiation the unfused MUL_MAT would take, so both outputs are
 +// bit-identical.  The Q8_0 pair is ggml_cuda_gate_beta_verify_try_fuse (mmvq.cu) and the K-quant pair is the row
 +// concat's epilogue there (mmvq_gdn_epi_find).  Returns 7 when fused, 0 otherwise.
- int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                      ggml_cuda_gate_beta_f32_rows * defer) {
 +    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_BF16"); return e == nullptr || atoi(e) != 0; }();
 +    static const bool fuse_f32 = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_F32"); return e == nullptr || atoi(e) != 0; }();
 +    if (!(fuse || fuse_f32) || i + 7 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
@@ -5176,10 +5178,11 @@ index 2aafb562f..6bdb780d5 100644
 +    return 3;
  }
 diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
-index c07d0669a..3b5a6adec 100644
+index c07d0669a..dc18bff9a 100644
 --- a/ggml/src/ggml-cuda/mmvf.cuh
 +++ b/ggml/src/ggml-cuda/mmvf.cuh
-@@ -1,10 +1,16 @@
+@@ -1,11 +1,40 @@
++#pragma once
  #include "common.cuh"
  
  #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.
@@ -5192,11 +5195,35 @@ index c07d0669a..3b5a6adec 100644
  
  void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
 -    const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+-int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 +    const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_cuda_mm_fusion_args_device * gb = nullptr);
 +
- int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++// The F32 arm of that launch as rows another launch computes (the window-form GDN conv, gdn_conv_front_gb_kernel): rows
++// [0, nrows) read x_alpha and write softplus(v + dt[r]) * a[r] to dst_alpha, rows [nrows, 2*nrows) read x_beta and write
++// v (the caller applies the beta SIGMOID it folds), each exactly as mul_mat_vec_f<float, float, ncols_dst, 256, false,
++// false, true> computes it.  Strides in floats, as that kernel takes them.
++struct ggml_cuda_gate_beta_f32_rows {
++    const float * x_alpha        = nullptr;
++    const float * x_beta         = nullptr;
++    const float * y              = nullptr;
++    float       * dst_alpha      = nullptr;   // the gate MUL's tensor
++    float       * dst_beta       = nullptr;   // the beta projection's tensor (the caller may redirect it)
++    const float * dt             = nullptr;
++    const float * a              = nullptr;
++    int           nrows          = 0;
++    int           ncols2         = 0;
++    int           ncols_dst      = 0;         // tokens
++    int           stride_row     = 0;
++    int           stride_col_y2  = 0;
++    int           stride_col_dst = 0;
++};
++// defer != nullptr: the F32 pair only, 1..4 tokens, a 256-thread block on a 32-wide warp; fills *defer and launches nothing
++// (returns the same node count), and returns 0 wherever the plain call would take another arm.
++int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                      ggml_cuda_gate_beta_f32_rows * defer = nullptr);
  int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
  
+ void ggml_cuda_op_mul_mat_vec_f(
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 new file mode 100644
 index 000000000..055b2e2d1

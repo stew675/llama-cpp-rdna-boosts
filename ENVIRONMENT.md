@@ -1591,3 +1591,13 @@ tier (`-ncmoe` / `-lme` / `--host-experts` / `--moe-cache-mib`); when requested 
 
 *The diagnostics and A/B arms for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §61; the option's help is
 in the generated `tools/{cli,server,completion}/README.md`.*
+
+## 62. (pointer) the GDN MTP verify-step launch folds — diagnostics, not end-user variables
+
+`GGML_CUDA_GDN_CONV_REPLAY_WIN`, `GGML_CUDA_GDN_CONV_REPLAY_TAIL`, `GGML_CUDA_GDN_CONV_REPLAY_ROW`,
+`GGML_CUDA_GDN_FRONT_GB`, `GGML_CUDA_GDN_FRONT_Q8GB`, `GGML_CUDA_GDN_FRONT_Q8GB_ROWS`,
+`GGML_CUDA_GDN_FRONT_GB_ROWS`, `GGML_CUDA_GDN_NG_REPLAY`, `GGML_CUDA_GDN_CONV_REPLAY_ROW_LOG` and
+`GGML_CUDA_GDN_FRONT_GB_LOG` are kill-switches and censuses for the r538 GDN MTP verify-step folds, not
+end-user tuning.  They are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §62; gate 70 is
+`scripts/gate-gdn-verify-folds.sh`.
+

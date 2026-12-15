@@ -2650,3 +2650,30 @@ The option is **off by default** and lives in the CLI surface (`ENVIRONMENT.md` 
 A requested run that cannot pair logs `--two-lane-prefill (-tlp) ignored (...)` to stderr (visible without `-lv`);
 the refusal reasons are `n_gpu`, `pipeline_parallel`, `draft`, `host_experts`, `moe_cache` and `no_alloc`.
 Gate: `scripts/gate-two-lane-prefill.sh` (gate 67).
+
+## 62. The GDN MTP verify-step launch folds — blocks `0007`/`0010`/`0011`/`0012`/`0016`, r538
+
+On the `rs_replay` path with `--spec-type draft-mtp`, each GDN verify step (2..4 tokens) ran several small launches
+around the short conv and the merged gate/beta projection: the transposing `CONT`, the history/window gathers,
+the tail store into the cache row, the gate/beta chain (F32 pair or Q8_0 merged), the pending-input gathers, and
+the output gated norm.  The r538 folds (contributor PR #534, register @briansp2020) move all of them into the
+window-form conv launch and the GDN launch's norm finisher.  Every switch is default **on**; `=0` restores the
+unfolded chain.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_GDN_CONV_REPLAY_WIN` | unset / `1` = on | **kill-switch** | `0` disables the window-form conv launched at the CONT (the CONT + CONCAT + SSM_CONV + SILU path runs) |
+| `GGML_CUDA_GDN_CONV_REPLAY_TAIL` | unset / `1` = on | **kill-switch** | `0` disables the tail store written by the window-form conv launch (the CONCAT/CPY runs) |
+| `GGML_CUDA_GDN_CONV_REPLAY_ROW` | unset / `1` = on | **kill-switch** | `0` disables the replay-row form (the history/window gathers run and the window conv reads the gathered window) |
+| `GGML_CUDA_GDN_FRONT_GB` | unset / `1` = on | **kill-switch** | `0` disables the F32 gate/beta + beta SIGMOID folded into the window-form conv launch (separate F32 `ssm_alpha`/`ssm_beta`) |
+| `GGML_CUDA_GDN_FRONT_Q8GB` | unset / `1` = on | **kill-switch** | `0` disables the Q8_0 merged gate/beta folded into the window-form conv launch (`ssm_beta_alpha` Q8_0) |
+| `GGML_CUDA_GDN_FRONT_Q8GB_ROWS` | unset / `1` = on | **kill-switch** | `0` disables copying the pending-input gather batch in the Q8_0 conv launch; the batch launches separately |
+| `GGML_CUDA_GDN_FRONT_GB_ROWS` | unset / `1` = on | **kill-switch** | `0` disables copying the pending-input gather batch in the F32 conv launch; the batch launches separately |
+| `GGML_CUDA_GDN_NG_REPLAY` | unset / `1` = on | **kill-switch** | `0` keeps the GDN-output-norm scan at the first 8 nodes only (the verify-width replay stores are no longer stepped over) |
+| `GGML_CUDA_GDN_CONV_REPLAY_ROW_LOG=1` | unset | census | one `gdn_conv_row: device <d> nodes <n>: <N> folded, <M> declined (first reason <r>)` line per graph evaluation |
+| `GGML_CUDA_GDN_FRONT_GB_LOG=1` | unset | census | one `gdn_front_gb: device <d> nodes <n>: <N> folded, <M> declined (first reason <r>), <K> gather batches copied` line per graph evaluation |
+
+`GGML_CUDA_GDN_NG_LOG=1` (§49) still proves the GDN launch produced the gated norm.  Gate:
+`scripts/gate-gdn-verify-folds.sh` (gate 70) -- the Qwen4 census and every kill-switch stand-down, the same-seed
+MTP text across default and all-off, and the Flash-Next F32 arms on 2 devices.
+
