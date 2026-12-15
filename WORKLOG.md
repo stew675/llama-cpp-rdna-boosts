@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.010 (r532) -- the release actions: tag `v19-8e821c729-r532`, delivery push, fork re-cut (tip `c22670445`, tree `32f296b87f2671b52f68353abeb079e78be9d174`), images left to the worker
+
+**What was published.**  The annotated tag `v19-8e821c729-r532` (tag object
+`20fc203d485b3b080f32b27ef35bd769c7fc8f8f`, pointing at `bf8adb31`) on delivery `main`, pushed to `origin`; the
+fork's `rdna-boosts` branch force-pushed after `scripts/fork-refresh.sh --push --yes` re-cut it at `.base` and
+checked it against `release.json`: tree `32f296b87f2671b52f68353abeb079e78be9d174`, tip
+`c22670445dc2bf9e3648ccdc0c0881a48f1dd5f1` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same).  The optional `0100` tree on the new default is
+`489c4b3de768a7cf6b3e89e176f426342736cb05` (sha256
+`f218fa26175b4c37cb5f05703ca5f717b41544bb35cfe8108a9da7f6abd91d98`).  The `radiance` watcher polls for the tag and
+builds the ROCm 10.2 images off-host; `scripts/build-containers.sh --verify-only` is owed once it reports.
+
+**Gates in the refresh.**  The release tree was already built and gated in 261215.009 on the same tree
+`32f296b87f2671b52f68353abeb079e78be9d174` (whole-set `all` build clean, `validate-set` OK,
+`check-shlib-symbols` 16/16, `check-offline-tests` PASS (4 env-exempt), `check-gen-docs`, `check-windows-paths`
+6301 paths, `gate-optional-build` gate 47 PASS on optional tree `489c4b3de768a7cf6b3e89e176f426342736cb05`
+(`all`, 16/16 shlibs), `test-backend-ops` q5_0 67/67 default and 67/67 `MIN_T=16`, fusion q5_0 1/1, q8_0 127/127,
+iq4_nl 97/97, `MUL_MAT_ID` 1527/1527, `gate-mmb-fp8 --skip-kld` PASS, `gate-mmb-i8 --skip-kld` PASS 14/0/4,
+coherence `111 chars sha=7e6229b260f6`, canonical `gate-prefill-logits` 0.000000 / 100.000 %, Q5_0 point
+-0.000000 / 100.000 % default and `Q50_I8=0`, fused chain -0.000000 / 100.000 %, GPU-fault scan clean), so the
+refresh owed the re-cut, the `.tree`/`.tip` equality and the push: the re-cut applied all 20 patches strictly at
+`8e821c729`, matched tree `32f296b87f2671b52f68353abeb079e78be9d174` / tip `c22670445`, and pushed to the
+personal fork only.  Gate evidence recorded on both trees in the ledger.  PR #529 was answered with the
+assessment (accepted, RDNA4-scoped with the two fold corrections and the gfx11 follow-up campaign), folded, and
+closed.  The `fingon`/`halo` trees were restored clean after the cross-arch measurements; the Q5_0 test model and
+the gate scripts remain staged there for the follow-up session (`wip/rdna3-mmb-bf16-precision/`).
+
 ## 261215.009 (r532) -- PR #529 folded: the RDNA4 exact per-32 `Q8_1 x Q5_0` INT8-WMMA dense prefill becomes the default, RDNA4-scoped (block `0006`)
 
 **What landed.**  Contributor PR #529 (`@zhq445078388`, register in `CONTRIBUTORS.md`) adds the default-on
