@@ -45,6 +45,16 @@ fused chain -0.000000 / 100.000 %, GPU-fault scan clean over today's window), so
 evidence recorded on both trees in the ledger.  The `fingon`/`halo` trees were restored clean after the
 cross-arch compile/inertness checks.
 
+**Images (update, 08:36).**  The `radiance` watcher's attempt 1 (08:10) failed on an npm-registry `ETIMEDOUT` in
+the web stage and filed issue #533; attempt 2 (08:20) pushed the ROCm 10.2 `full` image at 08:33 and closed
+issue #533 (`ghcr.io/stew675/llama-cpp-rdna-boosts` digest `sha256:e1503fd0da69`, all six tags:
+`full-rocm-10.2`, `full-rocm-10.2-8e821c729`, `full-rocm-10.2-v19-8e821c729-r533`, `rocm-10.2`,
+`rocm-10.2-v19-8e821c729-r533`, `latest`).  `scripts/build-containers.sh --verify-only` on `radiance` (the box
+whose store holds the layers) returned **OK**: all 6 tags PRESENT and pointing at this release, and the module
+grade reads `covers every image architecture: gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152
+gfx1153 gfx1200 gfx1201`.  The delivery CI `Validate delivery set` and `Release patch set` workflows completed
+success on the tag.
+
 ## 261215.011 (r533) -- PR #530 folded: the RDNA4 exact per-32 `Q8_1 x IQ3_S` INT8-WMMA dense prefill becomes the default, RDNA4-scoped (block `0006`)
 
 **What landed.**  Contributor PR #530 (`@zhq445078388`, register in `CONTRIBUTORS.md`) adds the default-on
