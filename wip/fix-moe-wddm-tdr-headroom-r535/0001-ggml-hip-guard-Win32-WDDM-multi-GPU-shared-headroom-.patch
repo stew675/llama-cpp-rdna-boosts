@@ -1,0 +1,986 @@
+From 856f3065d0cf86fa259f722ca757d8603e4bef27 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Tue, 15 Dec 2026 22:16:58 +0800
+Subject: [PATCH] ggml-hip: guard Win32 WDDM multi-GPU shared headroom, pool,
+ bounce, and span rings against TDR
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 472 ++++++++++++++++++++-----
+ ggml/src/ggml-cuda/wddm-mem.cu         | 242 ++++++++++---
+ 2 files changed, 571 insertions(+), 143 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 44b3c788d..da5d892f3 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -3287,19 +3287,107 @@ static void pool_transport_observe_locked(int64_t bytes, int64_t us) {
+ // `planned_total` is the pre-ceiling pinned size the caller was aiming for (FRAC / MIB / cov plan), i.e. the
+ // denominator the ceiling is compared against.  It is a process-wide number, so the scale is too.
+ // The `MOE_HOST_POOL_RAM_PCT` ceiling in bytes, measured once (0 = no ceiling: disabled, or no MemAvailable).
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// On Windows WDDM ROCm (measured on 64 GiB host, 2x R9700, ROCm 10.0), hipHostMalloc(portable|mapped)
++// pins non-evictable pages in the WDDM NON_LOCAL (SYSMEM) segment and does not always fail cleanly for
++// g_pinned_off to latch: D3DKMT NON_LOCAL AvailableForReservation reports ~24002 MiB (23.44 GiB on a
++// 64 GiB / 47.7 GiB shared budget), while empirical pass is 22.15 GiB and TDR trips at 22.26 GiB
++// (~1.18 GiB below AvailableForReservation; hipErrorLaunchFailure poisons the HIP context after ~19 s).
++static int win32_wddm_shm_pct() {
++    static const int pct = env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70);
++    return pct > 100 ? 100 : pct;
++}
++
++// Multi-GPU VMM slab accounting paired with multi-adapter `ggml_hip_win_shared_mem_budget()`.
++// `ggml_hip_win_shared_mem_budget()` takes `max_d` across discrete adapters for non-spill aperture /
++// NON_LOCAL bytes, so at most one adapter's slab (`max_slab`) is already reflected in `shm_resident_mib`.
++// Add only the remaining devices' slabs (`sum_d(S_d) - max_d(S_d)`) to avoid 2x overcounting under
++// `GGML_CUDA_SLAB=1` with asymmetric slab sizes across GPUs.  Returns 0 immediately when no slab is live.
++static int64_t win32_extra_slab_mib() {
++    const size_t total = ggml_cuda_slab_mapped_bytes_other(-1);
++    if (total == 0) {
++        return 0;
++    }
++    const int n_dev = ggml_backend_cuda_get_device_count();
++    size_t max_slab = 0;
++    for (int d = 0; d < n_dev && d < GGML_CUDA_MAX_DEVICES; ++d) {
++        const size_t other = ggml_cuda_slab_mapped_bytes_other(d);
++        const size_t own   = total > other ? (total - other) : 0;
++        if (own > max_slab) {
++            max_slab = own;
++        }
++    }
++    return (int64_t) ((total > max_slab ? (total - max_slab) : 0) >> 20);
++}
++
++// Live WDDM headroom check before any implicit pinned growth (auto-sized pool, bounce ring, span ring).
++// Keeps at least `cliff_reserve_mib` (12.5% of ceiling, up to 2560 MiB -- 1352 MiB / 1.32 GiB below the
++// 22.26 GiB empirical TDR cliff on a 64 GiB host) free below AvailableForReservation so growth stops cleanly
++// and reuses/falls back before crossing the TDR cliff.  Caller holds `g_mutex` and a `device_guard`.
++// A short 50 ms cache applies ONLY to recent refusals so burst stalls do not hammer D3DKMT under `g_mutex`;
++// any request that might be allowed always runs a fresh D3DKMT query.
++static bool win32_wddm_pin_headroom_ok(size_t need_bytes,
++                                       int64_t * out_ceil_mib      = nullptr,
++                                       int64_t * out_hard_ceil_mib = nullptr,
++                                       int64_t * out_res_mib       = nullptr) {
++    if (win32_wddm_shm_pct() <= 0 || need_bytes == 0) {
++        return true;
++    }
++    const int64_t need_mib = (int64_t) ((need_bytes + (1ull << 20) - 1) >> 20);
++    static int64_t s_refused_us   = 0;
++    static int64_t s_refused_ceil = 0;
++    static int64_t s_refused_hard = 0;
++    static int64_t s_refused_res  = 0;
++    const int64_t now_us = ggml_time_us();
++    if (s_refused_us > 0 && now_us - s_refused_us < 50000 && s_refused_res + need_mib > s_refused_hard) {
++        if (out_ceil_mib      != nullptr) { *out_ceil_mib      = s_refused_ceil; }
++        if (out_hard_ceil_mib != nullptr) { *out_hard_ceil_mib = s_refused_hard; }
++        if (out_res_mib       != nullptr) { *out_res_mib       = s_refused_res; }
++        return false;
++    }
++    int64_t shm_budget_mib = -1, shm_avail_res_mib = -1, shm_resident_mib = -1;
++    if (!ggml_hip_win_shared_mem_budget(&shm_budget_mib, &shm_avail_res_mib, &shm_resident_mib)) {
++        return true;
++    }
++    const int64_t ceiling_mib = shm_avail_res_mib > 0
++        ? shm_avail_res_mib
++        : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
++    if (ceiling_mib <= 0) {
++        return true;
++    }
++    const int64_t cliff_reserve_mib = std::min<int64_t>(ceiling_mib / 8, 2560);
++    const int64_t hard_ceil_mib     = ceiling_mib > cliff_reserve_mib ? (ceiling_mib - cliff_reserve_mib) : 0;
++    const int64_t extra_slab_mib    = win32_extra_slab_mib();
++    const int64_t res_mib           = (shm_resident_mib > 0 ? shm_resident_mib : 0) + extra_slab_mib;
++    if (out_ceil_mib      != nullptr) { *out_ceil_mib      = ceiling_mib; }
++    if (out_hard_ceil_mib != nullptr) { *out_hard_ceil_mib = hard_ceil_mib; }
++    if (out_res_mib       != nullptr) { *out_res_mib       = res_mib; }
++    if (res_mib + need_mib > hard_ceil_mib) {
++        s_refused_us   = now_us;
++        s_refused_ceil = ceiling_mib;
++        s_refused_hard = hard_ceil_mib;
++        s_refused_res  = res_mib;
++        return false;
++    }
++    s_refused_us = 0;
++    return true;
++}
++#endif
++
+ static int64_t pool_ram_cap_locked() {
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+-    // An unrelated switch must not silently take the platform CRASH guard with it: the WDDM non-local cap is a
+-    // ceiling a pinned `hipHostMalloc` needs, and `MOE_HOST_POOL_RAM_PCT=0` ("no ceiling") returns below before
+-    // it is ever computed.  Say so once -- the failure mode is a TDR, not a refused allocation.
++    // An unrelated switch must not silently take the platform CRASH guard with it: `MOE_HOST_POOL_RAM_PCT=0`
++    // disables upfront proportional pool scaling (including the Windows non-local sizing cap), while the live
++    // WDDM hard ceiling still stops pinned growth before the TDR cliff unless `MOE_HOST_POOL_WIN32_SHM_PCT=0`
++    // is also set.  Say so once.
+     {
+         static bool warned = false;
+-        if (!warned && g_pool_ram_pct <= 0 && env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70) > 0) {
++        if (!warned && g_pool_ram_pct <= 0 && win32_wddm_shm_pct() > 0) {
+             warned = true;
+-            GGML_LOG_WARN("%s: MOE_HOST_POOL_RAM_PCT=0 disables this ceiling AND the Windows non-local "
+-                          "reservation cap that goes with it; a pinned pool grown past WDDM "
+-                          "AvailableForReservation can stall and trip a GPU TDR (keep the RAM percentage above "
+-                          "0, or set MOE_HOST_POOL_WIN32_SHM_PCT=0 to opt out of the cap deliberately)\n",
++            GGML_LOG_WARN("%s: MOE_HOST_POOL_RAM_PCT=0 disables upfront proportional pool scaling (including "
++                          "the Windows non-local sizing cap), so early tables may fill up to the live WDDM hard "
++                          "ceiling and starve later tables; keep MOE_HOST_POOL_RAM_PCT > 0 for even scaling, or "
++                          "set MOE_HOST_POOL_WIN32_SHM_PCT=0 to disable the live TDR guard as well\n",
+                           __func__);
+         }
+     }
+@@ -3330,50 +3418,48 @@ static int64_t pool_ram_cap_locked() {
+                           __func__, g_pool_ram_pct, (double) g_pool_ram_cap / (1024.0 * 1024.0));
+         }
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+-        // On Windows WDDM ROCm (measured on 64 GiB host, 2x R9700, ROCm 10.0), hipHostMalloc(portable|mapped)
+-        // pins non-evictable pages in the WDDM NON_LOCAL (SYSMEM) segment and does not always fail cleanly for
+-        // g_pinned_off to latch: pushing pinned usage past D3DKMT NON_LOCAL AvailableForReservation (~24.0 GiB on
+-        // 64 GiB / 47.7 GiB shared budget; empirical pass at 22.15 GiB, TDR at 22.26 GiB) stalls ~19 s and trips
+-        // GPU TDR (hipErrorLaunchFailure, poisoning the HIP context). Clamp the pinned host pool to a safe
+-        // fraction (default 70%) of (AvailableForReservation - resident), leaving headroom for ROCm's pinned
+-        // staging/ring buffers and other processes (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables).
+-        const int shm_pct = env_int("MOE_HOST_POOL_WIN32_SHM_PCT", 70);
++        // Reserve a fixed WDDM floor (20% of ceiling, up to 4096 MiB) BEFORE scaling by
++        // MOE_HOST_POOL_WIN32_SHM_PCT: the empirical TDR cliff sits ~1.18 GiB below AvailableForReservation
++        // (22.26 GiB vs 23.44 GiB / 24002 MiB on 64 GiB hosts), and MoE's own pinned bounce/span rings plus
++        // ROCm/DWM staging consume another ~2-3 GiB.  A purely proportional 30% margin shrinks below that
++        // fixed overhead whenever external shared usage (e.g. a large KV pool mirror) is already high.
++        const int shm_pct = win32_wddm_shm_pct();
+         if (shm_pct > 0) {
+-            const int pct_clamped = shm_pct > 100 ? 100 : shm_pct;
++            const int pct_clamped = shm_pct;
+             int64_t shm_budget_mib = -1, shm_avail_res_mib = -1, shm_resident_mib = -1;
+             if (ggml_hip_win_shared_mem_budget(&shm_budget_mib, &shm_avail_res_mib, &shm_resident_mib)) {
+                 const int64_t ceiling_mib = shm_avail_res_mib > 0
+                     ? shm_avail_res_mib
+                     : (shm_budget_mib > 0 ? shm_budget_mib / 2 : 0);
+-                // The current device as a position in this library's device table, not the runtime ordinal:
+-                // r401's per-arch filter renumbers them (ggml_cuda_get_device translates, INVARIANTS r511).
+-                // On Windows WDDM/HIP, hipMemMap bills each GPU's VMM slab against host shared/non-local
+-                // memory, while ggml_hip_win_shared_mem_budget only queries cur_dev's adapter. Add other
+-                // devices' mapped slabs so multi-GPU SLAB=1 + pinned host pool stays under the WDDM cliff.
+-                const int cur_dev = ggml_cuda_get_device();
+-                const int64_t other_slab_mib = (int64_t) (ggml_cuda_slab_mapped_bytes_other(cur_dev) >> 20);
+-                const int64_t res_mib  = (shm_resident_mib > 0 ? shm_resident_mib : 0) + other_slab_mib;
+-                const int64_t free_mib = ceiling_mib > res_mib ? (ceiling_mib - res_mib) : 0;
++                // `ggml_hip_win_shared_mem_budget()` now aggregates across all visible discrete adapters
++                // taking `max_d` of non-spill aperture / NON_LOCAL bytes, so at most one adapter's VMM slab
++                // is reflected in `shm_resident_mib`.  Add `win32_extra_slab_mib()` (`sum - max`) so multi-GPU
++                // `GGML_CUDA_SLAB=1` stays under the WDDM cliff without double-counting asymmetric slabs.
++                const int64_t extra_slab_mib = win32_extra_slab_mib();
++                const int64_t reserve_mib    = std::min<int64_t>(ceiling_mib / 5, 4096);
++                const int64_t safe_ceil_mib  = ceiling_mib > reserve_mib ? (ceiling_mib - reserve_mib) : 0;
++                const int64_t res_mib  = (shm_resident_mib > 0 ? shm_resident_mib : 0) + extra_slab_mib;
++                const int64_t free_mib = safe_ceil_mib > res_mib ? (safe_ceil_mib - res_mib) : 0;
+                 const int64_t raw_cap  = (int64_t) ((double) free_mib * (double) pct_clamped / 100.0) * 1024 * 1024;
+                 // Keep >= 1 byte when ceiling_mib > 0 so pool_ram_cap_locked() > 0 stays armed even if
+-                // external shared usage has already exhausted AvailableForReservation (0 means disabled).
++                // external shared usage has already exhausted safe WDDM headroom (0 means disabled).
+                 const int64_t shm_cap  = ceiling_mib > 0 ? (raw_cap > 0 ? raw_cap : 1) : 0;
+                 if (free_mib <= 0) {
+                     // The cap is in force and there is nothing left to pin.  Without this line the pool would
+                     // collapse to a single slot with no explanation -- the numbers are in the log either way.
+-                    GGML_LOG_WARN("%s: the WDDM non-local segment group has no reservation headroom left "
+-                                  "(%lld MiB available for reservation, %lld MiB in shared use): the auto-sized "
+-                                  "pinned host pool is effectively disabled for this run "
+-                                  "(MOE_HOST_POOL_WIN32_SHM_PCT)\n",
+-                                  __func__, (long long) ceiling_mib, (long long) res_mib);
++                    GGML_LOG_WARN("%s: the WDDM non-local segment group has no safe reservation headroom left "
++                                  "(%lld MiB available for reservation - %lld MiB cliff/ring reserve, %lld MiB in "
++                                  "shared use): the auto-sized pinned host pool is effectively disabled for this "
++                                  "run (MOE_HOST_POOL_WIN32_SHM_PCT)\n",
++                                  __func__, (long long) ceiling_mib, (long long) reserve_mib, (long long) res_mib);
+                 }
+                 if (shm_cap > 0 && (g_pool_ram_cap <= 0 || shm_cap < g_pool_ram_cap)) {
+                     g_pool_ram_cap = shm_cap;
+                     g_pool_ram_cap_src = 1;
+                     g_pool_ram_cap_win32_pct = pct_clamped;
+-                    GGML_LOG_INFO("%s: Windows WDDM non-local reservation cap: %d%% of (%lld - %lld) MiB = %.1f MiB "
+-                                  "(shared budget %lld MiB; MOE_HOST_POOL_WIN32_SHM_PCT; 0 disables)\n",
+-                                  __func__, pct_clamped, (long long) ceiling_mib, (long long) res_mib,
++                    GGML_LOG_INFO("%s: Windows WDDM non-local reservation cap: %d%% of (%lld - %lld reserve - %lld resident) "
++                                  "MiB = %.1f MiB (shared budget %lld MiB; MOE_HOST_POOL_WIN32_SHM_PCT; 0 disables)\n",
++                                  __func__, pct_clamped, (long long) ceiling_mib, (long long) reserve_mib, (long long) res_mib,
+                                   (double) g_pool_ram_cap / (1024.0 * 1024.0), (long long) shm_budget_mib);
+                 }
+             } else if (avail > 0) {
+@@ -3438,13 +3524,19 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
+             int64_t shm_budget = -1, shm_avail_res = -1, shm_resident = -1;
+             if (g_pool_total_bytes > 0 &&
+                 ggml_hip_win_shared_mem_budget(&shm_budget, &shm_avail_res, &shm_resident) && shm_avail_res > 0) {
+-                const int64_t budget_mib = g_pool_total_bytes / (1024 * 1024);
+-                if (budget_mib > shm_avail_res) {
+-                    GGML_LOG_WARN("%s: the explicit host-pool budget (%lld MiB) is honoured in full, but this "
+-                                  "adapter's WDDM non-local AvailableForReservation is %lld MiB: a pinned pool "
+-                                  "grown past that can stall and trip a GPU TDR rather than fail the allocation "
+-                                  "(keep it under, or make one GPU visible)\n",
+-                                  __func__, (long long) budget_mib, (long long) shm_avail_res);
++                const int64_t extra_slab    = win32_extra_slab_mib();
++                const int64_t res_mib       = (shm_resident > 0 ? shm_resident : 0) + extra_slab;
++                const int64_t cliff_reserve = std::min<int64_t>(shm_avail_res / 8, 2560);
++                const int64_t hard_ceil     = shm_avail_res > cliff_reserve ? (shm_avail_res - cliff_reserve) : 0;
++                const int64_t budget_mib    = g_pool_total_bytes / (1024 * 1024);
++                if (budget_mib + res_mib > hard_ceil) {
++                    GGML_LOG_WARN("%s: the explicit host-pool budget (%lld MiB) is honoured in full, but with "
++                                  "%lld MiB already in shared use this exceeds the Windows WDDM non-local safety "
++                                  "ceiling (%lld MiB of %lld MiB AvailableForReservation): a pinned pool grown "
++                                  "past the cliff can stall and trip a GPU TDR rather than fail the allocation "
++                                  "(lower -lme / MOE_HOST_POOL_MIB, or make one GPU visible)\n",
++                                  __func__, (long long) budget_mib, (long long) res_mib,
++                                  (long long) hard_ceil, (long long) shm_avail_res);
+                 }
+             }
+         }
+@@ -3820,6 +3912,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     // -> exchange INERT)" while the exchange was in fact ENGAGED (gap 4.7 % > the 4 % disengage band).  The
+     // clamp is identical for every table (`g_pool_ram_scale` is decided once, from the process-wide plan), so
+     // the first table's resolved count is already the process-wide answer.
++    device_guard pdg(t.device);
+     slots = pool_clamp_slots_to_ram(slots, t.host_bytes, planned_pool, t);
+     if (g_pool_sink && slots >= t.n_experts) {
+         g_sink_mirror_tables++;   // a full mirror: no exchange, no reserve, no demotions
+@@ -3833,7 +3926,6 @@ static host_pool_t * table_pool_locked(table_t & t) {
+                   g_pool_total_bytes > 0 ? "MOE_HOST_POOL_MIB" : "MOE_HOST_POOL_FRAC of the host expert bytes",
+                   n_hosts, (long long) (host_total >> 20), t.layer, t.role.c_str(), slots, t.n_experts,
+                   t.host_bytes, (double) ((int64_t) slots * (int64_t) t.host_bytes) / (1024.0 * 1024.0));
+-    device_guard pdg(t.device);
+     host_pool_t p;
+     if (slots >= 1 && pinned_alloc_fault(/*grow*/ false)) {
+         // Diagnostic `MOE_HOST_POOL_PIN_FAULT` (issue #278): the platform refuses the pinned pool, exactly as
+@@ -3873,6 +3965,33 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         const size_t place_pad   = (size_t) ((uint64_t) t.src_offs % (uint64_t) POOL_PLACE_ALIGN);
+         const size_t alloc_bytes = pool_bytes + 2 * POOL_PLACE_ALIGN;
+         cudaError_t  alloc_err  = (cudaError_t) -1;   // for HIP, whose enum has no `cudaErrorUnknown`
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
++        const bool wddm_refuse = !g_pool_budget_explicit &&
++                                 !win32_wddm_pin_headroom_ok(alloc_bytes, &wddm_ceil_mib,
++                                                             &wddm_hard_ceil_mib, &wddm_res_mib);
++        if (wddm_refuse) {
++            p.failed = true;
++            if (!g_pinned_off) {
++                g_pinned_off       = true;
++                g_pinned_alloc_err = cudaErrorMemoryAllocation;
++                g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
++            }
++            static bool warned_wddm_pool = false;
++            if (!warned_wddm_pool) {
++                warned_wddm_pool = true;
++                GGML_LOG_WARN("%s: skipping pinned host pool allocation (%.1f MiB for layer=%d role=%s) to stay "
++                              "below the Windows WDDM TDR cliff (resident %lld MiB + need %.1f MiB > hard ceiling "
++                              "%lld MiB of %lld MiB AvailableForReservation); %.1f MiB of the pinned tier was "
++                              "allocated before this cutoff and the pinned tier is now closed for this run "
++                              "(MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                              __func__, (double) alloc_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
++                              (long long) wddm_res_mib, (double) alloc_bytes / (1024.0 * 1024.0),
++                              (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib,
++                              (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
++            }
++        } else {
++#endif
+         /**/ if (strcmp(pool_alloc, "thp") == 0) {
+             mem = pool_mmap_thp_alloc(alloc_bytes);
+             if (mem != nullptr) {
+@@ -3951,6 +4070,9 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             }
+ #endif
+         }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        }
++#endif
+     } else {
+         p.failed = true;
+     }
+@@ -4897,6 +5019,25 @@ static void pool_rank_from_prefill_locked() {
+ // ring).  Two users: the pageable-master source in `expert_host_src`, and the arena->pool hand-over in
+ // `access_locked`, which stages the victim through a bounce entry because its source slot is the arena slot
+ // the incoming copy is about to overwrite and its destination is the pool slot that copy is reading.
++// Drain and reuse the oldest in-flight entry of a non-empty bounce ring without allocating more pinned RAM.
++// Caller holds `g_mutex` and has established `!t.bounce.empty()`.
++static int bounce_drain_oldest_locked(table_t & t) {
++    device_guard dg(t.device);
++    int best = 0;
++    for (int i = 1; i < (int) t.bounce.size(); i++) {
++        if (t.bounce[(size_t) i].seq < t.bounce[(size_t) best].seq) {
++            best = i;
++        }
++    }
++    if (t.bounce[(size_t) best].ev != nullptr) {
++        (void) cudaEventSynchronize(t.bounce[(size_t) best].ev);
++        (void) cudaGetLastError();
++    }
++    t.bounce[(size_t) best].busy = false;
++    t.bounce[(size_t) best].seq  = ++g_bounce_seq;
++    return best;
++}
++
+ static int bounce_acquire(table_t & t) {
+     for (int i = 0; i < (int) t.bounce.size(); i++) {
+         if (t.bounce[(size_t) i].busy) {
+@@ -4930,6 +5071,7 @@ static int bounce_acquire(table_t & t) {
+             }
+             t.bounce[(size_t) i].busy = false;
+         }
++        t.bounce[(size_t) i].seq = ++g_bounce_seq;
+         return i;
+     }
+     // wip/host-pool-speed: MEASURED, and deliberately NOT capped.  The grow-on-demand ring was suspected of
+@@ -4941,6 +5083,12 @@ static int bounce_acquire(table_t & t) {
+     // (coalesce a run of consecutive missing experts into one pinned read), not a smaller ring -- see
+     // wip/host-pool-speed README §16.
+     if (g_pinned_off) {
++        // An already-allocated bounce ring stays usable even after a later refusal latches `g_pinned_off`
++        // (matches `table_has_fill_source_locked`: `!g_pinned_off || !t.bounce.empty()`).  When closed at
++        // startup (`MOE_HOST_POOL_PIN=0`), every table's bounce ring is empty so this still returns -1.
++        if (!t.bounce.empty()) {
++            return bounce_drain_oldest_locked(t);
++        }
+         return -1;   // the pinned tier is latched off (see `g_pinned_off`): do not ask the driver again
+     }
+     if (pinned_alloc_fault(/*grow*/ true)) {
+@@ -4957,6 +5105,38 @@ static int bounce_acquire(table_t & t) {
+         return -1;
+     }
+     device_guard dg(t.device);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    {
++        int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
++        if (!win32_wddm_pin_headroom_ok(t.host_bytes, &wddm_ceil_mib, &wddm_hard_ceil_mib, &wddm_res_mib)) {
++            if (!t.bounce.empty()) {
++                // Keep the already-pinned ring working by draining and reusing the oldest in-flight entry
++                // instead of pushing another cudaHostAlloc past the WDDM TDR cliff.
++                static bool warned_bounce_reuse = false;
++                if (!warned_bounce_reuse) {
++                    warned_bounce_reuse = true;
++                    GGML_LOG_WARN("%s: pausing pinned bounce ring growth (%.1f MiB for layer=%d role=%s) at the "
++                                  "Windows WDDM safety ceiling (resident %lld MiB, hard ceiling %lld of %lld MiB); "
++                                  "draining and reusing existing ring entries instead (MOE_HOST_POOL_WIN32_SHM_PCT=0 "
++                                  "disables)\n",
++                                  __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
++                                  (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
++                }
++                return bounce_drain_oldest_locked(t);
++            }
++            g_pinned_off       = true;
++            g_pinned_alloc_err = cudaErrorMemoryAllocation;
++            g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
++            GGML_LOG_WARN("%s: refusing pinned bounce ring growth (%.1f MiB for layer=%d role=%s) to stay below "
++                          "the Windows WDDM TDR cliff (resident %lld MiB, hard ceiling %lld of %lld MiB); the "
++                          "pinned host tier is now OFF for this run and fills fall back to the model mapping / "
++                          "pageable path (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                          __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
++                          (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
++            return -1;
++        }
++    }
++#endif
+     void *      mem = nullptr;
+     cudaEvent_t ev  = nullptr;
+     const cudaError_t alloc_err = cudaHostAlloc(&mem, t.host_bytes,
+@@ -10724,12 +10904,14 @@ bool moe_cache_source_pageable(const void * p) {
+ // process, exactly like the pool and the bounce rings, and a teardown-time free is the one place pinned
+ // allocations have already bitten this file.
+ struct span_buf_t {
+-    void *      raw   = nullptr;
+-    char *      host  = nullptr;   // `align`-aligned base inside `raw`
+-    size_t      cap   = 0;         // usable span bytes from `host`
+-    size_t      align = 0;         // the alignment `host` was cut to
+-    cudaEvent_t ev    = nullptr;
+-    bool        busy  = false;     // a device copy still reads `host`
++    void *      raw       = nullptr;
++    size_t      raw_bytes = 0;
++    char *      host      = nullptr;   // `align`-aligned base inside `raw`
++    size_t      cap       = 0;         // usable span bytes from `host`
++    size_t      align     = 0;         // the alignment `host` was cut to
++    cudaEvent_t ev        = nullptr;
++    bool        busy      = false;     // a device copy (or pending host read) still uses `host`
++    bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
+ };
+ // The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` entries per device) instead of being fixed, for the
+ // same measured reason the bounce ring is: the H2D copies are queued on the compute stream, so they only run
+@@ -10744,8 +10926,8 @@ static int        g_span_next[GGML_CUDA_MAX_DEVICES] = {};   // round-robin curs
+ // its own, so there is nothing to report but the fallback itself).
+ static bool       g_span_off = false;
+ 
+-// (Re)allocate `b` so it holds `need` span bytes cut to `align`.  Caller has established that no copy is in
+-// flight out of `b`, and is inside a `device_guard`.
++// (Re)allocate `b` so it holds `need` span bytes cut to `align`.  Caller has established that no copy or host
++// read is in flight on `b`, holds `g_mutex`, and is inside a `device_guard`.
+ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+     if (align == 0 || (align & (align - 1)) != 0) {
+         align = 4096;
+@@ -10760,15 +10942,35 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+     if (b.host != nullptr && b.align == align && b.cap >= need + align) {
+         return &b;
+     }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    {
++        // Even an align-change realloc (`want <= b.raw_bytes`, `net_need == 0`) still calls `cudaHostAlloc`
++        // after `cudaFreeHost`; passing `std::max<size_t>(net_need, 1)` refuses any new `cudaHostAlloc` once
++        // resident shared memory is already at or past the WDDM safety ceiling.
++        const size_t net_need   = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
++        const size_t check_need = net_need > 0 ? net_need : 1;
++        int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
++        if (!win32_wddm_pin_headroom_ok(check_need, &wddm_ceil_mib, &wddm_hard_ceil_mib, &wddm_res_mib)) {
++            g_span_off = true;
++            GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run to stay below the Windows WDDM TDR "
++                          "cliff (need %.1f MiB more, resident %lld MiB, hard ceiling %lld of %lld MiB); the "
++                          "per-expert read path serves it as before (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                          __func__, (double) (net_need > 0 ? net_need : want) / (1024.0 * 1024.0),
++                          (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
++            return nullptr;
++        }
++    }
++#endif
+     if (b.raw != nullptr) {
+         (void) cudaFreeHost(b.raw);
+         if (b.ev != nullptr) {
+             (void) cudaEventDestroy(b.ev);
+             b.ev = nullptr;
+         }
+-        b.raw  = nullptr;
+-        b.host = nullptr;
+-        b.cap  = 0;
++        b.raw       = nullptr;
++        b.raw_bytes = 0;
++        b.host      = nullptr;
++        b.cap       = 0;
+     }
+     void * mem = nullptr;
+     if (cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || mem == nullptr) {
+@@ -10787,48 +10989,114 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+         g_span_off = true;
+         return nullptr;
+     }
+-    b.raw   = mem;
+-    b.host  = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
+-    b.cap   = want - (size_t) (b.host - (char *) mem);
+-    b.align = align;
++    b.raw       = mem;
++    b.raw_bytes = want;
++    b.host      = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
++    b.cap       = want - (size_t) (b.host - (char *) mem);
++    b.align     = align;
+     g_pinned_tier_bytes += (int64_t) want;   // census only: how far the pinned tier grew (see `g_pinned_off`)
+     return &b;
+ }
+ 
+ // Borrow a span buffer of >= `need` bytes.  Prefers an entry whose copies have drained; grows the ring while
+-// the backlog is deeper than the ring; only the full-ring case waits.  Returns null when the path cannot run
+-// (pinned allocation refused).  Caller holds `g_mutex` and is inside a `device_guard`.
++// the backlog is deeper than the ring; only waits on entries whose GPU copy event has been recorded (`!reading`).
++// Returns null when the path cannot run (pinned allocation refused) or when every existing entry is actively
++// held by a background host read (`reading == true`) while ring growth is paused.  Caller holds `g_mutex` and
++// is inside a `device_guard`.
+ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+     if (g_span_off || device < 0 || device >= GGML_CUDA_MAX_DEVICES || need == 0) {
+         return nullptr;
+     }
++    const size_t eff_align = (align == 0 || (align & (align - 1)) != 0) ? 4096 : align;
+     const int used = g_span_used[device];
++    int first_idle = -1;
+     for (int i = 0; i < used; i++) {
+         const int idx = (g_span_next[device] + i) % used;
+-        if (g_span_buf[device][idx].busy) {
++        const span_buf_t & c = g_span_buf[device][idx];
++        if (c.busy || c.reading) {
+             continue;
+         }
++        if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
++            g_span_next[device] = (idx + 1) % used;
++            return span_buf_ensure(g_span_buf[device][idx], need, align);
++        }
++        if (first_idle < 0) {
++            first_idle = idx;
++        }
++    }
++    auto find_drainable = [&](bool require_fit) -> int {
++        int fallback = -1;
++        for (int i = 0; i < used; i++) {
++            const int idx = (g_span_next[device] + i) % used;
++            const span_buf_t & c = g_span_buf[device][idx];
++            if (c.reading) {
++                continue;   // background host read in progress: `ev` is NOT recorded for this read
++            }
++            if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
++                return idx;
++            }
++            if (!require_fit && fallback < 0) {
++                fallback = idx;
++            }
++        }
++        return fallback;
++    };
++    auto drain_entry = [&](int idx) -> span_buf_t * {
++        span_buf_t & b = g_span_buf[device][idx];
++        const int64_t tw = ggml_time_us();
++        if (b.ev != nullptr) {
++            (void) cudaEventSynchronize(b.ev);
++        }
++        (void) cudaGetLastError();
++        g_stage_span_wait_us += ggml_time_us() - tw;
++        g_span_ring_wait_us  += ggml_time_us() - tw;
++        b.busy = false;
+         g_span_next[device] = (idx + 1) % used;
+-        return span_buf_ensure(g_span_buf[device][idx], need, align);
++        return span_buf_ensure(b, need, align);
++    };
++    if (first_idle >= 0) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        // If growing this undersized idle buffer would cross the WDDM ceiling, prefer draining an
++        // already-large-enough GPU-copying entry instead of refusing and latching `g_span_off`.
++        const span_buf_t & idle_b = g_span_buf[device][first_idle];
++        const size_t want_bytes = need + 2 * eff_align;
++        const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
++        if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
++            const int fit_busy = find_drainable(/*require_fit*/ true);
++            if (fit_busy >= 0) {
++                return drain_entry(fit_busy);
++            }
++        }
++#endif
++        g_span_next[device] = (first_idle + 1) % used;
++        return span_buf_ensure(g_span_buf[device][first_idle], need, align);
+     }
+     if (used < SPAN_RING_MAX) {
+-        g_span_used[device] = used + 1;
+-        g_span_next[device] = 0;
+-        return span_buf_ensure(g_span_buf[device][used], need, align);
+-    }
+-    // Full ring and every entry still being read: wait on the next one in rotation.  This is the only stall,
+-    // and it means the device is a whole ring behind the reads.
+-    span_buf_t & b = g_span_buf[device][g_span_next[device]];
+-    const int64_t tw = ggml_time_us();
+-    if (b.ev != nullptr) {
+-        (void) cudaEventSynchronize(b.ev);
++        bool can_grow = true;
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        if (used > 0) {
++            can_grow = win32_wddm_pin_headroom_ok(need + 2 * eff_align);
++        }
++#endif
++        if (can_grow) {
++            span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align);
++            if (s != nullptr) {
++                g_span_used[device] = used + 1;
++                g_span_next[device] = 0;
++            }
++            return s;
++        }
++    }
++    // Full ring (or WDDM growth paused with existing entries): wait on a GPU-copying (`!reading`) entry,
++    // preferring one that already has sufficient capacity so we reuse it without needing to grow.
++    const int pick = find_drainable(/*require_fit*/ false);
++    if (pick < 0) {
++        // Every existing entry is actively being written by `pf_read_pool` (`reading == true`), so its event
++        // is not yet recorded and cannot be waited on.  Return nullptr without latching `g_span_off` so the
++        // caller drains its in-flight read batch and retries.
++        return nullptr;
+     }
+-    (void) cudaGetLastError();
+-    g_stage_span_wait_us += ggml_time_us() - tw;
+-    g_span_ring_wait_us  += ggml_time_us() - tw;
+-    b.busy = false;
+-    g_span_next[device] = (g_span_next[device] + 1) % used;
+-    return span_buf_ensure(b, need, align);
++    return drain_entry(pick);
+ }
+ 
+ // Serve every maximal RUN of consecutive experts that are in NEITHER tier from ONE storage read per chunk
+@@ -12285,12 +12553,23 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+             const size_t skip  = off - aoff;
+             const size_t blen  = dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
+             span_buf_t * sb = span_buf_acquire(device, len, align);
+-            if (sb == nullptr || blen > sb->cap) {
++            if (sb == nullptr) {
++                // If all existing ring buffers are held by active host reads (not a permanent `g_span_off`),
++                // stop filling this batch so the caller drains `inflight.front()` and retries `wi` next.
++                if (!g_span_off && (!b.jobs.empty() || inflight.size() > 1)) {
++                    break;
++                }
++                g_pf_span_fallback++;
++                wi++;
++                continue;   // this window falls to the caller's per-expert source
++            }
++            if (blen > sb->cap) {
+                 g_pf_span_fallback++;
+                 wi++;
+                 continue;   // this window falls to the caller's per-expert source
+             }
+-            sb->busy = true;   // reserved for this batch: nothing else may hand it out until its copies drain
++            sb->busy    = true;   // reserved for this batch: nothing else may hand it out until its copies drain
++            sb->reading = true;   // host read in flight: `ev` is NOT recorded yet, cannot be waited on
+             pf_job_t j;
+             j.fd   = t.src_fd;
+             j.off  = aoff;
+@@ -12346,6 +12625,7 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+             }
+         }
+         for (span_buf_t * sb : b.bufs) {
++            sb->reading = false;   // host read batch already joined in `pf_read_wait` above
+             if (err == cudaSuccess && cudaEventRecord(sb->ev, st) == cudaSuccess) {
+                 continue;   // stays busy until the ring waits on the event
+             }
+@@ -12355,17 +12635,21 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+         return err;
+     };
+     cudaError_t err = cudaSuccess;
+-    if (wi < wins.size()) {
++    auto submit_next = [&]() {
++        if (wi >= wins.size()) {
++            return;
++        }
+         inflight.emplace_back();
+         make_batch(inflight.back());
++        if (inflight.back().jobs.empty()) {
++            inflight.pop_back();
++            return;
++        }
+         pf_read_submit(inflight.back().jobs, inflight.back().pending);
+-    }
++    };
++    submit_next();
+     while (!inflight.empty() && err == cudaSuccess) {
+-        if (wi < wins.size()) {
+-            inflight.emplace_back();
+-            make_batch(inflight.back());
+-            pf_read_submit(inflight.back().jobs, inflight.back().pending);
+-        }
++        submit_next();
+         pf_batch_t & cur = inflight.front();
+         const int64_t t_rw = ggml_time_us();
+         pf_read_wait(cur.pending);
+@@ -12378,6 +12662,20 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+         }
+         err = issue(cur);
+         inflight.pop_front();
++        if (inflight.empty() && err == cudaSuccess && wi < wins.size()) {
++            submit_next();
++        }
++    }
++    // Drain any remaining in-flight read batch on error so no worker thread writes into popped state and no
++    // `reading` flag is left stuck on the ring.
++    while (!inflight.empty()) {
++        pf_batch_t & rem = inflight.front();
++        pf_read_wait(rem.pending);
++        for (span_buf_t * sb : rem.bufs) {
++            sb->reading = false;
++            sb->busy    = false;
++        }
++        inflight.pop_front();
+     }
+     if (err != cudaSuccess) {
+         (void) cudaGetLastError();
+diff --git a/ggml/src/ggml-cuda/wddm-mem.cu b/ggml/src/ggml-cuda/wddm-mem.cu
+index 9688ec7af..ad6ca2320 100644
+--- a/ggml/src/ggml-cuda/wddm-mem.cu
++++ b/ggml/src/ggml-cuda/wddm-mem.cu
+@@ -49,7 +49,13 @@ wddm_query_fn wddm_query() {
+     return fn;
+ }
+ 
+-bool wddm_query_nonlocal_vmi(const LUID & luid, D3DKMT_QUERYVIDEOMEMORYINFO & out) {
++bool wddm_query_vmi(const LUID & luid,
++                    D3DKMT_QUERYVIDEOMEMORYINFO & nonlocal_out,
++                    D3DKMT_QUERYVIDEOMEMORYINFO * local_out = nullptr,
++                    bool * local_ok_out = nullptr) {
++    if (local_ok_out != nullptr) {
++        *local_ok_out = false;
++    }
+     static const auto open_luid = [] {
+         HMODULE gdi = wddm_gdi();
+         return gdi ? (wddm_open_luid_fn) GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : nullptr;
+@@ -76,16 +82,61 @@ bool wddm_query_nonlocal_vmi(const LUID & luid, D3DKMT_QUERYVIDEOMEMORYINFO & ou
+     vmi.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL;
+     vmi.PhysicalAdapterIndex = 0;
+     const NTSTATUS st = query_vmi(&vmi);
++    if (local_out != nullptr) {
++        D3DKMT_QUERYVIDEOMEMORYINFO vloc = {};
++        vloc.hProcess             = GetCurrentProcess();
++        vloc.hAdapter             = open.hAdapter;
++        vloc.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
++        vloc.PhysicalAdapterIndex = 0;
++        if (query_vmi(&vloc) == 0) {
++            *local_out = vloc;
++            if (local_ok_out != nullptr) {
++                *local_ok_out = true;
++            }
++        }
++    }
+     D3DKMT_CLOSEADAPTER close = {};
+     close.hAdapter = open.hAdapter;
+     (void) close_adp(&close);
+     if (st != 0) {
+         return false;
+     }
+-    out = vmi;
++    nonlocal_out = vmi;
+     return true;
+ }
+ 
++void wddm_query_aperture_stats(const LUID & luid, unsigned long long & seg_limit_out, unsigned long long & resident_out) {
++    seg_limit_out = 0;
++    resident_out  = 0;
++    const wddm_query_fn query = wddm_query();
++    if (query == nullptr) {
++        return;
++    }
++    D3DKMT_QUERYSTATISTICS q = {};
++    q.Type        = D3DKMT_QUERYSTATISTICS_ADAPTER;
++    q.AdapterLuid = luid;
++    if (query(&q) != 0) {
++        return;
++    }
++    for (ULONG i = 0; i < q.QueryResult.AdapterInformation.NbSegments; ++i) {
++        D3DKMT_QUERYSTATISTICS s = {};
++        s.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
++        s.AdapterLuid            = luid;
++        s.QuerySegment.SegmentId = i;
++        if (query(&s) != 0) {
++            break;
++        }
++        const D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION & seg = s.QueryResult.SegmentInformation;
++        if (!seg.Aperture) {
++            continue;   // the local VRAM segments are `wddm_free`'s half
++        }
++        if (seg.CommitLimit != ~0ULL) {
++            seg_limit_out += seg.CommitLimit;
++        }
++        resident_out += seg.BytesResident;
++    }
++}
++
+ bool wddm_enabled() {
+     static const bool on = [] {
+         const char * v = getenv("GGML_CUDA_WDDM_FREE");
+@@ -98,14 +149,15 @@ bool wddm_enabled() {
+ // ORDINAL, which is the index every caller here has (`hipGetDevice()`), not a table position.
+ struct wddm_device {
+     std::once_flag luid_once;
+-    bool           luid_ok = false;
+-    LUID           luid    = {};
++    bool           luid_ok    = false;
++    bool           integrated = false;
++    LUID           luid       = {};
+     std::once_flag log_once;
+ };
+ 
+ wddm_device g_wddm_device[WDDM_MAX_DEVICES];
+ 
+-bool wddm_luid(int ordinal, LUID & out) {
++bool wddm_luid(int ordinal, LUID & out, bool * integrated_out = nullptr) {
+     wddm_device & d = g_wddm_device[ordinal];
+     std::call_once(d.luid_once, [&] {
+         hipDeviceProp_t prop;
+@@ -123,9 +175,13 @@ bool wddm_luid(int ordinal, LUID & out) {
+         }
+         static_assert(sizeof(d.luid) == sizeof(prop.luid), "LUID size");
+         memcpy(&d.luid, prop.luid, sizeof(d.luid));
+-        d.luid_ok = d.luid.LowPart != 0 || d.luid.HighPart != 0;
++        d.integrated = prop.integrated != 0;
++        d.luid_ok    = d.luid.LowPart != 0 || d.luid.HighPart != 0;
+     });
+     out = d.luid;
++    if (integrated_out != nullptr) {
++        *integrated_out = d.integrated;
++    }
+     return d.luid_ok;
+ }
+ 
+@@ -307,68 +363,142 @@ bool ggml_hip_win_shared_mem_budget(int64_t * budget_mib, int64_t * avail_res_mi
+     if (device < 0 || device >= WDDM_MAX_DEVICES) {
+         return false;
+     }
+-    LUID luid;
+-    if (!wddm_luid(device, luid)) {
++    LUID cur_luid;
++    bool cur_integrated = false;
++    if (!wddm_luid(device, cur_luid, &cur_integrated)) {
+         return false;
+     }
+ 
+-    // All-process resident shared bytes from D3DKMT_QUERYSTATISTICS_SEGMENT (aperture segments).
+-    // Note: on WDDM 3.x (e.g. Win11 + RDNA 4), the implicit system-memory aperture segment
+-    // (`SegType == D3DKMT_QUERYSTATISTICS_SEGMENT_TYPE_SYSMEM`, where hipHostMalloc actually lives)
+-    // reports `CommitLimit == ~0ULL` (UINT64_MAX sentinel).  Blindly summing `seg.CommitLimit`
+-    // overflows unsigned 64-bit arithmetic by -1 byte and leaves the sum of the remaining aperture
+-    // segments (~100% of physical RAM) rather than the WDDM shared GPU memory budget.  Skip the
+-    // sentinel and prefer `D3DKMTQueryVideoMemoryInfo(NON_LOCAL)` below for Budget / AvailableForReservation.
+-    unsigned long long seg_limit = 0;
+-    unsigned long long resident  = 0;
+-    const wddm_query_fn query = wddm_query();
+-    if (query != nullptr) {
+-        D3DKMT_QUERYSTATISTICS q = {};
+-        q.Type        = D3DKMT_QUERYSTATISTICS_ADAPTER;
+-        q.AdapterLuid = luid;
+-        if (query(&q) == 0) {
+-            for (ULONG i = 0; i < q.QueryResult.AdapterInformation.NbSegments; ++i) {
+-                D3DKMT_QUERYSTATISTICS s = {};
+-                s.Type                   = D3DKMT_QUERYSTATISTICS_SEGMENT;
+-                s.AdapterLuid            = luid;
+-                s.QuerySegment.SegmentId = i;
+-                if (query(&s) != 0) {
+-                    break;
+-                }
+-                const D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION & seg = s.QueryResult.SegmentInformation;
+-                if (!seg.Aperture) {
+-                    continue;   // the local VRAM segments are `wddm_free`'s half
+-                }
+-                if (seg.CommitLimit != ~0ULL) {
+-                    seg_limit += seg.CommitLimit;
+-                }
+-                resident += seg.BytesResident;
+-            }
+-        }
+-    }
++    // All-process resident shared bytes from D3DKMT_QUERYSTATISTICS_SEGMENT (aperture segments), plus
++    // per-adapter LOCAL VRAM overflow demoted to SYSMEM across ALL visible discrete HIP adapters.
++    //
++    // Why multi-adapter accounting is needed (measured on 2x R9700, Win11 WDDM 3.x):
++    //   1. `hipHostMalloc` (pinned host memory) is mirrored in BOTH `seg.Aperture` and `VMI.NON_LOCAL` on
++    //      every discrete adapter -- counting it once (`max` across adapters) avoids double-counting both
++    //      in-process and cross-process pinned allocations.
++    //   2. Dedicated VRAM overflow (`VMI.LOCAL.CurrentUsage > VMI.LOCAL.Budget`, e.g. GPU 0 holding 41 GiB
++    //      on a 32 GiB card under `-sm layer -ncmoe 18`) is demoted by WDDM into SYSMEM and appears ONLY
++    //      in that overflowing adapter's `seg.Aperture` and `VMI.LOCAL` -- NOT in `VMI.NON_LOCAL` and NOT
++    //      on peer adapters.  Querying only GPU 1's LUID therefore missed GPU 0's 9+ GiB of SYSMEM spill
++    //      and let GPU 1's pinned host pool push total SYSMEM past the 22.26 GiB TDR cliff.
++    //
++    // Separating `base_shared = max_d(max(ap_res_d - vram_spill_d, vmi_nonlocal_d))` from
++    // `total_vram_spill = sum_d(vram_spill_d)` and taking `max(max_ap_res, base_shared + total_vram_spill)`
++    // reduces identically to `max(ap_res, vmi_nonlocal)` on non-overflowing 1-GPU systems, never
++    // double-counts cross-process `hipHostMalloc`, and catches single- or multi-GPU VRAM spill from any device.
++    //
++    // Note on sentinels: on WDDM 3.x the implicit SYSMEM aperture segment reports `CommitLimit == ~0ULL`
++    // (UINT64_MAX sentinel); `wddm_query_aperture_stats` skips `~0ULL` and prefers `VMI.NON_LOCAL` for
++    // Budget / AvailableForReservation.
++    unsigned long long cur_seg_limit = 0;
++    unsigned long long cur_ap_res    = 0;
++    wddm_query_aperture_stats(cur_luid, cur_seg_limit, cur_ap_res);
+ 
+-    // The 64-bit sentinels get the same guard as `seg.CommitLimit` above: a `~0ULL` here would overflow the
+-    // caller's MiB arithmetic (`avail_res * pct` in int64), and a reservation figure larger than the budget it
+-    // is carved out of is nonsense.  Both are treated as "unknown", which makes the caller fall back rather
+-    // than size a pool against a made-up number.
+     unsigned long long budget    = 0;
+     unsigned long long avail_res = 0;
+-    D3DKMT_QUERYVIDEOMEMORYINFO vmi = {};
+-    if (wddm_query_nonlocal_vmi(luid, vmi) && vmi.Budget > 0 && vmi.Budget != ~0ULL) {
+-        budget    = vmi.Budget;
+-        avail_res = (vmi.AvailableForReservation != ~0ULL && vmi.AvailableForReservation <= budget)
+-                    ? vmi.AvailableForReservation : 0;
+-        if (vmi.CurrentUsage != ~0ULL && vmi.CurrentUsage > resident) {
+-            resident = vmi.CurrentUsage;
++    unsigned long long cur_vmi_nonlocal = 0;
++    unsigned long long cur_vram_spill   = 0;
++    D3DKMT_QUERYVIDEOMEMORYINFO cur_nonlocal = {};
++    D3DKMT_QUERYVIDEOMEMORYINFO cur_local    = {};
++    bool cur_local_ok = false;
++    if (wddm_query_vmi(cur_luid, cur_nonlocal, &cur_local, &cur_local_ok) &&
++        cur_nonlocal.Budget > 0 && cur_nonlocal.Budget != ~0ULL) {
++        budget    = cur_nonlocal.Budget;
++        avail_res = (cur_nonlocal.AvailableForReservation != ~0ULL && cur_nonlocal.AvailableForReservation <= budget)
++                    ? cur_nonlocal.AvailableForReservation : 0;
++        if (cur_nonlocal.CurrentUsage != ~0ULL) {
++            cur_vmi_nonlocal = cur_nonlocal.CurrentUsage;
+         }
+-    } else if (seg_limit > 0) {
+-        budget    = seg_limit;
+-        avail_res = seg_limit / 2;
++    } else if (cur_seg_limit > 0) {
++        budget    = cur_seg_limit;
++        avail_res = cur_seg_limit / 2;
++    }
++    if (!cur_integrated && cur_local_ok &&
++        cur_local.Budget > 0 && cur_local.Budget != ~0ULL &&
++        cur_local.CurrentUsage != ~0ULL && cur_local.CurrentUsage > cur_local.Budget) {
++        cur_vram_spill = cur_local.CurrentUsage - cur_local.Budget;
+     }
+ 
+     if (budget == 0) {
+         return false;
+     }
++
++    unsigned long long max_ap_res       = cur_ap_res;
++    unsigned long long base_shared      = cur_ap_res > cur_vram_spill ? (cur_ap_res - cur_vram_spill) : 0;
++    if (cur_vmi_nonlocal > base_shared) {
++        base_shared = cur_vmi_nonlocal;
++    }
++    unsigned long long total_vram_spill = cur_vram_spill;
++
++    LUID seen_luids[WDDM_MAX_DEVICES];
++    int  n_seen = 1;
++    seen_luids[0] = cur_luid;
++
++    int n_dev = 0;
++    const hipError_t n_dev_err = hipGetDeviceCount(&n_dev);
++    if (n_dev_err != hipSuccess) {
++        (void) hipGetLastError();
++    } else if (n_dev > 1) {
++        if (n_dev > WDDM_MAX_DEVICES) {
++            n_dev = WDDM_MAX_DEVICES;
++        }
++        for (int ord = 0; ord < n_dev; ++ord) {
++            if (ord == device) {
++                continue;
++            }
++            LUID luid;
++            bool integrated = false;
++            if (!wddm_luid(ord, luid, &integrated) || integrated) {
++                continue;
++            }
++            bool dup = false;
++            for (int k = 0; k < n_seen; ++k) {
++                if (seen_luids[k].LowPart == luid.LowPart && seen_luids[k].HighPart == luid.HighPart) {
++                    dup = true;
++                    break;
++                }
++            }
++            if (dup) {
++                continue;
++            }
++            if (n_seen < WDDM_MAX_DEVICES) {
++                seen_luids[n_seen++] = luid;
++            }
++
++            unsigned long long seg_lim = 0, ap_res = 0;
++            wddm_query_aperture_stats(luid, seg_lim, ap_res);
++            D3DKMT_QUERYVIDEOMEMORYINFO vnon = {}, vloc = {};
++            bool vloc_ok = false;
++            const bool vnon_ok = wddm_query_vmi(luid, vnon, &vloc, &vloc_ok);
++            // Skip adapters that do not report a discrete non-local segment budget.
++            if ((!vnon_ok || vnon.Budget == 0 || vnon.Budget == ~0ULL) && seg_lim == 0) {
++                continue;
++            }
++            unsigned long long vram_spill = 0;
++            if (vloc_ok && vloc.Budget > 0 && vloc.Budget != ~0ULL &&
++                vloc.CurrentUsage != ~0ULL && vloc.CurrentUsage > vloc.Budget) {
++                vram_spill = vloc.CurrentUsage - vloc.Budget;
++            }
++            unsigned long long vmi_cur = (vnon_ok && vnon.CurrentUsage != ~0ULL) ? vnon.CurrentUsage : 0;
++            if (ap_res > max_ap_res) {
++                max_ap_res = ap_res;
++            }
++            const unsigned long long ap_non_spill = ap_res > vram_spill ? (ap_res - vram_spill) : 0;
++            if (ap_non_spill > base_shared) {
++                base_shared = ap_non_spill;
++            }
++            if (vmi_cur > base_shared) {
++                base_shared = vmi_cur;
++            }
++            total_vram_spill += vram_spill;
++        }
++    }
++
++    unsigned long long resident = base_shared + total_vram_spill;
++    if (max_ap_res > resident) {
++        resident = max_ap_res;
++    }
++
+     if (budget_mib    != nullptr) { *budget_mib    = (int64_t) (budget >> 20); }
+     if (avail_res_mib != nullptr) { *avail_res_mib = (int64_t) (avail_res >> 20); }
+     if (resident_mib  != nullptr) { *resident_mib  = (int64_t) (resident >> 20); }
+-- 
+2.55.0.windows.5
+
