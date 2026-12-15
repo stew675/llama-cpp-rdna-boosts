@@ -6753,3 +6753,39 @@ Record: `WORKLOG.md` 261215.013; `DIAGNOSTIC.md` §60; `ENVIRONMENT.md` §60; `p
 Record: `WORKLOG.md` 261215.015; `patches/README.md` (261215.015 + block `0019`); `MANIFESTS.md` gate 67;
 `ENVIRONMENT.md` §61; `DIAGNOSTIC.md` §61; `archive/work/two-lane-prefill/`;
 `scripts/gate-two-lane-prefill.sh`; `CONTRIBUTORS.md` (@slavap).
+
+## r536 (2026-12-15, contributor PR #515, @zhq445078388) — generalized `hc_gate_mix`: exact RDNA4 `IQ4_NL`/`Q8_0` default-on, BF16 opt-in, RDNA3/3.5 neutral at `mmb_min_t()`
+
+1. **The defect fixed on the RDNA4 shipping default.**  The legacy `hc_gate_mix_kernel` was IQ4_NL-only, required
+   a cached BF16 `xn16` and used a BF16-WMMA gate epilogue; on r535 it fires on IQ4_NL only at `T >= 2048` and
+   then diverges from the unfused exact dense baseline (Flash-Next IQ4_NL `-c 8192 -ub 2048`: baseline default
+   83 chars `894070e522f7` vs `LLAMA_HC_GATEMIX=0` 82 chars `7a8734a9f1a6`).  The exact RDNA4 `Q8_1 x INT8-WMMA`
+   `hc_gate_mix_i8_kernel` for `IQ4_NL`/`Q8_0` with live F32 `xn` and `use_fma` epilogue parity with
+   `DSV4_HC_PRE` makes the default bit-identical to the unfused chain: Flash-Next IQ4_NL ctx512/chunks4
+   `-0.000000 / 100.000 %` vs `LLAMA_HC_GATEMIX=0`, Qwen4 UD-Q4_K_XL ctx512/chunks4 `0.000001 / 100.000 %`;
+   new default text on the `-ub 2048` point == mode 0 (`82 chars 7a8734a9f1a6`, 95/95 mixers).
+2. **BF16 is never default-on.**  On RDNA4 under shipping `ROCBLAS_USE_HIPBLASLT=1`, `BLOCK 0012`'s fused BF16
+   WMMA gate replaces hipBLASLt's reduction order: Flash-Next GSQ-RCO-IQ3_S ctx512/chunks2 reads mean KLD
+   `0.022542 / same-top-p 94.706 %` vs mode 0 (FAIL the 0.005 / 98.0 % prefill-logit limit); pinned
+   `ROCBLAS_USE_HIPBLASLT=0` reads `0.000000 / 100.000 %`.  It stays explicit opt-in `LLAMA_HC_GATEMIX=2`.
+   Greedy/text arms cannot see this class; the KLD point is the oracle.
+3. **The 256 floor is RDNA4-only.**  The exact i8 path matches the dense chain at `T >= 256` (dense exact
+   starts at 128), so RDNA4 lowers `min_t` to `min(mmb_min_t(), 256)`.  On RDNA3/RDNA3_5 there is no exact INT8
+   gatemix path (`i8_exact=0`); the generalized kernel is the BF16-WMMA tile, and lowering to 256 puts it in
+   the `[256, 512)` band where stock serving is exact MMQ: measured gfx1100 Qwen4 UD-IQ4_NL at T=389 moves
+   greedy text `852 chars 2f5ad6a382fe` -> `840 chars cc39f79e3153`.  gfx11 keeps `mmb_min_t()` (512).
+4. **RDNA3/RDNA3_5 generalized admission at `mmb_min_t()` is text/loss-neutral and faster, so it is
+   default-on there too.**  Same BF16-WMMA arithmetic as the non-RDNA4 MMB dense default; Qwen4 UD-Q4_K_M
+   gfx1151 ctx512/chunks4 `0.000001 / 100.000 %` KLD, pp2048 1962.55 -> 2030.89 t/s (+3.5 %); Qwen4
+   UD-IQ4_NL gfx1100 ctx512/chunks2 `-0.000002 / 100.000 %`, pp2048 4053.80 -> 4123.56 (+1.7 %); greedy text
+   identical on both (`94 chars 6eb2f35ba14d` / `96 chars 711e2772efd3`).  RDNA3_0's `gatemix` default flips
+   from 0 to 1.
+5. **The test/gate oracle.**  `test-backend-ops -o DSV4_HC_PRE` 24/24 in default / 0 / 2 on gfx1201, gfx1151
+   and gfx1100 (RDNA4 default fires `i8_exact=4`, 2 BF16 cases stay unfused; mode 2 fires all 6;
+   gfx11 mode 2 fires all 6 with `i8_exact=0`).  `scripts/gate-hc-fusions.sh` long-prompt census asserts the
+   default `i8_exact>0` on RDNA4 and silent BF16, `mode=2` firing all three types, and `mode=0` silence.
+   A text hash cannot see a value-neutral fusion; the census is its non-vacuity oracle.
+
+Record: `WORKLOG.md` 261215.017; `patches/README.md` (261215.017 + block `0012`); `ENVIRONMENT.md` §10.9;
+`DIAGNOSTIC.md` §10.10; `benchmarks/2026-12-15-pr515-hc-gatemix-general.md`;
+`archive/work/hc-gatemix-general-r513/`; `CONTRIBUTORS.md` (PR #515).

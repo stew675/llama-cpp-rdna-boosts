@@ -1,4 +1,4 @@
-From f4e50aa3adf93d1e298fe9acdb30a2b14541af61 Mon Sep 17 00:00:00 2001
+From 8478460d7dbbca3b7fa2a3f26427bee1e124dbc5 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -234,6 +234,12 @@ packs.  `llama_kv_mixed_pair_supported()` probes each KV layer's assigned device
 pair is refused at context creation instead of being accepted and silently placed on the CPU; the
 qwen4exp exclusion is lifted while MLA/DeepSeek32/DeepSeek4/DeepSeek41 keep the rule.  Default
 `GGML_CUDA_FA_QUANTS` is untouched (no mixed pair compiled by default).
+
+Generalized hc_gate_mix (contributor PR #515, @zhq445078388): exact per-32 Q8_1 x INT8-WMMA
+gate+mix for IQ4_NL/Q8_0 on RDNA4 (default-on, live F32 xn, min_t 256), generalized
+Q8_0/BF16/F32-xn admission at mmb_min_t on RDNA3/3.5 (default-on) and BF16 on RDNA4 opt-in
+(LLAMA_HC_GATEMIX=2), the hc_gate_mix: teardown census, the long-prompt gate arm and the
+DSV4_HC_PRE test cases. Credit: CONTRIBUTORS.md.
 ---
  common/common.cpp                             |   13 +
  common/common.h                               |   24 +
@@ -290,12 +296,13 @@ qwen4exp exclusion is lifted while MLA/DeepSeek32/DeepSeek4/DeepSeek41 keep the 
  ggml/src/ggml-cuda/gtt-expert-store.cu        |   86 +
  ggml/src/ggml-cuda/gtt-expert-store.cuh       |    2 +
  ggml/src/ggml-cuda/hc-mix.cu                  |    3 +
- ggml/src/ggml-cuda/hyperconn.cu               |   89 +-
+ ggml/src/ggml-cuda/hyperconn.cu               |  123 +-
  ggml/src/ggml-cuda/indexer-score.cu           |   35 +-
  ggml/src/ggml-cuda/indexer-topk.cu            |   81 +-
  ggml/src/ggml-cuda/kv-pool.cu                 |   40 +
  ggml/src/ggml-cuda/lightning-indexer.cu       |    7 +
- ggml/src/ggml-cuda/mmb.cu                     |  237 ++
+ ggml/src/ggml-cuda/mmb.cu                     |  755 +++-
+ ggml/src/ggml-cuda/mmb.cuh                    |    2 +-
  ggml/src/ggml-cuda/mmf32.cu                   |   14 +
  ggml/src/ggml-cuda/mmq.cu                     |  101 +-
  ggml/src/ggml-cuda/mmq.cuh                    |   11 +
@@ -382,7 +389,7 @@ qwen4exp exclusion is lifted while MLA/DeepSeek32/DeepSeek4/DeepSeek41 keep the 
  src/models/step35.cpp                         |   16 +-
  tests/CMakeLists.txt                          |    3 +
  tests/test-backend-meta-plan.cpp              |  184 +
- tests/test-backend-ops.cpp                    |  213 +-
+ tests/test-backend-ops.cpp                    |  263 +-
  tests/test-fusion-gate-beta-multiseq.cpp      |   28 +
  tests/test-kv-cache.cpp                       |    9 +-
  tests/test-lazy-reader.cpp                    |  260 ++
@@ -391,7 +398,7 @@ qwen4exp exclusion is lifted while MLA/DeepSeek32/DeepSeek4/DeepSeek41 keep the 
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 156 files changed, 21287 insertions(+), 1824 deletions(-)
+ 157 files changed, 21838 insertions(+), 1877 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -13294,7 +13301,7 @@ index 1445fc5a7..e31214e08 100644
  #define HC_UP_BAND(NT) (pre \
          ? ((up_preload && maxi_ok) \
 diff --git a/ggml/src/ggml-cuda/hyperconn.cu b/ggml/src/ggml-cuda/hyperconn.cu
-index cf740c516..6f97a4f71 100644
+index cf740c516..240f3f41a 100644
 --- a/ggml/src/ggml-cuda/hyperconn.cu
 +++ b/ggml/src/ggml-cuda/hyperconn.cu
 @@ -193,6 +193,22 @@ void ggml_cuda_op_hc_combine(ggml_backend_cuda_context & ctx, const ggml_cuda_hc
@@ -13462,6 +13469,66 @@ index cf740c516..6f97a4f71 100644
                                              CUDA_CHECK(cudaMemcpyAsync(base_copy.data, base_root->data, ggml_nbytes(base_root),
                                                  cudaMemcpyDeviceToDevice, ctx.stream()));
                                              args.block_out = &base_copy;
+@@ -1178,11 +1235,29 @@ int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
+     }
+     const ggml_tensor * w  = node->src[0];
+     const ggml_tensor * lo = node->src[1];
+-    if (w != nullptr && lo != nullptr && ggml_is_quantized(w->type) && ggml_node_has_n_uses(cgraph, i, 1)) {
++    // View-aware byte span (handles both quantized and unquantized tensors correctly).
++    auto span = [](const ggml_tensor * t) -> size_t {
++        size_t s = ggml_row_size(t->type, t->ne[0]);
++        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
++            if (t->ne[d] > 1) s += (size_t) (t->ne[d] - 1) * t->nb[d];
++        }
++        return s;
++    };
++    auto overlaps = [span](const ggml_tensor * a, const ggml_tensor * b) -> bool {
++        if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) return false;
++        const char * a0 = (const char *) a->data; const char * a1 = a0 + span(a);
++        const char * b0 = (const char *) b->data; const char * b1 = b0 + span(b);
++        return a0 < b1 && b0 < a1;
++    };
++    const bool w_ok = w != nullptr && (ggml_is_quantized(w->type) || w->type == GGML_TYPE_BF16);
++    if (w_ok && lo != nullptr && ggml_node_has_n_uses(cgraph, i, 1)) {
+         // (a) unfused mix chain: sigmoid(gate) -> mul -> collapse -> scale
++        // Note: pre/dst aliasing `lo` is safe (ggml_gallocr only recycles `lo` once it dies at MUL_MAT,
++        // and ggml_cuda_hc_gate_mix copies/quantizes `lo` into a separate pool buffer before launching
++        // the fused kernel); only `dst` aliasing live `xn` is a read/write hazard.
+         ggml_cuda_hc_mix_args ma;
+         const int count = ggml_cuda_hc_mix_closed(cgraph, i + 1, ma);
+-        if (count > 0 && ma.gate == node &&
++        if (count > 0 && ma.gate == node && !overlaps(ma.dst, ma.xn) &&
+                 ggml_cuda_hc_gate_mix(ctx, w, lo, ma.xn, ma.dst, ma.hc, ma.scale, ma.bias)) {
+             return count;
+         }
+@@ -1195,7 +1270,8 @@ int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
+                     ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+                     pre->op == GGML_OP_DSV4_HC_PRE && pre->type == GGML_TYPE_F32 &&
+                     pre->src[1] == gate3 && pre->src[0] != nullptr &&
+-                    ggml_get_op_params_i32(pre, 1) != 0) {
++                    ggml_get_op_params_i32(pre, 1) != 0 &&
++                    !overlaps(pre, pre->src[0])) {
+                 const int hc = (int) pre->src[0]->ne[1];
+                 const int64_t M = (int64_t) hc * pre->src[0]->ne[0];
+                 const int64_t T = pre->src[0]->ne[2];
+@@ -1210,10 +1286,15 @@ int ggml_cuda_hc_gate_mix_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
+                     }
+                     if (a != nullptr && a->src[1] != nullptr && a->src[1]->ne[0] == M && ggml_nrows(a->src[1]) == T) {
+                         xn = a->src[1];
++                    } else {
++                        // qwen4exp contiguous 3D [E, hc, T] xn directly
++                        xn = pre->src[0];
+                     }
+                 }
+-                if (ggml_cuda_hc_gate_mix(ctx, w, lo, xn, (ggml_tensor *) pre, hc,
+-                        ggml_get_op_params_f32(pre, 0), 0.0f)) {
++                // Pass use_fma=true for DSV4_HC_PRE lowering; mmb.cu only enables it on the
++                // generalized (LLAMA_HC_GATEMIX >= 2) path so legacy mode=1 stays bit-identical.
++                if (!overlaps(pre, xn) && ggml_cuda_hc_gate_mix(ctx, w, lo, xn, (ggml_tensor *) pre, hc,
++                        ggml_get_op_params_f32(pre, 0), 0.0f, /*use_fma=*/true)) {
+                     return 2;
+                 }
+             }
 diff --git a/ggml/src/ggml-cuda/indexer-score.cu b/ggml/src/ggml-cuda/indexer-score.cu
 index 0b0f61a02..7af217d50 100644
 --- a/ggml/src/ggml-cuda/indexer-score.cu
@@ -14013,7 +14080,7 @@ index 13863e45b..49601eec4 100644
          for (int j=1;j<4;++j) { if (t->nb[j]%ts != 0) { return false; } }
      }
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index 27abc549e..cb89a52f5 100644
+index 27abc549e..062e44205 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -89,6 +89,7 @@ __device__ __forceinline__ v8f mmb_wmma_f16(mmb_frag_t a, mmb_frag_t b, v8f c) {
@@ -14119,57 +14186,169 @@ index 27abc549e..cb89a52f5 100644
  }
  
  #if defined(__HIP_PLATFORM_AMD__)
-@@ -969,7 +1025,9 @@ __device__ __forceinline__ float gm_bf2f(const uint16_t h) { return __uint_as_fl
+@@ -967,73 +1023,146 @@ __device__ __forceinline__ float gm_add_rn(const float a, const float b) { retur
+ __device__ __forceinline__ float gm_sigmoid(const float x) { return 1.0f / (1.0f + expf(-x)); }
+ __device__ __forceinline__ float gm_bf2f(const uint16_t h) { return __uint_as_float(((uint32_t) h) << 16); }
  
- template <int HC>
+-template <int HC>
++__device__ __forceinline__ uint4 gm_ld_u4_4b(const uint8_t * p) {
++    const uint32_t * w = reinterpret_cast<const uint32_t *>(p);
++    return make_uint4(w[0], w[1], w[2], w[3]);
++}
++
++// WTYPE mapping (3 validated layouts): 0=IQ4_NL, 1=Q8_0, 2=BF16.
++template <int HC, int WTYPE, bool XN_BF16>
  __global__ void __launch_bounds__(MMB_NT, 2)
-+hc_gate_mix_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ Lo, const uint16_t * __restrict__ Xn, float * __restrict__ Out,
-         uint16_t * __restrict__ OutH, const bool store_f32,
-+        const int E, const int K, const int T, const float scale, const float bias) {
-     constexpr int CH = 32, BN = 128, BM = HC * CH;
+-        uint16_t * __restrict__ OutH, const bool store_f32,
+-    constexpr int CH = 32, BN = 128, BM = HC * CH;
++hc_gate_mix_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ Lo,
++        const uint16_t * __restrict__ Xn16, const float * __restrict__ XnF32,
++        float * __restrict__ Out, uint16_t * __restrict__ OutH, const bool store_f32,
++        const int E, const int K, const int T, const float scale, const float bias, const bool use_fma) {
++    // BN=64 keeps LDS at (128+64)*72*2 = 27 KiB <= 32 KiB and halves acc VGPRs (32 vs 64),
++    // unlocking 2 workgroups/CU occupancy while keeping full K-loop prefetch and bit-identical WMMA order.
++    constexpr int CH = 32, BN = 64, BM = HC * CH;
      static_assert(BM <= MMB_NT, "one A row per thread");
      __shared__ __align__(16) uint16_t As[BM * MMB_LDS_STRIDE];
-@@ -977,12 +1035,19 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+     __shared__ __align__(16) uint16_t Bs[BN * MMB_LDS_STRIDE];
      const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-     const int wm = wave & 1, wn = wave >> 1;                 // wave: 16 channels (all HC streams) x 32 tokens
+-    const int wm = wave & 1, wn = wave >> 1;                 // wave: 16 channels (all HC streams) x 32 tokens
++    const int wm = wave & 1, wn = wave >> 1;                 // wave: 16 channels (all HC streams) x 16 tokens
      const int e0 = blockIdx.x * CH, t0 = blockIdx.y * BN;
-+    const size_t wrow_bytes = (size_t)(K / 32) * 18;
-     constexpr int B_ITEMS = (BN * 8) / MMB_NT;
-     uint4 a0 = make_uint4(0,0,0,0), a1 = make_uint4(0,0,0,0); uint32_t a2 = 0; uint4 bst[B_ITEMS]; int brow[B_ITEMS];
+-    constexpr int B_ITEMS = (BN * 8) / MMB_NT;
+-    uint4 a0 = make_uint4(0,0,0,0), a1 = make_uint4(0,0,0,0); uint32_t a2 = 0; uint4 bst[B_ITEMS]; int brow[B_ITEMS];
++    const size_t wrow_bytes =
++        WTYPE == 2 ? (size_t)K * 2 :
++        WTYPE == 0 ? (size_t)(K / 32) * 18 :
++                     (size_t)(K / 32) * 34; // WTYPE == 1 (Q8_0)
++    constexpr int B_ITEMS = (BN * 8) / MMB_NT; // 2 items/thread
++    uint4 a0 = make_uint4(0,0,0,0), a1 = make_uint4(0,0,0,0), a3 = make_uint4(0,0,0,0), a4 = make_uint4(0,0,0,0);
++    uint32_t a2 = 0;
++    uint4 bst[B_ITEMS]; int brow[B_ITEMS];
++    constexpr bool SPLIT_A2 = (WTYPE == 2) && (MMB_NT == 2 * BM);
++    const int a_row_idx = SPLIT_A2 ? (tid >> 1) : tid;
++    const int a_half    = SPLIT_A2 ? (tid & 1) : 0;
      const uint8_t * arow = W;
-+    if (tid < BM) { const int c = tid / CH, i = tid - c * CH; arow = W + (size_t)(c * E + e0 + i) * wrow_bytes; }
++    if (a_row_idx < BM) {
++        const int c = a_row_idx / CH, i = a_row_idx - c * CH;
++        arow = W + (size_t)(c * E + e0 + i) * wrow_bytes;
++    }
  #pragma unroll
      for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; const int t = t0 + (c >> 3); brow[i] = t < T ? t : -1; }
 +    auto load_regs = [&](const int ks) {
-+        if (tid < BM) { const uint8_t * p = arow + (size_t)ks * 36; a0 = *(const uint4 *)(p); a1 = *(const uint4 *)(p + 16); a2 = *(const uint32_t *)(p + 32); }
++        if constexpr (SPLIT_A2) {
++            const uint4 * p = reinterpret_cast<const uint4 *>(arow + (size_t)ks * 128 + (size_t)a_half * 64);
++            a0 = p[0]; a1 = p[1]; a3 = p[2]; a4 = p[3];
++        } else if (tid < BM) {
++            if constexpr (WTYPE == 0) {
++                const uint8_t * p = arow + (size_t)ks * 36;
++                a0 = gm_ld_u4_4b(p); a1 = gm_ld_u4_4b(p + 16); a2 = *reinterpret_cast<const uint32_t *>(p + 32);
++            } else if constexpr (WTYPE == 1) {
++                const uint8_t * p = arow + (size_t)ks * 68;
++                a0 = gm_ld_u4_4b(p); a1 = gm_ld_u4_4b(p + 16); a3 = gm_ld_u4_4b(p + 32); a4 = gm_ld_u4_4b(p + 48);
++                a2 = *reinterpret_cast<const uint32_t *>(p + 64);
++            }
++        }
  #pragma unroll
 +        for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; const int off = (c & 7) * 8;
 +            bst[i] = (brow[i] >= 0) ? *(const uint4 *)(Lo + (size_t)brow[i] * K + ks * MMB_BK + off) : make_uint4(0,0,0,0); }
 +    };
      auto store_lds = [&]() {
-         if (tid < BM) mmb_dq_row36(a0, a1, a2, (uint32_t *)(As + tid * MMB_LDS_STRIDE));
+-        if (tid < BM) mmb_dq_row36(a0, a1, a2, (uint32_t *)(As + tid * MMB_LDS_STRIDE));
++        if constexpr (WTYPE == 2) {
++            uint4 * d = reinterpret_cast<uint4 *>(As + a_row_idx * MMB_LDS_STRIDE + a_half * 32);
++            d[0] = a0; d[1] = a1; d[2] = a3; d[3] = a4;
++        } else if (tid < BM) {
++            uint32_t * dst_a = reinterpret_cast<uint32_t *>(As + tid * MMB_LDS_STRIDE);
++            if constexpr (WTYPE == 0)      mmb_dq_row36(a0, a1, a2, dst_a);
++            else if constexpr (WTYPE == 1) mmb_dq_row68(a0, a1, a3, a4, a2, dst_a);
++        }
  #pragma unroll
-@@ -1020,20 +1085,32 @@ __global__ void __launch_bounds__(MMB_NT, 2)
-     // epilogue: lane holds channel (lane & 15) of the wave's 16 and tokens 2e + (lane >> 4) of each 16-token fragment
+         for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; *(uint4 *)(Bs + (c >> 3) * MMB_LDS_STRIDE + (c & 7) * 8) = bst[i]; }
+     };
+-    v8f acc[HC][2];
++    v8f acc[HC];
+ #pragma unroll
+     for (int c = 0; c < HC; ++c)
+ #pragma unroll
+-        for (int j = 0; j < 2; ++j)
+-#pragma unroll
+-            for (int e = 0; e < 8; ++e) acc[c][j][e] = 0.f;
++        for (int e = 0; e < 8; ++e) acc[c][e] = 0.f;
+     const int nks = K / MMB_BK;
++    const int r = lane & 15, hi = lane >> 4;
+     load_regs(0); store_lds(); __syncthreads();
+     for (int ks = 0; ks < nks; ++ks) {
+         if (ks + 1 < nks) load_regs(ks + 1);
+ #pragma unroll
+         for (int kk = 0; kk < MMB_BK; kk += 16) {
+-            mmb_frag_t a[HC], b[2]; const int r = lane & 15;
++            const mmb_frag_t b0 = mmb_ld_frag(Bs + (wn * 16 + r) * MMB_LDS_STRIDE + kk, hi);
+ #pragma unroll
+-            for (int c = 0; c < HC; ++c) { const uint16_t * p = As + (c * CH + wm * 16 + r) * MMB_LDS_STRIDE + kk;
+-                a[c] = mmb_ld_frag(p, lane >> 4); }
+-#pragma unroll
+-            for (int j = 0; j < 2; ++j) { const uint16_t * p = Bs + (wn * 32 + j * 16 + r) * MMB_LDS_STRIDE + kk;
+-                b[j] = mmb_ld_frag(p, lane >> 4); }
+-#pragma unroll
+-            for (int c = 0; c < HC; ++c)
+-#pragma unroll
+-                for (int j = 0; j < 2; ++j) acc[c][j] = mmb_wmma_bf16(b[j], a[c], acc[c][j]);
++            for (int c = 0; c < HC; ++c) {
++                const mmb_frag_t ac = mmb_ld_frag(As + (c * CH + wm * 16 + r) * MMB_LDS_STRIDE + kk, hi);
++                acc[c] = mmb_wmma_bf16(b0, ac, acc[c]);
++            }
+         }
+         __syncthreads();
+         if (ks + 1 < nks) store_lds();
+         __syncthreads();
+     }
+-    // epilogue: lane holds channel (lane & 15) of the wave's 16 and tokens 2e + (lane >> 4) of each 16-token fragment
      const int cm = lane & 15, cn = lane >> 4; const int ch = e0 + wm * 16 + cm;
  #pragma unroll
-+    for (int j = 0; j < 2; ++j) {
++    for (int e = 0; e < 8; ++e) {
++        const int t = t0 + wn * 16 + MMB_ACC_M(e, cn);
++        if (t >= T) continue;
++        float s = 0.f;
++        if constexpr (XN_BF16) {
++            const uint16_t * xr = Xn16 + (size_t)t * ((size_t)HC * E) + ch;
  #pragma unroll
-+        for (int e = 0; e < 8; ++e) {
-             const int t = t0 + wn * 32 + j * 16 + MMB_ACC_M(e, cn);
-             if (t >= T) continue;
-+            const uint16_t * xr = Xn + (size_t)t * ((size_t)HC * E) + ch;
-             float s = 0.f;
+-            const int t = t0 + wn * 32 + j * 16 + MMB_ACC_M(e, cn);
+-            if (t >= T) continue;
+-            float s = 0.f;
++            for (int c = 0; c < HC; ++c) {
++                const float g  = __uint_as_float(((uint32_t) mmb_f2bf(acc[c][e])) << 16);
++                const float xv = gm_bf2f(xr[(size_t)c * E]);
++                const float wv = gm_sigmoid(g);
++                if (use_fma) {
++                    s = fmaf(xv, wv, s);
++                } else {
++                    const float term = gm_mul_rn(xv, wv);
++                    s = (c == 0) ? term : gm_add_rn(s, term);
++                }
++            }
++        } else {
++            const float * xr = XnF32 + (size_t)t * ((size_t)HC * E) + ch;
  #pragma unroll
              for (int c = 0; c < HC; ++c) {
-                 const float g = __uint_as_float(((uint32_t) mmb_f2bf(acc[c][j][e])) << 16);   // the gate GEMM's BF16 epilogue rounding
-+                const float term = gm_mul_rn(gm_bf2f(xr[(size_t)c * E]), gm_sigmoid(g));
-                 s = (c == 0) ? term : gm_add_rn(s, term);
+-                const float g = __uint_as_float(((uint32_t) mmb_f2bf(acc[c][j][e])) << 16);   // the gate GEMM's BF16 epilogue rounding
+-                s = (c == 0) ? term : gm_add_rn(s, term);
++                const float xv = xr[(size_t)c * E];
++                const float wv = gm_sigmoid(acc[c][e]);
++                if (use_fma) {
++                    s = fmaf(xv, wv, s);
++                } else {
++                    const float term = gm_mul_rn(xv, wv);
++                    s = (c == 0) ? term : gm_add_rn(s, term);
++                }
              }
-             const float o = scale * s + bias;
-+            if (store_f32) Out[(size_t)t * E + ch] = o;
-+            if (OutH) OutH[(size_t)t * E + ch] = mmb_f2bf(o);
+-            const float o = scale * s + bias;
 +        }
++        const float o = use_fma
++            ? ((bias == 0.f) ? gm_mul_rn(scale, s) : gm_add_rn(gm_mul_rn(scale, s), bias))
++            : (scale * s + bias);
++        if (store_f32) Out[(size_t)t * E + ch] = o;
++        if (OutH) OutH[(size_t)t * E + ch] = mmb_f2bf(o);
 +    }
 +}
 +
@@ -14182,7 +14361,7 @@ index 27abc549e..cb89a52f5 100644
      __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
      __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
      const uint32_t dsc = desc[blockIdx.y];
-@@ -1041,9 +1118,15 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+@@ -1041,9 +1170,15 @@ __global__ void __launch_bounds__(MMB_NT, 2)
      const int e = dsc & 0xffff, jt = dsc >> 16;
      const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
      const int m0 = blockIdx.x * BM;
@@ -14198,7 +14377,7 @@ index 27abc549e..cb89a52f5 100644
      constexpr int WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
      constexpr int A_ITEMS = (BM + MMB_NT - 1) / MMB_NT;
      // WTYPE 5 (IQ3_S): when BM < MMB_NT the row-per-thread A mapping leaves warps idle, so the
-@@ -1054,10 +1137,12 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
+@@ -1054,10 +1189,12 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
      const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
      const int wm = wave % WAVES_M, wn = wave / WAVES_M;
      uint4 g0[A_ITEMS], g1[A_ITEMS], g3[A_ITEMS], g4[A_ITEMS], u0[A_ITEMS], u1[A_ITEMS], u3[A_ITEMS], u4[A_ITEMS]; uint32_t g2[A_ITEMS], u2[A_ITEMS];
@@ -14211,7 +14390,7 @@ index 27abc549e..cb89a52f5 100644
          if constexpr (SPLIT_A) {
              // IQ3_S, split A: preload this thread's block fields for step `ks` into registers, where
              // the loads overlap the previous K-step's WMMA, so store_lds_a becomes pure ALU.  NOTE the
-@@ -1065,6 +1150,7 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
+@@ -1065,6 +1202,7 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
              // -- hoisting this out of that loop's `row < BM` guard is load-bearing (put it inside and
              // only threads 0..BM-1 run it, all taking part 0, and the output is garbage).
              const int prow = tid % BM;
@@ -14219,7 +14398,7 @@ index 27abc549e..cb89a52f5 100644
              iqr[0] = mmb_iq3s_preload<PARTS>(Wg + off, ks & 3, tid / BM);
              iqr[1] = mmb_iq3s_preload<PARTS>(Wu + off, ks & 3, tid / BM);
          }
-@@ -1073,15 +1159,24 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
+@@ -1073,15 +1211,24 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
              const int row = tid + i * MMB_NT;
              if (row < BM && row < a_rows) {
                  if constexpr (WTYPE == 0) {
@@ -14244,7 +14423,7 @@ index 27abc549e..cb89a52f5 100644
                      g0[i] = *(const uint4 *)(pg); g1[i] = *(const uint4 *)(pg + 16); g3[i] = *(const uint4 *)(pg + 32);
                      u0[i] = *(const uint4 *)(pu); u1[i] = *(const uint4 *)(pu + 16); u3[i] = *(const uint4 *)(pu + 32);
                  } else if constexpr (WTYPE == 5) { /* IQ3_S: fields non-contiguous, store_lds loads from Wg/Wu */ }
-@@ -1089,18 +1184,76 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
+@@ -1089,18 +1236,76 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
              } else { g0[i] = g1[i] = u0[i] = u1[i] = g3[i] = u3[i] = g4[i] = u4[i] = make_uint4(0,0,0,0); g2[i] = u2[i] = 0; }
          }
  #pragma unroll
@@ -14321,7 +14500,7 @@ index 27abc549e..cb89a52f5 100644
      auto store_lds_b = [&](const int bbo) {
  #pragma unroll
          for (int i = 0; i < B_ITEMS; ++i) { const int c = tid + i * MMB_NT; *(uint4 *)(Bs + (bbo + (c >> 3)) * MMB_LDS_STRIDE + (c & 7) * 8) = bst[i]; }
-@@ -1166,11 +1319,14 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
+@@ -1166,11 +1371,14 @@ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool TAIL, bool DBUF, boo
              } else { __syncthreads(); __syncthreads(); }
          }
      }
@@ -14336,7 +14515,7 @@ index 27abc549e..cb89a52f5 100644
      __shared__ __align__(16) uint16_t Ag[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
      __shared__ __align__(16) uint16_t Au[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
      __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
-@@ -1179,6 +1335,10 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+@@ -1179,6 +1387,10 @@ __global__ void __launch_bounds__(MMB_NT, 2)
      const int e = dsc & 0xffff, jt = dsc >> 16;
      const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
      const int m0 = blockIdx.x * BM;
@@ -14347,7 +14526,7 @@ index 27abc549e..cb89a52f5 100644
  
  // F32 x F32 -> F32 GEMM with F32-equivalent precision on WMMA: each operand is split into F16 hi + F16 lo at tile load and
  // the product is accumulated as hi*hi + hi*lo + lo*hi in F32 (lo*lo ~2^-22 relative, dropped). Used for the F32 MoE router.
-@@ -1214,6 +1374,8 @@ __device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo
+@@ -1214,6 +1426,8 @@ __device__ __forceinline__ void mmb_split2(float x, uint16_t & hi, uint16_t & lo
  // IQ3_S Flash-Next otherwise pad the 256-row dense tile).
  template<int MMAX, int TT, bool XBF16 = false, bool WBF16 = false>
  __global__ void __launch_bounds__(MMB_NT)
@@ -14356,7 +14535,7 @@ index 27abc549e..cb89a52f5 100644
      constexpr int NWARPS = MMB_NT / 32;
      const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
      const int t0 = (blockIdx.x * NWARPS + w) * TT;
-@@ -1226,9 +1388,13 @@ __global__ void __launch_bounds__(MMB_NT)
+@@ -1226,9 +1440,13 @@ __global__ void __launch_bounds__(MMB_NT)
      const float4   * xrow[TT];
      const uint16_t * xhrow[TT];
  #pragma unroll
@@ -14370,7 +14549,7 @@ index 27abc549e..cb89a52f5 100644
      for (int k4 = lane; k4 < nk4; k4 += 32) {
          const int k = k4 << 2;
          float4 xv[TT], wv[MMAX];
-@@ -1247,9 +1413,16 @@ __global__ void __launch_bounds__(MMB_NT)
+@@ -1247,9 +1465,16 @@ __global__ void __launch_bounds__(MMB_NT)
              }
          }
  #pragma unroll
@@ -14387,7 +14566,7 @@ index 27abc549e..cb89a52f5 100644
  #pragma unroll
          for (int i = 0; i < TT; ++i)
  #pragma unroll
-@@ -1260,13 +1433,20 @@ __global__ void __launch_bounds__(MMB_NT)
+@@ -1260,13 +1485,20 @@ __global__ void __launch_bounds__(MMB_NT)
      }
      // lane partial -> warp total, one shuffle tree reused for every (token, row)
  #pragma unroll
@@ -14408,7 +14587,7 @@ index 27abc549e..cb89a52f5 100644
  template <bool WBF16>
  static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, float * Df, const int M, const int K, const int T,
                                const int tt, cudaStream_t stream) {
-@@ -1292,6 +1472,7 @@ static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, f
+@@ -1292,6 +1524,7 @@ static void mmb_tiny_m_launch(const void * W, const float * Xf, const bool xh, f
  
  template <int BM, int BN, int WTM, int WTN, bool TWO>
  __global__ void __launch_bounds__(MMB_NT, 2)
@@ -14416,7 +14595,7 @@ index 27abc549e..cb89a52f5 100644
      constexpr int BKs = 32, LS = BKs + 8, WAVES_M = BM / WTM, TM = WTM / 16, TN = WTN / 16;
      __shared__ __align__(16) uint16_t Ah[BM * LS], Al[BM * LS], Bh[BN * LS], Bl[BN * LS];
      const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave % WAVES_M, wn = wave / WAVES_M;
-@@ -1306,10 +1487,12 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+@@ -1306,10 +1539,12 @@ __global__ void __launch_bounds__(MMB_NT, 2)
      constexpr int A_CH = BM * BKs / 4, B_CH = BN * BKs / 4;
      for (int k0 = 0; k0 < K; k0 += BKs) {
          for (int idx = tid; idx < A_CH; idx += MMB_NT) { const int row = idx >> 3, c4 = (idx & 7) * 4; const int m = m0 + row;
@@ -14429,7 +14608,7 @@ index 27abc549e..cb89a52f5 100644
              uint16_t h[4], l[4]; mmb_split2(v.x,h[0],l[0]); mmb_split2(v.y,h[1],l[1]); mmb_split2(v.z,h[2],l[2]); mmb_split2(v.w,h[3],l[3]);
              *(uint2 *)(Bh + row * LS + c4) = make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16), (uint32_t)h[2] | ((uint32_t)h[3] << 16));
              *(uint2 *)(Bl + row * LS + c4) = make_uint2((uint32_t)l[0] | ((uint32_t)l[1] << 16), (uint32_t)l[2] | ((uint32_t)l[3] << 16)); }
-@@ -1339,9 +1522,14 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+@@ -1339,9 +1574,14 @@ __global__ void __launch_bounds__(MMB_NT, 2)
      }
      const int cm = lane & 15, cn = lane >> 4;
  #pragma unroll
@@ -14444,7 +14623,7 @@ index 27abc549e..cb89a52f5 100644
  __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t * __restrict__ desc_big, uint32_t * __restrict__ desc_small,
          const int E, const int nbig_max, const int nsmall_max, const int BN_BIG, const int BN_SMALL, const int thresh) {
      __shared__ int sb[1024], ss[1024];
-@@ -1365,6 +1553,12 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t *
+@@ -1365,6 +1605,12 @@ __global__ void mmb_build_desc2(const int32_t * __restrict__ bounds, uint32_t *
      for (int jt = 0; jt < ts; ++jt) { const int idx = bs + jt; if (idx < nsmall_max) desc_small[idx] = (uint32_t)e | ((uint32_t)jt << 16); }
  }
  
@@ -14457,7 +14636,7 @@ index 27abc549e..cb89a52f5 100644
  static constexpr int MMB_SLOT_COUNT = 5;
  // All state the MMB BF16-activation machinery needs for one backend context: the per-graph activation
  // cache, the pinned producer slots, the BF16-only/copy marks and their lifetime.  It is per context
-@@ -1377,6 +1571,7 @@ static constexpr int MMB_SLOT_COUNT = 5;
+@@ -1377,6 +1623,7 @@ static constexpr int MMB_SLOT_COUNT = 5;
  struct mmb_ctx_state {
      std::vector<mmb_cache_entry> cache;
      mmb_cache_entry slots[MMB_SLOT_COUNT] = {};
@@ -14465,7 +14644,230 @@ index 27abc549e..cb89a52f5 100644
      std::unordered_set<const ggml_tensor *> bf16_only;
      // "also emit a BF16 copy" mark: the F32 output stays valid; producers that can emit a BF16 side
      // copy write it into slot 0 and the MMB activation conversion finds and skips it.
-@@ -5388,7 +5583,9 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
+@@ -1563,6 +1810,16 @@ struct mmb_iq3s_census_t {
+ static mmb_iq3s_census_t g_mmb_iq3s_census[GGML_CUDA_MAX_DEVICES];
+ 
+ 
++struct hc_gatemix_census_t {
++    std::atomic<uint64_t> wtype[3]{}; // 0:iq4_nl, 1:q8_0, 2:bf16
++    std::atomic<uint64_t> xn_bf16{0};
++    std::atomic<uint64_t> xn_f32_2d{0};
++    std::atomic<uint64_t> xn_f32_3d{0};
++    std::atomic<uint64_t> i8_exact{0};
++};
++static hc_gatemix_census_t g_hc_gatemix_census[GGML_CUDA_MAX_DEVICES];
++
++
+ static void mmb_fp8_buf_del(void * p) { delete (ggml_cuda_pool_alloc<uint8_t> *) p; }
+ 
+ static void mmb_fp8_clear_ctx_act(const ggml_backend_cuda_context * ctx) {
+@@ -4010,6 +4267,205 @@ __global__ void mmb_q80_exact_glu_kernel(
+ #endif
+ }
+ 
++#if defined(RDNA4)
++// Exact signed int8 kvalues_iq4nl[16] = {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38, 53,69,89,113} via 3x v_perm_b32.
++static __device__ __forceinline__ uint32_t gm_iq4nl_i4(const uint32_t q4, const bool hi_nib) {
++    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
++    const uint32_t q    = hi_nib ? (q4 >> 4) : q4;
++    const uint32_t q7   = q & 0x07070707u;
++    const uint32_t v_lo = __builtin_amdgcn_perm(t1, t0, q7);
++    const uint32_t v_hi = __builtin_amdgcn_perm(t3, t2, q7);
++    const uint32_t mask = 0x03020100u | ((q & 0x08080808u) >> 1);
++    return __builtin_amdgcn_perm(v_hi, v_lo, mask);
++}
++#endif
++
++// Exact per-32 Q8_1 x {IQ4_NL, Q8_0} RDNA4 INT8-WMMA (v_wmma_i32_16x16x16_iu8) fused hc_gate_mix kernel.
++// Eliminates the 7-bit BF16 quantization loss on IQ4_NL and Q8_0 weights by computing exact integer per-32
++// dot products matching MMQ / mmb_q80_exact_gemm_kernel (fmaf((float)ic * dA, dB, acc)) at 383 TOPS peak
++// and 15 KiB LDS (WTYPE: 0=IQ4_NL, 1=Q8_0; direct live F32 xn).
++template <int HC, int WTYPE>
++__global__ void __launch_bounds__(MMB_NT, 2)
++hc_gate_mix_i8_kernel(const uint8_t * __restrict__ W, const uint8_t * __restrict__ LoQ,
++        const float2 * __restrict__ LoS, const float * __restrict__ XnF32,
++        float * __restrict__ Out, uint16_t * __restrict__ OutH, const bool store_f32,
++        const int E, const int K, const int T, const float scale, const float bias, const bool use_fma) {
++#if defined(RDNA4)
++    constexpr int CH = 32, BN = 64, BM = HC * CH, BK = 64, LD = BK + 8;
++    static_assert(BM == 128 && MMB_NT == 256, "128 W rows + 128 B half-rows");
++    __shared__ __align__(16) uint8_t As[BM * LD];
++    __shared__ __align__(16) uint8_t Bs[BN * LD];
++    __shared__ __align__(16) float sw_s[2][BM];
++    __shared__ __align__(16) float sx_s[2][BN];
++
++    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
++    const int l16 = lane & 15, hi = lane >> 4;
++    const int wm = wave & 1, wn = wave >> 1; // wave: 16 channels (all HC streams) x 16 tokens
++    const int e0 = blockIdx.x * CH, t0 = blockIdx.y * BN;
++    const int nb64 = K >> 6;
++
++    const bool is_w = (tid < BM);
++    const int r_w = tid;
++    const int c_w = r_w / CH, i_w = r_w - c_w * CH;
++    const size_t w_u32_per_64 = (WTYPE == 0) ? 9u : 17u;
++    const uint32_t * w_row_u32 = reinterpret_cast<const uint32_t *>(W) +
++        (size_t)(c_w * E + e0 + i_w) * (size_t) nb64 * w_u32_per_64;
++
++    const int b_row  = (tid - BM) >> 1; // 0..63
++    const int b_half = tid & 1;         // 0..1 (32 B each)
++    const int t_b    = t0 + b_row;
++    const bool valid_b = !is_w && (t_b < T);
++
++    v8f acc[HC];
++#pragma unroll
++    for (int c = 0; c < HC; ++c) {
++#pragma unroll
++        for (int e = 0; e < 8; ++e) acc[c][e] = 0.0f;
++    }
++
++    mmb_u32x4_a4 p0 = {0, 0, 0, 0}, p1 = {0, 0, 0, 0}, p2 = {0, 0, 0, 0}, p3 = {0, 0, 0, 0};
++    uint32_t p4 = 0, p5 = 0;
++
++    auto load_regs = [&](const int kb) {
++        if (is_w) {
++            const uint32_t * wp = w_row_u32 + (size_t) kb * w_u32_per_64;
++            if constexpr (WTYPE == 0) {
++                p0 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp);
++                p1 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 4);
++                p4 = wp[8];
++            } else {
++                p0 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp);
++                p1 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 4);
++                p2 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 8);
++                p3 = *reinterpret_cast<const mmb_u32x4_a4 *>(wp + 12);
++                p4 = wp[16];
++            }
++        } else if (valid_b) {
++            const uint4 * xp = reinterpret_cast<const uint4 *>(LoQ + (size_t) t_b * K + (size_t) kb * 64u + (size_t) b_half * 32u);
++            const uint4 x0 = xp[0], x1 = xp[1];
++            p0 = {x0.x, x0.y, x0.z, x0.w};
++            p1 = {x1.x, x1.y, x1.z, x1.w};
++            if (b_half == 0) {
++                const float2 sc = LoS[(size_t) kb * T + t_b];
++                p4 = __float_as_uint(sc.x);
++                p5 = __float_as_uint(sc.y);
++            }
++        } else {
++            p0 = {0, 0, 0, 0}; p1 = {0, 0, 0, 0}; p4 = 0; p5 = 0;
++        }
++    };
++
++    auto store_lds = [&]() {
++        if (is_w) {
++            if constexpr (WTYPE == 0) {
++                sw_s[0][r_w] = __half2float(__ushort_as_half((unsigned short)(p0[0] & 0xFFFFu)));
++                sw_s[1][r_w] = __half2float(__ushort_as_half((unsigned short)(p1[0] >> 16)));
++                const uint32_t q0[4] = {
++                    (p0[0] >> 16) | (p0[1] << 16), (p0[1] >> 16) | (p0[2] << 16),
++                    (p0[2] >> 16) | (p0[3] << 16), (p0[3] >> 16) | (p1[0] << 16)
++                };
++                const uint32_t q1[4] = { p1[1], p1[2], p1[3], p4 };
++                uint32_t * a_dst = reinterpret_cast<uint32_t *>(As + r_w * LD);
++#pragma unroll
++                for (int w = 0; w < 4; ++w) {
++                    a_dst[w]      = gm_iq4nl_i4(q0[w], false);
++                    a_dst[4 + w]  = gm_iq4nl_i4(q0[w], true);
++                    a_dst[8 + w]  = gm_iq4nl_i4(q1[w], false);
++                    a_dst[12 + w] = gm_iq4nl_i4(q1[w], true);
++                }
++            } else {
++                sw_s[0][r_w] = __half2float(__ushort_as_half((unsigned short)(p0[0] & 0xFFFFu)));
++                sw_s[1][r_w] = __half2float(__ushort_as_half((unsigned short)(p2[0] >> 16)));
++                uint2 * a_dst = reinterpret_cast<uint2 *>(As + r_w * LD);
++                a_dst[0] = make_uint2((p0[0] >> 16) | (p0[1] << 16), (p0[1] >> 16) | (p0[2] << 16));
++                a_dst[1] = make_uint2((p0[2] >> 16) | (p0[3] << 16), (p0[3] >> 16) | (p1[0] << 16));
++                a_dst[2] = make_uint2((p1[0] >> 16) | (p1[1] << 16), (p1[1] >> 16) | (p1[2] << 16));
++                a_dst[3] = make_uint2((p1[2] >> 16) | (p1[3] << 16), (p1[3] >> 16) | (p2[0] << 16));
++                a_dst[4] = make_uint2(p2[1], p2[2]);
++                a_dst[5] = make_uint2(p2[3], p3[0]);
++                a_dst[6] = make_uint2(p3[1], p3[2]);
++                a_dst[7] = make_uint2(p3[3], p4);
++            }
++        } else {
++            uint2 * b_dst = reinterpret_cast<uint2 *>(Bs + b_row * LD + b_half * 32);
++            b_dst[0] = make_uint2(p0[0], p0[1]);
++            b_dst[1] = make_uint2(p0[2], p0[3]);
++            b_dst[2] = make_uint2(p1[0], p1[1]);
++            b_dst[3] = make_uint2(p1[2], p1[3]);
++            if (b_half == 0) {
++                sx_s[0][b_row] = __uint_as_float(p4);
++                sx_s[1][b_row] = __uint_as_float(p5);
++            }
++        }
++    };
++
++    load_regs(0);
++    store_lds();
++    __syncthreads();
++    for (int kb = 0; kb < nb64; ++kb) {
++        if (kb + 1 < nb64) load_regs(kb + 1);
++#pragma clang loop unroll(disable)
++        for (int ib = 0; ib < 2; ++ib) {
++            const int k_off = ib * 32;
++            const int bo = (wn * 16 + l16) * LD + k_off + 8 * hi;
++            const mmb_fp8_v2i b0 = *reinterpret_cast<const mmb_fp8_v2i *>(Bs + bo);
++            const mmb_fp8_v2i b1 = *reinterpret_cast<const mmb_fp8_v2i *>(Bs + bo + 16);
++            const float4 dB_lo = *reinterpret_cast<const float4 *>(&sx_s[ib][wn * 16 + 8 * hi]);
++            const float4 dB_hi = *reinterpret_cast<const float4 *>(&sx_s[ib][wn * 16 + 8 * hi + 4]);
++            const float dB[8] = {dB_lo.x, dB_lo.y, dB_lo.z, dB_lo.w, dB_hi.x, dB_hi.y, dB_hi.z, dB_hi.w};
++#pragma unroll
++            for (int c = 0; c < HC; ++c) {
++                const int ar = c * CH + wm * 16 + l16;
++                const int ao = ar * LD + k_off + 8 * hi;
++                const mmb_fp8_v2i a0 = *reinterpret_cast<const mmb_fp8_v2i *>(As + ao);
++                const mmb_fp8_v2i a1 = *reinterpret_cast<const mmb_fp8_v2i *>(As + ao + 16);
++                mmb_i8_v8i ic = {0, 0, 0, 0, 0, 0, 0, 0};
++                ic = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, b0, true, a0, ic, false);
++                ic = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, b1, true, a1, ic, false);
++                const float dA = sw_s[ib][ar];
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    acc[c][e] = fmaf((float) ic[e] * dA, dB[e], acc[c][e]);
++                }
++            }
++        }
++        __syncthreads();
++        if (kb + 1 < nb64) store_lds();
++        __syncthreads();
++    }
++
++    const int ch = e0 + wm * 16 + l16;
++#pragma unroll
++    for (int e = 0; e < 8; ++e) {
++        const int t = t0 + wn * 16 + 8 * hi + e;
++        if (t >= T) continue;
++        const float * xr = XnF32 + (size_t) t * ((size_t) HC * E) + ch;
++        float s = 0.0f;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) {
++            const float xv = xr[(size_t) c * E];
++            const float wv = gm_sigmoid(acc[c][e]);
++            if (use_fma) {
++                s = fmaf(xv, wv, s);
++            } else {
++                const float term = gm_mul_rn(xv, wv);
++                s = (c == 0) ? term : gm_add_rn(s, term);
++            }
++        }
++        const float o = use_fma
++            ? ((bias == 0.f) ? gm_mul_rn(scale, s) : gm_add_rn(gm_mul_rn(scale, s), bias))
++            : (scale * s + bias);
++        if (store_f32) Out[(size_t) t * E + ch] = o;
++        if (OutH) OutH[(size_t) t * E + ch] = mmb_f2bf(o);
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(LoQ); GGML_UNUSED(LoS); GGML_UNUSED(XnF32);
++    GGML_UNUSED(Out); GGML_UNUSED(OutH); GGML_UNUSED(store_f32);
++    GGML_UNUSED(E); GGML_UNUSED(K); GGML_UNUSED(T); GGML_UNUSED(scale); GGML_UNUSED(bias); GGML_UNUSED(use_fma);
++#endif
++}
++
++
+ static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
+     const ggml_tensor * root = mmb_fp8_act_root(src1);
+@@ -5388,7 +5844,9 @@ enum mmb_geom_id { MMB_GEOM_GFX11_SPLIT = 0, MMB_GEOM_R4_256x128 = 1 };
      int  glu            = 1;     // fused routed gate+up+GLU
      int  bf16w          = 1;     // BF16 dense weights
      int  tiny_m_bf16    = 0;     // the tiny-M warp-per-token kernel for BF16 weights with M <= 8 (see mmb_tiny_m_bf16_ok)
@@ -14475,7 +14877,24 @@ index 27abc549e..cb89a52f5 100644
      int  dense_geom     = MMB_GEOM_GFX11_SPLIT;  // see mmb_geom_id
  static mmb_arch_cfg mmb_arch_defaults(const int cc) {
      mmb_arch_cfg c;   // the gfx1151 / pre-S11 values for every field
-@@ -5612,6 +5809,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -5444,11 +5902,11 @@ static mmb_arch_cfg mmb_arch_defaults(const int cc) {
+         // keeps its default.  NOTE: gfx1100 was only measured to pp32768 -- re-check pp65536+
+         // before finalising (see gfx1100-porting.md 14.5).
+         c.f32split_mode = 0;
+-        // gatemix: the kernel's gfx11 WMMA builtin is shared with gfx1151 (ported 2026-09-23, the
+-        // call site now accepts RDNA3), but it stays default OFF on RDNA3_0 -- qwen4exp (the only
+-        // model with IQ4_NL HC gates) does not fit on gfx1100, so end-to-end A/B must be done on
+-        // gfx1151/gfx1201 first.  LLAMA_HC_GATEMIX=1 is the opt-in.
+-        c.gatemix       = 0;
++        // gatemix: the generalized hc_gate_mix path is default ON on RDNA3_0 too (r536): at
++        // mmb_min_t() it uses the same BF16-WMMA arithmetic as the non-RDNA4 MMB dense default
++        // (Qwen4 UD-IQ4_NL measured -0.000002 / 100.000 % KLD and +1.7 % pp2048 against
++        // LLAMA_HC_GATEMIX=0), so it is enabled by default.  LLAMA_HC_GATEMIX=0 is the opt-out.
++        c.gatemix       = 1;
+         // The 128x256 dense tile spills to scratch on gfx1100 for most weight types (Q6_K 148 B,
+         // Q5_K 104, Q3_K 56, BF16 48 per thread; Q4_K does not), and under WSL a spilling MMB prefill
+         // kernel together with the spilling head-256 WMMA FA kernel faults the queue with
+@@ -5612,6 +6070,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
      // enqueued before this conversion, so the stream order still protects it.
      mmb_cache_entry reused;
      bool have_reused = false;
@@ -14483,7 +14902,7 @@ index 27abc549e..cb89a52f5 100644
          mmb_cache_entry & old = cache.front();
          if (old.buf != nullptr && old.n >= n) {
              reused = old;
-@@ -5620,6 +5818,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -5620,6 +6079,7 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
              ctx.pool_stack_kill(old.buf);
          }
          cache.erase(cache.begin());
@@ -14491,7 +14910,7 @@ index 27abc549e..cb89a52f5 100644
      if (have_reused) {
          cache.push_back({mmb_root(t), t->data, n, reused.buf});
          return cache.back().buf->get();
-@@ -5628,9 +5827,12 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -5628,9 +6088,12 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
      // of the compute (`ggml_cuda_mmb_yield_caches`), so it never outlives the graph and the slab's wide band
      // may serve it (or, when the band is not armed, the pool, exactly as before).
      auto * buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
@@ -14504,7 +14923,7 @@ index 27abc549e..cb89a52f5 100644
      const ggml_tensor * root = mmb_root(src1);
      for (auto & e : mmb_state().slots) if (e.buf && e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
      for (auto & e : mmb_state().cache) if (e.root == root && e.data == src1->data && e.n == n) return e.buf->get();
-@@ -5653,10 +5855,12 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
+@@ -5653,10 +6116,12 @@ static uint16_t * mmb_cache_insert(ggml_backend_cuda_context & ctx, const ggml_t
        if (lg && (int) cnt++ < (lg > 1 ? lg : 200)) fprintf(stderr, "MMB_CVT %s op=%s ne=[%lld,%lld,%lld,%lld] view_src=%s src0=%s(%s) n=%zu data=%p root=%p\n", src1->name, ggml_op_name(src1->op), (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2], (long long) src1->ne[3], src1->view_src ? src1->view_src->name : "-", src1->src[0] ? src1->src[0]->name : "-", src1->src[0] ? ggml_op_name(src1->src[0]->op) : "-", n, src1->data, (const void *) root); }
      mmb_cvt_f32_bf16<<<(unsigned)((n / 8 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, buf, n);
      return buf;
@@ -14517,7 +14936,7 @@ index 27abc549e..cb89a52f5 100644
      if (b >= nblocks) return;
      const uint8_t * p  = W + b * 210;
      const uint8_t * ql = p, * qh = p + 128;
-@@ -5680,6 +5884,7 @@ __global__ void mmb_dq_q6k_bf16_kernel(const uint8_t * __restrict__ W, uint16_t
+@@ -5680,6 +6145,7 @@ __global__ void mmb_dq_q6k_bf16_kernel(const uint8_t * __restrict__ W, uint16_t
  }
  
  __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_t * __restrict__ out, const size_t nblocks) {
@@ -14525,7 +14944,7 @@ index 27abc549e..cb89a52f5 100644
      if (b >= nblocks) return;
      const uint8_t * p = W + b * 18;
      const float d = mmb_h2f(*(const uint16_t *) p);
-@@ -5697,6 +5902,7 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
+@@ -5697,6 +6163,7 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
  }
  static std::unordered_map<const void *, uint16_t *> g_mmb_shadow;
  static std::map<std::pair<const void *, const void *>, uint16_t *> g_mmb_shadow_pair;   // concat(w0, w1) along rows -> BF16 copy
@@ -14533,7 +14952,18 @@ index 27abc549e..cb89a52f5 100644
  int mmb_shadow_mode() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_SHADOW"); return e ? atoi(e) : mmb_cfg_for_device(d).shadow_mode; }); }
  bool   mmb_shadow()    { return mmb_shadow_mode() != 0; }
  bool   mmb_shadow_q6k(){ return mmb_shadow_mode() >= 1; }
-@@ -5906,6 +6112,7 @@ static uint64_t mmb_wtype_mask() {
+@@ -5817,7 +6284,9 @@ bool mmb_bf16w() { return mmb_policy<int>([](int d) { const char * e = getenv("G
+ bool mmb_hc16() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_HC16"); return e ? atoi(e) : mmb_cfg_for_device(d).hc16; }) != 0; }
+ int mmb_tall_mode() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_TALL"); return e ? atoi(e) : mmb_cfg_for_device(d).tall_mode; }); }
+ bool mmb_tall()    { return mmb_tall_mode() != 0; }
+-bool mmb_gatemix_flag() { return mmb_policy<int>([](int d) { const char * e = getenv("LLAMA_HC_GATEMIX"); return e ? atoi(e) : mmb_cfg_for_device(d).gatemix; }) != 0; }
++int  mmb_gatemix_mode_for_device(int d) { const char * e = getenv("LLAMA_HC_GATEMIX"); return e ? atoi(e) : mmb_cfg_for_device(d).gatemix; }
++int  mmb_gatemix_mode() { return mmb_policy<int>([](int d) { return mmb_gatemix_mode_for_device(d); }); }
++bool mmb_gatemix_flag() { return mmb_gatemix_mode() != 0; }
+ bool mmb_down16_flag() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_DOWN16"); return e ? atoi(e) : mmb_cfg_for_device(d).down16; }) != 0; }
+ bool mmb_glu() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_GLU"); return e ? atoi(e) : mmb_cfg_for_device(d).glu; }) != 0; }
+ // Path policy for the generic *quantized* dense tile GEMM (a plain MUL_MAT -- attention qkv/o and
+@@ -5906,6 +6375,7 @@ static uint64_t mmb_wtype_mask() {
              while (*p == ',' || *p == ' ') ++p;
              const char * q = p;
              while (*q && *q != ',' && *q != ' ') ++q;
@@ -14541,7 +14971,7 @@ index 27abc549e..cb89a52f5 100644
              if (n) for (const auto & x : tab) if (strlen(x.n) == n && strncmp(x.n, p, n) == 0) mask |= 1ull << x.t;
              p = q;
          }
-@@ -5955,6 +6162,7 @@ static uint64_t mmb_dense_tmask() {
+@@ -5955,6 +6425,7 @@ static uint64_t mmb_dense_tmask() {
              while (*p == ',' || *p == ' ') ++p;
              const char * q = p;
              while (*q && *q != ',' && *q != ' ') ++q;
@@ -14549,7 +14979,7 @@ index 27abc549e..cb89a52f5 100644
              if (n) for (const auto & x : tab) if (strlen(x.n) == n && strncmp(x.n, p, n) == 0) mask |= 1ull << x.t;
              p = q;
          }
-@@ -6018,9 +6226,14 @@ const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t) {
+@@ -6018,9 +6489,14 @@ const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t) {
  }
  uint16_t * ggml_cuda_mmb_slot_reserve(ggml_backend_cuda_context & ctx, int slot, const ggml_tensor * t, size_t n) {
      mmb_cache_entry & e = mmb_state().slots[slot];
@@ -14564,7 +14994,7 @@ index 27abc549e..cb89a52f5 100644
          cap = n;
      }
      e.root = mmb_root(t); e.data = t->data; e.n = n;
-@@ -6283,10 +6496,12 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -6283,10 +6759,12 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
          const ggml_tensor * x_root = src1;
          while (x_root->view_src) x_root = x_root->view_src;
          const uint16_t * Xh = ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root)
@@ -14577,7 +15007,7 @@ index 27abc549e..cb89a52f5 100644
      const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data;
      // The tall tile is a 384-row panel, so an M below this wastes most of it.  The model emits an M=4
      // (HC inject) GEMM that otherwise takes the tall tile for 4 of 384 rows; the reference routes it
-@@ -6310,6 +6525,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -6310,6 +6788,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
      // consumer reads that BF16 copy instead of round-tripping the F32 tensor.  The mark alone is
      // enough to allocate the slot; mmb_hc16() keeps the historical "always allocate" behaviour
      // for A/B (with an F32 store left in place because the mark is what suppresses it).
@@ -14585,16 +15015,193 @@ index 27abc549e..cb89a52f5 100644
      bool store_f32 = !(Dh && ggml_cuda_mmb_is_bf16_only(dst));
      if (ggml_cuda_mmb_blk16() && !Dh && ggml_cuda_mmb_is_bf16_only(dst) && (M & 7) == 0) {
          Dh = (uint16_t *) dst->data; store_f32 = false;
-@@ -6445,6 +6661,8 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -6425,34 +6904,180 @@ bool ggml_cuda_mmb_active() { return mmb_enabled(); }
+ bool ggml_cuda_mmb_down16() { return mmb_down16_flag(); }
+ bool ggml_cuda_mmb_blk16() { return mmb_policy<int>([](int d) { const char * e = getenv("LLAMA_HC_BLK16"); return e ? atoi(e) : mmb_cfg_for_device(d).blk16; }) != 0; }
+ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e = getenv("LLAMA_HC_RES16"); return e ? atoi(e) : mmb_cfg_for_device(d).res16; }) != 0; }
++// Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
++// F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
++// Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).
++static int mmb_hc_gatemix_wtype(const ggml_type t, const int K) {
++    switch (t) {
++        case GGML_TYPE_IQ4_NL: return (K % MMB_BK == 0) ? 0 : -1;
++        case GGML_TYPE_Q8_0:   return (K % MMB_BK == 0) ? 1 : -1;
++        case GGML_TYPE_BF16:   return (K % MMB_BK == 0) ? 2 : -1;
++        default:               return -1;
++    }
++}
++static size_t mmb_hc_gatemix_walign(const int wtype) {
++    switch (wtype) {
++        case 2: // BF16 (128 B/64K, uint4 loads)
++            return 16u;
++        case 0: // IQ4_NL (36 B/64K, uint32_t loads)
++        case 1: // Q8_0 (68 B/64K, uint32_t loads)
++            return 4u;
++        default:
++            return 16u;
++    }
++}
++
+ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst,
+-        const int hc, const float scale, const float bias) {
++        const int hc, const float scale, const float bias, const bool use_fma) {
+     static const int gdbg = [] { const char * e = getenv("LLAMA_HC_GATEMIX_DEBUG"); return e ? atoi(e) : 0; }();
+-    if (!mmb_gatemix_flag() || hc != 4 || w->type != GGML_TYPE_IQ4_NL || lo->type != GGML_TYPE_F32 || !ggml_is_contiguous(lo) || !ggml_is_contiguous(dst)) {
+-        if (gdbg) fprintf(stderr, "HC_GATEMIX reject head: flag=%d hc=%d wtype=%s lotype=%s\n", (int) mmb_gatemix_flag(), hc, ggml_type_name(w->type), ggml_type_name(lo->type));
++    const int mode = mmb_gatemix_mode_for_device(ctx.device);
++    if (mode <= 0 || hc != 4 || lo->type != GGML_TYPE_F32 || !ggml_is_contiguous(lo) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(w)) {
++        if (gdbg) fprintf(stderr, "HC_GATEMIX reject head: mode=%d hc=%d w=%s(%s) lotype=%s\n", mode, hc, w->name, ggml_type_name(w->type), ggml_type_name(lo->type));
+         return false;
      }
-     if (gdbg) fprintf(stderr, "HC_GATEMIX FIRED xn=%s w=%s K=%d M=%d E=%d T=%d\n", xn->name, w->name, K, M, E, T);
+     const int K = (int) w->ne[0], M = (int) w->ne[1], E = (int) dst->ne[0]; const int T = (int) ggml_nrows(dst);
+-    if (K % MMB_BK != 0 || M != hc * E || E % 32 != 0 || lo->ne[0] != K || ggml_nrows(lo) != T || xn->ne[0] != M || ggml_nrows(xn) != T || T < mmb_min_t()) {
+-        if (gdbg) fprintf(stderr, "HC_GATEMIX reject shape: K=%d M=%d E=%d T=%d lo=[%lld,%lld] xn=[%lld,%lld] min_t=%d\n",
+-                K, M, E, T, (long long) lo->ne[0], (long long) ggml_nrows(lo), (long long) xn->ne[0], (long long) ggml_nrows(xn), mmb_min_t());
++    const int wtype = mmb_hc_gatemix_wtype(w->type, K);
++    if (wtype < 0) {
++        if (gdbg) fprintf(stderr, "HC_GATEMIX reject wtype: w=%s wtype=%d (%s)\n", w->name, wtype, ggml_type_name(w->type));
+         return false;
+     }
+-    const uint16_t * xn16 = ggml_cuda_mmb_cache_lookup(xn);
+-    if (!xn16) {
+-        if (gdbg) fprintf(stderr, "HC_GATEMIX reject cache: xn=%s not in the BF16 activation cache (HC16 marks absent?)\n", xn->name);
++    if (((uintptr_t) w->data & (mmb_hc_gatemix_walign(wtype) - 1u)) != 0u) {
++        if (gdbg) fprintf(stderr, "HC_GATEMIX reject align: w=%s %p wtype=%d\n", w->name, w->data, wtype);
+         return false;
+     }
+-    if (gdbg) fprintf(stderr, "HC_GATEMIX FIRED xn=%s w=%s K=%d M=%d E=%d T=%d\n", xn->name, w->name, K, M, E, T);
++    const bool xn_2d = (xn->ne[0] == M && ggml_nrows(xn) == T);
++    const bool xn_3d = (xn->ne[0] == E && xn->ne[1] == hc && xn->ne[2] == T && xn->ne[3] == 1);
++    const ggml_tensor * xn_root = xn;
++    while (xn_root->view_src != nullptr) xn_root = xn_root->view_src;
++    const bool xn_bf16_only = ggml_cuda_mmb_is_bf16_only(xn_root);
++    const bool xn_f32_live  = !xn_bf16_only && xn->type == GGML_TYPE_F32 && ggml_is_contiguous(xn);
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const bool is_rdna4 = GGML_CUDA_CC_IS_RDNA4(cc);
++    const bool is_rdna3 = GGML_CUDA_CC_IS_RDNA3(cc);
++    // Generalized admission has three tiers:
++    //  * LLAMA_HC_GATEMIX=2: explicit opt-in on every RDNA3/3.5/4 arch (all three weight types,
++    //    live F32 xn, min_t lowered to 256 on RDNA4).
++    //  * RDNA4 default (mode=1): the exact IQ4_NL/Q8_0 INT8-WMMA path when live F32 xn is available.
++    //    It is bit-identical to the unfused exact dense GEMM + DSV4_HC_PRE chain (measured 0.000000
++    //    mean KLD / 100 % same-top-p) and replaces the legacy BF16 gate epilogue on IQ4_NL.
++    //  * RDNA3/3.5 default (mode=1): the same BF16-WMMA arithmetic as the non-RDNA4 MMB dense default,
++    //    kept at mmb_min_t() so the stock MMQ/MMVQ band below it is untouched.  Measured text/KLD-neutral
++    //    (0.000001 / 100.000 % on gfx1151; -0.000002 / 100.000 % on gfx1100) and faster (+3.5 % /
++    //    +1.7 % pp2048), so it is on by default at that threshold.
++    static const bool gfx11_general_default = true;
++    const bool gen_opt_in = (mode >= 2);
++    const bool rdna4_exact = !gen_opt_in && is_rdna4 && !ctx.capturing && wtype <= 1 && xn_f32_live;
++    const bool gfx11_default = !gen_opt_in && gfx11_general_default && is_rdna3;
++    const bool gen_ok = gen_opt_in || rdna4_exact || gfx11_default;
++    if (!gen_ok && wtype != 0) {
++        if (gdbg) fprintf(stderr, "HC_GATEMIX reject wtype: w=%s wtype=%d (%s) gen_ok=%d\n", w->name, wtype, ggml_type_name(w->type), (int) gen_ok);
++        return false;
++    }
++    // Legacy path (!gen_ok): exact r527 BF16 cache lookup on xn.
++    // Generalized path: prefer live F32 xn over an incidental MMB cache entry (avoiding BF16 gate
++    // truncation in XN_BF16=true), falling back to BF16 cache for bf16_only (HC16).
++    const uint16_t * xn16 = nullptr;
++    if (!gen_ok) {
++        xn16 = ggml_cuda_mmb_cache_lookup(xn);
++    } else if (!xn_f32_live) {
++        xn16 = ggml_cuda_mmb_cache_lookup(xn);
++        if (xn16 == nullptr && xn_root != xn && xn_bf16_only) {
++            xn16 = ggml_cuda_mmb_cache_lookup(xn_root);
++        }
++    }
++    if (xn16 == nullptr && (!gen_ok || !xn_f32_live)) {
++        if (gdbg) fprintf(stderr, "HC_GATEMIX reject xn: w=%s gen_ok=%d bf16_only=%d type=%s (%s)\n",
++                w->name, (int) gen_ok, (int) xn_bf16_only, ggml_type_name(xn->type), xn->name);
++        return false;
++    }
++    // Lower the prefill floor to 256 only on RDNA4, where the exact INT8 path (IQ4_NL/Q8_0) is
++    // bit-identical to the dense chain; gfx11 keeps mmb_min_t() so its BF16 kernel never replaces
++    // stock MMQ in the [256, 512) band.
++    const int min_t = (gen_ok && is_rdna4) ? std::min(mmb_min_t(), 256) : mmb_min_t();
++    if (M != hc * E || E % 32 != 0 || lo->ne[0] != K || ggml_nrows(lo) != T || !(xn_2d || (gen_ok && xn_3d)) || T < min_t) {
++        if (gdbg) fprintf(stderr, "HC_GATEMIX reject shape: w=%s wtype=%d K=%d M=%d E=%d T=%d lo=[%lld,%lld] xn=[%lld,%lld,%lld] min_t=%d\n",
++                w->name, wtype, K, M, E, T, (long long) lo->ne[0], (long long) ggml_nrows(lo), (long long) xn->ne[0], (long long) xn->ne[1], (long long) xn->ne[2], min_t);
++        return false;
++    }
++    const bool use_i8 = gen_ok && !ctx.capturing && is_rdna4 && xn16 == nullptr && (wtype == 0 || wtype == 1);
++    if (gdbg) {
++        static unsigned hits = 0;
++        if (hits++ < 4) fprintf(stderr, "HC_GATEMIX FIRED xn=%s(%s) w=%s(%s) path=%s K=%d M=%d E=%d T=%d\n",
++                xn->name, xn16 ? "bf16" : (xn_2d ? "f32_2d" : "f32_3d"), w->name, ggml_type_name(w->type),
++                use_i8 ? "i8_exact" : "bf16", K, M, E, T);
++    }
++    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++        auto & cg = g_hc_gatemix_census[ctx.device];
++        cg.wtype[wtype].fetch_add(1, std::memory_order_relaxed);
++        if (xn16 != nullptr) cg.xn_bf16.fetch_add(1, std::memory_order_relaxed);
++        else if (xn_2d)      cg.xn_f32_2d.fetch_add(1, std::memory_order_relaxed);
++        else                 cg.xn_f32_3d.fetch_add(1, std::memory_order_relaxed);
++        if (use_i8)          cg.i8_exact.fetch_add(1, std::memory_order_relaxed);
++    }
++    const bool eff_fma = gen_ok && use_fma;
      cudaStream_t stream = ctx.stream();
-+    const uint16_t * lo16 = mmb_bf16_activation(ctx, lo, (size_t) T * K, stream);
-+    uint16_t * outh = ggml_cuda_mmb_slot_reserve(ctx, 3, dst, (size_t) T * E);
-     const bool store_f32 = !(outh && ggml_cuda_mmb_is_bf16_only(dst));
-     dim3 grid(E / 32, (T + 127) / 128);
-     hc_gate_mix_kernel<4><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo16, xn16, (float *) dst->data, outh, store_f32, E, K, T, scale, bias);
-@@ -6453,6 +6671,7 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+-    const bool store_f32 = !(outh && ggml_cuda_mmb_is_bf16_only(dst));
+-    dim3 grid(E / 32, (T + 127) / 128);
+-    hc_gate_mix_kernel<4><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo16, xn16, (float *) dst->data, outh, store_f32, E, K, T, scale, bias);
++    uint16_t * outh = nullptr;
++    bool store_f32 = true;
++    if (!gen_ok) {
++        // Legacy IQ4_NL + xn16 path: always reserve MMB slot 3.
++        outh = ggml_cuda_mmb_slot_reserve(ctx, 3, dst, (size_t) T * E);
++        store_f32 = !(outh && ggml_cuda_mmb_is_bf16_only(dst));
++    } else {
++        if (ggml_cuda_mmb_is_bf16_only(dst)) {
++            outh = ggml_cuda_mmb_slot_reserve(ctx, 3, dst, (size_t) T * E);
++            store_f32 = (outh == nullptr);
++        } else if (ggml_cuda_mmb_wants_bf16_copy(dst)) {
++            outh = ggml_cuda_mmb_slot_reserve(ctx, 3, dst, (size_t) T * E);
++        }
++        // Mirror dsv4-hc.cu: populate bf16_src1_cache for downstream cuBLAS BF16 GEMMs when no MMB slot is held.
++        if (outh == nullptr && store_f32 && ggml_cuda_bf16_producer_mode() != 0 && ggml_cuda_bf16_src1_cache_on() &&
++                dst->view_src == nullptr && ggml_is_contiguous(dst) && T >= 64) {
++            outh = (uint16_t *) ctx.bf16_src1_cache_put(dst, (size_t) T * E);
++        }
++    }
++    const float * xnf32 = xn16 ? nullptr : (const float *) xn->data;
++    dim3 grid(E / 32, (T + 63) / 64);
++    if (use_i8) {
++        const size_t x_bytes = (size_t) T * (size_t) K;
++        const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
++        const size_t total_bytes = scale_off + (size_t)(K >> 6) * (size_t) T * sizeof(float2);
++        ggml_cuda_pool_alloc<uint8_t> lo_q_buf(ctx.pool(), total_bytes);
++        uint8_t * lo_q = lo_q_buf.get();
++        float2  * lo_s = reinterpret_cast<float2 *>(lo_q + scale_off);
++        mmb_q80_quant_act_kernel<<<dim3(K >> 6, (T + 15) >> 4), 256, 0, stream>>>((const float *) lo->data, lo_q, lo_s, T, K);
++        if (wtype == 0) {
++            hc_gate_mix_i8_kernel<4, 0><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, xnf32, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
++        } else {
++            hc_gate_mix_i8_kernel<4, 1><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo_q, lo_s, xnf32, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma);
++        }
++        CUDA_CHECK(cudaGetLastError());
++        return true;
++    }
++    const uint16_t * lo16 = mmb_bf16_activation(ctx, lo, (size_t) T * K, stream, /*producer_ok=*/gen_ok);
++#define LAUNCH_GM(WT, XB) \
++    hc_gate_mix_kernel<4, WT, XB><<<grid, MMB_NT, 0, stream>>>((const uint8_t *) w->data, lo16, xn16, xnf32, (float *) dst->data, outh, store_f32, E, K, T, scale, bias, eff_fma)
++    if (xn16 != nullptr) {
++        switch (wtype) {
++            case 0: LAUNCH_GM(0, true); break;
++            case 1: LAUNCH_GM(1, true); break;
++            case 2: LAUNCH_GM(2, true); break;
++            default: return false;
++        }
++    } else {
++        switch (wtype) {
++            case 0: LAUNCH_GM(0, false); break;
++            case 1: LAUNCH_GM(1, false); break;
++            case 2: LAUNCH_GM(2, false); break;
++            default: return false;
++        }
++    }
++#undef LAUNCH_GM
+     CUDA_CHECK(cudaGetLastError());
+     return true;
  }
  
  static void mmb_routed_kernel_dispatch(const ggml_tensor * w, dim3 gbig, dim3 gsmall, cudaStream_t stream,
@@ -14602,7 +15209,7 @@ index 27abc549e..cb89a52f5 100644
          const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
          const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
      if (w->type == GGML_TYPE_Q4_K) {
-@@ -6519,6 +6738,8 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -6519,6 +7144,8 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
      const int n_rows_x = ne11 * T, n_rows = n_used * T;
      constexpr int BN = 128;
  
@@ -14611,7 +15218,7 @@ index 27abc549e..cb89a52f5 100644
      ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
      ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
      ggml_cuda_pool_alloc<int32_t> bounds(ctx.pool(), E + 1);
-@@ -6540,6 +6761,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -6540,6 +7167,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
      ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
      mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
  
@@ -14619,7 +15226,7 @@ index 27abc549e..cb89a52f5 100644
      uint16_t * Dh = (mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
      const bool store_f32 = Dh == nullptr;
      if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
-@@ -6563,6 +6785,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
+@@ -6563,6 +7191,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
  }
  
  static void mmb_routed_glu_kernel_dispatch(const ggml_tensor * gw, dim3 gbig, dim3 gsmall, cudaStream_t stream,
@@ -14627,7 +15234,7 @@ index 27abc549e..cb89a52f5 100644
          const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
          const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
      if (gw->type == GGML_TYPE_Q4_K) {
-@@ -6628,6 +6851,15 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -6628,6 +7257,15 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
      const int ne11 = (int) src1->ne[1], T = (int) src1->ne[2], n_used = (int) ids->ne[0];
      const int n_rows_x = ne11 * T, n_rows = n_used * T;
      constexpr int BN = 128;
@@ -14643,7 +15250,7 @@ index 27abc549e..cb89a52f5 100644
      const bool store_f32 = !ggml_cuda_mmb_is_bf16_only(glu);
      ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
      ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_rows);
-@@ -6650,6 +6882,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -6650,6 +7288,7 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
      ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
      mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
      static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_GLU fused gate/up+swiglu: M=%d K=%d rows=%d store_f32=%d\n", M, K, n_rows, (int) store_f32);
@@ -14651,7 +15258,7 @@ index 27abc549e..cb89a52f5 100644
      dim3 gbig((M + 63) / 64, nbig_max), gsmall((M + 63) / 64, nsmall_max);
      mmb_routed_glu_kernel_dispatch(gw, gbig, gsmall, stream, Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), desc_small.get(), M, K, BN, BN_SMALL);
      CUDA_CHECK(cudaGetLastError());
-@@ -6660,6 +6893,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -6660,6 +7299,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
      if (!w) return;
      if (mmb_is_resident_q6k(w)) {
          if (!mmb_shadow_q6k() || g_mmb_shadow.count(w->data) > 0) return;
@@ -14659,7 +15266,7 @@ index 27abc549e..cb89a52f5 100644
          if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { fprintf(stderr, "MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
          uint16_t * buf = nullptr;
          if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { fprintf(stderr, "MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
-@@ -6673,10 +6907,13 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -6673,10 +7313,13 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
      const bool concat = mmb_is_row_concat(w);
      if (!concat && !mmb_is_resident_iq4(w)) return;
      if (concat ? g_mmb_shadow_pair.count({w->src[0]->data, w->src[1]->data}) > 0 : g_mmb_shadow.count(w->data) > 0) return;
@@ -14673,6 +15280,44 @@ index 27abc549e..cb89a52f5 100644
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n0 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[0]->data, buf, n0 / 32);
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);
          g_mmb_shadow_pair[{w->src[0]->data, w->src[1]->data}] = buf;
+@@ -7119,6 +7762,24 @@ void ggml_cuda_mmb_fp8_note_declined(int device, const ggml_tensor * src0, const
+ void ggml_cuda_mmb_fp8_log_census(int device) {
+ #if defined(GGML_USE_HIP)
+     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
++    {
++        auto & cg = g_hc_gatemix_census[device];
++        uint64_t wt[3];
++        for (int i = 0; i < 3; ++i) wt[i] = cg.wtype[i].exchange(0, std::memory_order_relaxed);
++        const uint64_t xb  = cg.xn_bf16.exchange(0, std::memory_order_relaxed);
++        const uint64_t xf2 = cg.xn_f32_2d.exchange(0, std::memory_order_relaxed);
++        const uint64_t xf3 = cg.xn_f32_3d.exchange(0, std::memory_order_relaxed);
++        const uint64_t i8e = cg.i8_exact.exchange(0, std::memory_order_relaxed);
++        const uint64_t tot = wt[0] + wt[1] + wt[2];
++        if (tot > 0) {
++            GGML_LOG_INFO(
++                "hc_gate_mix: dev=%d mode=%d calls=%llu (bf16_xn=%llu, f32_xn_2d=%llu, f32_xn_3d=%llu, i8_exact=%llu) "
++                "wtype=(iq4_nl=%llu, q8_0=%llu, bf16=%llu)\n",
++                device, mmb_gatemix_mode_for_device(device),
++                (unsigned long long) tot, (unsigned long long) xb, (unsigned long long) xf2, (unsigned long long) xf3,
++                (unsigned long long) i8e, (unsigned long long) wt[0], (unsigned long long) wt[1], (unsigned long long) wt[2]);
++        }
++    }
+     auto & c = g_mmb_fp8_census[device];
+     const uint64_t dq4 = c.dense_q4k.exchange(0, std::memory_order_relaxed);
+     const uint64_t dq5 = c.dense_q5k.exchange(0, std::memory_order_relaxed);
+diff --git a/ggml/src/ggml-cuda/mmb.cuh b/ggml/src/ggml-cuda/mmb.cuh
+index da585ee7f..fd73c37d5 100644
+--- a/ggml/src/ggml-cuda/mmb.cuh
++++ b/ggml/src/ggml-cuda/mmb.cuh
+@@ -50,7 +50,7 @@ bool ggml_cuda_mmb_active();
+ bool ggml_cuda_mmb_down16();
+ bool ggml_cuda_mmb_res16();
+ bool ggml_cuda_mmb_blk16();
+-bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst, int hc, float scale, float bias);
++bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst, int hc, float scale, float bias, bool use_fma = false);
+ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * glu);
+ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu);
+ bool ggml_cuda_mmb_supported_dense_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * glu, int device = -1, bool capturing = false);
 diff --git a/ggml/src/ggml-cuda/mmf32.cu b/ggml/src/ggml-cuda/mmf32.cu
 index 7b46c0058..110a844d0 100644
 --- a/ggml/src/ggml-cuda/mmf32.cu
@@ -40555,7 +41200,7 @@ index 4c0832bbd..01336ece7 100644
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 8ff5eb757..6cdc98d0e 100644
+index 8ff5eb757..92eabc4c3 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -1589,8 +1589,14 @@ struct test_case {
@@ -40612,7 +41257,57 @@ index 8ff5eb757..6cdc98d0e 100644
                      printf("\n  attn: max|dev|=%.4f max|cpu|=%.4f | state: max|dev|=%.4f max|cpu|=%.4f\n",
                             ma_dev_a, ma_cpu_a, ma_dev_s, ma_cpu_s);
                      printf("\n");
-@@ -6247,6 +6260,14 @@ struct test_gated_delta_net : public test_case {
+@@ -5522,6 +5535,49 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
+     }
+ };
+ 
++// Unit oracle for fused hc_gate_mix_kernel: MUL_MAT(w, lo) -> RESHAPE -> DSV4_HC_PRE(xn, gate3).
++// Covers all 3 admitted weight layouts (IQ4_NL, Q8_0, BF16) across both 2D [hc*E, T] (reshaped to 3D)
++// and direct contiguous 3D [E, hc, T] F32 xn inputs at T >= 256 (fused when LLAMA_HC_GATEMIX=2).
++struct test_hc_gate_mix : public test_case {
++    const ggml_type wtype;
++    const int64_t   n_embd;
++    const int64_t   k;
++    const int64_t   n_tokens;
++    const bool      xn_2d_view;
++
++    test_hc_gate_mix(ggml_type wtype, int64_t n_embd, int64_t k, int64_t n_tokens, bool xn_2d_view)
++        : wtype(wtype), n_embd(n_embd), k(k), n_tokens(n_tokens), xn_2d_view(xn_2d_view) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DSV4_HC_PRE";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR5(wtype, n_embd, k, n_tokens, xn_2d_view);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err(ggml_backend_t backend) override {
++        return is_htp_backend(backend) ? 5e-3 : 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        constexpr int64_t n_hc = 4;
++        ggml_tensor * w  = ggml_new_tensor_2d(ctx, wtype, k, n_hc * n_embd);
++        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
++        ggml_tensor * xn = xn_2d_view
++            ? ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_hc * n_embd, n_tokens), n_embd, n_hc, n_tokens)
++            : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
++        ggml_tensor * gate  = ggml_mul_mat(ctx, w, lo);
++        ggml_tensor * gate3 = ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens);
++        ggml_tensor * out   = ggml_dsv4_hc_pre_gated(ctx, xn, gate3, 1.0f / (float) n_hc);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_dsv4_hc_post : public test_dsv4_hc {
+     const int64_t n_embd;
+     const int64_t n_tokens;
+@@ -6247,6 +6303,14 @@ struct test_gated_delta_net : public test_case {
          return is_htp_backend(backend) ? max_nmse_err() : test_case::max_nmse_err(backend);
      }
  
@@ -40627,7 +41322,7 @@ index 8ff5eb757..6cdc98d0e 100644
          if (head_size == 128 && !kda && K == 1 && n_seq_tokens > 1) {
              const char * env  = getenv("GGML_CUDA_GDN_CHUNKED");
              const char * envb = getenv("GGML_CUDA_GDN_CHUNKED_BF16");
-@@ -6312,6 +6333,7 @@ struct test_gated_delta_net : public test_case {
+@@ -6312,6 +6376,7 @@ struct test_gated_delta_net : public test_case {
              k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
              k = ggml_cpy(ctx, k, k_permuted);
          }
@@ -40635,7 +41330,7 @@ index 8ff5eb757..6cdc98d0e 100644
          if (K > 1 && n_seq_tokens > K) {
              // n_tokens > K: only slot 0 is guaranteed, so keep the scores and slot 0
              out = ggml_view_2d(ctx, out, out->ne[0], out->ne[1] - (K - 1) * head_size * n_seqs, out->nb[1], 0);
-@@ -6368,6 +6390,10 @@ struct test_gated_delta_net_replay : public test_case {
+@@ -6368,6 +6433,10 @@ struct test_gated_delta_net_replay : public test_case {
          // this oracle (the plain chunked cases in this file have always run it and pass narrowly).
          // Replaying a pending state first moves these cases from ~2e-7 to 2e-6..1.4e-5, so bound them by
          // the kernel's documented accuracy instead of the fp32 oracle's.
@@ -40646,7 +41341,7 @@ index 8ff5eb757..6cdc98d0e 100644
          }
          return test_case::max_nmse_err(backend);
      }
-@@ -6488,7 +6514,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -6488,7 +6557,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
      ggml_tensor * attn_out_node = nullptr;
  
      std::string vars() override {
@@ -40655,7 +41350,7 @@ index 8ff5eb757..6cdc98d0e 100644
          if (kda) {
              s += "," + VAR_TO_STR(kda);
          }
-@@ -6502,15 +6528,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -6502,15 +6571,14 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 64) {
              return 2e-2;
          }
@@ -40673,7 +41368,7 @@ index 8ff5eb757..6cdc98d0e 100644
            K(K), kda(kda), n_slots(n_slots) {}
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
-@@ -6550,7 +6575,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -6550,7 +6618,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
          q = ggml_l2_norm(ctx, q, 1e-6f);
          k = ggml_l2_norm(ctx, k, 1e-6f);
  
@@ -40682,7 +41377,7 @@ index 8ff5eb757..6cdc98d0e 100644
          ggml_set_name(gdn_out, "gdn_out");
  
          // attn scores view (first part of the gdn output)
-@@ -6561,23 +6586,17 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+@@ -6561,23 +6629,17 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                  ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens), 0);
          ggml_set_name(attn, "attn");
  
@@ -40708,7 +41403,7 @@ index 8ff5eb757..6cdc98d0e 100644
          ggml_tensor * dst = ggml_view_3d(ctx, cache,
                  D, n_seqs, n_written,
                  ggml_row_size(cache->type, D),
-@@ -9332,6 +9351,10 @@ struct test_indexer_topk_block : public test_case {
+@@ -9332,6 +9394,10 @@ struct test_indexer_topk_block : public test_case {
      const int64_t n_kv;
      const int64_t n_tps;
      const int64_t n_stream;
@@ -40719,7 +41414,7 @@ index 8ff5eb757..6cdc98d0e 100644
      const int     r;
      const int     k;
      const int     offset;
-@@ -9350,6 +9373,7 @@ struct test_indexer_topk_block : public test_case {
+@@ -9350,6 +9416,7 @@ struct test_indexer_topk_block : public test_case {
      ggml_tensor * blk_idx_t {};
      ggml_tensor * blk_tail_t {};
      ggml_tensor * blk_cells_t {};
@@ -40727,7 +41422,7 @@ index 8ff5eb757..6cdc98d0e 100644
  
      std::string op_desc(ggml_tensor * t) override {
          GGML_UNUSED(t);
-@@ -9358,7 +9382,8 @@ struct test_indexer_topk_block : public test_case {
+@@ -9358,7 +9425,8 @@ struct test_indexer_topk_block : public test_case {
  
      std::string vars() override {
          return VARS_TO_STR7(n_blocks, n_kv, n_tps, n_stream, r, k, offset) + ",derived_bias=" + std::to_string(derived_bias)
@@ -40737,7 +41432,7 @@ index 8ff5eb757..6cdc98d0e 100644
      }
  
      // derived_bias = false is the plain-decode form: the score already carries the per-block bias
-@@ -9366,8 +9391,9 @@ struct test_indexer_topk_block : public test_case {
+@@ -9366,8 +9434,9 @@ struct test_indexer_topk_block : public test_case {
      // visibility remains.  TODO #125: this is the combination that lets the block radix path run at
      // n_tokens == 1, and the CPU reference above is its oracle.
      test_indexer_topk_block(int64_t n_blocks = 2048, int64_t n_kv = 8192, int64_t n_tps = 1,
@@ -40749,7 +41444,7 @@ index 8ff5eb757..6cdc98d0e 100644
            derived_bias(derived_bias) {}
  
      double max_err() override { return 0.0; }
-@@ -9376,8 +9402,11 @@ struct test_indexer_topk_block : public test_case {
+@@ -9376,8 +9445,11 @@ struct test_indexer_topk_block : public test_case {
      ggml_tensor * build_graph(ggml_context * ctx) override {
          score_t     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_blocks, n_tps, n_stream);
          cell_blk_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_stream);
@@ -40762,7 +41457,7 @@ index 8ff5eb757..6cdc98d0e 100644
          if (derived_bias) {
              blk_idx_t   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blocks, n_stream);
              blk_tail_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tps, n_stream);
-@@ -9386,19 +9415,26 @@ struct test_indexer_topk_block : public test_case {
+@@ -9386,19 +9458,26 @@ struct test_indexer_topk_block : public test_case {
  
          out = ggml_indexer_top_k(ctx, score_t, cell_blk_t, nullptr, cell_pos_t, q_pos_t,
                  blk_idx_t, blk_tail_t, blk_cells_t, k);
@@ -40789,7 +41484,7 @@ index 8ff5eb757..6cdc98d0e 100644
                  std::vector<int32_t> data(ggml_nelements(t));
                  for (int64_t s = 0; s < n_stream; ++s) {
                      for (int64_t c = 0; c < n_kv; ++c) {
-@@ -9407,13 +9443,33 @@ struct test_indexer_topk_block : public test_case {
+@@ -9407,13 +9486,33 @@ struct test_indexer_topk_block : public test_case {
                      }
                  }
                  ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
@@ -40825,7 +41520,7 @@ index 8ff5eb757..6cdc98d0e 100644
                  std::vector<int32_t> data(ggml_nelements(t));
                  for (int64_t s = 0; s < n_stream; ++s) {
                      for (int64_t b = 0; b < n_blocks; ++b) {
-@@ -9421,9 +9477,26 @@ struct test_indexer_topk_block : public test_case {
+@@ -9421,9 +9520,26 @@ struct test_indexer_topk_block : public test_case {
                      }
                  }
                  ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
@@ -40852,7 +41547,7 @@ index 8ff5eb757..6cdc98d0e 100644
              ia[i] = (int32_t) a[i];
              ib[i] = (int32_t) b[i];
              diff += std::fabs(a[i] - ia[i]) + std::fabs(b[i] - ib[i]);
-@@ -11006,6 +11079,9 @@ struct test_flash_attn_ext : public test_case {
+@@ -11006,6 +11122,9 @@ struct test_flash_attn_ext : public test_case {
      const bool mask_padded;
  
      const bool derived; // V3: derive the mask in the kernel from cell_pos/tok_lo/tok_hi instead of a mask tensor
@@ -40862,7 +41557,7 @@ index 8ff5eb757..6cdc98d0e 100644
      std::string vars() override {
          return VARS_TO_STR18(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, q_head_padding) + VAR_TO_STR(derived) + VAR_TO_STR(derived_hole) + VAR_TO_STR(mask_hole) + ",mask_heads=" + std::to_string(mask_heads) + ",mask_padded=" + std::to_string(mask_padded);
      }
-@@ -11137,24 +11213,29 @@ struct test_flash_attn_ext : public test_case {
+@@ -11137,24 +11256,29 @@ struct test_flash_attn_ext : public test_case {
                      init_tensor_kq_mask_sparse(t, n_kv_max);
                  } else {
                      init_tensor_kq_mask(t);
@@ -40892,7 +41587,7 @@ index 8ff5eb757..6cdc98d0e 100644
                  for (int64_t j = 0; j < t->ne[0]; ++j) {
                      if (derived_hole && j >= 1024 && j < 1280) {
                          data[j] = INT32_MIN;
-@@ -11169,6 +11250,7 @@ struct test_flash_attn_ext : public test_case {
+@@ -11169,6 +11293,7 @@ struct test_flash_attn_ext : public test_case {
                  // uses the full window so only the hole (and the every-16th cells) is masked.  Set
                  // through the backend API - the tensor lives in the backend buffer (issue #53).
                  const bool is_lo = strcmp(t->name, "tok_lo") == 0;
@@ -40900,7 +41595,7 @@ index 8ff5eb757..6cdc98d0e 100644
                  for (int64_t i = 0; i < t->ne[0]; ++i) {
                      data[i] = derived_hole ? (int32_t) (is_lo ? 0 : kv - 1)
                                             : (int32_t) (is_lo ? (2*i*kv)/(2*nb) : ((i + 1)*kv)/nb);
-@@ -11324,14 +11406,20 @@ struct test_flash_attn_ext_kv_rows : public test_case {
+@@ -11324,14 +11449,20 @@ struct test_flash_attn_ext_kv_rows : public test_case {
  
  // GGML_OP_FLASH_ATTN_QSA
  struct test_flash_attn_qsa : public test_case {
@@ -40923,7 +41618,7 @@ index 8ff5eb757..6cdc98d0e 100644
      }
  
      double max_nmse_err() override {
-@@ -11345,18 +11433,21 @@ struct test_flash_attn_qsa : public test_case {
+@@ -11345,18 +11476,21 @@ struct test_flash_attn_qsa : public test_case {
      }
  
      test_flash_attn_qsa(int64_t hsk = 128, int64_t nh = 16, int64_t nh_kv = 2, int64_t n_kv = 512, int64_t n_tps = 1,
@@ -40950,7 +41645,7 @@ index 8ff5eb757..6cdc98d0e 100644
          ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk_padded, n_tps, nh,    1);
          ggml_set_name(q, "q");
  
-@@ -11365,15 +11456,15 @@ struct test_flash_attn_qsa : public test_case {
+@@ -11365,15 +11499,15 @@ struct test_flash_attn_qsa : public test_case {
          ggml_tensor * k     = nullptr;
          ggml_tensor * v     = nullptr;
          if (qsa3) {
@@ -40970,7 +41665,7 @@ index 8ff5eb757..6cdc98d0e 100644
              ggml_set_name(k, "k");
              ggml_set_name(v, "v");
          }
-@@ -11392,14 +11483,19 @@ struct test_flash_attn_qsa : public test_case {
+@@ -11392,14 +11526,19 @@ struct test_flash_attn_qsa : public test_case {
          ggml_set_name(out, "out");
  
          if (qsa3) {
@@ -40995,7 +41690,7 @@ index 8ff5eb757..6cdc98d0e 100644
                  ggml_set_name(pv, "v16");
              }
              ggml_flash_attn_qsa_set_packed(out, pk, pv);
-@@ -11408,6 +11504,9 @@ struct test_flash_attn_qsa : public test_case {
+@@ -11408,6 +11547,9 @@ struct test_flash_attn_qsa : public test_case {
          return out;
      }
  
@@ -41005,7 +41700,7 @@ index 8ff5eb757..6cdc98d0e 100644
                  // the kernel and the reference both index the mask/K/V through this list, so every
                  // entry must be a valid cell; a cyclic walk with a per-column offset repeats cells
                  // (a real indexer's top-k list is not a permutation) and, being consecutive over
-@@ -11415,22 +11514,34 @@ struct test_flash_attn_qsa : public test_case {
+@@ -11415,22 +11557,34 @@ struct test_flash_attn_qsa : public test_case {
                  // The qsa3 union builder reads the list as a SET, so its rows must be unique
                  // (still unsorted, which exercises the rows-kernel sort).  Set through the backend
                  // API - the tensor lives in the backend buffer (issue #53).
@@ -41040,7 +41735,21 @@ index 8ff5eb757..6cdc98d0e 100644
      }
  };
  
-@@ -15478,6 +15589,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13222,6 +13376,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
+     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
+     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
++
++    // Fused hc_gate_mix_kernel oracle: all 3 admitted weight types (IQ4_NL, Q8_0, BF16)
++    // across both 2D [hc*E, T] (view) and direct contiguous 3D [E, hc, T] F32 xn at T=263 (> min_t=256).
++    for (ggml_type wt : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
++        test_cases.emplace_back(new test_hc_gate_mix(wt, 256, 256, 263, true));
++        test_cases.emplace_back(new test_hc_gate_mix(wt, 256, 256, 263, false));
++    }
+     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
+         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
+         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
+@@ -15478,6 +15639,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              test_cases.emplace_back(new test_mul_mat_id_skip_all(type_a, GGML_TYPE_F32, 8, 4, false, 96, n, 512, 0, false, true));
          }
      }
@@ -41057,7 +41766,7 @@ index 8ff5eb757..6cdc98d0e 100644
      // BF16 src1, CUDA takes MMVF for these
      for (int n : {1, 2, 8}) {
          test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
-@@ -15970,6 +16091,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15970,6 +16141,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 512));  // offset cells, one sequence
      test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 2, 2, 4, 512, 3));    // two streams (unified KV)
      test_cases.emplace_back(new test_indexer_topk_block(2048, 8192, 1, 1, 4, 512, 7, false)); // plain decode: null blk_idx/blk_tail
@@ -41069,7 +41778,7 @@ index 8ff5eb757..6cdc98d0e 100644
      // (r302, PR #320) the regular-layout fast path: the cases above are the shapes a regular cache
      // reaches, and only the first one is a regular layout (the rest decline).  These are the rest of
      // the fast path's reachable state: partial visibility, a partial tail block, a trimmed cell range
-@@ -17171,6 +17297,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17171,6 +17347,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 192, 256, GGML_TYPE_Q8_0, true));  // non-128-multiple width Q8_0
      test_cases.emplace_back(new test_flash_attn_qsa(256, 16, 2, 512, 128, 128, GGML_TYPE_Q8_0, false)); // same shape, VEC control
  

@@ -628,6 +628,34 @@ generic BF16 dense IQ3_S path is the same recorded precision debt (`wip/rdna3-mm
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the op/gate coverage are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.9.*
 
+### 10.9 `LLAMA_HC_GATEMIX` — fused hyper-connection gate + mix prefill (`hc_gate_mix`, generalized default-on, BF16 opt-in, r536)
+
+Fuses the qwen4exp prefill `hc_*_up` projection and `DSV4_HC_PRE` (or the unfused sigmoid/mul/collapse/scale
+chain) into one kernel launch.  `LLAMA_HC_GATEMIX=0` is the kill-switch; the mode selects admission:
+
+- `LLAMA_HC_GATEMIX=0`: off on every architecture; the `hc_gate_mix:` teardown census stays silent.
+- `LLAMA_HC_GATEMIX=1` (**shipping default**): on RDNA4 the exact per-32 `Q8_1 x INT8-WMMA` path serves
+  `IQ4_NL`/`Q8_0` `hc_*_up` weights with a live F32 `xn` (`hc_gate_mix_i8_kernel`, same arithmetic as the exact
+  dense GEMM + `DSV4_HC_PRE`: measured `-0.000000 / 100.000 %` on Flash-Next IQ4_NL and
+  `0.000001 / 100.000 %` on Qwen4 UD-Q4_K_XL), from `T >= min(mmb_min_t(), 256)`; this also replaces the legacy
+  BF16 gate epilogue on IQ4_NL at T >= 2048 that diverged from the exact dense baseline.  On RDNA3/RDNA3.5 the
+  generalized path serves `IQ4_NL`/`Q8_0`/`BF16` at the existing `T >= mmb_min_t()` (512) with the same
+  BF16-WMMA arithmetic as the non-RDNA4 MMB dense default (text/KLD-neutral: `0.000001 / 100.000 %` on
+  gfx1151, `-0.000002 / 100.000 %` on gfx1100 at ctx512/chunks2-4; faster: +3.5 % / +1.7 % pp2048) and leaves
+  the stock MMQ band `< 512` untouched.  On RDNA3_0 the default is now on (was off before r536).
+- `LLAMA_HC_GATEMIX=2` (**explicit opt-in**): adds the `BF16` weight class on RDNA4 and extends the generalized
+  admission on every RDNA3/3.5/4 arch (`K % 64 == 0`, `E % 32 == 0`, `hc == 4`, live F32 2D/3D `xn`).  BF16 is
+  not default-on: under the shipping `ROCBLAS_USE_HIPBLASLT=1` its fused WMMA re-baselines the gate GEMM
+  (measured mean KLD `0.022542 / same-top-p 94.706 %` vs the unfused default on Flash-Next GSQ-RCO-IQ3_S,
+  over the 0.005 / 98.0 % prefill-logit limit; pinned `HLT=0` reads `0.000000 / 100.000 %`).
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_HC_GATEMIX` | `1` when `mmb_cfg().gatemix` is on (RDNA3.5, RDNA4, and RDNA3_0 since r536) | kill-switch (`=0`) / opt-in (`=2`) | `=0` off; `=1` exact RDNA4 `IQ4_NL`/`Q8_0` + neutral RDNA3/3.5 generalized at `mmb_min_t()`; `=2` opt-in generalized including RDNA4 BF16 (numeric arm) |
+
+*The teardown `hc_gate_mix:` census, debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`), and long-prompt gate arm are in
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.10.*
+
 ---
 
 ## 11. Diagnostics and profiling

@@ -54,6 +54,42 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261215.017 amendment: generalized `hc_gate_mix` with exact per-32 RDNA4 INT8-WMMA (`IQ4_NL`/`Q8_0`), default-on exact + opt-in BF16, and default-on neutral RDNA3/3.5 at `mmb_min_t()` (contributor PR #515, register @zhq445078388), block `0012`
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu` / `mmb.cuh` / `hyperconn.cu` / `tests/test-backend-ops.cpp`:
+`hc_gate_mix_kernel<HC, WTYPE, XN_BF16>` is parameterized over `IQ4_NL`/`Q8_0`/`BF16` and F32 vs cached-BF16
+`xn` (BN=128 -> 64, 27 KiB LDS, 2 WGs/CU, 0 B spill); a new RDNA4-only `hc_gate_mix_i8_kernel<4,0|1>` computes
+exact per-32 `Q8_1 x INT8-WMMA` gate GEMMs for `IQ4_NL`/`Q8_0` matching the exact dense arm and
+`DSV4_HC_PRE`'s FMA epilogue; `ggml_cuda_hc_gate_mix` gains a `use_fma` parity bit, an overlap guard (view-aware
+`span()`), live F32 2D/3D `xn` support and the `hc_gate_mix:` teardown census; `hc_gate_mix_try_fuse` admits
+BF16 weights and drops the `lo`-alias guard that `ggml_gallocr` legitimately trips (the kernel copies/quantizes
+`lo` before writing `dst`).  Admission policy at r536:
+
+- `LLAMA_HC_GATEMIX=0`: off.
+- `=1` **default**: RDNA4 `IQ4_NL`/`Q8_0` with live F32 `xn` take the exact INT8 path (bit-identical to the
+  unfused exact dense GEMM + `DSV4_HC_PRE`; measured `-0.000000 / 100.000 %` on Flash-Next IQ4_NL and
+  `0.000001 / 100.000 %` on Qwen4 UD-Q4_K_XL) from `T >= 256`; this also fixes the shipping-default legacy
+  IQ4_NL BF16-epilogue divergence at `T >= 2048` (baseline default 83 chars `894070e522f7` vs mode 0 82 chars
+  `7a8734a9f1a6`; r536 default == mode 0 `7a8734a9f1a6`).  RDNA3/3.5 generalized admission is on by default at
+  `mmb_min_t()` (512), using the same BF16-WMMA arithmetic as the non-RDNA4 MMB dense default: gfx1151
+  `0.000001 / 100.000 %` KLD and +3.5 % pp2048 (1962.55 -> 2030.89 t/s), gfx1100 `-0.000002 / 100.000 %` and
+  +1.7 % pp2048 (4053.80 -> 4123.56 t/s) against `LLAMA_HC_GATEMIX=0`, text identical; RDNA3_0's `gatemix`
+  default flips `0 -> 1`.  The 256 floor is **RDNA4-only**: on gfx11 the path below 512 would replace stock
+  MMQ with the BF16 approximation (measured text move on gfx1100 at T=389: `852 chars 2f5ad6a382fe` ->
+  `840 chars cc39f79e3153`).
+- `=2` **opt-in**: adds BF16 on RDNA4 (shipping `HLT=1` mean KLD `0.022542 / 94.706 %` on Flash-Next
+  GSQ-RCO-IQ3_S — over the 0.005 / 98.0 % limit; pinned `HLT=0` `0.000000 / 100.000 %`) and is the opt-in
+  generalized/numeric arm on gfx11.
+
+`tests/test-backend-ops.cpp` adds 6 `DSV4_HC_PRE` `test_hc_gate_mix` cases (`IQ4_NL`/`Q8_0`/`BF16` x 2D/3D `xn`
+at `T=263`); `scripts/gate-hc-fusions.sh` adds the ~700-token long-prompt census section (default `mode=1` must
+fire `i8_exact>0` on RDNA4 and `i8_exact=0` on RDNA3/3.5 for `IQ4_NL`/`Q8_0`, stay silent for BF16; `mode=2`
+fires all; `mode=0` silent).  Verified `test-backend-ops -o DSV4_HC_PRE` 24/24 in default/0/2 on gfx1201,
+gfx1151 and gfx1100.  The submission's PR body still described 12 weight types/F16; the folded code and these
+docs are the three validated types.  Record: `WORKLOG.md` 261215.017; `ENVIRONMENT.md` §10.9; `DIAGNOSTIC.md`
+§10.10; `INVARIANTS.md` r536; `benchmarks/2026-12-15-pr515-hc-gatemix-general.md`;
+`archive/work/hc-gatemix-general-r513/`; `CONTRIBUTORS.md` (PR #515).
+
 ## Block index — the r383 LAYER blocks
 
 **A block is a LAYER** (the maintainer's decision, 2026-11-29, `archive/work/patch-restructure/LAYER-MAP.md` §7): block `N`
@@ -3696,6 +3732,8 @@ are updated in blocks `0010`/`0012`'s shared files so every backend stays consis
 **r525 (contributor PR #514, @zhq445078388): the large-kernel geometry constants and `GGML_CUDA_AR_LARGE_KERNEL` / `GGML_CUDA_AR_LARGE_BLOCKS` init reads.**  The behaviour is in block `0002`, `DIAGNOSTIC.md` §6 and `ENVIRONMENT.md` §6; `INVARIANTS.md` r525.
 
 **r526 (contributor PR #519, @zhq445078388): native mixed K=q8_0 / V=q4_0|q5_1 in QSA/QSA3 and the compiled-pair context gate.**  `flash_attn_qsa` is templated on `<D,type_K,type_V>` (native K=Q8_0 / V=dequant arm); `qsa3_pack_values_{q4_0,q5_1}_kernel` and the pack-view predicate accept V Q4_0/Q5_1 only with K=Q8_0 (the mixed pair; diagonal V packs keep their F16 cast); `ggml_flash_attn_qsa_set_packed()` allows those V types only for K=Q8_0; `qwen4exp.cpp` separates `type_k`/`type_v` in the QSA/QSA3 predicates and pack builders; `llama_kv_mixed_pair_supported()` probes the assigned device(s) via `ggml_backend_dev_supports_op()` (FLASH_ATTN_EXT, and FLASH_ATTN_QSA on qwen4exp) so an uncompiled pair is refused at context creation instead of falling back to CPU, lifting the QWEN4EXP exclusion while retaining MLA/DeepSeek32/DeepSeek4/DeepSeek41; `test-backend-ops` adds 20 mixed `FLASH_ATTN_QSA` cases (53/53 default and mixed builds).  The mixed-form error text is block `0300`'s; `INVARIANTS.md` r526, `DIAGNOSTIC.md` §8, `MANIFESTS.md` gate 7.
+
+**261215.017 (r536, PR #515):** block `0012` also carries the generalized `hc_gate_mix` generalization (exact RDNA4 INT8 `IQ4_NL`/`Q8_0`, BF16 opt-in, RDNA3/3.5 default at `mmb_min_t()`), the `hc_gate_mix:` teardown census and the `DSV4_HC_PRE` test cases (see the 261215.017 amendment above; `ENVIRONMENT.md` §10.9 / `DIAGNOSTIC.md` §10.10).
 
 ### `0013` — F5/F6 · the MTP draft family
 *+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*

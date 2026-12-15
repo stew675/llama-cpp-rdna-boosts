@@ -16,6 +16,62 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.017 (r536) -- PR #515 folded: generalized `hc_gate_mix` with exact per-32 RDNA4 INT8-WMMA `IQ4_NL`/`Q8_0` default-on, BF16 opt-in, RDNA3/3.5 neutral at `mmb_min_t()` (block `0012`)
+
+**What landed.**  Contributor PR #515 (`@zhq445078388`, register in `CONTRIBUTORS.md`) is folded into block
+`0012` (the block that owns `hc_gate_mix_kernel` and the `DSV4_HC_PRE` test anchor) as a `mmb.cu` / `mmb.cuh` /
+`hyperconn.cu` / `tests/test-backend-ops.cpp` amendment: `hc_gate_mix_kernel` parameterized over
+`IQ4_NL`/`Q8_0`/`BF16` and F32/BF16 `xn` (BN=64, 27 KiB LDS, 2 WGs/CU); a new RDNA4-only
+`hc_gate_mix_i8_kernel` computes the exact per-32 `Q8_1 x INT8-WMMA` gate + mix for `IQ4_NL`/`Q8_0` matching
+the exact dense arms and `DSV4_HC_PRE`'s FMA epilogue; live F32 2D/3D `xn`; the view-aware overlap guards; the
+`hc_gate_mix:` teardown census; 6 `DSV4_HC_PRE` test cases; and a long-prompt (~700 token) `mode=1/2/0` gate
+section in `scripts/gate-hc-fusions.sh`.
+
+**Admission policy.**  `LLAMA_HC_GATEMIX=0` off.  **`=1` default:** RDNA4 `IQ4_NL`/`Q8_0` with live F32 `xn`
+take the exact INT8 path from `T >= min(mmb_min_t(), 256)` -- this also fixes the shipping-default legacy IQ4_NL
+BF16-epilogue divergence at `T >= 2048` (`Flash-Next IQ4_NL -c8192 -ub2048`: r535 default 83 chars
+`894070e522f7` vs mode 0 82 chars `7a8734a9f1a6`; r536 default == mode 0 `7a8734a9f1a6`).  RDNA3/RDNA3_5
+generalized admission is default-on at the existing `T >= mmb_min_t()` (512) using the same BF16-WMMA arithmetic
+as the non-RDNA4 MMB dense default, and RDNA3_0's `gatemix` default flips `0 -> 1`.  **`=2` opt-in:** BF16 on
+RDNA4 (shipping `HLT=1` mean KLD `0.022542 / 94.706 %` vs mode 0 on Flash-Next GSQ-RCO-IQ3_S -- over the
+0.005 / 98.0 % limit, pinned `HLT=0` `0.000000 / 100.000 %`) and the gfx11 generalized/numeric arm.  `min_t`
+is lowered to 256 **only on RDNA4**: gfx11 has no exact INT8 gatemix (`i8_exact=0`) and lowering there puts the
+BF16 kernel in the `[256, 512)` stock-MMQ band (measured gfx1100 Qwen4 UD-IQ4_NL T=389 text `852 chars
+2f5ad6a382fe` -> `840 chars cc39f79e3153`), so gfx11 keeps 512.
+
+**Assessment and accuracy.**  The submitted code was functionally correct after the r535 rebase; the PR body's
+stale "12 weight types / F16" claim does not match the folded three-type code (the WIP README had already
+dropped F16/Q5_K/Q5_0).  Measured here on gfx1201/ROCm 10.2: Flash-Next IQ4_NL default vs `GATEMIX=0`
+ctx512/ch4 **-0.000000 / 100.000 %**, Qwen4 UD-Q4_K_XL default vs mode 0 ctx512/ch4 **0.000001 / 100.000 %**;
+`test-backend-ops -o DSV4_HC_PRE` **24/24** in default / `=0` / `=2` on gfx1201, gfx1151 and gfx1100 (RDNA4
+default fires `i8_exact=4` and leaves the 2 BF16 cases unfused; mode 2 fires all 6; gfx11 mode 2 fires all 6
+with `i8_exact=0`).  Cross-arch validation (the PR was compile-only there): gfx1151 (`halo`) Qwen4 UD-Q4_K_M
+ctx512/ch4 **0.000001 / 100.000 %**, pp2048 **1962.55 -> 2030.89 t/s (+3.5 %)**, greedy text identical; gfx1100
+(`fingon`) Qwen4 UD-IQ4_NL `-ncmoe 40` ctx512/ch2 **-0.000002 / 100.000 %**, pp2048 **4053.80 -> 4123.56 t/s
+(+1.7 %)**, greedy text identical.  `scripts/gate-hc-fusions.sh` long-prompt census **PASS** on Qwen4
+UD-Q4_K_XL (`SOFT_EXPECT=""` unanchored file; default `mode=1` 42 calls `i8_exact=42`, `mode=2` 42 calls,
+`mode=0` silent; all hard arms byte-identical, `23c1d83b83e6`).
+
+**Where it landed / trees.**  Block `0012` only (all code in the block that owns `hc_gate_mix_kernel` and the
+tests anchor; blocks `0013`-`0300` replayed strictly; closure 11 unchanged, block syntax 76 unchanged; rung
+reconciliation 0 unexplained).  `release.json` re-derived to `v20-8e821c729-r536` (deterministic tip
+`985d2555b`, default tree `2fa66cfbeca06bafc69c8b26ca50c772f461f204`).  Submission archived at
+`archive/work/hc-gatemix-general-r513/`.
+
+**Gates on tree `2fa66cfbeca06bafc69c8b26ca50c772f461f204` / tip `985d2555b` (gfx1201, ROCm 10.2).**
+`validate-set.sh` **OK** (21/21 strict apply/tree match, 0 optional, rung reconciliation 0 unexplained / 2 new
+(1 define + 1 env), closure 11, block syntax 76, credit 148 rows 0 debt, Windows portability/system
+headers/tree hygiene OK); whole-set `all` build clean; `check-shlib-symbols.sh` **16/16** (scratch build);
+`check-gen-docs.sh` ok (`llama-gen-docs` built from the tree); `check-offline-tests.sh` **PASS** (4
+environment-exempt); coherence 4B `-p "The capital of France is" -n 20` = **100 chars `1c5d32ac537d`**; canonical
+`gate-prefill-logits.sh` **0.000000 / 100.000 %**; feature KLD points PASS (IQ4_NL -0.000000 / 100.000 %,
+Qwen4 Q8_0 0.000001 / 100.000 %); `gate-hc-fusions.sh` long-prompt/hard arms PASS as above; GPU-fault scan
+(`--since 2026-12-15 10:00:00`) clean.  The contributor's Windows/gfx1201 arms remain theirs.
+
+Record: `patches/README.md` (261215.017 + block `0012`), `ENVIRONMENT.md` §10.9, `DIAGNOSTIC.md` §10.10,
+`INVARIANTS.md` r536, `benchmarks/2026-12-15-pr515-hc-gatemix-general.md`,
+`archive/work/hc-gatemix-general-r513/`, `CONTRIBUTORS.md` (PR #515), `scripts/gate-hc-fusions.sh`.
+
 ## 261215.016 (r535) -- the release actions: tag `v20-8e821c729-r535`, delivery push, fork re-cut (tip `fd8be1651`, tree `2c85882f1d818ce5844432949b2b2c53526c0cb0`), images left to the worker
 
 **What was published.**  The annotated tag `v20-8e821c729-r535` (tag object `91500d30d493c61dc4d614399fb8ed98631e0c86`,

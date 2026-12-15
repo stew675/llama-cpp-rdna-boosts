@@ -822,6 +822,37 @@ sha256 `c510fea7...`; default same-top-p 99.988 %).  The local 27B UD-IQ3_S read
 
 *The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.8.*
 
+### 10.10 `LLAMA_HC_GATEMIX` — teardown census, debug switch, and long-prompt gate arm (block `0012`, r536)
+
+**Teardown census (`-lv 4`).**  Whenever at least one `hc_gate_mix` launch ran on a device, context teardown
+logs one `GGML_LOG_INFO` line per device (silent when `calls == 0`, including `LLAMA_HC_GATEMIX=0`):
+
+```
+hc_gate_mix: dev=0 mode=1 calls=102 (bf16_xn=0, f32_xn_2d=102, f32_xn_3d=0, i8_exact=102) wtype=(iq4_nl=102, q8_0=0, bf16=0)
+```
+
+`mode` is resolved per device via `mmb_gatemix_mode_for_device(device)`; `bf16_xn` / `f32_xn_2d` / `f32_xn_3d`
+split launches by `xn` layout; `i8_exact` counts the RDNA4 exact per-32 `Q8_1 x {IQ4_NL, Q8_0}` INT8-WMMA
+launches (it is 0 on RDNA3/3.5, where the generalized path uses the BF16-WMMA kernel); `wtype=(iq4_nl, q8_0,
+bf16)` counts admitted weight layouts.
+
+**Debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`).**  Logs up to the first 4 fired launches (`HC_GATEMIX FIRED ...
+path=i8_exact|bf16`) plus every admission refusal inside `ggml_cuda_hc_gate_mix()` (`reject
+head/wtype/align/xn/shape` with tensor name).
+
+**Op and gate coverage.**  `tests/test-backend-ops.cpp` adds 6 `DSV4_HC_PRE` `test_hc_gate_mix` cases
+(`IQ4_NL`, `Q8_0`, `BF16` x 2D view and contiguous 3D F32 `xn` at `T=263`).  Under default `LLAMA_HC_GATEMIX=1`
+the 4 `IQ4_NL`/`Q8_0` cases fire the exact `i8_exact` path on RDNA4 and the 2 BF16 cases stay on the unfused
+fallback (silent census for BF16); under `=2` all 6 fire (`i8_exact=4` on RDNA4); under `=0` the census stays
+silent.  `scripts/gate-hc-fusions.sh` adds a long-prompt (`-ub 512`, `-n 1`, `-lv 4`, ~700 tokens) census
+section: `mode=1` must fire with `i8_exact>0` on RDNA4 for `IQ4_NL`/`Q8_0` (and `i8_exact=0` on RDNA3/3.5),
+`mode=2` must fire for all 3 types, `mode=1` must stay silent for BF16 on RDNA4, and `mode=0` must stay
+completely silent.
+
+---
+
+*The default-on and opt-in catalogue rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.9.*
+
 ---
 
 ## 11. Diagnostics and profiling
