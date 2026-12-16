@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.012 -- `upstream-rebase-261216` HOP-3 resolved and closed (30 commits, 75/348 total; tree `2283177634`)
+
+**What was fixed.** `gate-inkling-decode.sh` section A was unblocked without touching upstream `866dc60a3`
+(`ggml-alloc: reuse view parents in place`): the new allocator hands a fused output the buffer of an external
+source the unfused graph releases earlier, making the no-norm `depth_mix` (`mix()`) window and the
+loop-controller base window fail their own range check and fall out of the fused kernel. The
+`ggml_cuda_graph_optimize` prepass in `ggml-cuda.cu` now registers alloc deps keeping those windows'
+external/read sources alive until the fused output (depth-mix `RMS_NORM` -> `mm2`; loop-controller
+`cur`/`msg`, view roots and skipped CONT/VIEW nodes -> `dst`). `inkling2.cu` also restores the
+`GGML_CUDA_DEPTH_MIX_PRE=0` switch semantics (`pre_arch` gates the preloading launch; the earlier temporary
+`pre_band` fix had made `=0` still launch it) and keeps the in-band scalar fallback on the RDNA arches on
+`depth_mix_f32<pre_block_size,1>` (the preloading kernel's lane/warp/block order; upstream's 192-thread
+vectorised kernel accumulates differently, which the cross-arch arms exposed on gfx1100/gfx1151).
+
+**Final tree `2283177634` (`a61423c56`).** `all` build ok; coherence 4B Q8_0 3-GPU `1c5d32ac537d` == HOP-2;
+Qwen3.5-9B cross-arch text `aa6691ba9089` equal on gfx1201/gfx1100/gfx1151; `gate-prefill-logits` 0.000017 /
+99.922 %; `test-backend-ops` FA 7762/7762, SSM_CONV_STATE 16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11;
+`gate-inkling-decode` PASS on gfx1201 (all arms `ae21fc72ff36`) + cross-arch PASS on gfx1100 (all arms
+`860e435ec239`, RDNA3_0 items 3/576) and gfx1151 (all arms `06eda426f393`, RDNA3_0 items 0);
+`gate-fusion-alias-copy` PASS (anchor `3fab4da87774`, KLD 0.000040/100 %); `gate-ple-conv` PASS;
+`gate-gdn-epi` f32+merged arms PASS on final tree (`Q_ARM=0`; the default K-quant `ssm_alpha` LMStudio model
+is no longer on the box, so the q4k arm was recorded REPORTED; the b3a1f137 run had it green and the delta did
+not touch GDN code); GPU fault journal + all logs clean. Evidence recorded against tree `2283177634`; HOP-3
+marked DONE in `LEDGER.md`, `HANDOFF.md` rewritten for HOP-4.
+
 ## 261216.011 -- `upstream-rebase-261216` HOP-3 carried (30 commits, 75/348 total) — blocked on `gate-inkling-decode`
 
 **What was carried.** 30 upstream commits `8b8662c37..f98f290aa`, carry tip `8141b762b`, tree

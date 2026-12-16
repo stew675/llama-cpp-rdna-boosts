@@ -14,7 +14,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-0** | baseline `5c0a68813` (r545) | – | `263860ad` | PASS | ok (`all`) | `1c5d32ac537d` (4B Q8_0 3-GPU baseline) | – | baseline only | **DONE** 2026-12-16 |
 | **HOP-1** | `8e821c729..f45516e90` | 20 | `162f53fa` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **green**: FA 7755/7755, DSV4_HC_POST 19/19, LIGHTNING_INDEXER 345/345, IM2COL 115/115, KLD 0.000017/99.922%, `gate-hc-fusions` PASS (3-GPU `HIP_VISIBLE_DEVICES=0,1,2`), faults clean | **DONE** 2026-12-16 |
 | **HOP-2** | `f45516e90..8b8662c37` | 25 | `2a48329d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green**: FA 7759/7759, CUMSUM 20/20, KLD 0.000017/99.922%, `gate-glu-inplace` PASS, faults clean | **DONE** 2026-12-16 |
-| **HOP-3** | `8b8662c37..f98f290aa` | 30 | `b3a1f137` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | partial ladder: KLD 0.000017/99.922%, FA 7762/7762, SSM_CONV_STATE 16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11, `gate-gdn-epi` PASS, `gate-ple-conv` PASS; **BLOCKED: `gate-inkling-decode`** | **BLOCKED** 2026-12-16 |
+| **HOP-3** | `8b8662c37..f98f290aa` | 30 | `2283177634` (`a61423c56`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | final-tree ladder: KLD 0.000017/99.922%, FA 7762/7762, SSM_CONV_STATE 16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-ple-conv` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm model absent — REPORTED), faults clean | **DONE** 2026-12-16 |
 | **HOP-4** | `f98f290aa..482857768` | 30 | – | – | – | – | – | – | |
 | **HOP-5** | `482857768..757b728aa` | 35 | – | – | – | – | – | – | |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | – | – | – | – | – | – | |
@@ -86,14 +86,12 @@ against tree `162f53fa`.
 
 ---
 
-## HOP-3 — `8b8662c37..f98f290aa` (30 commits) — BLOCKED 2026-12-16
+## HOP-3 — `8b8662c37..f98f290aa` (30 commits) — DONE 2026-12-16
 
-Carry tip `8141b762b`, tree `b3a1f137ea2620eb52e2ded3aab8d94817c7431a`. All 30 upstream commits carried
+Carry tip `a61423c56`, tree `2283177634d124052cdcf7f05512fc9187cc7176`. All 30 upstream commits carried
 (subject set matches; guard `preserve.py` PASS: same surface counts, 0 lost/renamed); build `all` ok;
-coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 = `1c5d32ac537d` (== HOP-2).
-Commit `4f9c6e7bf` also carried compile/test adaptations in the amended carry tip: `gdn_delta_net.cu`
-prologue NG integration + chunked guard, `ggml-cuda-try-fuse.cu` fusion ports/dispatch, `tests` GDN_PROLOGUE
-chunked tolerance, and the Inkling depth-mix pre-band VEC1 fix below.
+coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 = `1c5d32ac537d` (== HOP-2); cross-arch Qwen3.5-9B Q8_0 text
+`aa6691ba9089` equal on gfx1201/gfx1100/gfx1151.
 
 **Conflict resolutions (5 stops):**
 
@@ -108,24 +106,34 @@ chunked tolerance, and the Inkling depth-mix pre-band VEC1 fix below.
 T-3 multiset: expected DIFFERS only on re-expressed unions (`gated_delta_net.cu`, `inkling2.cu`, `mmq.cuh`,
 `server-context.cpp`, `ggml-cuda.cu`/`lightning-indexer.cu` 0 missing) and deleted/moved `fusion.cu`.
 
-**Validation on tree `b3a1f137` (gfx1201, ROCm 10.2).** `preserve.py` PASS; `all` build ok; coherence
-`1c5d32ac537d` == HOP-2; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**;
-`test-backend-ops` **FLASH_ATTN_EXT 7762/7762**, **SSM_CONV_STATE 16/16**, **GDN_PROLOGUE 10/10**,
-**LOOP_CTRL 11/11** (new fusions non-vacuous, temporary trace verified SSM_HIST/STATE/PROLOGUE firing);
-`gate-gdn-epi.sh` **PASS** (`GPU_MERGED=0,1,2`, f32 + merged 4 ubs bit-identical); `gate-ple-conv.sh`
-**PASS** (3 arms × 3 repeats + switches); GPU faults clean.
+**Blocker root cause and final fix (folded into the carry tip).** Upstream `866dc60a3` (`ggml-alloc: reuse
+view parents in place`) made the allocator hand a fused output the buffer of a source that the UNFUSED graph
+releases before the fusion's last node. Two fusions then failed their own range check and changed the
+arithmetic path: the no-norm `depth_mix` (`mix()`) window (`MUL_MAT<-RMS_NORM` decline) and the loop-controller
+base window (`ADD<-RESHAPE`/`MUL_MAT<-VIEW` decline; `MSG_VIEW=0` fell out of the fused kernel). Fixed in the
+graph-optimize prepass (`ggml-cuda.cu`) by registering alloc deps that keep the external/read sources of those
+two windows alive until the fused output (depth-mix `cur` RMS_NORM -> `mm2`; loop-controller `cur`/`msg`,
+their view roots and skipped CONT/VIEW nodes -> `dst`). This restores the old allocator's effective liveness
+without touching upstream's view-parent reuse. `inkling2.cu` also restores the `GGML_CUDA_DEPTH_MIX_PRE=0`
+switch semantics (`pre_arch` now gates the preloading launch; the earlier temporary `pre_band` fix had made
+`=0` still launch the preloading kernel) and makes the in-band scalar fallback on the RDNA arches use
+`depth_mix_f32<pre_block_size,1>` — the lane/warp/block order the preloading kernel was bit-compared against —
+so `DEPTH_MIX_PRE=0` is text-identical to the default on gfx1201, gfx1100 and gfx1151 (upstream's
+192-thread vectorised fallback accumulates in a different order; the cross-arch gate run found it first on
+gfx1100/gfx1151).
 
-**BLOCKER — `gate-inkling-decode.sh` fails section A (4 text arms, 3 checks failed):** default
-`191 chars sha=543c851daa61`; `GGML_CUDA_DEPTH_MIX_PRE=0` `189 chars ae21fc72ff36`; `GGML_CUDA_LOOP_CTRL_MSG_VIEW=0`
-`194 chars a77e5ee576e2`; all-off `ae21fc72ff36`. Section B/C/D green (censuses 27/3/1 and op tests pass).
-Attribution: reverting upstream `866dc60a3` (`ggml-alloc: reuse view parents in place`, HOP-3 #3) makes all
-arms read `ae21fc72ff36`; with it restored, `depth_mix_pre` vs scalar and loop-controller view vs copy diverge.
-The depth-mix half was traced to the pre-band scalar falling back to `depth_mix_f32<192,4>` once the
-allocator change realigned pointers: fixed by forcing the scalar in the preloading band onto the bit-compared
-VEC=1 loop (`pre_band` in `inkling2.cu`), after which `DEPTH_MIX_PRE=0` == default (`543c851daa61`) and only
-`GGML_CUDA_LOOP_CTRL_MSG_VIEW=0` still differs (`a77e5ee576e2`, no overlap among loop-ctrl kernel pointers was
-found). Root cause of the msg-view arm under the new view-parent reuse not yet resolved; hop is NOT closed.
-Gate evidence not yet recorded for the final tree; `gate-fusion-alias-copy.sh` and cross-arch arms not run.
+**Validation on final tree `2283177634` (gfx1201, ROCm 10.2; cross-arch on fingon gfx1100 + halo gfx1151).**
+`preserve.py` PASS; `all` build ok; coherence **`1c5d32ac537d`** == HOP-2; `gate-prefill-logits.sh` canonical
+**0.000017 / 99.922 %**; `test-backend-ops` **FLASH_ATTN_EXT 7762/7762**, **SSM_CONV_STATE 16/16**,
+**GDN_PROLOGUE 10/10**, **LOOP_CTRL 11/11**; `gate-inkling-decode.sh` **PASS** on gfx1201 (all arms
+`ae21fc72ff36`; sections A-D + faults) and **PASS** cross-arch on gfx1100 (all arms `860e435ec239`, RDNA3_0
+two-row 3 / wave-pad 576 lines) and gfx1151 (all arms `06eda426f393`, RDNA3_0 items 0); cross-arch
+Qwen3.5-9B Q8_0 text `aa6691ba9089` identical on all three; `gate-fusion-alias-copy.sh` **PASS** (anchor
+`3fab4da87774`, fused-vs-chain KLD 0.000040/100.000 %, failed-fill + cache arms coherent);
+`gate-ple-conv.sh` **PASS**; `gate-gdn-epi.sh` f32 + merged arms **PASS** on the final tree (Q_ARM=0: the
+box no longer has a K-quant ssm_alpha GGUF at the gate's `MODEL_Q` path — Q8_0 is not `mmvq_gdn_epi_type`;
+the gate's earlier b3a1f137 PASS covered that arm; recorded REPORTED with this note). GPU fault journal and
+all logs clean. Evidence recorded with `gate-evidence.sh` against tree `2283177634`.
 
 ---
 
