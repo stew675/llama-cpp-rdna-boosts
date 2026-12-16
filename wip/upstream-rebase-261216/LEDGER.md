@@ -13,8 +13,8 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `5c0a68813` (r545) | – | `263860ad` | PASS | ok (`all`) | `1c5d32ac537d` (4B Q8_0 3-GPU baseline) | – | baseline only | **DONE** 2026-12-16 |
 | **HOP-1** | `8e821c729..f45516e90` | 20 | `162f53fa` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **green**: FA 7755/7755, DSV4_HC_POST 19/19, LIGHTNING_INDEXER 345/345, IM2COL 115/115, KLD 0.000017/99.922%, `gate-hc-fusions` PASS (3-GPU `HIP_VISIBLE_DEVICES=0,1,2`), faults clean | **DONE** 2026-12-16 |
-| **HOP-2** | `f45516e90..8b8662c37` | 25 | – | – | – | – | – | – | **NEXT** |
-| **HOP-3** | `8b8662c37..f98f290aa` | 30 | – | – | – | – | – | – | |
+| **HOP-2** | `f45516e90..8b8662c37` | 25 | `2a48329d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green**: FA 7759/7759, CUMSUM 20/20, KLD 0.000017/99.922%, `gate-glu-inplace` PASS, faults clean | **DONE** 2026-12-16 |
+| **HOP-3** | `8b8662c37..f98f290aa` | 30 | – | – | – | – | – | – | **NEXT** |
 | **HOP-4** | `f98f290aa..482857768` | 30 | – | – | – | – | – | – | |
 | **HOP-5** | `482857768..757b728aa` | 35 | – | – | – | – | – | – | |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | – | – | – | – | – | – | |
@@ -83,3 +83,28 @@ pipe, shexp, long-prompt hc_gate_mix mode 0/1/2; note the gate hard arms work on
 not pin, while its census arms pin `${HIP_VISIBLE_DEVICES:-0}` and the 95 GB default model OOMs there unless
 the caller exports `0,1,2`); GPU fault journal + logs clean. All PASSes recorded with `gate-evidence.sh`
 against tree `162f53fa`.
+
+---
+
+## HOP-2 — `f45516e90..8b8662c37` (25 commits) — DONE 2026-12-16
+
+Carry tip `7a9a7cdb9`, tree `2a48329d53c763809047407f41dd9eaf5b8ea867`. 25/25 upstream commits carried;
+guard `preserve.py` **PASS** (same surface counts, 0 lost/renamed); build `all` ok.
+
+**Conflict resolutions (3 stops):**
+
+| commit | paths | resolution |
+|---|---|---|
+| `d7e1e799b` (CUDA CUB cumsum row strides + reject non-contiguous) | `ggml/src/ggml-cuda/ggml-cuda.cu` | **Union.** Kept the delivery's `GGML_OP_FLASH_ATTN_QSA` / `KV_POOL` / `INDEXER_TOP_K` / `INDEXER_SCORE` / `INDEXER_FILL` supports_op cases; dropped the old duplicate `case GGML_OP_FILL:` from the delivery grouping because upstream moved FILL after CUMSUM and added the F32/contiguous CUMSUM check (which now precedes `case GGML_OP_FILL`/`case GGML_OP_TRI: return true`). `cumsum.cu` and the new non-contiguous CUMSUM test cases auto-merged; `-o CUMSUM` 20/20. |
+| `9ffa84fc8` (don't fetch experts with direct I/O if pinned; moves pinning into llama-moe-cache) | `src/llama-model.cpp`, `src/llama-model.h` | **Union / upstream removal accounted.** Kept the delivery's `max_host_weight_tensor_bytes`, `max_host_expert_slice_bytes`, `kv_cache_split_mirrored`; removed upstream's `pin_mapped_weights` (added by HOP-1's `90a6562cd` and moved to `llama-moe-cache.cpp` by this same series — it was never delivery-owned); upstream's new `load_mode()`/`no_host()` and the `llama-moe-cache.cpp`/`docs` changes auto-merged. MoE cache stays separate/dormant (D302). |
+| `9b2d8001a` (CUDA sparse FA decode for q8_0 K/V) | `ggml/src/ggml-cuda/fattn-common.cuh` | **Union.** Kept the delivery's `kv_stage`/`kv_staged` variables and the `need_f16_K && ... && !use_native_K && !chunk` staging/chunk guards, and moved upstream's sparse-index computation (`n_kv_max`, `n_lists`, `KV_max.alloc`, `compact_mask`) before the F16 conversion with upstream's `rows`/`n_rows` row-list conversion (`rows && (kv_rows || K->ne[3] == 1)`), replacing the delivery's kv_rows-only call. The old later sparse block was already auto-removed by the merge. `fattn.cu` automatic dispatch union auto-merged; FA op matrix 7759/7759 and KLD 0.000017/99.922% prove correctness. |
+
+T-3 multiset: same two expected DIFFERS as HOP-1 (`fusion.cu` moved/deleted; `lightning-indexer.cu`
+upstream F8 additions with 0 delivery lines missing); all other shared files identical.
+
+**Validation on tree `2a48329d` (gfx1201 / ROCm 10.2):** `all` build ok; coherence 4B Q8_0 3-GPU
+`-sm tensor` seed 42 = **`1c5d32ac537d`** (== HOP-1); canonical `gate-prefill-logits.sh` **0.000017 /
+99.922 %**; `test-backend-ops -o FLASH_ATTN_EXT` **7759/7759**; `-o CUMSUM` **20/20**;
+`gate-glu-inplace.sh` **PASS** (test-alloc 35 cases, compute-buffer saving 149.60 MiB, dense and host-expert
+MoE ON/OFF text identical); GPU fault journal + logs clean. All PASSes recorded with `gate-evidence.sh`
+against tree `2a48329d`.

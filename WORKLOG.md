@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.010 -- `upstream-rebase-261216` HOP-2: carry `f45516e90..8b8662c37` (25 commits), ladder green on tree `2a48329d`
+
+**What was carried.** 25 upstream commits, carry tip `7a9a7cdb9`, tree
+`2a48329d53c763809047407f41dd9eaf5b8ea867` (45/348 total). Three conflict stops, all resolved:
+(1) `d7e1e799b` (CUDA CUB cumsum row strides + reject non-contiguous) — union in `ggml-cuda.cu` supports_op:
+kept delivery's QSA/KV_POOL/indexer cases, dropped the stale duplicate `case GGML_OP_FILL:` while keeping
+upstream's new CUMSUM F32/contiguous check before FILL/TRI; cumsum.cu/tests auto-merged; (2) `9ffa84fc8`
+(don't fetch experts with direct I/O if pinned; pinning moves into `llama-moe-cache`) — kept delivery's
+`max_host_weight_tensor_bytes`/`max_host_expert_slice_bytes`/`kv_cache_split_mirrored`, dropped upstream's
+`pin_mapped_weights` (added at HOP-1 from upstream and moved by this series, never delivery-owned), kept
+upstream engine separate/dormant; (3) `9b2d8001a` (CUDA sparse FA decode for q8_0 K/V) — union in
+`fattn-common.cuh`: kept delivery's `kv_stage`/`kv_staged` and `!use_native_K && !chunk` guards, moved
+upstream's sparse-index computation before F16 conversion with its `rows`/`n_rows` row-list converter and
+the multi-stream guard; the stale later sparse block was auto-removed; `fattn.cu` auto-merged.
+
+**Validation on tree `2a48329d` (gfx1201, ROCm 10.2).** `preserve.py` **PASS** (unchanged surface, 0
+lost/renamed); `all` build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 **`1c5d32ac537d`** == HOP-1;
+canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; `test-backend-ops` **FLASH_ATTN_EXT 7759/7759**,
+**CUMSUM 20/20**; `gate-glu-inplace.sh` **PASS** (test-alloc 35 cases, saving 149.60 MiB, dense and
+host-expert MoE ON/OFF identical); GPU faults clean. All PASSes recorded with `gate-evidence.sh` against
+tree `2a48329d`. **HOP-3** (`8b8662c37..f98f290aa`, 30 commits) is next. Record:
+`wip/upstream-rebase-261216/LEDGER.md` (HOP-2), `HANDOFF.md`, `work/hop-2-mergetree.txt`.
+
 ## 261216.009 -- `upstream-rebase-261216` HOP-1: carry `8e821c729..f45516e90` (20 commits), fusion.cu port + conflicts resolved, ladder green on tree `162f53fa`
 
 **What was carried.** 20 upstream commits (`8e821c729..f45516e90`), carry tip `11f946ff3`, tree
