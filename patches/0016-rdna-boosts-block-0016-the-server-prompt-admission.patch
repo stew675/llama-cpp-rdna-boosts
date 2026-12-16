@@ -1,4 +1,4 @@
-From 3360771c931c1dbb5254720b7e11820accca0a62 Mon Sep 17 00:00:00 2001
+From 1e7aa587937f5f8ebba9fdb9ed858a3960190157 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -137,6 +137,16 @@ reads natively (`BEST_FATTN_KERNEL_TILE`, non-indexed) or the MMA instance reads
 (`BEST_FATTN_KERNEL_MMA_F16`), matching the launcher's own `need_f16_K/V`.
 
 r541 (contributor PR #543, @zhq445078388, register in CONTRIBUTORS.md): stage Win32 WDDM HIP non-P2P cross-device peer copies through `ggml_cuda_peer_copy_staged` (hipMemcpyPeerAsync ignores prior src_stream work on WDDM; non-bidirectional-P2P pairs now route to pinned-host staging; `GGML_CUDA_WIN32_STAGED_PEER=0` is the A/B escape).  The staged helper is hardened platform-independently: 32 MiB bounce-buffer cap with chunking, a 16-slot (d2h, done) event ring with chain-tail drain on wrap/realloc (HIP binds a queued wait to the latest record), `ggml_cuda_lock` + capture-stream assertions, `cudaHostAlloc(..., cudaHostAllocPortable)` on HIP, and the staged async path skips the redundant cross-device copy_event record/wait.  All 31 hunks fold into this block (the PR body names block 0001; the current lines are block 0016's and closure stays at 11).
+
+r544 (contributor PR #512, @ioctlLR, register in CONTRIBUTORS.md): `align_task_tokens()` keeps the server's
+prompt cache when a generated turn is re-sent as text under a different tokenization.  Before slot selection, an
+idle slot's cached tokens are spliced wherever they spell the same bytes up to a token boundary of the request,
+with special tokens matched by id and byte offset, media tails skipped, and a `-lv 4` `text reuse:` census; default
+on, `LLAMA_SERVER_TEXT_REUSE=0` restores token-prefix matching.  The fold bounds the splice to completion/infill
+tasks with `cache_prompt` on a lora-compatible, similarity-selectable slot; validates client tokens before walking
+them (an out-of-range id aborted in `llama_vocab_get_attr` before the launch validate); and carries the splice into
+`n_cmpl` children and recomputed `message_spans` (delimiters stored in `server_task.h`).  Gate
+`scripts/gate-server-text-reuse.sh`.
 ---
  common/common.cpp                             |     1 -
  common/fit.cpp                                |     7 +
@@ -191,13 +201,14 @@ r541 (contributor PR #543, @zhq445078388, register in CONTRIBUTORS.md): stage Wi
  tools/server/README.md                        |    28 +-
  tools/server/server-common.cpp                |   271 +-
  tools/server/server-common.h                  |     4 +-
- tools/server/server-context.cpp               |  5131 +++++-
+ tools/server/server-context.cpp               |  5280 ++++++-
  tools/server/server-queue.cpp                 |     9 +
  tools/server/server-queue.h                   |     3 +
  tools/server/server-slot-sched.cpp            |   221 +-
  tools/server/server-slot-sched.h              |    62 +
+ tools/server/server-task.h                    |     9 +-
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 59 files changed, 17531 insertions(+), 4966 deletions(-)
+ 60 files changed, 17686 insertions(+), 4969 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -21653,10 +21664,10 @@ index 20ae10506..129732f95 100644
  // used by /completions endpoint
  json oaicompat_completion_params_parse(const json & body);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c6a11ad2a..8b4b8cc5d 100644
+index c6a11ad2a..9f6973eba 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1081,6 +1081,5124 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+@@ -1081,6 +1081,5273 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
  // server_context_impl (private implementation)
  //
  
@@ -22800,6 +22811,153 @@ index c6a11ad2a..8b4b8cc5d 100644
 +        }
 +
 +        return nullptr;
++    }
++
++    // A generated turn comes back as text and is tokenized canonically, but the model may have sampled another split
++    // of the same bytes ("Z"+"Near" for "ZN"+"ear", a multi-byte character in other byte pieces).  The token prefix
++    // then ends inside that turn, and a model with recurrent state falls back to the checkpoint before it and
++    // re-reads the whole turn.  Where the idle slot's tokens spell the same bytes up to a token boundary of the new
++    // prompt, take the slot's tokens for that stretch.  No re-tokenization: the rest keeps the request's own tokens.
++    // Special tokens must match by id.  LLAMA_SERVER_TEXT_REUSE=0 turns it off.
++    void align_task_tokens(server_task & task) const {
++        static const bool on = [] { const char * e = getenv("LLAMA_SERVER_TEXT_REUSE"); return e == nullptr || atoi(e) != 0; }();
++        // not `has_mtmd`: that flag means "the model has an mmproj", set on EVERY prompt when one is loaded; the
++        // splice only has to stay out of real media, which the check after the token prefix below does
++        // Only a task that will REUSE a slot's live prompt cache may have its tokenization aligned: a stateless
++        // task (embedding / rerank), a non-completing task (decision / TTS / realtime), or a request with
++        // cache_prompt=false must keep the request's own tokens, independent of what idle slots happen to hold.
++        if (!on || task.tokens.empty() || !task.params.cache_prompt || task.is_stateless() ||
++            (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL)) {
++            return;
++        }
++        // Validate before touching the tokens: llama_vocab_get_attr()/token_to_piece() throw on an out-of-range
++        // id, and a client-supplied token array was only validated later in launch_slot_with_task().  The request
++        // is left untouched here and gets its normal 400 from validate().
++        if (!task.tokens.validate(ctx_tgt)) {
++            return;
++        }
++        // select() only picks the longest-prefix slot when slot similarity is on (or the slot is pinned); with it
++        // off (or no pinned slot) it picks a free slot by LRU, so splicing against some idle slot would change the
++        // tokens without reusing that slot's cache.
++        const bool pinned = task.id_slot != -1;
++        if (!pinned && slot_sched.slot_prompt_similarity == 0.0f) {
++            return;
++        }
++        const auto lora_task = get_task_lora(task);
++        const server_slot * best = nullptr;
++        size_t p = 0;
++        for (const server_slot & slot : slots) {
++            if (slot.is_processing() || (pinned && slot.id != task.id_slot)) {
++                continue;
++            }
++            // select() skips a slot whose lora config would clear its cache; do not splice from it either
++            if (lora_should_clear_cache(slot.prompt.lora, lora_task)) {
++                continue;
++            }
++            const size_t lcp = slot.prompt.tokens.get_common_prefix(task.tokens);
++            if (best == nullptr || lcp > p) {
++                best = &slot;
++                p    = lcp;
++            }
++        }
++        if (best == nullptr) {
++            return;
++        }
++        // copies through operator[]: get_tokens() asserts !has_mtmd, which every prompt of an mmproj server has
++        const auto as_vec = [](const server_tokens & st) {
++            llama_tokens v(st.size());
++            for (size_t i = 0; i < v.size(); ++i) {
++                v[i] = st[i];
++            }
++            return v;
++        };
++        const llama_tokens c = as_vec(best->prompt.tokens);
++        const llama_tokens n = as_vec(task.tokens);
++        if (p >= c.size() || p >= n.size()) {
++            return;
++        }
++        // media (LLAMA_TOKEN_NULL placeholders) inside the common prefix is fine: it is kept as is below
++        if (std::find(c.begin() + p, c.end(), LLAMA_TOKEN_NULL) != c.end() ||
++            std::find(n.begin() + p, n.end(), LLAMA_TOKEN_NULL) != n.end()) {
++            return;
++        }
++        // by attribute, not by an empty plain-text piece: a USER_DEFINED token (</think>, <tool_call>) renders as text
++        const auto is_special = [&](llama_token t) {
++            return (llama_vocab_get_attr(vocab, t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
++        };
++
++        // the new tail as bytes, with each token's start offset
++        std::string tail;
++        std::unordered_map<size_t, size_t> start_of; // byte offset -> index in n
++        std::vector<size_t> special_at;              // byte offsets of the new tail's special tokens
++        for (size_t i = p; i < n.size(); ++i) {
++            start_of[tail.size()] = i;
++            if (is_special(n[i])) {
++                special_at.push_back(tail.size());
++            }
++            tail += common_token_to_piece(ctx_tgt, n[i], true);
++        }
++
++        size_t off = 0, q = p, j = p;
++        size_t s = 0; // first entry of special_at at or after off
++        for (size_t i = p; i < c.size(); ++i) {
++            const std::string piece = common_token_to_piece(ctx_tgt, c[i], true);
++            if (piece.empty() || tail.compare(off, piece.size(), piece) != 0) {
++                break;
++            }
++            while (s < special_at.size() && special_at[s] < off) {
++                ++s;
++            }
++            // a special token on either side must be the same token at the same place
++            const bool new_special_inside = s < special_at.size() && special_at[s] < off + piece.size();
++            if (is_special(c[i]) || new_special_inside) {
++                const auto it = start_of.find(off);
++                if (it == start_of.end() || n[it->second] != c[i]) {
++                    break;
++                }
++            }
++            off += piece.size();
++            const auto it = start_of.find(off);
++            if (it != start_of.end()) {
++                q = i + 1;
++                j = it->second;
++            } else if (off == tail.size()) {
++                q = i + 1;
++                j = n.size();
++            }
++        }
++        if (q <= p) {
++            return;
++        }
++        // select() only uses the LCP-similarity path when its threshold is met; if the spliced prefix does not
++        // clear that threshold the task would run on another slot and the tokenization change would be a purity
++        // leak.
++        if (!pinned && slot_sched.slot_prompt_similarity != 0.0f) {
++            const size_t new_len = n.size() - (j - p) + (q - p);
++            if (new_len == 0 || float(q) / float(new_len) <= slot_sched.slot_prompt_similarity) {
++                return;
++            }
++        }
++        // in place: the prefix [0, p) keeps its media chunks and the task keeps its has_mtmd flag
++        const llama_tokens mid(c.begin() + p, c.begin() + q);
++        const llama_tokens rest(n.begin() + j, n.end());
++        const size_t n_old = n.size();
++        task.tokens.keep_first(p);
++        for (const llama_token t : mid) {
++            task.tokens.push_back(t);
++        }
++        for (const llama_token t : rest) {
++            task.tokens.push_back(t);
++        }
++        // token indices moved: recompute the checkpoint message spans from the stored delimiters
++        task.params.message_spans = task.tokens.find_message_spans(task.params.message_delimiters);
++        // n_cmpl children were cloned from this task before the splice; they inherit the parent's prompt state,
++        // so their tokens and spans must match it too
++        for (auto & child : task.child_tasks) {
++            child.tokens = task.tokens.clone();
++            child.params.message_spans = task.params.message_spans;
++        }
++        SRV_INF("text reuse: token prefix %zu -> %zu of %zu cached (prompt %zu -> %zu tokens)\n", p, q, c.size(), n_old, task.tokens.size());
 +    }
 +
 +    std::vector<server_slot_info> get_slot_infos() const {
@@ -24361,6 +24519,8 @@ index c6a11ad2a..8b4b8cc5d 100644
 +                    }
 +
 +                    const int id_task = task.id;
++
++                    align_task_tokens(task);
 +
 +                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 +
@@ -26781,7 +26941,7 @@ index c6a11ad2a..8b4b8cc5d 100644
  
  //
  // server_context (public API)
-@@ -1273,15 +6391,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -1273,15 +6540,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -26803,7 +26963,7 @@ index c6a11ad2a..8b4b8cc5d 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -3225,7 +8343,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -3225,7 +8492,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;
      if (ctx_server.mctx != nullptr && !json_is_array_of_numbers(prompt)) {
@@ -27334,6 +27494,33 @@ index d70dce22b..a7320e472 100644
  
      // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
      std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 865b4c94c..1cc790372 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -122,8 +122,10 @@ struct task_params {
+     common_chat_format      chat_format      = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_NONE;
+ 
+-    // message spans for checkpointing
+-    common_chat_msg_spans message_spans;
++    // message spans for checkpointing, and the delimiters they were computed from (so a token splice can
++    // recompute them)
++    common_chat_msg_spans      message_spans;
++    common_chat_msg_delimiters message_delimiters;
+ 
+     // Embeddings
+     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
+@@ -315,7 +317,8 @@ struct server_task {
+         session.apply_sampling(params.sampling);
+         params.chat_format = session.format();
+         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
+-        params.message_spans = tokens.find_message_spans(session.message_delimiters());
++        params.message_delimiters = session.message_delimiters();
++        params.message_spans = tokens.find_message_spans(params.message_delimiters);
+     }
+ 
+     void add_child(int id_parent, int id_child) {
 diff --git a/tools/server/tests/unit/test_kv_keep_only_active.py b/tools/server/tests/unit/test_kv_keep_only_active.py
 index fa3249e30..e945fccc3 100644
 --- a/tools/server/tests/unit/test_kv_keep_only_active.py

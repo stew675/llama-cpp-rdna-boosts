@@ -2689,3 +2689,28 @@ unfolded chain.
 `scripts/gate-gdn-verify-folds.sh` (gate 70) -- the Qwen4 census and every kill-switch stand-down, the same-seed
 MTP text across default and all-off, and the Flash-Next F32 arms on 2 devices.
 
+## 63. The server text-reuse splice (`LLAMA_SERVER_TEXT_REUSE`) — block `0016`, r544
+
+When a client sends a generated turn back as text, the server tokenizes it canonically, but the model may have
+sampled a different BPE split of the same bytes (`chunkZ`+`Near` vs `chunk`+`ZN`+`ear`).  The token prefix then
+ends inside the turn, and a hybrid/recurrent model falls back to the checkpoint before it and re-reads the whole
+turn.  `align_task_tokens()` in `tools/server/server-context.cpp` walks the idle slot's cached tokens over the
+request's bytes and splices the slot's tokens up to the last point that is also a token boundary of the request;
+a special token on either side must be the same token id at the same byte offset, and media in the suffix is
+skipped.  The splice runs only for `SERVER_TASK_TYPE_COMPLETION` / `INFILL` tasks with `cache_prompt` enabled, an
+idle lora-compatible slot that slot selection can actually pick, and a request whose token array validates
+first; `n_cmpl` children inherit the parent's spliced tokens and recomputed `message_spans`.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_SERVER_TEXT_REUSE` | unset / `1` = on | **kill-switch / A/B** | `0` disables the byte-walk splice and restores token-prefix-only matching (the pre-r544 behaviour).  Any other non-zero value leaves it on.  It changes no arithmetic for a given token sequence, but a warm re-send may evaluate the slot's cached token split instead of the canonical one (which is the point).  Census: `-lv 4` INFO `text reuse: token prefix <p> -> <q> of <c> cached (prompt <n> -> <m> tokens)`; no line means no splice ran. |
+
+**Gate.**  `scripts/gate-server-text-reuse.sh` (gate 71): the default arm evaluates only the new tail and logs the
+splice while `LLAMA_SERVER_TEXT_REUSE=0` re-evaluates the full prompt; the special-token guard does not splice
+past a plain-text `<tool_call>`; `cache_prompt:false` keeps the canonical tokenization, greedy text and first-token
+logprob independent of idle slot state; an out-of-range token id returns HTTP 400 and leaves the server alive;
+the `n_cmpl:2` child path completes; a 2-slot `--no-kv-unified` arm splices only for the selected/pinned slot and
+not for a pin to another slot; concurrent two-slot and 4-slot `--kv-unified` requests all answer with a clean log;
+and an mmproj server still reuses text (the earlier `has_mtmd` early return disabled it for every prompt) while a
+real image request is served.
+

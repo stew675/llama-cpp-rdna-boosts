@@ -1,6 +1,9 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r543 (2026-12-16).**  The last candidate, `qsa-verify-fused`, was **promoted into block `0012` at r543**
+> **EMPTY at r544 (2026-12-16).**  The last candidate, `server-text-reuse`, was **promoted into block `0016` at r544**
+> (contributor PR #512, `@ioctlLR`; credit in `CONTRIBUTORS.md`, submission archived at
+> [`../archive/work/server-text-reuse/`](../archive/work/server-text-reuse/README.md)).
+> Before it, **EMPTY at r543 (2026-12-16).**  The last candidate, `qsa-verify-fused`, was **promoted into block `0012` at r543**
 > (contributor PR #510, `@ioctlLR`; credit in `CONTRIBUTORS.md`, submission archived at
 > [`../archive/work/qsa-verify-fused/`](../archive/work/qsa-verify-fused/README.md)).
 > Before it, **EMPTY at r537 (2026-12-15).**  The last candidate, `fused-glu-q8-sum`, was **promoted into block `0006` at r537**

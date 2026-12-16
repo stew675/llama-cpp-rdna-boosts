@@ -1601,3 +1601,9 @@ in the generated `tools/{cli,server,completion}/README.md`.*
 end-user tuning.  They are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §62; gate 70 is
 `scripts/gate-gdn-verify-folds.sh`.
 
+## 63. (pointer) the server text-reuse splice — a kill switch, not an end-user variable
+
+`LLAMA_SERVER_TEXT_REUSE` (default on; `=0` restores token-prefix-only matching) is the A/B kill switch for the
+block `0016` cached-token splice that keeps a warm re-sent turn reusable when it is re-tokenized differently.  The
+mechanism, scope and gate 71 (`scripts/gate-server-text-reuse.sh`) are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §63.
+
