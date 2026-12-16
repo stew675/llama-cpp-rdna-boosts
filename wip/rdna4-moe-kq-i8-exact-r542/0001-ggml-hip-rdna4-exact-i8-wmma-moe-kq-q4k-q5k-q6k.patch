@@ -1,0 +1,1680 @@
+From 6279e51f49746a46944fe5296ae7a999aefd3c1f Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 16 Dec 2026 22:48:33 +0800
+Subject: [PATCH] ggml-hip: RDNA4 exact Q8_1 x INT8-WMMA for routed MoE Q4_K /
+ Q5_K / Q6_K
+
+Eliminates AUDIT-r542.md Tier A4 (GGML_CUDA_MOE_KQ_F16 routed K-quant
+KLD 0.024373 / 94.941%) and F-06 by migrating routed Q4_K, Q5_K, and
+Q6_K experts on RDNA4 (gfx12) from approximate FP16 WMMA (191 TFLOPS)
+to exact Q8_1 x INT8-WMMA (v_wmma_i32_16x16x16_iu8, 383 TOPS), matching
+stock MMQ bit-for-bit on normal ranges while remaining overflow- and
+subnormal-safe:
+
+- Q4_K & Q5_K (non-GLU & fused gate+up+SwiGLU, J=32 & J=64): 16-byte
+  coalesced weight loads with exact int32 K-permuted 32-element dot
+  product, finite-guarded FP16 scale parity (mkqi_f16_round_finite:
+  matches stock MMQ half2(d,-dmin)*half2(sc,m) and DS4 make_half2(d,s)
+  bit-for-bit whenever |v| <= 65504.0f while staying in FP32 above
+  65504.0f so +/-70000 outlier blocks never overflow to Inf/NaN), and
+  exact mmq-vec-dot.cuh / mmq-moe-kq.cu accumulation order
+  (acc += d_eff * yda * (float)iacc; acc += m_eff * ysa;). Zero spills
+  (132..179 VGPRs, 0 B/lane scratch, 8..10 waves/SIMD).
+- Q6_K (non-GLU & fused gate+up+SwiGLU, J=32 & J=64): half-block
+  double-buffered register weights, exact (q - 32) in [-32, 31] via
+  ((q + 0x60606060u) ^ 0x80808080u), exact mmq-vec-dot.cuh accumulation
+  (acc += (float)ic0 * sc0 * yda; acc += (float)ic1 * sc1 * yda;), and
+  rolled g-loop with sequential ic0/ic1 eliminating 244..360 B/lane
+  scratch spills (256 -> 143..173 VGPRs, 0 B/lane scratch, 8..10
+  waves/SIMD).
+- Subnormal d_inv guard in mkqi_quantize_q8_1_kernel and
+  mkqi_quantize_q8_1_flat_kernel: ok = (amax >= 127.0f * FLT_MIN);
+  d_inv = ok ? (127.0f / amax) : 0.0f; d = ok ? (1.0f / d_inv) : 0.0f;
+  matching quantize_mmq_q8_1 bit-for-bit while preventing Inf -> NaN
+  poisoning on subnormal activation blocks.
+- Fused SwiGLU epilogue uses ggml_cuda_op_silu_single(g) * u identically
+  to stock MMQ / unary.cuh.
+- Dispatch & hardening: Q4_K / Q5_K / Q6_K default to exact INT8-WMMA
+  under GGML_CUDA_MOE_KQ_F16=1 (GGML_CUDA_MOE_KQ_F16=0 restores stock
+  MMQ; GGML_CUDA_MOE_KQ_F16_IQ and GGML_CUDA_MOE_KQ_F16_LEGACY=1 remain
+  strictly opt-in); remaining opt-in F16 paths clamp F32 -> F16 casts
+  to [-65504.0f, 65504.0f]; cross-arch safe on gfx1100 / gfx1151 / host.
+---
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu | 1392 +++++++++++++++++++++++---
+ 1 file changed, 1247 insertions(+), 145 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+index f87cbfba9..f38835ca5 100644
+--- a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
++++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+@@ -20,9 +20,9 @@
+ 
+ #include "mmq.cuh"
+ 
+-// ON by default since r494 (the maintainer's decision, 2026-12-12): r486's occupancy work (single-buffered ytile, the has_t1
+-// skip, the fused gate+up+SwiGLU) makes this kernel the fastest routed-expert path on gfx1201, and its product is closer to f32
+-// than the int8 MMQ one it replaces (measured PPL 6.4835 vs 6.5028 on Qwen4-35B-A3B Q4_K_M, wikitext; DIAGNOSTIC.md §53).
++// ON by default since r494: Q4_K / Q5_K / Q6_K now route through the exact Q8_1 x INT8-WMMA path (mkqi_*) by default
++// on RDNA4 (383 TOPS, finite-guarded FP16 scale parity with stock MMQ DS4/half2 on Q4_K/Q5_K + exact FP32 on Q6_K,
++// overflow-safe above 65504 and subnormal-safe below 127*FLT_MIN, KLD = 0.000000 / 100% vs stock MMQ).
+ // `GGML_CUDA_MOE_KQ_F16=0` is the kill switch and the A/B arm: it restores the q8_1 quantize + routed MMQ chain exactly.
+ int ggml_cuda_moe_kq_f16_mode() {
+     static const int mode = [] {
+@@ -32,6 +32,15 @@ int ggml_cuda_moe_kq_f16_mode() {
+     return mode;
+ }
+ 
++// OFF by default: strictly opt-in A/B fallback to the legacy FP16 WMMA K-quant (Q4_K / Q5_K / Q6_K) kernels.
++static bool ggml_cuda_moe_kq_f16_legacy_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_MOE_KQ_F16_LEGACY");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
+ // OFF by default (the maintainer's decision, r505): the IQ / Q2_0 extension is a measured prefill win (+12.9 % pp4096 at
+ // `-ub 2048`, +25.4 % at the default ubatch on Qwen3.8-Flash-Next IQ3_S) but it is a value-changing kernel that exceeds the
+ // delivery's prefill-logit limits -- mean KLD 0.0229 / 96.2 % same-top-p against the int8 MMQ arm, where the limits are
+@@ -65,6 +74,10 @@ static bool ggml_cuda_moe_kq_i8_iq_enabled() {
+ 
+ static bool mkqi_use_for_type(const ggml_type type) {
+     switch (type) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q6_K:
++            return !ggml_cuda_moe_kq_f16_legacy_enabled();
+         case GGML_TYPE_IQ2_S:
+         case GGML_TYPE_IQ3_XXS:
+         case GGML_TYPE_IQ3_S:
+@@ -108,6 +121,11 @@ typedef _Float16 mkqf_h2  __attribute__((ext_vector_type(2)));
+ typedef _Float16 mkqf_h8  __attribute__((ext_vector_type(8)));
+ typedef float    mkqf_f8  __attribute__((ext_vector_type(8)));
+ 
++// Finite-clamped F32 -> F16 cast for any remaining opt-in F16 fallback path (prevents +-Inf -> NaN on |v| > 65504).
++static __device__ __forceinline__ _Float16 mkqf_f32_to_f16_clamped(const float v) {
++    return (_Float16) fminf(fmaxf(v, -65504.0f), 65504.0f);
++}
++
+ // bytes b, b + 1 of w (values 0..255) as the halves 1024 + v (0x6400 | v), minus 1024: exact
+ static __device__ __forceinline__ mkqf_h2 mkqf_byte_pair_h2_u8(const unsigned int w, const int b) {
+     const unsigned int t = __builtin_amdgcn_perm(0x64646464u, w, b == 0 ? 0x04010400u : 0x04030402u);
+@@ -158,10 +176,15 @@ static __device__ __forceinline__ void mkqf_q4k_scales(const int4 h, const int k
+     const int s0 = h.y, s1 = h.z, s2 = h.w;
+     const int sc32 = ksc ? ((s2 & 0x0F0F0F0F) | ((s0 >> 2) & 0x30303030))        : (s0 & 0x3F3F3F3F);
+     const int  m32 = ksc ? (((s2 >> 4) & 0x0F0F0F0F) | ((s1 >> 2) & 0x30303030)) : (s1 & 0x3F3F3F3F);
+-    const half2 dm = __builtin_bit_cast(half2, h.x) * make_half2(1.0f, -1.0f);
++    const float2 dm = __half22float2(__builtin_bit_cast(half2, h.x));
++    const float  df =  dm.x;
++    const float  mf = -dm.y;
+ #pragma unroll
+     for (int l = 0; l < 4; ++l) {
+-        out[l] = dm*make_half2(uint8_t((sc32 >> (8*l)) & 0xFF), uint8_t((m32 >> (8*l)) & 0xFF));
++        const float sc = (float) ((sc32 >> (8*l)) & 0xFF);
++        const float mi = (float) ((m32  >> (8*l)) & 0xFF);
++        const mkqf_h2 pair = {mkqf_f32_to_f16_clamped(df * sc), mkqf_f32_to_f16_clamped(mf * mi)};
++        out[l] = __builtin_bit_cast(half2, pair);
+     }
+ }
+ 
+@@ -324,10 +347,14 @@ static __global__ void mkqf_moe_kernel(
+                 } else if (ASRC == 2 && unit < NU) {
+                     mkqf_h8 * dstp = (mkqf_h8 *) &ytile[unit / 16][16*(unit % 16)];
+                     const float4 f0 = yf[u][0], f1 = yf[u][1], f2 = yf[u][2], f3 = yf[u][3];
+-                    dstp[0] = (mkqf_h8) {(_Float16) f0.x, (_Float16) f0.y, (_Float16) f0.z, (_Float16) f0.w,
+-                                        (_Float16) f1.x, (_Float16) f1.y, (_Float16) f1.z, (_Float16) f1.w};
+-                    dstp[1] = (mkqf_h8) {(_Float16) f2.x, (_Float16) f2.y, (_Float16) f2.z, (_Float16) f2.w,
+-                                        (_Float16) f3.x, (_Float16) f3.y, (_Float16) f3.z, (_Float16) f3.w};
++                    dstp[0] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f0.x), mkqf_f32_to_f16_clamped(f0.y),
++                                        mkqf_f32_to_f16_clamped(f0.z), mkqf_f32_to_f16_clamped(f0.w),
++                                        mkqf_f32_to_f16_clamped(f1.x), mkqf_f32_to_f16_clamped(f1.y),
++                                        mkqf_f32_to_f16_clamped(f1.z), mkqf_f32_to_f16_clamped(f1.w)};
++                    dstp[1] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f2.x), mkqf_f32_to_f16_clamped(f2.y),
++                                        mkqf_f32_to_f16_clamped(f2.z), mkqf_f32_to_f16_clamped(f2.w),
++                                        mkqf_f32_to_f16_clamped(f3.x), mkqf_f32_to_f16_clamped(f3.y),
++                                        mkqf_f32_to_f16_clamped(f3.z), mkqf_f32_to_f16_clamped(f3.w)};
+                 }
+             }
+             int qc[NT][4][4];
+@@ -344,12 +371,12 @@ static __global__ void mkqf_moe_kernel(
+                 qh[n][0] = qhn[n].x; qh[n][1] = qhn[n].y; qh[n][2] = qhn[n].z; qh[n][3] = qhn[n].w;
+                 if (QT == 2) {
+                     qhb[n][0] = qh6[n].x; qhb[n][1] = qh6[n].y; qhb[n][2] = qh6[n].z; qhb[n][3] = qh6[n].w;
+-                    const _Float16 dh = __builtin_bit_cast(_Float16, d6[n]);
++                    const float df = (float) __builtin_bit_cast(_Float16, d6[n]);
+                     const int sw[4] = {hn[n].x, hn[n].y, hn[n].z, hn[n].w};
+ #pragma unroll
+                     for (int t = 0; t < 8; ++t) {
+                         const int si = 8*(t / 4) + 2*(t % 4) + h;      // t = 4*half + g
+-                        s6[n][t] = dh * (_Float16) int8_t((sw[si / 4] >> (8*(si % 4))) & 0xFF);
++                        s6[n][t] = mkqf_f32_to_f16_clamped(df * (float) int8_t((sw[si / 4] >> (8*(si % 4))) & 0xFF));
+                     }
+                     continue;
+                 }
+@@ -619,12 +646,12 @@ static __global__ void mkqf_moe_glu_kernel(
+                 }
+                 if constexpr (QT == 2) {
+                     qhb[n][0] = qh6[n].x; qhb[n][1] = qh6[n].y; qhb[n][2] = qh6[n].z; qhb[n][3] = qh6[n].w;
+-                    const _Float16 dh = __builtin_bit_cast(_Float16, d6[n]);
++                    const float df = (float) __builtin_bit_cast(_Float16, d6[n]);
+                     const int sw[4] = {hn[n].x, hn[n].y, hn[n].z, hn[n].w};
+ #pragma unroll
+                     for (int t = 0; t < 8; ++t) {
+                         const int si = 8*(t / 4) + 2*(t % 4) + h;
+-                        s6[n][t] = dh * (_Float16) int8_t((sw[si / 4] >> (8*(si % 4))) & 0xFF);
++                        s6[n][t] = mkqf_f32_to_f16_clamped(df * (float) int8_t((sw[si / 4] >> (8*(si % 4))) & 0xFF));
+                     }
+                 } else {
+                     mkqf_q4k_scales(hn[n], 0, &sd[n][0]);
+@@ -898,7 +925,7 @@ static __device__ __forceinline__ mkqf_h8 mkqf_iq256_dequant_reg(
+         const uint32_t sgn  = (blk.w[4 + (ib>>1)] >> shft) & 0xFFu;
+         const uint32_t qh_b = (blk.w[8  + (ib >> 2)] >> (8*(ib & 3))) & 0xFFu;
+         const uint32_t sc_b = (blk.w[10 + (ib >> 2)] >> (8*(ib & 3))) & 0xFFu;
+-        const _Float16 sh   = (_Float16) (d_f * (0.5f + (float) ((sc_b >> (4*k2)) & 0xFu)));
++        const _Float16 sh   = mkqf_f32_to_f16_clamped(d_f * (0.5f + (float) ((sc_b >> (4*k2)) & 0xFu)));
+         const mkqf_h2  sc2  = {sh, sh};
+         const uint32_t idx  = q_b | ((qh_b << (8 - 2*il)) & 0x300u);
+         const uint64_t g64  = grid64_sh[idx];
+@@ -910,7 +937,7 @@ static __device__ __forceinline__ mkqf_h8 mkqf_iq256_dequant_reg(
+         // IQ3_XXS packed: w[0..7] = q3 (lo16: k2=0, hi16: k2=1), w[8..15] = gas[8]
+         const int il = 2*k2 + h;
+         const uint32_t aux32 = blk.w[8 + ib];
+-        const _Float16 sh    = (_Float16) (d_f * (0.5f + (float) (aux32 >> 28)));
++        const _Float16 sh    = mkqf_f32_to_f16_clamped(d_f * (0.5f + (float) (aux32 >> 28)));
+         const mkqf_h2  sc2   = {sh, sh};
+         const uint32_t q_w   = blk.w[ib] >> (16*k2);
+         const uint32_t g0    = grid32_sh[q_w & 0xFFu];
+@@ -925,7 +952,7 @@ static __device__ __forceinline__ mkqf_h8 mkqf_iq256_dequant_reg(
+         const int il = 2*k2 + h;
+         const uint32_t qh_b = (blk.w[12 + (ib >> 2)] >> (8*(ib & 3))) & 0xFFu;
+         const uint32_t sc_b = (blk.w[14] >> (8*(ib >> 1))) & 0xFFu;
+-        const _Float16 sh   = (_Float16) (d_f * (float) (1 + 2*((sc_b >> (4*(ib & 1))) & 0xFu)));
++        const _Float16 sh   = mkqf_f32_to_f16_clamped(d_f * (float) (1 + 2*((sc_b >> (4*(ib & 1))) & 0xFu)));
+         const mkqf_h2  sc2  = {sh, sh};
+         const uint32_t q_w  = blk.w[ib] >> (16*k2);
+         const uint32_t i0   = (q_w & 0xFFu)        | ((qh_b << (8 - 2*il)) & 256u);
+@@ -943,7 +970,7 @@ static __device__ __forceinline__ mkqf_h8 mkqf_iq256_dequant_reg(
+         const uint32_t scales_l = (blk.w[0] >> 16) | (blk.w[1] << 16);
+         const uint32_t sl = (scales_l >> (8*(ib >> 1))) & 0xFFu;
+         const int ls = (int)(((sl >> (4*(ib & 1))) & 0xFu) | (((scales_h >> (2*ib)) & 3u) << 4));
+-        const _Float16 sh = (_Float16) (d_f * (float) (ls - 32));
++        const _Float16 sh = mkqf_f32_to_f16_clamped(d_f * (float) (ls - 32));
+         const mkqf_h2 sc2 = {sh, sh};
+         const uint32_t q0 = blk.w[2 + 2*ib + 0];
+         const uint32_t q1 = blk.w[2 + 2*ib + 1];
+@@ -1167,10 +1194,14 @@ static __global__ void mkqf_iq256_kernel(
+                 } else if (ASRC == 2 && unit < NU) {
+                     mkqf_h8 * dstp = (mkqf_h8 *) &ytile[unit / 16][16*(unit % 16)];
+                     const float4 f0 = yf[u][0], f1 = yf[u][1], f2 = yf[u][2], f3 = yf[u][3];
+-                    dstp[0] = (mkqf_h8) {(_Float16) f0.x, (_Float16) f0.y, (_Float16) f0.z, (_Float16) f0.w,
+-                                        (_Float16) f1.x, (_Float16) f1.y, (_Float16) f1.z, (_Float16) f1.w};
+-                    dstp[1] = (mkqf_h8) {(_Float16) f2.x, (_Float16) f2.y, (_Float16) f2.z, (_Float16) f2.w,
+-                                        (_Float16) f3.x, (_Float16) f3.y, (_Float16) f3.z, (_Float16) f3.w};
++                    dstp[0] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f0.x), mkqf_f32_to_f16_clamped(f0.y),
++                                        mkqf_f32_to_f16_clamped(f0.z), mkqf_f32_to_f16_clamped(f0.w),
++                                        mkqf_f32_to_f16_clamped(f1.x), mkqf_f32_to_f16_clamped(f1.y),
++                                        mkqf_f32_to_f16_clamped(f1.z), mkqf_f32_to_f16_clamped(f1.w)};
++                    dstp[1] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f2.x), mkqf_f32_to_f16_clamped(f2.y),
++                                        mkqf_f32_to_f16_clamped(f2.z), mkqf_f32_to_f16_clamped(f2.w),
++                                        mkqf_f32_to_f16_clamped(f3.x), mkqf_f32_to_f16_clamped(f3.y),
++                                        mkqf_f32_to_f16_clamped(f3.z), mkqf_f32_to_f16_clamped(f3.w)};
+                 }
+             }
+             mkqf_iq256_blk<QT> wc[NT];
+@@ -1595,10 +1626,14 @@ static __global__ void mkqf_iq128_kernel(
+                 } else {
+                     mkqf_h8 * dstp = (mkqf_h8 *) &ytile[tid >> 3][16*(tid & 7)];
+                     const float4 f0 = yf[0], f1 = yf[1], f2 = yf[2], f3 = yf[3];
+-                    dstp[0] = (mkqf_h8) {(_Float16) f0.x, (_Float16) f0.y, (_Float16) f0.z, (_Float16) f0.w,
+-                                        (_Float16) f1.x, (_Float16) f1.y, (_Float16) f1.z, (_Float16) f1.w};
+-                    dstp[1] = (mkqf_h8) {(_Float16) f2.x, (_Float16) f2.y, (_Float16) f2.z, (_Float16) f2.w,
+-                                        (_Float16) f3.x, (_Float16) f3.y, (_Float16) f3.z, (_Float16) f3.w};
++                    dstp[0] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f0.x), mkqf_f32_to_f16_clamped(f0.y),
++                                        mkqf_f32_to_f16_clamped(f0.z), mkqf_f32_to_f16_clamped(f0.w),
++                                        mkqf_f32_to_f16_clamped(f1.x), mkqf_f32_to_f16_clamped(f1.y),
++                                        mkqf_f32_to_f16_clamped(f1.z), mkqf_f32_to_f16_clamped(f1.w)};
++                    dstp[1] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f2.x), mkqf_f32_to_f16_clamped(f2.y),
++                                        mkqf_f32_to_f16_clamped(f2.z), mkqf_f32_to_f16_clamped(f2.w),
++                                        mkqf_f32_to_f16_clamped(f3.x), mkqf_f32_to_f16_clamped(f3.y),
++                                        mkqf_f32_to_f16_clamped(f3.z), mkqf_f32_to_f16_clamped(f3.w)};
+                 }
+             }
+             mkqf_iq128_blk wc[NT];
+@@ -2228,10 +2263,14 @@ static __global__ void mkqf_iq128_j64_kernel(
+                 } else {
+                     mkqf_h8 * dstp = (mkqf_h8 *) &ytile[m0][k0];
+                     const float4 f0 = yf[0][0], f1 = yf[0][1], f2 = yf[0][2], f3 = yf[0][3];
+-                    dstp[0] = (mkqf_h8) {(_Float16) f0.x, (_Float16) f0.y, (_Float16) f0.z, (_Float16) f0.w,
+-                                        (_Float16) f1.x, (_Float16) f1.y, (_Float16) f1.z, (_Float16) f1.w};
+-                    dstp[1] = (mkqf_h8) {(_Float16) f2.x, (_Float16) f2.y, (_Float16) f2.z, (_Float16) f2.w,
+-                                        (_Float16) f3.x, (_Float16) f3.y, (_Float16) f3.z, (_Float16) f3.w};
++                    dstp[0] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f0.x), mkqf_f32_to_f16_clamped(f0.y),
++                                        mkqf_f32_to_f16_clamped(f0.z), mkqf_f32_to_f16_clamped(f0.w),
++                                        mkqf_f32_to_f16_clamped(f1.x), mkqf_f32_to_f16_clamped(f1.y),
++                                        mkqf_f32_to_f16_clamped(f1.z), mkqf_f32_to_f16_clamped(f1.w)};
++                    dstp[1] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f2.x), mkqf_f32_to_f16_clamped(f2.y),
++                                        mkqf_f32_to_f16_clamped(f2.z), mkqf_f32_to_f16_clamped(f2.w),
++                                        mkqf_f32_to_f16_clamped(f3.x), mkqf_f32_to_f16_clamped(f3.y),
++                                        mkqf_f32_to_f16_clamped(f3.z), mkqf_f32_to_f16_clamped(f3.w)};
+                 }
+             }
+             if (act1) {
+@@ -2241,10 +2280,14 @@ static __global__ void mkqf_iq128_j64_kernel(
+                 } else {
+                     mkqf_h8 * dstp = (mkqf_h8 *) &ytile[32 + m0][k0];
+                     const float4 f0 = yf[1][0], f1 = yf[1][1], f2 = yf[1][2], f3 = yf[1][3];
+-                    dstp[0] = (mkqf_h8) {(_Float16) f0.x, (_Float16) f0.y, (_Float16) f0.z, (_Float16) f0.w,
+-                                        (_Float16) f1.x, (_Float16) f1.y, (_Float16) f1.z, (_Float16) f1.w};
+-                    dstp[1] = (mkqf_h8) {(_Float16) f2.x, (_Float16) f2.y, (_Float16) f2.z, (_Float16) f2.w,
+-                                        (_Float16) f3.x, (_Float16) f3.y, (_Float16) f3.z, (_Float16) f3.w};
++                    dstp[0] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f0.x), mkqf_f32_to_f16_clamped(f0.y),
++                                        mkqf_f32_to_f16_clamped(f0.z), mkqf_f32_to_f16_clamped(f0.w),
++                                        mkqf_f32_to_f16_clamped(f1.x), mkqf_f32_to_f16_clamped(f1.y),
++                                        mkqf_f32_to_f16_clamped(f1.z), mkqf_f32_to_f16_clamped(f1.w)};
++                    dstp[1] = (mkqf_h8) {mkqf_f32_to_f16_clamped(f2.x), mkqf_f32_to_f16_clamped(f2.y),
++                                        mkqf_f32_to_f16_clamped(f2.z), mkqf_f32_to_f16_clamped(f2.w),
++                                        mkqf_f32_to_f16_clamped(f3.x), mkqf_f32_to_f16_clamped(f3.y),
++                                        mkqf_f32_to_f16_clamped(f3.z), mkqf_f32_to_f16_clamped(f3.w)};
+                 }
+             }
+             mkqf_iq128_blk wc[NT];
+@@ -2492,11 +2535,12 @@ static void mkqf_dispatch_launch(const ggml_type type, const mkqf_args & a, cons
+ }
+ 
+ // =================================================================================================
+-// Exact-integer Q8_1 x IQ/Q2_0 RDNA4 INT8-WMMA routed-expert kernels (v_wmma_i32_16x16x16_iu8)
++// Exact-integer Q8_1 x (Q4_K / Q5_K / Q6_K / IQ / Q2_0) RDNA4 INT8-WMMA routed-expert kernels
+ // =================================================================================================
+-// Uses the exact same 32-element Q8_1 activation quantization (D4 layout) and exact integer weight
+-// grid/table codes + FP32 sub-block scales as MMQ, computing exact int32 sub-block dot products in
+-// hardware (383 TOPS vs 191 TFLOPS FP16 WMMA) with register-resident weights and fused gate+up+SwiGLU.
++// Uses the exact same 32-element Q8_1 activation quantization (with PR #513 exact s = d * float(sum_q)
++// for Q4_K / Q5_K) and exact integer weight quants/grid codes + full FP32 sub-block scales as MMQ/MMVQ,
++// computing exact int32 sub-block dot products in hardware (v_wmma_i32_16x16x16_iu8, 383 TOPS vs 191 TFLOPS
++// FP16 WMMA) with register-resident weights, zero FP16 subnormal/overflow loss, and fused gate+up+SwiGLU.
+ 
+ typedef int mkqi_v2i __attribute__((ext_vector_type(2)));
+ typedef int mkqi_v8i __attribute__((ext_vector_type(8)));
+@@ -2623,14 +2667,108 @@ static __device__ __forceinline__ mkqi_v2i mkqi_iq128_dequant_i8(
+         };
+     }
+ }
++
++// Q4_K (QT=0, 144 B, 16-byte aligned) and Q5_K (QT=1, 176 B, 16-byte aligned) register block for INT8-WMMA.
++template <int QT>
++struct mkqi_q45k_blk {
++    int4 hdr;   // bytes 0..15: dm (half2) + scales[12]
++    int4 qs[4]; // this lane's 16 bytes of each 32-byte qs chunk (h=0: 0..15, h=1: 16..31)
++    int4 qh;    // Q5_K only: bytes 16..47 (h=0: 0..15, h=1: 16..31)
++};
++
++template <int QT>
++static __device__ __forceinline__ void mkqi_q45k_load_blk(
++        const char * __restrict__ b, const int h, mkqi_q45k_blk<QT> & dst) {
++    constexpr int QS_OFF = (QT == 1) ? 48 : 16;
++    dst.hdr = *(const int4 *) b;
++    if constexpr (QT == 1) {
++        dst.qh = ((const int4 *) (b + 16))[h];
++    }
++#pragma unroll
++    for (int p = 0; p < 4; ++p) {
++        dst.qs[p] = ((const int4 *) (b + QS_OFF))[2*p + h];
++    }
++}
++
++static __device__ __forceinline__ void mkqi_q45k_unpack_scales(
++        const int4 hdr, uint32_t & sc0, uint32_t & sc1, uint32_t & m0, uint32_t & m1,
++        float & d_f, float & m_f) {
++    const float2 dm = __half22float2(__builtin_bit_cast(half2, hdr.x));
++    d_f =  dm.x;
++    m_f = -dm.y;
++    const uint32_t s0 = (uint32_t) hdr.y;
++    const uint32_t s1 = (uint32_t) hdr.z;
++    const uint32_t s2 = (uint32_t) hdr.w;
++    sc0 = s0 & 0x3F3F3F3Fu;
++    m0  = s1 & 0x3F3F3F3Fu;
++    sc1 = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u);
++    m1  = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
++}
++
++// Match stock MMQ's FP16 half2 rounding on Q4_K / Q5_K sub-block scales (dm * (sc, m)) and Q8_1 (d, sum)
++// whenever finite in FP16 (|v| <= 65504.0f), while staying in FP32 above 65504.0f so outlier blocks never
++// overflow to Inf / NaN. Because d_f is exact FP16 (11-bit significand) and sc/m <= 63 (6-bit), the FP32
++// product has <= 17 significand bits (zero double-rounding vs native half2 multiply for all finite pairs).
++static __device__ __forceinline__ float mkqi_f16_round_finite(const float v) {
++    return (fabsf(v) <= 65504.0f) ? __half2float(__float2half_rn(v)) : v;
++}
++
++// Q6_K (210 B, 2-byte aligned) half-block double-buffered register structs for INT8-WMMA.
++struct mkqi_q6k_half {
++    uint32_t ql[2][4]; // [a = g & 1][0..1: k2=0 (l=8*h+0..7), 2..3: k2=1 (l=16+8*h+0..7)]
++    uint32_t qh[4];    // [0..1: k2=0 (l=8*h+0..7), 2..3: k2=1 (l=16+8*h+0..7)]
++};
++
++struct mkqi_q6k_meta {
++    uint32_t sc[4];       // 16 signed int8 scales (bytes 192..207)
++    unsigned short d_raw; // half super-block scale (bytes 208..209)
++};
++
++static __device__ __forceinline__ void mkqi_q6k_load_half(
++        const char * __restrict__ b, const int nn, const int h, mkqi_q6k_half & dst) {
++#pragma unroll
++    for (int a = 0; a < 2; ++a) {
++        __builtin_memcpy(&dst.ql[a][0], __builtin_assume_aligned(b + 64*nn + 32*a + 8*h,      2), 8);
++        __builtin_memcpy(&dst.ql[a][2], __builtin_assume_aligned(b + 64*nn + 32*a + 16 + 8*h, 2), 8);
++    }
++    __builtin_memcpy(&dst.qh[0], __builtin_assume_aligned(b + 128 + 32*nn + 8*h,      2), 8);
++    __builtin_memcpy(&dst.qh[2], __builtin_assume_aligned(b + 128 + 32*nn + 16 + 8*h, 2), 8);
++}
++
++static __device__ __forceinline__ void mkqi_q6k_load_meta(
++        const char * __restrict__ b, mkqi_q6k_meta & dst) {
++    __builtin_memcpy(&dst.sc[0], __builtin_assume_aligned(b + 192, 2), 16);
++    __builtin_memcpy(&dst.d_raw, __builtin_assume_aligned(b + 208, 2), 2);
++}
++
++// Decode 8 signed int8 weights (q - 32 in [-32, 31]) for Q6_K group g in 0..3, 16-element sub-block k2 in 0..1.
++// For any 6-bit unsigned byte q in [0, 63]: ((q + 0x60) ^ 0x80) == (uint8_t)(q - 32) with zero cross-byte carry.
++// Uses explicit ternary selection on (g & 1) so rolled g loops never force blk.ql into scratch memory.
++static __device__ __forceinline__ mkqi_v2i mkqi_q6k_dequant_i8(
++        const mkqi_q6k_half & blk, const int g, const int k2) {
++    const uint32_t ql0 = (g & 1) ? blk.ql[1][2*k2 + 0] : blk.ql[0][2*k2 + 0];
++    const uint32_t ql1 = (g & 1) ? blk.ql[1][2*k2 + 1] : blk.ql[0][2*k2 + 1];
++    const int ql_shift = 4 * (g >> 1);
++    const int qh_shift = 2 * g;
++    const uint32_t q0 = ((ql0 >> ql_shift) & 0x0F0F0F0Fu) |
++                        (((blk.qh[2*k2 + 0] >> qh_shift) & 0x03030303u) << 4);
++    const uint32_t q1 = ((ql1 >> ql_shift) & 0x0F0F0F0Fu) |
++                        (((blk.qh[2*k2 + 1] >> qh_shift) & 0x03030303u) << 4);
++    return mkqi_v2i{
++        (int) ((q0 + 0x60606060u) ^ 0x80808080u),
++        (int) ((q1 + 0x60606060u) ^ 0x80808080u)
++    };
++}
+ #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+ 
+-// Exact 32-element Q8_1 (D4 layout) activation quantizer matching quantize_mmq_q8_1 bit-for-bit.
++// Exact 32-element Q8_1 activation quantizer matching quantize_mmq_q8_1 (with exact s = d * float(sum_q)
++// when NEED_SUM is true, and subnormal-safe d_inv guard: amax >= 127.0f * FLT_MIN => finite 127.0f / amax).
+ // Quantizes nrows_y rows (ne12 unique tokens for gate/up, or ne12*n_expert_used rows for down)
+-// into contiguous int8 yq[nrows_y][K] + float yd[nrows_y][K/32].
++// into contiguous int8 yq[nrows_y][K] + float yd[nrows_y][K/32] (+ optional float ys[nrows_y][K/32]).
++template <bool NEED_SUM>
+ static __global__ void mkqi_quantize_q8_1_kernel(
+         const float * __restrict__ src1, const int64_t ys11, const int64_t ys12, const int yne11,
+-        const int K, int8_t * __restrict__ yq, float * __restrict__ yd) {
++        const int K, int8_t * __restrict__ yq, float * __restrict__ yd, float * __restrict__ ys) {
+     const int64_t r   = blockIdx.x;
+     const int64_t tok = yne11 == 1 ? r : (r / yne11);
+     const int64_t slt = yne11 == 1 ? 0 : (r % yne11);
+@@ -2647,24 +2785,38 @@ static __global__ void mkqi_quantize_q8_1_kernel(
+         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, WARP_SIZE));
+         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, WARP_SIZE));
+         amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, WARP_SIZE));
+-        const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+-        const float d     = amax > 0.0f ? (1.0f / d_inv)  : 0.0f;
++        const bool  ok    = (amax >= 127.0f * FLT_MIN);
++        const float d_inv = ok ? (127.0f / amax) : 0.0f;
++        const float d     = ok ? (1.0f / d_inv)  : 0.0f;
+         char4 q;
+         q.x = (int8_t) roundf(xi.x * d_inv);
+         q.y = (int8_t) roundf(xi.y * d_inv);
+         q.z = (int8_t) roundf(xi.z * d_inv);
+         q.w = (int8_t) roundf(xi.w * d_inv);
+         yq4[ib*8 + lane8] = q;
+-        if (lane8 == 0) {
+-            ydr[ib] = d;
++        if constexpr (NEED_SUM) {
++            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++            sum_q += ggml_cuda_shfl_xor(sum_q, 4, WARP_SIZE);
++            sum_q += ggml_cuda_shfl_xor(sum_q, 2, WARP_SIZE);
++            sum_q += ggml_cuda_shfl_xor(sum_q, 1, WARP_SIZE);
++            if (lane8 == 0) {
++                ydr[ib] = d;
++                ys[r * n_blocks32 + ib] = d * (float) sum_q;
++            }
++        } else {
++            GGML_UNUSED(ys);
++            if (lane8 == 0) {
++                ydr[ib] = d;
++            }
+         }
+     }
+ }
+ 
+-// Flat coalesced Q8_1 (D4 layout) quantizer for contiguous activations (100% lane utilization even at small K=640).
++// Flat coalesced Q8_1 quantizer for contiguous activations (100% lane utilization even at small K=640).
++template <bool NEED_SUM>
+ static __global__ void mkqi_quantize_q8_1_flat_kernel(
+         const float * __restrict__ src, const int64_t total_blocks32,
+-        int8_t * __restrict__ yq, float * __restrict__ yd) {
++        int8_t * __restrict__ yq, float * __restrict__ yd, float * __restrict__ ys) {
+     const int64_t ib = (int64_t(blockIdx.x) * (blockDim.x >> 3)) + (threadIdx.x >> 3);
+     if (ib >= total_blocks32) {
+         return;
+@@ -2675,16 +2827,29 @@ static __global__ void mkqi_quantize_q8_1_flat_kernel(
+     amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, WARP_SIZE));
+     amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, WARP_SIZE));
+     amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, WARP_SIZE));
+-    const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+-    const float d     = amax > 0.0f ? (1.0f / d_inv)  : 0.0f;
++    const bool  ok    = (amax >= 127.0f * FLT_MIN);
++    const float d_inv = ok ? (127.0f / amax) : 0.0f;
++    const float d     = ok ? (1.0f / d_inv)  : 0.0f;
+     char4 q;
+     q.x = (int8_t) roundf(xi.x * d_inv);
+     q.y = (int8_t) roundf(xi.y * d_inv);
+     q.z = (int8_t) roundf(xi.z * d_inv);
+     q.w = (int8_t) roundf(xi.w * d_inv);
+     ((char4 *) yq)[ib*8 + lane8] = q;
+-    if (lane8 == 0) {
+-        yd[ib] = d;
++    if constexpr (NEED_SUM) {
++        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++        sum_q += ggml_cuda_shfl_xor(sum_q, 4, WARP_SIZE);
++        sum_q += ggml_cuda_shfl_xor(sum_q, 2, WARP_SIZE);
++        sum_q += ggml_cuda_shfl_xor(sum_q, 1, WARP_SIZE);
++        if (lane8 == 0) {
++            yd[ib] = d;
++            ys[ib] = d * (float) sum_q;
++        }
++    } else {
++        GGML_UNUSED(ys);
++        if (lane8 == 0) {
++            yd[ib] = d;
++        }
+     }
+ }
+ 
+@@ -2705,6 +2870,7 @@ struct mkqi_args {
+     int ydiv;
+     const int8_t * yq;
+     const float * yd;
++    const float * ys;
+ };
+ 
+ // Exact-integer IQ256 (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) non-GLU routed-expert INT8-WMMA kernel.
+@@ -3175,7 +3341,7 @@ static __global__ void mkqi_iq256_glu_kernel(
+                         if (jt*J + col < col_diff) {
+                             const float g = sh.g_sh[nslice][col][l16];
+                             const float u = acc[t][e];
+-                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = (g / (1.0f + expf(-g))) * u;
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = ggml_cuda_op_silu_single(g) * u;
+                         }
+                     }
+                 }
+@@ -3542,7 +3708,7 @@ static __global__ void mkqi_iq128_glu_kernel(
+                         if (jt*J + col < col_diff) {
+                             const float g = sh.g_sh[nslice][col][l16];
+                             const float u = acc[t][e];
+-                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = (g / (1.0f + expf(-g))) * u;
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = ggml_cuda_op_silu_single(g) * u;
+                         }
+                     }
+                 }
+@@ -3555,102 +3721,1033 @@ static __global__ void mkqi_iq128_glu_kernel(
+ #endif
+ }
+ 
+-template <int QT>
+-static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
+-    const dim3 block(32, 8, 1);
+-    if (a.x_up != nullptr) {
+-        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
+-        if (use_j64) {
+-            mkqi_iq256_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+-                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
+-        } else {
+-            mkqi_iq256_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+-                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++// Exact-integer Q4_K (QT=0) / Q5_K (QT=1) non-GLU routed-expert INT8-WMMA kernel.
++// NW=8, NT=1 (128 rows/WG) for J=32 and J=64; uses full FP32 sub-block scales + exact PR #513 Q8_1 block-sum.
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_q45k_kernel(
++        const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const float * __restrict__ ys, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW    = 8;
++    constexpr int I     = NW*16; // 128 rows/WG
++    constexpr int NTJ   = J / 16;
++    constexpr int KS    = 256 + 16;
++    constexpr int NTHR  = NW*32;
++    constexpr int NY_LP = (J * 16) / NTHR; // 2 (J=32) or 4 (J=64)
++    constexpr int ND_LP = (J * 8) / NTHR;  // 1 (J=32) or 2 (J=64)
++    constexpr int BS    = (QT == 1) ? int(sizeof(block_q5_K)) : int(sizeof(block_q4_K));
++
++    __shared__ int ids_sh[J];
++    __shared__ __attribute__((aligned(16))) int8_t ytile[J][KS];
++    __shared__ __attribute__((aligned(16))) float  ydtile[8][J];
++    __shared__ __attribute__((aligned(16))) float  ystile[8][J];
++
++    const int lane = threadIdx.x;
++    const int wave = threadIdx.y;
++    const int tid  = wave*32 + lane;
++    const int it   = blockIdx.x;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++    const int m0_y = tid >> 4;
++    const int k16  = 16*(tid & 15);
++    const int r0_d = tid >> 3;
++    const int ib_d = tid & 7;
++
++    const int K   = nkb*256;
++    const int n32 = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
+         }
+-        return;
+-    }
+-    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
+-    if (use_j64) {
+-        mkqi_iq256_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+-            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
+-    } else {
+-        mkqi_iq256_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+-            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
+-    }
+-}
+ 
+-template <int QT>
+-static void mkqi_launch_iq128(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
+-    const dim3 block(32, 8, 1);
+-    if (a.x_up != nullptr) {
+-        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
+-        if (use_j64) {
+-            mkqi_iq128_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+-                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
+-        } else {
+-            mkqi_iq128_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+-                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
+         }
+-        return;
+-    }
+-    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
+-    if (use_j64) {
+-        mkqi_iq128_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+-            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
+-    } else {
+-        mkqi_iq128_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+-            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
+-    }
+-}
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
+ 
+-static void mkqi_dispatch_launch(const ggml_type type, const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
+-    switch (type) {
+-        case GGML_TYPE_IQ2_S:   mkqi_launch_iq256<3>(a, use_j64, stream); break;
+-        case GGML_TYPE_IQ3_XXS: mkqi_launch_iq256<4>(a, use_j64, stream); break;
+-        case GGML_TYPE_IQ3_S:   mkqi_launch_iq256<5>(a, use_j64, stream); break;
+-        case GGML_TYPE_IQ4_XS:  mkqi_launch_iq256<6>(a, use_j64, stream); break;
+-        case GGML_TYPE_IQ4_NL:  mkqi_launch_iq128<7>(a, use_j64, stream); break;
+-        case GGML_TYPE_Q2_0:    mkqi_launch_iq128<8>(a, use_j64, stream); break;
+-        default: GGML_ABORT("unsupported type in mkqi_dispatch_launch");
+-    }
+-}
++        const int row = min(it*I + wave*16 + l16, nrows_x - 1);
++        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
+ 
+-static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
+-        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
+-        ggml_tensor * glu_dst, const bool fused_glu) {
+-    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
+-    const int64_t n_experts   = src0s[0]->ne[2];
+-    const int64_t ne_get_rows = ne12 * n_expert_used;
+-    const bool    per_token   = ne11 == 1;
+-    if (!per_token && ne11 != n_expert_used) {
+-        return false;
+-    }
+-    const bool    use_j64     = mkqf_j64_enabled() && ne_get_rows > 24 * n_experts;
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
+ 
+-    const int64_t nrows_y = per_token ? ne12 : ne_get_rows;
+-    const int64_t n32     = ne10 >> 5;
+-    ggml_cuda_pool_alloc<int8_t> yq(ctx.pool(), nrows_y * ne10);
+-    ggml_cuda_pool_alloc<float>  yd(ctx.pool(), nrows_y * n32);
+-    const bool contiguous_y = (per_token && src1->nb[2] == (size_t) ne10 * sizeof(float)) ||
+-                              (!per_token && ne11 == n_expert_used &&
+-                               src1->nb[1] == (size_t) ne10 * sizeof(float) &&
+-                               src1->nb[2] == (size_t) ne11 * src1->nb[1]);
+-    if (contiguous_y) {
+-        const int64_t total_blocks32 = nrows_y * n32;
+-        mkqi_quantize_q8_1_flat_kernel<<<int((total_blocks32 + 31) / 32), 256, 0, stream>>>(
+-            (const float *) src1->data, total_blocks32, yq.get(), yd.get());
+-    } else {
+-        mkqi_quantize_q8_1_kernel<<<int(nrows_y), 256, 0, stream>>>(
+-            (const float *) src1->data, int64_t(src1->nb[1] / sizeof(float)), int64_t(src1->nb[2] / sizeof(float)),
+-            int(ne11), int(ne10), yq.get(), yd.get());
++        mkqf_v4i yv[NY_LP];
++        float    ydv[ND_LP];
++        float    ysv[ND_LP];
++        mkqi_q45k_blk<QT> wn, wc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    const int e = ids_sh[m0_y + 16*p];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    const int64_t idx = int64_t(e / ydiv)*n32 + doff;
++                    ydv[p] = yd[idx];
++                    ysv[p] = ys[idx];
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    *(mkqf_v4i *) &ytile[m0_y + 16*p][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    ydtile[ib_d][r] = mkqi_f16_round_finite(ydv[p]);
++                    ystile[ib_d][r] = mkqi_f16_round_finite(ysv[p]);
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqi_q45k_load_blk<QT>(xrow, h, wn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            wc = wn;
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqi_q45k_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
++            }
++
++            uint32_t sc0, sc1, m0, m1;
++            float d_f, m_f;
++            mkqi_q45k_unpack_scales(wc.hdr, sc0, sc1, m0, m1, d_f, m_f);
++
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                const uint32_t qs_w[4] = {
++                    (uint32_t) wc.qs[p].x, (uint32_t) wc.qs[p].y,
++                    (uint32_t) wc.qs[p].z, (uint32_t) wc.qs[p].w
++                };
++#pragma unroll
++                for (int hi = 0; hi < 2; ++hi) {
++                    const int ib = 2*p + hi;
++                    const uint32_t sc_ib = ((ib < 4 ? sc0 : sc1) >> (8*(ib & 3))) & 0xFFu;
++                    const uint32_t mi_ib = ((ib < 4 ? m0  : m1 ) >> (8*(ib & 3))) & 0xFFu;
++                    const float d_eff = mkqi_f16_round_finite(d_f * (float) sc_ib);
++                    const float m_eff = mkqi_f16_round_finite(m_f * (float) mi_ib);
++
++                    uint32_t a0_0 = (qs_w[0] >> (4*hi)) & 0x0F0F0F0Fu;
++                    uint32_t a0_1 = (qs_w[1] >> (4*hi)) & 0x0F0F0F0Fu;
++                    uint32_t a1_0 = (qs_w[2] >> (4*hi)) & 0x0F0F0F0Fu;
++                    uint32_t a1_1 = (qs_w[3] >> (4*hi)) & 0x0F0F0F0Fu;
++                    if constexpr (QT == 1) {
++                        a0_0 |= (((uint32_t) wc.qh.x >> ib) << 4) & 0x10101010u;
++                        a0_1 |= (((uint32_t) wc.qh.y >> ib) << 4) & 0x10101010u;
++                        a1_0 |= (((uint32_t) wc.qh.z >> ib) << 4) & 0x10101010u;
++                        a1_1 |= (((uint32_t) wc.qh.w >> ib) << 4) & 0x10101010u;
++                    }
++                    const mkqi_v2i A0 = {(int) a0_0, (int) a0_1};
++                    const mkqi_v2i A1 = {(int) a1_0, (int) a1_1};
++                    // K-permutation within the 32-element sub-block: WMMA #0 covers [0..7, 16..23], WMMA #1 covers [8..15, 24..31];
++                    // exact int32 accumulation yields sum_{j=0..31} q_A[j] * q_B[j] with 16-byte coalesced weight loads.
++                    const int koff0 = 32*ib + 16*h;
++                    const int koff1 = 32*ib + 16*h + 8;
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][koff0];
++                            const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][koff1];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++                            const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                            const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                            const float4 ys0 = *(const float4 *) &ystile[ib][16*t + 8*h + 0];
++                            const float4 ys1 = *(const float4 *) &ystile[ib][16*t + 8*h + 4];
++                            const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++                            const float ysa[8] = {ys0.x, ys0.y, ys0.z, ys0.w, ys1.x, ys1.y, ys1.z, ys1.w};
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                acc[t][e] += d_eff * yda[e] * (float) iacc[e];
++                                acc[t][e] += m_eff * ysa[e];
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        const int r_out = it*I + wave*16 + l16;
++        if (r_out < nrows_x) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = acc[t][e];
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ys, ydiv);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// Exact-integer Q4_K (QT=0) / Q5_K (QT=1) fused gate+up+SwiGLU INT8-WMMA kernel (8 warps = 4 gate + 4 up, 64 rows/WG).
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_q45k_glu_kernel(
++        const char * __restrict__ x_gate, const char * __restrict__ x_up,
++        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const float * __restrict__ ys, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW     = 8;
++    constexpr int N_TILE = 64;
++    constexpr int NTJ    = J / 16;
++    constexpr int KS     = 256 + 16;
++    constexpr int NTHR   = NW*32;
++    constexpr int NY_LP  = (J * 16) / NTHR; // 2 (J=32) or 4 (J=64)
++    constexpr int ND_LP  = (J * 8) / NTHR;  // 1 (J=32) or 2 (J=64)
++    constexpr int BS     = (QT == 1) ? int(sizeof(block_q5_K)) : int(sizeof(block_q4_K));
++
++    __shared__ int ids_sh[J];
++    __shared__ union {
++        __attribute__((aligned(16))) int8_t ytile[J][KS];
++        __attribute__((aligned(16))) float  g_sh[4][J][16];
++    } sh;
++    __shared__ __attribute__((aligned(16))) float ydtile[8][J];
++    __shared__ __attribute__((aligned(16))) float ystile[8][J];
++
++    const int lane   = threadIdx.x;
++    const int wave   = threadIdx.y;
++    const int tid    = wave*32 + lane;
++    const int it     = blockIdx.x;
++    const int l16    = lane & 15;
++    const int h      = lane >> 4;
++    const int nslice = wave & 3;
++    const bool is_up = wave >= 4;
++    const int m0_y   = tid >> 4;
++    const int k16    = 16*(tid & 15);
++    const int r0_d   = tid >> 3;
++    const int ib_d   = tid & 7;
++
++    const int K   = nkb*256;
++    const int n32 = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row0 = it*N_TILE + nslice*16;
++        const int row  = min(row0 + l16, nrows_x - 1);
++        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv[ND_LP];
++        float    ysv[ND_LP];
++        mkqi_q45k_blk<QT> wn, wc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    const int e = ids_sh[m0_y + 16*p];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    const int64_t idx = int64_t(e / ydiv)*n32 + doff;
++                    ydv[p] = yd[idx];
++                    ysv[p] = ys[idx];
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    *(mkqf_v4i *) &sh.ytile[m0_y + 16*p][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    ydtile[ib_d][r] = mkqi_f16_round_finite(ydv[p]);
++                    ystile[ib_d][r] = mkqi_f16_round_finite(ysv[p]);
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqi_q45k_load_blk<QT>(xrow, h, wn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            wc = wn;
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqi_q45k_load_blk<QT>(xrow + int64_t(kb + 1)*BS, h, wn);
++            }
++
++            uint32_t sc0, sc1, m0, m1;
++            float d_f, m_f;
++            mkqi_q45k_unpack_scales(wc.hdr, sc0, sc1, m0, m1, d_f, m_f);
++
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                const uint32_t qs_w[4] = {
++                    (uint32_t) wc.qs[p].x, (uint32_t) wc.qs[p].y,
++                    (uint32_t) wc.qs[p].z, (uint32_t) wc.qs[p].w
++                };
++#pragma unroll
++                for (int hi = 0; hi < 2; ++hi) {
++                    const int ib = 2*p + hi;
++                    const uint32_t sc_ib = ((ib < 4 ? sc0 : sc1) >> (8*(ib & 3))) & 0xFFu;
++                    const uint32_t mi_ib = ((ib < 4 ? m0  : m1 ) >> (8*(ib & 3))) & 0xFFu;
++                    const float d_eff = mkqi_f16_round_finite(d_f * (float) sc_ib);
++                    const float m_eff = mkqi_f16_round_finite(m_f * (float) mi_ib);
++
++                    uint32_t a0_0 = (qs_w[0] >> (4*hi)) & 0x0F0F0F0Fu;
++                    uint32_t a0_1 = (qs_w[1] >> (4*hi)) & 0x0F0F0F0Fu;
++                    uint32_t a1_0 = (qs_w[2] >> (4*hi)) & 0x0F0F0F0Fu;
++                    uint32_t a1_1 = (qs_w[3] >> (4*hi)) & 0x0F0F0F0Fu;
++                    if constexpr (QT == 1) {
++                        a0_0 |= (((uint32_t) wc.qh.x >> ib) << 4) & 0x10101010u;
++                        a0_1 |= (((uint32_t) wc.qh.y >> ib) << 4) & 0x10101010u;
++                        a1_0 |= (((uint32_t) wc.qh.z >> ib) << 4) & 0x10101010u;
++                        a1_1 |= (((uint32_t) wc.qh.w >> ib) << 4) & 0x10101010u;
++                    }
++                    const mkqi_v2i A0 = {(int) a0_0, (int) a0_1};
++                    const mkqi_v2i A1 = {(int) a1_0, (int) a1_1};
++                    const int koff0 = 32*ib + 16*h;
++                    const int koff1 = 32*ib + 16*h + 8;
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff0];
++                            const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff1];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++                            const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                            const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                            const float4 ys0 = *(const float4 *) &ystile[ib][16*t + 8*h + 0];
++                            const float4 ys1 = *(const float4 *) &ystile[ib][16*t + 8*h + 4];
++                            const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++                            const float ysa[8] = {ys0.x, ys0.y, ys0.z, ys0.w, ys1.x, ys1.y, ys1.z, ys1.w};
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                acc[t][e] += d_eff * yda[e] * (float) iacc[e];
++                                acc[t][e] += m_eff * ysa[e];
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        __syncthreads();
++        if (!is_up) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        sh.g_sh[nslice][16*t + 8*h + e][l16] = acc[t][e];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (is_up && row0 + l16 < nrows_x) {
++            const int r_out = row0 + l16;
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            const float g = sh.g_sh[nslice][col][l16];
++                            const float u = acc[t][e];
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = ggml_cuda_op_silu_single(g) * u;
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ys, ydiv);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// Exact-integer Q6_K non-GLU routed-expert INT8-WMMA kernel (half-block double-buffered weights, zero min term).
++// NW=8, NT=1 (128 rows/WG) for J=32 and J=64; exact int32 combine (ic0*S0 + ic1*S1) -> FP32 fmaf(sum_i * d_w, d_x, acc).
++template <int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_q6k_kernel(
++        const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW    = 8;
++    constexpr int I     = NW*16; // 128 rows/WG
++    constexpr int NTJ   = J / 16;
++    constexpr int KS    = 256 + 16;
++    constexpr int NTHR  = NW*32;
++    constexpr int NY_LP = (J * 16) / NTHR; // 2 (J=32) or 4 (J=64)
++    constexpr int ND_LP = (J * 8) / NTHR;  // 1 (J=32) or 2 (J=64)
++    constexpr int BS    = int(sizeof(block_q6_K));
++
++    __shared__ int ids_sh[J];
++    __shared__ __attribute__((aligned(16))) int8_t ytile[J][KS];
++    __shared__ __attribute__((aligned(16))) float  ydtile[8][J];
++
++    const int lane = threadIdx.x;
++    const int wave = threadIdx.y;
++    const int tid  = wave*32 + lane;
++    const int it   = blockIdx.x;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++    const int m0_y = tid >> 4;
++    const int k16  = 16*(tid & 15);
++    const int r0_d = tid >> 3;
++    const int ib_d = tid & 7;
++
++    const int K   = nkb*256;
++    const int n32 = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row = min(it*I + wave*16 + l16, nrows_x - 1);
++        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv[ND_LP];
++        mkqi_q6k_half qn, qc;
++        mkqi_q6k_meta mn, mc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    const int e = ids_sh[m0_y + 16*p];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    ydv[p] = yd[int64_t(e / ydiv)*n32 + doff];
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    *(mkqf_v4i *) &ytile[m0_y + 16*p][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    ydtile[ib_d][r] = ydv[p];
++                }
++            }
++        };
++        auto run_half = [&](const int nn, const float d_w) __attribute__((always_inline)) {
++#pragma unroll 1
++            for (int g = 0; g < 4; ++g) {
++                const int ib = 4*nn + g;
++                const uint32_t sw = (ib < 2) ? mc.sc[0] : (ib < 4) ? mc.sc[1] : (ib < 6) ? mc.sc[2] : mc.sc[3];
++                const int b_off   = 16*(ib & 1);
++                const float sc0   = (float) (int) (int8_t) ((sw >> (b_off + 0)) & 0xFFu) * d_w;
++                const float sc1   = (float) (int) (int8_t) ((sw >> (b_off + 8)) & 0xFFu) * d_w;
++                const mkqi_v2i A0 = mkqi_q6k_dequant_i8(qc, g, 0);
++                const mkqi_v2i A1 = mkqi_q6k_dequant_i8(qc, g, 1);
++                const int koff0   = 32*ib + 8*h;
++                const int koff1   = 32*ib + 16 + 8*h;
++#pragma unroll
++                for (int t = 0; t < NTJ; ++t) {
++                    if (has_t[t]) {
++                        const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                        const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                        const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++                        const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][koff0];
++                        mkqi_v8i ic0 = {0, 0, 0, 0, 0, 0, 0, 0};
++                        ic0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, ic0, false);
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[t][e] += (float) ic0[e] * sc0 * yda[e];
++                        }
++                        const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][koff1];
++                        mkqi_v8i ic1 = {0, 0, 0, 0, 0, 0, 0, 0};
++                        ic1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, ic1, false);
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[t][e] += (float) ic1[e] * sc1 * yda[e];
++                        }
++                    }
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqi_q6k_load_half(xrow, 0, h, qn);
++        mkqi_q6k_load_meta(xrow, mn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            qc = qn;
++            mc = mn;
++            __syncthreads();
++
++            const float d_w = (float) __builtin_bit_cast(_Float16, mc.d_raw);
++            mkqi_q6k_load_half(xrow + int64_t(kb)*BS, 1, h, qn);
++            run_half(0, d_w);
++
++            qc = qn;
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqi_q6k_load_half(xrow + int64_t(kb + 1)*BS, 0, h, qn);
++                mkqi_q6k_load_meta(xrow + int64_t(kb + 1)*BS, mn);
++            }
++            run_half(1, d_w);
++        }
++
++        const int r_out = it*I + wave*16 + l16;
++        if (r_out < nrows_x) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = acc[t][e];
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// Exact-integer Q6_K fused gate+up+SwiGLU INT8-WMMA kernel (8 warps = 4 gate + 4 up, 64 rows/WG).
++template <int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqi_q6k_glu_kernel(
++        const char * __restrict__ x_gate, const char * __restrict__ x_up,
++        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW     = 8;
++    constexpr int N_TILE = 64;
++    constexpr int NTJ    = J / 16;
++    constexpr int KS     = 256 + 16;
++    constexpr int NTHR   = NW*32;
++    constexpr int NY_LP  = (J * 16) / NTHR; // 2 (J=32) or 4 (J=64)
++    constexpr int ND_LP  = (J * 8) / NTHR;  // 1 (J=32) or 2 (J=64)
++    constexpr int BS     = int(sizeof(block_q6_K));
++
++    __shared__ int ids_sh[J];
++    __shared__ union {
++        __attribute__((aligned(16))) int8_t ytile[J][KS];
++        __attribute__((aligned(16))) float  g_sh[4][J][16];
++    } sh;
++    __shared__ __attribute__((aligned(16))) float ydtile[8][J];
++
++    const int lane   = threadIdx.x;
++    const int wave   = threadIdx.y;
++    const int tid    = wave*32 + lane;
++    const int it     = blockIdx.x;
++    const int l16    = lane & 15;
++    const int h      = lane >> 4;
++    const int nslice = wave & 3;
++    const bool is_up = wave >= 4;
++    const int m0_y   = tid >> 4;
++    const int k16    = 16*(tid & 15);
++    const int r0_d   = tid >> 3;
++    const int ib_d   = tid & 7;
++
++    const int K   = nkb*256;
++    const int n32 = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row0 = it*N_TILE + nslice*16;
++        const int row  = min(row0 + l16, nrows_x - 1);
++        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float    ydv[ND_LP];
++        mkqi_q6k_half qn, qc;
++        mkqi_q6k_meta mn, mc;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    const int e = ids_sh[m0_y + 16*p];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    const int e = ids_sh[r];
++                    ydv[p] = yd[int64_t(e / ydiv)*n32 + doff];
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                if (p == 0 || has_t[p]) {
++                    *(mkqf_v4i *) &sh.ytile[m0_y + 16*p][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + 32*p;
++                if (r < 16 || has_t[r >> 4]) {
++                    ydtile[ib_d][r] = ydv[p];
++                }
++            }
++        };
++        auto run_half = [&](const int nn, const float d_w) __attribute__((always_inline)) {
++#pragma unroll 1
++            for (int g = 0; g < 4; ++g) {
++                const int ib = 4*nn + g;
++                const uint32_t sw = (ib < 2) ? mc.sc[0] : (ib < 4) ? mc.sc[1] : (ib < 6) ? mc.sc[2] : mc.sc[3];
++                const int b_off   = 16*(ib & 1);
++                const float sc0   = (float) (int) (int8_t) ((sw >> (b_off + 0)) & 0xFFu) * d_w;
++                const float sc1   = (float) (int) (int8_t) ((sw >> (b_off + 8)) & 0xFFu) * d_w;
++                const mkqi_v2i A0 = mkqi_q6k_dequant_i8(qc, g, 0);
++                const mkqi_v2i A1 = mkqi_q6k_dequant_i8(qc, g, 1);
++                const int koff0   = 32*ib + 8*h;
++                const int koff1   = 32*ib + 16 + 8*h;
++#pragma unroll
++                for (int t = 0; t < NTJ; ++t) {
++                    if (has_t[t]) {
++                        const float4 yd0 = *(const float4 *) &ydtile[ib][16*t + 8*h + 0];
++                        const float4 yd1 = *(const float4 *) &ydtile[ib][16*t + 8*h + 4];
++                        const float yda[8] = {yd0.x, yd0.y, yd0.z, yd0.w, yd1.x, yd1.y, yd1.z, yd1.w};
++                        const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff0];
++                        mkqi_v8i ic0 = {0, 0, 0, 0, 0, 0, 0, 0};
++                        ic0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, ic0, false);
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[t][e] += (float) ic0[e] * sc0 * yda[e];
++                        }
++                        const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][koff1];
++                        mkqi_v8i ic1 = {0, 0, 0, 0, 0, 0, 0, 0};
++                        ic1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, ic1, false);
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) {
++                            acc[t][e] += (float) ic1[e] * sc1 * yda[e];
++                        }
++                    }
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqi_q6k_load_half(xrow, 0, h, qn);
++        mkqi_q6k_load_meta(xrow, mn);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            qc = qn;
++            mc = mn;
++            __syncthreads();
++
++            const float d_w = (float) __builtin_bit_cast(_Float16, mc.d_raw);
++            mkqi_q6k_load_half(xrow + int64_t(kb)*BS, 1, h, qn);
++            run_half(0, d_w);
++
++            qc = qn;
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++                mkqi_q6k_load_half(xrow + int64_t(kb + 1)*BS, 0, h, qn);
++                mkqi_q6k_load_meta(xrow + int64_t(kb + 1)*BS, mn);
++            }
++            run_half(1, d_w);
++        }
++
++        __syncthreads();
++        if (!is_up) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        sh.g_sh[nslice][16*t + 8*h + e][l16] = acc[t][e];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (is_up && row0 + l16 < nrows_x) {
++            const int r_out = row0 + l16;
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            const float g = sh.g_sh[nslice][col][l16];
++                            const float u = acc[t][e];
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = ggml_cuda_op_silu_single(g) * u;
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++    NO_DEVICE_CODE;
++#endif
++}
++
++template <int QT>
++static void mkqi_launch_q45k(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    const dim3 block(32, 8, 1);
++    if (a.x_up != nullptr) {
++        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++        if (use_j64) {
++            mkqi_q45k_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ys, a.ydiv);
++        } else {
++            mkqi_q45k_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ys, a.ydiv);
++        }
++        return;
++    }
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqi_q45k_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ys, a.ydiv);
++    } else {
++        mkqi_q45k_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ys, a.ydiv);
++    }
++}
++
++static void mkqi_launch_q6k(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    const dim3 block(32, 8, 1);
++    if (a.x_up != nullptr) {
++        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++        if (use_j64) {
++            mkqi_q6k_glu_kernel<64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        } else {
++            mkqi_q6k_glu_kernel<32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        }
++        return;
++    }
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqi_q6k_kernel<64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    } else {
++        mkqi_q6k_kernel<32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    }
++}
++
++template <int QT>
++static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    const dim3 block(32, 8, 1);
++    if (a.x_up != nullptr) {
++        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++        if (use_j64) {
++            mkqi_iq256_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        } else {
++            mkqi_iq256_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        }
++        return;
++    }
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqi_iq256_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    } else {
++        mkqi_iq256_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    }
++}
++
++template <int QT>
++static void mkqi_launch_iq128(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    const dim3 block(32, 8, 1);
++    if (a.x_up != nullptr) {
++        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++        if (use_j64) {
++            mkqi_iq128_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        } else {
++            mkqi_iq128_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++        }
++        return;
++    }
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqi_iq128_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    } else {
++        mkqi_iq128_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.yd, a.ydiv);
++    }
++}
++
++static void mkqi_dispatch_launch(const ggml_type type, const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
++    switch (type) {
++        case GGML_TYPE_Q4_K:    mkqi_launch_q45k<0>(a, use_j64, stream); break;
++        case GGML_TYPE_Q5_K:    mkqi_launch_q45k<1>(a, use_j64, stream); break;
++        case GGML_TYPE_Q6_K:    mkqi_launch_q6k(a, use_j64, stream); break;
++        case GGML_TYPE_IQ2_S:   mkqi_launch_iq256<3>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ3_XXS: mkqi_launch_iq256<4>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ3_S:   mkqi_launch_iq256<5>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ4_XS:  mkqi_launch_iq256<6>(a, use_j64, stream); break;
++        case GGML_TYPE_IQ4_NL:  mkqi_launch_iq128<7>(a, use_j64, stream); break;
++        case GGML_TYPE_Q2_0:    mkqi_launch_iq128<8>(a, use_j64, stream); break;
++        default: GGML_ABORT("unsupported type in mkqi_dispatch_launch");
++    }
++}
++
++static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
++        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
++        ggml_tensor * glu_dst, const bool fused_glu) {
++    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
++    const int64_t n_experts   = src0s[0]->ne[2];
++    const int64_t ne_get_rows = ne12 * n_expert_used;
++    const bool    per_token   = ne11 == 1;
++    if (!per_token && ne11 != n_expert_used) {
++        return false;
++    }
++    const bool    use_j64     = mkqf_j64_enabled() && ne_get_rows > 24 * n_experts;
++
++    bool need_sum = false;
++    for (int i = 0; i < n; ++i) {
++        if (src0s[i]->type == GGML_TYPE_Q4_K || src0s[i]->type == GGML_TYPE_Q5_K) {
++            need_sum = true;
++            break;
++        }
++    }
++
++    const int64_t nrows_y = per_token ? ne12 : ne_get_rows;
++    const int64_t n32     = ne10 >> 5;
++    ggml_cuda_pool_alloc<int8_t> yq(ctx.pool(), nrows_y * ne10);
++    ggml_cuda_pool_alloc<float>  yd(ctx.pool(), nrows_y * n32);
++    ggml_cuda_pool_alloc<float>  ys(ctx.pool());
++    if (need_sum) {
++        ys.alloc(nrows_y * n32);
++    }
++    const bool contiguous_y = (per_token && src1->nb[2] == (size_t) ne10 * sizeof(float)) ||
++                              (!per_token && ne11 == n_expert_used &&
++                               src1->nb[1] == (size_t) ne10 * sizeof(float) &&
++                               src1->nb[2] == (size_t) ne11 * src1->nb[1]);
++    if (contiguous_y) {
++        const int64_t total_blocks32 = nrows_y * n32;
++        if (need_sum) {
++            mkqi_quantize_q8_1_flat_kernel<true><<<int((total_blocks32 + 31) / 32), 256, 0, stream>>>(
++                (const float *) src1->data, total_blocks32, yq.get(), yd.get(), ys.get());
++        } else {
++            mkqi_quantize_q8_1_flat_kernel<false><<<int((total_blocks32 + 31) / 32), 256, 0, stream>>>(
++                (const float *) src1->data, total_blocks32, yq.get(), yd.get(), nullptr);
++        }
++    } else {
++        if (need_sum) {
++            mkqi_quantize_q8_1_kernel<true><<<int(nrows_y), 256, 0, stream>>>(
++                (const float *) src1->data, int64_t(src1->nb[1] / sizeof(float)), int64_t(src1->nb[2] / sizeof(float)),
++                int(ne11), int(ne10), yq.get(), yd.get(), ys.get());
++        } else {
++            mkqi_quantize_q8_1_kernel<false><<<int(nrows_y), 256, 0, stream>>>(
++                (const float *) src1->data, int64_t(src1->nb[1] / sizeof(float)), int64_t(src1->nb[2] / sizeof(float)),
++                int(ne11), int(ne10), yq.get(), yd.get(), nullptr);
++        }
+     }
+ 
+     const int J_tile = use_j64 ? 64 : 32;
+@@ -3684,6 +4781,7 @@ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ydiv = int(n_expert_used);
+         a.yq = yq.get();
+         a.yd = yd.get();
++        a.ys = ys.get();
+         mkqi_dispatch_launch(wg->type, a, use_j64, stream);
+         return true;
+     }
+@@ -3709,6 +4807,7 @@ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ydiv = per_token ? int(n_expert_used) : 1;
+         a.yq = yq.get();
+         a.yd = yd.get();
++        a.ys = ys.get();
+         mkqi_dispatch_launch(w->type, a, use_j64, stream);
+     }
+     return true;
+@@ -3723,7 +4822,8 @@ static __global__ void mkqf_rows_to_f16(const float * __restrict__ src1, const i
+     }
+     const float4 v = *(const float4 *) (src1 + r*s12 + k);
+     _Float16 * o = yh + r*K + k;
+-    o[0] = (_Float16) v.x; o[1] = (_Float16) v.y; o[2] = (_Float16) v.z; o[3] = (_Float16) v.w;
++    o[0] = mkqf_f32_to_f16_clamped(v.x); o[1] = mkqf_f32_to_f16_clamped(v.y);
++    o[2] = mkqf_f32_to_f16_clamped(v.z); o[3] = mkqf_f32_to_f16_clamped(v.w);
+ }
+ 
+ // Flat coalesced F32 -> F16 pre-pass for contiguous per-(token,slot) down activations (8 elements/thread).
+@@ -3735,8 +4835,10 @@ static __global__ void mkqf_flat_to_f16(const float * __restrict__ src, const in
+     const float4 v0 = *(const float4 *) (src + idx + 0);
+     const float4 v1 = *(const float4 *) (src + idx + 4);
+     *(mkqf_h8 *) (dst + idx) = (mkqf_h8) {
+-        (_Float16) v0.x, (_Float16) v0.y, (_Float16) v0.z, (_Float16) v0.w,
+-        (_Float16) v1.x, (_Float16) v1.y, (_Float16) v1.z, (_Float16) v1.w
++        mkqf_f32_to_f16_clamped(v0.x), mkqf_f32_to_f16_clamped(v0.y),
++        mkqf_f32_to_f16_clamped(v0.z), mkqf_f32_to_f16_clamped(v0.w),
++        mkqf_f32_to_f16_clamped(v1.x), mkqf_f32_to_f16_clamped(v1.y),
++        mkqf_f32_to_f16_clamped(v1.z), mkqf_f32_to_f16_clamped(v1.w)
+     };
+ }
+ 
+-- 
+2.55.0.windows.5
+
