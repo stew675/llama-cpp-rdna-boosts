@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.034 (r542) -- the release actions: tag `v20-8e821c729-r542`, delivery push, fork re-cut (tip `e67e6526c`, tree `a345d810baeaff9003d4f1e342f950b18703a34b`), issue #544 closed
+
+**What was published.**  The annotated tag `v20-8e821c729-r542` on delivery commit
+`8fc1763edf09070cf93f7a85c85c861f949697a1` on delivery `main`, pushed to `origin`; the tag-triggered
+`Release patch set` workflow succeeded and the GitHub Release exists.  The fork's `rdna-boosts` branch
+was re-cut at `.base` (`8e821c729`) by `scripts/fork-refresh.sh --push --yes`: applied tree
+`a345d810baeaff9003d4f1e342f950b18703a34b` == `release.json`, tip
+`e67e6526ce91f37d60e7248bcacd59372db8334c` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same; lease replaced `9b2fb0239`).  The local r541 backup commit
+(`358f7cbd`, PRs #509/#510/#512 in `wip/`) was preserved on branch `backup/pr509-pr512-r540`; the
+release commit was rebased onto `origin/main`'s `429db61e` so the delivery history stays linear.
+Issue #544 was answered without emdashes (fix, container `LLAMA_BUILD_TESTS=OFF` note, and the new
+gate) and closed as completed; the campaign note is `archive/work/issue-544/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` at release-action time read 3/6
+tags present and the three r542 tags missing (`full-rocm-10.2-v20-8e821c729-r542`,
+`rocm-10.2-v20-8e821c729-r542`, module coverage); the moving tags still carried the r541 digest
+`7c346e709575`.  The `radiance` container watcher will pick up the tag; re-check with
+`scripts/build-containers.sh --verify-only` once the worker reports.
+
 ## 261215.033 (r542) -- issue #544 folded: parenthesize the brace-init `assert`s in `tests/test-arg-parser.cpp` (block `0014`), and add the macro brace-initializer gate
 
 **What landed.**  Reporter @DanoPTT's issue #544 (r540/r541, ROCm 10.2 / Clang 24, non-variadic `assert(expr)` on their host) is folded into block `0014` (no new block; 21 default patches unchanged in count).  The r540 issue-#538 fold added three `std::vector<common_speculative_type>{...}` assertions to `tests/test-arg-parser.cpp`; the two-element line 354 splits the `assert` macro argument at the comma inside `{...}`, because the preprocessor counts parentheses only.  All three (lines 340, 347, 354) now use `std::vector<common_speculative_type>({...})`, so none relies on the single-element element count; the block's message gains an r542 paragraph.  Test-only, 3 lines changed; tree moves by that test hunk.
