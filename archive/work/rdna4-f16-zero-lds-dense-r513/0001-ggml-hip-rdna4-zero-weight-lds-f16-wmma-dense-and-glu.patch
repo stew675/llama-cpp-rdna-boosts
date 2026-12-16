@@ -1,0 +1,1234 @@
+From 1bee2c1c17a0790c62428cce5bcb094099a84909 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Tue, 15 Dec 2026 08:55:42 +0800
+Subject: [PATCH] ggml-hip: RDNA4 zero-weight-LDS F16 WMMA dense GEMM & fused
+ SwiGLU (6 quants)
+
+Rebased onto v19-8e821c729-r525 (tree 8ad9bbc1a685d71567389c00d7500a07cadcf5c2)
+with all PR #517 review items resolved:
+
+- Strict subordination & per-type/arm dense-GLU precedence: strictly subordinate
+  to opt-in GGML_CUDA_MMB_I8=1 and GGML_CUDA_MMB_FP8=1 (and GGML_CUDA_MMB=0);
+  Q8_0 is not admitted and remains on exact GGML_CUDA_MMB_Q80_I8 (0.000000 KLD).
+- Narrowed default-on admission to the 6 quant layouts where F16 WMMA (11-bit
+  significand, FP32 accumulation; approximate, deterministic) has strictly lower
+  op-level NMSE vs CPU than stock MMQ (1.58x-3.66x lower): Q4_K, Q5_K, Q6_K,
+  IQ4_XS, Q4_1, Q5_1. Removed Q8_0, IQ4_NL, Q4_0, Q5_0 (and all hardcoded
+  IQ4_NL shape exclusions).
+- Zero alignment UB: every weight load uses a provably aligned access verified
+  by mmb_f16_r4_walign() (16B uint4 for Q4_K/Q5_K, 8B uint2 for IQ4_XS/Q5_1,
+  4B uint32_t for Q4_1, 2B uint16_t for Q6_K); src0->buffer compute-usage and
+  src0/src1/dst pointer alignment are checked alongside fp8/i8/q80 predicates.
+- Robustness: fixed mmb_cvt_f32_f16_kernel grid to ((n + 3) / 4 + 255) / 256;
+  unconditional capturing guard keeps the arm out of captured graphs even if
+  GGML_CUDA_MMB_F16_R4_MIN_T is lowered.
+- Gate verifiability: added MMB_F16_R4_CENSUS under GGML_CUDA_MMB_LOG=1 (silent
+  when F16_R4=0, MMB_LOG=0, I8=1, FP8=1, or non-RDNA4) and permanent
+  tests/test-backend-ops.cpp dense MUL_MAT + fused MUL_MAT_FUSION (SWIGLU) eval
+  cases covering all 6 admitted layouts (partial-M/T 193x137, 257x131, K=64/256/512).
+---
+ ggml/src/ggml-cuda/mmb.cu  | 1033 ++++++++++++++++++++++++++++++++++--
+ tests/test-backend-ops.cpp |   20 +
+ 2 files changed, 1023 insertions(+), 30 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 26672518e..59dd411e9 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -1697,6 +1697,24 @@ struct mmb_q80_census_t {
+ };
+ static mmb_q80_census_t g_mmb_q80_census[GGML_CUDA_MAX_DEVICES];
+ 
++struct mmb_f16_r4_census_t {
++    std::atomic<uint64_t> dense[6]{}; // 0:q4k, 1:q6k, 2:q5k, 3:iq4xs, 4:q41, 5:q51
++    std::atomic<uint64_t> glu[6]{};
++    std::atomic<uint64_t> act_cvt{0};
++    std::atomic<uint64_t> act_hit{0};
++    std::atomic<uint64_t> act_glu_side{0};
++    std::atomic<uint64_t> fb_mmb_off{0};
++    std::atomic<uint64_t> fb_non_rdna4{0};
++    std::atomic<uint64_t> fb_shape{0};
++    std::atomic<uint64_t> fb_shape_m{0};
++    std::atomic<uint64_t> fb_shape_k{0};
++    std::atomic<uint64_t> fb_shape_contig{0};
++    std::atomic<uint64_t> fb_shape_rows{0};
++    std::atomic<uint64_t> fb_shape_align{0};
++    std::atomic<uint64_t> fb_short_t{0};
++};
++static mmb_f16_r4_census_t g_mmb_f16_r4_census[GGML_CUDA_MAX_DEVICES];
++
+ static void mmb_fp8_buf_del(void * p) { delete (ggml_cuda_pool_alloc<uint8_t> *) p; }
+ 
+ static void mmb_fp8_clear_ctx_act(const ggml_backend_cuda_context * ctx) {
+@@ -1786,6 +1804,55 @@ static bool mmb_q80_i8_glu_enabled() {
+     static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_Q80_I8_GLU"); return e ? atoi(e) : 1; }();
+     return v != 0;
+ }
++static bool mmb_f16_r4_enabled() {
++#if defined(GGML_USE_HIP)
++    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_F16_R4"); return e ? atoi(e) : 1; }();
++    return v != 0;
++#else
++    return false;
++#endif
++}
++static bool mmb_f16_r4_glu_enabled() {
++#if defined(GGML_USE_HIP)
++    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_F16_R4_GLU"); return e ? atoi(e) : 1; }();
++    return v != 0;
++#else
++    return false;
++#endif
++}
++static int mmb_f16_r4_min_t() {
++    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_F16_R4_MIN_T"); const int x = e ? atoi(e) : 128; return x > 0 ? x : 128; }();
++    return v;
++}
++// Admitted default-on types: ONLY the 6 quant layouts where F16 WMMA (11-bit significand, FP32
++// accumulation) is both strictly closer to the CPU reference than stock MMQ (1.58x-3.66x lower
++// op-level NMSE) and faster on RDNA4.  Q8_0 stays on exact GGML_CUDA_MMB_Q80_I8; IQ4_NL/Q4_0/Q5_0
++// stay on their higher-accuracy stock arms.
++static int mmb_f16_r4_wtype_id(const ggml_type t) {
++    switch (t) {
++        case GGML_TYPE_Q4_K:   return 0;
++        case GGML_TYPE_Q6_K:   return 1;
++        case GGML_TYPE_Q5_K:   return 2;
++        case GGML_TYPE_IQ4_XS: return 3;
++        case GGML_TYPE_Q4_1:   return 4;
++        case GGML_TYPE_Q5_1:   return 5;
++        default:               return -1;
++    }
++}
++static size_t mmb_f16_r4_walign(const ggml_type t) {
++    switch (t) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:   return 16u; // 144 B / 176 B blocks
++        case GGML_TYPE_IQ4_XS:
++        case GGML_TYPE_Q5_1:   return 8u;  // 136 B / 24 B blocks (loaded via uint2)
++        case GGML_TYPE_Q4_1:   return 4u;  // 20 B blocks (loaded via uint32_t)
++        case GGML_TYPE_Q6_K:   return 2u;  // 210 B blocks (loaded via uint16_t)
++        default:               return 16u;
++    }
++}
++static int64_t mmb_f16_r4_k_align(const int wid) {
++    return wid <= 3 ? 256 : 64;
++}
+ static bool mmb_fp8_wtype_ok(const ggml_type t) {
+     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0 ||
+            t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_IQ4_NL;
+@@ -1883,6 +1950,41 @@ static bool mmb_q80_i8_supported_mm(const ggml_tensor * src0, const ggml_tensor
+ #endif
+ }
+ 
++// Default-on RDNA4 zero-weight-LDS direct-register F16 WMMA (11-bit significand, FP32 accumulate)
++// dense GEMM & fused gate+up+SwiGLU for the 6 quant layouts where F16 WMMA has strictly lower op-level
++// NMSE vs CPU than stock MMQ (Q4_K, Q5_K, Q6_K, IQ4_XS, Q4_1, Q5_1).  Approximate (nonzero KLD,
++// deterministic), strictly subordinate to opt-in GGML_CUDA_MMB_I8=1 / GGML_CUDA_MMB_FP8=1 and
++// GGML_CUDA_MMB=0; Q8_0 is not admitted and remains on exact GGML_CUDA_MMB_Q80_I8.
++// The `capturing` guard is unconditional: this arm lazily allocates a per-context F16 activation
++// cache slot via ctx.pool() and must never enter a captured graph even if MIN_T is lowered.
++static bool mmb_f16_r4_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
++                                    const int device = -1, const bool capturing = false) {
++#if defined(GGML_USE_HIP)
++    if (capturing || !mmb_f16_r4_enabled() || mmb_i8_enabled() || mmb_fp8_enabled() || !src0 || !src1 || !dst) return false;
++    if (!mmb_enabled_for_device(device)) return false;
++    const int dev = mmb_fp8_resolve_device(device);
++    if (dev < 0 || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc)) return false;
++    const int wid = mmb_f16_r4_wtype_id(src0->type);
++    if (wid < 0) return false;
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
++    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
++    if (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return false;
++    if (((uintptr_t) src0->data & (mmb_f16_r4_walign(src0->type) - 1u)) != 0u) return false;
++    if (((uintptr_t) src1->data & 3u) != 0u || ((uintptr_t) dst->data & 3u) != 0u) return false;
++    const int64_t K = src0->ne[0], M = src0->ne[1];
++    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
++    if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) return false;
++    const int64_t k_align = mmb_f16_r4_k_align(wid);
++    if (K < k_align || (K % k_align) != 0 || M < 128) return false;
++    if (T < mmb_f16_r4_min_t() || T > INT32_MAX / 4) return false;
++    return true;
++#else
++    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(device); GGML_UNUSED(capturing);
++    return false;
++#endif
++}
++
+ #if defined(GGML_USE_HIP)
+ typedef int mmb_fp8_v2i __attribute__((ext_vector_type(2)));
+ typedef uint32_t mmb_u32x4_a4 __attribute__((ext_vector_type(4), aligned(4)));
+@@ -4026,6 +4128,532 @@ static void mmb_dense_q80_i8_launch(ggml_backend_cuda_context & ctx, const ggml_
+         reinterpret_cast<const uint32_t *>(src0->data), act.first, act.second, (float *) dst->data, M, K, T, M);
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// ---- RDNA4 (gfx1201) Zero-Weight-LDS Direct-Register F16 WMMA Dense & Fused gate+up+SwiGLU ----
++// Architecture:
++//   * Zero weight LDS: each wave32 reads its own 16 weight rows directly into registers (lane & 15 = row,
++//     h = lane >> 4 selects 8-element K halves) and dequantizes straight into _Float16x8 fragments using
++//     v_perm_b32(0x6400|q) + packed half2 arithmetic, feeding wmma_f32_16x16x16_f16_w32_gfx12 directly.
++//   * Only activation Bs[BN=128 x (BK=64 + 8)] lives in LDS = 18,432 B (18.0 KiB, 0 bank conflicts on
++//     128-bit ds_load_b128); 128 threads (4x1 zero-duplicate weight wave grid), <=220 VGPRs, 0 B spill
++//     -> full 3 WGs/CU (12 waves/CU) on gfx1201.
++//   * SWZ=8 L2-swizzled block scheduling keeps X_f16 hot in RDNA4 Infinity Cache / L2.
++//   * Admits 6 quant layouts where F16 WMMA (11-bit significand, FP32 accumulate) has strictly lower
++//     op-level NMSE vs CPU than stock MMQ: Q4_K, Q6_K, Q5_K, IQ4_XS, Q4_1, Q5_1.
++//   * Every weight load uses a provably-aligned access matching the block stride and mmb_f16_r4_walign().
++
++typedef _Float16 mmb_r4_h2 __attribute__((ext_vector_type(2)));
++typedef _Float16 mmb_r4_h8 __attribute__((ext_vector_type(8)));
++
++__device__ __forceinline__ mmb_r4_h2 mmb_r4_bpair_u8(const uint32_t w, const int b, const _Float16 bias) {
++    const uint32_t t = __builtin_amdgcn_perm(0x64646464u, w, b == 0 ? 0x04010400u : 0x04030402u);
++    return __builtin_bit_cast(mmb_r4_h2, t) - mmb_r4_h2{bias, bias};
++}
++
++__device__ __forceinline__ mmb_r4_h8 mmb_r4_pack_h8(const mmb_r4_h2 a0, const mmb_r4_h2 a1, const mmb_r4_h2 a2, const mmb_r4_h2 a3) {
++    return mmb_r4_h8{a0.x, a0.y, a1.x, a1.y, a2.x, a2.y, a3.x, a3.y};
++}
++
++__device__ __forceinline__ uint32_t mmb_r4_ld_u32_2b(const uint8_t * p) {
++    const uint16_t * h = reinterpret_cast<const uint16_t *>(p);
++    return (uint32_t) h[0] | ((uint32_t) h[1] << 16);
++}
++
++// Provably 2-byte-aligned 16 B load (Q6_K, 210 B blocks).
++__device__ __forceinline__ uint4 mmb_r4_ld_u4_2b(const uint8_t * p) {
++    return make_uint4(mmb_r4_ld_u32_2b(p), mmb_r4_ld_u32_2b(p + 4),
++                      mmb_r4_ld_u32_2b(p + 8), mmb_r4_ld_u32_2b(p + 12));
++}
++
++// Provably 4-byte-aligned 16 B load (Q4_1, 20 B blocks).
++__device__ __forceinline__ uint4 mmb_r4_ld_u4_4b(const uint8_t * p) {
++    const uint32_t * w = reinterpret_cast<const uint32_t *>(p);
++    return make_uint4(w[0], w[1], w[2], w[3]);
++}
++
++// Provably 8-byte-aligned 16 B load (IQ4_XS 136 B blocks, Q5_1 24 B blocks).
++__device__ __forceinline__ uint4 mmb_r4_ld_u4_8b(const uint8_t * p) {
++    const uint2 * v = reinterpret_cast<const uint2 *>(p);
++    const uint2 a = v[0], b = v[1];
++    return make_uint4(a.x, a.y, b.x, b.y);
++}
++
++__device__ __forceinline__ uint32_t mmb_r4_iq4_lut4(const uint32_t n) {
++    const uint32_t L0 = 0x3f2d1801u, L1 = 0x766a5d4fu, L2 = 0xa6998d81u, L3 = 0xf1d9c5b5u;
++    const uint32_t sel = n & 0x07070707u;
++    const uint32_t pA  = __builtin_amdgcn_perm(L1, L0, sel);
++    const uint32_t pB  = __builtin_amdgcn_perm(L3, L2, sel);
++    const uint32_t msk = ((n >> 3) & 0x01010101u) * 0xFFu;
++    return (pA & ~msk) | (pB & msk);
++}
++
++// Fast F32 -> F16 activation conversion (4 floats/thread -> 4 halves = 8-byte-aligned uint2).
++// Reads x[i..i+3] via 4-byte-aligned float loads (coalesced by LLVM) so arbitrary 4B-aligned views are UB-free.
++__global__ void mmb_cvt_f32_f16_kernel(const float * __restrict__ x, _Float16 * __restrict__ y, const size_t n) {
++    const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
++    if (i + 3 < n) {
++        const mmb_r4_h2 h0 = {(_Float16) x[i],     (_Float16) x[i + 1]};
++        const mmb_r4_h2 h1 = {(_Float16) x[i + 2], (_Float16) x[i + 3]};
++        *reinterpret_cast<uint2 *>(y + i) = make_uint2(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1));
++    } else {
++        for (size_t j = i; j < n && j < i + 4; ++j) y[j] = (_Float16) x[j];
++    }
++}
++
++// Per-row 64-K-element weight slice held directly in registers by lane (row = l16, half = h in {0,1}).
++// WTYPE mapping: 0=Q4_K, 1=Q6_K, 2=Q5_K, 3=IQ4_XS, 4=Q4_1, 5=Q5_1.
++template <int WTYPE>
++struct mmb_r4_wslice {
++    uint4    q0;
++    uint4    q1;
++    uint4    q2;
++    uint32_t aux0;
++    uint32_t aux1;
++    _Float16 d0, m0, d1, m1;
++
++    __device__ __forceinline__ void load(const uint8_t * __restrict__ W, const int row, const int M,
++                                         const int K, const int k, const int h) {
++        if (row >= M) {
++            q0 = make_uint4(0u,0u,0u,0u); q1 = make_uint4(0u,0u,0u,0u); q2 = make_uint4(0u,0u,0u,0u);
++            aux0 = 0u; aux1 = 0u;
++            d0 = (_Float16) 0.0f; m0 = (_Float16) 0.0f; d1 = (_Float16) 0.0f; m1 = (_Float16) 0.0f;
++            return;
++        }
++        if constexpr (WTYPE == 0) {
++            // Q4_K: 256 values = 144 B (16-byte aligned; base W verified 16B-aligned).
++            const int nsb = K >> 8, sb = k >> 8, q64 = (k >> 6) & 3;
++            const uint8_t * p = W + ((size_t) row * (size_t) nsb + (size_t) sb) * 144;
++            const uint4 hdr = *reinterpret_cast<const uint4 *>(p);
++            q0 = *reinterpret_cast<const uint4 *>(p + 16 + 32 * q64 + 16 * h);
++            const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
++            const uint32_t sc32 = (q64 >= 2) ? ((s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u))        : (s0 & 0x3F3F3F3Fu);
++            const uint32_t m32  = (q64 >= 2) ? (((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u)) : (s1 & 0x3F3F3F3Fu);
++            const int sh0 = 16 * (q64 & 1);
++            const mmb_r4_h2 dm  = __builtin_bit_cast(mmb_r4_h2, hdr.x) * mmb_r4_h2{(_Float16) 1.0f, (_Float16) -1.0f};
++            const mmb_r4_h2 p0  = dm * mmb_r4_h2{(_Float16)((sc32 >> sh0)       & 0xFFu), (_Float16)((m32 >> sh0)       & 0xFFu)};
++            const mmb_r4_h2 p1  = dm * mmb_r4_h2{(_Float16)((sc32 >> (sh0 + 8)) & 0xFFu), (_Float16)((m32 >> (sh0 + 8)) & 0xFFu)};
++            d0 = p0.x; m0 = p0.y;
++            d1 = p1.x; m1 = p1.y;
++        } else if constexpr (WTYPE == 1) {
++            // Q6_K: 256 values = 210 B (2-byte aligned; base W verified 2B-aligned).
++            const int nsb  = K >> 8, sb = k >> 8;
++            const int n    = (k >> 7) & 1;
++            const int part = (k >> 6) & 1;
++            const uint8_t * p = W + ((size_t) row * (size_t) nsb + (size_t) sb) * 210;
++            const float d     = mmb_h2f(*reinterpret_cast<const uint16_t *>(p + 208));
++            const int8_t * S  = reinterpret_cast<const int8_t *>(p + 192 + 8 * n);
++            const int s_base  = part ? 4 : 0;
++            d0 = (_Float16)(d * (float) S[s_base + h]);
++            d1 = (_Float16)(d * (float) S[s_base + 2 + h]);
++            q0 = mmb_r4_ld_u4_2b(p + 64 * n + 16 * h);        // ql_a[16]
++            q1 = mmb_r4_ld_u4_2b(p + 64 * n + 32 + 16 * h);   // ql_b[16]
++            q2 = mmb_r4_ld_u4_2b(p + 128 + 32 * n + 16 * h);  // qh[16]
++            aux0 = (uint32_t) part;
++        } else if constexpr (WTYPE == 2) {
++            // Q5_K: 256 values = 176 B (16-byte aligned; base W verified 16B-aligned).
++            const int nsb = K >> 8, sb = k >> 8, q64 = (k >> 6) & 3;
++            const uint8_t * p = W + ((size_t) row * (size_t) nsb + (size_t) sb) * 176;
++            const uint4 hdr = *reinterpret_cast<const uint4 *>(p);
++            const float dall = mmb_h2f((uint16_t)(hdr.x & 0xFFFFu));
++            const float dmin = mmb_h2f((uint16_t)(hdr.x >> 16));
++            auto sbyte = [&](const int i) -> uint32_t {
++                const uint32_t w = (i < 4) ? hdr.y : (i < 8) ? hdr.z : hdr.w;
++                return (w >> (8 * (i & 3))) & 0xFFu;
++            };
++            auto gsm = [&](const int j, _Float16 & dd, _Float16 & mm) {
++                const uint32_t q0b = sbyte(j), q4b = sbyte(j + 4);
++                uint32_t sc, mi;
++                if (j < 4) { sc = q0b & 63u; mi = q4b & 63u; }
++                else       { sc = (q4b & 0xFu) | ((sbyte(j - 4) >> 6) << 4); mi = (q4b >> 4) | ((q0b >> 6) << 4); }
++                dd = (_Float16)(dall * (float) sc);
++                mm = (_Float16)(-dmin * (float) mi);
++            };
++            gsm(2 * q64,     d0, m0);
++            gsm(2 * q64 + 1, d1, m1);
++            q0 = *reinterpret_cast<const uint4 *>(p + 48 + 32 * q64 + 16 * h);
++            q1 = *reinterpret_cast<const uint4 *>(p + 16 + 16 * h);
++            aux0 = (uint32_t)(2 * q64);
++        } else if constexpr (WTYPE == 3) {
++            // IQ4_XS: 256 values = 136 B (8-byte aligned; base W verified 8B-aligned, uint2 loads).
++            const int nsb = K >> 8, sb = k >> 8, q4 = (k >> 6) & 3;
++            const uint8_t * p = W + ((size_t) row * (size_t) nsb + (size_t) sb) * 136;
++            const float dh    = mmb_h2f(*reinterpret_cast<const uint16_t *>(p));
++            const uint32_t sh = *reinterpret_cast<const uint16_t *>(p + 2);
++            const uint32_t sl = p[4 + q4];
++            const int sA = (int)((sl & 0xFu) | (((sh >> (4 * q4))     & 3u) << 4));
++            const int sB = (int)((sl >> 4)   | (((sh >> (4 * q4 + 2)) & 3u) << 4));
++            d0 = (_Float16)(dh * (float)(sA - 32));
++            d1 = (_Float16)(dh * (float)(sB - 32));
++            q0 = mmb_r4_ld_u4_8b(p + 8 + 32 * q4);      // blk 0 (8B-aligned)
++            q1 = mmb_r4_ld_u4_8b(p + 8 + 32 * q4 + 16); // blk 1 (8B-aligned)
++            aux0 = (uint32_t) h;
++        } else if constexpr (WTYPE == 4) {
++            // Q4_1: 2 blocks x 20 B = 40 B per 64 values (4-byte aligned; base W verified 4B-aligned, u32 loads).
++            const int nb = K >> 5;
++            const uint8_t * p0 = W + ((size_t) row * (size_t) nb + (size_t)(k >> 5)) * 20;
++            const uint8_t * p1 = p0 + 20;
++            d0 = *reinterpret_cast<const _Float16 *>(p0);     m0 = *reinterpret_cast<const _Float16 *>(p0 + 2);
++            d1 = *reinterpret_cast<const _Float16 *>(p1);     m1 = *reinterpret_cast<const _Float16 *>(p1 + 2);
++            q0 = mmb_r4_ld_u4_4b(p0 + 4);
++            q1 = mmb_r4_ld_u4_4b(p1 + 4);
++            aux0 = (uint32_t) h;
++        } else {
++            // Q5_1: 2 blocks x 24 B = 48 B per 64 values (8-byte aligned; base W verified 8B-aligned, uint2 loads).
++            const int nb = K >> 5;
++            const uint8_t * p0 = W + ((size_t) row * (size_t) nb + (size_t)(k >> 5)) * 24;
++            const uint8_t * p1 = p0 + 24;
++            d0 = *reinterpret_cast<const _Float16 *>(p0);     m0 = *reinterpret_cast<const _Float16 *>(p0 + 2);
++            d1 = *reinterpret_cast<const _Float16 *>(p1);     m1 = *reinterpret_cast<const _Float16 *>(p1 + 2);
++            aux0 = *reinterpret_cast<const uint32_t *>(p0 + 4);
++            aux1 = *reinterpret_cast<const uint32_t *>(p1 + 4);
++            q0 = mmb_r4_ld_u4_8b(p0 + 8);
++            q1 = mmb_r4_ld_u4_8b(p1 + 8);
++            q2.x = (uint32_t) h;
++        }
++    }
++
++    __device__ __forceinline__ mmb_r4_h8 dequant8(const int hi, const int k2) const {
++        if constexpr (WTYPE == 0) {
++            const uint32_t raw0 = k2 ? q0.z : q0.x;
++            const uint32_t raw1 = k2 ? q0.w : q0.y;
++            const uint32_t w0 = hi ? ((raw0 >> 4) & 0x0F0F0F0Fu) : (raw0 & 0x0F0F0F0Fu);
++            const uint32_t w1 = hi ? ((raw1 >> 4) & 0x0F0F0F0Fu) : (raw1 & 0x0F0F0F0Fu);
++            const _Float16 dv = hi ? d1 : d0;
++            const _Float16 mv = hi ? m1 : m0;
++            const mmb_r4_h2 d2 = {dv, dv}, m2 = {mv, mv};
++            return mmb_r4_pack_h8(
++                mmb_r4_bpair_u8(w0, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w0, 2, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 2, (_Float16) 1024.0f) * d2 + m2);
++        } else if constexpr (WTYPE == 1) {
++            const uint4 & ql = hi ? q1 : q0;
++            const uint32_t ql0 = k2 ? ql.z : ql.x;
++            const uint32_t ql1 = k2 ? ql.w : ql.y;
++            const uint32_t qh0 = k2 ? q2.z : q2.x;
++            const uint32_t qh1 = k2 ? q2.w : q2.y;
++            const int part = (int) aux0;
++            const int qh_sh = (part ? 4 : 0) + (hi ? 2 : 0);
++            const uint32_t w0 = ((part ? (ql0 >> 4) : ql0) & 0x0F0F0F0Fu) | (((qh0 >> qh_sh) & 0x03030303u) << 4);
++            const uint32_t w1 = ((part ? (ql1 >> 4) : ql1) & 0x0F0F0F0Fu) | (((qh1 >> qh_sh) & 0x03030303u) << 4);
++            const _Float16 dv = hi ? d1 : d0;
++            const mmb_r4_h2 d2 = {dv, dv};
++            return mmb_r4_pack_h8(
++                mmb_r4_bpair_u8(w0, 0, (_Float16) 1056.0f) * d2,
++                mmb_r4_bpair_u8(w0, 2, (_Float16) 1056.0f) * d2,
++                mmb_r4_bpair_u8(w1, 0, (_Float16) 1056.0f) * d2,
++                mmb_r4_bpair_u8(w1, 2, (_Float16) 1056.0f) * d2);
++        } else if constexpr (WTYPE == 2) {
++            const uint32_t raw0 = k2 ? q0.z : q0.x;
++            const uint32_t raw1 = k2 ? q0.w : q0.y;
++            const uint32_t h0   = k2 ? q1.z : q1.x;
++            const uint32_t h1   = k2 ? q1.w : q1.y;
++            const int bit = (int) aux0 + hi;
++            const uint32_t w0 = ((hi ? (raw0 >> 4) : raw0) & 0x0F0F0F0Fu) | (((h0 >> bit) & 0x01010101u) << 4);
++            const uint32_t w1 = ((hi ? (raw1 >> 4) : raw1) & 0x0F0F0F0Fu) | (((h1 >> bit) & 0x01010101u) << 4);
++            const _Float16 dv = hi ? d1 : d0;
++            const _Float16 mv = hi ? m1 : m0;
++            const mmb_r4_h2 d2 = {dv, dv}, m2 = {mv, mv};
++            return mmb_r4_pack_h8(
++                mmb_r4_bpair_u8(w0, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w0, 2, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 2, (_Float16) 1024.0f) * d2 + m2);
++        } else if constexpr (WTYPE == 3) {
++            // IQ4_XS: aux0 = h (0 -> low nibbles, 1 -> high nibbles)
++            const uint4 & qb = hi ? q1 : q0;
++            const uint32_t r0 = k2 ? qb.z : qb.x;
++            const uint32_t r1 = k2 ? qb.w : qb.y;
++            const uint32_t w0 = mmb_r4_iq4_lut4(aux0 ? ((r0 >> 4) & 0x0F0F0F0Fu) : (r0 & 0x0F0F0F0Fu));
++            const uint32_t w1 = mmb_r4_iq4_lut4(aux0 ? ((r1 >> 4) & 0x0F0F0F0Fu) : (r1 & 0x0F0F0F0Fu));
++            const _Float16 dv = hi ? d1 : d0;
++            const mmb_r4_h2 d2 = {dv, dv};
++            return mmb_r4_pack_h8(
++                mmb_r4_bpair_u8(w0, 0, (_Float16) 1152.0f) * d2,
++                mmb_r4_bpair_u8(w0, 2, (_Float16) 1152.0f) * d2,
++                mmb_r4_bpair_u8(w1, 0, (_Float16) 1152.0f) * d2,
++                mmb_r4_bpair_u8(w1, 2, (_Float16) 1152.0f) * d2);
++        } else if constexpr (WTYPE == 4) {
++            // Q4_1: aux0 = h
++            const uint4 & qb = hi ? q1 : q0;
++            const uint32_t r0 = k2 ? qb.z : qb.x;
++            const uint32_t r1 = k2 ? qb.w : qb.y;
++            const uint32_t w0 = aux0 ? ((r0 >> 4) & 0x0F0F0F0Fu) : (r0 & 0x0F0F0F0Fu);
++            const uint32_t w1 = aux0 ? ((r1 >> 4) & 0x0F0F0F0Fu) : (r1 & 0x0F0F0F0Fu);
++            const _Float16 dv = hi ? d1 : d0, mv = hi ? m1 : m0;
++            const mmb_r4_h2 d2 = {dv, dv}, m2 = {mv, mv};
++            return mmb_r4_pack_h8(
++                mmb_r4_bpair_u8(w0, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w0, 2, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 2, (_Float16) 1024.0f) * d2 + m2);
++        } else {
++            // Q5_1: q2.x = h
++            const uint4 & qb = hi ? q1 : q0;
++            const uint32_t qh = hi ? aux1 : aux0;
++            const uint32_t r0 = k2 ? qb.z : qb.x;
++            const uint32_t r1 = k2 ? qb.w : qb.y;
++            const int h_shift = (q2.x ? 16 : 0) + (k2 ? 8 : 0);
++            const uint32_t b0 = (qh >> h_shift)       & 0xFu;
++            const uint32_t b1 = (qh >> (h_shift + 4)) & 0xFu;
++            const uint32_t s0 = (b0 & 1 ? 0x10u : 0u) | (b0 & 2 ? 0x1000u : 0u) | (b0 & 4 ? 0x100000u : 0u) | (b0 & 8 ? 0x10000000u : 0u);
++            const uint32_t s1 = (b1 & 1 ? 0x10u : 0u) | (b1 & 2 ? 0x1000u : 0u) | (b1 & 4 ? 0x100000u : 0u) | (b1 & 8 ? 0x10000000u : 0u);
++            const uint32_t w0 = (q2.x ? ((r0 >> 4) & 0x0F0F0F0Fu) : (r0 & 0x0F0F0F0Fu)) | s0;
++            const uint32_t w1 = (q2.x ? ((r1 >> 4) & 0x0F0F0F0Fu) : (r1 & 0x0F0F0F0Fu)) | s1;
++            const _Float16 dv = hi ? d1 : d0, mv = hi ? m1 : m0;
++            const mmb_r4_h2 d2 = {dv, dv}, m2 = {mv, mv};
++            return mmb_r4_pack_h8(
++                mmb_r4_bpair_u8(w0, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w0, 2, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 0, (_Float16) 1024.0f) * d2 + m2,
++                mmb_r4_bpair_u8(w1, 2, (_Float16) 1024.0f) * d2 + m2);
++        }
++    }
++};
++
++template <int WTYPE>
++__launch_bounds__(128, 3)
++__global__ void mmb_dense_f16_r4_kernel(
++        const uint8_t  * __restrict__ W,
++        const _Float16 * __restrict__ Xh,
++        float          * __restrict__ D,
++        uint16_t       * __restrict__ Dh,
++        const bool store_f32,
++        const int M, const int K, const int T) {
++#if defined(RDNA4)
++    constexpr int BM = 128, BN = 128, BK = 64, LD = BK + 8;
++    const int n_m = gridDim.x;
++    const int n_n = gridDim.y;
++    const int linear = blockIdx.y * n_m + blockIdx.x;
++    constexpr int SWZ = 8;
++    const int grp_tiles = SWZ * n_n;
++    const int grp = linear / grp_tiles;
++    const int first_m = grp * SWZ;
++    const int cur_swz = (first_m + SWZ <= n_m) ? SWZ : (n_m - first_m);
++    const int rem = linear - grp * grp_tiles;
++    const int bm_idx = first_m + (rem % cur_swz);
++    const int bn_idx = rem / cur_swz;
++    const int m0 = bm_idx * BM;
++    const int n0 = bn_idx * BN;
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int lane = tid & 31;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++
++    __shared__ __align__(16) _Float16 Bs[BN * LD];
++
++    const int row_t  = n0 + tid;
++    const int row_m0 = m0 + wid * 32 + l16;
++    const int row_m1 = row_m0 + 16;
++
++    v8f acc[8][2];
++#pragma unroll
++    for (int t = 0; t < 8; ++t)
++#pragma unroll
++        for (int n = 0; n < 2; ++n)
++            acc[t][n] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++
++    mmb_r4_wslice<WTYPE> ws0, ws1;
++
++    for (int k = 0; k < K; k += BK) {
++        ws0.load(W, row_m0, M, K, k, h);
++        ws1.load(W, row_m1, M, K, k, h);
++
++        uint4 * b_dst = reinterpret_cast<uint4 *>(Bs + tid * LD);
++        if (row_t < T) {
++            const uint4 * xp = reinterpret_cast<const uint4 *>(Xh + (size_t) row_t * K + k);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) b_dst[j] = xp[j];
++        } else {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) b_dst[j] = make_uint4(0u, 0u, 0u, 0u);
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int hi = 0; hi < 2; ++hi) {
++#pragma unroll
++            for (int k2 = 0; k2 < 2; ++k2) {
++                const int c8 = 4 * hi + 2 * h + k2;
++                const _Float16 * bp = Bs + l16 * LD + c8 * 8;
++                const mmb_r4_h8 b0 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 0 * 16 * LD);
++                const mmb_r4_h8 b1 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 1 * 16 * LD);
++                const mmb_r4_h8 b2 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 2 * 16 * LD);
++                const mmb_r4_h8 b3 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 3 * 16 * LD);
++                const mmb_r4_h8 a0 = ws0.dequant8(hi, k2);
++                const mmb_r4_h8 a1 = ws1.dequant8(hi, k2);
++                const mmb_r4_h8 b4 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 4 * 16 * LD);
++                const mmb_r4_h8 b5 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 5 * 16 * LD);
++                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b0, a0, acc[0][0]);
++                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b0, a1, acc[0][1]);
++                const mmb_r4_h8 b6 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 6 * 16 * LD);
++                const mmb_r4_h8 b7 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 7 * 16 * LD);
++                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b1, a0, acc[1][0]);
++                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b1, a1, acc[1][1]);
++                acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b2, a0, acc[2][0]);
++                acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b2, a1, acc[2][1]);
++                acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b3, a0, acc[3][0]);
++                acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b3, a1, acc[3][1]);
++                acc[4][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b4, a0, acc[4][0]);
++                acc[4][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b4, a1, acc[4][1]);
++                acc[5][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b5, a0, acc[5][0]);
++                acc[5][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b5, a1, acc[5][1]);
++                acc[6][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b6, a0, acc[6][0]);
++                acc[6][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b6, a1, acc[6][1]);
++                acc[7][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b7, a0, acc[7][0]);
++                acc[7][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b7, a1, acc[7][1]);
++            }
++        }
++        __syncthreads();
++    }
++
++#pragma unroll
++    for (int n = 0; n < 2; ++n) {
++        const int m = m0 + wid * 32 + n * 16 + l16;
++        if (m < M) {
++#pragma unroll
++            for (int t = 0; t < 8; ++t) {
++                const int t_base = n0 + t * 16 + 8 * h;
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const int tv = t_base + e;
++                    if (tv < T) {
++                        const float val = acc[t][n][e];
++                        if (store_f32) D[(size_t) tv * M + m] = val;
++                        if (Dh != nullptr) Dh[(size_t) tv * M + m] = mmb_f2bf(val);
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(Xh); GGML_UNUSED(D); GGML_UNUSED(Dh); GGML_UNUSED(store_f32);
++    GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(T);
++#endif
++}
++
++template <int WTYPE>
++__launch_bounds__(128, 3)
++__global__ void mmb_glu_f16_r4_kernel(
++        const uint8_t  * __restrict__ Wg,
++        const uint8_t  * __restrict__ Wu,
++        const _Float16 * __restrict__ Xh,
++        float          * __restrict__ D_glu,
++        _Float16       * __restrict__ D_glu_f16,
++        const int M, const int K, const int T) {
++#if defined(RDNA4)
++    constexpr int BM = 64, BN = 128, BK = 64, LD = BK + 8;
++    const int n_m = gridDim.x;
++    const int n_n = gridDim.y;
++    const int linear = blockIdx.y * n_m + blockIdx.x;
++    constexpr int SWZ = 8;
++    const int grp_tiles = SWZ * n_n;
++    const int grp = linear / grp_tiles;
++    const int first_m = grp * SWZ;
++    const int cur_swz = (first_m + SWZ <= n_m) ? SWZ : (n_m - first_m);
++    const int rem = linear - grp * grp_tiles;
++    const int bm_idx = first_m + (rem % cur_swz);
++    const int bn_idx = rem / cur_swz;
++    const int m0 = bm_idx * BM;
++    const int n0 = bn_idx * BN;
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int lane = tid & 31;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++
++    __shared__ __align__(16) _Float16 Bs[BN * LD];
++
++    const int row_t = n0 + tid;
++    const int row_m = m0 + wid * 16 + l16;
++
++    v8f acc_g[8], acc_u[8];
++#pragma unroll
++    for (int t = 0; t < 8; ++t) {
++        acc_g[t] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++        acc_u[t] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++    }
++
++    mmb_r4_wslice<WTYPE> wsg, wsu;
++
++    for (int k = 0; k < K; k += BK) {
++        wsg.load(Wg, row_m, M, K, k, h);
++        wsu.load(Wu, row_m, M, K, k, h);
++
++        uint4 * b_dst = reinterpret_cast<uint4 *>(Bs + tid * LD);
++        if (row_t < T) {
++            const uint4 * xp = reinterpret_cast<const uint4 *>(Xh + (size_t) row_t * K + k);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) b_dst[j] = xp[j];
++        } else {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) b_dst[j] = make_uint4(0u, 0u, 0u, 0u);
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int hi = 0; hi < 2; ++hi) {
++#pragma unroll
++            for (int k2 = 0; k2 < 2; ++k2) {
++                const int c8 = 4 * hi + 2 * h + k2;
++                const _Float16 * bp = Bs + l16 * LD + c8 * 8;
++                const mmb_r4_h8 b0 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 0 * 16 * LD);
++                const mmb_r4_h8 b1 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 1 * 16 * LD);
++                const mmb_r4_h8 b2 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 2 * 16 * LD);
++                const mmb_r4_h8 b3 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 3 * 16 * LD);
++                const mmb_r4_h8 ag = wsg.dequant8(hi, k2);
++                const mmb_r4_h8 au = wsu.dequant8(hi, k2);
++                const mmb_r4_h8 b4 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 4 * 16 * LD);
++                const mmb_r4_h8 b5 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 5 * 16 * LD);
++                acc_g[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b0, ag, acc_g[0]);
++                acc_u[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b0, au, acc_u[0]);
++                const mmb_r4_h8 b6 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 6 * 16 * LD);
++                const mmb_r4_h8 b7 = *reinterpret_cast<const mmb_r4_h8 *>(bp + 7 * 16 * LD);
++                acc_g[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b1, ag, acc_g[1]);
++                acc_u[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b1, au, acc_u[1]);
++                acc_g[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b2, ag, acc_g[2]);
++                acc_u[2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b2, au, acc_u[2]);
++                acc_g[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b3, ag, acc_g[3]);
++                acc_u[3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b3, au, acc_u[3]);
++                acc_g[4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b4, ag, acc_g[4]);
++                acc_u[4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b4, au, acc_u[4]);
++                acc_g[5] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b5, ag, acc_g[5]);
++                acc_u[5] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b5, au, acc_u[5]);
++                acc_g[6] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b6, ag, acc_g[6]);
++                acc_u[6] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b6, au, acc_u[6]);
++                acc_g[7] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b7, ag, acc_g[7]);
++                acc_u[7] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b7, au, acc_u[7]);
++            }
++        }
++        __syncthreads();
++    }
++
++    if (row_m < M) {
++#pragma unroll
++        for (int t = 0; t < 8; ++t) {
++            const int t_base = n0 + t * 16 + 8 * h;
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int tv = t_base + e;
++                if (tv < T) {
++                    const float g = acc_g[t][e];
++                    const float u = acc_u[t][e];
++                    const float out = (g / (1.0f + expf(-g))) * u;
++                    const size_t idx = (size_t) tv * M + row_m;
++                    D_glu[idx] = out;
++                    if (D_glu_f16 != nullptr) D_glu_f16[idx] = (_Float16) out;
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED(Wg); GGML_UNUSED(Wu); GGML_UNUSED(Xh); GGML_UNUSED(D_glu); GGML_UNUSED(D_glu_f16);
++    GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(T);
++#endif
++}
+ #endif
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -4351,6 +4979,252 @@ static const uint16_t * mmb_bf16_activation(ggml_backend_cuda_context & ctx, con
+     return buf;
+ }
+ 
++// 2-slot reusable per-context F16 activation cache (scoped to &ctx, multi-GPU thread-safe):
++// Keyed on (mmb_root(t), t->data, n, stream_no) so ggml-alloc address reuse across layers never aliases.
++// Slot A holds current input activation; GLU side-writes F16 SwiGLU output into Slot B so downstream
++// ffn_out hits Slot B with zero cvt_f32_f16 launch and zero FP32 readback.
++#if defined(GGML_USE_HIP)
++static void mmb_f16_buf_del(void * p) { delete static_cast<ggml_cuda_pool_alloc<_Float16> *>(p); }
++
++struct mmb_f16_cache_slot {
++    const ggml_tensor * root = nullptr;
++    const void * data = nullptr;
++    size_t n_valid = 0;
++    size_t cap = 0;
++    int stream_no = -1;
++    ggml_cuda_pool_alloc<_Float16> * buf = nullptr;
++};
++
++struct mmb_f16_ctx_cache {
++    mmb_f16_cache_slot s[2];
++    int next_evict = 0;
++};
++
++static std::mutex g_mmb_f16_mtx;
++static std::unordered_map<const ggml_backend_cuda_context *, mmb_f16_ctx_cache> g_mmb_f16_act;
++
++static void mmb_f16_clear_ctx_act(const ggml_backend_cuda_context * ctx) {
++    if (!ctx) return;
++    std::vector<ggml_cuda_pool_alloc<_Float16> *> to_kill;
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_f16_mtx);
++        auto it = g_mmb_f16_act.find(ctx);
++        if (it != g_mmb_f16_act.end()) {
++            for (int i = 0; i < 2; ++i) {
++                if (it->second.s[i].buf) to_kill.push_back(it->second.s[i].buf);
++                it->second.s[i] = mmb_f16_cache_slot{};
++            }
++            it->second.next_evict = 0;
++        }
++    }
++    auto * ctx_mut = const_cast<ggml_backend_cuda_context *>(ctx);
++    for (auto * b : to_kill) ctx_mut->pool_stack_kill(b);
++}
++
++static void mmb_f16_release_all() {
++    std::vector<std::pair<ggml_backend_cuda_context *, ggml_cuda_pool_alloc<_Float16> *>> to_kill;
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_f16_mtx);
++        for (auto & kv : g_mmb_f16_act) {
++            auto * ctx_mut = const_cast<ggml_backend_cuda_context *>(kv.first);
++            for (int i = 0; i < 2; ++i) {
++                if (kv.second.s[i].buf) to_kill.push_back({ ctx_mut, kv.second.s[i].buf });
++            }
++        }
++        g_mmb_f16_act.clear();
++    }
++    for (auto & p : to_kill) p.first->pool_stack_kill(p.second);
++}
++
++static void mmb_f16_invalidate_data(const ggml_backend_cuda_context & ctx, const void * data) {
++    if (!data) return;
++    std::lock_guard<std::mutex> lk(g_mmb_f16_mtx);
++    auto it = g_mmb_f16_act.find(&ctx);
++    if (it == g_mmb_f16_act.end()) return;
++    for (int i = 0; i < 2; ++i) {
++        if (it->second.s[i].data == data) {
++            it->second.s[i].root = nullptr;
++            it->second.s[i].data = nullptr;
++            it->second.s[i].n_valid = 0;
++        }
++    }
++}
++
++static _Float16 * mmb_f16_reserve_slot(ggml_backend_cuda_context & ctx, const ggml_tensor * key_root,
++                                       const void * key_data, const size_t n,
++                                       const ggml_tensor * protect_root = nullptr) {
++    ggml_cuda_pool_alloc<_Float16> * to_kill = nullptr;
++    ggml_cuda_pool_alloc<_Float16> * existing_buf = nullptr;
++    size_t existing_cap = 0;
++    int chosen = 0;
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_f16_mtx);
++        auto & c = g_mmb_f16_act[&ctx];
++        chosen = -1;
++        for (int i = 0; i < 2; ++i) {
++            if (c.s[i].root == key_root && c.s[i].data == key_data) { chosen = i; break; }
++        }
++        if (chosen < 0) {
++            for (int i = 0; i < 2; ++i) {
++                if (c.s[i].root == nullptr && c.s[i].buf != nullptr && c.s[i].cap >= n) { chosen = i; break; }
++            }
++        }
++        if (chosen < 0) {
++            for (int i = 0; i < 2; ++i) {
++                if (c.s[i].root == nullptr) { chosen = i; break; }
++            }
++        }
++        if (chosen < 0) {
++            int cand = c.next_evict;
++            if (protect_root != nullptr && c.s[cand].root == protect_root) cand ^= 1;
++            chosen = cand;
++            c.next_evict = chosen ^ 1;
++        }
++        if (c.s[chosen].buf != nullptr && c.s[chosen].cap >= n) {
++            existing_buf = c.s[chosen].buf;
++            existing_cap = c.s[chosen].cap;
++        } else {
++            to_kill = c.s[chosen].buf;
++            c.s[chosen].buf = nullptr;
++            c.s[chosen].cap = 0;
++        }
++        c.s[chosen].root = nullptr;
++        c.s[chosen].data = nullptr;
++        c.s[chosen].n_valid = 0;
++    }
++    if (to_kill) ctx.pool_stack_kill(to_kill);
++    ggml_cuda_pool_alloc<_Float16> * buf = existing_buf;
++    size_t cap = existing_cap;
++    if (!buf) {
++        buf = new ggml_cuda_pool_alloc<_Float16>(ctx.pool(), n);
++        ctx.pool_stack_push(buf, (void *) buf->get(), mmb_f16_buf_del, n * sizeof(_Float16), ggml_backend_cuda_context::POOL_STACK_MMB);
++        cap = n;
++    }
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_f16_mtx);
++        auto & sl = g_mmb_f16_act[&ctx].s[chosen];
++        sl.buf = buf;
++        sl.cap = cap;
++        sl.root = key_root;
++        sl.data = key_data;
++        sl.n_valid = n;
++        sl.stream_no = ctx.curr_stream_no;
++    }
++    return buf->get();
++}
++
++static const _Float16 * mmb_f16_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
++                                           const size_t n, cudaStream_t stream) {
++    const ggml_tensor * root = mmb_root(src1);
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_f16_mtx);
++        auto it = g_mmb_f16_act.find(&ctx);
++        if (it != g_mmb_f16_act.end()) {
++            for (int i = 0; i < 2; ++i) {
++                const auto & sl = it->second.s[i];
++                if (sl.buf != nullptr && sl.root == root && sl.data == src1->data &&
++                    sl.n_valid == n && sl.stream_no == ctx.curr_stream_no) {
++                    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++                        g_mmb_f16_r4_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
++                    }
++                    return sl.buf->get();
++                }
++            }
++        }
++    }
++    _Float16 * dst_f16 = mmb_f16_reserve_slot(ctx, root, src1->data, n);
++    mmb_cvt_f32_f16_kernel<<<(unsigned)(((n + 3) / 4 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, dst_f16, n);
++    CUDA_CHECK(cudaGetLastError());
++    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++        g_mmb_f16_r4_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
++    }
++    return dst_f16;
++}
++#else
++static void mmb_f16_clear_ctx_act(const ggml_backend_cuda_context *) {}
++static void mmb_f16_release_all() {}
++#endif // defined(GGML_USE_HIP)
++
++static void mmb_dense_f16_r4_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++                                    const ggml_tensor * src1, ggml_tensor * dst) {
++#if defined(GGML_USE_HIP)
++    GGML_ASSERT(ctx.device >= 0 && ctx.device < ggml_cuda_info().device_count &&
++                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
++    cudaStream_t stream = ctx.stream();
++    const int K = (int) src0->ne[0], M = (int) src0->ne[1];
++    const int T = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
++    const int wid = mmb_f16_r4_wtype_id(src0->type);
++    GGML_ASSERT(wid >= 0 && wid < 6);
++    const _Float16 * xhp = mmb_f16_activation(ctx, src1, (size_t) T * K, stream);
++    mmb_f16_invalidate_data(ctx, dst->data);
++    const uint8_t  * W   = (const uint8_t *) src0->data;
++    float          * D   = (float *) dst->data;
++    uint16_t       * Dh  = nullptr;
++    bool store_f32       = true;
++    if (ggml_cuda_mmb_blk16() && ggml_cuda_mmb_is_bf16_only(dst) && (M & 7) == 0) {
++        Dh = (uint16_t *) dst->data;
++        store_f32 = false;
++    }
++    if (ctx.device < GGML_CUDA_MAX_DEVICES) {
++        g_mmb_f16_r4_census[ctx.device].dense[wid].fetch_add(1, std::memory_order_relaxed);
++    }
++    const dim3 grid((M + 127) / 128, (T + 127) / 128);
++    switch (wid) {
++        case 0: mmb_dense_f16_r4_kernel<0><<<grid, 128, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        case 1: mmb_dense_f16_r4_kernel<1><<<grid, 128, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        case 2: mmb_dense_f16_r4_kernel<2><<<grid, 128, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        case 3: mmb_dense_f16_r4_kernel<3><<<grid, 128, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        case 4: mmb_dense_f16_r4_kernel<4><<<grid, 128, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        case 5: mmb_dense_f16_r4_kernel<5><<<grid, 128, 0, stream>>>(W, xhp, D, Dh, store_f32, M, K, T); break;
++        default: GGML_ABORT("mmb_dense_f16_r4_launch: unsupported type");
++    }
++    CUDA_CHECK(cudaGetLastError());
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst);
++#endif
++}
++
++static void mmb_glu_f16_r4_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw,
++                                  const ggml_tensor * src1, ggml_tensor * glu) {
++#if defined(GGML_USE_HIP)
++    GGML_ASSERT(ctx.device >= 0 && ctx.device < ggml_cuda_info().device_count &&
++                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
++    cudaStream_t stream = ctx.stream();
++    const int K = (int) gw->ne[0], M = (int) gw->ne[1];
++    const int T = (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
++    const int wid = mmb_f16_r4_wtype_id(gw->type);
++    GGML_ASSERT(wid >= 0 && wid < 6);
++    const ggml_tensor * src1_root = mmb_root(src1);
++    const ggml_tensor * glu_root  = mmb_root(glu);
++    const _Float16 * xhp = mmb_f16_activation(ctx, src1, (size_t) T * K, stream);
++    _Float16 * glu_f16 = (glu->data != src1->data && glu_root != src1_root)
++        ? mmb_f16_reserve_slot(ctx, glu_root, glu->data, (size_t) T * M, src1_root)
++        : nullptr;
++    if (ctx.device < GGML_CUDA_MAX_DEVICES) {
++        g_mmb_f16_r4_census[ctx.device].glu[wid].fetch_add(1, std::memory_order_relaxed);
++        if (glu_f16 != nullptr) {
++            g_mmb_f16_r4_census[ctx.device].act_glu_side.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    const uint8_t  * Wg  = (const uint8_t *) gw->data;
++    const uint8_t  * Wu  = (const uint8_t *) uw->data;
++    float          * D   = (float *) glu->data;
++    const dim3 grid((M + 63) / 64, (T + 127) / 128);
++    switch (wid) {
++        case 0: mmb_glu_f16_r4_kernel<0><<<grid, 128, 0, stream>>>(Wg, Wu, xhp, D, glu_f16, M, K, T); break;
++        case 1: mmb_glu_f16_r4_kernel<1><<<grid, 128, 0, stream>>>(Wg, Wu, xhp, D, glu_f16, M, K, T); break;
++        case 2: mmb_glu_f16_r4_kernel<2><<<grid, 128, 0, stream>>>(Wg, Wu, xhp, D, glu_f16, M, K, T); break;
++        case 3: mmb_glu_f16_r4_kernel<3><<<grid, 128, 0, stream>>>(Wg, Wu, xhp, D, glu_f16, M, K, T); break;
++        case 4: mmb_glu_f16_r4_kernel<4><<<grid, 128, 0, stream>>>(Wg, Wu, xhp, D, glu_f16, M, K, T); break;
++        case 5: mmb_glu_f16_r4_kernel<5><<<grid, 128, 0, stream>>>(Wg, Wu, xhp, D, glu_f16, M, K, T); break;
++        default: GGML_ABORT("mmb_glu_f16_r4_launch: unsupported type");
++    }
++    CUDA_CHECK(cudaGetLastError());
++#else
++    GGML_UNUSED(ctx); GGML_UNUSED(gw); GGML_UNUSED(uw); GGML_UNUSED(src1); GGML_UNUSED(glu);
++#endif
++}
++
+ // Shadow BF16 copies of IQ4_NL dense weights: dequantised once (same LUT*scale -> BF16 RNE as mmb_dq_row36, so the
+ // WMMA inputs are bitwise identical) so the dense GEMM runs the dequant-free WTYPE=2 path.
+ __global__ void mmb_dq_q6k_bf16_kernel(const uint8_t * __restrict__ W, uint16_t * __restrict__ out, const size_t nblocks) {
+@@ -4761,6 +5635,7 @@ void ggml_cuda_mmb_begin_graph() {
+     s.cache.clear();
+     for (auto & e : s.slots) { e.root = nullptr; e.data = nullptr; e.n = 0; }
+     mmb_fp8_clear_ctx_act(g_mmb_active_ctx);
++    mmb_f16_clear_ctx_act(g_mmb_active_ctx);
+ }
+ // wip/slab-transient-absorption (step 2b-2): end-of-compute yield for ONE context.  Frees the per-graph
+ // activation cache and the producer-slot buffers, keeping every key/mark map intact (the marks describe the
+@@ -4772,6 +5647,7 @@ void ggml_cuda_mmb_yield_caches(const ggml_backend_cuda_context * ctx) {
+         return;
+     }
+     mmb_fp8_clear_ctx_act(ctx);
++    mmb_f16_clear_ctx_act(ctx);
+     const auto it = g_mmb_state.find(ctx);
+     if (it == g_mmb_state.end()) {
+         return;
+@@ -4796,6 +5672,7 @@ void ggml_cuda_mmb_yield_caches(const ggml_backend_cuda_context * ctx) {
+ void ggml_cuda_mmb_release_all() {
+     ggml_cuda_mmb_begin_graph();
+     mmb_fp8_release_all();
++    mmb_f16_release_all();
+     // free every context's cache/slots, including any that is not the active one
+     for (auto & kv : g_mmb_state) {
+         mmb_ctx_state & s = kv.second;
+@@ -4834,6 +5711,7 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
+     if (mmb_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
+     if (mmb_fp8_supported_mm(src0, src1, dst, device, capturing)) return true;
+     if (mmb_q80_i8_supported_mm(src0, src1, dst, device, capturing)) return true;
++    if (mmb_f16_r4_supported_mm(src0, src1, dst, device, capturing)) return true;
+     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+     if (src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
+@@ -4885,6 +5763,7 @@ bool ggml_cuda_mmb_reads_bf16_act(const ggml_tensor * src0, const ggml_tensor *
+     if (mmb_i8_supported_mm(src0, src1, dst)) return false;
+     if (mmb_fp8_supported_mm(src0, src1, dst)) return false;
+     if (mmb_q80_i8_supported_mm(src0, src1, dst)) return false;
++    if (mmb_f16_r4_supported_mm(src0, src1, dst)) return false;
+     if (src0->type != GGML_TYPE_F32) return true;
+     return mmb_tiny_m_f32_ok(src0->ne[0], src0->ne[1]);
+ }
+@@ -4920,6 +5799,10 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         mmb_dense_q80_i8_launch(ctx, src0, src1, dst);
+         return;
+     }
++    if (mmb_f16_r4_supported_mm(src0, src1, dst, ctx.device)) {
++        mmb_dense_f16_r4_launch(ctx, src0, src1, dst);
++        return;
++    }
+ #endif
+     cudaStream_t stream = ctx.stream();
+     const int K = (int) src0->ne[0], M = (int) src0->ne[1];
+@@ -5408,16 +6291,15 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+ bool ggml_cuda_mmb_supported_dense_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * glu, int device, bool capturing) {
+ #if defined(GGML_USE_HIP)
+     if (capturing || !mmb_enabled_for_device(device) || !gw || !uw || !src1 || !glu) return false;
+-    const bool use_i8 = mmb_i8_enabled();
+-    const bool use_fp8 = !use_i8 && mmb_fp8_enabled();
+-    const bool use_q80_i8 = !use_i8 && !use_fp8 && mmb_q80_i8_enabled();
++    const bool use_i8     = mmb_i8_enabled();
++    const bool use_fp8    = !use_i8 && mmb_fp8_enabled();
++    const bool try_q80_i8 = !use_i8 && !use_fp8 && mmb_q80_i8_enabled() && mmb_q80_i8_glu_enabled();
++    const bool try_f16_r4 = !use_i8 && !use_fp8 && mmb_f16_r4_enabled() && mmb_f16_r4_glu_enabled();
+     if (use_i8) {
+         if (!mmb_i8_glu_enabled()) return false;
+     } else if (use_fp8) {
+         if (!mmb_fp8_glu_enabled()) return false;
+-    } else if (use_q80_i8) {
+-        if (!mmb_q80_i8_glu_enabled()) return false;
+-    } else {
++    } else if (!try_q80_i8 && !try_f16_r4) {
+         return false;
+     }
+     if (gw->type != uw->type) return false;
+@@ -5436,8 +6318,17 @@ bool ggml_cuda_mmb_supported_dense_glu(const ggml_tensor * gw, const ggml_tensor
+         return mmb_fp8_supported_mm(gw, src1, glu->src[0], device, capturing) &&
+                mmb_fp8_supported_mm(uw, src1, glu->src[1], device, capturing);
+     }
+-    return mmb_q80_i8_supported_mm(gw, src1, glu->src[0], device, capturing) &&
+-           mmb_q80_i8_supported_mm(uw, src1, glu->src[1], device, capturing);
++    if (try_q80_i8 &&
++        mmb_q80_i8_supported_mm(gw, src1, glu->src[0], device, capturing) &&
++        mmb_q80_i8_supported_mm(uw, src1, glu->src[1], device, capturing)) {
++        return true;
++    }
++    if (try_f16_r4 && !ggml_cuda_mmb_is_bf16_only(glu) &&
++        mmb_f16_r4_supported_mm(gw, src1, glu->src[0], device, capturing) &&
++        mmb_f16_r4_supported_mm(uw, src1, glu->src[1], device, capturing)) {
++        return true;
++    }
++    return false;
+ #else
+     GGML_UNUSED(gw); GGML_UNUSED(uw); GGML_UNUSED(src1); GGML_UNUSED(glu); GGML_UNUSED(device); GGML_UNUSED(capturing);
+     return false;
+@@ -5466,6 +6357,10 @@ void ggml_cuda_mul_mat_mmb_dense_glu(ggml_backend_cuda_context & ctx, const ggml
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
++    if (!mmb_i8_enabled() && !mmb_fp8_enabled() && mmb_f16_r4_enabled() && mmb_f16_r4_wtype_id(gw->type) >= 0) {
++        mmb_glu_f16_r4_launch(ctx, gw, uw, src1, glu);
++        return;
++    }
+     if (mmb_i8_enabled()) {
+         const auto act = mmb_i8_activation(ctx, src1, K, T, stream);
+         const uint8_t * x_i8 = act.first;
+@@ -5598,35 +6493,67 @@ void ggml_cuda_mmb_fp8_note_declined(int device, const ggml_tensor * src0, const
+     const bool use_i8 = mmb_i8_enabled();
+     const bool use_fp8 = !use_i8 && mmb_fp8_enabled();
+     if (!use_i8 && !use_fp8) {
+-        if (!mmb_q80_i8_enabled() || !mmb_dbg() || !src0 || !src1 || !dst) return;
++        if (!mmb_dbg() || !src0 || !src1 || !dst) return;
+         if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
+-        if (src0->type != GGML_TYPE_Q8_0 || src0->ne[2] != 1 || src0->ne[3] != 1) return;
++        if (src0->ne[2] != 1 || src0->ne[3] != 1) return;
+         if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return;
+         if (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) return;
+         const int64_t K = src0->ne[0], M = src0->ne[1];
+         const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
+-        auto & cq = g_mmb_q80_census[device];
+-        if (T < mmb_q80_i8_min_t() || T > INT32_MAX / 4) {
+-            cq.fb_short_t.fetch_add(1, std::memory_order_relaxed);
+-            return;
+-        }
+-        if (!mmb_enabled_for_device(device)) {
+-            cq.fb_mmb_off.fetch_add(1, std::memory_order_relaxed);
+-            return;
+-        }
+-        if (device >= ggml_cuda_info().device_count || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) {
+-            cq.fb_non_rdna4.fetch_add(1, std::memory_order_relaxed);
++        if (mmb_q80_i8_enabled() && src0->type == GGML_TYPE_Q8_0) {
++            auto & cq = g_mmb_q80_census[device];
++            if (T < mmb_q80_i8_min_t() || T > INT32_MAX / 4) {
++                cq.fb_short_t.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (!mmb_enabled_for_device(device)) {
++                cq.fb_mmb_off.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (device >= ggml_cuda_info().device_count || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) {
++                cq.fb_non_rdna4.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (K < 64 || (K % 64) != 0 || M < 128 ||
++                src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T ||
++                !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
++                (((uintptr_t) src0->data & 3u) != 0u)) {
++                cq.fb_shape.fetch_add(1, std::memory_order_relaxed);
++                if (M < 128) cq.fb_shape_m.fetch_add(1, std::memory_order_relaxed);
++                if (K < 64 || (K % 64) != 0) cq.fb_shape_k.fetch_add(1, std::memory_order_relaxed);
++                if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) cq.fb_shape_rows.fetch_add(1, std::memory_order_relaxed);
++                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) cq.fb_shape_contig.fetch_add(1, std::memory_order_relaxed);
++            }
+             return;
+         }
+-        if (K < 64 || (K % 64) != 0 || M < 128 ||
+-            src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T ||
+-            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
+-            (((uintptr_t) src0->data & 3u) != 0u)) {
+-            cq.fb_shape.fetch_add(1, std::memory_order_relaxed);
+-            if (M < 128) cq.fb_shape_m.fetch_add(1, std::memory_order_relaxed);
+-            if (K < 64 || (K % 64) != 0) cq.fb_shape_k.fetch_add(1, std::memory_order_relaxed);
+-            if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) cq.fb_shape_rows.fetch_add(1, std::memory_order_relaxed);
+-            if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) cq.fb_shape_contig.fetch_add(1, std::memory_order_relaxed);
++        const int wid = mmb_f16_r4_wtype_id(src0->type);
++        if (mmb_f16_r4_enabled() && wid >= 0) {
++            auto & cf = g_mmb_f16_r4_census[device];
++            if (T < mmb_f16_r4_min_t() || T > INT32_MAX / 4) {
++                cf.fb_short_t.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (!mmb_enabled_for_device(device)) {
++                cf.fb_mmb_off.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            if (device >= ggml_cuda_info().device_count || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) {
++                cf.fb_non_rdna4.fetch_add(1, std::memory_order_relaxed);
++                return;
++            }
++            const int64_t k_align = mmb_f16_r4_k_align(wid);
++            const bool bad_align = (((uintptr_t) src0->data & (mmb_f16_r4_walign(src0->type) - 1u)) != 0u) ||
++                                   (((uintptr_t) src1->data & 3u) != 0u) || (((uintptr_t) dst->data & 3u) != 0u);
++            if (K < k_align || (K % k_align) != 0 || M < 128 ||
++                src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T ||
++                !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || bad_align) {
++                cf.fb_shape.fetch_add(1, std::memory_order_relaxed);
++                if (M < 128) cf.fb_shape_m.fetch_add(1, std::memory_order_relaxed);
++                if (K < k_align || (K % k_align) != 0) cf.fb_shape_k.fetch_add(1, std::memory_order_relaxed);
++                if (src1->ne[0] != K || dst->ne[0] != M || ggml_nrows(dst) != T) cf.fb_shape_rows.fetch_add(1, std::memory_order_relaxed);
++                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) cf.fb_shape_contig.fetch_add(1, std::memory_order_relaxed);
++                if (bad_align) cf.fb_shape_align.fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+         return;
+     }
+@@ -5738,6 +6665,52 @@ void ggml_cuda_mmb_fp8_log_census(int device) {
+             }
+         }
+     }
++    {
++        auto & cf = g_mmb_f16_r4_census[device];
++        uint64_t fd[6], fg[6];
++        for (int i = 0; i < 6; ++i) {
++            fd[i] = cf.dense[i].exchange(0, std::memory_order_relaxed);
++            fg[i] = cf.glu[i].exchange(0, std::memory_order_relaxed);
++        }
++        const uint64_t fac  = cf.act_cvt.exchange(0, std::memory_order_relaxed);
++        const uint64_t fah  = cf.act_hit.exchange(0, std::memory_order_relaxed);
++        const uint64_t fgs  = cf.act_glu_side.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffm  = cf.fb_mmb_off.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffa  = cf.fb_non_rdna4.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffs  = cf.fb_shape.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffsm = cf.fb_shape_m.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffsk = cf.fb_shape_k.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffsc = cf.fb_shape_contig.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffsr = cf.fb_shape_rows.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffsa = cf.fb_shape_align.exchange(0, std::memory_order_relaxed);
++        const uint64_t ffst = cf.fb_short_t.exchange(0, std::memory_order_relaxed);
++        if (!use_i8 && !use_fp8 && mmb_f16_r4_enabled() && mmb_dbg()) {
++            const uint64_t fd_tot = fd[0] + fd[1] + fd[2] + fd[3] + fd[4] + fd[5];
++            const uint64_t fg_tot = fg[0] + fg[1] + fg[2] + fg[3] + fg[4] + fg[5];
++            const uint64_t fgemms = fd_tot + 2 * fg_tot;
++            const uint64_t ffb    = ffm + ffa + ffs;
++            if (fgemms > 0 || ffb > 0) {
++                fprintf(stderr,
++                        "MMB_F16_R4_CENSUS dev=%d mmb=%d glu=%d min_t=%d gemms=%llu "
++                        "dense=%llu(q4k=%llu,q5k=%llu,q6k=%llu,iq4xs=%llu,q41=%llu,q51=%llu) "
++                        "glu_pairs=%llu(q4k=%llu,q5k=%llu,q6k=%llu,iq4xs=%llu,q41=%llu,q51=%llu) "
++                        "act_cvt=%llu act_hit=%llu act_glu_side=%llu "
++                        "fallback=%llu(mmb_off=%llu,non_rdna4=%llu,shape=%llu(m_lt_128=%llu,k_not_mult=%llu,"
++                        "noncontig=%llu,rows=%llu,align=%llu),short_t=%llu)\n",
++                        device, (int) mmb_enabled_for_device(device), (int) mmb_f16_r4_glu_enabled(), mmb_f16_r4_min_t(),
++                        (unsigned long long) fgemms,
++                        (unsigned long long) fd_tot, (unsigned long long) fd[0], (unsigned long long) fd[2], (unsigned long long) fd[1],
++                        (unsigned long long) fd[3], (unsigned long long) fd[4], (unsigned long long) fd[5],
++                        (unsigned long long) fg_tot, (unsigned long long) fg[0], (unsigned long long) fg[2], (unsigned long long) fg[1],
++                        (unsigned long long) fg[3], (unsigned long long) fg[4], (unsigned long long) fg[5],
++                        (unsigned long long) fac, (unsigned long long) fah, (unsigned long long) fgs,
++                        (unsigned long long) ffb, (unsigned long long) ffm, (unsigned long long) ffa,
++                        (unsigned long long) ffs, (unsigned long long) ffsm, (unsigned long long) ffsk,
++                        (unsigned long long) ffsc, (unsigned long long) ffsr, (unsigned long long) ffsa,
++                        (unsigned long long) ffst);
++            }
++        }
++    }
+     if ((!use_i8 && !use_fp8) || !mmb_dbg()) return;
+     const uint64_t dense_tot  = dq4 + dq5 + dq6 + dq8 + di4x + di4n;
+     const uint64_t glu_tot    = gq4 + gq5 + gq6 + gq8 + gi4x + gi4n;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 541bf530a..798c2673f 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15361,6 +15361,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 128, 4096, {1, 1}, {2, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 256, 4096, {1, 1}, {1, 1}));
+ 
++    // RDNA4 zero-weight-LDS F16 WMMA dense GEMM coverage across all 6 admitted quant layouts:
++    // M >= 128 and T >= 128 with partial-M/T tails (193 x 137, 257 x 131) and K=64 (Q4_1/Q5_1) / 256 / 512.
++    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_1, GGML_TYPE_Q5_1}) {
++        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 193, 137, 256, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 257, 131, 512, {1, 1}, {1, 1}));
++    }
++    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1}) {
++        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 193, 137, 64, {1, 1}, {1, 1}));
++    }
++
+     for (ggml_type type_a : all_types) {
+         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 64, 256, {1,  1}, {1, 1}));
+     }
+@@ -16939,6 +16949,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K,   GGML_GLU_OP_SWIGLU_OAI,   150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU_CLAMP, 150,  6912, 256, false, 1, 1, false, false, true, false, { 2, 3 }));
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,       150, 40960, 512, false, 1, 1, false, false, true, false, { 1, 1 }));
++    // RDNA4 zero-weight-LDS F16 WMMA fused dense gate+up+SwiGLU coverage across all 6 admitted quant layouts
++    // (M=n >= 128, T=m >= 128, partial-M/T tails 193 x 137, plus K=64 for Q4_1/Q5_1).
++    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_1, GGML_TYPE_Q5_1}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 137, 193, 256,
++            false, 1, 1, false, false, true, false, { 1, 1 }));
++    }
++    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 137, 193, 64,
++            false, 1, 1, false, false, true, false, { 1, 1 }));
++    }
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
+     // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
+-- 
+2.55.0.windows.5
+

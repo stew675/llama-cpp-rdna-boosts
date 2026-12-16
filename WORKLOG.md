@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.031 -- two deleted-account open PRs recovered from dangling commits and archived: PR #525 (server prompt-cache L2 disk persistence) and PR #517 (RDNA4 zero-LDS F16 WMMA dense GEMM)
+
+**What happened.**  The contributor account `zhq445078388` disappeared from GitHub on 2026-12-16 ~03:58Z, deleting every PR they had opened in this repo (including PR #541/#543, which were already folded into r541).  Two open PRs had not been processed: PR #525 (`wip/prompt-cache-l2-r526`, server `--cache-disk-path` / `-cdisk` L2 NVMe/disk prompt-cache persistence on the r540 baseline) and PR #517 (`wip/rdna4-f16-zero-lds-dense-r513`, RDNA4 zero-weight-LDS direct-register F16 WMMA dense GEMM + fused SwiGLU on r525).  Both PR pages are 404, but their head commits were still readable in this repo's object API (`e9d81b6f18e70c667501d1f4d22791680e14834e` and `e26030103c8fe4556bca22f03e9db006b6ccf4e1`).
+
+**Recovery.**  PR #525's README, 168 292-byte patch (sha256 `70fb68e7a5471115fc966e0f4b03ebe72fece3f9b2fc9e8e09bfe38f4ab5c226`, matching its own claim) and `gate-cache-disk.sh` are archived under `archive/work/prompt-cache-l2-r526/`; PR #517's README and 66 968-byte patch (sha256 `85cd11f695c2ed29b2f6393fc29fe46e30eb611071ef6cff7dd789c5c4302`) under `archive/work/rdna4-f16-zero-lds-dense-r513/`.  Neither is part of the delivery; both need a rebase to the current r541 tree and promotion review before any delivery decision.
+
+Record: `archive/work/prompt-cache-l2-r526/`, `archive/work/rdna4-f16-zero-lds-dense-r513/`.
+
 ## 261215.030 (r541) -- the release actions: tag `v20-8e821c729-r541`, delivery push, fork re-cut (tip `9b2fb0239`, tree `e8d93a4c8f2d1f0cb63375c69d9119574b03b2ac`), PR #541 and PR #543 closed as folded
 
 **What was published.**  The annotated tag `v20-8e821c729-r541` on delivery commit `cf06cac85b5ba1893de49f1d27321a8afe2c0bbb` on delivery `main`, pushed to `origin`; the GitHub release workflow creates the release assets from the tag.  The fork's `rdna-boosts` branch was re-cut at `.base` (`8e821c729`) by `scripts/fork-refresh.sh --push --yes`: applied tree `e8d93a4c8f2d1f0cb63375c69d9119574b03b2ac` == `release.json`, tip `9b2fb023921493aa8d0ad1fd322d3bfb93b13c7a` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same; lease replaced `18cce9c3a`).  PR #541 and PR #543 were answered with their assessment/fold notes and closed as folded.
