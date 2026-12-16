@@ -1,0 +1,439 @@
+From 14f423d9e75f27c1834b32e10f4431c39caef70e Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 16 Dec 2026 01:04:18 +0800
+Subject: [PATCH] ggml-hip: stage Win32 WDDM non-P2P peer copies
+
+On Windows WDDM ROCm (where hipDeviceCanAccessPeer == 0 between discrete
+RDNA4 GPUs), hipMemcpyPeerAsync can break src_stream ordering and return
+stale/corrupted bytes during concurrent HIP Graph capture/replay or
+asymmetric multi-GPU tensor splits.
+
+Route non-P2P cross-device peer copies on Win32 HIP through pinned host
+memory via ggml_cuda_peer_copy_staged() (capped at 32 MiB bounce chunks,
+opt-out via GGML_CUDA_WIN32_STAGED_PEER=0), and harden
+ggml_cuda_peer_copy_staged() with:
+- a 16-slot (d2h, done) event ring with chain-tail drain on wrap to
+  prevent HIP execution-time event-rebinding circular deadlocks on
+  >32 MiB chunked copies and back-to-back async peer copies;
+- ggml_cuda_lock synchronization + capture-stream assertions to avoid
+  poisoning concurrent threads' HIP Graph captures;
+- bidirectional P2P capability check, same-device short-circuit, and
+  #ifndef GGML_CUDA_NO_PEER_COPY guards.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 317 ++++++++++++++++++++++++--------
+ 1 file changed, 238 insertions(+), 79 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 803fdb7ae..b1305674a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3095,12 +3095,72 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer,
+ }
+ 
+ // defined further down: the staged (pinned host bounce) cross-device copy, used for the slab peer pairs the
+-// driver refused to grant access to (a peer copy into those faults the GPU)
++// driver refused to grant access to (a peer copy into those faults the GPU) and on Windows WDDM HIP when
++// direct P2P is unavailable (hipMemcpyPeerAsync breaks stream ordering on WDDM).
+ static void ggml_cuda_peer_copy_staged(
+         int src_device, cudaStream_t src_stream,
+         int dst_device, cudaStream_t dst_stream,
+         void * dst, const void * src, size_t nbytes);
+ 
++// Windows WDDM ROCm (measured on Win11 + ROCm 10.0.3688.0, 2x R9700 gfx1201, hipDeviceCanAccessPeer == 0):
++// hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, nbytes, src_stream) does NOT wait for prior work queued on
++// `src_stream` (20/20 failures across 16 KiB..16 MiB in a standalone HIP probe, copying stale bytes from the
++// previous iteration; manifests under 2-GPU `-sm layer` as severe decode gibberish both with and without HIP
++// graphs).  Routing non-P2P Windows HIP peer copies through `ggml_cuda_peer_copy_staged` (async pinned D2H on
++// src_stream -> event -> async pinned H2D on dst_stream) is strictly stream-ordered (0/20 failures) with zero
++// host synchronize and matches host-bounce bandwidth when direct PCIe P2P is unavailable.
++// GGML_CUDA_WIN32_STAGED_PEER=0 disables this guard for A/B bisection.
++#ifndef GGML_CUDA_NO_PEER_COPY
++static bool ggml_cuda_win32_peer_copy_needs_staging(int src_physical, int dst_physical) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (src_physical == dst_physical) {
++        return false;
++    }
++    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_WIN32_STAGED_PEER", 1) != 0;
++    if (!enabled) {
++        return false;
++    }
++    static std::once_flag p2p_once;
++    static bool can_p2p[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
++    std::call_once(p2p_once, [] {
++        int n = 0;
++        if (hipGetDeviceCount(&n) != hipSuccess) {
++            (void) hipGetLastError();
++            return;
++        }
++        if (n > GGML_CUDA_MAX_DEVICES) {
++            n = GGML_CUDA_MAX_DEVICES;
++        }
++        for (int a = 0; a < n; ++a) {
++            for (int b = 0; b < n; ++b) {
++                if (a == b) {
++                    continue;
++                }
++                int ok = 0;
++                if (hipDeviceCanAccessPeer(&ok, a, b) == hipSuccess) {
++                    can_p2p[a][b] = ok != 0;
++                } else {
++                    (void) hipGetLastError();
++                }
++            }
++        }
++    });
++    if (src_physical < 0 || src_physical >= GGML_CUDA_MAX_DEVICES ||
++        dst_physical < 0 || dst_physical >= GGML_CUDA_MAX_DEVICES) {
++        return true;
++    }
++    // Require bidirectional P2P capability before trusting direct hipMemcpyPeerAsync on WDDM.
++    // (Even if a future WDDM ROCm driver advertises P2P, ggml_cuda_init only enables peer access when
++    // GGML_CUDA_P2P is set; pairs without bidirectional P2P always stage through pinned host memory.)
++    return !(can_p2p[src_physical][dst_physical] && can_p2p[dst_physical][src_physical]);
++#else
++    GGML_UNUSED(src_physical);
++    GGML_UNUSED(dst_physical);
++    return false;
++#endif
++}
++#endif // GGML_CUDA_NO_PEER_COPY
++
+ static int ggml_cuda_ordinal_of_bus_id(const char * bus_id);   // defined with the comm layer (issue #453)
+ 
+ // The runtime ordinal of a buffer type owned by ANOTHER per-arch HIP library, or -1 when it is not one this
+@@ -3149,7 +3209,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;
+ #else
+-            if (!ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
++            if (ggml_cuda_win32_peer_copy_needs_staging(src_physical, dst_physical) ||
++                !ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
+                 // `src` belongs to a foreign per-arch library whose ordinal is not a logical device index in this
+                 // library's table; decline so ggml-base runs its synchronous host-bounce copy (same as NO_PEER_COPY).
+                 return false;
+@@ -3179,7 +3240,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             return false;
+ #else
+-            if (!ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
++            if (ggml_cuda_win32_peer_copy_needs_staging(src_physical, dst_physical) ||
++                !ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src))) {
+                 ggml_cuda_peer_copy_staged(src_ctx->device, cudaStreamPerThread,
+                                            dst_ctx->device, cudaStreamPerThread,
+                                            dst->data, src->data, ggml_nbytes(src));
+@@ -3239,7 +3301,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer,
+ #ifdef GGML_CUDA_NO_PEER_COPY
+             GGML_ABORT("peer copy not supported");
+ #else
+-            if (!ggml_cuda_slab_peer_copy_ok(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]))) {
++            if (ggml_cuda_win32_peer_copy_needs_staging(src_physical, dst_physical) ||
++                !ggml_cuda_slab_peer_copy_ok(dsts[i]->data, dst_physical, srcs[i]->data, src_physical, ggml_nbytes(srcs[i]))) {
+                 ggml_cuda_peer_copy_staged(src_ctx->device, cudaStreamPerThread,
+                                            dst_ctx_i->device, cudaStreamPerThread,
+                                            dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]));
+@@ -12789,21 +12852,64 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const
+ // kills the process.  So the copy path asks `ggml_cuda_slab_peer_copy_ok` first and stages the copy through
+ // pinned host memory for the pairs the driver refused.
+ //
+-// One grow-only buffer and one done-event per (src, dst) pair.  The D2H runs on the source stream and the
+-// H2D on the DESTINATION stream, so the consumer that follows on that stream is ordered behind it by the
+-// stream itself; `done` guards a reuse of the buffer until the previous read has completed (an event wait on
+-// the source stream, not a host block).
++// One grow-only buffer (capped at 32 MiB) and an event ring per (src, dst) pair.  The D2H runs on the
++// source stream and the H2D on the DESTINATION stream, so the consumer that follows on that stream is
++// ordered behind it by the stream itself; `done[last_slot]` guards a reuse of the buffer until the previous
++// read has completed (an event wait on the source stream, not a host block).  A ring of distinct event
++// handles is REQUIRED on HIP: a queued `hipStreamWaitEvent` binds at execution time to the LATEST
++// `hipEventRecord` of that handle, so re-recording a single `d2h`/`done` handle inside a multi-chunk loop
++// or across back-to-back async peer copies would create a circular `src_stream <-> dst_stream` deadlock.
++// When the ring wraps around to an armed slot, synchronizing `done[last_slot]` retires the entire prior
++// causal chain (all `d2h`, `done`, and stream waits on both streams) before any handle is re-recorded.
+ struct ggml_cuda_peer_stage {
+-    void *      buf       = nullptr;
+-    size_t      size      = 0;
+-    cudaEvent_t d2h       = nullptr;   // D2H completed, recorded on the source stream
+-    cudaEvent_t done      = nullptr;   // H2D completed, recorded on the destination stream
+-    bool        have_done = false;
++    static constexpr int k_ev_ring = 16;
++    void *      buf                   = nullptr;
++    size_t      size                  = 0;
++    cudaEvent_t d2h[k_ev_ring]        = {};   // D2H completed, recorded on the source stream
++    cudaEvent_t done[k_ev_ring]       = {};   // H2D completed, recorded on the destination stream
++    bool        slot_armed[k_ev_ring] = {};   // event pair may still be referenced by queued stream waits
++    int         next_slot             = 0;    // next ring slot to allocate
++    int         last_slot             = -1;   // most recently recorded slot (-1 when idle/retired)
+ };
+ 
+-static std::mutex        g_peer_stage_mtx;
++static std::mutex           g_peer_stage_mtx;
+ static ggml_cuda_peer_stage g_peer_stage[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
+ 
++static bool ggml_cuda_peer_stream_is_capturing(int device, cudaStream_t stream) {
++    ggml_cuda_set_device(device);
++#if defined(GGML_USE_HIP)
++    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
++    if (hipStreamIsCapturing(stream, &cap) != hipSuccess) {
++        (void) hipGetLastError();
++        return false;
++    }
++    return cap != hipStreamCaptureStatusNone;
++#else
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    return cap != cudaStreamCaptureStatusNone;
++#endif
++}
++
++static void ggml_cuda_peer_stage_drain_locked(ggml_cuda_peer_stage & st, int dst_device) {
++    if (st.last_slot < 0) {
++        return;
++    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // LOCK ORDER: g_peer_stage_mtx -> ggml_cuda_lock -> g_win32_comm_mtx.
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
++    ggml_cuda_set_device(dst_device);
++    CUDA_CHECK(cudaEventSynchronize(st.done[st.last_slot]));
++    for (int i = 0; i < ggml_cuda_peer_stage::k_ev_ring; ++i) {
++        st.slot_armed[i] = false;
++    }
++    st.last_slot = -1;
++}
++
+ static void ggml_cuda_peer_copy_staged(
+         int src_device, cudaStream_t src_stream,
+         int dst_device, cudaStream_t dst_stream,
+@@ -12811,53 +12917,88 @@ static void ggml_cuda_peer_copy_staged(
+     if (nbytes == 0) {
+         return;
+     }
++    GGML_ASSERT(src_device >= 0 && src_device < GGML_CUDA_MAX_DEVICES);
++    GGML_ASSERT(dst_device >= 0 && dst_device < GGML_CUDA_MAX_DEVICES);
++
+     std::lock_guard<std::mutex> lock(g_peer_stage_mtx);
+ 
++    // Cross-stream staged copies (host alloc/free, event creation, and cross-stream cudaStreamWaitEvent)
++    // must not overlap a concurrent thread's CUDA/HIP graph capture (INVARIANTS.md r376-wip).
++    // Assert neither stream belongs to an active capture on this thread before waiting, preventing
++    // self-deadlock on ggml_cuda_lock_cv.
++    if (ggml_cuda_graph_capture_active()) {
++        GGML_ASSERT(!ggml_cuda_peer_stream_is_capturing(src_device, src_stream));
++        GGML_ASSERT(!ggml_cuda_peer_stream_is_capturing(dst_device, dst_stream));
++    }
++    // LOCK ORDER: g_peer_stage_mtx -> ggml_cuda_lock -> g_win32_comm_mtx.
++    // Nothing takes g_peer_stage_mtx under ggml_cuda_lock or g_win32_comm_mtx, and g_win32_comm_mtx never
++    // takes ggml_cuda_lock.
++    std::unique_lock<std::mutex> cap_lock(ggml_cuda_lock);
++    ggml_cuda_lock_cv.wait(cap_lock, [] { return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
++
+     ggml_cuda_peer_stage & st = g_peer_stage[src_device][dst_device];
++    // Cap the persistent pinned bounce buffer at 32 MiB so a large cross-GPU tensor copy streams in chunks
++    // rather than pinning hundreds of MiB of WDDM non-local SYSMEM for the lifetime of the process.
++    constexpr size_t k_max_stage = 32ull << 20;
++    const size_t want_bytes = nbytes < k_max_stage ? nbytes : k_max_stage;
+ 
+-    if (st.buf == nullptr || st.size < nbytes) {
+-#if defined(_WIN32) && defined(GGML_USE_HIP)
+-        // LOCK ORDER: g_peer_stage_mtx is held here and the flush takes g_win32_comm_mtx.  Nothing
+-        // takes them the other way round (the flush never touches the staging mutex), so the
+-        // nesting is safe -- keep it that way if either lock grows a caller.
+-        ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
+-#endif
++    if (st.buf == nullptr || st.size < want_bytes) {
+         if (st.buf != nullptr) {
+-            // the previous read of the staging buffer must have completed before it is handed back
+-            if (st.have_done) {
+-                ggml_cuda_set_device(dst_device);
+-                CUDA_CHECK(cudaEventSynchronize(st.done));
+-            }
++            // The previous read of the staging buffer must complete before it is handed back.
++            ggml_cuda_peer_stage_drain_locked(st, dst_device);
+             ggml_cuda_set_device(src_device);
+             (void) cudaFreeHost(st.buf);
+             st.buf  = nullptr;
+             st.size = 0;
+         }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        ggml_cuda_win32_flush_active_comm(/*alloc=*/0);
++#endif
+         ggml_cuda_set_device(src_device);
+-        CUDA_CHECK(cudaMallocHost(&st.buf, nbytes));
+-        st.size = nbytes;
++#if defined(GGML_USE_HIP)
++        CUDA_CHECK(cudaHostAlloc(&st.buf, want_bytes, cudaHostAllocPortable));
++#else
++        CUDA_CHECK(cudaMallocHost(&st.buf, want_bytes));
++#endif
++        st.size = want_bytes;
+     }
+-    if (st.d2h == nullptr) {
++    if (st.d2h[0] == nullptr) {
+         ggml_cuda_set_device(src_device);
+-        CUDA_CHECK(cudaEventCreateWithFlags(&st.d2h, cudaEventDisableTiming));
+-    }
+-    if (st.done == nullptr) {
++        for (int i = 0; i < ggml_cuda_peer_stage::k_ev_ring; ++i) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&st.d2h[i], cudaEventDisableTiming));
++        }
+         ggml_cuda_set_device(dst_device);
+-        CUDA_CHECK(cudaEventCreateWithFlags(&st.done, cudaEventDisableTiming));
++        for (int i = 0; i < ggml_cuda_peer_stage::k_ev_ring; ++i) {
++            CUDA_CHECK(cudaEventCreateWithFlags(&st.done[i], cudaEventDisableTiming));
++        }
+     }
+ 
+-    ggml_cuda_set_device(src_device);
+-    if (st.have_done) {
+-        CUDA_CHECK(cudaStreamWaitEvent(src_stream, st.done, 0));
+-    }
+-    CUDA_CHECK(cudaMemcpyAsync(st.buf, src, nbytes, cudaMemcpyDeviceToHost, src_stream));
+-    CUDA_CHECK(cudaEventRecord(st.d2h, src_stream));
++    for (size_t off = 0; off < nbytes; off += want_bytes) {
++        const size_t chunk = (nbytes - off) < want_bytes ? (nbytes - off) : want_bytes;
++        const int    slot  = st.next_slot;
+ 
+-    ggml_cuda_set_device(dst_device);
+-    CUDA_CHECK(cudaStreamWaitEvent(dst_stream, st.d2h, 0));
+-    CUDA_CHECK(cudaMemcpyAsync(dst, st.buf, nbytes, cudaMemcpyHostToDevice, dst_stream));
+-    CUDA_CHECK(cudaEventRecord(st.done, dst_stream));
+-    st.have_done = true;
++        if (st.slot_armed[slot]) {
++            // Ring wrapped: synchronize the tail of the causal chain so every prior d2h/done event and
++            // stream wait on both streams has retired before any event handle in the ring is re-recorded.
++            ggml_cuda_peer_stage_drain_locked(st, dst_device);
++        }
++
++        ggml_cuda_set_device(src_device);
++        if (st.last_slot >= 0) {
++            CUDA_CHECK(cudaStreamWaitEvent(src_stream, st.done[st.last_slot], 0));
++        }
++        CUDA_CHECK(cudaMemcpyAsync(st.buf, (const char *) src + off, chunk, cudaMemcpyDeviceToHost, src_stream));
++        CUDA_CHECK(cudaEventRecord(st.d2h[slot], src_stream));
++
++        ggml_cuda_set_device(dst_device);
++        CUDA_CHECK(cudaStreamWaitEvent(dst_stream, st.d2h[slot], 0));
++        CUDA_CHECK(cudaMemcpyAsync((char *) dst + off, st.buf, chunk, cudaMemcpyHostToDevice, dst_stream));
++        CUDA_CHECK(cudaEventRecord(st.done[slot], dst_stream));
++
++        st.slot_armed[slot] = true;
++        st.last_slot        = slot;
++        st.next_slot        = (slot + 1) % ggml_cuda_peer_stage::k_ev_ring;
++    }
+ 
+     ggml_cuda_set_device(src_device);
+ }
+@@ -12895,55 +13036,73 @@ static bool ggml_backend_cuda_cpy_tensor_async_impl(ggml_backend_t backend_src,
+     ggml_cuda_async_input_wait(cuda_ctx_src->device, cuda_ctx_src->stream());
+ 
+     if (backend_src != backend_dst) {
+-        // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
+-        if (!cuda_ctx_dst->copy_event) {
+-            ggml_cuda_set_device(cuda_ctx_dst->device);
+-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+-        }
+-        CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+-
+-        // copy on src stream
+         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
+         // in which case a same-device copy (not a peer copy) is required
+         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
+         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+-        if (src_physical == dst_physical) {
+-            ggml_cuda_set_device(cuda_ctx_src->device);
+-            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+-        } else {
+ #ifdef GGML_CUDA_NO_PEER_COPY
++        if (src_physical != dst_physical) {
+             return false;
++        }
++        const bool use_staged = false;
+ #else
+-            // a peer copy the driver's grants do not cover faults the GPU or access-violates in HIP, so ask first
+-            if (!ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst))) {
+-                ggml_cuda_peer_copy_staged(cuda_ctx_src->device, cuda_ctx_src->stream(),
+-                                           cuda_ctx_dst->device, cuda_ctx_dst->stream(),
+-                                           dst->data, src->data, ggml_nbytes(dst));
+-            } else {
+-                CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
+-            }
++        const bool use_staged = src_physical != dst_physical &&
++            (ggml_cuda_win32_peer_copy_needs_staging(src_physical, dst_physical) ||
++             !ggml_cuda_slab_peer_copy_ok(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst)));
+ #endif // GGML_CUDA_NO_PEER_COPY
+-        }
+ 
+-        if (ev_nowait != NULL) {
+-            // r220: the caller owns the ordering.  Record ITS event on the source stream, right behind the
+-            // copy, and touch neither the shared `copy_event` nor the destination stream: re-recording the
+-            // shared event (or queueing a destination wait on it) is what serializes independent copies on
+-            // HIP, where a queued `hipStreamWaitEvent` binds to the latest record at execution time.
+-            ggml_cuda_set_device(cuda_ctx_src->device);
+-            CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev_nowait->context, cuda_ctx_src->stream()));
++        if (use_staged) {
++            // Staged copy runs D2H on src_stream and H2D on dst_stream, so dst_stream's prior reads of dst
++            // and subsequent consumers of dst are already strictly ordered by dst_stream itself.
++            ggml_cuda_peer_copy_staged(cuda_ctx_src->device, cuda_ctx_src->stream(),
++                                       cuda_ctx_dst->device, cuda_ctx_dst->stream(),
++                                       dst->data, src->data, ggml_nbytes(dst));
++            if (ev_nowait != NULL) {
++                // Keep caller's source-device per-copy event validly recorded on src_stream.
++                // Note: under use_staged this signals D2H completion on src_stream (not H2D completion
++                // into dst); this is safe because all callers (ggml-backend split execution and block 0019
++                // eager_copies) consume dst on cuda_ctx_dst->stream(), which already strictly orders the
++                // staged H2D ahead of every subsequent consumer on dst_stream.
++                ggml_cuda_set_device(cuda_ctx_src->device);
++                CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev_nowait->context, cuda_ctx_src->stream()));
++            }
+         } else {
+-            // record event on src stream after the copy
+-            if (!cuda_ctx_src->copy_event) {
++            // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
++            if (!cuda_ctx_dst->copy_event) {
++                ggml_cuda_set_device(cuda_ctx_dst->device);
++                CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
++            }
++            CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
++            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
++
++            if (src_physical == dst_physical) {
+                 ggml_cuda_set_device(cuda_ctx_src->device);
+-                CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, cudaEventDisableTiming));
++                CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
++            } else {
++#ifndef GGML_CUDA_NO_PEER_COPY
++                CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
++#endif
+             }
+ 
+-            CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
++            if (ev_nowait != NULL) {
++                // r220: the caller owns the ordering.  Record ITS event on the source stream, right behind the
++                // copy, and touch neither the shared `copy_event` nor the destination stream: re-recording the
++                // shared event (or queueing a destination wait on it) is what serializes independent copies on
++                // HIP, where a queued `hipStreamWaitEvent` binds to the latest record at execution time.
++                ggml_cuda_set_device(cuda_ctx_src->device);
++                CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev_nowait->context, cuda_ctx_src->stream()));
++            } else {
++                // record event on src stream after the copy
++                if (!cuda_ctx_src->copy_event) {
++                    ggml_cuda_set_device(cuda_ctx_src->device);
++                    CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, cudaEventDisableTiming));
++                }
+ 
+-            // wait on dst stream for the copy to complete
+-            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
++                CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
++
++                // wait on dst stream for the copy to complete
++                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
++            }
+         }
+     } else {
+         // src and dst are on the same backend
+-- 
+2.55.0.windows.5
+
