@@ -1,9 +1,9 @@
 # RDNA3 / RDNA3.5 MMB generic-dense BF16 precision debt
 
 **Status: OPEN — deferred to a follow-up session on the gfx1100 and gfx1151 boxes directly. Nothing here is in
-the delivery, nothing is applied, and no `TODO.md` item was created.**  This campaign exists because the r532
-Q5_0 precision fix (contributor PR #529) was deliberately **scoped to RDNA4** after the same defect was
-reproduced on both gfx11 architectures; the delivery's non-RDNA4 behaviour is unchanged from r531 until this
+the delivery, nothing is applied; it is tracked as part of `TODO` #474 (the correctness-audit follow-up).**  This
+campaign exists because the r532 Q5_0 precision fix (contributor PR #529) was deliberately **scoped to RDNA4**
+after the same defect was reproduced on both gfx11 architectures; the delivery's non-RDNA4 behaviour is unchanged from r531 until this
 campaign is picked up.
 
 ## What happened (2026-12-15, r532)

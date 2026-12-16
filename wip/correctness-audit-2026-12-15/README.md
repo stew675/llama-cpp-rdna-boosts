@@ -1,0 +1,36 @@
+# Correctness-divergence audit campaign
+
+**Status: OPEN (`TODO` #474).** `wip/` only; nothing here is in `patches/` and nothing is applied to any
+checkout.
+
+This campaign holds the correctness-divergence audits of the delivery. The scope is **documented
+numeric/correctness divergences** against the delivery's own prefill-logit limits (mean KLD <= 0.005,
+same-top-p >= 98.0 %) and the default-on policy; no kernel is rebuilt and no delivery file is changed by
+these audits.
+
+## Files
+
+* [`AUDIT.md`](AUDIT.md) -- the original audit, base `4c391996` (`v19-8e821c729-r527`).  It identified
+  seven default-on items over the absolute limits (A1-A7), a set of correctly default-off lossy arms, and
+  a list of documentation contradictions and policy recommendations.
+* [`AUDIT-r542.md`](AUDIT-r542.md) -- the re-audit at `v20-8e821c729-r542` (tree `a345d810…`,
+  `r528`-`r542`).  It records the correctness fixes that landed in the period, the unchanged status of
+  A1-A7, the new **A8** non-RDNA4 generic BF16 MMB dense divergence (measured FAIL on gfx1100 and
+  gfx1151, deferred in `wip/rdna3-mmb-bf16-precision/`), the still-open documentation contradictions, and
+  the still-outstanding §6 recommendations.
+
+## What remains
+
+Tracked as `TODO` **#474**:
+
+1. Decide A8 (`wip/rdna3-mmb-bf16-precision/README.md`).
+2. Triage A1-A7: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL table
+   and a visible switch.
+3. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
+4. Reconcile the record contradictions (DSV4 pre/post, Q8_0 mixer, `MOE_KQ_F16` purity vs flip,
+   `q8ce` floor wording, `MMB_TINY_BF16_XH` vs `MMB_HC16`, `MOE_KQ_F16` reach).
+5. Add the gate/evidence instrumentation check (recommendation 4).
+6. Decide the documented issue-#538 `--kv-unified` prefix residual and close the r541/r542 cross-arch
+   validation gaps.
+
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`.
