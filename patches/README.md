@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261215.033 amendment: issue #544 -- parenthesize the brace-init lists in `test-arg-parser`'s `assert` macro arguments, block `0014`
+
+**What it carries.**  The r540 issue-#538 fold added three `std::vector<common_speculative_type>{...}` assertions to `tests/test-arg-parser.cpp`; the two-element one (`{COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD}`) puts a top-level comma inside an `assert` macro argument.  The reporter's host defines `assert(expr)` non-variadically and Clang 24 rejects the line ("too many arguments provided to function-like macro invocation"); this box's glibc defines `assert(...)` variadically, so the local build and `scripts/check-offline-tests.sh` hid it.  All three now use the portable `std::vector<common_speculative_type>({...})` form (single-element too, so none relies on the element count).  No runtime effect; only the block `0014` patch changes.
+
+**Gate.**  `scripts/check-macro-brace-init.py` (check 12 in `scripts/validate-set.sh`) scans the delivery's added/inserted C/C++ lines for an ALL-CAPS or `assert` macro argument with an unparenthesized braced initializer containing a comma, with a `--self-test`.  On the r541 tree it reports exactly `tests/test-arg-parser.cpp:354`; on the fixed tree it is clean.  The off-host container builds pass `-DLLAMA_BUILD_TESTS=OFF`, so they never compiled the test targets and were not affected.
+
+**Verified here.**  `check-macro-brace-init.py --self-test` PASS; the r541 worktree reports the one line and the r542 tree is clean; Clang 24 compiles the fixed TU (it compiled the old line here only because glibc's `assert(...)` is variadic, and a non-variadic `assert(expr)` fixture reproduces the exact error); whole-set `all` build clean; `check-offline-tests.sh` PASS; `validate-set.sh` OK.
+
+Record: `WORKLOG.md` 261215.033/.034; `INVARIANTS.md` r542; `CONTRIBUTORS.md` (issue #544); `archive/work/issue-544/`.
+
 ### 261215.029 amendment: Win32 compile fix in `compute_split` (PR #541) and Win32 WDDM non-P2P staged peer copies with staged-copy hardening (PR #543), blocks `0012` + `0016`
 
 **What it carries.**  (1) PR #541: block 0019's extraction of `ggml_backend_sched_compute_split()` left block 0012's `#ifdef _WIN32` CPU-handoff pause block referencing the removed local `splits` array; `ggml/src/ggml-backend.cpp:4803` now reads `sched->splits[split_id + 1].backend_id`, which is valid in both the pre-0019 `compute_splits` and the extracted `compute_split` (Windows build was broken r535-r540; Linux compiles the branch out, full-TU preprocessed token streams byte-equal).  (2) PR #543: on Windows WDDM HIP `hipMemcpyPeerAsync` ignores prior work on `src_stream` for non-P2P pairs; `ggml_cuda_win32_peer_copy_needs_staging()` (`GGML_CUDA_WIN32_STAGED_PEER=0` A/B, compiles false on Linux/CUDA/MUSA) routes the three cross-device copy sites through `ggml_cuda_peer_copy_staged()`.  The staged helper is hardened platform-independently: 32 MiB bounce-buffer cap with chunking, a 16-slot `(d2h, done)` event ring with chain-tail drain on wrap/realloc (HIP binds a queued wait to the latest record), `ggml_cuda_lock` + capture-stream assertions, `cudaHostAlloc(..., cudaHostAllocPortable)` on HIP (CUDA/MUSA keep `cudaMallocHost`), and the staged async path skips the redundant cross-device `copy_event` record/wait.  All 31 hunks sit in block `0016` (the PR body names 0001; the current lines are 0016's peer-copy rung), closure stays 11 and block syntax 76.
@@ -4026,6 +4036,8 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 | 370 | `src/llama-expert-tier.cpp` | the expert tier's host side (shared with `0015`) |
 | 236+48+17 | `tests/test-speculative-adaptive.cpp`, `test-spec-type-exclusion.cpp`, `test-arg-parser.cpp` | the streamed-KV/draft-ring tests |
 | 169 | `common/common.h` | the placement params |
+
+**r542 (issue #544, reported by @DanoPTT)** the three `std::vector<common_speculative_type>` assertions in `tests/test-arg-parser.cpp` parenthesize their brace initializers (`std::vector<T>({...})`) so the comma in the two-element list is not a top-level `assert` macro argument separator; the local glibc's variadic `assert(...)` hid the non-variadic-`assert` Clang error.  Gate: `scripts/check-macro-brace-init.py`.
 
 **r523 amendment (contributor PR #522, @zhq445078388) -- the KV-region row helpers' Windows foreign-pinned bounce.**  `ggml_backend_cuda_kv_region_rows_to_host` gains the buffer/tensor/offset arguments so the tight case can route through the host getter's bounce, `rows_from_host` refuses the direct tight DMA for a foreign pinned pointer and falls back to the bouncing setter, and `ggml_cuda_rows_to_host`'s per-row fallback stages through the device's own pin chunk on Windows; the helper is defined in block `0012`.  Inert on Linux; `INVARIANTS.md` r523 and `patches/README.md` 261214.019 above.
 

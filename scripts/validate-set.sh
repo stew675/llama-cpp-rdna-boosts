@@ -60,6 +60,10 @@
 #      `gpucore.*.gpu` dumps (1.78 GB) staged by a fixup's `git add -A` and sitting in the release
 #      tree: the build compiles, every gate passes, `preserve.py` counts them as delivery files, and
 #      the only symptom is a tree that is gigabytes too large (TRAPS.md T-12).
+#  12. no delivery line passes an unparenthesized braced initializer list containing a top-level
+#      comma to a macro invocation (`assert(p.types == std::vector<T>{A, B})`, issue #544): a
+#      non-variadic `assert(expr)` on the reporter's libc splits the argument at the brace comma
+#      (scripts/check-macro-brace-init.py).
 #
 # Checks 3-5 are the ones that would have caught the 2026-09-13 CI break (a
 # stale fork point) in a minute instead of after three failed matrix jobs.
@@ -279,6 +283,15 @@ fi
 echo "==> scanning the files the delivery adds for Windows-hostile POSIX calls"
 bash "$REPO_DIR/scripts/check-windows-portability.sh" --root "$src" --diff-from "HEAD~$n_default" \
   || fail "Windows portability scan failed (see above)"
+
+# Macro brace-initializer lint (issue #544): a non-variadic assert/macro splits a braced initializer
+# list containing a comma into two arguments; the reporter's Clang/libc rejected the r540 test line
+# while this box's variadic glibc hid it.  Cheap and scoped to the delivery's lines.
+echo "==> scanning the delivery's lines for unparenthesized brace initializers in macro arguments"
+command -v python3 >/dev/null || fail "python3 is required by scripts/check-macro-brace-init.py"
+python3 "$REPO_DIR/scripts/check-macro-brace-init.py" --root "$src" --diff-from "HEAD~$n_default" \
+  || fail "macro brace-initializer scan failed (see above): a macro argument contains a braced
+     initializer list with a top-level comma; parenthesize the list (e.g. std::vector<T>({A, B}))"
 
 # Credit (AGENTS.md, "Credit for external contributions"): every handle a block note names must be registered in
 # CONTRIBUTORS.md, and every claimed credit form must really be in that block's patch.  STRICT since r370, when the

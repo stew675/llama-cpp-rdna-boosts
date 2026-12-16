@@ -181,6 +181,13 @@ was still there, in the file the code had left) and to any build.  Its negative 
 reports exactly the two `server-slot-sched.cpp` sites.  The **rule** it enforces is the one to carry into review:
 guard the OS, never the macro a header declares.
 
+**A macro argument is split on commas inside braces too (r542, issue #544).**
+`scripts/check-macro-brace-init.py` (**check 12** of `validate-set.sh`) fails when a delivery line passes an
+unparenthesized braced initializer list containing a top-level comma to a macro (`assert(p.types ==
+std::vector<T>{A, B})`).  The reporter's non-variadic `assert(expr)`/Clang rejected the r540 issue-#538 test line
+while this box's variadic glibc accepted it; the fix is `std::vector<T>({A, B})`.  The gate is scoped like
+`check-windows-portability.sh` (added files whole, edited files on inserted lines).
+
 `scripts/validate-set.sh` covers patch integrity only (checksums + a fresh-tarball strict apply) and runs
 in CI.  The model-level gates are manual:
 
