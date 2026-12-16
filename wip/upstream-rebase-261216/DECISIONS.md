@@ -112,3 +112,30 @@ delivery arm cannot be re-homed.
 **Direction.** Take upstream's split; re-home every delivery addition into the matching new header; preserve
 every delivery symbol (`preserve.py` green) and function body (per-file line check); do not flatten the split
 back. If any delivery arm cannot be re-homed cleanly without changing its mechanism, stop and ask.
+
+---
+
+### D303 amendment — HOP-5 carry outcome for `d820375bd` and `d521ac526` (2026-12-16)
+
+Recorded while carrying HOP-5; no delivery arm was deleted, and the delivery's default remains the
+delivery's form in both cases (D303's direction).
+
+* **`d820375bd` (direct depthwise PLE conv).** The generic capability is carried: `GGML_OP_CONV_2D_DW`
+  BF16 support (CPU/Metal), `LLM_FUSED_OP_CONV_2D_DW`, the probe struct and cparams fields. The qwen4exp
+  graph branch that would take `ggml_conv_2d_dw_direct` was **not** adopted: on this tree it displaced the
+  r441 PLE conv fold and made `gate-ple-conv.sh` fail on all three device arms (the fold did not fire).
+  `cparams.fused_conv_2d_dw` / `auto_fcdw` are therefore left false (the probe is carried but unarmed), and
+  delivery's shifted-copy fold stays the qwen4exp path. An op-level and end-to-end A/B against the r441 fold
+  is owed before adoption.
+* **`d521ac526` (QSA selection through K/V row lists).** The delivery's `qwen4exp` QSA path
+  (`build_qsa_top_k`, derived visibility, fused sparse FA, `llm_graph_input_qsa`) replaces upstream's
+  `llm_graph_input_kpool`/`build_qsa_sel` shape entirely; the upstream qwen4exp branch and `sel_group`/
+  `sel_rows` changes were not integrated (the delivery has no `build_qsa_sel`). The generic
+  `ggml_internal_top_k_rows` op, its CPU/CUDA kernels and tests carry and pass (57/57); `llama-graph.cpp`'s
+  `fused_kv_rows && kv_unified` condition auto-merged; the delivery's KV-rows opt-in policy is kept.
+  Integrating row lists into the dense fallback, if wanted, is a measurement/promotion under D303.
+* **Scheduler per-split host weight copy naming.** Upstream #33256 renamed per-split copies
+  `s<split>#<backend>#<source>`; the delivery's MoE-cache role parser and the Meta split-state stripper now
+  accept that form as well as the existing `<backend>#<source>#<index>` shape (a pure mechanical union; no
+  new block or knob).
+

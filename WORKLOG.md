@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.014 -- `upstream-rebase-261216` HOP-5 carried and closed (30+5 commits, 140/348 total; tree `d30a741fb8`)
+
+**What was carried.** 35 upstream commits `482857768..757b728aa`, carry tip `bb6de8b31`, tree
+`d30a741fb827a69b73c197611daf4a4f69645892`. Seven conflict stops, all union/port: `759d43c1e` (per-split host
+weight copies; kept delivery per-input events/D10/D103/staging hooks and converted all `split->inputs` sites;
+folded parser compatibility for the new `s<N>#<backend>#<source>` copy names into the MoE-cache role parser
+and Meta split-state stripper — without it qwen4exp generated degenerate `333...` text and
+`gate-qwen4exp-quant-coherence` section E failed), `279ba5e94` (BF16 DSV4 `hc_pre`/`hc_post` + REPEAT:
+templated kernels keeping delivery NT/HC16/vec4 paths, try-fuse gate matcher type generalisation, `supports_op`
+HC_MIX/HC_COMBINE restored after a T-74 catch), `efa8709c5` (kept delivery `llama_model_n_layer_swa`, dropped
+upstream duplicate, took header declaration), `ade310008` (upstream MoE-cache in-graph internals joined
+dormant; `internal_async` decl/join unioned beside delivery common.cuh/CUDA blocks), `d820375bd` (generic
+`CONV_2D_DW` BF16 + probe/enum/cparams carried; qwen4exp keeps the r441 PLE fold and the probe stays unarmed
+because the direct conv displaced the fold and failed `gate-ple-conv.sh`), `d521ac526` (delivery QSA path kept
+whole; upstream qwen4exp row-list branch not integrated, generic `ggml_internal_top_k_rows` op/kernels/tests
+carried and green), `c06699f5a` (Vulkan SWA tests unioned).
+
+**Validation on final tree `d30a741fb8` (gfx1201, ROCm 10.2).** `preserve.py` PASS (same surface counts, 0
+lost); `all` build ok; coherence **`1c5d32ac537d`** == HOP-4; `gate-prefill-logits.sh` canonical **0.000017 /
+99.922 %**; `test-backend-ops` **FLASH_ATTN_EXT 7793/7793**, Hop-5 op batch **199/199** (DSV4_HC_PRE/POST/
+COMB/WEIGHTS, REPEAT bf16, CONV_2D_DW bf16/f16, TOP_K_MASK, `ggml_internal_top_k_rows` 57/57);
+`gate-ple-conv.sh` PASS (3 arms x 3 repeats, PLE_CONV_DIRECT fires, switches inert); `gate-qsa-multiseq-purity.sh`
+PASS (21 checks); `gate-qwen4exp-quant-coherence.sh` PASS (IQ4_NL/IQ4_XS gather-transparent, section E sparse
+`13406dc51399` != dense `3098a0b3693c`); `gate-hc-fusions.sh` PASS (`HIP_VISIBLE_DEVICES=0,1,2`, hard chain
+`01e567764365`); `gate-host-pool.sh` 61/61; `gate-gather-mask.sh` 10/10 (`487888b20ddb`);
+`gate-two-lane-prefill.sh` 15/15 (`86b7f9b5aa80`); `check-shlib-symbols.sh` 16/16; GPU faults clean; evidence
+recorded against tree `d30a741fb8`. Cross-arch 9B Q8_0 **`aa6691ba9089`** on gfx1201 and halo gfx1151;
+fingon gfx1100 is owed because GPU0 is occupied by an unrelated resident llama-server (23.5/24 GiB).
+`gate-moe-promise.sh` fault arm fails identically on the HOP-4 tree (pre-existing capture abort), recorded
+owed; upstream `test-backend-sched` new host-weight "view" case fails 6/692 because the delivery's r327
+`split->n_inputs > 0` rule yields 2 splits vs the test's 3 (outputs/copy counts pass), recorded.
+
+**Owed notes for the next hop:** PLE direct-conv and QSA row-list measurements under D303; `fingon` 9B arm;
+`gate-moe-promise` fault arm; `test-backend-sched` view expectation; HOP-6 known risks (service mode .sock,
+cohere-transcribe, grow scheduler in place).
+
 ## 261216.013 -- `upstream-rebase-261216` HOP-4 carried and closed (30 commits, 105/348 total; tree `5777c308`)
 
 **What was carried.** 30 upstream commits `f98f290aa..482857768`, carry tip `46707cc7a`, tree

@@ -16,7 +16,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-2** | `f45516e90..8b8662c37` | 25 | `2a48329d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green**: FA 7759/7759, CUMSUM 20/20, KLD 0.000017/99.922%, `gate-glu-inplace` PASS, faults clean | **DONE** 2026-12-16 |
 | **HOP-3** | `8b8662c37..f98f290aa` | 30 | `2283177634` (`a61423c56`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | final-tree ladder: KLD 0.000017/99.922%, FA 7762/7762, SSM_CONV_STATE 16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-ple-conv` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm model absent — REPORTED), faults clean | **DONE** 2026-12-16 |
 | **HOP-4** | `f98f290aa..482857768` | 30 | `5777c308` (`46707cc7a`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7762/7762, REL_BIAS 9/9, DSV4_HC_WEIGHTS 9/9, LOOP_CTRL 13/13, `gate-hc-fusions` PASS (3-GPU), `gate-norm-rows-alias` PASS, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm REPORTED), 9B cross-arch `aa6691ba9089`, faults clean | **DONE** 2026-12-16 |
-| **HOP-5** | `482857768..757b728aa` | 35 | – | – | – | – | – | – | |
+| **HOP-5** | `482857768..757b728aa` | 35 | `d30a741fb8` (`bb6de8b31`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, DSV4_HC_PRE/POST/COMB/WEIGHTS + REPEAT(bf16) + CONV_2D_DW + TOP_K_MASK + ggml_internal_top_k_rows 199/199, `gate-ple-conv` PASS, `gate-qsa-multiseq-purity` PASS (21), `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS, `gate-host-pool` 61/61, `gate-gather-mask` 10/10, `gate-two-lane-prefill` 15/15, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon gfx1100 blocked by a resident server), faults clean | **DONE** 2026-12-16 |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | – | – | – | – | – | – | |
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | – | – | – | – | – | – | |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 | – | – | – | – | – | – | |
@@ -219,3 +219,48 @@ upstream F8 additions with 0 delivery lines missing); all other shared files ide
 `gate-glu-inplace.sh` **PASS** (test-alloc 35 cases, compute-buffer saving 149.60 MiB, dense and host-expert
 MoE ON/OFF text identical); GPU fault journal + logs clean. All PASSes recorded with `gate-evidence.sh`
 against tree `2a48329d`.
+
+---
+
+## HOP-5 — `482857768..757b728aa` (35 commits) — DONE 2026-12-16
+
+Carry tip `bb6de8b3138e6a8a3730afc6585b54a0b6c1155e`, tree `d30a741fb827a69b73c197611daf4a4f69645892`.
+All 35 upstream commits carried (`hop.sh` verified, subjects match); guard `preserve.py` PASS (7 733 FA
+instances, 1 187 files, 19 CLI options, 196 `#define`s, 615 env vars, 0 lost/renamed; 24 pre-existing
+unreachable tile instances unchanged); `all` build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 =
+`1c5d32ac537d` (== HOP-4).
+
+**Conflict resolutions (7 stops):**
+
+| commit | paths | resolution |
+|---|---|---|
+| `759d43c1e` (per-split host weight copies; #33256) | `ggml/src/ggml-backend.cpp`, `src/llama-context.cpp` | **Union.** Took upstream's `ggml_backend_sched_split_input` struct + `split_input_copy`/`requires_copy` helpers + `n_copies == 1` per-split host-weight copy logic, converting every delivery `split->inputs[...]` site (two-lane eager copies, staging pipe, prefetch, MoE register/take-over, `copy_input` now takes `input_id`) and keeping delivery's per-input events / D10 / D103 / zero-byte / pointer-search behaviour. `llama-context.cpp` `sched_copy_experts` keeps the delivery's MoE-cache-only body (upstream's `n_copies > 1` guard lives in the unused body; comment updated). **Folded fix:** the per-split copy name format `s<N>#<backend>#<source>` broke the delivery's MoE-cache role parser (`sem_role`/`sem_role_matches` read between first/last `#` and got `ROCm0`, rejecting every alias as stale) and the Meta split-state wrapper stripper; both parsers now accept the new form. Without it qwen4exp generated degenerate `333...` text and `gate-qwen4exp-quant-coherence` section E failed. |
+| `279ba5e94` (BF16 DSV4 hc_pre/hc_post + CUDA REPEAT; #34062) | `ggml/src/ggml-cuda/dsv4-hc.cu`, `ggml-cuda.cu`, `fusion.cu` (deleted), `tests/test-backend-ops.cpp` | **T-80 port + union.** `dsv4_hc_pre/post` templated on `T` (F32/BF16) with `wbf16`/`xbf16` kept beside it; delivery NT load/store, HC16 bf16 producer slots and float4 vec path preserved (`dsv4_hc_load/store` helpers); `ggml-cuda-try-fuse.cu` got upstream's same-type generalisation of the two hc_post gate matchers; `fusion.cu` stays deleted; `supports_op` BF16 conditions adopted with delivery's `HC_MIX`/`HC_COMBINE` cases restored after a T-74 catch; tests unioned (BF16 cases + delivery `hc_gate_mix`). |
+| `efa8709c5` (deepseek41 prompt optimization; #33578) | `src/llama-model.cpp` | **Union.** Kept the delivery's `llama_model_n_layer_swa` definition (removed upstream's newly-added duplicate) and adopted upstream's `include/llama.h` declaration; kv-cache-dsv4/deepseek41/speculative changes auto-merged. |
+| `ade310008` (moe-cache in-graph lookup/fill; #33963) | `ggml/src/ggml-cuda/common.cuh`, `ggml-cuda.cu` | **Union.** Kept delivery's large `common.cuh` block and added upstream's `ggml_cuda_internal_async` declaration; in the CUDA graph loop kept the delivery GDN block and added the internal-async join at node and graph tail. Upstream engine stays separate/dormant (D302); `tests/test-moe-cache-ops.cpp` added. |
+| `d820375bd` (qwen4exp direct depthwise PLE conv; #34164) | `src/llama-context.cpp`, `src/models/qwen4exp.cpp` | **Union with delivery default (D303).** Carried upstream's generic `CONV_2D_DW` BF16 CPU/Metal/tests, `LLM_FUSED_OP_CONV_2D_DW` probe/enum/cparams and llama-context probe; qwen4exp `build_ple` keeps the delivery's r441 shifted-copy fold as the only default path, and `cparams.fused_conv_2d_dw`/`auto_fcdw` are left false (the upstream direct-conv branch displaced the fold and failed `gate-ple-conv.sh`; measurement owed). |
+| `d521ac526` (qwen4exp QSA attention through K/V row lists; #33007) | `src/llama-context.cpp`, `src/models/models.h`, `src/models/qwen4exp.cpp` | **Delivery wins (D303).** Kept the delivery's QSA machinery (`build_qsa_top_k` / derived visibility / `llm_graph_input_qsa`) whole; upstream's qwen4exp `sel_group`/`sel_rows`/`build_qsa_sel` branch was not integrated (the delivery has no `llm_graph_input_kpool`/`build_qsa_sel` after its rewrite). Generic `ggml_internal_top_k_rows` CPU/CUDA op, kernels and tests carried and green (57/57); `llama-graph.cpp` `fused_kv_rows && kv_unified` auto-merged; delivery's KV-rows opt-in policy kept in `llama-context.cpp`. |
+| `c06699f5a` (Vulkan SWA round-robin split-K; #32585) | `tests/test-backend-ops.cpp` | **Union.** Kept the delivery's maskless-WMMA vision cases and appended upstream's `test_flash_attn_ext_swa` cases (struct auto-merged). |
+
+**T-3 line-multiset:** expected DIFFERS only on re-expressed unions (`ggml-backend.cpp` split-input
+struct/signature/helper re-expressions; `dsv4-hc.cu` T templating; `ggml-cuda.cu` BF16 supports_op + restored
+HC_MIX/HC_COMBINE; `llama-model.cpp` n_layer_swa comment/code move; `qwen4exp.cpp` PLE comment only;
+`tests/test-backend-ops.cpp` unions; `common.cuh`/`gated_delta_net.cu`/`inkling2.*`/`mmq.cuh` carried from
+earlier hops); all delivery capabilities accounted.
+
+**Validation on final tree `d30a741fb8` (gfx1201, ROCm 10.2).** `all` build ok; coherence
+**`1c5d32ac537d`** == HOP-4; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**; `test-backend-ops`
+**FLASH_ATTN_EXT 7793/7793** and the Hop-5 op batch (`DSV4_HC_PRE`, `DSV4_HC_POST`, `DSV4_HC_COMB`,
+`DSV4_HC_WEIGHTS`, `REPEAT` incl. bf16, `CONV_2D_DW` incl. bf16, `TOP_K_MASK`, `ggml_internal_top_k_rows`)
+**199/199**; `gate-ple-conv.sh` **PASS** (3 device arms x 3 repeats, PLE_CONV_DIRECT fires, switches inert);
+`gate-qsa-multiseq-purity.sh` **PASS** (21 checks); `gate-qwen4exp-quant-coherence.sh` **PASS** (IQ4_NL/IQ4_XS
+gather-transparent; section E sparse != dense `13406dc51399` vs `3098a0b3693c`); `gate-hc-fusions.sh`
+**PASS** (`HIP_VISIBLE_DEVICES=0,1,2`, hard chain `01e567764365`, 5 numeric anchors match); `gate-host-pool.sh`
+**61/61**; `gate-gather-mask.sh` **10/10** (`487888b20ddb`); `gate-two-lane-prefill.sh` **15/15**
+(`86b7f9b5aa80`); `check-shlib-symbols.sh` 16/16. Cross-arch Qwen3.5-9B Q8_0 text **`aa6691ba9089`** on
+gfx1201 and halo gfx1151 (fingon gfx1100 arm blocked: GPU0 is occupied by an unrelated resident llama-server,
+23.5/24 GiB, so the 9B load OOMs — owed). GPU fault journal and gate logs clean. All PASSes recorded with
+`gate-evidence.sh` against tree `d30a741fb8`. `gate-moe-promise.sh` seq arm PASS but its fault arm fails
+identically on the HOP-4 tree (`MOE_EXPERT_TAKEOVER_FAULT=1` 3-device capture abort, exit 134) — pre-existing,
+recorded owed; upstream `test-backend-sched` has 6/692 failures in the new host-weight "view" case (expects 3
+splits; the delivery's r327 `split->n_inputs > 0` split rule yields 2, outputs/copy checks pass) — recorded.
