@@ -132,17 +132,20 @@ touch.
 15. **Credit the person whose work you are shipping** (`CONTRIBUTORS.md`): an external contribution is
     co-owned, and the credit goes into the PATCH, not only into a document — the section below is
     mandatory and `scripts/check-credit.sh` enforces its mechanical half.
-16. **Never create a `TODO.md` item without the maintainer's explicit approval** (see the section below).
-    A finding is either **fixed in the change in flight**, or **recorded where it belongs** (`INVARIANTS.md`
-    for the fact, `WORKLOG.md` for the day, a gate's own header for an instrument gap) and **reported**, or
-    the maintainer decides it becomes an item.  An item is the maintainer's tool for work they want tracked;
-    an agent filing one instead of doing the work — or instead of asking — is how findings turn into churn.
+16. **Creating, renumbering or closing a `TODO.md` item requires the maintainer's confirmation first**
+    (see the section below).  TODO items are allowed — this is a permission gate, not a ban — but the file is
+    the maintainer's forward-looking list and every item is release churn.  Confirm with the maintainer before
+    filing one; a finding is otherwise **fixed in the change in flight**, or **recorded where it belongs**
+    (`INVARIANTS.md` for the fact, `WORKLOG.md` for the day, a gate's own header for an instrument gap) and
+    **reported**.  In particular, do not file a TODO for a small finding that is only a few minutes of work:
+    the oversight exists to prevent trivial items creating release churn.
 
-## TODO items need approval (MANDATORY)
+## TODO items need approval — ask the maintainer first (MANDATORY)
 
-**An agent never adds, renumbers or closes a `TODO.md` item on its own initiative.**  The rule is the same
-shape as the block and release rules: the file is the maintainer's forward-looking list, and what lands in it
-is their call.
+**TODO items are allowed, but an agent must confirm with the maintainer before adding, renumbering or closing
+one.**  This is a seek-permission rule, not a flat denial: the file is the maintainer's forward-looking list,
+what lands in it is their call, and the confirmation step exists as oversight against excessive release churn
+— especially a TODO created for a finding that would take only a few minutes to fix.
 
 * **If a finding can be fixed in the change you are already making, fix it** — same change, same gates, no new
   item.  That is the default, and "it is pre-existing", "it is out of scope" and "it deserves its own campaign"
