@@ -21,7 +21,7 @@ still differs). HOP-3 is NOT closed.
 |---|---|
 | delivery set | `v20-8e821c729-r545`, tip `5c0a68813`, tree `263860adbb3ed340387c919573c44a448387682d`, 20 official `0000`–`0019` + temporary `0300`, no optional, **no `0301`** |
 | new upstream snapshot | `c4b6890f8` (`origin/master`, 2026-12-16); `master` in `~/llama.cpp` ff'd to it |
-| campaign branches (in `~/llama.cpp`) | `rebase-261216/carry` = delivery tip + carry chain, tip `7a9a7cdb9` (tree `2a48329d`); `rebase-261216/up` = `8b8662c37` (HOP-2 anchor); `rebase-261216/set` = re-cut chain when cut; `rdna-boosts` = released fork branch (untouched) |
+| campaign branches (in `~/llama.cpp`) | `rebase-261216/carry` = delivery tip + carry chain, tip `8141b762b` (tree `b3a1f137`); `rebase-261216/up` = `f98f290aa` (HOP-3 anchor; move to `482857768` for HOP-4); `rebase-261216/set` = re-cut chain when cut; `rdna-boosts` = released fork branch (untouched) |
 | delivery repo branch | `rebase-261216` (keep `main` stable; merge back at the very end) |
 
 ## 1. THE NEXT ACTION — unblock and close HOP-3
@@ -53,7 +53,7 @@ cd ~/llama.cpp && git status --short | wc -l
 git branch --list 'rebase-261216/*'
 git log --oneline -3 rebase-261216/carry
 cd ~/llama-cpp-rdna-boosts && git branch --show-current   # rebase-261216
-grep -n '^| \*\*HOP-1' wip/upstream-rebase-261216/LEDGER.md
+grep -n '^| \*\*HOP-3' wip/upstream-rebase-261216/LEDGER.md
 ```
 
 ## 3. Standing rules (short form)
