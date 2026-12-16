@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.026 (r540) -- issue #538 folded: solo KV compaction, hybrid/GDN mixed-batch ubatch isolation, and `--spec-type none` reset (blocks `0012` + `0014` + `0016` + `0017`)
+
+**What landed.**  Reporter @DanoPTT's issue #538 (r524/r535, `-np 2 --kv-unified`, `draft-mtp n3`, Qwen3.8-27B) is
+folded into existing layer blocks (no new block; 21 default patches unchanged in count).  (1) Unified-KV solo
+compaction: `llama_memory_seq_compact()` in `llama-kv-park.cpp` plus `llama-ext.h`/`llama-memory.cpp`/
+`llama-kv-cache.h`/`llama-memory-hybrid-idx.{h,cpp}`/`common/common.{h,cpp}` (block `0012`) moves an unparked
+sequence's cells into `[0,n)` in position order (monotonic block moves, scratch-cell fallback) preserving every
+`(position, value)` pair; `compact_solo_slot()` in `server-context.cpp` (block `0016`) calls it after idle-slot
+parking and the non-lazy save-and-clear when exactly one slot is processing.  (2) Hybrid/GDN mixed-batch purity:
+`llama_batch_allocr::split_equal(..., isolate_above)` (block `0012`) emits one sequence set at a time in full
+`n_ubatch` chunks when any set has >16 tokens left (short decode/verify sets still mix, preserving multi-slot decode
+batching), and the server (`model_recurrent`, block `0016`) rounds a continuing prompt's chunk to whole ubatches
+(at least one, floor when larger, bounded by batch room), so a prompt's ubatch sequence no longer moves with a
+co-batched MTP verify row's length.  (3) `--spec-type none` now replaces the accumulated type list and a later
+non-none list drops the `none` placeholder and combines (`common/arg.cpp`, block `0017`; parser test block `0014`).
+(4) Reporter's 3.69 t/s collapse is their launcher's `LLAMA_SERVER_PREFILL_FAIR=0`,
+`LLAMA_SERVER_PREFILL_DUTY=0`, `LLAMA_ARG_INTERACTIVE_BATCH_SIZE=0` disabling default-on bounds: reproduced ~4.7
+t/s with those vs ~56 t/s with shipped defaults.  Defaults unchanged.
+
+**Repro results (gfx1201, ROCm 10.2, 27B Q5_K_XL, `-np 2 --kv-unified`, `draft-mtp n3`).**  Overlap clean vs
+concurrent now reads `a0917555b05b5` on P/Q/R (before the fix overlap R read `9806428e34ea6`); with
+`--no-kv-unified` clean and overlapped both `a0917555b05b5` with default `GGML_CUDA_GDN_CHUNKED=1`; a fresh solo
+follow-up after concurrency matches its clean hash `f5f32fffb0e2f`.  The residual `--kv-unified` difference for a
+prefix **computed while a neighbour was resident** is the documented §38 placement effect (compaction restores the
+solo cell layout, not concurrent KV arithmetic); strict reproducibility remains `--no-kv-unified`.  `test-arg-parser`
+PASS.
+
+**Where it landed / trees.**  Blocks `0012` (compaction core + split_equal/GDN isolation), `0014` (`test-arg-parser`
+cases + common wrapper), `0016` (server compaction hook + prompt whole-ubatch alignment), `0017` (`arg.cpp` reset).
+Rewritten chain commits preserve authors/dates/messages; tree `6935cc46f6d60f42d039581075101a354f4891d9`, derived
+tip `18cce9c3a`.  `validate-set.sh` **OK** (strict 21/21, closure 11 = baseline, block syntax 76 = baseline, rung
+reconciliation 0 unexplained, Windows/system-header/tree-hygiene/credit OK).
+
+**Gates on tree `6935cc46f6d60f42d039581075101a354f4891d9` / tip `18cce9c3a` (gfx1201, ROCm 10.2 unless noted).**
+Whole-set `all` build clean; `check-shlib-symbols.sh` **16/16**; `check-gen-docs.sh` ok; `check-offline-tests.sh`
+**PASS** (4 env-exempt); `check-windows-paths.sh` safe (6351); coherence 4B Q8_0 1 GPU `-n 20` **100 chars
+`1c5d32ac537d`**, 3-GPU `-sm tensor` `-n 24` **111 chars `7e6229b260f6`**, 27B UD-Q4_K_XL **90 chars
+`d45e2221805a`**, Flash-Next host-pool `147 chars e8e834bc572a` (`tsplit` `83d058e8af9c`) -- all equal to r539;
+canonical `gate-prefill-logits.sh` **mean KLD 0.000017 / same-top-p 99.922 %** (within rounding); `gate-park-idle-slots.sh`
+**PASS** on the default 3-GPU Flash-Next shape: A-D park == lazyoff, post-concurrency `seq_compact` traced (2 moves),
+E == E1 within the park arm (cached prefix continuation preserved); `gate-host-pool.sh` **61/61**; GPU journal clean.
+Cross-arch: gfx1151 (`halo`) applied strict 21/21, built `llama-cli`/`llama-server`/`test-arg-parser` clean,
+`test-arg-parser` PASS, 4B Q8_0 coherence **100 chars `1c5d32ac537d`** == r539; gfx1100 (`fingon`) was unavailable
+during the window (port 22 refused/no route), recorded as not run.  Campaign notes moved to
+`archive/work/issue-538/` (no wip stub).
+
+Record: `patches/README.md` (261215.026), `INVARIANTS.md` r540, `DIAGNOSTIC.md` §22 parking row,
+`GREEDY-PURITY.md` §38/§57, `scripts/gate-park-idle-slots.sh` concurrent/solo-compaction arm, `CONTRIBUTORS.md`
+(issue #538).  Release actions follow in 261215.027.
+
 ## 261215.025 (r540-wip) -- issue #538 checkpoint: solo KV compaction and `--spec-type none` reset; mixed-batch GDN state residual open
 
 **Reproduced on gfx1201 (ROCm 10.2, 27B Q5_K_XL, `-np 2 --kv-unified`, `draft-mtp n3`).**  (1) The reporter's 3.69 t/s
@@ -32,9 +82,9 @@ different chunked/sequential GDN state than solo (`a0917555b05b5` clean vs `9806
 `GGML_CUDA_GDN_CHUNKED=0` makes both read `9806428e34ea6`).  An attempted `split_equal` isolation + prompt-budget
 alignment did not remove it and was reverted.
 
-**Checkpoint state.**  Test tree `~/llama.cpp` branch `wip/issue-538` commit `346b596a2` (built in `build-rocm`),
-diff [`wip/issue-538/issue-538.patch`](wip/issue-538/issue-538.patch), notes and next steps
-[`wip/issue-538/README.md`](wip/issue-538/README.md).  `test-arg-parser` PASS; no delivery patch or release was cut.
+**Checkpoint state.**  Test tree `~/llama.cpp` branch `archive/work/issue-538` commit `346b596a2` (built in `build-rocm`),
+diff [`archive/work/issue-538/issue-538.patch`](archive/work/issue-538/issue-538.patch), notes and next steps
+[`archive/work/issue-538/README.md`](archive/work/issue-538/README.md).  `test-arg-parser` PASS; no delivery patch or release was cut.
 
 ## 261215.024 (r539) -- the release actions: tag `v20-8e821c729-r539`, delivery push, fork re-cut (tip `2842736e9`, tree `6a354a7969b2fa824bfc9d386185e3eef61e61b8`), PR #535 closed as folded
 

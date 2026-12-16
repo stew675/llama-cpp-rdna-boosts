@@ -796,6 +796,17 @@ start-to-start flip (surviving `--no-kv-unified`) is **not** this root, was not 
 tracked as TODO #67.  Record:
 `archive/work/kv-cell-offset-nondeterminism/RESOLUTION.md`.
 
+**Solo compaction and the mixed-batch fix (r540, issue #538).**  A **fresh solo** request after a concurrent
+one no longer inherits its cell offset: `llama_memory_seq_compact()` (block `0012`, server hook block `0016`)
+moves an unparked sequence's cells to `[0, n)` in position order when exactly one slot is processing, so its
+range and indices match the lazy-off run (`scripts/gate-park-idle-slots.sh` now drives a concurrent E1/E2 pair
+and a solo E follow-up).  A prefix **computed while another slot was co-batched** still carries this placement
+difference (compaction moves cells, not the KV values), which is why `--no-kv-unified` remains the strict
+reproducibility answer.  Independently of the KV cache, a hybrid/recurrent target's **GDN recurrent state** used
+to depend on a co-batched neighbour's ubatch length: `split_equal()` now isolates sequence sets longer than 16
+tokens and the server gives a continuing prompt whole-ubatch chunks, so `--no-kv-unified` clean and overlapped
+prompts read the same recurrent state with `GGML_CUDA_GDN_CHUNKED` at its default (INVARIANTS.md r540).
+
 **One-at-a-time serving since r136:** `LLAMA_SERVER_PARK_IDLE_SLOTS` (default on) parks the resident idle
 slots at the top of a unified cache and moves the running slot to the low cells, so a request that runs
 alone sees the same range and cell indices as with the idle slots saved and cleared.  That restores the
@@ -1460,6 +1471,13 @@ and drops the derived indexer pool's watermarks, because the derived rows are in
 of the cells *in the decode window*, which a park changes.  Never park a cache whose cells another cache
 indexes by cell number without moving that cache: r136 matched `llama_memory_hybrid_idx` through its
 `llama_memory_hybrid` base and left the indexer behind, which aborted the server on the model's own guard.
+
+**Solo compaction (r540, issue #538).**  After the idle slots are parked or saved-and-cleared, a launch with
+exactly one processing slot calls `llama_memory_seq_compact()` on that slot: the sequence's cells move into
+`[0, n)` in position order, keeping every `(position, value)` pair, so a solo request's `n_kv`/tile range matches
+a clean cache; an unparked sequence with shared cells, a region/pool cache, or an occupied low range is refused
+unchanged.  The same hook runs on the non-lazy (`LLAMA_SERVER_LAZY_IDLE_SLOTS=0`) arm.  This restores the
+sequential/solo placement only -- a concurrent batch still changes kernel/reduction order (§38).
 
 Record: `archive/docs/patch-notes-history.md` (r382 block 12), `ENVIRONMENT.md` §15, `archive/work/server-park-idle-slots/`,
 `WORKLOG.md` 261025.006, PR #225.

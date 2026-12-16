@@ -1,4 +1,4 @@
-From 2c351e4d74b299acdc8049d4ba6b3eb877c91fc0 Mon Sep 17 00:00:00 2001
+From a31c9cce63426daef561adc8ca0828c3bc40b464 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -189,23 +189,23 @@ reads natively (`BEST_FATTN_KERNEL_TILE`, non-indexed) or the MMA instance reads
  tools/server/README.md                        |    28 +-
  tools/server/server-common.cpp                |   271 +-
  tools/server/server-common.h                  |     4 +-
- tools/server/server-context.cpp               |  5074 ++++++-
+ tools/server/server-context.cpp               |  5131 ++++++-
  tools/server/server-queue.cpp                 |     9 +
  tools/server/server-queue.h                   |     3 +
  tools/server/server-slot-sched.cpp            |   221 +-
  tools/server/server-slot-sched.h              |    62 +
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 59 files changed, 17179 insertions(+), 4830 deletions(-)
+ 59 files changed, 17236 insertions(+), 4830 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
  create mode 100644 ggml/src/ggml-hip/multi-ar.cu
 
 diff --git a/common/common.cpp b/common/common.cpp
-index 09b188d27..0a47998ce 100644
+index e9527084f..18623c84d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2248,7 +2248,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2256,7 +2256,6 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -20308,7 +20308,7 @@ index 272976706..482fb5ee7 100644
  
      // state write/load
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 0c2898c4d..e1ca591c6 100644
+index 55d6286df..ea4bb28de 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -219,6 +219,8 @@ static bool rs_moved_out_rollback() {
@@ -21200,10 +21200,10 @@ index 20ae10506..129732f95 100644
  // used by /completions endpoint
  json oaicompat_completion_params_parse(const json & body);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c6a11ad2a..cf156b3d7 100644
+index c6a11ad2a..8b4b8cc5d 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1081,6 +1081,5067 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+@@ -1081,6 +1081,5124 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
  // server_context_impl (private implementation)
  //
  
@@ -21287,6 +21287,10 @@ index c6a11ad2a..cf156b3d7 100644
 +    common_speculative_ptr spec;
 +
 +    bool add_bos_token = true;
++
++    // recurrent / hybrid target: its prefill kernel state depends on ubatch boundaries, so the scheduler keeps
++    // a lone prompt's chunks aligned to whole ubatches (issue #538)
++    bool model_recurrent = false;
 +
 +    int32_t n_ctx; // total context for all clients / slots
 +
@@ -21945,7 +21949,8 @@ index c6a11ad2a..cf156b3d7 100644
 +        n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
 +
 +        // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
-+        n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
++        model_recurrent = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
++        n_swa_reuse = model_recurrent ? 0 : n_swa;
 +
 +        // Necessary similarity of prompt for slot selection
 +        slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -22523,6 +22528,32 @@ index c6a11ad2a..cf156b3d7 100644
 +        prompt_cache->states.splice(prompt_cache->states.end(), held);
 +    }
 +
++    // after the idle slots have been parked/cleared: when exactly ONE slot is processing (a request running
++    // alone), compact its cells back to the low contiguous layout it would have from an empty cache.  A
++    // concurrent neighbour leaves its cells with gaps/offset; without this the next solo request inherits that
++    // history-dependent placement (GREEDY-PURITY.md §38), and its KV extent/query split differs from a clean run.
++    void compact_solo_slot() {
++        if (!params_base.kv_unified) {
++            return;
++        }
++        server_slot * only = nullptr;
++        for (auto & slot : slots) {
++            if (!slot.is_processing() || slot.prompt.n_tokens() == 0) {
++                continue;
++            }
++            if (only != nullptr) {
++                return; // more than one slot is running: leave the cells alone
++            }
++            only = &slot;
++        }
++        if (only == nullptr) {
++            return;
++        }
++        if (only->mem.seq_compact(only->id)) {
++            SLT_DBG(*only, "%s", "compacted the solo slot's KV cells to the low contiguous layout\n");
++        }
++    }
++
 +    // park_idle_slots: the idle slots go up first, so the low cells are free, then the slots that run come down
 +    void park_idle_slots_for_launch() {
 +        if (park_supported < 0) {
@@ -22563,6 +22594,8 @@ index c6a11ad2a..cf156b3d7 100644
 +                }
 +            }
 +        }
++
++        compact_solo_slot();
 +    }
 +
 +    // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
@@ -23942,6 +23975,9 @@ index c6a11ad2a..cf156b3d7 100644
 +                    // stay one body.
 +                    if (!lazy_idle_slots) {
 +                        cache_idle_slots();
++                        if (park_idle_slots) {
++                            compact_solo_slot();
++                        }
 +                    }
 +                } break;
 +            case SERVER_TASK_TYPE_CANCEL:
@@ -25034,6 +25070,7 @@ index c6a11ad2a..cf156b3d7 100644
 +                    b = budget;
 +                }
 +            }
++
 +        }
 +
 +        // next, batch any pending prompts without exceeding n_batch
@@ -25525,7 +25562,27 @@ index c6a11ad2a..cf156b3d7 100644
 +
 +                    // add prompt tokens for processing in the current batch, at most this slot's fair share
 +                    const int32_t n_prompt_start  = (int32_t) slot.prompt.n_tokens();
-+                    const int32_t n_prompt_budget = prompt_budget[slot.id];
++                    int32_t       n_prompt_budget = prompt_budget[slot.id];
++
++                    // A recurrent/hybrid target's prefill kernel state depends on where each sequence's token
++                    // stream is cut into ubatches (chunked GDN's fixed sequential tail and chunk boundaries): a
++                    // co-batched neighbour must not move a prompt's ubatch sequence.  A prompt that continues
++                    // past this step takes whole ubatches only (>= one ubatch, floored to a multiple and capped
++                    // by the room left in the batch); a prompt that finishes this step may end on its natural
++                    // final partial ubatch.  This is the solo segmentation a later cached-prefix reuse expects
++                    // (issue #538).
++                    if (model_recurrent && n_ubatch > 0 && n_prompt_budget > 0) {
++                        const int64_t remaining = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
++                        const int32_t room      = n_batch_fill - (int32_t) batch.size();
++                        if (remaining <= n_prompt_budget && remaining <= room) {
++                            n_prompt_budget = std::min<int32_t>(n_prompt_budget, room);
++                        } else {
++                            const int32_t want = n_prompt_budget < (int32_t) n_ubatch
++                                ? (int32_t) n_ubatch
++                                : (n_prompt_budget / (int32_t) n_ubatch) * (int32_t) n_ubatch;
++                            n_prompt_budget = std::min(want, (room / (int32_t) n_ubatch) * (int32_t) n_ubatch);
++                        }
++                    }
 +
 +                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill &&
 +                           (int32_t) slot.prompt.n_tokens() - n_prompt_start < n_prompt_budget) {
@@ -26271,7 +26328,7 @@ index c6a11ad2a..cf156b3d7 100644
  
  //
  // server_context (public API)
-@@ -1273,15 +6334,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -1273,15 +6391,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -26293,7 +26350,7 @@ index c6a11ad2a..cf156b3d7 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -3225,7 +8286,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -3225,7 +8343,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;
      if (ctx_server.mctx != nullptr && !json_is_array_of_numbers(prompt)) {

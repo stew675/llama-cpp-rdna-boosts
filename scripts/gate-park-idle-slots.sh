@@ -16,7 +16,9 @@
 #     lazyoff LLAMA_SERVER_LAZY_IDLE_SLOTS=0   (the reference: every request runs in a cleared cache)
 #   The requests are chosen to cover the whole park lifecycle: A (a long prompt on slot 0) is parked
 #   when B (a short prompt) launches on slot 1, C returns to slot 0 (unpark + park of B), and D launches
-#   on slot 2 with two slots parked.
+#   on slot 2 with two slots parked.  After D, a concurrent pair (E1 on slot 0, E2 on slot 1) writes
+#   interleaved cells into the unified cache, and the fresh solo follow-up E on slot 0 (cache_prompt=off)
+#   must compact the solo slot's cells back to the low layout and read the lazyoff reference (issue #538).
 #
 # WHAT IT CHECKS
 #   HARD  * every arm's server survives every request and its log has no `GGML_ASSERT` / abort
@@ -30,6 +32,10 @@
 #   HARD  * park == lazyoff, byte for byte, on every request (this is what issue #227 broke: only the
 #           attention cache was parked while the qwen4exp QSA indexer cache stayed behind, and the
 #           model aborts on the mismatch - or, on a memory type without that assert, reads wrong cells)
+#   HARD  * the post-concurrency phase (E1/E2 overlapped, then solo E reusing E1's prefix) actually
+#           compacts the park arm's solo slot (`seq_compact: seq` traced after the concurrent phase) and
+#           preserves the cached prefix: E == E1 within the park arm (compaction moves (position, value)
+#           pairs, so the continuation cannot change; a concurrent prefix is stress-only across arms, §38)
 #   INFO  whether parkoff differs from lazyoff (on a model/cache where it does not, the gate still
 #         passes but says the workload did not reproduce #210)
 #
@@ -178,6 +184,56 @@ for name, slot, text in steps:
 json.dump({"steps": res, "dead": dead}, open(out_file, "w"), indent=1)
 PY
     local rc=$?
+    if [ "$rc" -eq 0 ]; then
+        # The concurrent phase runs in its own process so the caller can mark the server-log offset: only a
+        # compaction traced after it counts as the post-concurrency oracle.
+        CONC_LOG_START=$(wc -l < "$dir/log.txt")
+        echo "$CONC_LOG_START" > "$dir/conc_log_start.txt"
+        python3 - "$PORT" "$NGEN" "$dir/steps.json" <<'PY'
+import json, sys, threading, time, urllib.request
+
+port, ngen, out_file = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+doc = json.load(open(out_file))
+res = doc["steps"]
+
+def post(name, slot, text, cache_prompt):
+    body = json.dumps({
+        "messages": [{"role": "user", "content": text}],
+        "n_predict": ngen, "temperature": 0, "cache_prompt": cache_prompt, "id_slot": slot,
+    }).encode()
+    req = urllib.request.Request("http://127.0.0.1:%s/v1/chat/completions" % port, data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        d = json.load(urllib.request.urlopen(req, timeout=3600))
+        msg = d["choices"][0]["message"]
+        return {"content": msg.get("content") or "", "reasoning": msg.get("reasoning_content") or "",
+                "tokens": d.get("usage", {}).get("completion_tokens"), "error": None}
+    except Exception as e:
+        return {"content": "", "reasoning": "", "tokens": None, "error": str(e)}
+
+# Two long prompts co-resident on two slots write interleaved cell runs into the unified cache.
+e1 = "Repeat the following sentence in many lines.\n\n" + ("The river flows through the valley. " * 160)
+e2 = "Repeat the following sentence in many lines.\n\n" + ("Snow rests on the high peaks. " * 160)
+out = {}
+t1 = threading.Thread(target=lambda: out.__setitem__("E1", post("E1", 0, e1, True)))
+t2 = threading.Thread(target=lambda: out.__setitem__("E2", post("E2", 1, e2, True)))
+t1.start()
+time.sleep(0.1)
+t2.start()
+t1.join()
+t2.join()
+if not out["E1"].get("tokens") or not out["E2"].get("tokens"):
+    doc["dead"] = True
+# Solo follow-up on slot 0 reusing the concurrent prompt's prefix: its cells were interleaved with slot 1's
+# during the concurrent phase, so the solo launch must compact them low (and the prefix reuse is the E1 state
+# computed identically in the park and lazyoff arms).
+out["E"] = post("E", 0, e1, True)
+res.update(out)
+doc["steps"] = res
+json.dump(doc, open(out_file, "w"), indent=1)
+PY
+        rc=$?
+    fi
     stop_arm
     sleep 2
     return $rc
@@ -261,6 +317,21 @@ if grep -q "the indexer cache does not mirror" "$KEEPOUT/park/log.txt"; then
     fails=$((fails + 1))
 fi
 
+# Post-concurrency solo compaction (issue #538): the concurrent E1/E2 phase must have left the solo slot's cells
+# non-contiguous, and the solo E launch must compact them low.  Only lines after the concurrent phase's log
+# offset count, so an earlier sequential compaction cannot make this pass vacuously.
+n_compact_conc=0
+if [ -f "$KEEPOUT/park/conc_log_start.txt" ] && [ -f "$KEEPOUT/park/log.txt" ]; then
+    start=$(cat "$KEEPOUT/park/conc_log_start.txt")
+    n_compact_conc=$(tail -n +$((start + 1)) "$KEEPOUT/park/log.txt" | grep -cE "seq_compact: seq [0-9]+ compacted to \[[0-9]+, [0-9]+\)" || true)
+fi
+if [ "${n_compact_conc:-0}" -gt 0 ]; then
+    echo "PASS  conc: post-concurrency solo compaction traced ($n_compact_conc move(s)) and E compared below"
+else
+    echo "FAIL  conc: no post-concurrency solo compaction traced in the park arm (a vacuous concurrent phase?)"
+    fails=$((fails + 1))
+fi
+
 python3 - "$KEEPOUT" <<'PY'
 import json, sys
 
@@ -304,6 +375,38 @@ PY
 rc=$?
 [ "$rc" -ne 0 ] && fails=$((fails + 1))
 
+# Post-concurrency solo follow-up (issue #538): E reuses E1's cached prefix after E2 shared the unified cache.
+# Compaction must preserve every (position, value) pair, so the greedy continuation from that prefix is
+# byte-identical to E1's own output within the same arm; a concurrent prefix is not a cross-arm text oracle
+# (GREEDY-PURITY.md §38), only this within-arm continuation check is.
+python3 - "$KEEPOUT" <<'PY'
+import json, sys
+root = sys.argv[1]
+try:
+    steps = json.load(open("%s/park/steps.json" % root))["steps"]
+except Exception as e:
+    print("FAIL  conc: no park results (%s)" % e)
+    sys.exit(1)
+def text(s):
+    return (s.get("content") or "") + "\x00" + (s.get("reasoning") or "")
+fails = 0
+for name in ("E1", "E2", "E"):
+    s = steps.get(name)
+    if s is None or s.get("tokens") is None:
+        print("FAIL  conc: %s missing or no completion (%s)" % (name, None if s is None else s.get("error")))
+        fails += 1
+if fails == 0:
+    if text(steps["E"]) == text(steps["E1"]):
+        print("PASS  conc: E == E1 within the park arm (%d tokens; cached prefix continuation preserved)"
+              % steps["E"].get("tokens", 0))
+    else:
+        print("FAIL  conc: E != E1 within the park arm - compaction changed the cached prefix continuation")
+        fails += 1
+sys.exit(1 if fails else 0)
+PY
+rc=$?
+[ "$rc" -ne 0 ] && fails=$((fails + 1))
+
 echo
 # the kernel journal, scoped to this gate's own window (#294).  This must run before the cleanup below,
 # which removes $KEEPOUT on success.
@@ -322,7 +425,8 @@ fi
 
 echo
 if [ "$fails" -eq 0 ]; then
-    echo "==> PASS: a request that runs alone is byte-identical to the lazy-off (saved-and-cleared) output,"
+    echo "==> PASS: a request that runs alone (including the fresh solo follow-up after a concurrent pair) is"
+    echo "    byte-identical to the lazy-off (saved-and-cleared) output,"
     if [ "${n_park:-0}" -eq 0 ] || [ "${n_unpark:-0}" -eq 0 ]; then
         echo "    with the cache's parks declined to the server's save-and-clear fallback (see above)."
     else

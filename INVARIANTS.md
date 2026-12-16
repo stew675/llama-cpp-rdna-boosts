@@ -6883,3 +6883,40 @@ Record: `WORKLOG.md` 261215.021; `patches/README.md` 261215.021; `DIAGNOSTIC.md`
 Record: `WORKLOG.md` 261215.023; `patches/README.md` 261215.023; `ENVIRONMENT.md` §1.2.1; `DIAGNOSTIC.md` §1.3;
 `benchmarks/2026-12-15-pr535-wddm-headroom.md`; `archive/work/win32-wddm-tdr-headroom-r535/`;
 `CONTRIBUTORS.md` (PR #535).
+
+
+## r540 (2026-12-15, issue #538, @DanoPTT) — a solo request after concurrency compacts its unified-KV cells low; a long prompt's GDN ubatch boundaries no longer depend on a co-batched neighbour; `--spec-type none` resets
+
+1. **A later solo request inherited the concurrent request's unified-KV cell layout.**  After slot 1's resident
+   prompt occupied a `--kv-unified` cache, the next slot-0 request got cells at a history-dependent offset; its
+   attention `n_kv`/tile placement differed from a clean session (`GREEDY-PURITY.md` §38).  `llama_memory_seq_compact()`
+   (`llama-kv-park.cpp`; API `llama-ext.h`, dispatch `llama-memory.cpp`, `common_memory::seq_compact()` in
+   `common/common.cpp`) now moves an unparked sequence's cells into `[0, n)` in position order (monotonic block
+   moves; general cycle/scratch fallback), preserving every `(position, value)` pair.  It refuses a non-unified
+   cache, a region/pool cache, a parked sequence, shared cells or an occupied low range; the hybrid-indexer mirror
+   compacts both caches and invalidates the derived pool.  The server calls it (`compact_solo_slot()`, block `0016`)
+   after idle-slot parking and after the non-lazy save-and-clear when exactly one slot is processing.  Measured on
+   27B Q5_K_XL `-np 2 --kv-unified draft-mtp n3`: a fresh solo follow-up matches its clean hash (`f5f32fffb0e2f`) and
+   prefill 993 vs 1008 t/s; a prefix **computed during** concurrency still carries §38's placement difference (the
+   compaction changes cell indices, not the KV values the concurrent batch produced).
+2. **Hybrid/GDN mixed-batch impurity is an ubatch-boundary effect.**  A prompt co-batched with another slot's MTP
+   verify rows was cut at the neighbour's length by `split_equal`, changing the chunked GDN kernel's ubatch
+   boundaries/sequential tails and therefore its recurrent state (`a0917555b05b5` clean vs `9806428e34ea6`
+   overlapped; `GGML_CUDA_GDN_CHUNKED=0` made both sequential `9806428e34ea6`).  `split_equal(..., isolate_above)`
+   now emits one sequence set at a time in full `n_ubatch` chunks when any set has more than 16 tokens left, while
+   short decode/verify sets still mix; the server's `model_recurrent` path rounds a continuing prompt's chunk to
+   whole ubatches (at least one, floored when larger, bounded by batch room), so the prompt's ubatch sequence
+   matches a solo run.  With `--no-kv-unified` and default `GGML_CUDA_GDN_CHUNKED=1`, clean and overlapped P/Q/R
+   all read `a0917555b05b5`; `scripts/gate-park-idle-slots.sh` now drives an E1/E2 concurrent pair plus a solo E
+   follow-up, requires a post-concurrency `seq_compact` trace, and compares E to the lazyoff reference.
+3. **`--spec-type none` after an earlier type was ignored.**  The parser appended every occurrence to the default
+   `{NONE}` vector and `has_mtp()` scanned the list, so `--spec-type none` could not clear an earlier `draft-mtp`.
+   `common/arg.cpp` now replaces the list on `none`, drops the `none` placeholder on a later non-none list, and
+   combines multiple non-none occurrences; `tests/test-arg-parser.cpp` covers both orders and combination.
+4. **The reporter's throughput collapse is the launcher's env overrides, not a default.**  With
+   `LLAMA_SERVER_PREFILL_FAIR=0`, `LLAMA_SERVER_PREFILL_DUTY=0` and `LLAMA_ARG_INTERACTIVE_BATCH_SIZE=0`, a decode
+   slot sharing a 32-step prompt step read ~4.7 t/s (reported 3.69); with shipped defaults the same arm reads ~56
+   t/s.  No defaults changed.
+
+Record: `WORKLOG.md` 261215.026; `patches/README.md` 261215.026; `DIAGNOSTIC.md` §22; `GREEDY-PURITY.md` §38/§57;
+`CONTRIBUTORS.md` (issue #538); `archive/work/issue-538/` (campaign notes).

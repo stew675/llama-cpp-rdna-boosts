@@ -1,8 +1,9 @@
 # issue #538 — interleaved server request: placement, recurrent state and `--spec-type none`
 
-**Status: IN FLIGHT (checkpoint 2026-12-15).**  Not in `patches/`; no release cut yet.  The test tree is the local
-branch `wip/issue-538` in `~/llama.cpp` at commit `346b596a2` (parent `2842736e9`, the r539 canonical tip); the diff
-is [`issue-538.patch`](issue-538.patch).  `~/llama.cpp/build-rocm` was built from that commit.
+**Status: CLOSED (r540, 2026-12-15).**  Folded into existing blocks `0012` + `0014` + `0016` + `0017`;
+release `v20-8e821c729-r540` tree `6935cc46f6d60f42d039581075101a354f4891d9`, tip `18cce9c3a`.  The checkpoint
+tree was the local branch `wip/issue-538` in `~/llama.cpp` at commit `346b596a2`; the final diff is the r540 set
+(`patches/`, `release.json`) and the record is `WORKLOG.md` 261215.026/.027.
 
 ## Reproduced (gfx1201, ROCm 10.2, Qwen3.8-27B UD-Q5_K_XL, `-np 2 --kv-unified`, `draft-mtp n3`)
 

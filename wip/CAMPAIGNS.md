@@ -1149,3 +1149,10 @@ release blocker).  The record moved whole to
 `PROCEDURE.md`, `HOP-PLAN.md`/`.tsv`, `CONFLICT-MAP.tsv`, `TRAPS.md`, `DECISIONS.md`, `LEDGER.md`, `HANDOFF.md`,
 `CLOSEOUT.md`, `HANDOVER-RDNA3-MASKLESS-WMMA.md`, `work/` and `tools/` — and is not kept here as a stub.  See
 `WORKLOG.md` 261207.017 (the `#446` fix) and 261207.018 (the release).
+
+**Closed (r540, 2026-12-15).**  `issue-538/` — interleaved server request placement, recurrent-state impurity and
+`--spec-type none` reset — folded into blocks `0012` + `0014` + `0016` + `0017` (release `v20-8e821c729-r540`, tree
+`6935cc46f6d60f42d039581075101a354f4891d9`, tip `18cce9c3a`): unified-KV solo compaction, hybrid/GDN mixed-batch
+ubatch isolation, and the arg reset; `scripts/gate-park-idle-slots.sh` now drives the concurrent/solo-compaction
+arm.  Record moved whole to [`../archive/work/issue-538/`](../archive/work/issue-538/README.md), no stub left.
+See `WORKLOG.md` 261215.026/.027.

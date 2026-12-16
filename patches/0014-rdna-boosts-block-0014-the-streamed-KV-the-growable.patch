@@ -1,4 +1,4 @@
-From d5648e7c56ad6df27e79db70130aa64bfa4c488b Mon Sep 17 00:00:00 2001
+From 435382b3970f98b5797e7705b890c598cdf7c0c2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -72,11 +72,11 @@ its own row stride.
  src/llama-memory.cpp                          |   15 +
  src/llama-memory.h                            |    6 +
  src/models/qwen4exp.cpp                       |   21 +-
- tests/test-arg-parser.cpp                     |   17 +
+ tests/test-arg-parser.cpp                     |   39 +
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 37 files changed, 7203 insertions(+), 114 deletions(-)
+ 37 files changed, 7225 insertions(+), 114 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -92,7 +92,7 @@ index c454f6bb3..e71880dbb 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index 4d5c75a66..09b188d27 100644
+index 122ddac6e..e9527084f 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -673,10 +673,10 @@ index 4d5c75a66..09b188d27 100644
 +    return llama_memory_can_park(llama_get_memory(ctx_tgt));
  }
 +
- void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
-     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
-     if (ctx_dft) {
-@@ -1708,9 +2172,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+ bool common_memory::seq_compact(llama_seq_id seq_id) const {
+     if (!ctx_tgt) {
+         return false;
+@@ -1716,9 +2180,37 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -714,7 +714,7 @@ index 4d5c75a66..09b188d27 100644
  
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
-@@ -1721,6 +2213,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1729,6 +2221,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -734,7 +734,7 @@ index 4d5c75a66..09b188d27 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -1744,6 +2249,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1752,6 +2257,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -743,7 +743,7 @@ index 4d5c75a66..09b188d27 100644
  
      return mparams;
  }
-@@ -1793,6 +2300,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1801,6 +2308,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -762,7 +762,7 @@ index 4d5c75a66..09b188d27 100644
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
 diff --git a/common/common.h b/common/common.h
-index 9d00ee5cb..0f1ad461d 100644
+index 511b7dc91..16d334326 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -21,6 +21,7 @@
@@ -7557,10 +7557,10 @@ index 7f2e53900..49ef5e533 100644
      return true;
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 685c02f7e..3268880e2 100644
+index 35d9fa84d..423f3e7cd 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -218,6 +218,18 @@ public:
+@@ -225,6 +225,18 @@ public:
      // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): this cache is WINDOWED, so a spilled
      // prefix can be prefetched into a device staging ring.  False for every cache that is not windowed (and for
      // an active attendance pool), so the graph's declare hook is unreachable on a default run.
@@ -7579,7 +7579,7 @@ index 685c02f7e..3268880e2 100644
      bool has_kv_pool() const;
      uint32_t kv_pool_page_cells() const;
      // the block count one selection can span, i.e. the widest pool a single attention row needs
-@@ -481,6 +493,7 @@ private:
+@@ -488,6 +500,7 @@ private:
      // drop every residency claim (the pages stay valid copies, they just stop being authoritative for
      // their block).  Needed by any path that rewrites cells in place WITHOUT going through the writers:
      // the K-shift (rope/per-token moves) and a state restore.
@@ -7587,7 +7587,7 @@ index 685c02f7e..3268880e2 100644
      // The window / attendance-pool placement, decided once at construction.  Moved out of the constructor into
      // `llama-kv-region.cpp` by patch-restructure T5: the constructor keeps one call line, and a re-base re-places
      // that line instead of re-resolving the feature.
-@@ -500,6 +513,8 @@ private:
+@@ -507,6 +520,8 @@ private:
      void kv_pool_layer_tables(ggml_context * ctx, uint32_t il, ggml_type type_k, ggml_type type_v,
              uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
              const char * name_tag);
@@ -7596,7 +7596,7 @@ index 685c02f7e..3268880e2 100644
      // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
      // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
      std::vector<uint32_t> v_heads;
-@@ -518,6 +533,8 @@ private:
+@@ -525,6 +540,8 @@ private:
      stream_copy_info sc_info;
  
      std::vector<kv_layer> layers;
@@ -7605,7 +7605,7 @@ index 685c02f7e..3268880e2 100644
      std::map<llama_seq_id, std::pair<uint32_t, uint32_t>> parked;
  
      // the lowest parked cell, or the cache size
-@@ -625,6 +642,9 @@ public:
+@@ -632,6 +649,9 @@ public:
      bool is_streaming(uint32_t n_kv_asked) const;
  
      // wip/adaptive-kv-stream-comparison: this cache is windowed, so its spill can be staged (§2.5)
@@ -7616,7 +7616,7 @@ index 685c02f7e..3268880e2 100644
      // the K/V views of the compact pool (same 4-D layout as get_k/get_v, n_kv = the pool's cells)
      ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
 diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
-index d5e60d278..56828a1a8 100644
+index bfbcc38ab..9b2b331c5 100644
 --- a/src/llama-kv-park.cpp
 +++ b/src/llama-kv-park.cpp
 @@ -24,6 +24,7 @@
@@ -8651,7 +8651,7 @@ index 5ea1fc3c6..9123086d7 100644
 +// process (the provider is one per process).
  extern bool g_kv_region_probe;
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 507f38179..ed461c293 100644
+index 9e0527950..e7b6f0425 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -542,6 +542,18 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
@@ -8716,7 +8716,7 @@ index 507f38179..ed461c293 100644
      pool_invalidate_all();
  
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index 72a266352..b9443c04c 100644
+index fd0078972..267030887 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
 @@ -288,6 +288,11 @@ llama_memory_status llama_memory_hybrid_context::get_status() const {
@@ -8745,10 +8745,10 @@ index 7fa0c2cf5..b4ec922f8 100644
      // llama_memory_hybrid_context
      //
 diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
-index f00bd22f4..192ea0ca8 100644
+index ba85f7713..d24bcb5cf 100644
 --- a/src/llama-memory.cpp
 +++ b/src/llama-memory.cpp
-@@ -180,12 +180,18 @@ static bool llama_memory_attn_caches(llama_memory_t mem, std::vector<llama_kv_ca
+@@ -211,12 +211,18 @@ bool llama_memory_seq_compact(llama_memory_t mem, llama_seq_id seq_id) {
  
  bool llama_memory_can_park(llama_memory_t mem) {
      // a hybrid whose second cache mirrors the attention cells parks both or not at all
@@ -8767,7 +8767,7 @@ index f00bd22f4..192ea0ca8 100644
      }
      return true;
  }
-@@ -193,7 +199,9 @@ bool llama_memory_can_park(llama_memory_t mem) {
+@@ -224,7 +230,9 @@ bool llama_memory_can_park(llama_memory_t mem) {
  bool llama_memory_seq_park(llama_memory_t mem, llama_seq_id seq_id, bool park) {
      // a hybrid whose second cache mirrors the attention cells (qwen4exp/glm5-next's indexer) moves both together
      if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
@@ -8777,7 +8777,7 @@ index f00bd22f4..192ea0ca8 100644
      std::vector<llama_kv_cache *> kvs;
      if (!llama_memory_attn_caches(mem, kvs)) {
          return false;
-@@ -206,7 +214,14 @@ bool llama_memory_seq_park(llama_memory_t mem, llama_seq_id seq_id, bool park) {
+@@ -237,7 +245,14 @@ bool llama_memory_seq_park(llama_memory_t mem, llama_seq_id seq_id, bool park) {
              continue;
          }
          const bool was = kvs[i]->seq_parked(seq_id);
@@ -8867,10 +8867,10 @@ index 94ab7f280..c8fb78706 100644
      // PLE n-gram hash embeddings; if the key group is absent every field stays zero
      hparams.is_ple_impl.reset();
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
-index 36624ba86..e4c0e5990 100644
+index 36624ba86..814d7e981 100644
 --- a/tests/test-arg-parser.cpp
 +++ b/tests/test-arg-parser.cpp
-@@ -315,6 +315,23 @@ static void test(void) {
+@@ -315,6 +315,45 @@ static void test(void) {
          assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
      }
  
@@ -8890,6 +8890,28 @@ index 36624ba86..e4c0e5990 100644
 +    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SPECULATIVE));
 +    assert(std::find(spec_params.speculative.types.begin(), spec_params.speculative.types.end(),
 +                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != spec_params.speculative.types.end());
++
++    // a later `--spec-type none` clears an earlier selection, and a later non-none selection clears none
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "none"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE});
++        assert(!p.speculative.has_mtp());
++    }
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "none", "--spec-type", "draft-mtp"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP});
++        assert(p.speculative.has_mtp());
++    }
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "ngram-mod"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD});
++    }
 +
      argv = {"binary_name", "-lm", "none"};
      assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));

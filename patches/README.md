@@ -54,6 +54,50 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261215.026 amendment: issue #538 — solo KV compaction after concurrency, hybrid/GDN mixed-batch purity, and `--spec-type none` reset (register @DanoPTT), blocks `0012` + `0014` + `0016` + `0017`
+
+**What it carries.**  Three fixes from the issue #538 report (r524/r535, `-np 2 --kv-unified`, `draft-mtp n3`, Qwen3.8-27B):
+the victim slot's throughput collapse, the later solo request's history-dependent placement, and `--spec-type none`
+after an earlier `--spec-type`.
+
+* **Block `0012` — unified-KV solo compaction (`llama-kv-park.cpp`, `llama-kv-cache.h`, `llama-ext.h`,
+  `llama-memory.cpp`, `llama-memory-hybrid-idx.{h,cpp}`, `common/common.{h,cpp}`).**  `llama_memory_seq_compact()`
+  moves an unparked sequence's cells into `[0, n)` in position order (monotonic block moves, general
+  cycle/scratch fallback), preserving every `(position, value)` pair; `can_compact()` refuses a non-unified cache,
+  a region/pool cache, a parked sequence, shared cells or a cell out of the low range.  `common_memory::seq_compact()`
+  synchronizes the target context.  The hybrid-indexer mirror moves both caches or neither and invalidates the
+  derived pool, matching `seq_park`.
+* **Block `0012` — hybrid/GDN mixed-batch purity (`llama-batch.{h,cpp}`, `llama-memory-hybrid.cpp`,
+  `llama-memory-recurrent.cpp`).**  `llama_batch_allocr::split_equal(..., isolate_above)` emits one sequence set at
+  a time in full ubatch chunks when any set still has more than 16 tokens left, so a long prompt's ubatch
+  boundaries no longer move with a co-batched MTP verify row's length; short decode/verify sets (`<= 16` tokens)
+  still mix, preserving multi-slot decode batching.  With `GGML_CUDA_GDN_CHUNKED` default on, `--no-kv-unified`
+  clean and overlapped carry the same recurrent state (the remaining `--kv-unified` prefix-reuse difference is the
+  documented §38 placement effect, not the mixed-batch kernel).
+* **Block `0016` — server hooks (`tools/server/server-context.cpp`).**  `compact_solo_slot()` calls
+  `slot.mem.seq_compact()` after idle-slot parking (lazy path) and save-and-clear (non-lazy path) when exactly one
+  slot is processing; `model_recurrent` marks a recurrent/hybrid target, and its prompt chunks are rounded to whole
+  ubatches (one ubatch minimum, floor when larger) bounded by the batch room, so a solo follow-up and a prompt
+  sharing a step with decode rows see the same ubatch sequence.  `n_swa_reuse` uses the same flag.
+* **Block `0014` (`tests/test-arg-parser.cpp`)** and **Block `0017` (`common/arg.cpp`).**  `--spec-type none`
+  replaces the accumulated type list, and a later non-none list drops the default `none` placeholder and combines;
+  the parser test covers both orders and combination.
+
+**Behavior note.**  The throughput collapse in the reporter's launcher comes from
+`LLAMA_SERVER_PREFILL_FAIR=0`, `LLAMA_SERVER_PREFILL_DUTY=0`, `LLAMA_ARG_INTERACTIVE_BATCH_SIZE=0` disabling the
+default-on bounds; the shipped defaults keep the co-running decoder at ~56 t/s where the reporter's overrides read
+~4.7 t/s.  No default changed.
+
+**Verified here (gfx1201 / ROCm 10.2, tree `6935cc46f6d60f42d039581075101a354f4891d9`, tip `18cce9c3a`).**
+`validate-set.sh` OK (strict 21/21, closure 11 = baseline, block syntax 76 = baseline, rung reconciliation 0
+unexplained); 27B Q5_K_XL `-np 2 --kv-unified` + `draft-mtp n3` overlap: clean/overlapped P/Q/R all
+`a0917555b05b5`, `--no-kv-unified` all `a0917555b05b5` (before the fix overlap read `9806428e34ea6`), fresh solo
+after concurrency matches clean (`f5f32fffb0e2f`); `test-arg-parser` PASS.  Gate results and the release record are
+in `WORKLOG.md` 261215.026/.027.
+
+Record: `WORKLOG.md` 261215.026; `INVARIANTS.md` r540; `DIAGNOSTIC.md` §22; `GREEDY-PURITY.md` §38/§57;
+`CONTRIBUTORS.md` (issue #538).
+
 ### 261215.023 amendment: WDDM multi-GPU shared-memory accounting and live TDR headroom guards (contributor PR #535, register @zhq445078388), blocks `0007` + `0008` + `0012`
 
 **What it carries.**  A follow-up to PR #484's Windows WDDM pinned-pool cap: on multi-GPU Windows WDDM

@@ -20,7 +20,7 @@ index c454f6bb3..ceb5a845e 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 7b9db4263..1bfbdcace 100644
+index 7b9db4263..789b37e46 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -726,7 +726,26 @@ index 7b9db4263..1bfbdcace 100644
      add_opt(common_arg(
          {"--spec-synth-len"}, "L",
          "target mean synthetic acceptance length, including the target token (benchmarking only)",
-@@ -4883,6 +5358,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
+@@ -4360,7 +4835,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         [](common_params & params, const std::string & value) {
+             const auto types_str = string_split<std::string>(value, ',');
+             auto types = common_speculative_types_from_names(types_str);
+-            params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
++            // `none` clears whatever an earlier occurrence (or LLAMA_ARG_SPEC_TYPE) selected; a non-none list
++            // drops the default placeholder and combines with earlier non-none occurrences, so both
++            // `--spec-type draft-mtp --spec-type none` and `--spec-type none --spec-type draft-mtp` behave as
++            // the last flag says.
++            if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
++                params.speculative.types = std::move(types);
++                return;
++            }
++            auto & cur = params.speculative.types;
++            cur.erase(std::remove(cur.begin(), cur.end(), COMMON_SPECULATIVE_TYPE_NONE), cur.end());
++            cur.insert(cur.end(), types.begin(), types.end());
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+     add_opt(common_arg(
+@@ -4883,6 +5368,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
          [](common_params &, const std::string &) { /* unused */ }
      ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
  
@@ -1548,7 +1567,7 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 9ea6b51ee..651194ae6 100644
+index 9ea6b51ee..6939e74e2 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -2132,7 +2151,7 @@ index 9ea6b51ee..651194ae6 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -1671,6 +2144,15 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -1671,6 +2144,23 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
      }
  }
  
@@ -2145,10 +2164,18 @@ index 9ea6b51ee..651194ae6 100644
 +    return llama_memory_can_park(llama_get_memory(ctx_tgt));
 +}
 +
++bool common_memory::seq_compact(llama_seq_id seq_id) const {
++    if (!ctx_tgt) {
++        return false;
++    }
++    llama_synchronize(ctx_tgt);
++    return llama_memory_seq_compact(llama_get_memory(ctx_tgt), seq_id);
++}
++
  void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
      common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
      if (ctx_dft) {
-@@ -1690,9 +2172,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -1690,9 +2180,38 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
      llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
  }
  
@@ -2187,7 +2214,7 @@ index 9ea6b51ee..651194ae6 100644
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
      }
-@@ -1702,8 +2213,22 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1702,8 +2221,22 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.split_mode      = params.split_mode;
      mparams.load_mode       = params.load_mode;
      mparams.lazy_mode = params.lazy_mode;
@@ -2210,7 +2237,7 @@ index 9ea6b51ee..651194ae6 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -1724,7 +2249,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -1724,7 +2257,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -2220,7 +2247,7 @@ index 9ea6b51ee..651194ae6 100644
  
      return mparams;
  }
-@@ -1774,6 +2300,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1774,6 +2308,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;
@@ -2239,7 +2266,7 @@ index 9ea6b51ee..651194ae6 100644
  
      cparams.type_k = params.cache_type_k;
      cparams.type_v = params.cache_type_v;
-@@ -1892,6 +2430,15 @@ std::vector<llama_token> common_tokenize(
+@@ -1892,6 +2438,15 @@ std::vector<llama_token> common_tokenize(
      return result;
  }
  
@@ -2256,7 +2283,7 @@ index 9ea6b51ee..651194ae6 100644
      const llama_model * model = llama_get_model(ctx);
      const llama_vocab * vocab = llama_model_get_vocab(model);
 diff --git a/common/common.h b/common/common.h
-index 7e2741c91..5b0b1fff6 100644
+index 7e2741c91..97061f71c 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -14,12 +14,14 @@
@@ -2587,7 +2614,7 @@ index 7e2741c91..5b0b1fff6 100644
  
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
-@@ -1106,6 +1284,13 @@ struct common_memory {
+@@ -1106,6 +1284,16 @@ struct common_memory {
      void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
      void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
      void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
@@ -2598,10 +2625,13 @@ index 7e2741c91..5b0b1fff6 100644
 +
 +    // llama_memory_can_park() of the target context
 +    bool can_park() const;
++
++    // llama_memory_seq_compact() on the target context (synchronized first).  The draft context is left as it is.
++    bool seq_compact(llama_seq_id seq_id) const;
  };
  
  //
-@@ -1221,6 +1406,15 @@ std::vector<llama_token> common_tokenize(
+@@ -1221,6 +1409,15 @@ std::vector<llama_token> common_tokenize(
                          bool   add_special,
                          bool   parse_special = false);
  
@@ -2617,7 +2647,7 @@ index 7e2741c91..5b0b1fff6 100644
  // tokenizes a token into a piece, optionally renders special/control tokens
  // should work similar to Python's `tokenizer.id_to_piece`
  std::string common_token_to_piece(
-@@ -1308,6 +1502,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
+@@ -1308,6 +1505,8 @@ inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
  inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
      // keep strings alive and avoid leaking memory by storing them in a static list
      static std::list<std::string> buft_override_strings;
@@ -153253,7 +153283,7 @@ index 7ce297e19..910cb8e01 100644
              return true;
      }
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index b13a81a97..ba02e7f9b 100644
+index b13a81a97..0e9b70ca2 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -34,8 +34,12 @@ std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatc
@@ -153381,7 +153411,62 @@ index b13a81a97..ba02e7f9b 100644
  }
  
  void llama_batch_allocr::split_reset() {
-@@ -1060,10 +1069,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -721,7 +730,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+     return ubatch_add(idxs, idxs.size(), false);
+ }
+ 
+-llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
++llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t isolate_above) {
+     if (sequential && has_cpl) {
+         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
+ 
+@@ -780,6 +789,45 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+         }
+     }
+ 
++    // When any sequence set still has a long run of tokens left, do not mix sequence sets: emit the longest one
++    // alone in full ubatch chunks.  A shortest-neighbour equal split would cut a long sequence at the
++    // neighbour's length, and the chunked GDN/SSM kernel's arithmetic (and its fixed sequential tail) depends on
++    // where each ubatch cuts the token stream.  Short decode/verify batches (<= isolate_above tokens per seq)
++    // stay mixed, so multi-slot decode/verify batching is unchanged.
++    if (isolate_above > 0 && n_seqs > 1) {
++        int      best_s     = -1;
++        uint32_t best_avail = 0;
++        std::vector<int32_t> best_idxs;
++        for (uint32_t s = 0; s < n_seqs; ++s) {
++            std::vector<int32_t> avail;
++            for (const int32_t idx : seq_set_map[cur_seq_set[s]]) {
++                if (!used[idx]) {
++                    avail.push_back(idx);
++                }
++            }
++            if ((uint32_t) avail.size() > best_avail) {
++                best_avail = (uint32_t) avail.size();
++                best_s     = (int) s;
++                best_idxs  = std::move(avail);
++            }
++        }
++        if (best_s >= 0 && best_avail > isolate_above) {
++            int32_t take = (int32_t) std::min<uint32_t>(best_avail, n_ubatch);
++            if (n_keep_tail > 0 && best_avail > n_ubatch) {
++                const int32_t remaining = (int32_t) best_avail - take;
++                if (remaining > 0 && remaining < (int32_t) n_keep_tail) {
++                    take = (int32_t) best_avail - (int32_t) n_keep_tail;
++                }
++            }
++            std::vector<int32_t> idxs(best_idxs.begin(), best_idxs.begin() + take);
++            for (const int32_t idx : idxs) {
++                used[idx] = true;
++                ++n_used;
++            }
++            return ubatch_add(idxs, 1, true);
++        }
++    }
++
+     // the list of batch indices for each sequence set
+     // at the end we will concat these to get the final ubatch
+     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
+@@ -1060,10 +1108,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
          }
  
          for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -153395,7 +153480,7 @@ index b13a81a97..ba02e7f9b 100644
          }
  
          if (udata->output[i]) {
-@@ -1118,8 +1127,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+@@ -1118,8 +1166,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
      return res;
  }
  
@@ -153406,7 +153491,7 @@ index b13a81a97..ba02e7f9b 100644
          LLAMA_LOG_DEBUG("%s:   equal_seqs   = %d\n", __func__, ubatch.equal_seqs());
          LLAMA_LOG_DEBUG("%s:   n_tokens     = %d\n", __func__, ubatch.n_tokens);
          LLAMA_LOG_DEBUG("%s:   n_seq_tokens = %d\n", __func__, ubatch.n_seq_tokens);
-@@ -1160,28 +1169,26 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
+@@ -1160,28 +1208,26 @@ void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
          LLAMA_LOG_DEBUG("%s:   type       = %p\n", __func__, (void *) ubatch.type);
          LLAMA_LOG_DEBUG("%s:   n_outputs  = %d\n", __func__, n_outputs);
  
@@ -153441,10 +153526,21 @@ index b13a81a97..ba02e7f9b 100644
                      } else {
                          ss << ".";
 diff --git a/src/llama-batch.h b/src/llama-batch.h
-index f46bb65df..f39f7275e 100644
+index f46bb65df..a32c50c7a 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
-@@ -219,8 +219,10 @@ public:
+@@ -212,15 +212,20 @@ public:
+     // make ubatches of equal-length sequences sets
+     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
+     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
+-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
++    // isolate_above > 0: when a sequence set has more than this many tokens left, emit one sequence set at a
++    //   time in full ubatch chunks instead of equal-length mixing, so that its ubatch boundaries do not depend
++    //   on a co-batched neighbour (hybrid/recurrent prefill kernels are sensitive to where the stream is cut)
++    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t isolate_above = 0);
+ 
+     // sequence-set-wise split - each ubatch contains a single sequence-set
+     // TODO: extend to support multiple _full_ sequences in the ubatch
      llama_ubatch split_seq(uint32_t n_ubatch);
  
      // a helper method for creating a well-defined ubatch of tokens
@@ -160778,7 +160874,7 @@ index 000000000..4dc34c8bc
 +                                               : "the pinned host master (ROCm_Host)");
 +}
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 2dbe9fa2d..bdc9c7e7f 100644
+index 2dbe9fa2d..dc0531f23 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -10,6 +10,7 @@
@@ -160806,7 +160902,7 @@ index 2dbe9fa2d..bdc9c7e7f 100644
  struct quantize_state_impl;
  
  LLAMA_API quantize_state_impl * llama_quant_init(
-@@ -112,19 +123,61 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
+@@ -112,19 +123,67 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
  LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
@@ -160856,6 +160952,12 @@ index 2dbe9fa2d..bdc9c7e7f 100644
 +// attention cells, that cache as well.  A memory without an attention cache: true.
 +LLAMA_API bool llama_memory_can_park(llama_memory_t mem);
 +
++// Compaction (unified KV cache): move the cells of a sequence into the low cells [0, n) in position order,
++// preserving every (position, value) pair.  This is the layout a request gets when it runs alone from an
++// empty cache, so a request that runs alone after a concurrent one sees the same cell indices again.
++// Returns false, changing nothing, when the move is not possible (a split cache, shared cells, no room).
++LLAMA_API bool llama_memory_seq_compact(llama_memory_t mem, llama_seq_id seq_id);
++
  // Turn the KV cache attention rotation on or off for the contexts created from this model.
  // Useful for testing purposes.
  LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
@@ -160868,7 +160970,7 @@ index 2dbe9fa2d..bdc9c7e7f 100644
  // span id of an entry, 0 (default) = no span
  // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
  // with mean, cls or last pooling, each span is pooled instead of each sequence
-@@ -150,6 +203,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
+@@ -150,6 +209,13 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
  // n_embd_out pooled values, or 1 score for an option span of a decision head
  LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
  
@@ -160882,7 +160984,7 @@ index 2dbe9fa2d..bdc9c7e7f 100644
  // entries packed after a shared prefix in one sequence, contexts without memory only
  // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
  LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
-@@ -157,10 +217,49 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
+@@ -157,10 +223,49 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
  // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
  LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
  
@@ -160932,7 +161034,7 @@ index 2dbe9fa2d..bdc9c7e7f 100644
  // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
  // returns total number of elements or 0 on error
  // if out is nullptr, returns the number of tokens without writing to out
-@@ -176,3 +275,81 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+@@ -176,3 +281,81 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
  
  // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
  LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
@@ -162608,7 +162710,7 @@ index 80742ed2f..49ef5e533 100644
  }
  
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index acff46e19..3268880e2 100644
+index acff46e19..423f3e7cd 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -5,6 +5,8 @@
@@ -162650,7 +162752,7 @@ index acff46e19..3268880e2 100644
  
      //
      // llama_memory_i
-@@ -137,9 +156,31 @@ public:
+@@ -137,9 +156,38 @@ public:
  
      void clear(bool data) override;
  
@@ -162677,12 +162779,19 @@ index acff46e19..3268880e2 100644
 +    bool seq_unpark(llama_seq_id seq_id);
 +    bool seq_parked(llama_seq_id seq_id) const;
 +
++    // compaction (unified cache only): move the cells of an unparked sequence into the low cells [0, n) in
++    // position order, removing holes and the history-dependent offset a concurrent neighbour left behind.
++    // The sequence keeps every (position, value) pair; only the cell indices change.  Returns false, changing
++    // nothing, when the target range is not clear or the sequence's cells cannot be moved.
++    bool can_compact(llama_seq_id seq_id) const;
++    bool seq_compact(llama_seq_id seq_id);
++
 +    // whether this cache supports parking at all: one stream, cells it does not share, V not transposed, no sliding window
 +    bool can_park() const;
      void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
      void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
  
-@@ -147,6 +188,12 @@ public:
+@@ -147,6 +195,12 @@ public:
      llama_pos seq_pos_max(llama_seq_id seq_id) const override;
  
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
@@ -162695,7 +162804,7 @@ index acff46e19..3268880e2 100644
  
      // state write/load
  
-@@ -161,6 +208,42 @@ public:
+@@ -161,6 +215,42 @@ public:
      uint32_t get_n_seq_max() const;
      uint32_t get_n_stream() const;
  
@@ -162738,7 +162847,7 @@ index acff46e19..3268880e2 100644
      bool get_has_shift() const;
  
      ggml_type type_k() const;
-@@ -192,7 +275,10 @@ public:
+@@ -192,7 +282,10 @@ public:
      // graph_build API
      //
  
@@ -162750,7 +162859,7 @@ index acff46e19..3268880e2 100644
  
      // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
      // the ubatch splits into n_slices groups of tokens with one sequence each
-@@ -228,6 +314,12 @@ public:
+@@ -228,6 +321,12 @@ public:
      // if cont == true, then the slot must be continuous
      // return empty slot_info on failure
      slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
@@ -162763,7 +162872,7 @@ index acff46e19..3268880e2 100644
  
      // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
      void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
-@@ -242,6 +334,9 @@ public:
+@@ -242,6 +341,9 @@ public:
      std::vector<ggml_tensor *> get_k_rot() const;
      std::vector<ggml_tensor *> get_v_rot() const;
  
@@ -162773,7 +162882,7 @@ index acff46e19..3268880e2 100644
      void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
      void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
  
-@@ -260,6 +355,23 @@ public:
+@@ -260,6 +362,23 @@ public:
              const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
  
@@ -162797,7 +162906,7 @@ index acff46e19..3268880e2 100644
      // true if llama_kv_cell_ext holds information that has to survive a state save/restore
      bool has_cell_ext() const;
  
-@@ -298,9 +410,22 @@ private:
+@@ -298,9 +417,22 @@ private:
      const uint32_t n_seq_max = 1;
      const uint32_t n_stream  = 1;
  
@@ -162820,7 +162929,7 @@ index acff46e19..3268880e2 100644
      const bool is_indexer = false;
  
      // env: LLAMA_ATTN_ROT_DISABLE
-@@ -329,6 +454,67 @@ private:
+@@ -329,6 +461,67 @@ private:
      // ggml contexts for the KV cache along with the allocated backend buffers:
      llama_memory_bufs ctxs_bufs;
  
@@ -162888,7 +162997,7 @@ index acff46e19..3268880e2 100644
      // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
      // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
      std::vector<uint32_t> v_heads;
-@@ -348,6 +534,29 @@ private:
+@@ -348,6 +541,29 @@ private:
  
      std::vector<kv_layer> layers;
  
@@ -162918,7 +163027,7 @@ index acff46e19..3268880e2 100644
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
-@@ -429,6 +638,26 @@ public:
+@@ -429,6 +645,26 @@ public:
      uint32_t get_n_kv() const;
      uint32_t get_n_kv_rows() const;
  
@@ -162945,7 +163054,7 @@ index acff46e19..3268880e2 100644
      ggml_type type_k() const;
      ggml_type type_v() const;
  
-@@ -467,6 +696,12 @@ public:
+@@ -467,6 +703,12 @@ public:
              const llama_ubatch * ubatch, uint32_t kpool) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
  
@@ -163465,10 +163574,10 @@ index 000000000..4ed5c8493
 +}
 diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
 new file mode 100644
-index 000000000..56828a1a8
+index 000000000..9b2b331c5
 --- /dev/null
 +++ b/src/llama-kv-park.cpp
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,607 @@
 +// The KV cache's sequence PARKING -- block 12's feature, end to end: the mechanism (park/unpark/compaction)
 +// and the entry points the cache, `common/` and the server call.
 +//
@@ -163795,6 +163904,213 @@ index 000000000..56828a1a8
 +
 +bool llama_kv_cache::seq_parked(llama_seq_id seq_id) const {
 +    return parked.count(seq_id) > 0;
++}
++
++
++bool llama_kv_cache::can_compact(llama_seq_id seq_id) const {
++    if (!can_park()) {
++        return false;
++    }
++    if (kv_region || kv_pool_page != 0) {
++        return false;
++    }
++    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || seq_to_stream[seq_id] != 0) {
++        return false;
++    }
++    if (parked.count(seq_id) > 0) {
++        return false;
++    }
++
++    const auto & cells = v_cells[0];
++    const auto & sp    = cells.seq_pos_get(seq_id);
++    const uint32_t n   = sp.size();
++    if (n == 0) {
++        return true;
++    }
++
++    const uint32_t bound = parked.empty() ? cells.size() : park_bound();
++    if (n > bound) {
++        return false;
++    }
++
++    // every cell of the sequence must belong to it alone and sit below the parked region
++    for (const auto & [pos, i] : sp) {
++        GGML_UNUSED(pos);
++        if (i >= bound || cells.seq_count(i) != 1) {
++            return false;
++        }
++    }
++
++    // the low target range [0, n) must hold only this sequence's own cells or free cells
++    for (uint32_t i = 0; i < n; ++i) {
++        if (!cells.is_empty(i) && !cells.seq_has(i, seq_id)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++bool llama_kv_cache::seq_compact(llama_seq_id seq_id) {
++    if (!can_compact(seq_id)) {
++        return false;
++    }
++
++    auto & cells = v_cells[0];
++    const auto & sp = cells.seq_pos_get(seq_id);
++    const uint32_t n = sp.size();
++    if (n == 0) {
++        return true;
++    }
++
++    const uint32_t bound = parked.empty() ? cells.size() : park_bound();
++
++    std::vector<uint32_t> src;
++    src.reserve(n);
++    for (const auto & [pos, i] : sp) {
++        GGML_UNUSED(pos);
++        src.push_back(i);
++    }
++
++    bool identity = true;
++    bool inc      = true;
++    bool all_ge   = true;
++    bool all_le   = true;
++    for (uint32_t k = 0; k < n; ++k) {
++        if (src[k] != k) {
++            identity = false;
++        }
++        if (k > 0 && src[k] <= src[k - 1]) {
++            inc = false;
++        }
++        if (src[k] < k) {
++            all_ge = false;
++        }
++        if (src[k] > k) {
++            all_le = false;
++        }
++    }
++
++    if (identity) {
++        return true;
++    }
++
++    if (!(inc && (all_ge || all_le))) {
++        // the cell-by-cell fallback needs one free scratch cell outside the compacted range; refuse before
++        // changing anything when the cache has none
++        bool all_inside = true;
++        for (uint32_t k = 0; k < n; ++k) {
++            if (src[k] >= n) {
++                all_inside = false;
++                break;
++            }
++        }
++        if (all_inside && bound <= n) {
++            return false;
++        }
++    }
++
++    if (inc && (all_ge || all_le)) {
++        // monotonic: gather runs with consecutive source and target indices and move each run as a block
++        struct run_t { uint32_t src0; uint32_t dst0; uint32_t len; };
++        std::vector<run_t> runs;
++        for (uint32_t k = 0; k < n; ) {
++            uint32_t len = 1;
++            while (k + len < n && src[k + len] == src[k] + len) {
++                ++len;
++            }
++            runs.push_back({ src[k], k, len });
++            k += len;
++        }
++        if (all_ge) {
++            for (const auto & r : runs) {
++                park_move(r.src0, r.dst0, r.len);
++            }
++        } else {
++            for (size_t i = runs.size(); i-- > 0; ) {
++                park_move(runs[i].src0, runs[i].dst0, runs[i].len);
++            }
++        }
++    } else {
++        // general permutation: fill the chains that end in an empty target cell, then rotate the cycles
++        // through one free scratch cell (cell-by-cell moves; only non-monotonic layouts take this path)
++        const uint32_t csize = cells.size();
++        std::vector<int64_t> cell_tgt(csize, -1);
++        std::vector<uint32_t> src_cell(n, 0);
++        for (uint32_t k = 0; k < n; ++k) {
++            cell_tgt[src[k]] = (int64_t) k;
++            src_cell[k]      = src[k];
++        }
++
++        bool progress = true;
++        while (progress) {
++            progress = false;
++            for (uint32_t t = 0; t < n; ++t) {
++                if (cells.is_empty(t)) {
++                    const uint32_t s = src_cell[t];
++                    if (s == t || cell_tgt[s] != (int64_t) t) {
++                        continue;
++                    }
++                    park_move(s, t, 1);
++                    cell_tgt[s] = -1;
++                    cell_tgt[t] = (int64_t) t;
++                    src_cell[t] = t;
++                    progress    = true;
++                }
++            }
++        }
++
++        // find a free scratch cell outside the compacted range
++        uint32_t tmp = csize;
++        for (uint32_t i = n; i < bound; ++i) {
++            if (cells.is_empty(i)) {
++                tmp = i;
++                break;
++            }
++        }
++        if (tmp == csize) {
++            return false;
++        }
++
++        for (uint32_t t = 0; t < n; ++t) {
++            if (cell_tgt[t] == (int64_t) t || cell_tgt[t] < 0) {
++                continue;
++            }
++            // t is in a cycle: move t to the scratch cell, then chase the inverse mapping until the data
++            // for the first vacated target is in tmp and moves into the last vacated target
++            const uint32_t c0 = t;
++            const uint32_t c1 = (uint32_t) cell_tgt[c0];
++            park_move(c0, tmp, 1);
++            cell_tgt[c0] = -1;
++            cell_tgt[tmp] = (int64_t) c1;
++            src_cell[c1] = tmp;
++
++            uint32_t cur = c0;
++            while (true) {
++                const uint32_t s = src_cell[cur];
++                if (s == tmp) {
++                    park_move(tmp, cur, 1);
++                    cell_tgt[tmp] = -1;
++                    cell_tgt[cur] = (int64_t) cur;
++                    src_cell[cur] = cur;
++                    break;
++                }
++                park_move(s, cur, 1);
++                cell_tgt[s]   = -1;
++                cell_tgt[cur] = (int64_t) cur;
++                src_cell[cur] = cur;
++                cur = s;
++            }
++        }
++    }
++
++    v_heads[0] = n < cells.size() ? n : 0;
++
++    if (llama_kv_park_debug()) {
++        LLAMA_LOG_WARN("%s: seq %d compacted to [0, %u)\n", __func__, seq_id, n);
++    }
++
++    return true;
 +}
 +
 +bool llama_kv_cache::can_park() const {
@@ -166022,7 +166338,7 @@ index 000000000..1a392e94b
 +    }
 +}
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 3866d5980..ed461c293 100644
+index 3866d5980..e7b6f0425 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
 @@ -16,6 +16,33 @@
@@ -166372,7 +166688,7 @@ index 3866d5980..ed461c293 100644
  
          // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
          if (mem_idx) {
-@@ -302,18 +526,558 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
+@@ -302,18 +526,593 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
      }
  
      get_mem_attn()->state_clear(seq_id);
@@ -166461,6 +166777,41 @@ index 3866d5980..ed461c293 100644
 +    mem_idx_stale_set(-1, 0);
 +    pool_invalidate_all();
 +
++    return true;
++}
++
++
++bool llama_memory_hybrid_idx::can_compact(llama_seq_id seq_id) const {
++    if (!get_mem_attn()->can_compact(seq_id)) {
++        return false;
++    }
++    if (mem_idx == nullptr) {
++        return true;
++    }
++    if (!attn_idx_in_step(seq_id)) {
++        return false;
++    }
++    return mem_idx->can_compact(seq_id);
++}
++
++bool llama_memory_hybrid_idx::seq_compact(llama_seq_id seq_id) {
++    if (!get_mem_attn()->can_compact(seq_id)) {
++        return false;
++    }
++    if (mem_idx == nullptr) {
++        return get_mem_attn()->seq_compact(seq_id);
++    }
++    if (!attn_idx_in_step(seq_id) || !mem_idx->can_compact(seq_id)) {
++        return false;
++    }
++    if (!get_mem_attn()->seq_compact(seq_id)) {
++        return false;
++    }
++    if (!mem_idx->seq_compact(seq_id)) {
++        return false;
++    }
++    mem_idx_stale_set(-1, 0);
++    pool_invalidate_all();
 +    return true;
 +}
 +
@@ -166932,7 +167283,7 @@ index 3866d5980..ed461c293 100644
  //
  // llama_memory_hybrid_idx_context
  //
-@@ -1001,3 +1765,164 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+@@ -1001,3 +1800,164 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
          }
      }
  }
@@ -167098,7 +167449,7 @@ index 3866d5980..ed461c293 100644
 +    return mem->get_pool(ctx, il, n_blocks);
 +}
 diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
-index ebd082ab5..4084d3f4f 100644
+index ebd082ab5..9f6477488 100644
 --- a/src/llama-memory-hybrid-idx.h
 +++ b/src/llama-memory-hybrid-idx.h
 @@ -33,14 +33,17 @@ public:
@@ -167121,7 +167472,7 @@ index ebd082ab5..4084d3f4f 100644
  
      // Defined out of line because kpool_layout is incomplete here.
      ~llama_memory_hybrid_idx();
-@@ -79,6 +82,13 @@ public:
+@@ -79,6 +82,16 @@ public:
  
      llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
  
@@ -167132,10 +167483,13 @@ index ebd082ab5..4084d3f4f 100644
 +    bool can_park() const;
 +    bool seq_park(llama_seq_id seq_id, bool park);
 +
++    bool can_compact(llama_seq_id seq_id) const;
++    bool seq_compact(llama_seq_id seq_id);
++
      // The model's indexer pool size.
      uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
  
-@@ -108,6 +118,54 @@ public:
+@@ -108,6 +121,54 @@ public:
  
      const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
      void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
@@ -167190,7 +167544,7 @@ index ebd082ab5..4084d3f4f 100644
  
  private:
      // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
-@@ -129,7 +187,41 @@ private:
+@@ -129,7 +190,41 @@ private:
      // the position an edit at p0 stales the sequence from
      llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
  
@@ -167232,7 +167586,7 @@ index ebd082ab5..4084d3f4f 100644
  };
  
  class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
-@@ -199,6 +291,40 @@ public:
+@@ -199,6 +294,40 @@ public:
      void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                           ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                           const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
@@ -167329,7 +167683,7 @@ index 52c885ac9..482fb5ee7 100644
  
      void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index a93e256b0..b9443c04c 100644
+index a93e256b0..267030887 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
 @@ -25,12 +25,14 @@ llama_memory_hybrid::llama_memory_hybrid(
@@ -167363,6 +167717,15 @@ index a93e256b0..b9443c04c 100644
      )),
      mem_recr(new llama_memory_recurrent(
          model,
+@@ -89,7 +96,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+                 //   so that the rollback snapshots remain valid
+                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, /*isolate_above=*/16);
+             }
+ 
+             if (ubatch.n_tokens == 0) {
 @@ -190,6 +197,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
      return mb;
  }
@@ -167439,7 +167802,7 @@ index b4df21f15..b4ec922f8 100644
      // llama_memory_hybrid_context
      //
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 0af05571c..e1ca591c6 100644
+index 0af05571c..ea4bb28de 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -8,6 +8,8 @@
@@ -167509,6 +167872,15 @@ index 0af05571c..e1ca591c6 100644
  bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
      uint32_t new_head = size;
  
+@@ -494,7 +518,7 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
+                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
+                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+                 //   so that the rollback snapshots remain valid
+-                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                ubatch = balloc.split_equal(n_ubatch, true, n_rs_seq > 0 ? n_rs_seq + 1 : 0, /*isolate_above=*/16);
+             }
+ 
+             if (ubatch.n_tokens == 0) {
 @@ -551,10 +575,45 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
      used = org_used;
      head = org_head;
@@ -167660,7 +168032,7 @@ index f444b9b8e..6aa71ff8b 100644
      bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
      uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
-index 80099e76a..192ea0ca8 100644
+index 80099e76a..d24bcb5cf 100644
 --- a/src/llama-memory.cpp
 +++ b/src/llama-memory.cpp
 @@ -2,6 +2,12 @@
@@ -167676,7 +168048,7 @@ index 80099e76a..192ea0ca8 100644
  
  #include <set>
  #include <stdexcept>
-@@ -151,3 +157,73 @@ std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem) {
+@@ -151,3 +157,104 @@ std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem) {
  
      return std::vector<ggml_tensor *>(writer.tensors.begin(), writer.tensors.end());
  }
@@ -167700,6 +168072,37 @@ index 80099e76a..192ea0ca8 100644
 +    }
 +    return true;
 +}
++
++bool llama_memory_seq_compact(llama_memory_t mem, llama_seq_id seq_id) {
++    if (mem == nullptr) {
++        return true;
++    }
++    if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
++        return hyb_idx->seq_compact(seq_id);
++    }
++
++    std::vector<llama_kv_cache *> kvs;
++    if (!llama_memory_attn_caches(mem, kvs)) {
++        return false;
++    }
++    for (auto * kv : kvs) {
++        if (kv != nullptr && !kv->can_compact(seq_id)) {
++            return false;
++        }
++    }
++    bool any = false;
++    for (auto * kv : kvs) {
++        if (kv != nullptr) {
++            any = true;
++            if (!kv->seq_compact(seq_id)) {
++                return false;
++            }
++        }
++    }
++    GGML_UNUSED(any);
++    return true;
++}
++
 +
 +bool llama_memory_can_park(llama_memory_t mem) {
 +    // a hybrid whose second cache mirrors the attention cells parks both or not at all
@@ -177032,10 +177435,10 @@ index 80a15003a..d931df86c 100644
      run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
      run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
 diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
-index 36624ba86..e4c0e5990 100644
+index 36624ba86..814d7e981 100644
 --- a/tests/test-arg-parser.cpp
 +++ b/tests/test-arg-parser.cpp
-@@ -315,6 +315,23 @@ static void test(void) {
+@@ -315,6 +315,45 @@ static void test(void) {
          assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
      }
  
@@ -177055,6 +177458,28 @@ index 36624ba86..e4c0e5990 100644
 +    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), spec_params, LLAMA_EXAMPLE_SPECULATIVE));
 +    assert(std::find(spec_params.speculative.types.begin(), spec_params.speculative.types.end(),
 +                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != spec_params.speculative.types.end());
++
++    // a later `--spec-type none` clears an earlier selection, and a later non-none selection clears none
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "none"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE});
++        assert(!p.speculative.has_mtp());
++    }
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "none", "--spec-type", "draft-mtp"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP});
++        assert(p.speculative.has_mtp());
++    }
++    {
++        common_params p;
++        argv = {"binary_name", "-m", "model_file.gguf", "--spec-type", "draft-mtp", "--spec-type", "ngram-mod"};
++        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SPECULATIVE));
++        assert(p.speculative.types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD});
++    }
 +
      argv = {"binary_name", "-lm", "none"};
      assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -184133,7 +184558,7 @@ index 6762730ec..129732f95 100644
  json oaicompat_completion_params_parse(const json & body);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 85eb49e13..6124b1f3a 100644
+index 85eb49e13..de219d927 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -311,6 +311,14 @@ struct server_slot {
@@ -184198,7 +184623,18 @@ index 85eb49e13..6124b1f3a 100644
      }
  
      json to_json(bool only_metrics = false) const {
-@@ -1146,8 +1180,296 @@ private:
+@@ -1128,6 +1162,10 @@ private:
+ 
+     bool add_bos_token = true;
+ 
++    // recurrent / hybrid target: its prefill kernel state depends on ubatch boundaries, so the scheduler keeps
++    // a lone prompt's chunks aligned to whole ubatches (issue #538)
++    bool model_recurrent = false;
++
+     int32_t n_ctx; // total context for all clients / slots
+ 
+     // set to llama_model_n_swa(model)
+@@ -1146,8 +1184,296 @@ private:
  
      int n_empty_consecutive = 0;
  
@@ -184495,7 +184931,7 @@ index 85eb49e13..6124b1f3a 100644
      server_metrics metrics;
  
      // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
-@@ -1236,6 +1558,32 @@ private:
+@@ -1236,6 +1562,32 @@ private:
  
      // load the model and initialize llama_context
      // this may also be called to resume from sleeping state
@@ -184528,7 +184964,7 @@ index 85eb49e13..6124b1f3a 100644
      bool load_model(common_params & params) {
          load_progress_data load_progress_text  (this, "text_model");
          load_progress_data load_progress_mmproj(this, "mmproj_model");
-@@ -1248,11 +1596,11 @@ private:
+@@ -1248,11 +1600,11 @@ private:
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
  
@@ -184544,7 +184980,7 @@ index 85eb49e13..6124b1f3a 100644
          const bool has_spec = has_draft || spec_mtp;
  
          if (callback_state) {
-@@ -1288,6 +1636,7 @@ private:
+@@ -1288,6 +1640,7 @@ private:
              mparams.image_min_tokens = params_base.image_min_tokens;
              mparams.image_max_tokens = params_base.image_max_tokens;
              mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
@@ -184552,7 +184988,7 @@ index 85eb49e13..6124b1f3a 100644
              mparams.media_marker     = media_marker.c_str();
              // progress callback
              mparams.progress_callback           = load_progress_callback;
-@@ -1339,7 +1688,7 @@ private:
+@@ -1339,7 +1692,7 @@ private:
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -184561,7 +184997,7 @@ index 85eb49e13..6124b1f3a 100644
  
          model_tgt = llama_init->model();
          ctx_tgt   = llama_init->context();
-@@ -1379,7 +1728,7 @@ private:
+@@ -1379,7 +1732,7 @@ private:
                  params_dft.load_progress_callback           = load_progress_callback;
                  params_dft.load_progress_callback_user_data = &load_progress_spec;
  
@@ -184570,7 +185006,17 @@ index 85eb49e13..6124b1f3a 100644
                  model_dft = spec_init->model();
                  ctx_dft   = spec_init->context();
  
-@@ -1520,6 +1869,34 @@ private:
+@@ -1471,7 +1824,8 @@ private:
+         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+ 
+         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
+-        n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
++        model_recurrent = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
++        n_swa_reuse = model_recurrent ? 0 : n_swa;
+ 
+         // Necessary similarity of prompt for slot selection
+         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+@@ -1520,6 +1874,34 @@ private:
          SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                  params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
  
@@ -184605,7 +185051,7 @@ index 85eb49e13..6124b1f3a 100644
          // initialize slots
          for (int i = 0; i < params_base.n_parallel; i++) {
              slots.emplace_back();
-@@ -1728,7 +2105,7 @@ private:
+@@ -1728,7 +2110,7 @@ private:
              bool enable_thinking = false;
  
              try {
@@ -184614,7 +185060,7 @@ index 85eb49e13..6124b1f3a 100644
  
                  SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
                      common_chat_format_example(chat_templates.get(), params_base.use_jinja, params_base.default_template_kwargs).c_str());
-@@ -1739,8 +2116,13 @@ private:
+@@ -1739,8 +2121,13 @@ private:
                  const bool template_supports_thinking = params_base.use_jinja && common_chat_templates_support_enable_thinking(chat_templates.get());
                  enable_thinking = params_base.enable_reasoning != 0 && template_supports_thinking;
                  SRV_TRC("%s: chat template, thinking = %d\n", __func__, enable_thinking);
@@ -184629,7 +185075,7 @@ index 85eb49e13..6124b1f3a 100644
                  SRV_ERR("%s: please consider disabling jinja via --no-jinja, or use a custom chat template via --chat-template\n", __func__);
                  SRV_ERR("%s: for example: --no-jinja --chat-template chatml\n", __func__);
                  return false;
-@@ -1771,9 +2153,22 @@ private:
+@@ -1771,9 +2158,22 @@ private:
                  /* media_path            */ params_base.media_path,
                  /* media_allow_private   */ params_base.media_allow_private_urls,
                  /* force_pure_content    */ params_base.force_pure_content_parser,
@@ -184652,7 +185098,7 @@ index 85eb49e13..6124b1f3a 100644
              {
                  auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
                  auto it = params_base.default_template_kwargs.find("preserve_reasoning");
-@@ -1837,6 +2232,48 @@ private:
+@@ -1837,6 +2237,48 @@ private:
          return res;
      }
  
@@ -184701,7 +185147,7 @@ index 85eb49e13..6124b1f3a 100644
      // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
      void cache_idle_slots(int32_t id_slot_keep = -1) {
          if (!params_base.cache_idle_slots) {
-@@ -1866,11 +2303,24 @@ private:
+@@ -1866,11 +2308,24 @@ private:
  
          const int64_t t_start = ggml_time_us();
  
@@ -184728,7 +185174,7 @@ index 85eb49e13..6124b1f3a 100644
              slot.prompt_clear();
  
              // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-@@ -1880,7 +2330,7 @@ private:
+@@ -1880,7 +2335,7 @@ private:
  
                  SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
  
@@ -184737,7 +185183,7 @@ index 85eb49e13..6124b1f3a 100644
                      slot.prompt_clear();
                  }
              }
-@@ -1889,6 +2339,227 @@ private:
+@@ -1889,6 +2344,255 @@ private:
          prompt_cache->update();
  
          SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -184805,6 +185251,32 @@ index 85eb49e13..6124b1f3a 100644
 +        prompt_cache->states.splice(prompt_cache->states.end(), held);
 +    }
 +
++    // after the idle slots have been parked/cleared: when exactly ONE slot is processing (a request running
++    // alone), compact its cells back to the low contiguous layout it would have from an empty cache.  A
++    // concurrent neighbour leaves its cells with gaps/offset; without this the next solo request inherits that
++    // history-dependent placement (GREEDY-PURITY.md §38), and its KV extent/query split differs from a clean run.
++    void compact_solo_slot() {
++        if (!params_base.kv_unified) {
++            return;
++        }
++        server_slot * only = nullptr;
++        for (auto & slot : slots) {
++            if (!slot.is_processing() || slot.prompt.n_tokens() == 0) {
++                continue;
++            }
++            if (only != nullptr) {
++                return; // more than one slot is running: leave the cells alone
++            }
++            only = &slot;
++        }
++        if (only == nullptr) {
++            return;
++        }
++        if (only->mem.seq_compact(only->id)) {
++            SLT_DBG(*only, "%s", "compacted the solo slot's KV cells to the low contiguous layout\n");
++        }
++    }
++
 +    // park_idle_slots: the idle slots go up first, so the low cells are free, then the slots that run come down
 +    void park_idle_slots_for_launch() {
 +        if (park_supported < 0) {
@@ -184845,6 +185317,8 @@ index 85eb49e13..6124b1f3a 100644
 +                }
 +            }
 +        }
++
++        compact_solo_slot();
 +    }
 +
 +    // Max-min fair (water-filling) split of the prompt window across the slots that still have prompt tokens
@@ -184965,7 +185439,7 @@ index 85eb49e13..6124b1f3a 100644
      }
  
      // return true if at least one slot has been cleared
-@@ -1896,13 +2567,33 @@ private:
+@@ -1896,13 +2600,33 @@ private:
      //       - smarter decision which slot to clear (LRU or longest prompt?)
      //       - move slot to level 2 cache instead of removing?
      //       - instead of purging, try to store and resume later?
@@ -185000,7 +185474,7 @@ index 85eb49e13..6124b1f3a 100644
          for (auto & slot : slots) {
              if (slot.is_processing()) {
                  continue;
-@@ -2467,7 +3158,15 @@ private:
+@@ -2467,7 +3191,15 @@ private:
          res->n_tokens  = slot.task->n_tokens();
          res->res_type  = slot.task->params.res_type;
  
@@ -185017,7 +185491,7 @@ index 85eb49e13..6124b1f3a 100644
  
          std::vector<float> embd_res(n_embd_out, 0.0f);
  
-@@ -2712,6 +3411,28 @@ private:
+@@ -2712,6 +3444,28 @@ private:
      void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
          const int id_task = slot.task->id;
  
@@ -185046,7 +185520,7 @@ index 85eb49e13..6124b1f3a 100644
          // evict checkpoints within min-step of a previous checkpoint, unless they were
          // created by the current task
          // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-@@ -2724,6 +3445,7 @@ private:
+@@ -2724,6 +3478,7 @@ private:
                  SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                          cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
  
@@ -185054,7 +185528,7 @@ index 85eb49e13..6124b1f3a 100644
                  it = slot.prompt.checkpoints.erase(it);
                  continue;
              }
-@@ -2734,7 +3456,8 @@ private:
+@@ -2734,7 +3489,8 @@ private:
  
          while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
              // make room for the new checkpoint, if needed
@@ -185064,7 +185538,7 @@ index 85eb49e13..6124b1f3a 100644
  
              SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                      cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-@@ -2748,6 +3471,7 @@ private:
+@@ -2748,6 +3504,7 @@ private:
              for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                  if ((*it)->n_tokens == n_tokens_new) {
                      SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -185072,7 +185546,7 @@ index 85eb49e13..6124b1f3a 100644
                      it = slot.prompt.checkpoints.erase(it);
                  } else {
                      ++it;
-@@ -2765,6 +3489,12 @@ private:
+@@ -2765,6 +3522,12 @@ private:
          //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
          cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
  
@@ -185085,7 +185559,7 @@ index 85eb49e13..6124b1f3a 100644
          cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
          // stash the draft's speculative state with the checkpoint
-@@ -3036,7 +3766,11 @@ private:
+@@ -3036,7 +3799,11 @@ private:
  
                      if (slot == nullptr) {
                          // if no slot is available, we defer this task for processing later
@@ -185098,7 +185572,7 @@ index 85eb49e13..6124b1f3a 100644
                          queue_tasks.defer(std::move(task));
                          break;
                      }
-@@ -3061,6 +3795,10 @@ private:
+@@ -3061,6 +3828,10 @@ private:
                      }
  
                      // the task is not deferred past this point
@@ -185109,7 +185583,7 @@ index 85eb49e13..6124b1f3a 100644
                      if (plan.update_cache && prompt_cache) {
                          update_prompt_cache(*slot, task);
                      }
-@@ -3075,7 +3813,16 @@ private:
+@@ -3075,7 +3846,19 @@ private:
                          break; // drop the task
                      }
  
@@ -185123,11 +185597,14 @@ index 85eb49e13..6124b1f3a 100644
 +                    // stay one body.
 +                    if (!lazy_idle_slots) {
 +                        cache_idle_slots();
++                        if (park_idle_slots) {
++                            compact_solo_slot();
++                        }
 +                    }
                  } break;
              case SERVER_TASK_TYPE_CANCEL:
                  {
-@@ -3565,6 +4312,26 @@ private:
+@@ -3565,6 +4348,26 @@ private:
  
                  metrics_flush_idle();
  
@@ -185154,7 +185631,7 @@ index 85eb49e13..6124b1f3a 100644
                  return; // skip further processing
  
              } else {
-@@ -3755,6 +4522,71 @@ private:
+@@ -3755,6 +4558,71 @@ private:
          });
      }
  
@@ -185226,7 +185703,7 @@ index 85eb49e13..6124b1f3a 100644
      void pre_decode() {
          // apply context-shift if needed
          // TODO: simplify and improve
-@@ -3824,6 +4656,8 @@ private:
+@@ -3824,6 +4692,8 @@ private:
              }
          });
  
@@ -185235,7 +185712,7 @@ index 85eb49e13..6124b1f3a 100644
          // start populating the batch for this iteration
          batch.clear();
  
-@@ -3883,7 +4717,14 @@ private:
+@@ -3883,7 +4753,14 @@ private:
                              slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                          }
  
@@ -185251,7 +185728,7 @@ index 85eb49e13..6124b1f3a 100644
  
                          const bool spec_reject = slot.use_spec_rejection();
  
-@@ -3892,7 +4733,7 @@ private:
+@@ -3892,7 +4769,7 @@ private:
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
                              /* .id_last  = */ slot.sampled,
@@ -185260,7 +185737,7 @@ index 85eb49e13..6124b1f3a 100644
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
-@@ -3943,7 +4784,7 @@ private:
+@@ -3943,7 +4820,7 @@ private:
                  if (use_ckpt_tgt) {
                      //const int64_t t_start = ggml_time_us();
  
@@ -185269,7 +185746,7 @@ index 85eb49e13..6124b1f3a 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -3972,12 +4813,115 @@ private:
+@@ -3972,12 +4849,116 @@ private:
          auto & alora_scale       = batch.alora_scale;
          auto & alora_disabled_id = batch.alora_disabled_id;
  
@@ -185374,6 +185851,7 @@ index 85eb49e13..6124b1f3a 100644
 +                    b = budget;
 +                }
 +            }
++
 +        }
 +
          // next, batch any pending prompts without exceeding n_batch
@@ -185386,7 +185864,7 @@ index 85eb49e13..6124b1f3a 100644
                      return; // batch is full, skip remaining slots
                  }
  
-@@ -3985,18 +4929,29 @@ private:
+@@ -3985,18 +4966,29 @@ private:
                      return;
                  }
  
@@ -185422,7 +185900,7 @@ index 85eb49e13..6124b1f3a 100644
                  // no prompt, the rows come from the audio stream
                  if (slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
                      return;
-@@ -4015,6 +4970,12 @@ private:
+@@ -4015,6 +5007,12 @@ private:
  
                          slot.state = SLOT_STATE_PROCESSING_PROMPT;
  
@@ -185435,7 +185913,7 @@ index 85eb49e13..6124b1f3a 100644
                          SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                  slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
  
-@@ -4258,6 +5219,10 @@ private:
+@@ -4258,6 +5256,10 @@ private:
                                          // restore the draft's speculative state
                                          common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
  
@@ -185446,7 +185924,7 @@ index 85eb49e13..6124b1f3a 100644
                                          SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                      }
                                  }
-@@ -4277,6 +5242,7 @@ private:
+@@ -4277,6 +5279,7 @@ private:
                                      const auto & cur = **it;
                                      if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                          SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
@@ -185454,7 +185932,7 @@ index 85eb49e13..6124b1f3a 100644
                                          it = slot.prompt.checkpoints.erase(it);
                                      } else {
                                          ++it;
-@@ -4315,7 +5281,9 @@ private:
+@@ -4315,7 +5318,9 @@ private:
                          // cannot fit the prompt in the current batch - will try next iter
                          // with non-causal attention the whole batch must fit in one ubatch, see llama_decode
                          const int32_t n_batch_max = llama_get_causal_attn(ctx_tgt) ? n_batch : std::min(n_batch, n_ubatch);
@@ -185465,7 +185943,7 @@ index 85eb49e13..6124b1f3a 100644
                              return;
                          }
                      }
-@@ -4435,8 +5403,12 @@ private:
+@@ -4435,8 +5440,32 @@ private:
  
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
@@ -185473,14 +185951,34 @@ index 85eb49e13..6124b1f3a 100644
 -                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
 +                    // add prompt tokens for processing in the current batch, at most this slot's fair share
 +                    const int32_t n_prompt_start  = (int32_t) slot.prompt.n_tokens();
-+                    const int32_t n_prompt_budget = prompt_budget[slot.id];
++                    int32_t       n_prompt_budget = prompt_budget[slot.id];
++
++                    // A recurrent/hybrid target's prefill kernel state depends on where each sequence's token
++                    // stream is cut into ubatches (chunked GDN's fixed sequential tail and chunk boundaries): a
++                    // co-batched neighbour must not move a prompt's ubatch sequence.  A prompt that continues
++                    // past this step takes whole ubatches only (>= one ubatch, floored to a multiple and capped
++                    // by the room left in the batch); a prompt that finishes this step may end on its natural
++                    // final partial ubatch.  This is the solo segmentation a later cached-prefix reuse expects
++                    // (issue #538).
++                    if (model_recurrent && n_ubatch > 0 && n_prompt_budget > 0) {
++                        const int64_t remaining = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
++                        const int32_t room      = n_batch_fill - (int32_t) batch.size();
++                        if (remaining <= n_prompt_budget && remaining <= room) {
++                            n_prompt_budget = std::min<int32_t>(n_prompt_budget, room);
++                        } else {
++                            const int32_t want = n_prompt_budget < (int32_t) n_ubatch
++                                ? (int32_t) n_ubatch
++                                : (n_prompt_budget / (int32_t) n_ubatch) * (int32_t) n_ubatch;
++                            n_prompt_budget = std::min(want, (room / (int32_t) n_ubatch) * (int32_t) n_ubatch);
++                        }
++                    }
 +
 +                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill &&
 +                           (int32_t) slot.prompt.n_tokens() - n_prompt_start < n_prompt_budget) {
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4449,7 +5421,7 @@ private:
+@@ -4449,7 +5478,7 @@ private:
                          }
  
                          // the outputs of a decision are read from one batch, do not split them
@@ -185489,7 +185987,7 @@ index 85eb49e13..6124b1f3a 100644
                              break;
                          }
  
-@@ -4507,6 +5479,9 @@ private:
+@@ -4507,6 +5536,9 @@ private:
                      // the number of tokens added to the batch for the current slot
                      const auto n_tokens_cur = batch.size() - n_tokens_prev;
  
@@ -185499,7 +185997,7 @@ index 85eb49e13..6124b1f3a 100644
                      const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
  
                      const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-@@ -4571,6 +5546,10 @@ private:
+@@ -4571,6 +5603,10 @@ private:
                  }
              });
          }
@@ -185510,7 +186008,7 @@ index 85eb49e13..6124b1f3a 100644
      }
  
      // see https://github.com/ggml-org/llama.cpp/pull/29969
-@@ -4946,7 +5925,12 @@ private:
+@@ -4946,7 +5982,12 @@ private:
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
  
@@ -185524,7 +186022,7 @@ index 85eb49e13..6124b1f3a 100644
                          slot.spec_is_replay = true;
                          slot.spec_draft = std::move(accepted);
  
-@@ -4954,7 +5938,7 @@ private:
+@@ -4954,7 +5995,7 @@ private:
  
                          SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
  
@@ -185533,7 +186031,7 @@ index 85eb49e13..6124b1f3a 100644
  
                          if (slot.ctx_dft) {
                              GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-@@ -5183,6 +6167,26 @@ void server_context::start_loop() {
+@@ -5183,6 +6224,26 @@ void server_context::start_loop() {
  
  void server_context::terminate() {
      impl->queue_tasks.terminate();
@@ -185560,7 +186058,7 @@ index 85eb49e13..6124b1f3a 100644
      impl->queue_results.terminate();
  }
  
-@@ -5336,11 +6340,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5336,11 +6397,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -185579,7 +186077,7 @@ index 85eb49e13..6124b1f3a 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -6411,7 +7419,20 @@ void server_routes::init_routes() {
+@@ -6411,7 +7476,20 @@ void server_routes::init_routes() {
              meta->chat_params,
              files,
              session);
@@ -185601,7 +186099,7 @@ index 85eb49e13..6124b1f3a 100644
          return res;
      };
  
-@@ -7270,7 +8291,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -7270,7 +8348,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
  
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;
