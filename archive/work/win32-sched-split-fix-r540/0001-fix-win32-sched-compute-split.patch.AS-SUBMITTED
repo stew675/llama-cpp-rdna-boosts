@@ -1,0 +1,37 @@
+From a3bdf2fc5b122772eb6c8d3efa24f4986ae7c40f Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 16 Dec 2026 10:14:33 +0800
+Subject: [PATCH] ggml-backend: fix Win32 splits ref in compute_split
+
+Block 0019 (r535) extracted the split loop body from
+ggml_backend_sched_compute_splits() into
+ggml_backend_sched_compute_split(), where no local `splits` array
+variable exists (only `sched->splits`).
+
+Inside the `#ifdef _WIN32` CPU-handoff pause block (block 0012,
+PR #518), line 4803 still referenced `splits[split_id + 1].backend_id`,
+causing a hard compile error on Windows (`use of undeclared identifier
+'splits'`) since r535 while Linux builds remained unaffected because the
+block is compiled out.
+
+Fix the reference to `sched->splits[split_id + 1].backend_id`.
+---
+ ggml/src/ggml-backend.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 0d5ad8fb2..cb6c9e0ee 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -4800,7 +4800,7 @@ static enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sc
+             }();
+             if (pause_cpu_handoff && split_id + 1 < sched->n_splits &&
+                     ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+-                    ggml_backend_dev_type(ggml_backend_get_device(sched->backends[splits[split_id + 1].backend_id])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                    ggml_backend_dev_type(ggml_backend_get_device(sched->backends[sched->splits[split_id + 1].backend_id])) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                 auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend));
+                 using pause_cpu_fn_t = void (*)(ggml_backend_t);
+                 auto * pause_cpu_fn = (pause_cpu_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_pause_threadpool");
+-- 
+2.55.0.windows.5
+
