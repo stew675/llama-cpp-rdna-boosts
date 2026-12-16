@@ -1,6 +1,9 @@
 # `beta/` — promotion-candidate patches (NOT part of the delivery)
 
-> **EMPTY at r537 (2026-12-15).**  The last candidate, `fused-glu-q8-sum`, was **promoted into block `0006` at r537**
+> **EMPTY at r543 (2026-12-16).**  The last candidate, `qsa-verify-fused`, was **promoted into block `0012` at r543**
+> (contributor PR #510, `@ioctlLR`; credit in `CONTRIBUTORS.md`, submission archived at
+> [`../archive/work/qsa-verify-fused/`](../archive/work/qsa-verify-fused/README.md)).
+> Before it, **EMPTY at r537 (2026-12-15).**  The last candidate, `fused-glu-q8-sum`, was **promoted into block `0006` at r537**
 > (contributor PR #513, `@ioctlLR`, folded with the same-class Q8_1 block-sum corrections; credit in
 > `CONTRIBUTORS.md`, the submission archived at [`../archive/work/fused-glu-q8-sum/`](../archive/work/fused-glu-q8-sum/README.md)).
 > Before it, **EMPTY at r534 (2026-12-15)**: the last candidate, `mmproj-mmap`, was **promoted into block `0018` at r534**

@@ -52,9 +52,10 @@
 #   MODEL       a qwen4exp GGUF       (default: Qwen4-35B-A3B Q8_0 shard 1)
 #   PROMPT      the corpus            (default: prompts/kld-corpus-35b-in-domain.txt, 25.7k tokens --
 #                                      the probe needs S*(P+W)+8 and gives every sequence its own region)
-#   SHAPES      `;`-separated "S W P" triples (default: 4 4 2048;10 1 2048;2 512 2048;4 256 2048)
+#   SHAPES      `;`-separated "S W P" triples (default: 4 4 2048;10 1 2048;2 512 2048;4 256 2048;2 4 2048;2 1 2048)
 #               the 10x1 arm is a plain multi-slot decode (no draft, ten busy slots); the 2x512 / 4x256
-#               arms are prefill-sized and reach the qsa3 packed-block WMMA kernel on a gqa-12 model
+#               arms are prefill-sized and reach the qsa3 packed-block WMMA kernel on a gqa-12 model; the
+#               2x4 / 2x1 arms are the <=8-token verify-band shapes (n_tokens <= QSA_DECODE_BAND)
 #   SHARE       1 = also run the shared-prefix arm (one prefill + llama_memory_seq_cp, so every cell
 #               belongs to every sequence: the case only a per-sequence column can express)
 #   KV          the K/V cache type    (default q8_0, the reporters' cache; f16 is the second arm)
@@ -85,10 +86,13 @@ KV="${KV:-q8_0}"
 GPU="${GPU:-0,1,2}"
 export HIP_VISIBLE_DEVICES="$GPU"
 export KV
+# the <=8-token arms must reach the QSA sparse scorer/derived-cache path on gfx1201 too (the dense decode
+# policy would otherwise take them below the indexer selection width); override the env to test another arm.
+export LLAMA_QSA_DENSE_DECODE_UNTIL="${LLAMA_QSA_DENSE_DECODE_UNTIL:-0}"
 [ -n "${UB:-}" ]  && export UB
 [ -n "${NGL:-}" ] && export NGL
 
-SHAPES="${SHAPES:-"4 4 2048;10 1 2048;2 512 2048;4 256 2048"}"
+SHAPES="${SHAPES:-"4 4 2048;10 1 2048;2 512 2048;4 256 2048;2 4 2048;2 1 2048"}"
 WANT_SHARE="${SHARE:-1}"   # check_shape sets SHARE per arm, so the request is kept separately
 
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/gate-qsa-multiseq.XXXXXX")
