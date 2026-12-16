@@ -1,0 +1,338 @@
+From fafce5f508d5a46b40c190f636bef6a3d533eeba Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 16 Dec 2026 18:21:41 +0800
+Subject: [PATCH] qwen4exp: handle mixed-device QSA derived visibility under
+ partial offload
+
+Allow layers sharing a QSA compress ratio to mix derived-visibility (GPU) and mask-based (CPU) execution under partial GPU offload or heterogeneous layer placement, without dropping the mask or crashing on fused_kv_rows:
+- Upgrade shared llm_graph_input_qsa in place when a later GPU layer follows an earlier CPU layer, gate build_attn_qsa and trimmed score_blocks on per-layer device support, and re-check qsa_vis_columns_ok() in can_reuse().
+- Add a lazy cell-indexed QSA KQ mask (llm_graph_input_qsa_mask) whenever fused_kv_rows makes self_attn_mask row-indexed (rows != nullptr), passing it to both build_qsa_top_k() and build_attn_qsa() so QSA never indexes row-indexed masks by cell ID while leaving it unallocated when all QSA layers use derived visibility.
+---
+ src/models/qwen4exp.cpp | 196 ++++++++++++++++++++++++++++++----------
+ 1 file changed, 148 insertions(+), 48 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index b0ad6cb09..54bc23ed0 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -281,8 +281,11 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
+     return true;
+ }
+ 
+-static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams,
+-        const llama_ubatch & ubatch);
++static ggml_tensor * qsa_get_cell_kq_mask(
++        const llm_graph_context & gctx,
++        const llama_kv_cache_context * mctx_attn,
++        const llm_attn_mask & self_attn_mask,
++        std::map<uint32_t, llama_model_qwen4exp::llm_graph_input_qsa *> & qsa_inps);
+ 
+ // Sparse-draft attention arm.  The draft's dense attention is O(n_q*n_kv) while the sparse cap is
+ // top_k + r - 1, but the indexer score + top-k cost is fixed per query, so the sparse arm only
+@@ -1645,11 +1648,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+         ggml_tensor * top_k = nullptr;
+         if (!qwen4exp_qsa_off() && r > 0 && n_kv_idx > width &&
+                 qwen4exp_mtp_sparse_arm(n_tokens, n_kv_idx, mctx_hyb, cparams, hparams)) {
+-            // the mask may be dropped when the sparse FA derives the cell visibility (the same
+-            // n_ubatch*n_ctx*2 win the trunk takes); build_qsa_top_k expects nullptr exactly there
+-            const bool want_derived_vis = qwen4exp_want_derived_vis(model, hparams, il, cparams, ubatch);
++            // pass the cell-indexed QSA mask (never the row-indexed self_attn_mask.raw under
++            // fused_kv_rows); when derived_vis is active, build_qsa_top_k leaves it unreferenced
+             top_k = build_qsa_top_k(mctx_hyb, cur, inp_pos,
+-                    want_derived_vis ? nullptr : inp_attn->self_attn_mask.raw, sections, il);
++                    qsa_get_cell_kq_mask(*this, inp_attn->mctx, inp_attn->self_attn_mask, qsa_inps), sections, il);
+         } else if (!qwen4exp_qsa_off() && r > 0) {
+             // keep the indexer cache complete for the first selective ubatch
+             build_qsa_store_k(mctx_hyb, cur, il);
+@@ -1896,15 +1898,11 @@ static bool qwen4exp_qsa_sparse(const llama_model & model, const llama_hparams &
+     // supports_op requires EVERY tensor-parallel device to accept the op, so the query covers
+     // the meta split as well.  Any cache type it rejects takes the dense masked path instead
+     // (the same path as LLAMA_QSA_SPARSE_FA=0): that path reads the kq mask, so the
+-    // derived-visibility/mask-elision arm is off with it (qwen4exp_want_derived_vis below).
++    // derived-visibility/mask-elision arm is off with it in build_attn_qsa.
+     const bool kv_native = qsa_op_supported(model, hparams, il, cparams.type_k, cparams.type_v);
+     return enabled && cparams.flash_attn && kv_native;
+ }
+ 
+-// the mask may be dropped (never created, hence never allocated) only when nothing in the graph
+-// reads it: the derived-visibility path plus the sparse FA that derives the cell visibility in
+-// its kernel.  This is the -800 MiB win; the predicate is exactly the one blk_bias would have
+-// checked against the mask's own shape (the mask is always [n_kv, n_tps, 1, n_stream] here).
+ // The derived keys carry ONE cell column per DISTINCT SEQUENCE of the ubatch (issue #445): a unified
+ // cache (`--kv-unified`) holds every sequence of the batch in one stream, so the cells a token may
+ // read are a per-sequence property.  A token that names several sequences (a coupled token, e.g. one
+@@ -1922,15 +1920,6 @@ static bool qsa_vis_columns_ok(const llama_ubatch & ubatch) {
+     return true;
+ }
+ 
+-static bool qwen4exp_want_derived_vis(const llama_model & model, const llama_hparams & hparams, int il, const llama_cparams & cparams,
+-        const llama_ubatch & ubatch) {
+-    return qwen4exp_derived_bias_mode() != 0 && qwen4exp_derived_vis_enabled() &&
+-            qwen4exp_qsa_sparse(model, hparams, il, cparams) &&
+-            qsa_derived_vis_supported(model, hparams, il, cparams.type_k, cparams.type_v) &&
+-            ubatch.n_tokens > 1 && cparams.causal_attn && !hparams.use_alibi &&
+-            qsa_vis_columns_ok(ubatch);
+-}
+-
+ // [QSA_SCORE_BOUNDS] prefill queries are scored in strips of at most this many tokens; each strip is
+ // then trimmed to the blocks it can actually see (qsa_score_key_limits), so the indexer scorer runs
+ // on roughly half its columns.  Only the single-sequence prefill case is stripped; anything else
+@@ -2022,7 +2011,8 @@ public:
+         // half can be derived at any width (TODO #125), so it no longer follows the per-block one
+         const int  dbias_mode   = qwen4exp_derived_bias_mode();
+         const bool want_derived = dbias_mode != 0 && blk_bias && params.ubatch.n_tokens > 1;
+-        const bool want_vis     = dbias_mode != 0 && qwen4exp_derived_vis_enabled() && blk_bias && vis_supported;
++        const bool want_vis     = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
++                blk_bias && vis_supported && qsa_vis_columns_ok(params.ubatch);
+         res &= derived_bias == want_derived;
+         res &= derived_vis  == want_vis;
+ 
+@@ -2102,18 +2092,99 @@ public:
+     // op applies the uploaded bias itself, so plain decode keeps the tensor)
+     const bool derived_bias;
+ 
+-    // ... and the per-cell half is derived from the visibility keys, at ANY width (TODO #125)
+-    const bool derived_vis;
++    // ... and the per-cell half is derived from the visibility keys, at ANY width (TODO #125).
++    // Non-const so a later layer on a device supporting derived visibility can upgrade the shared
++    // per-ratio input in place under partial GPU offload or heterogeneous layer placement.
++    bool derived_vis;
+ 
+-    // whether the acting device supports the derived-visibility FA/top-k form; baked into the
+-    // graph, and what can_reuse compares against (the predicate needs the layer's device)
+-    const bool vis_supported;
++    // whether any layer sharing this input supports the derived-visibility FA/top-k form; baked
++    // into the graph, and what can_reuse compares against (the predicate needs the layer's device)
++    bool vis_supported;
+ 
+     // [QSA_SCORE_BOUNDS] strip size and per-strip score column limits baked into this graph
+     int64_t score_strip = 0;
+     std::vector<int64_t> score_key_limits;
++
++    // Cell-indexed QSA KQ mask [n_kv, n_tps, 1, n_stream] (rows == nullptr), shared across all
++    // QSA layers and compress ratios in this graph (self_attn_mask.raw when rows == nullptr, or
++    // the lazily-created llm_graph_input_qsa_mask tensor when fused_kv_rows is active).
++    ggml_tensor * kq_mask = nullptr;
++};
++
++// Dedicated cell-indexed QSA KQ mask [n_kv, n_tps, 1, n_stream] (rows == nullptr), created
++// lazily only when fused_kv_rows makes inp_attn->self_attn_mask row-indexed (rows != nullptr).
++// Left unallocated by ggml_gallocr whenever every QSA layer uses derived visibility.
++class llm_graph_input_qsa_mask : public llm_graph_input_i {
++public:
++    llm_graph_input_qsa_mask(
++            const llama_cparams & cparams,
++            const llama_kv_cache_context * mctx) :
++        cparams(cparams),
++        mctx(mctx) {
++    }
++    ~llm_graph_input_qsa_mask() = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        if (kq_mask && kq_mask->buffer) {
++            const llm_attn_mask mask = {
++                /*.raw           =*/ kq_mask,
++                /*.rows          =*/ nullptr,
++                /*.n_kv          =*/ (uint32_t) kq_mask->ne[0],
++                /*.block_uniform =*/ false,
++            };
++            mctx->set_input_attn_mask(mask, ubatch, cparams.causal_attn);
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
++        mctx = mctx_hyb->get_attn();
++        if (mctx == nullptr) {
++            return false;
++        }
++        const int64_t n_kv     = mctx->get_n_kv();
++        const int64_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
++        if (n_stream <= 0 || params.ubatch.n_tokens % n_stream != 0) {
++            return false;
++        }
++        const int64_t n_tps = params.ubatch.n_tokens / n_stream;
++        return kq_mask != nullptr &&
++                kq_mask->ne[0] == n_kv &&
++                kq_mask->ne[1] == n_tps &&
++                kq_mask->ne[2] == 1 &&
++                kq_mask->ne[3] == n_stream;
++    }
++
++    ggml_tensor * kq_mask = nullptr;
++
++    const llama_cparams cparams;
++    const llama_kv_cache_context * mctx;
+ };
+ 
++static ggml_tensor * qsa_get_cell_kq_mask(
++        const llm_graph_context & gctx,
++        const llama_kv_cache_context * mctx_attn,
++        const llm_attn_mask & self_attn_mask,
++        std::map<uint32_t, llama_model_qwen4exp::llm_graph_input_qsa *> & qsa_inps) {
++    if (self_attn_mask.rows == nullptr) {
++        return self_attn_mask.raw;
++    }
++    for (const auto & kv : qsa_inps) {
++        if (kv.second->kq_mask != nullptr) {
++            return kv.second->kq_mask;
++        }
++    }
++    auto inp_mask = std::make_unique<llm_graph_input_qsa_mask>(gctx.cparams, mctx_attn);
++    inp_mask->kq_mask = gctx.build_attn_inp_kq_mask(mctx_attn, gctx.ubatch, gctx.cparams, /*allow_derived=*/false);
++    ggml_set_name(inp_mask->kq_mask, "qsa_kq_mask");
++    ggml_tensor * mask = inp_mask->kq_mask;
++    gctx.res->add_input(std::move(inp_mask));
++    for (auto & kv : qsa_inps) {
++        kv.second->kq_mask = mask;
++    }
++    return mask;
++}
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+         const llama_memory_hybrid_idx_context * mctx_hyb,
+         ggml_tensor *                           cur,
+@@ -2146,12 +2217,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+     // the rest is the visible/not test the attention mask already carries, so upload the per-block half only: 1/ratio of the cells
+     // alibi writes distances instead of a mask and non-causal keeps future cells, so both opt out
+     // the mask also holds an mrope rule for the query's own position, but only 2d image positions can differ there
+-    // kq_mask is null on the derived-visibility path (the mask is never created there); the
+-    // derived gate is the same predicate the mask's own shape would have satisfied
+-    const bool blk_bias = kq_mask != nullptr
+-            ? (kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tps && kq_mask->ne[3] == n_stream &&
+-               cparams.causal_attn && !hparams.use_alibi)
+-            : qwen4exp_want_derived_vis(model, hparams, il, cparams, ubatch);
++    //
++    // kq_mask is always cell-indexed [n_kv, n_tps, 1, n_stream] (rows == nullptr) via
++    // qsa_get_cell_kq_mask(), even under fused_kv_rows, so blk_bias is layer-independent.
++    const bool blk_bias = kq_mask != nullptr &&
++            kq_mask->ne[0] == n_kv && kq_mask->ne[1] == n_tps && kq_mask->ne[3] == n_stream &&
++            cparams.causal_attn && !hparams.use_alibi;
+ 
+     // The per-block half of the bias is a pure function of the block bookkeeping (blk_idx) and
+     // the token's tail start (blk_tail), so the prefill graph has the top-k derive it in-kernel
+@@ -2179,10 +2250,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+     // is what lets it take the BLOCK-level radix path instead of re-reading the [n_kv] mask on
+     // every pass.  The attention still reads the mask (qwen4exp_want_derived_vis keeps its own
+     // n_tokens > 1 gate), so this changes the top-k only.
+-    const bool vis_supported = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
+-            qsa_derived_vis_supported(model, hparams, il, cparams.type_k, cparams.type_v) &&
+-            qsa_vis_columns_ok(ubatch);
+-    const bool derived_vis   = blk_bias && vis_supported;
++    const bool vis_supported = qsa_derived_vis_supported(model, hparams, il, cparams.type_k, cparams.type_v);
++    const bool derived_vis   = dbias_mode != 0 && qwen4exp_derived_vis_enabled() &&
++            blk_bias && vis_supported && qsa_vis_columns_ok(ubatch);
+ 
+     // CENSUS (once per column count, at -lv 4): which form of the per-cell visibility this graph
+     // built.  The derived form is the default and the uploaded mask costs gigabytes of compute buffer
+@@ -2236,14 +2306,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+         return mb <= 0 ? 0 : (int64_t) mb * 1024 * 1024;
+     }();
+ 
+-    // nothing above depends on the layer, so the layers sharing a ratio share one input set
++    // The block/cell layout inputs depend on the compress ratio (not the layer), so layers sharing
++    // a ratio share one llm_graph_input_qsa (also keeping a single rng watermark advance in
++    // set_input_qsa).  Under partial GPU offload or heterogeneous layer placement, however,
++    // qsa_derived_vis_supported() is per-layer: an earlier CPU layer creates the shared input
++    // without cell_vis/q_vis, and a later GPU layer upgrades it in place.
+     llm_graph_input_qsa * inp = nullptr;
+ 
+     const auto it = qsa_inps.find((uint32_t) r);
+     if (it != qsa_inps.end()) {
+         inp = it->second;
++        GGML_ASSERT(inp->blk_bias == blk_bias && inp->derived_bias == derived_bias);
++
++        if (vis_supported) {
++            inp->vis_supported = true;
++        }
++        if (derived_vis && !inp->derived_vis) {
++            inp->derived_vis   = true;
++            inp->cell_vis      = ggml_new_tensor_3d(ctx0, GGML_TYPE_I32, n_kv, n_col, n_stream);
++            inp->q_vis         = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tps, n_stream);
++            ggml_set_input(inp->cell_vis);
++            ggml_set_input(inp->q_vis);
++            if (n_col > 1) {
++                inp->q_vis_col = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tps, n_stream);
++                ggml_set_input(inp->q_vis_col);
++            }
++            inp->score_key_limits = qwen4exp_score_key_limits(mctx_hyb, ubatch, inp->derived_bias, inp->derived_vis, n_blocks,
++                    inp->score_strip, (uint32_t) r, (int64_t) hparams.indexer_top_k/r);
++        }
+     } else {
+         auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, n_col, blk_bias, derived_bias, derived_vis, vis_supported);
++        qsa->kq_mask = kq_mask;
+ 
+         qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+         qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
+@@ -2335,6 +2428,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+     // the mask is [n_kv, n_tps, 1, n_stream]; the size-1 dim is a no-op stride, so the
+     // kernel reads it as [n_kv, n_tps, n_stream] and no per-layer copy is needed
+     ggml_tensor * additive = derived_vis ? nullptr : (blk_bias ? kq_mask : inp->bias);
++    GGML_ASSERT(derived_vis || additive != nullptr);
+ 
+     // [QSA_SCORE_BOUNDS] the query-indexed inputs (additive, q_vis, blk_tail) are sliced to the
+     // strip so each per-strip top-k sees the same shapes the whole-batch decode call does.
+@@ -2676,8 +2770,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
+         std::vector<ggml_tensor *> strips;
+         for (int64_t first = 0; first < n_tps; first += strip) {
+             const int64_t n_query = std::min(strip, n_tps - first);
+-            const int64_t score_blocks = inp->score_key_limits.empty()
+-                    ? n_blocks : inp->score_key_limits[first/strip];
++            // Only derived-vis layers take trimmed strips (the cell-clamped top-k kernel path);
++            // a CPU / non-derived-vis layer sharing inp with an earlier GPU layer keeps n_blocks.
++            const int64_t score_blocks = (derived_vis && !inp->score_key_limits.empty())
++                    ? inp->score_key_limits[first/strip] : n_blocks;
+             GGML_ASSERT(score_blocks > 0 && score_blocks <= n_blocks);
+ 
+             ggml_tensor * sc = compute_score(first, n_query, score_blocks);
+@@ -2794,11 +2890,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     const bool qsa_sparse = qwen4exp_qsa_sparse(model, hparams, il, cparams);
+ 
+     // the derived visibility keys live in this layer's QSA graph input set (null on the tensor
+-    // path, where the kernel keeps gathering the mask); the mask src stays until the prunable form
++    // path, where the kernel keeps gathering the mask); gate on this layer's device support so a
++    // CPU (or non-derived-vis) layer never inherits cell_vis/q_vis created by a GPU layer sharing
++    // the same compress ratio
+     ggml_tensor * qsa_cell_vis = nullptr;
+     ggml_tensor * qsa_q_vis    = nullptr;
+     ggml_tensor * qsa_vis_col  = nullptr;
+-    {
++    if (qsa_sparse && qsa_derived_vis_supported(model, hparams, il, cparams.type_k, cparams.type_v)) {
+         const auto it_qsa = qsa_inps.find((uint32_t) hparams.dsv4_compress_ratios[il]);
+ 
+         if (it_qsa != qsa_inps.end()) {
+@@ -2808,10 +2906,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         }
+     }
+ 
+-    // the derived-visibility path creates no mask at all (nothing in this graph reads it: the FA
+-    // derives from the keys and the dense fallback below is off) - this is the -800 MiB win
++    // the derived-visibility path leaves the mask unreferenced (unallocated: the -800 MiB win).
++    // Otherwise use the cell-indexed QSA mask (never the row-indexed self_attn_mask.raw under
++    // fused_kv_rows, whose ne[0]=n_kv_rows and ne[3]=n_slices are row-indexed rather than cell-indexed).
+     const bool qsa_derive_vis = qsa_sparse && qsa_cell_vis != nullptr;
+-    ggml_tensor * kq_mask = qsa_derive_vis ? nullptr : inp->self_attn_mask.raw;
++    ggml_tensor * kq_mask = qsa_derive_vis
++            ? nullptr
++            : qsa_get_cell_kq_mask(*this, mctx_cur, inp->self_attn_mask, qsa_inps);
+ 
+     ggml_tensor * kq_mask_top_k = nullptr;
+ 
+@@ -3073,11 +3174,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+             // cannot be distinguished from a verify batch - that is the point).
+             build_qsa_store_k(mctx_hyb, cur, il);
+         } else {
+-            // the derived path never creates the kq mask; the qsa input's can_reuse below carries
+-            // the same gate, so a prefill graph (no mask) and a decode graph (mask) never mix
+-            const bool want_derived_vis = qwen4exp_want_derived_vis(model, hparams, il, cparams, ubatch);
++            // pass the cell-indexed QSA mask (never the row-indexed self_attn_mask.raw under
++            // fused_kv_rows); when derived_vis is active, build_qsa_top_k leaves it unreferenced
+             top_k = build_qsa_top_k(mctx_hyb, cur, inp_pos,
+-                    want_derived_vis ? nullptr : inp->self_attn_mask.raw, sections, il);
++                    qsa_get_cell_kq_mask(*this, inp->mctx, inp->self_attn_mask, qsa_inps), sections, il);
+         }
+     }
+ 
+-- 
+2.55.0.windows.5
+
