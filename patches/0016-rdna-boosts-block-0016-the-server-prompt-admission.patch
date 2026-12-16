@@ -1,4 +1,4 @@
-From 1e7aa587937f5f8ebba9fdb9ed858a3960190157 Mon Sep 17 00:00:00 2001
+From 5ebf0aa24f42abf504215ad570c5574a1b4fb319 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -147,6 +147,14 @@ tasks with `cache_prompt` on a lora-compatible, similarity-selectable slot; vali
 them (an out-of-range id aborted in `llama_vocab_get_attr` before the launch validate); and carries the splice into
 `n_cmpl` children and recomputed `message_spans` (delimiters stored in `server_task.h`).  Gate
 `scripts/gate-server-text-reuse.sh`.
+
+r545 (issue #547, register @briansp2020): with `-b == -ub`, another slot's decode/verify rows leave
+less than one whole ubatch of room, so r540's whole-ubatch prompt budget
+`(room / n_ubatch) * n_ubatch` came out as 0 on every step and a continuing prompt made no progress
+until the decoder finished.  When the whole-ubatch budget is 0 the server now falls back to the room
+left in the batch (`min(n_prompt_budget, room)`), as the reporter validated locally; when at least one
+whole ubatch fits, the whole-ubatch alignment is unchanged.  Gate `scripts/gate-prefill-progress.sh`
+(gate 72).
 ---
  common/common.cpp                             |     1 -
  common/fit.cpp                                |     7 +
@@ -201,14 +209,14 @@ them (an out-of-range id aborted in `llama_vocab_get_attr` before the launch val
  tools/server/README.md                        |    28 +-
  tools/server/server-common.cpp                |   271 +-
  tools/server/server-common.h                  |     4 +-
- tools/server/server-context.cpp               |  5280 ++++++-
+ tools/server/server-context.cpp               |  5288 ++++++-
  tools/server/server-queue.cpp                 |     9 +
  tools/server/server-queue.h                   |     3 +
  tools/server/server-slot-sched.cpp            |   221 +-
  tools/server/server-slot-sched.h              |    62 +
  tools/server/server-task.h                    |     9 +-
  .../tests/unit/test_kv_keep_only_active.py    |    61 +-
- 60 files changed, 17686 insertions(+), 4969 deletions(-)
+ 60 files changed, 17694 insertions(+), 4969 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -21664,10 +21672,10 @@ index 20ae10506..129732f95 100644
  // used by /completions endpoint
  json oaicompat_completion_params_parse(const json & body);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c6a11ad2a..9f6973eba 100644
+index c6a11ad2a..75376be21 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1081,6 +1081,5273 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
+@@ -1081,6 +1081,5281 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
  // server_context_impl (private implementation)
  //
  
@@ -26193,7 +26201,15 @@ index c6a11ad2a..9f6973eba 100644
 +                            const int32_t want = n_prompt_budget < (int32_t) n_ubatch
 +                                ? (int32_t) n_ubatch
 +                                : (n_prompt_budget / (int32_t) n_ubatch) * (int32_t) n_ubatch;
-+                            n_prompt_budget = std::min(want, (room / (int32_t) n_ubatch) * (int32_t) n_ubatch);
++                            const int32_t whole_room = (room / (int32_t) n_ubatch) * (int32_t) n_ubatch;
++                            // With -b == -ub another slot's decode/verify rows leave less than one whole
++                            // ubatch of room, so the whole-ubatch budget is 0 on every step and a
++                            // continuing prompt never progresses while that slot generates (issue #547).
++                            // Fall back to the room that is left in that case; the prompt's ubatch cuts then
++                            // follow the co-batched neighbour, trading solo segmentation for progress.
++                            n_prompt_budget = whole_room > 0
++                                ? std::min(want, whole_room)
++                                : std::min<int32_t>(n_prompt_budget, room);
 +                        }
 +                    }
 +
@@ -26941,7 +26957,7 @@ index c6a11ad2a..9f6973eba 100644
  
  //
  // server_context (public API)
-@@ -1273,15 +6540,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -1273,15 +6548,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
          // process prompt
          std::vector<server_tokens> inputs;
  
@@ -26963,7 +26979,7 @@ index c6a11ad2a..9f6973eba 100644
              inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
          } else {
              // Everything else, including multimodal completions.
-@@ -3225,7 +8492,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+@@ -3225,7 +8500,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
      // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
      size_t n_tokens;
      if (ctx_server.mctx != nullptr && !json_is_array_of_numbers(prompt)) {
