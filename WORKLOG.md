@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.009 -- `upstream-rebase-261216` HOP-1: carry `8e821c729..f45516e90` (20 commits), fusion.cu port + conflicts resolved, ladder green on tree `162f53fa`
+
+**What was carried.** 20 upstream commits (`8e821c729..f45516e90`), carry tip `11f946ff3`, tree
+`162f53faf1ac3d0a2f5fee4836235b989243860a`. Five conflict stops, all resolved as union / port:
+(1) `a8fd0643e` (3-op `UNARY(sigmoid)->SCALE->DSV4_HC_POST` fusion) hit the expected `fusion.cu`
+modify/delete (delivery deleted it in block `0011`): ported the 3-op matcher + dispatch into
+`ggml-cuda-try-fuse.cu` beside the delivery's 4-op matcher, kept `fusion.cu` deleted, and `dsv4-hc.cu/.cuh`
+auto-merged to accept both chains; (2) `90a6562cd` (pin host experts when upstream MoE cache is enabled with
+`-lm auto`) unioned upstream's `pin_mapped_weights` beside the delivery's host-expert size helpers in
+`llama-model.{cpp,h}`, keeping the upstream MoE cache separate/dormant (D302); (3) `90cbf22e9` and
+`bfc7585f8` (metal/cuda F8_E4M3 lightning indexer) unioned test cases and kept the delivery's qwen4exp QSA
+`n_embd==128 && n_head==4` special branch while adding upstream's F8_E4M3 case to every dispatch/supports_op
+branch; (4) `b11253a1d` (vulkan FA split_k/MLA) unioned test-backend-ops cases. T-3 line-multiset:
+`fusion.cu` DIFFERS as expected (moved to `ggml-cuda-try-fuse.cu`) and `lightning-indexer.cu` DIFFERS with 0
+delivery-side lines missing; all other shared files identical.
+
+**Validation on tree `162f53fa` (gfx1201, ROCm 10.2).** `preserve.py` **PASS** (7 733 FA instances, 1 187
+added files, 19 CLI options, 196 `#define`s, 615 env vars; 0 lost/renamed; 24 pre-existing unreachable tile
+instances unchanged). `all` build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 **`1c5d32ac537d`** ==
+baseline; canonical `gate-prefill-logits.sh` **mean KLD 0.000017 / same-top-p 99.922 %**; `test-backend-ops`
+**FLASH_ATTN_EXT 7755/7755**, **DSV4_HC_POST 19/19**, **LIGHTNING_INDEXER 345/345**, **IM2COL 115/115**;
+`gate-hc-fusions.sh` **PASS** (10 hard arms + 5 numeric anchors, up census `band320-fused`/`band320-unfused`,
+pipe, shared-expert fold, long-prompt hc_gate_mix mode 0/1/2) when run with `HIP_VISIBLE_DEVICES=0,1,2` (its
+census arms pin `${HIP_VISIBLE_DEVICES:-0}` and the 95 GB default model OOMs on one card; hard arms load it
+across the 3 cards); GPU fault journal + logs clean. All PASSes recorded with `gate-evidence.sh` against tree
+`162f53fa`.
+
+**State.** `~/llama.cpp` on `rebase-261216/carry`; `rebase-261216/up` = `f45516e90`; delivery branch
+`rebase-261216`; working tree clean. **HOP-2** (`f45516e90..8b8662c37`, 25 commits) is next. Record:
+`wip/upstream-rebase-261216/LEDGER.md` (HOP-1), `HANDOFF.md`, `work/hop-1-mergetree.txt`.
+
 ## 261216.008 -- open the `upstream-rebase-261216` campaign: r545 set onto the 2026-12-16 upstream snapshot `c4b6890f8`
 
 **What was opened.** A new ping-pong rebase campaign under `wip/upstream-rebase-261216/` (delivery branch
