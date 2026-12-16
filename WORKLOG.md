@@ -16,6 +16,28 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.011 -- `upstream-rebase-261216` HOP-3 carried (30 commits, 75/348 total) — blocked on `gate-inkling-decode`
+
+**What was carried.** 30 upstream commits `8b8662c37..f98f290aa`, carry tip `8141b762b`, tree
+`b3a1f137ea2620eb52e2ded3aab8d94817c7431a`. Five conflict stops: `4f9c6e7bf` (GDN conv-state/prologue fusions
+ported from deleted `fusion.cu` into `ggml-cuda-try-fuse.cu`, unioned with delivery's `gdn_ng`/beta-sigmoid/
+chunked path; `tests` union + chunked tolerance), `422534bd7` (Inkling 2 loop-controller generalized `n_pre`
+matcher + strided op, kept delivery msg-view switch/fallback), `7b9a6d7ec` (`ggml_cuda_check_fusion_memory_ranges`
+`may_alias` port), `882eca0e0` (server checkpoint thinning union with `ckpt_recycle`), `7750660a9` (common.h
+Apple mmap allocator union). `preserve.py` **PASS**; `all` build ok; coherence `1c5d32ac537d` == HOP-2;
+`gate-prefill-logits.sh` **0.000017 / 99.922 %**; `test-backend-ops` FLASH_ATTN_EXT 7762/7762, SSM_CONV_STATE
+16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11 (new fusions non-vacuous); `gate-gdn-epi.sh` PASS (with
+`GPU_MERGED=0,1,2`), `gate-ple-conv.sh` PASS.
+
+**Blocker.** `gate-inkling-decode.sh` section A fails: default `543c851daa61`, `DEPTH_MIX_PRE=0`
+`ae21fc72ff36`, `LOOP_CTRL_MSG_VIEW=0` `a77e5ee576e2`; reverting upstream `866dc60a3` (`ggml-alloc` view-parent
+in-place reuse) makes all arms identical. The depth-mix half was fixed in `inkling2.cu` (keep the pre-band
+scalar fallback on VEC=1, matching the preload kernel; the allocator change had realigned pointers into VEC4);
+`DEPTH_MIX_PRE=0` now matches default. The loop-controller msg-view arm still diverges under the new reuse and
+was not resolved before this checkpoint. HOP-3 is **not** closed; no final-tree gate evidence recorded;
+`gate-fusion-alias-copy.sh` and cross-arch arms pending. Record: `wip/upstream-rebase-261216/LEDGER.md`
+(HOP-3 section), `HANDOFF.md`, `work/hop-3-mergetree.txt`.
+
 ## 261216.010 -- `upstream-rebase-261216` HOP-2: carry `f45516e90..8b8662c37` (25 commits), ladder green on tree `2a48329d`
 
 **What was carried.** 25 upstream commits, carry tip `7a9a7cdb9`, tree

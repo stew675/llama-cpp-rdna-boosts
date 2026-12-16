@@ -9,9 +9,13 @@ is stale — fix it before starting.
 
 **Campaign opened 2026-12-16 on branch `rebase-261216` of the delivery repo.** The new upstream snapshot is
 `c4b6890f8` (348 commits ahead of our base `8e821c729`, 146 shared files, 55 wholesale conflicts). **HOP-0,
-HOP-1 and HOP-2 are DONE**: 45/348 upstream commits carried, carry tip `7a9a7cdb9`, tree
+HOP-1 and HOP-2 are DONE**: 45/348 upstream commits carried at HOP-2 (carry tip `7a9a7cdb9`, tree
 `2a48329d53c763809047407f41dd9eaf5b8ea867`; guard PASS, build ok, coherence `1c5d32ac537d` == baseline, full
-HOP-2 ladder green. **Next: HOP-3 (`8b8662c37..f98f290aa`, 30 commits).**
+ladder green). **HOP-3 is CARRIED BUT BLOCKED**: 30/30 commits carried (75/348 total, carry tip `8141b762b`,
+tree `b3a1f137ea2620eb52e2ded3aab8d94817c7431a`); guard PASS, build ok, coherence `1c5d32ac537d`, KLD/FA/
+GDN op tests/gate-gdn-epi/gate-ple-conv green, but **`gate-inkling-decode.sh` section A fails** under
+upstream `866dc60a3` view-parent in-place allocator reuse (depth-mix half fixed; loop-controller msg-view arm
+still differs). HOP-3 is NOT closed.
 
 | | |
 |---|---|
@@ -20,31 +24,27 @@ HOP-2 ladder green. **Next: HOP-3 (`8b8662c37..f98f290aa`, 30 commits).**
 | campaign branches (in `~/llama.cpp`) | `rebase-261216/carry` = delivery tip + carry chain, tip `7a9a7cdb9` (tree `2a48329d`); `rebase-261216/up` = `8b8662c37` (HOP-2 anchor); `rebase-261216/set` = re-cut chain when cut; `rdna-boosts` = released fork branch (untouched) |
 | delivery repo branch | `rebase-261216` (keep `main` stable; merge back at the very end) |
 
-## 1. THE NEXT ACTION — HOP-3
+## 1. THE NEXT ACTION — unblock and close HOP-3
+
+Work in `~/llama.cpp` on `rebase-261216/carry` (clean, tip `8141b762b`, tree `b3a1f137`). The carry is done;
+only validation/root-cause remains:
 
 ```bash
-# 1. verify clean state
-git -C ~/llama.cpp status --short
-git -C ~/llama.cpp rev-parse --abbrev-ref HEAD     # rebase-261216/carry
-
-# 2. set the hop's upstream anchor (HOP-3 last commit) and size the hop
-git -C ~/llama.cpp branch -f rebase-261216/up f98f290aa
-git -C ~/llama.cpp merge-tree --write-tree --name-only rebase-261216/carry f98f290aa | head -40
-
-# 3. carry it, stopping at the FIRST conflict
+cd ~/llama.cpp
+git status --short && git rev-parse --abbrev-ref HEAD   # clean, rebase-261216/carry
 cd ~/llama-cpp-rdna-boosts
-wip/upstream-rebase-261216/tools/hop.sh 8b8662c37..f98f290aa
+# reproduce the remaining Inkling gate failure (only the MSG_VIEW arm should differ after the depth fix):
+HIP_VISIBLE_DEVICES=0 timeout 900 ./scripts/gate-inkling-decode.sh
 ```
 
-HOP-3's watch list is `HOP-PLAN.md` §HOP-3: `4f9c6e7bf` (fuse GDN conv state + prologue chains — touches the
-deleted `fusion.cu`, port into `ggml-cuda-try-fuse.cu` and run the GDN gates), `422534bd7` (Inkling 2
-loop-controller inputs in place), `7b9a6d7ec` (fusion overlap checks), `e58e01624` (MoE cache direct I/O —
-keep upstream's engine separate/dormant, D302). `fusion.cu`/`fusion.cuh` stay deleted (T-80). Resolve per
-`PROCEDURE.md` §0 (union first); read both sides, `git add`, `tools/hop.sh --continue`; then guard, build,
-coherence, HOP-3 ladder, `gate-evidence.sh`, update LEDGER/HANDOFF/WORKLOG.
-
-If a conflict needs a decision: `git cherry-pick --abort && rm -f .git/hop-range` (safe only before staging),
-write `DECISIONS.md`, ask, and move the hop boundary before that commit.
+Remaining blocker: `GGML_CUDA_LOOP_CTRL_MSG_VIEW=0` reads `194 chars sha=a77e5ee576e2` vs default
+`191 chars sha=543c851daa61`; reverting upstream `866dc60a3` (`ggml-alloc` view-parent reuse) makes all arms
+`ae21fc72ff36`. The depth-mix half was fixed in `inkling2.cu` (`pre_band` scalar VEC=1). Investigate why the
+loop-controller copy path differs under the new allocator reuse (either the fusion's alloc dep/overlap guard
+must reject the in-place aliasing, or upstream's allocator reuse must be reconciled with the elided
+CONT/RESHAPE view parent); do not drop `866dc60a3` without a decision. Then finish the HOP-3 ladder
+(`gate-inkling-decode.sh`, `gate-fusion-alias-copy.sh`, cross-arch arms on `fingon`/`halo`, GPU faults),
+record PASSes with `gate-evidence.sh` against the final tree, and complete LEDGER/HANDOFF/WORKLOG.
 
 ## 2. Verify the state in two minutes
 
@@ -76,6 +76,8 @@ grep -n '^| \*\*HOP-1' wip/upstream-rebase-261216/LEDGER.md
 ## 4. Owed / open
 
 * HOP-0, HOP-1 and HOP-2 are recorded in `LEDGER.md` with gates/evidence on trees `162f53fa` / `2a48329d`.
+* HOP-3 is carried (tip `8141b762b`, tree `b3a1f137`) but BLOCKED on `gate-inkling-decode.sh` section A
+  under upstream allocator view-parent reuse; no gate evidence recorded for this tree yet.
 * `gate-hc-fusions.sh` box rule: the 95 GB default model's census arms pin `${HIP_VISIBLE_DEVICES:-0}` and
   OOM on one 32 GiB card; run the gate with `HIP_VISIBLE_DEVICES=0,1,2`.
 * All later hops: see `LEDGER.md` / `HOP-PLAN.md`.
