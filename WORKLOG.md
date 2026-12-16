@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.013 -- `upstream-rebase-261216` HOP-4 carried and closed (30 commits, 105/348 total; tree `5777c308`)
+
+**What was carried.** 30 upstream commits `f98f290aa..482857768`, carry tip `46707cc7a`, tree
+`5777c308ef10a6ac26fc04afe046af220cfcebc1`. Seven conflict stops, all resolved union/port:
+`98c7da373` (GDN prologue non-warp32: kept delivery ng/beta_sigmoid/s_ids launch, took `lane % 32` +
+`warp_reduce_sum<32>` and removed the warp32 guard), `602843bab` (NVFP4 test line union, delivery bs list and
+Q5_K kept), `e4a2ac751` (hc pre/post weights fusion ported from deleted `fusion.cu` into
+`ggml-cuda-try-fuse.cu`; `dsv4-hc.cu/.cuh` kernel auto-merged), `5feeada59` (rms_norm_mul_rope reuse
+rejection ported into `ggml_cuda_should_fuse_rms_norm_mul_rope`), `79fb30779` (Inkling rel-bias fusion ported
+into try-fuse; `inkling2.cu/.cuh` kept fill_pad and appended rel_bias), `cb788dd96` (metrics `IGNORED_VGPR`
+union), `518c1ccd1` (range-check `may_alias` contiguous-equivalent skip ported while keeping the delivery's
+immutable-leaf rule + trace; applied to both generalized and legacy loop_ctrl branches).
+
+**Final fix folded into the tip.** Upstream `79fb30779` reordered the Inkling graph so the delivery FILL+PAD
+pair was no longer adjacent and the FILL matcher pre-empted the rel-bias chain. `src/models/inkling2.cpp` now
+creates/expands the shared zero FILL right before the PAD (PAD/MUL_MAT/SUB stay consecutive and before KV
+stores), and `ggml-cuda-try-fuse.cu` factors `ggml_cuda_rel_bias_match` so the FILL matcher launches both
+FILL+PAD and rel-bias over the four-node window. Both fusions fire regardless of `GGML_CUDA_FUSE_FILL_PAD` and
+all switch arms read one text (`a66a65c1beb9` gfx1201, `4f1ee3639a53` gfx1100/gfx1151). Inkling text changed
+from HOP-3 because upstream's rel-bias kernel is documented full-FP32/non-bit-identical to unfused MUL_MAT.
+
+**Validation on final tree `5777c308` (gfx1201, ROCm 10.2; cross-arch fingon gfx1100 + halo gfx1151).**
+`preserve.py` PASS (same surface counts, 0 lost/renamed); `all` build ok; coherence 4B Q8_0 3-GPU
+`1c5d32ac537d` == HOP-3; Qwen3.5-9B cross-arch text `aa6691ba9089` equal on all three; `gate-prefill-logits`
+0.000017 / 99.922 %; `test-backend-ops` FLASH_ATTN_EXT 7762/7762, REL_BIAS 9/9, DSV4_HC_WEIGHTS 9/9,
+LOOP_CTRL 13/13 (local + both remotes); `gate-hc-fusions` PASS (3-GPU, chain `01e567764365`, anchors match);
+`gate-norm-rows-alias` PASS (0 declined); `gate-inkling-decode` PASS on gfx1201 + cross-arch PASS on
+gfx1100 (RDNA3_0 items 3/576) and gfx1151 (0/0); `gate-fusion-alias-copy` PASS (anchor `3fab4da87774`, KLD
+0.000040/100 %); `gate-gdn-epi` f32+merged PASS (`Q_ARM=0`; q4k arm still REPORTED, model absent); GPU fault
+journal + logs clean. Evidence recorded against tree `5777c308`; HOP-4 marked DONE in `LEDGER.md`,
+`HANDOFF.md` rewritten for HOP-5.
+
 ## 261216.012 -- `upstream-rebase-261216` HOP-3 resolved and closed (30 commits, 75/348 total; tree `2283177634`)
 
 **What was fixed.** `gate-inkling-decode.sh` section A was unblocked without touching upstream `866dc60a3`

@@ -15,7 +15,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-1** | `8e821c729..f45516e90` | 20 | `162f53fa` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | per-hop ladder **green**: FA 7755/7755, DSV4_HC_POST 19/19, LIGHTNING_INDEXER 345/345, IM2COL 115/115, KLD 0.000017/99.922%, `gate-hc-fusions` PASS (3-GPU `HIP_VISIBLE_DEVICES=0,1,2`), faults clean | **DONE** 2026-12-16 |
 | **HOP-2** | `f45516e90..8b8662c37` | 25 | `2a48329d` | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1 | – (no re-cut) | per-hop ladder **green**: FA 7759/7759, CUMSUM 20/20, KLD 0.000017/99.922%, `gate-glu-inplace` PASS, faults clean | **DONE** 2026-12-16 |
 | **HOP-3** | `8b8662c37..f98f290aa` | 30 | `2283177634` (`a61423c56`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | final-tree ladder: KLD 0.000017/99.922%, FA 7762/7762, SSM_CONV_STATE 16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-ple-conv` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm model absent — REPORTED), faults clean | **DONE** 2026-12-16 |
-| **HOP-4** | `f98f290aa..482857768` | 30 | – | – | – | – | – | – | |
+| **HOP-4** | `f98f290aa..482857768` | 30 | `5777c308` (`46707cc7a`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7762/7762, REL_BIAS 9/9, DSV4_HC_WEIGHTS 9/9, LOOP_CTRL 13/13, `gate-hc-fusions` PASS (3-GPU), `gate-norm-rows-alias` PASS, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm REPORTED), 9B cross-arch `aa6691ba9089`, faults clean | **DONE** 2026-12-16 |
 | **HOP-5** | `482857768..757b728aa` | 35 | – | – | – | – | – | – | |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | – | – | – | – | – | – | |
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | – | – | – | – | – | – | |
@@ -138,6 +138,64 @@ all logs clean. Evidence recorded with `gate-evidence.sh` against tree `22831776
 ---
 
 ---
+
+---
+
+## HOP-4 — `f98f290aa..482857768` (30 commits) — DONE 2026-12-16
+
+Carry tip `46707cc7a`, tree `5777c308ef10a6ac26fc04afe046af220cfcebc1`. All 30 upstream commits carried
+(`hop.sh` verified, subjects match); guard `preserve.py` PASS (7 733 FA instances, 1 187 files, 19 CLI
+options, 196 `#define`s, 615 env vars, 0 lost/renamed; 24 pre-existing unreachable tile instances
+unchanged); `all` build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 = `1c5d32ac537d` (== HOP-3);
+Qwen3.5-9B Q8_0 cross-arch text `aa6691ba9089` equal on gfx1201/gfx1100/gfx1151.
+
+**Conflict resolutions (7 stops):**
+
+| commit | paths | resolution |
+|---|---|---|
+| `98c7da373` (CUDA/HIP GDN prologue on non-warp32 machines) | `ggml/src/ggml-cuda/gated_delta_net.cu` | **Union.** Kept the delivery's `NG`/`beta_sigmoid`/`s_ids`/prologue launch signature and both `ng != nullptr` branches; took upstream's `lane % 32` + `warp_reduce_sum<32>` scale and dropped the `warp_size == 32` assert/selector guard. |
+| `602843bab` (sycl NVFP4 decode) | `tests/test-backend-ops.cpp` | **Union.** Kept the delivery qwen3-30b-a3b bs list (`5,6,7,256`) and `Q5_K` type, appended upstream's `GGML_TYPE_NVFP4`; `mul_mat_id_ext` hunk auto-merged; sycl files auto-merged. |
+| `e4a2ac751` (CUDA fuse hyper-connection pre/post weights) | `fusion.cu` (modify/delete), `dsv4-hc.cu/.cuh`, tests | **T-80 port + union.** Ported `ggml_cuda_try_fuse_hc_weights` into `ggml-cuda-try-fuse.cu` ahead of the DSV4 post arm; `dsv4-hc.cu/.cuh` new `dsv4_hc_weights_f32` kernel and tests auto-merged; `fusion.cu` stays deleted. |
+| `5feeada59` (do not fuse rms_norm_mul_rope when norm/mul reused) | `fusion.cu` (modify/delete) | **T-80 port.** Rejected self-mul and rope taking norm/mul as freq factors in `ggml_cuda_should_fuse_rms_norm_mul_rope` in `ggml-cuda-try-fuse.cu`. |
+| `79fb30779` (CUDA fuse Inkling 2 relative-position bias) | `fusion.cu` (modify/delete), `inkling2.cu/.cuh`, `src/models/inkling2.cpp`, tests | **T-80 port + union.** Ported `ggml_cuda_try_fuse_rel_bias` (as `ggml_cuda_rel_bias_match`) into `ggml-cuda-try-fuse.cu`; kept delivery `fill_pad` kernel/decl and appended upstream `rel_bias` kernel/decl in `inkling2.cu/.cuh`; model/tests auto-merged. |
+| `cb788dd96` (CI HIP quality report) | `scripts/hip/gcn-cdna-metrics.py` | **Union.** Kept every delivery `IGNORED_VGPR` entry and appended upstream's new `ELb0ELb0ELb1` entry; workflow/tests auto-merged. |
+| `518c1ccd1` (let loop_ctrl fusion write into cur) | `fusion.cu` (modify/delete), tests | **T-80 port + union.** Added upstream's contiguous same-data/size `may_alias` skip to `ggml_cuda_check_fusion_memory_ranges` while keeping the delivery's immutable-leaf rule and alias trace; applied `in_place ? cur : nullptr` to both the generalized and legacy loop_ctrl branches; tests auto-merged. |
+
+**Final fix folded into the carry tip (Inkling FILL+PAD vs upstream rel-bias).** Upstream `79fb30779`
+reordered the Inkling graph (`build_forward_expand(bias)` before the shared zero FILL), so the delivery's
+FILL+PAD matcher no longer saw an adjacent pair (`gate-inkling-decode` B: `FUSE_TRACE FILL_PAD` count 0). It
+also put upstream's PAD->MUL_MAT->SUB rel-bias chain where the FILL matcher ran first, so when FILL_PAD fused
+the PAD the rel-bias fusion was pre-empted and default arithmetic differed from `GGML_CUDA_FUSE_FILL_PAD=0`.
+Fixed as a union: `src/models/inkling2.cpp` now creates/expands the shared zero FILL immediately before the PAD
+(keeping PAD/MUL_MAT/SUB consecutive and before the KV stores); `ggml-cuda-try-fuse.cu` factors
+`ggml_cuda_rel_bias_match` and makes the FILL+PAD matcher launch both kernels (FILL+PAD and rel-bias) and skip
+the four-node window when the PAD starts a rel-bias chain. Both fusions now fire regardless of the switch, and
+all Inkling switch arms read one text (`a66a65c1beb9` on gfx1201; `4f1ee3639a53` on gfx1100 and gfx1151).
+The Inkling text differs from HOP-3 (`ae21fc72ff36` / `860e435ec239` / `06eda426f393`) because upstream's
+rel-bias kernel is documented as not bit-identical to the unfused MUL_MAT (full FP32 accumulation); the
+within-box arms are identical and the cross-arch 9B oracle is unchanged.
+
+**T-3 line-multiset:** expected DIFFERS only on the moved/deleted `fusion.cu` (0 delivery lines missing),
+`gated_delta_net.cu` (upstream prologue signature re-expression; all delivery `ng`/`beta_sigmoid`/`s_ids`
+present), `ggml-cuda.cu`, `inkling2.cu/.cuh` (upstream loop-ctrl tensor form / depth-mix unions),
+`mmq.cuh` (upstream `has_gate`/`force_tiling` signature), `tests/test-backend-ops.cpp` (NVFP4 list union),
+`tools/server/server-context.cpp` (`ckpt_recycle` re-indented, all four calls present), and
+`lightning-indexer.cu` (0 missing); delivery capabilities verified present; guard PASS.
+
+**Validation on final tree `5777c308` (gfx1201, ROCm 10.2; cross-arch on fingon gfx1100 + halo gfx1151).**
+`all` build ok; coherence **`1c5d32ac537d`** == HOP-3; `gate-prefill-logits.sh` canonical **0.000017 /
+99.922 %**; `test-backend-ops` **FLASH_ATTN_EXT 7762/7762**, **REL_BIAS 9/9**, **DSV4_HC_WEIGHTS 9/9**,
+**LOOP_CTRL 13/13** (both new local and cross-arch gfx1100/gfx1151); `gate-hc-fusions.sh` **PASS**
+(`HIP_VISIBLE_DEVICES=0,1,2`, hard chain `01e567764365`, 5 numeric anchors match, censuses ok);
+`gate-norm-rows-alias.sh` **PASS** (180 gated + 344 plain fusions, 0 declined, fused==kill-switch text);
+`gate-inkling-decode.sh` **PASS** on gfx1201 (all arms `a66a65c1beb9`, all three censuses fire/suppress) and
+**PASS cross-arch** on gfx1100/fingon (`4f1ee3639a53`, RDNA3_0 two-row 3 / wave-pad 576) and gfx1151/halo
+(`4f1ee3639a53`, RDNA3_0 items 0); `gate-fusion-alias-copy.sh` **PASS** (anchor `3fab4da87774`, fused-vs-chain
+KLD 0.000040/100.000 %, failed-fill + cache arms coherent); `gate-gdn-epi.sh` f32 + merged arms **PASS** on
+the final tree (`GPU=0,1,2 GPU_MERGED=0,1,2 Q_ARM=0`; the default `MODEL_Q` K-quant `ssm_alpha` GGUF is still
+absent on this box — recorded REPORTED as at HOP-3, unchanged code path); cross-arch Qwen3.5-9B Q8_0 text
+`aa6691ba9089` identical on all three; GPU fault journal and all logs clean. All PASSes recorded with
+`gate-evidence.sh` against tree `5777c308`.
 
 ## HOP-2 — `f45516e90..8b8662c37` (25 commits) — DONE 2026-12-16
 
