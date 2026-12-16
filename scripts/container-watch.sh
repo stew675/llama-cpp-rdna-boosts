@@ -36,6 +36,8 @@
 #   NOTIFY        file/update a GitHub issue when a tag fails or parks (default 1; 0 = log only)
 #   NOTIFY_REPO   repo to file it in (default: this checkout's `origin`, via gh).  The issue closes
 #                 itself on the next successful build of the same tag.
+#   BUILD_TIMEOUT overall build+push timeout seconds (default 14400 = 4 h; a last-resort bound around
+#                 the tag's own script, which bounds each push itself).
 #
 # THE FAILURE SIGNAL (GitHub issue #364): a failed tag used to be visible only in this script's own
 # watch.log.  From r354 to r358 every build died in 4 s, cron wrote "has failed 3 times; not retrying"
@@ -81,8 +83,10 @@ NOTIFY="${NOTIFY:-1}"
 FORCE_TAG="${FORCE_TAG:-}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
 KEEP_LOGS="${KEEP_LOGS:-10}"
+BUILD_TIMEOUT="${BUILD_TIMEOUT:-14400}"
 
 log() { echo "$(date -Is) $*"; }
+case "$BUILD_TIMEOUT" in ''|*[!0-9]*|0) log "ERROR: BUILD_TIMEOUT must be a positive integer (got: $BUILD_TIMEOUT)"; exit 2 ;; esac
 
 [ -d "$RDNA_REPO/.git" ] || { log "ERROR: not a git checkout: $RDNA_REPO"; exit 1; }
 mkdir -p "$STATE_DIR"
@@ -95,6 +99,14 @@ if ! flock -n 9; then
 fi
 
 cd "$RDNA_REPO"
+
+# Newest release tag by creation date.  `grep || true` keeps a tagless repo (or a fetch race) from
+# tripping `set -o pipefail` and exiting before the caller can log anything.
+latest_release_tag() {
+    git tag -l --sort=-creatordate \
+        | { grep -E '^v[0-9]+-[0-9a-f]+-r[0-9]+$' || true; } \
+        | sed -n '1p'
+}
 
 if [ -n "$FORCE_TAG" ]; then
     tag="$FORCE_TAG"
@@ -118,7 +130,7 @@ else
     # sends SIGPIPE to grep/git, so the whole pipeline returns 141 and `set -e` kills the watcher
     # BEFORE it logs anything.  That is silent under cron (the log simply stops), and it is what
     # stopped r232 and r233 from ever being built (2026-11-07: every run died on this line, rc 141).
-    tag="$(git tag -l --sort=-creatordate | grep -E '^v[0-9]+-[0-9a-f]+-r[0-9]+$' | sed -n '1p')"
+    tag="$(latest_release_tag)"
     [ -n "$tag" ] || { log "no v<blocks>-<base>-r<N> release tag found"; exit 0; }
 fi
 
@@ -131,6 +143,7 @@ fi
 # A tag that keeps failing is not retried forever (see MAX_ATTEMPTS).  The counter is per
 # tag, so a new release is always attempted; clearing the file (or FORCE_TAG) revives it.
 FAILED_FILE="$STATE_DIR/failed-$tag"
+ISSUE_FILE="$STATE_DIR/issue-$tag"
 LOG="$STATE_DIR/build-$tag.log"
 attempt=$(( $(cat "$FAILED_FILE" 2>/dev/null || echo 0) + 1 ))
 
@@ -164,8 +177,15 @@ signal() { # $1=state (failed|parked|recovered)  $2=one-line detail
         return 0
     fi
     title="$(issue_title)"
-    num="$(open_issue "$repo" "$title")"
+    # Reuse the recorded issue number before searching: if the maintainer DELETED the issue, reuse makes the
+    # next comment fail with a warning instead of silently re-filing a fresh issue on every failure.
+    num="$(cat "$ISSUE_FILE" 2>/dev/null || true)"
     case "$num" in ''|*[!0-9]*) num="" ;; esac          # never hand a URL/message to `gh issue comment`
+    if [ -z "$num" ]; then
+        num="$(open_issue "$repo" "$title")"
+        case "$num" in ''|*[!0-9]*) num="" ;; esac
+        if [ -n "$num" ]; then echo "$num" > "$ISSUE_FILE"; fi
+    fi
 
     if [ "$state" = "recovered" ]; then
         if [ -n "$num" ]; then
@@ -178,7 +198,7 @@ $detail
                 && timeout 90 gh issue close -R "$repo" "$num" --reason completed >/dev/null 2>&1 \
                 && log "closed issue #$num ($title)" || log "WARNING: could not close issue #$num"
         fi
-        rm -f "$STATE_DIR/notify-$tag"
+        rm -f "$STATE_DIR/notify-$tag" "$ISSUE_FILE"
         return 0
     fi
 
@@ -220,7 +240,7 @@ This issue is the container-build failure signal (GitHub issue #364); it closes 
         if num="$(printf '%s' "$body" | timeout 120 gh issue create -R "$repo" --title "$title" --body-file - 2>/dev/null | sed -n 's|.*/issues/\([0-9]*\).*|\1|p' | sed -n '1p')"; then
             case "$num" in
                 ''|*[!0-9]*) log "WARNING: gh issue create returned no issue number (the issue may still have been filed)"; num="" ;;
-                *)           log "filed issue #$num ($title)" ;;
+                *)           log "filed issue #$num ($title)"; echo "$num" > "$ISSUE_FILE" ;;
             esac
         else
             log "WARNING: could not file the failure issue ($title)"
@@ -228,7 +248,7 @@ This issue is the container-build failure signal (GitHub issue #364); it closes 
     elif [ "$seen" != "$mark" ]; then
         printf '%s' "$body" | timeout 120 gh issue comment -R "$repo" "$num" --body-file - >/dev/null 2>&1 \
             && log "commented on issue #$num ($state, attempt $attempt)" \
-            || log "WARNING: could not comment on issue #$num"
+            || log "WARNING: could not comment on issue #$num (it may have been deleted; not re-filing)"
     fi
     echo "$mark" > "$STATE_DIR/notify-$tag"
     return 0
@@ -248,6 +268,18 @@ log "new release $tag (last built: ${built:-none}); building (attempt $attempt/$
 # (MAX_ATTEMPTS).  Exits 1 while attempts remain, so cron/`set -e` still reports the failure.
 fail() {
     echo "$attempt" > "$FAILED_FILE"
+    local newer=""
+    if [ -z "$FORCE_TAG" ]; then
+        # A newer release tag may have been pushed while this (long) build ran -- refresh before deciding
+        # whether this failure is already superseded.  Bounded: a flaky GitHub connection must not delay
+        # the failure report for long.
+        timeout 60 git fetch --quiet --tags --force origin >/dev/null 2>&1 || true
+        newer="$(latest_release_tag)"
+    fi
+    if [ -n "$newer" ] && [ "$newer" != "$tag" ]; then
+        log "ERROR: $* (attempt $attempt/$MAX_ATTEMPTS); not built -- superseded by $newer, no failure issue filed"
+        exit 1
+    fi
     log "ERROR: $* (attempt $attempt/$MAX_ATTEMPTS); not built"
     signal failed "$*"
     exit 1
@@ -270,7 +302,8 @@ have_rev="$(git rev-parse --verify -q HEAD)"
 # broken image is left for inspection.
 # --force: `--src` is a DISPOSABLE materialized tree, so a stale one (a previous
 # release's tree) must never silently block a new release's build -- recreate it.
-if LLAMA_CPP_DIR="$LLAMA_DIR" ./scripts/build-containers.sh "${ROCM_ARGS[@]}" --push --prune --force $BUILD_EXTRA >"$LOG" 2>&1; then
+if LLAMA_CPP_DIR="$LLAMA_DIR" timeout --signal=TERM --kill-after=60 "$BUILD_TIMEOUT" \
+       ./scripts/build-containers.sh "${ROCM_ARGS[@]}" --push --prune --force $BUILD_EXTRA >"$LOG" 2>&1; then
     echo "$tag" > "$STATE_DIR/last-built"
     rm -f "$FAILED_FILE"
     # Keep the log directory bounded (one build log is ~8 MB).
@@ -286,6 +319,10 @@ if LLAMA_CPP_DIR="$LLAMA_DIR" ./scripts/build-containers.sh "${ROCM_ARGS[@]}" --
 $(tail -10 "$LOG" 2>/dev/null || echo '<no log>')
 \`\`\`"
 else
+    rc=$?
     tail -20 "$LOG" >&2 || true
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        fail "$tag build/push exceeded BUILD_TIMEOUT=${BUILD_TIMEOUT}s (log: $LOG)"
+    fi
     fail "$tag build/push failed (log: $LOG)"
 fi

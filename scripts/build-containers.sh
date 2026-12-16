@@ -82,6 +82,13 @@
 # The module's arch coverage, without an image (issue #453: the r463 and r467 images both shipped a
 # one-architecture module while serving eleven):
 #   ./scripts/build-containers.sh --check-module
+#
+# Push hardening (2026-12-15): each push is bounded and retried, because a degraded network path to
+# ghcr.io left podman's push stalled on a retransmitting TCP socket for tens of minutes to hours
+# (r535-r540).  Env:
+#   CONTAINER_PUSH_TIMEOUT      per-attempt timeout seconds (default 900)
+#   CONTAINER_PUSH_ATTEMPTS     attempts per tag before failing (default 2)
+#   CONTAINER_PUSH_RETRY_DELAY  seconds between attempts (default 30)
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -106,6 +113,9 @@ VERIFY_ONLY=0
 CHECK_MODULE=0
 FORCE=0
 NO_CACHE=""
+PUSH_TIMEOUT="${CONTAINER_PUSH_TIMEOUT:-900}"
+PUSH_ATTEMPTS="${CONTAINER_PUSH_ATTEMPTS:-2}"
+PUSH_RETRY_DELAY="${CONTAINER_PUSH_RETRY_DELAY:-30}"
 
 usage() { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d'; }
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -141,6 +151,9 @@ if [ "$VERIFY_ONLY" -eq 1 ] && { [ "$PUSH" -eq 1 ] || [ "$LIST_TAGS" -eq 1 ]; };
     die "--verify-only does not build, push or list; run it on its own"
 fi
 case "$KEEP_DAYS" in ''|*[!0-9]*) die "--keep-days must be a non-negative integer (got: $KEEP_DAYS)" ;; esac
+case "$PUSH_TIMEOUT" in ''|*[!0-9]*|0) die "CONTAINER_PUSH_TIMEOUT must be a positive integer (got: $PUSH_TIMEOUT)" ;; esac
+case "$PUSH_ATTEMPTS" in ''|*[!0-9]*|0) die "CONTAINER_PUSH_ATTEMPTS must be a positive integer (got: $PUSH_ATTEMPTS)" ;; esac
+case "$PUSH_RETRY_DELAY" in ''|*[!0-9]*) die "CONTAINER_PUSH_RETRY_DELAY must be a non-negative integer (got: $PUSH_RETRY_DELAY)" ;; esac
 
 command -v jq >/dev/null || die "jq is required"
 [ -f "$MANIFEST" ] || die "$MANIFEST not found"
@@ -262,6 +275,36 @@ all_tags() {
         for t in $TARGETS; do
             for tag in $(tags_for "$t" "$v"); do echo "$tag"; done
         done
+    done
+}
+
+# Push one tag under a BOUNDED per-attempt timeout with bounded retries.  A degraded network path to
+# ghcr.io can leave `podman push` stalled on a retransmitting TCP socket for tens of minutes to hours
+# (2026-12-15: r535-r540 each died that way with `use of closed network connection`, or sat until a
+# reboot); podman's internal retry is pinned to 1 so this loop owns the timeout and emits a clear line.
+push_tag() { # $1=full tag reference
+    local tag="$1" n=1 rc=0
+    local -a retry_args=()
+    [ "${ENGINE:-}" = podman ] && retry_args=(--retry 1)
+    while :; do
+        echo "==> pushing $tag (attempt $n/$PUSH_ATTEMPTS, timeout ${PUSH_TIMEOUT}s)"
+        rc=0
+        timeout --signal=TERM --kill-after=30 "$PUSH_TIMEOUT" \
+            "$ENGINE" push "${retry_args[@]}" "$tag" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            return 0
+        fi
+        if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            echo "ERROR: push of $tag timed out after ${PUSH_TIMEOUT}s (stalled registry connection)" >&2
+        else
+            echo "ERROR: push of $tag failed (rc=$rc)" >&2
+        fi
+        if [ "$n" -ge "$PUSH_ATTEMPTS" ]; then
+            return "$rc"
+        fi
+        n=$((n + 1))
+        echo "==> retrying $tag in ${PUSH_RETRY_DELAY}s"
+        sleep "$PUSH_RETRY_DELAY"
     done
 }
 
@@ -542,8 +585,7 @@ for v in $ROCM_LINES; do
 
         if [ "$PUSH" -eq 1 ]; then
             for tag in $tags; do
-                echo "==> pushing $tag"
-                "$ENGINE" push "$tag"
+                push_tag "$tag"
             done
         fi
     done

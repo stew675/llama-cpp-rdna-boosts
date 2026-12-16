@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.028 (r540-wip) -- container worker hardened: bounded/retried pushes, build timeout, superseded/deleted failure issues not re-filed; stuck r540 pushes terminated
+
+**What happened.**  The day's container failures (issue #542) are a push problem, not a build problem: only
+r534 published (09:08, digest `7d2202e7204b`); r535/r536/r540 pushes stalled for 28 min - 3 h and failed with
+`use of closed network connection`, r538's push was lost to the 19:15 reboot, r539's push was SIGKILLed after
+10m22, and r537/r538 were skipped when newer tags superseded them.  The cause is a degraded path from
+`radiance` to GitHub's registry edge (140.82.113/114.x): the push sockets showed 24-26 % TCP retransmits with
+`cwnd:2`, 37-50 % ICMP loss vs 0 % to the gateway and 1.1.1.1, and `mtr` loss from the transit hops; GitHub
+codeload still read 5.3 MB/s.  All six r535-r540 tags remain unpublished (`--verify-only` reads 3/6 present,
+the moving tags still r534).
+
+**What changed.**  `scripts/build-containers.sh`: every `push` runs under `CONTAINER_PUSH_TIMEOUT` (default
+900 s) with `CONTAINER_PUSH_ATTEMPTS` (default 2) and `CONTAINER_PUSH_RETRY_DELAY` (default 30 s), and
+podman's internal retry is pinned to `--retry 1` so the loop owns the timeout and logs a clear
+timeout/failure line.  `scripts/container-watch.sh`: the whole tag run is bounded by `BUILD_TIMEOUT`
+(default 14400 s); `latest_release_tag()` handles a tagless repo without `pipefail` exiting silently; a
+failure superseded by a newer release tag (re-fetched first) is logged without filing an issue; and the
+issue number is stored in `issue-<tag>` so a deleted issue is not re-filed on the next failure.  The stalled
+r540 attempt-2 `podman push` was terminated at 20:57; cron then started attempt 3 at 21:00, which was
+terminated 7 s into the build, so the watcher logged attempt 3/3 (and commented on issue #542) and r540
+will park on the next tick until the publish is retried by hand.
+
+**State.**  `bash -n` clean on both scripts; `--help`/`--list-tags` and the bad-env validation checked; the
+retry/timeout loop exercised against a slow fake engine.  Refreshed the worker checkout to `main` and
+installed the updated watcher to `~/bin/rdna-container-watch.sh`.  **r540 images remain OWED:** the r540
+tag's own copy of the scripts predates this hardening, so retry from `main` once the path to GHCR recovers
+(`scripts/build-containers.sh --push --prune --force`, then `--verify-only`, then update `last-built` and
+the issue state).
+
 ## 261215.027 (r540) -- the release actions: tag `v20-8e821c729-r540`, delivery push, fork re-cut (tip `18cce9c3a`, tree `6935cc46f6d60f42d039581075101a354f4891d9`), issue #538 closed
 
 **What was published.**  The annotated tag `v20-8e821c729-r540` on delivery commit

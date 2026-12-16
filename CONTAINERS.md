@@ -738,7 +738,25 @@ assume — check it.)
   carries the host, the attempt count, the log path and the tail of the log, so the issue is diagnosable
   without shell access to the worker.  `NOTIFY=0` (log only) and `NOTIFY_REPO=<owner/repo>` (default:
   derived from `gh repo view` in the checkout) are the knobs; a missing `gh` or a failed API call is a
-  `WARNING`, never a build failure.
+  `WARNING`, never a build failure.  **Superseded failures are not filed, and a deleted issue is not
+  re-filed (2026-12-15):** `fail()` re-fetches tags and, if a newer release tag exists, logs the failure
+  without opening/commenting an issue (an abandoned tag is superseded, not a separate alarm); the issue
+  number is stored in `issue-<tag>` so deleting an issue makes the next comment warn instead of silently
+  creating a fresh one.
+* **Pushes are BOUNDED and RETRIED, and the whole tag run has a backstop timeout (2026-12-15, r535-r540).**
+  A degraded network path from the worker to GitHub's registry edge (`140.82.113/114.x`; measured on
+  `radiance` 2026-12-15: 24-26 % TCP retransmits with `cwnd:2` on the push sockets, 37-50 % ICMP loss while
+  the gateway and `1.1.1.1` were clean, `mtr` loss in the transit hops) left `podman push` stalled on a
+  30 GB image for 30 min - 3 h per attempt; r535-r540 all failed at push and the worker was pinned for the
+  day (`use of closed network connection`, a push lost to reboot, one SIGKILLed, one still stalled at
+  20 min).  `build-containers.sh` now runs every push under `CONTAINER_PUSH_TIMEOUT` (default 900 s),
+  retries it `CONTAINER_PUSH_ATTEMPTS` times (default 2) with `CONTAINER_PUSH_RETRY_DELAY` (default 30 s),
+  and pins podman's internal `--retry 1` so the loop owns the timeout and logs a clear
+  timeout/failure line.  The watcher bounds the whole tag run with `BUILD_TIMEOUT` (default 14400 s = 4 h)
+  as a last-resort guard around the tag's own script.  **A fix to these scripts only reaches tags that
+  already carry it**: the r540 tag predates them, so a manual retry of r540 should run
+  `build-containers.sh --push --prune --force` from `main` (then `--verify-only`, and update the worker's
+  `last-built`/issue state).
 To build a release immediately instead of waiting for cron:
 
 ```bash
