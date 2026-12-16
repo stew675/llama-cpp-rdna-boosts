@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.032 -- r540 container images backfilled: the two r540 release tags published, moving/fork-point tags left on r541; issue #542 closed
+
+**What happened.**  After the router replacement the path to GitHub's registry edge still showed loss on
+push sockets (140.82.112.34 pinged 0 %, but some ghcr.io answers were 140.82.113/114.x with 5-33 % ICMP loss
+and 5-10 % TCP retransmits; a Cloudflare upload still ran at ~32 MB/s).  With cubic, `podman push` of the
+r540 image crawled at ~0.5-1.7 MB/s with the socket temp-file positions barely moving, so it would not finish
+inside a 900 s attempt.  Loading `tcp_bbr` and temporarily setting
+`net.ipv4.tcp_congestion_control=bbr` lifted the same push to ~26 MB/s and it completed in ~4 minutes
+(cubic restored afterwards).  Built the r540 tree in a temporary worktree with the hardened
+`scripts/build-containers.sh` and pushed **only** the two r540-specific release tags (never the moving or
+fork-point tags): both resolve to `sha256:197768a16ba7f43c1023ba7a71639cb8c60ba104a2b73e1740973982e74feff9`
+while `latest`, `rocm-10.2`, `full-rocm-10.2` and `full-rocm-10.2-8e821c729` were left on the current r541
+image `sha256:7c346e7095756ce643e51a5120c7be3029ffd1ae3e68e13ef3572fe55730b942`.  Issue #542 was commented
+with the digests and closed as completed; the temporary worktree, local r540 image and r540 failure/notify/
+issue state were removed and `last-built` stays `v20-8e821c729-r541`.
+
 ## 261215.031 -- two deleted-account open PRs recovered from dangling commits and archived: PR #525 (server prompt-cache L2 disk persistence) and PR #517 (RDNA4 zero-LDS F16 WMMA dense GEMM)
 
 **What happened.**  The contributor account `zhq445078388` disappeared from GitHub on 2026-12-16 ~03:58Z, deleting every PR they had opened in this repo (including PR #541/#543, which were already folded into r541).  Two open PRs had not been processed: PR #525 (`wip/prompt-cache-l2-r526`, server `--cache-disk-path` / `-cdisk` L2 NVMe/disk prompt-cache persistence on the r540 baseline) and PR #517 (`wip/rdna4-f16-zero-lds-dense-r513`, RDNA4 zero-weight-LDS direct-register F16 WMMA dense GEMM + fused SwiGLU on r525).  Both PR pages are 404, but their head commits were still readable in this repo's object API (`e9d81b6f18e70c667501d1f4d22791680e14834e` and `e26030103c8fe4556bca22f03e9db006b6ccf4e1`).

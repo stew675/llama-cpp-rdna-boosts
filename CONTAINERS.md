@@ -756,7 +756,11 @@ assume — check it.)
   as a last-resort guard around the tag's own script.  **A fix to these scripts only reaches tags that
   already carry it**: the r540 tag predates them, so a manual retry of r540 should run
   `build-containers.sh --push --prune --force` from `main` (then `--verify-only`, and update the worker's
-  `last-built`/issue state).
+  `last-built`/issue state).  **On a lossy path, BBR is the escape hatch (2026-12-15):** with cubic the same
+  push collapsed to ~0.5-1.7 MB/s; `modprobe tcp_bbr` plus
+  `sysctl -w net.ipv4.tcp_congestion_control=bbr` raised it to ~26 MB/s and completed the r540 backfill
+  (~4 min).  Restore `cubic` after the transfer.  A backfill of an older release must push **only** its
+  `-<release>` tags and must not re-push the moving/fork-point tags over the current release.
 To build a release immediately instead of waiting for cron:
 
 ```bash
