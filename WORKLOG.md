@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261215.027 (r540) -- the release actions: tag `v20-8e821c729-r540`, delivery push, fork re-cut (tip `18cce9c3a`, tree `6935cc46f6d60f42d039581075101a354f4891d9`), issue #538 closed
+
+**What was published.**  The annotated tag `v20-8e821c729-r540` on delivery commit
+`6ff5673b6fe30988d02475c75929f09a12ab2d8d` on delivery `main`, pushed to `origin`; the GitHub Release was created
+by the tag workflow with its four assets.  The fork's `rdna-boosts` branch was re-cut at `.base` (`8e821c729`) by
+`scripts/fork-refresh.sh --push --yes`: applied tree `6935cc46f6d60f42d039581075101a354f4891d9` == `release.json`,
+tip `18cce9c3a1941bdf65a1810117749570f031d1aa` (`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` reads the same; lease replaced `2842736e9`).  Issue #538 was answered without emdashes and closed
+as completed; the campaign notes moved to `archive/work/issue-538/` and `wip/CAMPAIGNS.md` records the closure
+(no stub).
+
+**Container images.**  The `radiance` container watcher is serial: at release-action time it was still on the
+prior r539 build (started 19:20), so `scripts/build-containers.sh --verify-only` on r540 read 3/6 tags present and
+the three r540 tags missing; the r540 image build/verify is owed once the worker reports (the watcher polls the
+next tag after the running build).  Re-check with `scripts/build-containers.sh --verify-only`.
+
 ## 261215.026 (r540) -- issue #538 folded: solo KV compaction, hybrid/GDN mixed-batch ubatch isolation, and `--spec-type none` reset (blocks `0012` + `0014` + `0016` + `0017`)
 
 **What landed.**  Reporter @DanoPTT's issue #538 (r524/r535, `-np 2 --kv-unified`, `draft-mtp n3`, Qwen3.8-27B) is
