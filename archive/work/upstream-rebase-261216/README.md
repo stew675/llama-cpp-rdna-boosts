@@ -56,7 +56,7 @@ A replacement is invisible to a green build, an identical text hash and a passin
 detected by a name set instead, at **every hop**:
 
 ```bash
-wip/upstream-rebase-261216/tools/preserve.py \
+archive/work/upstream-rebase-261216/tools/preserve.py \
     --before <prev upstream point> <prev carry tip> \
     --after  <this upstream point> <this carry tip>
 ```

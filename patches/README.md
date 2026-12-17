@@ -58,7 +58,7 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 
 The delivery set is re-cut on upstream snapshot `c4b6890f8` (348 commits across `8e821c729..c4b6890f8`), still
 20 official (`0000`-`0019`) + 1 temporary (`0300`) = 21 default blocks, 0 optional.  Final tree `823d2080`; every
-carried upstream capability was merged by union (the carry/decision record is `wip/upstream-rebase-261216/`).  Block
+carried upstream capability was merged by union (the carry/decision record is `archive/work/upstream-rebase-261216/`).  Block
 content notes for this re-base:
 * **Block `0000` / `0001` (common.cuh split, HOP-10):** took upstream #280's `common.cuh` header split intact and
   re-homed every delivery addition into the matching `common-*.cuh`/`mm.cu`/`mmq-config.cuh` headers; RDNA2 NAVI21
@@ -87,7 +87,7 @@ Re-cut attribution caveat (`TODO` #479): HOP-10 deferred 12 files wholesale to b
 the HOP-12 re-cut preserves that layer attribution, `patches/FILE-SET-RETIREMENTS.tsv` explains 77 transition rows and
 `patches/BLOCK-CLOSURE-ALLOW.tsv` carries 219 accepted line-layer rows (closure 0, stale rows pruned); the final tree
 is byte-identical to carry.  Maintainer sign-off is owed before any release/tag/push.  Record: `WORKLOG.md`
-261217.008, `wip/upstream-rebase-261216/LEDGER.md` HOP-12.
+261217.008, `archive/work/upstream-rebase-261216/LEDGER.md` HOP-12.
 
 ### 261216.005 amendment: issue #547 -- `-b == -ub` prompt progress fallback, the stray scheduler input copy, and deterministic test-model seeds, blocks `0016` + `0019` + `0012`
 

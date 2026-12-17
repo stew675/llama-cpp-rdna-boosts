@@ -46,7 +46,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
   `rebase-261216/carry` = `5c0a68813` (tree `263860ad`); working tree clean.
 - `~/bin/build-llama-rocm` (the `all` profile) — **ok** (warm, exit 0).
 - coherence (same-seed greedy, 4B Q8_0, `HIP_VISIBLE_DEVICES=0,1,2 -sm tensor`, seed 42, temp 0) — `1c5d32ac537d`.
-- `wip/upstream-rebase-261216/tools/preserve.py --before 8e821c729 5c0a68813 --after 8e821c729 5c0a68813`
+- `archive/work/upstream-rebase-261216/tools/preserve.py --before 8e821c729 5c0a68813 --after 8e821c729 5c0a68813`
   — **PASS** (7 733 FA instances, 1 187 added files, 19 CLI options, 196 `#define`s, 615 env vars; 24
   pre-existing unreachable tile instances reported as dead weight, unchanged).
 - `scripts/check-gpu-faults.sh --log` — clean.

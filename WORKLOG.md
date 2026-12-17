@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.011 (r546) -- release actions: tag `v20-c4b6890f8-r546`, delivery push, fork re-cut (tip `e21971323`, tree `823d2080`), container check, and `upstream-rebase-261216` retired to `archive/work/`
+
+**What was published.** `release.json` re-derived to `release=v20-c4b6890f8-r546` (base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`e21971323`, tree `823d2080b8ee66c26d271090a3b601591092d192`), committed `ed745923`; `validate-set.sh` **PASS**;
+`rebase-261216` fast-forward merged into `main`; annotated tag **`v20-c4b6890f8-r546`** placed on `ed745923` and
+pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`). The tag-triggered `Release patch set`
+and `Validate delivery set` workflows were in progress at the release-action check. The personal fork's
+`rdna-boosts` branch was re-cut at `.base` (`c4b6890f8`) by `scripts/fork-refresh.sh --push --yes`: strict 21/21
+apply, applied tree `823d2080b8ee66c26d271090a3b601591092d192` == `release.json`, deterministic tip
+`e21971323195c4b1eeff9c385a0c23e612ac59d8`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same (lease replaced `5c0a68813`). Container check at release-action time: `scripts/build-containers.sh
+--verify-only` read 2/6 tags present and the four r546 tags missing (`full-rocm-10.2-c4b6890f8`,
+`full-rocm-10.2-v20-c4b6890f8-r546`, `rocm-10.2-v20-c4b6890f8-r546`, module coverage; moving tags still on the
+previous release digest) — the `radiance` watcher polls the new tag and builds off-host; re-run `--verify-only`
+once it reports.
+
+**Campaign retired.** `wip/upstream-rebase-261216/` moved whole to
+[`archive/work/upstream-rebase-261216/`](archive/work/upstream-rebase-261216/README.md) (no stub); its row left
+`wip/CAMPAIGNS.md` for a Closed (r546) banner; every record/tool reference to the old `wip/` path now cites the
+archive path; TODO #479 closed on the maintainer's go-ahead (the 12-file block-0000 attribution caveat is recorded
+as **relocated** layer attribution, not deferred work; final tree byte-identical to carry). `TODO` #443 remains the
+one open follow-up (`gate-arch-variants.sh`, `build-dl` done at tree `823d2080`, foreign gfx1100 library/gate owed).
+No changes to patches or tree after the tag.
+
+---
+
 ## 261217.009 -- `upstream-rebase-261216` follow-up TODO maintenance after HOP-12 review
 
 Maintainer review of the HOP-12 report: D301 integration without `0301` confirmed correct (D201/D203), both
