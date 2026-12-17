@@ -21,7 +21,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7801/7801, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-mixed-kv` 14/14, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean, T-3/T-74 reviewed | **DONE** 2026-12-16 |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | `32c0e879e093e044fcaf7c78c085b574f66648d9` | PASS (1 accepted file + 88 re-homed struct lines; D306) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7813/7813, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-tq` 18/18, `gate-qsa-multiseq-purity` 21/21, `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, shlib 16/16, local 9B `aa6691ba9089`, faults clean, T-3/T-74 reviewed | **DONE** 2026-12-17 |
-| **HOP-10** | `f5b4584c7..c873d177e` | 35 | – | – | – | – | REQUIRED | – | |
+| **HOP-10** | `f5b4584c7..c873d177e` | 35 | `41e70b45c` (`2addad486`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | **IN PROGRESS** (started; aborted cleanly at block 0000) | partial: preserve PASS, build ok, coherence ok; gate ladder owed | **IN PROGRESS** 2026-12-17 |
 | **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
 | **HOP-12** | `191ce2bbe..c4b6890f8` | 18 | – | – | – | – | REQUIRED | – | |
 
@@ -462,3 +462,45 @@ text owed); GPU fault journal + logs clean. All PASSes including `cross-arch-9b`
 against tree `32c0e879`. Existing owed items unchanged (`gate-moe-promise` fault
 arm, `test-backend-sched` view case, D303 PLE/QSA row-list measurements, gate-gdn-epi q4k model absent, final
 re-cut `check-gen-docs.sh`).
+
+---
+
+## HOP-10 — `f5b4584c7..c873d177e` (35 commits; REQUIRED re-cut) — IN PROGRESS 2026-12-17
+
+Carry tip `2addad486c5bde622275d16ed9cf9a12b846f486`, tree `41e70b45c2685cfe053aebad8a0c614de2256281`.
+35/35 upstream commits carried (`hop.sh` verified, subjects match); `preserve.py` **PASS** (7 733 FA instances,
+1 188 delivery files, 19 CLI options, 197 `#define`s, 615 env vars, 0 lost/renamed; 24 pre-existing unreachable
+tile instances unchanged). `all` build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 = **`1c5d32ac537d`**
+(== HOP-9). No gate ladder yet; re-cut not finished; `patches/` and `release.json` untouched.
+
+**Conflict resolutions (5 stops incl. structural):**
+* `e80a04cbb` (hc_pre weights inside kernel): `dsv4-hc.cu` union (delivery T/wbf16/xbf16/NT/vec4 + upstream
+  affine weights; vec4 disabled for affine); `fusion.cu` hunk ported to `ggml_cuda_try_fuse_hc_weights` in
+  `ggml-cuda-try-fuse.cu`; `fusion.cu` stays deleted.
+* `7c51d8cd0` (HIP staged uploads): `ggml-cuda.cu` union (delivery bounce/slab/VMM kept; staged upload context +
+  methods added; moved `ggml_cuda_host_malloc` keeps Win32 flush; staged teardown before delivery returns).
+* **`ca230f755` (#280 common.cuh split, T-81/D304):** upstream's split taken intact; all 1 679 delivery `+` lines
+  of old `common.cuh` re-homed into the matching new headers (`context` 301->1 822, `math` 162->182, `reduce`
+  356->428, `common` 278->329; `arch/float/launch/fastdiv` unchanged). Delivery's duplicate
+  `ggml_cuda_is_view_or_noop` removed from `common-rdna-host.cuh` (upstream owns it in `common-context.cuh`;
+  `common-rdna-host.cuh` includes context). Added new-header includes to 65 delivery/affected TUs and headers
+  (allreduce-hip, delivery-only CUDA TUs, kv-pool, etc.). `fusion.cu/cuh` stay deleted.
+* `10e2aca03` (RDNA2 MMVQ): delivery NAVI21 kept for RDNA2; upstream RDNA3_5/RDNA4_M split applied in device
+  selector + `mmvq.cuh` host table; upstream RDNA2 `calc_rows_per_block` branch added beside NAVI21.
+* `1f073164f` (BF16 mat-vec warps): delivery `mul_mat_vec_f_vb` + upstream `mul_mat_vec_f_bf16_warp_rows` kept;
+  adapted new launch to HOP-8 F32-result convention (no `T_dst`).
+* `a16e31ea3` (BF16 rope / norm fusion): `rope.cu/.cuh` union — BF16 input `T` threaded through delivery
+  `rms_norm_mul_rope_f32_dev`/`_cuda` (FWHT/KV/qk_pair stay F32-only), generic `fused_out` CPY handling, BF16->F32
+  rope arms; `ggml-cuda-try-fuse.cu/.cuh` + `common-context.cuh` got `should_fuse_rope_cpy`, ROPE+CPY and
+  RMS_NORM+MUL+ROPE+CPY matchers/dispatch, and `check_inputs` on `ggml_cuda_check_fusion_memory_ranges`
+  (delivery immutable-leaf rule kept, CPY src[1] skipped).
+* `b046a8d2d` auto-merged in `src/llama-model.cpp` (Hadamard kinds/enum union; D303 qwen4exp graph untouched).
+  `fusion.cu/cuh` stayed deleted; upstream MoE cache stays separate/dormant (D302).
+
+**Re-cut (aborted cleanly, owed):** `apply-all.sh -3` from `rebase-261216/up` (`c873d177e`) stopped at block
+0000 with 16 conflicted files (`work/hop-10-recut-block0000-conflicts.txt`); `git am --abort` run and temporary
+`rebase-261216/set` deleted; `~/llama.cpp` clean on `rebase-261216/carry` @ `2addad486` (tree `41e70b45c`).
+Next: finish block 0000+ re-cut (assign shared `ggml-cuda-instrument.cuh` to block `0001`), require
+`set` tree == `41e70b45c`, run `make-patches/make-release/validate-set/check-rung-file-sets/check-credit`,
+then the HOP-10 gate ladder and close.
+

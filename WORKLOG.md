@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.002 -- `upstream-rebase-261216` HOP-10 carried to `c873d177e` (35 commits, 299/348 total); re-cut in progress
+
+**What was carried.** 35 upstream commits `f5b4584c7..c873d177e`; carry tip
+`2addad486c5bde622275d16ed9cf9a12b846f486`, tree `41e70b45c2685cfe053aebad8a0c614de2256281`. `hop.sh` verified
+35/35 with matching subjects. `preserve.py` PASS (7 733 FA instances, 1 188 delivery files, 19 CLI options, 197
+`#define`s, 615 env var names, 0 lost/renamed; 24 pre-existing unreachable tile instances unchanged). `~/bin/build-llama-rocm`
+`all` profile ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 **`1c5d32ac537d`** == HOP-9.
+
+**Conflict resolutions (4 stops + structural port).**
+* `e80a04cbb` (hc_pre weights inside kernel): union in `dsv4-hc.cu` preserving delivery T/wbf16/xbf16/NT/vec4
+  paths; upstream affine branch added to the general kernel (vec4 stays disabled for affine); upstream
+  `fusion.cu` hunk ported to `ggml_cuda_try_fuse_hc_weights` in `ggml-cuda-try-fuse.cu` (T-80); `fusion.cu` stays
+  deleted.
+* `7c51d8cd0` (HIP staged uploads): union in `ggml-cuda.cu`; delivery pageable bounce and slab/VMM teardown kept,
+  upstream staged upload context/method added, moved `ggml_cuda_host_malloc` retains the Win32 comm flush, destructor
+  cleans staged buffers before the delivery returns.
+* **`ca230f755` (#280 common.cuh split — structural, T-81/D304):** took upstream's split unchanged; re-homed all
+  1 679 delivery `+` lines of the old `common.cuh` into the matching new headers (`common-context.cuh` 301->1 822,
+  `common-math.cuh` 162->182, `common-reduce.cuh` 356->428, `common.cuh` 278->329; `common-arch/float/launch/fastdiv`
+  unchanged). Delivery's duplicate `ggml_cuda_is_view_or_noop` removed from `common-rdna-host.cuh` (upstream now
+  owns it in `common-context.cuh`; `common-rdna-host.cuh` includes context to keep the 15 delivery includers).
+  Added the missing new-header includes to 65 delivery/affected TUs (allreduce-hip, delivery-only CUDA TUs and
+  headers, kv-pool, etc.); `fusion.cu/cuh` stay deleted.
+* `10e2aca03` (RDNA2 MMVQ): delivery `MMVQ_PARAMETERS_NAVI21` kept for real RDNA2; upstream's RDNA3_5/RDNA4_M
+  default-table split applied in the device selector and in `mmvq.cuh` (delivery's home for the enum/host table);
+  upstream `calc_rows_per_block` RDNA2 branch added beside the NAVI21 branch.
+* `1f073164f` (BF16 mat-vec warps): delivery `mul_mat_vec_f_vb` kept and upstream CUDA-only
+  `mul_mat_vec_f_bf16_warp_rows` added beside it; adapted the new dispatch to delivery's HOP-8 F32-result
+  convention (removed `T_dst` from the template and its `is_same_v<T_dst,float>` guard).
+* `a16e31ea3` (BF16 rope / norm fusion): union in `rope.cu/.cuh`, `ggml-cuda-try-fuse.cu/.cuh`,
+  `common-context.cuh`; BF16 input `T` threaded through delivery's `rms_norm_mul_rope_f32_dev`/`rms_norm_mul_rope_cuda`
+  while FWHT/KV/qk_pair forms stay F32-only (compile-time guard); generic `fused_out` CPY handling added to
+  `ggml_cuda_op_rope_impl` and `ggml_cuda_op_rms_norm_mul_rope_fused`; added BF16->F32 rope arms, `should_fuse_rope_cpy`,
+  ROPE+CPY and RMS_NORM+MUL+ROPE+CPY matcher/dispatch arms, and `check_inputs` to
+  `ggml_cuda_check_fusion_memory_ranges` (delivery immutable-leaf rule kept; CPY `src[1]` skipped).
+* `b046a8d2d` (Hadamard-folded weights for Qwen4-Exp) auto-merged cleanly into `src/llama-model.cpp` (load_hparams_hadamard
+  enum/kinds union; D303 qwen4exp graph untouched).
+* `fusion.cu/cuh` stayed deleted (T-80); upstream MoE cache stays separate/dormant (D302).
+
+**Re-cut status — IN PROGRESS, not closed.** `apply-all.sh -3` from `rebase-261216/up` (c873d177e) was started
+and stopped at block 0000 with 16 conflicted files (list in `work/hop-10-recut-block0000-conflicts.txt`,
+notably `common.cuh` split re-home and upstream-rewritten TUs); the `git am` was **cleanly aborted** (`git am
+--abort`, temporary `rebase-261216/set` branch deleted), `~/llama.cpp` restored clean to
+`rebase-261216/carry` @ `2addad486` (tree `41e70b45c`), build matches. `patches/` and `release.json` remain at
+r545. Owed next session: finish the 21-block re-cut (block 0000 onward; assign the HOP-9-shared
+`ggml-cuda-instrument.cuh` to its natural block `0001` — no new block/renumbering; ask the maintainer if any
+boundary question arises), require `set` tree == `41e70b45c`, then `make-patches.sh`, `make-release.sh`,
+`validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`; then the HOP-10 gate ladder (KLD, op matrix,
+touched-file gates, T-3/T-74, cross-arch, faults, evidence) and close HOP-10.
+
 ## 261217.001 -- `upstream-rebase-261216` HOP-9 closed (25 commits, 264/348 total; tree `32c0e879`)
 
 **What was carried.** 25 upstream commits `f6b187654..f5b4584c7`, carry tip
