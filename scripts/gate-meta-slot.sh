@@ -152,7 +152,10 @@ run_arm plain       ""                            "--spec-type none"
 run_arm mtp_fused   ""                            "--spec-type draft-mtp --spec-draft-n-max 2"
 run_arm plain_chain   "LLAMA_FUSED_HC_MIX=0"      "--spec-type none"
 run_arm mtp_chain     "LLAMA_FUSED_HC_MIX=0"      "--spec-type draft-mtp --spec-draft-n-max 2"
-run_arm mtp_role      "LLAMA_META_VIEW_SLOT_ROLE=1" "--spec-type draft-mtp --spec-draft-n-max 2"
+# HOP-11 (upstream #34202) lets a draft context allocate its graphs in its target's compute buffers; the
+# role slot alone no longer reaches the per-context Meta view-container collision when sharing is on, so
+# the pre-fix reproduction arm also disables the sharing (the fixed default arms above keep it on).
+run_arm mtp_role      "LLAMA_META_VIEW_SLOT_ROLE=1 LLAMA_SHARE_COMPUTE_BUFFERS=0" "--spec-type draft-mtp --spec-draft-n-max 2"
 
 # the reference arms re-run: one sha on stdout, nothing else
 ref_plain()       { run_arm plain_again       ""                        "--spec-type none" >/dev/null 2>&1; sha_of plain_again; }

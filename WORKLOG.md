@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.008 -- `upstream-rebase-261216` HOP-12 closed: final re-cut at `c4b6890f8` (tree `823d2080`), full ladder green, release STOPPED for sign-off
+
+Carried `191ce2bbe..c4b6890f8` (18 commits) onto `rebase-261216/carry` plus two tip fixups (`d72fa63f6` host-side
+`tiles_by_col` for `mm_id_retile_kernel`; `402c8b7be` `test-backend-sched` view split expectation adapted to the
+delivery r327 rule, #475) -> carry tip `402c8b7be`, tree `823d2080`; `hop.sh` verified all 18, subjects match;
+`preserve.py` PASS (7 733 FA instances, 1 188 files, 19 CLI options, 197 `#define`s, 615 env vars, 0 lost/renamed).
+Resolutions: server disk cache (`571cefad8`) union with delivery slot-sched/parking/compaction/cache-ram ordering
+(T-86); upstream MoE-cache engine stays separate/dormant (D302, `c4b6890f8`/`d8f2a2a26`/`864f14b86`); `b3f8560b5`
+MUL_MAT_ID tile-by-col + hash quantizer unioned into delivery `mmid.cu`/`mmf.cu`/`mmq.cu`/`quantize.cu` preserving
+per-expert retile/512-expert/2-dst paths; `ad745b609` Inkling depth-mix hunk ported to `ggml-cuda-try-fuse.cu`
+(`fusion.cu` stays deleted); `6d44fea7e` qwen4 Dflash2 attention tap unioned into delivery `qwen4exp.cpp` (D303).
+`gate-meta-slot.sh` role non-vacuity arm now also sets `LLAMA_SHARE_COMPUTE_BUFFERS=0` (HOP-11 sharing otherwise
+makes the pre-fix role slot coherent). Both D201 adaptations remain in the delivered `qwen4exp.cpp` (in block
+`0012`'s loader segment, same as HOP-10 — flagged for review).
+
+**Final re-cut at `c4b6890f8`:** 21-block chain rebuilt by ownership reconstruction from the HOP-10 chain plus
+`recut-chain.py` syntax repair and R2(c) deferral; set tip `738b2ce14`, tree `823d2080` == carry tree. Regenerated
+`patches/`, `rdna-boosts-all.patch`, `release.json` (base `c4b6890f8`, 20 official + 1 temporary = 21 default, 0
+optional, derived tip `e21971323`, tree `823d2080`, release string inherited `v20-8e821c729-r545`). `validate-set.sh`
+PASS (strict 21/21 fresh tarball, tree match, closure 0, syntax 66, credit 0 debt, file-set 0 unexplained: 77 decision
+rows / 219 closure allow rows, stale closure rows pruned); `check-rung-file-sets.py`, `check-block-closure.py`,
+`check-credit.sh`, `check-gen-docs.sh` PASS. `preserve.py` PASS.
+
+**Final-tree validation (tree `823d2080`):** coherence **`1c5d32ac537d`**; KLD canonical **0.000017 / 99.922 %**;
+host-expert KLD Qwen4-35B-A3B 3-GPU `-sm tensor -ub 2048 -ncmoe 48` `--ab MOE_EXPERT_PREFILL_IN_PLACE=0` **-0.000000 /
+100.000 %**; `test-backend-ops` **FLASH_ATTN_EXT 7822/7822**, **MUL_MAT 3068/3068**, **MUL_MAT_ID 1609/1609**;
+`gate-inkling-decode` PASS; server gates `gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`,
+`gate-prefill-fairness`, `gate-prefill-duty`, `gate-server-text-reuse` (20/20), `gate-prefill-progress` PASS;
+`gate-host-pool` 61/61; `gate-gather-mask` 10/10; `gate-moe-promise` PASS both arms (`seq` broken=0 stale=2304,
+`fault` broken=240 repaired=240 text `c16ca3874bc2`) — TODO #481 fault arm now passes; `gate-qwen4exp-quant-coherence`
+PASS; `gate-ple-conv` PASS (3 arms x3); `gate-qsa-multiseq-purity` 21/21; `gate-hc-fusions` PASS (3-GPU, hard chain
+`01e567764365`); `gate-meta-slot` PASS (role arm diverges with sharing off); `gate-mtp-dev-rows` PASS
+(`ef279d67a708`, 84/126); `gate-mtp-hnorm` PASS (`b5a372227fa8`, 0.71076 vs 0.69623); `gate-ckpt-reuse` PASS;
+Qwen4-35B-A3B greedy `bb3b4803436c`; `gate-spec-purity` PASS (8 axes + width probe flat/boundary); `test-backend-sched`
+exit 0 (#475); `check-shlib-symbols` 16/16; cross-arch 9B **`aa6691ba9089`** local + halo gfx1151 + fingon gfx1100
+(builds rc0, tree `823d2080`); GPU faults clean. Evidence recorded against tree `823d2080` for all checks run there;
+the earlier HOP-12 runtime gates on tree `d1b84ccf` (differs only in test-only `tests/test-backend-sched.cpp`) are
+recorded in `gate-evidence.sh` with that tree id and code-identical proof.
+
+**RELEASE STOPPED — no tag, fork push or container publish.** Owed before release: maintainer sign-off on TODO #479
+re-cut attribution caveat (12 wholesale block-0000 files from HOP-10 remain; 77 file-set / 219 closure rows; final tree
+byte-identical to carry) and `patches/README.md` HOP-10/11/12 amendment notes; confirm closing TODO #475/#481/#482;
+D301 adaptation placement note (they live in block 0012's qwen4exp segment, same as HOP-10); #476/#477 unmeasured/parked;
+#478 clef-2 text gap; #480 Q4_K ssm_alpha model absent; #443 `gate-arch-variants.sh` — build-dl/gfx1100 builds started
+after the gate ladder, not yet completed at record time (check `/tmp/hop12-build-dl.log` / `.rc` and
+`/tmp/hop12-build-gfx1100.log` / `.rc`).
+
+---
+
 ## 261217.007 -- `upstream-rebase-261216` HOP-11 closed: 30 commits carried; delivery ladder green on tree `61c8eb5a8`
 
 Carried `c873d177e..191ce2bbe` (30 commits) plus one tip fixup `2cbc677fe` onto `rebase-261216/carry`; tree

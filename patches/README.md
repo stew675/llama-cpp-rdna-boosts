@@ -54,6 +54,41 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261217.008 amendment: the 261216 upstream re-base (HOP-1..HOP-12) carried into the 21-block set; final re-cut at `c4b6890f8`
+
+The delivery set is re-cut on upstream snapshot `c4b6890f8` (348 commits across `8e821c729..c4b6890f8`), still
+20 official (`0000`-`0019`) + 1 temporary (`0300`) = 21 default blocks, 0 optional.  Final tree `823d2080`; every
+carried upstream capability was merged by union (the carry/decision record is `wip/upstream-rebase-261216/`).  Block
+content notes for this re-base:
+* **Block `0000` / `0001` (common.cuh split, HOP-10):** took upstream #280's `common.cuh` header split intact and
+  re-homed every delivery addition into the matching `common-*.cuh`/`mm.cu`/`mmq-config.cuh` headers; RDNA2 NAVI21
+  and RDNA3_5/RDNA4_M split kept, staged uploads unioned.
+* **Block `0004` (FA):** upstream q4_0/q8_0 tile K/V instances (T-88) carried; delivery mixed-K/V dispatch and
+  retired-instance policy kept.
+* **Block `0005` / `0007` (GDN/SSM, norm, rope):** HOP-11 BF16 `SSM_CONV` and GDN q/k/v `T` templating carried with all
+  delivery arms; chunked prefill remains F32-q/k/v only (`if constexpr (T == float)`), prologue F32-only; HOP-10
+  BF16 rope/norm fusion and verify-band Q8_1 norm-fusion alloc deps/range checks kept (blocks `0007`/`0011`/`0016`).
+* **Block `0006` / `0011` / `0012` / `0014` (MoE, fusion, scheduler/context, KV):** `d316259b1` shared draft/target
+  compute-buffer pool/generation/child schedulers unioned with delivery probe/layout-valid/drop-buffers, alt/lane/meta
+  schedulers and Meta view-slot ownership; `b3f8560b5` MUL_MAT_ID tile-by-col + hash quantizer unioned with delivery
+  per-expert `tile_spec`, `expert_bounds`, two-dst pair fusion, 512-expert fast path and retile; `4530d1c83` per-expert
+  tile indexing ported into `mm_ids_write_tile_spec`; `96ffc6887` matcher/guards ported to `ggml-cuda-try-fuse.cu`
+  keeping the HOP-8 F32-result convention; `ad745b609` Inkling depth-mix match ported to `ggml-cuda-try-fuse.cu`
+  (`fusion.cu/.cuh` stay deleted); `3f4c934b9` BF16 GDN/SSM as above.
+* **Block `0010` / `0012` / `0016` / `0017` / `0018` (qwen4exp, server, CLI, model scan):** `6d44fea7e` Qwen4
+  Dflash2 attention tap unioned into delivery `qwen4exp.cpp` (D303); `571cefad8` server disk cache + `859587afd` typed
+  d1 answers/options unioned with delivery admission/parking/compaction/cache-ram accounting; `81a22ceb7` etc. carried;
+  D201's two `qwen4exp.cpp` adaptations remain present in block `0012`'s qwen4exp loader segment; generated docs
+  regenerated and `check-gen-docs` PASS at the final tree.
+* **Block `0013` / `0019` / `0300`:** MTP/adaptive and two-lane prefill carried through the union; `0300` unchanged;
+  upstream's MoE cache engine (`src/llama-moe-cache.cpp`) stays separate and default-off (D302).
+
+Re-cut attribution caveat (`TODO` #479): HOP-10 deferred 12 files wholesale to block `0000` for syntax closure;
+the HOP-12 re-cut preserves that layer attribution, `patches/FILE-SET-RETIREMENTS.tsv` explains 77 transition rows and
+`patches/BLOCK-CLOSURE-ALLOW.tsv` carries 219 accepted line-layer rows (closure 0, stale rows pruned); the final tree
+is byte-identical to carry.  Maintainer sign-off is owed before any release/tag/push.  Record: `WORKLOG.md`
+261217.008, `wip/upstream-rebase-261216/LEDGER.md` HOP-12.
+
 ### 261216.005 amendment: issue #547 -- `-b == -ub` prompt progress fallback, the stray scheduler input copy, and deterministic test-model seeds, blocks `0016` + `0019` + `0012`
 
 **What it carries.**  (1) Block `0016` (`tools/server/server-context.cpp`): on a hybrid/recurrent model (`model_recurrent`) the r540 whole-ubatch prompt budget `(room / n_ubatch) * n_ubatch` is 0 whenever another slot's decode/verify rows leave less than one ubatch of room (the `-b == -ub` shape); the server now falls back to `min(n_prompt_budget, room)` when that budget is 0, so a continuing prompt progresses while the decoder runs.  When at least one whole ubatch fits, the whole-ubatch alignment is unchanged.  (2) Block `0019` (`ggml/src/ggml-backend.cpp`): remove the stray unconditional `ggml_backend_tensor_copy(input, input_cpy)` after the async/sync user-input branch in `ggml_backend_sched_copy_input`; the sync arm already copies and the async arm enqueues `ggml_backend_tensor_set_async`.  (3) Block `0012` (`tests/CMakeLists.txt`): pass `-s 1` to `test-generate-models`, so the dummy model fixtures are deterministic instead of seeded from `std::random_device`; `check-offline-tests.sh` was flaking `test-llama-context` and `test-recurrent-state-depth` on different draws.

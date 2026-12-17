@@ -219,3 +219,34 @@ symbols/knobs remain present in the tree (no lost capability).
 * **`4530d1c83` (MUL_MAT_ID contiguous tiles).** Upstream's per-expert `tile_spec` indexing was ported into the
   delivery's shared `mm_ids_write_tile_spec` writer (generic and 512-expert fast path both use it).
 
+### HOP-12 carry notes (2026-12-17) — final re-cut, union outcomes, no new stop-and-ask
+
+* **D301 proof.** No `0301`; `release.json` 20 official + 1 temporary = 21 default, 0 optional; both D201
+  `qwen4exp.cpp` adaptations are present in the delivered source and the set (`n_ff_exp = hf ? ... : n_ff /
+  std::max<int64_t>(n_expert_used, 1)` and the dense branch falling through to the shared-loop MTP head). Note: in
+  the layer re-cut they live in block `0012`'s `qwen4exp.cpp` loader segment (same as the HOP-10 set), not block
+  `0010` as D201's wording assumed — flagged for maintainer review; Qwen4-35B-A3B greedy text `bb3b4803436c`
+  (3-GPU `-sm tensor`, seed42).
+* **D302.** Upstream MoE cache (`src/llama-moe-cache.cpp`: `864f14b86`, `d8f2a2a26`, `c4b6890f8`, plus HOP-11
+  `f8b2ea0be`) stays whole, separate and default-off; delivery CUDA slab cache is primary. `b3f8560b5` was inspected
+  and adapted as a delivery-path union: `ggml_cuda_mm_ids_n_tiles`/`tiles_by_col` + hash quantizer carried with the
+  delivery per-expert `tile_spec`, `expert_bounds`, two-dst pair fusion, 512-expert fast path and retile (host-side
+  `tiles_by_col` in `mm_id_retile_kernel`); no delivery MMQ/MMVF band boundary moved. `gate-host-pool` 61/61,
+  `gate-gather-mask` 10/10, host-expert KLD `--ab MOE_EXPERT_PREFILL_IN_PLACE=0` -0.000000/100.000 %,
+  `gate-moe-promise` PASS (both seq and fault arms; fault arm now passes, resolving the open #481 triage).
+* **D303.** `6d44fea7e` Qwen4 Dflash2: delivery `qwen4exp.cpp` graph kept; upstream's `embeddings_layer_inp_attn` /
+  layer-input attention tap unioned into the delivery graph; `gate-qwen4exp-quant-coherence`, `gate-ple-conv`,
+  `gate-qsa-multiseq-purity` 21/21, `gate-hc-fusions` (3-GPU), `gate-meta-slot`, `gate-mtp-dev-rows`,
+  `gate-mtp-hnorm`, `gate-ckpt-reuse` PASS. #476 (direct PLE conv) and #477 (QSA row-list) remain unmeasured/parked.
+* **T-86 server disk cache (`571cefad8`).** Union kept delivery slot scheduler/admission/parking/reuse and the
+  `pop_oldest`/recycle issue-#482 ordering alongside upstream disk cache and `llama_state_seq_compat_id`; server gates
+  `gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`, `gate-prefill-fairness`, `gate-prefill-duty`,
+  `gate-server-text-reuse` 20/20, `gate-prefill-progress` PASS.
+* **T-80/T-4 Inkling (`ad745b609`).** `fusion.cu/.cuh` remain deleted; upstream's depth-mix match split ported into
+  `ggml-cuda-try-fuse.cu` (`ggml_cuda_match_depth_mix` + wrapper), alloc deps in `ggml-cuda.cu` via the shared
+  matcher; `gate-inkling-decode` PASS.
+* **Catalogued follow-up resolutions:** `test-backend-sched` expectation adapted to delivery r327 `split->n_inputs > 0`
+  rule (#475, exit 0); `gate-moe-promise` fault arm PASS (#481); `check-gen-docs` PASS (#482); gate-meta-slot's
+  non-vacuity role arm now disables HOP-11 compute-buffer sharing (`LLAMA_SHARE_COMPUTE_BUFFERS=0`) so it still
+  reproduces the pre-fix slot collision. TODO closures await maintainer confirmation.
+

@@ -1,4 +1,4 @@
-From 437f6c8edcfe0752c9ea0b3b60ade1fc835d7067 Mon Sep 17 00:00:00 2001
+From 04dcb46e641836dee06893bbb2b604ca72479d74 Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 16:42:27 +0800
 Subject: [PATCH 18/20] rdna-boosts: block 0018: the model scan: data a loader
@@ -105,10 +105,10 @@ Assisted-by: Claude Opus 5.5
 Reported-by: DanoPTT <petrik@mms-softec.sk>
 ---
  common/CMakeLists.txt                |   1 +
- common/arg.cpp                       |  42 ++
+ common/arg.cpp                       |  45 +-
  common/chat.cpp                      | 675 ++++++++++++++++++++++++++-
  common/chat.h                        |  52 ++-
- common/common.cpp                    |   2 +
+ common/common.cpp                    |   3 +-
  common/common.h                      |   9 +
  examples/diffusion/diffusion-cli.cpp |   6 +-
  ggml/include/gguf.h                  |  28 ++
@@ -128,9 +128,8 @@ Reported-by: DanoPTT <petrik@mms-softec.sk>
  tools/mtmd/mtmd.cpp                  |   2 +
  tools/mtmd/mtmd.h                    |   3 +
  tools/server/README.md               |   8 +-
- tools/server/server-context.cpp      |   2 -
  tools/tts/tts.cpp                    |   2 +-
- 26 files changed, 1838 insertions(+), 34 deletions(-)
+ 25 files changed, 1838 insertions(+), 36 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
@@ -146,7 +145,7 @@ index e71880dbb..ceb5a845e 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 63e19893c..612259322 100644
+index e2d1c601f..f12f920c6 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -157,7 +156,7 @@ index 63e19893c..612259322 100644
  #include <cinttypes>
  #include <climits>
  #include <cmath>
-@@ -3264,6 +3265,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3294,6 +3295,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.fit_params_min_ctx = value;
          }
      ).set_env("LLAMA_ARG_FIT_CTX"));
@@ -203,10 +202,13 @@ index 63e19893c..612259322 100644
      add_opt(common_arg(
          {"--check-tensors"},
          string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
-@@ -4528,6 +4568,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
-             "(default: %s)",
-             get_all_kv_cache_types().c_str(),
-             ggml_type_name(params.speculative.draft.cache_type_k)
+@@ -4555,9 +4595,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         string_format(
+             "KV cache data type for K for the draft model\n"
+             "allowed values: %s\n"
+-            "(default: %s)",
+-            get_all_kv_cache_types().c_str(),
+-            ggml_type_name(params.speculative.draft.cache_type_k)
 +            "(default: follows the main model's --cache-type-k, so lowering the main KV type for VRAM "
 +            "takes the draft with it; set this to pin the draft's own type)",
              get_all_kv_cache_types().c_str()
@@ -1007,7 +1009,7 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 20970ee94..c0e0ebd61 100644
+index 301c673cd..9df39a6e3 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -2239,6 +2239,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
@@ -1018,16 +1020,17 @@ index 20970ee94..c0e0ebd61 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -2259,6 +2260,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2259,7 +2260,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
+-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 +    // upstream's explicit --load-mtp (post-base, #14891) OR our adaptive/MTP type detection
      mparams.load_mtp                    = params.load_mtp || params.speculative.has_mtp();
  
      return mparams;
 diff --git a/common/common.h b/common/common.h
-index 469f8fc8c..999507ed3 100644
+index 6877ec350..258105cad 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -708,6 +708,9 @@ struct common_params {
@@ -1121,7 +1124,7 @@ index 7423d3fcc..7f252fd0d 100644
  }
  #endif
 diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
-index b5514c754..a2223dcb1 100644
+index 84e145b0a..512c2607d 100644
 --- a/ggml/src/gguf.cpp
 +++ b/ggml/src/gguf.cpp
 @@ -3,7 +3,9 @@
@@ -1518,10 +1521,10 @@ index 5217bfddf..4f1c2aa96 100644
  
      struct llama_sampler_seq_config {
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 91b4b2704..cfeb430c5 100644
+index 815ad34a8..21f026511 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
-@@ -485,6 +485,7 @@ struct llama_model_loader {
+@@ -495,6 +495,7 @@ struct llama_model_loader {
          llama_host_experts_mode host_experts_mode,
          int64_t host_experts_limit_gib,
          bool check_tensors,
@@ -1558,7 +1561,7 @@ index 5af1d9e2d..df169cb57 100644
          ml.lazy.managed_budget  = params.lazy_mode == LLAMA_LAZY_MODE_AUTO ? llama_lazy_managed_budget() : 0;
  
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c1587af40..ec8f06202 100644
+index 83d193265..35789c6e2 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -349,6 +349,7 @@ llama_test_cmd(python3
@@ -2476,7 +2479,7 @@ index ff2edf984..81d7e6a6d 100644
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 7137689d9..af4c1af51 100644
+index 84c26548b..5fee692b0 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -84,10 +84,9 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -2502,26 +2505,6 @@ index 7137689d9..af4c1af51 100644
  | `--check-tensors` | check model tensor data for invalid values (default: false) |
  | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
  | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
-diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7fd55811c..decd81c0d 100644
---- a/tools/server/server-context.cpp
-+++ b/tools/server/server-context.cpp
-@@ -2121,7 +2121,6 @@ private:
-             bool enable_thinking = false;
- 
-             try {
--                chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template);
-                 chat_templates = common_chat_templates_init(model_tgt, params_base.chat_template, "", "", common_chat_scan_params_from(params_base));
- 
-                 SRV_TRC("%s: chat template, example_format: '%s'\n", __func__,
-@@ -2139,7 +2138,6 @@ private:
-                 SRV_ERR("%s: chat template error: %s\n", __func__, e.what());
-                 return false;
-             } catch (const std::exception & e) {
--                SRV_ERR("%s: chat template parsing error: %s\n", __func__, e.what());
-                 SRV_ERR("%s: chat template error: %s\n", __func__, e.what());
-                 SRV_ERR("%s: please consider disabling jinja via --no-jinja, or use a custom chat template via --chat-template\n", __func__);
-                 SRV_ERR("%s: for example: --no-jinja --chat-template chatml\n", __func__);
 diff --git a/tools/tts/tts.cpp b/tools/tts/tts.cpp
 index 238cc828b..0fa0c5018 100644
 --- a/tools/tts/tts.cpp

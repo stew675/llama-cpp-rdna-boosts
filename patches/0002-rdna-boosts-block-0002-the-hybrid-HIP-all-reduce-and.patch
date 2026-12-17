@@ -1,4 +1,4 @@
-From 2a0140c9281ed33da0a70ab987b212c68457a940 Mon Sep 17 00:00:00 2001
+From e124de69f4e941c08307557573a75eadb094028c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -59,19 +59,19 @@ contributor's Windows WDDM arms (2x R9700, Qwen3.8-27B / Qwen4-35B-A3B) remain t
 Linux arms on gfx1201 are +5.1% pp512 for 2 GPUs and +7.8% for 3 GPUs over baseline, with the prefill-logit
 points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1725 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1736 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |    4 +
- tools/server/server-context.cpp     |    1 +
- 4 files changed, 1754 insertions(+), 6 deletions(-)
+ tools/server/server-context.cpp     |    2 +
+ 4 files changed, 1766 insertions(+), 6 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 new file mode 100644
-index 000000000..631293eb4
+index 000000000..67592c5a0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -0,0 +1,1725 @@
+@@ -0,0 +1,1736 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -145,6 +145,7 @@ index 000000000..631293eb4
 +
 +static __device__ __forceinline__ void ggml_cuda_ar_signal_set(int * p, int token) {
 +    *(volatile int *)p = token;
++static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
 +    return *(const volatile int *)p;
 +}
 +
@@ -201,6 +202,14 @@ index 000000000..631293eb4
 +        int          *              arrival_write_base,           // where OUR arrival token goes: == arrival_base, or the peer's VRAM (P2P)
 +        bool                        p2p,                          // the read bases are this device's fine-grained VRAM, written by the peer
 +        bool                        lite) {                       // P2P only: store-count drain + release flag, no system fences
++    // `lite` (radiance's discipline for fine-grained peer VRAM): the peer scratch and flags are fine-grained, so
++    // writes go straight to the fabric and reads are not served from a stale L2.  Waiting for this wave's
++    // stores to post (s_wait_storecnt 0) and publishing the flag with a system-scope release store orders the
++    // data before the flag (PCIe keeps posted writes to one peer in order) without the L2 write-back /
++    // invalidate an all-thread __threadfence_system() emits per wavefront; the reader needs no acquire fence.
++    // s_wait_storecnt is a gfx12 (RDNA4) instruction -- gfx11 and gfx9 reject it at compile time.  Compile the
++    // lite mode out on every other target (the reader then takes the volatile/fenced path below), so the
++    // kernel still builds for the whole CI arch list; the lite path is an RDNA4 optimization.
 +#if defined(RDNA4)
 +    const bool p2p_lite = p2p && lite;
 +#else
@@ -780,6 +789,7 @@ index 000000000..631293eb4
 +
 +ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
 +        uint32_t flags) {
++
 +    if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
 +        GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices in [2, %d] (got %zu); "
 +                       "falling back\n", __func__, GGML_CUDA_MAX_DEVICES, n_devices);
@@ -1774,6 +1784,7 @@ index 000000000..631293eb4
 +    // --- end WIP instrumentation ---
 +
 +    return ok;
++}
 +
 +// ---------------------------------------------------------------------------
 +// The 2-rank copy-engine SINGLE-EXCHANGE form (TODO #461; `ggml_cuda_ar_ce_scratch` in allreduce.cuh).
@@ -1871,12 +1882,14 @@ index 76205d323..ab1d8e688 100644
 +// Called by the CUDA backend during graph capture.  No-op when no hook is
 +// registered for `device` (the common case).
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 9c6e06270..07d0e56af 100644
+index 41f03cfca..57c6c28f8 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1413,6 +1413,7 @@ private:
+@@ -1411,7 +1411,9 @@ private:
+                 const bool state_on_device = !params_base.no_kv_offload && params_base.n_gpu_layers != 0;
+                 ggml_backend_dev_t gpu = state_on_device ? spec_ckpt_gpu() : nullptr;
                  if (gpu == nullptr) {
-                     SLT_INF(slot, "%s\n", state_on_device
++                    SLT_INF(slot, "%s\n", state_on_device
                              ? "speculative checkpoints of the target in host memory: the target is not on exactly one GPU"
 +                            : "speculative checkpoints of the target in host memory: the context's state is not offloaded (--no-kv-offload / -ngl 0)");
                  } else {
