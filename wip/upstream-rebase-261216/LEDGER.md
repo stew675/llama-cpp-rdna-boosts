@@ -18,7 +18,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-4** | `f98f290aa..482857768` | 30 | `5777c308` (`46707cc7a`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7762/7762, REL_BIAS 9/9, DSV4_HC_WEIGHTS 9/9, LOOP_CTRL 13/13, `gate-hc-fusions` PASS (3-GPU), `gate-norm-rows-alias` PASS, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm REPORTED), 9B cross-arch `aa6691ba9089`, faults clean | **DONE** 2026-12-16 |
 | **HOP-5** | `482857768..757b728aa` | 35 | `d30a741fb8` (`bb6de8b31`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, DSV4_HC_PRE/POST/COMB/WEIGHTS + REPEAT(bf16) + CONV_2D_DW + TOP_K_MASK + ggml_internal_top_k_rows 199/199, `gate-ple-conv` PASS, `gate-qsa-multiseq-purity` PASS (21), `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS, `gate-host-pool` 61/61, `gate-gather-mask` 10/10, `gate-two-lane-prefill` 15/15, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon gfx1100 blocked by a resident server), faults clean | **DONE** 2026-12-16 |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | `830309a7` (`f5939d679`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, `gate-two-lane-prefill` 15/15, `gate-sched-prefetch` PASS, `gate-node-budget` PASS, `gate-host-pool` 61/61, `gate-qwen4exp-quant-coherence` PASS, server gates (`gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`, `gate-server-text-reuse` 20/20, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-prefill-progress`) all PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
-| **HOP-7** | `e578dffa8..e68935ee8` | 35 | – | – | – | – | – | – | |
+| **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 | – | – | – | – | – | – | |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | – | – | – | – | – | – | |
 | **HOP-10** | `f5b4584c7..c873d177e` | 35 | – | – | – | – | REQUIRED | – | |
@@ -306,3 +306,53 @@ pre-existing failure; upstream `test-backend-sched` 6/692 view-case failures sti
 HOP-5; delivery's r327 `split->n_inputs > 0` rule yields 2 splits vs expected 3); D303 PLE direct-conv/QSA
 row-list measurements still owed. New `--service-sock` option / upstream generated docs are noted for the
 final re-cut's `check-gen-docs.sh`.
+
+
+---
+
+## HOP-7 — `e578dffa8..e68935ee8` (35 commits) — DONE 2026-12-16
+
+Carry tip `5cc63c365c3c0a1c6a5b17b5cf0afd6bf08cda5f`, tree
+`3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2`. All 35 upstream commits carried (`hop.sh` verified, subjects
+match); guard `preserve.py` PASS (7 733 FA instances, 1 187 files, 19 CLI options, 196 `#define`s, 615 env
+vars, 0 lost/renamed; 24 pre-existing unreachable tile instances unchanged); `all` build ok; coherence 4B Q8_0
+3-GPU `-sm tensor` seed 42 = `1c5d32ac537d` (== HOP-6). No structural stop, no re-cut.
+
+**Conflict resolutions (4 stops) and semantic catches:**
+
+| commit | paths | resolution |
+|---|---|---|
+| `87fc32a54` (MMVF for F32 few rows at small batches; #34348) | `ggml/src/ggml-cuda/ggml-cuda.cu`, `mmvf.cuh` | **Union.** Kept the delivery's `ne11_mmvf` decode/verify-band flattening and added upstream's `nchannels_y` parameter (`ne12*ne13`) to `ggml_cuda_should_use_mmvf`; kept the delivery's `ggml_cuda_mmvf_block_size` declaration beside the widened signature. |
+| `5b6581740` (preserve signed Q8 values on HIP with unsigned char; #33585) | `ggml/src/ggml-cuda/quantize.cu` | **Union + folded fix.** Kept the delivery's chunked/scatter/GLU `quantize_mmq_q8_1` structure and applied upstream's `mmq_i8x4` signed code type plus `ggml_cuda_memcpy_1<4>` stores in both `quantize_mmq_q8_1` and `quantize_mmq_few_store`; also applied the same signed-code fix to the delivery-only `quantize_mmq_q8_1_swiglu` kernel (same plain-`char4` Q8_1 packing bug on HIP). |
+| `8ea3a8cca` (server `--no-chat-input-special`; #32033) | `tools/server/server-context.cpp` | **Union.** Took upstream's `tokenize_chat_prompt(...)` branch (with `params.chat_input_special`) while keeping the delivery's `!prompt.is_array()` / `prompt.is_string()` tool-text-protection guards; in `handle_count_tokens` restored `body_parsed.at("prompt")` and the `json_is_array_of_numbers(prompt)` token-array count path beside upstream's `tokenize_chat_prompt` count. `common/arg.cpp`/`common.h`, server-common and tests auto-merged; `--service-sock` and `--no-chat-input-special` generated docs both present (`check-gen-docs.sh` PASS). |
+| `289c5f9fe` (cap max decision span; #34514) | `src/llama-context.cpp`, `src/llama-ext.h` | **Union.** Kept the delivery's `llama_set_embeddings_nextn_from` / `llama_get_embeddings_n_embd` declarations and added upstream's `llama_n_spans_max` (both files). |
+
+Further semantic catches during the hop: `c0c90515a` (qwen4exp PLE-head/dflash sanity checks) auto-merged its
+target-layer encoder-width check inside the block the delivery extended to `QWEN4EXP`; guarded that check to
+`EAGLE3`/`DFLASH` only (qwen4exp in-model MTP drafts have no `target_layer_ids`) after `gate-meta-slot.sh`
+caught `qwen4exp encoder width mismatch: draft 2048 != target 0`. `f5a555cce` renamed `STOP_TYPE_LIMIT` to
+the four specific types; the delivery-only `kv_full_stop` victim stop was mapped to
+`STOP_TYPE_LIMIT_CONTEXT`. `60322a5cc` (qwen4exp hc norm on layer device) auto-merged its `cb(xn, "norm", il)`
+into the delivery's chain while keeping the fused path; `d6affb538` SYCL indexer tests unioned. `0e08dab07` /
+`e9baf2e1e` / `3605` etc auto-merged clean.
+
+**T-74/T-3:** new missing delivery lines are only the intended re-expressions: `ggml-cuda.cu` (added
+`nchannels_y` arg beside `ne11_mmvf`), `quantize.cu` (signed `mmq_i8x4`/memcpy stores incl. the delivery-only
+swiglu kernel), `server-context.cpp` (token-array union guards and `STOP_TYPE_LIMIT_CONTEXT`). All other
+delivery capabilities preserved (preserve.py green).
+
+**Validation on final tree `3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2` (gfx1201, ROCm 10.2).** `all` build ok;
+coherence **`1c5d32ac537d`** == HOP-6; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**;
+`test-backend-ops` **FLASH_ATTN_EXT 7793/7793**, **MUL_MAT 3039/3039** (incl. upstream's signed-Q8
+Q4_K/Q2_K/Q8_0 cases), **LIGHTNING_INDEXER 374/374** (unioned SYCL-tail/strided-view cases);
+`gate-tool-text.sh` **56/56** (full: text + vision + media + gemma4); `gate-meta-slot.sh` **PASS**
+(A plain==mtp_fused `c6d8d892dce4`, B chain `f8a0cbfa5745`, C role `5ce81ea93850` diverges);
+`gate-hc-fusions.sh` **PASS** (`HIP_VISIBLE_DEVICES=0,1,2`, hard chain `01e567764365`, 5 numeric anchors
+match); `gate-qwen4exp-quant-coherence.sh` **PASS** (IQ4_NL/IQ4_XS gather-transparent; sparse
+`13406dc51399` == chain != dense `3098a0b3693c`); `gate-ple-conv.sh` **PASS** (3 device arms x 3 repeats);
+`test-arg-parser` OK, `test-chat` OK, `test-server-component` **72 tests / 361 assertions / 0 failures**;
+`check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16. Cross-arch Qwen3.5-9B Q8_0 text
+**`aa6691ba9089`** on gfx1201 and halo gfx1151 (both remote branches/builds at final tree `3eecfb79`);
+fingon gfx1100 arm still owed (GPU0 resident llama-server 23.5/24 GiB, not killed; its branch/build at final
+tree succeeded). GPU fault journal and gate logs clean. All PASSes recorded with `gate-evidence.sh` against
+tree `3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2`.

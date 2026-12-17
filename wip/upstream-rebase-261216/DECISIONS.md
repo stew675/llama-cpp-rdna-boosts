@@ -139,3 +139,15 @@ delivery's form in both cases (D303's direction).
   accept that form as well as the existing `<backend>#<source>#<index>` shape (a pure mechanical union; no
   new block or knob).
 
+### D303 amendment — HOP-7 carry outcome for `60322a5cc` and `c0c90515a` (2026-12-16)
+
+* **`60322a5cc` (qwen4exp hc norm on the layer's device).** Upstream's `cb(xn, "norm", il)` naming was adopted
+  on the delivery's unfused chain path only; the fused decode/verify mixer path in `build_hc_mix` is unchanged
+  and the delivery's qwen4exp graph remains the default (D303). `gate-hc-fusions.sh`, `gate-meta-slot.sh`,
+  `gate-qwen4exp-quant-coherence.sh` and `gate-ple-conv.sh` PASS on the final HOP-7 tree.
+* **`c0c90515a` (dflash/qwen4 sanity checks).** Upstream's target-layer encoder-width check was scoped to
+  `EAGLE3`/`DFLASH` only: the delivery extends the surrounding `ctx_other` block to `QWEN4EXP`, and an
+  in-model qwen4exp MTP draft has no `target_layer_ids`, so the unguarded check rejected a valid draft with
+  `encoder width mismatch: draft 2048 != target 0` (caught by `gate-meta-slot.sh`). The qwen4exp
+  `ple_n_heads` overflow check carried as upstream wrote it.
+

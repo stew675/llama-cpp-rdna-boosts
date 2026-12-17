@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.016 -- `upstream-rebase-261216` HOP-7 carried and closed (35 commits, 210/348 total; tree `3eecfb79`)
+
+**What was carried.** 35 upstream commits `e578dffa8..e68935ee8`, carry tip `5cc63c365c3c0a1c6a5b17b5cf0afd6bf08cda5f`,
+tree `3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2`. Four conflict stops, all union: `87fc32a54` (MMVF F32
+few-rows; kept `ne11_mmvf`, added upstream `nchannels_y`/`ne12*ne13` and kept `mmvf_block_size`),
+`5b6581740` (signed Q8 on HIP; kept delivery chunked/scatter/GLU quantizer, adopted `mmq_i8x4` +
+`ggml_cuda_memcpy_1<4>` stores and extended the same signed-code fix to the delivery-only swiglu Q8_1
+kernel), `8ea3a8cca` (server `--no-chat-input-special`; kept delivery tool-text-protection prompt-array guards
+in completions and restored `body_parsed.at("prompt")` token-array counting in `handle_count_tokens` beside
+upstream `tokenize_chat_prompt`), `289c5f9fe` (decision-span cap; kept delivery embeddings-nextn ext APIs and
+added `llama_n_spans_max`). `60322a5cc` qwen4exp hc norm `cb("norm")` auto-merged into the delivery chain
+(fused path unchanged); `c0c90515a` sanity check was guarded to EAGLE3/DFLASH after `gate-meta-slot.sh`
+caught the qwen4exp in-model MTP draft `encoder width mismatch` (qwen4exp has no `target_layer_ids`);
+`f5a555cce`'s `STOP_TYPE_LIMIT` split mapped the delivery-only `kv_full_stop` victim to
+`STOP_TYPE_LIMIT_CONTEXT`; `d6affb538` SYCL indexer tests unioned. No structural stop, no re-cut; `fusion.cu`
+stays deleted; upstream MoE cache dormant (D302); qwen4exp delivery wins (D303 amendment added).
+
+**Validation on final tree `3eecfb79` (gfx1201, ROCm 10.2).** `preserve.py` PASS (7 733 FA instances, 1 187
+files, 19 CLI options, 196 `#define`s, 615 env vars, 0 lost/renamed); `all` build ok; coherence
+**`1c5d32ac537d`** == HOP-6; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**; `test-backend-ops`
+**FLASH_ATTN_EXT 7793/7793**, **MUL_MAT 3039/3039** (signed-Q8 Q4_K/Q2_K/Q8_0 cases), **LIGHTNING_INDEXER
+374/374**; `gate-tool-text.sh` **56/56** (full text+vision+media+gemma4); `gate-meta-slot.sh` PASS (A/B
+`c6d8d892dce4` / `f8a0cbfa5745`, C role `5ce81ea93850` diverges); `gate-hc-fusions.sh` PASS (3-GPU, hard
+chain `01e567764365`, 5 numeric anchors); `gate-qwen4exp-quant-coherence.sh` PASS (sparse `13406dc51399` ==
+chain != dense `3098a0b3693c`); `gate-ple-conv.sh` PASS (3 arms x 3 repeats); `test-arg-parser`, `test-chat`,
+`test-server-component` (72/361/0) PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16. Cross-arch
+9B Q8_0 **`aa6691ba9089`** on gfx1201 + halo gfx1151 (final tree built on both remotes); fingon gfx1100 arm
+owed (GPU0 resident server 23.5/24 GiB). GPU fault journal + logs clean; evidence recorded with
+`gate-evidence.sh` against tree `3eecfb79`. Existing owed items unchanged (gate-moe-promise fault arm,
+test-backend-sched view case, D303 PLE/QSA measurements, gate-gdn-epi q4k model absent).
+
 ## 261216.015 -- `upstream-rebase-261216` HOP-6 carried and closed (35 commits, 175/348 total; tree `830309a7`)
 
 **What was carried.** 35 upstream commits `757b728aa..e578dffa8`, carry tip `f5939d679`, tree

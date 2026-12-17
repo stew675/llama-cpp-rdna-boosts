@@ -9,42 +9,43 @@ is stale — fix it before starting.
 
 **Campaign opened 2026-12-16 on branch `rebase-261216` of the delivery repo.** The new upstream snapshot is
 `c4b6890f8` (348 commits ahead of our base `8e821c729`, 146 shared files, 55 wholesale conflicts). **HOP-0
-through HOP-6 are DONE** (175/348 upstream commits carried): HOP-6 carry tip `f5939d679`, tree
-`830309a7c57b57349ecc4bfb44b5e6d3034cc06d`; guard PASS, build ok, coherence `1c5d32ac537d` == HOP-5, HOP-6
+through HOP-7 are DONE** (210/348 upstream commits carried): HOP-7 carry tip `5cc63c365`, tree
+`3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2`; guard PASS, build ok, coherence `1c5d32ac537d` == HOP-6, HOP-7
 ladder green on the final tree (gfx1201; halo cross-arch; fingon arm owed), evidence recorded against tree
-`830309a7`. **Next: HOP-7** (`e578dffa8..e68935ee8`, 35 commits; known risks: signed-Q8 on HIP with unsigned
-char, qwen4exp hc norm on layer device, server `--no-chat-input-special`, cap max decision span).
+`3eecfb79`. **Next: HOP-8** (`e68935ee8..f6b187654`, 30 commits; known risks: q8_1 rows of RMS_NORM*w, FA
+tile q4_0/q8_0 K/V, BF16 MUL_MAT/MUL_MAT_ID result — spine).
 
 | | |
 |---|---|
 | delivery set | `v20-8e821c729-r545`, tip `5c0a68813`, tree `263860adbb3ed340387c919573c44a448387682d`, 20 official `0000`–`0019` + temporary `0300`, no optional, **no `0301`** |
 | new upstream snapshot | `c4b6890f8` (`origin/master`, 2026-12-16); `master` in `~/llama.cpp` ff'd to it |
-| campaign branches (in `~/llama.cpp`) | `rebase-261216/carry` = delivery tip + carry chain, tip `f5939d679` (tree `830309a7`); `rebase-261216/up` = `e578dffa8` (HOP-6 anchor; move to `e68935ee8` for HOP-7); `rebase-261216/set` = not cut; `rdna-boosts` = released fork branch (untouched) |
+| campaign branches (in `~/llama.cpp`) | `rebase-261216/carry` = delivery tip + carry chain, tip `5cc63c365` (tree `3eecfb79`); `rebase-261216/up` = `e68935ee8` (HOP-7 anchor; move to `f6b187654` for HOP-8); `rebase-261216/set` = not cut; `rdna-boosts` = released fork branch (untouched) |
 | delivery repo branch | `rebase-261216` (keep `main` stable; merge back at the very end) |
-| remote boxes | `halo`: `hop6-check-261216` = `f5939d679` (tree `830309a7`), built OK, 9B Q8_0 `aa6691ba9089` verified (gfx1151). `fingon`: `hop6-check-261216` = `f5939d679` (branch updated; build started with `JOBS=4`, check `/tmp/hop6-build-fingon.rc`), but **the gfx1100 9B arm is still owed** — GPU0 is occupied by the unrelated resident `llama-server` (23.5/24 GiB, PID 154354, port 8033; do not kill it) |
+| remote boxes | `halo`: `hop7-check-261216` = `5cc63c365` (tree `3eecfb79`), built OK, 9B Q8_0 `aa6691ba9089` verified (gfx1151). `fingon`: `hop7-check-261216` = `5cc63c365` (tree `3eecfb79`), built OK with `JOBS=4`; **gfx1100 9B arm still owed** — GPU0 occupied by unrelated resident `llama-server` (23.5/24 GiB, PID 154354, port 8033; do not kill it) |
 
-## 1. THE NEXT ACTION — start HOP-7 (`e578dffa8..e68935ee8`, 35 commits)
+## 1. THE NEXT ACTION — start HOP-8 (`e68935ee8..f6b187654`, 30 commits)
 
-Work in `~/llama.cpp` on `rebase-261216/carry` (clean, tip `f5939d679`). Follow `PROCEDURE.md` §2–§5:
+Work in `~/llama.cpp` on `rebase-261216/carry` (clean, tip `5cc63c365`). Follow `PROCEDURE.md` §2–§5:
 
 ```bash
 cd ~/llama.cpp
 git status --short && git rev-parse --abbrev-ref HEAD   # clean, rebase-261216/carry
-git branch -f rebase-261216/up e68935ee8
-git merge-tree --write-tree --name-only rebase-261216/carry e68935ee8 \
-  | awk 'NR==1{next} /^$/{exit} {print}' > /home/stew675/llama-cpp-rdna-boosts/wip/upstream-rebase-261216/work/hop-7-mergetree.txt
-wc -l < /home/stew675/llama-cpp-rdna-boosts/wip/upstream-rebase-261216/work/hop-7-mergetree.txt
-git rev-list --count e578dffa8..e68935ee8
+git branch -f rebase-261216/up f6b187654
+git merge-tree --write-tree --name-only rebase-261216/carry f6b187654 \
+  | awk 'NR==1{next} /^$/{exit} {print}' > /home/stew675/llama-cpp-rdna-boosts/wip/upstream-rebase-261216/work/hop-8-mergetree.txt
+wc -l < /home/stew675/llama-cpp-rdna-boosts/wip/upstream-rebase-261216/work/hop-8-mergetree.txt
+git rev-list --count e68935ee8..f6b187654
 cd /home/stew675/llama-cpp-rdna-boosts
-wip/upstream-rebase-261216/tools/hop.sh e578dffa8..e68935ee8
+wip/upstream-rebase-261216/tools/hop.sh e68935ee8..f6b187654
 ```
 
-HOP-7's known-risk commits (`HOP-PLAN.md`): `5b6581740` preserve signed Q8 values on HIP with unsigned char
-(CUDA quant path; op matrix), `60322a5cc` qwen4exp hc norm on layer device (`qwen4exp.cpp`; D303 delivery
-wins, union capability), `8ea3a8cca` server `--no-chat-input-special` (`common/arg.cpp` block `0017` union;
-`check-gen-docs.sh`), `289c5f9fe` cap max decision span (`common/speculative.cpp`, block `0013` MTP; union).
-Carry then validate the hop's spine gates + cross-arch on `fingon`/`halo` (check `fingon` GPU0 availability
-first), record evidence, and close HOP-7 in LEDGER/WORKLOG/HANDOFF.
+HOP-8's known-risk commits (`HOP-PLAN.md`): `8d406b03c` CUDA write q8_1 rows of RMS_NORM*w (`norm.cu`,
+`quantize.cu`, `mmvq.cu`, `mmvf.cu`; delivery norm fusions/fold matchers; census/op matrix),
+`fe1563f36` CUDA use q4_0 and q8_0 K/V in tile kernel (16 new FA instances + `generate_cu_files.py`, block
+`0004`, `gate-mixed-kv.sh` T-88), `77e37107f` ggml let MUL_MAT and MUL_MAT_ID write a BF16 result (33 shared
+files, `supports_op`/BF16 plumbing; T-82 broad union; model-load + op matrix). Carry then validate the spine
+gates + cross-arch on `fingon`/`halo` (check `fingon` GPU0 availability first), record evidence against the
+final tree, and close HOP-8 in LEDGER/WORKLOG/HANDOFF/DECISIONS as applicable.
 
 ## 2. Verify the state in two minutes
 
@@ -52,9 +53,9 @@ first), record evidence, and close HOP-7 in LEDGER/WORKLOG/HANDOFF.
 cd ~/llama.cpp && git status --short | wc -l
 git rev-parse --abbrev-ref HEAD                         # rebase-261216/carry
 git log --oneline -3 rebase-261216/carry
-git rev-parse rebase-261216/carry^{tree}                 # 830309a7c57b57349ecc4bfb44b5e6d3034cc06d
+git rev-parse rebase-261216/carry^{tree}                 # 3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2
 cd ~/llama-cpp-rdna-boosts && git branch --show-current   # rebase-261216
-grep -n '^| \*\*HOP-6' wip/upstream-rebase-261216/LEDGER.md
+grep -n '^| \*\*HOP-7' wip/upstream-rebase-261216/LEDGER.md
 ```
 
 Note: the build output in `~/llama.cpp` is **`build-rocm/bin/llama-cli`**. The `all` profile is
@@ -67,55 +68,73 @@ Note: the build output in `~/llama.cpp` is **`build-rocm/bin/llama-cli`**. The `
 * `fusion.cu`/`fusion.cuh` are deleted in the delivery — port upstream `fusion.cu` hunks into
   `ggml-cuda-try-fuse.cu` (T-80).
 * Upstream's MoE cache stays separate and dormant (`--moe-cache-mib` default off); delivery's CUDA cache is
-  primary (D302). The HOP-6 macOS direct-io commit auto-merged without touching the delivery's two
-  adaptations (`llm_split_mode_is_tensor_like` and the `GGML_OP_RESHAPE` `sel` cross-check).
+  primary (D302).
 * `qwen4exp`: delivery wins; measure upstream additions (D303). `0301` is already retired (D301). HOP-5 left
   the upstream direct PLE conv branch and the QSA row-list branch out of qwen4exp (delivery fold / QSA path
-  stays); generic backend/tests/op code carried — see D303 amendment and §4.
-* BF16 is first-class; upstream BF16 changes union, never narrow (T-82).
+  stays); generic backend/tests/op code carried — see D303 amendments and §4. HOP-7 added the
+  `cb(xn, "norm", il)` layer-device naming on the delivery's unfused chain only and scoped the upstream
+  dflash/qwen4 encoder-width check to EAGLE3/DFLASH (qwen4exp in-model MTP drafts have no `target_layer_ids`).
+* **BF16 is first-class**; upstream BF16 changes union, never narrow (T-82). HOP-8 is a BF16 spine hop
+  (`77e37107f` MUL_MAT/MUL_MAT_ID BF16 results): keep every delivery `supports_op`/predicate/table row and
+  prove with `test-backend-ops` + model-load arm.
 * **Per-split host weight copy names** (from `759d43c1e`) are `s<N>#<backend>#<source>`; the delivery's
   MoE-cache role parser (`sem_role`/`sem_role_matches`) and Meta split-state stripper accept both that and
   `<backend>#<source>#<index>`. Do not lose that parser compatibility in later hops.
-* **HOP-6 scheduler growth in place (`2ce91a907`)**: `ggml_backend_sched_set_graph_size()` now owns all
-  scheduler table allocation/growth and preserves the delivery block-0019 per-tensor split-id array
+* **HOP-6 scheduler growth in place (`2ce91a907`)**: `ggml_backend_sched_set_graph_size()` owns all scheduler
+  table allocation/growth and preserves the delivery block-0019 per-tensor split-id array
   (`hv_tensor_split_ids`, allocated/initialised to `-1`/freed in the helper). If a later hop changes scheduler
   growth or adds per-tensor scheduler arrays, extend that helper rather than the constructor; upstream
   intentionally drops the compute-buffer copies on growth while keeping backend assignments.
 * **HOP-6 server service mode (`ab8c2a34c` + follow-ups)**: `tools/server/server-models.cpp` keeps BOTH the
   delivery's `apply_env()` under `SERVER_ROLE_INSTANCE` and upstream's `spawn_env` loop before the router-port
-  env. Service routes live only on the `.sock`; `--service-sock` is a new option in `common/arg.cpp` and its
-  generated-doc consequence is owed at the final re-cut (`check-gen-docs.sh`).
+  env. Service routes live only on the `.sock`; `--service-sock` is a new option in `common/arg.cpp`.
+  HOP-7 `8ea3a8cca` added `--no-chat-input-special`; `handle_completions_impl` keeps the delivery
+  `!prompt.is_array()`/`prompt.is_string()` tool-text-protection guards with upstream's `tokenize_chat_prompt`,
+  and `handle_count_tokens` keeps `body_parsed.at("prompt")` + `json_is_array_of_numbers(prompt)` token-array
+  counting beside upstream's `tokenize_chat_prompt`. `check-gen-docs.sh` PASSES at HOP-7 (both options doc'd).
+* **Signed Q8 / MMVF HOP-7 unions**: `mmvf.cuh` keeps `ggml_cuda_mmvf_block_size` + widened
+  `ggml_cuda_should_use_mmvf(..., nchannels_y = 1)`, `ggml-cuda.cu` passes `ne11_mmvf, ..., ne12*ne13`;
+  `quantize.cu` uses `mmq_i8x4` + `ggml_cuda_memcpy_1<4>` stores in `quantize_mmq_q8_1`,
+  `quantize_mmq_few_store` and the delivery-only `quantize_mmq_q8_1_swiglu` kernel.
+* `STOP_TYPE_LIMIT` was split by `f5a555cce` into `STOP_TYPE_LIMIT_{TOKEN,CONTEXT,INDENTATION,TIME}`; the
+  delivery-only `kv_full_stop` victim uses `STOP_TYPE_LIMIT_CONTEXT`.
 * Text/hash arms: no `-lv`; census arms: `-lv 4`; never `-lv 3`. Pin `HIP_VISIBLE_DEVICES`. Cap every
   potentially blocking command with `timeout`. `llama-cli` always `--single-turn --no-display-prompt`.
+  `gate-hc-fusions.sh` census arms pin `${HIP_VISIBLE_DEVICES:-0}` and need `HIP_VISIBLE_DEVICES=0,1,2` on
+  the 95 GB model. `gate-moe-promise.sh` fault arm is a pre-existing failure; `test-backend-sched` has 6/692
+  pre-existing view-case failures (delivery r327 split rule).
 * Credentials/remote: personal fork only `git@github.com:stew675/llama.cpp.git`; never push upstream.
 * Remote boxes: `ssh fingon` (gfx1100, 24 GiB; **GPU0 occupied by unrelated resident llama-server, do not
   kill it; check `rocm-smi` before 9B/cross-arch arms**) and `ssh halo` (gfx1151). Start remote builds in
   parallel with `setsid nohup ssh … &`, never `pkill -f build-llama-rocm`; on fingon build with `JOBS=4`
-  (box unstable under full-parallel load). Temp branches `hop6-check-261216` are on both boxes (tip
-  `f5939d679`).
+  (box unstable under full-parallel load). Temp branches `hop7-check-261216` are on both boxes (tip
+  `5cc63c365`, tree `3eecfb79`, both built OK; updating a checked-out branch needs `git checkout --detach HEAD`
+  before `git fetch <bundle> +refs/heads/rebase-261216/carry:refs/heads/hop7-check-261216`).
 * Delivery repo work stays on branch `rebase-261216`; merge back to `main` only at the very end.
-* `WORKLOG.md` dated headers `YYMMDD.VVV`; today's block at top; roll over previous day to
-  `archive/worklog/`.
+* `WORKLOG.md` dated headers `YYMMDD.VVV`; today's block at top (last id `261216.016`); roll over previous day
+  to `archive/worklog/` at the first entry of a new day.
 
 ## 4. Owed / open
 
-* HOP-0..HOP-6 are recorded in `LEDGER.md` with evidence on trees `162f53fa` / `2a48329d` / `2283177634` /
-  `5777c308` / `d30a741fb8` / `830309a7` (`gate-evidence.sh show --tree 830309a7` shows the HOP-6 ladder:
-  coherence, prefill-logits, FA 7793/7793, two-lane, sched-prefetch, node-budget, host-pool, qwen4exp
-  quant-coherence, seven server gates, shlib, test-alloc, GPU faults, cross-arch-9b).
+* HOP-0..HOP-7 are recorded in `LEDGER.md` with evidence on trees `162f53fa` / `2a48329d` / `2283177634` /
+  `5777c308` / `d30a741fb8` / `830309a7` / `3eecfb79` (`gate-evidence.sh show --tree 3eecfb79` shows the
+  HOP-7 ladder: coherence, prefill-logits, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374,
+  `gate-tool-text` 56/56, `gate-meta-slot` PASS, `gate-hc-fusions` PASS, `gate-qwen4exp-quant-coherence`
+  PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component, check-gen-docs, shlib,
+  cross-arch-9b, GPU faults).
 * **`gate-moe-promise.sh` fault arm is a pre-existing failure:** on the HOP-4 tree too, the
   `MOE_EXPERT_TAKEOVER_FAULT=1` 3-device identity-arena arm aborts during capture (exit 134, "ROCm error:
   operation failed due to a previous error during capture"); its `seq` arm passes (no repairs, stale=2304/2592,
-  text repeat identical). Not caused by HOP-5/HOP-6; needs a look before relying on that arm as a release gate.
+  text repeat identical). Not caused by HOP-5/6/7; needs a look before relying on that arm as a release gate.
 * **Upstream `test-backend-sched` new `test_host_weight_read_by_several_splits` "view" case** expects 3 splits;
   the delivery's r327 split rule (`split->n_inputs > 0`) yields 2 (output and copy-count checks pass). 6/692
-  failures (ROCm0/1/2 x tensor_len 2/4096), all that case; reproduced identically on tree `830309a7`.
-  Upstream test vs delivery's intentional rule; not a release gate but decide whether the test or the
-  behaviour is adapted.
+  failures (ROCm0/1/2 x tensor_len 2/4096), all that case; reproduced identically on tree `830309a7` (and
+  unchanged code path at HOP-7). Upstream test vs delivery's intentional rule; not a release gate but decide
+  whether the test or the behaviour is adapted.
 * **`fingon` gfx1100 cross-arch 9B arm owed:** GPU0 used 23.5/24 GiB by a resident `llama-server` (Qwen4-35B-A3B
   on port 8033, PID 154354), so the 9B Q8_0 load OOMs. gfx1201 local and `halo` gfx1151 both read
-  `101 chars sha=aa6691ba9089` on tree `830309a7`. Retry when GPU0 is free; `fingon` branch
-  `hop6-check-261216` is updated to `f5939d679` (build started with `JOBS=4`, check `/tmp/hop6-build-fingon.rc`).
+  `101 chars sha=aa6691ba9089` on tree `3eecfb79`. Retry when GPU0 is free; `fingon` branch
+  `hop7-check-261216` is updated to `5cc63c365` and built OK.
 * **`d820375bd` direct depthwise PLE conv:** generic `GGML_OP_CONV_2D_DW` BF16 support + tests + probe/enum/
   cparams carried, but qwen4exp's `fused_conv_2d_dw` branch is not adopted (cparams left false) — it displaced
   the r441 fold and failed `gate-ple-conv.sh`. Op-level / end-to-end A/B owed before any adoption (D303
@@ -144,9 +163,9 @@ Note: the build output in `~/llama.cpp` is **`build-rocm/bin/llama-cli`**. The `
 * **`gate-gdn-epi.sh` q4k arm:** the box still lacks a K-quant `ssm_alpha` GGUF at the gate's `MODEL_Q` path,
   so the q4k arm remains `REPORTED` (f32 + merged arms PASS on tree `2283177634` / `5777c308` with `GPU=0,1,2
   GPU_MERGED=0,1,2 Q_ARM=0`).
-* `gate-hc-fusions.sh` box rule: the 95 GB default model's census arms pin `${HIP_VISIBLE_DEVICES:-0}` and
-  OOM on one 32 GiB card; run the gate with `HIP_VISIBLE_DEVICES=0,1,2`.
-* **HOP-6 generated docs / new option:** `--service-sock` (`common/arg.cpp`, `common/common.h`) and upstream's
-  `tools/server/README.md` changes are on the carry tree; the final re-cut's last official `arg.cpp` block
-  owes the generated-doc regeneration (`scripts/check-gen-docs.sh`).
+* **`gate-meta-slot.sh` HOP-7 finding (fixed):** upstream `c0c90515a`'s target-layer encoder-width check was
+  auto-merged inside the delivery-extended `EAGLE3 || DFLASH || QWEN4EXP` block and rejected the in-model
+  qwen4exp MTP draft (`draft 2048 != target 0`). Guarded to EAGLE3/DFLASH; gate PASSES on the final tree.
+* **Generated docs:** `check-gen-docs.sh` PASSES at HOP-7 (`--service-sock` and `--no-chat-input-special`
+  documented); the final re-cut still owes a regeneration after any later `common/arg.cpp` change.
 * All later hops: see `LEDGER.md` / `HOP-PLAN.md`.
