@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.018 -- `upstream-rebase-261216` HOP-8 closed (29+1/30 commits, 239/348 total; tree `b25671e2`)
+
+**Validation completed on final tree `b25671e26cd27c8ddac52d2262c0f7ba8ea7b7ddd`.** `gate-prefill-logits.sh`
+canonical **0.000017 / 99.922 %** (base unchanged); `test-backend-ops` **FLASH_ATTN_EXT 7801/7801**,
+**MUL_MAT 3059/3059**, **MUL_MAT_ID 1596/1596**; `gate-mixed-kv.sh --build` **PASS 14/14** (T-88:
+default/mixed0/native0 FA arms 7809/7793/7793, QSA 53/53, width purity x3, text x3, non-256 refusal,
+qwen4exp QSA mixed q8_0/q4_0+q5_1, faults clean); `gate-hc-fusions.sh` **PASS** (`HIP_VISIBLE_DEVICES=0,1,2`,
+hard chain `01e567764365`, 5 numeric anchors, censuses ok); `gate-ple-conv.sh` **PASS** (3 device arms x 3
+repeats); `gate-meta-slot.sh` **PASS** (A `c6d8d892dce4`, B `f8a0cbfa5745`, C role `5ce81ea93850` diverges);
+`gate-qwen4exp-quant-coherence.sh` **PASS** (gather transparent; sparse `13406dc51399` == chain != dense
+`3098a0b3693c`); `check-shlib-symbols.sh` 16/16. T-3/T-74 (left = `5c0a68813`): 102 shared files, 67 identical,
+35 DIFFERS reviewed; all missing delivery `+` lines are the intended re-expressions/unions (`mmvq.cu` q8_1
+cache+convert lookup, `mmid.cu` case-1 bounds/two-dst args, `fattn-tile.cuh` type-aware config/GQA-6 q8_0
+calls, `ggml-cuda.cu` BF16 F32-temp fallback + F32 fusion/bias guards and NCCL fallback/small/nchannels_y
+unions, `mmq.cuh` template signature re-expression, `norm.cu` `has_dst16`+`T_convert`, `quantize.cu` signed
+`mmq_i8x4`, `fusion.cu/cuh` deleted with hunks in `ggml-cuda-try-fuse.cu` including convert-scratch/prop_extra
+and F32 bias guards, tests union); `preserve.py` green (D305 two accepted false positives).
+Cross-arch Qwen3.5-9B Q8_0 text **`aa6691ba9089`** on gfx1201 and halo gfx1151 (halo branch
+`hop8-check-261216` at tree `b25671e2`; halo's earlier `hop8-check` branch was left intact); fingon gfx1100
+branch/build at `b25671e2` succeeded but its GPU0 remained occupied by the unrelated resident llama-server
+(91 % VRAM) so the gfx1100 text arm stays owed. GPU fault journal and all gate logs clean; all PASSes
+recorded with `gate-evidence.sh` against tree `b25671e2`; T-3/T-74 output in
+`wip/upstream-rebase-261216/work/hop-8-t3.txt`. LEDGER HOP-8 row marked DONE; HANDOFF rewritten for HOP-9.
+
 ## 261216.017 -- `upstream-rebase-261216` HOP-8 carried (29 + 1 skipped / 30 commits, 239/348 total; tree `b25671e2`) — ladder partly owed
 
 **What was carried.** Upstream commits `e68935ee8..f6b187654`, carry tip

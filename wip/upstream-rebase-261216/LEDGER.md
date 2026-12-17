@@ -19,7 +19,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-5** | `482857768..757b728aa` | 35 | `d30a741fb8` (`bb6de8b31`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, DSV4_HC_PRE/POST/COMB/WEIGHTS + REPEAT(bf16) + CONV_2D_DW + TOP_K_MASK + ggml_internal_top_k_rows 199/199, `gate-ple-conv` PASS, `gate-qsa-multiseq-purity` PASS (21), `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS, `gate-host-pool` 61/61, `gate-gather-mask` 10/10, `gate-two-lane-prefill` 15/15, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon gfx1100 blocked by a resident server), faults clean | **DONE** 2026-12-16 |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | `830309a7` (`f5939d679`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, `gate-two-lane-prefill` 15/15, `gate-sched-prefetch` PASS, `gate-node-budget` PASS, `gate-host-pool` 61/61, `gate-qwen4exp-quant-coherence` PASS, server gates (`gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`, `gate-server-text-reuse` 20/20, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-prefill-progress`) all PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
-| **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | **carry/guard/build/coherence/MUL_MAT 3059/3059 green**; remaining ladder owed (prefill-logits, FA op matrix, MUL_MAT_ID, gate-mixed-kv, qwen4exp/PLE/meta gates, cross-arch, evidence records, T-3/T-74) | **CARRIED** 2026-12-16 |
+| **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7801/7801, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-mixed-kv` 14/14, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean, T-3/T-74 reviewed | **DONE** 2026-12-16 |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | – | – | – | – | – | – | |
 | **HOP-10** | `f5b4584c7..c873d177e` | 35 | – | – | – | – | REQUIRED | – | |
 | **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
@@ -359,7 +359,7 @@ tree `3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2`.
 
 ---
 
-## HOP-8 — BF16 result, FA tile K/V, q8_1 RMS_NORM*w (`e68935ee8..f6b187654`, 30 commits) — CARRIED 2026-12-16 (ladder partly owed)
+## HOP-8 — BF16 result, FA tile K/V, q8_1 RMS_NORM*w (`e68935ee8..f6b187654`, 30 commits) — DONE 2026-12-16
 
 Carry tip `6564f0f230521ac2ed7d078297298ce98e0b0522`, tree
 `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd`. 30 commits in range: 29 carried, `4a32c88fe` (constant V
@@ -381,9 +381,34 @@ deleted.
 | `77e37107f` (MUL_MAT/MUL_MAT_ID BF16 result; #33024) | 33 shared files (CPU/ggml API auto-merged; CUDA conflicted) | **Union, T-82.** ggml API (`ggml_set_compute_type`/`ggml_set_type`), CPU kernels and other backends auto-merged. On CUDA, BF16 results on HIP are supported first-class through a dispatch-level F32 temporary (`ggml_cuda_mul_mat_via_type` in `ggml_cuda_mul_mat`/`_mul_mat_id`) so every delivery custom kernel stays intact; ported BF16 `mul_mat_scale` kernels, `supports_op` BF16 result acceptance (no HIP reject), BF16 `FILL`, and the NCCL F32 guard. Kept delivery's custom kernels unchanged; guarded fused matmul paths to F32 result/bias (`ggml_cuda_should_fuse_mul_mat`, `ggml_cuda_mul_mat_q_fusion_matches`, shared-expert type match, try-fuse bias F32) because their kernels were not given BF16 write-back; updated the few-row quantize call for the auto-merged `type_dst` argument; cleared the BF16 src1 cache before the temp's pool free (LIFO guard). `fusion.cu` removed (changes live in `ggml-cuda-try-fuse.cu`). |
 | `221f47fe6` (NCCL F16/BF16 own-type AllReduce; #34659) | `ggml-cuda.cu` | **Union.** Kept delivery's NCCL failure fallback (`nccl_try`/`ggml_backend_cuda_comm_nccl_failed`), rank/stream mapping and measured `ggml_backend_cuda_comm_is_small` heuristic; adopted upstream's F16/BF16/F32 `ncclDataType_t` selection and non-F32 own-type reduction. |
 
-**Validation so far (gfx1201, ROCm 10.2).** `preserve.py` PASS; `all` build ok; coherence `1c5d32ac537d`;
-`test-backend-ops -o MUL_MAT` 3059/3059. **Owed before closing HOP-8:** full per-hop ladder
-(`gate-prefill-logits.sh`, `test-backend-ops -o FLASH_ATTN_EXT` and `MUL_MAT_ID`, `gate-mixed-kv.sh`
-T-88, qwen4exp/PLE/meta gates, `check-shlib-symbols.sh`), T-3/T-74 line check, cross-arch 9B arms on
-`halo`/`fingon`, GPU fault check, and `gate-evidence.sh record` entries on tree `b25671e2`.
+**T-3/T-74 (left = delivery set tip `5c0a68813`).** 102 shared files: 67 line-multiset identical, 35 DIFFERS
+(`ggml-backend.cpp`, `common.cuh`, `dsv4-hc.cu`, `fattn-common.cuh`, `fattn.cu`, `fattn-mma-f16.cuh`,
+`fattn-tile.cu`, `fattn-tile.cuh`, `fusion.cu`, `fusion.cuh`, `gated_delta_net.cu`, `ggml-cuda.cu`,
+`graph.cuh`, `inkling2.cu`, `inkling2.cuh`, `lightning-indexer.cu`, `mmf.cu`, `mmid.cu`, `mmid.cuh`,
+`mmq.cu`, `mmq.cuh`, `mmq-few.cu`, `mmvf.cu`, `mmvf.cuh`, `mmvq.cu`, `moe-weighted-reduction.cu`, `norm.cu`,
+`quantize.cu`, `generate_cu_files.py`, `llama-context.cpp`, `llama-model.cpp`, `models.h`, `qwen4exp.cpp`,
+`tests/test-backend-ops.cpp`, `server-context.cpp`). Missing delivery `+` lines reviewed: all are intended
+re-expressions/prior-hop unions — `mmvq.cu` q8_1 cache wrapper preserved plus convert-scratch lookup;
+`mmid.cu` case-1 passes `expert_bounds`/two-dst args; `fattn-tile.cuh` type-aware config and GQA-6 calls
+(q8_0); `ggml-cuda.cu` BF16-result F32-temp fallback and F32 fusion/bias guards, NCCL fallback +
+`comm_is_small`, `ne11_mmvf`+`nchannels_y`, BF16 `mul_mat_scale` templates, internal-async condition;
+`mmq.cuh` template signature re-expressed (delivery `write_back`/`force_tiling`/`has_gate` preserved);
+`norm.cu` `has_dst16`+`store_f32`+`T_convert` merged; `quantize.cu` signed `mmq_i8x4` (HOP-7); `fusion.cu`/
+`fusion.cuh` deleted and hunks in `ggml-cuda-try-fuse.cu` (convert-scratch + F32 bias guards present);
+`tests/test-backend-ops.cpp` type list unioned with NVFP4/BF16 cases. `preserve.py` green.
+
+**Validation on final tree `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (gfx1201, ROCm 10.2).** `all` build
+ok; coherence `1c5d32ac537d` == HOP-7; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**;
+`test-backend-ops` **FLASH_ATTN_EXT 7801/7801**, **MUL_MAT 3059/3059**, **MUL_MAT_ID 1596/1596**;
+`gate-mixed-kv.sh --build` **PASS 14/14** (default/mixed0/native0 FA 7809/7793/7793, QSA 53/53, width
+purity x3, text x3, refusal, qwen4exp QSA mixed q8_0/q4_0+q5_1, faults clean); `gate-hc-fusions.sh`
+**PASS** (`HIP_VISIBLE_DEVICES=0,1,2`, hard chain `01e567764365`, 5 numeric anchors, censuses ok;
+without the pin the census arms OOM on one 24 GiB card); `gate-ple-conv.sh` **PASS** (3 device arms x 3
+repeats); `gate-meta-slot.sh` **PASS** (A `c6d8d892dce4`, B `f8a0cbfa5745`, C role `5ce81ea93850`
+diverges); `gate-qwen4exp-quant-coherence.sh` **PASS** (IQ4_NL/IQ4_XS gather-transparent; sparse
+`13406dc51399` == chain != dense `3098a0b3693c`); `check-shlib-symbols.sh` 16/16. Cross-arch
+Qwen3.5-9B Q8_0 text **`aa6691ba9089`** on gfx1201 and halo gfx1151 (halo branch `hop8-check-261216`
+tree `b25671e2`); fingon gfx1100 arm still owed (its branch/build at final tree succeeded, but GPU0 is
+occupied by the unrelated resident llama-server, 91 % VRAM — not killed). GPU fault journal + all logs
+clean. All PASSes recorded with `gate-evidence.sh` against tree `b25671e2`. No structural stop, no re-cut.
 
