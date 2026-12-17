@@ -16,6 +16,30 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.017 -- `upstream-rebase-261216` HOP-8 carried (29 + 1 skipped / 30 commits, 239/348 total; tree `b25671e2`) — ladder partly owed
+
+**What was carried.** Upstream commits `e68935ee8..f6b187654`, carry tip
+`6564f0f230521ac2ed7d078297298ce98e0b0522`, tree `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (29 carried;
+`4a32c88fe` skipped as already carried — delivery's `DKQp == DKQ`/`DVp == DV` short-circuit gives the same
+constant V load length). Conflict resolutions: `1e9833634` auto-merged case-1 helper call fixed to the
+delivery `expert_bounds`/two-dst signature; `8d406b03c` union (convert-scratch ported to
+`ggml-cuda-try-fuse.cu`, norm kernel `has_dst16` + `T_convert` merged, mmvq q8_1 cache + scratch lookup,
+graph capture `prop_extra`, scratch reservation in the delivery `disable_fusion` path; fixed an extra brace
+in mmvq); `fe1563f36` kept delivery native q4_0/q8_0 tile loader/instances/generator/dispatch and adopted
+upstream's gfx1201-tuned quant config rows via type-aware accessor (GQA-6 fold calls updated; upstream's
+16 duplicate per-head TUs dropped); `77e37107f` union (ggml API/CPU/other backends auto-merged; CUDA BF16
+result supported on HIP through a dispatch-level F32 temporary so delivery kernels stay intact; BF16 scale
+kernels, supports_op acceptance, BF16 FILL, fusion F32 result/bias guards, NCCL F32 guard; `fusion.cu` stays
+deleted); `221f47fe6` union of NCCL F16/BF16 own-type reduction with delivery fallback/rank/small heuristic.
+`preserve.py` PASS with two accepted false positives (`CUDA_MUL_MAT_SCALE_BLOCK_SIZE`,
+`GGML_CUDA_GRAPH_CHUNK_SIZE` are present and also added upstream; D305). No structural stop, no re-cut.
+
+**Validation so far (gfx1201, ROCm 10.2).** `all` build ok; coherence **`1c5d32ac537d`** == HOP-7;
+`test-backend-ops -o MUL_MAT` **3059/3059** (incl. new BF16-result cases). **Owed before closing HOP-8:**
+per-hop ladder (`gate-prefill-logits.sh`, `FLASH_ATTN_EXT`, `MUL_MAT_ID`, `gate-mixed-kv.sh`, qwen4exp/PLE/
+meta gates, shlib, cross-arch 9B halo/fingon, GPU faults, T-3/T-74, `gate-evidence.sh record` on
+`b25671e2`). HANDOFF updated with the exact resume state.
+
 ## 261216.016 -- `upstream-rebase-261216` HOP-7 carried and closed (35 commits, 210/348 total; tree `3eecfb79`)
 
 **What was carried.** 35 upstream commits `e578dffa8..e68935ee8`, carry tip `5cc63c365c3c0a1c6a5b17b5cf0afd6bf08cda5f`,

@@ -151,3 +151,14 @@ delivery's form in both cases (D303's direction).
   `encoder width mismatch: draft 2048 != target 0` (caught by `gate-meta-slot.sh`). The qwen4exp
   `ple_n_heads` overflow check carried as upstream wrote it.
 
+---
+
+## D305 · `preserve.py` accepted names adopted identically upstream (HOP-8 accounting, 2026-12-16)
+
+**Status:** RECORDED (accounting only; no delivery behaviour changes).
+**Source:** `preserve.py --before e68935ee8 5cc63c365 --after f6b187654 b25671e2` reports
+`CUDA_MUL_MAT_SCALE_BLOCK_SIZE` (#define) and `GGML_CUDA_GRAPH_CHUNK_SIZE` (env var) as absent from the
+delivery delta. **Both names remain present in the tree** (`ggml/src/ggml-cuda/ggml-cuda.cu`, 5 and 1
+occurrences) — the hop's upstream commits added the same names, so the before/after delta extraction
+cancels them. Accepted as false positives; no delivery knob or define was dropped.
+

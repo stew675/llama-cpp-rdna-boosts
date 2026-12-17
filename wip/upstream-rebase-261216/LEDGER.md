@@ -19,7 +19,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-5** | `482857768..757b728aa` | 35 | `d30a741fb8` (`bb6de8b31`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, DSV4_HC_PRE/POST/COMB/WEIGHTS + REPEAT(bf16) + CONV_2D_DW + TOP_K_MASK + ggml_internal_top_k_rows 199/199, `gate-ple-conv` PASS, `gate-qsa-multiseq-purity` PASS (21), `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS, `gate-host-pool` 61/61, `gate-gather-mask` 10/10, `gate-two-lane-prefill` 15/15, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon gfx1100 blocked by a resident server), faults clean | **DONE** 2026-12-16 |
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | `830309a7` (`f5939d679`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, `gate-two-lane-prefill` 15/15, `gate-sched-prefetch` PASS, `gate-node-budget` PASS, `gate-host-pool` 61/61, `gate-qwen4exp-quant-coherence` PASS, server gates (`gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`, `gate-server-text-reuse` 20/20, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-prefill-progress`) all PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
-| **HOP-8** | `e68935ee8..f6b187654` | 30 | – | – | – | – | – | – | |
+| **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | **carry/guard/build/coherence/MUL_MAT 3059/3059 green**; remaining ladder owed (prefill-logits, FA op matrix, MUL_MAT_ID, gate-mixed-kv, qwen4exp/PLE/meta gates, cross-arch, evidence records, T-3/T-74) | **CARRIED** 2026-12-16 |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | – | – | – | – | – | – | |
 | **HOP-10** | `f5b4584c7..c873d177e` | 35 | – | – | – | – | REQUIRED | – | |
 | **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
@@ -356,3 +356,34 @@ match); `gate-qwen4exp-quant-coherence.sh` **PASS** (IQ4_NL/IQ4_XS gather-transp
 fingon gfx1100 arm still owed (GPU0 resident llama-server 23.5/24 GiB, not killed; its branch/build at final
 tree succeeded). GPU fault journal and gate logs clean. All PASSes recorded with `gate-evidence.sh` against
 tree `3eecfb79744e6fc0d7ad19a4e9c7513548c5dfb2`.
+
+---
+
+## HOP-8 — BF16 result, FA tile K/V, q8_1 RMS_NORM*w (`e68935ee8..f6b187654`, 30 commits) — CARRIED 2026-12-16 (ladder partly owed)
+
+Carry tip `6564f0f230521ac2ed7d078297298ce98e0b0522`, tree
+`b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd`. 30 commits in range: 29 carried, `4a32c88fe` (constant V
+load length when head dim unpadded) was empty on the delivery tree (the delivery's `DKQp == DKQ` /
+`DVp == DV` constant-folded short-circuit already carries the optimisation) and skipped by `hop.sh`'s
+empty-pick rule. `preserve.py` PASS (2 accepted false positives, `CUDA_MUL_MAT_SCALE_BLOCK_SIZE` and
+`GGML_CUDA_GRAPH_CHUNK_SIZE`: both names are present in the tree and upstream now defines the same names, so
+the delta cancels; D305). `all` build ok; coherence `1c5d32ac537d` == HOP-7; `test-backend-ops -o MUL_MAT`
+3059/3059 (includes upstream's new BF16-result cases). No structural stop, no re-cut, `fusion.cu` stays
+deleted.
+
+**Conflict resolutions:**
+
+| commit | paths | resolution |
+|---|---|---|
+| `1e9833634` (specialize `mm_ids_helper` for `n_expert_used == 1`) | `ggml/src/ggml-cuda/mmid.cu` | Auto-merged case-1 call missed the delivery's `expert_bounds`/two-dst arguments; fixed to the delivery signature (folded into the carried commit; build caught it). |
+| `8d406b03c` (write q8_1 rows of RMS_NORM*w; #34122) | `common.cuh`, `norm.cu`, `mmvq.cu`, `graph.cuh`, `ggml-cuda.cu`, `fusion.cu/cuh`, `ggml-cuda-try-fuse.cu/cuh` | **Union; fusion.cu ported (T-80).** Added the convert-scratch context fields and lookup; ported `ggml_cuda_convert_add_scratch`/`_lookup` into `ggml-cuda-try-fuse.cu`/`.cuh`; kept delivery's norm kernel `has_dst16`/`dst16`/`store_f32` and merged `T_convert`/`convert` q8_1 writer; mmvq keeps its per-graph q8_1 cache and uses a producer-written scratch when present; capture identity extended with per-node `prop_extra`; convert clear and scratch reservation wired into the delivery `disable_fusion`/two-pass graph_optimize path. Fixed an extra brace introduced in the mmvq union (build caught it; folded). |
+| `fe1563f36` (q4_0/q8_0 K/V in tile kernel; #31234) | `fattn-tile.cuh`, `fattn-tile.cu`, `fattn-common.cuh`, `fattn.cu`, `generate_cu_files.py`, `template-instances/*` | **Delivery mechanism + upstream tuning rows.** Delivery already carries native q4_0/q8_0 tile loaders, diagonal/mixed instances and its own typed generator; kept its loader/dispatch/selector and generator, dropped upstream's 16 duplicate per-head TUs, adopted the gfx1201-tuned q4_0/q8_0 config rows via a type-aware accessor used on RDNA3/RDNA4 (RDNA2 keeps its override; other K/V types fall back to F16), updated the dedicated GQA-6 fold TU's config calls to q8_0. |
+| `77e37107f` (MUL_MAT/MUL_MAT_ID BF16 result; #33024) | 33 shared files (CPU/ggml API auto-merged; CUDA conflicted) | **Union, T-82.** ggml API (`ggml_set_compute_type`/`ggml_set_type`), CPU kernels and other backends auto-merged. On CUDA, BF16 results on HIP are supported first-class through a dispatch-level F32 temporary (`ggml_cuda_mul_mat_via_type` in `ggml_cuda_mul_mat`/`_mul_mat_id`) so every delivery custom kernel stays intact; ported BF16 `mul_mat_scale` kernels, `supports_op` BF16 result acceptance (no HIP reject), BF16 `FILL`, and the NCCL F32 guard. Kept delivery's custom kernels unchanged; guarded fused matmul paths to F32 result/bias (`ggml_cuda_should_fuse_mul_mat`, `ggml_cuda_mul_mat_q_fusion_matches`, shared-expert type match, try-fuse bias F32) because their kernels were not given BF16 write-back; updated the few-row quantize call for the auto-merged `type_dst` argument; cleared the BF16 src1 cache before the temp's pool free (LIFO guard). `fusion.cu` removed (changes live in `ggml-cuda-try-fuse.cu`). |
+| `221f47fe6` (NCCL F16/BF16 own-type AllReduce; #34659) | `ggml-cuda.cu` | **Union.** Kept delivery's NCCL failure fallback (`nccl_try`/`ggml_backend_cuda_comm_nccl_failed`), rank/stream mapping and measured `ggml_backend_cuda_comm_is_small` heuristic; adopted upstream's F16/BF16/F32 `ncclDataType_t` selection and non-F32 own-type reduction. |
+
+**Validation so far (gfx1201, ROCm 10.2).** `preserve.py` PASS; `all` build ok; coherence `1c5d32ac537d`;
+`test-backend-ops -o MUL_MAT` 3059/3059. **Owed before closing HOP-8:** full per-hop ladder
+(`gate-prefill-logits.sh`, `test-backend-ops -o FLASH_ATTN_EXT` and `MUL_MAT_ID`, `gate-mixed-kv.sh`
+T-88, qwen4exp/PLE/meta gates, `check-shlib-symbols.sh`), T-3/T-74 line check, cross-arch 9B arms on
+`halo`/`fingon`, GPU fault check, and `gate-evidence.sh record` entries on tree `b25671e2`.
+
