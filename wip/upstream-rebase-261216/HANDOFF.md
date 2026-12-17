@@ -97,9 +97,12 @@ campaign records on delivery branch `rebase-261216`.
   (`ggml-cuda-instrument.cuh`/`mm.cuh`/`mmq-config.cuh`/`fattn-vec-quant.cuh`/CMake FA_QUANTS); HOP-10
   `common.cuh` split into `common-{arch,context,fastdiv,float,launch,math,reduce}.cuh`, BF16 rope/CPY union,
   RDNA2 MMVQ NAVI21 + RDNA3_5/RDNA4_M split, staged uploads; verify-band norm Q8_1 alloc deps + range net.
-* Pre-existing owed: `gate-moe-promise.sh` fault arm; `test-backend-sched` view case; D303 PLE direct-conv /
-  QSA row-list measurements; `gate-gdn-epi` q4k model absent; final re-cut `check-gen-docs.sh`; clef-2 text arm
-  (no clef-2 GGUF here). Fingon gfx1100 9B arm CLOSED.
+* Owed/follow-up items filed in `TODO.md` (2026-12-17): `#475` `test-backend-sched` view case; `#476` D303 PLE
+  direct-conv measurement; `#477` D303 QSA row-list measurement; `#478` clef-2 text gap; `#479` HOP-10 re-cut
+  attribution sign-off + `patches/README.md` block notes; `#480` `gate-gdn-epi` Q4_K model arm; `#481`
+  `gate-moe-promise.sh` fault arm (pre-existing); `#482` final re-cut `check-gen-docs.sh`. Also `TODO #443`
+  (`gate-arch-variants.sh` at the next major checkpoint) and `#474` (correctness audit) remain pre-existing.
+  D304 is resolved. Fingon gfx1100 9B arm CLOSED.
 * `~/llama.cpp` clean on `rebase-261216/carry` @ `2959a86ef`; `rebase-261216/set` @ `a9aafa115` (same tree
   `71fce1bc`). Temporary: local branch `hop10b-check-261216` (at `2959a86ef`), `~/llama-scratch` at a stale
   tree, `/tmp/hop10b-*` logs; do not confuse `rebase-261216/raw` or scratch with `set`.

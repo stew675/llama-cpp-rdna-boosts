@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#475`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#483`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -41,6 +41,14 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **443** | `gate-arch-variants.sh` has not been run since r441 | verification debt / waiting on the checkpoint | **WAITING** — not owed while the variant loader is byte-identical; re-bought at the next major checkpoint — §443 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
+| **475** | `test-backend-sched` host-weight "view" case: 6/692 failures vs the delivery's `split->n_inputs > 0` split rule | test divergence / open | **OPEN** — upstream expects 3 splits, delivery rule yields 2; outputs/copy checks pass — §475 |
+| **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
+| **477** | D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback | D303 measurement / parked candidate | **PARKED** — delivery QSA path stays default; integrate only after an op-level/e2e measurement — §477 |
+| **478** | clef-2 text validation gap: no clef-2 GGUF on this box | verification debt / waiting on a model | **WAITING** — build/registry/unchanged qwen4exp gates pass; clef-2-specific text unvalidated — §478 |
+| **479** | HOP-10 re-cut attribution sign-off (12 wholesale files, 82/227 allowlist rows) and `patches/README.md` block notes | release sign-off / docs | **OPEN** — needs maintainer review before release/tag/push; block notes not yet updated — §479 |
+| **480** | `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm: no K-quant `ssm_alpha` GGUF at the gate's model path | verification debt / waiting on a model | **WAITING** — f32+merged arms PASS; Q_ARM=0 arm REPORTED — §480 |
+| **481** | `gate-moe-promise.sh` fault arm fails on 3-device capture (`MOE_EXPERT_TAKEOVER_FAULT=1`, exit 134) | pre-existing gate failure / open | **OPEN** — seq arm PASS; fault arm fails (D302 names this gate) — §481 |
+| **482** | final re-cut `check-gen-docs.sh` after HOP-11/12 `arg.cpp` changes | release gate / waiting on final re-cut | **WAITING** — HOP-7 passed; re-run on the HOP-12 final tree — §482 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -227,6 +235,142 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 
 **Record.**  `wip/correctness-audit-2026-12-15/AUDIT.md` (r527), `AUDIT-r542.md` (r542), `README.md`;
 `wip/rdna3-mmb-bf16-precision/README.md`; `WORKLOG.md` 261215.001-.034.
+
+---
+
+### 475. `test-backend-sched` host-weight "view" case: 6/692 failures vs the delivery's split rule
+
+**What it is.** Carried upstream HOP-5 (`759d43c1e`, per-split host weight copies) renamed per-split copies and
+the delivery's split rule changed the split count this upstream test expects. `test-backend-sched` has 6/692
+failures in the new host-weight "view" case: upstream expects 3 splits while the delivery's r327
+`split->n_inputs > 0` rule yields 2; outputs and copy checks pass. Recorded in `LEDGER.md` HOP-5, repeated at
+HOP-6 and HOP-9.
+
+**Next action.** Decide whether to adapt the upstream test expectation to the delivery's split rule, change the
+split rule if 3 splits are actually intended, or record the divergence as accepted with a note in the campaign
+record. Re-run `test-backend-sched` on the final tree.
+
+**Re-entry.** Final re-cut/test pass, or any change to `ggml/src/ggml-backend.cpp` split/copy bookkeeping.
+Record: `wip/upstream-rebase-261216/LEDGER.md` (HOP-5/6/9).
+
+---
+
+### 476. D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold
+
+**What it is.** HOP-5 carried upstream `d820375bd`'s generic `CONV_2D_DW` BF16 support (CPU/Metal), the
+`LLM_FUSED_OP_CONV_2D_DW` probe/enum/cparams and `llama-context` probe. The qwen4exp graph branch that would
+use `ggml_conv_2d_dw_direct` was left off: on this tree it displaced the delivery's r441 shifted-copy PLE fold
+and made `gate-ple-conv.sh` fail on all three device arms. `cparams.fused_conv_2d_dw`/`auto_fcdw` are false
+and the delivery fold remains the only qwen4exp path.
+
+**Next action.** If adopting upstream's direct conv is wanted, run an op-level and end-to-end A/B against the
+r441 fold on Qwen4-35B-A3B, 3 GPUs `-sm tensor`; adopt only on a measured win under D303 (D203 method), and
+re-run `gate-ple-conv.sh`. Otherwise keep the delivery fold and record the decision.
+
+**Re-entry.** A proposed switch to/measurement of the direct-conv branch, or a change in the r441 fold.
+Record: `wip/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5), `LEDGER.md` HOP-5.
+
+---
+
+### 477. D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback
+
+**What it is.** HOP-5 carried upstream `d521ac526`'s generic `ggml_internal_top_k_rows` op, kernels and tests
+(57/57) and the `llama-graph.cpp` `fused_kv_rows && kv_unified` merge; the delivery's KV-rows opt-in policy is
+kept. Upstream's qwen4exp `sel_group`/`sel_rows`/`build_qsa_sel` branch was not integrated because the delivery
+rewrote its QSA path (`build_qsa_top_k`, derived visibility, fused sparse FA, `llm_graph_input_qsa`) and has no
+`llm_graph_input_kpool`/`build_qsa_sel` shape.
+
+**Next action.** If integrating row lists into the dense fallback is wanted, treat it as a measurement/promotion
+under D303 (op-level and end-to-end A/B against the delivery QSA path, then promotion decision); otherwise park
+this item.
+
+**Re-entry.** A measured win, maintainer request, or upstream change to the row-list shape.
+Record: `wip/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5), `LEDGER.md` HOP-5.
+
+---
+
+### 478. clef-2 text validation gap: no clef-2 GGUF on this box
+
+**What it is.** HOP-9 carried upstream `19e27494b` clef-2 support. `clef2.cpp` was adapted to the delivery
+`build_hc_mix`/`build_hc_combine` API; the delivery's cached QSA machinery remains the default and a parallel
+no-memory `llm_graph_input_kpool` path is used only by clef-2. Build, registry/unit tests,
+`gate-qsa-multiseq-purity.sh` (21/21) and `gate-qwen4exp-quant-coherence.sh` pass, but there is no clef-2 GGUF
+on this box, so clef-2-specific greedy text remains unvalidated.
+
+**Next action.** When a clef-2 GGUF is available, run same-seed greedy text plus the relevant QSA/qwen4exp
+gates and record the result; until then keep the gap recorded as an accepted limitation.
+
+**Re-entry.** Any clef-2 GGUF on this box or a remote worker.
+Record: `wip/upstream-rebase-261216/DECISIONS.md` D303 HOP-9 amendments, `LEDGER.md` HOP-9.
+
+---
+
+### 479. HOP-10 re-cut attribution sign-off and `patches/README.md` block notes
+
+**What it is.** The HOP-10 re-cut rebuilt the 21-block chain on `c873d177e` at tree
+`71fce1bc35ba287bb06d323ab3ecdffc03851a02` (carry tip `2959a86ef`) with `patches/`, `rdna-boosts-all.patch`
+and `release.json` regenerated. For syntax closure 12 files were deferred wholesale to block `0000`; the
+`patches/FILE-SET-RETIREMENTS.tsv` has 82 transition decision rows and `patches/BLOCK-CLOSURE-ALLOW.tsv` 227
+accepted line-layer rows. The final tree is byte-identical to carry and `validate-set.sh`,
+`check-rung-file-sets.py`, `check-block-closure.py` and `check-credit.sh` are green, but the block-layer
+attribution of the 12 files is coarse and needs maintainer review before any release/tag/push. Separately,
+block contents changed at HOP-10 (re-cut plus the verify-band Q8_1 norm-fusion fix in blocks 0007/0011/0016)
+and `patches/README.md`'s per-block notes have not been updated (AGENTS rule 11).
+
+**Next action.** Get maintainer sign-off on the re-cut attribution before the release cut; update
+`patches/README.md` block notes for the HOP-10 re-cut and the Q8_1 norm-fusion fix, then run
+`scripts/check-credit.sh`.
+
+**Re-entry.** Before any release/tag/push (HOP-12 final re-cut) or any block amendment touching those notes.
+Record: `WORKLOG.md` 261217.003/.005, `wip/upstream-rebase-261216/LEDGER.md` HOP-10, `release.json`.
+
+---
+
+### 480. `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm: no model at the gate's path
+
+**What it is.** At HOP-3/4 `gate-gdn-epi.sh` passed its f32 and merged arms but recorded the Q_ARM=0 K-quant
+`ssm_alpha` arm as REPORTED: the box no longer has a K-quant `ssm_alpha` GGUF at the gate's `MODEL_Q` path
+(Q8_0 is not `mmvq_gdn_epi_type`, and the earlier b3a1f137 PASS covered that arm). This overlaps the existing
+accepted limitation `#343` for Q5_K/Q6_K/IQ4_XS `ssm_alpha` projections with no local GGUF.
+
+**Next action.** Supply or quantize a GDN model whose `ssm_alpha`/`ssm_beta` use Q4_K (or Q5_K/Q6_K/IQ4_XS),
+then run `scripts/gate-gdn-epi.sh MODEL_Q=<that file>` and check the mechanism line; or record the arm as an
+accepted limitation alongside `#343`.
+
+**Re-entry.** A suitable GGUF at `MODEL_Q`, or a gate model-path update.
+Record: `LEDGER.md` HOP-3/4, `TODO.md` accepted limitation `#343`.
+
+---
+
+### 481. `gate-moe-promise.sh` fault arm fails on 3-device capture (`MOE_EXPERT_TAKEOVER_FAULT=1`, exit 134)
+
+**What it is.** Pre-existing (recorded at HOP-4/5, unchanged at HOP-6/9): `gate-moe-promise.sh`'s seq arm
+passes, but its fault arm fails identically on the 3-device capture path with `MOE_EXPERT_TAKEOVER_FAULT=1`
+(abort, exit 134). D302 names `gate-moe-promise.sh` among the gates that prove the delivery's CUDA expert
+cache engine, so this needs an explicit decision.
+
+**Next action.** Triage the fault arm: determine whether the injected fault hits a state the 3-device meta
+capture path cannot survive or exposes a real take-over-promise bug; fix it or record it as an accepted
+limitation, then re-run `gate-moe-promise.sh` on the final tree.
+
+**Re-entry.** Final re-cut release gates, or any change to the MoE cache promise/repair path.
+Record: `LEDGER.md` HOP-4/5/6/9, `wip/upstream-rebase-261216/DECISIONS.md` D302.
+
+---
+
+### 482. final re-cut `check-gen-docs.sh` after HOP-11/12 `arg.cpp` changes
+
+**What it is.** HOP-7 passed `scripts/check-gen-docs.sh` after adding the generated docs for `--service-sock`
+and `--no-chat-input-special`. Later upstream commits (especially HOP-11/12) touch `common/arg.cpp`/help text,
+and the three generated docs (`tools/cli/README.md`, `tools/completion/README.md`, `tools/server/README.md`)
+must be regenerated into the last OFFICIAL block that touches `common/arg.cpp` (never into temporary `0300`).
+
+**Next action.** On the final HOP-12 re-cut tree run `scripts/check-gen-docs.sh`; if it fails, regenerate with
+`llama-gen-docs` and fold the change into the owning official block, then re-run `validate-set.sh` and
+`check-gen-docs.sh`.
+
+**Re-entry.** Final re-cut/HOP-12, or any commit changing `common/arg.cpp` options/help text.
+Record: `LEDGER.md` HOP-7, `AGENTS.md` *Editing the docs*.
 
 ---
 

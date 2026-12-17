@@ -101,8 +101,9 @@ and upstream modified it in 7 commits (+370/−58) plus related files. **The def
 
 ## D304 · `ca230f755` (`common.cuh` split) is a structural port, not a replacement
 
-**Status:** OPEN for resolution at HOP-10 — mechanical direction recorded now, decision needed only if a
-delivery arm cannot be re-homed.
+**Status:** DECIDED / resolved at HOP-10 (2026-12-17) — upstream's split was taken intact; every delivery
+addition was re-homed into the matching new headers; `preserve.py` PASS and the final tree (`71fce1bc`)
+matches carry; no delivery arm needed a stop-and-ask.
 
 **The situation.** Upstream #280 moves ~1 384 lines of `ggml/src/ggml-cuda/common.cuh` into new
 `common-{arch,context,fastdiv,float,launch,math,reduce}.cuh` and adds `mm.cu/.cuh`, `mmq-config.cuh`

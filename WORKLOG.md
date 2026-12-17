@@ -16,6 +16,19 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.006 -- `upstream-rebase-261216` follow-up TODO items filed (#475-#482)
+
+Filed the open follow-ups from HOP-1..HOP-10 in `TODO.md` (maintainer-approved): `#475` `test-backend-sched`
+host-weight "view" case (6/692 failures vs delivery split rule); `#476` D303 measure upstream qwen4exp direct
+depthwise PLE conv (`CONV_2D_DW`) vs delivery r441 fold; `#477` D303 upstream QSA K/V row-list selection vs
+delivery dense fallback; `#478` clef-2 text validation gap (no clef-2 GGUF); `#479` HOP-10 re-cut attribution
+sign-off + `patches/README.md` block notes; `#480` `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm (no model);
+`#481` pre-existing `gate-moe-promise.sh` fault-arm failure; `#482` final re-cut `check-gen-docs.sh`.
+Marked `DECISIONS.md` D304 resolved at HOP-10 and pointed `HANDOFF.md` at the new handles. No delivery patches
+or release artifacts changed by this entry.
+
+---
+
 ## 261217.005 -- `upstream-rebase-261216` HOP-10 closed: width-purity regression fixed; full ladder green on tree `71fce1bc`
 
 **Fix (delivery-side, not the upstream crop).** Root cause of the HOP-10 blocker: the verify-band Q8_1 norm
