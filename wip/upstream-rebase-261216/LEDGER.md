@@ -465,7 +465,7 @@ re-cut `check-gen-docs.sh`).
 
 ---
 
-## HOP-10 — `f5b4584c7..c873d177e` (35 commits; REQUIRED re-cut) — IN PROGRESS 2026-12-17
+## HOP-10 — `f5b4584c7..c873d177e` (35 commits; REQUIRED re-cut) — RECUT DONE 2026-12-17; GATE LADDER OWED
 
 Carry tip `2addad486c5bde622275d16ed9cf9a12b846f486`, tree `41e70b45c2685cfe053aebad8a0c614de2256281`.
 35/35 upstream commits carried (`hop.sh` verified, subjects match); `preserve.py` **PASS** (7 733 FA instances,
@@ -504,3 +504,11 @@ Next: finish block 0000+ re-cut (assign shared `ggml-cuda-instrument.cuh` to blo
 `set` tree == `41e70b45c`, run `make-patches/make-release/validate-set/check-rung-file-sets/check-credit`,
 then the HOP-10 gate ladder and close.
 
+
+
+**HOP-10 re-cut (2026-12-17 261217.003).** Set chain rebuilt on `c873d177e` at tree `41e70b45c` (== carry);
+`validate-set.sh` PASS, `check-rung-file-sets.py` PASS (82 transition decision rows), `check-credit.sh` PASS;
+`check-block-closure.py` PASS 0 after 227 accepted line-layer rows (default allow path fixed to repo root). Caveat:
+12 files were deferred wholesale to block 0000 for syntax closure; final tree byte-identical, layer attribution needs
+maintainer review. HOP-10 validation ladder (preserve.py recheck, KLD, ops, gates, cross-arch, evidence) still owed;
+not yet closed.

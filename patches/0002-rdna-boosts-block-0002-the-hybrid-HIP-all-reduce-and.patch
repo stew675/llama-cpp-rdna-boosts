@@ -1,4 +1,4 @@
-From bc764afda9363c3a64947cea8a721b76dd3ca768 Mon Sep 17 00:00:00 2001
+From 2a0140c9281ed33da0a70ab987b212c68457a940 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -59,18 +59,22 @@ contributor's Windows WDDM arms (2x R9700, Qwen3.8-27B / Qwen4-35B-A3B) remain t
 Linux arms on gfx1201 are +5.1% pp512 for 2 GPUs and +7.8% for 3 GPUs over baseline, with the prefill-logit
 points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1774 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1725 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
- ggml/src/ggml-cuda/allreduce.cuh    |   13 +
- ggml/src/ggml-cuda/fattn-common.cuh |    8 +
- ggml/src/ggml-cuda/fattn-tile.cuh   |    7 +-
- 5 files changed, 1823 insertions(+), 9 deletions(-)
+ ggml/src/ggml-cuda/allreduce.cuh    |    4 +
+ tools/server/server-context.cpp     |    1 +
+ 4 files changed, 1754 insertions(+), 6 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
-index 837e53f80..b3c6e1998 100644
---- a/ggml/src/ggml-cuda/allreduce-hip.cu
+new file mode 100644
+index 000000000..631293eb4
+--- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -1,3 +1,1777 @@
+@@ -0,0 +1,1725 @@
++#include "common-context.cuh"
++#include "common-math.cuh"
++#include "common-reduce.cuh"
 +#include "allreduce.cuh"
 +
 +#if defined(GGML_USE_HIP)
@@ -141,8 +145,6 @@ index 837e53f80..b3c6e1998 100644
 +
 +static __device__ __forceinline__ void ggml_cuda_ar_signal_set(int * p, int token) {
 +    *(volatile int *)p = token;
-+}
-+static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
 +    return *(const volatile int *)p;
 +}
 +
@@ -163,9 +165,6 @@ index 837e53f80..b3c6e1998 100644
 +// ensures each GPU/block's arrival slot lives on its own line, preventing
 +// false-sharing stalls on the polling GPU.
 +static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
-+
-+// WIP tuning instrumentation: max profiled calls (ring).  ~32 tokens of the
-+// 27B at 2-5 ARs/layer/64 layers is plenty for a distribution.
 +static constexpr int  GGML_CUDA_AR_POOL_SIZE = 2;
 +static constexpr uint32_t GGML_CUDA_AR_SPIN_CHECK_DIV = 512;
 +// Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
@@ -180,6 +179,7 @@ index 837e53f80..b3c6e1998 100644
 +
 +
 +template <typename T_dst, typename T_wire>
++static __global__ void ggml_cuda_ar_kernel(
 +        const T_dst  *              sendbuf,
 +        T_dst        *              recvbuf,
 +        T_wire       * __restrict__ host_wire_base,  // contiguous across ranks: (rank*POOL + slot) * BUF_ELEMS
@@ -200,6 +200,7 @@ index 837e53f80..b3c6e1998 100644
 +        T_wire       *              wire_write_base,              // where OUR wire data goes: == host_wire_base, or the peer's VRAM (P2P)
 +        int          *              arrival_write_base,           // where OUR arrival token goes: == arrival_base, or the peer's VRAM (P2P)
 +        bool                        p2p,                          // the read bases are this device's fine-grained VRAM, written by the peer
++        bool                        lite) {                       // P2P only: store-count drain + release flag, no system fences
 +#if defined(RDNA4)
 +    const bool p2p_lite = p2p && lite;
 +#else
@@ -465,6 +466,7 @@ index 837e53f80..b3c6e1998 100644
 +            recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(acc);
 +        }
 +    }
++}
 +
 +// Fused-mode stage kernel (WIP): converts this device's shard (the subgraph's
 +// last node output) to BF16 in a DEVICE scratch buffer and writes the copy-done
@@ -542,11 +544,13 @@ index 837e53f80..b3c6e1998 100644
 +        }
 +        return rc;
 +
++    void free() {
 +        if (host) {
 +            CUDA_CHECK(hipHostFree(host));
 +            host = nullptr;
 +            dev  = nullptr;
 +        }
++    }
 +};
 +
 +struct ggml_cuda_ar_pipeline {
@@ -577,6 +581,12 @@ index 837e53f80..b3c6e1998 100644
 +    ggml_cuda_ar_host_mapping host_wire;     // pinned staging (chunked kernel), contiguous across ranks: [rank*POOL + slot] * buf_bytes
 +    ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
 +    hipStream_t              streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
++    // WHERE A RANK'S WORK RUNS AND WHERE ITS STAGING COMES FROM.  The DELIVERY fills both from each rank's
++    // backend context once per call (`cuda_ctx->stream()`, `cuda_ctx->pool()`), so nothing about its behaviour
++    // moves -- that is why the two entries below are one core with two callers.  The STANDALONE COLLECTIVE
++    // MODULE (`libggml-multi-ar.so`, wip/mixed-ce-allreduce, issue #453) has no backend at all: it fills them
++    // from the streams its caller hands it and from its own allocator at init, which is what lets ONE module
++    // serve a split that spans per-arch libraries.
 +    ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
 +    // Whether the slot's last user recorded ev_pool[*][slot].ker (acquire_slot syncs only then).  The chunked kernel
 +    // path records it only with ker_events (GGML_CUDA_AR_KER_EVENTS=1) or pacing: its slot reuse is already
@@ -759,9 +769,8 @@ index 837e53f80..b3c6e1998 100644
 +}
 +
 +static void ggml_cuda_ar_wait_for_compute(
-+        ggml_cuda_ar_pipeline * p, ggml_backend_cuda_context * cuda_ctx, int rank, int slot) {
++        ggml_cuda_ar_pipeline * p, hipStream_t compute_stream, int rank, int slot) {
 +    ggml_cuda_ar_event_slot & ev = p->ev_pool[rank][slot];
-+    CUDA_CHECK(hipEventRecord(ev.app, cuda_ctx->stream()));
 +    CUDA_CHECK(hipStreamWaitEvent(p->streams[rank], ev.app));
 +}
 +
@@ -769,8 +778,8 @@ index 837e53f80..b3c6e1998 100644
 +// Init / free
 +// ---------------------------------------------------------------------------
 +
- ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
- 
++ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_raw(
++        uint32_t flags) {
 +    if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
 +        GGML_LOG_DEBUG("%s: internal AllReduce supports n_devices in [2, %d] (got %zu); "
 +                       "falling back\n", __func__, GGML_CUDA_MAX_DEVICES, n_devices);
@@ -839,7 +848,8 @@ index 837e53f80..b3c6e1998 100644
 +    }
 +    p->pace             = ggml_cuda_ar_env_u64("GGML_CUDA_AR_PACE", 0) != 0;
 +    p->ker_events       = ggml_cuda_ar_env_u64("GGML_CUDA_AR_KER_EVENTS", 0) != 0 || p->pace;
-+    p->p2p_large        = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE", 0) != 0;
++    // `flags` sets this caller's DEFAULT; the env still overrides in both directions (a diagnostic switch must be
++    // able to turn a default-on path off as well as on).
 +    for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
 +        p->ker_recorded[s] = true;   // pre-recorded at init
 +    }
@@ -876,7 +886,8 @@ index 837e53f80..b3c6e1998 100644
 +            return nullptr;
 +        }
 +        p->streams[i] = stream;
-+
++        // A caller that names its own launch stream owns the ordering on that rank; one that does not gets the
++        // pipeline's own stream, which is the module's case (it has no backend stream to inherit).
 +        for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
 +            bool ok =
 +                hipEventCreateWithFlags(&p->ev_pool[i][s].app, hipEventDisableTiming) == hipSuccess &&
@@ -1036,6 +1047,8 @@ index 837e53f80..b3c6e1998 100644
 +            ggml_cuda_ar_pipeline_free(p);
 +            return nullptr;
 +        }
++        // dev_tmp is only used by the pairwise (n_devices == 2) copy-engine path; skip when
++        // large_kernel owns all host-staged large ARs or when n_devices >= 3.
 +            GGML_LOG_ERROR("%s: hipMalloc for copy scratch failed (%zu bytes) on device %d\n",
 +                           __func__, p->copy_bytes, p->devices[i]);
 +            ggml_cuda_ar_pipeline_free(p);
@@ -1253,7 +1266,6 @@ index 837e53f80..b3c6e1998 100644
 +// post-conversion entirely.
 +template <typename T_src, typename T_dst>
 +        ggml_cuda_ar_pipeline * p,
-+        ggml_backend_t        * backends,
 +        T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
 +        T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
 +        const bool              compute[GGML_CUDA_MAX_DEVICES],
@@ -1267,15 +1279,10 @@ index 837e53f80..b3c6e1998 100644
 +    const int slot = ggml_cuda_ar_acquire_slot(p).slot;
 +    GGML_ASSERT(copy_chunks <= GGML_CUDA_AR_COPY_MAX_CHUNKS);
 +
-+    ggml_backend_cuda_context * cuda_ctx[2] = {};
-+
 +    if (p->p2p_large) {
 +        // 1. Each device's contribution is ready on its AR stream (after its compute, and zeroed if inactive).
 +        for (int i = 0; i < 2; ++i) {
 +            ggml_cuda_set_device(p->devices[i]);
-+            cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-+            GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
-+            ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
 +            if (!compute[i]) {
 +                CUDA_CHECK(hipMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
 +            }
@@ -1296,22 +1303,16 @@ index 837e53f80..b3c6e1998 100644
 +        }
 +        // 3. Each compute stream waits for its own pull (the peer data) and the peer's pull (which reads this device's
 +        //    contribution, so it must finish before this device's add or later work overwrites it), then adds.
-+        for (int i = 0; i < 2; ++i) {
 +            const int peer = 1 - i;
 +            ggml_cuda_set_device(p->devices[i]);
-+            CUDA_CHECK(hipStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
-+            CUDA_CHECK(hipStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[peer][slot].h2d));
 +            const int block_size = 256;
 +            int n_blocks = (int) ((ne + block_size - 1) / block_size);
 +            if (n_blocks > 1024) {
 +                n_blocks = 1024;
 +            }
-+            ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
++            ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, p->compute[i]>>>(
 +                dst_buf[i], reinterpret_cast<const T_src *>(p->dev_tmp[i]), (int) ne);
 +            CUDA_CHECK(hipGetLastError());
-+            CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
-+            CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
-+        }
 +        p->ker_recorded[slot] = true;
 +        p->dev_tmp_kernel_done_valid = true;
 +        return true;
@@ -1320,15 +1321,6 @@ index 837e53f80..b3c6e1998 100644
 +    // Stage 1: both GPUs copy their local contribution to pinned host memory.
 +    for (int i = 0; i < 2; ++i) {
 +        ggml_cuda_set_device(p->devices[i]);
-+        cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-+        GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
-+
-+        ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
-+
-+        // Wait for peer's H2D from our host_large[i] (recorded in the
-+        // previous AR's stage 2) to complete before we overwrite host_large[i].
-+        // host_large_read_done[peer] = peer finished reading host_large[i].
-+        // No-op on the first AR -- no prior record exists.
 +        if (p->host_large_read_done_valid) {
 +            const int peer = 1 - i;
 +            CUDA_CHECK(hipStreamWaitEvent(p->streams[i], p->host_large_read_done[peer]));
@@ -1353,7 +1345,6 @@ index 837e53f80..b3c6e1998 100644
 +    // stays pure-copy and avoids an in-stream copy->compute engine switch every
 +    // AR.  dev_tmp is single-buffered: the AR stream waits cross-stream on the
 +    // prior AR's add_kernel-done event before overwriting it.
-+    for (int i = 0; i < 2; ++i) {
 +        const int peer = 1 - i;
 +        ggml_cuda_set_device(p->devices[i]);
 +
@@ -1378,14 +1369,12 @@ index 837e53f80..b3c6e1998 100644
 +        // Hand off from AR stream (copy engine) to compute stream: compute
 +        // stream waits for all H2Ds to finish, then runs the add_kernel.
 +        CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
-+        CUDA_CHECK(hipStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
-+
 +        const int block_size = 256;
 +        int n_blocks = (int) ((ne + block_size - 1) / block_size);
 +        if (n_blocks > 1024) {
 +            n_blocks = 1024;
 +        }
-+        ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, cuda_ctx[i]->stream()>>>(
++        ggml_cuda_ar_add_kernel<T_dst, T_src><<<n_blocks, block_size, 0, p->compute[i]>>>(
 +            dst_buf[i],
 +            reinterpret_cast<const T_src *>(p->dev_tmp[i]),
 +            (int) ne);
@@ -1394,9 +1383,6 @@ index 837e53f80..b3c6e1998 100644
 +        // Record dev_tmp-released on the compute stream so the next copy_impl
 +        // can wait for the kernel to finish before overwriting dev_tmp.  Also
 +        // record AR-done as ev.ker for acquire_slot's pool-wraparound sync.
-+        CUDA_CHECK(hipEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
-+        CUDA_CHECK(hipEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
-+    }
 +    p->ker_recorded[slot] = true;
 +    p->host_large_read_done_valid = true;
 +    p->dev_tmp_kernel_done_valid = true;
@@ -1412,7 +1398,6 @@ index 837e53f80..b3c6e1998 100644
 +template <typename T_src, typename T_dst>
 +static bool ggml_cuda_ar_allreduce_copy_outer(
 +        ggml_cuda_ar_pipeline * p,
-+        ggml_backend_t        * backends,
 +        T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
 +        T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
 +        const bool              compute[GGML_CUDA_MAX_DEVICES],
@@ -1421,7 +1406,6 @@ index 837e53f80..b3c6e1998 100644
 +    GGML_ASSERT(outer_max_elems > 0);
 +
 +    bool ok = true;
-+    for (int64_t outer_start = 0; outer_start < ne && ok; outer_start += outer_max_elems) {
 +        const int64_t outer_ne     = std::min(outer_max_elems, ne - outer_start);
 +        T_src * src[GGML_CUDA_MAX_DEVICES] = {};
 +        T_dst * dst[GGML_CUDA_MAX_DEVICES] = {};
@@ -1429,32 +1413,20 @@ index 837e53f80..b3c6e1998 100644
 +            src[i] = src_buf[i] + outer_start;
 +            dst[i] = dst_buf[i] + outer_start;
 +        }
-+        ok = ggml_cuda_ar_allreduce_copy_impl<T_src, T_dst>(
-+            p, backends, src, dst, compute, outer_ne, outer_nbytes);
-+    }
 +    return ok;
- }
++}
 +
-+bool ggml_cuda_ar_allreduce(
++// THE CORE: an in-place sum over `n` device pointers.  It takes exactly what the algorithm needs -- one pointer
++// per rank, the element count, the type and the per-rank COMPUTE flag -- and it launches on `p->compute[i]`
++// with staging from `p->pools[i]`.  It has no backend handle and reads no backend state, so ONE compiled copy
++// of it can serve every rank of a split that spans per-arch libraries; `ggml_cuda_ar_allreduce` below is the
++// delivery's caller and derives those arguments from its tensors and its contexts.
 +        ggml_cuda_ar_pipeline * p,
-+        ggml_backend_t        * backends,
-+        ggml_tensor           ** tensors) {
 +    GGML_ASSERT(p != nullptr);
-+
 +    const int n = p->n_devices;
 +    GGML_ASSERT(n >= 2);
-+
-+    const ggml_type input_type = tensors[0]->type;
 +    GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
-+
-+    const int64_t ne = ggml_nelements(tensors[0]);
 +    GGML_ASSERT(ne > 0);
-+
-+    // Hard-cap recovery: if a previous chunked kernel waited past the HARD cap
-+    // (the peer is not merely late), the kernel set the host-mapped poison flag
-+    // and left its tensor holding the local shard.  Run this call through the
-+    // meta-backend butterfly (self-contained, no two-sided protocol) to re-sync
-+    // both devices; the chunked path resumes on the next call.
 +    if (*(volatile int *) p->poison.host != 0) {
 +        *(volatile int *) p->poison.host = 0;
 +        GGML_LOG_WARN("internal AR: peer arrival not observed within the %u ms hard cap "
@@ -1481,8 +1453,6 @@ index 837e53f80..b3c6e1998 100644
 +
 +    const ggml_type kernel_type = use_bf16 ? GGML_TYPE_BF16 : input_type;
 +    GGML_ASSERT(p->buf_bytes >= type_size);
-+    ggml_backend_cuda_context * prof_ctx = static_cast<ggml_backend_cuda_context *>(backends[0]->context);
-+    hipStream_t prof_stream = prof_ctx->stream();
 +    const bool prof_on = p->prof_enabled && p->prof_n < GGML_CUDA_AR_PROF_MAX;
 +    if (prof_on) {
 +        ggml_cuda_set_device(p->devices[0]);
@@ -1495,15 +1465,6 @@ index 837e53f80..b3c6e1998 100644
 +    // --- end WIP instrumentation ---
 +
 +    bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
-+    for (int i = 0; i < n; ++i) {
-+        compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
-+    }
-+
-+    // Decide between copy-engine and chunked kernel paths based on the working
-+    // type's actual byte count.  No upper bound: copy_outer slices reductions
-+    // larger than copy_bytes into copy_bytes-sized pieces.
-+    // Copy-engine path is pairwise (n_devices == 2); larger fanouts use the
-+    // chunked kernel, which handles any size via chunking.
 +    const bool use_copy_engine =
 +        p->n_devices == 2 &&
 +        p->copy_threshold > 0 &&
@@ -1520,30 +1481,17 @@ index 837e53f80..b3c6e1998 100644
 +    // (chunked kernel path) and the combined add kernel (copy_engine path)
 +    // both accumulate into the F32 tensor data directly, so an inactive
 +    // shard's accumulator must start at zero.
-+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-+                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
 +                ggml_cuda_set_device(p->devices[i]);
 +    ggml_cuda_pool_alloc<nv_bfloat16> bf16_tmp[GGML_CUDA_MAX_DEVICES];
-+    if (use_copy_engine && use_bf16) {
 +        to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
 +        for (int i = 0; i < n; ++i) {
-+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-+            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
 +            // wip/slab-transient-absorption (step 2b): this scratch is held across the copy-engine
 +            // sub-launches of the whole all-reduce, so it must not come from the prefill-only wide band.
-+            ggml_cuda_pool_wide_pin wide_pin(cuda_ctx->pool());
-+            bf16_tmp[i].pool = &cuda_ctx->pool();
 +            bf16_tmp[i].alloc(ne);
 +            ggml_cuda_set_device(p->devices[i]);
-+            if (compute_flag[i]) {
-+                to_bf16(tensors[i]->data, bf16_tmp[i].get(), ne, cuda_ctx->stream());
 +                CUDA_CHECK(hipGetLastError());
-+            } else {
-+                CUDA_CHECK(hipMemsetAsync(bf16_tmp[i].get(), 0, nbytes, cuda_ctx->stream()));
-+            }
 +            copy_src_ptr[i] = bf16_tmp[i].get();
 +        }
-+    }
 +
 +    bool ok = true;
 +    if (use_large_kernel) {
@@ -1656,7 +1604,7 @@ index 837e53f80..b3c6e1998 100644
 +
 +        // Dispatch into copy_impl with explicit src/dst types.  When use_bf16
 +        // is on, the wire type is BF16 (src = bf16_tmp) and the accumulator
-+        // is F32 (dst = tensors[i]->data); the combined add kernel rounds dst
++        // is F32 (dst = ptrs[i]); the combined add kernel rounds dst
 +        // through BF16 for bit-equivalence and writes F32 directly, so no
 +        // post-conversion is needed.  Otherwise src == dst (same native type).
 +        if (use_bf16) {
@@ -1670,20 +1618,10 @@ index 837e53f80..b3c6e1998 100644
 +                }
 +                case GGML_TYPE_BF16: {
 +                    nv_bfloat16 * buf[GGML_CUDA_MAX_DEVICES] = {};
-+                    for (int i = 0; i < n; ++i) {
-+                        buf[i] = static_cast<nv_bfloat16 *>(tensors[i]->data);
-+                    }
-+                    ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, nv_bfloat16>(
-+                        p, backends, buf, buf, inner_compute, ne);
 +                    break;
 +                }
 +                case GGML_TYPE_F16: {
 +                    half * buf[GGML_CUDA_MAX_DEVICES] = {};
-+                    for (int i = 0; i < n; ++i) {
-+                        buf[i] = static_cast<half *>(tensors[i]->data);
-+                    }
-+                    ok = ggml_cuda_ar_allreduce_copy_outer<half, half>(
-+                        p, backends, buf, buf, inner_compute, ne);
 +                    break;
 +                }
 +                default:
@@ -1717,15 +1655,6 @@ index 837e53f80..b3c6e1998 100644
 +                    }
 +                }
 +                ggml_cuda_set_device(p->devices[i]);
-+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-+                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
-+                hipStream_t stream = cuda_ctx->stream();
-+
-+                char * data = static_cast<char *>(tensors[i]->data) + chunk_start * (int64_t) input_type_size;
-+
-+                // Match RCCL/meta-backend semantics: inactive shards contribute
-+                // zeros.  On the BF16 path the F32 tensor data was already
-+                // zeroed up-front (above), so per-chunk zeroing isn't needed.
 +                if (!compute_flag[i] && !use_bf16) {
 +                    CUDA_CHECK(hipMemsetAsync(data, 0, chunk_dst_bytes, stream));
 +                }
@@ -1845,14 +1774,35 @@ index 837e53f80..b3c6e1998 100644
 +    // --- end WIP instrumentation ---
 +
 +    return ok;
-+}
 +
++// ---------------------------------------------------------------------------
++// The 2-rank copy-engine SINGLE-EXCHANGE form (TODO #461; `ggml_cuda_ar_ce_scratch` in allreduce.cuh).
++//
++// WHY IT IS HERE AND NOT IN `ggml-cuda.cu`.  It was the delivery's own arm there, and the cross-architecture
++// collective module -- which compiles THIS file, for every architecture its image carries -- could not use it while
++// it lived in one per-arch library.  On a fully-resident MoE that is where the whole remaining gap was: prefill is
++// comm-dominated, `ce` reads 7038.51 t/s at pp2048 on Qwen4-35B-A3B Q8_0 where the pipeline this file carries
++// reads 4817.19 in the SAME library, and the module read 4996.10 across the boundary (measured on `radix`,
++// gfx1201 + gfx1100, `-sm tensor -ts 1/1`, ub 2048, r463 tree).  Moving the algorithm rather than copying it keeps
++// ONE implementation, so the two callers cannot drift.
++//
++// THE ALGORITHM.  Each rank stages its whole contribution as bf16, ships that partial to the peer once, and both
++// ranks form every element themselves as f32(bf16(f32(own) + f32(peer))) -- the rounding the owner's
++// `ggml_cuda_ce_add_bf16` followed by the widen would give (fp32 addition is commutative, so both ranks agree bit
++// for bit).  Same bytes on the link as the two-phase reduce-scatter + all-gather, ONE cross-device dependency
++// instead of two, and no separate reduce / convert passes.  `GGML_CUDA_AR_CE_SINGLE=0` restores each caller's own
++// fallback (the delivery's two-phase form, the module's peer-pulled copy-engine path).
++
++// The single-exchange form's kernel.  `a` is this rank's staged partial, `b` the peer's, `o` this rank's output
++// (F32).  Not static-only: the delivery's sequence-parallel reduce-scatter and its per-rank `mixedce` exchange
++// keep the same rounding, and reach it through the launcher below rather than a cross-TU kernel launch.
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
-index 39b23bed7..a5e3a3a44 100644
+index 2c7bfc397..afa787462 100644
 --- a/ggml/src/ggml-cuda/allreduce.cu
 +++ b/ggml/src/ggml-cuda/allreduce.cu
-@@ -1,6 +1,6 @@
+@@ -2,7 +2,7 @@
+ #include "common-math.cuh"
  #include "allreduce.cuh"
  
 -#if !defined(GGML_USE_MUSA)
@@ -1860,7 +1810,7 @@ index 39b23bed7..a5e3a3a44 100644
  
  #include "convert.cuh"
  #include "ggml-impl.h"
-@@ -814,6 +814,9 @@ bool ggml_cuda_ar_allreduce(
+@@ -816,6 +816,9 @@ bool ggml_cuda_ar_allreduce(
          for (int i = 0; i < n; ++i) {
              auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
              GGML_ASSERT(cuda_ctx->device == p->devices[i]);
@@ -1870,7 +1820,7 @@ index 39b23bed7..a5e3a3a44 100644
              bf16_tmp[i].pool = &cuda_ctx->pool();
              bf16_tmp[i].alloc(ne);
              ggml_cuda_set_device(p->devices[i]);
-@@ -957,12 +960,12 @@ bool ggml_cuda_ar_allreduce(
+@@ -959,12 +962,12 @@ bool ggml_cuda_ar_allreduce(
      return ok;
  }
  
@@ -1887,7 +1837,7 @@ index 39b23bed7..a5e3a3a44 100644
  // a nullptr pipeline as "init failed" and silently falls back to the meta
  // backend's generic AllReduce.
  ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
-@@ -974,4 +977,19 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
+@@ -976,4 +979,19 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
      return false;
  }
  
@@ -1909,81 +1859,29 @@ index 39b23bed7..a5e3a3a44 100644
 +
 +#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 diff --git a/ggml/src/ggml-cuda/allreduce.cuh b/ggml/src/ggml-cuda/allreduce.cuh
-index 76205d323..188367b4a 100644
+index 76205d323..ab1d8e688 100644
 --- a/ggml/src/ggml-cuda/allreduce.cuh
 +++ b/ggml/src/ggml-cuda/allreduce.cuh
-@@ -27,3 +27,16 @@ bool ggml_cuda_ar_allreduce(
+@@ -27,3 +27,7 @@ bool ggml_cuda_ar_allreduce(
      ggml_backend_t        * backends,
      ggml_tensor           ** tensors);
  
-+// ---------------------------------------------------------------------------
-+// ggml_cuda_ar_stage_hook_run() right before cudaStreamEndCapture so the AR
-+// stage kernel (shard -> wire + arrival token) becomes the captured graph's
-+// LAST node.  With the stage inside the graph, the wire data + arrival token
-+// are ready at each device's subgraph-end instead of after the separate AR
-+// kernel's dispatch (which carries a per-device graph->kernel premium of up
-+// to ~12 us on the late card).  The reduce kernel validates that the stage
-+// actually ran and falls back to in-kernel staging otherwise, so prefill /
-+// warmup / graphs-off are never broken.  Not for integration.
 +void ggml_cuda_ar_stage_hook_set(int device, ggml_cuda_ar_stage_fn fn, void * user_data);
 +
 +// Called by the CUDA backend during graph capture.  No-op when no hook is
 +// registered for `device` (the common case).
-diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index fe0a40361..84d4bd717 100644
---- a/ggml/src/ggml-cuda/fattn-common.cuh
-+++ b/ggml/src/ggml-cuda/fattn-common.cuh
-@@ -938,6 +938,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
- };
- 
-             const nv_bfloat162 * const __restrict__ KV, float * const __restrict__ tile_KV, const int D2, const int stride_KV,
-+                    ggml_cuda_memcpy_1<sizeof(tmp_in)>(
-+                        tmp_in, !oob_check || i < i_sup ? KV + int64_t(k_VKQ_0 + i)*stride_KV + k*h2_per_chunk : zero);
- template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
- static __device__ __forceinline__ void flash_attn_load_tile(
-         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
-@@ -1637,6 +1639,12 @@ void launch_fattn(
-                 // it were one more (max, rowsum) pair.  Passing them to every chunk would count them
-                 // n_chunks times.
-                 (sinks && ci == 0) ? ((const float *) sinks->data) : nullptr,
-+                int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
-+                int32_t(c_nb11 / sizeof(T_K_stride)), int32_t(c_nb12 / sizeof(T_K_stride)), int64_t(c_nb13 / sizeof(T_K_stride)),
-+                int32_t(c_nb21 / sizeof(T_V_stride)), int32_t(c_nb22 / sizeof(T_V_stride)), int64_t(c_nb23 / sizeof(T_V_stride)),
-+                mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-+                mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-+                mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
-     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
-         (const float2 *) Q->data,
-diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 4de0bdc51..e20d4319d 100644
---- a/ggml/src/ggml-cuda/fattn-tile.cuh
-+++ b/ggml/src/ggml-cuda/fattn-tile.cuh
-@@ -800,13 +800,13 @@ static __global__ void flash_attn_tile(
- 
-     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
- 
--    const int stride_K2   = s11;
--    const int stride_V2   = s21;
-+    const int stride_K2   = s11 / int(sizeof(T_K));
-+    const int stride_V2   = s21 / int(sizeof(T_V));
-     const int stride_mask = s31;
- 
-     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
- 
--    constexpr int cpy_nb = 16;
-+    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-     constexpr int cpy_ne = cpy_nb / 4;
- 
-     constexpr int cpw = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp.
-@@ -827,6 +827,7 @@ static __global__ void flash_attn_tile(
-     __shared__ half2 KV_tmp[nbatch_fa * (nbatch_K/2 + cpy_ne) + DVp-DV];
-     __shared__ half  KQ[ncols * nbatch_fa];
-     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
-+    // Native BF16 tiles with FP32 math need v_dot2_f32_bf16 (RDNA3+, device pass only).
- #else
-     __shared__ float Q_tmp[ncols * DKQ];
-     __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 9c6e06270..07d0e56af 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1413,6 +1413,7 @@ private:
+                 if (gpu == nullptr) {
+                     SLT_INF(slot, "%s\n", state_on_device
+                             ? "speculative checkpoints of the target in host memory: the target is not on exactly one GPU"
++                            : "speculative checkpoints of the target in host memory: the context's state is not offloaded (--no-kv-offload / -ngl 0)");
+                 } else {
+                     const size_t need = llama_state_seq_get_size_ext(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                     size_t free = 0;
 -- 
 2.56.1
 

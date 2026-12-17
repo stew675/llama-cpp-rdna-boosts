@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.003 -- `upstream-rebase-261216` HOP-10 re-cut completed (tree `41e70b45c`, validate-set green; gate ladder owed)
+
+**Recut.** Rebuilt the 21-block chain on `c873d177e` (base `c873d177e`, base_tree
+`6b3ff69c61135ab6aa79e5175f8228d0a52271c2`) to tree `41e70b45c2685cfe053aebad8a0c614de2256281` == carry tree.
+`rebase-261216/set` tip `da4869356`; `make-patches.sh` / `make-release.sh` regenerated `patches/`, `rdna-boosts-all.patch`
+and `release.json` (release field inherited `v20-8e821c729-r545`, base now `c873d177e`; derivation tip `05c4bd1fa`,
+tree `41e70b45c`). `validate-set.sh` **PASS** (strict 21/21 on fresh tarball, tree match, closure 0, syntax 76/ratchet,
+credit OK, file-set 0 unexplained). `check-rung-file-sets.py` PASS with 82 transition rows in
+`patches/FILE-SET-RETIREMENTS.tsv`; `check-block-closure.py` PASS with 227 accepted line-layer rows in
+`patches/BLOCK-CLOSURE-ALLOW.tsv` (the default allow path now resolves relative to the script repo, fixing a CWD
+latent bug in `validate-set.sh`'s call). `check-credit.sh` 0 debt.
+
+**Finding / caveat for maintainer review.** The recut was built by ownership reconstruction from the carried
+history (blame/provenance) plus a syntax-closure attribution pass; 12 files whose rung syntax could not be closed
+by ownership alone were deferred wholesale to block `0000`, producing the large file-set/closure allowlist
+entries above. Final tree is byte-identical to carry (every delivery line preserved; common.cuh split intact), but
+the block-layer attribution of those 12 files is coarse and should be reviewed before shipping. `ggml-cuda-instrument.cuh`
+remains in its natural shared block assignment.
+
+**Still owed before HOP-10 close:** HOP-10 validation ladder on tree `41e70b45c` (preserve.py recheck, gates/op-matrix/KLD,
+cross-arch 9B, gate evidence recording). `~/llama.cpp` clean on `rebase-261216/carry` @ `2addad486`; `rebase-261216/set`
+= `da4869356` (tree `41e70b45c`).
+
+---
+
 ## 261217.002 -- `upstream-rebase-261216` HOP-10 carried to `c873d177e` (35 commits, 299/348 total); re-cut in progress
 
 **What was carried.** 35 upstream commits `f5b4584c7..c873d177e`; carry tip

@@ -293,7 +293,7 @@ def export_owners(tree):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--patches", default="patches")
-    ap.add_argument("--allow", default="patches/BLOCK-CLOSURE-ALLOW.tsv")
+    ap.add_argument("--allow", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "patches", "BLOCK-CLOSURE-ALLOW.tsv"))
     ap.add_argument("-v", "--verbose", action="store_true")
     # THE RATCHET (T6, the maintainer's `middle path` of 2026-11-29): the count may not GROW.  The r382 set
     # reads 32, and every one of them is a real inversion the re-cut must remove -- but a gate that is red from

@@ -17,7 +17,7 @@ HOP-10 gates not yet run; `patches/`/`release.json` still r545.
 
 | | |
 |---|---|
-| delivery set | `v20-8e821c729-r545`, tip `5c0a68813`, tree `263860adbb3ed340387c919573c44a448387682d`, 20 official `0000`–`0019` + temporary `0300`, no optional, no `0301` |
+| delivery set | re-cut on base `c873d177e`: patches/ 21 blocks, release.json base `c873d177e`, derived tip `05c4bd1fa`, tree `41e70b45c`, release string inherited `v20-8e821c729-r545`, 20 official `0000`–`0019` + temporary `0300`, no optional, no `0301` |
 | new upstream snapshot | `c4b6890f8` (`origin/master`, 2026-12-16); `master` in `~/llama.cpp` ff'd to it |
 | campaign branches (in `~/llama.cpp`) | `rebase-261216/carry` = `2addad486` (tree `41e70b45c`, clean HOP-10 rung, build matches); `rebase-261216/up` = `c873d177e` (HOP-10 anchor); `rebase-261216/hop9-wip` = stale checkpoint `3e6264c6c`; `rebase-261216/set` = not cut; `rdna-boosts` = released fork branch (untouched) |
 | delivery repo branch | `rebase-261216` (keep `main` stable; merge back at the very end) |
@@ -28,7 +28,7 @@ HOP-10 gates not yet run; `patches/`/`release.json` still r545.
 
 `~/llama.cpp` is clean on `rebase-261216/carry` @ `2addad486` (tree `41e70b45c`). Build matches that tree.
 
-1. **Required re-cut** per PROCEDURE §6: start from `rebase-261216/up` (`c873d177e`), apply the r545 patches
+1. HOP-10 re-cut **DONE** (see `WORKLOG.md` 261217.003; `rebase-261216/set` = `da4869356`, tree `41e70b45c`; `patches/`, `release.json` regenerated; `validate-set.sh`, `check-rung-file-sets.py`, `check-block-closure.py`, `check-credit.sh` PASS). Caveat: 12 files were deferred wholesale to block 0000 for syntax closure, producing 82 file-set and 227 closure decision rows; final tree byte-identical to carry; review layer attribution with maintainer before shipping. Original re-cut notes: start from `rebase-261216/up` (`c873d177e`), apply the r545 patches
    with `scripts/apply-all.sh` (`RDNA_BRANCH=rebase-261216/set`), resolve block by block in the SOURCE tree,
    require `set` tree == `41e70b45c`. Block 0000's first attempt stopped with 16 conflicted files recorded in
    `work/hop-10-recut-block0000-conflicts.txt` (the `common.cuh` split re-home, `ggml-cuda.cu`, FA/MM files,
@@ -40,7 +40,7 @@ HOP-10 gates not yet run; `patches/`/`release.json` still r545.
    `validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`.
    (The re-cut attempt of 2026-12-17 was cleanly aborted with `git am --abort` and `rebase-261216/set` deleted;
    nothing was left half-applied. `hop-10-conflicts.txt` holds the size estimate.)
-2. **HOP-10 gate ladder** on the final tree `41e70b45c` (all still owed):
+2. **HOP-10 gate ladder** on the final tree `41e70b45c` (all still owed; tree unchanged so carry build matches):
    `preserve.py --before f5b4584c7 c3465177e --after c873d177e 2addad486` (already PASS once; re-run after any
    re-cut change), coherence (`1c5d32ac537d`, already green), `gate-prefill-logits.sh` canonical
    (`0.000017 / 99.922 %`, never `--record`), `test-backend-ops -o FLASH_ATTN_EXT -o MUL_MAT -o MUL_MAT_ID` +
