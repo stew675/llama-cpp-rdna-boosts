@@ -196,3 +196,26 @@ into `ggml-cuda/ggml-cuda-instrument.cuh` so `ggml-cuda.cu` and the new `mm.cu` 
 `mm_fusion_args` structs moved from `common.cuh` to `mm.cuh`, `mmq_args`/gate declarations moved to
 `mmq-config.cuh`/`mm.cuh`, and C++ template defaults were moved to the forward declarations; all delivery
 symbols/knobs remain present in the tree (no lost capability).
+
+### HOP-11 carry notes (2026-12-17) — union outcomes, no new stop-and-ask
+
+* **`d316259b1` (shared draft/target compute buffers, T-87).** Union taken: upstream's refcounted compute-buffer
+  pool/generation and child schedulers are integrated with the delivery's `drop_buffers`/layout-validity/probe path,
+  its two-lane lane scheduler, `sched_alt` and Meta view-slot ownership. `sched_shared_parent` refuses sharing when the
+  parent's upstream MoE-cache borrow is active. No delivery arm was removed or default-changed.
+* **`f8b2ea0be` (upstream MoE cache prefill-scratch borrow, D302).** Upstream engine stays whole and dormant
+  (`--moe-cache-mib` default off); the delivery's CUDA expert cache remains primary. The new
+  `moe_cache_borrow_invalidate()` hooks and prefill-scratch borrow are carried on the upstream side; the delivery's
+  `kv_pool_bytes` accessor and narrow-2/alt scheduler paths are preserved.
+* **`96ffc6887` (BF16 residual into MMVQ/MMVF, T-82).** The matcher/guard hunks are ported into
+  `ggml-cuda-try-fuse.cu`. The upstream MMVF/MMVQ BF16-bias write-back requires the `T_dst` result template that the
+  delivery deliberately does not carry (HOP-8 resolves BF16 MUL_MAT results through the dispatch-level F32 temporary
+  and guards fused matvec paths to F32 result/bias; LEDGER HOP-8). The kernel hunks were therefore not taken and the
+  tip fixup `2cbc677fe` restores the F32-result custom kernels; BF16 results still work through the HOP-8 dispatch path.
+* **`3f4c934b9` (BF16 SSM_CONV and GDN q/k/v, T-82).** Union: `T` templating carried into the delivery GDN/MMA/SSM
+  kernels with all delivery arms kept (NG, beta-sigmoid fusion, deferred state gather, replay, prologue, fixed-D tail,
+  chunked prefill). Chunked prefill is F32-q/k/v only (`if constexpr (T == float)`), so BF16 q/k/v takes the
+  sequential/MMA kernel; the prologue stays F32-only. No delivery capability dropped.
+* **`4530d1c83` (MUL_MAT_ID contiguous tiles).** Upstream's per-expert `tile_spec` indexing was ported into the
+  delivery's shared `mm_ids_write_tile_spec` writer (generic and 512-expert fast path both use it).
+

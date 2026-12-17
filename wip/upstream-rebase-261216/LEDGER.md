@@ -22,7 +22,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7801/7801, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-mixed-kv` 14/14, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean, T-3/T-74 reviewed | **DONE** 2026-12-16 |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | `32c0e879e093e044fcaf7c78c085b574f66648d9` | PASS (1 accepted file + 88 re-homed struct lines; D306) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7813/7813, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-tq` 18/18, `gate-qsa-multiseq-purity` 21/21, `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, shlib 16/16, local 9B `aa6691ba9089`, faults clean, T-3/T-74 reviewed | **DONE** 2026-12-17 |
 | **HOP-10** | `f5b4584c7..c873d177e` | 35 | `71fce1bc` (`2959a86ef`, fix folded at tip) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | recut DONE (`set`=`a9aafa115`, tree `71fce1bc`, derived tip `bf67005c3`); caveat 12 wholesale files + 82/227 allowlist rows | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7817, MUL_MAT 3067, MUL_MAT_ID 1596, touched ops, `gate-tq` 18/18, `gate-qsa` 21/21, `gate-qwen4exp-quant`, `gate-ple-conv`, `gate-norm-rows-alias`, `gate-meta-slot`, `gate-hc-fusions` (3-GPU), `gate-mixed-kv --build` 14/14 (width purity q8_0/q8_0 + q5_1 + q4_0), `gate-spec-purity` PASS, shlib 16/16, 9B `aa6691ba9089` on all 3 arches, faults clean | **DONE** 2026-12-17 |
-| **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
+| **HOP-11** | `c873d177e..191ce2bbe` | 30 (+1 fixup at tip) | `61c8eb5a8` (`2cbc677fe`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-10 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7822/7822, MUL_MAT_ID 1597/1597, GDN 118/118, SSM_CONV 77/77, RMS_NORM 121/121, `gate-gdn-epi` PASS (f32+merged; Q4_K model absent REPORTED), `gate-mtp-dev-rows`/`gate-mtp-hnorm`/`gate-ckpt-reuse` PASS, `gate-mixed-kv --build` 14/14, shlib 16/16, faults clean | **DONE** 2026-12-17 |
 | **HOP-12** | `191ce2bbe..c4b6890f8` | 18 | – | – | – | – | REQUIRED | – | |
 
 ---
@@ -548,3 +548,58 @@ purity q8_0/q8_0 + q8_0/q5_1 + q8_0/q4_0, text/refusal/QSA arms; run with `LLAMA
 recorded with `gate-evidence.sh` for tree `71fce1bc35ba287bb06d323ab3ecdffc03851a02`. Recut attribution caveat
 (12 wholesale block-0000 files, 82 file-set rows + 227 closure allowlist rows; final tree byte-identical to carry)
 still needs maintainer review before any release/tag/push.
+
+
+---
+
+## HOP-11 — `c873d177e..191ce2bbe` (30 commits + 1 fixup) — DONE 2026-12-17
+
+Carry tip `2cbc677fe`, tree `61c8eb5a8b018c750967f2d394f8bf83e62c0b8a`. All 30 upstream commits carried
+(`hop.sh` verified, subjects match); `preserve.py` PASS (7 733 FA instances, 1 188 files, 19 CLI options,
+197 `#define`s, 615 env vars, 0 lost/renamed; 24 pre-existing unreachable tile instances unchanged); `all`
+build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 = **`1c5d32ac537d`** (== HOP-10). One fixup commit at the
+tip (`2cbc677fe`) keeps MMVF/MMVQ on the HOP-8 F32-result convention (below).
+
+**Conflict resolutions (10 stops incl. 2 fusion.cu modify/delete):**
+* `4f0f9685e` (flaky kv idle-slot test): union; kept delivery's lazy-idle/parking tests (`test_idle_slots_stay_resident`,
+  eager kill switch) and took upstream's `wait_for_tag` + `/slots` deterministic assertions, plus the stopped-log checks.
+* **`d316259b1` (draft/target shared compute buffers, T-87):** union. `ggml-alloc.c`: delivery's chunk-quantised
+  compute allocation/margin kept and upstream's `min_sizes` threaded through `ggml_vbuffer_alloc`; merged shared
+  pool/generation (`ggml_gallocr_buf_pool_*`, `alloc_gen`, `can_reuse`), delivery's probe path keeps reporting
+  `buffers_grown` (no `shared && no_alloc` short-circuit) and `drop_buffers` bumps the pool generation; `needs_realloc`
+  combines `layout_valid` with upstream's NULL-buffer check. `ggml-backend.cpp`: upstream's `shared` growth
+  notification integrated with delivery's probe/no-sync multi-device rule; `drop_buffers` and `new_child`/`can_reuse`
+  both kept. `llama-context.{cpp,h}`: child sharing unioned with delivery's alt scheduler, meta view slots, two-lane
+  lane-scheduler and `PIPE` reuse rule; `sched_alt_select` creates a second child scheduler where sharing is available;
+  destructor/registration/breakdown kept both branches.
+* **`f8b2ea0be` (upstream MoE cache prefill-scratch borrow, D302):** union; upstream engine stays separate/dormant
+  (`--moe-cache-mib` default off); kept delivery's `kv_pool_bytes` and added `llama_test_get_moe_cache_borrow_info`;
+  `sched_shared_parent` refuses a parent whose upstream borrow is active; delivery's narrow-2/alt paths kept.
+* `4530d1c83` (MUL_MAT_ID contiguous tiles per expert): ported upstream's per-expert `tile_spec` indexing into the
+  delivery's shared `mm_ids_write_tile_spec` (used by both generic and 512-expert fast path); comments updated.
+* **`96ffc6887` (BF16 residual into MMVQ/MMVF, T-80/T-82):** ported the `fusion.cu` matcher changes into
+  `ggml-cuda-try-fuse.cu` (`ggml_cuda_bias_has_dst_strides`, same-shape+stride check, self-bias reject, MMVF
+  `tensors_overlap(bias_node, src1)` guard, BF16-bias predicate). The upstream MMVF/MMVQ kernel BF16-write-back
+  assumes `T_dst`, which the delivery's HOP-8 BF16-result convention deliberately does not carry (HOP-8 resolves
+  BF16 MUL_MAT results through the dispatch-level F32 temporary and guards fused matvec paths to F32 result/bias).
+  Build caught the dangling `T_dst`; fixup `2cbc677fe` reverts those two kernel hunks, keeping the delivery fused
+  kernels F32-result while the HOP-8 dispatch path continues to serve BF16 results.
+* **`3f4c934b9` (BF16 SSM_CONV and GDN q/k/v, T-82):** union. `gated_delta_net.cu`/`gated-delta-net-mma.*`/
+  `ssm-conv.cu` templated on input type `T` (F32/BF16) while preserving delivery `NG`, `beta_sigmoid`, `s_ids`/
+  deferred gather, replay, prologue, fixed-D tail and chunked prefill; chunked prefill is `if constexpr (T==float)`
+  (its kernels read F32 q/k/v) so BF16 q/k/v takes the sequential/MMA path; prologue remains F32-only per upstream
+  and `gdn_rms_norm_scale` path; `fusion.cu` SSM_CONV BF16 checks ported into `ggml-cuda-try-fuse.cu`; CPU/CANN/
+  Metal/SYCL auto-merged; upstream's new BF16 test cases adapted to delivery's `K` constructor parameter.
+* Other upstream commits auto-merged (d277 BF16 RMS_NORM dispatch, 94f CPU tiled FA, Vulkan/Metal/RPC/SYCL/CI/UI).
+
+**Validation on final tree `61c8eb5a8` (gfx1201, ROCm 10.2):** `preserve.py` PASS; `all` build ok; coherence
+**`1c5d32ac537d`**; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**; `test-backend-ops`
+**FLASH_ATTN_EXT 7822/7822**, **MUL_MAT_ID 1597/1597**, **GATED_DELTA_NET 118/118**, **SSM_CONV 77/77**,
+**RMS_NORM 121/121**; `gate-gdn-epi.sh` PASS (`GPU=0,1,2 GPU_MERGED=0,1,2`; f32 + merged arms all PASS;
+Q4_K `ssm_alpha` model absent REPORTED as #480); `gate-mtp-dev-rows` PASS (`ef279d67a708`, acceptance 84/126),
+`gate-mtp-hnorm` PASS (`b5a372227fa8`, grouped vs whole-width acceptance 0.71076/0.69623), `gate-ckpt-reuse` PASS;
+`gate-mixed-kv.sh --build` PASS **14/14** (`LLAMA_SRC=~/llama.cpp`: FA 7830/7814/7814, QSA 53/53, width purity
+q8_0/q8_0 + q8_0/q5_1 + q8_0/q4_0, text/refusal/QSA arms, journal clean); `check-shlib-symbols` 16/16; local GPU
+faults clean. A first parallel invocation of `gate-gdn-epi` + MTP gates was invalid (GPU contention/OOM); rerun
+sequentially on an idle box gave the PASSes above. Evidence recorded for tree
+`61c8eb5a8b018c750967f2d394f8bf83e62c0b8a`. HOP-12 (`191ce2bbe..c4b6890f8`, 18 commits, REQUIRED final re-cut) is next.

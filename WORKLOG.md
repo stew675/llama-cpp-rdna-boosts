@@ -16,6 +16,33 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.007 -- `upstream-rebase-261216` HOP-11 closed: 30 commits carried; delivery ladder green on tree `61c8eb5a8`
+
+Carried `c873d177e..191ce2bbe` (30 commits) plus one tip fixup `2cbc677fe` onto `rebase-261216/carry`; tree
+`61c8eb5a8b018c750967f2d394f8bf83e62c0b8a`. `hop.sh` verified all 30 (`-x` trailers, subjects match); `preserve.py`
+**PASS** (7 733 FA instances, 1 188 files, 19 CLI options, 197 `#define`s, 615 env vars, 0 lost/renamed; 24
+pre-existing unreachable tile instances). Key resolutions: `d316259b1` shared draft/target compute buffers (T-87)
+union with delivery alt/lane/meta schedulers, probe/layout-valid/drop-buffers and generation pool; `f8b2ea0be`
+upstream MoE-cache scratch borrow kept separate/dormant (D302); `4530d1c83` per-expert contiguous `tile_spec`
+indexing ported into `mm_ids_write_tile_spec`; `96ffc6887` matcher/guards ported into `ggml-cuda-try-fuse.cu`
+(kernel BF16-bias `T_dst` omitted to keep the HOP-8 F32-result convention; fixup `2cbc677fe`); `3f4c934b9` BF16
+SSM_CONV/GDN templated union with chunked prefill F32-qkv-guarded and BF16 test cases adapted to delivery `K`.
+`fusion.cu`/`fusion.cuh` stayed deleted; upstream hunks ported to `ggml-cuda-try-fuse.cu`.
+
+Final-tree validation on `61c8eb5a8`: `all` build ok; coherence 4B Q8_0 3-GPU `-sm tensor` seed42 **`1c5d32ac537d`**
+(== HOP-10); `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**; `test-backend-ops` **FLASH_ATTN_EXT
+7822/7822**, **MUL_MAT_ID 1597/1597**, **GATED_DELTA_NET 118/118**, **SSM_CONV 77/77**, **RMS_NORM 121/121**;
+`gate-gdn-epi.sh` PASS (`GPU=0,1,2 GPU_MERGED=0,1,2 Q_ARM=0`; f32 + merged arms; Q4_K model absent as #480);
+`gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, acceptance 84/126); `gate-mtp-hnorm.sh` PASS (`b5a372227fa8`, acceptance
+0.71076 vs 0.69623); `gate-ckpt-reuse.sh` PASS; `gate-mixed-kv.sh --build` PASS **14/14** (`LLAMA_SRC=~/llama.cpp`;
+FA 7830/7814/7814, QSA 53/53, width purity q8_0/q8_0 + q8_0/q5_1 + q8_0/q4_0, text/refusal/QSA arms, journal clean);
+`check-shlib-symbols.sh` 16/16; local GPU-fault journal/logs clean. A parallel invocation of `gate-gdn-epi` and the
+MTP gates was invalid (GPU contention/OOM) and was rerun sequentially on an idle box. All PASSes recorded with
+`gate-evidence.sh` against tree `61c8eb5a8b018c750967f2d394f8bf83e62c0b8a`. HOP-12 (`191ce2bbe..c4b6890f8`, 18
+commits, REQUIRED final re-cut) is next; no release/tag/push cut.
+
+---
+
 ## 261217.006 -- `upstream-rebase-261216` follow-up TODO items filed (#475-#482)
 
 Filed the open follow-ups from HOP-1..HOP-10 in `TODO.md` (maintainer-approved): `#475` `test-backend-sched`
