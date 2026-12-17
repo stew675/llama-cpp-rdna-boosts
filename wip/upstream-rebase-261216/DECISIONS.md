@@ -162,3 +162,16 @@ delivery delta. **Both names remain present in the tree** (`ggml/src/ggml-cuda/g
 occurrences) — the hop's upstream commits added the same names, so the before/after delta extraction
 cancels them. Accepted as false positives; no delivery knob or define was dropped.
 
+
+### D303 amendment — HOP-9 start, `19e27494b` (clef-2) provisional resolution (2026-12-16)
+
+`19e27494b` adds the clef-2 model on upstream's qwen4exp base; its graph calls upstream's no-memory QSA
+(`llm_graph_input_kpool`/`build_qsa_sel_no_mem`) which the delivery had not integrated (D303 HOP-5 amendment).
+Resolution on `rebase-261216/hop9-wip` (unbuilt, to be validated when HOP-9 resumes): keep the delivery's
+cached QSA machinery and graph unchanged as the default, and add a parallel no-memory path used only by
+clef-2 (`llm_graph_input_kpool` restricted to no-mem, `build_inp_kpool_no_mem`, `build_qsa_sel_no_mem`,
+`build_qsa_mask`, `build_layer_attn_no_mem`), plus upstream's null-memory guards in
+`build_layer_attn_linear`/`build_ple`/`build_conv_state_at`/PLE input, `has_lm_head()` gating the output
+tensor, and clef2.cpp adapted to delivery's `no_build_t` tag and `build_layer_attn_no_mem` call. There is no
+clef-2 GGUF on this box; validation is build + registry/unit tests and the unchanged delivery qwen4exp gates.
+No delivery arm is removed or default-changed.

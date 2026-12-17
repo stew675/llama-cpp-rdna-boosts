@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.019 -- `upstream-rebase-261216` HOP-9 started, checkpointed at 6/25 (tree reset to HOP-8 `b25671e2`)
+
+**HOP-9 setup and first stop.** Moved `rebase-261216/up` to `f5b4584c7` (25 commits `f6b187654..f5b4584c7`),
+sized the hop with `git merge-tree` into `work/hop-9-mergetree.txt` (63 collision paths), and ran
+`tools/hop.sh`. Six commits carried on branch `rebase-261216/hop9-wip` (tip `3e6264c6c`, parent `6564f0f23`):
+`19e27494b` (clef-2, resolved as a D303 union — delivery's cached QSA path kept; a no-memory
+`llm_graph_input_kpool`/`build_qsa_sel_no_mem`/`build_qsa_mask`/`build_layer_attn_no_mem` path added for
+clef-2, delivery PLE no-mem fallback, clef2 tag/call adapted; **unbuilt**), `e1d0e16f7`, `a10292098`,
+`dc93509ad` (PTQ1_0 ternary, auto-merged), `627f1d7db`, `8f8f7976b`. Stopped at `6b6061a68` (reduce kernel
+instantiations / header dependencies, 31 files, 11 conflicted incl. `fusion.cu/cuh` modify/delete) — a large
+structural port (new `quantize-types.cuh`/`mmq-config.cuh`/`mm.cu`/`mm.cuh`/`fattn-vec-quant.cuh`, moved
+helpers) that needs a fresh session budget. Per checkpoint rules the in-progress pick was aborted, the six
+commits preserved on `rebase-261216/hop9-wip`, and `rebase-261216/carry` reset to the validated HOP-8 tip
+`6564f0f23` (tree `b25671e2`, build matches, working tree clean, no `.git/hop-range`). Next session resumes
+from the WIP branch as described in HANDOFF.
+
 ## 261216.018 -- `upstream-rebase-261216` HOP-8 closed (29+1/30 commits, 239/348 total; tree `b25671e2`)
 
 **Validation completed on final tree `b25671e26cd27c8ddac52d2262c0f7ba8ea7b7ddd`.** `gate-prefill-logits.sh`
