@@ -1,0 +1,483 @@
+ggml/cmake/common.cmake	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-backend.cpp	old_missing=25	new_missing=25	new_only=0
+ggml/src/ggml-cuda/common.cuh	old_missing=1	new_missing=89	new_only=88
+  NEW-ONLY MISSING:
+        // when set (with glu_op == GGML_GLU_OP_NONE), the gate result is written
+        // to this separate destination instead of being combined into the main output
+        const ggml_tensor * dst_gate = nullptr;
+        // SSM conv-input fusion: the matmul output is the last row of an
+        // interleaved [conv_kernel_size, channels] conv input. The kernel writes
+        // conv_input[cs*c + cs-1] = result and copies the (cs-1) conv states rows
+        // from conv_states (a contiguous [(cs-1)*channels] GET_ROWS output) into
+        // conv_input[cs*c + k], k < cs-1. The separate CONCAT kernel is skipped.
+        const ggml_tensor * conv_input = nullptr;
+        const ggml_tensor * conv_states = nullptr;
+        int conv_kernel_size = 0;
+        // Index x_scale by the destination channel (token), not the source channel
+        // (expert). Used for the MoE down x topk-weights fusion.
+        bool x_scale_channel_dst = false;
+        // dense row concat (ggml_cuda_mul_mat_row_concat_try_fuse): up to two more weights over the same src1, their rows
+        // appended after the rows of src0 in the same launch, each written to its own destination
+        const ggml_tensor * cat_x[2] = { nullptr, nullptr };
+        ggml_tensor * cat_dst[2] = { nullptr, nullptr };
+        // GDN gate / beta epilogue on the row concat (mmvq_gdn_epi_find, mmvq.cu): segment gdn_gate_seg (0 = src0, k + 1 =
+        // cat_x[k]) writes softplus(v + gdn_dt[row]) * gdn_a[row], segment gdn_beta_seg writes sigmoid(v); -1: none
+        const ggml_tensor * gdn_dt = nullptr;
+        const ggml_tensor * gdn_a = nullptr;
+        int gdn_gate_seg = -1;
+        int gdn_beta_seg = -1;
+        const void * dst_gate = nullptr;
+        const void * conv_input = nullptr;
+        const void * conv_states = nullptr;
+        int conv_kernel_size = 0;
+        bool x_scale_channel_dst = false;
+        // fused MoE gate/up + GLU (mul_mat_vec_q_moe, 1 token): the GLU output's Q8_1 for the down projection (nullptr = off),
+        // its counters and the Q8_1 blocks per expert slot (padded row / QK8_1)
+        block_q8_1 * glu_q8 = nullptr;
+        int * glu_q8_cnt = nullptr;
+        uint32_t glu_q8_stride_channel = 0;
+        // the shared-expert lane's GLU output (shared_dst) as Q8_1 for the shared down projection (nullptr = off); its
+        // counters follow the routed lanes' (lane index = the number of routed lanes)
+        block_q8_1 * shared_glu_q8 = nullptr;
+        uint32_t shared_glu_q8_stride = 0;
+        // MoE down (1 token) + weighted reduction: the last expert lane of a row block writes
+        // red_dst[r] = sum_e ((dst_e[r] * wscale_e) * scale_e) * w_e (red_dst = nullptr: off).  `red_wscale` is the down
+        // matmul's own weight scale (ggml_get_src_scale(dst, 0)), which the graph applies as a post-pass kernel over the
+        // output this fold consumes in-register: the fold must apply it too, or the reduction silently runs without that
+        // operand (issue #408).  It is per-tensor (broadcast) or per-expert (indexed through red_ids, the RAW routing ids,
+        // not the expert-cache remap); a per-channel x per-expert scale is not foldable and is declined at ARM time.
+        float * red_dst = nullptr;
+        const float * red_w = nullptr;
+        const float * red_scale = nullptr;
+        const float * red_wscale = nullptr;
+        const int32_t * red_ids = nullptr;
+        uint32_t red_ids_stride = 1;
+        bool red_wscale_per_expert = false;
+        int * red_cnt = nullptr;
+        // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
+        bool red_contract = false;
+        // RDNA2, mul_mat_vec_q_moe: walk the K-blocks once with the rows of a block side by side instead of one
+        // (row, K-block) item at a time (set by the launch; GGML_CUDA_MOE_ROWS_ABREAST=0: off)
+        bool moe_rows_abreast = false;
+        // GDN alpha/beta pair in one mmvf launch (ggml_cuda_gate_beta_bf16_try_fuse): rows >= gb_nrows read gb_x2 and
+        // write gb_dst2; rows below write softplus(v + gb_dt[row]) * gb_a[row].
+        const void * gb_x2 = nullptr;
+        float * gb_dst2 = nullptr;
+        const float * gb_dt = nullptr;
+        const float * gb_a = nullptr;
+        int gb_nrows = 0;
+        // 1: the beta rows store sigmoid(v) (the merged ssm_beta_alpha fold, which writes the SIGMOID node's tensor)
+        int gb_beta_sig = 0;
+        // mmvq row concat GDN epilogue (ggml_cuda_mm_fusion_args_host::gdn_*): reads gb_dt / gb_a; -1: no such segment
+        int gdn_gate_seg = -1;
+        int gdn_beta_seg = -1;
+        // dense row concat (ksplit, 1 token): rows >= cat_row[k] read cat_x[k] and write cat_dst[k], at row - cat_row[k]
+        const void * cat_x[2] = { nullptr, nullptr };
+        float * cat_dst[2] = { nullptr, nullptr };
+        uint32_t cat_row[2] = { 0, 0 };
+        // mixed-type row concat (RDNA4, ggml_cuda_mmvq_cat2_ok): cat_x[cat2_k] has type cat2_type and row stride cat2_stride_row
+        // (blocks); its row blocks run that type's kernel body (-1: every segment has the launch's type)
+        int       cat2_k          = -1;
+        ggml_type cat2_type       = GGML_TYPE_COUNT;
+        uint32_t  cat2_stride_row = 0;
+        // shared-expert gate (ggml_cuda_shexp_gate_sigmoid_try_fuse): one weight row, every block computes the gate dot g[t],
+        // then block b writes sma_dst[t][i] = sma_y[t][i] + sma_x[t][i] * sigmoid(g[t]) for its slice of i
+        const float * sma_x = nullptr;
+        const float * sma_y = nullptr;
+        float * sma_dst = nullptr;
+        int sma_ne0 = 0;
+        int sma_nblk = 0;
+        int64_t sma_x_s1 = 0;
+        int64_t sma_y_s1 = 0;
+        int64_t sma_dst_s1 = 0;
+ggml/src/ggml-cuda/dsv4-hc.cu	old_missing=47	new_missing=47	new_only=0
+ggml/src/ggml-cuda/fattn-common.cuh	old_missing=0	new_missing=107	new_only=107
+  NEW-ONLY MISSING:
+    // K side of the vector (per-(K,V)-pair) flash-attention kernel for iq4_nl.  Same index
+    //   arithmetic and scale handling as q4_0, but the 4-bit codes are values in kvalues_iq4nl
+    //   rather than q-8, so they must be expanded through the table before the dp4a (the same
+    //   idiom the mmvq iq4_nl kernel uses); there is no bias term to correct for.
+    template <int D, int nthreads>
+    static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_iq4_nl(
+        const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+        const block_iq4_nl * K_iq4_nl = (const block_iq4_nl *) K_c;
+        GGML_UNUSED(Q_v);
+        float sum = 0.0f;
+        for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+            const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+            const int ib    = k_KQ /  QI8_1;
+            const int iqs4  = k_KQ %  QI4_0;
+            const int shift = k_KQ & (QI8_1/2);
+            int v;
+            ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_iq4_nl[ib].qs + sizeof(int)*iqs4);
+            v = (v >> shift) & 0x0F0F0F0F;
+            // .x holds the looked-up values of the low nibbles (the four elements this
+            //   thread's int covers), .y the high ones (the +QK4_NL/2 half), which `shift`
+            //   has already zeroed here - so only .x is needed, exactly as many ints as the
+            //   q4_0 vector dot feeds to dp4a.
+            const int vq = get_int_from_table_16(v, kvalues_iq4nl).x;
+            const int u = Q_q8[k_KQ_0/nthreads];
+            const int sumi = ggml_cuda_dp4a(vq, u, 0);
+            const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+            sum += __half2float(K_iq4_nl[ib].d) * sumi * Q_ds.x;
+        return sum;
+    // iq4_nl keeps the q4_0/q5_0 nibble layout (nibble j of the block carries elements j and
+    //   j + QK4_NL/2) but maps each 4-bit code through kvalues_iq4nl instead of the q-8 offset
+    //   and stores no bias, so the index arithmetic below is q4_0's and only the value map
+    //   differs.  kvalues_iq4nl is a __device__ table (ggml-common.h), already read by the mmvq
+    //   and mmq iq4_nl kernels.
+    static __device__ __forceinline__ void dequantize_V_iq4_nl(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+        const block_iq4_nl * x = (const block_iq4_nl *) vx;
+        const int64_t ib    =  i0            /  QK4_NL;
+        const int     iqs   =  i0            % (QK4_NL/2);
+        const int     shift = (i0 % QK4_NL) / (QK4_NL/2);
+        const uint8_t * q8 = (const uint8_t *) &q;
+                ((half2 *) dst)[l0/2] = d * make_half2(kvalues_iq4nl[q8[l0 + 0]], kvalues_iq4nl[q8[l0 + 1]]);
+        } else
+        if constexpr (std::is_same_v<T, float>) {
+                ((float *) dst)[l] = d * kvalues_iq4nl[q8[l]];
+        } else if constexpr (type_K == GGML_TYPE_IQ4_NL) {
+            return vec_dot_fattn_vec_KQ_iq4_nl<D, nthreads>;
+        } else if constexpr (type_V == GGML_TYPE_IQ4_NL) {
+            return dequantize_V_iq4_nl<T, ne>;
+    // had_dst != nullptr: also the following Hadamard MUL_MAT (64-wide FWHT of the output rows, as fwht_cuda<64, float, true>):
+    // had_dst gets the rotated rows and q8 the output projection's Q8_1 input made from them (instead of from dst)
+    template<int D, bool has_had = false> // D == head size
+            const int parallel_blocks,
+            block_q8_1 * q8,
+            float * had_dst) {
+        const float v = fattn_normalize(VKQ_numerator, VKQ_denominator);
+        dst[tid] = v;
+        if constexpr (has_had && !(D % 64 == 0 && ggml_cuda_get_physical_warp_size() == 32)) {
+            NO_DEVICE_CODE; // the launcher only picks <D, true> for D % 64 == 0 on 32-wide warps
+        } else if constexpr (has_had) {
+            {
+                // fwht_cuda<64, float, true> on the rows [64*w, 64*w + 64) of this output row: same in-warp FWHT (from shared
+                // memory instead of global), same stores, same Q8_1 reduction and rounding
+                constexpr int warp_size = 32;
+                __shared__ float s_v[D];
+                s_v[tid] = v;
+                __syncthreads();
+                const int w    = tid / warp_size;
+                const int lane = tid % warp_size;
+                if (w < D/64) {
+                    const int64_t r = ((int64_t) j_dst_unrolled*D + 64*w) / 64;
+                    float reg[64/warp_size];
+                    ggml_cuda_fwht_warp<64, warp_size>(s_v + 64*w, 1 / sqrtf(64), reg, lane);
+                    for (int e = 0; e < 64/warp_size; ++e) {
+                        had_dst[r*64 + e*warp_size + lane] = reg[e];
+                    for (int e = 0; e < 64/warp_size; ++e) {
+                        const int64_t i_cont = r*64 + e*warp_size + lane;
+                        const int64_t ib     = i_cont / QK8_1;
+                        const int     iqs    = i_cont % QK8_1;
+                        const float xi = reg[e];
+                        float amax = fabsf(xi);
+                        amax = warp_reduce_max<QK8_1>(amax);
+                        const float  d = amax / 127.0f;
+                        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+                        const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+                        q8[ib].qs[iqs] = q;
+                        if (iqs == 0) {
+                            q8[ib].ds = make_half2(d, d * sum);
+                return;
+        if (q8 != nullptr) {
+            // The following MUL_MAT's Q8_1 input, made exactly as quantize_q8_1 makes it from dst: a row of the [D*heads, tokens]
+            // view is unpadded (checked at the launch), so element (head, tid) is i_cont = j_dst_unrolled*D + tid and each 32-lane
+            // group of this block holds one whole Q8_1 block.
+            const int64_t i_cont = (int64_t) j_dst_unrolled*D + tid;
+            block_q8_1 * y = q8 + i_cont / QK8_1;
+            const int iqs = i_cont % QK8_1;
+            float amax = fabsf(v);
+            amax = warp_reduce_max<QK8_1>(amax);
+            const float  d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+            const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+            y->qs[iqs] = q;
+            if (iqs == 0) {
+                y->ds = make_half2(d, d * sum);
+            if (had_dst != nullptr) {
+                ggml_cuda_kernel_launch(flash_attn_combine_results<DV, true>, launch_params,
+                    dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks, q8, had_dst);
+                ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+                    dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks, q8, (float *) nullptr);
+ggml/src/ggml-cuda/fattn.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/fattn-mma-f16.cuh	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/fattn-tile.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/fattn-tile.cuh	old_missing=5	new_missing=5	new_only=0
+ggml/src/ggml-cuda/fusion.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/fusion.cuh	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/gated_delta_net.cu	old_missing=7	new_missing=7	new_only=0
+ggml/src/ggml-cuda/ggml-cuda.cu	old_missing=16	new_missing=1017	new_only=1001
+  NEW-ONLY MISSING:
+    static int64_t g_pool_us = 0, g_pool_n = 0, g_pool_free_us = 0, g_pool_free_n = 0, g_pool_oom_n = 0;
+    /// kernels
+    typedef void (*ggml_cuda_op_mul_mat_t)(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+        const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
+        const int64_t src1_padded_row_size, cudaStream_t stream);
+    static __global__ void k_compute_batched_ptrs(
+            const void * src0_as_f16, const void * src1_as_f16, char * dst,
+            const void ** ptrs_src, void ** ptrs_dst,
+            int64_t ne12, int64_t ne13,
+            int64_t ne23,
+            size_t  nb02, size_t  nb03,
+            size_t  nb12, size_t  nb13,
+            size_t  nbd2, size_t  nbd3,
+            int64_t r2,   int64_t r3) {
+        const int64_t i13 = blockIdx.x * blockDim.x + threadIdx.x;
+        const int64_t i12 = blockIdx.y * blockDim.y + threadIdx.y;
+        if (i13 >= ne13 || i12 >= ne12) {
+        const int64_t i03 = i13 / r3;
+        const int64_t i02 = i12 / r2;
+        ptrs_src[0*ne23 + i12 + i13*ne12] = (const char *) src0_as_f16 + i02*nb02 + i03*nb03;
+        ptrs_src[1*ne23 + i12 + i13*ne12] = (const char *) src1_as_f16 + i12*nb12 + i13*nb13;
+        ptrs_dst[0*ne23 + i12 + i13*ne12] = (      char *)         dst + i12*nbd2 + i13*nbd3;
+    // Type traits for mapping ggml types to CUDA/cuBLAS types
+    template<ggml_type T>
+    struct batched_mul_mat_traits;
+    template<>
+    struct batched_mul_mat_traits<GGML_TYPE_F32> {
+        using cuda_type = float;
+        static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
+        static inline const cudaDataType_t data_type = CUDA_R_32F;
+        static inline const ggml_type ggml_type_val = GGML_TYPE_F32;
+        static inline const float alpha = 1.0f;
+        static inline const float beta = 0.0f;
+        static inline const void* get_alpha() { static const float val = alpha; return &val; }
+        static inline const void* get_beta() { static const float val = beta; return &val; }
+        static inline auto convert(ggml_type src_type) { return ggml_get_to_fp32_cuda(src_type); }
+        static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp32_nc_cuda(src_type); }
+    template<>
+    struct batched_mul_mat_traits<GGML_TYPE_BF16> {
+        using cuda_type = nv_bfloat16;
+        static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
+        static inline const cudaDataType_t data_type = CUDA_R_16BF;
+        static inline const ggml_type ggml_type_val = GGML_TYPE_BF16;
+        static inline const float alpha = 1.0f;
+        static inline const float beta = 0.0f;
+        static inline const void* get_alpha() { static const float val = alpha; return &val; }
+        static inline const void* get_beta() { static const float val = beta; return &val; }
+        static inline auto convert(ggml_type src_type) { return ggml_get_to_bf16_cuda(src_type); }
+        static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_bf16_nc_cuda(src_type); }
+    template<>
+    struct batched_mul_mat_traits<GGML_TYPE_F16> {
+        using cuda_type = half;
+        static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
+        static inline const cudaDataType_t data_type = CUDA_R_16F;
+        static inline const ggml_type ggml_type_val = GGML_TYPE_F16;
+        static inline const half alpha = 1.0;
+        static inline const half beta = 0.0;
+        static inline const void* get_alpha() { static const half val = alpha; return &val; }
+        static inline const void* get_beta() { static const half val = beta; return &val; }
+        static inline auto convert(ggml_type src_type) { return ggml_get_to_fp16_cuda(src_type); }
+        static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
+    // TEMP INSTRUMENT (wip/tensor-split-expert-split): per-call host cost + node count of the CUDA
+    // (exp6/exp7) per-call host cost + node count of the CUDA backend graph_compute,
+    // the per-op / per-matmul-branch / per-cublas-section / pool breakdown.
+    static int64_t g_cb_us[6] = {0}, g_cb_n[6] = {0};
+    static char    g_cb_worst[160] = {0}; static int64_t g_cb_worst_us = 0;
+    // backend's graph_compute.  Under the meta backend this is called once per (subgraph, device), i.e.
+    // ~648 times per pass with op-offload; with a single device it is called once per pass.
+    static int64_t g_cgc_us = 0, g_cgc_nodes = 0, g_cgc_calls = 0;
+    static bool    g_cgc_reg = false;
+    // finer breakdown (wip/tensor-split-expert-split, exp6): where the per-node host cost goes.
+    static const bool g_cgc_on       = getenv("GGML_CUDA_GCDBG") != nullptr;
+    static const bool g_op_timing_on = getenv("GGML_CUDA_OP_TIMING") != nullptr;
+    static const bool g_stream_dbg_on = getenv("GGML_STREAMDBG") != nullptr;
+    static const int  g_mmb_mark_log = [] { const char * e = getenv("GGML_CUDA_MMB_MARK_LOG"); return e ? atoi(e) : 0; }();
+    // Meta/op-offload A/B switch.  This sits on the per-copy staging path (thousands of calls per pass
+    // under -sm tensor), so it is resolved once instead of per call.
+    static const bool g_cuda_splice_env_on = [] {
+        const char * e = getenv("GGML_CUDA_SPLICE_GATHER");
+    static int64_t g_gc_pre_us = 0;    // graph_compute before evaluate_and_capture (q8_1 clear, graph-key probe)
+    static int64_t g_ev_pre_us = 0;    // evaluate_and_capture before the main node loop (concurrent events, alloc)
+    static int64_t g_ev_rest_us = 0;   // the main node loop + evaluate_and_capture's tail
+    static int64_t g_fuse_us = 0;      // inside ggml_cuda_try_fuse
+    static int64_t g_fwd_us = 0;       // inside ggml_cuda_compute_forward
+    static int64_t g_fuse_calls = 0, g_fwd_calls = 0, g_loop_start = 0;
+    // per-op-type attribution of the forward cost
+    // MUL_MAT branch attribution: which branch of ggml_cuda_mul_mat, and how long its call takes.
+    // The remainder of the op's time is its own predicate chain (should_use_mmvf/mmf/mmvq/mmq, mmb).
+    static int64_t g_mm_us[8] = {0};
+    static int64_t g_mm_n[8]  = {0};
+    #define MMB_T(call, k) do { const int64_t t_ = g_cgc_on ? ggml_time_us() : 0; call; \
+        if (t_) { g_mm_us[k] += ggml_time_us() - t_; g_mm_n[k]++; } } while (0)
+    static int64_t g_opus[GGML_OP_COUNT] = {0};
+    static int64_t g_opn[GGML_OP_COUNT] = {0};
+    static void g_cgc_dump(void) {
+        fprintf(stderr, "CUDAGC calls=%lld nodes=%lld host_total=%.1fms per_node=%.1fus per_call=%.1fus\n",
+            (long long) g_cgc_calls, (long long) g_cgc_nodes, g_cgc_us/1000.0,
+            g_cgc_nodes ? double(g_cgc_us)/double(g_cgc_nodes) : 0.0,
+            g_cgc_calls ? double(g_cgc_us)/double(g_cgc_calls) : 0.0);
+            int idx[16]; double best[16];
+            for (int k = 0; k < 16; ++k) { idx[k] = -1; best[k] = -1.0; }
+            for (int o = 0; o < GGML_OP_COUNT; ++o) {
+                if (g_opn[o] == 0) continue;
+                double v = g_opus[o]/1000.0;
+                for (int k = 0; k < 16; ++k) {
+                    if (v > best[k]) {
+                        for (int m = 15; m > k; --m) { best[m] = best[m-1]; idx[m] = idx[m-1]; }
+                        best[k] = v; idx[k] = o; break;
+            fprintf(stderr, "CUDAGC_OPS");
+            for (int k = 0; k < 16 && idx[k] >= 0; ++k) {
+                fprintf(stderr, " %s=%.1fms/%lld(%.1fus)", ggml_op_name((enum ggml_op) idx[k]),
+                        best[k], (long long) g_opn[idx[k]], best[k]*1000.0/(double) g_opn[idx[k]]);
+            fprintf(stderr, "\n");
+            static const char * cbn[5] = {"src0alloc+dequant","src1alloc+cvt","dst_temp","gemm","to_fp32"};
+            fprintf(stderr, "CUDAGC_CUBLAS");
+            for (int k = 0; k < 5; ++k) if (g_cb_n[k]) fprintf(stderr, " %s=%.1fms/%lld", cbn[k], g_cb_us[k]/1000.0, (long long) g_cb_n[k]);
+            fprintf(stderr, " worst=%.1fms(%s)\n", g_cb_worst_us/1000.0, g_cb_worst);
+            fprintf(stderr, "CUDAGC_POOL malloc=%.1fms/%lld free=%.1fms/%lld oom=%lld\n",
+                g_pool_us/1000.0, (long long) g_pool_n, g_pool_free_us/1000.0, (long long) g_pool_free_n, (long long) g_pool_oom_n);
+            static const char * nm[8] = {"mmb","mmvf","mmvfT","mmf","mmvq","mmq","cublas","fwht"};
+            fprintf(stderr, "CUDAGC_MATMUL");
+            for (int k = 0; k < 8; ++k) {
+                if (g_mm_n[k]) fprintf(stderr, " %s=%.1fms/%lld(%.1fus)", nm[k], g_mm_us[k]/1000.0,
+                    (long long) g_mm_n[k], g_mm_us[k]/1000.0/g_mm_n[k]);
+            fprintf(stderr, "\n");
+        fprintf(stderr, "CUDAGC_BREAK pre=%.1fms ev_pre=%.1fms ev_rest=%.1fms | fuse=%.1fms/%lld fwd=%.1fms/%lld\n",
+            g_gc_pre_us/1000.0, g_ev_pre_us/1000.0, g_ev_rest_us/1000.0,
+            g_fuse_us/1000.0, (long long) g_fuse_calls, g_fwd_us/1000.0, (long long) g_fwd_calls);
+    struct cuda_gc_timer {
+        int64_t t0; ggml_cgraph * cg;
+        cuda_gc_timer(ggml_cgraph * c) : t0(g_cgc_on ? ggml_time_us() : 0), cg(c) {
+            if (t0 && !g_cgc_reg) { g_cgc_reg = true; atexit(g_cgc_dump); }
+        ~cuda_gc_timer() { if (t0) { g_cgc_us += ggml_time_us() - t0; g_cgc_nodes += cg->n_nodes; g_cgc_calls += 1; } }
+    // GGML_CUDA_BF16_SRC1_CACHE=0 disables the per-graph BF16 src1 reuse (bf16_src1_cache in common.cuh).
+    // GGML_CUDA_BF16_PRODUCER=2 (debug): compare a cached BF16 src1 with the conversion it replaced, element by element.
+    static __global__ void ggml_cuda_bf16_src1_cmp(const nv_bfloat16 * a, const nv_bfloat16 * b, int64_t n, unsigned long long * bad) {
+        for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+            if (__bfloat16_as_ushort(a[i]) != __bfloat16_as_ushort(b[i])) atomicAdd(bad, 1ull);
+    static void ggml_cuda_bf16_src1_verify(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const nv_bfloat16 * cached, int64_t n, cudaStream_t stream) {
+        static unsigned long long hits = 0, bad_total = 0, skipped = 0;
+        CUDA_CHECK(hipStreamIsCapturing(stream, &cap));
+        const bool capturing = cap != hipStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+        const bool capturing = cap != cudaStreamCaptureStatusNone;
+        if (capturing) {   // a graph capture cannot synchronize: those hits are not checked
+            ++skipped;
+        ggml_cuda_pool_alloc<nv_bfloat16> ref(ctx.pool(), n);
+        ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src1->data, ref.get(), n, stream);
+        ggml_cuda_pool_alloc<unsigned long long> cnt(ctx.pool(), 1);
+        unsigned long long * dbad = cnt.get();
+        CUDA_CHECK(cudaMemsetAsync(dbad, 0, sizeof(*dbad), stream));
+        ggml_cuda_bf16_src1_cmp<<<256, 256, 0, stream>>>(cached, ref.get(), n, dbad);
+        unsigned long long bad = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&bad, dbad, sizeof(bad), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        ++hits; bad_total += bad;
+        if (bad != 0 || hits % 500 == 1) {
+            GGML_LOG_WARN("BF16_PRODUCER verify: %s n=%lld mismatches %llu (hits %llu, total mismatches %llu, %llu captured hits not checked)\n",
+                          src1->name, (long long) n, bad, hits, bad_total, skipped);
+    template<ggml_type compute_type>
+    static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+        using traits = batched_mul_mat_traits<compute_type>;
+        using cuda_t = typename traits::cuda_type;
+        // F32 chunks can have padding between rows to preserve the original destination stride.
+        GGML_ASSERT(ggml_is_contiguous(dst) ||
+            (compute_type == GGML_TYPE_F32 && ggml_is_contiguous_1(dst)));
+        GGML_TENSOR_BINARY_OP_LOCALS
+        const int64_t ldc = nb1 / sizeof(float);
+        const int64_t ne_dst = ggml_nelements(dst);
+        cudaStream_t main_stream = ctx.stream();
+        if (ctx.cublas_handles[ctx.device][ctx.curr_stream_no] == nullptr) {
+            ggml_cuda_win32_flush_active_comm(/*cublas=*/2);
+        cublasHandle_t cublas_h = ctx.cublas_handle();
+        const size_t src0_ts = ggml_type_size(src0->type);
+        GGML_ASSERT(nb00 == src0_ts);
+        int64_t s01 = nb01 / src0_ts;
+        int64_t s02 = nb02 / src0_ts;
+        int64_t s03 = nb03 / src0_ts;
+        const size_t src1_ts = ggml_type_size(src1->type);
+        GGML_ASSERT(nb10 == src1_ts);
+        int64_t s11 = nb11 / src1_ts;
+        int64_t s12 = nb12 / src1_ts;
+        int64_t s13 = nb13 / src1_ts;
+        float * dst_ddf = (float *) dst->data;
+        const cuda_t * src0_ptr = nullptr;
+        const cuda_t * src1_ptr = nullptr;
+        ggml_cuda_pool_alloc<cuda_t> src0_alloc(ctx.pool());
+        ggml_cuda_pool_alloc<cuda_t> src1_alloc(ctx.pool());
+        // BF16 GEMMs of a multi-token graph that share an F32 src1 convert it once, and a fused producer may have
+        // written the BF16 copy already (see bf16_src1_cache).  Keyed by the view root, so a reshape of a cached
+        // tensor (hc_norm is a reshape of the combine+norm output) finds it.
+        // The block is RESERVED HERE, before any plain pool allocation in this scope (TODO #298): it is registered
+        // on the pool stack and lives to the end of the graph, and the device pool is a LIFO stack, so a long-lived
+        // block allocated after a plain temporary is freed last while that temporary is still live -- the
+        // out-of-order abort.  It bites whenever this function takes the cached path with a src0 that needs its own
+        // conversion (`src0_alloc` below), e.g. an F16 src0 at BF16 compute: `GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16`
+        // on an F16 model aborted on the first prefill.  The conversions stay where they are, so the stream order of
+        // the two of them is unchanged.
+ggml/src/ggml-cuda/graph.cuh	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/inkling2.cu	old_missing=14	new_missing=14	new_only=0
+ggml/src/ggml-cuda/inkling2.cuh	old_missing=5	new_missing=5	new_only=0
+ggml/src/ggml-cuda/lightning-indexer.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmf.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmid.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmid.cuh	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmq.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmq.cuh	old_missing=3	new_missing=47	new_only=44
+  NEW-ONLY MISSING:
+        // per-expert compact column bounds (the delivery's routed-compact dispatch keys on them); the same
+        // compaction produces them, they are requested from ggml_cuda_launch_mm_ids_helper's optional output
+        const int32_t * expert_bounds;
+        // Upstream #29948: gate != nullptr selects the interleaved fused gate/up/GLU path (MMA accumulator layouts).
+        ggml_cuda_mm_fusion_args_device fusion = {};
+        // The delivery's fused gate+up arm (RDNA): a second weight stream plus the GLU epilogue in registers.
+        // When x_gate != nullptr the kernel computes both dots and writes glu(x_gate_dot, x_dot).
+        const char * x_gate = nullptr;
+        ggml_glu_op glu_op = GGML_GLU_OP_COUNT;
+        float glu_limit = 0.0f;
+    template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8, bool has_fusion = false, bool has_gate = false>
+    template <ggml_type type, ggml_prec prec_src1 = GGML_PREC_Q8, bool has_fusion = false, bool has_gate = false>
+    #define DECL_MMQ_CASE_GATE(type)                                                   \
+        template void mul_mat_q_case<type, GGML_PREC_Q8, false, true>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
+    // Fused gate+up+GLU MMQ: the explicit instantiations live in the per-type
+    // template-instances/mmq-instance-*.cu files (see MMQ_GATE_TYPES in generate_cu_files.py).
+    // Without these declarations mmq.cu implicitly instantiates all of them itself, which is
+    // both redundant with the instance files and a large single-TU build cost.
+    extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q3_K);
+    extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q4_K);
+    extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q5_K);
+    extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q6_K);
+    extern DECL_MMQ_CASE_GATE(GGML_TYPE_Q8_0);
+    // -----------------------------------------
+            const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_tensor * swiglu = nullptr, bool swiglu_dense = false);
+    // Dense SWIGLU -> MUL_MAT (prefill mmq): the down projection quantizes silu(gate) * up directly.
+    void ggml_cuda_mul_mat_q_swiglu_dense(
+            ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * dst, const ggml_tensor * swiglu);
+    void ggml_cuda_mul_mat_q_swiglu(
+            ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * swiglu);
+    // `src0_0`/`src0_1`/`ids_o` (TODO #327): optional arena-backed replacements for the two expert tables and the
+    // routing, as resolved by `moe_cache_fusion_serve()`.  Null keeps the graph's own (staged) tensors.
+    void ggml_cuda_mul_mat_q_pair(
+            ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
+            const ggml_tensor * src0_0 = nullptr, const ggml_tensor * src0_1 = nullptr,
+            const ggml_tensor * ids_o = nullptr);
+    // The RDNA4 dense K-quant large-batch route's switch (PR #476): OFF when `ROCBLAS_USE_HIPBLASLT=0` (the
+    // determinism control, and rocBLAS Tensile is not a win here) or `GGML_CUDA_RDNA4_CUBLAS_KQUANT=0` (the kill
+    // switch).  Read by BOTH the routing decision in ggml_cuda_should_use_mmq() and the BF16 compute-type choice in
+    // ggml_cuda_mul_mat_cublas(), so the A/B arm restores the pre-r483 arithmetic at both sites.
+    bool ggml_cuda_rdna4_kquant_cublas();
+    int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+    int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+    int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ggml/src/ggml-cuda/mmq-few.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmvf.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmvf.cuh	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/mmvq.cu	old_missing=9	new_missing=9	new_only=0
+ggml/src/ggml-cuda/moe-weighted-reduction.cu	old_missing=0	new_missing=0	new_only=0
+ggml/src/ggml-cuda/norm.cu	old_missing=8	new_missing=8	new_only=0
+ggml/src/ggml-cuda/quantize.cu	old_missing=5	new_missing=5	new_only=0
+ggml/src/ggml-cuda/template-instances/generate_cu_files.py	old_missing=0	new_missing=0	new_only=0
+src/llama-context.cpp	old_missing=1	new_missing=1	new_only=0
+src/llama-model.cpp	old_missing=14	new_missing=14	new_only=0
+src/models/models.h	old_missing=0	new_missing=0	new_only=0
+src/models/qwen4exp.cpp	old_missing=0	new_missing=3	new_only=3
+  NEW-ONLY MISSING:
+        // tie_word_embeddings is false here: never tie to a token_embd a borrowing draft lacks
+        if (output == NULL && tok_embd != NULL) {
+                static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn(),
+tests/test-backend-ops.cpp	old_missing=1	new_missing=1	new_only=0
+tools/server/server-context.cpp	old_missing=4	new_missing=4	new_only=0

@@ -175,3 +175,23 @@ clef-2 (`llm_graph_input_kpool` restricted to no-mem, `build_inp_kpool_no_mem`, 
 tensor, and clef2.cpp adapted to delivery's `no_build_t` tag and `build_layer_attn_no_mem` call. There is no
 clef-2 GGUF on this box; validation is build + registry/unit tests and the unchanged delivery qwen4exp gates.
 No delivery arm is removed or default-changed.
+
+### D303 amendment — HOP-9 close, clef-2 / header-reduction union (2026-12-17)
+
+The provisional clef-2 path carried on `rebase-261216/hop9-wip` is now built and validated on tree
+`32c0e879e093e044fcaf7c78c085b574f66648d9`: `clef2.cpp` was adapted to the delivery `build_hc_mix`
+(tensor result + `ggml_tensor ** inject` out-param) and `build_hc_combine` API (fix folded into the carried
+clef-2 commit `089c91ccc`). Delivery's cached QSA path remains the default and the no-memory
+`llm_graph_input_kpool` path is used only by clef-2; `gate-qsa-multiseq-purity.sh` 21/21 and
+`gate-qwen4exp-quant-coherence.sh` PASS. No clef-2 GGUF exists on this box, so clef-2-specific text remains
+unvalidated (structure/registry compile and the unchanged qwen4exp gates are the evidence).
+
+### D306 · HOP-9 `preserve.py` accounting: +1 delivery file (`ggml-cuda-instrument.cuh`) and re-homed blocks
+
+**Status:** RECORDED (accounting only; no delivery behaviour changes).
+**Source:** `preserve.py --before f6b187654 6564f0f23 --after f5b4584c7 c3465177e` reports the delivery
+adds 1 188 files (was 1 187) because the shared temporary instrumentation counters moved from `ggml-cuda.cu`
+into `ggml-cuda/ggml-cuda-instrument.cuh` so `ggml-cuda.cu` and the new `mm.cu` TU share one copy. The
+`mm_fusion_args` structs moved from `common.cuh` to `mm.cuh`, `mmq_args`/gate declarations moved to
+`mmq-config.cuh`/`mm.cuh`, and C++ template defaults were moved to the forward declarations; all delivery
+symbols/knobs remain present in the tree (no lost capability).

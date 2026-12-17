@@ -20,7 +20,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-6** | `757b728aa..e578dffa8` | 35 | `830309a7` (`f5939d679`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, `gate-two-lane-prefill` 15/15, `gate-sched-prefetch` PASS, `gate-node-budget` PASS, `gate-host-pool` 61/61, `gate-qwen4exp-quant-coherence` PASS, server gates (`gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`, `gate-server-text-reuse` 20/20, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-prefill-progress`) all PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7801/7801, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-mixed-kv` 14/14, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean, T-3/T-74 reviewed | **DONE** 2026-12-16 |
-| **HOP-9** | `f6b187654..f5b4584c7` | 25 | – (6/25 carried unbuilt on `rebase-261216/hop9-wip` `3e6264c6c`; carry reset to HOP-8 `b25671e2`) | – | – | – | – | stopped at structural `6b6061a68` (11-file conflict); checkpointed | **WIP** 2026-12-16 |
+| **HOP-9** | `f6b187654..f5b4584c7` | 25 | `32c0e879e093e044fcaf7c78c085b574f66648d9` | PASS (1 accepted file + 88 re-homed struct lines; D306) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7813/7813, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-tq` 18/18, `gate-qsa-multiseq-purity` 21/21, `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, shlib 16/16, local 9B `aa6691ba9089`, faults clean, T-3/T-74 reviewed | **DONE** 2026-12-17 |
 | **HOP-10** | `f5b4584c7..c873d177e` | 35 | – | – | – | – | REQUIRED | – | |
 | **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
 | **HOP-12** | `191ce2bbe..c4b6890f8` | 18 | – | – | – | – | REQUIRED | – | |
@@ -412,3 +412,53 @@ tree `b25671e2`); fingon gfx1100 arm still owed (its branch/build at final tree 
 occupied by the unrelated resident llama-server, 91 % VRAM — not killed). GPU fault journal + all logs
 clean. All PASSes recorded with `gate-evidence.sh` against tree `b25671e2`. No structural stop, no re-cut.
 
+
+---
+
+## HOP-9 — PTQ1_0 ternary + header/instantiation reduction (#241–#265) — DONE 2026-12-17
+
+Carry tip `c3465177e06d4da9710d458ac1665dd7b7e4fb22`, tree
+`32c0e879e093e044fcaf7c78c085b574f66648d9`. All 25 upstream commits carried (`hop.sh` verified, subjects
+match); guard `preserve.py` PASS (7 733 FA instances, files the delivery adds 1 188 = +1 new shared
+instrumentation header `ggml-cuda/ggml-cuda-instrument.cuh`, 19 CLI options, 197 `#define`s, 615 env vars,
+0 lost/renamed; 24 pre-existing unreachable tile instances unchanged). No structural re-cut (carry-only;
+HOP-10 is the required re-cut).
+
+**Conflict resolutions (3 stops):**
+
+| commit | paths | resolution |
+|---|---|---|
+| `6b6061a68` (ggml-cuda: reduce kernel instantiations and header dependencies; #34513) | 31 files, 11 conflicted (`common.cuh`, `fattn-common.cuh`, `fusion.cu/cuh` modify/delete, `ggml-cuda.cu`, `lightning-indexer.cu`, `mmq.cu`, `mmq.cuh`, `mmvf.cu`, `mmvf.cuh`, `mmvq.cu`) | **Structural port + union (T-80/T-81).** `fusion.cu/cuh` stay deleted; upstream's move of Inkling2 matchers into `inkling2.cu` was not duplicated — the delivery already keeps those matchers (with its union additions) in `ggml-cuda-try-fuse.cu`/`.cuh` (T-80). Matrix dispatch moved from `ggml-cuda.cu` to new `mm.cu`/`mm.cuh`; delivery's extended `ggml_cuda_mm_fusion_args_host/_device` re-homed into `mm.cuh` (removed from `common.cuh`), and delivery's `mmq_args` (`float* dst`, `expert_bounds`, `x_gate`, `glu_op/glu_limit`), `mul_mat_q_case` gate macro/externs and extended declarations re-homed into `mmq-config.cuh`/`mm.cuh`; delivery's `write_back` typedef and include additions preserved in `mmq.cuh`; `ggml_cuda_mul_mat_q_fusion_matches` exported for graph-optimize; shared instrumentation globals made inline in `ggml-cuda-instrument.cuh` for the two TUs; CMake `FA_QUANTS` combination defines extended to delivery's `fattn-rdna-policy.cu`. `fattn-common.cuh`: upstream's vec-KQ kernels moved to `fattn-vec-quant.cuh` with delivery's `vec_dot_fattn_vec_KQ_iq4_nl`, `dequantize_V_iq4_nl` and IQ4_NL cases ported in; `flash_attn_mask_to_KV_max` moved to `fattn.cu`; delivery's extended `flash_attn_combine_results<D, has_had>` (`q8`/`had_dst`) ported to `fattn.cu` behind `launch_fattn_combine_results` (call sites in `fattn-common.cuh` and `fattn-qsa.cu` updated); `flash_attn_load_tile_dequant` stayed removed (delivery's BF16 tile arms and native loaders kept). Fixes folded into the carried commit: `quantize-types.cuh` gets `mmq_get_q8_1_ds_layout` (moved out of `quantize.cu`), `quantize.cu` includes `unary.cuh`, `mmvq-moe.{cu,cuh}` include `quantize-types.cuh`/`mm.cuh`, `fattn-qsa.cu` includes `fattn-vec-quant.cuh`. |
+| `2b4e7f646` (CI: run test-quantize-target in a single self-hosted job) | `tests/CMakeLists.txt` | **Union:** kept delivery test entries (`test-preset`, `test-speculative-adaptive`, `test-spec-type-exclusion`) and upstream's `quantize` label on `test-quantize-target`. |
+| `16284da37` (moe-cache: support experts in CPU buffers that are not host memory) | `tests/test-llama-archs.cpp` | **Union:** kept upstream's `NON_HOST` buffer-type helpers and `<ggml-backend-impl.h>` include, and kept delivery's updated host-expert comment, `moe_cache_test()` guard and `dc.experts`/`host_experts_overrides` overrides. |
+
+Six carried commits already existed on `rebase-261216/hop9-wip` (`089c91ccc` clef-2, `0deaed4d4`,
+`552f4de38`, `cbc74f70f` PTQ1_0 ternary, `18f0c69a0`, `3e6264c6c`); `clef2.cpp` was adapted to the delivery
+`build_hc_mix` tensor/`inject` out-param API (fix folded into that carried commit). `dc93509ad` PTQ1_0
+auto-merged as a union with delivery's TQ1_0/TQ2_0 family (T-83) — no enum/type renumbering or replacement;
+`4b6414fa9` qwen35/qwen35moe crop auto-merged as a union with delivery's models (T-84). No delivery arm
+removed; upstream's MoE cache stays separate/dormant (D302); qwen4exp delivery wins (D303).
+
+**T-3/T-74 (left = delivery set tip `5c0a68813`).** 115 shared files: 79 line-multiset identical, 36
+DIFFERS (output `work/hop-9-t3.txt`; missing-line review `work/hop-9-t74.txt`). New-only missing delivery
+lines reviewed and accounted: `common.cuh` 88 lines = `ggml_cuda_mm_fusion_args_*` structs re-homed to
+`mm.cuh`; `ggml-cuda.cu` 1001 lines = the matrix-dispatch block moved to `mm.cu` plus inline instrumentation
+re-expressed in `ggml-cuda-instrument.cuh` (all delivery functions/knobs present in the new TUs);
+`mmq.cuh` 44 lines = `mmq_args`/gate declarations/defaults re-homed to `mmq-config.cuh`/`mm.cuh` and
+`DECL_MMQ_CASE_GATE` re-expressed; `qwen4exp.cpp` 3 lines = clef-2 `has_lm_head()` indentation re-expression;
+deleted `fusion.cu/cuh` hunks remain in `ggml-cuda-try-fuse.cu` (T-80). `preserve.py` green.
+
+**Validation on final tree `32c0e879e093e044fcaf7c78c085b574f66648d9` (gfx1201, ROCm 10.2).** `all` build ok;
+coherence 4B Q8_0 3-GPU `-sm tensor` seed 42 = **`1c5d32ac537d`** == HOP-8; `gate-prefill-logits.sh`
+canonical **0.000017 / 99.922 %** (base unchanged); `test-backend-ops` **FLASH_ATTN_EXT 7813/7813**,
+**MUL_MAT 3059/3059**, **MUL_MAT_ID 1596/1596**; `gate-tq.sh` **PASS 18/18** (op oracle 61/61 + 16/16,
+NMSE exactly 0, text/census/neutrality arms); `gate-qsa-multiseq-purity.sh` **PASS 21/21**;
+`gate-qwen4exp-quant-coherence.sh` **PASS** (gather transparent; sparse `13406dc51399` == chain != dense
+`3098a0b3693c`); `gate-hc-fusions.sh` **PASS** (`HIP_VISIBLE_DEVICES=0,1,2`, hard chain `01e567764365`, 5
+numeric anchors, censuses ok); `gate-ple-conv.sh` **PASS** (3 device arms x 3 repeats); `check-shlib-symbols.sh`
+16/16; Qwen3.5-9B Q8_0 text **`aa6691ba9089`** on gfx1201 and halo gfx1151 (halo branch `hop9-check-261216` tree
+`32c0e879`, build ok; fingon branch built/in-progress with GPU0 still occupied by the resident server, gfx1100
+text owed); GPU fault journal + logs clean. All PASSes including `cross-arch-9b` recorded with `gate-evidence.sh`
+against tree `32c0e879`. Existing owed items unchanged (`gate-moe-promise` fault
+arm, `test-backend-sched` view case, D303 PLE/QSA row-list measurements, gate-gdn-epi q4k model absent, final
+re-cut `check-gen-docs.sh`).
