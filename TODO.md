@@ -38,17 +38,14 @@ item: it has no row and no detail section, and the number is a real handle the m
 |---|---|---|---|
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
-| **443** | `gate-arch-variants.sh` has not been run since r441 | verification debt / waiting on the checkpoint | **WAITING** — not owed while the variant loader is byte-identical; re-bought at the next major checkpoint — §443 |
+| **443** | `gate-arch-variants.sh` follow-up at the HOP-12 final checkpoint (tree `823d2080`) | verification debt / open | **OPEN** — `build-dl` finished (rc 0, gfx1201); foreign `libggml-hip` gfx1100 build + gate run owed — §443 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
-| **475** | `test-backend-sched` host-weight "view" case: 6/692 failures vs the delivery's `split->n_inputs > 0` split rule | test divergence / open | **OPEN** — upstream expects 3 splits, delivery rule yields 2; outputs/copy checks pass — §475 |
 | **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
 | **477** | D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback | D303 measurement / parked candidate | **PARKED** — delivery QSA path stays default; integrate only after an op-level/e2e measurement — §477 |
 | **478** | clef-2 text validation gap: no clef-2 GGUF on this box | verification debt / waiting on a model | **WAITING** — build/registry/unchanged qwen4exp gates pass; clef-2-specific text unvalidated — §478 |
-| **479** | HOP-10 re-cut attribution sign-off (12 wholesale files, 82/227 allowlist rows) and `patches/README.md` block notes | release sign-off / docs | **OPEN** — needs maintainer review before release/tag/push; block notes not yet updated — §479 |
+| **479** | HOP-12 re-cut attribution sign-off (12 wholesale block-0000 files, 77 file-set / 219 closure rows) and `patches/README.md` block notes | release sign-off / docs | **OPEN** — block notes updated at 261217.008; final tree `823d2080` byte-identical to carry; maintainer sign-off before release/tag/push — §479 |
 | **480** | `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm: no K-quant `ssm_alpha` GGUF at the gate's model path | verification debt / waiting on a model | **WAITING** — f32+merged arms PASS; Q_ARM=0 arm REPORTED — §480 |
-| **481** | `gate-moe-promise.sh` fault arm fails on 3-device capture (`MOE_EXPERT_TAKEOVER_FAULT=1`, exit 134) | pre-existing gate failure / open | **OPEN** — seq arm PASS; fault arm fails (D302 names this gate) — §481 |
-| **482** | final re-cut `check-gen-docs.sh` after HOP-11/12 `arg.cpp` changes | release gate / waiting on final re-cut | **WAITING** — HOP-7 passed; re-run on the HOP-12 final tree — §482 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -142,10 +139,16 @@ differing from r443 by exactly those added lines), so the gate was **judged not 
 loader body, the arch filter and `ggml_backend_score()` are byte-identical.  The maintainer's ruling
 (2026-12-06) is that the gate is re-bought at the **next major checkpoint** rather than per hop.
 
+**State at HOP-12 (2026-12-17, final checkpoint tree `823d2080`).**  `build-dl` was built for gfx1201 at tree
+`823d2080` (`GGML_BACKEND_DL=ON`, rc 0, `/tmp/hop12-build-dl.rc`); the foreign gfx1100 `libggml-hip` build was
+stopped before completion at the session checkpoint (or use fingon's gfx1100 `libggml-hip.so` built from the same
+tree).  The gate itself has not yet run.
+
 **Acceptance.**  `gate-arch-variants.sh` on the current tip, arms 1-4, 6 and 7 PASS (arm 5 needs a mixed-arch
 box and is never PASSed without one), recorded with `scripts/gate-evidence.sh record --tree <tip tree>`.  Any
 hop that *does* move the variant loader (a hunk inside `ggml_backend_load_all_variants`,
 `ggml_backend_variant_serves`, `ggml_backend_visible_arches` or `ggml_cuda_device_served`) buys it in that hop.
+Command: `scripts/gate-arch-variants.sh --build ~/llama.cpp/build-dl --foreign-lib <gfx1100 libggml-hip.so>`.
 
 ---
 
@@ -238,23 +241,6 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 
 ---
 
-### 475. `test-backend-sched` host-weight "view" case: 6/692 failures vs the delivery's split rule
-
-**What it is.** Carried upstream HOP-5 (`759d43c1e`, per-split host weight copies) renamed per-split copies and
-the delivery's split rule changed the split count this upstream test expects. `test-backend-sched` has 6/692
-failures in the new host-weight "view" case: upstream expects 3 splits while the delivery's r327
-`split->n_inputs > 0` rule yields 2; outputs and copy checks pass. Recorded in `LEDGER.md` HOP-5, repeated at
-HOP-6 and HOP-9.
-
-**Next action.** Decide whether to adapt the upstream test expectation to the delivery's split rule, change the
-split rule if 3 splits are actually intended, or record the divergence as accepted with a note in the campaign
-record. Re-run `test-backend-sched` on the final tree.
-
-**Re-entry.** Final re-cut/test pass, or any change to `ggml/src/ggml-backend.cpp` split/copy bookkeeping.
-Record: `wip/upstream-rebase-261216/LEDGER.md` (HOP-5/6/9).
-
----
-
 ### 476. D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold
 
 **What it is.** HOP-5 carried upstream `d820375bd`'s generic `CONV_2D_DW` BF16 support (CPU/Metal), the
@@ -307,22 +293,20 @@ Record: `wip/upstream-rebase-261216/DECISIONS.md` D303 HOP-9 amendments, `LEDGER
 
 ### 479. HOP-10 re-cut attribution sign-off and `patches/README.md` block notes
 
-**What it is.** The HOP-10 re-cut rebuilt the 21-block chain on `c873d177e` at tree
-`71fce1bc35ba287bb06d323ab3ecdffc03851a02` (carry tip `2959a86ef`) with `patches/`, `rdna-boosts-all.patch`
-and `release.json` regenerated. For syntax closure 12 files were deferred wholesale to block `0000`; the
-`patches/FILE-SET-RETIREMENTS.tsv` has 82 transition decision rows and `patches/BLOCK-CLOSURE-ALLOW.tsv` 227
-accepted line-layer rows. The final tree is byte-identical to carry and `validate-set.sh`,
-`check-rung-file-sets.py`, `check-block-closure.py` and `check-credit.sh` are green, but the block-layer
-attribution of the 12 files is coarse and needs maintainer review before any release/tag/push. Separately,
-block contents changed at HOP-10 (re-cut plus the verify-band Q8_1 norm-fusion fix in blocks 0007/0011/0016)
-and `patches/README.md`'s per-block notes have not been updated (AGENTS rule 11).
+**What it is.** The HOP-12 final re-cut rebuilt the 21-block chain on `c4b6890f8` at tree
+`823d2080b8ee66c26d271090a3b601591092d192` (carry tip `402c8b7be`; set tip `738b2ce14`) with `patches/`,
+`rdna-boosts-all.patch` and `release.json` regenerated. For syntax closure from HOP-10, 12 files remain
+deferred wholesale to block `0000`; `patches/FILE-SET-RETIREMENTS.tsv` has 77 applied transition decision
+rows and `patches/BLOCK-CLOSURE-ALLOW.tsv` 219 accepted line-layer rows (stale rows pruned; closure 0). The
+final tree is byte-identical to carry and `validate-set.sh`, `check-rung-file-sets.py`, `check-block-closure.py`
+and `check-credit.sh` are green, but the block-layer attribution of the 12 files is coarse and needs maintainer
+review before any release/tag/push. `patches/README.md` now carries the 261217.008 amendment notes for the
+HOP-10/11/12 re-base and block changes (`check-gen-docs.sh` PASS).
 
-**Next action.** Get maintainer sign-off on the re-cut attribution before the release cut; update
-`patches/README.md` block notes for the HOP-10 re-cut and the Q8_1 norm-fusion fix, then run
-`scripts/check-credit.sh`.
+**Next action.** Get maintainer sign-off on the HOP-12 re-cut attribution before merge/tag/push.
 
-**Re-entry.** Before any release/tag/push (HOP-12 final re-cut) or any block amendment touching those notes.
-Record: `WORKLOG.md` 261217.003/.005, `wip/upstream-rebase-261216/LEDGER.md` HOP-10, `release.json`.
+**Re-entry.** Before any release/tag/push. Record: `WORKLOG.md` 261217.003/.005/.008,
+`wip/upstream-rebase-261216/LEDGER.md` HOP-10/HOP-12, `release.json`.
 
 ---
 
@@ -339,38 +323,6 @@ accepted limitation alongside `#343`.
 
 **Re-entry.** A suitable GGUF at `MODEL_Q`, or a gate model-path update.
 Record: `LEDGER.md` HOP-3/4, `TODO.md` accepted limitation `#343`.
-
----
-
-### 481. `gate-moe-promise.sh` fault arm fails on 3-device capture (`MOE_EXPERT_TAKEOVER_FAULT=1`, exit 134)
-
-**What it is.** Pre-existing (recorded at HOP-4/5, unchanged at HOP-6/9): `gate-moe-promise.sh`'s seq arm
-passes, but its fault arm fails identically on the 3-device capture path with `MOE_EXPERT_TAKEOVER_FAULT=1`
-(abort, exit 134). D302 names `gate-moe-promise.sh` among the gates that prove the delivery's CUDA expert
-cache engine, so this needs an explicit decision.
-
-**Next action.** Triage the fault arm: determine whether the injected fault hits a state the 3-device meta
-capture path cannot survive or exposes a real take-over-promise bug; fix it or record it as an accepted
-limitation, then re-run `gate-moe-promise.sh` on the final tree.
-
-**Re-entry.** Final re-cut release gates, or any change to the MoE cache promise/repair path.
-Record: `LEDGER.md` HOP-4/5/6/9, `wip/upstream-rebase-261216/DECISIONS.md` D302.
-
----
-
-### 482. final re-cut `check-gen-docs.sh` after HOP-11/12 `arg.cpp` changes
-
-**What it is.** HOP-7 passed `scripts/check-gen-docs.sh` after adding the generated docs for `--service-sock`
-and `--no-chat-input-special`. Later upstream commits (especially HOP-11/12) touch `common/arg.cpp`/help text,
-and the three generated docs (`tools/cli/README.md`, `tools/completion/README.md`, `tools/server/README.md`)
-must be regenerated into the last OFFICIAL block that touches `common/arg.cpp` (never into temporary `0300`).
-
-**Next action.** On the final HOP-12 re-cut tree run `scripts/check-gen-docs.sh`; if it fails, regenerate with
-`llama-gen-docs` and fold the change into the owning official block, then re-run `validate-set.sh` and
-`check-gen-docs.sh`.
-
-**Re-entry.** Final re-cut/HOP-12, or any commit changing `common/arg.cpp` options/help text.
-Record: `LEDGER.md` HOP-7, `AGENTS.md` *Editing the docs*.
 
 ---
 

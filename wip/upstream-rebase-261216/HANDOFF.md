@@ -21,8 +21,8 @@ publish was performed.**
 
 Before any release/tag/push obtain maintainer sign-off on:
 * **TODO #479** re-cut attribution caveat: 12 wholesale block-0000 files from HOP-10 remain; `patches/FILE-SET-RETIREMENTS.tsv` has 77 applied decision rows and `patches/BLOCK-CLOSURE-ALLOW.tsv` 219 rows (stale rows pruned; block closure 0); final tree byte-identical to carry. `patches/README.md` has the new 261217.008 amendment notes.
-* **D301 adaptation placement:** no `0301`, 21/1, both D201 `qwen4exp.cpp` adaptations present in tree and set, but they reside in block `0012`'s qwen4exp loader segment (same as HOP-10), not block `0010` as D201 wording said — confirm accepted or ask for reattribution.
-* TODO decisions: #475 (`test-backend-sched` expectation adapted to delivery r327 rule), #481 (`gate-moe-promise` fault arm now PASS both arms), #482 (`check-gen-docs` PASS); #476/#477 unmeasured/parked; #478 clef-2 no GGUF; #480 Q4_K ssm_alpha no model; #443 `gate-arch-variants.sh` — `build-dl` finished (rc 0, `/tmp/hop12-build-dl.rc`, tree `823d2080`); the foreign gfx1100 build was stopped before finishing at the checkpoint, so build it (or take `fingon:~/llama.cpp/build-rocm/bin/libggml-hip.so`) and run `scripts/gate-arch-variants.sh --build ~/llama.cpp/build-dl --foreign-lib <gfx1100 lib>`.
+* **D301 adaptation placement:** maintainer confirmed 2026-12-17 that integration without `0301` is correct (D201/D203) and accepted the block `0012` placement; no reattribution needed.
+* TODO state after review: **#475/#481/#482 CLOSED** (`test-backend-sched` exit 0 adapted to delivery r327 rule; `gate-moe-promise` both arms PASS; `check-gen-docs` PASS); **#479 OPEN** for final sign-off (HOP-12 counts 77 file-set / 219 closure rows, README notes added); **#443 OPEN** follow-up (`build-dl` rc 0 at tree `823d2080`; foreign gfx1100 lib/gate still owed); #476/#477 unmeasured/parked; #478 clef-2 no GGUF; #480 Q4_K ssm_alpha no model.
 * Do NOT tag, push the fork, or publish images without explicit go-ahead. Never push upstream.
 
 ## 2. HOP-12 carry/re-cut summary

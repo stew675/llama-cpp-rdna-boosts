@@ -16,6 +16,20 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.009 -- `upstream-rebase-261216` follow-up TODO maintenance after HOP-12 review
+
+Maintainer review of the HOP-12 report: D301 integration without `0301` confirmed correct (D201/D203), both
+`qwen4exp.cpp` adaptations accepted where the layer re-cut places them (block `0012` segment); gate-meta-slot role-arm
+update accepted; closures confirmed: **#475** (`test-backend-sched` expectation adapted to the delivery r327 split
+rule, exit 0 on tree `823d2080`), **#481** (`gate-moe-promise` both arms PASS: `broken=240 repaired=240 stale=0`),
+**#482** (`check-gen-docs` PASS on tree `823d2080`) removed from `TODO.md`; **#443** updated with the HOP-12 state
+(`build-dl` rc 0 at tree `823d2080`, foreign gfx1100 library/gate still owed and stored as the follow-up item);
+**#479** updated with the HOP-12 counts (12 wholesale block-0000 files remain from HOP-10, 77 file-set / 219 closure
+rows, final tree `823d2080` byte-identical to carry, `patches/README.md` 261217.008 notes added) and kept open for
+maintainer sign-off before merge/tag/push. No delivery artifacts changed.
+
+---
+
 ## 261217.008 -- `upstream-rebase-261216` HOP-12 closed: final re-cut at `c4b6890f8` (tree `823d2080`), full ladder green, release STOPPED for sign-off
 
 Carried `191ce2bbe..c4b6890f8` (18 commits) onto `rebase-261216/carry` plus two tip fixups (`d72fa63f6` host-side

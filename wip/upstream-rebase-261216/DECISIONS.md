@@ -225,7 +225,8 @@ symbols/knobs remain present in the tree (no lost capability).
   `qwen4exp.cpp` adaptations are present in the delivered source and the set (`n_ff_exp = hf ? ... : n_ff /
   std::max<int64_t>(n_expert_used, 1)` and the dense branch falling through to the shared-loop MTP head). Note: in
   the layer re-cut they live in block `0012`'s `qwen4exp.cpp` loader segment (same as the HOP-10 set), not block
-  `0010` as D201's wording assumed — flagged for maintainer review; Qwen4-35B-A3B greedy text `bb3b4803436c`
+  `0010` as D201's wording assumed — maintainer confirmed 2026-12-17 that integrating into the wider patch set
+  without `0301` is correct (D201/D203) and accepted the placement; Qwen4-35B-A3B greedy text `bb3b4803436c`
   (3-GPU `-sm tensor`, seed42).
 * **D302.** Upstream MoE cache (`src/llama-moe-cache.cpp`: `864f14b86`, `d8f2a2a26`, `c4b6890f8`, plus HOP-11
   `f8b2ea0be`) stays whole, separate and default-off; delivery CUDA slab cache is primary. `b3f8560b5` was inspected
