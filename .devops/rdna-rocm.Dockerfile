@@ -75,7 +75,9 @@ ARG APP_VERSION
 # stage line for line.  **Keep those two lists in step**: r400's tree added `ui/lib/harness` and
 # `ui/lib/huggingface` (`@ggml-org/llama-harness`, `@ggml-org/llama-huggingface`) and the r400
 # image build failed on exactly that (`UNLOADABLE_DEPENDENCY: Could not load
-# ../../lib/harness/src/index.ts`) until the COPY lines below were added -- the failure is in the
+# ../../lib/harness/src/index.ts`) until the COPY lines below were added; r546's tree added
+# `ui/lib/mcp` (`@ggml-org/llama-mcp`) and failed the same way (`Could not load
+# ../../lib/mcp/src/index.ts`, issue #552) until its COPY line was added -- the failure is in the
 # *web* stage only, 20 s in, and it has nothing to do with the delivery.  The output stays
 # `ui/apps/chat/dist`, which is `scripts/ui-assets.cmake`'s Priority-1 pre-built path; a
 # container built from a pre-r328 tree is not supported by this file (`TODO` #352).
@@ -85,12 +87,13 @@ COPY ui/apps/chat/package.json ui/apps/chat/package-lock.json ./
 RUN npm ci
 
 COPY ui/apps/chat/ ./
-# the app compiles Llama UI, Llama Voice, the harness and Llama Hugging Face from their sources next to it
+# the app compiles Llama UI, Llama Voice, the harness, Llama Hugging Face and the MCP client from their sources next to it
 COPY ui/lib/ui/package.json /app/ui/lib/ui/package.json
 COPY ui/lib/ui/src/lib/ /app/ui/lib/ui/src/lib/
 COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
 COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
 COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
+COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 ### Build image

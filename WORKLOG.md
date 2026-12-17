@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.012 (r546) -- image web stage: copy `ui/lib/mcp/src` (issue #552)
+
+The r546 worker build failed 8-20 s into the web stage with `UNLOADABLE_DEPENDENCY: Could not load
+../../lib/mcp/src/index.ts` and `ENOENT ... /app/ui/lib/mcp/src/logo.svg`.  Upstream's `c4b6890f8`
+tree added the `ui/lib/mcp` workspace package (`@ggml-org/llama-mcp`) and its own
+`.devops/{cuda,rocm}.Dockerfile` copies it; `.devops/rdna-rocm.Dockerfile`'s explicit COPY list had
+drifted from upstream again (same class as r400's harness/huggingface miss, WORKLOG 261201.007).
+Added `COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/` and updated the comment to record the r546
+instance.  Verified the `web` stage on the r546 tree (`tree 823d2080`): `podman build --target web`
+built the UI and wrote `ui/apps/chat/dist` (`Created build.json (version: c4b6890f8)`).  Nothing in
+`patches/`, `release.json` or the delivery tree changed; the existing `v20-c4b6890f8-r546` tag is
+re-pointed to carry the Dockerfile fix (no new release tag) so the `radiance` watcher builds the
+fixed tag.
+
+---
+
 ## 261217.011 (r546) -- release actions: tag `v20-c4b6890f8-r546`, delivery push, fork re-cut (tip `e21971323`, tree `823d2080`), container check, and `upstream-rebase-261216` retired to `archive/work/`
 
 **What was published.** `release.json` re-derived to `release=v20-c4b6890f8-r546` (base `c4b6890f8`, base_tree
