@@ -1,4 +1,4 @@
-From 05f165178750b4346046efb9a0e5c03040fbe0b3 Mon Sep 17 00:00:00 2001
+From 0f6235e7baa1cd23ab88d144d3a37b15f18df82d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -43,12 +43,12 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  ggml/src/ggml-cuda/mmid.cuh               |    9 +-
  ggml/src/ggml-cuda/mmvf.cu                |   59 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   44 +
- ggml/src/ggml-cuda/norm.cu                |  581 +++
+ ggml/src/ggml-cuda/norm.cu                |  586 +++
  ggml/src/ggml-cuda/norm.cuh               |    6 +
  ggml/src/ggml-cuda/rope.cu                |  109 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 20 files changed, 6562 insertions(+), 3605 deletions(-)
+ 20 files changed, 6567 insertions(+), 3605 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cu
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
@@ -9608,10 +9608,10 @@ index 7d8720dab..ab81ca375 100644
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * conv_input, const ggml_tensor * conv_w,
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index cdc341352..9616779b6 100644
+index 054e228b9..54908f7aa 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
-@@ -8,6 +8,8 @@
+@@ -9,6 +9,8 @@
  #include "mmb.cuh"
  #include "mmvq.cuh"
  #include <cstdint>
@@ -9620,7 +9620,7 @@ index cdc341352..9616779b6 100644
  #include "common-rdna-host.cuh"
  
  // RNE f32 -> bf16, bit-identical to mmb.cu's mmb_f2bf (used to emit the HC normalized stream's
-@@ -1806,11 +1808,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1839,11 +1841,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
  
  // RMS_NORM at node i is one of the two FFN input norms that graph_optimize moved behind gemma4's router norm
  // (ggml-cuda.cu, the norm hub reorder): RMS_NORM(h) SCALE MUL [RMS_NORM(h) MUL] then this one, h = its input.
@@ -9661,7 +9661,7 @@ index cdc341352..9616779b6 100644
          const ggml_tensor * n = cgraph->nodes[j];
          const ggml_tensor * n_src1 = n->src[1];
          while (n_src1 != nullptr && n_src1->view_src != nullptr) {
-@@ -1821,7 +1852,28 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1854,7 +1885,33 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
              continue;
          }
          const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
@@ -9681,7 +9681,12 @@ index cdc341352..9616779b6 100644
 +    if (!norm_q8_1_match(cgraph, i)) {
 +        return 0;
 +    }
-+    ggml_cuda_op_rms_norm_q8_1(ctx, cgraph->nodes[i], cgraph->nodes[i + 1]);
++    ggml_tensor *       norm = cgraph->nodes[i];
++    const ggml_tensor * mul  = cgraph->nodes[i + 1];
++    if (!norm_q8_1_ranges_ok(mul, norm->src[0]) || !norm_q8_1_ranges_ok(mul, mul->src[1])) {
++        return 0;
++    }
++    ggml_cuda_op_rms_norm_q8_1(ctx, norm, mul);
 +    return 1;
 +}
 +// Pair of L2 norms over two views of the same tensor (the SSM conv output q/k slices).  The view
@@ -9690,7 +9695,7 @@ index cdc341352..9616779b6 100644
  int ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
      static const bool disable_l2_norm_pair = [] { const char * e = getenv("GGML_CUDA_DISABLE_L2_NORM_PAIR"); return e != nullptr && std::atoi(e); }();
      if (disable_l2_norm_pair || i + 2 >= cgraph->n_nodes ||
-@@ -1968,3 +2020,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
+@@ -2001,3 +2058,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
  // the scalar wide form of rms_norm_f32 (same block size, same per-thread column order, same block_reduce, same expressions),
  // and y1 / y2 pass through an empty asm so the compiler cannot contract their products into the next add differently from
  // the separate launches, which read them from memory.  Bit-identical to those launches.  ncols <= 4*block_size.

@@ -21,7 +21,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7801/7801, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-mixed-kv` 14/14, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean, T-3/T-74 reviewed | **DONE** 2026-12-16 |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | `32c0e879e093e044fcaf7c78c085b574f66648d9` | PASS (1 accepted file + 88 re-homed struct lines; D306) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7813/7813, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-tq` 18/18, `gate-qsa-multiseq-purity` 21/21, `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, shlib 16/16, local 9B `aa6691ba9089`, faults clean, T-3/T-74 reviewed | **DONE** 2026-12-17 |
-| **HOP-10** | `f5b4584c7..c873d177e` | 35 | `41e70b45c` (`2addad486`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | recut DONE (`set`=`da4869356`, tree `41e70b45c`); caveat 12 wholesale files + 82/227 allowlist rows | ladder mostly green: KLD 0.000017/99.922%, FA 7817, MUL_MAT 3067, MUL_MAT_ID 1596, tq/qsa/qwen4exp/ple/norm/meta/hc/shlib PASS, 9B `aa6691ba9089` on all 3 arches (fingon closed); **BLOCKER: `gate-mixed-kv` width purity FAIL, HOP-9 `c34136877` regression (qwen35 crop-before-wo + Q8_1 verify fusions)** | **IN PROGRESS** 2026-12-17 |
+| **HOP-10** | `f5b4584c7..c873d177e` | 35 | `71fce1bc` (`2959a86ef`, fix folded at tip) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | recut DONE (`set`=`a9aafa115`, tree `71fce1bc`, derived tip `bf67005c3`); caveat 12 wholesale files + 82/227 allowlist rows | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7817, MUL_MAT 3067, MUL_MAT_ID 1596, touched ops, `gate-tq` 18/18, `gate-qsa` 21/21, `gate-qwen4exp-quant`, `gate-ple-conv`, `gate-norm-rows-alias`, `gate-meta-slot`, `gate-hc-fusions` (3-GPU), `gate-mixed-kv --build` 14/14 (width purity q8_0/q8_0 + q5_1 + q4_0), `gate-spec-purity` PASS, shlib 16/16, 9B `aa6691ba9089` on all 3 arches, faults clean | **DONE** 2026-12-17 |
 | **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
 | **HOP-12** | `191ce2bbe..c4b6890f8` | 18 | – | – | – | – | REQUIRED | – | |
 
@@ -465,7 +465,7 @@ re-cut `check-gen-docs.sh`).
 
 ---
 
-## HOP-10 — `f5b4584c7..c873d177e` (35 commits; REQUIRED re-cut) — RECUT DONE 2026-12-17; GATE LADDER OWED
+## HOP-10 — `f5b4584c7..c873d177e` (35 commits; REQUIRED re-cut) — DONE 2026-12-17
 
 Carry tip `2addad486c5bde622275d16ed9cf9a12b846f486`, tree `41e70b45c2685cfe053aebad8a0c614de2256281`.
 35/35 upstream commits carried (`hop.sh` verified, subjects match); `preserve.py` **PASS** (7 733 FA instances,
@@ -522,3 +522,29 @@ regression to HOP-9 commit `c34136877` (qwen35/qwen35moe crop-before-wo #34046);
 verify-band Q8_1 fusions (`DISABLE_FUSION`, `FUSE_Q8_1_VERIFY=0`, `FUSE_ADD_RMS_Q8=0`, `DISABLE_NORM_Q8_1=1` pass
 3/3; other switches fail). Full detail `work/hop-10-width-purity-finding.txt`. Next: isolate/fix the fusion
 interaction (or the crop), then re-run the full HOP-10 ladder including gate-mixed-kv and gate-spec-purity and close.
+
+
+**HOP-10 closed (2026-12-17 261217.005).** Width-purity regression root-caused to a delivery-side
+missing alloc dep / range check in the verify-band Q8_1 norm fusions (norm.cu + graph_optimize), exposed by
+the HOP-9 crop commit `c34136877` changing buffer packing: `ggml_cuda_op_add_rms_norm_q8_1` / `_op_rms_norm_q8_1`
+wrote their MUL output over a partially overlapping range of an input the fused kernel reads (measured W=8
+last-layer `dst = b + 138240` bytes), racing thread blocks across token rows. Fixed in the delivery blocks
+(0007 helper + add_rms check, 0011 norm_q8_1 try_fuse check, 0016 graph_optimize alloc deps for both patterns);
+upstream `c34136877` kept, all fusions still fire (0 declines). Carry tip folded at `2959a86ef` (tree
+`71fce1bc35ba287bb06d323ab3ecdffc03851a02`); set chain amended at blocks 0007/0011/0016 -> tip `a9aafa115`
+(same tree); `make-patches`/`make-release` regenerated patches/ + rdna-boosts-all.patch + release.json (base
+`c873d177e`, derived tip `bf67005c3`, tree `71fce1bc`); `validate-set` PASS (strict 21/21, tree match,
+closure 0, syntax 76, credit 0 debt), `check-rung-file-sets` 0 unexplained (82 rows), `check-block-closure` 0
+(227 rows), `check-credit` 0 debt. Full ladder on tree `71fce1bc`: `preserve.py` PASS; build all ok; coherence
+`1c5d32ac537d`; KLD 0.000017 / 99.922%; FA 7817/7817, MUL_MAT 3067/3067, MUL_MAT_ID 1596/1596 and touched ops
+(ROPE 714, ROPE_CPY/RMS_NORM_MUL_ROPE 508, RMS_NORM 121, DSV4_HC_PRE 26/POST 29/COMB 11/WEIGHTS 12, HC_MIX 62,
+HC_COMBINE_MIX 23, GATED_DELTA_NET 112, PAD 39); `gate-tq` 18/18; `gate-qsa-multiseq-purity` 21/21;
+`gate-qwen4exp-quant-coherence`, `gate-ple-conv`, `gate-norm-rows-alias`, `gate-meta-slot`, `gate-hc-fusions`
+(3-GPU chain `01e567764365`) PASS; `gate-mixed-kv.sh --build` PASS 14/14 (FA 7825/7809/7809, QSA 53/53, width
+purity q8_0/q8_0 + q8_0/q5_1 + q8_0/q4_0, text/refusal/QSA arms; run with `LLAMA_SRC=~/llama.cpp`);
+`gate-spec-purity` PASS (plain==draft q8_0+bf16, width probe q8_0+bf16 flat+boundary); `check-shlib-symbols`
+16/16; cross-arch Qwen3.5-9B Q8_0 `aa6691ba9089` on gfx1201 + halo gfx1151 + fingon gfx1100 (remote branches
+`hop10b-check-261216` @ `2959a86ef`, tree `71fce1bc`, builds rc 0); local+remote GPU faults clean. All PASSes
+recorded with `gate-evidence.sh` for tree `71fce1bc35ba287bb06d323ab3ecdffc03851a02`. Recut attribution caveat
+(12 wholesale block-0000 files, 82 file-set rows + 227 closure allowlist rows; final tree byte-identical to carry)
+still needs maintainer review before any release/tag/push.

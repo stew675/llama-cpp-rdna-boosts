@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.005 -- `upstream-rebase-261216` HOP-10 closed: width-purity regression fixed; full ladder green on tree `71fce1bc`
+
+**Fix (delivery-side, not the upstream crop).** Root cause of the HOP-10 blocker: the verify-band Q8_1 norm
+fusions (`ggml_cuda_op_add_rms_norm_q8_1`, `ggml_cuda_op_rms_norm_q8_1`) had no graph_optimize alloc deps and no
+memory-range check. The allocator's last-use rule is computed on the UNFUSED graph, so after HOP-9's crop-before-wo
+commit `c34136877` (kept unchanged) changed the last-layer buffer packing, the fused ADD->RMS_NORM->MUL kernel wrote
+its MUL output into a range partially overlapping an ADD operand it reads (W=8 measured: `dst = b + 138240` bytes =
+6.75 rows; other layers at `-12288` / `-46080`). With one thread block per token row (no cross-block barrier), the
+overlapping writes raced other rows' reads and corrupted the W=8 tail rows nondeterministically. Fixed in the
+delivery blocks: block `0007` adds `norm_q8_1_ranges_ok()` (exact alias or disjoint) + the `add_rms` check + the
+`ggml-backend-impl.h` include in `norm.cu`; block `0011` adds the check in `ggml_cuda_norm_q8_1_try_fuse`; block
+`0016` registers graph_optimize alloc deps for both patterns (`ADD->RMS_NORM->MUL` and `RMS_NORM->MUL` feeding a
+matmul; covers single-device and the meta/tensor-split `allocs_only` forward). All fusions still fire (0 runtime
+declines after the deps). Carry tip folded at `2959a86ef` (tree `71fce1bc35ba287bb06d323ab3ecdffc03851a02`);
+re-cut set chain amended at blocks 0007/0011/0016 -> tip `a9aafa115` (tree `71fce1bc`); `make-patches` /
+`make-release` regenerated `patches/`, `rdna-boosts-all.patch`, `release.json` (base `c873d177e`, derived tip
+`bf67005c3`, tree `71fce1bc`; release string inherited `v20-8e821c729-r545`).
+
+**Checks + full ladder on tree `71fce1bc`.** `validate-set.sh` PASS (strict 21/21, tree match, closure 0, syntax
+76/ratchet, credit OK, file-set 0 unexplained); `check-rung-file-sets.py` 0 unexplained (82 decision rows);
+`check-block-closure.py` 0 (227 rows); `check-credit.sh` 0 debt; `preserve.py` PASS. Build `all` ok; coherence
+4B Q8_0 3-GPU `-sm tensor` seed 42 **`1c5d32ac537d`** == HOP-9; KLD **0.000017 / 99.922 %**; `test-backend-ops`
+**FLASH_ATTN_EXT 7817/7817**, **MUL_MAT 3067/3067**, **MUL_MAT_ID 1596/1596**, touched ops (ROPE 714,
+ROPE_CPY/RMS_NORM_MUL_ROPE 508, RMS_NORM 121, DSV4_HC_PRE 26/POST 29/COMB 11/WEIGHTS 12, HC_MIX 62,
+HC_COMBINE_MIX 23, GATED_DELTA_NET 112, PAD 39); `gate-tq` 18/18; `gate-qsa-multiseq-purity` 21/21;
+`gate-qwen4exp-quant-coherence`, `gate-ple-conv`, `gate-norm-rows-alias`, `gate-meta-slot`, `gate-hc-fusions`
+(3-GPU chain `01e567764365`) PASS; **`gate-mixed-kv.sh --build` PASS 14/14** on the current tree (`LLAMA_SRC=
+~/llama.cpp`: FA 7825/7809/7809, QSA 53/53, width purity q8_0/q8_0 + q8_0/q5_1 + q8_0/q4_0 all PASS, text/refusal/
+QSA arms, journal clean); **`gate-spec-purity.sh` PASS** (plain==draft q8_0+bf16 3-device, width probe q8_0+bf16
+flat+boundary PASS); `check-shlib-symbols` 16/16; cross-arch Qwen3.5-9B Q8_0 **`aa6691ba9089`** on gfx1201, halo
+gfx1151 and fingon gfx1100 (remote branches `hop10b-check-261216` @ `2959a86ef`, tree `71fce1bc`, builds rc 0);
+local + remote GPU fault checks clean. All PASSes recorded with `gate-evidence.sh record --tree
+71fce1bc35ba287bb06d323ab3ecdffc03851a02`. **HOP-10 CLOSED**; HOP-11 (`c873d177e..191ce2bbe`) is next.
+Recut attribution caveat stays for maintainer sign-off before any release/tag/push: 12 wholesale block-0000 files,
+82 file-set rows + 227 closure allowlist rows; final tree byte-identical to carry. No release/tag/push cut.
+
+---
+
 ## 261217.004 -- `upstream-rebase-261216` HOP-10 ladder: green except a HOP-9 width-purity regression (tree `41e70b45c`; HOP-10 NOT closed)
 
 **Validation run on tree `41e70b45c2685cfe053aebad8a0c614de2256281` (final re-cut tree).** `preserve.py

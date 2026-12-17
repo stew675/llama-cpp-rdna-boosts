@@ -82,3 +82,27 @@ KLD 0.000017/99.922%; FA 7817, MUL_MAT 3067, MUL_MAT_ID 1596, touched ops; gate-
 gate-qsa 21/21; gate-qwen4exp-quant PASS; gate-ple-conv PASS; gate-norm-rows-alias PASS;
 gate-meta-slot PASS; gate-hc-fusions PASS 3-GPU; shlib 16/16; cross-arch 9B aa6691ba9089 on
 gfx1201 + halo gfx1151 + fingon gfx1100 (fingon GPU0 now free); validate-set/rung/closure/credit PASS).
+
+
+RESOLUTION (2026-12-17, tree 71fce1bc35ba287bb06d323ab3ecdffc03851a02)
+  Root cause: partial buffer alias in the verify-band Q8_1 norm fusions (delivery code, not the
+  crop commit).  The fused kernels have no cross-block barrier and the allocator's last-use rule is
+  computed on the UNFUSED graph; neither ggml_cuda_op_add_rms_norm_q8_1 nor ggml_cuda_op_rms_norm_q8_1
+  had an alloc dep or a memory-range check.  The HOP-9 carried crop commit c34136877 (kept) inserted
+  GET_ROWS on the last-layer attention cur/gate and on inpSA; that changed the buffer packing so the
+  last layer's attn_residual ADD -> attn_post_norm MUL fused kernel wrote its MUL output (dst) into a
+  range partially overlapping the ADD's second operand b (measured W=8: dst = b + 138240 bytes, i.e.
+  6.75 rows of 20480 bytes; other layers had partial overlaps at -12288 / -46080 bytes).  With one
+  thread block per token row, block 0 wrote dst row 0 over b row 7 before block 7 read it -> the W=8
+  tail rows (6/7) were nondeterministically corrupted.  ncols=5120, row=20480 bytes explains the
+  W<=7 pass and W=8 failure.
+  Fix (delivery blocks; upstream c34136877 unchanged):
+   - block 0007 (norm.cu): norm_q8_1_ranges_ok() + checks in ggml_cuda_op_add_rms_norm_q8_1 (exact
+     alias or disjoint for outputs vs ADD operands / norm input / weight) and include ggml-backend-impl.h.
+   - block 0011 (norm.cu): range check in ggml_cuda_norm_q8_1_try_fuse.
+   - block 0016 (ggml-cuda.cu): graph_optimize alloc deps for both patterns (ADD->RMS_NORM->MUL within
+     33 nodes and RMS_NORM->MUL feeding a MUL_MAT within GGML_CUDA_NORM_HUB_WINDOW), keeping sources alive
+     until the MUL; covers both single-device and the meta/tensor-split allocs_only forward.
+  Verified: all fusions still fire (0 runtime declines after the alloc deps), no partial overlaps remain,
+  width probe PASS 10/10 at P=256/512 (flat+boundary), gate-mixed-kv.sh --build 14/14 including all three
+  width-purity arms, gate-spec-purity PASS (q8_0/bf16 flat+boundary).
