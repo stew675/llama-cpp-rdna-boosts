@@ -21,7 +21,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | `3eecfb79` (`5cc63c365`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-6 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, MUL_MAT 3039/3039, LIGHTNING_INDEXER 374/374, `gate-tool-text` 56/56, `gate-hc-fusions` PASS (3-GPU), `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, `gate-ple-conv` PASS, test-arg-parser/test-chat/test-server-component (72 tests) PASS, check-gen-docs PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 (29 carried + 1 empty skipped: `4a32c88fe`) | `b25671e26cd27c8ddac52d2262c0f7ba8ea7bddd` (`6564f0f23`) | PASS (2 accepted false positives, present in tree; D305) | ok (`all`) | `1c5d32ac537d` == HOP-7 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7801/7801, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-mixed-kv` 14/14, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, `gate-meta-slot` PASS, `gate-qwen4exp-quant-coherence` PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean, T-3/T-74 reviewed | **DONE** 2026-12-16 |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | `32c0e879e093e044fcaf7c78c085b574f66648d9` | PASS (1 accepted file + 88 re-homed struct lines; D306) | ok (`all`) | `1c5d32ac537d` == HOP-8 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7813/7813, MUL_MAT 3059/3059, MUL_MAT_ID 1596/1596, `gate-tq` 18/18, `gate-qsa-multiseq-purity` 21/21, `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS (3-GPU), `gate-ple-conv` PASS, shlib 16/16, local 9B `aa6691ba9089`, faults clean, T-3/T-74 reviewed | **DONE** 2026-12-17 |
-| **HOP-10** | `f5b4584c7..c873d177e` | 35 | `41e70b45c` (`2addad486`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | **IN PROGRESS** (started; aborted cleanly at block 0000) | partial: preserve PASS, build ok, coherence ok; gate ladder owed | **IN PROGRESS** 2026-12-17 |
+| **HOP-10** | `f5b4584c7..c873d177e` | 35 | `41e70b45c` (`2addad486`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-9 | recut DONE (`set`=`da4869356`, tree `41e70b45c`); caveat 12 wholesale files + 82/227 allowlist rows | ladder mostly green: KLD 0.000017/99.922%, FA 7817, MUL_MAT 3067, MUL_MAT_ID 1596, tq/qsa/qwen4exp/ple/norm/meta/hc/shlib PASS, 9B `aa6691ba9089` on all 3 arches (fingon closed); **BLOCKER: `gate-mixed-kv` width purity FAIL, HOP-9 `c34136877` regression (qwen35 crop-before-wo + Q8_1 verify fusions)** | **IN PROGRESS** 2026-12-17 |
 | **HOP-11** | `c873d177e..191ce2bbe` | 30 | – | – | – | – | – | – | |
 | **HOP-12** | `191ce2bbe..c4b6890f8` | 18 | – | – | – | – | REQUIRED | – | |
 
@@ -512,3 +512,13 @@ then the HOP-10 gate ladder and close.
 12 files were deferred wholesale to block 0000 for syntax closure; final tree byte-identical, layer attribution needs
 maintainer review. HOP-10 validation ladder (preserve.py recheck, KLD, ops, gates, cross-arch, evidence) still owed;
 not yet closed.
+
+
+**HOP-10 validation run (2026-12-17 261217.004).** `preserve.py` PASS; `validate-set.sh` PASS; coherence,
+KLD, op matrices, gates, shlib, cross-arch (incl. fingon gfx1100 `aa6691ba9089`, owed arm closed) all green and
+recorded on tree `41e70b45c`. **HOP-10 is NOT closed**: `gate-mixed-kv.sh --build` fails its width-purity arm
+(q8_0/q8_0, Qwen3.8-27B Q4_K_M, 3 GPU `-sm tensor`: nondeterministic W=7 vs W=8, rows 6/7). Tree bisect pins the
+regression to HOP-9 commit `c34136877` (qwen35/qwen35moe crop-before-wo #34046); kill-switch matrix narrows it to
+verify-band Q8_1 fusions (`DISABLE_FUSION`, `FUSE_Q8_1_VERIFY=0`, `FUSE_ADD_RMS_Q8=0`, `DISABLE_NORM_Q8_1=1` pass
+3/3; other switches fail). Full detail `work/hop-10-width-purity-finding.txt`. Next: isolate/fix the fusion
+interaction (or the crop), then re-run the full HOP-10 ladder including gate-mixed-kv and gate-spec-purity and close.

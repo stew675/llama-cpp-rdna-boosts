@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.004 -- `upstream-rebase-261216` HOP-10 ladder: green except a HOP-9 width-purity regression (tree `41e70b45c`; HOP-10 NOT closed)
+
+**Validation run on tree `41e70b45c2685cfe053aebad8a0c614de2256281` (final re-cut tree).** `preserve.py
+--before f5b4584c7 c3465177e --after c873d177e 2addad486` **PASS** (7 733 FA instances, 1 188 delivery files,
+19 CLI options, 197 `#define`s, 615 env vars, 0 lost/renamed; 24 pre-existing unreachable tile instances).
+`validate-set.sh` PASS again (strict 21/21 fresh tarball, tree match, closure 0, syntax 76/ratchet, credit OK,
+file-set 0 unexplained); a fresh `make-release.sh --out /tmp/rel-check.json` re-derives tip **`c58f4c8c2`** (not
+`05c4bd1fa` as 261217.003 wrote; release.json already records `c58f4c8c2`). Coherence 4B Q8_0 3-GPU `-sm tensor`
+seed 42 **`1c5d32ac537d`** == HOP-9; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**;
+`test-backend-ops` **FLASH_ATTN_EXT 7817/7817**, **MUL_MAT 3067/3067**, **MUL_MAT_ID 1596/1596**, plus ROPE
+714/714, ROPE_CPY/RMS_NORM_MUL_ROPE 508/508, RMS_NORM 121/121, DSV4_HC_PRE 26, POST 29, COMB 11, WEIGHTS 12,
+HC_MIX 62, HC_COMBINE_MIX 23, GATED_DELTA_NET 112, PAD 39; `gate-tq` 18/18; `gate-qsa-multiseq-purity` 21/21;
+`gate-qwen4exp-quant-coherence` PASS (sparse `13406dc51399` == chain != dense `3098a0b3693c`); `gate-ple-conv` PASS;
+`gate-norm-rows-alias` PASS; `gate-meta-slot` PASS; `gate-hc-fusions` PASS (`HIP_VISIBLE_DEVICES=0,1,2`, hard
+chain `01e567764365`, 5 numeric anchors, censuses ok); `check-shlib-symbols` 16/16; cross-arch Qwen3.5-9B Q8_0 text
+**`aa6691ba9089`** on gfx1201, halo gfx1151 and fingon gfx1100 (fingon's GPU0 resident server was gone; the owed
+gfx1100 arm is now **closed**). All those PASSes are recorded in `gate-evidence.sh` for tree `41e70b45c`; remote
+builds `hop10-check-261216` on halo/fingon are at tree `41e70b45c` and their kernel journals are clean.
+
+**BLOCKER found by `gate-mixed-kv.sh --build` (tree not closeable): width-purity regression.** The mixed-KV gate
+passed its FA op matrices (`FLASH_ATTN_EXT` 7825/7825 default, 7809/7809 mixed0 and native0; `FLASH_ATTN_QSA`
+53/53), text arms, refusal, QSA mixed arm and fault check, then **failed** its q8_0/q8_0 width-purity probe:
+`test-logits-width-probe` on Qwen3.8-27B Q4_K_M, 3 GPUs `-sm tensor`, `FA=1 KV=q8_0 KVV=q8_0`, P=1500/512 (and
+reproduced at P=256/508) reads nondeterministic `width_purity=FAIL` at **W=7 vs W=8** (rows 6/7 of W=8 vary run to
+run; rows 0..5 and W=7 row 6 are stable). Single GPU, `-sm layer` and 2-GPU tensor pass (3/3 each); 4B passes; 3-GPU
+tensor fails. Tree bisect: HOP-8 `6564f0f23` passes 3/3; HOP-9 `c3465177e` fails; HOP-9 structural `fa8173bb0`
+passes; `d773b1f4c` passes 2/2; **`c34136877` (`models: qwen35/qwen35moe: move inp_out_ids crop before wo in
+last layer`, upstream #34046, carried at HOP-9) fails 3/3** — the regression entered at HOP-9 and was not seen
+because HOP-9 ran no width probe. `GGML_CUDA_DISABLE_FUSION=1`, `GGML_CUDA_FUSE_Q8_1_VERIFY=0`,
+`GGML_CUDA_FUSE_ADD_RMS_Q8=0` and `GGML_CUDA_DISABLE_NORM_Q8_1=1` each pass 3/3; a wide set of other fusion/GDN/
+rope/allreduce/seqpar switches does not fix it (full matrix in `work/hop-10-width-purity-finding.txt`). Lead: the
+moved crop adds GET_ROWS on the last-layer attention `cur`/`gate` ahead of `sigmoid`+MUL+`wo`, and the verify-band
+Q8_1 activation fusions on 3-device tensor split are implicated; exact site/root cause not yet isolated. **Do not
+close HOP-10 or ship r545 line until fixed and the ladder re-run (incl. gate-mixed-kv and gate-spec-purity).**
+Caveat still open for maintainer review: re-cut 12-file wholesale block-0000 attribution (82 file-set / 227 closure
+allowlist rows; final tree byte-identical to carry).
+
+---
+
 ## 261217.003 -- `upstream-rebase-261216` HOP-10 re-cut completed (tree `41e70b45c`, validate-set green; gate ladder owed)
 
 **Recut.** Rebuilt the 21-block chain on `c873d177e` (base `c873d177e`, base_tree

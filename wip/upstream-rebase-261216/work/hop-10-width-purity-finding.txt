@@ -1,0 +1,84 @@
+HOP-10 width-purity regression finding (2026-12-17, tree 41e70b45c, carry tip 2addad486)
+
+TRIGGER
+  gate-mixed-kv.sh --build on tree 41e70b45c fails its width-purity arm:
+    q8_0/q8_0  test-logits-width-probe 27B Q4_K_M  3 GPU -sm tensor  P=1500 ub=512
+    width_purity FAIL at W=7 vs W=8 (maxdiff 0.617912; nondeterministic run-to-run).
+  Reproduced on the main build too with P=256/508 (faster):
+    arm=flat     P=256 W=7 maxdiff_vs_W8=0.915007  (W8 row6 hash 3de8..., W7 row6 5022...)
+    arm=boundary P=508 W=7 maxdiff_vs_W8=0.552276
+  Per-row hashes: rows 0..5 stable and equal across widths; W=8 rows 6 and 7 vary run to run;
+  W=7 row 6 is stable; failures occur when W=8 row 6 differs from W=7 row 6.
+  Command:
+    HIP_VISIBLE_DEVICES=0,1,2 SPLIT=tensor FA=1 KV=q8_0 KVV=q8_0 \
+      build-rocm/bin/test-logits-width-probe \
+      /llm/models/Qwen3.8/27B/Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf \
+      prompts/prose-rdna-boosts.txt 256 512
+
+SCOPE
+  - Model is qwen35 (Qwen3.8-27B), hybrid GDN + attention (64 layers, full_attention_interval=4),
+    q8_0 K/V, IMROPE (rope type 40).
+  - Passes: 1 GPU tensor, 3 GPU -sm layer, 2 GPU tensor (3/3 runs).
+  - Fails only 3 GPU -sm tensor (nondeterministic, ~50% per arm).
+  - 4B Q8_0 3 GPU tensor passes.
+  - `GGML_CUDA_DISABLE_FUSION=1` passes 3/3 (so a graph-optimize fusion is involved).
+  - `GGML_CUDA_DISABLE_GRAPHS=1` still fails (not CUDA graph capture).
+
+BISECT (checked out trees in ~/llama.cpp, built target test-logits-width-probe)
+  HOP-8 carry 6564f0f23: PASS 3/3.
+  HOP-9 carry c3465177e: FAIL 3/3.
+  fa8173bb0 (HOP-9 structural CUDA refactor): PASS 3/3.
+  d773b1f4c (parent of c34136877): PASS 2/2.
+  c34136877 (models: qwen35/qwen35moe: move inp_out_ids crop before wo in last layer, #34046):
+    FAIL 3/3.
+  => regression was introduced by HOP-9 carried commit c34136877 (upstream #34046), missed because
+     HOP-9 did not run gate-mixed-kv or a width-purity probe.
+
+KILL-SWITCH MATRIX on HOP-10 tree (P=256, 3 GPU tensor, 3 runs each unless noted)
+  CONSISTENT PASS (3/3):
+    GGML_CUDA_DISABLE_FUSION=1
+    GGML_CUDA_FUSE_Q8_1_VERIFY=0
+    GGML_CUDA_FUSE_ADD_RMS_Q8=0
+    GGML_CUDA_DISABLE_NORM_Q8_1=1
+  FAIL / does NOT fix (repeated):
+    GGML_CUDA_DISABLE_ROPE_MROPE_FUSE=1 (failed 3/3 repeats)
+    GGML_CUDA_DISABLE_NORM_PAIR=1 (failed 3/3 repeats)
+    GGML_CUDA_DISABLE_RMS_NORM_MUL_ROPE=1 (failed 3/3 repeats)
+    GGML_CUDA_DISABLE_L2_NORM_PAIR=1
+    GGML_CUDA_DISABLE_NORM_ROWS=1
+    GGML_CUDA_DISABLE_CONV_FUSION=1
+    GGML_CUDA_FUSE_GDN_CONV_STORE=0
+    GGML_CUDA_FUSE_GDN_NORM_GATE_SILU=0, GGML_CUDA_FUSE_GDN_NORM_GATE=0,
+    GGML_CUDA_FUSE_GDN_CONV_GATE_BETA=0, GGML_CUDA_FUSE_GDN_NG=0,
+    GGML_CUDA_FUSE_GDN_BETA_SIGMOID=0, GGML_CUDA_FUSE_GDN_EPI=0
+    GGML_CUDA_FUSE_GET_ROWS_BATCH=0 (failed 2/3)
+    GGML_CUDA_FUSE_GLU_Q8_1=0 (failed 3/3)
+    GGML_CUDA_FUSE_CONT_GATE_Q8_1=0 (failed 3/3)
+    GGML_CUDA_DISABLE_FWHT_Q8_1=1 (failed 3/3)
+    GGML_CUDA_DISABLE_ROPE_FWHT=1, GGML_CUDA_DISABLE_ROPE_FWHT_SET_ROWS=1,
+    GGML_CUDA_DISABLE_ROPE_SET_ROWS=1, GGML_CUDA_FUSE_ROPE_FWHT=0,
+    GGML_CUDA_ROPE_QK_PAIR=0, GGML_CUDA_QK_PAIR_FWHT=0, GGML_CUDA_DISABLE_GDN_CPY=1,
+    GGML_CUDA_DISABLE_GDN_CONV_SNAP=1, GGML_CUDA_FUSE_SIGMOID_MUL_ADD=0,
+    GGML_CUDA_FUSE_SWIGLU_MMQ=0
+    GGML_CUDA_ALLREDUCE=meta / internal (both still fail; failures remain at W=7)
+    LLAMA_SEQPAR=0 (still fails; prefill seqpar off)
+
+LEAD
+  c34136877 moves the last-layer qwen35 `inp_out_ids` crop before sigmoid(gate)/mul/wo, inserting
+  two GET_ROWS nodes (cur and gate) ahead of the last layer's attention gate + wo. That path now
+  meets the verify-band Q8_1 activation fusions:
+    - ggml_cuda_op_unary_mul_q8_1 (SIGMOID+MUL -> Q8_1 for wo; try-fuse.cu ~6029 / unary.cu)
+    - ggml_cuda_op_add_rms_norm_q8_1 (norm.cu)
+    - ggml_cuda_op_rms_norm_q8_1 (norm.cu)
+  All three pass when individually/superset disabled; the exact site and root cause (Q8_1 cache/arena
+  lifetime or address aliasing under 3-device tensor split, or a matcher/liveness interaction with
+  the new GET_ROWS crop) is NOT yet isolated. Note Q8_1_VERIFY=0 also disables ADD_RMS_Q8/NORM_Q8_1
+  (all call ggml_cuda_should_fuse_mul_mat_vec_q(..., true)), so intersection still needs squeezing.
+  Next: inspect unary.cu:655-730 + norm.cu:1365-1430 + common-context.cuh Q8_1 cache, and/or
+  test whether reverting c34136877 (crop after wo) fixes without disabling fusions.
+
+NOTE: All other HOP-10 ladder arms ran green on 41e70b45c (preserve PASS; coherence 1c5d32ac537d;
+KLD 0.000017/99.922%; FA 7817, MUL_MAT 3067, MUL_MAT_ID 1596, touched ops; gate-tq 18/18;
+gate-qsa 21/21; gate-qwen4exp-quant PASS; gate-ple-conv PASS; gate-norm-rows-alias PASS;
+gate-meta-slot PASS; gate-hc-fusions PASS 3-GPU; shlib 16/16; cross-arch 9B aa6691ba9089 on
+gfx1201 + halo gfx1151 + fingon gfx1100 (fingon GPU0 now free); validate-set/rung/closure/credit PASS).
