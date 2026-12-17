@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261216.015 -- `upstream-rebase-261216` HOP-6 carried and closed (35 commits, 175/348 total; tree `830309a7`)
+
+**What was carried.** 35 upstream commits `757b728aa..e578dffa8`, carry tip `f5939d679`, tree
+`830309a7c57b57349ecc4bfb44b5e6d3034cc06d`. Three conflict stops, all union/mechanical:
+`ab8c2a34c` server service mode / `.sock` control endpoint (kept the delivery's `apply_env` under
+`SERVER_ROLE_INSTANCE` and added upstream's `spawn_env` loop; service routes/CLI option/scheduler
+pinned+starved rules auto-merged, follow-ups `cb25b1e17` and `0a78c1a33` auto-merged on the union),
+`9aeaa889c` Vulkan narrow-tile scalar FA tests (kept delivery RDNA4 band GQA-12 cases and appended
+upstream small-head cases), and `2ce91a907` ggml scheduler growth in place (took upstream
+`ggml_backend_sched_set_graph_size`/`fit_graph` and extended the helper to allocate/init/free the
+delivery block-0019 `hv_tensor_split_ids` array; constructor delegates to the helper). All other
+commits auto-merged clean, including `7bc939427` cohere-transcribe-2.0 arch/model/mtmd tables (T-1),
+`42db93ea2` Dspark Spark2.5/dflash optional tensors (union), `4f70dda52` upstream MoE-cache macOS
+direct I/O (D302 adaptations intact), and unicode/vocab pre-tokenizers. No structural stop, no
+re-cut, `fusion.cu` stays deleted.
+
+**Validation on final tree `830309a7` (gfx1201, ROCm 10.2).** `preserve.py` PASS (same surface counts,
+0 lost/renamed); `all` build ok; coherence **`1c5d32ac537d`** == HOP-5; `gate-prefill-logits.sh`
+canonical **0.000017 / 99.922 %**; `test-backend-ops` **FLASH_ATTN_EXT 7793/7793**; `test-alloc`
+all cases including upstream `test_sched_grow_graph_size`; `test-unicode` exit 0, `test-jinja` 589/589,
+`test-server-component` 66/66; `gate-two-lane-prefill.sh` **15/15** (`86b7f9b5aa80`);
+`gate-sched-prefetch.sh` PASS (3118 inputs, text identical); `gate-node-budget.sh` PASS;
+`gate-host-pool.sh` **61/61**; `gate-qwen4exp-quant-coherence.sh` PASS (IQ4_NL/IQ4_XS gather
+transparent; section E sparse `13406dc51399` == chain != dense `3098a0b3693c`); server gates all
+PASS (`gate-kv-admit.sh`, `gate-park-idle-slots.sh`, `gate-cache-ram.sh`,
+`gate-server-text-reuse.sh` 20/20, `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`,
+`gate-prefill-progress.sh`); `check-shlib-symbols.sh` 16/16; GPU fault journal + gate logs clean;
+all PASSes recorded with `gate-evidence.sh` against tree `830309a7`. Cross-arch 9B Q8_0
+**`aa6691ba9089`** on gfx1201 and halo gfx1151; fingon gfx1100 remains owed because its GPU0 is
+occupied by the unrelated resident llama-server (23.5/24 GiB, not killed). Existing owed items
+unchanged: pre-existing `gate-moe-promise.sh` fault-arm failure; upstream `test-backend-sched`
+6/692 host-weight view-case failures (same r327 split-rule divergence); D303 PLE direct-conv/QSA
+row-list measurements. New `--service-sock` option and upstream generated docs noted for the final
+re-cut's `check-gen-docs.sh`.
+
 ## 261216.014 -- `upstream-rebase-261216` HOP-5 carried and closed (30+5 commits, 140/348 total; tree `d30a741fb8`)
 
 **What was carried.** 35 upstream commits `482857768..757b728aa`, carry tip `bb6de8b31`, tree

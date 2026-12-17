@@ -17,7 +17,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-3** | `8b8662c37..f98f290aa` | 30 | `2283177634` (`a61423c56`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-2 | – (no re-cut) | final-tree ladder: KLD 0.000017/99.922%, FA 7762/7762, SSM_CONV_STATE 16/16, GDN_PROLOGUE 10/10, LOOP_CTRL 11/11, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-ple-conv` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm model absent — REPORTED), faults clean | **DONE** 2026-12-16 |
 | **HOP-4** | `f98f290aa..482857768` | 30 | `5777c308` (`46707cc7a`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-3 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7762/7762, REL_BIAS 9/9, DSV4_HC_WEIGHTS 9/9, LOOP_CTRL 13/13, `gate-hc-fusions` PASS (3-GPU), `gate-norm-rows-alias` PASS, `gate-inkling-decode` PASS (gfx1201 + cross-arch gfx1100/gfx1151), `gate-fusion-alias-copy` PASS, `gate-gdn-epi` f32+merged PASS (q4k arm REPORTED), 9B cross-arch `aa6691ba9089`, faults clean | **DONE** 2026-12-16 |
 | **HOP-5** | `482857768..757b728aa` | 35 | `d30a741fb8` (`bb6de8b31`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-4 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, DSV4_HC_PRE/POST/COMB/WEIGHTS + REPEAT(bf16) + CONV_2D_DW + TOP_K_MASK + ggml_internal_top_k_rows 199/199, `gate-ple-conv` PASS, `gate-qsa-multiseq-purity` PASS (21), `gate-qwen4exp-quant-coherence` PASS, `gate-hc-fusions` PASS, `gate-host-pool` 61/61, `gate-gather-mask` 10/10, `gate-two-lane-prefill` 15/15, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon gfx1100 blocked by a resident server), faults clean | **DONE** 2026-12-16 |
-| **HOP-6** | `757b728aa..e578dffa8` | 35 | – | – | – | – | – | – | |
+| **HOP-6** | `757b728aa..e578dffa8` | 35 | `830309a7` (`f5939d679`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-5 | – (no re-cut) | final-tree ladder **green**: KLD 0.000017/99.922%, FA 7793/7793, `gate-two-lane-prefill` 15/15, `gate-sched-prefetch` PASS, `gate-node-budget` PASS, `gate-host-pool` 61/61, `gate-qwen4exp-quant-coherence` PASS, server gates (`gate-kv-admit`, `gate-park-idle-slots`, `gate-cache-ram`, `gate-server-text-reuse` 20/20, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-prefill-progress`) all PASS, shlib 16/16, cross-arch 9B `aa6691ba9089` (gfx1201 + halo gfx1151; fingon blocked), faults clean | **DONE** 2026-12-16 |
 | **HOP-7** | `e578dffa8..e68935ee8` | 35 | – | – | – | – | – | – | |
 | **HOP-8** | `e68935ee8..f6b187654` | 30 | – | – | – | – | – | – | |
 | **HOP-9** | `f6b187654..f5b4584c7` | 25 | – | – | – | – | – | – | |
@@ -264,3 +264,45 @@ gfx1201 and halo gfx1151 (fingon gfx1100 arm blocked: GPU0 is occupied by an unr
 identically on the HOP-4 tree (`MOE_EXPERT_TAKEOVER_FAULT=1` 3-device capture abort, exit 134) — pre-existing,
 recorded owed; upstream `test-backend-sched` has 6/692 failures in the new host-weight "view" case (expects 3
 splits; the delivery's r327 `split->n_inputs > 0` split rule yields 2, outputs/copy checks pass) — recorded.
+
+---
+
+## HOP-6 — `757b728aa..e578dffa8` (35 commits) — DONE 2026-12-16
+
+Carry tip `f5939d679c021a53e4f7eeeb31720becc4f81d37`, tree
+`830309a7c57b57349ecc4bfb44b5e6d3034cc06d`. All 35 upstream commits carried (`hop.sh` verified, subjects
+match); guard `preserve.py` PASS (7 733 FA instances, 1 187 files, 19 CLI options, 196 `#define`s, 615 env
+vars, 0 lost/renamed; 24 pre-existing unreachable tile instances unchanged); `all` build ok; coherence 4B Q8_0
+3-GPU `-sm tensor` seed 42 = `1c5d32ac537d` (== HOP-5). No structural stop, no re-cut.
+
+**Conflict resolutions (3 stops):**
+
+| commit | paths | resolution |
+|---|---|---|
+| `ab8c2a34c` (server service mode, control endpoint via `.sock`; #31489) | `tools/server/server-models.cpp` | **Union.** Kept the delivery's `preset.get_env_entries()` application (`inst.meta.apply_env(child_env)`) under `SERVER_ROLE_INSTANCE` and added upstream's `spawn_env` loop (`set_child_env` per `KEY=VALUE`) before the router-port env; the rest of the service-mode commit (new `app/service.cpp`, `server-service.{cpp,h}`, `--service-sock` in `common/arg.cpp`, `server.cpp` socket routes, `server-models-sched` pinned/starved rules, unit test) auto-merged clean. Follow-ups `cb25b1e17` (models-max/memory-margin for service mode, `evicted` flag) and `0a78c1a33` (`/models/unload?wait=1`) auto-merged on the union tree. |
+| `9aeaa889c` (Vulkan scalar FA narrow KV tiles; #33779) | `tests/test-backend-ops.cpp` | **Union.** Kept the delivery's RDNA4 decode/verify band GQA-12 cases and appended upstream's small-head (`h=8/16`) Vulkan scalar workgroup cases. |
+| `2ce91a907` (ggml: grow the scheduler in place; #34398) | `ggml/src/ggml-backend.cpp` | **Union / delivery mechanism kept.** Took upstream's `ggml_backend_sched_set_graph_size()` / `ggml_backend_sched_fit_graph()` growth-in-place and `can_reuse` change, and extended the helper to preserve the delivery block-0019 per-tensor split-id array: allocate/free `hv_tensor_split_ids`, initialise all entries to `-1`, and keep it alongside `hv_tensor_backend_ids`/`hv_tensor_copies`/`hv_tensor_requires_copy`; the constructor delegates to the helper. Other auto-merged commits include `7bc939427` (cohere-transcribe-2.0 arch/model/mtmd tables, T-1 union), `42db93ea2` (Dspark Spark2.5/dflash optional tensors union), `4f70dda52` (upstream MoE cache macOS direct-I/O; D302 adaptations intact), `ec358c295`/`5303dd9c7` (unicode/vocab pre-tokenizers) and backend-only work. |
+
+**T-74/T-3 line check:** newly missing delivery lines on shared files are only the two `hv_tensor_split_ids`
+allocation lines re-expressed inside `ggml_backend_sched_set_graph_size` (delivery capability preserved; the
+helper grows/frees the array); all other delivery `+` lines present verbatim, including the D302 MoE-cache
+adaptations and the D303/scheduler surfaces.
+
+**Validation on final tree `830309a7c57b57349ecc4bfb44b5e6d3034cc06d` (gfx1201, ROCm 10.2).** `all` build ok;
+coherence **`1c5d32ac537d`** == HOP-5; `gate-prefill-logits.sh` canonical **0.000017 / 99.922 %**;
+`test-backend-ops -o FLASH_ATTN_EXT` **7793/7793**; `test-alloc` all cases including upstream's
+`test_sched_grow_graph_size`; `test-unicode`, `test-jinja` (589/589, 0 failures), `test-server-component`
+(66/66) PASS; `gate-two-lane-prefill.sh` **15/15** (`86b7f9b5aa80`); `gate-sched-prefetch.sh` PASS
+(3118 inputs, all text arms identical); `gate-node-budget.sh` PASS; `gate-host-pool.sh` **61/61**;
+`gate-qwen4exp-quant-coherence.sh` PASS (IQ4_NL/IQ4_XS gather-transparent; section E sparse
+`13406dc51399` == chain != dense `3098a0b3693c`); server gates **all PASS**: `gate-kv-admit.sh`,
+`gate-park-idle-slots.sh`, `gate-cache-ram.sh`, `gate-server-text-reuse.sh` (20/20),
+`gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-prefill-progress.sh`; `check-shlib-symbols.sh`
+16/16. Cross-arch Qwen3.5-9B Q8_0 text **`aa6691ba9089`** on gfx1201 and halo gfx1151; fingon gfx1100 arm
+owed (GPU0 still occupied by the unrelated resident llama-server, 23.5/24 GiB — not killed). GPU fault
+journal and all gate logs clean. All PASSes recorded with `gate-evidence.sh` against tree
+`830309a7c57b57349ecc4bfb44b5e6d3034cc06d`. Existing owed items unchanged: `gate-moe-promise.sh` fault-arm
+pre-existing failure; upstream `test-backend-sched` 6/692 view-case failures still reproduce (same as
+HOP-5; delivery's r327 `split->n_inputs > 0` rule yields 2 splits vs expected 3); D303 PLE direct-conv/QSA
+row-list measurements still owed. New `--service-sock` option / upstream generated docs are noted for the
+final re-cut's `check-gen-docs.sh`.
