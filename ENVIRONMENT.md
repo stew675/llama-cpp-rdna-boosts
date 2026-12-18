@@ -425,6 +425,12 @@ tuning knobs for tile/shape selection and cache sizing.  The validated configura
 `GGML_CUDA_MMB_MARK_LOG`, `LLAMA_MMB_CVT_LOG`, `LLAMA_MMB_F32SPLIT`, `LLAMA_HC_BLK16`,
 `LLAMA_HC_GATEMIX`, `LLAMA_HC_RES16`.
 
+On RDNA3/RDNA3_5 the routed MMB path (`GGML_CUDA_MMB_ROUTED`, default on there) serves only the exact
+per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA GEMM and fused `gate+up+SwiGLU` kernels (r558, A7); every other
+routed weight type stands down to stock MMQ, and `GGML_CUDA_MMB_ROUTED=0` restores stock routed MMQ.  The
+RDNA3/RDNA3_5 routed descriptor thresholds `GGML_CUDA_MMB_ROUTED_THRESH` / `GGML_CUDA_MMB_GLU_THRESH` default
+to `64` (RDNA4 keeps `32`); `GGML_CUDA_MMB_LOG=1` prints `MMB_ROUTED_EXACT_CENSUS` for the exact path.
+
 The per-arch policy (defaults, weight-type sets, the dense flag) is resolved **per device** from the cc of the
 device the kernel runs on, and every accessor is per device — that is what makes a mixed-arch box behave (MMB
 stays off on the RDNA2 device).  There is no knob: on a single-arch box the two spellings are the same cc

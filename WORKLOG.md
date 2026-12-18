@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.012 (r558, correctness audit A7) -- exact gfx11 routed MMB path for IQ4_NL/IQ4_XS, block `0006`
+
+**What changed.**  Block `0006` amended (`ggml/src/ggml-cuda/mmb.cu`, `tests/test-backend-ops.cpp`).  On
+RDNA3/RDNA3_5 the routed MMB path (`MUL_MAT_ID` + fused `gate+up+SwiGLU`) now serves **exact per-32
+`Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA** kernels built on the r557 gfx11 16-byte fragment shim, the existing exact
+per-32 activation quantiser/cache, big `BM=128/BN=128` and small `BM=64/BN=32` descriptor tiles, and
+register prefetch.  On RDNA3 `ggml_cuda_mmb_supported_mmid` admits only those two exact types: every other
+routed weight type stands down to stock MMQ, so the divergent BF16 routed tile is never a default on gfx11
+(RDNA4's opt-in routed BF16 row is unchanged and default off).  RDNA3/RDNA3_5 default `routed_thresh` and
+`glu_thresh` to **64** (RDNA4 keeps 32).  `GGML_CUDA_MMB_ROUTED` remains the switch (`=0` restores stock MMQ)
+and `GGML_CUDA_MMB_LOG=1` prints `MMB_ROUTED_EXACT_CENSUS` alongside the existing `MMB_GLU fused` line.  No
+new environment variable; the r557 skipped-slot zeroing contract is preserved.  `test-backend-ops` gains
+`MUL_MAT_ID`/`MUL_MAT_FUSION` IQ4_NL/IQ4_XS cases at `n=512` covering both tile classes, skip=0/1 and the
+fused GLU lane.
+
+**A7 baseline reproduced and resolved (gfx1151 `halo`, `Qwen3.6-35B-A3B-IQ4_XS.gguf`, corpus
+`prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`,
+base `GGML_CUDA_MMB_ROUTED=0`; the original Ornith IQ4_XS file is no longer on the gfx11 boxes).**  r557
+default vs base: **0.017507 / 97.764 % FAIL**; r558 default vs base: **-0.000004 / 100.000 % PASS**; same-seed
+greedy text default == `MMB_ROUTED=0` `5fe88dd55819...`; census
+`MMB_ROUTED_EXACT_CENSUS dev=0 exact_per32=1 launches=32 iq4nl=(gemm_big=4,gemm_small=4,glu_big=4,glu_small=4)
+iq4xs=(gemm_big=4,gemm_small=4,glu_big=4,glu_small=4)`; `MUL_MAT_ID` **1617/1617** and targeted
+`MUL_MAT_ID`/`MUL_MAT_FUSION` **16/16**.  `llama-bench --lazy-mode off` (3 rounds, pp512/2048/4096):
+r557 default 2220.47/2695.07/2622.12 t/s; **r558 default 2279.14/2690.39/2626.59** (**+2.6 / -0.2 / +0.2 %**,
+pp2048 parity inside noise); `MMB_ROUTED=0` 2021.33/2382.92/2321.88 (**+12.7 / +12.9 / +13.1 %**).
+
+**RDNA4 and delivery checks (tree `d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`).**
+Canonical `gate-prefill-logits.sh` **0.000017 / 99.922 % PASS**; `gate-mmb-fp8.sh` PASS; `gate-mmb-i8.sh` PASS
+(21 passed, 0 failed, 3 skipped); coherence Qwen3.5-4B Q8_0 `d1d2fff70670`; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` OK; `check-gpu-faults.sh` clean; whole-set `all` build rc 0; `validate-set.sh` PASS
+(strict 21/21 fresh tarball, tree match, closure 0, credit clean, rung 0 unexplained / 0 new).  Block `0006`
+amended; blocks `0000`-`0005`, `0007`-`0019` and `0300` replayed strictly; 21 default patches, no block added
+or renumbered; `release.json` re-derived to `v20-c4b6890f8-r558`.  Tag/push/fork refresh not performed in
+this session (awaiting maintainer sign-off).
+
+**Issue #558.**  Follow-up comment `#issuecomment-7845833291` posted covering the A7 finding, the exact
+gfx11 routed fix, the exactness/opcode/performance results, and how to restore the old path.
+
+Record: `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`; `archive/work/rdna3-mmb-exact-routed/` (README +
+raw logs); `INVARIANTS.md` r558; `DIAGNOSTIC.md` §10.1; `ENVIRONMENT.md` §10; `patches/README.md` 261218.012;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`.
+
 ## 261218.011 (r557) -- release actions: tag `v20-c4b6890f8-r557`, delivery push, fork re-cut (tip `1ce209c0e`, tree `104b1526`)
 
 **What was published.**  The r557 release commit `0333eaaa9a8917e91cccd1d76e1bc8eb8e8b9434` (tree

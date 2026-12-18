@@ -1,8 +1,8 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r557 (2026-12-18, tag `v20-c4b6890f8-r557`, tree `104b15260eec61035db9a9e8a329195457e3ed7d`,
-tip `1ce209c0e`, released):**
-A4 (r555) and A8 (r556, with Option B exact gfx11 dense landing at r557) resolved; A1-A3, A5-A7 and the
+**State after r558 (2026-12-18, tree `d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`,
+A7 resolved in the working chain; tag/push pending sign-off):**
+A4 (r555), A7 (r558) and A8 (r556, with Option B exact gfx11 dense landing at r557) resolved; A1-A3, A5-A6 and the
 policy/record work remain open.  `README.md` carries the per-item status table and the active list;
 `AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite them); `RESOLUTION-A4.md` and
 `RESOLUTION-A8.md` are the templates for a resolved item; `TODO.md` #474 is the open handle.  The A8/A8-Option-B

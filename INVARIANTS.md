@@ -7192,3 +7192,29 @@ Record: `WORKLOG.md` 261218.008; `patches/README.md` 261218.008; `DIAGNOSTIC.md`
 Record: `WORKLOG.md` 261218.010-.011; `patches/README.md` 261218.010; `DIAGNOSTIC.md` §10.2/§10.6-§10.9;
 `ENVIRONMENT.md` §10.2/§10.5-§10.8; `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`;
 `archive/work/rdna3-mmb-exact-dense/`; predecessor `archive/work/rdna3-mmb-bf16-precision/`.
+
+## r558 (2026-12-18, correctness audit A7) — exact gfx11 routed MMB path for IQ4_NL/IQ4_XS; other routed types stand down to stock MMQ
+
+1. **The routed MMB default on RDNA3/RDNA3_5 is exact, not the BF16 tile.**  At the gfx1151 IQ4_XS MoE point
+   (`Qwen3.6-35B-A3B-IQ4_XS.gguf`, `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048,
+   1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB_ROUTED=0`) the r557 default read **0.017507 /
+   97.764 %** (over the 0.005 / 98.0 % limits).  r558 adds exact per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA
+   routed GEMM and fused `gate+up+SwiGLU` kernels on the gfx11 16-byte fragment shim, with big `128/128` and
+   small `64/32` descriptor tiles and register prefetch; default vs `MMB_ROUTED=0` reads **-0.000004 /
+   100.000 % PASS** with greedy text `5fe88dd55819...` on both arms and `MUL_MAT_ID` **1617/1617**.
+2. **RDNA3 admits only exact routed types.**  `ggml_cuda_mmb_supported_mmid` on RDNA3 accepts only `IQ4_NL`
+   and `IQ4_XS`; every other routed weight type stands down to stock MMQ.  RDNA4's opt-in BF16 routed row is
+   unchanged and default off; `GGML_CUDA_MMB_ROUTED=0` is the exact stock fallback on every arch.  RDNA3/RDNA3_5
+   default `routed_thresh`/`glu_thresh` to 64 (RDNA4 keeps 32); the `MMB_ROUTED_EXACT_CENSUS` line under
+   `GGML_CUDA_MMB_LOG=1` is the non-vacuity proof and `MMB_GLU fused` still prints for the fused lane.
+3. **Speed.**  `llama-bench --lazy-mode off` pp512/2048/4096 on gfx1151: r558 default
+   2279.14/2690.39/2626.59 t/s vs r557 default 2220.47/2695.07/2622.12 (+2.6 / -0.2 / +0.2 %, pp2048 parity
+   inside noise) and vs `MMB_ROUTED=0` 2021.33/2382.92/2321.88 (+12.7 / +12.9 / +13.1 %).
+4. **RDNA4/delivery.**  Canonical prefill-logit **0.000017 / 99.922 %**, `gate-mmb-fp8` and `gate-mmb-i8`
+   PASS, `check-shlib-symbols` 16/16, `check-gen-docs` OK, GPU journal clean, `validate-set.sh` PASS (strict
+   21/21, tree match, closure 0, rung 0 unexplained / 0 new), whole-set `all` build rc 0; tree
+   `d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`.
+
+Record: `WORKLOG.md` 261218.012; `patches/README.md` 261218.012; `DIAGNOSTIC.md` §10.1; `ENVIRONMENT.md`
+§10; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`; `archive/work/rdna3-mmb-exact-routed/`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`.

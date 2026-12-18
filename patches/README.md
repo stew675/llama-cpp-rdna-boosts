@@ -54,6 +54,31 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.012 amendment (r558, correctness audit A7): exact gfx11 routed MMB path for IQ4_NL/IQ4_XS, block `0006`
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu` adds exact per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA routed
+GEMM and fused `gate+up+SwiGLU` kernels on the gfx11 16-byte fragment shim (`mmb_routed_exact_gemm_kernel`,
+`mmb_routed_exact_glu_kernel`), reusing the exact Q8_1 activation cache/quantiser, with big `BM=128/BN=128`
+and small `BM=64/BN=32` descriptor tiles and register prefetch.  On RDNA3 `ggml_cuda_mmb_supported_mmid`
+admits only `IQ4_NL`/`IQ4_XS`; every other routed weight type stands down to stock MMQ (the BF16 routed tile
+is never a default on gfx11; RDNA4's opt-in routed BF16 row is unchanged and default off).  RDNA3/RDNA3_5
+default `routed_thresh`/`glu_thresh` to 64 (RDNA4 keeps 32).  `GGML_CUDA_MMB_ROUTED=0` is the exact stock
+fallback; `MMB_ROUTED_EXACT_CENSUS` under `MMB_LOG=1` is the non-vacuity census.  `tests/test-backend-ops.cpp`
+adds `MUL_MAT_ID`/`MUL_MAT_FUSION` IQ4_NL/IQ4_XS cases at n=512 (both tile classes, skip=0/1, fused GLU).
+The r557 skipped-slot zeroing contract is unchanged; no new env var.
+
+**Measured (tree `d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`).**  On gfx1151
+(`Qwen3.6-35B-A3B-IQ4_XS.gguf`, corpus `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048,
+1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB_ROUTED=0`): r557 default **0.017507 / 97.764 % FAIL**;
+r558 default **-0.000004 / 100.000 % PASS**; greedy text default == fallback `5fe88dd55819...`; `MUL_MAT_ID`
+**1617/1617** and targeted `MUL_MAT_ID`/`MUL_MAT_FUSION` **16/16** with census
+`MMB_ROUTED_EXACT_CENSUS dev=0 exact_per32=1 launches=32 ...`.  `llama-bench --lazy-mode off` (3 rounds,
+pp512/2048/4096): r558 default 2279.14/2690.39/2626.59 vs r557 default 2220.47/2695.07/2622.12 (RMS +2.6 / -0.2 /
++0.2 %) and vs `MMB_ROUTED=0` 2021.33/2382.92/2321.88 (+12.7 / +12.9 / +13.1 %).  RDNA4: canonical prefill-logit
+**0.000017 / 99.922 %**, `gate-mmb-fp8.sh` and `gate-mmb-i8.sh` PASS, `check-shlib-symbols.sh` 16/16,
+`check-gen-docs.sh` OK, `check-gpu-faults.sh` clean, `validate-set.sh` PASS, whole-set `all` build rc 0.
+Record: `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`, `archive/work/rdna3-mmb-exact-routed/`.
+
 ### 261218.010 amendment (r557): exact per-32 Q8_1 x INT8-WMMA dense kernels on gfx11, and routed MMB skipped-slot zeroing, block `0006`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`) adds the gfx11 (RDNA3/RDNA3.5) fragment map beside
