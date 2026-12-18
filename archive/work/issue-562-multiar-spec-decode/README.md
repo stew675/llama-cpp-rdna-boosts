@@ -1,6 +1,10 @@
 # Issue #562: multi-arch / tensor-split draft graph-reuse regression
 
-**Status: ROOT-CAUSED AND FIXED in the working chain (r563 candidate).**
+**Status: RESOLVED and released in `v20-c4b6890f8-r563` (2026-12-18).**
+Tag `v20-c4b6890f8-r563`, tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, fork tip `41ee00549`,
+container images verified 6/6 (`sha256:ca513ceca109`, module covers all 11 image architectures),
+issue #562 answered and closed.  Fix applies to both shape A fat multi-arch and shape B per-arch + multi-ar builds;
+no configuration or build changes are needed.
 Issue: <https://github.com/stew675/llama-cpp-rdna-boosts/issues/562>
 
 ## Symptom
@@ -54,7 +58,7 @@ Controls: 1 GPU pre-fix `graphs reused = 10`; `-sm layer` pre-fix `graphs reused
 - `gate-spec-purity.sh`: PASS (plain == draft-mtp on both caches, 3-device `-sm tensor`, width probe maxdiff 0).
 - `gate-meta-slot.sh`: PASS (plain == mtp == chain, role non-vacuity diverges).
 - `check-shlib-symbols.sh`: 16/16 OK; `check-gen-docs.sh`: OK; whole-set `all` build: rc 0.
-- Logs: `logs/`.
+- Logs: `logs/` (including `fork-refresh-r563.log` and `verify-containers-r563.log`).
 
 ## Follow-ups (not code in this change)
 

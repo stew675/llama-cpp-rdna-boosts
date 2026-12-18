@@ -83,7 +83,7 @@ Qwen3.5-4B Q8_0 seed 42 3-GPU `-sm tensor` n20 `1c5d32ac537d` / n24 `7e6229b260f
 added or renumbered; tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, derived tip `41ee00549`,
 `release.json` re-derived to `v20-c4b6890f8-r563`.
 
-Record: `WORKLOG.md` 261218.025; `INVARIANTS.md` r563; `wip/issue-562-multiar-spec-decode/README.md`.
+Record: `WORKLOG.md` 261218.025; `INVARIANTS.md` r563; `archive/work/issue-562-multiar-spec-decode/README.md`.
 
 ### 261218.023 amendment (r562, GitHub issue #556): deterministic fast decode without `--mmproj` — guarded in-process KFD re-arm watchdog and 2 MiB host-pool VMAs, block `0012`
 

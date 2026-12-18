@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.026 (r563) -- release actions: tag `v20-c4b6890f8-r563`, delivery push, fork re-cut (tip `41ee00549`, tree `f497881a`), containers verified 6/6, issue #562 answered and closed
+
+**What was published.**  The r563 fix commit `743d05c73ae6196023bcbdf9ff87edc459c29e6a` on delivery `main` (applied tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional, derived tip `41ee00549`) carries `release.json` `release=v20-c4b6890f8-r563`.  Annotated tag **`v20-c4b6890f8-r563`** was placed on `743d05c7` and pushed with `main` to `origin` (`github.com/stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` workflow completed success and its GitHub release carries its four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); both `Validate delivery set` runs (main and tag) completed success.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply, applied tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2` == `release.json`, deterministic tip `41ee005490c786589970d3332a9ab03a30db5aa7` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %); force-with-lease replaced `91bc74788` on the personal fork, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `41ee005490c786589970d3332a9ab03a30db5aa7`.
+
+**Container images.**  An immediate `scripts/build-containers.sh --verify-only` read 3 missing, 0 stale, 0 module-coverage, 3/6 present (the worker was still on r562).  The `radiance` worker picked up `v20-c4b6890f8-r563` and pushed; the follow-up `--verify-only` reads **0 missing, 0 stale, 0 module-coverage, 0 unverifiable, 6/6 present**, every moving tag carries this release (`sha256:ca513ceca109`), and the published module covers all 11 image architectures (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).
+
+**Issue #562.**  Final comment `#issuecomment-7853270103` posted (without emdashes) covering the fixed root cause, the block `0000` Meta-sharing decline, both build shapes (fat multi-arch and per-arch + multi-ar), no configuration/build changes, @kapitalmouse's MMB concern (per-device defaults compose; env overrides are process-wide; remaining `GGML_CUDA_MMB_DENSE=1` RDNA4 `IQ4_XS` doc note recorded as follow-up), the homogeneous 2x R9700 numbers, gates and release references; issue closed as completed.  The campaign directory moved from `wip/issue-562-multiar-spec-decode/` to `archive/work/issue-562-multiar-spec-decode/` and `wip/CAMPAIGNS.md` carries the archive note.
+
+Record: `WORKLOG.md` 261218.025-.026; `archive/work/issue-562-multiar-spec-decode/` (README, logs including `fork-refresh-r563.log` and `verify-containers-r563.log`); `INVARIANTS.md` r563; `patches/README.md` 261218.025; `DIAGNOSTIC.md` §1.3.
+
 ## 261218.025 (r563) -- issue #562: HOP-11 compute-buffer sharing declines Meta (`-sm tensor`) splits so draft/target graph reuse survives, block `0000`
 
 **Problem.**  r545 -> r559 `draft-mtp` decode on a `-sm tensor` split regressed by a fixed ~12-13 ms per target forward pass (independent of verify width); the r555/r556 MMB/MOE opt-ins did not recover it.  HOP-11 (`d316259b1`, carried at r546) shares the target and draft compute-buffer pool via `ggml_backend_sched_new_child()`, and `ggml_gallocr_alloc_graph()` resets the shared buffers on every new allocation.  The Meta compute buffer used by `-sm tensor` always advertises `.reset = ggml_backend_meta_buffer_reset`, so `ggml_vbuffer_has_reset()` bumps `pool->gen` on every allocation and the target/draft graphs invalidate each other.  Simple CUDA buffers have `.reset = NULL`, so single GPU and `-sm layer` kept graph reuse.  The regression is therefore in the homogeneous 2-GPU tensor split too (this box), not only mixed-architecture pairs.
@@ -26,7 +38,7 @@ otherwise look its day up in the index.
 
 **Verification (fixed tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, derived tip `41ee00549`).**  Coherence Qwen3.5-4B Q8_0 seed 42 3-GPU `-sm tensor`: n20 `1c5d32ac537d`, n24 `7e6229b260f6`; `gate-prefill-logits.sh` **PASS 0.000017 / 99.922 %**; `gate-mtp-dev-rows.sh` **PASS** (`ef279d67a708`, 84/126); `gate-spec-purity.sh` **PASS** (both caches, 3-GPU tensor, width probe maxdiff 0); `gate-meta-slot.sh` **PASS** (plain == mtp == chain, role non-vacuity diverges); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; whole-set `all` build rc 0.  Release actions (tag, fork refresh, containers) not performed in this entry.
 
-Record: `wip/issue-562-multiar-spec-decode/README.md` and `logs/`; `patches/README.md` 261218.025; `INVARIANTS.md` r563; `DIAGNOSTIC.md` §1.3.
+Record: `archive/work/issue-562-multiar-spec-decode/README.md` and `logs/`; `patches/README.md` 261218.025; `INVARIANTS.md` r563; `DIAGNOSTIC.md` §1.3.
 
 ## 261218.024 (r562) -- release actions: tag `v20-c4b6890f8-r562`, delivery push, fork re-cut (tip `91bc74788`, tree `2e206a2f`), containers verified 6/6, issue #556 answered and closed
 

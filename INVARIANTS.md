@@ -7317,5 +7317,5 @@ Record: `WORKLOG.md` 261218.023; `archive/work/issue-556-mmproj-speed/README.md`
    99.922 %), `gate-mtp-dev-rows`, `gate-spec-purity`, `gate-meta-slot`, coherence 4B 3-GPU tensor
    (`1c5d32ac537d` / `7e6229b260f6`), shlib 16/16, gen-docs OK, whole-set `all` build rc 0.
 
-Record: `WORKLOG.md` 261218.025; `wip/issue-562-multiar-spec-decode/README.md`; `patches/README.md` block
+Record: `WORKLOG.md` 261218.025; `archive/work/issue-562-multiar-spec-decode/README.md`; `patches/README.md` block
 `0000` (261218.025).
