@@ -753,6 +753,18 @@ A **context checkpoint** is a different copy: on a hybrid/recurrent (or SWA) mod
 so the server saves the parts it cannot re-derive (up to `--ctx-checkpoints`); `LLAMA_SERVER_CKPT_REUSE`
 governs that copy, and it is not bounded by `--cache-ram`.
 
+When upstream's disk prompt cache (`--cache-disk DIR`, `--cache-disk-max-size`, `--cache-disk-min-tokens`)
+is enabled, the compatibility fingerprint covers backend topology/overrides, batch/thread geometry, KV
+rotation, indexer RoPE, and the runtime environment namespaces (`GGML_*`, `LLAMA_*`, `MOE_*`, `MTP_*`,
+`MTMD_*`, `HIP_*`, `ROCR_*`, `ROCBLAS_*`, `HSA_*`, `AMD_*`, `GPU_*`, `CUDA_*`, `ROCM_*`, `OMP_*`, `KMP_*`,
+`HCC_*` plus the loader/cache path variables) as a scan rather than a fixed allow-list, so a new numeric,
+kernel-selection or layout knob cannot silently bypass it; cache files carry a streaming XXH3-64 payload
+checksum (header v3) with 64 MiB chunked I/O, and `--sleep-idle-seconds` sleep releases the L1 host RAM cache
+after flushing to disk (no new environment variables; gate: `scripts/gate-cache-disk.sh`).  The fingerprint
+hashes the environment, not the evolving MoE heat-map sidecar or the auto-sized arena, so for cross-restart
+reproducibility on a partial expert arena pin `MOE_EXPERT_HEATMAP=load` and an explicit `MOE_EXPERT_CACHE_MIB`
+(`GREEDY-PURITY.md` §89).
+
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §15.*
 
 ---

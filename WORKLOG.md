@@ -16,6 +16,64 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.016 (r561, contributor PR #559, @zhq445078388) -- disk prompt-cache hardening on upstream `--cache-disk`: compat id, header-v3 checksum, chunked I/O, sleep L1 release (blocks `0012` + `0016` + `0019`)
+
+**What changed.**  Contributor PR #559 (`@zhq445078388`, `yikuaier <445078388@qq.com>`) supersedes #525 and
+extends upstream's `server_prompt_cache_disk` (`571cefad8`) in place, no new CLI flag and no new environment
+variable.  Folded into blocks `0012`, `0016` and `0019` (no new block; `n_blocks` 20, `n_default` 21):
+`src/llama-context.cpp` (`llama_state_seq_compat_id`) hashes resolved `rope_scaling_type`,
+flash-attention/KV-unified/offload/batch/thread geometry, `rs_replay`, KV window/pool/MTP/fusion flags and
+per-layer indexer RoPE; `tools/server/server-slot-sched.cpp` extends the 16-hex compat id with backend
+topology/split/device/override/batch/draft geometry and the runtime environment namespaces as a sorted scan
+(`GGML_*`, `LLAMA_*`, `MOE_*`, `MTP_*`, `MTMD_*`, `HIP_*`, `ROCR_*`, `ROCBLAS_*`, `HSA_*`, `AMD_*`, `GPU_*`,
+`CUDA_*`, `ROCM_*`, `OMP_*`, `KMP_*`, `HCC_*`, plus loader/cache path variables), moves cache files to header
+v3 with a streaming XXH3-64 payload checksum over main/drft/checkpoints and 64 MiB chunked I/O, rejects legacy
+v2 files, and `server_context_impl::destroy()` resets the prompt cache after `flush_prompt_cache()` when
+`--cache-disk` is active (L1 RAM released on sleep); `test-server-component` gains compat/env/corruption/legacy
+arms and `scripts/gate-cache-disk.sh` (gate 73) drives the CLI end to end.  The two-lane compat fields
+(`cparams.prefill_lanes`, `params.two_lane_prefill`) and their test live in block `0019`, which introduces them,
+so block closure stays 0.
+
+**Assessment and corrections.**  The submission's claims reproduce on Linux r560/r561 (gate, unit suite,
+corruption recovery, shared-prefix reuse, quota eviction, cross-arch builds), but two claims were inaccurate and
+were corrected in the fold: (1) its "209 audited live env vars" allow-list omitted numeric/kernel-selection
+carriers documented here, including `MOE_EXPERT_CACHE_MIB`, `MOE_EXPERT_CACHE_MIB_TOTAL`, `MOE_EXPERT_HEATMAP`,
+`MOE_EXPERT_PREFILL_IN_PLACE`, `MOE_HOST_POOL_MIB`, `GGML_CUDA_CUBLAS_WS_MIB`, `GGML_CUDA_ROCBLAS_DEVMEM_MIB`,
+`GGML_HIP_FA_TILE_GQA6_FOLD` (not bit-identical by construction) and `LLAMA_SPEC_ALIGN_WIDTH_BAND`; replaced
+with the namespace scan, plus probes/gate arms covering the previously missing switches; (2) the shared-prefix
+arm cited repo issue #538 (the interleaved-request issue) — the tag was removed and the arm renamed
+`arm6_shared_prefix`.  The dynamic MoE heat-map sidecar and auto-sized arena are not in the fingerprint;
+`ENVIRONMENT.md` §15 documents the cross-restart pin (`MOE_EXPERT_HEATMAP=load` + explicit
+`MOE_EXPERT_CACHE_MIB`, `GREEDY-PURITY.md` §89).  The gate's Qwen4 arm now defaults to the local Q4_K_M shard
+(with a visible SKIP when absent) and its added env arms make the count **18/18**.
+
+**Verification (tree `c93487d89b95953e215972f38e0d4e1cded946af`, derived tip `0e181848c`, gfx1201/ROCm 10.2).**
+`validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure **0**, syntax 66 unchanged, rung 0
+unexplained / 0 new, Windows portability clean); whole-set `all` build rc 0; `test-server-component` **76/76,
+554 assertions**, 0 failures; `scripts/gate-cache-disk.sh` **PASS 18/18** (default-off `gate-cache-ram` census
+compat, restart warm restore `loads=1.0 compat=fe5b4238d397724f eq=True`, sleep/wake RSS `1909.6 -> 980.8 MiB`
+with `wake_pn=4`, 11 compat rejection arms incl. `MOE_EXPERT_CACHE_MIB`/`MOE_EXPERT_HEATMAP`/
+`GGML_HIP_FA_TILE_GQA6_FOLD` and Qwen4 `LLAMA_QSA_KEYS_ONLY`, 1-bit corruption removed + recomputed, shared-prefix
+`ref_pn=(1468,1466) warm_pn=(514,512)`, quota eviction `tight=246MiB after=175.3MiB evictions=1.0 tmps=0`).
+Coherence Qwen3.5-4B Q8_0 seed 42: 1 GPU n20 `1c5d32ac537d`, n24 `7e6229b260f6`, 3-GPU tensor n24
+`7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 % PASS**; `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; `check-offline-tests.sh` PASS (4 env-exempt); `check-windows-paths.sh` 6525
+paths safe; `build-containers.sh --check-module --force` covers all 11 image arches; `gate-optional-build.sh`
+SKIP (0 optional); `check-gpu-faults.sh` clean.  Server gates: `gate-cache-ram` PASS (3 arms),
+`gate-ckpt-reuse` PASS, `gate-park-idle-slots` PASS (3-GPU default Flash-Next MTP4, park == lazyoff and
+post-concurrency compaction), `gate-server-text-reuse` PASS 20/20, `gate-prefill-progress` PASS 7/7,
+`gate-prefill-fairness` PASS, `gate-prefill-duty` PASS (2.14x bound), `gate-kv-admit` PASS,
+`gate-state-pipe` PASS, `gate-two-lane-prefill` **15/15**.  MTP/spec: `gate-mtp-dev-rows` PASS
+(`ef279d67a708`, 84/126), `gate-moe-residency-repro --quick` PASS (`86b796d314e3`, 4/4 + rows-host + controls),
+`gate-mtp-hnorm` PASS (`b5a372227fa8`, acceptance 0.71076/0.69623), `gate-spec-purity` PASS (both caches,
+3-device tensor, width probe 0 diff).  Remote `all` builds on gfx1100 (`fingon`) and gfx1151 (`halo`) rc 0 on
+tree `c93487d8`; `test-server-component` 76/76 / 554 assertions on both; halo coherence `1c5d32ac537d`, fingon
+greedy run rc 0 on Qwen3.8-27B IQ3_S.  `release.json` re-derived to `v20-c4b6890f8-r561`, tip `0e181848c`,
+tree `c93487d89b95953e215972f38e0d4e1cded946af`.
+
+Record: `patches/README.md` 261218.016; `INVARIANTS.md` r561; `ENVIRONMENT.md` §15; `MANIFESTS.md` gate 73;
+`scripts/README.md`; `CONTRIBUTORS.md` (PR #559); `archive/work/prompt-cache-disk-hardening-r557/`.
+
 ## 261218.015 (r560) -- release actions: tag `v20-c4b6890f8-r560`, delivery push, fork re-cut (tip `7cb3a4b40`, tree `8af158fa`), issue #560 answered and closed
 
 **What was published.**  The r560 fix commit `8d19a6e99faba44674e62bbbc0df0752660b60de` (tree

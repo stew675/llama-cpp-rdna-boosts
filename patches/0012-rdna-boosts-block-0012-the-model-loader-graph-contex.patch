@@ -1,4 +1,4 @@
-From 84230c12a478b5c50b11091b228de841bd5cf830 Mon Sep 17 00:00:00 2001
+From 89e1d5e3f379d1843439b1799585108903a28027 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -278,6 +278,12 @@ MTP verify-band QSA, `fused_kv_rows` full/partial, full-offload parity bit-ident
 multi-sequence purity/QSA gates.
 
 r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hunk for the opt-in exact hi/lo bf16 chunked GDN prefill kernel (gated_delta_net_chunked_hilo.cu in block 0005): declares the entry points in gated_delta_net_chunked.cuh and adds the GGML_CUDA_GDN_HILO=1 dispatch in gated_delta_net.cu (replay ops stay on the other kernels).
+
+r561 (contributor PR #559, register @zhq445078388): `llama_state_seq_compat_id` now hashes the resolved
+`rope_scaling_type`, flash-attention/KV-unified/offload/batch/thread geometry, `rs_replay`, the KV
+window/pool/MTP/fusion flags, and per-layer indexer RoPE parameters when the model
+has an indexer; KV rotation (`n_rot_k`/`n_rot_v`) was already covered by the memory layout hash.  This
+keeps the server's disk prompt-cache compat id sensitive to the resolved context state.
 ---
  common/common.cpp                             |   30 +
  common/common.h                               |   21 +
@@ -367,6 +373,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  src/llama-batch.h                             |   11 +-
  src/llama-context-mask.cpp                    |    4 +
  src/llama-context-seams.cpp                   |   99 +
+ src/llama-context.cpp                         |   50 +-
  src/llama-context.h                           |  137 +-
  src/llama-cparams.h                           |   18 +
  src/llama-expert-gtt.cpp                      |    3 +
@@ -427,7 +434,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 148 files changed, 19204 insertions(+), 1201 deletions(-)
+ 149 files changed, 19247 insertions(+), 1208 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -22927,6 +22934,76 @@ index dd2d25213..18e0c299b 100644
 +    const int band = llama_model_moe_cache_band(&model);
 +        return (uint32_t) band;
  }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index effecdb34..0d515ee60 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5630,15 +5630,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+     add(cparams.ctx_type);
+     add(cparams.n_rs_seq);
+     add(cparams.causal_attn);
++    add(cparams.rope_scaling_type);
+     add(cparams.rope_freq_base);
+     add(cparams.rope_freq_scale);
+-
+-    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+-        if (!model.hparams.has_rope(il)) {
+-            continue;
+-        }
+-        const auto rp = model.get_rope_params(cparams, il);
+-        add(il);
++    add(cparams.flash_attn);
++    add(cparams.kv_unified);
++    add(cparams.offload_kqv);
++    add(cparams.op_offload);
++    add(cparams.n_batch);
++    add(cparams.n_ubatch);
++    add(cparams.n_threads);
++    add(cparams.n_threads_batch);
++    add(cparams.rs_replay);
++    add(cparams.spec_draft_kv_window);
++    add(cparams.kv_region_pool);
++    add(cparams.kv_resident_cells);
++    add(cparams.mtp_draft_vocab);
++    add(cparams.moe_random_routing);
++    add(cparams.kq_mask_derived);
++    add(cparams.fused_lid);
++    add(cparams.fused_dsv4_hc_pre);
++    add(cparams.fused_dsv4_hc_comb);
++    add(cparams.fused_dsv4_hc_post);
++    add(cparams.fused_top_k_mask);
++    add(cparams.fused_conv_2d_dw);
++    add(cparams.fused_kv_rows);
++    add(cparams.fused_hc_mix);
++    add(cparams.fused_hc_combine);
++
++    const auto add_rope = [&io, &add](const llama_rope_params & rp) {
+         add(rp.n_rot);
+         add(rp.n_offs);
+         add(rp.type);
+@@ -5650,6 +5670,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+         add(rp.beta_fast);
+         add(rp.beta_slow);
+         io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
++    };
++
++    for (uint32_t il = 0; il < model.layers.size(); ++il) {
++        if (!model.hparams.has_rope(il)) {
++            continue;
++        }
++        add(il);
++        add_rope(model.get_rope_params(cparams, il));
++    }
++
++    add(model.hparams.indexer_head_size);
++    if (model.hparams.indexer_head_size > 0) {
++        for (uint32_t il = 0; il < model.layers.size(); ++il) {
++            add(il);
++            add_rope(model.get_rope_params_indexer(cparams, il));
++        }
+     }
+ 
+     if (const auto * memory = ctx->get_memory()) {
 diff --git a/src/llama-context.h b/src/llama-context.h
 index 06cd177fe..3bb5ca45c 100644
 --- a/src/llama-context.h

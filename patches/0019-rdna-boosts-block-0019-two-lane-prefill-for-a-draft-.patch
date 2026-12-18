@@ -1,4 +1,4 @@
-From 4381d89fec6fac6d3766a60a1b8aa229979ce4e6 Mon Sep 17 00:00:00 2001
+From 55688f96711e4aaf88f28c3b387de7f923074c5b Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -53,24 +53,31 @@ r545 (issue #547, register @briansp2020): remove the leftover unconditional
 `ggml_backend_sched_copy_input`.  The branch's sync path already copies, and the async path enqueues
 `ggml_backend_tensor_set_async`; the stray copy made the async arm block on a second copy and the sync
 arm (the default, `async_inputs` off) copy user inputs twice.
+
+r561 (contributor PR #559, register @zhq445078388): the state-seq and disk prompt-cache compat ids also hash
+the resolved two-lane prefill geometry (`cparams.prefill_lanes` and `params.two_lane_prefill`), added here
+because this layer introduces those fields.
 ---
- common/arg.cpp                  |  21 +
- common/common.cpp               |   2 +
- common/common.h                 |  10 +
- ggml/include/ggml-backend.h     |  33 ++
- ggml/src/ggml-backend-impl.h    |   1 +
- ggml/src/ggml-backend-meta.cpp  |   1 +
- ggml/src/ggml-backend.cpp       | 746 +++++++++++++++++++++++++++++---
- ggml/src/ggml-cpu/ggml-cpu.cpp  |   1 +
- ggml/src/ggml-cuda/ggml-cuda.cu |  50 ++-
- ggml/src/ggml-rpc/ggml-rpc.cpp  |   1 +
- include/llama.h                 |  12 +
- src/llama-context.h             |  45 +-
- src/llama-cparams.h             |   2 +
- tools/cli/README.md             |   1 +
- tools/completion/README.md      |   1 +
- tools/server/README.md          |   1 +
- 16 files changed, 870 insertions(+), 58 deletions(-)
+ common/arg.cpp                     |  21 +
+ common/common.cpp                  |   2 +
+ common/common.h                    |  10 +
+ ggml/include/ggml-backend.h        |  33 ++
+ ggml/src/ggml-backend-impl.h       |   1 +
+ ggml/src/ggml-backend-meta.cpp     |   1 +
+ ggml/src/ggml-backend.cpp          | 746 ++++++++++++++++++++++++++---
+ ggml/src/ggml-cpu/ggml-cpu.cpp     |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    |  50 +-
+ ggml/src/ggml-rpc/ggml-rpc.cpp     |   1 +
+ include/llama.h                    |  12 +
+ src/llama-context.cpp              |   1 +
+ src/llama-context.h                |  45 +-
+ src/llama-cparams.h                |   2 +
+ tests/test-server-component.cpp    |   5 +
+ tools/cli/README.md                |   1 +
+ tools/completion/README.md         |   1 +
+ tools/server/README.md             |   1 +
+ tools/server/server-slot-sched.cpp |   1 +
+ 19 files changed, 877 insertions(+), 58 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index f12f920c6..a9bf975f5 100644
@@ -1554,6 +1561,18 @@ index 4f1c2aa96..34e10aeaa 100644
      LLAMA_API void llama_model_moe_cache_preflight(const struct llama_model * model, size_t aux_reserve_bytes);
  
      // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0d515ee60..e4ab94a4b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5642,6 +5642,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+     add(cparams.n_threads);
+     add(cparams.n_threads_batch);
+     add(cparams.rs_replay);
++    add(cparams.prefill_lanes);
+     add(cparams.spec_draft_kv_window);
+     add(cparams.kv_region_pool);
+     add(cparams.kv_resident_cells);
 diff --git a/src/llama-context.h b/src/llama-context.h
 index 5be2340ca..5352ad7fa 100644
 --- a/src/llama-context.h
@@ -1693,6 +1712,22 @@ index 7d420df96..47a506d8f 100644
      bool training;           // set by llama_opt_init()
      bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
  
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index ee00c0354..f06271c5e 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -340,6 +340,11 @@ static void test_server_prompt_cache_disk(testing & t) {
+             p.wmma_verify = -1;
+             t.assert_true("compat wmma_verify", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
+         }
++        {
++            common_params p = params;
++            p.two_lane_prefill = true;
++            t.assert_true("compat two_lane_prefill", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
+         {
+             common_params p = params;
+             p.kv_region_pool = 1;
 diff --git a/tools/cli/README.md b/tools/cli/README.md
 index a4b8d44b2..8f2d9955b 100644
 --- a/tools/cli/README.md
@@ -1729,6 +1764,18 @@ index 5fee692b0..30e2b27f7 100644
  | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto')<br/>(env: LLAMA_ARG_FLASH_ATTN) |
  | `--perf, --no-perf` | whether to enable internal libllama performance timings (default: false)<br/>(env: LLAMA_ARG_PERF) |
  | `-e, --escape, --no-escape` | whether to process escapes sequences (\n, \r, \t, \', \", \\) (default: true) |
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index e3e97bc51..f8673c6b9 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -869,6 +869,7 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
+     compat_add(buf, params.n_batch);
+     compat_add(buf, params.n_ubatch);
+     compat_add(buf, params.wmma_verify);
++    compat_add(buf, (uint8_t) params.two_lane_prefill);
+     compat_add(buf, params.kv_region_pool);
+     compat_add(buf, params.kv_resident_cells);
+ 
 -- 
 2.56.1
 

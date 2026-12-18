@@ -78,6 +78,54 @@ remote gfx1100 (`fingon`) and gfx1151 (`halo`) builds rc 0 with no narrow-2 pin 
 Record: `WORKLOG.md` 261218.014; `INVARIANTS.md` r560; `DIAGNOSTIC.md` §1.3;
 `benchmarks/2026-12-18-issue-560-draft-shared-compute.md`; `archive/work/issue-560/`.
 
+### 261218.016 amendment (r561, contributor PR #559, register @zhq445078388): disk prompt-cache hardening on upstream `--cache-disk`, blocks `0012` + `0016` + `0019`
+
+**What it carries.**  Built on upstream's `server_prompt_cache_disk` (`571cefad8`), no new CLI flag and no new
+environment variable:
+
+* **Block `0012` (`src/llama-context.cpp`, `llama_state_seq_compat_id`)**: hashes the resolved
+  `rope_scaling_type`, `flash_attn`, `kv_unified`, `offload_kqv`, `op_offload`, `n_batch`, `n_ubatch`,
+  `n_threads`, `n_threads_batch`, `rs_replay`, `spec_draft_kv_window`, `kv_region_pool`, `kv_resident_cells`,
+  `mtp_draft_vocab`, `moe_random_routing`, `kq_mask_derived`, the `fused_*` flags, and per-layer
+  `get_rope_params_indexer()` when `indexer_head_size > 0`.  KV rotation (`n_rot_k`/`n_rot_v`, covering
+  `LLAMA_ATTN_ROT_DISABLE` and `llama_model_set_attn_rot()`) was already in the memory layout hash.
+* **Block `0016` (`tools/server/server-slot-sched.cpp`, `server-context.cpp`, `tests/test-server-component.cpp`)**:
+  the 16-hex compat id extends with `split_mode`, `tensor_split`, `n_gpu_layers`, `n_cpu_moe`, `main_gpu`,
+  device names/descriptions, `-ot`, `--override-kv`, `n_batch`/`n_ubatch`, `wmma_verify`, `kv_region_pool`,
+  `kv_resident_cells`, draft geometry, and **the runtime environment namespaces as a sorted scan** (`GGML_*`,
+  `LLAMA_*`, `MOE_*`, `MTP_*`, `MTMD_*`, `HIP_*`, `ROCR_*`, `ROCBLAS_*`, `HSA_*`, `AMD_*`, `GPU_*`, `CUDA_*`,
+  `ROCM_*`, `OMP_*`, `KMP_*`, `HCC_*` plus `LD_LIBRARY_PATH`/`LD_PRELOAD`/`XDG_CACHE_HOME`/`HOME`/`USERPROFILE`).
+  The cache header moves to version 3 with a streaming XXH3-64 checksum over main/drft/checkpoint
+  headers+bytes (appended at offset 56, keeping earlier offsets), `read_bytes`/`write_bytes` loop in 64 MiB
+  chunks for states above 2 GiB, legacy v2 files are rejected and removed, and `destroy()` resets the prompt
+  cache after `flush_prompt_cache()` when `--cache-disk` is active, releasing the L1 RAM on sleep.
+  `test-server-component` gains compat sensitivity and env probes, 1-bit payload/header corruption rejection
+  and legacy-v2 rejection.  Gate `scripts/gate-cache-disk.sh` (gate **73**) drives the CLI end to end.
+* **Block `0019`**: hashes the resolved two-lane prefill geometry (`cparams.prefill_lanes`,
+  `params.two_lane_prefill`) and carries the matching compat test, because that layer introduces those fields
+  (keeping block closure at 0).
+
+**Corrections at the fold.**  The submission's README claimed an "audited 209 live env vars" allow-list; it
+omitted numeric/kernel-selection knobs documented as text/residency carriers or non-bit-identical, including
+`MOE_EXPERT_CACHE_MIB`, `MOE_EXPERT_CACHE_MIB_TOTAL`, `MOE_EXPERT_HEATMAP`, `MOE_EXPERT_PREFILL_IN_PLACE`,
+`MOE_HOST_POOL_MIB`, `GGML_CUDA_CUBLAS_WS_MIB`, `GGML_CUDA_ROCBLAS_DEVMEM_MIB`,
+`GGML_HIP_FA_TILE_GQA6_FOLD` (explicitly not bit-identical by construction) and `LLAMA_SPEC_ALIGN_WIDTH_BAND`.
+The fold replaces the allow-list with a sorted scan of the runtime environment namespaces, so a new knob
+cannot silently bypass the compat id; the `test-server-component` probes and `gate-cache-disk.sh` arms cover
+the previously missing switches (`MOE_EXPERT_CACHE_MIB`, `MOE_EXPERT_HEATMAP`,
+`GGML_HIP_FA_TILE_GQA6_FOLD`).  The dynamic MoE heat-map sidecar/auto arena is not hashed; the limitation and
+the cross-restart pin are documented in `ENVIRONMENT.md` §15.  The wrong repo issue-#538 tag was removed from
+the gate's shared-prefix arm.  The submission's r557 base was retargeted to r560 and the gate's Qwen4 arm
+now defaults to the local Q4_K_M shard and SKIPs loudly if absent.
+
+**Verification (r561 tree `c93487d89b95953e215972f38e0d4e1cded946af`, gfx1201/ROCm 10.2).**  See
+`WORKLOG.md` 261218.016: `validate-set.sh` PASS (strict 21/21, closure 0, syntax 66, rung 0 unexplained),
+`test-server-component` 76/76 (554 assertions, 0 failures), `gate-cache-disk.sh` **PASS 18/18** (including
+the three added env arms), coherence/prefill-logit/block-0016 server gates and remote gfx1100/gfx1151 builds.
+
+Record: `WORKLOG.md` 261218.016; `INVARIANTS.md` r561; `CONTRIBUTORS.md`; `MANIFESTS.md` gate 73;
+`scripts/README.md`; `archive/work/prompt-cache-disk-hardening-r557/`.
+
 ### 261218.012 amendment (r558, correctness audit A7): exact gfx11 routed MMB path for IQ4_NL/IQ4_XS, block `0006`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` adds exact per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA routed

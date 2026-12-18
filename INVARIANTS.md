@@ -7258,3 +7258,34 @@ Record: `WORKLOG.md` 261218.013; `patches/README.md` 261218.012 amendment; `DIAG
 
 Record: `WORKLOG.md` 261218.014; `patches/README.md` 261218.014; `DIAGNOSTIC.md` §1.3;
 `benchmarks/2026-12-18-issue-560-draft-shared-compute.md`; `archive/work/issue-560/`.
+
+## r561 (2026-12-18, contributor PR #559, `@zhq445078388`) — disk prompt-cache hardening: compat id, checksum v3, chunked I/O, sleep L1 release
+
+1. **The disk prompt-cache compat id must cover resolved context state and the runtime environment, not an
+   allow-list.**  `llama_state_seq_compat_id` now hashes `rope_scaling_type`, flash-attention/KV-unified/offload/
+   batch/thread geometry, `rs_replay`, the KV window/pool/MTP/fusion flags and per-layer indexer RoPE; the server
+   compat id adds topology, overrides, batch/draft geometry and a sorted scan of the runtime environment
+   namespaces (`GGML_*`, `LLAMA_*`, `MOE_*`, `MTP_*`, `MTMD_*`, `HIP_*`, `ROCR_*`, `ROCBLAS_*`, `HSA_*`, `AMD_*`,
+   `GPU_*`, `CUDA_*`, `ROCM_*`, `OMP_*`, `KMP_*`, `HCC_*`, plus loader/cache path variables).  The submission's
+   209-name allow-list omitted `MOE_EXPERT_CACHE_MIB`, `MOE_EXPERT_CACHE_MIB_TOTAL`, `MOE_EXPERT_HEATMAP`,
+   `MOE_EXPERT_PREFILL_IN_PLACE`, `MOE_HOST_POOL_MIB`, `GGML_CUDA_CUBLAS_WS_MIB`, `GGML_CUDA_ROCBLAS_DEVMEM_MIB`,
+   `GGML_HIP_FA_TILE_GQA6_FOLD` (not bit-identical by construction) and `LLAMA_SPEC_ALIGN_WIDTH_BAND`; a new knob
+   must not be able to bypass the id silently.
+2. **Cache files are header v3 with a streaming XXH3-64 checksum and 64 MiB chunked I/O.**  The payload hash
+   covers `main`, `drft`, and every checkpoint header + data (not the top-level header, whose fields are
+   validated by bounds/name checks); a mismatch throws into the existing warn/remove path.  `read_bytes`/
+   `write_bytes` loop in <= 64 MiB chunks for >2 GiB states on Windows/macOS; legacy v2 files are rejected and
+   removed on scan.  `destroy()` releases the L1 prompt-cache RAM after `flush_prompt_cache()` when
+   `--cache-disk` is active, so `--sleep-idle-seconds` sleep drops RSS (~1931 -> 1002 MiB on the 4B gate arm)
+   and wake restores from disk with identical text.
+3. **The compat id hashes the environment, not dynamic MoE residency state.**  The evolving `<model>.moe-heatmap`
+   sidecar and the auto-sized arena are not in the fingerprint; for cross-restart reproducibility on a partial
+   expert arena pin `MOE_EXPERT_HEATMAP=load` and an explicit `MOE_EXPERT_CACHE_MIB` (`GREEDY-PURITY.md` §89).
+4. **Verification.**  `test-server-component` 76/76 (554 assertions), `scripts/gate-cache-disk.sh` PASS 18/18
+   (default-off census compatibility, restart restore + metrics, sleep/wake RSS, compat rejection including the
+   previously missing env names and Qwen4 `LLAMA_QSA_KEYS_ONLY`, 1-bit corruption recovery, shared-prefix reuse,
+   quota eviction), `validate-set.sh` PASS with block closure 0 and syntax 66 unchanged; tree
+   `c93487d89b95953e215972f38e0d4e1cded946af`, derived tip `0e181848c`.
+
+Record: `WORKLOG.md` 261218.016; `patches/README.md` 261218.016; `ENVIRONMENT.md` §15; `MANIFESTS.md` gate 73;
+`archive/work/prompt-cache-disk-hardening-r557/`.
