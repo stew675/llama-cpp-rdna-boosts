@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.018 (r549) -- release actions: tag `v20-c4b6890f8-r549`, delivery push, PR #550 closed as folded, fork re-cut (tip `2d6bb505f`, tree `7170cd0a`)
+
+**What was published.**  `release.json` re-derived to `release=v20-c4b6890f8-r549` (base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`2d6bb505f`, tree `7170cd0a79d3955ffe0444494b392e0e38d0dcaa`), committed `35c779b2`; `validate-set.sh` **PASS**;
+annotated tag **`v20-c4b6890f8-r549`** placed on `35c779b2` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` and `Validate delivery set`
+workflows were triggered on that commit.  The personal fork's `rdna-boosts` branch was re-cut at `.base`
+(`c4b6890f8`) by `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply, applied tree
+`7170cd0a79d3955ffe0444494b392e0e38d0dcaa` == `release.json`, deterministic tip
+`2d6bb505f81e38927fcaae9efed0aad32f8de364`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha`
+reads the same (lease replaced `64d51e24a`).  PR #550 was answered with the assessment/fold notes and closed as
+folded; the submission is archived at `archive/work/mmb-act-cache-stream-subnormal-r549/`.
+
+**Container images.**  The `radiance` container watcher polls for the tag and builds the ROCm 10.2 images off-host;
+`scripts/build-containers.sh --verify-only` at release-action time read 3/6 tags present and the three r549 tags
+missing (`full-rocm-10.2-v20-c4b6890f8-r549`, `rocm-10.2-v20-c4b6890f8-r549`, module coverage; moving tags still on
+the previous release digest, sha `07ec90db19cc`) — re-run `--verify-only` once the worker reports.
+
 ## 261217.017 (r549) -- PR #550 folded: MMB activation-cache stream keying, overlap invalidation and subnormal quantizer guard, block `0006`
 
 **What landed.**  Contributor PR #550 (`@zhq445078388`, register in `CONTRIBUTORS.md`) is folded into block `0006`
