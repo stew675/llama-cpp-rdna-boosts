@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.007 (r555) -- release actions: tag `v20-c4b6890f8-r555`, delivery push, fork re-cut (tip `19156368d`, tree `8f841f7c`), campaign A4 marked resolved, issue #558 answered
+
+**What was published.**  The r555 fix commit `16a64b54b63412df5b523ba85cf9f6153b63bbbf` (tree
+`8f841f7c33003553aeceaca86946d3563ee18fda`, `release.json` `release=v20-c4b6890f8-r555`, base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`19156368d`) carries `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 ==
+ratchet, credit clean, rung 0 unexplained / 0 new), whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16,
+`check-gen-docs.sh` OK, `gate-optional-build.sh` SKIP, canonical prefill-logit 0.000017 / 99.922 %, and the A4
+records (`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`, `wip/correctness-audit-2026-12-15/RESOLUTION-A4.md`).
+Annotated tag **`v20-c4b6890f8-r555`** was placed on `16a64b54` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`); `main` fast-forwarded `91651e71..16a64b54` and the tag ref resolves
+as `8dfd960de7c797a8f59b0262021a96d32222d3ae`.  The tag-triggered and `main` workflows were in progress at the
+release-action check.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `.base` (`c4b6890f8`), applied
+tree `8f841f7c33003553aeceaca86946d3563ee18fda` == `release.json`, deterministic tip
+`19156368dea60f122348707028ce2208d3cd77e0` == `.tip`; force-with-lease replaced `75439d071` on the personal fork,
+and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` matches.
+
+**Campaign and issue #558.**  `wip/correctness-audit-2026-12-15/README.md` now carries a per-item status table
+(A4 **RESOLVED at r555**, A1-A3/A5-A7/A8 OPEN) and the active "What remains" list has A4 removed; `TODO.md` #474
+keeps its OPEN handle with A4 recorded as resolved.  Issue #558 (the tracking issue for the correctness audit) was
+answered without emdashes (comment `#issuecomment-7840651342`) with what was investigated, found, fixed, the
+verification results, the performance trade and the opt-in switch (`GGML_CUDA_MOE_KQ_F16=1`) users can set to
+restore the +8.6 / +8.8 % prefill gain.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` at release-action time read **3 missing, 0 stale,
+0 module-coverage, 0 unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r555`,
+`rocm-10.2-v20-c4b6890f8-r555` and module coverage; the moving tags still carry the r554 digest.  The r555 image
+build is pending on the `radiance` worker; re-run `--verify-only` once the worker reports.
+
 ## 261218.006 (r555) -- correctness audit A4 resolved: `GGML_CUDA_MOE_KQ_F16` reverted to opt-in at a confident point, decoupled from the exact INT8-WMMA IQ path (blocks `0006` + `0012`)
 
 **What was chosen and why.**  Item A4 of `wip/correctness-audit-2026-12-15/` (`GGML_CUDA_MOE_KQ_F16`, default-on

@@ -39,7 +39,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
+| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A4 resolved at r555 (`GGML_CUDA_MOE_KQ_F16` reverted to opt-in, exact IQ path decoupled); A1-A3, A5-A7 still untriaged, A8 open (measured FAIL on gfx1100/gfx1151), §6 recommendations outstanding — §474 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -170,39 +170,44 @@ fixed several live default-on divergences (r531 few-row WMMA removal, r537 Q8_1 
 r530/r532/r533 RDNA4 exact dense paths, r536 exact gatemix and the r538/r540/r541/r542 correctness fixes), but
 left the original Tier A items and every policy recommendation open, and added one new default-on finding.
 
-**What remains open (at r542, tree `a345d810…`).**
+**What remains open (at r555, tree `8f841f7c…`).**
 
-* **A1-A7 unchanged and untriaged** — `LLAMA_HC_MIX_Q6K` (0.0225-0.0239 / ~93.8 %), `LLAMA_FUSED_HC_MIX`
+* **A1-A3 and A5-A7 unchanged and untriaged** — `LLAMA_HC_MIX_Q6K` (0.0225-0.0239 / ~93.8 %), `LLAMA_FUSED_HC_MIX`
   (0.0226 / 93.9 %), `LLAMA_FUSED_DSV4_HC_PRE`/`_POST` (0.0132-0.0279 / ~96 %; POST split-dependent),
-  `GGML_CUDA_MOE_KQ_F16` (0.024373 / 94.941 % at an unconfident point), `LLAMA_SEQPAR` (0.014184 / 96.373 %),
-  `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` (0.014143 / 96.402 %; 0.013781 / 96.427 %) and
-  `GGML_CUDA_MMB_ROUTED` (`1` elsewhere; 0.007396 / 96.667 % on IQ4_XS).
+  `LLAMA_SEQPAR` (0.014184 / 96.373 %), `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` (0.014143 / 96.402 %;
+  0.013781 / 96.427 %) and `GGML_CUDA_MMB_ROUTED` (`1` elsewhere; 0.007396 / 96.667 % on IQ4_XS).
+* **A4 is RESOLVED at r555** — `GGML_CUDA_MOE_KQ_F16` reverted to opt-in (`=1`) after the confident-point
+  exact-fallback A/B failed the limits (0.007674 / 97.434 % on Qwen4-35B-A3B UD-Q4_K_XL; 0.020436 / 97.886 % on
+  the all-Q6_K Qwen3.6-35B-A3B point), with the exact INT8-WMMA IQ path decoupled and still default-on.  The f16
+  direction is confirmed closer to a BF16 reference (0.015559 vs 0.016493 KLD) and retained on the opt-in arm.
+  Record: `wip/correctness-audit-2026-12-15/RESOLUTION-A4.md`,
+  `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`, `INVARIANTS.md` r555.
 * **A8 (new)** — the non-RDNA4 generic BF16 MMB dense path is default-on and measured FAIL on both gfx1100 and
   gfx1151 (Q5_0 0.015982 / 96.848 %; Q6_K residual 0.002015 / 97.923 %; IQ3_S same class).  The r530/r532/r533
   exact fixes were RDNA4-scoped; the deferred campaign is `wip/rdna3-mmb-bf16-precision/` (OPEN, no separate TODO).
 * **Record contradictions (§5 of both audits)** — DSV4 pre/post numbers across classes/points; the Q8_0 fused
-  mixer reported as 0.0226 / 93.9 % and as 0.000000 / 100 %; `MOE_KQ_F16` hunk purity vs default-flip A/B;
-  the `q8ce` "below the 98.0 % floor" sentence against 98.196 -> 98.549 %; `TINY_BF16_XH` default-on vs
-  `HC16` default-off; `MOE_KQ_F16`'s RDNA4-only reach in its table row.
-* **§6 recommendations not implemented** — no explicit default-on numeric policy, no Tier A triage, no
-  confident-point re-measure for A2/A3/A4, no gate instrumentation requiring a default-on over-limit mechanism
-  to name its exception.
+  mixer reported as 0.0226 / 93.9 % and as 0.000000 / 100 %; the `q8ce` "below the 98.0 % floor" sentence
+  against 98.196 -> 98.549 %; `TINY_BF16_XH` default-on vs `HC16` default-off; `MOE_KQ_F16`'s RDNA4-only reach
+  in its table row.  (The `MOE_KQ_F16` hunk-purity-vs-flip contradiction is resolved by r555.)
+* **§6 recommendations not implemented** — no explicit default-on numeric policy, no Tier A triage for the
+  remaining items, no gate instrumentation requiring a default-on over-limit mechanism to name its exception.
 
 **Next actions.**  (1) Decide A8 first (`wip/rdna3-mmb-bf16-precision/README.md`: gfx11 exact kernel, per-type
-MMQ fallback with its measured prefill cost, or a documented calibrated acceptance).  (2) Triage A1-A7 one by
-one: default-off (`=1` opt-in) or a recorded maintainer exception with a confident-point KLD/PPL table and a
-visible switch; A4 additionally needs a confident-point flip A/B.  (3) Write the default-on numeric policy and
-resolve the r536 `BF16 never default-on` arch scoping.  (4) Reconcile the record contradictions (§5) and
-`MOE_KQ_F16`'s reach row.  (5) Add the evidence-instrumentation check from recommendation 4.  (6) Decide whether
-the documented issue-#538 `--kv-unified` prefix placement residual remains accepted, and close the cross-arch
-validation gaps on r542 (gfx1100/gfx1151 not run for r541/r542; r536 generalized gatemix validated on two models).
+MMQ fallback with its measured prefill cost, or a documented calibrated acceptance).  (2) Triage A1-A3 and A5-A7
+one by one: default-off (`=1` opt-in) or a recorded maintainer exception with a confident-point KLD/PPL table and
+a visible switch.  (3) Write the default-on numeric policy and resolve the r536 `BF16 never default-on` arch
+scoping.  (4) Reconcile the remaining record contradictions (§5) and `MOE_KQ_F16`'s reach row.  (5) Add the
+evidence-instrumentation check from recommendation 4.  (6) Decide whether the documented issue-#538 `--kv-unified`
+prefix placement residual remains accepted, and close the cross-arch validation gaps on r542 (gfx1100/gfx1151 not
+run for r541/r542; r536 generalized gatemix validated on two models).
 
 **Acceptance / re-entry.**  Each Tier A item has a recorded decision in the owning doc and the default/exception
 matches it; A8 is fixed or explicitly accepted on both gfx11 boxes with measurements; the §5 contradictions are
 reconciled in one table per item; and the policy plus instrumentation exist and are cited by the next audit.
 
-**Record.**  `wip/correctness-audit-2026-12-15/AUDIT.md` (r527), `AUDIT-r542.md` (r542), `README.md`;
-`wip/rdna3-mmb-bf16-precision/README.md`; `WORKLOG.md` 261215.001-.034.
+**Record.**  `wip/correctness-audit-2026-12-15/AUDIT.md` (r527), `AUDIT-r542.md` (r542), `README.md`,
+`RESOLUTION-A4.md` (r555); `wip/rdna3-mmb-bf16-precision/README.md`; `WORKLOG.md` 261215.001-.034, 261218.006,
+`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`.
 
 ---
 
