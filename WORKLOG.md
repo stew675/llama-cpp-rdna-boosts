@@ -42,6 +42,11 @@ read on the ref, not commit dates: `rdna-boosts` carries `1ce209c0e`.
 `rocm-10.2-v20-c4b6890f8-r557` and module coverage; the moving tags still carry the previous digest.  The r557
 image build is pending on the `radiance` worker; re-run `--verify-only` once the worker reports.
 
+**Issue #558.**  Follow-up comment `#issuecomment-7844624339` posted covering the r557 Option B exact gfx11
+default, the switch precedence (`GGML_CUDA_MMB_DENSE=1` keeping the old BF16 trade opt-in), the exact and
+performance results on both boxes, the routed MMB skip-slot fix, and the release/fork references; it overrides
+the earlier r556 trade-off comment.
+
 Record: `WORKLOG.md` 261218.010-.011; `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`;
 `archive/work/rdna3-mmb-exact-dense/` (README + logs including `fork-refresh-r557.log` and
 `verify-containers-r557.log`); `INVARIANTS.md` r557; `patches/README.md` 261218.010.
