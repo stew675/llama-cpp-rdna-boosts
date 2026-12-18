@@ -1,4 +1,4 @@
-From c069143d159f050900c5ed9f453e4989d15bb2ae Mon Sep 17 00:00:00 2001
+From c088c96e0208e273532ac0bf60a4fc0232bfbcc6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:57 -0600
 Subject: [PATCH 20/20] rdna-boosts: block 0300: TEMPORARY: -sm relaxed-tensor
@@ -10,14 +10,14 @@ pair is compiled into the GPU FlashAttention backend).  The compiled-pair probe 
  common/arg.cpp                    |  2 ++
  common/fit.cpp                    |  2 ++
  ggml/include/ggml-backend.h       |  2 ++
- ggml/src/ggml-backend-meta.cpp    | 26 ++++++++++++++++++++++++-
- include/llama.h                   |  9 +++++++++
- src/llama-impl.h                  |  7 +++++++
- src/llama-moe-cache.cpp           |  6 +++++-
- src/llama.cpp                     | 32 +++++++++++++------------------
+ ggml/src/ggml-backend-meta.cpp    | 56 ++++++++++++++++++++++++-------
+ include/llama.h                   |  9 +++++
+ src/llama-impl.h                  |  7 ++++
+ src/llama-moe-cache.cpp           |  6 +++-
+ src/llama.cpp                     | 32 +++++++-----------
  src/models/dflash2.cpp            |  2 ++
- tools/llama-bench/llama-bench.cpp |  4 +---
- 10 files changed, 68 insertions(+), 24 deletions(-)
+ tools/llama-bench/llama-bench.cpp |  4 +--
+ 10 files changed, 87 insertions(+), 35 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index a9bf975f5..e757cb868 100644
@@ -73,7 +73,7 @@ index eed429804..168e7e192 100644
  
      // Select the view slot (0 or 1) of the meta buffers' external views.  A context that keeps two graphs allocated at
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 3cc8e699e..8f43764cc 100644
+index e4c3c0f1f..ab0d213b5 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -55,6 +55,8 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
@@ -97,7 +97,7 @@ index 3cc8e699e..8f43764cc 100644
  #define GGML_META_GATHER_MAX_ROWS 128
  
  struct ggml_backend_meta_device_context {
-@@ -2788,6 +2795,9 @@ static void ggml_backend_meta_buffer_memset_tensor(
+@@ -2803,6 +2810,9 @@ static void ggml_backend_meta_buffer_memset_tensor(
              GGML_ASSERT(value == 0);
              [[fallthrough]];
          }
@@ -107,7 +107,7 @@ index 3cc8e699e..8f43764cc 100644
          case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
              for (size_t j = 0; j < n_bufs; j++) {
                  ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-@@ -2808,6 +2818,14 @@ static void ggml_backend_meta_buffer_memset_tensor(
+@@ -2823,6 +2833,14 @@ static void ggml_backend_meta_buffer_memset_tensor(
      }
  }
  
@@ -122,21 +122,59 @@ index 3cc8e699e..8f43764cc 100644
  static bool ggml_backend_meta_split_plan(const ggml_tensor * tensor, size_t offset, size_t size,
          ggml_backend_split_piece * pieces, size_t * n_pieces, const char * who);
  
-@@ -4399,7 +4417,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+@@ -4472,7 +4490,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                     }
+                 };
+ 
+-                // Chain of MULs with MIRRORED src[1], returns false at the end of the graph
++                // Chain of MULs with MIRRORED or PER_DEVICE src[1], returns false at the end of the graph
+                 auto absorb_muls = [&]() -> bool {
+                     while (true) {
+                         skip_unrelated();
+@@ -4480,18 +4498,32 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                             return false;
                          }
                          ggml_tensor * next = cgraph->nodes[id+1];
-                         if (next->op == GGML_OP_MUL && next->src[0] == node &&
--                                ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-+                                (ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
-+                                 ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE)) {
-+                            // A per-device operand (the MoE amax rescale's undo factor) must be included in the
-+                            // branch, so the reduce point stays AFTER it: each backend then applies its own
-+                            // factor to its own partial, which is what makes the per-device value cancel.
-+                            // Stopping before this MUL would reduce the unscaled partials and then multiply the
-+                            // sum by one backend's factor -- wrong, and silently so whenever every factor is 1.
-                             node = next;
-                             id++;
-                             idr = id;
+-                        if (next->op == GGML_OP_MUL && next->src[0] == node &&
+-                                ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+-                                n_used == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+-                            // Only delay past `node` if `next` is its sole consumer and `node` is not a graph
+-                            // output; otherwise delaying leaves `node` unreduced for other splits or get_tensor.
+-                            node = next;
+-                            id++;
+-                            idr = id;
+-                            n_used = ggml_node_get_use_count(cgraph, id);
+-                        } else {
+-                            return true;
++                        if (next->op == GGML_OP_MUL && next->src[0] == node) {
++                            const ggml_backend_meta_split_axis src1_axis = ggml_backend_meta_get_split_state(next->src[1], false).axis;
++                            if (src1_axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE) {
++                                // A per-device operand (the MoE amax rescale's undo factor) must be included in the
++                                // branch, so the reduce point stays AFTER it: each backend then applies its own
++                                // factor to its own partial, which is what makes the per-device value cancel.
++                                // Stopping before this MUL would reduce the unscaled partials and then multiply the
++                                // sum by one backend's factor -- wrong, and silently so whenever every factor is 1.
++                                node = next;
++                                id++;
++                                idr = id;
++                                n_used = ggml_node_get_use_count(cgraph, id);
++                                continue;
++                            }
++                            if (src1_axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
++                                    n_used == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                                // Only delay past `node` if `next` is its sole consumer and `node` is not a graph
++                                // output; otherwise delaying leaves `node` unreduced for other splits or get_tensor.
++                                node = next;
++                                id++;
++                                idr = id;
++                                n_used = ggml_node_get_use_count(cgraph, id);
++                                continue;
++                            }
+                         }
++                        return true;
+                     }
+                 };
+ 
 diff --git a/include/llama.h b/include/llama.h
 index 34e10aeaa..55d6ce35c 100644
 --- a/include/llama.h
