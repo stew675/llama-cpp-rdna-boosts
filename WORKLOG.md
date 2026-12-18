@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.015 (r560) -- release actions: tag `v20-c4b6890f8-r560`, delivery push, fork re-cut (tip `7cb3a4b40`, tree `8af158fa`), issue #560 answered and closed
+
+**What was published.**  The r560 fix commit `8d19a6e99faba44674e62bbbc0df0752660b60de` (tree
+`8af158fa5302c9d23fe19d9f2d252fb26d99d6b7`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default,
+0 optional, derived tip `7cb3a4b40`) carries `release.json` `release=v20-c4b6890f8-r560`.  Annotated tag
+**`v20-c4b6890f8-r560`** was placed on `8d19a6e9` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`); the tag-triggered `Release patch set` workflow completed success
+and the GitHub release carries its four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`,
+`SHA256SUMS`).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates`: strict 21/21 apply at `.base` (`c4b6890f8`),
+applied tree `8af158fa5302c9d23fe19d9f2d252fb26d99d6b7` == `release.json`, deterministic tip
+`7cb3a4b4066dbc8fb7cdec11212038ee1b5bbc7f` == `.tip`; gates green (shlib 16/16, coherence, canonical
+prefill-logit 0.000017 / 99.922 %); force-with-lease replaced `940baeec1` on the personal fork, and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `7cb3a4b40...`.  Freshness is read
+on the ref, not commit dates: the fork carries `7cb3a4b40`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3 missing,
+0 stale, 0 module-coverage, 0 unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r560`,
+`rocm-10.2-v20-c4b6890f8-r560` and module coverage; the moving tags still carry the previous digest.  The r560
+image build is pending on the `radiance` worker; re-run `--verify-only` once the worker reports.
+
+**Issue #560.**  Comment `#issuecomment-7848439782` posted (without emdashes) covering the shared compute-buffer
+cause, the `!sched_child` fix, the before/after narrow-2 and arena numbers, the identical greedy text and the
+gates/release references; issue closed as completed.
+
+Record: `WORKLOG.md` 261218.014-.015; `benchmarks/2026-12-18-issue-560-draft-shared-compute.md`;
+`archive/work/issue-560/` (README + logs including `fork-refresh-r560.log` and `verify-containers-r560.log`);
+`INVARIANTS.md` r560; `patches/README.md` 261218.014; `CONTRIBUTORS.md` (issue #560).
+
 ## 261218.014 (r560, GitHub issue #560, @DanoPTT) -- narrow-2 belongs to an UNSHARED draft: HOP-11 shared compute buffers no longer pin a region from the parent's size, block `0000`
 
 **What changed.**  `src/llama-context.cpp` (block `0000`): the narrow-2 floor re-affirm in `sched_reserve()` and
