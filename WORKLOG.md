@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.022 (r551) -- release actions: tag `v20-c4b6890f8-r551`, delivery push, fork re-cut (tip `859a17783`, tree `9361097`)
+
+**What was published.**  The r551 fix commit `c6f8f57f` (tree `9361097f5c14fa28a1c5788d1a18365171f092aa`,
+`validate-set.sh` PASS) carries `release.json` `release=v20-c4b6890f8-r551` (base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`859a17783`, tree `9361097f5c14fa28a1c5788d1a18365171f092aa`).  Annotated tag **`v20-c4b6890f8-r551`** was
+placed on `c6f8f57f` and pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`); `main`
+fast-forwarded `9c2a865a..c6f8f57f` and the tag ref resolves at `9c902eb8`.  The `Release patch set` and
+`Validate delivery set` workflows were triggered on the tag/main pushes.  The personal fork's `rdna-boosts`
+branch was re-cut at `.base` (`c4b6890f8`) by `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply,
+applied tree `9361097f5c14fa28a1c5788d1a18365171f092aa` == `release.json`, deterministic tip `859a17783`;
+the force-with-lease push replaced `7c94ed0a1` and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` matches `859a177833a4b29a8011f6689978e30a775ae762`.
+
+**Container images.**  The `radiance` container watcher polls for the tag and builds the ROCm 10.2 images off-
+host; `scripts/build-containers.sh --verify-only` at release-action time read 3/6 tags present and the three
+r551 tags missing (`full-rocm-10.2-v20-c4b6890f8-r551`, `rocm-10.2-v20-c4b6890f8-r551`, module coverage;
+moving tags still on the previous release digest `sha256:66e1d4df13da`) -- re-run `--verify-only` once the
+worker reports.
+
 ## 261217.021 (r551) -- Clef-2 validation retired TODO #478: derive the QSA kpool fields for clef-2, give the no-memory GDN zero state a head split, and mirror the clef lexical output weight, blocks `0000` + `0012`
 
 **What was found.**  The first Clef-2 GGUF on this box (`/llm/models/Clef-2/Q4_K_M/Clef-2-Q4_K_M.gguf`)
