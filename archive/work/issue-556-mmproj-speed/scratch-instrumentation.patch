@@ -1,0 +1,913 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1df4ac74f..bd36b6352 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -104,6 +104,7 @@
+ #include "ggml.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <numeric>
+ #include <array>
+ #include <atomic>
+@@ -1145,16 +1146,28 @@ static bool ggml_cuda_pool_floor_refuses(size_t size) {
+         return env != nullptr ? atoll(env) : -1;
+     }();
+     const size_t floor = floor_env_mib >= 0 ? (size_t) floor_env_mib << 20 : (moe_cache_floor_active() ? (size_t) 512 << 20 : 0);
++    static const bool i556_census = getenv("ISSUE556_CENSUS") != nullptr;
+     if (floor == 0 || size < ((size_t) 1 << 20)) {
++        if (i556_census && size >= ((size_t) 1 << 20)) {
++            GGML_LOG_WARN("I556_FLOOR skip size=%.2f MiB floor=%.1f MiB\n", size / 1048576.0, floor / 1048576.0);
++        }
+         return false;
+     }
+     size_t f = 0;
+     size_t t = 0;
+     if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
+         (void) cudaGetLastError();
++        if (i556_census) {
++            GGML_LOG_WARN("I556_FLOOR err size=%.2f MiB floor=%.1f MiB\n", size / 1048576.0, floor / 1048576.0);
++        }
+         return false;
+     }
+-    return f < size + floor;
++    const bool refuse = f < size + floor;
++    if (i556_census) {
++        GGML_LOG_WARN("I556_FLOOR size=%.2f MiB free=%.1f MiB floor=%.1f MiB threshold=%.1f MiB refuse=%d\n",
++                      size / 1048576.0, f / 1048576.0, floor / 1048576.0, (size + floor) / 1048576.0, (int) refuse);
++    }
++    return refuse;
+ }
+ 
+ static bool ggml_cuda_graph_capture_active();
+@@ -12361,6 +12374,7 @@ static int ggml_cuda_graph_chunk_size() {
+ }
+ 
+ // end the capture of chunk `idx`, update or create its executable and launch it
++static std::string g_i556_cap_sig;
+ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+     // wip/adaptive-kv-stream-comparison (DESIGN §2.3): the overlapped KV stage's fills run on the COPY stream, so
+     // a capture that issued one has FORKED.  ROCm refuses `EndCapture` until the fork is re-joined, and the last
+@@ -12368,13 +12382,92 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+     ggml_cuda_kv_stage_capture_close(cuda_ctx);
+     cudaGraph_t cuda_graph = nullptr;
+     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
++    {
++        static const bool i556_nodes = getenv("ISSUE556_NODES") != nullptr;
++        if (i556_nodes) {
++            size_t nn = 0;
++            (void) hipGraphGetNodes(cuda_graph, nullptr, &nn);
++            std::vector<hipGraphNode_t> v(nn);
++            if (nn > 0 && hipGraphGetNodes(cuda_graph, v.data(), &nn) == hipSuccess) {
++                int cnt[16] = {};
++                for (auto nd : v) {
++                    hipGraphNodeType t = hipGraphNodeTypeCount;
++                    if (hipGraphNodeGetType(nd, &t) == hipSuccess && (int) t < 16) cnt[(int) t]++;
++                }
++                GGML_LOG_WARN("ISSUE556 gnodes: total=%zu kernel=%d memcpy=%d memset=%d host=%d graph=%d empty=%d waitev=%d evrec=%d sig=%s\n",
++                              nn, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], g_i556_cap_sig.c_str());
++            }
++        }
++        {
++            const char * pfilter = getenv("ISSUE556_PARAMS");
++            if (pfilter != nullptr && g_i556_cap_sig.find(pfilter) != std::string::npos) {
++                size_t nn = 0;
++                (void) hipGraphGetNodes(cuda_graph, nullptr, &nn);
++                std::vector<hipGraphNode_t> v(nn);
++                if (nn > 0 && hipGraphGetNodes(cuda_graph, v.data(), &nn) == hipSuccess) {
++                    GGML_LOG_WARN("ISSUE556 params graph sig=%s nodes=%zu\n", g_i556_cap_sig.c_str(), nn);
++                    for (size_t k = 0; k < nn; k++) {
++                        hipGraphNodeType t = hipGraphNodeTypeCount;
++                        hipGraphNodeGetType(v[k], &t);
++                        if (t != hipGraphNodeTypeKernel) continue;
++                        hipKernelNodeParams kp = {};
++                        if (hipGraphKernelNodeGetParams(v[k], &kp) != hipSuccess) { (void) hipGetLastError(); continue; }
++                        char args[512]; int alen = 0;
++                        char atyp[128]; int tlen = 0;
++                        if (kp.kernelParams != nullptr) {
++                            for (int a = 0; a < 8 && kp.kernelParams[a] != nullptr; a++) {
++                                unsigned long long val = 0; memcpy(&val, kp.kernelParams[a], sizeof(val));
++                                alen += snprintf(args + alen, sizeof(args) - (size_t) alen, " %llx", val);
++                                int mt = -1;
++                                if ((val >> 40) >= 0x70 && (val >> 40) <= 0x7f) {
++                                    hipPointerAttribute_t pa;
++                                    if (hipPointerGetAttributes(&pa, (const void *) val) == hipSuccess) mt = (int) pa.type;
++                                    else (void) hipGetLastError();
++                                }
++                                tlen += snprintf(atyp + tlen, sizeof(atyp) - (size_t) tlen, " %d", mt);
++                                if (alen > (int) sizeof(args) - 32) break;
++                            }
++                        }
++                        GGML_LOG_WARN("ISSUE556 pnode %zu func=%p grid=%u,%u,%u blk=%u,%u,%u shm=%u kp=%p args=%s types=%s\n",
++                                      k, kp.func, kp.gridDim.x, kp.gridDim.y, kp.gridDim.z,
++                                      kp.blockDim.x, kp.blockDim.y, kp.blockDim.z, kp.sharedMemBytes,
++                                      (void *) kp.kernelParams, args, atyp);
++                    }
++                }
++            }
++        }
++        {
++            const char * dot = getenv("ISSUE556_DOT");
++            if (dot != nullptr && g_i556_cap_sig.find(dot) != std::string::npos) {
++                static int dot_n = 0;
++                char path[128];
++                snprintf(path, sizeof(path), "/tmp/i556_graph_%d.dot", dot_n++);
++                hipError_t de = hipGraphDebugDotPrint(cuda_graph, path, hipGraphDebugDotFlagsVerbose | hipGraphDebugDotFlagsKernelNodeParams);
++                GGML_LOG_WARN("ISSUE556 dot: %s err=%d sig=%s\n", path, (int) de, g_i556_cap_sig.c_str());
++            }
++        }
++    }
+ 
+     if (idx < graph->instances.size()) {
+         ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+     } else {
+         GGML_ASSERT(idx == graph->instances.size());
+         graph->instances.emplace_back();
++        const long long i556_t0 = (long long) (std::chrono::steady_clock::now().time_since_epoch().count());
+         CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
++        const long long i556_t1 = (long long) (std::chrono::steady_clock::now().time_since_epoch().count());
++        if (getenv("ISSUE556_INST_LOG") != nullptr) {
++            GGML_LOG_WARN("ISSUE556 inst handle=%p t0=%lld t1=%lld sig=%s\n",
++                          (void *) graph->instances[idx].handle, i556_t0, i556_t1, g_i556_cap_sig.c_str());
++        }
++        {
++            static const bool i556_upload = getenv("ISSUE556_GRAPH_UPLOAD") != nullptr;
++            if (i556_upload) {
++                hipError_t ue = hipGraphUpload(graph->instances[idx].handle, cuda_ctx->stream());
++                GGML_LOG_WARN("ISSUE556 upload handle=%p err=%d sig=%s\n", (void *) graph->instances[idx].handle, (int) ue, g_i556_cap_sig.c_str());
++                if (ue != hipSuccess) (void) hipGetLastError();
++            }
++        }
+ #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+ #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+@@ -12393,12 +12486,139 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ // and are declared in ggml-cuda-try-fuse.cuh; block 09 reconciled them into ONE dispatcher, so upstream's
+ // inline copy in this file is not carried.  `graph` is the entry the caller resolved once from
+ // `ggml_cuda_graph_get_key(cgraph)` (the delivery's keyed cache), not the key itself.
++struct i556_ne_t { hipEvent_t a = nullptr; hipEvent_t b = nullptr; };
++static std::map<std::string, i556_ne_t> g_i556_node_ev;
++static bool i556_node_on() {
++    static const bool on = getenv("ISSUE556_NODE_EV") != nullptr;
++    return on;
++}
++static void i556_node_ev_start(const ggml_tensor * node, cudaStream_t stream, bool active) {
++    if (!active || !i556_node_on() || node == nullptr) return;
++    i556_ne_t & e = g_i556_node_ev[node->name];
++    if (e.a == nullptr) { (void) hipEventCreate(&e.a); (void) hipEventCreate(&e.b); }
++    hipError_t hr = hipEventRecord(e.a, (hipStream_t) stream);
++    if (hr != hipSuccess) { static bool w=false; if (!w){w=true; GGML_LOG_WARN("ISSUE556 nev err start %d %s\n",(int)hr,hipGetErrorString(hr));} (void) hipGetLastError(); }
++}
++static void i556_node_ev_end(const ggml_tensor * node, cudaStream_t stream, bool active) {
++    if (!active || !i556_node_on() || node == nullptr) return;
++    auto it = g_i556_node_ev.find(node->name);
++    if (it == g_i556_node_ev.end()) return;
++    (void) hipEventRecord(it->second.b, (hipStream_t) stream);
++}
++void i556_node_report();
++void i556_node_report() {
++    if (!i556_node_on() || g_i556_node_ev.empty()) return;
++    (void) hipDeviceSynchronize();
++    double total = 0.0;
++    std::vector<std::pair<double, std::string>> rows;
++    for (auto & kv : g_i556_node_ev) {
++        float ms = -1.0f;
++        if (kv.second.a && kv.second.b && hipEventElapsedTime(&ms, kv.second.a, kv.second.b) == hipSuccess && ms >= 0.0f) {
++            rows.push_back({(double) ms, kv.first});
++            total += ms;
++        }
++    }
++    std::sort(rows.begin(), rows.end(), [](auto & x, auto & y){ return x.first > y.first; });
++    GGML_LOG_WARN("ISSUE556 nev: n=%zu map=%zu total=%.1fms\n", rows.size(), g_i556_node_ev.size(), total);
++    if (rows.empty() && !g_i556_node_ev.empty()) {
++        auto & e = g_i556_node_ev.begin()->second;
++        float dbg = -1; hipError_t herr = hipEventElapsedTime(&dbg, e.a, e.b);
++        GGML_LOG_WARN("ISSUE556 nevdbg: a=%p b=%p err=%d %s ms=%.3f\n", (void*)e.a, (void*)e.b, (int)herr, hipGetErrorString(herr), dbg);
++    }
++    for (size_t i = 0; i < rows.size(); i++) {
++        if (rows[i].first < 0.001) continue;
++        GGML_LOG_WARN("ISSUE556 nevrow: %.4fms %s\n", rows[i].first, rows[i].second.c_str());
++    }
++    g_i556_node_ev.clear();
++}
++
++// issue-556 scratch: GPU wall-clock stamps captured into a decode graph at node boundaries.
++struct i556_stamp_t { unsigned long long t; unsigned int layer; unsigned int node; unsigned int n_nodes; unsigned int pad; };
++static i556_stamp_t * g_i556_stamp_ring = nullptr;
++static i556_stamp_t * g_i556_stamp_ring_dev = nullptr;
++static unsigned int * g_i556_stamp_cnt = nullptr;
++static const size_t I556_STAMP_RING = 1u << 20;
++static bool i556_stamp_on() {
++    static const bool on = getenv("ISSUE556_STAMP") != nullptr;
++    return on;
++}
++static void i556_stamp_init() {
++    if (g_i556_stamp_ring_dev != nullptr) return;
++    if (hipMalloc((void **) &g_i556_stamp_ring_dev, I556_STAMP_RING * sizeof(i556_stamp_t)) != hipSuccess) {
++        (void) hipGetLastError(); g_i556_stamp_ring_dev = nullptr; return;
++    }
++    if (hipMalloc((void **) &g_i556_stamp_cnt, sizeof(unsigned int)) != hipSuccess) {
++        (void) hipGetLastError(); g_i556_stamp_cnt = nullptr; return;
++    }
++    (void) hipMemset(g_i556_stamp_cnt, 0, sizeof(unsigned int));
++}
++static __global__ void i556_stamp_kernel(i556_stamp_t * ring, unsigned int * cnt, unsigned int layer, unsigned int node, unsigned int n_nodes) {
++    if (threadIdx.x == 0 && blockIdx.x == 0) {
++        unsigned int slot = atomicAdd(cnt, 1u) % (unsigned int) I556_STAMP_RING;
++        ring[slot].t = wall_clock64();
++        ring[slot].layer = layer;
++        ring[slot].node = node;
++        ring[slot].n_nodes = n_nodes;
++        ring[slot].pad = 0;
++    }
++}
++static void i556_stamp_launch(cudaStream_t stream, unsigned int layer, unsigned int node, unsigned int n_nodes) {
++    if (!i556_stamp_on() || g_i556_stamp_ring_dev == nullptr || g_i556_stamp_cnt == nullptr) return;
++    i556_stamp_kernel<<<1, 1, 0, stream>>>(g_i556_stamp_ring_dev, g_i556_stamp_cnt, layer, node, n_nodes);
++}
++void i556_stamp_report();
++void i556_stamp_report() {
++    if (!i556_stamp_on() || g_i556_stamp_ring_dev == nullptr || g_i556_stamp_cnt == nullptr) return;
++    (void) hipDeviceSynchronize();
++    unsigned int raw = 0;
++    (void) hipMemcpy(&raw, g_i556_stamp_cnt, sizeof(raw), hipMemcpyDeviceToHost);
++    unsigned int n = raw < I556_STAMP_RING ? raw : (unsigned int) I556_STAMP_RING;
++    if (g_i556_stamp_ring == nullptr) g_i556_stamp_ring = (i556_stamp_t *) malloc(n * sizeof(i556_stamp_t));
++    if (g_i556_stamp_ring == nullptr) return;
++    (void) hipMemcpy(g_i556_stamp_ring, g_i556_stamp_ring_dev, n * sizeof(i556_stamp_t), hipMemcpyDeviceToHost);
++    GGML_LOG_WARN("ISSUE556 stamp: entries=%u\n", n);
++    struct segstats_t { std::vector<float> v; };
++    std::map<std::pair<unsigned, unsigned>, segstats_t> segs;
++    std::map<unsigned, std::vector<float>> totals;
++    bool in_run = false; unsigned run_layer = 0; unsigned long long prev_t = 0; unsigned long long run_start_t = 0;
++    for (unsigned i = 0; i < n; i++) {
++        const i556_stamp_t & e = g_i556_stamp_ring[i];
++        if (e.node == 0xffffffffu) {
++            in_run = true; run_layer = e.layer; prev_t = e.t; run_start_t = e.t;
++        } else if (e.node == 0xfffffffeu) {
++            if (in_run) {
++                totals[run_layer].push_back((float) ((double) (e.t - run_start_t) / 1000.0));
++                in_run = false;
++            }
++        } else if (in_run) {
++            double dt_us = (double) (e.t - prev_t) / 1000.0;
++            segs[{run_layer, e.node}].v.push_back((float) dt_us);
++            prev_t = e.t;
++        }
++    }
++    auto med = [](std::vector<float> v) -> float {
++        if (v.empty()) return 0.0f;
++        std::sort(v.begin(), v.end());
++        return v[v.size() / 2];
++    };
++    for (auto & kv : totals) {
++        GGML_LOG_WARN("ISSUE556 stamp_total layer=%u n=%zu med=%.1fus min=%.1f max=%.1f\n",
++                      kv.first, kv.second.size(), med(kv.second),
++                      *std::min_element(kv.second.begin(), kv.second.end()),
++                      *std::max_element(kv.second.begin(), kv.second.end()));
++    }
++    for (auto & kv : segs) {
++        GGML_LOG_WARN("ISSUE556 stamp_seg layer=%u node=%u n=%zu med=%.1fus\n",
++                      kv.first.first, kv.first.second, kv.second.v.size(), med(kv.second.v));
++    }
++}
+ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph * graph) {
+     int64_t t_ev = g_cgc_on ? ggml_time_us() : 0;
+     bool graph_evaluated_or_captured = false;
+ 
+     // per-op timing instrumentation (env-gated, diagnostic only)
+     const bool op_timing = g_op_timing_on;
++    const bool node_ev = i556_node_on() && use_cuda_graph && cuda_graph_update_required;
+     std::vector<cudaEvent_t> op_ev0;
+     std::vector<cudaEvent_t> op_ev1;
+     std::vector<std::tuple<const ggml_tensor *, int, bool>> op_nodes;
+@@ -12566,6 +12786,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 ggml_backend_cuda_context * c;
+                 ~gdn_gather_index_reset_t() { c->gdn_gather_index_cur = nullptr; c->gdn_gather_mode_cur = -1; }
+             } gdn_gather_index_reset{cuda_ctx};
++            unsigned int i556_layer = 0;
++            if (i556_stamp_on() && use_cuda_graph && cuda_graph_update_required && cgraph->n_nodes > 0 && cgraph->nodes[0] != nullptr) {
++                const char * nm = cgraph->nodes[0]->name;
++                const char * dash = strrchr(nm, '-');
++                i556_layer = dash ? (unsigned int) atoi(dash + 1) : 0u;
++                for (int k = 0; k < cgraph->n_nodes; k++) {
++                    const ggml_tensor * nd = cgraph->nodes[k];
++                    if (nd == nullptr) continue;
++                    if (nd->op != GGML_OP_VIEW && nd->op != GGML_OP_RESHAPE && nd->op != GGML_OP_PERMUTE && nd->op != GGML_OP_TRANSPOSE)
++                        GGML_LOG_WARN("ISSUE556 snode layer=%u idx=%d op=%s name=%s", i556_layer, k, ggml_op_name(nd->op), nd->name);
++                }
++                i556_stamp_launch(cuda_ctx->stream(), i556_layer, 0xffffffffu, (unsigned int) cgraph->n_nodes);
++            }
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -12668,11 +12901,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     }
+                 }
+ 
++                if (use_cuda_graph && cuda_graph_update_required && i556_stamp_on()) {
++                    i556_stamp_launch(cuda_ctx->stream(), i556_layer, (unsigned int) i | 0x80000000u, (unsigned int) cgraph->n_nodes);
++                }
+                 if (op_timing) {
+                     // bracket the fusion dispatch: a matching try_fuse launches its own
+                     // fused kernel and the per-node events below are skipped
+                     CUDA_CHECK(cudaEventRecord(op_ev0[i], cuda_ctx->stream()));
+                 }
++                i556_node_ev_start(node, cuda_ctx->stream(), node_ev);
+ 
+                 const int64_t t_f = g_cgc_on ? ggml_time_us() : 0;
+                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+@@ -12688,12 +12925,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                         CUDA_CHECK(cudaEventRecord(op_ev1[i], cuda_ctx->stream()));
+                         op_nodes.emplace_back(node, i, true);
+                     }
++                    i556_node_ev_end(node, cuda_ctx->stream(), node_ev);
+ #ifdef GGML_CUDA_DEBUG
+                     const int last_fused = i + nodes_to_skip;
+                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
+                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
+                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
+ #endif
++                    if (use_cuda_graph && cuda_graph_update_required && i556_stamp_on()) {
++                        i556_stamp_launch(cuda_ctx->stream(), i556_layer, (unsigned int) i, (unsigned int) cgraph->n_nodes);
++                    }
+                     i += nodes_to_skip;
+                     continue;
+                 }
+@@ -12731,11 +12972,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     CUDA_CHECK(cudaEventRecord(op_ev1[i], cuda_ctx->stream()));
+                     op_nodes.emplace_back(node, i, false);
+                 }
++                i556_node_ev_end(node, cuda_ctx->stream(), node_ev);
+ 
++                if (use_cuda_graph && cuda_graph_update_required && i556_stamp_on()) {
++                    i556_stamp_launch(cuda_ctx->stream(), i556_layer, (unsigned int) i, (unsigned int) cgraph->n_nodes);
++                }
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+                }
+             }
++            if (use_cuda_graph && cuda_graph_update_required && i556_stamp_on()) {
++                i556_stamp_launch(cuda_ctx->stream(), i556_layer, 0xfffffffeu, (unsigned int) cgraph->n_nodes);
++            }
+             GGML_ASSERT(cuda_ctx->gdn_tail_pending == nullptr && "a skipped GDN conv tail store was never written");
+             GGML_ASSERT(cuda_ctx->gdn_row_rec.g1 == nullptr && "a recorded replay-row GDN conv was never launched");
+             GGML_ASSERT(cuda_ctx->gdn_grb_rec.cont == nullptr && "a deferred GDN pending-input gather batch was never launched");
+@@ -12880,10 +13128,128 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, gg
+ 
+ 
+ 
++struct i556_gev_t { hipEvent_t a; hipEvent_t b; std::string sig; bool replay; };
++static int64_t g_i556_graph_host_us = 0;
++static int64_t g_i556_graph_host_n = 0;
++static int64_t g_i556_host_us_flag[2] = {0,0};
++static int64_t g_i556_host_n_flag[2] = {0,0};
++static std::vector<i556_gev_t> g_i556_graph_evs;
++static bool g_i556_graph_pending = false;
++static bool i556_graph_on() {
++    static const bool on = getenv("ISSUE556_CENSUS") != nullptr;
++    return on;
++}
++static void i556_graph_rec_start(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, bool replay) {
++    g_i556_graph_pending = false;
++    if (!i556_graph_on() || cuda_ctx->capturing) return;
++    i556_gev_t ev{};
++    if (hipEventCreate(&ev.a) != hipSuccess) return;
++    if (hipEventCreate(&ev.b) != hipSuccess) { (void) hipEventDestroy(ev.a); return; }
++    if (hipEventRecord(ev.a, cuda_ctx->stream()) != hipSuccess) { (void) hipEventDestroy(ev.a); (void) hipEventDestroy(ev.b); return; }
++    std::string sig = std::string(replay ? "R:" : "D:") + std::to_string((int) cgraph->n_nodes) + ":";
++    for (int i = 0; i < cgraph->n_nodes && i < 8; i++) {
++        if (i) sig += "+";
++        sig += ggml_op_name(cgraph->nodes[i]->op);
++        if (i == 0) sig += ":" + std::string(cgraph->nodes[i]->name);
++    }
++    ev.sig = std::move(sig);
++    static const bool dump = getenv("ISSUE556_DUMP_GRAPH") != nullptr;
++    if (dump) {
++        static std::set<std::string> seen;
++        const std::string & s0 = ev.sig;
++        if (seen.insert(s0).second) {
++            std::string nodes;
++            for (int i = 0; i < cgraph->n_nodes; i++) {
++                if (i) nodes += "|";
++                nodes += std::string(ggml_op_name(cgraph->nodes[i]->op)) + ":" + cgraph->nodes[i]->name;
++            }
++            GGML_LOG_WARN("ISSUE556 dump %s => %s\n", s0.c_str(), nodes.c_str());
++        }
++    }
++    ev.replay = replay;
++    g_i556_graph_evs.push_back(std::move(ev));
++    g_i556_graph_pending = true;
++}
++static void i556_graph_rec_end(ggml_backend_cuda_context * cuda_ctx) {
++    if (!g_i556_graph_pending || g_i556_graph_evs.empty()) return;
++    g_i556_graph_pending = false;
++    i556_gev_t & ev = g_i556_graph_evs.back();
++    (void) hipEventRecord(ev.b, cuda_ctx->stream());
++}
++void i556_graph_report();
++void i556_graph_report() {
++    if (!i556_graph_on() || g_i556_graph_evs.empty()) return;
++    (void) hipDeviceSynchronize();
++    std::map<std::string, std::vector<float>> by_sig;
++    std::vector<float> ms;
++    double total = 0.0;
++    for (auto & ev : g_i556_graph_evs) {
++        float v = -1.0f;
++        if (ev.a && ev.b && hipEventElapsedTime(&v, ev.a, ev.b) == hipSuccess && v >= 0.0f) {
++            ms.push_back(v);
++            total += v;
++            by_sig[ev.sig].push_back(v);
++        }
++        if (ev.a) (void) hipEventDestroy(ev.a);
++        if (ev.b) (void) hipEventDestroy(ev.b);
++    }
++    std::sort(ms.begin(), ms.end());
++    const double med = ms.empty() ? 0.0 : ms[ms.size() / 2];
++    const double p90 = ms.empty() ? 0.0 : ms[(size_t) (ms.size() * 9 / 10)];
++    GGML_LOG_WARN("ISSUE556 graph: n=%zu total=%.1fms med=%.3fms p90=%.3fms min=%.3fms max=%.3fms host=%.1fms/%lld\n",
++                  ms.size(), total, med, p90, ms.empty() ? 0.0 : ms.front(), ms.empty() ? 0.0 : ms.back(),
++                  (double) g_i556_graph_host_us / 1000.0, (long long) g_i556_graph_host_n);
++    GGML_LOG_WARN("ISSUE556 graph_host: direct=%lldus/%lld replay=%lldus/%lld\n",
++                  (long long) g_i556_host_us_flag[0], (long long) g_i556_host_n_flag[0],
++                  (long long) g_i556_host_us_flag[1], (long long) g_i556_host_n_flag[1]);
++    g_i556_graph_host_us = 0; g_i556_graph_host_n = 0;
++    g_i556_host_us_flag[0] = g_i556_host_us_flag[1] = 0; g_i556_host_n_flag[0] = g_i556_host_n_flag[1] = 0;
++    struct row_t { double tot; double med; size_t n; std::string sig; };
++    std::vector<row_t> rows;
++    for (auto & kv : by_sig) {
++        auto & v = kv.second;
++        double t = 0; for (float x : v) t += x;
++        std::sort(v.begin(), v.end());
++        rows.push_back({t, v[v.size()/2], v.size(), kv.first});
++    }
++    std::sort(rows.begin(), rows.end(), [](const row_t & a, const row_t & b){ return a.tot > b.tot; });
++    for (size_t i = 0; i < rows.size() && i < 64; i++) {
++        GGML_LOG_WARN("ISSUE556 gsig[%zu]: n=%zu tot=%.1fms med=%.3fms %s\n",
++                      i, rows[i].n, rows[i].tot, rows[i].med, rows[i].sig.c_str());
++    }
++    g_i556_graph_evs.clear();
++}
++
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     const cuda_gc_timer cuda_gc_timer_inst(cgraph);
++    if (i556_stamp_on()) { i556_stamp_init(); }
++    {
++        static bool i556_ballast_done = false;
++        static void * i556_ballast_ptr = nullptr;
++        static const long i556_ballast_mib = [] { const char * e = getenv("ISSUE556_ALLOC_MIB"); return e ? atol(e) : 0L; }();
++        if (!i556_ballast_done && i556_ballast_mib > 0) {
++            i556_ballast_done = true;
++            if (hipMalloc(&i556_ballast_ptr, (size_t) i556_ballast_mib << 20) == hipSuccess) {
++                (void) hipMemset(i556_ballast_ptr, 1, (size_t) i556_ballast_mib << 20);
++                (void) hipDeviceSynchronize();
++                GGML_LOG_WARN("ISSUE556 ballast: allocated %ld MiB at %p\n", i556_ballast_mib, i556_ballast_ptr);
++            } else { (void) hipGetLastError(); GGML_LOG_WARN("ISSUE556 ballast: alloc failed\n"); }
++        }
++    }
+     int64_t t_gc = g_cgc_on ? ggml_time_us() : 0;
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    {
++        const char * i556_bump_file = getenv("ISSUE556_BUMP_FILE");
++        if (i556_bump_file != nullptr) {
++            FILE * f = fopen(i556_bump_file, "r");
++            if (f != nullptr) {
++                fclose(f);
++                remove(i556_bump_file);
++                g_cuda_graph_mem_gen[cuda_ctx->device].fetch_add(1);
++                GGML_LOG_WARN("ISSUE556 bump mem_gen via file\n");
++            }
++        }
++    }
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+     ggml_cuda_async_input_wait(cuda_ctx->device, cuda_ctx->stream());
+@@ -13069,14 +13435,36 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         }
+ 
+         graph->mem_gen = ggml_cuda_graph_mem_gen(cuda_ctx->device);
++        {
++            std::string sig = std::to_string((int) cgraph->n_nodes) + ":";
++            for (int i = 0; i < cgraph->n_nodes && i < 8; i++) { if (i) sig += "+"; sig += ggml_op_name(cgraph->nodes[i]->op); if (i==0) sig += ":" + std::string(cgraph->nodes[i]->name); }
++            g_i556_cap_sig = sig;
++        }
++        if (i556_node_on()) {
++            for (int i = 0; i < cgraph->n_nodes; i++) {
++                const ggml_tensor * nd = cgraph->nodes[i];
++                if (nd == nullptr) continue;
++                i556_ne_t & e = g_i556_node_ev[nd->name];
++                if (e.a == nullptr) {
++                    if (hipEventCreate(&e.a) != hipSuccess) e.a = nullptr;
++                    if (e.a && hipEventCreate(&e.b) != hipSuccess) { (void) hipEventDestroy(e.a); e.a = e.b = nullptr; }
++                }
++            }
++        }
+         cuda_ctx->capturing = true;   // no arena growth / synchronising allocation may happen from here
+         ggml_cuda_kv_stage_capture_begin(cuda_ctx);   // drain the stage's copy stream OUTSIDE the capture
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
+     if (t_gc) { g_gc_pre_us += ggml_time_us() - t_gc; }
++    const int64_t i556_ht0 = ggml_time_us();
++    i556_graph_rec_start(cuda_ctx, cgraph, use_cuda_graph && !cuda_graph_update_required);
+     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required,
+                                         use_cuda_graph ? graph : nullptr);
++    i556_graph_rec_end(cuda_ctx);
++    { const int64_t hd = ggml_time_us() - i556_ht0; g_i556_graph_host_us += hd; g_i556_graph_host_n++;
++      const int fl = (use_cuda_graph && !cuda_graph_update_required) ? 1 : 0;
++      g_i556_host_us_flag[fl] += hd; g_i556_host_n_flag[fl]++; }
+     cuda_ctx->capturing = false;
+     if (t_gc) { g_ev_rest_us += ggml_time_us() - g_loop_start; }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 4051f22c1..4bacf95cf 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -13,6 +13,15 @@
+ #include <algorithm>
+ #include <cstdint>
+ 
++// issue-556 scratch instrumentation (not a delivery change): per-block cycles split cold/hot.
++__device__ unsigned long long g_i556_cyc_cold = 0;
++__device__ unsigned long long g_i556_cyc_hot  = 0;
++__device__ unsigned long long g_i556_blk_cold = 0;
++__device__ unsigned long long g_i556_blk_hot  = 0;
++__device__ unsigned long long g_i556_wall_cold = 0;
++__device__ unsigned long long g_i556_wall_hot  = 0;
++__device__ unsigned long long g_i556_cold_by_tbl[256] = {};
++
+ // Dedicated MoE multi-token kernel.
+ // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
+ // Block: (warp_size, ncols_dst) - each warp handles one token independently.
+@@ -33,7 +42,8 @@ static __global__ void mul_mat_vec_q_moe(
+         const void * cold_base, const uint32_t n_res_cold,
+         const uint32_t cold_channel_stride, const uint32_t cold_row_stride,
+         const void * cold_gate_base, const uint32_t cold_gate_n_res,
+-        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride) {
++        const uint32_t cold_gate_channel_stride, const uint32_t cold_gate_row_stride,
++        const int dbg_tid) {
+     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+@@ -95,6 +105,8 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ 
+     ggml_cuda_pdl_sync();
++    unsigned long long i556_t0 = 0, i556_w0 = 0;
++    if (threadIdx.x == 0) { i556_t0 = clock64(); i556_w0 = wall_clock64(); }
+     // The shared-expert lane reads its own table at channel 0; its routing id is not in `ids`,
+     // so the cache slot lookup and the UVA cold seam apply to the routed lanes only.
+     const int32_t raw_id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
+@@ -393,6 +405,41 @@ static __global__ void mul_mat_vec_q_moe(
+     } else if constexpr (type != GGML_TYPE_NVFP4) {
+         GGML_UNUSED_VARS(x_scale, gate_scale);
+     }
++    if (threadIdx.x == 0) {
++        const unsigned long long dt = clock64() - i556_t0;
++        const unsigned long long dw = wall_clock64() - i556_w0;
++        if (cold) {
++            atomicAdd(&g_i556_cyc_cold, dt);
++            atomicAdd(&g_i556_blk_cold, 1ull);
++            atomicAdd(&g_i556_wall_cold, dw);
++            if (dbg_tid >= 0 && dbg_tid < 256) atomicAdd(&g_i556_cold_by_tbl[dbg_tid], 1ull);
++        } else {
++            atomicAdd(&g_i556_cyc_hot, dt);
++            atomicAdd(&g_i556_blk_hot, 1ull);
++            atomicAdd(&g_i556_wall_hot, dw);
++        }
++    }
++}
++
++void i556_mmvq_report();
++void i556_mmvq_report() {
++    static const bool on = getenv("ISSUE556_CENSUS") != nullptr;
++    if (!on) return;
++    unsigned long long cc = 0, ch = 0, bc = 0, bh = 0, wc = 0, wh = 0;
++    (void) hipMemcpyFromSymbol(&cc, g_i556_cyc_cold, sizeof(cc));
++    (void) hipMemcpyFromSymbol(&ch, g_i556_cyc_hot,  sizeof(ch));
++    (void) hipMemcpyFromSymbol(&bc, g_i556_blk_cold, sizeof(bc));
++    (void) hipMemcpyFromSymbol(&bh, g_i556_blk_hot,  sizeof(bh));
++    (void) hipMemcpyFromSymbol(&wc, g_i556_wall_cold, sizeof(wc));
++    (void) hipMemcpyFromSymbol(&wh, g_i556_wall_hot,  sizeof(wh));
++    GGML_LOG_WARN("ISSUE556 mmvq: cold_blk=%llu cold_cyc=%llu wall=%llu hot_blk=%llu hot_cyc=%llu wall=%llu\n",
++                  bc, cc, wc, bh, ch, wh);
++    unsigned long long by_tbl[256] = {};
++    if (hipMemcpyFromSymbol(by_tbl, g_i556_cold_by_tbl, sizeof(by_tbl)) == hipSuccess) {
++        for (int i = 0; i < 256; i++) if (by_tbl[i]) {
++            GGML_LOG_WARN("ISSUE556 coldtbl: layer=%d role=%d blk=%llu\n", i/4, i%4, by_tbl[i]);
++        }
++    }
+ }
+ 
+ template <ggml_type type>
+@@ -418,13 +465,16 @@ void mul_mat_vec_q_moe_launch(
+     int64_t cold_gate_n_res    = 0;
+     size_t  cold_gate_channel_bytes = 0;
+     size_t  cold_gate_row_bytes     = 0;
++    int dbg_layer = -1, dbg_role = -1;
+     if (moe_cache_enabled()) {
+         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
++        moe_cache_last_role(&dbg_layer, &dbg_role);
+         if (cold_base != nullptr && fusion.gate != nullptr) {
+             (void) moe_cache_get_cold(fusion.gate, &cold_gate_base, &cold_gate_n_res,
+                                       &cold_gate_channel_bytes, &cold_gate_row_bytes);
+         }
+     }
++    const int dbg_tid = (dbg_layer >= 0 && dbg_layer < 64 && dbg_role >= 0 && dbg_role < 4) ? dbg_layer*4 + dbg_role : -1;
+     // The kernel indexes in type-block units; the cold geometry is reported in bytes.
+     const size_t   ts = ggml_type_size(type);
+     const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
+@@ -508,7 +558,7 @@ void mul_mat_vec_q_moe_launch(
+             stride_channel_x, stride_channel_y, stride_channel_dst,
+             ncols_dst, ids_stride, nchannels_dst,
+             cold_base, (uint32_t) n_res_cold, cold_channel_stride, cold_row_stride,
+-            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride);
++            cold_gate_base, (uint32_t) cold_gate_n_res, cold_gate_channel_stride, cold_gate_row_stride, dbg_tid);
+     };
+     const auto launch_rpb = [&](auto rpb_c) {
+         if (has_fusion) {
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 89421e85c..8656d2289 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -319,6 +319,7 @@ struct table_t {
+     // it is a per-shape constant for a graph capture, and (see `pool_rerank_from_heat_locked`) a covering
+     // pool's layout is write-once, so a cold id stays valid for the life of the run.
+     bool        dr_pool_ok  = false;
++    int64_t     i556_colds   = 0;
+     const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
+     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
+ 
+@@ -5507,30 +5508,51 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+ // contiguous slice (1-D copy).
+ // wip/host-expert-master-drop (TODO #55): the bytes come from `expert_host_src` (pinned master / pinned
+ // pool slot / pinned bounce), never from the pageable mapping.
++struct i556_copy_ev { cudaEvent_t a; cudaEvent_t b; int kind; };
++static std::vector<i556_copy_ev> g_i556_copy_evs;
++static bool i556_copy_on() {
++    static const bool on = getenv("ISSUE556_CENSUS") != nullptr;
++    return on;
++}
+ static cudaError_t copy_slot_from_src(const table_t & t, void * dst, const expert_src_t & src,
+                                       cudaStream_t stream) {
++    const bool rec = stream != nullptr && i556_copy_on();
++    cudaEvent_t ea = nullptr, eb = nullptr;
++    if (rec) {
++        (void) hipEventCreate(&ea);
++        (void) hipEventCreate(&eb);
++        (void) hipEventRecord(ea, stream);
++    }
++    cudaError_t err = cudaSuccess;
+     if (t.n_slices > 0) {
+         size_t dst_o = 0;
+         for (int k = 0; k < t.n_slices; k++) {
+-            const cudaError_t err = cudaMemcpyAsync((char *) dst + dst_o, src.base + t.slice[k].src_off,
++            err = cudaMemcpyAsync((char *) dst + dst_o, src.base + t.slice[k].src_off,
+                                                     t.slice[k].len, src.kind, stream);
+             if (err != cudaSuccess) {
+-                return err;
++                break;
+             }
+             dst_o += t.slice[k].len;
+         }
+-        return cudaSuccess;
+-    }
+-    const char * s = src.base + t.src_off;
+-    if (t.split_axis == 0 && t.host_pitch > 0) {
+-        const int64_t rows = (int64_t) (t.host_bytes / t.host_pitch);
+-        const size_t  row  = rows > 0 ? (t.expert_bytes / (size_t) rows) : 0;
+-        if (row == 0) {
+-            return cudaErrorInvalidDeviceFunction;
++    } else {
++        const char * s = src.base + t.src_off;
++        if (t.split_axis == 0 && t.host_pitch > 0) {
++            const int64_t rows = (int64_t) (t.host_bytes / t.host_pitch);
++            const size_t  row  = rows > 0 ? (t.expert_bytes / (size_t) rows) : 0;
++            if (row == 0) {
++                err = cudaErrorInvalidDeviceFunction;
++            } else {
++                err = cudaMemcpy2DAsync(dst, row, s, t.host_pitch, row, (size_t) rows, src.kind, stream);
++            }
++        } else {
++            err = cudaMemcpyAsync(dst, s, t.expert_bytes, src.kind, stream);
+         }
+-        return cudaMemcpy2DAsync(dst, row, s, t.host_pitch, row, (size_t) rows, src.kind, stream);
+     }
+-    return cudaMemcpyAsync(dst, s, t.expert_bytes, src.kind, stream);
++    if (rec) {
++        (void) hipEventRecord(eb, stream);
++        g_i556_copy_evs.push_back({ea, eb, (int) src.kind});
++    }
++    return err;
+ }
+ 
+ // The SIZING-time bulk fill (identity table, prefill/heat seed): acquire, copy the whole table in, and
+@@ -13841,8 +13863,12 @@ struct moe_devremap_jobs {
+     int32_t         seq_val[MOE_DEVREMAP_MAX_JOBS];
+ };
+ 
++__device__ unsigned long long g_i556_remap_cyc = 0;
++__device__ unsigned long long g_i556_remap_blk = 0;
+ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, int64_t ids_s1, int n_used, int n_tok,
+                                               int n_experts, const moe_devremap_jobs jobs) {
++    unsigned long long i556_t0 = 0;
++    if (threadIdx.x == 0) i556_t0 = clock64();
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n_used * n_tok) {
+         int32_t e = ids[(int64_t) (i / n_used) * ids_s1 + i % n_used];
+@@ -13862,6 +13888,10 @@ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids,
+ #endif
+         }
+     }
++    if (threadIdx.x == 0) {
++        atomicAdd(&g_i556_remap_cyc, clock64() - i556_t0);
++        atomicAdd(&g_i556_remap_blk, 1ull);
++    }
+ }
+ 
+ static bool g_devremap = [] {
+@@ -13875,6 +13905,19 @@ static bool g_devremap_batch = [] {
+ static int64_t g_devremap_calls = 0;
+ static int64_t g_devremap_offers = 0;   // hosted-expert inputs offered to the remap, and how many it declined
+ static int64_t g_devremap_declined = 0;
++// issue-556 scratch instrumentation (not a delivery change): DR lag/policy counters and timers
++static int64_t g_i556_prep_calls = 0;
++static int64_t g_i556_lag_notready = 0;
++static int64_t g_i556_policy_runs = 0;
++static int64_t g_i556_policy_experts = 0;
++static int64_t g_i556_policy_colds = 0;
++static int64_t g_i556_no_lag = 0;
++static int64_t g_i556_map_uploads = 0;
++static int64_t g_i556_prep_us = 0;
++static int64_t g_i556_remap_us = 0;
++static int64_t g_i556_remap_calls = 0;
++static int64_t g_i556_max_lag_drop_streak = 0;
++static int64_t g_i556_cur_lag_drop_streak = 0;
+ 
+ struct devremap_batch_t {
+     const void *     ids    = nullptr;
+@@ -13938,6 +13981,8 @@ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok,
+ 
+ // The one-call-late policy and the map upload for one table.  False: decline (the eager path serves the input).
+ static bool devremap_prep_locked(table_t & t, void * stream) {
++    const int64_t i556_t0 = ggml_time_us();
++    g_i556_prep_calls++;
+     if (t.dr_device < 0 && !devremap_alloc_locked(t)) {
+         return false;
+     }
+@@ -13950,11 +13995,20 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+             (void) cudaGetLastError();
+             t.dr_lag_n = 0;
+             t.dr_lag_nused = 0;
++            g_i556_lag_notready++;
++            g_i556_cur_lag_drop_streak++;
++            if (g_i556_cur_lag_drop_streak > g_i556_max_lag_drop_streak) g_i556_max_lag_drop_streak = g_i556_cur_lag_drop_streak;
++        } else {
++            g_i556_cur_lag_drop_streak = 0;
+         }
++    } else {
++        g_i556_no_lag++;
+     }
+     if (t.dr_lag_n > 0) {
+         const int n = (int) t.dr_lag_n;
+         const int64_t lag_nused = t.dr_lag_nused;
++        g_i556_policy_runs++;
++        g_i556_policy_experts += n;
+         t.dr_lag_n = 0;
+         t.dr_lag_nused = 0;
+         if (g_heat_on) {   // the decode-band tally the eager path keeps, one call late
+@@ -13972,6 +14026,7 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+         for (int i = 0; i < n; i++) {
+             bool cold = false;
+             (void) access_locked(t, t.dr_lag_host[i], stream, t.dr_lag_host, n, &cold);
++            if (cold) { g_i556_policy_colds++; t.i556_colds++; }
+         }
+         if (t.arena == nullptr || t.slots <= 0) {
+             return false;
+@@ -14038,12 +14093,19 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+         (void) cudaEventRecord(t.dr_map_ev, s);
+         t.slot_dirty = false;
+         t.dr_map_ok  = true;
++        g_i556_map_uploads++;
+     }
++    g_i556_prep_us += ggml_time_us() - i556_t0;
+     return true;
+ }
+ 
+ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_cpy, const ggml_tensor * ids,
+                          void * stream, int device, bool check_only) {
++    const int64_t i556_remap_t0 = ggml_time_us();
++    struct i556_remap_timer {
++        int64_t t0;
++        ~i556_remap_timer() { g_i556_remap_calls++; g_i556_remap_us += ggml_time_us() - t0; }
++    } i556_remap_timer_raii{i556_remap_t0};
+     if (!g_enabled || !g_devremap || weight == nullptr || weight_cpy == nullptr || ids == nullptr ||
+         ids->data == nullptr || stream == nullptr || ids->type != GGML_TYPE_I32) {
+         return false;
+@@ -14169,6 +14231,18 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     return publish();
+ }
+ 
++static int g_i556_last_layer = -1;
++static int g_i556_last_role = -1;
++void moe_cache_last_role(int * layer, int * role) {
++    if (layer) *layer = g_i556_last_layer;
++    if (role) *role = g_i556_last_role;
++}
++static int i556_role_idx(const std::string & r) {
++    if (r.find("gate") != std::string::npos) return 0;
++    if (r.find("up") != std::string::npos) return 1;
++    if (r.find("down") != std::string::npos) return 2;
++    return 3;
++}
+ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+                         size_t * cold_channel_bytes, size_t * cold_row_bytes) {
+     if (!g_enabled || !g_cold_uva || arena == nullptr) {
+@@ -14176,6 +14250,7 @@ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
+     for (table_t & t : g_tables) {
++        if (t.arena == arena) { g_i556_last_layer = t.layer; g_i556_last_role = i556_role_idx(t.role); }
+         if (t.arena == arena && t.slots > 0 && t.host_dev == nullptr) {
+             // MOE_HOST_POOL_COLD: a pool-backed table's cold region is the pinned pool, indexed by pool slot.
+             // `pool_cold_geometry_ok` is the SAME predicate the host-side decision uses, and the slice offset
+@@ -14764,6 +14839,9 @@ void moe_cache_init(int device) {
+ // The whole exit census, printed under `g_mutex` by whichever teardown gets there first: the first
+ // `moe_cache_forget_all` (the normal path, and the only one whose log an operator still sees on Windows) or
+ // the `atexit` hook below (a run with no teardown: `--help`, a signal, a crash handler).
++void i556_mmvq_report();
++void i556_graph_report();
++void i556_node_report();
+ static void report_locked() {
+     env_log_flush();   // TODO #332: last chance -- an env diagnostic must never be lost
+     if (!g_report_snap.have) {
+@@ -14951,6 +15029,57 @@ static void report_locked() {
+         GGML_LOG_INFO("%s: device remap: %lld tables served, %lld of %lld offers declined\n", __func__,
+                       (long long) g_devremap_calls, (long long) g_devremap_declined, (long long) g_devremap_offers);
+     }
++    if (g_i556_prep_calls > 0) {
++        GGML_LOG_WARN("%s: ISSUE556 dr prep=%lld notready=%lld max_streak=%lld no_lag=%lld policy_runs=%lld "
++                      "policy_experts=%lld policy_colds=%lld map_uploads=%lld prep_ms=%.1f remap_calls=%lld remap_ms=%.1f\n",
++                      __func__, (long long) g_i556_prep_calls, (long long) g_i556_lag_notready,
++                      (long long) g_i556_max_lag_drop_streak, (long long) g_i556_no_lag,
++                      (long long) g_i556_policy_runs, (long long) g_i556_policy_experts,
++                      (long long) g_i556_policy_colds, (long long) g_i556_map_uploads,
++                      (double) g_i556_prep_us / 1000.0, (long long) g_i556_remap_calls,
++                      (double) g_i556_remap_us / 1000.0);
++    }
++    {
++        static const bool i556_on = getenv("ISSUE556_CENSUS") != nullptr;
++        if (i556_on) {
++            unsigned long long rc = 0, rb = 0;
++            (void) hipMemcpyFromSymbol(&rc, g_i556_remap_cyc, sizeof(rc));
++            (void) hipMemcpyFromSymbol(&rb, g_i556_remap_blk, sizeof(rb));
++            GGML_LOG_WARN("%s: ISSUE556 remap_k: blk=%llu cyc=%llu\n", __func__, rb, rc);
++            (void) cudaDeviceSynchronize();
++            double ms_d2d = 0.0, ms_h2d = 0.0, ms_other = 0.0;
++            long long n_d2d = 0, n_h2d = 0, n_other = 0;
++            for (const auto & ev : g_i556_copy_evs) {
++                float ms = 0.0f;
++                if (hipEventElapsedTime(&ms, ev.a, ev.b) == hipSuccess) {
++                    if (ev.kind == (int) cudaMemcpyDeviceToDevice) { ms_d2d += ms; n_d2d++; }
++                    else if (ev.kind == (int) cudaMemcpyHostToDevice) { ms_h2d += ms; n_h2d++; }
++                    else { ms_other += ms; n_other++; }
++                }
++                (void) hipEventDestroy(ev.a);
++                (void) hipEventDestroy(ev.b);
++            }
++            GGML_LOG_WARN("%s: ISSUE556 copy: d2d=%lld %.1fms h2d=%lld %.1fms other=%lld %.1fms\n",
++                          __func__, n_d2d, ms_d2d, n_h2d, ms_h2d, n_other, ms_other);
++            g_i556_copy_evs.clear();
++        }
++    }
++    i556_graph_report();
++    i556_node_report();
++    { void i556_stamp_report(); i556_stamp_report(); }
++    i556_mmvq_report();
++    {
++        static const bool i556_on = getenv("ISSUE556_CENSUS") != nullptr;
++        if (i556_on) {
++            for (const table_t & t : g_tables) {
++                GGML_LOG_WARN("%s: ISSUE556 tbl layer=%d role=%s slots=%d n=%d id=%d poolok=%d needfull=%d "
++                              "drfail=%d fillfail=%d hascold=%lld hits=%lld misses=%lld fills=%lld evict=%lld\n",
++                              __func__, t.layer, t.role.c_str(), t.slots, t.n_experts, (int) t.identity,
++                              (int) t.dr_pool_ok, (int) t.need_full, (int) t.dr_failed, (int) t.fill_failed,
++                              (long long) t.i556_colds, (long long) t.hits, (long long) t.misses, (long long) t.fills, (long long) t.evictions);
++            }
++        }
++    }
+     // wip/apu-expert-gtt P4: the transport line is the TIER's too.  The gate used to be "the pool did fills",
+     // which an APU never satisfies (no pool: pinning is refused on an integrated device), so the arm the tier
+     // read through was invisible in the census.  Print it whenever a mode was set and the run read anything.
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 3b2f71f9c..f5428974b 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -554,6 +554,7 @@ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_statu
+ // every id is a resident slot (the 1a contract).
+ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+                         size_t * cold_channel_bytes, size_t * cold_row_bytes);
++void moe_cache_last_role(int * layer, int * role);
+ 
+ void moe_cache_init(int device);   // lazy, per device; safe to call repeatedly
+ void moe_cache_selftest();         // synthetic arena fill/verify

@@ -1,0 +1,184 @@
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 89421e85c..535e8c3dc 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -27,6 +27,16 @@
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#if defined(__linux__) && defined(GGML_USE_HIP)
++#include <sys/ioctl.h>
++#if defined(__has_include)
++#if __has_include(<linux/kfd_ioctl.h>)
++#include <linux/kfd_ioctl.h>
++#endif
++#else
++#include <linux/kfd_ioctl.h>
++#endif
++#endif
+ #else
+ #define WIN32_LEAN_AND_MEAN
+ #ifndef NOMINMAX
+@@ -458,6 +468,15 @@ std::unordered_map<const void *, host_src_t> g_host_src;
+ // `st_blksize` here and the granularity the NVMe path wants; a filesystem that reports a LARGER alignment simply
+ // keeps the whole-blob bounce (the fill checks the congruence against the fd's real alignment, never this value).
+ static constexpr size_t POOL_PLACE_ALIGN = 4096;
++// issue #556: every THP-backed pool VMA starts and ends on a 2 MiB boundary.  With a 4 KiB-aligned start (what
++// `mmap` returns) the first and last PMDs of each pool are not huge-page eligible, so khugepaged keeps
++// collapsing them (every ~10 s at its default scan interval) and each collapse invalidates the KFD SVM range
++// -> `kfd_process_evict_queues`/`restore`, which loses the MES proc-ctx state that keeps replayed graphs fast.
++// Rounding the allocation length up to a whole number of PMDs gives every pool VMA only complete huge pages.
++static constexpr size_t POOL_MMAP_ALIGN = (size_t) 2 * 1024 * 1024;
++static inline size_t pool_mmap_round(size_t bytes) {
++    return (bytes + POOL_MMAP_ALIGN - 1) & ~(POOL_MMAP_ALIGN - 1);
++}
+ struct host_pool_t {
+     char *      base        = nullptr;   // cudaHostAlloc(portable|mapped), slots * host_bytes
+     // rNNN: the ALLOCATION start.  `base` is shifted from it by `file_offs % POOL_PLACE_ALIGN` so the pool's
+@@ -3705,6 +3724,73 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
+                   "Budget: %s.\n", __func__, slots, t.n_experts, cov, shape, exch, budget);
+ }
+ 
++// issue #556: the MES `SET_SHADER_DEBUGGER` op on a FRESH KFD process context is what keeps replayed CUDA
++// graphs fast on this stack (the root cause and the in-process route are wip/issue-556-mmproj-speed/README.md
++// §10).  A background 500 ms poll arms it from inside the process that owns the MoE host pool -- no helper
++// process, no `--mmproj`:
++//   open("/dev/kfd") -> AMDKFD_IOC_CREATE_PROCESS -> AMDKFD_IOC_RUNTIME_ENABLE(mode_mask=0) -> close()
++// Each cycle is ~1 ms and `close` frees the 4 KiB proc_ctx BO, so GTT is flat across cycles.  Linux + HIP
++// only; a no-op where the ioctls are not present (compile time) or the kernel returns ENOTTY/EINVAL/ENOSYS
++// (older KFD).  `MOE_HOST_POOL_KFD_REARM=0` is the opt-out kill-switch (default on, per the default-on
++// policy).  It is started only once a host pool has actually been built.
++#if defined(__linux__) && defined(GGML_USE_HIP)
++static bool moe_host_pool_kfd_rearm_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("MOE_HOST_POOL_KFD_REARM");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++static std::atomic<bool> g_kfd_rearm_started{false};
++
++static void moe_host_pool_kfd_rearm_loop() {
++#if defined(AMDKFD_IOC_CREATE_PROCESS) && defined(AMDKFD_IOC_RUNTIME_ENABLE)
++    for (;;) {
++        int fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
++        if (fd < 0) {
++            // No KFD node / no permission: there is nothing the poll could arm here.  Stop (no-op).
++            if (errno == ENOENT || errno == ENODEV || errno == EACCES || errno == EPERM) {
++                return;
++            }
++        } else {
++            const int r_create = ioctl(fd, AMDKFD_IOC_CREATE_PROCESS, nullptr);
++            if (r_create != 0 && (errno == ENOTTY || errno == EINVAL || errno == ENOSYS)) {
++                close(fd);
++                return;   // this kernel has no secondary-process ioctl: no-op
++            }
++            if (r_create == 0) {
++                struct kfd_ioctl_runtime_enable_args a = {};
++                a.mode_mask = 0;
++                const int r_rt = ioctl(fd, AMDKFD_IOC_RUNTIME_ENABLE, &a);
++                if (r_rt != 0 && (errno == ENOTTY || errno == EINVAL || errno == ENOSYS)) {
++                    close(fd);
++                    return;   // runtime-enable absent: no-op
++                }
++            }
++            close(fd);
++        }
++        std::this_thread::sleep_for(std::chrono::milliseconds(500));
++    }
++#else
++    return;   // headers without the secondary-process ioctls: compile-time no-op
++#endif
++}
++
++static void moe_host_pool_kfd_rearm_start() {
++    if (!moe_host_pool_kfd_rearm_enabled()) {
++        return;
++    }
++    if (g_kfd_rearm_started.exchange(true)) {
++        return;
++    }
++    GGML_LOG_INFO("%s: MoE host-pool KFD re-arm watchdog started (500 ms poll; MOE_HOST_POOL_KFD_REARM=0 disables)\n",
++                  __func__);
++    std::thread(moe_host_pool_kfd_rearm_loop).detach();
++}
++#else
++static inline void moe_host_pool_kfd_rearm_start() {}
++#endif
++
+ // The pool for `t`'s host tensor, created lazily and shared by every per-device table of that tensor.
+ // Caller holds `g_mutex`.  Returns null (and every fill falls back to the full master) when the pool is
+ // off, the source is unknown, or the budget is too small for one expert.
+@@ -3727,12 +3813,28 @@ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t
+ // per host tensor.
+ static void * pool_mmap_thp_alloc(size_t bytes) {
+ #if defined(__linux__)
+-    void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (p == MAP_FAILED) {
++    // issue #556: return a VMA whose start is 2 MiB aligned and whose length is a multiple of 2 MiB (the
++    // caller passes an already-rounded `bytes`; round here too so the postcondition does not depend on it).
++    // `mmap` only page-aligns, so map the extra alignment unit and trim the head and tail with `munmap`.
++    const size_t len = pool_mmap_round(bytes);
++    const size_t map_len = len + POOL_MMAP_ALIGN;
++    void * raw = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (raw == MAP_FAILED) {
+         return nullptr;
+     }
+-    (void) madvise(p, bytes, MADV_HUGEPAGE);   // best effort: no THP just means the historical pin cost
+-    return p;                                   // deliberately NOT pinned yet -- `pool_mmap_thp_pin`
++    const uintptr_t addr    = (uintptr_t) raw;
++    const uintptr_t aligned = (addr + POOL_MMAP_ALIGN - 1) & ~(uintptr_t) (POOL_MMAP_ALIGN - 1);
++    const size_t    head    = (size_t) (aligned - addr);
++    const size_t    tail    = map_len - head - len;
++    if (head != 0) {
++        (void) munmap(raw, head);
++    }
++    if (tail != 0) {
++        (void) munmap((void *) (aligned + len), tail);
++    }
++    void * p = (void *) aligned;
++    (void) madvise(p, len, MADV_HUGEPAGE);   // best effort: no THP just means the historical pin cost
++    return p;                                // deliberately NOT pinned yet -- `pool_mmap_thp_pin`
+ #endif
+     (void) bytes;
+     return nullptr;
+@@ -3998,6 +4100,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         // tensor with the slack absorbing both round-outs.  See `pool_dio_read`'s congruent branch.
+         const size_t place_pad   = (size_t) ((uint64_t) t.src_offs % (uint64_t) POOL_PLACE_ALIGN);
+         const size_t alloc_bytes = pool_bytes + 2 * POOL_PLACE_ALIGN;
++        size_t       alloc_len   = alloc_bytes;   // the mmap arm rounds this up to a whole PMD (issue #556)
+         cudaError_t  alloc_err  = (cudaError_t) -1;   // for HIP, whose enum has no `cudaErrorUnknown`
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+         int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
+@@ -4027,9 +4130,11 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         } else {
+ #endif
+         /**/ if (strcmp(pool_alloc, "thp") == 0) {
+-            mem = pool_mmap_thp_alloc(alloc_bytes);
++            const size_t thp_bytes = pool_mmap_round(alloc_bytes);
++            mem = pool_mmap_thp_alloc(thp_bytes);
+             if (mem != nullptr) {
+                 p.mmap_bytes = pool_bytes;
++                alloc_len    = thp_bytes;   // register/munmap the whole rounded mapping
+                 alloc_err    = cudaSuccess;
+             } else {
+                 // No `mmap`/THP (a non-POSIX build, or the reservation was refused): fall back to the
+@@ -4046,7 +4151,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         }
+         if (alloc_err == cudaSuccess) {
+             p.base_alloc  = mem;
+-            p.alloc_bytes = alloc_bytes;
++            p.alloc_bytes = alloc_len;
+             p.base        = (char *) mem + place_pad;
+             g_pinned_tier_bytes += (int64_t) pool_bytes;
+             void * dev    = nullptr;
+@@ -4124,6 +4229,9 @@ static host_pool_t * table_pool_locked(table_t & t) {
+                       (double) res.first->second.mmap_bytes / (1024.0 * 1024.0));
+         res.first->second.failed = true;
+     }
++    if (!res.first->second.failed) {
++        moe_host_pool_kfd_rearm_start();
++    }
+     return res.first->second.failed ? nullptr : &res.first->second;
+ }
+ 

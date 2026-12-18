@@ -55,6 +55,7 @@ static size_t   g_min_bytes   = 1024u * 1024u;
 static int      g_frames      = 8;
 static int      g_free_hz     = 0;      // sampler off by default: it perturbs a timing arm
 static int      g_verbose_ops = 0;      // log free() as well (default: allocations only)
+static int      g_log_info    = 0;      // log every hipMemGetInfo caller (HIPALLOC_TRACE_INFO=1)
 
 static atomic_ullong g_n_logged     = 0;
 static atomic_ullong g_n_alloc      = 0;
@@ -345,6 +346,29 @@ hipError_t hipFree(void * ptr) {
     return e;
 }
 
+// Optional: log every free-VRAM query with its caller.  Kept off by default so existing audit traces are
+// unchanged; `HIPALLOC_TRACE_INFO=1` turns it on.
+hipError_t hipMemGetInfo(size_t * free, size_t * total) {
+    HOOK_ENTER();
+    hipError_t e = real_hipMemGetInfo ? real_hipMemGetInfo(free, total) : (hipError_t) -1;
+    if (!nested_ && g_log_info) {
+        char frames[4096];
+        frames_str(frames, sizeof(frames));
+        char line[4608];
+        int n = snprintf(line, sizeof(line),
+                         "I\t%lld\t%lld\t%d\t%.1f\t%.1f\t%d.%d\t%s\n",
+                         mono_ms(), epoch_ms(), (int) e,
+                         free ? (double) *free / 1048576.0 : -1.0,
+                         total ? (double) *total / 1048576.0 : -1.0,
+                         (int) getpid(), (int) syscall(SYS_gettid), frames);
+        if (n > 0) {
+            emit(line, (size_t) n < sizeof(line) ? (size_t) n : sizeof(line));
+        }
+    }
+    HOOK_EXIT();
+    return e;
+}
+
 // ---------------------------------------------------------------- CUDA driver entry points (HIP names them cu*)
 
 CUresult cuMemAlloc(CUdeviceptr * ptr, size_t size) {
@@ -524,6 +548,7 @@ static void trace_init(void) {
         }
     }
     g_verbose_ops = getenv("HIPALLOC_TRACE_FREES") != 0;
+    g_log_info    = getenv("HIPALLOC_TRACE_INFO") != 0;
 
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
