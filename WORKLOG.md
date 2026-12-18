@@ -33,10 +33,12 @@ prefill-logit 0.000017 / 99.922 %); force-with-lease replaced `940baeec1` on the
 `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `7cb3a4b40...`.  Freshness is read
 on the ref, not commit dates: the fork carries `7cb3a4b40`.
 
-**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3 missing,
-0 stale, 0 module-coverage, 0 unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r560`,
-`rocm-10.2-v20-c4b6890f8-r560` and module coverage; the moving tags still carry the previous digest.  The r560
-image build is pending on the `radiance` worker; re-run `--verify-only` once the worker reports.
+**Container images.**  The `radiance` worker picked up the tag at 11:40:03 -06:00 (`new release
+v20-c4b6890f8-r560 (last built: v20-c4b6890f8-r559); building (attempt 1/3)`) and pushed the images at 11:45:04
+(`v20-c4b6890f8-r560 pushed`).  `scripts/build-containers.sh --verify-only` then read **0 missing, 0 stale, 0
+module-coverage, 0 unverifiable, 6/6 present**, every moving tag carries this release (`sha256:d9b3389f3db1`),
+and the `full-rocm-10.2-v20-c4b6890f8-r560` module covers all 11 image architectures.  An immediate
+post-tag check before the worker ran had read the expected 3/6 present.
 
 **Issue #560.**  Comment `#issuecomment-7848439782` posted (without emdashes) covering the shared compute-buffer
 cause, the `!sched_child` fix, the before/after narrow-2 and arena numbers, the identical greedy text and the
