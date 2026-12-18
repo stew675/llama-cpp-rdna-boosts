@@ -7233,3 +7233,28 @@ Record: `WORKLOG.md` 261218.012; `patches/README.md` 261218.012; `DIAGNOSTIC.md`
 Record: `WORKLOG.md` 261218.013; `patches/README.md` 261218.012 amendment; `DIAGNOSTIC.md` §10.1;
 `ENVIRONMENT.md` §10; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`; `archive/work/rdna3-mmb-exact-routed/`.
+
+## r560 (2026-12-18, GitHub issue #560, @DanoPTT) — a draft that shares its parent's compute buffers must not pin a narrow-2 region from the parent's buffer size
+
+1. **HOP-11 sharing made `backend_buf_exp_size` the PARENT's size on a draft context.**  `d316259b1` creates the
+   draft scheduler as a child of the target (`sched_child`), allocating in the target's shared compute-buffer
+   pool.  The delivery's narrow-2 code keyed only on `cparams.ctx_other != nullptr`, so
+   `sched_reserve()`'s narrow-2 floor re-affirm pinned a region from the shared pool's size (3.06 GiB on the
+   reporter's `-ub 8192` Flash-Next host-expert server shape) even though the draft never allocated outside the
+   shared pool.  That pin evicted 1172 MiB of MoE arena tables and shrank the arena (`12399.1 -> 12265.9 MiB`
+   here), causing the reported ~12-14 % `draft-mtp` decode regression.
+2. **Rule: narrow-2 belongs to an UNSHARED draft.**  `sched_reserve()`'s floor re-affirm and the
+   `graph_reserve()` / `prepare_ubatch()` narrow-2 routing require `!sched_child`; a shared draft uses the
+   parent's shared compute pool (the shared scheduler already orders the two contexts), while
+   `LLAMA_SHARE_COMPUTE_BUFFERS=0` or a refused share keeps the old narrow-2 path.  Fixed tree: no narrow-2 pin,
+   no eviction, arena `13555.2 -> 13407.6 MiB`; greedy 400-token server text identical to pre-fix
+   (`1277 chars sha256[:16] 2a4844a9c5299932`, acceptance `0.64059`), decode **43.09 -> 47.87 t/s (+11.1 %)**.
+3. **Verification.**  `validate-set.sh` PASS (strict 21/21, tree match, closure 0, rung 0 unexplained / 0 new);
+   canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; `gate-mtp-dev-rows.sh` PASS; `gate-moe-residency-repro.sh --quick`
+   PASS; `gate-mtp-hnorm.sh` PASS; `gate-spec-purity.sh` PASS; `check-shlib-symbols.sh` 16/16;
+   `check-gen-docs.sh` OK; `check-gpu-faults.sh` clean; remote `all` builds on gfx1100 (`fingon`) and gfx1151
+   (`halo`) rc 0, both with no narrow-2 pin on Qwen3.6-35B-A3B Q8_0 `-ncmoe 24` + `draft-mtp`.  Tree
+   `8af158fa5302c9d23fe19d9f2d252fb26d99d6b7`, derived tip `7cb3a4b40`.
+
+Record: `WORKLOG.md` 261218.014; `patches/README.md` 261218.014; `DIAGNOSTIC.md` §1.3;
+`benchmarks/2026-12-18-issue-560-draft-shared-compute.md`; `archive/work/issue-560/`.

@@ -54,6 +54,30 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.014 amendment (r560, GitHub issue #560, @DanoPTT): narrow-2 only for an UNSHARED draft, block `0000`
+
+**What it carries.**  `src/llama-context.cpp` (block `0000`): the narrow-2 floor re-affirm in `sched_reserve()`
+and the narrow-2 routing in `graph_reserve()` / `prepare_ubatch()` require `!sched_child`.  An upstream
+HOP-11 shared-buffer draft (`sched_child`, active by default since r551) allocates in its parent's shared
+compute pool, so `backend_buf_exp_size` is the PARENT's wide prefill layout; pinning narrow-2 from it charged
+the MoE expert arena the target's full layout as draft compute (3.06 GiB pinned, 1172 MiB of arena evicted on
+the reporter's Flash-Next IQ4_XS host-expert server shape).  A shared draft now pins no narrow-2 region and
+uses the shared pool directly; an unshared draft (`LLAMA_SHARE_COMPUTE_BUFFERS=0` or a refused share) keeps
+the old narrow-2 path.  No new env var and no block change.
+
+**Measured (gfx1201, local R9700, ROCm 10.2; `-c 262144 -np 2 --kv-unified -ncmoe 47 --host-experts pool
+-b 8192 -ub 8192 --spec-type draft-mtp --spec-draft-n-max 3`, Flash-Next IQ4_XS + shared Q4_K_M MTP).**
+Pre-fix r559: narrow-2 3.06 GiB, 1172 MiB arena evicted (`12399.1 -> 12265.9 MiB`), 400-token decode 43.09
+t/s; fixed r560: no narrow-2 pin (`13555.2 -> 13407.6 MiB`), decode **47.87 t/s (+11.1 %)**, byte-identical
+greedy text `1277 chars sha256[:16] 2a4844a9c5299932`, acceptance `0.64059`.  Canonical prefill-logit
+**0.000017 / 99.922 %**; `gate-mtp-dev-rows`, `gate-moe-residency-repro --quick`, `gate-mtp-hnorm`,
+`gate-spec-purity`, `check-shlib-symbols` 16/16, `check-gen-docs`, clean GPU journal, `validate-set.sh` PASS;
+remote gfx1100 (`fingon`) and gfx1151 (`halo`) builds rc 0 with no narrow-2 pin on Qwen3.6-35B-A3B Q8_0 +
+`draft-mtp`.  Tree `8af158fa5302c9d23fe19d9f2d252fb26d99d6b7`, derived tip `7cb3a4b40`.
+
+Record: `WORKLOG.md` 261218.014; `INVARIANTS.md` r560; `DIAGNOSTIC.md` §1.3;
+`benchmarks/2026-12-18-issue-560-draft-shared-compute.md`; `archive/work/issue-560/`.
+
 ### 261218.012 amendment (r558, correctness audit A7): exact gfx11 routed MMB path for IQ4_NL/IQ4_XS, block `0006`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` adds exact per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA routed
@@ -2437,6 +2461,8 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 *+7363 / −390 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
 **r557 amendment (GitHub issue #557, @noctrex) -- the Win32+HIP flush declaration.**  `mm.cuh` declares `ggml_cuda_win32_flush_active_comm(int)` with external linkage under `#if defined(_WIN32) && defined(GGML_USE_HIP)`, so `mm.cu`'s three call sites (this block's) and `ggml-cuda.cu`'s host-malloc site see it before use; the definition is block `0016`'s.  Linux and non-HIP builds preprocess identically (`INVARIANTS.md` r554).
+
+**r560 amendment (GitHub issue #560, @DanoPTT) -- narrow-2 is for an UNSHARED draft only.**  With HOP-11's shared draft/target compute buffers (`sched_child`), the draft allocates in the target's shared pool and `backend_buf_exp_size` is the parent's wide layout; the narrow-2 floor and routing are therefore gated on `!sched_child` so a shared draft pins no narrow-2 region (issue #560, `INVARIANTS.md` r560).
 
 | lines | file | what it is |
 |---:|---|---|

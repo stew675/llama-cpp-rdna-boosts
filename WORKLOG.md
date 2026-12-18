@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.014 (r560, GitHub issue #560, @DanoPTT) -- narrow-2 belongs to an UNSHARED draft: HOP-11 shared compute buffers no longer pin a region from the parent's size, block `0000`
+
+**What changed.**  `src/llama-context.cpp` (block `0000`): the narrow-2 floor re-affirm in `sched_reserve()` and
+the narrow-2 routing in `graph_reserve()` / `prepare_ubatch()` now require `!sched_child`.  A draft context that
+shares its parent's compute buffers (HOP-11, `d316259b1`, active since r551) allocates in the shared parent pool
+and must not pin a separate narrow-2 region; `backend_buf_exp_size` in that case is the PARENT's wide prefill
+size, so the old code charged the expert arena the target's full layout as draft compute.  An unshared draft
+(`LLAMA_SHARE_COMPUTE_BUFFERS=0` or a refused share) keeps the previous narrow-2 behaviour.  No new environment
+variable, no block added/renumbered/removed.
+
+**Reproduced and resolved (gfx1201, local R9700, ROCm 10.2, reporter's Flash-Next IQ4_XS + shared Q4_K_M MTP
+server command, `-c 262144 -np 2 --kv-unified -ncmoe 47 --host-experts pool -b 8192 -ub 8192
+--spec-type draft-mtp --spec-draft-n-max 3`, q8_0 KV, `GGML_CUDA_SLAB_HEADROOM_MIB=2048`,
+`ROCBLAS_USE_HIPBLASLT=1`, `GPU_MAX_HW_QUEUES=2`).**  Pre-fix r559 tree: narrow-2 pinned **3.06 GiB** at
+`[15.56, 18.62]`, evicted **1172 MiB** of arena tables (`arena 12399.1 -> 12265.9 MiB` after the first
+request).  Fixed r560 tree: **no narrow-2 pin** and no eviction (`arena 13555.2 -> 13407.6 MiB`).  Greedy
+400-token `/v1/chat/completions` response byte-identical across arms (`1277 chars sha256[:16]
+2a4844a9c5299932`, draft acceptance `0.64059`, `262/409`); decode **43.09 -> 47.87 t/s (+11.1 %)**.
+Unshared control (`LLAMA_SHARE_COMPUTE_BUFFERS=0`): both trees keep a 0.50 GiB narrow-2 in unmapped VA spare
+at ctx 32768 with no arena eviction.
+
+**Verification (tree `8af158fa5302c9d23fe19d9f2d252fb26d99d6b7`, derived tip `7cb3a4b40`).**  `validate-set.sh`
+PASS (strict 21/21 fresh tarball, tree match, closure 0, credit clean, rung 0 unexplained / 0 new); canonical
+`gate-prefill-logits.sh` **0.000017 / 99.922 % PASS**; `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, acceptance
+84/126); `gate-moe-residency-repro.sh --quick` PASS (all arms `86b796d314e3`); `gate-mtp-hnorm.sh` PASS
+(`b5a372227fa8`, acceptance 0.71076/0.69623); `gate-spec-purity.sh` PASS (both caches, 3-device `-sm tensor`,
+width probe 0 diff); `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-gpu-faults.sh` clean.
+Remote `all` builds on gfx1100 (`fingon`) and gfx1151 (`halo`) both rc 0 on the same tree; Qwen3.6-35B-A3B
+Q8_0 `-ncmoe 24` + `draft-mtp` exits 0 with no narrow-2 pin on either.  `release.json` re-derived to
+`v20-c4b6890f8-r560`, tree `8af158fa5302c9d23fe19d9f2d252fb26d99d6b7`, derived tip `7cb3a4b40`.
+
+Record: `benchmarks/2026-12-18-issue-560-draft-shared-compute.md`; `archive/work/issue-560/` (README + raw
+logs); `INVARIANTS.md` r560; `DIAGNOSTIC.md` §1.3; `patches/README.md` 261218.014; `CONTRIBUTORS.md`
+(issue #560).
+
 ## 261218.013 (r559, correctness audit A7 follow-up) -- exact routed MMB default extended to RDNA3_0 (gfx1100), block `0006`
 
 **What changed.**  `mmb_arch_defaults`' RDNA3_0 branch now sets `c.routed = 1` (was 0 since r376 when the old
