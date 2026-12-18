@@ -1,0 +1,781 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Fri, 18 Dec 2026 21:41:29 +0800
+Subject: [PATCH 2/2] server: harden disk prompt cache compat-ID, checksum,
+ chunked I/O, and sleep RAM release
+
+---
+ tests/test-server-component.cpp    | 196 +++++++++++++
+ tools/server/server-context.cpp    |   3 +
+ tools/server/server-slot-sched.cpp | 427 ++++++++++++++++++++++++++++-
+ 3 files changed, 617 insertions(+), 9 deletions(-)
+
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index 32426c4a3..c33cc4095 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -249,15 +250,171 @@ static void test_server_prompt_cache_disk(testing & t) {
+     const auto        state    = make_cache_state(n_tok, 1, 1000);
+     const auto &      tokens   = state.prompt.tokens;
+ 
++    struct scoped_env_var {
++        std::string name;
++        bool        had_old = false;
++        std::string old_val;
++
++        scoped_env_var(const char * key, const char * val) : name(key) {
++            if (const char * prev = std::getenv(key)) {
++                had_old = true;
++                old_val = prev;
++            }
++            set_value(val);
++        }
++
++        ~scoped_env_var() {
++            set_value(had_old ? old_val.c_str() : nullptr);
++        }
++
++        void set_value(const char * val) const {
++#ifdef _WIN32
++            _putenv_s(name.c_str(), val ? val : "");
++#else
++            if (val != nullptr) {
++                setenv(name.c_str(), val, 1);
++            } else {
++                unsetenv(name.c_str());
++            }
++#endif
++        }
++    };
++
+     {
+         common_params params;
+         const auto plain = server_prompt_cache_disk_compat(params, 1, std::nullopt);
++        t.assert_equal("compat id length", (size_t) 16, plain.size());
+         t.assert_true("different target layout", server_prompt_cache_disk_compat(params, 2, std::nullopt) != plain);
++
++        {
++            common_params p = params;
++            p.split_mode = LLAMA_SPLIT_MODE_ROW;
++            t.assert_true("compat split_mode", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.tensor_split[0] = 0.5f;
++            t.assert_true("compat tensor_split", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.n_gpu_layers = 20;
++            t.assert_true("compat n_gpu_layers", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.n_cpu_moe = 4;
++            t.assert_true("compat n_cpu_moe", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.main_gpu = 1;
++            t.assert_true("compat main_gpu", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.tensor_buft_overrides.push_back({ "blk\\.0\\.", nullptr });
++            t.assert_true("compat -ot override", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            llama_model_kv_override ov = {};
++            ov.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
++            std::snprintf(ov.key, sizeof(ov.key), "%s", "llama.rope.scaling.type");
++            std::snprintf(ov.val_str, sizeof(ov.val_str), "%s", "longrope");
++            p.kv_overrides.push_back(ov);
++            t.assert_true("compat kv_override", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.n_batch = 1024;
++            t.assert_true("compat n_batch", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.n_ubatch = 256;
++            t.assert_true("compat n_ubatch", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.wmma_verify = -1;
++            t.assert_true("compat wmma_verify", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.two_lane_prefill = true;
++            t.assert_true("compat two_lane_prefill", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.kv_region_pool = 1;
++            t.assert_true("compat kv_region_pool", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++        {
++            common_params p = params;
++            p.kv_resident_cells = 4096;
++            t.assert_true("compat kv_resident_cells", server_prompt_cache_disk_compat(p, 1, std::nullopt) != plain);
++        }
++
++        const char * const env_probes[] = {
++            "GGML_CUDA_DISABLE_FUSION",
++            "LLAMA_QSA_OFF",
++            "GGML_QSA_DERIVED_VIS",
++            "GGML_CUDA_MOE_KQ_F16",
++            "GGML_CUDA_MOE_KQ_F16_GLU",
++            "GGML_CUDA_MOE_KQ_I8_IQ",
++            "GGML_CUDA_MMB",
++            "GGML_CUDA_MMB_FP8",
++            "GGML_CUDA_MMB_TINY_BF16_XH",
++            "GGML_CUDA_MWR_EXACT",
++            "GGML_HIP_FA_BAND_WMMA_SPLIT",
++            "GGML_CUDA_PP_ATTN",
++            "GGML_CUDA_PP_ATTN_MIN_Q",
++            "GGML_CUDA_PREFILL_CHUNK",
++            "GGML_CUDA_FA_STAGE_CHUNK",
++            "GGML_CUDA_GDN_CHUNKED",
++            "GGML_CUDA_GDN_HILO",
++            "GGML_CUDA_GDN_TAIL",
++            "LLAMA_SEQPAR_GATHER_BF16",
++            "GGML_CUDA_AR_BF16_THRESHOLD",
++            "GGML_CUDA_AR_MIXED_CE_WIRE",
++            "GGML_CUDA_LIGHTNING_INDEXER4_GFX1201",
++            "LLAMA_DSV41_SPARSE",
++            "ROCBLAS_USE_HIPBLASLT",
++        };
++        for (const char * var : env_probes) {
++            scoped_env_var g(var, "1");
++            const auto with_1 = server_prompt_cache_disk_compat(params, 1, std::nullopt);
++            g.set_value("0");
++            const auto with_0 = server_prompt_cache_disk_compat(params, 1, std::nullopt);
++            t.assert_true(std::string("compat env ") + var, with_1 != with_0);
++        }
++        // r555 decoupled MOE_KQ_F16 (opt-in) vs MOE_KQ_I8_IQ (default-on): unset, "1", "0" all distinct
++        {
++            scoped_env_var g_f16("GGML_CUDA_MOE_KQ_F16", "1");
++            const auto f16_on = server_prompt_cache_disk_compat(params, 1, std::nullopt);
++            t.assert_true("compat MOE_KQ_F16=1 vs unset", f16_on != plain);
++            scoped_env_var g_iq("GGML_CUDA_MOE_KQ_I8_IQ", "0");
++            const auto f16_on_iq_off = server_prompt_cache_disk_compat(params, 1, std::nullopt);
++            t.assert_true("compat MOE_KQ_F16=1 + I8_IQ=0 distinct", f16_on_iq_off != f16_on);
++        }
++        t.assert_equal("compat restored after env probes", plain, server_prompt_cache_disk_compat(params, 1, std::nullopt));
++
+         params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+         const auto mtp = server_prompt_cache_disk_compat(params, 1, 2);
+         t.assert_true("MTP without a separate draft model", mtp != plain);
+         t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
+         t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
++        {
++            common_params p = params;
++            p.speculative.draft.kv_window = 4096;
++            t.assert_true("compat draft kv_window", server_prompt_cache_disk_compat(p, 1, 2) != mtp);
++        }
++        {
++            common_params p = params;
++            p.speculative.draft.n_ubatch = 256;
++            t.assert_true("compat draft n_ubatch", server_prompt_cache_disk_compat(p, 1, 2) != mtp);
++        }
+     }
+ 
+     {
+@@ -395,6 +552,45 @@ static void test_server_prompt_cache_disk(testing & t) {
+         server_prompt_cache_state loaded;
+         t.assert_true("unused checkpoint bytes rejected", !scanned.load(tokens, 0, 100000, loaded));
+         t.assert_true("invalid checkpoint removed", !fs::exists(path));
++
++        // 1-bit flip in main payload, drft payload, checkpoint payload, or header payload_hash
++        const auto flip_bit = [](const fs::path & p, std::streamoff off, std::ios::seekdir dir_from) {
++            std::fstream file(p, std::ios::binary | std::ios::in | std::ios::out);
++            file.seekg(off, dir_from);
++            char b = 0;
++            file.read(&b, 1);
++            b ^= 0x01;
++            file.seekp(off, dir_from);
++            file.write(&b, 1);
++        };
++
++        const std::streamoff off_main = 64 + (std::streamoff) (n_tok * sizeof(llama_token));
++        const std::streamoff off_drft = off_main + (std::streamoff) state.data.main.size();
++        const std::pair<const char *, std::pair<std::streamoff, std::ios::seekdir>> flip_cases[] = {
++            { "main payload bit flip",       { off_main + 16, std::ios::beg } },
++            { "drft payload bit flip",       { off_drft,      std::ios::beg } },
++            { "checkpoint payload bit flip", { -1,            std::ios::end } },
++            { "header checksum bit flip",    { 56,            std::ios::beg } },
++        };
++        for (const auto & [label, loc] : flip_cases) {
++            t.assert_true(std::string("save before ") + label, scanned.save(state));
++            flip_bit(path, loc.first, loc.second);
++            server_prompt_cache_state bad;
++            t.assert_true(std::string(label) + " rejected", !scanned.load(tokens, 0, 100000, bad));
++            t.assert_true(std::string(label) + " removed",  !fs::exists(path));
++        }
++
++        // legacy v2 file is rejected cleanly during scan
++        t.assert_true("save before version downgrade", scanned.save(state));
++        {
++            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
++            const uint32_t old_version = 2;
++            file.seekp((std::streamoff) sizeof(uint32_t), std::ios::beg);
++            file.write((const char *) &old_version, sizeof(old_version));
++        }
++        server_prompt_cache_disk scanned_v2(dir.string(), compat, 0, false);
++        t.assert_true("legacy v2 file rejected during scan", scanned_v2.get_entries().empty());
++        t.assert_true("legacy v2 file removed", !fs::exists(path));
+     }
+ 
+     {
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 42433c8f6..a80febfaf 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1515,6 +1515,9 @@ private:
+ 
+     void destroy() {
+         flush_prompt_cache();
++        if (prompt_cache && prompt_cache->disk) {
++            prompt_cache.reset();
++        }
+ 
+         spec.reset();
+         spec_init.reset();
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index abe036f56..e7c5b7b1e 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -6,8 +6,13 @@
+ #include "llama.h"
+ #include "log.h"
+ 
++extern "C" {
++#include "hash/xxhash/xxhash.h"
++}
++
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iterator>
+@@ -83,7 +88,7 @@ static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tm
+ 
+ struct server_cache_disk_header {
+     uint32_t magic   = 0x48434143; // "CACH"
+-    uint32_t version = 2; // to be increased when the file format changes
++    uint32_t version = 3; // to be increased when the file format changes
+ 
+     uint64_t n_tokens      = 0;
+     uint64_t n_checkpoints = 0;
+@@ -93,8 +98,12 @@ struct server_cache_disk_header {
+     uint64_t size_main        = 0;
+     uint64_t size_drft        = 0;
+     uint64_t size_checkpoints = 0; // headers included
++
++    // XXH3-64 checksum over main, drft, and serialized checkpoints (headers + data);
++    // appended at the end so earlier header offsets stay unchanged
++    uint64_t payload_hash     = 0;
+ };
+-static_assert(sizeof(server_cache_disk_header) == 56, "unexpected header size");
++static_assert(sizeof(server_cache_disk_header) == 64, "unexpected header size");
+ 
+ struct server_cache_disk_checkpoint {
+     int64_t n_tokens = 0;
+@@ -120,13 +129,54 @@ static std::string make_name(const std::string & compat, const server_tokens::pr
+     return res + FILE_EXT;
+ }
+ 
+-static void read_bytes(std::ifstream & in, void * data, size_t size) {
+-    in.read((char *) data, size);
+-    if (in.bad() || !in.is_open()) {
+-        throw std::ios_base::failure("cannot read cache file");
++static constexpr size_t CACHE_DISK_IO_CHUNK_BYTES = 64ull * 1024 * 1024; // 64 MiB
++
++struct server_cache_disk_hasher {
++    XXH3_state_t * state = nullptr;
++
++    server_cache_disk_hasher() : state(XXH3_createState()) {
++        if (!state || XXH3_64bits_reset(state) != XXH_OK) {
++            if (state) {
++                XXH3_freeState(state);
++                state = nullptr;
++            }
++            throw std::bad_alloc();
++        }
++    }
++
++    ~server_cache_disk_hasher() {
++        if (state) {
++            XXH3_freeState(state);
++        }
++    }
++
++    server_cache_disk_hasher(const server_cache_disk_hasher &) = delete;
++    server_cache_disk_hasher & operator=(const server_cache_disk_hasher &) = delete;
++
++    void update(const void * data, size_t size) {
++        if (size > 0 && XXH3_64bits_update(state, data, size) != XXH_OK) {
++            throw std::runtime_error("payload hash update failed");
++        }
++    }
++
++    uint64_t digest() const {
++        return (uint64_t) XXH3_64bits_digest(state);
+     }
+-    if (!in.good()) {
+-        throw std::runtime_error("unexpected end of file");
++};
++
++static void read_bytes(std::ifstream & in, void * data, size_t size) {
++    auto * ptr = (char *) data;
++    while (size > 0) {
++        const size_t chunk = std::min(size, CACHE_DISK_IO_CHUNK_BYTES);
++        in.read(ptr, (std::streamsize) chunk);
++        if (in.bad() || !in.is_open()) {
++            throw std::ios_base::failure("cannot read cache file");
++        }
++        if (!in.good() || (size_t) in.gcount() != chunk) {
++            throw std::runtime_error("unexpected end of file");
++        }
++        ptr  += chunk;
++        size -= chunk;
+     }
+ }
+ 
+@@ -138,7 +188,16 @@ static void consume_bytes(uint64_t & remaining, uint64_t size) {
+ }
+ 
+ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
+-    out.write((const char *) data, size);
++    const auto * ptr = (const char *) data;
++    while (size > 0) {
++        const size_t chunk = std::min(size, CACHE_DISK_IO_CHUNK_BYTES);
++        out.write(ptr, (std::streamsize) chunk);
++        if (!out.good()) {
++            return;
++        }
++        ptr  += chunk;
++        size -= chunk;
++    }
+ }
+ 
+ // reads the header and the tokens, the stream is left at the start of the state
+@@ -382,6 +441,30 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+ 
+     const int64_t t_start = ggml_time_us();
+ 
++    try {
++        server_cache_disk_hasher hasher;
++        hasher.update(state.data.main.data(), state.data.main.size());
++        hasher.update(state.data.drft.data(), state.data.drft.size());
++        for (const auto & ckpt : checkpoints) {
++            server_cache_disk_checkpoint ckpt_header;
++            ckpt_header.n_tokens  = ckpt->n_tokens;
++            ckpt_header.pos_min   = ckpt->pos_min;
++            ckpt_header.pos_max   = ckpt->pos_max;
++            ckpt_header.size_tgt  = ckpt->data_tgt.size();
++            ckpt_header.size_dft  = ckpt->data_dft.size();
++            ckpt_header.size_spec = ckpt->data_spec.size();
++
++            hasher.update(&ckpt_header, sizeof(ckpt_header));
++            hasher.update(ckpt->data_tgt.data(), ckpt->data_tgt.size());
++            hasher.update(ckpt->data_dft.data(), ckpt->data_dft.size());
++            hasher.update(ckpt->data_spec.data(), ckpt->data_spec.size());
++        }
++        header.payload_hash = hasher.digest();
++    } catch (const std::exception & e) {
++        SRV_ERR("failed to checksum '%s': %s\n", name.c_str(), e.what());
++        return false;
++    }
++
+     const fs::path path     = dir / name;
+     const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
+ 
+@@ -539,6 +622,10 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+         read_bytes(in, res.data.main.data(), header.size_main);
+         read_bytes(in, res.data.drft.data(), header.size_drft);
+ 
++        server_cache_disk_hasher hasher;
++        hasher.update(res.data.main.data(), header.size_main);
++        hasher.update(res.data.drft.data(), header.size_drft);
++
+         uint64_t remaining = header.size_checkpoints;
+         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
+             server_cache_disk_checkpoint ckpt_header;
+@@ -547,6 +634,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+             consume_bytes(remaining, ckpt_header.size_tgt);
+             consume_bytes(remaining, ckpt_header.size_dft);
+             consume_bytes(remaining, ckpt_header.size_spec);
++            hasher.update(&ckpt_header, sizeof(ckpt_header));
+ 
+             auto ckpt = std::make_shared<common_prompt_checkpoint>();
+             ckpt->n_tokens = ckpt_header.n_tokens;
+@@ -558,12 +646,18 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
+             read_bytes(in, ckpt->data_tgt.data(), ckpt_header.size_tgt);
+             read_bytes(in, ckpt->data_dft.data(), ckpt_header.size_dft);
+             read_bytes(in, ckpt->data_spec.data(), ckpt_header.size_spec);
++            hasher.update(ckpt->data_tgt.data(), ckpt_header.size_tgt);
++            hasher.update(ckpt->data_dft.data(), ckpt_header.size_dft);
++            hasher.update(ckpt->data_spec.data(), ckpt_header.size_spec);
+ 
+             res.prompt.checkpoints.push_back(std::move(ckpt));
+         }
+         if (remaining != 0) {
+             throw std::runtime_error("invalid checkpoint size");
+         }
++        if (hasher.digest() != header.payload_hash) {
++            throw std::runtime_error("payload checksum mismatch");
++        }
+     } catch (const std::ios_base::failure & e) {
+         SRV_WRN("skipping '%s': %s\n", it->name.c_str(), e.what());
+         return false;
+@@ -608,6 +702,65 @@ static void compat_add_file(std::string & buf, const std::string & path) {
+     compat_add(buf, (int64_t)  (path.empty() ? 0 : fs::last_write_time(path, ec).time_since_epoch().count()));
+ }
+ 
++static std::string compat_bounded_cstr(const char * s, size_t max_len) {
++    if (s == nullptr) {
++        return {};
++    }
++    const void * nul = std::memchr(s, '\0', max_len);
++    const size_t len = nul ? (size_t) ((const char *) nul - s) : max_len;
++    return std::string(s, len);
++}
++
++static void compat_add_devices(std::string & buf, const std::vector<ggml_backend_dev_t> & devices) {
++    compat_add(buf, (uint64_t) devices.size());
++    for (ggml_backend_dev_t dev : devices) {
++        const char * name = dev ? ggml_backend_dev_name(dev) : nullptr;
++        const char * desc = dev ? ggml_backend_dev_description(dev) : nullptr;
++        compat_add(buf, std::string(name ? name : ""));
++        compat_add(buf, std::string(desc ? desc : ""));
++    }
++}
++
++static void compat_add_buft_overrides(std::string & buf, const std::vector<llama_model_tensor_buft_override> & overrides) {
++    compat_add(buf, (uint64_t) overrides.size());
++    for (const auto & ov : overrides) {
++        compat_add(buf, std::string(ov.pattern ? ov.pattern : ""));
++        const char * bname = ov.buft ? ggml_backend_buft_name(ov.buft) : nullptr;
++        compat_add(buf, std::string(bname ? bname : ""));
++    }
++}
++
++static void compat_add_kv_overrides(std::string & buf, const std::vector<llama_model_kv_override> & overrides) {
++    compat_add(buf, (uint64_t) overrides.size());
++    for (const auto & ov : overrides) {
++        compat_add(buf, (int32_t) ov.tag);
++        compat_add(buf, compat_bounded_cstr(ov.key, sizeof(ov.key)));
++        switch (ov.tag) {
++            case LLAMA_KV_OVERRIDE_TYPE_INT:
++                compat_add(buf, ov.val_i64);
++                break;
++            case LLAMA_KV_OVERRIDE_TYPE_FLOAT:
++                compat_add(buf, ov.val_f64 == 0.0 ? 0.0 : ov.val_f64);
++                break;
++            case LLAMA_KV_OVERRIDE_TYPE_BOOL:
++                compat_add(buf, (uint8_t) (ov.val_bool ? 1 : 0));
++                break;
++            case LLAMA_KV_OVERRIDE_TYPE_STR:
++                compat_add(buf, compat_bounded_cstr(ov.val_str, sizeof(ov.val_str)));
++                break;
++        }
++    }
++}
++
++static void compat_add_env(std::string & buf, const char * name) {
++    const char * val = std::getenv(name);
++    compat_add(buf, std::string(name));
++    compat_add(buf, (uint8_t) (val != nullptr ? 1 : 0));
++    if (val != nullptr) {
++        compat_add(buf, std::string(val));
++    }
++}
++
+ std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft) {
+     std::string buf;
+ 
+@@ -622,6 +775,13 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
+         for (const auto type : params.speculative.types) {
+             compat_add(buf, (int32_t) type);
+         }
++        compat_add(buf, params.speculative.draft.n_gpu_layers);
++        compat_add(buf, params.speculative.draft.n_ubatch);
++        compat_add(buf, (int32_t) params.speculative.draft.n_cpu_moe);
++        compat_add(buf, params.speculative.draft.kv_window);
++        compat_add(buf, params.speculative.draft.mtp_vocab);
++        compat_add_devices(buf, params.speculative.draft.devices);
++        compat_add_buft_overrides(buf, params.speculative.draft.tensor_buft_overrides);
+     }
+ 
+     for (const auto & lora : params.lora_adapters) {
+@@ -638,6 +798,255 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
+ 
+     compat_add(buf, (uint8_t) params.swa_full);
+ 
++    // backend topology, split, overrides, batch geometry, and precision knobs
++    // (resolved n_threads / n_threads_batch are already hashed inside llama_state_seq_compat_id)
++    compat_add(buf, (int32_t) params.split_mode);
++    for (float s : params.tensor_split) {
++        compat_add(buf, s == 0.0f ? 0.0f : s);
++    }
++    compat_add(buf, params.n_gpu_layers);
++    compat_add(buf, (int32_t) params.n_cpu_moe);
++    compat_add(buf, params.main_gpu);
++    compat_add_devices(buf, params.devices);
++    compat_add_buft_overrides(buf, params.tensor_buft_overrides);
++    compat_add_kv_overrides(buf, params.kv_overrides);
++    compat_add(buf, params.n_batch);
++    compat_add(buf, params.n_ubatch);
++    compat_add(buf, params.wmma_verify);
++    compat_add(buf, (uint8_t) params.two_lane_prefill);
++    compat_add(buf, params.kv_region_pool);
++    compat_add(buf, params.kv_resident_cells);
++
++    // audited numerics/kernel-selection runtime environment switches (r555 ENVIRONMENT.md + DIAGNOSTIC.md)
++    // excludes verified bit-identical transport/cache/allocator knobs and env vars already resolved in cparams
++    static const char * const compat_env_vars[] = {
++        // device visibility & backend/precision selection
++        "HIP_VISIBLE_DEVICES",
++        "ROCR_VISIBLE_DEVICES",
++        "GGML_CUDA_DEVICES",
++        "GGML_FORCE_NO_INTEGRATED",
++        "LLAMA_TENSOR_SPLIT_ALLOW_INTEGRATED",
++        "ROCBLAS_USE_HIPBLASLT",
++        "GGML_CUDA_DISABLE_FUSION",
++        "GGML_CPU_DISABLE_FUSION",
++        "GGML_CPU_TILED_MM",
++        "GGML_CPU_TILED_MM_FORCE",
++        "GGML_CUDA_ALLREDUCE",
++        "GGML_CUDA_AR_BF16_THRESHOLD",
++        "GGML_CUDA_AR_MIXED_CE",
++        "GGML_CUDA_AR_MIXED_CE_WIRE",
++        "GGML_CUDA_AR_SMALL_BYTES",
++        "GGML_CUDA_RMS_NORM_VEC",
++        "GGML_CUDA_WMMA_MMVQ",
++        "GGML_CUDA_MMVQ_SCALE_FOLD",
++        "GGML_CUDA_RDNA4_CUBLAS_KQUANT",
++        "GGML_CUDA_Q6K_MMQ",
++        "GGML_CUDA_MMF32",
++        "GGML_CUDA_MMQ_J_MAX",
++        "GGML_Q6_COMPACT_J",
++        "GGML_CUDA_MMQ_PREC",
++        "GGML_CUDA_CUBLAS_COMPUTE_TYPE",
++        "GGML_CUDA_TQ",
++        "GGML_OP_OFFLOAD_MIN_BATCH",
++        "GGML_CPU_MOE_OFFLOAD_THREADS",
++        "LLAMA_TP_FFN_EVEN",
++        "LLAMA_MOE_AMAX_SKIP",
++        "LLAMA_LANES_SPLIT_MIN",
++        "LLAMA_LANES_SPLIT_FRAC",
++
++        // fusion, pair-kernel, MWR & small-kernel switches
++        "GGML_CUDA_SCALE_UNARY",
++        "GGML_CUDA_SPLICE_GATHER",
++        "GGML_CUDA_ENABLE_RDNA3_5_SINGLE_TOKEN_FUSIONS",
++        "GGML_CUDA_DISABLE_CONV_FUSION",
++        "GGML_CUDA_DISABLE_FUSED_ADDMUL",
++        "GGML_CUDA_DISABLE_HC_FUSION",
++        "GGML_CUDA_DISABLE_MMID_512",
++        "GGML_CUDA_DISABLE_MMQ_ROUTED",
++        "GGML_CUDA_DISABLE_MMVQ_DENSE_BAND",
++        "GGML_CUDA_DISABLE_MMVQ_MOE_BAND",
++        "GGML_CUDA_DISABLE_MOE_DOWN_FOLD",
++        "GGML_CUDA_DISABLE_MOE_KQ_GEMM",
++        "GGML_CUDA_DISABLE_MOE_MMQ_FUSION",
++        "GGML_CUDA_DISABLE_MWR",
++        "GGML_CUDA_DISABLE_SHEXP_DOWN_GATE",
++        "GGML_CUDA_DISABLE_TOPK_MOE_FUSION",
++        "GGML_CUDA_DISABLE_WEIGHTED_DOWN",
++        "GGML_CUDA_MWR_EXACT",
++        "GGML_PAIR_OFF",
++        "GGML_PAIR_DENSE_OFF",
++        "GGML_PAIR_ROUTED_OFF",
++        "GGML_PAIR_2X",
++        "GGML_CUDA_FUSE_NORM3",
++        "GGML_CUDA_FUSE_NORM4",
++        "GGML_CUDA_FUSE_NORM_HUB",
++        "GGML_CUDA_QK_DEFER_PLAIN",
++        "GGML_CUDA_QK_PAIR_VNORM",
++        "GGML_CUDA_ROPE_QK_PAIR_SKIP_PLAIN",
++        "GGML_CUDA_L2_CLIP_KV",
++        "GGML_CUDA_DEPTH_MIX_PRE",
++        "GGML_CUDA_FUSE_FILL_PAD",
++        "GGML_CUDA_FUSE_GATE_BETA_MERGED",
++        "GGML_CUDA_FUSE_HC_SHEXP_GATE",
++        "GGML_CUDA_FUSE_SHEXP_GATE_SIGMOID",
++        "GGML_CUDA_PLE_CONV_FROM_CONCAT",
++        "GGML_CUDA_PLE_CONV_MIN_T",
++        "GGML_CUDA_FUSE_GDN_CONV_NORM_WAVE",
++        "GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K",
++        "GGML_CUDA_FUSE_GET_ROWS_BATCH",
++
++        // MoE KQ & MMB switches
++        "GGML_CUDA_MOE_KQ_F16",
++        "GGML_CUDA_MOE_KQ_F16_GLU",
++        "GGML_CUDA_MOE_KQ_F16_J64",
++        "GGML_CUDA_MOE_KQ_F16_IQ",
++        "GGML_CUDA_MOE_KQ_I8_IQ",
++        "GGML_CUDA_BF16_PRODUCER",
++        "GGML_CUDA_MMB",
++        "GGML_CUDA_MMB_ROUTED",
++        "GGML_CUDA_MMB_ROUTED_THRESH",
++        "GGML_CUDA_MMB_DENSE",
++        "GGML_CUDA_MMB_DENSE_TYPES",
++        "GGML_CUDA_MMB_TYPES",
++        "GGML_CUDA_MMB_MIN_T",
++        "GGML_CUDA_MMB_BF16W",
++        "GGML_CUDA_MMB_BF16_DENSE",
++        "GGML_CUDA_MMB_BF16_MIN_T",
++        "GGML_CUDA_MMB_PRODUCER_BF16",
++        "GGML_CUDA_MMB_SMALL_GRID",
++        "GGML_CUDA_MMB_SMALL_TILE",
++        "GGML_CUDA_MMB_TINY_M_BF16",
++        "GGML_CUDA_MMB_TINY_BF16_XH",
++        "GGML_CUDA_MMB_FP8",
++        "GGML_CUDA_MMB_FP8_GLU",
++        "GGML_CUDA_MMB_FP8_MIN_T",
++        "GGML_CUDA_MMB_I8",
++        "GGML_CUDA_MMB_I8_GLU",
++        "GGML_CUDA_MMB_I8_MIN_T",
++        "GGML_CUDA_MMB_Q80_I8",
++        "GGML_CUDA_MMB_Q80_I8_GLU",
++        "GGML_CUDA_MMB_Q80_I8_MIN_T",
++        "GGML_CUDA_MMB_IQ4NL_I8",
++        "GGML_CUDA_MMB_IQ4NL_I8_GLU",
++        "GGML_CUDA_MMB_IQ4NL_I8_MIN_T",
++        "GGML_CUDA_MMB_Q50_I8",
++        "GGML_CUDA_MMB_Q50_I8_GLU",
++        "GGML_CUDA_MMB_Q50_I8_MIN_T",
++        "GGML_CUDA_MMB_IQ3S_I8",
++        "GGML_CUDA_MMB_IQ3S_I8_GLU",
++        "GGML_CUDA_MMB_IQ3S_I8_MIN_T",
++        "GGML_CUDA_MMB_F32SPLIT",
++        "GGML_CUDA_MMB_F32SPLIT_MIN_K",
++        "GGML_CUDA_MMB_F32SPLIT_MIN_M",
++        "LLAMA_MMB_F32SPLIT",
++        "GGML_CUDA_MMB_GLU",
++        "GGML_CUDA_MMB_GLU_THRESH",
++        "GGML_CUDA_MMB_DOWN16",
++        "GGML_CUDA_MMB_FP4_PERM",
++        "GGML_CUDA_MMB_HC16",
++        "GGML_CUDA_MMB_IQ3XXS",
++        "GGML_CUDA_MMB_RDNA3",
++        "GGML_CUDA_MMB_TALL",
++        "GGML_CUDA_MMB_TALL_MIN_M",
++        "GGML_CUDA_MMB_TILE",
++        "GGML_CUDA_MMB_TINY_M",
++        "GGML_CUDA_MMB_TINY_TT",
++
++        // Flash Attention / KV-fold / QSA / Indexer switches
++        "GGML_HIP_FA_BAND_WMMA",
++        "GGML_HIP_FA_BAND_WMMA_H128",
++        "GGML_HIP_FA_BAND_WMMA_H256",
++        "GGML_HIP_FA_BAND_WIDE",
++        "GGML_HIP_FA_BAND_WMMA_SPLIT",
++        "GGML_HIP_FA_BAND_WMMA_GQA_MAX",
++        "GGML_HIP_FA_BAND_H128_MIN_WORK",
++        "GGML_HIP_FA_BAND_H256_MIN_WORK",
++        "GGML_CUDA_FA_WMMA_256",
++        "GGML_CUDA_FA_WMMA_MAX_HEAD",
++        "GGML_CUDA_FA_RDNA3_WMMA_512",
++        "GGML_CUDA_FA_SPLIT_CONST",
++        "GGML_CUDA_FA_KV_NATIVE",
++        "GGML_CUDA_FA_KV_MIXED",
++        "GGML_CUDA_FA_MASK_SKIP",
++        "GGML_CUDA_FA_RDNA4_GQA_STOCK",
++        "GGML_CUDA_PP_ATTN",
++        "GGML_CUDA_PP_ATTN_MIN_Q",
++        "GGML_CUDA_PREFILL_CHUNK",
++        "GGML_CUDA_FA_STAGE_CHUNK",
++        "GGML_CUDA_FA_STAGE_MAX_MB",
++        "GGML_CUDA_KV_FOLD_Q4_0",
++        "GGML_CUDA_KV_FOLD_Q5_0",
++        "GGML_CUDA_KV_FOLD_IQ4_NL",
++        "LLAMA_QSA_OFF",
++        "LLAMA_QSA_KEYS_ONLY",
++        "LLAMA_QSA_DENSE_DECODE_STREAM",
++        "GGML_QSA_DERIVED_VIS",
++        "GGML_QSA_DERIVED_BIAS",
++        "GGML_QSA_SCORE_MEM",
++        "GGML_CUDA_QSA3",
++        "GGML_CUDA_QSA_IDENTITY",
++        "GGML_CUDA_QSA_INDEXER_SCORE",
++        "GGML_CUDA_QSA_SCORE_WARP",
++        "GGML_CUDA_QSA_SLICES",
++        "LLAMA_QSA_DENSE_SHORTCUT",
++        "LLAMA_QSA_SCORE_BOUNDS",
++        "LLAMA_QSA_SCORE_STRIP",
++        "LLAMA_QSA_SCORE_WMMA",
++        "LLAMA_QSA_SCORE_WMMA_MB",
++        "LLAMA_QSA_PREFILL_POOL",
++        "LLAMA_QSA_SPARSE_FA",
++        "LLAMA_DSV41_SPARSE",
++        "GGML_CUDA_LIGHTNING_INDEXER4_GFX1100",
++        "GGML_CUDA_LIGHTNING_INDEXER4_GFX1201",
++        "LLAMA_INDEXER_NOBLOCK",
++        "LLAMA_INDEXER_NOGROUP",
++
++        // GDN / SSM switches
++        "GGML_CUDA_GDN_CHUNKED",
++        "GGML_CUDA_GDN_CHUNKED_BF16",
++        "GGML_CUDA_GDN_HILO",
++        "GGML_CUDA_GDN_TAIL",
++        "GGML_CUDA_GDN_CONV_REPLAY",
++        "GGML_CUDA_GDN_CONV_REPLAY_ROW",
++        "GGML_CUDA_GDN_CONV_REPLAY_TAIL",
++        "GGML_CUDA_GDN_CONV_REPLAY_WIN",
++        "GGML_CUDA_GDN_FRONT_GB",
++        "GGML_CUDA_GDN_FRONT_GB_ROWS",
++        "GGML_CUDA_GDN_FRONT_Q8GB",
++        "GGML_CUDA_GDN_FRONT_Q8GB_ROWS",
++        "GGML_CUDA_GDN_NG_REPLAY",
++
++        // Hyper-Connection / Seqpar / MTP switches
++        // (LLAMA_FUSED_HC_MIX/COMBINE and LLAMA_FUSED_DSV4_HC_PRE/POST are resolved in cparams.fused_*)
++        "LLAMA_HC_GATEMIX",
++        "LLAMA_HC_MIX_Q6K",
++        "LLAMA_HC_MIX_BF16",
++        "LLAMA_HC_BLK16",
++        "LLAMA_HC_RES16",
++        "GGML_CUDA_DISABLE_HC_MIX",
++        "GGML_CUDA_DISABLE_HC_COMB",
++        "GGML_CUDA_HC_MIX_BAND",
++        "GGML_CUDA_HC_MIX_PREQ",
++        "GGML_CUDA_HC_UP_FUSE",
++        "GGML_CUDA_HC_UP_ROWS",
++        "LLAMA_SEQPAR",
++        "LLAMA_SEQPAR_MIN",
++        "LLAMA_SEQPAR_ODD",
++        "LLAMA_SEQPAR_RS",
++        "LLAMA_SEQPAR_GATHER_BF16",
++        "GGML_SEQPAR_GATHER_ROUND",
++        "LLAMA_MTP_SPARSE",
++        "LLAMA_MTP_SPARSE_DECODE",
++        "LLAMA_MTP_HNORM_GROUPED",
++        "LLAMA_MTP_INGEST_TAIL",
++        "MTP_DRAFT_N_UBATCH",
++        "LLAMA_MTP_DRAFT_OP_OFFLOAD",
++    };
++
++    for (const char * name : compat_env_vars) {
++        compat_add_env(buf, name);
++    }
++
+     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
+ }
+ 

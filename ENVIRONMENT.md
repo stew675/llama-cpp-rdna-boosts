@@ -747,6 +747,12 @@ A **context checkpoint** is a different copy: on a hybrid/recurrent (or SWA) mod
 so the server saves the parts it cannot re-derive (up to `--ctx-checkpoints`); `LLAMA_SERVER_CKPT_REUSE`
 governs that copy, and it is not bounded by `--cache-ram`.
 
+When upstream's disk prompt cache (`--cache-disk DIR`, `--cache-disk-max-size`, `--cache-disk-min-tokens`)
+is enabled, the compatibility fingerprint covers backend topology/overrides, batch/thread geometry, KV
+rotation, indexer RoPE, and audited numerics-changing runtime switches; cache files carry a streaming
+XXH3-64 payload checksum (header v3) with 64 MiB chunked I/O, and `--sleep-idle-seconds` sleep releases
+the L1 host RAM cache after flushing to disk (no new environment variables; gate: `scripts/gate-cache-disk.sh`).
+
 *The kill-switches, A/B arms and diagnostics for this section are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §15.*
 
 ---
