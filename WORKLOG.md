@@ -16,6 +16,114 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.011 (r557) -- release actions: tag , delivery push, fork re-cut (tip , tree )
+
+**What was published.**  The r557 release commit  (tree
+,  , base ,
+base_tree , 20 official + 1 temporary = 21 default, 0 optional,
+derived tip ) carries  PASS (strict 21/21 fresh tarball, tree match, closure 0,
+syntax 66 == ratchet, credit clean, rung 0 unexplained / 2 new defines), whole-set  build rc 0,
+ 16/16,  OK, canonical prefill-logit **0.000017 / 99.922 %**,
+coherence Qwen3.5-4B Q8_0 ,  PASS,  PASS (21/0/3), gfx11 exact
+default **-0.000005 / 100.000 %** vs  on both gfx1100 and gfx1151 ( 0.015982 / 96.848 %
+preserved), routed MMB  1609/1609 on both, and gate evidence on tree .  Annotated tag
+**** was placed on  (tag ref ) and pushed with  to
+ ();  fast-forwarded .
+
+**Fork refresh.**  ==> v20-c4b6890f8-r557: base c4b6890f8, 20 official + 0300 temporary = 21 default blocks, tree 104b15260eec61035db9a9e8a329195457e3ed7d
+    checkout /home/stew675/llama.cpp
+==> checking out c4b6890f8
+==> deleting the existing rdna-boosts (1ce209c0e)
+==> applying patches/ from scratch
+All 21 patches applied cleanly (strict git am) and committed on branch rdna-boosts:
+Applied tree matches release.json (104b15260eec61035db9a9e8a329195457e3ed7d).
+Applied tip: 1ce209c0e (this is the value for release.json .tip / the fork branch tip)
+
+    tree : 104b15260eec61035db9a9e8a329195457e3ed7d  (matches release.json)
+    tip  : 1ce209c0e  (the fork branch tip; release.json .tip matches )
+==> shared-library symbol check (/home/stew675/llama.cpp/build-rocm)
+OK   libggml-base.so.1.3.0  (8 dependencies, all symbols resolved)
+OK   libggml-cpu.so.1.3.0  (9 dependencies, all symbols resolved)
+OK   libggml-hip.so.1.3.0  (36 dependencies, all symbols resolved)
+OK   libggml-rpc.so.1.3.0  (9 dependencies, all symbols resolved)
+OK   libggml.so.1.3.0  (39 dependencies, all symbols resolved)
+OK   libllama-batched-bench-impl.so  (45 dependencies, all symbols resolved)
+OK   libllama-bench-impl.so  (45 dependencies, all symbols resolved)
+OK   libllama-cli-impl.so  (47 dependencies, all symbols resolved)
+OK   libllama-common.so.1.2.0  (44 dependencies, all symbols resolved)
+OK   libllama-completion-impl.so  (45 dependencies, all symbols resolved)
+OK   libllama-fit-params-impl.so  (45 dependencies, all symbols resolved)
+OK   libllama-perplexity-impl.so  (45 dependencies, all symbols resolved)
+OK   libllama-quantize-impl.so  (45 dependencies, all symbols resolved)
+OK   libllama-server-impl.so  (46 dependencies, all symbols resolved)
+OK   libllama.so.1.2.0  (40 dependencies, all symbols resolved)
+OK   libmtmd.so.1.2.0  (41 dependencies, all symbols resolved)
+skip 8 stale previous-build soname(s) no link points at: libggml-base.so.1.2.0 libggml-cpu.so.1.2.0 libggml-hip.so.1.2.0 libggml-rpc.so.1.2.0 libggml.so.1.2.0 libllama-common.so.1.1.1 libllama.so.1.1.1 libmtmd.so.1.1.1
+OK: all 16 shared librar(y/ies) in /home/stew675/llama.cpp/build-rocm/bin resolve every symbol (8 stale soname(s) skipped)
+==> coherence gate (same-seed greedy text)
+
+
+Exiting...
+==> prefill-logit gate (the base is resolved per ROCm line; BASE=<file> overrides)
+==> prefill-logit KLD gate (issue #113)
+    ppl=/home/stew675/llama.cpp/build-rocm/bin/llama-perplexity
+    model=/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf
+    corpus=/llm/models/wikitext-2-raw/wiki.test.raw  (sha256=173c87a53759e020...)
+    arch=gfx1201  device=0  ctx=512 chunks=40 fa=on kv=f16 ngl=99 threads=8
+    base=/home/stew675/.cache/rdna-boosts/gates/prefill-logit-gfx1201-Qwen3.8-27B-Q8_0-rocm-10.2.0-gfx120X.kld  (recorded with ROCm rocm-10.2.0-gfx120X)
+    thresholds: mean KLD <= 0.005, same-top-p >= 98.0%
+    logs=/tmp/tmp.J01hJiPxPi
+
+==> comparing candidate (default)
+
+    candidate: build=07e64e9ed
+    mean KLD = 0.000017   (limit 0.005)
+    same top p = 99.922 %   (floor 98.0 %)
+
+    GPU faults: kernel journal (since 2026-12-18 08:48:19) and every run log clean
+
+==> PASS: prefill logits within rounding tolerance of the base
+    base=/home/stew675/.cache/rdna-boosts/gates/prefill-logit-gfx1201-Qwen3.8-27B-Q8_0-rocm-10.2.0-gfx120X.kld
+    MTP Protocol A is still required by the policy (benchmarks/mtp-adaptive-methodology.md);
+    it needs a model + draft choice, so it is not run here.  Canonical dense arm:
+
+      HIP_VISIBLE_DEVICES=0 <build>/bin/llama-cli --model <27B-UD-Q4_K_XL> --fit off         --top-k 20 --threads 8 --parallel 1 --top-p 0.95 --min-p 0.001 --predict 3000         --load-mode mlock --cache-ram 16384 --ctx-size 102400 --flash-attn on --temperature 0.0         --batch-size 1024 --ubatch-size 1024 --n-gpu-layers all --cache-type-k bf16         --cache-type-v bf16 --ctx-checkpoints 64 --reasoning-budget 65536 --reasoning-preserve         --repeat-penalty 1.0 --presence-penalty 1.5 --seed 42 --single-turn         --spec-type draft-mtp --prompt "$(cat prompts/prose-rdna-boosts.txt)"
+
+    ... then again with --spec-type none: draft-mtp must be >= plain and acceptance > ~0.45.
+==> force-with-lease push of rdna-boosts to git@github.com:stew675/llama.cpp.git
+    lease: remote rdna-boosts at 1ce209c0e
+==> pushed: 1ce209c0e17e063b13ebcbf4c0e56e00ab7546f5
+
+==> done.  Record for a NEW release: --tip 1ce209c0e --tree 104b15260eec61035db9a9e8a329195457e3ed7d
+
+    freshness reads on the REF, not on the commit dates: rdna-boosts carries 1ce209c0e,
+    whose newest commit is dated by its AUTHOR (2026-11-29) because the
+    committer date is stamped from it -- that IS the reproducibility contract, not a stale branch.  The fork's
+    default branch is master.  Check it with:
+      gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha: strict 21/21 apply at  (),
+applied tree  == , deterministic tip
+ == ; gates green (shlib 16/16, coherence, canonical
+prefill-logit 0.000017 / 99.922 %); force-with-lease replaced  on the personal fork.  Freshness is
+read on the ref, not commit dates:  carries .
+
+**Container images.**  ==> release v20-c4b6890f8-r557 (fork point c4b6890f8 -> tip 1ce209c0e, 20 official + 0300 temporary = 21 default patches, tree 104b15260eec61035db9a9e8a329195457e3ed7d)
+==> engine=podman  image=ghcr.io/stew675/llama-cpp-rdna-boosts  src=/home/stew675/llama-src
+==> verifying the v20-c4b6890f8-r557 tags resolve in the registry (ghcr.io/stew675/llama-cpp-rdna-boosts)
+    PRESENT  ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2  sha256:36bd4a65dfd0
+    PRESENT  ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-c4b6890f8  sha256:36bd4a65dfd0
+    MISSING  ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-v20-c4b6890f8-r557  (manifest unknown)
+    PRESENT  ghcr.io/stew675/llama-cpp-rdna-boosts:rocm-10.2  sha256:36bd4a65dfd0
+    MISSING  ghcr.io/stew675/llama-cpp-rdna-boosts:rocm-10.2-v20-c4b6890f8-r557  (manifest unknown)
+    PRESENT  ghcr.io/stew675/llama-cpp-rdna-boosts:latest  sha256:36bd4a65dfd0
+    MISSING  module coverage of ghcr.io/stew675/llama-cpp-rdna-boosts:full-rocm-10.2-v20-c4b6890f8-r557  (no image to grade) immediately after the tag read **3 missing,
+0 stale, 0 module-coverage, 0 unverifiable, 3/6 present**: missing ,
+ and module coverage; the moving tags still carry the previous digest.  The r557
+image build is pending on the  worker; re-run  once the worker reports.
+
+Record:  261218.010-.011; ;
+ (README + logs including  and
+);  r557;  261218.010.
+
 ## 261218.010 (r557) -- exact per-32 Q8_1 x INT8-WMMA dense kernels on gfx11 (Option B), routed MMB skipped-slot zeroing, block `0006`
 
 **What shipped.**  Block `0006` amended (`ggml/src/ggml-cuda/mmb.cu`, `tests/test-backend-ops.cpp`).  The four
