@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.004 (r554) -- release actions: tag `v20-c4b6890f8-r554`, delivery push, fork re-cut (tip `75439d071`, tree `70a759df`), issue #557 answered and closed
+
+**What was published.**  The r554 fix commit `4936ea5593175b577a119ffdd3f6340c6a9018b6` (tree
+`70a759df0eccd641ef2025083bea1ef4bedc41a8`, `release.json` `release=v20-c4b6890f8-r554`, base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`75439d071`) carries `validate-set.sh` **PASS** (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 ==
+ratchet, credit clean, rung 0 unexplained / 2 new), whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16,
+`check-gen-docs.sh` OK, `gate-optional-build.sh` SKIP, module coverage 11 arches, coherence and canonical
+prefill-logit **0.000017 / 99.922 %** unchanged from r553, and gate evidence recorded on tree `70a759df` for those
+gates.  Annotated tag **`v20-c4b6890f8-r554`** was placed on `4936ea55` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`); `main` fast-forwarded `39837ce3..4936ea55` and the tag ref resolves
+at `db2ff9f3d5cf39e3d257e69d29acdd89949fae97`.  The tag-triggered and `main` workflows were in progress at the
+release-action check (the first success was already reported for `4936ea55`).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes` at `.base` (`c4b6890f8`): strict 21/21 apply, applied tree
+`70a759df0eccd641ef2025083bea1ef4bedc41a8` == `release.json`, deterministic tip
+`75439d07125e8e5d25cc906905b21c1490cf8577` == `.tip`; force-with-lease replaced `cee87d33a` on the personal fork, and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` matches
+`75439d07125e8e5d25cc906905b21c1490cf8577`.
+
+**Issue #557.**  Answered on the issue without emdashes (comment `#issuecomment-7839218150`) with the shipped edits,
+the reproduced pre/post Windows-target parser result, the Linux neutrality evidence and the release state; closed as
+completed.
+
+**Container images.**  The `radiance` watcher was still building `v20-c4b6890f8-r553` at release-action time
+(started `05:10:02 -06:00`), so `scripts/build-containers.sh --verify-only` read **3 missing, 0 stale, 0
+module-coverage, 0 unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r554`,
+`rocm-10.2-v20-c4b6890f8-r554` and module coverage; the moving tags still carry digest `sha256:3349896f57c0`.
+The r554 image build is pending behind the r553 build on the worker; re-run `scripts/build-containers.sh
+--verify-only` once the worker reports.
+
 ## 261218.003 (r554) -- issue #557 folded: Windows+HIP host-blocking flush declaration made once in `mm.cuh` and external (blocks `0000` + `0016`)
 
 **Reproduction (no Windows host here; reproduced with the Windows-target parser).**  Issue #557 (`@noctrex`, Windows 11
