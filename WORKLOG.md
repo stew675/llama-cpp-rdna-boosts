@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.023 (r551) -- TODO #480 and accepted limitation #343 closed: Q6_K requant of the local Qwen3.6 UD-Q4_K_M fires the GDN epilogue in decode and verify, gate-gdn-epi PASS (no patch change, no new release)
+
+**What was done.**  The local `/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` has all 60
+separate `ssm_alpha.weight`/`ssm_beta.weight` tensors in F32, so it was requantized with llama.cpp's own
+`llama-quantize --allow-requantize ... Q6_K 16` to
+`/llm/models/Qwen3.6/35B-A3B/Q6_K/Qwen3.6-35B-A3B-UD-Q6_K-requant.gguf` (27,844 MiB, sha256
+`86f19eead0d3446c7171cdf8e74f03eae13985958aa5fb3407a0dd3ce6e10c15`); all 60 tensors are Q6_K.  The
+`scripts/gate-gdn-epi.sh` `MODEL_Q` default now points at this file.
+
+**Validation (tree `9361097f5c14fa28a1c5788d1a18365171f092aa`, gfx1201 ROCm 10.2; `GPU=0,1,2 GPU_MERGED=0,1,2`).**
+`gate-gdn-epi.sh` **PASS** with all three arms: f32 `gate_beta decode|verify f32` (`22bfcf93c0ab` at -ub
+2/4/8/512), q4k `gdn_epi: decode q6_K rows 32 K 2048 tokens 1` / `verify q6_K ... tokens 2` (`22bfcf93c0ab` at
+-ub 2/4/8/512), merged `gate_beta_merged decode|verify q8_0` (`7b80dfd7adfe` at -ub 2/4/8, `3a103f5f5502` at
+-ub 512), each ON == OFF; GPU faults clean.  A remote Unsloth `Qwen3.6-35B-A3B-UD-Q6_K.gguf` header was also
+checked and also keeps all 60 `ssm_alpha`/`ssm_beta` tensors F32, so it was not downloaded; Qwen4's merged
+`ssm_beta_alpha` layout cannot serve the separate-weight arm.  No patch block changed; no new release/tag.
+
+Record: `archive/work/todo-480-q6k-requant/`; `scripts/gate-gdn-epi.sh` default; `TODO.md` #480 removed, #343 closed.
+
 ## 261217.022 (r551) -- release actions: tag `v20-c4b6890f8-r551`, delivery push, fork re-cut (tip `859a17783`, tree `9361097`)
 
 **What was published.**  The r551 fix commit `c6f8f57f` (tree `9361097f5c14fa28a1c5788d1a18365171f092aa`,

@@ -66,7 +66,7 @@
 #   BUILD_DIR     llama.cpp build tree   (default: ~/llama.cpp/build-rocm)
 #   LLAMA_CLI     llama-cli              (default: $BUILD_DIR/bin/llama-cli)
 #   MODEL_F32     F32-ssm_alpha GDN GGUF (default: Qwen3.6-35B-A3B UD-Q4_K_M)
-#   MODEL_Q       K-quant ssm_alpha GGUF (default: Qwen3.6-35B-A3B LMStudio Q4_K_M)
+#   MODEL_Q       K-quant ssm_alpha GGUF (default: Qwen3.6-35B-A3B Q6_K requant of the local UD-Q4_K_M)
 #   MODEL_MERGED  a qwen4exp GGUF whose ssm_beta_alpha is ONE [K, 2H] weight (default: the local
 #                 Qwen4-35B-A3B Q8_0 file; MERGED_ARM=0 skips it, and a box without the file reports)
 #   UB_LIST       ubatch sizes to sweep  (default: "1 2 4 8")
@@ -82,7 +82,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$HOME/llama.cpp/build-rocm}"
 LLAMA_CLI="${LLAMA_CLI:-$BUILD_DIR/bin/llama-cli}"
 MODEL_F32="${MODEL_F32:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}"
-MODEL_Q="${MODEL_Q:-/llm/models/Qwen3.6/35B-A3B/LMStudio-Q4_K_M/Qwen3.6-35B-A3B-Q4_K_M.gguf}"
+MODEL_Q="${MODEL_Q:-/llm/models/Qwen3.6/35B-A3B/Q6_K/Qwen3.6-35B-A3B-UD-Q6_K-requant.gguf}"
 MODEL_MERGED="${MODEL_MERGED:-/llm/models/Qwen4/35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf}"
 UB_LIST="${UB_LIST:-2 4 8 512}"
 NGEN="${NGEN:-40}"

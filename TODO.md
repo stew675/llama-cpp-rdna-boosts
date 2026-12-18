@@ -43,7 +43,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
 | **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
 | **477** | D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback | D303 measurement / parked candidate | **PARKED** — delivery QSA path stays default; integrate only after an op-level/e2e measurement — §477 |
-| **480** | `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm: no K-quant `ssm_alpha` GGUF at the gate's model path | verification debt / waiting on a model | **WAITING** — f32+merged arms PASS; Q_ARM=0 arm REPORTED — §480 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -273,22 +272,6 @@ Record: `archive/work/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5
 
 ---
 
-### 480. `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm: no model at the gate's path
-
-**What it is.** At HOP-3/4 `gate-gdn-epi.sh` passed its f32 and merged arms but recorded the Q_ARM=0 K-quant
-`ssm_alpha` arm as REPORTED: the box no longer has a K-quant `ssm_alpha` GGUF at the gate's `MODEL_Q` path
-(Q8_0 is not `mmvq_gdn_epi_type`, and the earlier b3a1f137 PASS covered that arm). This overlaps the existing
-accepted limitation `#343` for Q5_K/Q6_K/IQ4_XS `ssm_alpha` projections with no local GGUF.
-
-**Next action.** Supply or quantize a GDN model whose `ssm_alpha`/`ssm_beta` use Q4_K (or Q5_K/Q6_K/IQ4_XS),
-then run `scripts/gate-gdn-epi.sh MODEL_Q=<that file>` and check the mechanism line; or record the arm as an
-accepted limitation alongside `#343`.
-
-**Re-entry.** A suitable GGUF at `MODEL_Q`, or a gate model-path update.
-Record: `LEDGER.md` HOP-3/4, `TODO.md` accepted limitation `#343`.
-
----
-
 ## Accepted limitations (deliberately not fixed — do not re-report)
 
 These are closed or accepted: no work is owed, and no row above tracks them (see *How this file is
@@ -431,9 +414,9 @@ Three limits of the same tier, recorded together because they are one hardware s
   arm's own subject is decode width (blocks 12/14) and it lives in the MTP protocol, not here.  Record:
   `archive/work/apu-expert-gtt/MEASUREMENTS.md` §27.1 and §28.
 
-### #343 — Q5_K / Q6_K / IQ4_XS `ssm_alpha` projections are on the r304 path with no local GGUF to test it
+### #343 — Q5_K / Q6_K / IQ4_XS `ssm_alpha` projections: closed r551 by the Q6_K requant gate PASS
 
-**Accepted limitation** (r304).  Block 10's GDN gate/beta epilogue takes `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and
+**Accepted limitation (r304; CLOSED r551).**  The Q6_K requant `/llm/models/Qwen3.6/35B-A3B/Q6_K/Qwen3.6-35B-A3B-UD-Q6_K-requant.gguf` (all 60 `ssm_alpha`/`ssm_beta` tensors Q6_K) fired `gdn_epi: decode q6_K` / `verify q6_K` and passed the bit-identity arms at -ub 2/4/8/512; record `WORKLOG.md` 261217.023, `archive/work/todo-480-q6k-requant/`.  Historical text:  Block 10's GDN gate/beta epilogue takes `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` and
 `MXFP4` (`mmvq_gdn_epi_type`), but neither this box nor the contributor's has a GDN GGUF whose
 `ssm_alpha`/`ssm_beta` are `Q5_K`, `Q6_K` or `IQ4_XS`, so those three quant types run the same code path
 *untested* by anything: the class survey in `DIAGNOSTIC.md` §7.1 covers Q8_0 (most files), F32 (the UD and
