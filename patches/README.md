@@ -62,12 +62,13 @@ GEMM and fused `gate+up+SwiGLU` kernels on the gfx11 16-byte fragment shim (`mmb
 and small `BM=64/BN=32` descriptor tiles and register prefetch.  On RDNA3 `ggml_cuda_mmb_supported_mmid`
 admits only `IQ4_NL`/`IQ4_XS`; every other routed weight type stands down to stock MMQ (the BF16 routed tile
 is never a default on gfx11; RDNA4's opt-in routed BF16 row is unchanged and default off).  RDNA3/RDNA3_5
-default `routed_thresh`/`glu_thresh` to 64 (RDNA4 keeps 32).  `GGML_CUDA_MMB_ROUTED=0` is the exact stock
+default `routed_thresh`/`glu_thresh` to 64 (RDNA4 keeps 32), and default `c.routed = 1` on RDNA3/RDNA3_5
+(including RDNA3_0 from r559: gfx1100 default `-0.000004 / 100.000 %` vs stock, `+7.2 / +7.5 %` pp2048/4096).  `GGML_CUDA_MMB_ROUTED=0` is the exact stock
 fallback; `MMB_ROUTED_EXACT_CENSUS` under `MMB_LOG=1` is the non-vacuity census.  `tests/test-backend-ops.cpp`
 adds `MUL_MAT_ID`/`MUL_MAT_FUSION` IQ4_NL/IQ4_XS cases at n=512 (both tile classes, skip=0/1, fused GLU).
 The r557 skipped-slot zeroing contract is unchanged; no new env var.
 
-**Measured (tree `d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`).**  On gfx1151
+**Measured (r558 tree `d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`; r559 default extension on gfx1100 measured at tree `cfea753bb83f4aaff27a8a29d9713807f41b4603`, derived tip `940baeec1`).**  On gfx1151
 (`Qwen3.6-35B-A3B-IQ4_XS.gguf`, corpus `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048,
 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB_ROUTED=0`): r557 default **0.017507 / 97.764 % FAIL**;
 r558 default **-0.000004 / 100.000 % PASS**; greedy text default == fallback `5fe88dd55819...`; `MUL_MAT_ID`

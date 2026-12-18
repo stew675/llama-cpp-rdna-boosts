@@ -39,7 +39,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A4 resolved at r555 (`GGML_CUDA_MOE_KQ_F16` reverted to opt-in, exact IQ path decoupled); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 %, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A1-A3, A5-A6 still untriaged, §6 recommendations outstanding — §474 |
+| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A4 resolved at r555 (`GGML_CUDA_MOE_KQ_F16` reverted to opt-in, exact IQ path decoupled); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A1-A3, A5-A6 still untriaged, §6 recommendations outstanding — §474 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -178,9 +178,10 @@ left the original Tier A items and every policy recommendation open, and added o
   0.013781 / 96.427 %).
 * **A7 is RESOLVED at r558** — on RDNA3/RDNA3_5 the routed MMB path now serves only exact per-32
   `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA GEMM and fused `gate+up+SwiGLU` kernels; other routed types stand down to
-  stock MMQ.  On gfx1151 the r557 default read 0.017507 / 97.764 %, r558 default reads -0.000004 / 100.000 %
+  stock MMQ.  On gfx1151 the r557 default read 0.017507 / 97.764 %, r558/r559 default reads -0.000004 / 100.000 %
   vs `GGML_CUDA_MMB_ROUTED=0`, `MUL_MAT_ID` 1617/1617, and prefill is +12.7/+12.9/+13.1 % over the stock
-  fallback (+2.6/-0.2/+0.2 % vs r557 default, pp2048 parity).  Record:
+  fallback (+2.6/-0.2/+0.2 % vs r557 default, pp2048 parity); at r559 the default extends to gfx1100
+  (gate -0.000004 / 100.000 %, pp2048/4096 +7.2/+7.5 % vs stock).  Record:
   `wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`, `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`,
   `archive/work/rdna3-mmb-exact-routed/`, `INVARIANTS.md` r558.
 * **A4 is RESOLVED at r555** — `GGML_CUDA_MOE_KQ_F16` reverted to opt-in (`=1`) after the confident-point

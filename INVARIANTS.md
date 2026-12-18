@@ -7218,3 +7218,18 @@ Record: `WORKLOG.md` 261218.010-.011; `patches/README.md` 261218.010; `DIAGNOSTI
 Record: `WORKLOG.md` 261218.012; `patches/README.md` 261218.012; `DIAGNOSTIC.md` §10.1; `ENVIRONMENT.md`
 §10; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`; `archive/work/rdna3-mmb-exact-routed/`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`.
+
+## r559 (2026-12-18, correctness audit A7 follow-up) — exact routed MMB default extended to RDNA3_0 (gfx1100)
+
+1. **The exact routed IQ4_NL/IQ4_XS path is default ON on RDNA3_0 too.**  The old BF16 routed arm was a loss
+   on gfx1100 and had been stood down since r376; the r558 exact path was measured there under
+   `GGML_CUDA_MMB_ROUTED=1` against `=0` (stock MMQ): gate **-0.000004 / 100.000 % PASS**, `llama-bench
+   --lazy-mode off` pp2048 **7553.06 vs 7045.04 (+7.2 %)**, pp4096 **7375.29 vs 6862.37 (+7.5 %)**
+   (pp512 5249.46 vs 5020.95, noisy).  `mmb_arch_defaults`' RDNA3_0 branch now sets `c.routed = 1`, so the
+   default on gfx1100 and gfx1151 is the same exact path; `GGML_CUDA_MMB_ROUTED=0` remains the stock fallback
+   and non-IQ4 routed types still stand down to stock MMQ via the RDNA3 predicate.  r559 tree
+   `cfea753bb83f4aaff27a8a29d9713807f41b4603`, derived tip `940baeec1`.
+
+Record: `WORKLOG.md` 261218.013; `patches/README.md` 261218.012 amendment; `DIAGNOSTIC.md` §10.1;
+`ENVIRONMENT.md` §10; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`; `archive/work/rdna3-mmb-exact-routed/`.

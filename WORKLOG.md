@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.013 (r559, correctness audit A7 follow-up) -- exact routed MMB default extended to RDNA3_0 (gfx1100), block `0006`
+
+**What changed.**  `mmb_arch_defaults`' RDNA3_0 branch now sets `c.routed = 1` (was 0 since r376 when the old
+BF16 routed arm was a loss on gfx1100).  On RDNA3_0 the routed MMB path now serves the same **exact per-32
+`Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA** GEMM and fused GLU kernels as r558 default on RDNA3_5; all other routed
+types still stand down to stock MMQ via the RDNA3 predicate.  `GGML_CUDA_MMB_ROUTED=0` remains the exact
+stock fallback.
+
+**Measured on gfx1100 (`fingon`, `Qwen3.6-35B-A3B-IQ4_XS.gguf`, ctx 2048 x 8 chunks, ub 2048, base
+`GGML_CUDA_MMB_ROUTED=0`).**  Default (exact routed) vs stock base: **-0.000004 / 100.000 % PASS**;
+`llama-bench --lazy-mode off` pp512/2048/4096 default **5249.46 / 7553.06 / 7375.29 t/s** vs
+`MMB_ROUTED=0` **5020.95 / 7045.04 / 6862.37** (**+4.5 / +7.2 / +7.5 %**; pp512 noisy), so both fidelity
+and prefill are better on gfx1100.  The gfx1100 and gfx1151 defaults now take one exact path.
+
+**Release state.**  r558 was released first (`v20-c4b6890f8-r558`, tree
+`d9f6759c548b332f2a87776b6473fb76ef2f6e39`, derived tip `186f10240`, fork `rdna-boosts` refreshed to
+`186f10240`; issue #558 comment `#issuecomment-7845833291`).  This r559 revision re-cuts the same block
+`0006` with the one-line RDNA3_0 default flip; tree `cfea753bb83f4aaff27a8a29d9713807f41b4603`, derived tip
+`940baeec1`, `validate-set.sh` PASS, whole-set `all` build rc 0, canonical RDNA4 `gate-prefill-logits.sh`
+**0.000017 / 99.922 % PASS**.  The r558/r559 dead-code cleanup (removing the old BF16 routed kernels) is
+recorded as a campaign follow-up action, not done here.
+
+Record: `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`; `archive/work/rdna3-mmb-exact-routed/`;
+`INVARIANTS.md` r559; `DIAGNOSTIC.md` §10.1; `ENVIRONMENT.md` §10; `patches/README.md` 261218.012;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`.
+
 ## 261218.012 (r558, correctness audit A7) -- exact gfx11 routed MMB path for IQ4_NL/IQ4_XS, block `0006`
 
 **What changed.**  Block `0006` amended (`ggml/src/ggml-cuda/mmb.cu`, `tests/test-backend-ops.cpp`).  On

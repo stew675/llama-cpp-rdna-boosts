@@ -1,4 +1,4 @@
-From 5ed8967b4a468014585fafa9dfd784e4a8e2ec61 Mon Sep 17 00:00:00 2001
+From de2f53344c029595dc0bfd9e724f340ec5ae8ba6 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -208,7 +208,7 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 8008 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 8011 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   28 +
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 4001 ++++++++
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   25 +
@@ -226,7 +226,7 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops.cpp                    |   24 +
- 23 files changed, 14156 insertions(+), 88 deletions(-)
+ 23 files changed, 14159 insertions(+), 88 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -395,10 +395,10 @@ index c1d0704ae..ebb1dbc26 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index f1c640939..7ddd31aa0 100644
+index f1c640939..f63c1c63f 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,27 +1,6404 @@
+@@ -1,27 +1,6407 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -6537,7 +6537,10 @@ index f1c640939..7ddd31aa0 100644
 +        // moves at that near-tie (443 chars -> 428).  On the IQ4_NL arm it is 0.001836 / 99.216 % with the
 +        // text unchanged.  `GGML_CUDA_MMB_ROUTED=1` restores the routed arm on any build (and reads
 +        // 0.000001 / 100.000 % against the r375 base, i.e. the rest of r376 is inert).
-+        c.routed        = 0;
++        // r558 (A7): on RDNA3_0 the routed MMB path is now the exact per-32 IQ4_NL/IQ4_XS INT8-WMMA
++        // path; on gfx1100 it measured -0.000004 / 100.000 % vs stock and +7.1 / +6.8 % pp2048/4096,
++        // so it is default ON there too.  Other routed types stand down to stock MMQ.
++        c.routed        = 1;
 +    }
 +    // r558 (A7): on RDNA3/RDNA3_5 the exact routed INT8-WMMA IQ4_NL / IQ4_XS path prefers the
 +    // small BN=32 descriptor up to 64 compact rows per expert; measured on gfx1151 (IQ4_XS MoE,
@@ -6803,7 +6806,7 @@ index f1c640939..7ddd31aa0 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +6426,679 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +6429,679 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -7483,7 +7486,7 @@ index f1c640939..7ddd31aa0 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,5 +7112,988 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,5 +7115,988 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).
