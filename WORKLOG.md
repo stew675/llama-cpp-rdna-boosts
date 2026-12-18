@@ -16,6 +16,23 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.020 (r550) -- release actions: tag `v20-c4b6890f8-r550`, delivery push, fork re-cut (tip `8bdbfb99d`, tree `ecd2845a`)
+
+**What was published.**  The r550 fold commit `4be659ce` (tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`,
+`validate-set.sh` PASS) carries `release.json` `release=v20-c4b6890f8-r550` (base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`8bdbfb99d`, tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`).  Annotated tag **`v20-c4b6890f8-r550`** was
+placed on `4be659ce` and pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`); `main` fast-
+forwarded `6bb32458..4be659ce` and the tag ref resolves at `52e47780`.  The personal fork's `rdna-boosts` branch
+was re-cut at `.base` (`c4b6890f8`) by `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply, applied tree
+`ecd2845a744a5ed0cde93f2be67d641479052b5c` == `release.json`, deterministic tip `8bdbfb99d`; the force-with-lease
+push replaced `2d6bb505f` and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` matches.
+
+**Container images.**  The `radiance` container watcher polls for the tag and builds the ROCm 10.2 images off-
+host; `scripts/build-containers.sh --verify-only` read 3/6 tags present and the three r550 tags missing
+(`full-rocm-10.2-v20-c4b6890f8-r550`, `rocm-10.2-v20-c4b6890f8-r550`, module coverage; moving tags still on the
+previous release digest `sha256:66e1d4df13da`) -- re-run `--verify-only` once the worker reports.
+
 ## 261217.019 (r550) -- pre-existing `GGML_CUDA_GRAPH_OPT=1` segfault fixed: base-relative `is_valid()`, branch-stream fork wait and cross-stream pair-fusion guards, blocks `0000` + `0003` + `0007` + `0011` + `0016`
 
 **What landed.**  The pre-existing gate-graph-opt-streams failure recorded in 261217.017/261217.018 is fixed in
