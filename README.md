@@ -23,6 +23,21 @@
 
 ---
 
+## Our Driving Mantra
+
+The work in this repository always attempts to adhere to the following mantra:
+
+> "Correctness always has priority over performance, but having both at once is ideal!"
+
+and a corollary rule:
+
+> "Any change that trades speed for correctness must never be enabled by default"
+
+Whenever something is discovered that diverges from this mantra, we will be honest about it, and we will fix it.
+Repository users are encouraged to file issue reports if numerics correctness criteria are observed to not be met.
+
+---
+
 ## Detailed Overview
 
 A patch collection that brings **AMD RDNA-specific performance work** to
