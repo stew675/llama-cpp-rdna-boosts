@@ -16,7 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
-## 261218.001 (r553, release STOPPED for sign-off) -- PR #554 folded: four RDNA4 pieces (exact WMMA accumulation, narrow dense MMQ tiles, default-on GQA-6 prefill attention, opt-in exact hi/lo GDN prefill), blocks `0003`/`0004`/`0005` + `0012`/`0014` glue
+## 261218.002 (r553) -- release actions: PR #554 merged, tag `v20-c4b6890f8-r553`, delivery push, fork re-cut (tip `cee87d33a`, tree `00234bde`), container worker building
+
+**What was published.**  PR #554 was merged first as merge commit `40fff0d2ddec5576a07c84fba0d1b4227befbfc5`
+(first-time-contributor credit; the wip submission moved to `archive/work/rx9070-rdna4-pieces-r551/` in the release
+commit).  The promotion commit `0537048a` (tree `00234bdecdd079f5d923ed46226d9c5572dab8a9`, `release.json`
+`release=v20-c4b6890f8-r553`, base `c4b6890f8`, base_tree `01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official
++ 1 temporary = 21 default, 0 optional, derived tip `cee87d33a`) carries `validate-set.sh` **PASS** (strict 21/21
+fresh tarball, tree match, closure 0, syntax 66 == ratchet, credit clean, rung 0 unexplained / 2 new).  Annotated
+tag **`v20-c4b6890f8-r553`** was placed on `0537048a` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`); `main` fast-forwarded `bffabdfe..0537048a` after the PR merge.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes` at `.base` (`c4b6890f8`): strict 21/21 apply, applied
+tree `00234bdecdd079f5d923ed46226d9c5572dab8a9` == `release.json`, deterministic tip
+`cee87d33a81f017a1df5975df7e7187424362b04` == `.tip`; force-with-lease replaced `8d88df703` on the personal fork, and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` matches `cee87d33a81f017a1df5975df7e7187424362b04`.
+
+**Container images.**  The `radiance` container watcher picked up the tag at `05:10:02 -06:00` ("new release
+v20-c4b6890f8-r553 (last built: v20-c4b6890f8-r552); building (attempt 1/3)") and is building the 11-architecture
+ROCm 10.2 images off-host (log `~/.cache/rdna-containers/build-v20-c4b6890f8-r553.log` on `radiance`).
+`scripts/build-containers.sh --verify-only` at release-action time read **3 missing, 0 stale, 0 module-coverage, 0
+unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r553`, `rocm-10.2-v20-c4b6890f8-r553` and
+module coverage; the moving tags still carry digest `sha256:3349896f57c0`.  The wait for the worker was stopped at
+the maintainer's direction (the 11-arch build needs ~30 more minutes); re-run `scripts/build-containers.sh
+--verify-only` once the worker reports.
+
+## 261218.001 (r553) -- PR #554 folded: four RDNA4 pieces (exact WMMA accumulation, narrow dense MMQ tiles, default-on GQA-6 prefill attention, opt-in exact hi/lo GDN prefill), blocks `0003`/`0004`/`0005` + `0012`/`0014` glue
 
 **What landed.**  Contributor PR #554 (`@katalystnord`, register in `CONTRIBUTORS.md`) is folded into the layer
 blocks that own the lines: block `0003` gains the RDNA4 int8 WMMA accumulation trick (each K block starts its int32
