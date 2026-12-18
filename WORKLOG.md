@@ -16,6 +16,35 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.009 (r556) -- release actions: tag `v20-c4b6890f8-r556`, delivery push, fork re-cut (tip `44bdd6682`, tree `ece7480`), issue #558 answered
+
+**What was published.**  The r556 fix commit `1451a6919fc7dc3161fbc9b471fa757e396f283b` (tree
+`ece748036456367d26483e1d558e72c5c44a596e`, `release.json` `release=v20-c4b6890f8-r556`, base `c4b6890f8`, base_tree
+`01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip
+`44bdd6682`) carries `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 == ratchet,
+credit clean, rung 0 unexplained / 0 new), whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16,
+`check-gen-docs.sh` OK, canonical prefill-logit 0.000017 / 99.922 %, coherence Qwen3.5-4B Q8_0 `1c5d32ac537d` /
+`7e6229b260f6`, A8 gates and cost record (`benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`,
+`wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`), and gate evidence on tree `ece7480`.  Annotated tag
+**`v20-c4b6890f8-r556`** was placed on `1451a691` (tag ref `c028a852a0d52a4bea97611d8d7eabd697be4bdd`) and pushed
+with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`); `main` fast-forwarded `72d12e8b..1451a691`.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at `.base` (`c4b6890f8`), applied
+tree `ece748036456367d26483e1d558e72c5c44a596e` == `release.json`, deterministic tip
+`44bdd668282fd213f2a9676cb793402c5f58d257` == `.tip`; force-with-lease replaced `19156368d` on the personal fork,
+and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` matches.
+
+**Issue #558.**  Follow-up comment `#issuecomment-7841986211` posted without emdashes, covering the A8
+investigation, the gfx1100/gfx1151 confident-point failure, the block `0006` opt-in revert, the exact default and
+preserved opt-in cost, the local RDNA4 gates, the measured prefill cost, and the user switches
+`GGML_CUDA_MMB_DENSE=1` (whole generic dense tile) and `GGML_CUDA_MMB_DENSE_TYPES=<csv>` (per-type) to restore
+the speed at the recorded numeric tradeoff.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3 missing,
+0 stale, 0 module-coverage, 0 unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r556`,
+`rocm-10.2-v20-c4b6890f8-r556` and module coverage; the moving tags still carry the previous digest.  The r556
+image build is pending on the `radiance` worker; re-run `--verify-only` once the worker reports.
+
 ## 261218.008 (r556) -- correctness audit A8 resolved: non-RDNA4 generic BF16 MMB dense reverted to opt-in (block `0006`)
 
 **What was chosen and why.**  Item A8 of `wip/correctness-audit-2026-12-15/` (non-RDNA4 generic BF16 MMB dense path,

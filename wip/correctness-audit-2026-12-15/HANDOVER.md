@@ -1,15 +1,15 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r556 (2026-12-18, `v20-c4b6890f8-r556`, fix commit prepared; release actions pending sign-off):**
+**State after r556 (2026-12-18, tag `v20-c4b6890f8-r556`, released):**
 A4 (r555) and A8 (r556) resolved; A1-A3, A5-A7 and the policy/record work remain open.  `README.md` carries the
 per-item status table and the active list; `AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite
 them); `RESOLUTION-A4.md` and `RESOLUTION-A8.md` are the templates for a resolved item; `TODO.md` #474 is the
 open handle.  `archive/work/rdna3-mmb-bf16-precision/` holds the closed A8 measurements and raw logs.
 
 **Files to read first:** `AGENTS.md`, `TODO.md` #474, this campaign's `README.md`, `AUDIT-r542.md` (item details
-and §5/§6), `RESOLUTION-A4.md`, and `benchmarks/2026-12-18-moe-kq-f16-default-revert.md` (the pattern of a
-confident-point A/B, a BF16 baseline comparison, the per-type sweep, perf with `--lazy-mode off`, gates and
-records).
+and §5/§6), `RESOLUTION-A4.md`, `RESOLUTION-A8.md`, and the two r555/r556 benchmark records
+(`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`,
+`benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`).
 
 **Environment:** this repo (`~/llama-cpp-rdna-boosts`) holds `patches/` and the records; `~/llama.cpp`
 (`rdna-boosts` branch, build with `~/bin/build-llama-rocm`, ROCm 10.2) is where blocks are amended and rebuilt;
