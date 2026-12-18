@@ -6638,7 +6638,9 @@ Record: `WORKLOG.md` 261215.007; `DIAGNOSTIC.md` §34/§34.2; `ENVIRONMENT.md` �
    -3.5 / -3.4 %** on gfx1100 and **-19.8 / -8.7 / -8.9 %** on gfx1151.  The maintainer's decision (2026-12-15):
    r532 stays RDNA4-scoped; non-RDNA4 behaviour is unchanged and both findings live in the new campaign
    `wip/rdna3-mmb-bf16-precision/` for a follow-up session on those boxes directly.  Do not read the r532 fix as
-   covering RDNA3/RDNA3_5.
+   covering RDNA3/RDNA3_5.  **Resolved r556 (A8, `archive/work/rdna3-mmb-bf16-precision/`):** the non-RDNA4
+   generic BF16 dense path is opt-in (`GGML_CUDA_MMB_DENSE=1`); default vs same-tree `MMB=0` is -0.000005 /
+   100.000 % PASS on both boxes, and the opt-in arm preserves 0.015982 / 96.848 % as its recorded cost.
 6. **Rule.**  A default-on approximate dense path that fails the prefill-logit limit is replaced by exact
    arithmetic (or MMQ) on the arch where it is fixed, with the type removed from that arch's generic MMB sets so
    the old tile is not merely hidden behind a kill switch; a same-arch claim must be validated on every arch in
@@ -6683,7 +6685,8 @@ Record: `WORKLOG.md` 261215.009; `DIAGNOSTIC.md` §10.8; `ENVIRONMENT.md` §10.7
    gfx1100 `fingon` and gfx1151 `halo`, census `gemms=0 non_rdna4=3`); on non-RDNA4 `mmb_dense_flag()` defaults
    true and `mmb_dense_tmask()` is `~0ull`, so the generic BF16 dense tile still serves IQ3_S there and the same
    precision class applies.  It is the same deferred campaign `wip/rdna3-mmb-bf16-precision/` (the r532
-   decision), not fixed here.
+   decision), not fixed here.  **Resolved r556 (A8):** that generic non-RDNA4 BF16 dense path is now opt-in
+   (`GGML_CUDA_MMB_DENSE=1`) and the default is stock MMQ on both boxes (`archive/work/rdna3-mmb-bf16-precision/`).
 6. **Rule.**  A default-on approximate dense path that fails the prefill-logit limit is replaced by exact
    arithmetic on the arch where it is fixed, with the type removed from that arch's dense set so the old tile
    is not merely hidden behind a kill switch; a submitted op test must actually reach the new kernel at the
@@ -7109,3 +7112,40 @@ Record: `WORKLOG.md` 261218.003; `patches/README.md` 261218.003 (and blocks `000
    opt-in; coherence Qwen3.5-4B Q8_0 seed 42 n20 `1c5d32ac537d` / n24 `7e6229b260f6` == r554 and Qwen4 UD-Q4_K_XL greedy
    `9c0a06e5e82d` default == `MOE_KQ_F16=0`; MTP plain == draft-mtp `474178b72629` (acceptance 0.56552) and
    `llama-batched-bench -npl 1,4,8` measured default vs opt-in; GPU journal clean.
+
+## r556 (2026-12-18, correctness audit A8) — the generic BF16 MMB dense path is opt-in on every arch; the non-RDNA4 default is the exact MMQ/BLAS chain
+
+1. **The default reverted.**  On RDNA3_0 (`gfx1100`) and RDNA3_5 (`gfx1151`) `mmb_dense_flag()` defaulted true and
+   `mmb_dense_tmask()` returned `~0ull`, so the generic BF16 dequantizing dense tile served every quantized type
+   (and BF16 dense weights).  At the confident 27B Q5_0 GDN point (`/home/stew675/models/Qwen3.8-27B-Q5_0.gguf`,
+   `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 / chunks 8 / ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base
+   arm `GGML_CUDA_MMB=0`, base PPL 2.5097, base sha256 `1a152bba...`) the r555 default read **mean KLD 0.015982 /
+   same-top-p 96.848 %** on both boxes — over the 0.005 / 98.0 % limits — and the mixed file's `Q6_K output.weight`
+   alone left 0.002015 / 97.923 %.  Since r556 `mmb_dense_flag()` defaults false on every arch and
+   `mmb_dense_tmask()` returns 0 on non-RDNA4; `GGML_CUDA_MMB_DENSE=1` restores the pre-S10 generic dense path
+   (both quantized and BF16 weights), `=0` forces it off, and `GGML_CUDA_MMB_DENSE_TYPES=<csv>` selects individual
+   types.  RDNA4's `Q4_1` dense set, the exact per-32 Q8_0/IQ4_NL/Q5_0/IQ3_S paths and the routed/HC paths are
+   untouched.
+2. **Exact fallback and preserved opt-in cost (r556 tree `ece748036456367d26483e1d558e72c5c44a596e`, derived tip
+   `44bdd6682`).**  Default vs same-tree `GGML_CUDA_MMB=0` reads **-0.000005 / 100.000 % PASS** on both `fingon`
+   (gfx1100) and `halo` (gfx1151) (the `-0.000005` is the residual F32 MMB path; quantized dense is bit-identical
+   to `MMB=0`); `GGML_CUDA_MMB_DENSE=1` vs the same base reproduces **0.015982 / 96.848 % FAIL** on both.  The
+   `GGML_CUDA_MMB_LOG=1` generic dense launch count is 0 default vs 80 (cap) opt-in; greedy text default ==
+   `MMB=0` == opt-in `595 chars sha=4851e9241294` on both; `test-backend-ops -o MUL_MAT type_a=q5_0` passed default
+   and opt-in.
+3. **The cost of the exact default (2 interleaved `llama-bench` rounds, `--lazy-mode off`, `-ngl 99 -fa 1 -p
+   512,2048,4096 -n 0 -b 2048 -ub 2048 -r 2 -t 8`, `ROCBLAS_USE_HIPBLASLT=0`).**  Default vs opt-in
+   `GGML_CUDA_MMB_DENSE=1`: gfx1100 1217.95/1272.19/1259.23 vs 1241.15/1318.52/1303.45 t/s (-1.9 / -3.6 / -3.5 %);
+   gfx1151 392.80/450.92/445.52 vs 510.84/487.08/484.05 t/s (-23.1 / -7.4 / -8.0 %).  The faster path stays
+   opt-in; decode is not touched (`mmb_min_t`).
+4. **Verification.**  `validate-set.sh` PASS (strict 21/21, tree match, closure 0, syntax 66 == ratchet, credit
+   clean, rung 0); whole-set `all` build rc 0; canonical `gate-prefill-logits.sh` 0.000017 / 99.922 %;
+   `gate-mmb-fp8.sh` and `gate-mmb-i8.sh` PASS on gfx1201 (non-RDNA4 inertness arms OWED/skipped on an RDNA4
+   box); `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; GPU journal clean.
+5. **Rule.**  A generic default-on approximate dense path that fails the prefill-logit limits is reverted to
+   opt-in on every arch where it is the default, not merely replaced on one arch while another arch's identical
+   tile keeps shipping; the faster path remains reachable through the existing switch, with its cost recorded.
+
+Record: `WORKLOG.md` 261218.008; `patches/README.md` 261218.008; `DIAGNOSTIC.md` §10.2/§10.3; `ENVIRONMENT.md`
+§10.2/§10.7/§10.8; `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`; `archive/work/rdna3-mmb-bf16-precision/`.

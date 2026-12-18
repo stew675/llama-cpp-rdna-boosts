@@ -1,9 +1,10 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r555 (2026-12-18, tag `v20-c4b6890f8-r555`):** A4 resolved; A1-A3, A5-A8 and the policy/record
-work remain open.  `README.md` carries the per-item status table and the active list; `AUDIT.md` and
-`AUDIT-r542.md` are dated snapshots (do not rewrite them); `RESOLUTION-A4.md` is the template for a resolved
-item; `TODO.md` #474 is the open handle.
+**State after r556 (2026-12-18, `v20-c4b6890f8-r556`, fix commit prepared; release actions pending sign-off):**
+A4 (r555) and A8 (r556) resolved; A1-A3, A5-A7 and the policy/record work remain open.  `README.md` carries the
+per-item status table and the active list; `AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite
+them); `RESOLUTION-A4.md` and `RESOLUTION-A8.md` are the templates for a resolved item; `TODO.md` #474 is the
+open handle.  `archive/work/rdna3-mmb-bf16-precision/` holds the closed A8 measurements and raw logs.
 
 **Files to read first:** `AGENTS.md`, `TODO.md` #474, this campaign's `README.md`, `AUDIT-r542.md` (item details
 and §5/§6), `RESOLUTION-A4.md`, and `benchmarks/2026-12-18-moe-kq-f16-default-revert.md` (the pattern of a
@@ -20,16 +21,16 @@ local models live under `/llm/models/` (including the Qwen4-35B-A3B BF16 baselin
 
 ```
 Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
-at the r555 checkpoint: read README.md (item status and active list), AUDIT-r542.md (item details and §5/§6),
-RESOLUTION-A4.md and benchmarks/2026-12-18-moe-kq-f16-default-revert.md first.
+at the r556 checkpoint: read README.md (item status and active list), AUDIT-r542.md (item details and §5/§6),
+RESOLUTION-A4.md, RESOLUTION-A8.md and the two benchmark records first.
 
 Goal: pick ONE remaining open item from the active list, investigate it, and drive the fix through to
 release.  The campaign resolves one item per session.
 
 Current active items: A1 LLAMA_HC_MIX_Q6K, A2 LLAMA_FUSED_HC_MIX, A3 LLAMA_FUSED_DSV4_HC_PRE/_POST,
 A5 LLAMA_SEQPAR, A6 GGML_CUDA_MMB_TINY_BF16_XH / GGML_CUDA_MMB_BF16_DENSE, A7 GGML_CUDA_MMB_ROUTED,
-A8 non-RDNA4 generic BF16 MMB dense (gfx11 boxes), plus the remaining record contradictions (§5) and the
-default-on numeric policy / gate instrumentation (§6).  A4 is resolved at r555.
+plus the remaining record contradictions (§5) and the default-on numeric policy / gate instrumentation (§6).
+A4 is resolved at r555 and A8 at r556.
 
 The delivery mantra: "Correctness always has priority over performance, but having both at once is ideal!"
 and "Any change that trades speed for correctness must never be enabled by default".  If an item is simply a

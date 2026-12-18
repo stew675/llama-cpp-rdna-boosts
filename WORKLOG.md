@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.008 (r556) -- correctness audit A8 resolved: non-RDNA4 generic BF16 MMB dense reverted to opt-in (block `0006`)
+
+**What was chosen and why.**  Item A8 of `wip/correctness-audit-2026-12-15/` (non-RDNA4 generic BF16 MMB dense path,
+default-on on RDNA3_0/RDNA3_5, measured FAIL on both gfx1100 and gfx1151, deferred at r532 in
+`wip/rdna3-mmb-bf16-precision/`).  On the confident 27B Q5_0 GDN point
+(`/home/stew675/models/Qwen3.8-27B-Q5_0.gguf`, 505 Q5_0 + Q6_K output; `prompts/kld-corpus-35b-in-domain.txt`
+sha256 `0818e79e012ed7e4...`, ctx 2048 x 8 chunks, ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base arm
+`GGML_CUDA_MMB=0`, base PPL 2.5097, base sha256 `1a152bba...`) the r555 default reads **mean KLD 0.015982 /
+same-top-p 96.848 % FAIL** on both `fingon` (gfx1100) and `halo` (gfx1151).  The mixed file's `Q6_K output.weight`
+alone also carried a 0.002015 / 97.923 % residual; the generic tile served every quantized type (and BF16 dense
+weights).  Per the delivery rule (a path over the 0.005 / 98.0 % limits is never a default), the default reverts
+to the exact MMQ/BLAS chain and the faster pre-S10 path stays opt-in under the existing switch.
+
+**What shipped.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`): `mmb_dense_flag()` now defaults false on every
+arch, `mmb_dense_tmask()` returns `0` on non-RDNA4 instead of `~0ull`, and the comments record the A8 debt and
+the switch.  `GGML_CUDA_MMB_DENSE=1` restores the pre-S10 generic dense path (quantized + BF16 weights), `=0`
+forces it off, `GGML_CUDA_MMB_DENSE_TYPES=<csv>` selects individual types; RDNA4's `Q4_1` dense set, the exact
+per-32 Q8_0/IQ4_NL/Q5_0/IQ3_S paths and the routed/HC paths are untouched.  Blocks `0000`-`0005`, `0007`-`0019`
+and `0300` replayed strictly; 21 default patches, no block added or renumbered; tree
+`ece748036456367d26483e1d558e72c5c44a596e`, derived tip `44bdd6682`, `release.json` re-derived to
+`v20-c4b6890f8-r556`.
+
+**Measured on both gfx11 boxes.**  Default vs same-tree `GGML_CUDA_MMB=0`: **-0.000005 / 100.000 % PASS** on
+both (the -0.000005 is the residual F32 MMB path; quantized dense is bit-identical to `MMB=0`).
+`GGML_CUDA_MMB_DENSE=1` vs the same base reproduces **0.015982 / 96.848 % FAIL** on both.  `GGML_CUDA_MMB_LOG=1`
+generic dense launch count: default 0, opt-in 80 (log cap) on both; greedy text default == `MMB=0` == opt-in
+`595 chars sha=4851e9241294` on both; `test-backend-ops -o MUL_MAT type_a=q5_0` passed default and opt-in.
+Performance (`llama-bench -ngl 99 -fa 1 -p 512,2048,4096 -n 0 -b 2048 -ub 2048 -r 2 -t 8 --lazy-mode off`,
+`ROCBLAS_USE_HIPBLASLT=0`, 2 interleaved rounds) default vs opt-in `MMB_DENSE=1`: gfx1100 1217.95 / 1272.19 /
+1259.23 vs 1241.15 / 1318.52 / 1303.45 t/s (**-1.9 / -3.6 / -3.5 %**); gfx1151 392.80 / 450.92 / 445.52 vs
+510.84 / 487.08 / 484.05 t/s (**-23.1 / -7.4 / -8.0 %**).
+
+**Local RDNA4 checks.**  `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 ==
+ratchet, credit clean, rung 0 unexplained / 0 new); whole-set `all` build rc 0; canonical `gate-prefill-logits.sh`
+**0.000017 / 99.922 %**; `gate-mmb-fp8.sh` PASS (default bit-identical, cost recorded; non-RDNA4 inertness arm OWED
+on gfx1201); `gate-mmb-i8.sh` PASS (20 passed, 0 failed; non-RDNA4 inertness skipped on gfx1201);
+`check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; GPU journal clean.
+
+**Records.**  `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`; campaign `wip/rdna3-mmb-bf16-precision/` moved whole to
+`archive/work/rdna3-mmb-bf16-precision/` with raw logs; `TODO.md` #474, `wip/CAMPAIGNS.md`, `INVARIANTS.md` r556,
+`DIAGNOSTIC.md` §10.2/§10.3, `ENVIRONMENT.md` §10.2/§10.7/§10.8, `patches/README.md` 261218.008, `CONTRIBUTORS.md`
+rows updated.  Release actions (tag `v20-c4b6890f8-r556`, fork refresh, issue #558 follow-up) follow the fix commit.
+
 ## 261218.007 (r555) -- release actions: tag `v20-c4b6890f8-r555`, delivery push, fork re-cut (tip `19156368d`, tree `8f841f7c`), campaign A4 marked resolved, issue #558 answered
 
 **What was published.**  The r555 fix commit `16a64b54b63412df5b523ba85cf9f6153b63bbbf` (tree

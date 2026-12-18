@@ -551,11 +551,14 @@ the default path is bit-identical; `GGML_CUDA_MMB_BF16_DENSE=1` is the only way 
 With hipBLASLt off, a qwen4exp model's BF16 dense GEMMs (the hyper-connection mixer, the BF16 router, the
 shared-expert gate) fall back to rocBLAS's own Tensile kernels, which cost that model a large share of its
 prefill; they now take MMB's bf16-WMMA tile from 33 tokens.  So on a ROCm line where the pin is mandatory this
-makes the pin cheap, and on a newer line nothing fires unless the user pins for another reason.
+makes the pin cheap, and on a newer line nothing fires unless the user pins for another reason.  The generic dense
+switch `GGML_CUDA_MMB_DENSE` is not pin-gated (it controls the generic dense tile on every arch; off by default
+since r556, A8); its row is in the table below.
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMB_BF16_DENSE` | **on** (RDNA4, and only while `ROCBLAS_USE_HIPBLASLT=0`) | kill-switch (+ force) | `=0` restores the rocBLAS/Tensile path; `=1` forces it on even with hipBLASLt on (A/B only — the output then moves).  The arch default is an RDNA4 row field, so RDNA3_5/RDNA3_0 keep the previous behaviour exactly. |
+| `GGML_CUDA_MMB_BF16_DENSE` | **on** (RDNA4, and only while `ROCBLAS_USE_HIPBLASLT=0`) | kill-switch (+ force) | `=0` restores the rocBLAS/Tensile path; `=1` forces it on even with hipBLASLt on (A/B only — the output then moves).  The arch default is an RDNA4 row field; on RDNA3_5/RDNA3_0 the generic BF16 dense path itself is opt-in since r556 (see `GGML_CUDA_MMB_DENSE`). |
+| `GGML_CUDA_MMB_DENSE` | **off** on every arch | **opt-in** (force on/off) | The generic BF16 dequantizing dense tile (`mmb_dense_flag()` / `mmb_dense_tmask()`): off by default on every arch since r556 (A8).  `=1` restores the pre-S10 gfx11 path for all quantized dense types AND BF16 dense weights; `=0` forces it off; `GGML_CUDA_MMB_DENSE_TYPES=<csv>` opts in individual types.  On non-RDNA4 the default is the exact MMQ/BLAS chain: the old default failed the prefill-logit limits on the 27B Q5_0 point on both gfx1100 and gfx1151 (mean KLD **0.015982 / same-top-p 96.848 %** vs `MMB=0`), while the r556 default reads -0.000005 / 100.000 % PASS; the opt-in path costs pp512/2048/4096 -1.9 / -3.6 / -3.5 % on gfx1100 and -23.1 / -7.4 / -8.0 % on gfx1151 (`--lazy-mode off`).  RDNA4's dense set (`Q4_1`) and its exact paths are unaffected. |
 | `GGML_CUDA_MMB_TINY_M_BF16` | **on** (RDNA4) | kill-switch | BF16 weights with `M <= 8` (the shared-expert gate at `M=1`, the BF16 hc inject at `M=4`) take the warp-per-token kernel instead of padding a 256-row tile.  `=0` = the dense tile. |
 | `GGML_CUDA_MMB_TINY_BF16_XH` | **on** | kill-switch | That kernel reads the **bf16** copy of its activation rather than the F32 tensor.  **Not bit-identical** — it rounds the activation exactly as the dense tile does, so it is part of the pinned-mode family switch: judge it with the prefill-logit gate, never a text diff alone.  `=0` = F32 read. |
 | `GGML_CUDA_MMB_PRODUCER_BF16` | **on** | kill-switch | Takes the **RNE bf16 copy the qwen4exp prefill producers already wrote** instead of converting again.  Same rounding, same key as the cuBLAS lookup, **bit-identical**.  `=0` = always convert.  Only a BF16 weight routed here takes the producer copy. |
@@ -573,7 +576,7 @@ is absent entirely (the variable unset) is not detected and pays the Tensile cos
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMB_FP4_PERM` | **on** | kill-switch | `0` restores the pre-r382 NVFP4 dequant **and the pre-r409 MXFP4 one**.  NVFP4: the E2M1 values from one `kvalues_fp4` table load per value inside `store_lds_a` (between the barriers around the LDS write), the bf16 pack with `mmb_pack2`'s round-to-nearest adds, and no `load_regs` prefetch — i.e. template value **WTYPE 19**, which is the old code and not a new weight format.  MXFP4: `mmb_dq_row_mxfp4` with the same table loads and the rounding pack — template value **WTYPE 20**, likewise the old code and not a weight format.  The default takes the table from four registers by `v_perm_b32` byte permutes (`mmb_fp4_lut4`) and packs without the rounding (`mmb_pack2_exact`) for both types (WTYPE 15 / 14), and prefetches NVFP4's 36-byte block like WTYPE 0.  It is **bit-identical** in both cases (a UE4M3 x E2M1 product has at most 6 significant bits and an E8M0 x E2M1 one at most 2, and bf16 holds 8, so the rounding is a no-op — `INVARIANTS.md` r382 / r409), so this is a bisect/A/B arm and never a supported configuration.  Reachable only where FP4 takes MMB at all: **by default on gfx1100/gfx1151**, never on RDNA4 (its weight-type masks exclude `nvfp4` and `mxfp4` — `GGML_CUDA_MMB_TYPES=nvfp4 GGML_CUDA_MMB_DENSE_TYPES=nvfp4`, or the same with `mxfp4`, is how those arms are forced).  Gate: `scripts/gate-prefill-logits.sh` over the two arms (reads -0.000000 / 100.000 %), plus same-seed text. |
+| `GGML_CUDA_MMB_FP4_PERM` | **on** | kill-switch | `0` restores the pre-r382 NVFP4 dequant **and the pre-r409 MXFP4 one**.  NVFP4: the E2M1 values from one `kvalues_fp4` table load per value inside `store_lds_a` (between the barriers around the LDS write), the bf16 pack with `mmb_pack2`'s round-to-nearest adds, and no `load_regs` prefetch — i.e. template value **WTYPE 19**, which is the old code and not a new weight format.  MXFP4: `mmb_dq_row_mxfp4` with the same table loads and the rounding pack — template value **WTYPE 20**, likewise the old code and not a weight format.  The default takes the table from four registers by `v_perm_b32` byte permutes (`mmb_fp4_lut4`) and packs without the rounding (`mmb_pack2_exact`) for both types (WTYPE 15 / 14), and prefetches NVFP4's 36-byte block like WTYPE 0.  It is **bit-identical** in both cases (a UE4M3 x E2M1 product has at most 6 significant bits and an E8M0 x E2M1 one at most 2, and bf16 holds 8, so the rounding is a no-op — `INVARIANTS.md` r382 / r409), so this is a bisect/A/B arm and never a supported configuration.  Reachable only where FP4 takes MMB at all: on gfx1100/gfx1151 only through the opt-in generic dense path (`GGML_CUDA_MMB_DENSE=1` or `GGML_CUDA_MMB_DENSE_TYPES=nvfp4`/`mxfp4`; the generic non-RDNA4 dense path is default-off since r556, A8), never on RDNA4 (its weight-type masks exclude `nvfp4` and `mxfp4`).  Gate: `scripts/gate-prefill-logits.sh` over the two arms (reads -0.000000 / 100.000 %), plus same-seed text. |
 
 ### 10.4 `GGML_CUDA_MMB_FP8` — kill-switch order, census, and the cost-record gate (block `0006`)
 
@@ -725,9 +728,10 @@ MMB_IQ4NL_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=240 dense_128=1
 
 `gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why an IQ4_NL GEMM was declined
 (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
-`T < min_t`).  On a **non-RDNA4** box a long prompt is served by the generic MMB dense path there and prints
-nothing, but a prompt in `[128, mmb_min_t)` prints the `non_rdna4` fallback line -- the same pattern as
-`MMB_Q80_CENSUS`; the arm is runtime-inert there (default text == `_IQ4NL_I8=0`).  `short_t > 0` is always
+`T < min_t`).  On a **non-RDNA4** box the generic MMB dense path is default-off since r556 (opt-in
+`GGML_CUDA_MMB_DENSE=1`), so the long prompt is handled by stock MMQ and prints nothing; a prompt in
+`[128, mmb_min_t)` still prints the `non_rdna4` fallback line -- the same pattern as `MMB_Q80_CENSUS`; the arm
+is runtime-inert there (default text == `_IQ4NL_I8=0`).  `short_t > 0` is always
 there on a decode run, and a short-only run emits no line (so a sub-`MIN_T` prompt is silent).
 
 **Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` IQ4_NL cases that reach the arm at
@@ -767,9 +771,9 @@ MMB_Q50_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=4 dense_128=1 den
 
 `gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why a Q5_0 GEMM was declined
 (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
-`T < min_t`).  **RDNA3/RDNA3_5 are unchanged** in this release: the exact path is RDNA4-only and their generic
-BF16 dense Q5_0 path is the recorded precision debt in `wip/rdna3-mmb-bf16-precision/` (do not read this section
-as a fix there).
+`T < min_t`).  **RDNA3/RDNA3_5 are exact since r556** (A8): the exact path here is RDNA4-only, while the
+non-RDNA4 generic BF16 dense tile (which served Q5_0) is opt-in (`GGML_CUDA_MMB_DENSE=1`) and the default is stock
+MMQ; the closed debt record is `archive/work/rdna3-mmb-bf16-precision/`.
 
 **Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` Q5_0 cases that reach the arm at
 the default `min_t` (`m=48,n=257,k=320` and `m=193,n=257,k=320` for the `<64,64>` tile and partial M/T;
@@ -812,10 +816,10 @@ MMB_IQ3S_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=4 dense_128=1 de
 
 `gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why an IQ3_S GEMM was declined
 (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
-`T < min_t`).  **RDNA3/RDNA3_5 are unchanged** in this release: the exact path is RDNA4-only and their generic
-BF16 dense IQ3_S path is the recorded precision debt in `wip/rdna3-mmb-bf16-precision/` (do not read this section
-as a fix there).  On those boxes the `non_rdna4` fallback line prints for a prompt in `[128, mmb_min_t)` (the
-same pattern as `MMB_IQ4NL_CENSUS` / `MMB_Q80_CENSUS`), so "silent on non-RDNA4" holds on a long prompt only.
+`T < min_t`).  **RDNA3/RDNA3_5 are exact since r556** (A8): the exact path here is RDNA4-only, while the
+non-RDNA4 generic BF16 dense tile (which served IQ3_S) is opt-in (`GGML_CUDA_MMB_DENSE=1`) and the default is stock
+MMQ; the closed debt record is `archive/work/rdna3-mmb-bf16-precision/`.  On those boxes the `non_rdna4` fallback
+line still prints for a prompt in `[128, mmb_min_t)` (the same pattern as `MMB_IQ4NL_CENSUS` / `MMB_Q80_CENSUS`).
 
 **Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` IQ3_S cases that reach the arm at
 the default `min_t` (`m=48,n=257,k=256` and `m=193,n=257,k=256` for the `<64,64>` tile and partial M/T;

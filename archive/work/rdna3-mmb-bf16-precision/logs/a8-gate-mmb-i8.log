@@ -1,0 +1,57 @@
+==> gate-mmb-i8.sh -- opt-in RDNA4 FWHT-256/1x256 int8 dense GEMM + fused SwiGLU (GGML_CUDA_MMB_I8)
+    cli=/home/stew675/llama.cpp/build-rocm/bin/llama-cli
+    model=/llm/models/Qwen3.8/27B/Q8_0/Qwen3.8-27B-Q8_0.gguf  dev=0  ngen=24 runs=2  kld point=ctx 512/ch 10/ub 2048
+    logs=/tmp/tmp.6197webEFZ
+
+==> 1. default arm (GGML_CUDA_MMB_I8 unset)
+  PASS  1.1 default arm stable across 2 runs (sha=f89b858b7fbd)
+  PASS  1.2 GGML_CUDA_MMB_I8=0 == unset, byte for byte
+  SKIP  1.3 pre-amendment build identity (BASELINE_CLI not given)
+  PASS  1.5 default arm emits NO MMB_I8_CENSUS line under MMB_LOG=1
+
+==> 2. mechanism, kill-switch order, and the box's arch
+    census: MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=396 dense=270(q4k=0,q5k=0,q6k=0,q80=270,iq4xs=0,iq4nl=0) glu_pairs=63(q4k=0,q5k=0,q6k=0,q80=63,iq4xs=0,iq4nl=0) act_cvt=253 act_hit=80 fallback=96(mmb_off=0,non_rdna4=0,type=0,shape=96(m_lt_128=96,k_not_mult=0,noncontig=0,rows=0),short_t=1725)
+  PASS  2.1 I8=1 fires: gemms=396 glu_pairs=63 -> this box is RDNA4
+  PASS  2.2 I8_GLU=0 keeps the dense GEMMs (dense=396) and stops only the fused lane (glu=0, glu_pairs=0)
+  PASS  2.3 MMB=0 stops the arm as well (mmb=0 gemms=0 mmb_off=303)
+  PASS  2.4 MMB=0 I8=1 text == MMB=0 default text (sha=f89b858b7fbd)
+
+==> 3. fused gate+up+SwiGLU == the unfused chain (KLD)
+  PASS  3.1 fused GLU vs unfused chain: mean KLD -0.000000 / same-top-p 100.000 % (limits 0.00005 / 99.99)
+  PASS  3.2 the fused lane really ran (glu_pairs=63)
+
+==> 4. short prompt (< GGML_CUDA_MMB_I8_MIN_T) inert
+  PASS  4.1 short prompt text identical under I8=1 (sha=e2645d166659)
+  PASS  4.2 short prompt emits NO census line (the arm never launched)
+
+==> 5. cost record against the exact path (this build's default arm)
+  REC   Q4_K    mean KLD 0.000881 / same-top-p 98.157 %
+        MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=380 dense=310(q4k=93,q5k=111,q6k=21,q80=8,iq4xs=72,iq4nl=5) glu_pairs=35(q4k=5,q5k=9,q6k=0,q80=0,iq4xs=20,iq4nl=1) act_cvt=243 act_hit=102 fallback=97(mmb_off=0,non_rdna4=0,type=1(iq3_s),shape=96(m_lt_128=96,k_not_mult=0,noncontig=0,rows=0),short_t=1895)
+  PASS  5 Q4_K    recorded within the catastrophic ceiling (0.05)
+  REC   Q5_K    mean KLD 0.000870 / same-top-p 98.235 %
+        MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=396 dense=318(q4k=11,q5k=135,q6k=132,q80=25,iq4xs=13,iq4nl=2) glu_pairs=39(q4k=0,q5k=27,q6k=9,q80=0,iq4xs=3,iq4nl=0) act_cvt=253 act_hit=104 fallback=96(mmb_off=0,non_rdna4=0,type=0,shape=96(m_lt_128=96,k_not_mult=0,noncontig=0,rows=0),short_t=1825)
+  PASS  5 Q5_K    recorded within the catastrophic ceiling (0.05)
+  REC   Q6_K    mean KLD 0.000912 / same-top-p 98.078 %
+        MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=396 dense=270(q4k=0,q5k=0,q6k=222,q80=48,iq4xs=0,iq4nl=0) glu_pairs=63(q4k=0,q5k=0,q6k=63,q80=0,iq4xs=0,iq4nl=0) act_cvt=253 act_hit=80 fallback=0(mmb_off=0,non_rdna4=0,type=0,shape=0(m_lt_128=0,k_not_mult=0,noncontig=0,rows=0),short_t=1629)
+  PASS  5 Q6_K    recorded within the catastrophic ceiling (0.05)
+  REC   Q8_0    mean KLD 0.000838 / same-top-p 97.647 %
+        MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=396 dense=270(q4k=0,q5k=0,q6k=0,q80=270,iq4xs=0,iq4nl=0) glu_pairs=63(q4k=0,q5k=0,q6k=0,q80=63,iq4xs=0,iq4nl=0) act_cvt=253 act_hit=80 fallback=96(mmb_off=0,non_rdna4=0,type=0,shape=96(m_lt_128=96,k_not_mult=0,noncontig=0,rows=0),short_t=1725)
+  PASS  5 Q8_0    recorded within the catastrophic ceiling (0.05)
+  SKIP  5 IQ4_XS  no model file (/llm/models/Qwen3.8/27B/IQ4_XS/Qwen3.8-27B-IQ4_XS.gguf) -- the arm's cost on this layout is UNKNOWN, not zero
+  REC   IQ4_NL  mean KLD 0.000794 / same-top-p 98.627 %
+        MMB_I8_CENSUS dev=0 mmb=1 glu=1 min_t=128 fwht=256 blk=256 gemms=396 dense=302(q4k=0,q5k=2,q6k=77,q80=61,iq4xs=0,iq4nl=162) glu_pairs=47(q4k=0,q5k=0,q6k=0,q80=0,iq4xs=0,iq4nl=47) act_cvt=253 act_hit=96 fallback=0(mmb_off=0,non_rdna4=0,type=0,shape=0(m_lt_128=0,k_not_mult=0,noncontig=0,rows=0),short_t=1703)
+  PASS  5 IQ4_NL  recorded within the catastrophic ceiling (0.05)
+  NOTE  this is a COST RECORD, not a purity verdict: the arm is opt-in and can never be a default,
+        and a value that reads near 0.005 / 98.0 % is the ARM's measured cost, not a pass.
+
+==> 6. non-RDNA4 (gfx1100 / gfx1150 / gfx1151) inertness
+  SKIP  6 this box IS RDNA4 -- run the gate again on gfx1100/gfx1151 to grade inertness
+
+==> 7. multi-GPU -sm tensor
+  PASS  7.1 0,2 -sm tensor: I8=1 text == default (sha=f89b858b7fbd)
+  PASS  7.2 0,2 -sm tensor: census on 2/2 rank(s), every rank served GEMMs
+  PASS  7.1 0,1,2 -sm tensor: I8=1 text == default (sha=f89b858b7fbd)
+  PASS  7.2 0,1,2 -sm tensor: census on 3/3 rank(s), every rank served GEMMs
+
+==> 20 passed, 0 failed, 3 skipped
+==> PASS: gate-mmb-i8

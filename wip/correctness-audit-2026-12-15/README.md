@@ -1,9 +1,9 @@
 # Correctness-divergence audit campaign
 
-**Status: OPEN (`TODO` #474), one item resolved.**  The campaign records here are `wip/`-only and are
+**Status: OPEN (`TODO` #474), two items resolved.**  The campaign records here are `wip/`-only and are
 never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
-they are resolved (A4 at r555).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not rewritten;
-this `README.md` carries the current item status and the active list.
+they are resolved (A4 at r555, A8 at r556).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
+rewritten; this `README.md` carries the current item status and the active list.
 
 This campaign holds the correctness-divergence audits of the delivery. The scope is **documented
 numeric/correctness divergences** against the delivery's own prefill-logit limits (mean KLD <= 0.005,
@@ -22,6 +22,9 @@ session that resolves an item applies its fix, gates and release record through 
   the still-outstanding §6 recommendations.
 * [`RESOLUTION-A4.md`](RESOLUTION-A4.md) -- the r555 resolution of A4 (`GGML_CUDA_MOE_KQ_F16` reverted to
   opt-in, exact INT8-WMMA IQ path decoupled; record `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
+* [`RESOLUTION-A8.md`](RESOLUTION-A8.md) -- the r556 resolution of A8 (non-RDNA4 generic BF16 MMB dense
+  reverted to opt-in `GGML_CUDA_MMB_DENSE=1`; record
+  `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`).
 * [`HANDOVER.md`](HANDOVER.md) -- the next-session cold-start prompt and current checkpoint.
 
 ## Item status
@@ -35,21 +38,21 @@ session that resolves an item applies its fix, gates and release record through 
 | A5 | `LLAMA_SEQPAR` | **OPEN** |
 | A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **OPEN** |
 | A7 | `GGML_CUDA_MMB_ROUTED` | **OPEN** |
-| A8 | non-RDNA4 generic BF16 MMB dense | **OPEN** (deferred, `wip/rdna3-mmb-bf16-precision/`) |
+| A8 | non-RDNA4 generic BF16 MMB dense | **RESOLVED at r556** -- reverted to opt-in (`GGML_CUDA_MMB_DENSE=1`); confident-point default vs `MMB=0` -0.000005 / 100.000 % PASS on gfx1100 and gfx1151, opt-in preserves 0.015982 / 96.848 % on both; perf cost recorded (`RESOLUTION-A8.md`, `archive/work/rdna3-mmb-bf16-precision/`) |
 
 ## What remains (active)
 
 Tracked as `TODO` **#474**:
 
-1. Decide A8 (`wip/rdna3-mmb-bf16-precision/README.md`).
-2. Triage A1-A3 and A5-A7: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL
-   table and a visible switch.  (A4 is resolved at r555 -- see the item status table and `RESOLUTION-A4.md`.)
-3. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
-4. Reconcile the remaining record contradictions (DSV4 pre/post, Q8_0 mixer, `q8ce` floor wording,
+1. Triage A1-A3 and A5-A7: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL
+   table and a visible switch.  (A4 is resolved at r555 and A8 at r556 -- see the item status table,
+   `RESOLUTION-A4.md` and `RESOLUTION-A8.md`.)
+2. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
+3. Reconcile the remaining record contradictions (DSV4 pre/post, Q8_0 mixer, `q8ce` floor wording,
    `MMB_TINY_BF16_XH` vs `MMB_HC16`, `MOE_KQ_F16` reach; the `MOE_KQ_F16` purity-vs-flip contradiction is
    resolved by r555).
-5. Add the gate/evidence instrumentation check (recommendation 4).
-6. Decide the documented issue-#538 `--kv-unified` prefix residual and close the r541/r542 cross-arch
+4. Add the gate/evidence instrumentation check (recommendation 4).
+5. Decide the documented issue-#538 `--kv-unified` prefix residual and close the r541/r542 cross-arch
    validation gaps.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; release `v20-c4b6890f8-r555` (A4).
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4), `v20-c4b6890f8-r556` (A8).

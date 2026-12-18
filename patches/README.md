@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.008 amendment (r556, correctness audit A8): the non-RDNA4 generic BF16 MMB dense path reverts to opt-in, block `0006`
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`): `mmb_dense_flag()` now defaults false on every arch (it was true on non-RDNA4 and false on RDNA4), and `mmb_dense_tmask()` returns `0` on non-RDNA4 instead of `~0ull` so `mmb_dense_type_ok()` no longer admits every quantized type while the flag is off.  `GGML_CUDA_MMB_DENSE=1` restores the pre-S10 generic dense path (all quantized types and BF16 dense weights), `=0` forces it off, `GGML_CUDA_MMB_DENSE_TYPES=<csv>` opts in individual types.  RDNA4's dense set (`Q4_1`), the RDNA4 exact per-32 Q8_0/IQ4_NL/Q5_0/IQ3_S paths and the routed/HC paths are untouched; only the comments change around the r532/r533 debt notes.
+
+**Why.**  Correctness audit A8 (`wip/correctness-audit-2026-12-15/AUDIT-r542.md`): on gfx1100 (`fingon`) and gfx1151 (`halo`) the generic BF16 dequantizing dense tile served every quantized type (`Q5_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q8_0`, `IQ*`, FP4, ...) and failed the 0.005 / 98.0 % prefill-logit limits on the confident 27B Q5_0 GDN point (`/home/stew675/models/Qwen3.8-27B-Q5_0.gguf`, `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB=0`, base PPL 2.5097): **0.015982 / 96.848 %** on both.  A path over the limits is not a default; the faster pre-S10 path stays available behind the existing opt-in switch.
+
+**Measured (tree `ece748036456367d26483e1d558e72c5c44a596e`, derived tip `44bdd6682`, both gfx11 boxes unless noted).**  Default vs same-tree `GGML_CUDA_MMB=0` reads **-0.000005 / 100.000 % PASS** on both boxes; `GGML_CUDA_MMB_DENSE=1` vs the same base preserves **0.015982 / 96.848 % FAIL** on both.  `GGML_CUDA_MMB_LOG=1` generic dense launches: default 0, opt-in 80 (cap); greedy text default == `MMB=0` == opt-in `595 chars sha=4851e9241294` on both; `test-backend-ops -o MUL_MAT type_a=q5_0` passed default and opt-in.  `llama-bench --lazy-mode off` (2 interleaved rounds, pp512/2048/4096) default vs opt-in: gfx1100 -1.9 / -3.6 / -3.5 %, gfx1151 -23.1 / -7.4 / -8.0 %.  Local RDNA4: canonical prefill-logit **0.000017 / 99.922 %**, `gate-mmb-fp8.sh` and `gate-mmb-i8.sh` PASS, `validate-set.sh` PASS, whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16.  Record: `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`.
+
+**Tree.**  Block `0006` amended; blocks `0000`-`0005`, `0007`-`0019` and `0300` replayed strictly; 21 default patches, no block added or renumbered; tree `ece748036456367d26483e1d558e72c5c44a596e`, derived tip `44bdd6682`, `release.json` re-derived to `v20-c4b6890f8-r556`.
+
 ### 261218.006 amendment (r555, correctness audit A4): `GGML_CUDA_MOE_KQ_F16` reverts to opt-in and is decoupled from the exact INT8-WMMA IQ path, blocks `0006` + `0012` (plus `common-context.cuh`'s census comment in `0006`)
 
 **What it carries.**  `mmq-moe-kq-f16.cu` (block `0006`): `ggml_cuda_moe_kq_f16_mode()` now defaults OFF (`GGML_CUDA_MOE_KQ_F16=1` opts in), the k-quant `type_ok` predicate requires that mode while the IQ/Q2_0 predicate stays the default-on exact path (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ, `GGML_CUDA_MOE_KQ_F16_IQ=1` still selects the opt-in f16 IQ arm), the fused-GLU admission no longer requires the k-quant mode, and the host guard admits when any of the three paths is enabled.  `common-context.cuh` (block `0006`) updates the `moe_kq_census` comment; `mmq.cu` (block `0012`) drops the k-quant-only mode clause from the triple-fusion matcher and updates the two call-site comments.  The default tree is the exact chain again: the bit-identical int8 kernel (`mmq-moe-kq.cu`) for Q4_K / Q5_K, routed MMQ for Q6_K, and the exact INT8-WMMA IQ path for IQ/Q2_0.
@@ -522,7 +532,8 @@ BF16 weights and drops the `lo`-alias guard that `ggml_gallocr` legitimately tri
   `0.000001 / 100.000 %` on Qwen4 UD-Q4_K_XL) from `T >= 256`; this also fixes the shipping-default legacy
   IQ4_NL BF16-epilogue divergence at `T >= 2048` (baseline default 83 chars `894070e522f7` vs mode 0 82 chars
   `7a8734a9f1a6`; r536 default == mode 0 `7a8734a9f1a6`).  RDNA3/3.5 generalized admission is on by default at
-  `mmb_min_t()` (512), using the same BF16-WMMA arithmetic as the non-RDNA4 MMB dense default: gfx1151
+  `mmb_min_t()` (512), using the same BF16-WMMA arithmetic as the non-RDNA4 generic dense tile when it is
+  opted in (`GGML_CUDA_MMB_DENSE=1`; that tile is default-off since r556): gfx1151
   `0.000001 / 100.000 %` KLD and +3.5 % pp2048 (1962.55 -> 2030.89 t/s), gfx1100 `-0.000002 / 100.000 %` and
   +1.7 % pp2048 (4053.80 -> 4123.56 t/s) against `LLAMA_HC_GATEMIX=0`, text identical; RDNA3_0's `gatemix`
   default flips `0 -> 1`.  The 256 floor is **RDNA4-only**: on gfx11 the path below 512 would replace stock
@@ -701,7 +712,7 @@ at `min_t=128`.
 **RDNA3/RDNA3_5 scope finding (unchanged, RDNA4-scoped).**  The exact path is RDNA4-only; on gfx1100 (`fingon`)
 and gfx1151 (`halo`) the change compiles and `MUL_MAT type_a=iq3_s` reads 60/60 with the arm inert (`gemms=0
 non_rdna4=3`).  The generic BF16 dense IQ3_S path there is the same deferred precision debt as r532's Q5_0
-finding, carried in `wip/rdna3-mmb-bf16-precision/`.
+finding, carried in `archive/work/rdna3-mmb-bf16-precision/`.
 
 **Where it landed / verified.**  Block `0006` only (blocks `0007`-`0300` replayed strictly; closure 11, block
 syntax 76); release `v19-8e821c729-r533` derived tip `e243ee075`, default tree
@@ -758,7 +769,7 @@ output.weight` alone leaves a separate 0.002015 / 97.923 % residual against MMQ 
 `-0.000005 / 100.000 %`).  Routing Q5_0 to MMQ on those boxes fixes Q5_0 but costs prefill: gfx1100
 -0.9 / -3.5 / -3.4 % at pp512/2048/4096 and gfx1151 -19.8 / -8.7 / -8.9 %.  The maintainer's decision
 (2026-12-15): keep r532 **RDNA4-scoped** (non-RDNA4 behaviour unchanged) and carry the gfx11 findings in the new
-campaign `wip/rdna3-mmb-bf16-precision/` for a follow-up session on those architectures directly.
+campaign `archive/work/rdna3-mmb-bf16-precision/` for a follow-up session on those architectures directly.
 
 **Where it landed / verified.**  Block `0006` only (blocks `0007`-`0300` replayed strictly; closure 11, block
 syntax 76); release `v19-8e821c729-r532` derived tip `c22670445`, default tree
@@ -829,7 +840,8 @@ exactness, text identity, census and speed all reproduce here on gfx1201 / ROCm 
 narrower in this record: (1) the tall-shape BF16 regression requires an IQ4_NL `ssm_alpha`/`ssm_beta` -- the
 local 16.24 GiB `Qwen3.8-27B-IQ4_NL` keeps those weights F32, so its default-vs-`MMB=0` KLD at -c 2048/chunks 4
 reads 0.000000 and the regression is the contributor's 15.01 GiB requant's; (2) `MMB_IQ4NL_CENSUS` is silent on
-a long prompt on gfx1100/gfx1151 (where the generic non-RDNA4 MMB dense path handles the long prompt), but a
+a long prompt on gfx1100/gfx1151 (where the generic non-RDNA4 dense path is default-off since r556, opt-in
+`GGML_CUDA_MMB_DENSE=1`), but a
 prompt in `[128, mmb_min_t)` prints the `non_rdna4` fallback line, exactly as `MMB_Q80_CENSUS` already does.
 The `M >= 16` floor also leaves the M=4 HC-inject shape (Qwen3.8-Flash-Next IQ4_NL) on its pre-existing path,
 matching `tall_min_m=16`; it is documented, not a defect.
@@ -3186,7 +3198,7 @@ stock MMQ on RDNA4 (Q5_0 is dropped from RDNA4 `mmb_wtype_mask`/`mmb_dense_tmask
 fused chain the same; the fold adds four `MUL_MAT` Q5_0 cases that reach both tile geometries at the default
 `min_t` (67/67).  Speed: **+36.7 % / +28.3 % / +27.1 %** pp512/2048/4096 vs r531's BF16 path (**+8.2 / +8.5 /
 +7.4 %** vs stock MMQ).  RDNA3/RDNA3_5 are unchanged; their Q5_0 (and generic BF16 dense) precision debt is
-recorded in `wip/rdna3-mmb-bf16-precision/`.  Record: `benchmarks/2026-12-15-pr529-q50-i8-dense.md`;
+recorded in `archive/work/rdna3-mmb-bf16-precision/`.  Record: `benchmarks/2026-12-15-pr529-q50-i8-dense.md`;
 `INVARIANTS.md` r532; `DIAGNOSTIC.md` §10.8 / `ENVIRONMENT.md` §10.7; `CONTRIBUTORS.md` (PR #529).
 
 **r533 (contributor PR #530, @zhq445078388): the RDNA4 exact per-32 Q8_1 x IQ3_S INT8-WMMA dense prefill is
@@ -3203,7 +3215,7 @@ The IQ3_S point reads **-0.000000 / 99.988 %** default and **-0.000000 / 100.000
 fused chain; the fold adds four `MUL_MAT` IQ3_S cases (K = 256) that reach both tile geometries at the default
 `min_t` (60/60).  Speed: **+27.9 % / +21.1 % / +21.2 %** pp512/2048/4096 vs r532's BF16 path (**+3.4 / +5.5 /
 +5.8 %** vs stock MMQ).  RDNA3/RDNA3_5 are unchanged (generic BF16 dense IQ3_S is the same debt in
-`wip/rdna3-mmb-bf16-precision/`).  Record: `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`; `INVARIANTS.md`
+`archive/work/rdna3-mmb-bf16-precision/`).  Record: `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`; `INVARIANTS.md`
 r533; `DIAGNOSTIC.md` §10.9 / `ENVIRONMENT.md` §10.8; `CONTRIBUTORS.md` (PR #530).
 
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,

@@ -1,10 +1,16 @@
 # RDNA3 / RDNA3.5 MMB generic-dense BF16 precision debt
 
-**Status: OPEN — deferred to a follow-up session on the gfx1100 and gfx1151 boxes directly. Nothing here is in
-the delivery, nothing is applied; it is tracked as part of `TODO` #474 (the correctness-audit follow-up).**  This
-campaign exists because the r532 Q5_0 precision fix (contributor PR #529) was deliberately **scoped to RDNA4**
-after the same defect was reproduced on both gfx11 architectures; the delivery's non-RDNA4 behaviour is unchanged from r531 until this
-campaign is picked up.
+**Status: RESOLVED at r556 (2026-12-18) — archived 2026-12-18.**  The non-RDNA4 generic BF16 MMB dense path
+is now **opt-in** (`GGML_CUDA_MMB_DENSE=1` restores the pre-S10 path; `GGML_CUDA_MMB_DENSE_TYPES=<csv>` selects
+individual types).  `mmb_dense_flag()` defaults false on every arch and `mmb_dense_tmask()` returns 0 on
+non-RDNA4 instead of `~0ull`; the default on gfx1100/gfx1151 is the exact MMQ/BLAS chain.  Confident-point
+verification on both boxes: default vs same-tree `GGML_CUDA_MMB=0` **-0.000005 / 100.000 % PASS**, opt-in
+`GGML_CUDA_MMB_DENSE=1` preserves the recorded cost **0.015982 / 96.848 %** (the failure below); the cost is
+pp512/2048/4096 -1.9 / -3.6 / -3.5 % on gfx1100 and -23.1 / -7.4 / -8.0 % on gfx1151 (`--lazy-mode off`).
+Recorded in `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`,
+`INVARIANTS.md` r556, `DIAGNOSTIC.md` §10.2/§10.3 and `ENVIRONMENT.md` §10.2/§10.7/§10.8; raw logs in
+`logs/` here.  This campaign existed because the r532 Q5_0 precision fix (contributor PR #529) was deliberately
+**scoped to RDNA4**; the measurements below are the original debt record.
 
 ## What happened (2026-12-15, r532)
 

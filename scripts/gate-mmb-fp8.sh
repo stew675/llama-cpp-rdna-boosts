@@ -370,10 +370,9 @@ else
         fb_arch="$(census_sub "$KEEPOUT/fp8-on-log.log" non_rdna4)"
         [ "$gemms_on" -eq 0 ] || fail "non-RDNA4 ($ARCH_CLASS) launched FP8 gemms=$gemms_on (must be 0)"
         [ "$(sha_of "$r_on")" = "$def_sha" ] || fail "non-RDNA4 ($ARCH_CLASS) FP8=1 text ($(sha_of "$r_on")) != default ($def_sha)"
-        # `non_rdna4=0` here is EXPECTED and not a gap: on gfx1151/gfx1100 the delivery's pre-existing MMB
-        # tile already serves these GEMMs (MMB is on by default there), so ggml_cuda_mul_mat never reaches
-        # the FP8 decline path that would count it.  The claim being graded is inertness, and it holds
-        # whether the count is 0 or not.
+        # `non_rdna4=0` here is EXPECTED and not a gap: on gfx1151/gfx1100 the delivery's generic dense tile is
+        # opt-in since r556 (A8), and with the opt-in `MMB_DENSE=1` it serves these GEMMs before the FP8 decline
+        # path is reached.  The claim being graded is inertness, and it holds whether the count is 0 or not.
         note "non-RDNA4 ($ARCH_CLASS): inert, text identical ($def_sha), gemms=0, non_rdna4_fallbacks=$fb_arch"
     fi
 fi

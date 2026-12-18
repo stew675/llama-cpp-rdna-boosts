@@ -86813,10 +86813,10 @@ index e3f98d3dc..892abe76d 100644
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..572047694
+index 000000000..5811378c9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,8194 @@
+@@ -0,0 +1,8201 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -93262,14 +93262,17 @@ index 000000000..572047694
 +bool mmb_glu() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_GLU"); return e ? atoi(e) : mmb_cfg_for_device(d).glu; }) != 0; }
 +// Path policy for the generic *quantized* dense tile GEMM (a plain MUL_MAT -- attention qkv/o and
 +// the dense MLP), as opposed to the routed MoE expert path and the qwen4exp HC paths (tall-M /
-+// tiny-M / gate-mix), which have their own knobs below.  Off by default on RDNA4: the measurements
-+// in wip/mmb-general/gfx1201-s5s7-mmb-results.md put every RDNA4 win on a routed/HC shape and the
-+// dense big-M shapes on the losing side, so the two are separable and are kept separate here.
-+// GGML_CUDA_MMB_DENSE forces it on/off for either arch for A/B.
++// tiny-M / gate-mix), which have their own knobs below.  Off by default on every arch: on RDNA4 the
++// measurements in wip/mmb-general/gfx1201-s5s7-mmb-results.md put every RDNA4 win on a routed/HC
++// shape and the dense big-M shapes on the losing side, so the two are separable and are kept
++// separate here; on non-RDNA4 the pre-S10 generic BF16 dense tile served every quantized type and
++// its Q5_0/Q6_K/IQ3_S GEMMs fail the 0.005 / 98.0 % prefill-logit limits on gfx1100 and gfx1151
++// (0.015982 / 96.848 % on the 27B Q5_0 point, wip/rdna3-mmb-bf16-precision/), so it is opt-in
++// there too.  GGML_CUDA_MMB_DENSE=1 forces it on (the faster pre-S10 gfx11 path), =0 forces it off.
 +bool mmb_dense_flag() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_DENSE"); return e ? atoi(e) : -1; }();
 +    if (v >= 0) return v != 0;
-+    return !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++    return false;
 +}
 +// Tile-class threshold: experts with >= this many rows take the BN=128 tile, the rest the BN=32 one.
 +// The small tile re-dequantizes the same A panel once per jt tile (4x the weight dequant per output
@@ -93302,13 +93305,14 @@ index 000000000..572047694
 +// r532: Q5_0 is REMOVED from the RDNA4 sets (wtype mask and dense mask): the BF16 dense tile read
 +// mean KLD 0.016190 / same-top-p 97.654 % vs MMQ on a 27B Q5_0 GDN model at T=2048 (limit 0.005 /
 +// 98 %) and is replaced by the exact per-32 Q8_1 x Q5_0 INT8-WMMA path (mmb_q50_i8); shapes it
-+// declines keep stock MMQ.  RDNA3/RDNA3_5 keep the generic BF16 dense Q5_0 path for now -- that
-+// precision debt is recorded in wip/rdna3-mmb-bf16-precision/.
++// declines keep stock MMQ.  RDNA3/RDNA3_5 also keep the generic BF16 dense Q5_0 path as an opt-in
++// (GGML_CUDA_MMB_DENSE=1): it is default-off there since the A8 precision fix because the same
++// point read 0.015982 / 96.848 % vs MMQ on gfx1100 and gfx1151 (wip/rdna3-mmb-bf16-precision/).
 +// r533: IQ3_S is REMOVED from the RDNA4 dense set the same way: the BF16 dense tile read mean KLD
 +// 0.011106 vs MMQ on a 27B UD-IQ3_S GDN model at T=2048 (contributor: 0.031992 / 96.579 % on a pure
 +// IQ3_S requant; limit 0.005 / 98 %) and is replaced by the exact per-32 Q8_1 x IQ3_S INT8-WMMA
-+// path (mmb_iq3s_i8); shapes it declines keep stock MMQ.  RDNA3/RDNA3_5 keep the generic BF16
-+// dense IQ3_S path for now -- same precision debt campaign.
++// path (mmb_iq3s_i8); shapes it declines keep stock MMQ.  RDNA3/RDNA3_5 are now opt-in for the
++// generic BF16 dense path too (mmb_dense_flag() default false, A8).
 +// So RDNA4 accepts the IQ family (minus IQ3_S in the DENSE set; the routed IQ3_S path is exact and
 +// stays) plus Q4_1 only (Q4_0/MXFP4/NVFP4 stay excluded; the Q4_1 result is the delivery's MMQ path
 +// being weak on it, not the MMB kernel being better in general).  See the 2026-09-23 record in
@@ -93406,7 +93410,10 @@ index 000000000..572047694
 +    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
 +        return (1ull << GGML_TYPE_Q4_1);
 +    }
-+    return ~0ull;   // elsewhere the pre-S10 behaviour stands: mmb_dense_flag() alone gates it
++    // Non-RDNA4: the pre-S10 generic BF16 dense tile is opt-in (GGML_CUDA_MMB_DENSE=1 restores the
++    // whole path, GGML_CUDA_MMB_DENSE_TYPES=<csv> individual types).  Leaving ~0ull here would keep
++    // every quantized type on the divergent tile even with mmb_dense_flag() off.
++    return 0;
 +}
 +// The generic quantized dense tile GEMM may run for this weight type: arch policy (mmb_dense_flag)
 +// OR the per-type S10 winner.  The HC tall-M tile (mmb_tall_shape) is model-specific and separate.
