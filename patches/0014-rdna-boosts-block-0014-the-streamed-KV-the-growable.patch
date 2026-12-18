@@ -1,4 +1,4 @@
-From 8bb1c798fb950f71bf528602f1f17324f738a5e5 Mon Sep 17 00:00:00 2001
+From ab510286c6633a3ef549c564db8123cf835295ef Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -45,6 +45,8 @@ in the two-element list is not a top-level `assert` macro argument separator.  T
 reporter's host defines `assert(expr)` non-variadically, so Clang 24 rejects the unparenthesized form
 ("too many arguments provided to function-like macro invocation"); the local glibc's variadic form hid
 it here.  The single-element assertions are parenthesized too, so none relies on the element count.
+
+r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hunk for the RDNA4 GQA-6 prefill attention kernel (fattn-prefill-rdna4.cu in block 0004): include and dispatch call at the top of ggml_cuda_flash_attn_ext, ahead of the tile/mma selection.
 ---
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  529 +++-
@@ -57,7 +59,7 @@ it here.  The single-element assertions are parenthesized too, so none relies on
  ggml/src/ggml-cuda/common-context.cuh         |   30 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
- ggml/src/ggml-cuda/fattn.cu                   |   47 +-
+ ggml/src/ggml-cuda/fattn.cu                   |   52 +-
  ggml/src/ggml-cuda/ggml-cuda.cu               | 2816 ++++++++++++++++-
  ggml/src/ggml-cuda/kv-pool.cu                 |    5 +
  .../template-instances/generate_cu_files.py   |   36 +-
@@ -80,7 +82,7 @@ it here.  The single-element assertions are parenthesized too, so none relies on
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 34 files changed, 6792 insertions(+), 84 deletions(-)
+ 34 files changed, 6797 insertions(+), 84 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -2951,10 +2953,18 @@ index 03854937a..badbe4639 100644
          const fattn_bias_indexed bias) {
      ggml_cuda_pdl_lc();
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index ce4fce7ab..5113e6e02 100644
+index ce4fce7ab..ba610122c 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
-@@ -1431,9 +1431,48 @@ thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
+@@ -8,6 +8,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include "fattn-prefill-rdna4.cuh"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
+ 
+ #include <cstring>
+@@ -1431,9 +1432,52 @@ thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
  // on this op?  `GGML_CUDA_FA_STAGE_PROBE=1` prints one line per FLASH_ATTN_EXT launch (capped) naming the chosen
  // kernel family and every operand that decides whether the launcher can read the cache natively -- which is the
  // precondition for the stage.  It measures and reports; it changes no decision.
@@ -2998,13 +3008,17 @@ index ce4fce7ab..5113e6e02 100644
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_set_device(ctx.device);
 -    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
++    if (ggml_cuda_flash_attn_ext_prefill_rdna4_applies(ggml_cuda_get_device(), dst)) {
++        ggml_cuda_flash_attn_ext_prefill_rdna4(ctx, dst);
++        return;
++    }
 +    const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
 +    ggml_cuda_fa_stage_probe(dst, probe_kernel);
 +    switch (probe_kernel) {
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
-@@ -1448,6 +1487,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1448,6 +1492,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
      }
  }
  

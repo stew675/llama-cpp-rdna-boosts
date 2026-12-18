@@ -1,4 +1,4 @@
-From 9a48fbb8a16d366d763a0ddc41b3e726e2979994 Mon Sep 17 00:00:00 2001
+From 2d6d1b65b3b7239e6f42e9a165f8040df3650288 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -276,6 +276,8 @@ row-indexed `self_attn_mask.raw`), left unallocated when every QSA layer uses de
 Verified here on gfx1201/gfx1100/gfx1151: partial offload in both layer orders, `llama-fit-params`,
 MTP verify-band QSA, `fused_kv_rows` full/partial, full-offload parity bit-identical, and the
 multi-sequence purity/QSA gates.
+
+r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hunk for the opt-in exact hi/lo bf16 chunked GDN prefill kernel (gated_delta_net_chunked_hilo.cu in block 0005): declares the entry points in gated_delta_net_chunked.cuh and adds the GGML_CUDA_GDN_HILO=1 dispatch in gated_delta_net.cu (replay ops stay on the other kernels).
 ---
  common/common.cpp                             |   30 +
  common/common.h                               |   21 +
@@ -307,9 +309,9 @@ multi-sequence purity/QSA gates.
  ggml/src/ggml-cuda/fattn-rdna.cuh             |    1 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |   36 +
  ggml/src/ggml-cuda/fattn.cu                   |   39 +-
- ggml/src/ggml-cuda/gated_delta_net.cu         |  277 +-
+ ggml/src/ggml-cuda/gated_delta_net.cu         |  286 +-
  ggml/src/ggml-cuda/gated_delta_net_chunked.cu |   10 +
- .../src/ggml-cuda/gated_delta_net_chunked.cuh |   18 +
+ .../src/ggml-cuda/gated_delta_net_chunked.cuh |   25 +
  .../ggml-cuda/gated_delta_net_chunked_bf16.cu |   25 +
  .../gated_delta_net_chunked_bf16_gfx11.cu     |   22 +
  ggml/src/ggml-cuda/gdn-conv-body.inc          |   84 +
@@ -425,7 +427,7 @@ multi-sequence purity/QSA gates.
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 148 files changed, 19198 insertions(+), 1199 deletions(-)
+ 148 files changed, 19214 insertions(+), 1199 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -5984,7 +5986,7 @@ index 4cd51db65..ce4fce7ab 100644
  void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx) {
      auto & s = ctx.fattn_kq;
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index f5966825a..c39bb870e 100644
+index f5966825a..7543485a6 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
 @@ -6,6 +6,8 @@
@@ -6327,7 +6329,15 @@ index f5966825a..c39bb870e 100644
      // The replay form (upstream's `_ext`, op params 1 = n_pend and 2 = keep): the pending tokens of
      // the previous ubatch run before this batch's, so no snapshots are written and no snapshot is
      // restored.  Built here, above the chunked dispatch, because the chunked kernel neither replays
-@@ -750,8 +873,65 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -743,6 +866,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+                 // bound only (a constant 16 for K <= 16) -- see the note above for why n_rs_batch is
+                 // not a factor and what that bought (issue #309).
+                 const int64_t GDN_CHUNKED_MIN_TOKENS = K > 16 ? (int64_t) K : 16;
++                // GGML_CUDA_GDN_HILO=1 on RDNA4 takes the exact hi/lo bf16 chunked kernel before any of the below.
+                 // GGML_CUDA_GDN_CHUNKED_BF16 / arch selection: the bf16/WMMA chunked kernel is the
+                 // DEFAULT for S_v == 128 prefill on RDNA3/RDNA4 (opt out with `=0`).  It is
+                 // near-lossless, NOT bit-exact (bf16 operands, fp32 accumulation, ~1e-5 op NMSE);
+@@ -750,8 +874,73 @@ static void ggml_cuda_op_gated_delta_net_t(
                  // bug (llama-cpp-rdna-boosts#113), fixed in r30.  The fp32 chunked kernel is the
                  // opt-out and the non-RDNA fallback.  n_tokens_limit > 0 truncates to a single-seq
                  // prefix.
@@ -6350,6 +6360,14 @@ index f5966825a..c39bb870e 100644
 +                        const char * envb_c = getenv("GGML_CUDA_GDN_CHUNKED_BF16");
 +                        return envb_c == nullptr || strcmp(envb_c, "0") != 0;
 +                    }();
++                    static const bool hilo_env_on = [] {
++                        const char * envh_c = getenv("GGML_CUDA_GDN_HILO");
++                        return envh_c != nullptr && strcmp(envh_c, "0") != 0;
++                    }();
++                    // the hi/lo kernel has no state_in: a replay op (which starts from the replayed state) stays on the kernels below
++                    if (hilo_env_on && !replay_chunk && GGML_CUDA_CC_IS_RDNA4(cc_c) && S_v == 128 && ggml_cuda_gated_delta_net_chunked_hilo_supported(dst)) {
++                        return ggml_cuda_op_gated_delta_net_chunked_hilo(ctx, dst, state_d_ext, n_tokens_limit);
++                    }
 +                    const bool want_bf16_c = bf16_rdna_c && S_v == 128 && bf16_env_on;
 +                    if (want_bf16_c) {
 +                        if (GGML_CUDA_CC_IS_RDNA4(cc_c)) {
@@ -6393,7 +6411,7 @@ index f5966825a..c39bb870e 100644
                                  const float * q_t = q_d + n_head * sq2;
                                  const float * k_t = k_d + n_head * sq2;
                                  const float * v_t = v_d + n_head * sv2;
-@@ -770,6 +950,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -770,6 +959,7 @@ static void ggml_cuda_op_gated_delta_net_t(
                                          sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
                                          scale, slot_stride, K, beta_sigmoid, s_ids, s_row_stride, gdn_replay_args{}, stream);
                                  }
@@ -6401,7 +6419,7 @@ index f5966825a..c39bb870e 100644
                              static bool logged_free = false;
                              if (!logged_free) {
                                  GGML_LOG_INFO("%s: chunked GDN prefill n=%ld K=%d n_seqs=%ld%s (chunked %ld + "
-@@ -780,7 +961,10 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -780,7 +970,10 @@ static void ggml_cuda_op_gated_delta_net_t(
                                  logged_free = true;
                              }
                              return;
@@ -6412,7 +6430,7 @@ index f5966825a..c39bb870e 100644
                      // Multi-sequence ubatch: the kernel choice must not depend on how many sequences
                      // share the ubatch, or a sequence's logits depend on its neighbours.  Use the same
                      // per-token threshold as the single-sequence branch above; the whole-batch chunked
-@@ -794,6 +978,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -794,6 +987,7 @@ static void ggml_cuda_op_gated_delta_net_t(
                          }
                          GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
                      }
@@ -6420,7 +6438,7 @@ index f5966825a..c39bb870e 100644
              }
          }
  
-@@ -811,7 +996,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -811,7 +1005,7 @@ static void ggml_cuda_op_gated_delta_net_t(
  #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
      launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
          S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
@@ -6429,7 +6447,7 @@ index f5966825a..c39bb870e 100644
  #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
  
      if (pro) {
-@@ -820,17 +1005,18 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -820,17 +1014,18 @@ static void ggml_cuda_op_gated_delta_net_t(
          rep.qk_scale = pro->qk_scale;
          rep.dt       = pro->dt;
          rep.a        = pro->a;
@@ -6450,7 +6468,7 @@ index f5966825a..c39bb870e 100644
          }
          return;
      }
-@@ -867,10 +1053,20 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -867,10 +1062,20 @@ static void ggml_cuda_op_gated_delta_net_t(
      } else {
          if (keep_rs) {
              GDN_LAUNCH(false, true, false);
@@ -6474,7 +6492,7 @@ index f5966825a..c39bb870e 100644
          }
      }
  
-@@ -880,13 +1076,13 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -880,13 +1085,13 @@ static void ggml_cuda_op_gated_delta_net_t(
  
  static void ggml_cuda_op_gated_delta_net_impl(
          ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
@@ -6491,7 +6509,7 @@ index f5966825a..c39bb870e 100644
              break;
          default:
              GGML_ABORT("unsupported type %s", ggml_type_name(dst->src[0]->type));
-@@ -928,6 +1124,9 @@ int ggml_cuda_try_gdn_cache_fusion(
+@@ -928,6 +1133,9 @@ int ggml_cuda_try_gdn_cache_fusion(
      const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
  
      // snapshot tail starts right after the attention scores
@@ -6539,10 +6557,10 @@ index a8d86fd97..e41654847 100644
          case 16:  return launch_gdn_chunked<16 >(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, A_sc.get(), KQ_sc.get(),
                      H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, neqk1, rq3, scale, state_seq_stride, stream);
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh b/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
-index 8f3d63724..cced1d4cc 100644
+index 8f3d63724..883298ecb 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
 +++ b/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
-@@ -45,3 +45,21 @@ static __inline__ bool ggml_cuda_kernel_launch_try(Kernel kernel, const ggml_cud
+@@ -45,3 +45,28 @@ static __inline__ bool ggml_cuda_kernel_launch_try(Kernel kernel, const ggml_cud
  // Safe only when n_seqs == 1 — n_tokens is also the sequence stride.
  // state_in: read the input state from here instead of the op's src[5] (a replay op chunks from the
  // state the pending tokens just replayed into, gated_delta_net.cu).
@@ -6564,6 +6582,13 @@ index 8f3d63724..cced1d4cc 100644
 +// gfx11 (RDNA3/RDNA3.5) first-gen WMMA variant - same contract as the gfx12 entry above.
 +bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext = nullptr, int64_t n_tokens_limit = 0,
 +                                                    const float * state_in = nullptr);
++
++// gfx12 (RDNA4) exact variant (S_v == 128 only), same contract: every WMMA product runs as three bf16 passes on the hi
++// and lo halves of the f32 operands, so the result matches the f32 sequential kernel to about 1e-6. Selected with
++// GGML_CUDA_GDN_HILO=1 (see gated_delta_net_chunked_hilo.cu).
++bool ggml_cuda_op_gated_delta_net_chunked_hilo(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext = nullptr, int64_t n_tokens_limit = 0);
++// true when the hi/lo kernel can read this op's layout (16-byte aligned q and k rows)
++bool ggml_cuda_gated_delta_net_chunked_hilo_supported(const ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
 index f7da05dd2..c0d646c62 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
@@ -15623,7 +15648,7 @@ index 6de49cb6b..79618974a 100644
      if (m <= 64) {
          mmf32_launch<32, 256, 32, 4, 8>(x, y, dst, tmp_ptr, m, n, k, ldc, ks, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index b0d67af0a..3061ddc78 100644
+index e6e11dd52..8cd0994d7 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -213,7 +213,6 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
@@ -15930,7 +15955,7 @@ index b0d67af0a..3061ddc78 100644
  }
  
  void ggml_cuda_mul_mat_q(
-@@ -921,22 +1164,59 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+@@ -940,22 +1183,59 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
      const bool use_mmvq = ncols_dst <= mmvq_band &&
          (!has_ids || ncols_dst <= get_mmvq_mmid_max_batch(src0->type, cc) ||
                       ncols_dst <= get_mmvq_mmid_max_batch(src0_next->type, cc));

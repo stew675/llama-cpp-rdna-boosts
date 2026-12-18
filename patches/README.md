@@ -54,6 +54,57 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.001 amendment: four RDNA4 pieces from PR #554 -- exact WMMA accumulation, narrow dense MMQ tiles, default-on GQA-6 prefill attention, opt-in exact hi/lo GDN prefill (contributor PR #554, register @katalystnord), blocks `0003` + `0004` + `0005` + `0012`/`0014` glue
+
+**What it carries.**  Contributor PR #554 (`@katalystnord`, register in `CONTRIBUTORS.md`) folded into the
+layer blocks that own the lines: block `0003` gains the RDNA4 int8 WMMA accumulation trick (each K block starts
+its int32 accumulator at the bits of `1.5 * 2^23` and converts to float by subtracting `12582912.0f`, which is
+exact while `|sum| <= 2^19` and takes a dual-issuable `v_sub_f32` instead of `v_cvt_f32_i32`) and the dense RDNA4
+narrow-J rule (when the default launch has fewer than `nsm/4` tiles, take the narrowest valid J; each output keeps
+its K-block sum order); block `0004` gains `fattn-prefill-rdna4.cu/.cuh` -- a GQA-6 head-256 prefill attention
+kernel over q8_0 K and q8_0/q4_0 V, **default ON on RDNA4** with `GGML_CUDA_PP_ATTN=0` as the kill switch (the
+previous tile/MMA dispatch), plus 21 `test-backend-ops` `FLASH_ATTN_EXT` cases; block `0005` gains
+`gated_delta_net_chunked_hilo.cu`, the **opt-in** (`GGML_CUDA_GDN_HILO=1`, default off) exact hi/lo bf16 chunked GDN
+prefill kernel (S_v = 128, f32 q/k/v, RDNA4; replay ops stay on the other kernels), with its declaration and
+dispatch in block `0012` and the `fattn.cu` call in block `0014` (the glue-hunk rule: those are the rungs that own
+the lines the two call sites edit; closure stays 0).  Blocks `0006`-`0011`, `0013`, `0015`-`0019` and `0300` replay
+strictly; 21 default patches, no block added or renumbered.
+
+**Assessment.**  The PR's claims reproduce on the primary box (gfx1201, R9700, ROCm 10.2): `MUL_MAT` 3068/3068,
+greedy text bit-identical to r552 on Qwen3.8-27B IQ3_S (`37d23b4253ec`) and Qwen3.5-4B Q8_0 (`7386359e5dac`),
+prefill pp512 1388 -> 1424 t/s (+2.6 %) and pp2048 1291 -> 1319 (+2.2 %) for the MMQ pair; the GQA-6 prefill
+kernel `FLASH_ATTN_EXT` 7843/7843 (`PP_ATTN=0` same), mixed-KV-quant build 7872/7872, q8_0 K/V prefill pp4096
+1383.8 -> 1419.1 (+2.5 %) and pp16384 1189.3 -> 1248.7 (+5.0 %), and `gate-prefill-logits.sh --family-switch
+--ab "GGML_CUDA_PP_ATTN=0"` at ctx 2048 / chunks 10 reads mean KLD **0.002208 / same-top-p 98.798 %** against the
+same-kernel ubatch control **0.002313 / 98.729 %** (absolute limits 0.005 / 98.0 % both pass); the hi/lo GDN
+kernel `GATED_DELTA_NET` 118/118 on both arms and op-level NMSE **~1.5e-12** vs default bf16 **~4.9e-7**
+(~1e-6 vs ~1e-3 RMS).  The PR's q4_0-V path is unreachable on the default `GGML_CUDA_FA_QUANTS` build (as the PR
+notes); the mixed-pair variant build exercises it (`7872/7872`).  It chose default-off for `0004`'s GDN kernel on
+purpose: it tightens B1 (`GGML_CUDA_GDN_CHUNKED_BF16`, already inside the prefill-logit limits), not any Tier
+A/A8 item in `wip/correctness-audit-2026-12-15/`, so it ships as an opt-in exactness arm, not a default.  One
+recorded nit: the PR's `0001` note says every K block converts, while the `q2_K` WMMA path still uses the original
+`(float) C.x[l]`; not a correctness defect and not in the tested quant families.
+
+**Where it landed / tree.**  Blocks `0003`/`0004`/`0005` amended, blocks `0012`/`0014` glue hunks added, all other
+blocks replayed strictly; derived tree `00234bdecdd079f5d923ed46226d9c5572dab8a9`, derived deterministic tip
+`cee87d33a`; `release.json` re-derived to `v20-c4b6890f8-r553` (20 official + 1 temporary, 0 optional).
+`GGML_CUDA_PP_ATTN` (default-on kill switch) is `DIAGNOSTIC.md` §8; `GGML_CUDA_PP_ATTN_MIN_Q` and
+`GGML_CUDA_PREFILL_CHUNK` are `ENVIRONMENT.md` §8; `GGML_CUDA_GDN_HILO` is `DIAGNOSTIC.md` §9.
+
+**Validation here (tree `00234bdecdd079f5d923ed46226d9c5572dab8a9`, derived tip `cee87d33a`; gfx1201, ROCm 10.2 unless
+noted).**  `test-backend-ops`: `MUL_MAT` 3068/3068, `FLASH_ATTN_EXT` 7843/7843, `GATED_DELTA_NET` 118/118 (default
+and `GGML_CUDA_GDN_HILO=1`; mixed-quant build `FLASH_ATTN_EXT` 7872/7872); `gate-prefill-logits.sh --family-switch
+--ab "GGML_CUDA_PP_ATTN=0" --kv q8_0 --ctx 2048 --chunks 10` **PASS** (0.002208 / 98.798 %, control 0.002313 /
+98.729 %); canonical prefill-logit **0.000017 / 99.922 %**; `gate-spec-purity.sh` **PASS** (plain == draft-mtp on
+q8_0 and bf16, 3-device `-sm tensor`, width probe maxdiff 0); coherence Qwen3.8-27B IQ3_S `37d23b4253ec` and
+Qwen3.5-4B Q8_0 `7386359e5dac` == r552; `gate-gqa6-fold.sh` arms A/B PASS on RDNA4 (arm C base absent, fold
+untouched); gfx1100 (`fingon`) and gfx1151 (`halo`) `all` builds rc 0 with Qwen3.5-9B/4B default ==
+`GGML_CUDA_PP_ATTN=0` == `GGML_CUDA_GDN_HILO=1` (`0fcee4c7c9cb` / `7e6229b260f6`).  `validate-set.sh` **OK** (strict
+21/21 fresh tarball, tree match, closure 0, syntax 66 == ratchet, credit clean, rung 0 unexplained / 2 new); GPU
+journal clean over the gate windows.  Release sign-off gates remain as recorded in `WORKLOG.md`.
+
+Record: `WORKLOG.md` 261218.001; `INVARIANTS.md` r553; `archive/work/rx9070-rdna4-pieces-r551/DELIVERY.md`.
+
 ### 261217.027 amendment: the r441 PLE conv fold lets the graph's CONCAT node run normally (TODO #476), block `0007`
 
 **What it carries.**  `ggml/src/ggml-cuda/ple-conv.cu`'s `ggml_cuda_ple_conv_try_fuse` no longer intercepts

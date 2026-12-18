@@ -1,4 +1,4 @@
-From 6ea7ca01aa0c6ad61e39114a46c12dfaa426e6ef Mon Sep 17 00:00:00 2001
+From 5dc64322fce91f6c70c08ff8d3d861daf76b7656 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -62,6 +62,8 @@ published before every thread's stores are system-visible, the warp-leader broad
 Wave64-safe ggml_cuda_shfl/physical warp size, and a teardown census names the path's served calls.
 
 r550 (follow-up): the BF16 gate/beta pair (mmvf.cu) and the MMQ matmul pair (mmq.cu) decline while stream_context().concurrent_events is non-empty; the paired nodes can be on different concurrent branch streams under GGML_CUDA_GRAPH_OPT=1.
+
+r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): RDNA4 int8 WMMA accumulation and narrow dense MMQ tiles. Every K block starts its int32 accumulator at the bits of 1.5*2^23 and subtracts that in float instead of v_cvt_f32_i32 (exact: |sum| <= 2^19), and dense RDNA4 launches with fewer than nsm/4 tiles take the narrowest valid J. Bit-exact; Qwen3.8-27B IQ3_S pp512/pp2048 +2.6/+2.2 % on one R9700.
 ---
  ggml/include/ggml.h                           |  11 +
  ggml/src/ggml-backend-impl.h                  |  12 +
@@ -94,8 +96,8 @@ r550 (follow-up): the BF16 gate/beta pair (mmvf.cu) and the MMQ matmul pair (mmq
  ggml/src/ggml-cuda/mmid.cuh                   |   8 +
  ggml/src/ggml-cuda/mmq-config.cuh             |  27 +-
  ggml/src/ggml-cuda/mmq-load-tiles.cuh         |  54 +-
- ggml/src/ggml-cuda/mmq-vec-dot.cuh            |  69 +-
- ggml/src/ggml-cuda/mmq.cu                     | 300 ++++++++
+ ggml/src/ggml-cuda/mmq-vec-dot.cuh            | 101 ++-
+ ggml/src/ggml-cuda/mmq.cu                     | 319 ++++++++
  ggml/src/ggml-cuda/mmq.cuh                    | 680 +++++++++++++----
  ggml/src/ggml-cuda/mmvf.cu                    | 642 +++++++++++++++-
  ggml/src/ggml-cuda/mmvf.cuh                   |  33 +-
@@ -123,7 +125,7 @@ r550 (follow-up): the BF16 gate/beta pair (mmvf.cu) and the MMQ matmul pair (mmq
  tests/test-backend-meta-plan.cpp              |   8 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 60 files changed, 4567 insertions(+), 339 deletions(-)
+ 60 files changed, 4616 insertions(+), 341 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
@@ -2243,10 +2245,41 @@ index 8944438a9..24bce85b8 100644
  #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
              x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
 diff --git a/ggml/src/ggml-cuda/mmq-vec-dot.cuh b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-index 7b8a584e0..870f81f91 100644
+index 7b8a584e0..3ff3c3fac 100644
 --- a/ggml/src/ggml-cuda/mmq-vec-dot.cuh
 +++ b/ggml/src/ggml-cuda/mmq-vec-dot.cuh
-@@ -152,8 +152,18 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
+@@ -8,6 +8,30 @@
+ 
+ using namespace ggml_cuda_mma;
+ 
++// RDNA4: the int32 WMMA accumulator of a K block starts at the bits of 1.5 * 2^23, so its bits read as a float are
++// 1.5 * 2^23 + sum while |sum| < 2^22 (a 32-value int8 block sums to at most 32 * 128 * 128 = 2^19). Subtracting
++// 1.5 * 2^23 gives the sum exactly, as v_cvt_f32_i32 does, but as a v_sub_f32, which dual-issues (VOPD) with the scale
++// FMAs; v_cvt_f32_i32 has no VOPD form.
++template <typename tile_C>
++static __device__ __forceinline__ void ggml_cuda_mmq_acc_init(tile_C & C) {
++#if defined(RDNA4)
++#pragma unroll
++    for (int l = 0; l < tile_C::ne; ++l) {
++        C.x[l] = 0x4B400000;
++    }
++#else
++    GGML_UNUSED(C);
++#endif // defined(RDNA4)
++}
++
++static __device__ __forceinline__ float ggml_cuda_mmq_acc_f32(const int x) {
++#if defined(RDNA4)
++    return __int_as_float(x) - 12582912.0f;
++#else
++    return x;
++#endif // defined(RDNA4)
++}
++
+ template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1_dp4a(
+         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+@@ -152,8 +176,18 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
      constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
      constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
      constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
@@ -2266,7 +2299,7 @@ index 7b8a584e0..870f81f91 100644
  
      const int   * x_qs = (const int   *) x;
      const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K;
-@@ -161,7 +171,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
+@@ -161,7 +195,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
      const float * y_df = (const float *) y;
      const half2 * y_ds = (const half2 *) y;
  
@@ -2275,7 +2308,7 @@ index 7b8a584e0..870f81f91 100644
  
      for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
          const int k0 = k00 + k01;
-@@ -173,7 +183,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
+@@ -173,7 +207,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
          }
  
  #pragma unroll
@@ -2284,7 +2317,23 @@ index 7b8a584e0..870f81f91 100644
              tile_B B;
              load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
  
-@@ -332,6 +342,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -188,13 +222,14 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
+ #pragma unroll
+             for (int n = 0; n < ntx; ++n) {
+                 tile_C C;
++                ggml_cuda_mmq_acc_init(C);
+                 mma(C, A[n], B);
+ 
+ #pragma unroll
+                 for (int l = 0; l < tile_C::ne; ++l) {
+                     const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                     const float dA = x_df[i*sram_stride + k0/QI8_0];
+-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
++                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += ggml_cuda_mmq_acc_f32(C.x[l])*dA*dB;
+                 }
+             }
+         }
+@@ -332,6 +367,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
  
      const int i0 = (threadIdx.y / ntx) * rows_per_warp;
  
@@ -2292,7 +2341,7 @@ index 7b8a584e0..870f81f91 100644
      for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
          const int k0 = k00 + k01;
  
-@@ -341,6 +352,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -341,6 +377,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
              load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
          }
  
@@ -2308,7 +2357,12 @@ index 7b8a584e0..870f81f91 100644
          }
  
  #pragma unroll
-@@ -358,10 +378,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -354,14 +399,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ #pragma unroll
+             for (int n = 0; n < ntx; ++n) {
+                 tile_C C;
++                ggml_cuda_mmq_acc_init(C);
+                 mma(C, A[n], B);
  
  #pragma unroll
                  for (int l = 0; l < tile_C::ne; ++l) {
@@ -2316,12 +2370,12 @@ index 7b8a584e0..870f81f91 100644
 -                    float2 dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
 -                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
 -                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.y*dsB.y;
-+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA_reg[n][l].x*dsB.x*C.x[l];
++                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA_reg[n][l].x*dsB.x*ggml_cuda_mmq_acc_f32(C.x[l]);
 +                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA_reg[n][l].y*dsB.y;
                  }
              }
          }
-@@ -498,6 +516,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
+@@ -498,6 +542,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
  
      const int i0 = (threadIdx.y / ntx) * rows_per_warp;
  
@@ -2329,7 +2383,22 @@ index 7b8a584e0..870f81f91 100644
      for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
          const int k0 = k00 + k01;
  
-@@ -1032,6 +1051,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -518,12 +563,13 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
+ #pragma unroll
+             for (int n = 0; n < ntx; ++n) {
+                 tile_C C;
++                ggml_cuda_mmq_acc_init(C);
+                 mma(C, A[n], B);
+ 
+ #pragma unroll
+                 for (int l = 0; l < tile_C::ne; ++l) {
+                     const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * x_df[i*sram_stride + k0/4] * dB;
++                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += ggml_cuda_mmq_acc_f32(C.x[l]) * x_df[i*sram_stride + k0/4] * dB;
+                 }
+             }
+         }
+@@ -1032,6 +1078,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
  
      const int i0 = (threadIdx.y / ntx) * rows_per_warp;
  
@@ -2348,7 +2417,7 @@ index 7b8a584e0..870f81f91 100644
      for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
          const int k0 = k00 + k01;
  
-@@ -1041,6 +1072,26 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -1041,6 +1099,26 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
              load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
          }
  
@@ -2375,19 +2444,24 @@ index 7b8a584e0..870f81f91 100644
          }
  
  #pragma unroll
-@@ -1058,9 +1109,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -1054,13 +1132,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+ #pragma unroll
+             for (int n = 0; n < ntx; ++n) {
+                 tile_C C;
++                ggml_cuda_mmq_acc_init(C);
+                 mma(C, A[n], B);
  
  #pragma unroll
                  for (int l = 0; l < tile_C::ne; ++l) {
 -                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
 -                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
 -                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
-+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += (float) C.x[l] * x_s2_reg[n][l] * dB;
++                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += ggml_cuda_mmq_acc_f32(C.x[l]) * x_s2_reg[n][l] * dB;
                  }
              }
          }
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index c61d68b7f..669e9ab9e 100644
+index c61d68b7f..19effbad5 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -2,8 +2,10 @@
@@ -2480,7 +2554,33 @@ index c61d68b7f..669e9ab9e 100644
  void ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
                                const ggml_tensor * ids_o) {
  }
-@@ -562,7 +621,44 @@ void ggml_cuda_mul_mat_q(
+@@ -381,6 +440,25 @@ void ggml_cuda_mul_mat_q(
+     }
+     GGML_ASSERT(J_best > 0);
+ 
++    // A weight that fits a few row tiles (the 48-row ssm_alpha/ssm_beta of a gated delta net) gets only a few tiles at
++    // the widest J and leaves most of the GPU idle. On RDNA4 the narrowest tile is then 2-3x faster (512 columns).
++    // Each output still sums its K blocks in the same order, so the result does not change.
++    if (GGML_CUDA_CC_IS_RDNA4(cc) && !ids) {
++        const int nsm = ggml_cuda_info().devices[id].nsm;
++        const ggml_cuda_mmq_config config_best = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1);
++        const int64_t ntiles = (ne01 + config_best.I - 1)/config_best.I * ((ne11 + J_best - 1)/J_best) * ne12*ne13;
++        if (4*ntiles < nsm) {
++            for (int J = 8; J < J_best; J += 8) {
++                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
++                if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
++                    J_best        = J;
++                    nthreads_best = config.nthreads;
++                    break;
++                }
++            }
++        }
++    }
++
+     // A tile of size J can read in at most J - 1 extra columns.
+     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
+     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
+@@ -562,7 +640,44 @@ void ggml_cuda_mul_mat_q(
      ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
  }
  
@@ -2525,7 +2625,7 @@ index c61d68b7f..669e9ab9e 100644
  }
  
  bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
-@@ -670,6 +766,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -670,6 +785,23 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                  case GGML_TYPE_Q2_K:
                      return ne11 <= 128;
                  case GGML_TYPE_Q6_K:
@@ -2549,7 +2649,7 @@ index c61d68b7f..669e9ab9e 100644
                      return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                  case GGML_TYPE_IQ2_XS:
                  case GGML_TYPE_IQ2_S:
-@@ -679,6 +792,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -679,6 +811,12 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
              }
          }
  
@@ -2562,7 +2662,7 @@ index c61d68b7f..669e9ab9e 100644
          }
  
          // For RDNA4 MMQ is consistently faster than dequantization + hipBLAS:
-@@ -721,3 +840,184 @@ bool ggml_cuda_mmq_fusion_is_efficient(
+@@ -721,3 +859,184 @@ bool ggml_cuda_mmq_fusion_is_efficient(
      const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
      return tiles_efficiency_percent >= 90;
  }
