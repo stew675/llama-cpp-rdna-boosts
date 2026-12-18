@@ -54,6 +54,33 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261217.027 amendment: the r441 PLE conv fold lets the graph's CONCAT node run normally (TODO #476), block `0007`
+
+**What it carries.**  `ggml/src/ggml-cuda/ple-conv.cu`'s `ggml_cuda_ple_conv_try_fuse` no longer intercepts
+`GGML_OP_CONCAT`; only the tap `CONT` fusion runs (`ggml_cuda_ple_conv_match_at_tap`).  The graph's regular
+vectorized CUDA CONCAT computes the window that the fused `from_concat` kernel reads (and that the state-tail CPY
+reads through its tail view), so the scalar one-thread-per-element `ple_concat_tail` writer is no longer
+launched.  Blocks `0008`-`0300` replay strictly; 21 default patches, no block added, no block renumbered,
+closure 0 (the fold does not name the block-0012 `from_concat` field).
+
+**Measured / verified here (tree `90df49dea1d9a77210e7ea8c5842f9049a85e36e`, derived tip `8d88df703`; gfx1201,
+ROCm 10.2).**  Op-level `rocprofv3` on the 5.2K-token prose prefill, `-ub 2048`: PLE kernel subsystem
+**61.10 ms -> 19.23 ms** (`ple_concat_tail` 43.30 ms + `ple_conv_kernel` 17.81 ms -> regular
+`concat_transposed_src1_dim0` 2.59 ms + `ple_conv_kernel` 16.63 ms).  End-to-end Qwen4-35B-A3B Q8_0, 3 GPUs
+`-sm tensor`, `-b 2048 -ub 2048 -p 512,2048 -n 1000 -r 5`, two interleaved rounds: old fold
+3257.7/3302.6 pp512 and 5516.3/5578.6 pp2048 -> **3300.7/3325.7 pp512 and 5658.0/5768.7 pp2048**
+(+0.7-1.3 % / +2.2-3.4 %), `tg1000` flat 100.3 vs 100.2; at the default `-ub 512` (+0.7-1.0 % pp).  Bit-identity:
+`-n 1000 -ub 2048` prose `3106 chars sha=e7fed8579088` == unfused reference (`GGML_CUDA_DISABLE_CONV_FUSION=1`);
+`gate-prefill-logits.sh --ab GGML_CUDA_DISABLE_CONV_FUSION=1` (Qwen4 Q8_0, 3-GPU `-sm tensor`, ctx 512 chunks 4)
+**-0.000001 / 100.000 %**; `gate-ple-conv.sh` **PASS** (3 device arms x 3 repeats, fused == reference, both r441
+switches inert, GPU journal clean).  Upstream `d820375bd`'s qwen4exp direct depthwise conv was measured against
+this fold and **not adopted** (as-carried FMA fails `gate-prefill-logits` at 0.0208/95.8 % and moves greedy text;
+the unfused-RN variant is bit-identical but within noise of this fold): D303 amendment (r552) in
+`archive/work/upstream-rebase-261216/DECISIONS.md`, full A/B in
+`archive/work/todo-476-ple-direct-conv/README.md` and `benchmarks/2026-12-17-ple-conv-concat-ab.md`.
+
+Record: `WORKLOG.md` 261217.027; `INVARIANTS.md` r552; `archive/work/todo-476-ple-direct-conv/README.md`.
+
 ### 261217.021 amendment: Clef-2 load and tensor-split support, blocks `0000` + `0012`
 
 **What it carries.**  Block `0012`: `llama_model_clef2::load_arch_hparams` derives the QSA kpool fields
@@ -3977,7 +4004,7 @@ the unfused chain (in the replay graph the conv then takes no fusion at all), `G
 `GDN_CONV_DIRECT …` once.  Measured: `ssm_conv_f32` 990 -> 0 with `gdn_conv_direct_kernel` 990 on the same arm,
 tg128 +2.4 % / MTP-3 decode +2.6 % (gfx1201, 3 devices); text and prefill logits byte-identical.
 
-**r441 (PR #437, register @briansp2020): the PLE conv reads its window from the CONCAT, and decode takes the fold.**  On Qwen4-35B-A3B the graph's conv-state update CPY writes the state buffer **before** the first tap, so `ple_conv_check` declined — the kernel would have read the new state as history — and the fold was prefill-only (`T >= 256`) on every class that did match.  When the state CPY is the only hazard the match is now `from_concat`: the tail writer fills the whole concat at the CONCAT node (the unfused CONCAT's values, before the state CPY in graph order) and `ple_conv_kernel<…, FROM_CC>` reads its window from it with the same zero bound past `T + H`; the allocator holds the concat until the conv output is written, registered for every match because the compute pass decides the mode on its own graph.  The minimum ubatch is `GGML_CUDA_PLE_CONV_MIN_T` (**default 1**, i.e. decode takes it; `256` restores the pre-r441 limit), `GGML_CUDA_PLE_CONV_FROM_CONCAT=0` restores the declining matcher, and a BF16 conv weight is accepted (the chain's BF16 -> F32 cast and the kernel's load are the same widening).  Only this pattern widens (H 9, four tap CONTs, one sequence); the `rs_replay` verify graph keeps declining.  Text byte-identical over 3 repeats per arm on `-sm tensor` and `-sm layer`, fused == `GGML_CUDA_DISABLE_CONV_FUSION=1`; `scripts/gate-ple-conv.sh` (gate 57) is the arm that keeps it honest (`DIAGNOSTIC.md` §45).
+**r441 (PR #437, register @briansp2020): the PLE conv reads its window from the CONCAT, and decode takes the fold.**  On Qwen4-35B-A3B the graph's conv-state update CPY writes the state buffer **before** the first tap, so `ple_conv_check` declined — the kernel would have read the new state as history — and the fold was prefill-only (`T >= 256`) on every class that did match.  When the state CPY is the only hazard the match is now `from_concat`: the tail writer fills the whole concat at the CONCAT node (the unfused CONCAT's values, before the state CPY in graph order) and `ple_conv_kernel<…, FROM_CC>` reads its window from it with the same zero bound past `T + H`; the allocator holds the concat until the conv output is written, registered for every match because the compute pass decides the mode on its own graph.  The minimum ubatch is `GGML_CUDA_PLE_CONV_MIN_T` (**default 1**, i.e. decode takes it; `256` restores the pre-r441 limit), `GGML_CUDA_PLE_CONV_FROM_CONCAT=0` restores the declining matcher, and a BF16 conv weight is accepted (the chain's BF16 -> F32 cast and the kernel's load are the same widening).  Only this pattern widens (H 9, four tap CONTs, one sequence); the `rs_replay` verify graph keeps declining.  Text byte-identical over 3 repeats per arm on `-sm tensor` and `-sm layer`, fused == `GGML_CUDA_DISABLE_CONV_FUSION=1`; `scripts/gate-ple-conv.sh` (gate 57) is the arm that keeps it honest (`DIAGNOSTIC.md` §45).  **Since r552 (261217.027) the fold no longer intercepts the CONCAT node:** the graph's vectorized CONCAT op runs normally and computes the window the `from_concat` kernel and the state-tail CPY read; the scalar tail writer is no longer launched.
 
 **r447 — the MTP draft vocabulary subset ships again (`DECISIONS.md` D207 AMENDED), and it is THREE-WAY.**  With
 upstream's `d2t` table now in the tree, `--spec-draft-mtp-vocab N` is one of three arms and this layer owns the seams:

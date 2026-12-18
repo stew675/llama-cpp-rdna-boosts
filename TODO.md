@@ -40,7 +40,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
-| **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -206,21 +205,6 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 `wip/rdna3-mmb-bf16-precision/README.md`; `WORKLOG.md` 261215.001-.034.
 
 ---
-
-### 476. D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold
-
-**What it is.** HOP-5 carried upstream `d820375bd`'s generic `CONV_2D_DW` BF16 support (CPU/Metal), the
-`LLM_FUSED_OP_CONV_2D_DW` probe/enum/cparams and `llama-context` probe. The qwen4exp graph branch that would
-use `ggml_conv_2d_dw_direct` was left off: on this tree it displaced the delivery's r441 shifted-copy PLE fold
-and made `gate-ple-conv.sh` fail on all three device arms. `cparams.fused_conv_2d_dw`/`auto_fcdw` are false
-and the delivery fold remains the only qwen4exp path.
-
-**Next action.** If adopting upstream's direct conv is wanted, run an op-level and end-to-end A/B against the
-r441 fold on Qwen4-35B-A3B, 3 GPUs `-sm tensor`; adopt only on a measured win under D303 (D203 method), and
-re-run `gate-ple-conv.sh`. Otherwise keep the delivery fold and record the decision.
-
-**Re-entry.** A proposed switch to/measurement of the direct-conv branch, or a change in the r441 fold.
-Record: `archive/work/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5), `LEDGER.md` HOP-5.
 
 ---
 

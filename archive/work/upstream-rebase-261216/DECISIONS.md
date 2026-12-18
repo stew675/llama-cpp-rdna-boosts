@@ -251,3 +251,39 @@ symbols/knobs remain present in the tree (no lost capability).
   non-vacuity role arm now disables HOP-11 compute-buffer sharing (`LLAMA_SHARE_COMPUTE_BUFFERS=0`) so it still
   reproduces the pre-fix slot collision. TODO closures await maintainer confirmation.
 
+### D303 amendment — r552 (2026-12-17): TODO #476 direct depthwise PLE conv measured; NOT adopted, the r441 fold is kept and its CONCAT interception removed (block `0007`)
+
+**The measurement.**  Upstream `d820375bd` was A/B'd against the r441 PLE fold on Qwen4-35B-A3B Q8_0, 3 x R9700
+gfx1201, `-sm tensor`, `-ngl 99`, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`, ROCm 10.2.
+`llama-bench -b 2048 -ub 2048 -p 512,2048 -n 1000 -r 5`, two interleaved rounds; op-level via
+`rocprofv3 --kernel-trace` on the 5.2K-token prose prompt; numerics via `gate-prefill-logits.sh`.
+
+* **As carried, the direct conv is not admissible.**  `conv2d-dw.cu`'s `accumulator += input_val * kernel_val`
+  contracts to FMA while the fold (and the unfused graph reference) uses explicit unfused RN mul/add.  Greedy
+  text moves (`-n 64`: fold/reference `fce19c208691` vs direct `d5e0e7c4056a`; `-n 1000 -ub 2048`:
+  `e7fed8579088` vs `2c8cbae773e3`) and the Qwen4 prefill-logit gate fails at **0.020829 / 95.784 %** (default
+  ubatch) and **0.019780 / 94.673 %** (`--ub 2048`; limits 0.005 / 98.0 %).  Rewriting the conv2d-dw
+  accumulation to unfused RN mul/add on HIP makes the direct arm read the fold's greedy hash
+  (`e7fed8579088`), proving the divergence is FMA contraction.
+* **With unfused-RN arithmetic the direct arm is bit-identical but not a clear win.**  `pp2048` 5646.6/5703.6
+  t/s against the r441 fold's 5516.3/5578.6 (+2.3-2.4 %), `pp512` +0.4 %, `tg1000` flat (~100.1 vs 100.2);
+  however the fold's own CONCAT fix (below) reaches 5658.0/5768.7 and 100.3 t/s, so the direct branch's
+  remaining margin is within noise, and adopting it would displace the r441 fold and require reworking
+  `gate-ple-conv.sh`.  D303 rule 3 (do not disable/regress the r441 fold) applies.
+* **The r441 fold is kept and fixed (block `0007`, r552).**  The old `from_concat` path intercepted the graph's
+  CONCAT node with the scalar `ple_concat_tail` writer to fill the whole window: op-level `ple_concat_tail` was
+  **43.30 ms** + `ple_conv_kernel` 17.81 ms = **61.10 ms** of PLE kernels over the 5.2K-token prefill.  Letting
+  the graph's vectorized CUDA CONCAT run (the fused tap kernel reads it in `from_concat` mode, `state`/`x`
+  otherwise, and the state-tail CPY reads its tail view) reads `concat_transposed_src1_dim0` 2.59 ms +
+  `ple_conv_kernel` 16.63 ms = **19.23 ms**.  End-to-end: `pp2048` +2.2-3.4 %, `pp512` +0.7-1.3 % at `-ub 2048`
+  (+0.7-1.0 % at the default `-ub 512`), `tg1000` flat; text and `gate-prefill-logits.sh --ab
+  GGML_CUDA_DISABLE_CONV_FUSION=1` **-0.000001 / 100.000 %**; `gate-ple-conv.sh` **PASS** on all three device
+  arms x 3 repeats.  Closure stays 0 (the fold no longer names `pm.from_concat`, a block-0012 field; the old
+  `ggml_cuda_ple_conv_write_tail` helper remains declared and is now unused).
+
+**Decision.**  **Do not adopt** upstream's qwen4exp direct-conv branch; keep `cparams.fused_conv_2d_dw` /
+`auto_fcdw` false and the generic `CONV_2D_DW` capability carried.  Keep the r441 fold as the qwen4exp PLE path,
+with the CONCAT node running normally as delivered in r552.  TODO #476 is removed.
+
+Record: `archive/work/todo-476-ple-direct-conv/README.md`; `benchmarks/2026-12-17-ple-conv-concat-ab.md`;
+`WORKLOG.md` 261217.027; `INVARIANTS.md` r552; `patches/README.md` 261217.027.

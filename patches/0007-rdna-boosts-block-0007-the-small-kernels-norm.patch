@@ -1,4 +1,4 @@
-From c961eece9bbbbda121e6e3c5e64131c85a3d7cb3 Mon Sep 17 00:00:00 2001
+From c281808552edc6de99a2a8ebb9a5d4462d28a105 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -42,6 +42,15 @@ large kernel owns the large path (and on 3+ ranks, where the pairwise copy-engin
 paired with GGML_CUDA_AR_LARGE_KERNEL=0 the allocation returns, so the fallback is unchanged.
 
 r550 (follow-up): the GDN gate/beta epilogue pair (ggml_cuda_gdn_epi_verify_try_fuse) declines while stream_context().concurrent_events is non-empty, since its members can be on different concurrent branch streams under GGML_CUDA_GRAPH_OPT=1; this block's header block of ggml-cuda-gdn-arms.cu and norm.cu include graph.cuh for the guards.
+
+r552 (TODO #476): the PLE conv fold no longer intercepts the graph's CONCAT node.  The fused kernel
+reads the concat window (from_concat) or state/x directly, and the graph's state-tail CPY reads the
+concat's tail view, so letting the regular CUDA CONCAT op run computes every consumer correctly and is
+far faster than the scalar ple_concat_tail writer (measured 43.3 ms -> 2.9 ms across the 5.2K-token
+Qwen4-35B-A3B Q8_0 prefill, 3 GPUs -sm tensor).  Bit-identical: same greedy hash as the unfused
+reference at -n 1000 -ub 2048 and prefill-logit KLD -0.000001 / 100.000 %.  Measured +2.2-3.4 %
+pp2048 at -ub 2048 (the same ~+2.3 % upstream's d820375bd direct depthwise conv showed, which is not
+adopted: its FMA arithmetic moves greedy text and fails gate-prefill-logits at 0.0198 / 94.7 %).
 ---
  common/common.h                               |   5 +-
  ggml/include/ggml.h                           |   8 +
@@ -94,7 +103,7 @@ r550 (follow-up): the GDN gate/beta epilogue pair (ggml_cuda_gdn_epi_verify_try_
  ggml/src/ggml-cuda/norm-gated.cuh             |  21 +
  ggml/src/ggml-cuda/norm.cu                    | 881 +++++++++++++++++-
  ggml/src/ggml-cuda/norm.cuh                   |  37 +
- ggml/src/ggml-cuda/ple-conv.cu                | 197 ++++
+ ggml/src/ggml-cuda/ple-conv.cu                | 195 ++++
  ggml/src/ggml-cuda/ple-conv.cuh               |  19 +
  ggml/src/ggml-cuda/quantize.cu                | 189 +---
  ggml/src/ggml-cuda/quantize.cuh               |  13 +-
@@ -125,7 +134,7 @@ r550 (follow-up): the GDN gate/beta epilogue pair (ggml_cuda_gdn_epi_verify_try_
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 82 files changed, 5254 insertions(+), 740 deletions(-)
+ 82 files changed, 5252 insertions(+), 740 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -6119,10 +6128,10 @@ index dbe2b41a5..9e91e159c 100644
 +void ggml_cuda_op_l2_clip_kv(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * l2_norm,
 +        const ggml_tensor * scale, ggml_tensor * dst, const ggml_cuda_l2_clip_kv & kv);
 diff --git a/ggml/src/ggml-cuda/ple-conv.cu b/ggml/src/ggml-cuda/ple-conv.cu
-index f427345c1..56922b49f 100644
+index f427345c1..1849521aa 100644
 --- a/ggml/src/ggml-cuda/ple-conv.cu
 +++ b/ggml/src/ggml-cuda/ple-conv.cu
-@@ -1,5 +1,202 @@
+@@ -1,5 +1,200 @@
 +#include "common-context.cuh"
 +#include "ple-conv.cuh"
 +#include "unary.cuh"
@@ -6311,15 +6320,13 @@ index f427345c1..56922b49f 100644
 +        return 0;
 +    }
 +    const ggml_tensor * node = cgraph->nodes[i];
-+    if (node->op != GGML_OP_CONCAT && node->op != GGML_OP_CONT) {
++    if (node->op != GGML_OP_CONT) {
 +        return 0;
 +    }
 +    ggml_cuda_ple_conv_match pm;
-+    if (node->op == GGML_OP_CONCAT && ggml_cuda_ple_conv_match_at_concat(cgraph, i, pm)) {
-+        ggml_cuda_ple_conv_write_tail(ctx, pm);
-+        return 1;
-+    }
-+    if (node->op == GGML_OP_CONT && ggml_cuda_ple_conv_match_at_tap(cgraph, i, pm)) {
++    if (ggml_cuda_ple_conv_match_at_tap(cgraph, i, pm)) {
++        // the CONCAT node runs normally: its vectorized CUDA kernel is much faster than the scalar
++        // tail writer, and both the from_concat window read and the state-tail CPY read its output.
 +        ggml_cuda_ple_conv_direct(ctx, pm);
 +        return pm.silu_idx - i;
 +    }

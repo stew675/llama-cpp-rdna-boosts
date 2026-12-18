@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.027 (r552) -- TODO #476 resolved: upstream's qwen4exp direct depthwise PLE conv NOT adopted; the r441 fold stops intercepting the CONCAT node (block 0007)
+
+**What landed.**  Block `0007` amended (`ggml/src/ggml-cuda/ple-conv.cu`): `ggml_cuda_ple_conv_try_fuse` no
+longer intercepts the graph's `GGML_OP_CONCAT` node; only the tap `CONT` fusion runs.  The regular vectorized
+CUDA CONCAT computes the window the fused `from_concat` kernel reads (and the state-tail CPY reads its tail
+view), removing the scalar `ple_concat_tail` writer launch.  Blocks `0008`-`0300` replayed strictly; 21 default
+patches, no block added/renumbered; closure 0, syntax 66.  `release.json` re-derived to
+`v20-c4b6890f8-r552` (base `c4b6890f8`, base_tree `01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1
+temporary = 21 default, 0 optional, derived tip `8d88df703`, tree
+`90df49dea1d9a77210e7ea8c5842f9049a85e36e`).  No tag, push, fork refresh or container publish was performed
+(maintainer authorization gate).
+
+**TODO #476 measurement and decision (D303).**  Upstream `d820375bd`'s qwen4exp direct depthwise conv
+(`ggml_conv_2d_dw_direct`) was A/B'd against the r441 fold on Qwen4-35B-A3B Q8_0, 3 x R9700, `-sm tensor`,
+`-ngl 99`, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`, ROCm 10.2.  As carried, `conv2d-dw.cu`'s
+accumulation contracts to FMA while the fold/reference uses explicit unfused RN mul/add: greedy text moves
+(`-n 64` fold `fce19c208691` vs direct `d5e0e7c4056a`; `-n 1000 -ub 2048` `e7fed8579088` vs `2c8cbae773e3`),
+and `gate-prefill-logits.sh` reads **0.020829 / 95.784 %** (default ubatch) and **0.019780 / 94.673 %**
+(`--ub 2048`) against limits 0.005 / 98.0 %.  An unfused-RN conv2d-dw variant reads the fold's greedy hash but
+its margin is within noise of the fold (and adopting it would displace the r441 fold / rework
+`gate-ple-conv.sh`, D303 rule 3).  **Not adopted**; the fold stays the qwen4exp PLE path and the direct branch
+stays off (`cparams.fused_conv_2d_dw` / `auto_fcdw` false), generic `CONV_2D_DW` capability carried.
+
+**The win found on the fold itself.**  Op-level `rocprofv3 --kernel-trace` (5.2K-token prose prefill, `-ub 2048`):
+old fold `ple_concat_tail` 43.30 ms + `ple_conv_kernel` 17.81 ms = **61.10 ms**; delivered fold
+`concat_transposed_src1_dim0` 2.59 ms + `ple_conv_kernel` 16.63 ms = **19.23 ms**.  End-to-end
+`llama-bench -b 2048 -ub 2048 -p 512,2048 -n 1000 -r 5`, two interleaved rounds: old fold
+3257.7/3302.6 pp512 and 5516.3/5578.6 pp2048 -> **3300.7/3325.7 pp512 and 5658.0/5768.7 pp2048**
+(+0.7-1.3 % / +2.2-3.4 %), `tg1000` flat (100.3 vs 100.2); at default `-ub 512` (+0.7-1.0 % pp).  Bit-identical:
+`-n 1000 -ub 2048` prose `3106 chars sha=e7fed8579088` == unfused reference
+(`GGML_CUDA_DISABLE_CONV_FUSION=1`); `gate-prefill-logits.sh --ab GGML_CUDA_DISABLE_CONV_FUSION=1` (Qwen4 Q8_0,
+3-GPU `-sm tensor`, ctx 512 chunks 4, pinned) **-0.000001 / 100.000 %**.
+
+**Validation here (tree `90df49dea1d9a77210e7ea8c5842f9049a85e36e`; gfx1201, ROCm 10.2).**  `gate-ple-conv.sh`
+**PASS** on arms `0,1:tensor`, `0,1,2:tensor`, `0,1,2:layer` (3 repeats each; fused == reference
+`2e6b365265dc` / `fce19c208691` / `280a88179609`; both r441 switches inert; GPU journal clean);
+`validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 0, syntax 66, credit 57 handles/162
+rows/0 debt, rung 0 unexplained); whole-set `~/bin/build-llama-rocm` `all` build rc 0;
+`check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; coherence Qwen3.5-4B Q8_0 seed42 n20
+`1c5d32ac537d` / n24 `7e6229b260f6` on 1 GPU and 3-GPU tensor; `gate-prefill-logits.sh` canonical **0.000017 /
+99.922 %**; Qwen4 point -0.000001 / 100.000 %; `gate-optional-build.sh` **SKIP** (0 optional artifacts); GPU
+faults clean.  Evidence recorded in the ledger for the tree (`validate-set`, `build`, `check-shlib-symbols`,
+`check-gen-docs`, `coherence`, `gate-prefill-logits`, `gate-ple-conv`, `gpu-faults`).
+
+Record: `TODO.md` #476 removed; `archive/work/todo-476-ple-direct-conv/README.md`;
+`benchmarks/2026-12-17-ple-conv-concat-ab.md`; `archive/work/upstream-rebase-261216/DECISIONS.md` D303
+amendment; `LEDGER.md` HOP-5 row; `patches/README.md` 261217.027; `INVARIANTS.md` r552.
+
 ## 261217.026 (r551) -- TODO #477 removed: upstream QSA K/V row-list selection is already slower on RDNA and the delivery sparse QSA path supersedes its motivation (no patch change, no new release)
 
 **Why closed.**  TODO #477 was the parked D303 candidate for integrating upstream `d521ac526`'s QSA row-list
