@@ -41,7 +41,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
 | **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
-| **477** | D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback | D303 measurement / parked candidate | **PARKED** — delivery QSA path stays default; integrate only after an op-level/e2e measurement — §477 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -221,23 +220,6 @@ r441 fold on Qwen4-35B-A3B, 3 GPUs `-sm tensor`; adopt only on a measured win un
 re-run `gate-ple-conv.sh`. Otherwise keep the delivery fold and record the decision.
 
 **Re-entry.** A proposed switch to/measurement of the direct-conv branch, or a change in the r441 fold.
-Record: `archive/work/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5), `LEDGER.md` HOP-5.
-
----
-
-### 477. D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback
-
-**What it is.** HOP-5 carried upstream `d521ac526`'s generic `ggml_internal_top_k_rows` op, kernels and tests
-(57/57) and the `llama-graph.cpp` `fused_kv_rows && kv_unified` merge; the delivery's KV-rows opt-in policy is
-kept. Upstream's qwen4exp `sel_group`/`sel_rows`/`build_qsa_sel` branch was not integrated because the delivery
-rewrote its QSA path (`build_qsa_top_k`, derived visibility, fused sparse FA, `llm_graph_input_qsa`) and has no
-`llm_graph_input_kpool`/`build_qsa_sel` shape.
-
-**Next action.** If integrating row lists into the dense fallback is wanted, treat it as a measurement/promotion
-under D303 (op-level and end-to-end A/B against the delivery QSA path, then promotion decision); otherwise park
-this item.
-
-**Re-entry.** A measured win, maintainer request, or upstream change to the row-list shape.
 Record: `archive/work/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5), `LEDGER.md` HOP-5.
 
 ---

@@ -16,6 +16,19 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.026 (r551) -- TODO #477 removed: upstream QSA K/V row-list selection is already slower on RDNA and the delivery sparse QSA path supersedes its motivation (no patch change, no new release)
+
+**Why closed.**  TODO #477 was the parked D303 candidate for integrating upstream `d521ac526`'s QSA row-list
+selection.  The delivery default already uses `build_qsa_top_k` with derived visibility and fused sparse
+`ggml_flash_attn_qsa` consuming per-token cell indices; the upstream `sel_group`/`sel_rows` branch is unreachable
+(`llm_graph_input_kpool::n_group` is never set).  Its transport form `ggml_flash_attn_ext_rows`
+(`LLAMA_KV_ROWS_DISABLE=0`) was measured slower on RDNA at every shape (`INVARIANTS.md` r359 -- it forfeits the
+derived kq mask and falls to the stream-k MMA kernel, losing even at 18x compaction), and the delivery sparse QSA
+kernel already avoids the full `[n_kv, n_tokens]` mask scan.  Maintainer's direction (2026-12-17): close it.
+
+No patch block or patch artifact changed; `release.json` remains `v20-c4b6890f8-r551` (no new release/tag).
+Record: `archive/work/todo-477-qsa-rowlists/`; `TODO.md` #477 removed.
+
 ## 261217.025 (r551) -- TODO #443 retired: gate-arch-variants PASS on the r551 tree (arms 1-4, 6, 7), and two gate defects fixed (no patch change, no new release)
 
 **What was done.**  Rebuilt `~/llama.cpp/build-dl` at the current tip tree `9361097f5c14fa28a1c5788d1a18365171f092aa`
