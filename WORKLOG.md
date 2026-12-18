@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.021 (r551) -- Clef-2 validation retired TODO #478: derive the QSA kpool fields for clef-2, give the no-memory GDN zero state a head split, and mirror the clef lexical output weight, blocks `0000` + `0012`
+
+**What was found.**  The first Clef-2 GGUF on this box (`/llm/models/Clef-2/Q4_K_M/Clef-2-Q4_K_M.gguf`)
+did not load on r550: `src/models/clef2.cpp` asserted `hparams.indexer_kpool > 0` because the delivery's
+cached-QSA rewrite of `qwen4exp` (r451 block `0012`) dropped upstream's derivation of the kpool layout
+fields, while clef-2's no-memory graph is upstream's kpool form.  After deriving them, `-sm tensor` hit two
+more meta-split asserts: the no-memory GDN zero state was `MIRRORED` while q/k/v/g/beta split on the head axis
+(`handle_gated_delta_net` `src_ss[5]` assert), and `output.weight` (the clef head's lexical embedding table
+read by `GET_ROWS`, not an LM head) was placed on the LM-head axis-1 split.
+
+**What landed.**  Block `0012`: `llama_model_clef2::load_arch_hparams` derives `indexer_kpool`/`_row`/
+`_by_order`/`_select_tail` from `dsv4_compress_ratios` (one shared ratio > 1 dividing `indexer_top_k`) without
+changing the delivery qwen4exp cached-QSA path; the no-memory GDN zero state in `qwen4exp.cpp` and the clef
+backbone's analogous state in `clef.cpp` are built from a 2-D `[n_embd_s, n_seqs]` template named
+`cache_s_l%d` and reshaped 4-D, so the tensor split policy gives every device its head slice.  Block `0000`:
+`output.weight` is mirrored for `LLM_ARCH_CLEF`/`LLM_ARCH_CLEF2`.  Blocks `0001`-`0011` and `0013`-`0300`
+replay strictly; 21 default patches, no block added.
+
+**Validation here (tree `9361097f5c14fa28a1c5788d1a18365171f092aa`, derived tip `859a17783`; gfx1201, ROCm
+10.2).**  Clef-2 Q4_K_M `llama-server` `/v1/systemone` on 3 GPUs `-sm tensor` read one identical response
+across 3 fresh processes (sha256 `630b1d9141de5f5cdfdd68fce28ed1c5bbc9f1dfe4ad84bb6e53412403b153e9`;
+route=billing confidence 0.997728, urgency 2.317328, angry 0.709861, 330 input tokens), with `-sm layer`
+(0.997834 / 2.316681 / 0.700412) and 2-GPU `-sm tensor` (0.997658 / 2.286537 / 0.711473) agreeing closely;
+`gate-qsa-multiseq-purity.sh` PASS 21/21; `gate-qwen4exp-quant-coherence.sh` PASS (IQ4_NL `df389355f5e8`,
+IQ4_XS `98c1b39a5be8`, sparse fused == chain `13406dc51399`, dense `3098a0b3693c`); `test-backend-meta-plan`
+32/32; `test-llama-archs -a clef2` executes no test (all SKIP); coherence Qwen3.5-4B Q8_0 seed 42 n20
+`1c5d32ac537d` / n24 `7e6229b260f6` on 3-GPU tensor; `validate-set.sh` PASS (strict 21/21 fresh tarball, tree
+match, closure 0, syntax 66, credit 57 handles / 162 rows / 0 debt, rung 0 unexplained); whole-set
+`~/bin/build-llama-rocm` `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; GPU journal
+and arm logs clean.  Evidence recorded in the ledger for the tree.  TODO #478 retired.
+
+Record: `patches/README.md` 261217.021; `INVARIANTS.md` r551; `archive/work/clef2-validation-r551/`.
+
 ## 261217.020 (r550) -- release actions: tag `v20-c4b6890f8-r550`, delivery push, fork re-cut (tip `8bdbfb99d`, tree `ecd2845a`)
 
 **What was published.**  The r550 fold commit `4be659ce` (tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`,

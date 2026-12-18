@@ -54,6 +54,30 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261217.021 amendment: Clef-2 load and tensor-split support, blocks `0000` + `0012`
+
+**What it carries.**  Block `0012`: `llama_model_clef2::load_arch_hparams` derives the QSA kpool fields
+(`indexer_kpool`, `indexer_kpool_row`, `indexer_kpool_by_order`, `indexer_kpool_select_tail`) from
+`dsv4_compress_ratios` (one shared ratio > 1 dividing `indexer_top_k`), because the delivery's cached-QSA
+`qwen4exp` path leaves them unset while the clef-2 no-memory graph is upstream's kpool form; the no-memory GDN
+zero state in `qwen4exp.cpp` (and the same construction in `clef.cpp`) is now a 2-D `[n_embd_s, n_seqs]`
+template named `cache_s_l%d` reshaped to 4-D, so the tensor split policy gives every device its head slice
+instead of a mirrored copy.  Block `0000`: `output.weight` is mirrored for `LLM_ARCH_CLEF`/`LLM_ARCH_CLEF2`,
+where it is the clef head's lexical embedding table read by `GET_ROWS`, not an LM head.  Blocks `0001`-`0011`
+and `0013`-`0300` replay strictly; 21 default patches, no block added.
+
+**Verified here (tree `9361097f5c14fa28a1c5788d1a18365171f092aa`, gfx1201, ROCm 10.2).**  Clef-2 Q4_K_M
+`/v1/systemone` on 3 GPUs `-sm tensor` reads one identical response across 3 fresh processes (sha256
+`630b1d9141de5f5cdfdd68fce28ed1c5bbc9f1dfe4ad84bb6e53412403b153e9`; route=billing confidence 0.997728,
+urgency 2.317328, angry 0.709861); `-sm layer` (0.997834 / 2.316681 / 0.700412) and 2-GPU `-sm tensor`
+(0.997658 / 2.286537 / 0.711473) agree closely.  `gate-qsa-multiseq-purity.sh` PASS 21/21;
+`gate-qwen4exp-quant-coherence.sh` PASS (IQ4_NL `df389355f5e8`, IQ4_XS `98c1b39a5be8`, sparse fused == chain
+`13406dc51399`); `test-backend-meta-plan` 32/32; coherence Qwen3.5-4B Q8_0 n20 `1c5d32ac537d` / n24
+`7e6229b260f6`; `validate-set.sh` PASS, `all` build rc 0, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh`
+OK, GPU faults clean.
+
+Record: `WORKLOG.md` 261217.021; `INVARIANTS.md` r551; `archive/work/clef2-validation-r551/`.
+
 ### 261217.019 amendment: `GGML_CUDA_GRAPH_OPT=1` branch-stream segfault and cross-stream race fixes, blocks `0000` + `0003` + `0007` + `0011` + `0016`
 
 **What it carries.**  Block `0016`: `ggml_cuda_concurrent_event::is_valid()` indexes `write_ranges` by

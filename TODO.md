@@ -43,7 +43,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
 | **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
 | **477** | D303: upstream QSA K/V row-list selection vs the delivery QSA dense fallback | D303 measurement / parked candidate | **PARKED** — delivery QSA path stays default; integrate only after an op-level/e2e measurement — §477 |
-| **478** | clef-2 text validation gap: no clef-2 GGUF on this box | verification debt / waiting on a model | **WAITING** — build/registry/unchanged qwen4exp gates pass; clef-2-specific text unvalidated — §478 |
 | **480** | `gate-gdn-epi.sh` Q4_K `ssm_alpha` arm: no K-quant `ssm_alpha` GGUF at the gate's model path | verification debt / waiting on a model | **WAITING** — f32+merged arms PASS; Q_ARM=0 arm REPORTED — §480 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
@@ -271,22 +270,6 @@ this item.
 
 **Re-entry.** A measured win, maintainer request, or upstream change to the row-list shape.
 Record: `archive/work/upstream-rebase-261216/DECISIONS.md` D303 amendment (HOP-5), `LEDGER.md` HOP-5.
-
----
-
-### 478. clef-2 text validation gap: no clef-2 GGUF on this box
-
-**What it is.** HOP-9 carried upstream `19e27494b` clef-2 support. `clef2.cpp` was adapted to the delivery
-`build_hc_mix`/`build_hc_combine` API; the delivery's cached QSA machinery remains the default and a parallel
-no-memory `llm_graph_input_kpool` path is used only by clef-2. Build, registry/unit tests,
-`gate-qsa-multiseq-purity.sh` (21/21) and `gate-qwen4exp-quant-coherence.sh` pass, but there is no clef-2 GGUF
-on this box, so clef-2-specific greedy text remains unvalidated.
-
-**Next action.** When a clef-2 GGUF is available, run same-seed greedy text plus the relevant QSA/qwen4exp
-gates and record the result; until then keep the gap recorded as an accepted limitation.
-
-**Re-entry.** Any clef-2 GGUF on this box or a remote worker.
-Record: `archive/work/upstream-rebase-261216/DECISIONS.md` D303 HOP-9 amendments, `LEDGER.md` HOP-9.
 
 ---
 
