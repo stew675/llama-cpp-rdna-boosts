@@ -1045,7 +1045,9 @@ and give `ref`'s text; thirteen arms since r277 — eleven since r273, seven sin
 
 32. **The GDN gate/beta epilogue for F32 and K-quant projections** (r304, block 10, contributor PR #322) --
     `scripts/gate-gdn-epi.sh`: two models whose `ssm_alpha`/`ssm_beta` are the two new projection types (F32:
-    Qwen3.6-35B-A3B UD-Q4_K_M; Q4_K: the LMStudio Q4_K_M file -- `MODEL_F32` / `MODEL_Q`).  Both fusions are
+    Qwen3.6-35B-A3B UD-Q4_K_M; K-quant: its Q6_K requant
+    `/llm/models/Qwen3.6/35B-A3B/Q6_K/Qwen3.6-35B-A3B-UD-Q6_K-requant.gguf`, all 60 separate
+    `ssm_alpha`/`ssm_beta` tensors Q6_K -- `MODEL_F32` / `MODEL_Q`).  Both fusions are
     default-on, RDNA-gated and produce the same text whether or not they fire, so the gate is a **mechanism** gate
     first.  HARD: with `GGML_CUDA_GDN_EPI_LOG=1` the ON arm must log the **decode and the verify** line of its own
     family (`gdn_epi: gate_beta decode|verify f32` from the mmvf launch, `gdn_epi: decode|verify <type>` from the
