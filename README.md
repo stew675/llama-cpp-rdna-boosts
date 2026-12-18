@@ -1,5 +1,5 @@
 <p align="center">
-<img width="640" height="640" alt="image_51e676bf" src="https://github.com/user-attachments/assets/ad953d1a-1514-4aa3-a875-168d88251619" />
+<img width="640" height="534" alt="llama-cpp-rdna-boosts-logo" src="https://github.com/user-attachments/assets/db3b5c5c-802a-4cfa-adf2-b69ed0aa3009" />
 </p>
 
 ## Summary Overview
