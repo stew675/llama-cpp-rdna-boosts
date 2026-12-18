@@ -1,4 +1,6 @@
-# llama-cpp-rdna-boosts
+<p align="center">
+<img width="640" height="640" alt="image_51e676bf" src="https://github.com/user-attachments/assets/ad953d1a-1514-4aa3-a875-168d88251619" />
+</p>
 
 ## Summary Overview
 
