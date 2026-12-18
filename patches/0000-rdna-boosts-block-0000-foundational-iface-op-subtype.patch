@@ -1,4 +1,4 @@
-From 74c836f58cbaf7e7286f47101d580b6d1db9575a Mon Sep 17 00:00:00 2001
+From dd5cbee2fd4cbb5f30dc3c7adc28b47d85b9858a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -55,6 +55,10 @@ get_rows-batch / shared-expert guards.  Default path (no concurrent events) is u
 `scripts/gate-graph-opt-streams.sh`.
 
 r550 (follow-up): the concurrent-branch guard also covers the Q8_0 gate/beta pair matchers in this block's mmvq.cu (ggml_cuda_gate_beta_merged_try_fuse, ggml_cuda_gate_beta_verify_try_fuse): their paired matmuls share src1 and can be assigned to different concurrent branch streams under GGML_CUDA_GRAPH_OPT=1.
+
+r557 (GitHub issue #557, @noctrex): declare `ggml_cuda_win32_flush_active_comm` in `mm.cuh` under
+`_WIN32 && GGML_USE_HIP` so both `ggml-cuda.cu` and `mm.cu` see the external declaration before use;
+`mm.cu`'s cross-TU call sites are this block's.
 ---
  common/arg.cpp                                |    9 +
  common/chat.cpp                               |    2 +
@@ -116,7 +120,7 @@ r550 (follow-up): the concurrent-branch guard also covers the Q8_0 gate/beta pai
  ggml/src/ggml-cuda/ggml-cuda.cu               |  131 +-
  ggml/src/ggml-cuda/inkling2.cu                |    1 +
  ggml/src/ggml-cuda/mm.cu                      |  797 +++-
- ggml/src/ggml-cuda/mm.cuh                     |    4 +
+ ggml/src/ggml-cuda/mm.cuh                     |    9 +
  ggml/src/ggml-cuda/mmb.cu                     |   12 +
  ggml/src/ggml-cuda/mmid.cu                    |  346 +-
  ggml/src/ggml-cuda/mmid.cuh                   |    1 +
@@ -223,7 +227,7 @@ r550 (follow-up): the concurrent-branch guard also covers the Q8_0 gate/beta pai
  tools/server/server-slot-sched.cpp            |  237 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 167 files changed, 25480 insertions(+), 5860 deletions(-)
+ 167 files changed, 25485 insertions(+), 5860 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/common-rdna-dev.cuh
  create mode 100644 ggml/src/ggml-cuda/common-rdna-host.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa3.cu
@@ -20197,10 +20201,21 @@ index ab739452d..fb72c08ca 100644
      const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
      GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index e3f98d3dc..c76ea94ab 100644
+index e3f98d3dc..85590ce10 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -8,6 +8,8 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -2,12 +2,19 @@
+ 
+ #include "common-context.cuh"
+ 
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// Defined in ggml-cuda.cu and called from both ggml-cuda.cu and mm.cu.
++void ggml_cuda_win32_flush_active_comm(int kind);
++#endif
++
+ struct ggml_cuda_mm_fusion_args_host {
+     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
+     const ggml_tensor * gate = nullptr;
      const ggml_tensor * gate_bias = nullptr;
      const ggml_tensor * x_scale = nullptr;
      const ggml_tensor * gate_scale = nullptr;
@@ -20209,7 +20224,7 @@ index e3f98d3dc..c76ea94ab 100644
      ggml_glu_op glu_op;
      float glu_limit = 0.0f;
      ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
-@@ -31,6 +33,7 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -31,6 +38,7 @@ struct ggml_cuda_mm_fusion_args_device {
      ggml_type x_bias_type = GGML_TYPE_F32;
  };
  
@@ -20217,7 +20232,7 @@ index e3f98d3dc..c76ea94ab 100644
  void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
  
-@@ -54,6 +57,7 @@ void ggml_cuda_mul_mat_q(
+@@ -54,6 +62,7 @@ void ggml_cuda_mul_mat_q(
  
  bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
  

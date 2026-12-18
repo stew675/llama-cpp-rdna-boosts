@@ -54,6 +54,41 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.003 amendment: issue #557 -- Windows+HIP build stop, `ggml_cuda_win32_flush_active_comm` declared once in `mm.cuh` with external linkage (register @noctrex), blocks `0000` + `0016`
+
+**What it carries.**  GitHub issue #557 (`@noctrex`, Windows 11 ROCm 10.2 clang HIP, `gfx1100`,
+`GGML_HIP_NO_VMM=ON`) reported two compile stops in code guarded by `#if defined(_WIN32) && defined(GGML_USE_HIP)`:
+(1) block `0016`'s r522 `ggml_cuda_host_malloc` hook calls `ggml_cuda_win32_flush_active_comm` at `ggml-cuda.cu:256`,
+before its `static` forward declaration at line 505; (2) block `0000`'s `mm.cu` call sites
+(`ggml_cuda_mul_mat_cublas_impl` and the two `mul_mat_id` syncs) call the same function, defined `static` in
+`ggml-cuda.cu` (~line 10052) with no header declaration, so `mm.cu` could neither compile nor link.  The fix, as
+proposed in the report: block `0000`'s `ggml/src/ggml-cuda/mm.cuh` declares
+`void ggml_cuda_win32_flush_active_comm(int kind);` under the same guard (both TUs include `mm.cuh`); block `0016`
+deletes the `static` forward declaration in `ggml-cuda.cu`'s declaration block and drops `static` from the
+definition, giving it external linkage within `ggml-hip.dll` while the comm state, `comm_register`/`comm_unregister`
+and `ggml_cuda_graph_capture_active` remain `static`.  No behaviour changes on Linux or non-HIP Windows; every
+line stays inside the guard.
+
+**Assessment and record.**  Reproduced here with the real TU compile flags plus
+`-D_WIN32 -U__linux__ -fms-extensions -fdeclspec -fsyntax-only`: pre-fix the parser reports `ggml-cuda.cu:256` and
+`mm.cu:153/1192/1229` (plus the two pre-existing `_putenv_s` errors in `ggml-cuda.cu`), post-fix `mm.cu` is rc 0 and
+`ggml-cuda.cu` has no diagnostic at the touched lines.  The r512 fold's Windows-target parse was vacuous because it
+omitted `-DGGML_USE_HIP`, so the entire guard compiled out; the build's own compile defines must be kept.  Linux
+full-TU preprocessed token streams (`-E -P`) are byte-identical before/after for both TUs.  Blocks `0000` and `0016`
+amended; all other blocks replayed strictly; derived tree `70a759df0eccd641ef2025083bea1ef4bedc41a8`, derived tip
+`75439d071`, `release.json` re-derived to `v20-c4b6890f8-r554`.
+
+**Validation here (tree `70a759df0eccd641ef2025083bea1ef4bedc41a8`, derived tip `75439d071`; gfx1201, ROCm 10.2
+unless noted).**  `validate-set.sh` **OK** (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 == ratchet,
+credit clean, rung 0 unexplained / 2 new); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` OK; `gate-optional-build.sh` SKIP (0 artifacts); `build-containers.sh --check-module --force`
+covers all 11 image arches; coherence Qwen3.5-4B Q8_0 seed 42 1 GPU and 3-GPU `-sm tensor` n20 `1c5d32ac537d` / n24
+`7e6229b260f6` == r553; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; gfx1100 (`fingon`) and gfx1151
+(`halo`) `all` builds rc 0 with Qwen3.5-4B Q8_0 coherence `1c5d32ac537d` on halo; GPU journal clean.  The reporter's
+Windows 11 build/run remains theirs.
+
+Record: `WORKLOG.md` 261218.003; `INVARIANTS.md` r554; `CONTRIBUTORS.md` (issue #557).
+
 ### 261218.001 amendment: four RDNA4 pieces from PR #554 -- exact WMMA accumulation, narrow dense MMQ tiles, default-on GQA-6 prefill attention, opt-in exact hi/lo GDN prefill (contributor PR #554, register @katalystnord), blocks `0003` + `0004` + `0005` + `0012`/`0014` glue
 
 **What it carries.**  Contributor PR #554 (`@katalystnord`, register in `CONTRIBUTORS.md`) folded into the
@@ -2315,6 +2350,8 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 ### `0000` — F0 · the foundational iface
 *+7363 / −390 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
+**r557 amendment (GitHub issue #557, @noctrex) -- the Win32+HIP flush declaration.**  `mm.cuh` declares `ggml_cuda_win32_flush_active_comm(int)` with external linkage under `#if defined(_WIN32) && defined(GGML_USE_HIP)`, so `mm.cu`'s three call sites (this block's) and `ggml-cuda.cu`'s host-malloc site see it before use; the definition is block `0016`'s.  Linux and non-HIP builds preprocess identically (`INVARIANTS.md` r554).
+
 | lines | file | what it is |
 |---:|---|---|
 | 2672 | `ggml/src/ggml-backend-meta.cpp` | the Meta backend: the split-state cache and its warm walk, segmented upload and the drain, the cross-device redirect |
@@ -4418,6 +4455,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
+
+**r557 amendment (GitHub issue #557, @noctrex) -- Windows+HIP declaration order and external linkage.**  Removes `ggml-cuda.cu`'s `static` forward declaration of `ggml_cuda_win32_flush_active_comm` and drops `static` from its definition, completing the external declaration `mm.cuh` carries in block `0000`.  Fixes the Windows+HIP compile stop at `ggml-cuda.cu:256` and the cross-TU call from `mm.cu`; guard-only, Linux token stream byte-identical (`INVARIANTS.md` r554).
 
 **r545 amendment (issue #547) -- `-b == -ub` prompt progress fallback.**  When `model_recurrent`'s whole-ubatch prompt budget `(room / n_ubatch) * n_ubatch` is 0 because another slot's decode/verify rows leave less than one ubatch of room, the server falls back to `min(n_prompt_budget, room)` so a continuing prompt still progresses; the whole-ubatch alignment stays unchanged whenever one ubatch or more fits.  Gate 72 is `scripts/gate-prefill-progress.sh` (`INVARIANTS.md` r545).
 

@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.003 (r554) -- issue #557 folded: Windows+HIP host-blocking flush declaration made once in `mm.cuh` and external (blocks `0000` + `0016`)
+
+**Reproduction (no Windows host here; reproduced with the Windows-target parser).**  Issue #557 (`@noctrex`, Windows 11
+ROCm 10.2 clang HIP, `gfx1100`, `GGML_HIP_NO_VMM=ON`) reported two compile stops inside
+`#if defined(_WIN32) && defined(GGML_USE_HIP)`.  Compiling the real TUs with the build's own compile flags plus
+`-D_WIN32 -U__linux__ -fms-extensions -fdeclspec -fsyntax-only` reproduced both exactly: `ggml-cuda.cu:256` used
+`ggml_cuda_win32_flush_active_comm` before its `static` forward declaration at line 505 (the r522 host-malloc
+hook); and `mm.cu:153/1192/1229` called the same `static` function defined in `ggml-cuda.cu` (~line 10052) with no
+relied-on declaration, so the two TUs could neither compile (`mm.cu`) nor link with a mere declaration (internal
+linkage).  The previous r512 Windows-target parse was vacuous: it lacked `-DGGML_USE_HIP`, so the guard was false
+and zero added lines compiled.
+
+**Fix.**  Block `0000`'s `ggml/src/ggml-cuda/mm.cuh` now declares
+`void ggml_cuda_win32_flush_active_comm(int kind);` under the same `_WIN32 && GGML_USE_HIP` guard (both
+`ggml-cuda.cu` and `mm.cu` include `mm.cuh`, and block `0000` owns the `mm.cu` call sites and `mm.cuh`).  Block
+`0016` removes the `static` forward declaration from `ggml-cuda.cu`'s declaration block and drops `static` from the
+definition, giving it external linkage while the comm state, register/unregister helpers and
+`ggml_cuda_graph_capture_active` stay `static`.  No behaviour changes on Linux or non-HIP Windows; every added or
+changed line remains inside the guard.
+
+**Verification (tree `70a759df0eccd641ef2025083bea1ef4bedc41a8`, derived tip `75439d071`, gfx1201 ROCm 10.2 unless
+noted).**  Windows-target parser after the fix: `ggml-cuda.cu` has no diagnostic at the touched lines and only the
+two pre-existing `_putenv_s` errors (746/9403), `mm.cu` rc 0 (only the two pre-existing `nodiscard` warnings at
+461/472); pre-fix it reported the same `ggml-cuda.cu:256` and `mm.cu:153/1192/1229` errors.  Linux full-TU
+preprocessed token streams with `-E -P` are byte-identical before/after for both TUs (`ggml-cuda.cu`
+`cb33d5230bf1…`, `mm.cu` `1007bd54ea42…`).  `validate-set.sh` **OK** (strict 21/21 fresh tarball, tree match,
+closure 0, syntax 66 == ratchet, credit clean, rung 0 unexplained / 2 new); whole-set `all` build rc 0;
+`check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `gate-optional-build.sh` SKIP (0 artifacts);
+`build-containers.sh --check-module --force` covers all 11 image arches; coherence Qwen3.5-4B Q8_0 seed 42 1 GPU
+and 3-GPU `-sm tensor` n20 `1c5d32ac537d` / n24 `7e6229b260f6` == r553; canonical `gate-prefill-logits.sh` mean KLD
+**0.000017 / same-top-p 99.922 %**; gfx1100 (`fingon`) and gfx1151 (`halo`) `all` builds rc 0 with Qwen3.5-4B Q8_0
+coherence `1c5d32ac537d` on halo; GPU journal clean.  The reporter's Windows 11 build/run remains theirs.
+
+**Where it landed / tree.**  Blocks `0000` and `0016` amended; blocks `0001`-`0015`, `0017`-`0019` and `0300`
+replayed strictly; 21 default patches, no block added or renumbered; derived tree
+`70a759df0eccd641ef2025083bea1ef4bedc41a8`, derived tip `75439d071`; `release.json` re-derived to
+`v20-c4b6890f8-r554`.  Credit: `CONTRIBUTORS.md` row for `@noctrex` (issue #557, register).
+
+Record: `patches/README.md` 261218.003 (plus blocks `0000`/`0016`); `INVARIANTS.md` r554; `CONTRIBUTORS.md`
+(issue #557).
+
 ## 261218.002 (r553) -- release actions: PR #554 merged, tag `v20-c4b6890f8-r553`, delivery push, fork re-cut (tip `cee87d33a`, tree `00234bde`), container worker building
 
 **What was published.**  PR #554 was merged first as merge commit `40fff0d2ddec5576a07c84fba0d1b4227befbfc5`

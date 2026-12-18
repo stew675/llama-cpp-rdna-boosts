@@ -61257,7 +61257,7 @@ index 000000000..534fd7ba4
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a9a4d8625..f5674be8b 100644
+index a9a4d8625..1df4ac74f 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,11 +1,17 @@
@@ -61652,9 +61652,9 @@ index a9a4d8625..f5674be8b 100644
 +// GGML_CUDA_WIN32_SITE_FLUSH=0 disables this guard for A/B bisection.
 +static void ggml_cuda_win32_comm_register(void * comm_ctx_v);
 +static void ggml_cuda_win32_comm_unregister(void * comm_ctx_v);
-+static void ggml_cuda_win32_flush_active_comm(int kind);
-+// Defined further down (with the graph-capture bookkeeping).  Each site below guards a host block;
-+// a capture must never be queried, so the flush itself tests this before it queries a stream.
++// ggml_cuda_win32_flush_active_comm is declared in mm.cuh (called from both this TU and mm.cu).
++// ggml_cuda_graph_capture_active is defined further down (graph-capture bookkeeping).  Each site
++// below guards a host block; a capture must never be queried, so the flush tests this first.
 +static bool ggml_cuda_graph_capture_active();
 +#endif
 +
@@ -70903,7 +70903,7 @@ index a9a4d8625..f5674be8b 100644
 +    }
 +}
 +
-+static void ggml_cuda_win32_flush_active_comm(int kind) {
++void ggml_cuda_win32_flush_active_comm(int kind) {
 +    // NEVER inside a graph capture.  hipStreamQuery on a capturing stream returns
 +    // hipErrorStreamCaptureUnsupported and INVALIDATES the capture (measured on ROCm 10.2 in
 +    // hipStreamCaptureModeRelaxed, the mode this backend captures with; EndCapture then answers
@@ -86631,10 +86631,21 @@ index ab739452d..fb72c08ca 100644
      const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
      GGML_ASSERT(scale != NULL && scale->type == GGML_TYPE_F32);
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index e3f98d3dc..7eb51001c 100644
+index e3f98d3dc..892abe76d 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -8,29 +8,117 @@ struct ggml_cuda_mm_fusion_args_host {
+@@ -2,35 +2,128 @@
+ 
+ #include "common-context.cuh"
+ 
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++// Defined in ggml-cuda.cu and called from both ggml-cuda.cu and mm.cu.
++void ggml_cuda_win32_flush_active_comm(int kind);
++#endif
++
+ struct ggml_cuda_mm_fusion_args_host {
+     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
+     const ggml_tensor * gate = nullptr;
      const ggml_tensor * gate_bias = nullptr;
      const ggml_tensor * x_scale = nullptr;
      const ggml_tensor * gate_scale = nullptr;
@@ -86754,7 +86765,7 @@ index e3f98d3dc..7eb51001c 100644
  void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
  
-@@ -48,12 +136,34 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
+@@ -48,12 +141,34 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
          type == GGML_TYPE_NVFP4;
  }
  
@@ -86790,7 +86801,7 @@ index e3f98d3dc..7eb51001c 100644
  // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
  // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
  ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);
-@@ -63,3 +173,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
+@@ -63,3 +178,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
  
  // prec_requested: the src1 precision requested by the fused MUL_MATs.
  bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

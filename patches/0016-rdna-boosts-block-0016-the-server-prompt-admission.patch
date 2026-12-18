@@ -1,4 +1,4 @@
-From 785c8d35be1a172dd65756c6f95ed6a8f5fb2f59 Mon Sep 17 00:00:00 2001
+From 9e2f3a8da5c2697ae466dea075237834c1aec750 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -185,6 +185,11 @@ record already used the base).  And the other half of the interaction is the blo
 row-concat/dual-output matmul pair fusions, which could straddle two branch streams.  Default path is
 unchanged (concurrent events exist only with `GGML_CUDA_GRAPH_OPT=1`).  Gate
 `scripts/gate-graph-opt-streams.sh` PASS, text_opt1 == text_unset.
+
+r557 (GitHub issue #557, @noctrex): `ggml_cuda_win32_flush_active_comm` is declared once in `mm.cuh` and
+defined with external linkage here (the `static` forward declaration is removed), so `mm.cu`'s cross-TU
+calls resolve and a Windows+HIP build gets past block 0000's call sites; Linux and non-HIP builds are
+unchanged (the whole declaration/definition stays inside `_WIN32 && GGML_USE_HIP`).
 ---
  common/fit.cpp                                |    7 +
  ggml/cmake/common.cmake                       |   35 +-
@@ -4623,7 +4628,7 @@ index 2fbb79db9..534fd7ba4 100644
  // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
  // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a50bfc6ee..dbc3552e0 100644
+index a50bfc6ee..a408ea641 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -5,6 +5,7 @@
@@ -4786,9 +4791,9 @@ index a50bfc6ee..dbc3552e0 100644
 +// GGML_CUDA_WIN32_SITE_FLUSH=0 disables this guard for A/B bisection.
 +static void ggml_cuda_win32_comm_register(void * comm_ctx_v);
 +static void ggml_cuda_win32_comm_unregister(void * comm_ctx_v);
-+static void ggml_cuda_win32_flush_active_comm(int kind);
-+// Defined further down (with the graph-capture bookkeeping).  Each site below guards a host block;
-+// a capture must never be queried, so the flush itself tests this before it queries a stream.
++// ggml_cuda_win32_flush_active_comm is declared in mm.cuh (called from both this TU and mm.cu).
++// ggml_cuda_graph_capture_active is defined further down (graph-capture bookkeeping).  Each site
++// below guards a host block; a capture must never be queried, so the flush tests this first.
 +static bool ggml_cuda_graph_capture_active();
 +#endif
 +
@@ -8688,7 +8693,7 @@ index a50bfc6ee..dbc3552e0 100644
 +    }
 +}
 +
-+static void ggml_cuda_win32_flush_active_comm(int kind) {
++void ggml_cuda_win32_flush_active_comm(int kind) {
 +    // NEVER inside a graph capture.  hipStreamQuery on a capturing stream returns
 +    // hipErrorStreamCaptureUnsupported and INVALIDATES the capture (measured on ROCm 10.2 in
 +    // hipStreamCaptureModeRelaxed, the mode this backend captures with; EndCapture then answers
