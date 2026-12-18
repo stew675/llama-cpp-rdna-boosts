@@ -1,0 +1,58 @@
+From d7ef3ff633887251f2208d0b169654216de6a93d Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Fri, 18 Dec 2026 03:07:27 +0100
+Subject: [PATCH 2/4] ggml-cuda : narrow mmq tiles for weights of a few row
+ tiles on RDNA4
+
+The tile width J was chosen to minimize the number of column tiles, so a 512-column ubatch always got J = 128. A weight
+that fits one row tile (the 48-row ssm_alpha / ssm_beta of a gated delta net) then ran as 4 tiles on 64 CUs. On RDNA4,
+when the default launch has fewer than nsm/4 tiles (dense only), the narrowest valid J is taken instead. Each output
+still sums its K blocks in the same order, so the result does not change.
+
+Op time at n = 512, k = 5120, 48 rows (our earlier tree): Q8_0 70.8 -> 32.6 us, Q4_K 96.4 -> 39.4, Q5_K 103.4 -> 36.8.
+1024 rows (attn_k/v) keep J = 128, which is already their fastest.
+
+Both MMQ commits together on r546, RX 9070, llama-bench -fa 1, median of 3 alternating rounds, t/s:
+Qwen3.8-27B IQ3_S pp512 1244.6 -> 1275.1 (+2.5 %), pp2048 1182.2 -> 1211.7 (+2.5 %); Devstral-Small-2-24B IQ4_XS pp512
+1557.2 -> 1601.4 (+2.8 %), pp2048 1497.3 -> 1540.1 (+2.9 %); Qwen3-8B Q8_0 pp512 5029.4 -> 5027.7, pp2048 4470.9 ->
+4466.0 (level); tg128 unchanged on all three. KLD against reference logits identical to r546 (0.000958, same top
+99.03 %). test-backend-ops MUL_MAT 3068/3068.
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-cuda/mmq.cu | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 3061ddc78..8cd0994d7 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -690,6 +690,25 @@ void ggml_cuda_mul_mat_q(
+     }
+     GGML_ASSERT(J_best > 0);
+ 
++    // A weight that fits a few row tiles (the 48-row ssm_alpha/ssm_beta of a gated delta net) gets only a few tiles at
++    // the widest J and leaves most of the GPU idle. On RDNA4 the narrowest tile is then 2-3x faster (512 columns).
++    // Each output still sums its K blocks in the same order, so the result does not change.
++    if (GGML_CUDA_CC_IS_RDNA4(cc) && !ids) {
++        const int nsm = ggml_cuda_info().devices[id].nsm;
++        const ggml_cuda_mmq_config config_best = ggml_cuda_mmq_get_config(src0->type, J_best, fallback, cc, prec_src1);
++        const int64_t ntiles = (ne01 + config_best.I - 1)/config_best.I * ((ne11 + J_best - 1)/J_best) * ne12*ne13;
++        if (4*ntiles < nsm) {
++            for (int J = 8; J < J_best; J += 8) {
++                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
++                if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
++                    J_best        = J;
++                    nthreads_best = config.nthreads;
++                    break;
++                }
++            }
++        }
++    }
++
+     // A tile of size J can read in at most J - 1 extra columns.
+     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
+     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
+-- 
+2.53.0
+
