@@ -1,4 +1,4 @@
-From 957b34a0555fb75f4c03ecaf597798a9f38aaa75 Mon Sep 17 00:00:00 2001
+From 1023683d065221f191ad40a14a0ada7090a75cb4 Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -338,7 +338,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  ggml/src/ggml-cuda/mmb.cu                     |  714 +++++
  ggml/src/ggml-cuda/mmb.cuh                    |    1 +
  ggml/src/ggml-cuda/mmf32.cu                   |   14 +
- ggml/src/ggml-cuda/mmq.cu                     |  298 +-
+ ggml/src/ggml-cuda/mmq.cu                     |  300 +-
  ggml/src/ggml-cuda/mmq.cuh                    |   11 +
  ggml/src/ggml-cuda/mmvf.cu                    |    6 +-
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       |    1 +
@@ -427,7 +427,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 148 files changed, 19214 insertions(+), 1199 deletions(-)
+ 148 files changed, 19215 insertions(+), 1200 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -4247,7 +4247,7 @@ index d0b506dfe..38f11b808 100644
      // expert index; the plain bitonic network without this step is not stable, so an
      // address-dependent fusion decision used to change the routed top-k).
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 2d6afb671..d01cea247 100644
+index 215edfe8e..bca68e0fb 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -228,6 +228,7 @@ struct ggml_cuda_graph_key {
@@ -4365,7 +4365,7 @@ index 2d6afb671..d01cea247 100644
      void * gdn_gather_index_cur = nullptr;
      int    gdn_gather_mode_cur  = -1;
      // the graph loop's per-graph reader counts (ggml_cuda_use_counts *), so that a fusion matcher's reader
-@@ -692,7 +758,13 @@ struct ggml_backend_cuda_context {
+@@ -693,7 +759,13 @@ struct ggml_backend_cuda_context {
          }
      }
  
@@ -4379,7 +4379,7 @@ index 2d6afb671..d01cea247 100644
          static const bool exact = getenv("GGML_CUDA_Q8_1_CACHE_EXACT") != nullptr;
          int64_t c[6];
          q8_1_rows_canon(ne11, ne12, ne13, s11, s12, s13, c);
-@@ -714,6 +786,7 @@ struct ggml_backend_cuda_context {
+@@ -715,6 +787,7 @@ struct ggml_backend_cuda_context {
              }
          }
          found = false;
@@ -4387,7 +4387,7 @@ index 2d6afb671..d01cea247 100644
              const size_t new_size = std::max(size_t(1) << 25, 2*(q8_1_arena_pos + size)); // 32 MiB min
              char * new_arena = nullptr;
              // Issue/TODO #42: go through the shared helper, not a bare cudaMalloc -- it yields the
-@@ -735,8 +808,12 @@ struct ggml_backend_cuda_context {
+@@ -736,8 +809,12 @@ struct ggml_backend_cuda_context {
              }
              q8_1_arena = new_arena;
              q8_1_arena_size = new_size;
@@ -4400,7 +4400,7 @@ index 2d6afb671..d01cea247 100644
  
      // Stale-source-pointer guard for the on-the-fly Q8_1 quantize / fused-write launches: the
      // source read range (the tensor's own ne/nb extent) must lie within the root tensor's
-@@ -768,7 +845,10 @@ struct ggml_backend_cuda_context {
+@@ -769,7 +846,10 @@ struct ggml_backend_cuda_context {
          if (src->ne[0] <= 0 || src->ne[1] <= 0 || src->ne[2] <= 0 || src->ne[3] <= 0) {
              return true;
          }
@@ -4411,7 +4411,7 @@ index 2d6afb671..d01cea247 100644
          if (p + bytes > base + bsize) {
              GGML_LOG_ERROR("%s: q8_1 source out of range (stale pointer?): tensor '%s' data=%p, root '%s' "
                           "data=%p, buffer=[%p, %p), bytes=%zu, ne=(%lld, %lld, %lld, %lld), "
-@@ -818,8 +898,13 @@ struct ggml_backend_cuda_context {
+@@ -819,8 +899,13 @@ struct ggml_backend_cuda_context {
      // <= 8-row band such an op STAGES, so it must not try to grow the arena from inside a capture: it
      // reads the K/V cache natively for that call instead -- the same arithmetic and the same tokens,
      // just without the once-per-ubatch F16 copy.
@@ -4425,7 +4425,7 @@ index 2d6afb671..d01cea247 100644
          for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
              if (fattn_stage_slab[i]) {
                  continue;
-@@ -827,6 +912,7 @@ struct ggml_backend_cuda_context {
+@@ -828,6 +913,7 @@ struct ggml_backend_cuda_context {
              total += fattn_stage_size[i];
          }
          return total;
@@ -4433,7 +4433,7 @@ index 2d6afb671..d01cea247 100644
  
      // Try to make the per-stream staging arena hold at least `size` bytes.  Returns the arena
      // (possibly larger than requested) on success, or nullptr when the device has no room for the
-@@ -851,6 +937,7 @@ struct ggml_backend_cuda_context {
+@@ -852,6 +938,7 @@ struct ggml_backend_cuda_context {
      // the plain growth step still runs if it is refused or its cudaMalloc fails -- an oversized (or
      // unbounded) hint can never cost more than the pre-change path.  GGML_CUDA_FA_STAGE_PREALLOC=0
      // disables the hint (A/B and bisection).
@@ -4441,7 +4441,7 @@ index 2d6afb671..d01cea247 100644
          GGML_ASSERT(stream_no >= 0 && stream_no < GGML_CUDA_MAX_STREAMS);
          // wip/slab-transient-absorption: a slab-backed arena is only valid for the wide-phase generation
          // it was allocated in.  The region is released (and the generation bumped) at the prefill ->
-@@ -867,6 +954,7 @@ struct ggml_backend_cuda_context {
+@@ -868,6 +955,7 @@ struct ggml_backend_cuda_context {
                            "with a native-capable K/V cache); the staging arena is not grown from inside a "
                            "capture, so this call reads the K/V cache natively\n", __func__, device);
          }
@@ -4449,7 +4449,7 @@ index 2d6afb671..d01cea247 100644
              if (capturing) {
                  // A capture cannot grow this arena (see `capturing` above).  Return nullptr so the caller
                  // takes the native K/V read for this op; do NOT latch the OOM warning -- free VRAM was
-@@ -894,20 +982,30 @@ struct ggml_backend_cuda_context {
+@@ -895,20 +983,30 @@ struct ggml_backend_cuda_context {
              // growth aims for at most 4x the request that just arrived, never above the hint: a short
              // prompt stays at the 16 MiB floor and a deep one climbs to the hint in <= 3 steps, which
              // bounds the WDDM ladder stranding of issue #138 to ~1/3 of the final arena instead of 5x.
@@ -4480,7 +4480,7 @@ index 2d6afb671..d01cea247 100644
                  void * p = ggml_cuda_slab_wide_aux_alloc(device, want, &gen);
                  if (p != nullptr) {
                      if (fattn_stage[stream_no] != nullptr && !fattn_stage_slab[stream_no]) {
-@@ -916,6 +1014,7 @@ struct ggml_backend_cuda_context {
+@@ -917,6 +1015,7 @@ struct ggml_backend_cuda_context {
                      }
                      fattn_stage[stream_no]          = (char *) p;
                      fattn_stage_size[stream_no]     = want;
@@ -4488,7 +4488,7 @@ index 2d6afb671..d01cea247 100644
                      fattn_stage_slab_gen[stream_no] = gen;
                      log_stage(want, true);
                      return p;
-@@ -969,7 +1068,9 @@ struct ggml_backend_cuda_context {
+@@ -970,7 +1069,9 @@ struct ggml_backend_cuda_context {
              fattn_stage[stream_no]      = new_arena;
              fattn_stage_size[stream_no] = alloc_size;
              log_stage(alloc_size, false);
@@ -4498,7 +4498,7 @@ index 2d6afb671..d01cea247 100644
  
      // Op-offload H2D staging transport (issue #50 WIP).  Whole-tensor host->device uploads of offloaded
      // weights are issued on a dedicated copy stream (stream 1) into a small ring of device slots, so
-@@ -985,22 +1086,28 @@ struct ggml_backend_cuda_context {
+@@ -986,22 +1087,28 @@ struct ggml_backend_cuda_context {
      size_t h2d_stage_max_req               = 0;
  
      // Bytes the ring currently holds (for llama_get_memory_breakdown / --fit diagnostics).
@@ -4527,7 +4527,7 @@ index 2d6afb671..d01cea247 100644
          if (max_table == 0) {
              return 0;
          }
-@@ -1019,11 +1126,16 @@ struct ggml_backend_cuda_context {
+@@ -1020,11 +1127,16 @@ struct ggml_backend_cuda_context {
          // proportional to a real table (the context's VRAM/4 cap); a staged request larger than a slot falls back
          // to cudaMalloc, the pre-change path.  An explicit `GGML_SCHED_STAGE_MAX_MB` still wins; 6144 MiB is the
          // fallback for a consumer that never auto-sizes.
@@ -4544,7 +4544,7 @@ index 2d6afb671..d01cea247 100644
  
      // The STAGE depth: how many buffer-sized slots this backend keeps.  It is the transport PIPELINE's buffer
      // count (`ggml_backend_cuda_transport_bufs`), read at USE time: the decision lands after the scheduler and the
-@@ -1039,9 +1151,14 @@ struct ggml_backend_cuda_context {
+@@ -1040,9 +1152,14 @@ struct ggml_backend_cuda_context {
      }
  
      // Explicit budget from GGML_SCHED_STAGE_MAX_MB (MiB), or 0 when unset (auto-sized).
@@ -4559,7 +4559,7 @@ index 2d6afb671..d01cea247 100644
  
      // fit-slab-accounting revival (G4, issue #117): optional raw device allocations -- the op-offload
      // H2D staging transport and the FA prefill staging arena -- live OUTSIDE both the compute-graph reserve
-@@ -1068,6 +1185,7 @@ struct ggml_backend_cuda_context {
+@@ -1069,6 +1186,7 @@ struct ggml_backend_cuda_context {
      // Returns true when growing an optional allocation to a total of `new_total` bytes stays within the
      // cap above.  Slab-inactive devices and a 0 cap always allow (the pre-slab behaviour); a failed
      // measurement also allows (fail-soft, never invert a working run into a refuse on a driver hiccup).
@@ -4567,7 +4567,7 @@ index 2d6afb671..d01cea247 100644
          if (!ggml_cuda_slab_active(device)) {
              return true;
          }
-@@ -1079,6 +1197,10 @@ struct ggml_backend_cuda_context {
+@@ -1080,6 +1198,10 @@ struct ggml_backend_cuda_context {
          if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
              return true;
          }
@@ -4578,7 +4578,7 @@ index 2d6afb671..d01cea247 100644
          if (!warned) {
              warned = true;
              GGML_LOG_WARN("optional device allocation refused: %.0f MiB total against %.0f MiB free "
-@@ -1087,6 +1209,7 @@ struct ggml_backend_cuda_context {
+@@ -1088,6 +1210,7 @@ struct ggml_backend_cuda_context {
                            (double) new_total / (1024 * 1024), (double) free_b / (1024 * 1024), pct);
          }
          return false;
@@ -4586,7 +4586,7 @@ index 2d6afb671..d01cea247 100644
  
      // Total device budget for the staging ring.  GGML_SCHED_STAGE_MAX_MB (MiB) bounds it explicitly
      // (A/B and VRAM control).  When it is unset the budget is **auto-sized so the full ring can hold
-@@ -1095,21 +1218,38 @@ struct ggml_backend_cuda_context {
+@@ -1096,21 +1219,38 @@ struct ggml_backend_cuda_context {
      // (issue #93: qwen4exp `-ncmoe`, whose tables are 450 MiB, silently lost the ring).  A growth past
      // the budget returns null and the scheduler falls back; a failed cudaMalloc is still handled, so
      // this cannot turn a load into an OOM the explicit path would have avoided.
@@ -4625,7 +4625,7 @@ index 2d6afb671..d01cea247 100644
  
      // wip/flash-next-prefill: drop a slot's memory back to wherever it came from.  Called by the scheduler when a
      // graph carries no host-weight staging at all (decode-only), i.e. at the prefill -> decode transition, so the
-@@ -1137,7 +1277,9 @@ struct ggml_backend_cuda_context {
+@@ -1138,7 +1278,9 @@ struct ggml_backend_cuda_context {
          }
      }
  
@@ -4635,7 +4635,7 @@ index 2d6afb671..d01cea247 100644
              const size_t old_size = h2d_stage_size[slot];
              const size_t new_size = size + 512;
              if (new_size > h2d_stage_max_req) {
-@@ -1151,6 +1293,12 @@ struct ggml_backend_cuda_context {
+@@ -1152,6 +1294,12 @@ struct ggml_backend_cuda_context {
              // the slab (a growing layout does not free/realloc it, so no captured graph is invalidated) and
              // it does not draw on the free VRAM the G4 cap protects.
              if (!h2d_stage_slab[slot]) {
@@ -4648,7 +4648,7 @@ index 2d6afb671..d01cea247 100644
                  if (cap > 0) {
                      const size_t want = cap >= new_size ? cap : new_size;
                      void * p = ggml_cuda_slab_arena_alloc_transient(device, want);
-@@ -1158,7 +1306,10 @@ struct ggml_backend_cuda_context {
+@@ -1159,7 +1307,10 @@ struct ggml_backend_cuda_context {
                          // F5 defect 2: a slot that MIGRATES into the slab must release the raw block it
                          // held.  The slab branch used to return before the cudaFree below, so the old block
                          // was neither freed nor counted (h2d_stage_total still subtracted `old_size`).
@@ -4659,7 +4659,7 @@ index 2d6afb671..d01cea247 100644
                          h2d_stage[slot]      = p;
                          h2d_stage_size[slot] = want;
                          h2d_stage_total     += want - old_size;
-@@ -1175,8 +1326,12 @@ struct ggml_backend_cuda_context {
+@@ -1176,8 +1327,12 @@ struct ggml_backend_cuda_context {
              //     state, so reaching this line means a path that did not ask (an A/B arm, a Meta split);
              //   * a buffer is genuinely wider than the region's per-slot capacity (`region / depth`), i.e. the
              //     carved region and the pipeline's depth disagree -- `GGML_SCHED_PIPELINE_BUFS` is the depth.
@@ -4672,7 +4672,7 @@ index 2d6afb671..d01cea247 100644
                      if (reg == 0) {
                          GGML_LOG_WARN("%s: device %d: no transport region is carved for this pass, so a %zu MiB "
                                        "pipeline buffer cannot be staged and the split takes the serial whole-table "
-@@ -1197,7 +1352,9 @@ struct ggml_backend_cuda_context {
+@@ -1198,7 +1353,9 @@ struct ggml_backend_cuda_context {
                                        (double) reg / 1048576.0,
                                        (int) ggml_backend_cuda_context::h2d_stage_slots());
                      }
@@ -4682,7 +4682,7 @@ index 2d6afb671..d01cea247 100644
              // cudaMalloc fallback (slab-inactive devices / the ring deliberately left outside the slab).
              // fit-slab-accounting revival (G4, issue #117): bound the ring by the free VRAM it would still
              // leave.  See `optional_alloc_within_free_cap` above.
-@@ -1226,6 +1383,7 @@ struct ggml_backend_cuda_context {
+@@ -1227,6 +1384,7 @@ struct ggml_backend_cuda_context {
              h2d_stage[slot]      = p;
              h2d_stage_size[slot] = new_size;
              h2d_stage_total     += new_size - old_size;
@@ -4690,7 +4690,7 @@ index 2d6afb671..d01cea247 100644
          if (h2d_stage_slab[slot]) {
              // wip/slab-ring-region: the stage region is reserved only while the WIDE view is (the boundary is
              // above the narrow floor).  If it is not, this slot's VA belongs to the arena and must not be
-@@ -1235,6 +1393,7 @@ struct ggml_backend_cuda_context {
+@@ -1236,6 +1394,7 @@ struct ggml_backend_cuda_context {
              }
          }
          return h2d_stage[slot];
@@ -4698,7 +4698,7 @@ index 2d6afb671..d01cea247 100644
  
      void h2d_stage_free() {
          for (int s = 0; s < H2D_STAGE_SLOTS; ++s) {
-@@ -1273,18 +1432,26 @@ struct ggml_backend_cuda_context {
+@@ -1274,18 +1433,26 @@ struct ggml_backend_cuda_context {
      // slice is strided in the source weight, so it is gathered on the host into a pinned slot and then
      // 1-D H2D'd on the copy stream.  A pageable buffer would make that copy block the host (so it could
      // not be queued); the per-slot event guards reuse until the copy that read it has completed.
@@ -4725,7 +4725,7 @@ index 2d6afb671..d01cea247 100644
          if (h2d_pin_ev[slot] == nullptr) {
              if (cudaEventCreateWithFlags(&h2d_pin_ev[slot], cudaEventDisableTiming) != cudaSuccess) {
                  (void) cudaGetLastError();
-@@ -1292,6 +1459,7 @@ struct ggml_backend_cuda_context {
+@@ -1293,6 +1460,7 @@ struct ggml_backend_cuda_context {
              }
          }
          return h2d_pin[slot];
@@ -4733,7 +4733,7 @@ index 2d6afb671..d01cea247 100644
  
      // wip/tensor-split-expert-split: one per-device scratch for the *whole range* H2D that a
      // fine-grained split gather stages through.  `ffn_down_exps` splits on the innermost dim, so its
-@@ -1301,7 +1469,13 @@ struct ggml_backend_cuda_context {
+@@ -1302,7 +1470,13 @@ struct ggml_backend_cuda_context {
      // fit falls back to the plain spliced path.
      void * h2d_scratch_ptr  = nullptr;
      size_t h2d_scratch_size = 0;
@@ -4747,7 +4747,7 @@ index 2d6afb671..d01cea247 100644
          if (h2d_scratch_ptr != nullptr) {
              CUDA_CHECK(cudaFree(h2d_scratch_ptr));
              h2d_scratch_ptr  = nullptr;
-@@ -1313,7 +1487,9 @@ struct ggml_backend_cuda_context {
+@@ -1314,7 +1488,9 @@ struct ggml_backend_cuda_context {
              return nullptr;
          }
          h2d_scratch_ptr  = p;
@@ -4757,7 +4757,7 @@ index 2d6afb671..d01cea247 100644
  
      cudaStream_t copy_stream() { return stream(device, GGML_CUDA_STREAM_COPY_BASE); }
  
-@@ -1414,14 +1590,18 @@ struct ggml_backend_cuda_context {
+@@ -1415,14 +1591,18 @@ struct ggml_backend_cuda_context {
          if (obj == nullptr) {
              return;
          }
@@ -4776,7 +4776,7 @@ index 2d6afb671..d01cea247 100644
          pool_stack.clear();
      }
      bool pool_stack_empty() const { return pool_stack.empty(); }
-@@ -1438,10 +1618,20 @@ struct ggml_backend_cuda_context {
+@@ -1439,10 +1619,20 @@ struct ggml_backend_cuda_context {
          if (!on) {
              return;
          }
@@ -4797,7 +4797,7 @@ index 2d6afb671..d01cea247 100644
          GGML_LOG_WARN("POOL_STACK_CENSUS dev=%d live=%zu dead=%zu/%.1f bytes=%.1f MiB | "
                        "hc=%zu/%.1f made=%zu mmb=%zu/%.1f bf16=%zu/%.1f\n",
              device, live, dead, (double) dead_bytes / 1048576.0, (double) bytes / 1048576.0,
-@@ -1469,6 +1659,7 @@ struct ggml_backend_cuda_context {
+@@ -1470,6 +1660,7 @@ struct ggml_backend_cuda_context {
          delete (ggml_cuda_pool_alloc<nv_bfloat16> *) p;
      }
      void bf16_src1_cache_clear() {
@@ -4805,7 +4805,7 @@ index 2d6afb671..d01cea247 100644
          bf16_src1_cache.src1 = nullptr;
          bf16_src1_cache.data = nullptr;
          bf16_src1_cache.cap  = 0;
-@@ -1565,13 +1756,19 @@ template<typename T>
+@@ -1566,13 +1757,19 @@ template<typename T>
  struct ggml_cuda_wide_scratch {
      ggml_cuda_pool_alloc<T> pool;
      T *    ptr    = nullptr;
@@ -4825,7 +4825,7 @@ index 2d6afb671..d01cea247 100644
              void * p = ggml_cuda_slab_wide_aux_alloc(device, n * sizeof(T), &gen);
              if (p != nullptr) {
                  ptr  = (T *) p;
-@@ -1584,6 +1781,7 @@ struct ggml_cuda_wide_scratch {
+@@ -1585,6 +1782,7 @@ struct ggml_cuda_wide_scratch {
              ptr = pool.get();
          }
          return ptr;
@@ -15648,7 +15648,7 @@ index 6de49cb6b..79618974a 100644
      if (m <= 64) {
          mmf32_launch<32, 256, 32, 4, 8>(x, y, dst, tmp_ptr, m, n, k, ldc, ks, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index e6e11dd52..8cd0994d7 100644
+index e6e11dd52..dad0b0640 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -213,7 +213,6 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
@@ -15900,7 +15900,7 @@ index e6e11dd52..8cd0994d7 100644
 +            CUDA_CHECK(cudaGetLastError());
 +        }
 +    }
-+    // routed-expert GEMM in f16 (mmq-moe-kq-f16.cuh, GGML_CUDA_MOE_KQ_F16=1): Q4_K / Q5_K / Q6_K gate and up straight from src1 in f16, no q8_1 quantize, no MMQ
++    // routed-expert GEMM (mmq-moe-kq-f16.cuh): the opt-in f16 k-quant path (`GGML_CUDA_MOE_KQ_F16=1`) for Q4_K / Q5_K / Q6_K gate and up, and the default-on exact INT8-WMMA IQ path (`GGML_CUDA_MOE_KQ_I8_IQ=0` off)
 +    if (ggml_cuda_moe_kq_f16_mul_mat_id(ctx, src0s, dsts, 2, src1, n_expert_used, ids_dst.get(), expert_bounds.get(),
 +            GGML_CUDA_CC_IS_RDNA4(cc), stream, nullptr)) {
 +        return false;
@@ -15955,6 +15955,15 @@ index e6e11dd52..8cd0994d7 100644
  }
  
  void ggml_cuda_mul_mat_q(
+@@ -562,7 +805,7 @@ void ggml_cuda_mul_mat_q(
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+-    // routed-expert GEMM in f16 (mmq-moe-kq-f16.cuh, GGML_CUDA_MOE_KQ_F16=1): a Q4_K / Q5_K / Q6_K expert matrix straight from src1 in f16, no q8_1 quantize, no MMQ
++    // routed-expert GEMM (mmq-moe-kq-f16.cuh): the opt-in f16 k-quant path (`GGML_CUDA_MOE_KQ_F16=1`) for a Q4_K / Q5_K / Q6_K expert matrix, and the default-on exact INT8-WMMA IQ path
+     {
+         const ggml_tensor * w0[1] = { src0 };
+         ggml_tensor * d0[1] = { dst };
 @@ -940,22 +1183,59 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
      const bool use_mmvq = ncols_dst <= mmvq_band &&
          (!has_ids || ncols_dst <= get_mmvq_mmid_max_batch(src0->type, cc) ||
@@ -15968,7 +15977,7 @@ index e6e11dd52..8cd0994d7 100644
 +        ggml_tensor * gate_node = node;
 +        ggml_tensor * up_node   = next;
 +        ggml_tensor * glu_dst   = nullptr;
-+        if (GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_moe_kq_f16_mode() == 1 && ggml_cuda_moe_kq_f16_glu_enabled() &&
++        if (GGML_CUDA_CC_IS_RDNA4(cc) && ggml_cuda_moe_kq_f16_glu_enabled() &&
 +                src0->type == src0_next->type && ggml_cuda_moe_kq_f16_type_ok(src0->type) &&
 +                i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
 +            ggml_tensor * glu = cgraph->nodes[i + 2];

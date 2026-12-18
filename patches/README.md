@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.006 amendment (r555, correctness audit A4): `GGML_CUDA_MOE_KQ_F16` reverts to opt-in and is decoupled from the exact INT8-WMMA IQ path, blocks `0006` + `0012` (plus `common-context.cuh`'s census comment in `0006`)
+
+**What it carries.**  `mmq-moe-kq-f16.cu` (block `0006`): `ggml_cuda_moe_kq_f16_mode()` now defaults OFF (`GGML_CUDA_MOE_KQ_F16=1` opts in), the k-quant `type_ok` predicate requires that mode while the IQ/Q2_0 predicate stays the default-on exact path (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ, `GGML_CUDA_MOE_KQ_F16_IQ=1` still selects the opt-in f16 IQ arm), the fused-GLU admission no longer requires the k-quant mode, and the host guard admits when any of the three paths is enabled.  `common-context.cuh` (block `0006`) updates the `moe_kq_census` comment; `mmq.cu` (block `0012`) drops the k-quant-only mode clause from the triple-fusion matcher and updates the two call-site comments.  The default tree is the exact chain again: the bit-identical int8 kernel (`mmq-moe-kq.cu`) for Q4_K / Q5_K, routed MMQ for Q6_K, and the exact INT8-WMMA IQ path for IQ/Q2_0.
+
+**Why.**  Correctness audit A4 (`wip/correctness-audit-2026-12-15/AUDIT-r542.md`): the r494 default flip was accepted on an unconfident flip A/B (0.024373 / 94.941 % at base PPL 8.04) plus the direction argument.  At confident in-domain points the exact-fallback A/B **fails the 0.005 / 98.0 % limits**: **0.007674 / 97.434 %** on Qwen4-35B-A3B UD-Q4_K_XL (ctx 2048 x 8, ub 2048, base PPL 2.0085; same-kernel ubatch control 0.007690 / 97.067 %) and **0.020436 / 97.886 %** on the all-Q6_K Qwen3.6-35B-A3B UD-Q6_K point (base PPL 1.4920).  A per-type sweep found no safe subset (Q4_K-only 0.007947 / 97.226 %, Q5_K-only 0.007760 / 97.397 %, Q6_K-only 0.002803 / 98.448 % on Qwen4's down-only Q6_K, but the all-Q6_K point fails).  The r494 direction argument is confirmed against a BF16 baseline of Qwen4-35B-A3B (int8 KLD 0.016493 / 96.029 % vs f16 0.015559 / 96.053 %) and is preserved on the opt-in arm; a path over the limits is not a default.
+
+**Measured (gfx1201, 2 devices `-sm layer -fa 1`, `--lazy-mode off`, `ROCBLAS_USE_HIPBLASLT=0`).**  `llama-bench -p 512,2048 -n 64 -r 5`: default pp512 4231.56 / pp2048 4303.65 / tg64 78.17 t/s; `GGML_CUDA_MOE_KQ_F16=1` pp512 4602.71 (+8.8 %) / pp2048 4675.00 (+8.6 %) / tg64 78.07 (flat).  `MOE_KQ_CENSUS`: default `f16=0 int8=58/36` (dev0/dev1), opt-in `f16=42/38 f16_glu=21/19` (Qwen4 Q4_K_XL), `GLU=0` `f16_glu=0`; IQ exact default same-tree 0.000000 / 100.000 % vs `I8_IQ=0` (`f16=68/64/60 f16_glu=34/32/30`).  `test-backend-ops -o MUL_MAT_ID` 1609/1609 both default and opt-in; width probe PASS maxdiff 0 both; MTP plain == draft-mtp `474178b72629` (acceptance 0.56552).  Record: `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`.
+
+**Tree.**  Blocks `0006` and `0012` amended; blocks `0001`-`0005`, `0007`-`0011`, `0013`-`0019` and `0300` replayed strictly; 21 default patches, no block added or renumbered; tree `8f841f7c33003553aeceaca86946d3563ee18fda`, derived tip `19156368d`, `release.json` re-derived to `v20-c4b6890f8-r555`.
+
 ### 261218.003 amendment: issue #557 -- Windows+HIP build stop, `ggml_cuda_win32_flush_active_comm` declared once in `mm.cuh` with external linkage (register @noctrex), blocks `0000` + `0016`
 
 **What it carries.**  GitHub issue #557 (`@noctrex`, Windows 11 ROCm 10.2 clang HIP, `gfx1100`,
@@ -1215,7 +1225,7 @@ a flat one for down), exact integer grid/table codes decoded in registers, the M
 `acc += ((float) iacc * ws) * yda`, fused gate+up+SwiGLU and J=32/J=64 tiles.  Unlike the r505 opt-in it does NOT round
 the weight and activation to f16: it is the same arithmetic as stock MMQ, so it replaces the r505 opt-in as the
 **default** path.  `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ; `GGML_CUDA_MOE_KQ_F16_IQ=1` still takes precedence
-and selects the r505 FP16 IQ arm; `GGML_CUDA_MOE_KQ_F16=0` remains the master kill switch.  The existing
+and selects the r505 FP16 IQ arm; `GGML_CUDA_MOE_KQ_F16=0` was the master kill switch (since r555 the switches are decoupled — see 261218.006).  The existing
 `f16` / `f16_declined` / `f16_glu` census counters cover this path too (no `common.cuh` change).
 
 **Measured on this box (gfx1201, 3x R9700, ROCm 10.2, `ROCBLAS_USE_HIPBLASLT=0`).**  `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S`
@@ -3219,10 +3229,13 @@ decode flat.  **Q6_K always declines**: that variant of the kernel measured 2.27
 (`rocprofv3`: 2.76 ms against 1.16 ms), and Qwen4 mixes enough Q6_K experts that it made the change a **-3.9 %** net
 regression there -- the reason this block carries the Q4_K / Q5_K kernel only, and the reason the PR's own Qwen4 row
 (+4.1..5.0 %) does not reproduce.  `mmq-moe-kq-f16.cu` is the f16 variant over all three types, taken before the q8_1
-quantize; **it changes values** toward f32 (PPL 6.4835 against 6.5028) and since r494 it is the **default**
-(`GGML_CUDA_MOE_KQ_F16=0` is the kill switch and restores the int8 chain), with r494's occupancy work and the fused
-`{gate, up, SwiGLU}` triple on top (`GGML_CUDA_MOE_KQ_F16_GLU=0`; `f16_glu` in the census is its oracle).  The f16 default
-is a further +8.4 % pp2048 over the int8 tree on Qwen4 (261212.002, `benchmarks/r494-moe-kq-f16-and-prefill-tiles.md`).
+quantize; **it changes values** toward f32 (PPL 6.4835 against 6.5028) and since r555 it is **opt-in**
+(`GGML_CUDA_MOE_KQ_F16=1`; the default is the exact chain), with r494's occupancy work and the fused
+`{gate, up, SwiGLU}` triple on top (`GGML_CUDA_MOE_KQ_F16_GLU=0`; `f16_glu` in the census is its oracle).  The r555
+confident-point exact-fallback A/B fails the 0.005 / 98.0 % limits (0.007674 / 97.434 % on Qwen4-35B-A3B UD-Q4_K_XL;
+0.020436 / 97.886 % on all-Q6_K Qwen3.6-35B-A3B), so the default reverted to the exact chain; the opt-in arm keeps
++8.8 % pp512 / +8.6 % pp2048 at 2 devices (decode flat) and is 0.00093 KLD closer to a BF16 reference
+(`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
 Both TUs are AMD-only behind
 `defined(GGML_USE_HIP)` with a stub host API, so a CUDA pass of a hybrid tree keeps MMQ (the `nvcc` rule,
 `INVARIANTS.md` 261208.015).
@@ -3232,7 +3245,8 @@ default ON.**  `mmq-moe-kq-f16.cu` gains `mkqi_*` kernels with the exact Q8_1 (`
 exact integer grid/table decode, the MMQ scale-accumulation order `((float) iacc * ws) * yda`, a fused gate+up+SwiGLU
 and J=32/J=64 tiles for `IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` / `IQ4_NL` / `Q2_0` on RDNA4.  The r505 f16 IQ arm
 stays opt-in and still takes precedence at `GGML_CUDA_MOE_KQ_F16_IQ=1`; `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ
-for the six layouts and `GGML_CUDA_MOE_KQ_F16=0` disables all routed-expert WMMA.  Measured here (3 devices `-sm layer`,
+for the six layouts (since r555 this exact path is independent of `GGML_CUDA_MOE_KQ_F16`, which defaults off for the
+f16 k-quant arm).  Measured here (3 devices `-sm layer`,
 `Qwen3.8-Flash-Next GSQ-RCO-IQ3_S`): mean KLD **0.000000 / 100.000 %** against that switch on both J=32 and J=64
 (max KLD `0.000049`), one greedy hash across all five switch arms, `test-backend-ops -o MUL_MAT_ID -p
 'type_a=(iq|q2_0)'` **255/255**, and **+24.6 % pp4096 at `-ub 512` / +9.7 % at `-ub 2048`** (decode flat).  The

@@ -1,4 +1,4 @@
-From 53448ad38331b610cba088ded3484df0ef000694 Mon Sep 17 00:00:00 2001
+From 9f52a01110d23e37262900c9ee3d834b899a2fa4 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -204,13 +204,13 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
   no new knob.  Credit: CONTRIBUTORS.md.
 ---
  ggml/src/ggml-backend-meta.cpp                |   10 +-
- ggml/src/ggml-cuda/common-context.cuh         |    4 +
+ ggml/src/ggml-cuda/common-context.cuh         |    7 +-
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
  ggml/src/ggml-cuda/mmb.cu                     | 7333 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   28 +
- ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 3996 +++++++++
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 4001 +++++++++
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   25 +
  ggml/src/ggml-cuda/mmq-moe-kq.cu              |  394 +
  ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   37 +
@@ -225,7 +225,7 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
  ggml/src/ggml-cuda/topk-moe.cu                |  471 +-
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
- 22 files changed, 13450 insertions(+), 87 deletions(-)
+ 22 files changed, 13457 insertions(+), 88 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -285,7 +285,7 @@ index b308f1881..448c43bce 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index cc5dd0ee2..2e4202b7e 100644
+index cc5dd0ee2..ac6fc63b9 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -528,6 +528,9 @@ struct ggml_backend_cuda_context {
@@ -298,7 +298,13 @@ index cc5dd0ee2..2e4202b7e 100644
      int                 mwr_fold_idx     = -1;
      const ggml_cgraph * mwr_fold_graph   = nullptr;
      // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
-@@ -590,6 +593,7 @@ struct ggml_backend_cuda_context {
+@@ -586,10 +589,12 @@ struct ggml_backend_cuda_context {
+     // GGML_CUDA_MOE_KQ_GEMM_CHECK=1: run as a check after MMQ), left to MMQ because [1] J != 32, [2] the activations are Q4,
+     // [3] the expert source is in place, [4] another reason (Q6_K -- this kernel's Q6_K variant measured 2.3x slower than MMQ and
+     // always declines -- not RDNA4, several samples, a CUDA pass, GGML_CUDA_DISABLE_MOE_KQ_GEMM=1).  The f16 kernel
+-    // (mmq-moe-kq-f16.cu, default ON since r494, `GGML_CUDA_MOE_KQ_F16=0` disables), per MUL_MAT_ID or gate / up
++    // (mmq-moe-kq-f16.cu: the exact INT8-WMMA IQ path is default ON, `GGML_CUDA_MOE_KQ_I8_IQ=0` disables it; the f16
++    // k-quant path is opt-in `GGML_CUDA_MOE_KQ_F16=1` since r555), per MUL_MAT_ID or gate / up
      // pair: [5] taken, [6] declined (type, shape, expert count, a fusion, not RDNA4), [7] taken as the fused
      // {gate, up, SwiGLU} triple (GGML_CUDA_MOE_KQ_F16_GLU=0 turns that fusion off; the counter proves it ran, because
      // a bit-identical fusion is invisible to a text arm).  Host-side calls: a replayed graph adds nothing.
@@ -7848,10 +7854,10 @@ index 6ae5b0b45..99c5ff2d0 100644
  void ggml_cuda_mmb_release_all();
 diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
 new file mode 100644
-index 000000000..c9ebbd351
+index 000000000..3997bad3c
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
-@@ -0,0 +1,3996 @@
+@@ -0,0 +1,4001 @@
 +#include "common-context.cuh"
 +#include "common-reduce.cuh"
 +// Routed-expert k-quant GEMM in f16: the Q4_K / Q5_K / Q6_K expert matrices of a MUL_MAT_ID batch on RDNA4 in place of the
@@ -7876,14 +7882,17 @@ index 000000000..c9ebbd351
 +
 +#include "mmq.cuh"
 +
-+// ON by default since r494 (the maintainer's decision, 2026-12-12): r486's occupancy work (single-buffered ytile, the has_t1
-+// skip, the fused gate+up+SwiGLU) makes this kernel the fastest routed-expert path on gfx1201, and its product is closer to f32
-+// than the int8 MMQ one it replaces (measured PPL 6.4835 vs 6.5028 on Qwen4-35B-A3B Q4_K_M, wikitext; DIAGNOSTIC.md §53).
-+// `GGML_CUDA_MOE_KQ_F16=0` is the kill switch and the A/B arm: it restores the q8_1 quantize + routed MMQ chain exactly.
++// OFF by default since r555: this kernel changes values (weights and activations are rounded to f16 instead of MMQ's
++// exact per-32 int8 arithmetic) and its exact-fallback A/B exceeds the delivery's prefill-logit limits at the confident
++// reaching points (Qwen4-35B-A3B UD-Q4_K_XL: mean KLD 0.007674 / same-top-p 97.434 %; Qwen3.6-35B-A3B UD-Q6_K:
++// 0.020436 / 97.886 %; limit 0.005 / 98.0 %), so by the delivery rule a path over the limits is never a default.
++// `GGML_CUDA_MOE_KQ_F16=1` opts in; without it the bit-identical int8 kernel of mmq-moe-kq.cu runs for Q4_K / Q5_K and
++// Q6_K keeps the routed MMQ kernel.  The r494 direction measurement (the f16 product is closer to the BF16/f32
++// reference than int8 on the reaching model) is recorded with the r555 revert in DIAGNOSTIC.md §53.
 +int ggml_cuda_moe_kq_f16_mode() {
 +    static const int mode = [] {
 +        const char * e = getenv("GGML_CUDA_MOE_KQ_F16");
-+        return e == nullptr || atoi(e) != 0 ? 1 : 0;
++        return e != nullptr && atoi(e) != 0 ? 1 : 0;
 +    }();
 +    return mode;
 +}
@@ -7895,7 +7904,8 @@ index 000000000..c9ebbd351
 +// quantizes only the activation, while this kernel rounds both the dequantized weight and the activation to f16, so its
 +// product is not closer to the reference (measured PPL 2.7355 vs 2.7238, delta inside the 0.0529 stderr).  Same rule as
 +// GGML_CUDA_MMB_FP8: a path over the KLD limits is never a default.  `GGML_CUDA_MOE_KQ_F16_IQ=1` opts in; it is inert on
-+// every other type, so the default tree is bit-identical to r504 (DIAGNOSTIC.md §53).
++// every other type, and with it unset the six IQ layouts keep their default path (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores
++// stock MMQ) (DIAGNOSTIC.md §53).
 +bool ggml_cuda_moe_kq_f16_iq_enabled() {
 +    static const bool on = [] {
 +        const char * e = getenv("GGML_CUDA_MOE_KQ_F16_IQ");
@@ -7908,8 +7918,9 @@ index 000000000..c9ebbd351
 +// Uses the exact same 32-element Q8_1 activation quantization and exact integer grid/table codes +
 +// FP32 sub-block scales as MMQ, eliminating both FP16 weight rounding and FP16 activation mismatch
 +// against MMQ while running register-resident with fused gate+up+SwiGLU.
-+// Default ON (=1); `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ for IQ/Q2_0 (and `GGML_CUDA_MOE_KQ_F16=0`
-+// disables all routed-expert WMMA).  If `GGML_CUDA_MOE_KQ_F16_IQ=1` is set explicitly, the opt-in FP16
++// Default ON (=1); `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ for IQ/Q2_0.  Independent of the opt-in
++// `GGML_CUDA_MOE_KQ_F16` (the f16 k-quant arm, default OFF since r555): the exact INT8-WMMA IQ path is the
++// default on RDNA4 regardless of that switch.  If `GGML_CUDA_MOE_KQ_F16_IQ=1` is set explicitly, the opt-in FP16
 +// IQ path takes precedence to preserve r505 A/B compatibility.
 +static bool ggml_cuda_moe_kq_i8_iq_enabled() {
 +    static const bool on = [] {
@@ -7938,7 +7949,7 @@ index 000000000..c9ebbd351
 +        case GGML_TYPE_Q4_K:
 +        case GGML_TYPE_Q5_K:
 +        case GGML_TYPE_Q6_K:
-+            return true;
++            return ggml_cuda_moe_kq_f16_mode() == 1;
 +        case GGML_TYPE_IQ2_S:
 +        case GGML_TYPE_IQ3_XXS:
 +        case GGML_TYPE_IQ3_S:
@@ -11644,7 +11655,7 @@ index 000000000..c9ebbd351
 +
 +bool ggml_cuda_moe_kq_f16_glu_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
 +        const ggml_tensor * glu_dst, const bool eligible) {
-+    return eligible && ggml_cuda_moe_kq_f16_mode() == 1 && mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst);
++    return eligible && mkqf_glu_shape_ok(src0s, src1, n_expert_used, glu_dst);
 +}
 +
 +static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
@@ -11799,7 +11810,7 @@ index 000000000..c9ebbd351
 +bool ggml_cuda_moe_kq_f16_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
 +        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, const bool eligible,
 +        cudaStream_t stream, ggml_tensor * glu_dst) {
-+    if (ggml_cuda_moe_kq_f16_mode() != 1) {
++    if (ggml_cuda_moe_kq_f16_mode() != 1 && !ggml_cuda_moe_kq_f16_iq_enabled() && !ggml_cuda_moe_kq_i8_iq_enabled()) {
 +        return false;
 +    }
 +    const bool took = eligible && mkqf_mul_mat_id(ctx, src0s, dsts, n, src1, n_expert_used, ids_dst, expert_bounds, stream, glu_dst);

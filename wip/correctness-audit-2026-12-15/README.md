@@ -25,7 +25,8 @@ Tracked as `TODO` **#474**:
 
 1. Decide A8 (`wip/rdna3-mmb-bf16-precision/README.md`).
 2. Triage A1-A7: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL table
-   and a visible switch.
+   and a visible switch.  **A4 is resolved at r555** (`GGML_CUDA_MOE_KQ_F16` reverted to opt-in and decoupled
+   from the exact IQ path; see [`RESOLUTION-A4.md`](RESOLUTION-A4.md)); A1-A3 and A5-A7 remain open.
 3. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
 4. Reconcile the record contradictions (DSV4 pre/post, Q8_0 mixer, `MOE_KQ_F16` purity vs flip,
    `q8ce` floor wording, `MMB_TINY_BF16_XH` vs `MMB_HC16`, `MOE_KQ_F16` reach).

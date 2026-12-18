@@ -5100,7 +5100,9 @@ Record: `WORKLOG.md` 261212.001; `archive/work/win32-wddm-moe-cache-defaults-r49
    honest statement is *"not worse, and closer to f32 by construction"* — but it rules out the hypothesis that the
    speedup is bought with fidelity, which is the only thing that would have blocked the flip.  The gate that now owns it
    is `gate-prefill-logits.sh --ab "GGML_CUDA_MOE_KQ_F16=0"` on a point that reaches the routed GEMM: two configurable
-   arms of the same tree, judged by KLD, never by a text hash.
+   arms of the same tree, judged by KLD, never by a text hash.  **Superseded at r555:** the confident-point A/B failed
+   the 0.005 / 98.0 % limits on both reaching models, so the kernel reverted to opt-in (`GGML_CUDA_MOE_KQ_F16=1`) and
+   the default is the exact chain again; the direction evidence is retained on the opt-in arm (see r555).
 2. **A tile-size or J-width change is bit-identical only when it reorders nothing, and here that is checkable by
    reading.**  `mmb_f32split_kernel` accumulates over K in a fixed order (`k0` ascending in steps of 32, then `kk` 0/16)
    and its template parameters only choose which output rows/columns each block covers, so `<64,32,16,16>`,
@@ -5969,7 +5971,9 @@ the default; the r505 f16 arm stays an opt-in
    `-ub 2048`** (2298.89 -> 2521.90 t/s), tg64 flat.
 2. **The r505 opt-in f16 IQ arm is still selectable and still NEVER a default.**  `GGML_CUDA_MOE_KQ_F16_IQ=1` takes
    precedence over the exact path and selects the r505 f16 kernels (mean KLD 0.022948 / 96.235 %, over the 0.005 /
-   98.0 % limits); `GGML_CUDA_MOE_KQ_F16=0` remains the master kill switch for all routed-expert WMMA.  The r505
+   98.0 % limits); `GGML_CUDA_MOE_KQ_F16=0` was the master kill switch at r516.  **Superseded at r555:** the two are
+   decoupled — `GGML_CUDA_MOE_KQ_F16` defaults OFF for the f16 k-quant arm and no longer gates the exact INT8-WMMA
+   IQ path (`GGML_CUDA_MOE_KQ_I8_IQ=0` disables that path on its own); see r555.  The r505
    diagnosis (no dequant bug or overflow; a 512-expert router amplifies tiny per-op/1-ULP differences) is consistent
    with r505/r510 and explains why the default path had to keep MMQ's exact arithmetic rather than approximate it.
 3. **One TU, RDNA4-guarded, and the census reuses the f16 counters.**  The whole change is in
@@ -7066,3 +7070,42 @@ Record: `WORKLOG.md` 261218.001; `patches/README.md` 261218.001; `CONTRIBUTORS.m
 3. **Verification (r554 tree `70a759df0eccd641ef2025083bea1ef4bedc41a8`, derived tip `75439d071`, gfx1201 ROCm 10.2 unless noted).**  `validate-set.sh` **OK** (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 == ratchet, credit clean, rung 0 unexplained / 2 new); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `gate-optional-build.sh` SKIP; module coverage 11 arches; coherence Qwen3.5-4B Q8_0 1 GPU and 3-GPU `-sm tensor` n20 `1c5d32ac537d` / n24 `7e6229b260f6` == r553; canonical `gate-prefill-logits.sh` 0.000017 / 99.922 %; gfx1100 (`fingon`) and gfx1151 (`halo`) `all` builds rc 0 and halo 4B coherence `1c5d32ac537d`; GPU journal clean.  Windows live build/run remains the reporter's.
 
 Record: `WORKLOG.md` 261218.003; `patches/README.md` 261218.003 (and blocks `0000`/`0016`); `CONTRIBUTORS.md` (issue #557).
+
+## r555 (2026-12-18, correctness audit A4) — a value-changing routed-expert GEMM whose exact-fallback gate fails at a confident point is never a default, and an exact default-on path is not disabled by an unrelated arm's switch
+
+1. **`GGML_CUDA_MOE_KQ_F16` reverts to opt-in (`=1`), default OFF.**  The r494 default flip was accepted on an
+   unconfident flip A/B (0.024373 / 94.941 % at base PPL 8.04) plus the construction/direction argument; the audit
+   (A4) flagged the missing confident-point measurement.  At the r555 confident in-domain points the exact-fallback A/B
+   reads **0.007674 / 97.434 %** on Qwen4-35B-A3B UD-Q4_K_XL (`prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8,
+   ub 2048, device 0,1 `-sm layer`, `ROCBLAS_USE_HIPBLASLT=0`, base PPL 2.0085; same-kernel ubatch control 0.007690 /
+   97.067 %) and **0.020436 / 97.886 %** on the all-Q6_K Qwen3.6-35B-A3B UD-Q6_K point (same corpus/ctx/chunks, base
+   PPL 1.4920) — both over the 0.005 / 98.0 % limits.  A temporary per-type mask found no safe subset: Q4_K-only
+   0.007947 / 97.226 %, Q5_K-only 0.007760 / 97.397 %, Q6_K-only 0.002803 / 98.448 % on the Qwen4 point (where Q6_K
+   is down-only) but the all-Q6_K Qwen3.6 point fails.  The r494 direction evidence is retained, now measured against
+   a **BF16 baseline** of Qwen4-35B-A3B (3 devices `-ncmoe 8`, same corpus/ctx/chunks/ub, PPL 2.0061): Q4_K_XL int8 KLD
+   0.016493 / 96.029 % vs f16 **0.015559 / 96.053 %**, i.e. the f16 product is 0.00093 KLD closer to BF16 (PPL 2.0085 vs
+   2.0089 against BF16 2.0061) — the opt-in arm keeps that property and the fused gate+up+SwiGLU plus +8.8 % pp512 /
+   +8.6 % pp2048 at 2 devices (decode flat), while the default returns to the exact chain (int8 kernel for Q4_K / Q5_K,
+   MMQ for Q6_K) and reads 0.000000 / 100.000 % against its base.  Record: `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`.
+2. **The f16 arm and the exact INT8-WMMA IQ path are decoupled.**  At r516 the exact IQ path (`GGML_CUDA_MOE_KQ_I8_IQ`,
+   default ON) was gated by the same `ggml_cuda_moe_kq_f16_mode()` helper, so flipping `GGML_CUDA_MOE_KQ_F16` off by
+   default would have disabled a bit-identical default-on prefill win on IQ MoE models.  Since r555 the mode guard and
+   the fused-GLU admission test the per-type predicates instead: k-quants require `GGML_CUDA_MOE_KQ_F16=1`; IQ/Q2_0 use
+   the exact INT8-WMMA path by default (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ) or the opt-in f16 IQ arm
+   (`GGML_CUDA_MOE_KQ_F16_IQ=1`).  Verified same-tree on Qwen3.8-Flash-Next GSQ-RCO-IQ3_S (3 devices `-sm layer`, ctx
+   2048 / 2 chunks, `ROCBLAS_USE_HIPBLASLT=0`, base PPL 1.4137): default == `GGML_CUDA_MOE_KQ_F16=0` == 0.000000 /
+   100.000 % against `I8_IQ=0`, census `f16=68/64/60 f16_glu=34/32/30`.
+3. **The r494 "0.000000 purity vs 0.024373 flip" contradiction is resolved, not a conflict.**  The four submitted hunks
+   are bit-identical in both switch states (0.000000 / 100.000 %); the value change belongs to the switch flip itself
+   (0.024373 / 94.941 % at the original unconfident point, 0.007674 / 97.434 % at the confident one).  A benchmark
+   record that lists only the hunk-purity table must be read with its flip A/B beside it.
+4. **Verification (r555 tree `8f841f7c33003553aeceaca86946d3563ee18fda`, derived tip `19156368d`, gfx1201 ROCm 10.2
+   unless noted).**  `validate-set.sh` **OK** (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 == ratchet,
+   credit clean, rung 0 unexplained / 0 new); whole-set `all` build rc 0; `check-gen-docs.sh` OK; `check-shlib-symbols.sh`
+   16/16; canonical prefill-logit 0.000017 / 99.922 %; Qwen4 default == base 0.000000 / 100.000 % and opt-in f16 ==
+   0.007674 / 97.434 % (recorded cost); Qwen3.6 Q6_K default == base 0.000000 / 100.000 % and opt-in 0.020436 /
+   97.886 %; IQ exact default 0.000000 / 100.000 %; `test-backend-ops -o MUL_MAT_ID` 1609/1609 default and 1609/1609
+   with `GGML_CUDA_MOE_KQ_F16=1`; `test-logits-width-probe RS=0` PASS (worst maxdiff 0) on Qwen4 UD-Q4_K_XL default and
+   opt-in; coherence Qwen3.5-4B Q8_0 seed 42 n20 `1c5d32ac537d` / n24 `7e6229b260f6` == r554 and Qwen4 UD-Q4_K_XL greedy
+   `9c0a06e5e82d` default == `MOE_KQ_F16=0`; MTP plain == draft-mtp `474178b72629` (acceptance 0.56552) and
+   `llama-batched-bench -npl 1,4,8` measured default vs opt-in; GPU journal clean.

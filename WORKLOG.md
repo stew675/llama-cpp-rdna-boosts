@@ -16,6 +16,51 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.006 (r555) -- correctness audit A4 resolved: `GGML_CUDA_MOE_KQ_F16` reverted to opt-in at a confident point, decoupled from the exact INT8-WMMA IQ path (blocks `0006` + `0012`)
+
+**What was chosen and why.**  Item A4 of `wip/correctness-audit-2026-12-15/` (`GGML_CUDA_MOE_KQ_F16`, default-on
+since r494 on an unconfident flip A/B plus the direction argument).  The confident-point exact-fallback A/B now
+fails the 0.005 / 98.0 % limits on both reaching models: Qwen4-35B-A3B UD-Q4_K_XL mean KLD **0.007674 / 97.434 %**
+(base PPL 2.0085; ctx 2048 x 8, ub 2048, 2 devices `-sm layer`, `ROCBLAS_USE_HIPBLASLT=0`; same-kernel ubatch
+control 0.007690 / 97.067 %) and the all-Q6_K Qwen3.6-35B-A3B point **0.020436 / 97.886 %** (base PPL 1.4920).  A
+temporary per-type mask found no safe subset (Q4_K-only 0.007947 / 97.226 %, Q5_K-only 0.007760 / 97.397 %, Q6_K-only
+0.002803 / 98.448 % on Qwen4's down-only Q6_K, but the all-Q6_K point fails).  The r494 direction is confirmed
+against a **new BF16 reference** of Qwen4-35B-A3B (`/llm/models/Qwen4/35B-A3B/BF16/`, 3 devices `-ncmoe 8`, same
+point, PPL 2.0061): Q4_K_XL int8 KLD 0.016493 / 96.029 % vs f16 **0.015559 / 96.053 %** (0.00093 closer), so the
+f16 arm is the more accurate one and that property is retained on the opt-in arm; the default nevertheless returns
+to the exact chain, because a path over the limits is not a default.
+
+**What shipped.**  `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` (block `0006`): `ggml_cuda_moe_kq_f16_mode()` defaults OFF
+(`GGML_CUDA_MOE_KQ_F16=1` opts in), the k-quant `type_ok` predicate requires that mode, the fused-GLU admission and
+the host guard no longer require the k-quant mode, and the exact INT8-WMMA IQ/Q2_0 path (`GGML_CUDA_MOE_KQ_I8_IQ`,
+default ON) is decoupled from the f16 switch.  `common-context.cuh` (block `0006`) comment and `mmq.cu` (block `0012`)
+triple-fusion condition/comments follow.  Blocks `0000`-`0005`, `0007`-`0011`, `0013`-`0019`, `0300` replayed
+strictly; 21 default patches, no block added or renumbered; tree `8f841f7c33003553aeceaca86946d3563ee18fda`, derived
+tip `19156368d`, `release.json` re-derived to `v20-c4b6890f8-r555`.
+
+**Measured (gfx1201, 2 devices `-sm layer -fa 1 --lazy-mode off`, `ROCBLAS_USE_HIPBLASLT=0`).**  `llama-bench
+-p 512,2048 -n 64 -r 5`: default pp512 4231.56 / pp2048 4303.65 / tg64 78.17 t/s; `GGML_CUDA_MOE_KQ_F16=1` pp512
+4602.71 (+8.8 %) / pp2048 4675.00 (+8.6 %) / tg64 78.07 (flat).  Default vs the fallback base **0.000000 / 100.000 %**
+on both Qwen4 and Qwen3.6 Q6_K; IQ exact default same-tree **0.000000 / 100.000 %** vs `I8_IQ=0` (`f16=68/64/60
+f16_glu=34/32/30`), and `GGML_CUDA_MOE_KQ_F16=0` no longer disables it; `F16_IQ=1` still runs the r505 arm.
+`MOE_KQ_CENSUS` default `f16=0 int8=58/36`, opt-in `f16=42/38 f16_glu=21/19`, `GLU=0` `f16_glu=0` (Qwen4);
+`test-backend-ops -o MUL_MAT_ID` **1609/1609** default and opt-in; `test-logits-width-probe RS=0` PASS maxdiff 0 both;
+MTP plain == draft-mtp `474178b72629` (acceptance 0.56552); `llama-batched-bench -npl 1,4,8` recorded; canonical
+prefill-logit **0.000017 / 99.922 %**; coherence Qwen3.5-4B Q8_0 `1c5d32ac537d` / `7e6229b260f6` == r554 and Qwen4
+UD-Q4_K_XL default == `MOE_KQ_F16=0` `9c0a06e5e82d`; `validate-set.sh` PASS (strict 21/21, tree match, closure 0,
+syntax 66, credit clean, rung 0 unexplained / 0 new); whole-set `all` build rc 0; `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; GPU journal clean.
+
+**Record contradiction resolved.**  The r494 benchmark's hunk purity (0.000000 / 100.000 %) and the flip A/B
+(0.024373 / 94.941 % at base PPL 8.04) are the same kernel in two switch states, not a conflict: the four hunks are
+bit-identical in either configuration; the value change belongs to the switch.  The new record pairs both tables and
+adds the confident point, the BF16 direction and the per-type sweep:
+`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A4.md`.
+
+Record: `patches/README.md` 261218.006; `INVARIANTS.md` r555 (plus the r494/r516 superseded notes); `DIAGNOSTIC.md`
+§53; `ENVIRONMENT.md` §53; `AGENTS.md` gate row; `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A4.md` and its `README.md`.
+
 ## 261218.005 (r554) -- wip campaign `issue-556-mmproj-speed` opened: the 3-mode decode cliff on Qwen4-35B-A3B Q8_0 (`--mmproj` vs not, issue #556)
 
 **What was opened.**  Investigation of GitHub issue #556 (decode ~35 % slower without `--mmproj` on the Qwen4-35B-A3B Q8_0 `runme` config, 1x R9700 gfx1201, `-ncmoe 48 -lme mirror --kv-unified --kv q8_0`).  A single 300-token greedy request reproduces it on this box (47.7 t/s no-mmproj vs 85.1 t/s with `--mmproj`; with `--spec-type draft-mtp` the same ratio reads ~65-68 vs ~86-100 t/s).  The tree was fast-forwarded to r554 (`6912d7df`) first; record in `wip/issue-556-mmproj-speed/README.md` + `HANDOVER.md`, harness `arm.py` + `hold.cpp`.  Nothing is in `patches/`, no block is proposed, no `TODO` row (issue #556 is the handle).
