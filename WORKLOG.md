@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.005 (r554) -- wip campaign `issue-556-mmproj-speed` opened: the 3-mode decode cliff on Qwen4-35B-A3B Q8_0 (`--mmproj` vs not, issue #556)
+
+**What was opened.**  Investigation of GitHub issue #556 (decode ~35 % slower without `--mmproj` on the Qwen4-35B-A3B Q8_0 `runme` config, 1x R9700 gfx1201, `-ncmoe 48 -lme mirror --kv-unified --kv q8_0`).  A single 300-token greedy request reproduces it on this box (47.7 t/s no-mmproj vs 85.1 t/s with `--mmproj`; with `--spec-type draft-mtp` the same ratio reads ~65-68 vs ~86-100 t/s).  The tree was fast-forwarded to r554 (`6912d7df`) first; record in `wip/issue-556-mmproj-speed/README.md` + `HANDOVER.md`, harness `arm.py` + `hold.cpp`.  Nothing is in `patches/`, no block is proposed, no `TODO` row (issue #556 is the handle).
+
+**Three modes, measured.**  (A) ~47.6-48.6 t/s: no `--mmproj` — also `--mmproj --no-mmproj-offload` (projector on CPU, GPU memory identical to no-mmproj) — also ~1-in-4 fresh `--mmproj` processes.  (B) ~67.8-68.7 t/s: `GGML_MOE_DEVREMAP=0` or `MOE_HOST_POOL_COLD=0`, deterministic on both arms.  (C) ~85.0-85.4 t/s: `--mmproj` on the GPU, or no-mmproj with 600-860 MiB of unrelated VRAM held by another process (`hipMalloc`+memset, 3/3).  So the **free VRAM level** is the switch (mmproj holds 857.6 MiB + a 512 MiB mtmd compute buffer; free VRAM during decode ~262-418 MiB vs ~1122-1278 MiB, arena/slab identical because it is sized before mmproj loads), and the difference is carried by the sync-free decode device remap reading admission-rejected experts in place from the pinned host pool over PCIe.  Ruled out: the multimodal/`pos_2d` code path (`LLAMA_KQ_MASK_PACKED_RESERVE=1` inert), prompt/template/tokens, greedy text, op counts (`CUDAGC calls=8360 nodes=791011`), graph replay census, MoE census (hits/fills/colds/remap/takeover equal), K/V+QSA knobs, H2D copy types/counts (median 35.8 us both), clocks and CPU.  Any serialisation (`rocprofv3 --kernel-trace`, `GGML_CUDA_OP_TIMING=1`) erases the gap, so it is a pipelining/overlap effect.
+
+**Next.**  `HANDOVER.md` has the cold-session prompt: re-measure on r554, instrument the free-VRAM reads (candidate `ggml_cuda_pool_floor_refuses()`, 512 MiB `GGML_CUDA_POOL_MIN_FREE_MIB`), measure the pinned-pool alias read throughput at high/low free VRAM, count DR lag-skips per mode, explain the 1-in-4 bimodal `--mmproj` process (mmap/driver release hypothesis), then make mode C deterministic without the projector.
+
 ## 261218.004 (r554) -- release actions: tag `v20-c4b6890f8-r554`, delivery push, fork re-cut (tip `75439d071`, tree `70a759df`), issue #557 answered and closed
 
 **What was published.**  The r554 fix commit `4936ea5593175b577a119ffdd3f6340c6a9018b6` (tree
