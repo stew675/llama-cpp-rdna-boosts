@@ -28,6 +28,7 @@ its own cgroup, the ballast stops being needed for sizing and stays only as a me
 | `parity-summary.py` | the whole matrix as one markdown table (`gen3`, `pp50k#1/#2`, the **transition tail**, MiB/request, fills, demoted, reuse) |
 | `pp-analysis.py` | one log: per-pass processing vs `prompt eval time`, and the events (rearm/evict/rerank) that fill the gap |
 | `ballast.c` | allocates and `mlock`s N GiB of anonymous memory, then sleeps; `gcc -O2 -o ballast ballast.c` |
+| `gpu-ballast.c` | the GPU counterpart: allocates and writes N GiB (fractional) of VRAM on one HIP device and holds it until SIGINT/SIGTERM; `--leave-free <GiB>` instead reserves whatever is needed to leave that much free. Build: `gcc -O2 -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include -o gpu-ballast gpu-ballast.c -lamdhip64`. Pin the card with `HIP_VISIBLE_DEVICES` (or `-d N`); watch for driver eviction and re-touch automatically; `./gpu-ballast 0.375` holds 384 MiB. |
 | `runme-56gb-mirror.sh` | the host-expert config the campaigns compare against (`-lme 47`, `RAM_PCT=0`, KV pool off) |
 | `RESULTS.md` | the measured matrix |
 
@@ -43,6 +44,10 @@ python3 gen_prompt.py
 
 ./ballast 31 &                          # outside the scope: MemAvailable -> about 57 GiB
 grep MemAvailable /proc/meminfo
+
+# optional: emulate a card with less VRAM (one process per card, outside the server)
+HIP_VISIBLE_DEVICES=0 ./gpu-ballast --leave-free 16 &   # leave 16 GiB on GPU 0
+# or reserve a fixed amount: HIP_VISIBLE_DEVICES=0 ./gpu-ballast 12
 
 # before any start-time comparison, drop the page cache (INVARIANTS.md, r215 item 8)
 echo 3 | sudo tee /proc/sys/vm/drop_caches
