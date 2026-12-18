@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.017 (r549) -- PR #550 folded: MMB activation-cache stream keying, overlap invalidation and subnormal quantizer guard, block `0006`
+
+**What landed.**  Contributor PR #550 (`@zhq445078388`, register in `CONTRIBUTORS.md`) is folded into block `0006`
+(no new block; 21 default patches unchanged in count).  `ggml/src/ggml-cuda/mmb.cu` (+295/-124 vs r548) keys
+`g_mmb_fp8_act` (the shared Q8_1-PER32 / FP8 / I8-FWHT256 activation cache) by `(ctx, ctx.curr_stream_no)`; an MMB
+op writing `dst`/`glu` and a buffer/range invalidation mark overlapping entries stale across streams, with foreign
+streams zombie-marked only (never `pool_stack_kill`ed from another stream) and reclaimed on their owning stream's
+next acquire or at graph end/teardown.  `mmb_fp8_act_root()` walks only view/no-op wrappers, `mmb_tensor_span_bytes()`
+adds a saturating dim0-stride-aware span, `g_mmb_fp8_act_nonempty` resets with the map, and
+`mmb_q80_quant_act_kernel` guards `amax >= 127.0f * FLT_MIN` so `d_inv`/`d` stay finite normal and the
+`float -> int8` conversion never sees `Inf`/`NaN` (bit-identical to stock MMQ above the threshold).  The fold
+corrected the subnormal guard's in-code comment to state the actual defect (undefined conversion, not an
+observable NaN — the old `d` was already 0); blocks `0007`-`0300` replay strictly and no block is added.
+
+**Assessment and corrections.**  The cache hardening is sound and matches the repo's existing per-stream caches
+(`q8_1_cache_get`, the BF16 producer cache), but the submission's reachability claim is overstated: `two-lane-prefill`
+shares each backend's in-order stream and does not rotate `curr_stream_no`; branch streams exist only under the
+opt-in `GGML_CUDA_GRAPH_OPT=1` scheduler, and its fork/join optimizer only builds concurrent events for single-token
+(`ggml_nrows(node) <= 1`) graphs while these MMB activation paths require `T >= 128`.  The change is therefore
+defensive hardening and moves no default-path arithmetic.  The subnormal guard is real but prevents UB, not a NaN
+output (the old block scaled by `d = 0`), and stock `quantize_mmq_q8_1` has no guard, so the bit-exact parity holds
+above the threshold only.  The submission's `test-backend-ops MUL_MAT` 3042/3042 (with its Windows-only outlier and
+subnormal cases) is their Windows ROCm 7.2 count; this box reads 3068/3068.  Their Windows/2x R9700 arms are theirs.
+
+**Where it landed / tree.**  Block `0006` amended in the working chain; blocks `0007`-`0300` replayed strictly; tree
+`7170cd0a79d3955ffe0444494b392e0e38d0dcaa`, derived deterministic tip `2d6bb505f`; `release.json` re-derived to
+`v20-c4b6890f8-r549`.
+
+**Validation here (tree `7170cd0a79d3955ffe0444494b392e0e38d0dcaa`; gfx1201, ROCm 10.2 unless noted).**  Coherence
+Qwen3.5-4B Q8_0 seed 42 n24 `7e6229b260f6` on 1/2/3 GPUs `-sm tensor`, n20 `1c5d32ac537d`; prefill logits canonical
+**0.000017 / 99.922 %** and 3-GPU `-sm tensor` **0.000564 / 98.794 %** (unchanged from r548);
+`gate-mmb-i8.sh --skip-kld` PASS (14 passed / 0 failed / 4 skipped; default `f89b858b7fbd`, `I8=1` census
+`gemms=396 glu_pairs=63 act_cvt=253 act_hit=80`); `gate-mmb-fp8.sh --skip-kld` PASS (default `97799798a6b1`,
+`FP8=1` census `gemms=1188 glu_pairs=189 act_cvt=759 act_hit=240`); `test-backend-ops -b ROCm0 -o MUL_MAT`
+**3068/3068 PASS**; gfx1100 (`fingon`) and gfx1151 (`halo`) `all` builds rc 0 with 0 `mmb.cu` warnings, Qwen3.5-9B
+Q8_0 seed 42 n24 `0fcee4c7c9cb` on all three arches and default == `GGML_CUDA_MMB_Q80_I8=0` on both remote arches.
+
+**Gates on tree `7170cd0a79d3955ffe0444494b392e0e38d0dcaa`.**  `validate-set.sh` **OK** (strict 21/21 fresh
+tarball, tree match, closure 0, syntax 66 == ratchet, credit clean, rung 0 unexplained); whole-set `all` build clean;
+`check-shlib-symbols.sh` **16/16**; `check-gen-docs.sh` OK; `gate-optional-build.sh` SKIP (0 optional);
+`build-containers.sh --check-module --force` covers all 11 image arches; GPU fault scan clean.
+
+**Unrelated pre-existing observation.**  `scripts/gate-graph-opt-streams.sh` fails on the r548 baseline tree as well
+as the folded tree (`GGML_CUDA_GRAPH_OPT=1` segfaults in `ggml_cuda_concurrent_event::is_valid()` via
+`ggml_cuda_graph_evaluate_and_capture`); this change does not touch the stream layout or the concurrent-event
+scheduler and does not fix it.  No TODO filed (needs the maintainer's decision).
+
+Record: `patches/README.md` 261217.017; `INVARIANTS.md` r549; `CONTRIBUTORS.md` (PR #550);
+`archive/work/mmb-act-cache-stream-subnormal-r549/`.
+
 ## 261217.016 (r548) -- release actions: tag `v20-c4b6890f8-r548`, delivery push, PR #546 closed as folded, fork re-cut (tip `64d51e24a`, tree `2b71fc21`)
 
 **What was published.**  `release.json` re-derived to `release=v20-c4b6890f8-r548` (base `c4b6890f8`, base_tree `01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official + 1 temporary = 21 default, 0 optional, derived tip `64d51e24a`, tree `2b71fc210005a35646e1ebed5e6d0e194c702c56`), committed `3924178d`; `validate-set.sh` **PASS**; annotated tag **`v20-c4b6890f8-r548`** placed on `3924178d` and pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` and `Validate delivery set` workflows were triggered on that commit.  The personal fork's `rdna-boosts` branch was re-cut at `.base` (`c4b6890f8`) by `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply, applied tree `2b71fc210005a35646e1ebed5e6d0e194c702c56` == `release.json`, deterministic tip `64d51e24a64faf80155050455cb15e35132b55ef`; `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads the same (lease replaced `88d3012ea`).  PR #546 was answered with the assessment/fold notes and closed as folded; the submission is archived at `archive/work/meta-subgraph-boundary-r548/`.

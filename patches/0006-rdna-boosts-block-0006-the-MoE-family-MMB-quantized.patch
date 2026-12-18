@@ -1,4 +1,4 @@
-From 279693e90cfa2c8b41afeb15ac7412c20bac4f3f Mon Sep 17 00:00:00 2001
+From 61b4b7920bdcf42b0bb32c107b03afbef65b6f98 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -191,13 +191,24 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
   dense kernels).  RDNA3/RDNA3.5 are unchanged: their generic BF16 dense IQ3_S path is the same
   recorded precision debt in wip/rdna3-mmb-bf16-precision/ (fixed in a follow-up session).  Credit:
   CONTRIBUTORS.md.
+
+* MMB activation-cache stream isolation, overlap invalidation and subnormal d_inv guard -- contributor PR #550
+  (@zhq445078388).  g_mmb_fp8_act is keyed by (ctx, ctx.curr_stream_no); entries overlapping an MMB dst or an
+  invalidated buffer/range are invalidated across streams (foreign streams zombie-marked only, never
+  pool_stack_kill'd from another stream); mmb_fp8_act_root() walks only view/no-op wrappers so an in-place
+  mutating op cannot alias a pre-mutation root; mmb_tensor_span_bytes() computes a saturating dim0-stride-aware
+  span; and mmb_q80_quant_act_kernel() guards amax below 127*FLT_MIN so d_inv and d stay finite normal (removes
+  the out-of-range float->int8 conversion) and remains bit-identical to stock MMQ for normal blocks.  The
+  stream-keyed form is defensive hardening: branch streams only rotate under the opt-in GGML_CUDA_GRAPH_OPT=1
+  scheduler (the two-lane prefill shares each backend's stream).  No arithmetic change on the default path and
+  no new knob.  Credit: CONTRIBUTORS.md.
 ---
  ggml/src/ggml-backend-meta.cpp                |   10 +-
  ggml/src/ggml-cuda/common-context.cuh         |    4 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 7162 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 7333 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   28 +
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 3996 +++++++++
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   25 +
@@ -214,7 +225,7 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
  ggml/src/ggml-cuda/topk-moe.cu                |  471 +-
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
- 22 files changed, 13279 insertions(+), 87 deletions(-)
+ 22 files changed, 13450 insertions(+), 87 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -377,10 +388,10 @@ index 36787501e..9849ffddc 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index f1c640939..2eaac37ac 100644
+index f1c640939..57102fd73 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -1,27 +1,5676 @@
+@@ -1,27 +1,5818 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -872,7 +883,7 @@ index f1c640939..2eaac37ac 100644
 +            out[4 + 2*w + 1] = mmb_pack2_exact(d * mmb_s8(vh, 2), d * mmb_s8(vh, 3));
 +        }
 +    }
-+}
+ }
 +
 +__device__ __forceinline__ void mmb_dq_row_nvfp4(const uint8_t * base, uint32_t * arow, const bool fp4_perm) {
 +    const uint8_t * sc = base;
@@ -1330,7 +1341,7 @@ index f1c640939..2eaac37ac 100644
 +            else { __syncthreads(); __syncthreads(); }
 +        }
 +    }
- }
++}
 +
 +template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
 +    __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
@@ -1757,6 +1768,7 @@ index f1c640939..2eaac37ac 100644
 +struct mmb_fp8_act_entry {
 +    const ggml_tensor * root;
 +    const void * data;
++    size_t data_bytes;
 +    int K;
 +    int T;
 +    mmb_act_kind kind;
@@ -1766,7 +1778,9 @@ index f1c640939..2eaac37ac 100644
 +};
 +static const ggml_tensor * mmb_fp8_act_root(const ggml_tensor * t) {
 +    const ggml_tensor * r = t;
-+    while (r && r->view_src) {
++    // Walk only through pure view/no-op wrappers so in-place mutating ops (which also set view_src)
++    // do not falsely alias a pre-mutation cached activation of their view_src root.
++    while (r && r->view_src && ggml_cuda_is_view_or_noop(r)) {
 +        r = r->view_src;
 +    }
 +    return r;
@@ -1829,7 +1843,8 @@ index f1c640939..2eaac37ac 100644
 +    std::atomic<uint64_t> fb_short_t{0};
 +};
 +static std::mutex g_mmb_fp8_mtx;
-+static std::unordered_map<const ggml_backend_cuda_context *, std::vector<mmb_fp8_act_entry>> g_mmb_fp8_act;
++static std::unordered_map<const ggml_backend_cuda_context *, std::unordered_map<int, std::vector<mmb_fp8_act_entry>>> g_mmb_fp8_act;
++static std::atomic<bool> g_mmb_fp8_act_nonempty{false};
 +static std::unordered_map<mmb_fp8_wscale_key, mmb_fp8_wscale_val, mmb_fp8_wscale_key_hash> g_mmb_fp8_wscale;
 +static std::atomic<bool> g_mmb_fp8_wscale_nonempty{false};
 +static mmb_fp8_census_t g_mmb_fp8_census[GGML_CUDA_MAX_DEVICES];
@@ -1905,26 +1920,127 @@ index f1c640939..2eaac37ac 100644
 +        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
 +        auto it = g_mmb_fp8_act.find(ctx);
 +        if (it != g_mmb_fp8_act.end()) {
-+            for (auto & e : it->second) if (e.buf) to_kill.push_back(e.buf);
-+            it->second.clear();
++            for (auto & skv : it->second) {
++                for (auto & e : skv.second) {
++                    if (e.buf) to_kill.push_back(e.buf);
++                }
++            }
++            g_mmb_fp8_act.erase(it);
++            if (g_mmb_fp8_act.empty()) {
++                g_mmb_fp8_act_nonempty.store(false, std::memory_order_release);
++            }
 +        }
 +    }
 +    auto * ctx_mut = const_cast<ggml_backend_cuda_context *>(ctx);
 +    for (auto * b : to_kill) ctx_mut->pool_stack_kill(b);
 +}
 +
++static size_t mmb_tensor_span_bytes(const ggml_tensor * t) {
++    if (!t || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] <= 0) {
++        return 0;
++    }
++    auto sat_add = [](size_t a, size_t b) -> size_t {
++        return (b <= SIZE_MAX - a) ? (a + b) : SIZE_MAX;
++    };
++    auto sat_mul = [](size_t a, size_t b) -> size_t {
++        return (a == 0 || b <= SIZE_MAX / a) ? (a * b) : SIZE_MAX;
++    };
++    const size_t blck_size  = (size_t) ggml_blck_size(t->type);
++    const size_t type_size  = ggml_type_size(t->type);
++    const size_t row_bytes  = ggml_row_size(t->type, t->ne[0]);
++    const size_t dim0_steps = (blck_size <= 1)
++                            ? (size_t) (t->ne[0] - 1)
++                            : ((size_t) (t->ne[0] - 1) / blck_size);
++    const size_t dim0_span  = sat_add(type_size, sat_mul(dim0_steps, t->nb[0]));
++    size_t span = (dim0_span > row_bytes) ? dim0_span : row_bytes;
++    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
++        span = sat_add(span, sat_mul((size_t) (t->ne[i] - 1), t->nb[i]));
++    }
++    const size_t n = ggml_nbytes(t);
++    return (span > n) ? span : n;
++}
++
++static void mmb_fp8_invalidate_data(ggml_backend_cuda_context & ctx, const void * data, const size_t bytes) {
++    if (!data || !g_mmb_fp8_act_nonempty.load(std::memory_order_acquire)) {
++        return;
++    }
++    const int cur_stream = ctx.curr_stream_no;
++    std::vector<ggml_cuda_pool_alloc<uint8_t> *> to_kill;
++    const uintptr_t dlo = reinterpret_cast<uintptr_t>(data);
++    const uintptr_t dhi = (bytes <= UINTPTR_MAX - dlo) ? (dlo + bytes) : UINTPTR_MAX;
++    {
++        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
++        auto it = g_mmb_fp8_act.find(&ctx);
++        if (it != g_mmb_fp8_act.end()) {
++            for (auto sit = it->second.begin(); sit != it->second.end(); ) {
++                const bool same_stream = (sit->first == cur_stream);
++                auto & vec = sit->second;
++                for (size_t i = 0; i < vec.size(); ) {
++                    auto & e = vec[i];
++                    bool hit = false;
++                    if (e.data != nullptr) {
++                        const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
++                        const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
++                        hit = (e.data == data) || (bytes > 0 && e.data_bytes > 0 && elo < dhi && dlo < ehi);
++                    }
++                    if (hit) {
++                        if (same_stream) {
++                            if (e.buf) to_kill.push_back(e.buf);
++                            vec.erase(vec.begin() + i);
++                        } else {
++                            // Foreign stream: zombie-mark only so an in-flight kernel on sit->first
++                            // never loses e.buf to the shared LIFO pool; sit->first reclaims e.buf
++                            // on its next acquire/evict or at graph end in mmb_fp8_clear_ctx_act.
++                            e.root = nullptr;
++                            e.data = nullptr;
++                            e.data_bytes = 0;
++                            ++i;
++                        }
++                    } else {
++                        ++i;
++                    }
++                }
++                if (vec.empty()) {
++                    sit = it->second.erase(sit);
++                } else {
++                    ++sit;
++                }
++            }
++            if (it->second.empty()) {
++                g_mmb_fp8_act.erase(it);
++                if (g_mmb_fp8_act.empty()) {
++                    g_mmb_fp8_act_nonempty.store(false, std::memory_order_release);
++                }
++            }
++        }
++    }
++    for (auto * b : to_kill) {
++        ctx.pool_stack_kill(b);
++    }
++}
++
++static void mmb_fp8_invalidate_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
++    if (!t || !t->data) return;
++    mmb_fp8_invalidate_data(ctx, t->data, mmb_tensor_span_bytes(t));
++}
++
 +static void mmb_fp8_release_all() {
-+    std::unordered_map<const ggml_backend_cuda_context *, std::vector<mmb_fp8_act_entry>> act_local;
++    std::unordered_map<const ggml_backend_cuda_context *, std::unordered_map<int, std::vector<mmb_fp8_act_entry>>> act_local;
 +    std::unordered_map<mmb_fp8_wscale_key, mmb_fp8_wscale_val, mmb_fp8_wscale_key_hash> ws_local;
 +    {
 +        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
 +        act_local.swap(g_mmb_fp8_act);
++        g_mmb_fp8_act_nonempty.store(false, std::memory_order_release);
 +        ws_local.swap(g_mmb_fp8_wscale);
 +        g_mmb_fp8_wscale_nonempty.store(false, std::memory_order_release);
 +    }
 +    for (auto & kv : act_local) {
 +        auto * ctx_mut = const_cast<ggml_backend_cuda_context *>(kv.first);
-+        for (auto & e : kv.second) if (e.buf) ctx_mut->pool_stack_kill(e.buf);
++        for (auto & skv : kv.second) {
++            for (auto & e : skv.second) {
++                if (e.buf) ctx_mut->pool_stack_kill(e.buf);
++            }
++        }
 +    }
 +    int prev_dev = -1;
 +    (void) cudaGetDevice(&prev_dev);
@@ -1960,7 +2076,7 @@ index f1c640939..2eaac37ac 100644
 +static bool mmb_fp8_glu_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_FP8_GLU"); return e ? atoi(e) : 1; }();
 +    return v != 0;
-+}
+ }
 +static bool mmb_i8_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_I8"); return e ? atoi(e) : 0; }();
 +    return v != 0;
@@ -3290,40 +3406,102 @@ index f1c640939..2eaac37ac 100644
 +    return val;
 +}
 +
-+static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
-+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
-+    const ggml_tensor * root = mmb_fp8_act_root(src1);
-+    const size_t x_bytes = (size_t) T * (size_t) K;
-+    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
-+    const size_t total_bytes = scale_off + (size_t) T * sizeof(float);
++struct mmb_fp8_act_slot {
++    bool hit;
++    uint8_t * base;
++    size_t cap_bytes;
++    size_t scale_off;
++    ggml_cuda_pool_alloc<uint8_t> * buf;
++};
++
++// Per-(ctx, stream_no) activation cache lookup/allocation shared by FP8, I8-FWHT256, and Q8_1-PER32.
++// Keying by (ctx, ctx.curr_stream_no) prevents concurrent branch streams from reading an in-flight
++// quantization from another stream or evicting/reusing a live buffer owned by another stream's pool.
++static mmb_fp8_act_slot mmb_fp8_act_acquire(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * root, const void * data,
++        const size_t data_bytes, const int K, const int T, const mmb_act_kind kind,
++        const size_t scale_off, const size_t total_bytes) {
++    const int stream_no = ctx.curr_stream_no;
++    const uintptr_t dlo = reinterpret_cast<uintptr_t>(data);
++    const uintptr_t dhi = (data_bytes <= UINTPTR_MAX - dlo) ? (dlo + data_bytes) : UINTPTR_MAX;
 +    ggml_cuda_pool_alloc<uint8_t> * reused = nullptr;
 +    size_t reused_cap = 0;
-+    ggml_cuda_pool_alloc<uint8_t> * evicted = nullptr;
++    std::vector<ggml_cuda_pool_alloc<uint8_t> *> to_kill;
 +    {
 +        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        auto & vec = g_mmb_fp8_act[&ctx];
++        auto & stream_map = g_mmb_fp8_act[&ctx];
++        auto & vec = stream_map[stream_no];
 +        for (auto & e : vec) {
-+            if (e.buf && e.root == root && e.data == src1->data &&
-+                e.K == K && e.T == T && e.kind == MMB_ACT_FP8) {
-+                const uint8_t * base = e.buf->get();
-+                if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
-+                    g_mmb_fp8_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
-+                }
-+                return { base, reinterpret_cast<const float *>(base + e.scale_off) };
++            if (e.buf && e.data != nullptr && e.root == root && e.data == data && e.data_bytes == data_bytes &&
++                e.K == K && e.T == T && e.kind == kind) {
++                return { true, e.buf->get(), e.cap_bytes, e.scale_off, e.buf };
 +            }
 +        }
-+        if (vec.size() >= 4) {
++        // Miss: purge stale entries on this stream and zombie-mark stale entries on foreign streams
++        // that alias [data, data + data_bytes) under a different tensor root (e.g. reused
++        // graph-allocator buffer or in-place mutation). Foreign-stream buffers are never killed
++        // here so an in-flight kernel on another branch stream cannot lose its pool buffer.
++        for (auto & skv : stream_map) {
++            const bool same_stream = (skv.first == stream_no);
++            auto & svec = skv.second;
++            for (size_t i = 0; i < svec.size(); ) {
++                auto & e = svec[i];
++                bool stale = false;
++                if (e.data != nullptr && e.root != root) {
++                    const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
++                    const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
++                    stale = (e.data == data) || (data_bytes > 0 && e.data_bytes > 0 && elo < dhi && dlo < ehi);
++                }
++                if (stale) {
++                    if (same_stream) {
++                        if (!reused && e.buf && e.cap_bytes >= total_bytes) {
++                            reused = e.buf;
++                            reused_cap = e.cap_bytes;
++                        } else if (e.buf) {
++                            to_kill.push_back(e.buf);
++                        }
++                        svec.erase(svec.begin() + i);
++                    } else {
++                        e.root = nullptr;
++                        e.data = nullptr;
++                        e.data_bytes = 0;
++                        ++i;
++                    }
++                } else {
++                    ++i;
++                }
++            }
++        }
++        // Reclaim all invalidated zombie entries owned by this stream (reusing the first large enough);
++        // otherwise FIFO-evict at cap 4.
++        for (size_t i = 0; i < vec.size(); ) {
++            if (vec[i].data == nullptr) {
++                auto old = vec[i];
++                vec.erase(vec.begin() + i);
++                if (!reused && old.buf && old.cap_bytes >= total_bytes) {
++                    reused = old.buf;
++                    reused_cap = old.cap_bytes;
++                } else if (old.buf) {
++                    to_kill.push_back(old.buf);
++                }
++            } else {
++                ++i;
++            }
++        }
++        if (!reused && vec.size() >= 4) {
 +            auto old = vec.front();
 +            vec.erase(vec.begin());
 +            if (old.buf && old.cap_bytes >= total_bytes) {
 +                reused = old.buf;
 +                reused_cap = old.cap_bytes;
-+            } else {
-+                evicted = old.buf;
++            } else if (old.buf) {
++                to_kill.push_back(old.buf);
 +            }
 +        }
 +    }
-+    if (evicted) ctx.pool_stack_kill(evicted);
++    for (auto * b : to_kill) {
++        ctx.pool_stack_kill(b);
++    }
 +    ggml_cuda_pool_alloc<uint8_t> * buf = reused;
 +    size_t buf_cap = reused_cap;
 +    if (!buf) {
@@ -3331,7 +3509,35 @@ index f1c640939..2eaac37ac 100644
 +        buf_cap = total_bytes;
 +        ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
 +    }
-+    uint8_t * base = buf->get();
++    return { false, buf->get(), buf_cap, scale_off, buf };
++}
++
++static void mmb_fp8_act_commit(
++        const ggml_backend_cuda_context & ctx, const ggml_tensor * root, const void * data,
++        const size_t data_bytes, const int K, const int T, const mmb_act_kind kind,
++        const mmb_fp8_act_slot & slot) {
++    std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
++    g_mmb_fp8_act[&ctx][ctx.curr_stream_no].push_back(
++        { root, data, data_bytes, K, T, kind, slot.cap_bytes, slot.scale_off, slot.buf });
++    g_mmb_fp8_act_nonempty.store(true, std::memory_order_release);
++}
++
++static std::pair<const uint8_t *, const float *> mmb_fp8_activation(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
++    const ggml_tensor * root = mmb_fp8_act_root(src1);
++    const size_t src1_bytes = (size_t) T * (size_t) K * sizeof(float);
++    const size_t x_bytes = (size_t) T * (size_t) K;
++    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
++    const size_t total_bytes = scale_off + (size_t) T * sizeof(float);
++    const mmb_fp8_act_slot slot = mmb_fp8_act_acquire(
++        ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_FP8, scale_off, total_bytes);
++    if (slot.hit) {
++        if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_fp8_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
++        }
++        return { slot.base, reinterpret_cast<const float *>(slot.base + slot.scale_off) };
++    }
++    uint8_t * base = slot.base;
 +    float * inv_sx = reinterpret_cast<float *>(base + scale_off);
 +    if (K <= 8192) {
 +        mmb_cvt_f32_fp8_row_1pass_kernel<4><<<T, 512, 0, stream>>>((const float *) src1->data, base, inv_sx, K, T);
@@ -3341,10 +3547,7 @@ index f1c640939..2eaac37ac 100644
 +        mmb_cvt_f32_fp8_row_2pass_kernel<<<T, 512, 0, stream>>>((const float *) src1->data, base, inv_sx, K, T);
 +    }
 +    CUDA_CHECK(cudaGetLastError());
-+    {
-+        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, K, T, MMB_ACT_FP8, buf_cap, scale_off, buf });
-+    }
++    mmb_fp8_act_commit(ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_FP8, slot);
 +    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
 +        g_mmb_fp8_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
 +    }
@@ -3814,54 +4017,25 @@ index f1c640939..2eaac37ac 100644
 +static std::pair<const uint8_t *, const float *> mmb_i8_activation(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
 +    const ggml_tensor * root = mmb_fp8_act_root(src1);
++    const size_t src1_bytes = (size_t) T * (size_t) K * sizeof(float);
 +    const size_t x_bytes = (size_t) T * (size_t) K;
 +    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
 +    const size_t n_scales = (size_t)(K >> 8) * (size_t) T;
 +    const size_t total_bytes = scale_off + n_scales * sizeof(float);
-+    ggml_cuda_pool_alloc<uint8_t> * reused = nullptr;
-+    size_t reused_cap = 0;
-+    ggml_cuda_pool_alloc<uint8_t> * evicted = nullptr;
-+    {
-+        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        auto & vec = g_mmb_fp8_act[&ctx];
-+        for (auto & e : vec) {
-+            if (e.buf && e.root == root && e.data == src1->data &&
-+                e.K == K && e.T == T && e.kind == MMB_ACT_I8_FWHT256) {
-+                const uint8_t * base = e.buf->get();
-+                if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
-+                    g_mmb_fp8_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
-+                }
-+                return { base, reinterpret_cast<const float *>(base + e.scale_off) };
-+            }
++    const mmb_fp8_act_slot slot = mmb_fp8_act_acquire(
++        ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_I8_FWHT256, scale_off, total_bytes);
++    if (slot.hit) {
++        if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_fp8_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
 +        }
-+        if (vec.size() >= 4) {
-+            auto old = vec.front();
-+            vec.erase(vec.begin());
-+            if (old.buf && old.cap_bytes >= total_bytes) {
-+                reused = old.buf;
-+                reused_cap = old.cap_bytes;
-+            } else {
-+                evicted = old.buf;
-+            }
-+        }
++        return { slot.base, reinterpret_cast<const float *>(slot.base + slot.scale_off) };
 +    }
-+    if (evicted) ctx.pool_stack_kill(evicted);
-+    ggml_cuda_pool_alloc<uint8_t> * buf = reused;
-+    size_t buf_cap = reused_cap;
-+    if (!buf) {
-+        buf = new ggml_cuda_pool_alloc<uint8_t>(ctx.pool(), total_bytes);
-+        buf_cap = total_bytes;
-+        ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
-+    }
-+    uint8_t * base = buf->get();
++    uint8_t * base = slot.base;
 +    float * inv_sx = reinterpret_cast<float *>(base + scale_off);
 +    const int blocks_sb = ((int)((size_t) T * (size_t)(K >> 8)) + 7) / 8;
 +    mmb_i8_cvt_f32_fwht256_kernel<<<blocks_sb, 256, 0, stream>>>((const float *) src1->data, base, inv_sx, T, K);
 +    CUDA_CHECK(cudaGetLastError());
-+    {
-+        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, K, T, MMB_ACT_I8_FWHT256, buf_cap, scale_off, buf });
-+    }
++    mmb_fp8_act_commit(ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_I8_FWHT256, slot);
 +    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
 +        g_mmb_fp8_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
 +    }
@@ -3946,12 +4120,20 @@ index f1c640939..2eaac37ac 100644
 +    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
 +    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
 +
-+    const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++    // Guard small/subnormal amax: below 127*FLT_MIN (~1.49e-36) 127/amax is not a finite normal
++    // (it overflows to +Inf below ~3.73e-37 and the resulting d = 1/d_inv is subnormal or
++    // flushed to zero), so x * d_inv can be Inf or NaN and the float->int8 conversion is
++    // undefined (the block's d is 0 either way, so its product contribution stays zero).
++    // Requiring amax >= 127*FLT_MIN keeps both d_inv and d <= 2^126 (< FLT_MAX / 4) finite
++    // normal floats and roundf(x * d_inv) in [-127, 127]; above the threshold this is
++    // bit-identical to the stock quantizer.
++    const bool  ok    = (amax >= 127.0f * FLT_MIN);
++    const float d_inv = ok ? (127.0f / amax) : 0.0f;
++    const float d     = ok ? (1.0f / d_inv)  : 0.0f;
 +    const int8_t q0 = (int8_t) roundf(x0 * d_inv);
 +    const int8_t q1 = (int8_t) roundf(x1 * d_inv);
 +    const int8_t q2 = (int8_t) roundf(x2 * d_inv);
 +    const int8_t q3 = (int8_t) roundf(x3 * d_inv);
-+    const float d = amax > 0.0f ? (1.0f / d_inv) : 0.0f;
 +
 +    const uint32_t pq = ((uint32_t)(uint8_t) q0)
 +                      | ((uint32_t)(uint8_t) q1 << 8)
@@ -4346,54 +4528,25 @@ index f1c640939..2eaac37ac 100644
 +static std::pair<const uint8_t *, const float2 *> mmb_q80_i8_activation(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int K, const int T, cudaStream_t stream) {
 +    const ggml_tensor * root = mmb_fp8_act_root(src1);
++    const size_t src1_bytes = (size_t) T * (size_t) K * sizeof(float);
 +    const size_t x_bytes = (size_t) T * (size_t) K;
 +    const size_t scale_off = (x_bytes + 255u) & ~(size_t) 255u;
 +    const size_t n_pairs = (size_t) (K >> 6) * (size_t) T;
 +    const size_t total_bytes = scale_off + n_pairs * sizeof(float2);
-+    ggml_cuda_pool_alloc<uint8_t> * reused = nullptr;
-+    size_t reused_cap = 0;
-+    ggml_cuda_pool_alloc<uint8_t> * evicted = nullptr;
-+    {
-+        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        auto & vec = g_mmb_fp8_act[&ctx];
-+        for (auto & e : vec) {
-+            if (e.buf && e.root == root && e.data == src1->data &&
-+                e.K == K && e.T == T && e.kind == MMB_ACT_Q8_1_PER32) {
-+                const uint8_t * base = e.buf->get();
-+                if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
-+                    g_mmb_q80_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
-+                }
-+                return { base, reinterpret_cast<const float2 *>(base + e.scale_off) };
-+            }
++    const mmb_fp8_act_slot slot = mmb_fp8_act_acquire(
++        ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_Q8_1_PER32, scale_off, total_bytes);
++    if (slot.hit) {
++        if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
++            g_mmb_q80_census[ctx.device].act_hit.fetch_add(1, std::memory_order_relaxed);
 +        }
-+        if (vec.size() >= 4) {
-+            auto old = vec.front();
-+            vec.erase(vec.begin());
-+            if (old.buf && old.cap_bytes >= total_bytes) {
-+                reused = old.buf;
-+                reused_cap = old.cap_bytes;
-+            } else {
-+                evicted = old.buf;
-+            }
-+        }
++        return { slot.base, reinterpret_cast<const float2 *>(slot.base + slot.scale_off) };
 +    }
-+    if (evicted) ctx.pool_stack_kill(evicted);
-+    ggml_cuda_pool_alloc<uint8_t> * buf = reused;
-+    size_t buf_cap = reused_cap;
-+    if (!buf) {
-+        buf = new ggml_cuda_pool_alloc<uint8_t>(ctx.pool(), total_bytes);
-+        buf_cap = total_bytes;
-+        ctx.pool_stack_push(buf, (void *) buf->get(), mmb_fp8_buf_del, total_bytes, ggml_backend_cuda_context::POOL_STACK_MMB);
-+    }
-+    uint8_t * base = buf->get();
++    uint8_t * base = slot.base;
 +    float2 * sx = reinterpret_cast<float2 *>(base + scale_off);
 +    const dim3 qgrid(K >> 6, (T + 15) / 16);
 +    mmb_q80_quant_act_kernel<<<qgrid, 256, 0, stream>>>((const float *) src1->data, base, sx, T, K);
 +    CUDA_CHECK(cudaGetLastError());
-+    {
-+        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        g_mmb_fp8_act[&ctx].push_back({ root, src1->data, K, T, MMB_ACT_Q8_1_PER32, buf_cap, scale_off, buf });
-+    }
++    mmb_fp8_act_commit(ctx, root, src1->data, src1_bytes, K, T, MMB_ACT_Q8_1_PER32, slot);
 +    if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES) {
 +        g_mmb_q80_census[ctx.device].act_cvt.fetch_add(1, std::memory_order_relaxed);
 +    }
@@ -5312,7 +5465,7 @@ index f1c640939..2eaac37ac 100644
 +            a_dst[4 * g + il]  = make_uint2(mmb_iq3s_apply_signs(g1, sgn, 0), mmb_iq3s_apply_signs(g2, sgn, 4));
 +        }
 +    }
- }
++}
 +#endif
 +
 +// Exact per-32 Q8_1 x IQ3_S RDNA4 INT8-WMMA dense GEMM (BK=64 = 1/4 of 110B block_iq3_s, LD=72).
@@ -6057,7 +6210,7 @@ index f1c640939..2eaac37ac 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +5698,652 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +5840,653 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -6415,7 +6568,7 @@ index f1c640939..2eaac37ac 100644
 +    g_mmb_shadow.clear();
 +    g_mmb_shadow_pair.clear();
 +    g_mmb_shadow_bytes = 0;
-+}
+ }
 +uint16_t * ggml_cuda_mmb_cache_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n) {
 +    if (!mmb_enabled() || ggml_nrows(t) < mmb_min_t()) return nullptr;
 +    return ggml_cuda_mmb_slot_reserve(ctx, 0, t, n);
@@ -6478,7 +6631,7 @@ index f1c640939..2eaac37ac 100644
 +    // ggml_cuda_mul_mat keys its MMVF band on ne11 alone; a 3D/4D src1 must not leave it via T.
 +    if (bf16_path && src1->ne[1] <= MMVF_MAX_BATCH_SIZE_FLAT) return false;
 +    return ggml_nrows(dst) == T;
- }
++}
 +
 +// True when this MMB GEMM reads its activation through the bf16 activation cache (i.e. the
 +// activation's F32 buffer is not required): every weight type except F32 does, and of the F32
@@ -6515,6 +6668,7 @@ index f1c640939..2eaac37ac 100644
  }
 +
  void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    mmb_fp8_invalidate_tensor(ctx, dst);
 +#if defined(GGML_USE_HIP)
 +    if (mmb_i8_supported_mm(src0, src1, dst, ctx.device)) {
 +        mmb_dense_i8_launch(ctx, src0, src1, dst);
@@ -6710,7 +6864,7 @@ index f1c640939..2eaac37ac 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,5 +6357,897 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,5 +6500,925 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).
@@ -6731,6 +6885,7 @@ index f1c640939..2eaac37ac 100644
 +    // Lower the prefill floor to 256 only on RDNA4, where the exact INT8 path (IQ4_NL/Q8_0) is
 +    // bit-identical to the dense chain; gfx11 keeps mmb_min_t() so its BF16 kernel never replaces
 +    // stock MMQ in the [256, 512) band.
++    mmb_fp8_invalidate_tensor(ctx, dst);
 +    cudaStream_t stream = ctx.stream();
 +    CUDA_CHECK(cudaGetLastError());
 +    return true;
@@ -6794,6 +6949,7 @@ index f1c640939..2eaac37ac 100644
 +    }
 +
  void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    mmb_fp8_invalidate_tensor(ctx, dst);
 +    cudaStream_t stream = ctx.stream();
 +    const int K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
 +    const int ne11 = (int) src1->ne[1], T = (int) src1->ne[2], n_used = (int) ids->ne[0];
@@ -6901,6 +7057,7 @@ index f1c640939..2eaac37ac 100644
 +    }
 +
 +void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu) {
++    mmb_fp8_invalidate_tensor(ctx, glu);
 +    cudaStream_t stream = ctx.stream();
 +    const int K = (int) gw->ne[0], M = (int) gw->ne[1], E = (int) gw->ne[2];
 +    const int ne11 = (int) src1->ne[1], T = (int) src1->ne[2], n_used = (int) ids->ne[0];
@@ -7029,6 +7186,7 @@ index f1c640939..2eaac37ac 100644
 +}
 +
 +void ggml_cuda_mul_mat_mmb_dense_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, ggml_tensor * glu) {
++    mmb_fp8_invalidate_tensor(ctx, glu);
 +#if defined(GGML_USE_HIP)
 +    GGML_ASSERT(ctx.device >= 0 && ctx.device < ggml_cuda_info().device_count &&
 +                GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
@@ -7179,36 +7337,60 @@ index f1c640939..2eaac37ac 100644
 +}
 +
 +void ggml_cuda_mmb_fp8_invalidate_buffer(ggml_backend_buffer_t buffer, int device, const void * base, size_t size) {
-+    if (!g_mmb_fp8_wscale_nonempty.load(std::memory_order_relaxed)) return;
++    const bool has_ws  = g_mmb_fp8_wscale_nonempty.load(std::memory_order_acquire);
++    const bool has_act = g_mmb_fp8_act_nonempty.load(std::memory_order_acquire);
++    if (!has_ws && !has_act) return;
 +    std::vector<std::pair<int, float *>> to_free;
 +    const uintptr_t lo = base ? reinterpret_cast<uintptr_t>(base) : 0;
-+    const uintptr_t hi = (base && size > 0) ? (lo + size) : 0;
++    const uintptr_t hi = (base && size > 0) ? (size <= UINTPTR_MAX - lo ? lo + size : UINTPTR_MAX) : 0;
 +    {
 +        std::lock_guard<std::mutex> lk(g_mmb_fp8_mtx);
-+        for (auto it = g_mmb_fp8_wscale.begin(); it != g_mmb_fp8_wscale.end(); ) {
-+            const auto & k = it->first;
-+            bool hit = (buffer != nullptr && k.buffer == buffer);
-+            if (!hit && hi > lo && (device < 0 || k.device == device)) {
-+                const uintptr_t klo = reinterpret_cast<uintptr_t>(k.data);
-+                const uintptr_t khi = klo + k.data_bytes;
-+                if (klo < hi && lo < khi) hit = true;
++        if (has_ws) {
++            for (auto it = g_mmb_fp8_wscale.begin(); it != g_mmb_fp8_wscale.end(); ) {
++                const auto & k = it->first;
++                bool hit = (buffer != nullptr && k.buffer == buffer);
++                if (!hit && hi > lo && (device < 0 || k.device == device)) {
++                    const uintptr_t klo = reinterpret_cast<uintptr_t>(k.data);
++                    const uintptr_t khi = klo + k.data_bytes;
++                    if (klo < hi && lo < khi) hit = true;
++                }
++                if (hit) {
++                    if (it->second.sw) to_free.emplace_back(k.device, it->second.sw);
++                    it = g_mmb_fp8_wscale.erase(it);
++                } else {
++                    ++it;
++                }
 +            }
-+            if (hit) {
-+                if (it->second.sw) to_free.emplace_back(k.device, it->second.sw);
-+                it = g_mmb_fp8_wscale.erase(it);
-+            } else {
-+                ++it;
++            if (g_mmb_fp8_wscale.empty()) {
++                g_mmb_fp8_wscale_nonempty.store(false, std::memory_order_release);
 +            }
 +        }
-+        if (g_mmb_fp8_wscale.empty()) {
-+            g_mmb_fp8_wscale_nonempty.store(false, std::memory_order_release);
++        if (has_act && hi > lo) {
++            // Mark overlapping activation entries stale without touching ctx->pool_stack (caller
++            // may run on a buffer-management thread); ctx's own thread reclaims e.buf on reuse/clear.
++            for (auto & kv : g_mmb_fp8_act) {
++                if (device >= 0 && kv.first->device != device) continue;
++                for (auto & skv : kv.second) {
++                    for (auto & e : skv.second) {
++                        if (e.data == nullptr) continue;
++                        const uintptr_t elo = reinterpret_cast<uintptr_t>(e.data);
++                        const uintptr_t ehi = (e.data_bytes <= UINTPTR_MAX - elo) ? (elo + e.data_bytes) : UINTPTR_MAX;
++                        if ((e.data == base) || (e.data_bytes > 0 && elo < hi && lo < ehi)) {
++                            e.root = nullptr;
++                            e.data = nullptr;
++                            e.data_bytes = 0;
++                        }
++                    }
++                }
++            }
 +        }
 +    }
 +    mmb_fp8_free_wscale_list(to_free);
 +}
 +
 +void ggml_cuda_mmb_fp8_invalidate_range(int device, const void * base, size_t size) {
-+    if (!g_mmb_fp8_wscale_nonempty.load(std::memory_order_relaxed)) return;
++    if (!g_mmb_fp8_wscale_nonempty.load(std::memory_order_acquire) &&
++        !g_mmb_fp8_act_nonempty.load(std::memory_order_acquire)) return;
 +    if (!base || size == 0) return;
 +    ggml_cuda_mmb_fp8_invalidate_buffer(nullptr, device, base, size);
 +}
