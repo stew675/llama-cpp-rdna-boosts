@@ -54,6 +54,40 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261217.019 amendment: `GGML_CUDA_GRAPH_OPT=1` branch-stream segfault and cross-stream race fixes, blocks `0000` + `0003` + `0007` + `0011` + `0016`
+
+**What it carries.**  Block `0016`: `ggml_cuda_concurrent_event::is_valid()` indexes `write_ranges` by
+`stream - GGML_CUDA_STREAM_BRANCH_BASE` with a range assert (the branch mapping is streams 5..7, not 1..3;
+the r251 fix was lost at the r278 re-base and `stream - 1` wrote out of bounds), and
+`try_launch_concurrent_event()` waits on branch streams `GGML_CUDA_STREAM_BRANCH_BASE + i` instead of copy
+streams 1..3 (the join event record already used the base).  Block `0000`:
+`ggml_cuda_mul_mat_row_concat_try_fuse` and `ggml_cuda_mul_mat_dual_output_try_fuse` decline while
+`stream_context().concurrent_events` is non-empty, because their pair can be two nodes assigned to different
+concurrent branch streams (the V and K projections share `attn_norm`); the fused launch runs on node i's
+stream while the skipped node's branch continues on another stream, which is event-ordered, not
+stream-ordered.  The same guard covers the other independent pair fusions reachable with a shared input
+across branches: Q8_0/BF16 gate/beta (`mmvq.cu` block `0000`, `mmvf.cu` block `0003`), MMQ matmul pair
+(`mmq.cu` block `0003`), GDN epilogue pair (`ggml-cuda-gdn-arms.cu` block `0007`), L2-norm view pair
+(`norm.cu` block `0011`), and the TQ matmul pair, gate+up pair, RMS_NORM+SCALE view pair and L2-clip K/V
+fold (`ggml-cuda-try-fuse.cu` blocks `0011`/`0016`).  The remaining blocks replay strictly; 21 default
+patches, no block added.
+
+**Assessment and evidence.**  The pre-existing gate failure in `WORKLOG.md` 261217.017 (`is_valid()` SIGSEGV on
+r548/r549) reproduced here; gdb showed the out-of-bounds `std::sort` write from `write_ranges[stream - 1]` with
+stream 5.  After the `is_valid()` fix the arm ran but produced nondeterministic text; tracing fused nodes found
+the missing fork wait and the V/K matmul-pair fusion spanning stream 6 and stream 7.  The changes touch only the
+`GGML_CUDA_GRAPH_OPT=1` concurrent-event path: default `GGML_CUDA_GRAPH_OPT` unset keeps `concurrent_events`
+empty, so the fusion guards, `is_valid()` and the fork-wait loop are inert.
+
+**Verified here (tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`, gfx1201 ROCm 10.2).**
+`gate-graph-opt-streams.sh` **PASS** with GPU fault scan (`unset == opt1` `147 chars sha=b065f37593b3`; census
+`fork attn_norm-31, 3 branches -> branch streams 5..7; copy streams 1..4 are reserved (copy_stream() = 1)`);
+coherence Qwen3.5-4B Q8_0 seed 42 n20 `1c5d32ac537d`, n24 `7e6229b260f6` on default and `GRAPH_OPT=1`, n32
+`b065f37593b3`; `validate-set.sh` PASS (strict 21/21, tree match, closure 0, syntax 66, rung 0 unexplained);
+whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; GPU faults clean.
+
+Record: `WORKLOG.md` 261217.019; `INVARIANTS.md` r550; `archive/work/graph-opt-branch-streams-r550/`.
+
 ### 261217.017 amendment: MMB activation-cache stream keying, overlap invalidation and subnormal quantizer guard (contributor PR #550, `@zhq445078388`), block `0006`
 
 **What it carries.**  `g_mmb_fp8_act` (the shared Q8_1-PER32 / FP8 / I8-FWHT256 activation cache in block `0006`) is keyed by `(ctx, ctx.curr_stream_no)` instead of `(ctx)`; MMB ops invalidate overlapping entries across all streams when they write `dst`/`glu`, and `ggml_cuda_mmb_fp8_invalidate_buffer`/`_range` mark overlapping entries stale, with foreign-stream entries zombie-marked only (never `pool_stack_kill`ed from another stream) and reclaimed on their owning stream's next acquire or at graph end/teardown.  `mmb_fp8_act_root()` walks only view/no-op wrappers, `mmb_tensor_span_bytes()` computes a saturating dim0-stride-aware span, and `g_mmb_fp8_act_nonempty` resets when the map empties.  `mmb_q80_quant_act_kernel` guards `amax >= 127.0f * FLT_MIN` so `d_inv`/`d` stay finite normal and the `float -> int8` conversion never sees `Inf`/`NaN`; above the threshold the expression is unchanged (bit-identical to stock MMQ).  All hunks fold into block `0006`; blocks `0007`-`0300` replay strictly and no block is added.

@@ -1,4 +1,4 @@
-From e17487c33ab3f877d6c3b2b63ecd2cc7407b876b Mon Sep 17 00:00:00 2001
+From 2ddeda4c15ac29ee97e7f4a350249bacf0d987cb Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -43,6 +43,18 @@ two call sites do nothing there: the 27B Q4_K_M text is byte-identical on 2- and
 tree's `p->compute[i]`).
 
 Co-authored-by: yikuaier <445078388@qq.com>
+
+r550 (pre-existing graph-opt defect, found during the r549 review): the matmul-pair fusions
+`ggml_cuda_mul_mat_row_concat_try_fuse` and `ggml_cuda_mul_mat_dual_output_try_fuse` can pair two nodes
+that `GGML_CUDA_GRAPH_OPT=1` assigned to DIFFERENT concurrent branch streams (the attention V and K
+projections share `attn_norm`, so V's pair fusion claims K).  The fused launch runs on node i's stream
+while the skipped node belongs to another branch stream, and branch streams are event-ordered, not
+stream-ordered, against each other; the K branch then raced the fused V+K write.  Both matchers now
+decline while `stream_context().concurrent_events` is non-empty, matching the existing cpy-batch /
+get_rows-batch / shared-expert guards.  Default path (no concurrent events) is unchanged.  Gate
+`scripts/gate-graph-opt-streams.sh`.
+
+r550 (follow-up): the concurrent-branch guard also covers the Q8_0 gate/beta pair matchers in this block's mmvq.cu (ggml_cuda_gate_beta_merged_try_fuse, ggml_cuda_gate_beta_verify_try_fuse): their paired matmuls share src1 and can be assigned to different concurrent branch streams under GGML_CUDA_GRAPH_OPT=1.
 ---
  common/arg.cpp                                |    9 +
  common/chat.cpp                               |    2 +
@@ -116,7 +128,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmvf.cu                    |    5 +-
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |    8 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |    5 +
- ggml/src/ggml-cuda/mmvq.cu                    | 3311 ++++++++++---
+ ggml/src/ggml-cuda/mmvq.cu                    | 3316 ++++++++++---
  ggml/src/ggml-cuda/moe-expert-cache.cu        |   24 +
  ggml/src/ggml-cuda/moe-expert-cache.h         |   44 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |   15 +-
@@ -211,7 +223,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tools/server/server-slot-sched.cpp            |  237 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 167 files changed, 25470 insertions(+), 5860 deletions(-)
+ 167 files changed, 25475 insertions(+), 5860 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/common-rdna-dev.cuh
  create mode 100644 ggml/src/ggml-cuda/common-rdna-host.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa3.cu
@@ -21192,7 +21204,7 @@ index 000000000..ed00d5c7d
 +#define WMMA(sa, a, sb, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, false)
 +#define WMMA(sa, a, sb, b, c) (c)
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index e27db826d..4364a2241 100644
+index e27db826d..4283c7fc9 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -5,16 +5,51 @@
@@ -23991,7 +24003,7 @@ index e27db826d..4364a2241 100644
  void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
-@@ -1827,8 +2858,1100 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1827,8 +2858,1105 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      ggml_cuda_mm_fusion_args_device fusion_local{};
      mul_mat_vec_q_switch_type(
@@ -24198,7 +24210,8 @@ index e27db826d..4364a2241 100644
 +// K and V projections of an attention layer).  The first matmul computes both results; the gate
 +// result is written to the second matmul's destination.  Returns j - i when fused.
 +int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
++    // Same concurrent-branch rule as the row concat: the pair may straddle two branch streams.
++    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !ctx.stream_context().concurrent_events.empty()) {
 +        return 0;
 +    }
 +    ggml_tensor * mm_a = cgraph->nodes[i];
@@ -24371,7 +24384,9 @@ index e27db826d..4364a2241 100644
 +    static const bool on_rdna4 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_RDNA4"); return e == nullptr || atoi(e) != 0; }();
 +    ggml_tensor * node = cgraph->nodes[i];
 +    const int table_id = get_device_table_id(ggml_cuda_info().devices[ctx.device].cc);
-+    if (!on || node->op != GGML_OP_MUL_MAT ||
++    // Members on different concurrent-branch streams would all run on node i's stream (as cpy-batch,
++    // decline then -- the branch streams are event-ordered, not stream-ordered, against each other).
++    if (!on || node->op != GGML_OP_MUL_MAT || !ctx.stream_context().concurrent_events.empty() ||
 +            (table_id != MMVQ_PARAMETERS_RDNA3_0 && !(table_id == MMVQ_PARAMETERS_RDNA4 && on_rdna4))) {
 +        return 0;
 +    }
@@ -24639,7 +24654,8 @@ index e27db826d..4364a2241 100644
 +int ggml_cuda_gate_beta_merged_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
 +                                        ggml_cuda_gate_beta_bf16_rows * defer, ggml_cuda_gate_beta_q8_rows * defer_q8) {
 +    static const bool fuse_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_VERIFY"); return e == nullptr || atoi(e) != 0; }();
-+    if (!ggml_cuda_gate_beta_merged_pattern(cgraph, i)) {
++    // The pair can span two concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join.
++    if (!ctx.stream_context().concurrent_events.empty() || !ggml_cuda_gate_beta_merged_pattern(cgraph, i)) {
 +        return 0;
 +    }
 +    const ggml_op ops[8] = {
@@ -24786,7 +24802,8 @@ index e27db826d..4364a2241 100644
 +// GGML_CUDA_FUSE_GATE_BETA_VERIFY=0 turns the verify band off.
 +int ggml_cuda_gate_beta_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 +    static const bool fuse_gate_beta_verify = [] { const char * e = getenv("GGML_CUDA_FUSE_GATE_BETA_VERIFY"); return e == nullptr || atoi(e) != 0; }();
-+    if (i + 8 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
++    // The pair can span two concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join.
++    if (!ctx.stream_context().concurrent_events.empty() || i + 8 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
 +        return 0;
 +    }
 +    const ggml_op ops[9] = {

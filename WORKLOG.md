@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.019 (r550) -- pre-existing `GGML_CUDA_GRAPH_OPT=1` segfault fixed: base-relative `is_valid()`, branch-stream fork wait and cross-stream pair-fusion guards, blocks `0000` + `0003` + `0007` + `0011` + `0016`
+
+**What landed.**  The pre-existing gate-graph-opt-streams failure recorded in 261217.017/261217.018 is fixed in
+blocks `0000`, `0003`, `0007`, `0011` and `0016` (21 default patches, no new block; those blocks amended,
+the others replayed strictly).  `ggml/src/ggml-cuda/graph.cuh`: `ggml_cuda_concurrent_event::is_valid()` indexes
+`write_ranges` relative to `GGML_CUDA_STREAM_BRANCH_BASE` with a range assert and uses the same base for the
+self-skip test -- the r251 fix was lost at the r278 re-base, and `stream - 1` wrote out of bounds with the 5..7
+branch mapping (the SIGSEGV in `std::sort` inside `is_valid()`).  `ggml/src/ggml-cuda/ggml-cuda.cu`:
+`try_launch_concurrent_event()` waits on branch streams `GGML_CUDA_STREAM_BRANCH_BASE + i`, not copy streams
+1..n_streams (the join event record already used the base).  `ggml/src/ggml-cuda/mmvq.cu`:
+`ggml_cuda_mul_mat_row_concat_try_fuse` and `ggml_cuda_mul_mat_dual_output_try_fuse` decline while
+`stream_context().concurrent_events` is non-empty, because their pair can fuse V (stream 6) and K (stream 7)
+projections across concurrent branch streams and run the fused launch on only one of them.  The same guard is
+carried on the other independent pair fusions that can share an input across branches: the Q8_0 and BF16
+gate/beta pairs (`mmvq.cu`, `mmvf.cu`), the MMQ matmul pair (`mmq.cu`), the GDN epilogue pair
+(`ggml-cuda-gdn-arms.cu`), the L2-norm view pair (`norm.cu`), and the TQ matmul pair, gate+up pair,
+RMS_NORM+SCALE view pair and L2-clip K/V fold (`ggml-cuda-try-fuse.cu`).  Default path (`GGML_CUDA_GRAPH_OPT`
+unset, no concurrent events) is unchanged.
+
+**Diagnosis.**  Reproduced on r549/r548: `text_opt1` exit 139 in `is_valid()`, census still printed the 5..7
+branch range.  gdb showed the write into the `write_ranges` vector from `stream - 1` with stream 5.  After the
+base-relative fix the arm ran but text was nondeterministic (135/137/146/149/158 chars across fresh processes);
+tracing fused nodes found the fork wait still on copy streams 1..3 and the V/K row-concat/dual-output pair
+fused across streams 6 and 7 (the only cross-stream fusions in the decode graph).  With all three fixed, the
+opt=1 text is deterministic and equals unset.
+
+**Where it landed / tree.**  Tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`, derived deterministic tip
+`8bdbfb99d`; `release.json` re-derived to `v20-c4b6890f8-r550`; `validate-set.sh` PASS (strict 21/21 fresh
+tarball, tree match, closure 0, syntax 66, credit 57 handles / 162 rows / 0 debt, rung 0 unexplained).  No tag,
+push or release action was performed (maintainer authorization gate).
+
+**Validation here (tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`; gfx1201, ROCm 10.2).**
+`scripts/gate-graph-opt-streams.sh` PASS with GPU fault scan: unset == opt=1 `147 chars sha=b065f37593b3`,
+census `fork attn_norm-31, 3 branches -> branch streams 5..7; copy streams 1..4 are reserved (copy_stream() =
+1)`; coherence Qwen3.5-4B Q8_0 seed 42 n20 `1c5d32ac537d`, n24 `7e6229b260f6` on default and `GRAPH_OPT=1`,
+n32 `b065f37593b3`; whole-set `~/bin/build-llama-rocm` `all` build rc 0; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` OK; `validate-set.sh` PASS; GPU journal and gate logs clean.  Evidence recorded in the
+ledger for the tree: `gate-graph-opt-streams`, `validate-set`, `check-shlib-symbols`, `check-gen-docs`, `build`,
+`coherence`, `gpu-faults`.
+
+Record: `patches/README.md` 261217.019; `INVARIANTS.md` r550; `archive/work/graph-opt-branch-streams-r550/`.
+
 ## 261217.018 (r549) -- release actions: tag `v20-c4b6890f8-r549`, delivery push, PR #550 closed as folded, fork re-cut (tip `2d6bb505f`, tree `7170cd0a`)
 
 **What was published.**  `release.json` re-derived to `release=v20-c4b6890f8-r549` (base `c4b6890f8`, base_tree

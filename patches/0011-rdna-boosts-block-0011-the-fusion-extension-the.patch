@@ -1,4 +1,4 @@
-From 25b2cfe74394ea3d17151578b846761c0e7cb1df Mon Sep 17 00:00:00 2001
+From 0dad2a330aea68a9e4331874b5c9442b689e18fc Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -27,13 +27,15 @@ Co-authored-by: bsp2020 <bsp2020@gmail.com>
 The FP8 dense arm of block 0006 (contributor PR #488, @zhq445078388) adds one glue hunk here because this
 block owns the code it sits in; the feature, its knobs, its cost record and its gate are documented in block
 0006 and patches/README.md.
+
+r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_NORM+SCALE view pair) and the norm.cu L2-norm view pair decline while stream_context().concurrent_events is non-empty: their members share an input and can be assigned to different concurrent branch streams under GGML_CUDA_GRAPH_OPT=1.
 ---
  ggml/src/ggml-cuda/common-context.cuh     |   71 +-
  ggml/src/ggml-cuda/common-rdna-host.cuh   |   17 +
  ggml/src/ggml-cuda/fusion.cuh             |   39 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5170 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5176 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  958 +---
@@ -42,12 +44,12 @@ block owns the code it sits in; the feature, its knobs, its cost record and its 
  ggml/src/ggml-cuda/mmid.cuh               |    9 +-
  ggml/src/ggml-cuda/mmvf.cu                |   71 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   39 +
- ggml/src/ggml-cuda/norm.cu                |  586 +++
+ ggml/src/ggml-cuda/norm.cu                |  589 ++-
  ggml/src/ggml-cuda/norm.cuh               |    6 +
  ggml/src/ggml-cuda/rope.cu                |  124 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 19 files changed, 6607 insertions(+), 820 deletions(-)
+ 19 files changed, 6615 insertions(+), 821 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -282,10 +284,10 @@ index 168882925..8e13c8fab 100644
  #include "ggml-impl.h"
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
-index 8f47198f5..32c293391 100644
+index 99f39aedc..9e96a4ef8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
-@@ -216,10 +216,13 @@ int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+@@ -219,10 +219,13 @@ int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggm
      }
      ggml_tensor * mm[2] = { node, cgraph->nodes[i + 1] };
      const int mm_idx[2] = { i, i + 1 };
@@ -300,10 +302,10 @@ index 8f47198f5..32c293391 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 8e0c3360b..46c92268a 100644
+index 8e0c3360b..bd18b3752 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,49 +1,5219 @@
+@@ -1,49 +1,5225 @@
 +#include "common-context.cuh"
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
@@ -4036,6 +4038,10 @@ index 8e0c3360b..46c92268a 100644
 +// Where a kernel cannot apply the scale -- MMB, the MMQ gate arms, a dense per-channel or a per-channel x per-expert
 +// scale -- the pair keeps the class decline and the per-op chain plus ggml_cuda_op_mul_mat_scale runs.
 +static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
++    // Gate and up share src1 and may be assigned to different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1).
++    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
 +    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
 +    // fused gate+up+GLU MMQ (prefill): hard opt-out for A/B and regression testing
 +    static const bool disable_moe_mmq = [] { const char * e = getenv("GGML_CUDA_DISABLE_MOE_MMQ_FUSION"); return e != nullptr && std::atoi(e); }();
@@ -5219,13 +5225,15 @@ index 8e0c3360b..46c92268a 100644
 +        // a second RMS_NORM + SCALE over a view of the same tensor with the same shape, strides, eps and scale (the GDN
 +        // q / k l2 norm), separated only by no-op nodes: both in one launch.  GGML_CUDA_DISABLE_NORM_PAIR=1: off.
 +        static const bool norm_pair_off = [] { const char * e = getenv("GGML_CUDA_DISABLE_NORM_PAIR"); return e != nullptr && atoi(e) != 0; }();
++        // The two views can be assigned to different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1).
++        const bool norm_pair_allowed = !norm_pair_off && cuda_ctx->stream_context().concurrent_events.empty();
 +        const ggml_tensor * x0 = node->src[0];
 +        int j = i + 2;
-+        while (!norm_pair_off && j < cgraph->n_nodes && (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE ||
++        while (norm_pair_allowed && j < cgraph->n_nodes && (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE ||
 +                cgraph->nodes[j]->op == GGML_OP_PERMUTE || cgraph->nodes[j]->op == GGML_OP_TRANSPOSE || cgraph->nodes[j]->op == GGML_OP_NONE)) {
 +            ++j;
 +        }
-+        if (!norm_pair_off && j + 1 < cgraph->n_nodes && ggml_cuda_can_fuse(cgraph, j, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
++        if (norm_pair_allowed && j + 1 < cgraph->n_nodes && ggml_cuda_can_fuse(cgraph, j, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
 +            const ggml_tensor * n1 = cgraph->nodes[j];
 +            const ggml_tensor * x1 = n1->src[0];
 +            bool same = x0->type == GGML_TYPE_F32 && x1->type == GGML_TYPE_F32 && x0->view_src && x0->view_src == x1->view_src &&
@@ -6673,10 +6681,10 @@ index ab1fd54a0..7d035f1ae 100644
 +        float * __restrict__ dst2 = nullptr, const int nrows2 = 0,
 +        const int64_t stride_channel_dst2 = 0, const int64_t stride_col_dst2 = 0);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 6d059a369..1f783087c 100644
+index b154ca2f0..faea50c62 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -526,8 +526,18 @@ static __global__ void mul_mat_vec_f(
+@@ -527,8 +527,18 @@ static __global__ void mul_mat_vec_f(
          }
      }
  
@@ -6695,7 +6703,7 @@ index 6d059a369..1f783087c 100644
      dst[tid*stride_col_dst + row] = value;
  
      if constexpr (!has_fusion) {
-@@ -1215,14 +1225,13 @@ static void mul_mat_vec_f_cuda(
+@@ -1216,14 +1226,13 @@ static void mul_mat_vec_f_cuda(
  }
  
  void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -6713,7 +6721,7 @@ index 6d059a369..1f783087c 100644
      GGML_ASSERT(         dst->type == GGML_TYPE_F32);
  
      GGML_TENSOR_BINARY_OP_LOCALS;
-@@ -1255,13 +1264,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1256,13 +1265,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          GGML_ASSERT(  ids || dst->ne[1] == 1);
          GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
          if (fusion->x_bias) {
@@ -6729,7 +6737,7 @@ index 6d059a369..1f783087c 100644
          }
          if (fusion->gate) {
              GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
-@@ -1289,6 +1295,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1290,6 +1296,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          fusion_local.glu_op = fusion->glu_op;
          fusion_local.glu_limit = fusion->glu_limit;
      }
@@ -6737,7 +6745,7 @@ index 6d059a369..1f783087c 100644
          GGML_ASSERT(!fusion && !ids && gb->gb_x2 == nullptr && ne01 == 1);
          fusion_local.sma_x      = gb->sma_x;
          fusion_local.sma_y      = gb->sma_y;
-@@ -1297,12 +1304,15 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1298,12 +1305,15 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
          fusion_local.sma_x_s1   = gb->sma_x_s1;
          fusion_local.sma_y_s1   = gb->sma_y_s1;
          fusion_local.sma_dst_s1 = gb->sma_dst_s1;
@@ -6753,7 +6761,7 @@ index 6d059a369..1f783087c 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = src1->nb[1] / ts_src1;
-@@ -1325,32 +1335,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1326,32 +1336,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -6787,7 +6795,7 @@ index 6d059a369..1f783087c 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
-@@ -1361,10 +1349,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1362,10 +1350,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
                  ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
          } break;
          case GGML_TYPE_BF16: {
@@ -6872,10 +6880,10 @@ index 1ce6436f4..ab81ca375 100644
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * conv_input, const ggml_tensor * conv_w,
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index a766691c1..35cc7d0d9 100644
+index 019cb706b..ec0240164 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
-@@ -9,6 +9,8 @@
+@@ -10,6 +10,8 @@
  #include "mmb.cuh"
  #include "mmvq.cuh"
  #include <cstdint>
@@ -6884,7 +6892,7 @@ index a766691c1..35cc7d0d9 100644
  #include "common-rdna-host.cuh"
  
  // RNE f32 -> bf16, bit-identical to mmb.cu's mmb_f2bf (used to emit the HC normalized stream's
-@@ -1844,11 +1846,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1845,11 +1847,40 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
  
  // RMS_NORM at node i is one of the two FFN input norms that graph_optimize moved behind gemma4's router norm
  // (ggml-cuda.cu, the norm hub reorder): RMS_NORM(h) SCALE MUL [RMS_NORM(h) MUL] then this one, h = its input.
@@ -6925,7 +6933,7 @@ index a766691c1..35cc7d0d9 100644
          const ggml_tensor * n = cgraph->nodes[j];
          const ggml_tensor * n_src1 = n->src[1];
          while (n_src1 != nullptr && n_src1->view_src != nullptr) {
-@@ -1859,7 +1890,33 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
+@@ -1860,10 +1891,37 @@ int ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_
              continue;
          }
          const bool mmid_single = n->op != GGML_OP_MUL_MAT_ID || n->ne[2] == 1;
@@ -6958,8 +6966,13 @@ index a766691c1..35cc7d0d9 100644
 +// Returns 2 when fused.  GGML_CUDA_DISABLE_L2_NORM_PAIR=1 turns it off.
  int ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
      static const bool disable_l2_norm_pair = [] { const char * e = getenv("GGML_CUDA_DISABLE_L2_NORM_PAIR"); return e != nullptr && std::atoi(e); }();
-     if (disable_l2_norm_pair || i + 2 >= cgraph->n_nodes ||
-@@ -2006,3 +2063,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
+-    if (disable_l2_norm_pair || i + 2 >= cgraph->n_nodes ||
++    // The two views can be assigned to different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline.
++    if (disable_l2_norm_pair || !ctx.stream_context().concurrent_events.empty() || i + 2 >= cgraph->n_nodes ||
+             cgraph->nodes[i]->op != GGML_OP_L2_NORM ||
+             cgraph->nodes[i + 1]->op != GGML_OP_VIEW ||
+             cgraph->nodes[i + 2]->op != GGML_OP_L2_NORM ||
+@@ -2007,3 +2065,532 @@ bool ggml_cuda_op_dsv4_hc_post_rms_fused(ggml_backend_cuda_context & ctx, ggml_t
  // the scalar wide form of rms_norm_f32 (same block size, same per-thread column order, same block_reduce, same expressions),
  // and y1 / y2 pass through an empty asm so the compiler cannot contract their products into the next add differently from
  // the separate launches, which read them from memory.  Bit-identical to those launches.  ncols <= 4*block_size.

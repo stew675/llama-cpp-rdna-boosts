@@ -6996,3 +6996,38 @@ Record: `WORKLOG.md` 261217.015; `patches/README.md` 261217.015; `CONTRIBUTORS.m
 3. **Verification at the fold (tree `7170cd0a79d3955ffe0444494b392e0e38d0dcaa`, gfx1201 ROCm 10.2; gfx1100/gfx1151).**  Qwen3.5-4B Q8_0 seed 42 n24 `7e6229b260f6` on 1/2/3 GPUs `-sm tensor`, n20 `1c5d32ac537d`; prefill logits canonical 0.000017 / 99.922 % and 3-GPU tensor 0.000564 / 98.794 %; `gate-mmb-i8.sh --skip-kld` PASS (14/0/4) and `gate-mmb-fp8.sh --skip-kld` PASS; `test-backend-ops -b ROCm0 -o MUL_MAT` 3068/3068; gfx1100 (`fingon`) and gfx1151 (`halo`) `all` builds rc 0 with 0 `mmb.cu` warnings, Qwen3.5-9B Q8_0 seed 42 n24 `0fcee4c7c9cb` on all three arches and default == `GGML_CUDA_MMB_Q80_I8=0` on both remote arches; `validate-set.sh` PASS, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK, `gate-optional-build.sh` SKIP, module coverage 11 arches, GPU faults clean.  The submission's Windows 11 / 2x R9700 arms are theirs.
 
 Record: `WORKLOG.md` 261217.017; `patches/README.md` 261217.017; `CONTRIBUTORS.md` (PR #550); `archive/work/mmb-act-cache-stream-subnormal-r549/`.
+
+
+## r550 (2026-12-17) — the `GGML_CUDA_GRAPH_OPT=1` branch-stream layout: base-relative `is_valid()`, fork wait on the branch streams, and no independent pair fusion across concurrent branch streams
+
+1. **`is_valid()` is base-relative again, and the assert makes the OOB loud.**  `write_ranges` has
+   `n_streams` entries while `stream_mapping` holds branch stream numbers `GGML_CUDA_STREAM_BRANCH_BASE +
+   branch_idx` (5..7); indexing `write_ranges[stream - 1]` wrote out of bounds and crashed in `std::sort`
+   (`is_valid()` called from `ggml_cuda_graph_evaluate_and_capture()`).  The r251 fix was lost at the r278
+   re-base.  `graph.cuh` now asserts `stream >= BRANCH_BASE && stream < BRANCH_BASE + n_streams` and indexes
+   `stream - BRANCH_BASE`, and the overlap loop's self-skip test uses the same base.  Found during the r549
+   review as a pre-existing failure of `scripts/gate-graph-opt-streams.sh` on r548/r549.
+2. **The branch streams wait on the fork event; the copy streams do not.**  `try_launch_concurrent_event()`
+   records `fork_event` on the main stream and used to wait on `stream(device, i)` for `i = 1..n_streams`
+   (streams 1..3, the copy range) instead of `GGML_CUDA_STREAM_BRANCH_BASE + i` (5..7), so branch kernels
+   never waited for the `attn_norm` fork point.  The join event record already used the branch base.  Both
+   waits are now on the branch range.
+3. **An independent pair fusion may not straddle concurrent branch streams.**  `ggml_cuda_mul_mat_row_concat_try_fuse`
+   and `ggml_cuda_mul_mat_dual_output_try_fuse` can pair two `MUL_MAT` nodes that share `src1`; in an
+   attention layer under `GGML_CUDA_GRAPH_OPT=1` the V (stream 6) and K (stream 7) projections are such a
+   pair.  The fused launch runs on node i's stream while the skipped node's branch continues on another
+   stream, and branch streams are event-ordered, not stream-ordered, against each other: the K norm read Kcur
+   while stream 6's fused launch was still writing it, giving nondeterministic greedy text.  All independent
+   pair fusions now return 0 while `ctx.stream_context().concurrent_events` is non-empty, matching the
+   existing cpy-batch / get_rows-batch / shared-expert guards: row-concat and dual-output, Q8_0/BF16
+   gate/beta, the MMQ matmul pair, the GDN epilogue pair, the L2-norm view pair, and the TQ matmul pair,
+   gate+up pair, RMS_NORM+SCALE view pair and L2-clip K/V fold.  The default path (`concurrent_events` empty)
+   is unchanged; the pair fusions are bit-identical to the separate launches (verified by the text anchors).
+4. **Verification (tree `ecd2845a744a5ed0cde93f2be67d641479052b5c`, gfx1201 ROCm 10.2).**
+   `gate-graph-opt-streams.sh` PASS with GPU fault scan: unset == opt=1 `147 chars sha=b065f37593b3`, census
+   `fork attn_norm-31, 3 branches -> branch streams 5..7; copy streams 1..4 are reserved (copy_stream() = 1)`;
+   Qwen3.5-4B Q8_0 seed 42 n20 `1c5d32ac537d` and n24 `7e6229b260f6` on both default and `GRAPH_OPT=1`;
+   `validate-set.sh` PASS (strict 21/21, closure 0, syntax 66, rung 0 unexplained), whole-set `all` build rc 0,
+   `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK, GPU journal clean.
+
+Record: `WORKLOG.md` 261217.019; `patches/README.md` 261217.019; `archive/work/graph-opt-branch-streams-r550/`.
