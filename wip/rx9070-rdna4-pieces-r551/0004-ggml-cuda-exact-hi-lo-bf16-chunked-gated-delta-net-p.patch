@@ -1,0 +1,618 @@
+From a694e47084eca225a0b0383705dd36a6341cd31c Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Fri, 18 Dec 2026 03:07:27 +0100
+Subject: [PATCH 4/4] ggml-cuda : exact hi/lo bf16 chunked gated delta net
+ prefill on RDNA4, beside the bf16 kernel
+
+A variant of the chunked GDN dispatch in its own file, gated_delta_net_chunked_hilo.cu, with the same contract as
+ggml_cuda_op_gated_delta_net_chunked_bf16 (prefix length for the sequential snapshot tail, fused cache slot). Every WMMA
+product splits each f32 operand into a bf16 hi and lo part and runs three passes into f32 accumulators, so the result
+follows the f32 sequential kernel to about 1e-6 where the single-pass bf16 kernel is about 1e-3. A pre-pass per
+(sequence, head, 16-token chunk) computes the state-independent terms (the triangular inverse, P, the decays) in f32;
+the scan keeps the state in WMMA accumulators. Registers: pre-pass 129 VGPRs, scan 255 VGPRs, no spills.
+
+Opt-in: GGML_CUDA_GDN_HILO=1 on RDNA4 for S_v = 128 and f32 q/k/v; the bf16 kernel stays the default. It reads q and k
+with float4 loads, so only 16-byte aligned rows take it, and it has no state_in, so a replay op stays on the other
+kernels. A tool for exactness work rather than speed: RX 9070 on r546, Qwen3.8-27B IQ3_S, pp4096 1243.6 -> 1232.1 t/s
+(-0.9 %). test-backend-ops GATED_DELTA_NET 118/118 with it on.
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-cuda/gated_delta_net.cu         |   9 +
+ .../src/ggml-cuda/gated_delta_net_chunked.cuh |   7 +
+ .../ggml-cuda/gated_delta_net_chunked_hilo.cu | 541 ++++++++++++++++++
+ 3 files changed, 557 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked_hilo.cu
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index c39bb870e..7543485a6 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -866,6 +866,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+                 // bound only (a constant 16 for K <= 16) -- see the note above for why n_rs_batch is
+                 // not a factor and what that bought (issue #309).
+                 const int64_t GDN_CHUNKED_MIN_TOKENS = K > 16 ? (int64_t) K : 16;
++                // GGML_CUDA_GDN_HILO=1 on RDNA4 takes the exact hi/lo bf16 chunked kernel before any of the below.
+                 // GGML_CUDA_GDN_CHUNKED_BF16 / arch selection: the bf16/WMMA chunked kernel is the
+                 // DEFAULT for S_v == 128 prefill on RDNA3/RDNA4 (opt out with `=0`).  It is
+                 // near-lossless, NOT bit-exact (bf16 operands, fp32 accumulation, ~1e-5 op NMSE);
+@@ -892,6 +893,14 @@ static void ggml_cuda_op_gated_delta_net_t(
+                         const char * envb_c = getenv("GGML_CUDA_GDN_CHUNKED_BF16");
+                         return envb_c == nullptr || strcmp(envb_c, "0") != 0;
+                     }();
++                    static const bool hilo_env_on = [] {
++                        const char * envh_c = getenv("GGML_CUDA_GDN_HILO");
++                        return envh_c != nullptr && strcmp(envh_c, "0") != 0;
++                    }();
++                    // the hi/lo kernel has no state_in: a replay op (which starts from the replayed state) stays on the kernels below
++                    if (hilo_env_on && !replay_chunk && GGML_CUDA_CC_IS_RDNA4(cc_c) && S_v == 128 && ggml_cuda_gated_delta_net_chunked_hilo_supported(dst)) {
++                        return ggml_cuda_op_gated_delta_net_chunked_hilo(ctx, dst, state_d_ext, n_tokens_limit);
++                    }
+                     const bool want_bf16_c = bf16_rdna_c && S_v == 128 && bf16_env_on;
+                     if (want_bf16_c) {
+                         if (GGML_CUDA_CC_IS_RDNA4(cc_c)) {
+diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh b/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
+index cced1d4cc..883298ecb 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
++++ b/ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
+@@ -63,3 +63,10 @@ bool ggml_cuda_op_gated_delta_net_chunked_bf16(ggml_backend_cuda_context & ctx,
+ // gfx11 (RDNA3/RDNA3.5) first-gen WMMA variant - same contract as the gfx12 entry above.
+ bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext = nullptr, int64_t n_tokens_limit = 0,
+                                                     const float * state_in = nullptr);
++
++// gfx12 (RDNA4) exact variant (S_v == 128 only), same contract: every WMMA product runs as three bf16 passes on the hi
++// and lo halves of the f32 operands, so the result matches the f32 sequential kernel to about 1e-6. Selected with
++// GGML_CUDA_GDN_HILO=1 (see gated_delta_net_chunked_hilo.cu).
++bool ggml_cuda_op_gated_delta_net_chunked_hilo(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext = nullptr, int64_t n_tokens_limit = 0);
++// true when the hi/lo kernel can read this op's layout (16-byte aligned q and k rows)
++bool ggml_cuda_gated_delta_net_chunked_hilo_supported(const ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_hilo.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_hilo.cu
+new file mode 100644
+index 000000000..0b3bfcc75
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_hilo.cu
+@@ -0,0 +1,541 @@
++#include "gated_delta_net_chunked.cuh"
++#include "common-reduce.cuh"
++
++// Exact chunked GGML_OP_GATED_DELTA_NET prefill for RDNA4 (gfx12), S_v == 128, non-KDA.
++//
++// A WMMA accumulator holds its 16x16 tile in the register layout of a B operand (lane = column, 8 consecutive rows),
++// so the warp that owns 16 value columns of the state runs the whole chunk recurrence in registers: K S, Q S, delta,
++// (I + A)^-1 delta, P solved and the state update. The terms that do not depend on the state (P, the triangular
++// inverse, the decays) come from a parallel pre-pass in f32. Every product splits each f32 operand into a bf16 hi and
++// a bf16 lo part and runs three WMMAs (hi*hi + hi*lo + lo*hi) into f32 accumulators, so the result matches the f32
++// sequential kernel to about 1e-6 relative, where a single bf16 pass is about 1e-3.
++//
++// Same contract as ggml_cuda_op_gated_delta_net_chunked_bf16 (see gated_delta_net_chunked.cuh). Selected with
++// GGML_CUDA_GDN_HILO=1 in gated_delta_net.cu.
++
++#if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
++
++#include <cstdint>
++
++namespace gdn_hilo {
++
++constexpr int D  = 128;
++constexpr int C  = 16;     // chunk
++constexpr int DP = D + 8;  // padded LDS row of q and k in bf16, keeps the 16-row A loads off one bank
++
++struct gdn_hilo_args {
++    const float * q;
++    const float * k;
++    const float * v;
++    const float * g;
++    const float * beta;
++    const float * state;
++    float *       dst;
++    float *       state_out;
++    int64_t       H;
++    int64_t       H_k;
++    int64_t       n_tokens;
++    int64_t       rq3;
++    int64_t       sq1, sq2, sq3;
++    int64_t       sv1, sv2, sv3;
++    int64_t       sb1, sb2, sb3;
++    float         scale;
++};
++
++typedef __attribute__((ext_vector_type(8))) float    f32x8;
++typedef __attribute__((ext_vector_type(4))) uint32_t u32x4;
++
++// per (sequence, head, chunk), written by gdn_chunk_terms
++struct chunk_terms {
++    uint32_t inv_hi[C * C / 2], inv_lo[C * C / 2]; // (I + A)^-1 as row-major bf16 pairs
++    uint32_t p_hi[C * C / 2], p_lo[C * C / 2];     // P = tril(Q K^T * decay)
++    float    decay[C];                             // e^{p_t}
++    float    qdecay[C];                            // scale e^{p_t}
++    float    beta[C];
++    float    tail[C];                              // e^{p_end - p_t}
++    float    chunk_decay;                          // e^{p_end}
++    float    pad[C - 1];
++};
++
++static_assert(sizeof(chunk_terms) % 16 == 0, "chunk terms are copied in 16-byte units");
++
++static __device__ __forceinline__ uint32_t bf16_hi_bits(const float x) {
++    return (__float_as_uint(x) + 0x8000u) & 0xFFFF0000u;
++}
++
++// bf16 pair of (x, y) rounded to nearest, and the pair of their remainders, truncated
++static __device__ __forceinline__ void split2(const float x, const float y, uint32_t & hi, uint32_t & lo) {
++    const uint32_t hx = bf16_hi_bits(x);
++    const uint32_t hy = bf16_hi_bits(y);
++    hi = __builtin_amdgcn_perm(hy, hx, 0x07060302u);
++    lo = __builtin_amdgcn_perm(bf16_hi_bits(y - __uint_as_float(hy)), bf16_hi_bits(x - __uint_as_float(hx)), 0x07060302u);
++}
++
++static __device__ __forceinline__ void split8(const f32x8 & x, u32x4 & hi, u32x4 & lo) {
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        uint32_t h, l;
++        split2(x[2 * i], x[2 * i + 1], h, l);
++        hi[i] = h;
++        lo[i] = l;
++    }
++}
++
++static __device__ __forceinline__ f32x8 wmma(const u32x4 a, const u32x4 b, const f32x8 c) {
++    typedef __attribute__((ext_vector_type(8))) __bf16 bf16x8;
++    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
++        reinterpret_cast<const bf16x8 &>(a), reinterpret_cast<const bf16x8 &>(b), c);
++}
++
++static __device__ __forceinline__ f32x8 wmma3(
++        const u32x4 ah, const u32x4 al, const u32x4 bh, const u32x4 bl, f32x8 c) {
++    c = wmma(al, bl, c);
++    c = wmma(al, bh, c);
++    c = wmma(ah, bl, c);
++    return wmma(ah, bh, c);
++}
++
++// one warp per (sequence, head, chunk). K K^T and Q K^T on WMMA: the A operand of a row-major 16 x 16 slice of K is
++// also the B operand of its transpose, so q and k go from global memory straight into operands.
++static __global__ __launch_bounds__(32) void gdn_chunk_terms(gdn_hilo_args a, chunk_terms * terms, int64_t n_chunks) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    const int64_t item  = blockIdx.x;
++    const int64_t chunk = item % n_chunks;
++    const int     h     = (item / n_chunks) % a.H;
++    const int     seq   = item / (n_chunks * a.H);
++    const int64_t t0    = chunk * C;
++    const int     valid = min((int64_t) C, a.n_tokens - t0);
++    const int     lane  = threadIdx.x;
++    const int     arow  = lane % 16;     // operand row, and the accumulator column
++    const int     row0  = 8 * (lane / 16);
++    const int64_t qoff  = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
++    const int64_t goff  = seq * a.sb3 + h * a.sb1;
++
++    __shared__ float A[C][C + 1];
++
++    // gates: the prefix sum within the chunk, in every lane's view
++    float g = lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
++#pragma unroll
++    for (int offset = 1; offset < C; offset *= 2) {
++        const float previous = ggml_cuda_shfl_up(g, offset, 32);
++        if (lane >= offset) {
++            g += previous;
++        }
++    }
++    const float beta_t = lane < valid ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
++    const float p_end  = ggml_cuda_shfl(g, valid - 1, 32);
++    const float p_col  = ggml_cuda_shfl(g, arow, 32);
++
++    f32x8 kk = {}, qk = {};
++    {
++        const int64_t off = qoff + (t0 + min(arow, valid - 1)) * a.sq2 + row0;
++        const bool    ok  = arow < valid;
++#pragma unroll
++        for (int j = 0; j < D / 16; ++j) {
++            const float4 q0 = *reinterpret_cast<const float4 *>(a.q + off + 16 * j);
++            const float4 q1 = *reinterpret_cast<const float4 *>(a.q + off + 16 * j + 4);
++            const float4 k0 = *reinterpret_cast<const float4 *>(a.k + off + 16 * j);
++            const float4 k1 = *reinterpret_cast<const float4 *>(a.k + off + 16 * j + 4);
++            const float  sq = ok ? a.scale : 0.f, sk = ok ? 1.f : 0.f;
++            const f32x8  qv = f32x8{q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w} * sq;
++            const f32x8  kv = f32x8{k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w} * sk;
++            u32x4 qh, ql, kh, kl;
++            split8(qv, qh, ql);
++            split8(kv, kh, kl);
++            kk = wmma3(kh, kl, kh, kl, kk);
++            qk = wmma3(qh, ql, kh, kl, qk);
++        }
++    }
++
++    // lane holds column c = arow, rows r = row0 + i
++    chunk_terms & out = terms[item];
++    uint16_t * p_hi = reinterpret_cast<uint16_t *>(out.p_hi);
++    uint16_t * p_lo = reinterpret_cast<uint16_t *>(out.p_lo);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int   r     = row0 + i, c = arow;
++        const float p_r   = ggml_cuda_shfl(g, r, 32);
++        const float b_r   = ggml_cuda_shfl(beta_t, r, 32);
++        const float decay = r < valid && c <= r ? expf(p_r - p_col) : 0.f;
++        A[r][c]           = c < r ? b_r * kk[i] * decay : 0.f;
++        const float    p  = qk[i] * decay;
++        const uint32_t ph = bf16_hi_bits(p);
++        p_hi[r * C + c]   = ph >> 16;
++        p_lo[r * C + c]   = __float_as_uint(p - __uint_as_float(ph)) >> 16;
++    }
++    __syncthreads();
++    if (lane < C) {
++        // column j of T = (I + A)^-1: T[r][j] = [r == j] - sum_{c < r} A[r][c] T[c][j]
++        const int j = lane;
++        float     T[C];
++#pragma unroll
++        for (int r = 0; r < C; ++r) {
++            float x = r == j ? 1.f : 0.f;
++#pragma unroll
++            for (int c = 0; c < r; ++c) {
++                x -= A[r][c] * T[c];
++            }
++            T[r] = x;
++            const uint32_t th = bf16_hi_bits(x);
++            reinterpret_cast<uint16_t *>(out.inv_hi)[r * C + j] = th >> 16;
++            reinterpret_cast<uint16_t *>(out.inv_lo)[r * C + j] = __float_as_uint(x - __uint_as_float(th)) >> 16;
++        }
++        out.decay[lane]  = expf(g);
++        out.qdecay[lane] = a.scale * expf(g);
++        out.beta[lane]  = beta_t;
++        out.tail[lane]  = expf(p_end - g);
++        if (lane == 0) {
++            out.chunk_decay = expf(p_end);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(a, terms, n_chunks);
++    NO_DEVICE_CODE;
++#endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++}
++
++// one block per (sequence, head, slice of NW * 16 value columns); warp w owns 16 columns and all of D
++template <int NW>
++static __global__ __launch_bounds__(NW * 32) void gdn_chunk_scan(
++        gdn_hilo_args a, const chunk_terms * terms, int64_t n_chunks) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int V     = NW * 16;
++    constexpr int NT    = NW * 32;
++    constexpr int KT    = D / 16;                  // state tiles per warp
++    constexpr int UNITS = (C / 2) * (D / 4) / NT;  // staging units per thread
++    static_assert(D % V == 0, "invalid GDN slice");
++    static_assert((C / 2) * (D / 4) % NT == 0, "q/k staging must divide across threads");
++
++    const int tid   = threadIdx.x, lane = tid % 32, warp = tid / 32;
++    const int slice = blockIdx.x % (D / V);
++    const int h     = (blockIdx.x / (D / V)) % a.H;
++    const int seq   = blockIdx.x / ((D / V) * a.H);
++    const int vcol  = slice * V + warp * 16 + lane % 16; // this lane's value column
++    const int row0  = 8 * (lane / 16);                   // first of this lane's 8 rows in a tile
++    const int arow  = lane % 16;                         // this lane's row of an A operand
++    const int acol  = 4 * (lane / 16);                   // this lane's first bf16 pair of an A operand row
++
++    const int64_t soff  = ((int64_t) seq * a.H + h) * D * D;
++    const int64_t n_tok = a.n_tokens;
++    // chunk bases are uniform; the lane offsets within a chunk fit in 32 bits
++    const float * q_base = a.q + (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
++    const float * k_base = a.k + (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
++    const float * v_base = a.v + seq * a.sv3 + h * a.sv1;
++    float *       o_base = a.dst + ((int64_t) seq * n_tok * a.H + h) * D;
++    const int     o_tok  = a.H * D;
++    const chunk_terms * terms_h = terms + ((int64_t) seq * a.H + h) * n_chunks;
++
++    // staging: unit m covers tokens 2 tp, 2 tp + 1 and d .. d + 3 of q and k; the 8 token pairs of one d are adjacent
++    // lanes, so the transposed K stores of a warp fall in different banks
++    int qk_off[UNITS][2], st_tp[UNITS], st_d[UNITS];
++#pragma unroll
++    for (int m = 0; m < UNITS; ++m) {
++        const int u = tid + NT * m;
++        st_tp[m] = u % (C / 2);
++        st_d[m]  = 4 * (u / (C / 2));
++#pragma unroll
++        for (int s = 0; s < 2; ++s) {
++            qk_off[m][s] = (2 * st_tp[m] + s) * (int) a.sq2 + st_d[m];
++        }
++    }
++    const int v_off = row0 * (int) a.sv2 + vcol;
++    const int o_off = row0 * o_tok + vcol;
++
++    __shared__ __align__(16) uint32_t q_hi[C][DP / 2], q_lo[C][DP / 2], k_hi[C][DP / 2], k_lo[C][DP / 2];
++    __shared__ __align__(16) uint32_t kt_hi[D][C / 2], kt_lo[D][C / 2];
++    __shared__ __align__(16) chunk_terms ct;
++
++    // state tile j: rows d = 16 j + row0 + i, column vcol
++    const float * s0 = a.state + soff;
++    f32x8 S[KT];
++#pragma unroll
++    for (int j = 0; j < KT; ++j) {
++        const float4 * src = reinterpret_cast<const float4 *>(s0 + (int64_t) vcol * D + 16 * j + row0);
++        const float4   x0 = src[0], x1 = src[1];
++        S[j] = f32x8{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
++    }
++
++    // the next chunk's q, k, v and terms, loaded a chunk ahead; rows past the end read the last token and are zeroed
++    // in use
++    constexpr int TERMS4 = sizeof(chunk_terms) / sizeof(float4);
++    constexpr int TUNITS = (TERMS4 + NT - 1) / NT;
++    float4 qr[UNITS][2], kr[UNITS][2], tr[TUNITS];
++    float  vr[8];
++    auto fetch = [&](const int64_t t0) {
++        const float4 * tb = reinterpret_cast<const float4 *>(terms_h + t0 / C);
++#pragma unroll
++        for (int m = 0; m < TUNITS; ++m) {
++            if (tid + NT * m < TERMS4) {
++                tr[m] = tb[tid + NT * m];
++            }
++        }
++        const int     last = (int) (n_tok - 1 - t0);  // rows past it are clamped
++        const float * qb   = q_base + t0 * a.sq2;
++        const float * kb   = k_base + t0 * a.sq2;
++        const float * vb   = v_base + t0 * a.sv2;
++        if (last >= C - 1) {
++#pragma unroll
++            for (int m = 0; m < UNITS; ++m) {
++#pragma unroll
++                for (int s = 0; s < 2; ++s) {
++                    qr[m][s] = *reinterpret_cast<const float4 *>(qb + qk_off[m][s]);
++                    kr[m][s] = *reinterpret_cast<const float4 *>(kb + qk_off[m][s]);
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                vr[i] = vb[v_off + i * (int) a.sv2];
++            }
++        } else {
++#pragma unroll
++            for (int m = 0; m < UNITS; ++m) {
++#pragma unroll
++                for (int s = 0; s < 2; ++s) {
++                    const int off = min(2 * st_tp[m] + s, last) * (int) a.sq2 + st_d[m];
++                    qr[m][s]      = *reinterpret_cast<const float4 *>(qb + off);
++                    kr[m][s]      = *reinterpret_cast<const float4 *>(kb + off);
++                }
++            }
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                vr[i] = vb[min(row0 + i, last) * (int) a.sv2 + vcol];
++            }
++        }
++    };
++    auto stage = [&](const int valid) {
++#pragma unroll
++        for (int m = 0; m < TUNITS; ++m) {
++            if (tid + NT * m < TERMS4) {
++                reinterpret_cast<float4 *>(&ct)[tid + NT * m] = tr[m];
++            }
++        }
++        if (valid < C) {
++#pragma unroll
++            for (int m = 0; m < UNITS; ++m) {
++#pragma unroll
++                for (int s = 0; s < 2; ++s) {
++                    if (2 * st_tp[m] + s >= valid) {
++                        qr[m][s] = kr[m][s] = make_float4(0.f, 0.f, 0.f, 0.f);
++                    }
++                }
++            }
++        }
++#pragma unroll
++        for (int m = 0; m < UNITS; ++m) {
++            const int tp = st_tp[m], d = st_d[m];
++            uint32_t  kh[2][2], kl[2][2]; // [token of the pair][bf16 pair of the four d]
++#pragma unroll
++            for (int s = 0; s < 2; ++s) {
++                const int    t = 2 * tp + s;
++                const float4 q = qr[m][s];
++                const float4 k = kr[m][s];
++                uint32_t     h0, l0, h1, l1;
++                split2(q.x, q.y, h0, l0);
++                split2(q.z, q.w, h1, l1);
++                *reinterpret_cast<uint2 *>(&q_hi[t][d / 2]) = make_uint2(h0, h1);
++                *reinterpret_cast<uint2 *>(&q_lo[t][d / 2]) = make_uint2(l0, l1);
++                split2(k.x, k.y, kh[s][0], kl[s][0]);
++                split2(k.z, k.w, kh[s][1], kl[s][1]);
++                *reinterpret_cast<uint2 *>(&k_hi[t][d / 2]) = make_uint2(kh[s][0], kh[s][1]);
++                *reinterpret_cast<uint2 *>(&k_lo[t][d / 2]) = make_uint2(kl[s][0], kl[s][1]);
++            }
++            // transposed pairs (token 2 tp, 2 tp + 1) of each d, from the same bf16 halves
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const uint32_t sel = i % 2 ? 0x07060302u : 0x05040100u;
++                kt_hi[d + i][tp]   = __builtin_amdgcn_perm(kh[1][i / 2], kh[0][i / 2], sel);
++                kt_lo[d + i][tp]   = __builtin_amdgcn_perm(kl[1][i / 2], kl[0][i / 2], sel);
++            }
++        }
++    };
++
++    fetch(0);
++    for (int64_t c = 0; c < n_chunks; ++c) {
++        const int64_t t0    = c * C;
++        const int     valid = (int) min((int64_t) C, n_tok - t0);
++
++        __syncthreads();
++        stage(valid);
++        float vin[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            vin[i] = row0 + i < valid ? vr[i] : 0.f;
++        }
++        __syncthreads();
++        if (c + 1 < n_chunks) {
++            fetch(t0 + C);
++        }
++
++        // K S and Q S over D, the state tiles as B operands
++        // operands are loaded one step ahead; the scheduling barrier keeps the compiler from hoisting all of them,
++        // which spills
++        f32x8 ks = {}, qs = {};
++        u32x4 kh = *reinterpret_cast<const u32x4 *>(&k_hi[arow][acol]);
++        u32x4 kl = *reinterpret_cast<const u32x4 *>(&k_lo[arow][acol]);
++        u32x4 qh = *reinterpret_cast<const u32x4 *>(&q_hi[arow][acol]);
++        u32x4 ql = *reinterpret_cast<const u32x4 *>(&q_lo[arow][acol]);
++#pragma unroll
++        for (int j = 0; j < KT; ++j) {
++            u32x4 nkh, nkl, nqh, nql;
++            if (j + 1 < KT) {
++                const int col = 8 * (j + 1) + acol;
++                nkh = *reinterpret_cast<const u32x4 *>(&k_hi[arow][col]);
++                nkl = *reinterpret_cast<const u32x4 *>(&k_lo[arow][col]);
++                nqh = *reinterpret_cast<const u32x4 *>(&q_hi[arow][col]);
++                nql = *reinterpret_cast<const u32x4 *>(&q_lo[arow][col]);
++            }
++            u32x4 sh, sl;
++            split8(S[j], sh, sl);
++            ks = wmma3(kh, kl, sh, sl, ks);
++            qs = wmma3(qh, ql, sh, sl, qs);
++            if (j + 1 < KT) {
++                kh = nkh;
++                kl = nkl;
++                qh = nqh;
++                ql = nql;
++            }
++            __builtin_amdgcn_sched_barrier(0);
++        }
++
++        // delta = beta (v - decay K S); solved = (I + A)^-1 delta; out = scale decay Q S + P solved
++        const u32x4 inv_h  = *reinterpret_cast<const u32x4 *>(&ct.inv_hi[arow * (C / 2) + acol]);
++        const u32x4 inv_l  = *reinterpret_cast<const u32x4 *>(&ct.inv_lo[arow * (C / 2) + acol]);
++        const u32x4 p_h    = *reinterpret_cast<const u32x4 *>(&ct.p_hi[arow * (C / 2) + acol]);
++        const u32x4 p_l    = *reinterpret_cast<const u32x4 *>(&ct.p_lo[arow * (C / 2) + acol]);
++        const f32x8 decay  = *reinterpret_cast<const f32x8 *>(&ct.decay[row0]);
++        const f32x8 qdecay = *reinterpret_cast<const f32x8 *>(&ct.qdecay[row0]);
++        const f32x8 beta   = *reinterpret_cast<const f32x8 *>(&ct.beta[row0]);
++        const f32x8 tail   = *reinterpret_cast<const f32x8 *>(&ct.tail[row0]);
++        const float chunk_decay = ct.chunk_decay;
++        f32x8 delta;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            delta[i] = beta[i] * (vin[i] - decay[i] * ks[i]);
++        }
++        u32x4 dh, dl;
++        split8(delta, dh, dl);
++        const f32x8 solved = wmma3(inv_h, inv_l, dh, dl, f32x8{});
++        split8(solved, dh, dl);
++        const f32x8 o  = wmma3(p_h, p_l, dh, dl, qdecay * qs);
++        float *     ob = o_base + t0 * o_tok;
++        if (valid == C) {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                ob[o_off + i * o_tok] = o[i];
++            }
++        } else {
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                if (row0 + i < valid) {
++                    ob[o_off + i * o_tok] = o[i];
++                }
++            }
++        }
++
++        // S = e^{p_end} S + K^T (solved e^{p_end - p_t})
++        split8(solved * tail, dh, dl);
++        kh = *reinterpret_cast<const u32x4 *>(&kt_hi[arow][acol]);
++        kl = *reinterpret_cast<const u32x4 *>(&kt_lo[arow][acol]);
++#pragma unroll
++        for (int j = 0; j < KT; ++j) {
++            u32x4 nkh, nkl;
++            if (j + 1 < KT) {
++                nkh = *reinterpret_cast<const u32x4 *>(&kt_hi[16 * (j + 1) + arow][acol]);
++                nkl = *reinterpret_cast<const u32x4 *>(&kt_lo[16 * (j + 1) + arow][acol]);
++            }
++            S[j] = wmma3(kh, kl, dh, dl, S[j] * chunk_decay);
++            if (j + 1 < KT) {
++                kh = nkh;
++                kl = nkl;
++            }
++            __builtin_amdgcn_sched_barrier(0);
++        }
++    }
++
++#pragma unroll
++    for (int j = 0; j < KT; ++j) {
++        float4 * out = reinterpret_cast<float4 *>(a.state_out + soff + (int64_t) vcol * D + 16 * j + row0);
++        out[0] = make_float4(S[j][0], S[j][1], S[j][2], S[j][3]);
++        out[1] = make_float4(S[j][4], S[j][5], S[j][6], S[j][7]);
++    }
++#else
++    GGML_UNUSED_VARS(a, terms, n_chunks);
++    NO_DEVICE_CODE;
++#endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++}
++
++}  // namespace gdn_hilo
++
++bool ggml_cuda_gated_delta_net_chunked_hilo_supported(const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    for (const ggml_tensor * t : { q, k }) {
++        if ((uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0) {
++            return false;
++        }
++    }
++    return ggml_are_same_stride(q, k) && q->ne[0] == gdn_hilo::D && dst->src[2]->ne[0] == gdn_hilo::D &&
++           dst->src[3]->ne[0] == 1 && ggml_are_same_stride(dst->src[3], dst->src[4]) && dst->src[2]->ne[1] % q->ne[1] == 0;
++}
++
++bool ggml_cuda_op_gated_delta_net_chunked_hilo(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_d_ext, int64_t n_tokens_limit) {
++    using namespace gdn_hilo;
++
++    const ggml_tensor * src_q     = dst->src[0];
++    const ggml_tensor * src_k     = dst->src[1];
++    const ggml_tensor * src_v     = dst->src[2];
++    const ggml_tensor * src_g     = dst->src[3];
++    const ggml_tensor * src_beta  = dst->src[4];
++    const ggml_tensor * src_state = dst->src[5];
++
++    const int64_t S_v    = src_v->ne[0];
++    const int64_t H      = src_v->ne[1];
++    const int64_t n_seqs = src_v->ne[3];
++
++    GGML_ASSERT(S_v == D && src_q->ne[0] == D && src_g->ne[0] == 1);
++    GGML_ASSERT(H % src_q->ne[1] == 0 && n_seqs % src_q->ne[3] == 0);
++    GGML_ASSERT(src_q->nb[0] == sizeof(float) && src_v->nb[0] == sizeof(float));
++    GGML_ASSERT(ggml_are_same_stride(src_g, src_beta));
++
++    gdn_hilo_args a = {};
++    a.q        = (const float *) src_q->data;
++    a.k        = (const float *) src_k->data;
++    a.v        = (const float *) src_v->data;
++    a.g        = (const float *) src_g->data;
++    a.beta     = (const float *) src_beta->data;
++    a.state    = (const float *) src_state->data;
++    a.dst      = (float *) dst->data;
++    a.H        = H;
++    a.H_k      = src_q->ne[1];
++    a.n_tokens = (n_tokens_limit > 0 && n_tokens_limit < src_v->ne[2]) ? n_tokens_limit : src_v->ne[2];
++    a.rq3      = n_seqs / src_q->ne[3];
++    a.sq1      = src_q->nb[1] / sizeof(float);
++    a.sq2      = src_q->nb[2] / sizeof(float);
++    a.sq3      = src_q->nb[3] / sizeof(float);
++    a.sv1      = src_v->nb[1] / sizeof(float);
++    a.sv2      = src_v->nb[2] / sizeof(float);
++    a.sv3      = src_v->nb[3] / sizeof(float);
++    a.sb1      = src_beta->nb[1] / sizeof(float);
++    a.sb2      = src_beta->nb[2] / sizeof(float);
++    a.sb3      = src_beta->nb[3] / sizeof(float);
++    a.scale    = 1.0f / sqrtf((float) D);
++    // K == 1: one state slot after the attention output
++    a.state_out = state_d_ext ? state_d_ext : a.dst + S_v * H * a.n_tokens * n_seqs;
++
++    // 4 warps (64 value columns) per block: 96 blocks for 48 heads fill the 32 WGPs of an RX 9070 3 deep
++    constexpr int NW       = 4;
++    const int64_t n_chunks = (a.n_tokens + C - 1) / C;
++    ggml_cuda_pool_alloc<chunk_terms> terms(ctx.pool(), (size_t) (n_seqs * H * n_chunks));
++    cudaStream_t stream = ctx.stream();
++
++    if (!ggml_cuda_kernel_launch_try(gdn_chunk_terms,
++            ggml_cuda_kernel_launch_params(dim3((unsigned) (n_seqs * H * n_chunks)), dim3(32), 0, stream),
++            a, terms.get(), n_chunks)) {
++        return false;
++    }
++    return ggml_cuda_kernel_launch_try(gdn_chunk_scan<NW>,
++            ggml_cuda_kernel_launch_params(dim3((unsigned) (n_seqs * H * (D / (NW * 16)))), dim3(NW * 32), 0, stream),
++            a, (const chunk_terms *) terms.get(), n_chunks);
++}
++
++#endif // defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
+-- 
+2.53.0
+
