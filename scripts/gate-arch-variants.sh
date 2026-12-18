@@ -99,8 +99,11 @@
 #     --build DIR       a GGML_BACKEND_DL=ON build tree (default ~/llama.cpp/build-dl).  The local arch is
 #                       read from the build's own compile line, never assumed.
 #     --foreign-lib     a `libggml-hip*.so` built for a DIFFERENT arch (default: the first of
-#                       ~/llama.cpp/build-gfx1100/bin/libggml-hip.so*).  Build one with:
-#                         BUILD_DIR=build-gfx1100 EXTRA_CMAKE_FLAGS='-DGPU_TARGETS=gfx1100 -DAMDGPU_TARGETS=gfx1100' \
+#                       ~/llama.cpp/build-gfx1100/bin/libggml-hip.so*).  It must be a GGML_BACKEND_DL=ON
+#                       library (it exports `ggml_backend_init`/`ggml_backend_score`; a GGML_BACKEND_DL=OFF
+#                       build produces a library the DL loader cannot open, which would make arms 2/3 vacuous):
+#                         BUILD_DIR=build-gfx1100 \
+#                           EXTRA_CMAKE_FLAGS='-DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGPU_TARGETS=gfx1100 -DAMDGPU_TARGETS=gfx1100' \
 #                           ~/bin/build-llama-rocm
 #     --foreign-arch    that library's arch (default: from its file name, else gfx1100)
 #     --second-arch     arm 6's library arch when its file name carries no `gfx` token
@@ -140,6 +143,16 @@ FAILED=0
 usage() { sed -n '2,/^set -uo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die()  { echo "gate-arch-variants: $*" >&2; exit 2; }
 fail() { echo "  FAIL $*" >&2; FAILED=1; }
+# A backend library the DL loader can actually open: a GGML_BACKEND_DL=OFF library has no
+# ggml_backend_init/ggml_backend_score, so dlopen/dlsym rejects it and an arm using it is vacuous
+# (arm 3 read 0 devices even with a working arch filter, and arm 2 never loaded the foreign library).
+dl_backend_ok() {
+    [ -f "$1" ] || return 1
+    # no `grep -q` before a pipe under `set -o pipefail`: nm dies on SIGPIPE after the match
+    nm -D "$1" 2>/dev/null | grep -E ' T ggml_backend_init$' >/dev/null || return 1
+    nm -D "$1" 2>/dev/null | grep -E ' T ggml_backend_score$' >/dev/null || return 1
+    return 0
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -185,6 +198,7 @@ if [ -z "$FOREIGN_ARCH" ]; then
     FOREIGN_ARCH="${FOREIGN_ARCH:-gfx1100}"
 fi
 [ "$FOREIGN_ARCH" != "$LOCAL_ARCH" ] || die "foreign arch $FOREIGN_ARCH == local arch $LOCAL_ARCH: pass a library built for ANOTHER arch"
+dl_backend_ok "$FOREIGN_LIB" || die "foreign library $FOREIGN_LIB is not a GGML_BACKEND_DL=ON backend library (no ggml_backend_init/ggml_backend_score): it cannot be loaded, so arms 2/3 would be vacuous"
 
 if [ -z "$MODEL" ]; then
     for c in /llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf; do
@@ -257,17 +271,17 @@ text_hash() { python3 "$REPO_DIR/scripts/extract-generated.py" "$1" | sha256sum 
 # line) and why an earlier version of this gate could not tell the filter from its absence.
 place_probe() {
     local probe="$BUILD/bin/libggml-hip-arch.so"
-    [ -f "$probe" ] && cp -P "$probe" "$WORK/libggml-hip-arch.so"
+    [ -f "$probe" ] && cp -L "$probe" "$WORK/libggml-hip-arch.so"
     return 0
 }
 place() { # $1 = local | foreign | plain   [$2 = mixed -> also place the foreign library]
     rm -f "$WORK"/libggml-hip*
     case "$1" in
-        local)   cp -P "$LOCAL_LIB"   "$WORK/libggml-hip-$LOCAL_ARCH.so" ;;
-        foreign) cp -P "$FOREIGN_LIB" "$WORK/libggml-hip-$FOREIGN_ARCH.so" ;;
-        plain)   cp -P "$LOCAL_LIB"   "$WORK/libggml-hip.so" ;;
+        local)   cp -L "$LOCAL_LIB"   "$WORK/libggml-hip-$LOCAL_ARCH.so" ;;
+        foreign) cp -L "$FOREIGN_LIB" "$WORK/libggml-hip-$FOREIGN_ARCH.so" ;;
+        plain)   cp -L "$LOCAL_LIB"   "$WORK/libggml-hip.so" ;;
     esac
-    [ "${2:-}" = mixed ] && cp -P "$FOREIGN_LIB" "$WORK/libggml-hip-$FOREIGN_ARCH.so"
+    [ "${2:-}" = mixed ] && cp -L "$FOREIGN_LIB" "$WORK/libggml-hip-$FOREIGN_ARCH.so"
     place_probe
     return 0
 }
@@ -416,11 +430,15 @@ SECOND_LIB=""
 SECOND_ARCH=""
 for cand in "${second_try[@]:-}"; do
     [ -f "$cand" ] || continue
+    if ! dl_backend_ok "$cand"; then
+        [ -n "$SECOND_ARG" ] && die "--second-lib $cand is not a GGML_BACKEND_DL=ON backend library (no ggml_backend_init/ggml_backend_score): it cannot be loaded"
+        continue
+    fi
     a="$(basename "$cand" | grep -oE 'gfx[0-9]+' | head -1)"
     [ -n "$a" ] || a="$SECOND_ARCH_ARG"
     [ -n "$a" ] || continue
     rm -f "$WORK"/libggml-hip*
-    cp -P "$cand" "$WORK/libggml-hip-$a.so"
+    cp -L "$cand" "$WORK/libggml-hip-$a.so"
     # the ARCH PROBE must be in the view too: without it `ggml_backend_load_all_variants` has an EMPTY visible-arch
     # list, so it opens no variant library at all and the candidate enumerates "(none)" -- which read as "this
     # library serves no visible device" and SKIPped arms 6-11 on every box whose second library lives OUTSIDE the
@@ -437,8 +455,8 @@ if [ -z "$SECOND_LIB" ]; then
     echo "         (build one for the iGPU's arch, or pass --second-lib) -- never PASSed unproven"
 else
     rm -f "$WORK"/libggml-hip*
-    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
-    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    cp -L "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -L "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
     place_probe
     enumerate_all "$WORK/a6.dev"
     n6="$(devices "$WORK/a6.dev")"
@@ -480,8 +498,8 @@ fi
 # place the local library alone for the arm itself.
 if [ -n "${SECOND_LIB:-}" ]; then
     rm -f "$WORK"/libggml-hip*
-    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
-    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    cp -L "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -L "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
     place_probe
     enumerate_all "$WORK/a7.all"
 fi
@@ -563,8 +581,8 @@ fi
 a8_supported=0
 if [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:-}" ]; then
     rm -f "$WORK"/libggml-hip*
-    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
-    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    cp -L "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -L "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
     place_probe
     a8_devs="$a7_served,$a7_unserved"
     # r490 (TODO #455): when the second rank is an INTEGRATED device the loader REFUSES this shape by default, and
@@ -768,8 +786,8 @@ elif [ -n "${SECOND_LIB:-}" ] && [ -n "${a7_served:-}" ] && [ -n "${a7_unserved:
         a10_devs="$a7_served,$a7_unserved"
         # arm 9 replaced the view with one library: put BOTH back, and leave the module where it was
         rm -f "$WORK"/libggml-hip*
-        cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
-        cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+        cp -L "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+        cp -L "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
         place_probe
         a10_run() { # $1 = log, $2.. = the run's environment
             local log="$1"; shift
@@ -846,8 +864,8 @@ fi
 # The faulting shape is never executed here, deliberately -- running it would fault the box, not grade it.
 if [ -n "${SECOND_LIB:-}" ]; then
     rm -f "$WORK"/libggml-hip*
-    cp -P "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
-    cp -P "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
+    cp -L "$LOCAL_LIB"  "$WORK/libggml-hip-$LOCAL_ARCH.so"
+    cp -L "$SECOND_LIB" "$WORK/libggml-hip-$SECOND_ARCH.so"
     place_probe
     enumerate_all "$WORK/a11.dev"
     a11_names="$(dev_names "$WORK/a11.dev")"

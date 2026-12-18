@@ -38,7 +38,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 |---|---|---|---|
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
-| **443** | `gate-arch-variants.sh` follow-up at the HOP-12 final checkpoint (tree `823d2080`) | verification debt / open | **OPEN** — `build-dl` finished (rc 0, gfx1201); foreign `libggml-hip` gfx1100 build + gate run owed — §443 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage Tier A A1-A7, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — re-audit at r542: A1-A7 unchanged and untriaged, A8 opened (measured FAIL on gfx1100/gfx1151), all §6 recommendations outstanding — §474 |
 | **476** | D303: measure upstream's qwen4exp direct depthwise PLE conv (`CONV_2D_DW`) against the delivery r441 fold | D303 measurement / open | **OPEN** — generic op carried, qwen4exp branch left off; A/B owed before adoption — §476 |
@@ -117,35 +116,6 @@ and the `hunk -> rung` table for the block notes.  The failed `--check` runs are
 
 **Acceptance.**  Fed r441's own table it reproduces tree `d16de8fc` byte for byte, and its placement table matches
 the shipped `patches/README.md` notes.
-
----
-
-### 443. `gate-arch-variants.sh` has not been run since r441, and the 261206 re-base defers it to a major checkpoint
-
-**What it is.**  The gate for the per-arch backend split (`ggml_backend_load_all_variants()`,
-`ggml_cuda_device_served()`, the `ggml_backend_score()` export, `GGML_CUDA_DEVICE_ARCHES`): seven arms over a
-`GGML_BACKEND_DL=ON` build plus a foreign-arch library, proving the arch filter filters, the loader does not
-regress to "best only", the plain-name fallback still works, and the device names stay unique.
-
-**Why it is owed.**  It needs a `build-dl` reconfigure + a foreign `libggml-hip` and is model-free but
-build-heavy, so it is the one AGENTS row that can go stale between releases without any text arm noticing.
-
-**State at the 261206 re-base.**  HOP-1 (2026-12-06) resolved the only `ggml-backend-reg.cpp` conflict as a
-pure **union** (upstream's three HRX additions beside the delivery's untouched variant loader, the file
-differing from r443 by exactly those added lines), so the gate was **judged not owed** for that hop — the
-loader body, the arch filter and `ggml_backend_score()` are byte-identical.  The maintainer's ruling
-(2026-12-06) is that the gate is re-bought at the **next major checkpoint** rather than per hop.
-
-**State at HOP-12 (2026-12-17, final checkpoint tree `823d2080`).**  `build-dl` was built for gfx1201 at tree
-`823d2080` (`GGML_BACKEND_DL=ON`, rc 0, `/tmp/hop12-build-dl.rc`); the foreign gfx1100 `libggml-hip` build was
-stopped before completion at the session checkpoint (or use fingon's gfx1100 `libggml-hip.so` built from the same
-tree).  The gate itself has not yet run.
-
-**Acceptance.**  `gate-arch-variants.sh` on the current tip, arms 1-4, 6 and 7 PASS (arm 5 needs a mixed-arch
-box and is never PASSed without one), recorded with `scripts/gate-evidence.sh record --tree <tip tree>`.  Any
-hop that *does* move the variant loader (a hunk inside `ggml_backend_load_all_variants`,
-`ggml_backend_variant_serves`, `ggml_backend_visible_arches` or `ggml_cuda_device_served`) buys it in that hop.
-Command: `scripts/gate-arch-variants.sh --build ~/llama.cpp/build-dl --foreign-lib <gfx1100 libggml-hip.so>`.
 
 ---
 

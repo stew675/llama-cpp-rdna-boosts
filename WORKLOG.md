@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.025 (r551) -- TODO #443 retired: gate-arch-variants PASS on the r551 tree (arms 1-4, 6, 7), and two gate defects fixed (no patch change, no new release)
+
+**What was done.**  Rebuilt `~/llama.cpp/build-dl` at the current tip tree `9361097f5c14fa28a1c5788d1a18365171f092aa`
+(gfx1201, `GGML_BACKEND_DL=ON`) and built the foreign gfx1100 and second visible-arch gfx1036 `libggml-hip.so` from
+the same tree with `GGML_BACKEND_DL=ON`.  `scripts/gate-arch-variants.sh` **PASS** with arms 1, 2, 2c, 3, 4, 6 and 7:
+arm 1/2/4 read 1 device and text `787406751c1b`, arm 2c opened exactly the gfx1201 library, arm 3 read 0 devices
+(non-vacuity), arm 6 exposed 4 unique selectable names over the gfx1201 + gfx1036 libraries, arm 7 served one device
+as `ROCm1` with an unserved `ROCm3` placed first and decoded `787406751c1b`.  SKIP: arm 5 (mixed-arch box absent),
+arms 8/10 (second rank is the integrated gfx1036, refused by the r490 guard), arm 9 (needs `--devices 2`), arm 11
+(box exposes 4 devices).  Evidence recorded in the ledger for tree `9361097f`.
+
+**Two gate defects found and fixed on the way (both in `scripts/gate-arch-variants.sh`).**  (1) Library placement
+used `cp -P`, which copied a versioned backend symlink (`libggml-hip.so -> .so.1 -> .so.1.3.0`) as a dangling link
+without its target, so the foreign/second library was absent from the scratch view (arm 3 read 0 devices without the
+arch filter; arms 6/7 could not find the second library).  All library copies now use `cp -L`.  (2) The header's
+foreign-library build one-liner omitted `-DGGML_BACKEND_DL=ON`; a non-DL library exports neither
+`ggml_backend_init` nor `ggml_backend_score`, so the DL loader cannot open it and arms 2/3 are vacuous.  The header
+now carries the DL flags, and the gate checks both symbols on the foreign and second libraries so a non-DL library
+fails as a prerequisite instead of passing vacuously.
+
+No patch block or patch artifact changed; `release.json` remains `v20-c4b6890f8-r551` (no new release/tag).
+Record: `archive/work/todo-443-arch-variants/`; `TODO.md` #443 removed.
+
 ## 261217.023 (r551) -- TODO #480 and accepted limitation #343 closed: Q6_K requant of the local Qwen3.6 UD-Q4_K_M fires the GDN epilogue in decode and verify, gate-gdn-epi PASS (no patch change, no new release)
 
 **What was done.**  The local `/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` has all 60
