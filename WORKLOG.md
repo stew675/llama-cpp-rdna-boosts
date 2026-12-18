@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261217.028 (r552) -- release actions: tag `v20-c4b6890f8-r552`, delivery push, fork re-cut (tip `8d88df703`, tree `90df49dea`)
+
+**What was published.**  The r552 fix commit `bc8cd555d29099a53a3ee2c4d5a8a817993bd6e5` (tree
+`90df49dea1d9a77210e7ea8c5842f9049a85e36e`, `validate-set.sh` PASS) carries `release.json`
+`release=v20-c4b6890f8-r552` (base `c4b6890f8`, base_tree `01be837a958aa01f008cc1a8e4cd44f7a7b6775f`, 20 official
++ 1 temporary = 21 default, 0 optional, derived tip `8d88df703`, tree
+`90df49dea1d9a77210e7ea8c5842f9049a85e36e`).  Annotated tag **`v20-c4b6890f8-r552`** was placed on `bc8cd555`
+and pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`); `main` fast-forwarded
+`771b4a9a..bc8cd555` and the tag ref resolves at `f132a31042ecfdb1f87821ec8d07cc0c522669f7`.  The tag-triggered
+`Release patch set` (50264450866) and `Validate delivery set` (50264450668), and the `main` `Validate delivery
+set` (50264447344), all completed **success**.  The personal fork's `rdna-boosts` branch was re-cut at `.base`
+(`c4b6890f8`) by `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply, applied tree
+`90df49dea1d9a77210e7ea8c5842f9049a85e36e` == `release.json`, deterministic tip `8d88df703`; the
+force-with-lease push replaced `859a17783` and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq
+.commit.sha` matches `8d88df703a57be35407190ecd7378d28faab462b`.
+
+**Container images.**  The `radiance` container watcher picked up the tag on its next poll (`03:20:02 -06:00`,
+"new release v20-c4b6890f8-r552 (last built: v20-c4b6890f8-r551); building (attempt 1/3)") and is building the
+ROCm 10.2 images off-host (log `~/.cache/rdna-containers/build-v20-c4b6890f8-r552.log` on `radiance`).
+`scripts/build-containers.sh --verify-only` at release-action time read **3 missing, 0 stale, 0
+module-coverage, 0 unverifiable, 3/6 present**: missing `full-rocm-10.2-v20-c4b6890f8-r552`,
+`rocm-10.2-v20-c4b6890f8-r552` and module coverage; the moving tags still carry digest
+`sha256:c438f8dc1d92`.  The wait for the worker was stopped at the maintainer's direction; re-run
+`scripts/build-containers.sh --verify-only` once the worker reports.
+
 ## 261217.027 (r552) -- TODO #476 resolved: upstream's qwen4exp direct depthwise PLE conv NOT adopted; the r441 fold stops intercepting the CONCAT node (block 0007)
 
 **What landed.**  Block `0007` amended (`ggml/src/ggml-cuda/ple-conv.cu`): `ggml_cuda_ple_conv_try_fuse` no
