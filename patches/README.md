@@ -54,6 +54,37 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.025 amendment (r563, GitHub issue #562): HOP-11 compute-buffer sharing declines Meta (`-sm tensor`) splits, block `0000`
+
+**What it carries.**  `src/llama-context.cpp` (`llama_context::sched_shared_parent()`, block `0000`): before
+the HOP-11 backend check, decline compute-buffer sharing when any backend of the split is
+`GGML_BACKEND_DEVICE_TYPE_META`.  The Meta buffer (used by `-sm tensor`) always has a `.reset`
+callback for its runtime `partial_sync_state`; with HOP-11 sharing (`d316259b1`, r546), every
+`ggml_gallocr_alloc_graph()` on the target or draft reset the shared pool and bumped `pool->gen`,
+invalidating the other context's graph.  `graphs reused` stayed 0 and the target/draft graph build + split +
+allocation ran on every forward pass (a fixed ~12-13 ms per target pass, r545 -> r559 regression).  A
+Meta split now declines sharing (`the split uses the Meta backend, not sharing its compute buffers`) and the
+draft uses its own compute buffer; single GPU and `-sm layer` are unaffected (their simple CUDA buffers have
+`.reset = NULL`, so sharing still reuses graphs).  No new env var, no block added or renumbered.
+
+**Measured (gfx1201, 2x R9700 homogeneous, ROCm 10.2; Qwen4-35B-A3B UD-Q4_K_XL, `-sm tensor -fa on -c 8192
+-b 2048 -ub 2048 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 3`, 128 tokens,
+`ROCBLAS_USE_HIPBLASLT=0`).**  Pre-fix r562 default **121.9 t/s** (`-lv 4 graphs reused = 0`); r562 with
+`LLAMA_SHARE_COMPUTE_BUFFERS=0` **162.9 t/s** (`graphs reused = 10`); fixed default **162.6 t/s**
+(`graphs reused = 10`, Meta-decline line).  The bug affects homogeneous tensor splits as well as mixed pairs.
+
+**Verified (tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, derived tip `41ee00549`).**  Coherence
+Qwen3.5-4B Q8_0 seed 42 3-GPU `-sm tensor` n20 `1c5d32ac537d` / n24 `7e6229b260f6`; canonical
+`gate-prefill-logits.sh` **0.000017 / 99.922 %**; `gate-mtp-dev-rows.sh` PASS (`ef279d67a708`, 84/126);
+`gate-spec-purity.sh` PASS (both caches, 3-GPU tensor, width probe maxdiff 0); `gate-meta-slot.sh` PASS;
+`check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; whole-set `all` build rc 0.
+
+**Tree.**  Block `0000` amended; `0001`-`0019` and `0300` replayed strictly; 21 default patches, no block
+added or renumbered; tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, derived tip `41ee00549`,
+`release.json` re-derived to `v20-c4b6890f8-r563`.
+
+Record: `WORKLOG.md` 261218.025; `INVARIANTS.md` r563; `wip/issue-562-multiar-spec-decode/README.md`.
+
 ### 261218.023 amendment (r562, GitHub issue #556): deterministic fast decode without `--mmproj` — guarded in-process KFD re-arm watchdog and 2 MiB host-pool VMAs, block `0012`
 
 **What it carries.**  `ggml/src/ggml-cuda/moe-expert-cache.cu` (block `0012`, the rung that owns the current host-pool allocation/placement shape): (1) `pool_mmap_thp_alloc` returns a VMA whose start is 2 MiB aligned and whose length is a whole 2 MiB multiple (`POOL_MMAP_ALIGN`; map an extra alignment unit, then `munmap` head/tail), and the caller registers/munmaps the rounded `alloc_bytes`, so khugepaged has no non-huge boundary PMD to collapse in the 120 host-pool mappings and no KFD SVM invalidation / queue evict-restore fires; (2) a detached 0.5 s background poll (`MOE_HOST_POOL_KFD_REARM`, default on, Linux + `GGML_USE_HIP` only) starts once a host pool has been built and runs `open("/dev/kfd")` -> `AMDKFD_IOC_CREATE_PROCESS` -> `AMDKFD_IOC_RUNTIME_ENABLE(mode_mask=0)` -> `close()`, arming the fresh-KFD-context MES `SET_SHADER_DEBUGGER` state.  It is a compile-time no-op where the ioctls are absent and a runtime no-op on ENOTTY/EINVAL/ENOSYS; `close(fd)` frees the 4 KiB proc-ctx BO each cycle.  `MOE_HOST_POOL_KFD_REARM=0` is the kill-switch (`DIAGNOSTIC.md` §1.2.1).  The fast state is a MES firmware side effect, not a documented API; the durable fix is kernel-side (`archive/work/issue-556-mmproj-speed/README.md` §10).

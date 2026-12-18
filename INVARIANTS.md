@@ -7298,3 +7298,24 @@ Record: `WORKLOG.md` 261218.016; `patches/README.md` 261218.016; `ENVIRONMENT.md
 4. **On r561 the host-pool allocation context these lines edit lives in block `0012`, not `0008`.**  Block ownership is per line/rung: the saved patch first applies cleanly at the block `0012` rung; amend there via `git rebase --autosquash` rather than `recut-chain.py` (which re-derives attribution for the whole chain).
 
 Record: `WORKLOG.md` 261218.023; `archive/work/issue-556-mmproj-speed/README.md` §10-§12.
+
+## r563 (2026-12-18, GitHub issue #562) -- HOP-11 shared compute buffers must decline a Meta (`-sm tensor`) split: the Meta reset callback invalidated graph reuse every pass
+
+1. **The r545 -> r559 per-pass latency regression was HOP-11 sharing, not the MMB/MOE audit flips.**
+   `d316259b1` (carried at r546) creates the draft scheduler as a `ggml_backend_sched_new_child()` of the target
+   and shares one compute-buffer pool.  `ggml_gallocr_alloc_graph()` resets the shared buffers on every
+   allocation; `ggml_vbuffer_has_reset()` treats the Meta buffer's `.reset = ggml_backend_meta_buffer_reset`
+   callback as state-freeing and increments `pool->gen`, invalidating the other scheduler's graph.  The target
+   and draft alternate, so `graphs reused` stayed 0 and every forward pass rebuilt/split/allocated the graph.
+2. **It affects homogeneous tensor splits too.**  Reproduced on 2x gfx1201 (homogeneous) with `draft-mtp n3`,
+   Qwen4-35B-A3B UD-Q4_K_XL, `-sm tensor`: pre-fix 121.9 t/s (`graphs reused = 0`) vs
+   `LLAMA_SHARE_COMPUTE_BUFFERS=0` 162.9 t/s (`graphs reused = 10`).  Single GPU and `-sm layer` kept reuse
+   (simple CUDA buffers have `.reset = NULL`).
+3. **Rule: `sched_shared_parent()` declines sharing when any backend is `GGML_BACKEND_DEVICE_TYPE_META`.**  The
+   draft falls back to its own compute buffer and both contexts reuse graphs; fixed default reads 162.6 t/s
+   with `graphs reused = 10` and the Meta-decline log line.  Validated with `gate-prefill-logits` (0.000017 /
+   99.922 %), `gate-mtp-dev-rows`, `gate-spec-purity`, `gate-meta-slot`, coherence 4B 3-GPU tensor
+   (`1c5d32ac537d` / `7e6229b260f6`), shlib 16/16, gen-docs OK, whole-set `all` build rc 0.
+
+Record: `WORKLOG.md` 261218.025; `wip/issue-562-multiar-spec-decode/README.md`; `patches/README.md` block
+`0000` (261218.025).
