@@ -15,6 +15,10 @@ family) and the IQ4_XS MoE point reads 0.007396 / 96.667 % (over 0.005 / 98.0 %;
 (dense `Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S`, 16-byte gfx11 WMMA fragment, exact activation cache) is the pattern to
 reuse for an exact routed path.
 
+**Follow-up cleanup requested 2026-12-18 (after A7):** the old divergent BF16 routed MMB path
+(`mmb_routed_kernel` / `mmb_routed_glu_kernel` and their dispatchers) is superseded by the r558 exact
+routed path; drop it in a later block `0006` amendment without tombstones once r558 is released.
+
 **Files to read first:** `AGENTS.md`, `TODO.md` #474, this campaign's `README.md`, `AUDIT-r542.md` (item details
 and §5/§6), `AUDIT.md` §A7, `RESOLUTION-A4.md`, `RESOLUTION-A8.md`, the r555/r556/r557 benchmark records
 (`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`,

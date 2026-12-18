@@ -55,5 +55,9 @@ Tracked as `TODO` **#474**:
 4. Add the gate/evidence instrumentation check (recommendation 4).
 5. Decide the documented issue-#538 `--kv-unified` prefix residual and close the r541/r542 cross-arch
    validation gaps.
+6. **Follow-up cleanup requested 2026-12-18 (after A7):** the old divergent BF16 routed MMB path
+   (`mmb_routed_kernel` / `mmb_routed_glu_kernel` and their dispatchers) is now superseded on gfx11 by the
+   exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
+   block `0006` amendment without tombstones once the r558 release is cut.
 
 Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7).
