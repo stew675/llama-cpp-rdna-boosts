@@ -1,12 +1,14 @@
 # Correctness-divergence audit campaign
 
-**Status: OPEN (`TODO` #474).** `wip/` only; nothing here is in `patches/` and nothing is applied to any
-checkout.
+**Status: OPEN (`TODO` #474), one item resolved.**  The campaign records here are `wip/`-only and are
+never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
+they are resolved (A4 at r555).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not rewritten;
+this `README.md` carries the current item status and the active list.
 
 This campaign holds the correctness-divergence audits of the delivery. The scope is **documented
 numeric/correctness divergences** against the delivery's own prefill-logit limits (mean KLD <= 0.005,
-same-top-p >= 98.0 %) and the default-on policy; no kernel is rebuilt and no delivery file is changed by
-these audits.
+same-top-p >= 98.0 %) and the default-on policy.  The audits themselves are documentation-only; the
+session that resolves an item applies its fix, gates and release record through the normal flow.
 
 ## Files
 
@@ -20,6 +22,7 @@ these audits.
   the still-outstanding §6 recommendations.
 * [`RESOLUTION-A4.md`](RESOLUTION-A4.md) -- the r555 resolution of A4 (`GGML_CUDA_MOE_KQ_F16` reverted to
   opt-in, exact INT8-WMMA IQ path decoupled; record `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
+* [`HANDOVER.md`](HANDOVER.md) -- the next-session cold-start prompt and current checkpoint.
 
 ## Item status
 
@@ -49,4 +52,4 @@ Tracked as `TODO` **#474**:
 6. Decide the documented issue-#538 `--kv-unified` prefix residual and close the r541/r542 cross-arch
    validation gaps.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`.
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; release `v20-c4b6890f8-r555` (A4).
