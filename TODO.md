@@ -39,7 +39,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A4 resolved at r555 (`GGML_CUDA_MOE_KQ_F16` reverted to opt-in, exact IQ path decoupled); A8 resolved at r556 (non-RDNA4 generic BF16 MMB dense reverted to opt-in `GGML_CUDA_MMB_DENSE=1`, default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A1-A3, A5-A7 still untriaged, §6 recommendations outstanding — §474 |
+| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A4 resolved at r555 (`GGML_CUDA_MOE_KQ_F16` reverted to opt-in, exact IQ path decoupled); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151; `GGML_CUDA_MMB_DENSE=1` remains the recorded BF16 opt-in); A1-A3, A5-A7 still untriaged, §6 recommendations outstanding — §474 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -170,7 +170,7 @@ fixed several live default-on divergences (r531 few-row WMMA removal, r537 Q8_1 
 r530/r532/r533 RDNA4 exact dense paths, r536 exact gatemix and the r538/r540/r541/r542 correctness fixes), but
 left the original Tier A items and every policy recommendation open, and added one new default-on finding.
 
-**What remains open (after r556, tree `ece748036456367d26483e1d558e72c5c44a596e`).**
+**What remains open (after r557, tree `104b15260eec61035db9a9e8a329195457e3ed7d`).**
 
 * **A1-A3 and A5-A7 unchanged and untriaged** — `LLAMA_HC_MIX_Q6K` (0.0225-0.0239 / ~93.8 %), `LLAMA_FUSED_HC_MIX`
   (0.0226 / 93.9 %), `LLAMA_FUSED_DSV4_HC_PRE`/`_POST` (0.0132-0.0279 / ~96 %; POST split-dependent),
@@ -188,7 +188,12 @@ left the original Tier A items and every policy recommendation open, and added o
   -0.000005 / 100.000 % PASS on both boxes and the opt-in arm preserves 0.015982 / 96.848 %; perf cost
   recorded.  Record: `wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`,
   `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `archive/work/rdna3-mmb-bf16-precision/`,
-  `INVARIANTS.md` r556.
+  `INVARIANTS.md` r556.  **Option B landed at r557**: the exact per-32 `Q8_1 x INT8-WMMA` dense path is
+  default ON on gfx1100/gfx1151 for Q5_0/Q8_0/IQ4_NL/IQ3_S (gfx11 16-byte WMMA fragment), default vs `MMB=0`
+  is -0.000005 / 100.000 % PASS on both, the old BF16 tile stays opt-in under `GGML_CUDA_MMB_DENSE=1` with its
+  0.015982 / 96.848 % cost, and prefill beats both r556 default and the old BF16 path on both boxes; the
+  routed MMB skipped-slot zeroing was fixed in the same block 0006 amendment.  Record:
+  `archive/work/rdna3-mmb-exact-dense/`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`, `INVARIANTS.md` r557.
 * **Record contradictions (§5 of both audits)** — DSV4 pre/post numbers across classes/points; the Q8_0 fused
   mixer reported as 0.0226 / 93.9 % and as 0.000000 / 100 %; the `q8ce` "below the 98.0 % floor" sentence
   against 98.196 -> 98.549 %; `TINY_BF16_XH` default-on vs `HC16` default-off; `MOE_KQ_F16`'s RDNA4-only reach
@@ -210,8 +215,9 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 
 **Record.**  `wip/correctness-audit-2026-12-15/AUDIT.md` (r527), `AUDIT-r542.md` (r542), `README.md`,
 `RESOLUTION-A4.md` (r555), `RESOLUTION-A8.md` (r556); `archive/work/rdna3-mmb-bf16-precision/README.md`;
-`WORKLOG.md` 261215.001-.034, 261218.006, 261218.008; `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`,
-`benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`.
+`WORKLOG.md` 261215.001-.034, 261218.006, 261218.008, 261218.010-.011;
+`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`,
+`benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`.
 
 ---
 

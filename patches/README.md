@@ -54,6 +54,44 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.010 amendment (r557): exact per-32 Q8_1 x INT8-WMMA dense kernels on gfx11, and routed MMB skipped-slot zeroing, block `0006`
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`) adds the gfx11 (RDNA3/RDNA3.5) fragment map beside
+the gfx12 one behind explicit `RDNA4`/`RDNA3` guards: the 16-byte `v4i` fragment carries the whole K row
+(duplicated across wave halves), loaded as two 8-byte words so `LD=72` stays 8-byte aligned, with accumulator
+`m = 2*e + hi` and `n = l16` (gfx12 keeps its 8-byte `v2i` fragment, `8*hi` half split and `m = 8*hi + e`).
+The four existing exact per-32 `Q8_1 x INT8-WMMA` paths (`Q5_0`, `Q8_0`, `IQ4_NL`, `IQ3_S`, standalone GEMM and
+fused dense `gate+up+SwiGLU`) and their launch asserts now accept RDNA3 as well as RDNA4, default ON; the
+existing per-type kill switches (`GGML_CUDA_MMB_{Q50,Q80,IQ4NL,IQ3S}_I8`/`_GLU`/`_MIN_T`) and censuses are
+reused.  On gfx11 the explicit generic dense opt-in (`GGML_CUDA_MMB_DENSE=1` or `DENSE_TYPES` selecting the
+type) makes the exact path yield for that type and restores the pre-S10 BF16 tile; default/unset, `DENSE=0` and
+`MMB=0` stay exact (stock MMQ for types without an exact kernel, including `Q6_K` `output.weight` on the
+measured model).  `ggml_cuda_mul_mat_id_mmb` and `ggml_cuda_mul_mat_id_mmb_glu` now pass the real destination
+and strides to `ggml_cuda_launch_mm_ids_helper`, so skipped slots (`id = -1`) are zeroed instead of left
+unwritten (a pre-existing r556 gfx1151 routed-MMB failure found during validation; `MUL_MAT_ID` 1609/1609).
+`tests/test-backend-ops.cpp` adds `1536x1536` `MUL_MAT` cases for `IQ4_NL`/`Q5_0`/`IQ3_S` so both tile
+geometries are reached on gfx1100 (`nsm*2 = 96`) at the default `min_t=128`.
+
+**Measured (tree `104b15260eec61035db9a9e8a329195457e3ed7d`, derived tip `1ce209c0e`, both gfx11 boxes unless
+noted).**  On the 27B Q5_0 GDN point (`prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048,
+1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB=0` / base-a8): default reads **-0.000005 / 100.000 %
+PASS** on both boxes; `GGML_CUDA_MMB_DENSE=1` preserves **0.015982 / 96.848 % FAIL** on both.  Census on both:
+`MMB_Q50_CENSUS ... gemms=496 dense_128=272 dense_64=96 glu_pairs=64 fallback=0(...)`.  `test-backend-ops` on
+both: `MUL_MAT` q5_0 68/68, q8_0 133/133, iq4_nl 98/98, iq3_s 61/61, `MUL_MAT_FUSION` q5_0/iq4nl/iq3s 1/1 and
+q8_0 162/162, `MUL_MAT_ID` 1609/1609 (gfx1151 `skip=1` 460/460, fusion `skip=1` 337/337); same-seed greedy
+text default == `MMB=0` `96 chars sha=db556809f0e6` on both.  `llama-bench --lazy-mode off` (2 interleaved
+rounds, pp512/2048/4096): gfx1100 r557 default vs r556 default **+3.9 / +6.6 / +6.6 %** and vs old BF16 opt-in
+**+3.5 / +3.2 / +3.0 %**; gfx1151 vs r556 default **+37.5 / +16.9 / +16.2 %** and vs old BF16 opt-in
+**+8.6 / +7.7 / +6.8 %**.  Local RDNA4: canonical prefill-logit **0.000017 / 99.922 %**, `gate-mmb-fp8.sh` and
+`gate-mmb-i8.sh` PASS, coherence `1c5d32ac537d`, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK,
+`check-gpu-faults.sh` clean, `validate-set.sh` PASS (strict 21/21, tree match, closure 0, rung 0 unexplained /
+2 new defines, credit clean).  Record: `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`,
+`archive/work/rdna3-mmb-exact-dense/`.
+
+**Tree.**  Block `0006` amended; blocks `0000`-`0005`, `0007`-`0019` and `0300` replayed strictly; 21 default
+patches, no block added or renumbered; tree `104b15260eec61035db9a9e8a329195457e3ed7d`, derived tip
+`1ce209c0e`, `release.json` re-derived to `v20-c4b6890f8-r557`.
+
 ### 261218.008 amendment (r556, correctness audit A8): the non-RDNA4 generic BF16 MMB dense path reverts to opt-in, block `0006`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`): `mmb_dense_flag()` now defaults false on every arch (it was true on non-RDNA4 and false on RDNA4), and `mmb_dense_tmask()` returns `0` on non-RDNA4 instead of `~0ull` so `mmb_dense_type_ok()` no longer admits every quantized type while the flag is off.  `GGML_CUDA_MMB_DENSE=1` restores the pre-S10 generic dense path (all quantized types and BF16 dense weights), `=0` forces it off, `GGML_CUDA_MMB_DENSE_TYPES=<csv>` opts in individual types.  RDNA4's dense set (`Q4_1`), the RDNA4 exact per-32 Q8_0/IQ4_NL/Q5_0/IQ3_S paths and the routed/HC paths are untouched; only the comments change around the r532/r533 debt notes.
@@ -3217,6 +3255,16 @@ fused chain; the fold adds four `MUL_MAT` IQ3_S cases (K = 256) that reach both 
 +5.8 %** vs stock MMQ).  RDNA3/RDNA3_5 are unchanged (generic BF16 dense IQ3_S is the same debt in
 `archive/work/rdna3-mmb-bf16-precision/`).  Record: `benchmarks/2026-12-15-pr530-iq3s-i8-dense.md`; `INVARIANTS.md`
 r533; `DIAGNOSTIC.md` §10.9 / `ENVIRONMENT.md` §10.8; `CONTRIBUTORS.md` (PR #530).
+
+**r557: the four exact per-32 INT8-WMMA dense paths are default ON on RDNA3/RDNA3.5 (Option B).**  The gfx11
+16-byte WMMA fragment shim (`m = 2*e + hi`, `n = l16`, K row duplicated across halves and loaded as two 8-byte
+words) extends the `Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S` exact paths (standalone and fused GLU) to gfx1100/gfx1151;
+types without an exact kernel stay on stock MMQ.  On gfx11 the explicit generic dense opt-in
+(`GGML_CUDA_MMB_DENSE=1` / `DENSE_TYPES`) makes the exact path yield for the selected type and restores the old
+BF16 tile (0.015982 / 96.848 % recorded cost).  The routed MMB launchers now pass the real destination to
+`ggml_cuda_launch_mm_ids_helper` so `id = -1` skipped rows are zeroed; `test-backend-ops` adds a
+`1536x1536` tile case for IQ4_NL/Q5_0/IQ3_S.  Record: `archive/work/rdna3-mmb-exact-dense/`,
+`benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`; `INVARIANTS.md` r557.
 
 **Knobs** `GGML_CUDA_MMB[_CFG|_DENSE|_ROUTED|_BF16*|_FP4_PERM|_TINY_TT|_HC16|_LOG]`, `GGML_CUDA_MMB_MIN_T`,
 `GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ4NL_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_Q50_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ3S_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,

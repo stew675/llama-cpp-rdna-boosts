@@ -553,12 +553,13 @@ shared-expert gate) fall back to rocBLAS's own Tensile kernels, which cost that 
 prefill; they now take MMB's bf16-WMMA tile from 33 tokens.  So on a ROCm line where the pin is mandatory this
 makes the pin cheap, and on a newer line nothing fires unless the user pins for another reason.  The generic dense
 switch `GGML_CUDA_MMB_DENSE` is not pin-gated (it controls the generic dense tile on every arch; off by default
-since r556, A8); its row is in the table below.
+since r556, A8, and on gfx11 from r557 the exact INT8-WMMA dense path is the default); its row is in the table
+below.
 
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CUDA_MMB_BF16_DENSE` | **on** (RDNA4, and only while `ROCBLAS_USE_HIPBLASLT=0`) | kill-switch (+ force) | `=0` restores the rocBLAS/Tensile path; `=1` forces it on even with hipBLASLt on (A/B only — the output then moves).  The arch default is an RDNA4 row field; on RDNA3_5/RDNA3_0 the generic BF16 dense path itself is opt-in since r556 (see `GGML_CUDA_MMB_DENSE`). |
-| `GGML_CUDA_MMB_DENSE` | **off** on every arch | **opt-in** (force on/off) | The generic BF16 dequantizing dense tile (`mmb_dense_flag()` / `mmb_dense_tmask()`): off by default on every arch since r556 (A8).  `=1` restores the pre-S10 gfx11 path for all quantized dense types AND BF16 dense weights; `=0` forces it off; `GGML_CUDA_MMB_DENSE_TYPES=<csv>` opts in individual types.  On non-RDNA4 the default is the exact MMQ/BLAS chain: the old default failed the prefill-logit limits on the 27B Q5_0 point on both gfx1100 and gfx1151 (mean KLD **0.015982 / same-top-p 96.848 %** vs `MMB=0`), while the r556 default reads -0.000005 / 100.000 % PASS; the opt-in path costs pp512/2048/4096 -1.9 / -3.6 / -3.5 % on gfx1100 and -23.1 / -7.4 / -8.0 % on gfx1151 (`--lazy-mode off`).  RDNA4's dense set (`Q4_1`) and its exact paths are unaffected. |
+| `GGML_CUDA_MMB_DENSE` | **off** on every arch | **opt-in** (force on/off) | The generic BF16 dequantizing dense tile (`mmb_dense_flag()` / `mmb_dense_tmask()`): off by default on every arch since r556 (A8).  `=1` restores the pre-S10 gfx11 path for all quantized dense types AND BF16 dense weights; `=0` forces it off; `GGML_CUDA_MMB_DENSE_TYPES=<csv>` opts in individual types.  On gfx11 the default is the exact per-32 `Q8_1 x INT8-WMMA` path for `Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S` (r557) and stock MMQ for other types; the generic BF16 tile failed the prefill-logit limits on the 27B Q5_0 point (**0.015982 / 96.848 %** vs `MMB=0`) and is now opt-in only — on gfx11 `=1` or `DENSE_TYPES` selecting the type makes the exact path yield for that type.  The r557 exact default reads -0.000005 / 100.000 % PASS on both gfx1100 and gfx1151 and beats the old BF16 opt-in (+3.5..3.9 % gfx1100, +6.8..8.6 % gfx1151) and r556 default.  RDNA4's dense set (`Q4_1`) and its exact paths are unaffected. |
 | `GGML_CUDA_MMB_TINY_M_BF16` | **on** (RDNA4) | kill-switch | BF16 weights with `M <= 8` (the shared-expert gate at `M=1`, the BF16 hc inject at `M=4`) take the warp-per-token kernel instead of padding a 256-row tile.  `=0` = the dense tile. |
 | `GGML_CUDA_MMB_TINY_BF16_XH` | **on** | kill-switch | That kernel reads the **bf16** copy of its activation rather than the F32 tensor.  **Not bit-identical** — it rounds the activation exactly as the dense tile does, so it is part of the pinned-mode family switch: judge it with the prefill-logit gate, never a text diff alone.  `=0` = F32 read. |
 | `GGML_CUDA_MMB_PRODUCER_BF16` | **on** | kill-switch | Takes the **RNE bf16 copy the qwen4exp prefill producers already wrote** instead of converting again.  Same rounding, same key as the cuBLAS lookup, **bit-identical**.  `=0` = always convert.  Only a BF16 weight routed here takes the producer copy. |
@@ -702,6 +703,11 @@ base) and the coherence gate are the model-level purity arms.  The sibling cost-
 `gate-mmb-fp8.sh` / `gate-mmb-i8.sh` pin their own census lines' silence on the default arm and their arms'
 subordination; `GGML_CUDA_MMB_Q80_I8=0` is the exact-fallback A/B arm for `gate-prefill-logits.sh --ab`.
 
+**RDNA3/3.5 (r557).**  The same exact path is default ON on gfx1100/gfx1151 using the 16-byte gfx11 WMMA
+fragment (`m = 2*e + hi`); `GGML_CUDA_MMB_Q80_I8=0` restores stock MMQ, and on gfx11 the explicit generic dense
+opt-in (`GGML_CUDA_MMB_DENSE=1` / `DENSE_TYPES=q8_0`) makes the exact path yield.  `MUL_MAT type_a=q8_0`
+133/133 on both boxes; record `archive/work/rdna3-mmb-exact-dense/`.
+
 ---
 
 *The default-on and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §10.5.*
@@ -728,16 +734,17 @@ MMB_IQ4NL_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=240 dense_128=1
 
 `gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why an IQ4_NL GEMM was declined
 (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
-`T < min_t`).  On a **non-RDNA4** box the generic MMB dense path is default-off since r556 (opt-in
-`GGML_CUDA_MMB_DENSE=1`), so the long prompt is handled by stock MMQ and prints nothing; a prompt in
-`[128, mmb_min_t)` still prints the `non_rdna4` fallback line -- the same pattern as `MMB_Q80_CENSUS`; the arm
-is runtime-inert there (default text == `_IQ4NL_I8=0`).  `short_t > 0` is always
-there on a decode run, and a short-only run emits no line (so a sub-`MIN_T` prompt is silent).
+`T < min_t`).  **RDNA3/3.5 are exact since r557**: the same exact path is default ON on gfx1100/gfx1151 with
+the 16-byte gfx11 WMMA fragment (`m = 2*e + hi`), `GGML_CUDA_MMB_IQ4NL_I8=0` restores stock MMQ, and on gfx11
+the explicit generic dense opt-in (`GGML_CUDA_MMB_DENSE=1` / `DENSE_TYPES=iq4_nl`) makes the exact path yield.
+The old generic BF16 tile remains opt-in (`GGML_CUDA_MMB_DENSE=1`).  `short_t > 0` is always there on a
+decode run, and a short-only run emits no line (so a sub-`MIN_T` prompt is silent).
 
 **Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` IQ4_NL cases that reach the arm at
 the default `min_t` (`m=48,n=257,k=320` and `m=193,n=257,k=320` for the `<64,64>` tile and partial M/T;
-`m=128,n=128,k=64` the aligned minimum; `m=1024,n=1024,k=64` the `<128,128>` tile past the `nsm*2` workgroup
-threshold) plus one `MUL_MAT_FUSION` IQ4_NL fused-GLU case; `MUL_MAT type_a=iq4_nl` reads 97/97 default and 97/97
+`m=128,n=128,k=64` the aligned minimum; `m=1024,n=1024,k=64` and `m=1536,n=1536,k=64` the `<128,128>` tile
+past the `nsm*2` workgroup threshold on RDNA4/gfx1151 and gfx1100) plus one `MUL_MAT_FUSION` IQ4_NL fused-GLU
+case; `MUL_MAT type_a=iq4_nl` reads 98/98 default and 98/98
 with `MIN_T=16` (`gemms=4`/`13`), `MUL_MAT_FUSION iq4_nl` 1/1, `MUL_MAT Q8_0` 127/127, `MUL_MAT_ID` 1527/1527.
 The model-level oracle is `gate-prefill-logits.sh --ab "GGML_CUDA_MMB_IQ4NL_I8=0"` on
 `Qwen3.8-27B-IQ4_NL` (mean KLD 0.000000 / 100.000 %) and the fused chain against
@@ -771,15 +778,20 @@ MMB_Q50_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=4 dense_128=1 den
 
 `gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why a Q5_0 GEMM was declined
 (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
-`T < min_t`).  **RDNA3/RDNA3_5 are exact since r556** (A8): the exact path here is RDNA4-only, while the
-non-RDNA4 generic BF16 dense tile (which served Q5_0) is opt-in (`GGML_CUDA_MMB_DENSE=1`) and the default is stock
-MMQ; the closed debt record is `archive/work/rdna3-mmb-bf16-precision/`.
+`T < min_t`).  **RDNA3/RDNA3_5 are exact since r557** (Option B): the same exact per-32 path is default ON on
+gfx1100/gfx1151 using the 16-byte gfx11 WMMA fragment (`m = 2*e + hi`, `n = l16`; the measured 27B Q5_0 point
+reads **-0.000005 / 100.000 %** vs `MMB=0` with `gemms=496 dense_128=272 dense_64=96 glu_pairs=64` on both
+boxes).  On gfx11 the explicit generic BF16 opt-in (`GGML_CUDA_MMB_DENSE=1` / `DENSE_TYPES=q5_0`) makes the
+exact path yield and restores the old tile (**0.015982 / 96.848 %** recorded cost); `Q50_I8=0` and `MMB=0` stay
+exact (stock MMQ for declined shapes).  Record: `archive/work/rdna3-mmb-exact-dense/`,
+`archive/work/rdna3-mmb-bf16-precision/`.
 
 **Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` Q5_0 cases that reach the arm at
 the default `min_t` (`m=48,n=257,k=320` and `m=193,n=257,k=320` for the `<64,64>` tile and partial M/T;
-`m=128,n=128,k=64` the aligned minimum; `m=1024,n=1024,k=64` the `<128,128>` tile past the `nsm*2` workgroup
-threshold) plus the submission's `MUL_MAT_FUSION` Q5_0 fused-GLU case.  `MUL_MAT type_a=q5_0` reads 67/67 default
-(`gemms=4 dense_128=1 dense_64=3`) and 67/67 with `MIN_T=16` (`gemms=9 dense_128=1 dense_64=8`, `fallback=2` with
+`m=128,n=128,k=64` the aligned minimum; `m=1024,n=1024,k=64` and `m=1536,n=1536,k=64` the `<128,128>` tile
+past the `nsm*2` workgroup threshold on RDNA4/gfx1151 and gfx1100) plus the submission's `MUL_MAT_FUSION` Q5_0
+fused-GLU case.  `MUL_MAT type_a=q5_0` reads 68/68 default
+(`gemms=5 dense_128=1 dense_64=4` on gfx1100, `dense_128=2 dense_64=3` on gfx1151) and 68/68 with `MIN_T=16` (`gemms=9 dense_128=1 dense_64=8`, `fallback=2` with
 `m_lt_16=1,k_not_mult=1`), `MUL_MAT_FUSION q5_0` 1/1 (`glu_pairs=1`), `MUL_MAT Q8_0` 127/127, `MUL_MAT IQ4_NL`
 97/97, `MUL_MAT_ID` 1527/1527.  The submission's `MUL_MAT type_a=q5_0` 63/63 default never reached the dense
 kernels (its cases are below `min_t=128`) — the four added cases are the oracle for the tiles.  The model-level
@@ -816,19 +828,18 @@ MMB_IQ3S_CENSUS dev=0 mmb=1 glu=1 min_t=128 exact_per32=1 gemms=4 dense_128=1 de
 
 `gemms` counts launches (`dense_128 + dense_64 + 2*glu_pairs`); `fallback` names why an IQ3_S GEMM was declined
 (`mmb_off`, `non_rdna4`, `shape=` with its `m_lt_16`/`k_not_mult`/`noncontig`/`rows` split, `short_t` for
-`T < min_t`).  **RDNA3/RDNA3_5 are exact since r556** (A8): the exact path here is RDNA4-only, while the
-non-RDNA4 generic BF16 dense tile (which served IQ3_S) is opt-in (`GGML_CUDA_MMB_DENSE=1`) and the default is stock
-MMQ; the closed debt record is `archive/work/rdna3-mmb-bf16-precision/`.  On those boxes the `non_rdna4` fallback
-line still prints for a prompt in `[128, mmb_min_t)` (the same pattern as `MMB_IQ4NL_CENSUS` / `MMB_Q80_CENSUS`).
+`T < min_t`).  **RDNA3/RDNA3_5 are exact since r557** (Option B): the same exact path is default ON on
+gfx1100/gfx1151 with the 16-byte gfx11 WMMA fragment, and the explicit generic BF16 opt-in
+(`GGML_CUDA_MMB_DENSE=1` / `DENSE_TYPES=iq3_s`) makes the exact path yield on gfx11.  Record:
+`archive/work/rdna3-mmb-exact-dense/`, `archive/work/rdna3-mmb-bf16-precision/`.
 
 **Op and gate coverage.**  `tests/test-backend-ops.cpp` carries four `MUL_MAT` IQ3_S cases that reach the arm at
 the default `min_t` (`m=48,n=257,k=256` and `m=193,n=257,k=256` for the `<64,64>` tile and partial M/T;
-`m=128,n=128,k=256` the aligned minimum; `m=1024,n=1024,k=256` the `<128,128>` tile past the `nsm*2` workgroup
-threshold -- `K` must be a multiple of 256, unlike the 64-value IQ4_NL/Q5_0 cases) plus the submission's
-`MUL_MAT_FUSION` IQ3_S fused-GLU case.  `MUL_MAT type_a=iq3_s` reads 60/60 default
-(`gemms=4 dense_128=1 dense_64=3`) and 60/60 with `MIN_T=16` (`gemms=10 dense_128=1 dense_64=9`, `fallback=1`
-with `m_lt_16=1`), `MUL_MAT_FUSION iq3_s` 1/1 (`glu_pairs=1`); on gfx1100/gfx1151 the same `MUL_MAT` run reads
-60/60 with the arm inert (`gemms=0`, `non_rdna4=3`).  The submission's `MUL_MAT type_a=iq3_s` 56/56 default
+`m=128,n=128,k=256` the aligned minimum; `m=1024,n=1024,k=256` and `m=1536,n=1536,k=256` the `<128,128>`
+tile past the `nsm*2` workgroup threshold on RDNA4/gfx1151 and gfx1100 -- `K` must be a multiple of 256, unlike
+the 64-value IQ4_NL/Q5_0 cases) plus the submission's `MUL_MAT_FUSION` IQ3_S fused-GLU case.  `MUL_MAT
+type_a=iq3_s` reads 61/61 default (`gemms=5 dense_128=1 dense_64=4` on gfx1100, `dense_128=2 dense_64=3` on
+gfx1151) and 61/61 with `MIN_T=16`, `MUL_MAT_FUSION iq3_s` 1/1 (`glu_pairs=1`).  The submission's `MUL_MAT type_a=iq3_s` 56/56 default
 never reached the dense kernels (its cases are below `min_t=128`, or `T < 128`) -- the four added cases are the
 oracle for the tiles.  The model-level point is `gate-prefill-logits.sh` on a 12 008.30 MiB IQ3_S requant
 (`--ctx 2048 --chunks 8 --ub 2048`, corpus `prompts/kld-corpus-35b-in-domain.txt`): r532 default vs

@@ -7149,3 +7149,46 @@ Record: `WORKLOG.md` 261218.003; `patches/README.md` 261218.003 (and blocks `000
 Record: `WORKLOG.md` 261218.008; `patches/README.md` 261218.008; `DIAGNOSTIC.md` §10.2/§10.3; `ENVIRONMENT.md`
 §10.2/§10.7/§10.8; `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`; `archive/work/rdna3-mmb-bf16-precision/`.
+
+## r557 (2026-12-18) — exact per-32 Q8_1 x INT8-WMMA dense kernels on gfx11 (Option B), and routed MMB skipped-slot zeroing
+
+1. **The gfx11 fragment map is the 16-byte mirrored one, not gfx12's 8-byte split.**  `mmb.cu`'s exact dense
+   kernels now select the fragment at compile time behind explicit `RDNA4` / `RDNA3` guards: gfx12 keeps the
+   8-byte `v2i` fragment with the `8*hi` half split and accumulator `m = 8*hi + e`; gfx11 uses a 16-byte `v4i`
+   fragment carrying the whole K row (the same data in both wave halves), loaded as two 8-byte words so `LD=72`
+   stays 8-byte aligned, with accumulator `m = 2*e + hi`, `n = l16`.  The map was verified against a standalone
+   CPU-reference WMMA oracle on both gfx1100 and gfx1151 before any model run.  The exact paths (`Q5_0`, `Q8_0`,
+   `IQ4_NL`, `IQ3_S`, standalone GEMM and fused dense `gate+up+SwiGLU`) accept RDNA3 as well as RDNA4 and are
+   default ON on gfx1100/gfx1151; types without an exact kernel (e.g. `Q6_K` output.weight) stay on stock MMQ.
+2. **Exact default and switch precedence (r557 tree `104b15260eec61035db9a9e8a329195457e3ed7d`, derived tip
+   `1ce209c0e`).**  At the 27B Q5_0 GDN point (`prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks,
+   ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base arm `GGML_CUDA_MMB=0` / base-a8) default vs the base reads
+   **-0.000005 / 100.000 % PASS** on both gfx1100 (`fingon`) and gfx1151 (`halo`) — the `-0.000005` is the F32
+   MMB residual, not the new kernel.  Census on both: `MMB_Q50_CENSUS ... gemms=496 dense_128=272 dense_64=96
+   glu_pairs=64 fallback=0(...)`.  `GGML_CUDA_MMB_DENSE=1` (and `DENSE_TYPES` selecting the type) makes the
+   exact path yield on gfx11 and reproduces the old generic BF16 tile's **0.015982 / 96.848 %** cost on both;
+   `=0` and `MMB=0` stay exact.  `test-backend-ops` on both: `MUL_MAT` q5_0 68/68, q8_0 133/133, iq4_nl 98/98,
+   iq3_s 61/61; `MUL_MAT_FUSION` 1/1/1/162; `MUL_MAT_ID` 1609/1609.  Same-seed greedy text default == `MMB=0`
+   `96 chars sha=db556809f0e6` on both.  The new `1536x1536` cases reach the 128x128 tile on gfx1100
+   (`nsm*2 = 96`) at default `min_t=128` (`dense_128=1 dense_64=4`).
+3. **Speed (2 interleaved `llama-bench` rounds, `--lazy-mode off`, `-ngl 99 -fa 1 -p 512,2048,4096 -n 0 -b 2048
+   -ub 2048 -r 2 -t 8`, `ROCBLAS_USE_HIPBLASLT=0`).**  gfx1100 r557 default 1281.4/1354.6/1339.7 t/s vs r556
+   default 1233.8/1270.7/1256.9 (**+3.9 / +6.6 / +6.6 %**) and vs old BF16 opt-in 1238.5/1312.8/1300.6
+   (**+3.5 / +3.2 / +3.0 %**); gfx1151 r557 default 543.7/525.0/517.2 t/s vs r556 default 395.5/449.3/445.1
+   (**+37.5 / +16.9 / +16.2 %**) and vs old BF16 opt-in 500.7/487.3/484.3 (**+8.6 / +7.7 / +6.8 %**).  The
+   exact path now beats the pre-S10 BF16 tile on both gfx11 boxes; the BF16 tile stays only as the opt-in
+   numerical trade.
+4. **A skipped MMB routed slot (`id = -1`) must be written as zero, not left unwritten.**  `mmb.cu`'s
+   `ggml_cuda_mul_mat_id_mmb` and `ggml_cuda_mul_mat_id_mmb_glu` passed `dst = nullptr` to
+   `ggml_cuda_launch_mm_ids_helper`, so on gfx1151 (whose default enables routed MMB) `MUL_MAT_ID skip=1` left
+   NaN in skipped rows; this was pre-existing in r556 (reproduced with the new exact paths disabled) and fixed
+   by passing the real destination and strides.  Verified on halo: `MUL_MAT_ID` **1609/1609**, `MUL_MAT_ID -p
+   skip=1` **460/460**, `MUL_MAT_FUSION -p skip=1` **337/337** (pre-fix 1605/1609 / 456/460).
+5. **RDNA4 and delivery.**  Canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**, `gate-mmb-fp8.sh` PASS,
+   `gate-mmb-i8.sh` PASS (21/0/3), coherence Qwen3.5-4B Q8_0 seed 42 n20 `-c 2048` **1c5d32ac537d**,
+   `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK, `check-gpu-faults.sh` clean, `validate-set.sh` PASS
+   (strict 21/21, tree match, closure 0, rung 0 unexplained / 2 new defines, credit clean).
+
+Record: `WORKLOG.md` 261218.010-.011; `patches/README.md` 261218.010; `DIAGNOSTIC.md` §10.2/§10.6-§10.9;
+`ENVIRONMENT.md` §10.2/§10.5-§10.8; `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`;
+`archive/work/rdna3-mmb-exact-dense/`; predecessor `archive/work/rdna3-mmb-bf16-precision/`.

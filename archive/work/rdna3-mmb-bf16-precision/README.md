@@ -12,6 +12,10 @@ Recorded in `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `wip/co
 `logs/` here.  This campaign existed because the r532 Q5_0 precision fix (contributor PR #529) was deliberately
 **scoped to RDNA4**; the measurements below are the original debt record.
 
+**Follow-up resolved at r557:** Option B landed as the default-on exact per-32 `Q8_1 x INT8-WMMA` dense path
+on gfx1100/gfx1151 (Q5_0/Q8_0/IQ4_NL/IQ3_S, gfx11 16-byte WMMA fragment); see
+[`../rdna3-mmb-exact-dense/`](../rdna3-mmb-exact-dense/README.md) and `INVARIANTS.md` r557.
+
 ## What happened (2026-12-15, r532)
 
 PR #529 replaced RDNA4's default 7-bit-BF16 Q5_0 dense tile with an exact per-32 `Q8_1 x Q5_0` INT8-WMMA path
