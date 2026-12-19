@@ -1,4 +1,4 @@
-From b6bfec11dad961e922f54f2393fb1fcdad1e4ff9 Mon Sep 17 00:00:00 2001
+From be4d545ce3d209dcd8c89bdc1450a363d6857b1c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -51,6 +51,8 @@ Qwen4-35B-A3B Q8_0 prefill, 3 GPUs -sm tensor).  Bit-identical: same greedy hash
 reference at -n 1000 -ub 2048 and prefill-logit KLD -0.000001 / 100.000 %.  Measured +2.2-3.4 %
 pp2048 at -ub 2048 (the same ~+2.3 % upstream's d820375bd direct depthwise conv showed, which is not
 adopted: its FMA arithmetic moves greedy text and fails gate-prefill-logits at 0.0198 / 94.7 %).
+
+r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): wddm-mem.cu -- factored the thread-safe D3DKMT VMI proc cache (wddm_vmi_api) and added wddm_local_vmi_avail(), which reads this process's WDDM LOCAL segment-group Budget - CurrentUsage; a later block clamps wddm_free() to it on discrete GPUs.
 ---
  common/common.h                               |   5 +-
  ggml/include/ggml-ext.h                       |   1 +
@@ -124,7 +126,7 @@ adopted: its FMA arithmetic moves greedy text and fails gate-prefill-logits at 0
  ggml/src/ggml-cuda/top-k.cu                   |  40 +-
  ggml/src/ggml-cuda/topk-moe.cu                |   3 +
  ggml/src/ggml-cuda/unary.cuh                  |  16 +
- ggml/src/ggml-cuda/wddm-mem.cu                | 238 +++++
+ ggml/src/ggml-cuda/wddm-mem.cu                | 276 ++++++
  ggml/src/ggml-hip/CMakeLists.txt              |   3 +
  ggml/src/ggml.c                               |  35 +
  src/llama-graph.cpp                           |   1 +
@@ -135,7 +137,7 @@ adopted: its FMA arithmetic moves greedy text and fails gate-prefill-logits at 0
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 83 files changed, 5254 insertions(+), 740 deletions(-)
+ 83 files changed, 5292 insertions(+), 740 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -1853,7 +1855,7 @@ index 54cd86232..d4eeaef39 100644
 +// The verify-band (2..MMVQ_MAX_BATCH_SIZE tokens) alpha+beta row-concat launch with the epilogue.
  int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-index a9337ceea..1fde04295 100644
+index a13bb3237..eb4150bfa 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 @@ -67,6 +67,7 @@ static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_
@@ -2695,7 +2697,7 @@ index 489fa5935..9cdc6d523 100644
      if (ok) {
          GGML_LOG_WARN("%s: device %d: PASS (reserved %zu MiB in %zu x %zu MiB units, prefix + span growth, "
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index bbad72ae5..a22aedc5c 100644
+index 5ce9f6f32..85f107c45 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -40,6 +40,7 @@
@@ -3054,7 +3056,7 @@ index bbad72ae5..a22aedc5c 100644
  
      return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
  }
-@@ -6720,9 +6803,23 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -6730,9 +6813,23 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
  
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
@@ -3078,7 +3080,7 @@ index bbad72ae5..a22aedc5c 100644
      }
      if (strcmp(name, "ggml_backend_comm_free") == 0) {
          return (void *)ggml_backend_cuda_comm_free;
-@@ -6730,11 +6827,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -6740,11 +6837,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
          return (void *)ggml_backend_cuda_comm_allreduce_tensor;
      }
@@ -3106,7 +3108,7 @@ index bbad72ae5..a22aedc5c 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -6849,8 +6962,15 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -6859,8 +6972,15 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
  
      // wip/moe-expert-cache Phase 1a: parse the env, allocate/report the arena (no-op if disabled).
          static bool vmm_st_done = false;
@@ -8300,10 +8302,10 @@ index 693539dca..e3a8d589f 100644
 +void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sig, ggml_tensor * mul, ggml_tensor * add);
 +int  ggml_cuda_sigmoid_mul_add_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/wddm-mem.cu b/ggml/src/ggml-cuda/wddm-mem.cu
-index e27c721eb..2837cba56 100644
+index e27c721eb..3001c7fa3 100644
 --- a/ggml/src/ggml-cuda/wddm-mem.cu
 +++ b/ggml/src/ggml-cuda/wddm-mem.cu
-@@ -30,15 +30,114 @@
+@@ -30,15 +30,152 @@
  
  namespace {
  
@@ -8327,6 +8329,26 @@ index e27c721eb..2837cba56 100644
      return fn;
  }
  
++struct wddm_vmi_procs {
++    wddm_open_luid_fn open_luid = nullptr;
++    wddm_close_adp_fn close_adp = nullptr;
++    wddm_query_vmi_fn query_vmi = nullptr;
++};
++
++const wddm_vmi_procs & wddm_vmi_api() {
++    static const wddm_vmi_procs api = [] {
++        wddm_vmi_procs p;
++        HMODULE gdi = wddm_gdi();
++        if (gdi != nullptr) {
++            p.open_luid = (wddm_open_luid_fn) GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
++            p.close_adp = (wddm_close_adp_fn) GetProcAddress(gdi, "D3DKMTCloseAdapter");
++            p.query_vmi = (wddm_query_vmi_fn) GetProcAddress(gdi, "D3DKMTQueryVideoMemoryInfo");
++        }
++        return p;
++    }();
++    return api;
++}
++
 +bool wddm_query_vmi(const LUID & luid,
 +                    D3DKMT_QUERYVIDEOMEMORYINFO & nonlocal_out,
 +                    D3DKMT_QUERYVIDEOMEMORYINFO * local_out = nullptr,
@@ -8334,24 +8356,13 @@ index e27c721eb..2837cba56 100644
 +    if (local_ok_out != nullptr) {
 +        *local_ok_out = false;
 +    }
-+    static const auto open_luid = [] {
-+        HMODULE gdi = wddm_gdi();
-+        return gdi ? (wddm_open_luid_fn) GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : nullptr;
-+    }();
-+    static const auto close_adp = [] {
-+        HMODULE gdi = wddm_gdi();
-+        return gdi ? (wddm_close_adp_fn) GetProcAddress(gdi, "D3DKMTCloseAdapter") : nullptr;
-+    }();
-+    static const auto query_vmi = [] {
-+        HMODULE gdi = wddm_gdi();
-+        return gdi ? (wddm_query_vmi_fn) GetProcAddress(gdi, "D3DKMTQueryVideoMemoryInfo") : nullptr;
-+    }();
-+    if (open_luid == nullptr || close_adp == nullptr || query_vmi == nullptr) {
++    const wddm_vmi_procs & api = wddm_vmi_api();
++    if (api.open_luid == nullptr || api.close_adp == nullptr || api.query_vmi == nullptr) {
 +        return false;
 +    }
 +    D3DKMT_OPENADAPTERFROMLUID open = {};
 +    open.AdapterLuid = luid;
-+    if (open_luid(&open) != 0) {
++    if (api.open_luid(&open) != 0) {
 +        return false;
 +    }
 +    D3DKMT_QUERYVIDEOMEMORYINFO vmi = {};
@@ -8359,14 +8370,14 @@ index e27c721eb..2837cba56 100644
 +    vmi.hAdapter             = open.hAdapter;
 +    vmi.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL;
 +    vmi.PhysicalAdapterIndex = 0;
-+    const NTSTATUS st = query_vmi(&vmi);
++    const NTSTATUS st = api.query_vmi(&vmi);
 +    if (local_out != nullptr) {
 +        D3DKMT_QUERYVIDEOMEMORYINFO vloc = {};
 +        vloc.hProcess             = GetCurrentProcess();
 +        vloc.hAdapter             = open.hAdapter;
 +        vloc.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
 +        vloc.PhysicalAdapterIndex = 0;
-+        if (query_vmi(&vloc) == 0) {
++        if (api.query_vmi(&vloc) == 0) {
 +            *local_out = vloc;
 +            if (local_ok_out != nullptr) {
 +                *local_ok_out = true;
@@ -8375,11 +8386,40 @@ index e27c721eb..2837cba56 100644
 +    }
 +    D3DKMT_CLOSEADAPTER close = {};
 +    close.hAdapter = open.hAdapter;
-+    (void) close_adp(&close);
++    (void) api.close_adp(&close);
 +    if (st != 0) {
 +        return false;
 +    }
 +    nonlocal_out = vmi;
++    return true;
++}
++
++// Returns this process's remaining WDDM local-VRAM budget (Budget - CurrentUsage).
++// Past Budget, WDDM silently demotes allocations to SYSMEM instead of refusing them,
++// leading to 0xC0000005 / TDR faults in amdhip64_7.dll (issue #219).
++bool wddm_local_vmi_avail(const LUID & luid, size_t & avail_out) {
++    const wddm_vmi_procs & api = wddm_vmi_api();
++    if (api.open_luid == nullptr || api.close_adp == nullptr || api.query_vmi == nullptr) {
++        return false;
++    }
++    D3DKMT_OPENADAPTERFROMLUID open = {};
++    open.AdapterLuid = luid;
++    if (api.open_luid(&open) != 0) {
++        return false;
++    }
++    D3DKMT_QUERYVIDEOMEMORYINFO vloc = {};
++    vloc.hProcess             = GetCurrentProcess();
++    vloc.hAdapter             = open.hAdapter;
++    vloc.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
++    vloc.PhysicalAdapterIndex = 0;
++    const NTSTATUS st = api.query_vmi(&vloc);
++    D3DKMT_CLOSEADAPTER close = {};
++    close.hAdapter = open.hAdapter;
++    (void) api.close_adp(&close);
++    if (st != 0 || vloc.Budget == 0 || vloc.Budget == ~0ULL || vloc.CurrentUsage == ~0ULL) {
++        return false;
++    }
++    avail_out = vloc.CurrentUsage < vloc.Budget ? (size_t) (vloc.Budget - vloc.CurrentUsage) : 0;
 +    return true;
 +}
 +
@@ -8418,7 +8458,7 @@ index e27c721eb..2837cba56 100644
  bool wddm_enabled() {
      static const bool on = [] {
          const char * v = getenv("GGML_CUDA_WDDM_FREE");
-@@ -51,12 +150,17 @@ bool wddm_enabled() {
+@@ -51,12 +188,17 @@ bool wddm_enabled() {
  // ORDINAL, which is the index every caller here has (`hipGetDevice()`), not a table position.
  struct wddm_device {
      std::once_flag luid_once;
@@ -8436,7 +8476,7 @@ index e27c721eb..2837cba56 100644
          hipDeviceProp_t prop;
          // `ordinal` is the runtime's own device id (both callers read it from `hipGetDevice()`), which is what
          // `hipGetDeviceProperties` takes -- so it is passed through UNCHANGED.  It must NOT go through
-@@ -72,8 +176,15 @@ wddm_device g_wddm_device[WDDM_MAX_DEVICES];
+@@ -72,8 +214,15 @@ wddm_device g_wddm_device[WDDM_MAX_DEVICES];
          }
          static_assert(sizeof(d.luid) == sizeof(prop.luid), "LUID size");
          memcpy(&d.luid, prop.luid, sizeof(d.luid));
@@ -8452,7 +8492,7 @@ index e27c721eb..2837cba56 100644
  
  // every process's free memory in the adapter's local segments (by runtime ORDINAL)
  bool wddm_free(int ordinal, size_t & free_out) {
-@@ -120,6 +231,7 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total) {
+@@ -120,6 +269,7 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total) {
      }
      int device = 0;   // the runtime ORDINAL (not a table position): what `wddm_free` and the log line want
      if (hipGetDevice(&device) != hipSuccess) {
@@ -8460,7 +8500,7 @@ index e27c721eb..2837cba56 100644
          return err;
      }
      if (device < 0 || device >= WDDM_MAX_DEVICES) {
-@@ -211,16 +323,31 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
+@@ -211,16 +361,31 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
                  prefix = a == b;
              }
      int ver = 0;
@@ -8492,7 +8532,7 @@ index e27c721eb..2837cba56 100644
  
      // All-process resident shared bytes from D3DKMT_QUERYSTATISTICS_SEGMENT (aperture segments), plus
      // per-adapter LOCAL VRAM overflow demoted to SYSMEM across ALL visible discrete HIP adapters.
-@@ -243,8 +370,119 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
+@@ -243,8 +408,119 @@ bool ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * syste
      // Note on sentinels: on WDDM 3.x the implicit SYSMEM aperture segment reports `CommitLimit == ~0ULL`
      // (UINT64_MAX sentinel); `wddm_query_aperture_stats` skips `~0ULL` and prefers `VMI.NON_LOCAL` for
      // Budget / AvailableForReservation.
@@ -8528,7 +8568,7 @@ index e27c721eb..2837cba56 100644
 +    if (budget == 0) {
          return false;
 +    }
-+
+ 
 +    unsigned long long max_ap_res       = cur_ap_res;
 +    unsigned long long base_shared      = cur_ap_res > cur_vram_spill ? (cur_ap_res - cur_vram_spill) : 0;
 +    if (cur_vmi_nonlocal > base_shared) {
@@ -8539,7 +8579,7 @@ index e27c721eb..2837cba56 100644
 +    LUID seen_luids[WDDM_MAX_DEVICES];
 +    int  n_seen = 1;
 +    seen_luids[0] = cur_luid;
- 
++
 +    int n_dev = 0;
 +    const hipError_t n_dev_err = hipGetDeviceCount(&n_dev);
 +    if (n_dev_err != hipSuccess) {

@@ -7693,3 +7693,64 @@ notices remain, they are device-codegen notices, not compiler diagnostics).
 
 Record: `WORKLOG.md` 261219.013; `patches/README.md` 261219.013; `patches/FILE-SET-RETIREMENTS.tsv`
 (4 r570->r571 rows for the `ggml.h` shrink); `scripts/check-hub-header-churn.py`; `MANIFESTS.md` check 13.
+
+## r572 (2026-12-19, contributor PRs #565 + #569, @zhq445078388, register; widened to Linux at review) — WDDM local-budget clamp, `--fit` MoE slab headroom, and the HIP slab-inactive optional-allocation floor
+
+1. **Windows WDDM free VRAM is clamped to this process's local budget on discrete GPUs; Linux has no equivalent gap.**
+   `wddm_free()` previously used only adapter-wide `D3DKMT` segment statistics, so on Windows WDDM `--fit` could
+   over-pack a discrete GPU by ~916 MiB/GPU (31 556 MiB per-process local budget vs 32 472 MiB raw HIP free on a
+   32 GiB R9700) and hit `0xC0000005` / TDR on request 1.  `wddm_local_vmi_avail()` now reads
+   `D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL` `Budget - CurrentUsage` (closing the adapter handle unconditionally) and
+   `wddm_free()` takes the minimum on `!integrated` devices only; APUs/iGPUs and `GGML_CUDA_WDDM_FREE=0` are
+   unchanged, and the once-per-device INFO line appends `(local-budget clamped)` when that bound wins.  On Linux
+   `hipMemGetInfo()` already accounts other processes (measured with a 4 GiB holder on gfx1201: a second process
+   read free 32 552 → 28 454 MiB), so no Linux clamp is owed.  The TU is wholly inside `_WIN32 && GGML_USE_HIP`:
+   the Linux full-TU `-E -P` stream is byte-identical (sha256 `1acdebeb3866c34a…`) and the Windows branch parses
+   with 0 errors (minimal stubs; the contributor's Windows 11 / 2x R9700 arms are theirs).  Blocks `0007` +
+   `0012`.
+
+2. **`--fit` reserves the slab headroom floor on every non-refused discrete GPU whenever any host experts exist,
+   and Step 4 is monotonic across devices.**  `common_fit_cache_reserve::margin()` takes `any_host_experts` so a
+   device with `host_bytes == 0` (e.g. GPU 0 under `-ncmoe`) still gets max(base, `slab_headroom`) while the arena
+   term stays scoped to `host_bytes > 0`; a MoE fit that self-overflows experts to host after a pinned-context
+   over-budget Step 2 raises discrete margins to the slab headroom floor before sizing targets; and Step 4's
+   false-position and extra-layer acceptance checks are guarded with `fits_up_to(mem_cand, id)` over `jd <= id`, so
+   fitting a later device cannot push an earlier one past its target.  This is OS-independent and Linux-beneficial
+   because the slab is on by default there: measured on gfx1201 with `llama-fit-params`, `Qwen3.8-Flash-Next
+   UD-Q4_K_XL` 2-GPU `-c 32768` raises both margins 1024 → 1664 MiB (`raising margin ... slab headroom for MoE host
+   offload`) and moves the overflow targets one layer's worth; `Qwen4-35B-A3B Q8_0 -ncmoe 18` raises ROCm0
+   1024 → 1664 MiB while ROCm1 stays 4307 MiB.  Block `0014`.
+
+3. **A slab-inactive optional-allocation free-VRAM floor applies on every HIP build (widened from Windows-only at
+   review), and the static H2D reserve is omitted on Linux when the slab is inactive.**  On Windows HIP the slab
+   defaults off, and on Linux it is inactive for a dense model, a declined slab or `GGML_CUDA_SLAB=0`; in that
+   state `optional_alloc_within_free_cap()` used to return true unconditionally and let `fattn_stage_try_get`,
+   `h2d_stage_buffer` and `h2d_scratch` drain VRAM.  It now takes the incremental request `alloc_bytes` and
+   refuses an optional allocation that would leave less than `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` free
+   (default 768 MiB; auto-raised to max(768, `GGML_CUDA_LOW_FREE_MIB` + 256, `GGML_CUDA_MIN_FREE_MIB`);
+   `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB=0` or `GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT=0` disables it) with a
+   once-per-device WARN and a fail-soft caller fallback.  `h2d_scratch` is now also under the existing 50 % cap
+   when the slab is active on Linux.  With the live floor covering H2D allocations, `ggml_backend_cuda_h2d_stage_bound()`
+   omits the static worst-case reserve whenever the slab is inactive on HIP (Windows unset/`=0` parity, widened to
+   Linux): measured `llama-fit-params` Qwen4 Q8_0 `-ncmoe 18` with `GGML_CUDA_SLAB=0` drops the compute projection
+   6625/8163 → 481/2019 MiB (no +6144 MiB/GPU jump; margins still follow the headroom getter: 1024/3667 vs
+   1664/4307 for slab off/on).  `ggml_backend_cuda_device_slab_headroom_bytes()` keeps Windows unset/`=0` parity
+   and uses `ggml_cuda_slab_configured()` on Linux HIP (old values); non-HIP keeps its `getenv` path.  Blocks
+   `0001` + `0012`.  The Linux floor refusal was exercised on a dense `Qwen3.5-4B-Q8_0` prefill with
+   `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB=999999999`: the refusal line fires and the run completes with the same
+   greedy text.
+
+4. **`sched->pipe_n_host` is per-graph state and is reset at split-scan entry.**  `ggml_backend_sched_pipe_begin()`
+   appended split ids to `pipe_host[pipe_n_host++]` but only cleared it on the narrow release path, which runs
+   only while `pipe_held` is true; a refused `stage_buffer()` (this WDDM floor, the slab G4 cap on Linux, or
+   `GGML_CUDA_NO_PEER_COPY`) left stale ids for a split of the next graph to match into
+   `GGML_ASSERT(backend->iface.event_record != NULL)`, and consecutive wide graphs accumulated duplicates.  The
+   reset is OS-independent.  Block `0019`.
+
+Evidence: `WORKLOG.md` 261219.015; `patches/README.md` 261219.015; `CONTRIBUTORS.md` (PRs #565/#569);
+`archive/work/fix-fit-wddm-local-vmi-and-moe-slab-headroom-r565/`;
+`archive/work/fix-win32-optional-alloc-floor-and-slab-headroom-r565/`; Linux gates: `validate-set.sh` PASS,
+whole-set `all` build rc 0, coherence 4B `1c5d32ac537d`, host-expert pinned arms identical, `gate-host-pool`
+61/61, `gate-stage-keepup` PASS, `gate-fit-staging` PASS, `gate-kv-window-split` PASS, `gate-two-lane-prefill`
+15/15, `gate-host-expert-text --quick` PASS, canonical `gate-prefill-logits` 0.000017 / 99.922 %, `check-shlib-symbols`
+16/16, `check-gen-docs` ok, Windows portability/paths OK.

@@ -16,6 +16,72 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.015 (r572) -- contributor PRs #565 + #569 folded: WDDM local-budget clamp and `--fit` MoE slab headroom, plus the HIP slab-inactive optional-allocation floor widened to Linux
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r572`, base `c4b6890f8`, derived tip
+`e1115a4b2`, applied tree `75d32cb512c6d5f911be12393eb900d9e73578d0`, 20 official + 0300 temporary = 21 default,
+0 optional).**  Two open contributor PRs by @zhq445078388 were assessed as accurate and folded into existing
+blocks by current line ownership; both preserve the contributor's Windows evidence and add a Linux-visible
+benefit.
+
+* **PR #565, folded into blocks `0007` + `0012` + `0014`.**  `wddm-mem.cu` (`0007` proc cache,
+  `wddm_local_vmi_avail()`; `0012` `wddm_free()` clamp and `(local-budget clamped)` log) clamps a discrete GPU's
+  Windows WDDM free figure to this process's `D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL` `Budget - CurrentUsage`; APUs and
+  `GGML_CUDA_WDDM_FREE=0` are unchanged.  `common/fit.cpp` (`0014`): `margin()` reserves the slab headroom floor on
+  every non-refused discrete GPU whenever any host experts exist; self-overflow MoE fits raise margins to the slab
+  headroom floor before sizing targets; Step 4 acceptance checks `fits_up_to(mem_cand, id)` over `jd <= id`.  The
+  PR body named `0001` + `0007` + `0014`; the current `wddm_free()` lines are block `0012`'s.  On Linux the fit fix
+  is live (slab default on): `llama-fit-params` Flash-Next 2-GPU `-c 32768` margins 1024 → 1664 MiB and targets
+  shifted (one more layer's experts overflow to host); Qwen4 `-ncmoe 18` ROCm0 margin 1024 → 1664 MiB, ROCm1
+  unchanged 4307 MiB.  The WDDM clamp has no Linux analogue: Linux `hipMemGetInfo()` already reflects another
+  process's VRAM (measured 4 GiB holder: free 32 552 → 28 454 MiB from a second process).
+* **PR #569, folded into blocks `0001` + `0012` + `0019`, widened to Linux at review.**  `common-context.cuh`
+  (`0012`) makes `optional_alloc_within_free_cap()` take the incremental request and adds a slab-inactive
+  free-VRAM floor (`GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB`, default 768 MiB, auto-raised by
+  `GGML_CUDA_LOW_FREE_MIB + 256` / `GGML_CUDA_MIN_FREE_MIB`, disabled by `0` or `GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT=0`),
+  routing `fattn_stage_try_get`, `h2d_stage_buffer` and `h2d_scratch` through it; **the floor guard was widened
+  from `_WIN32 && GGML_USE_HIP` to `GGML_USE_HIP`** so Linux dense models, declined slabs and `GGML_CUDA_SLAB=0`
+  get the same fail-soft protection (verified on dense 4B with `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB=999999999`:
+  refusal line fires, same greedy text, run completes).  `h2d_scratch` is under the existing slab-active 50 % cap
+  on Linux too.  `ggml-cuda.cu` / `ggml-cuda-moe-cache-hooks.cu` (`0001`) align Windows unset/`=0` and use
+  `ggml_cuda_slab_configured()` on Linux, and **widened**: `ggml_backend_cuda_h2d_stage_bound()` now omits the
+  static worst-case H2D reserve on Linux too when the slab is inactive, so `GGML_CUDA_SLAB=0` no longer inflates
+  the `--fit` compute projection by +6144 MiB/GPU (measured 6625/8163 → 481/2019 MiB on Qwen4 Q8_0 `-ncmoe 18`;
+  slab headroom still follows configured: margins 1024/3667 vs 1664/4307).  `ggml-backend.cpp` (`0019`) resets
+  `sched->pipe_n_host = 0` at `ggml_backend_sched_pipe_begin()` entry (OS-independent; protects Linux slab-G4
+  refusals and consecutive wide graphs).  The PR body named `0001`/`0007`/`0012`/`0019`; all common-context hunks
+  are current block `0012` lines.
+
+**Docs / credit.**  `ENVIRONMENT.md` §1.3 adds `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` and updates
+`GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT` (HIP slab-inactive); `DIAGNOSTIC.md` §1.3 updates
+`GGML_CUDA_WDDM_FREE` with the local-budget clamp; `CONTRIBUTORS.md` adds PRs #565/#569 rows; `patches/README.md`
+261219.015 amendment + per-block notes; `INVARIANTS.md` r572; submissions archived under
+`archive/work/fix-fit-wddm-local-vmi-and-moe-slab-headroom-r565/` and
+`archive/work/fix-win32-optional-alloc-floor-and-slab-headroom-r565/` (`AS-SUBMITTED`, README, RESOLUTION).
+
+**Verification on the r572 tree (gfx1201, ROCm 10.2).**  Whole-set `all` build rc 0 (`build-rocm`, UI=0);
+`validate-set.sh` PASS (strict 21/21, checksums, tree `75d32cb512c6d5f911be12393eb900d9e73578d0`, rung
+reconciliation 0 unexplained/0 new, closure **0**, syntax 66 == ratchet, credit OK, hub-header churn OK, headers OK);
+`check-gen-docs.sh` ok; `check-shlib-symbols.sh` 16/16; `check-windows-portability.sh` OK;
+`check-windows-paths.sh` 6599 paths safe; coherence dense 4B `100 chars sha=1c5d32ac537d`; host-expert Qwen4 Q4_K_XL
+2-GPU `-sm layer`/`-sm tensor` pinned arms completed cleanly; `gate-host-pool.sh` **61/61**; `gate-stage-keepup.sh`
+**PASS** (A-D probe/decline/kill-switch/text, E layer-split stage-slot ownership, F per-device floor, G tensor-split
+in-place consume); `gate-fit-staging.sh` **PASS**; `gate-kv-window-split.sh` **PASS** (all arms + fit arms);
+`gate-two-lane-prefill.sh` **15/15**; `gate-host-expert-text.sh --quick` **PASS** (2/2 identical `337 chars
+sha=bed4f0c88454`, GPU journal clean); canonical `gate-prefill-logits.sh` **PASS 0.000017 / 99.922 %** (GPU journal
+clean); Windows checks: `wddm-mem.cu` Linux full-TU `-E -P` stream byte-identical old vs new (sha256
+`1acdebeb3866c34a…`), Windows-target parses: `ggml-cuda-moe-cache-hooks.cu` rc 0, `ggml-cuda.cu` only the two
+pre-existing `_putenv_s` errors, `wddm-mem.cu` rc 0 with minimal Windows stubs.  The contributors' Windows 11 /
+2x R9700 arms remain theirs.  `ggml_cuda_slab_active` on Linux dense models is false (slab armed only for
+host-expert models), which is why the widened floor and H2D-bound omission are live Linux paths.
+
+**Remotes.**  `fingon` (gfx1100) and `halo` (gfx1151) were at r571; remote builds were not run for this fold (no
+arch-specific kernel changed; primary gfx1201 build/gates above plus arch-independent host/scheduler code).
+
+**Records:** `patches/README.md` 261219.015; `INVARIANTS.md` r572; `CONTRIBUTORS.md` (@zhq445078388, PRs #565/#569);
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` §1.3; `archive/work/fix-fit-wddm-local-vmi-and-moe-slab-headroom-r565/`;
+`archive/work/fix-win32-optional-alloc-floor-and-slab-headroom-r565/`; `release.json`.
+
 ## 261219.012 (r570) -- release actions: tag v20-c4b6890f8-r570, delivery push, fork refresh (tip f6ca9b9bc, tree e3d4153f), CI green, issue #563 answered and closed, containers pending
 
 **What was published.**  The r570 resolution commit `87bce03e73e0d2c627848c22fe33dc46a26d646d` on delivery `main`

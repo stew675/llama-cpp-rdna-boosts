@@ -54,6 +54,18 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.015 amendment (r572, contributor PRs #565 + #569, register @zhq445078388): WDDM local-budget clamp and `--fit` MoE slab headroom (`0007` + `0012` + `0014`), and the Windows optional-alloc floor / `SLAB=0` parity / scheduler `pipe_n_host` reset (`0001` + `0012` + `0019`)
+
+**What it carries.**  (1) PR #565: `wddm-mem.cu` factors the thread-safe `D3DKMT` VMI proc cache (`wddm_vmi_api`) and adds `wddm_local_vmi_avail()` (LOCAL segment group `Budget - CurrentUsage`); `wddm_free()` clamps a discrete GPU (`!integrated`) to it and logs `(local-budget clamped)` once, leaving APUs/iGPUs and `GGML_CUDA_WDDM_FREE=0` unchanged (blocks `0007` for the proc cache / helper, `0012` for the clamp and log).  `common/fit.cpp` (block `0014`): `common_fit_cache_reserve::margin()` takes `any_host_experts` so every non-refused discrete device gets the `ggml_backend_dev_slab_headroom_bytes()` floor whenever any host experts exist (arena bytes stay scoped to devices with `host_bytes > 0`); a MoE fit that self-overflows experts to host after a pinned-context over-budget Step 2 raises discrete margins to the slab headroom floor before sizing targets; and Step 4's false-position and extra-layer acceptance checks use `fits_up_to(mem_cand, id)` over `jd <= id`, so fitting a later device cannot push an earlier one past target.  (2) PR #569: `common-context.cuh` (block `0012`) makes `optional_alloc_within_free_cap()` take the incremental request (`alloc_bytes`) and, when the movable-boundary slab is inactive, refuse an optional allocation that would leave less than `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` (default 768 MiB, auto-raised by `GGML_CUDA_LOW_FREE_MIB + 256` / `GGML_CUDA_MIN_FREE_MIB`; `0` disables; `GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT=0` disables both) free, routing `fattn_stage_try_get`, `h2d_stage_buffer` and `h2d_scratch` through it; **widened at review so the floor applies on every HIP build when the slab is inactive** (Windows WDDM's default-off slab; on Linux dense models, a declined slab or `GGML_CUDA_SLAB=0`), not only `_WIN32`; `h2d_scratch` also goes through the existing slab-active cap on Linux (fail-soft fallback).  `ggml-cuda.cu` + `ggml-cuda-moe-cache-hooks.cu` (block `0001`) make both `--fit` slab hooks treat unset and explicit `GGML_CUDA_SLAB=0` identically on Windows HIP (headroom kept unless `GGML_CUDA_SLAB_HEADROOM_MIB=0`; no static H2D reserve), use `ggml_cuda_slab_configured()` for the Linux HIP headroom getter (same values as before), and **widened at review** omit the static H2D stage reserve on Linux too whenever the slab is inactive (since the slab-inactive free-VRAM floor now bounds live H2D allocations there as well; `GGML_CUDA_SLAB=0` stops adding the +6144 MiB/GPU compute-projection jump to `--fit`); non-HIP keeps its `getenv` path.  `ggml-backend.cpp` (block `0019`) resets `sched->pipe_n_host = 0` at `ggml_backend_sched_pipe_begin()` split-scan entry: the list was only cleared on the narrow release path (which runs only while `pipe_held`), so a refused `stage_buffer()` left stale split ids for a split of the next graph to match.
+
+**Block placement.**  The submissions named `0001` + `0007` + `0014` (PR #565) and `0001` + `0007` + `0012` + `0019` (PR #569); the fold follows the **current line ownership**: the clamped `wddm_free()` lines are block `0012`'s, all the `common-context.cuh` hunks the PR placed across `0001`/`0007`/`0012` are current block `0012` lines (so caller and changed signature stay in one rung), and the `ggml-backend.cpp` reset is block `0019`'s.  Closure stays 0; block syntax unchanged.
+
+**New / changed knobs.**  `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` and the updated `GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT` (ENVIRONMENT.md §1.3) and `GGML_CUDA_WDDM_FREE` (DIAGNOSTIC.md §1.3, now naming the local-budget clamp).
+
+**Windows evidence.**  The contributor's Windows 11 WDDM / 2x R9700 arms are theirs: `llama-fit-params` reads 31 556 MiB clamped (vs 32 472 HIP), margins 1024 -> 1664 and targets 29 842 MiB; the live `--fit on` server serves two disjoint 4K turns HTTP 200 with 0 warnings/flushes/asserts; `GGML_CUDA_SLAB` unset and `=0` read identically (84 051 MiB / 1 664 MiB / `-ts 18,31`) with the `HEADROOM_MIB=0` control; `MUL_MAT_ID` 1617/1617 and 3-arch compile.  The Linux record is in `WORKLOG.md` 261219.015 (`INVARIANTS.md` r572): full `all` build, `llama-fit-params` re-measure, coherence, the host-expert/staging/fit gates, prefill-logit, shlib, offline tests, Windows lints and the `_WIN32` TU preprocessor / Windows-target parse checks.
+
+**Credit:** @zhq445078388 (`yikuaier <445078388@qq.com>`, PRs #565 and #569).
+
 ### 261219.013 amendment (r571, issue #571): delivery-only ggml API declarations leave the hub header (`ggml.h`) for narrow feature headers; delivery-caused compile warnings removed
 
 **What it carries.**  (1) **Hub-header placement (issue #571).**  The delivery-only function
@@ -3277,6 +3289,8 @@ duration of a graph evaluation by block `0011`'s batch-gather matcher so a *late
 group is asked the same deferral question the loop asked the first one, and reset by an RAII guard.  Nothing reads
 them unless that fusion is armed (`DIAGNOSTIC.md` §44).
 
+**r572 amendment (contributor PR #569, @zhq445078388, widened to Linux at review).**  `ggml_backend_cuda_device_slab_headroom_bytes()` and `ggml_backend_cuda_h2d_stage_bound()` treat Windows unset/`GGML_CUDA_SLAB=0` identically (headroom kept unless `GGML_CUDA_SLAB_HEADROOM_MIB=0`), use `ggml_cuda_slab_configured()` for the Linux headroom getter, and omit the static worst-case H2D reserve on every HIP build whenever the slab is inactive (Windows parity, widened to Linux: `GGML_CUDA_SLAB=0` no longer adds +6144 MiB/GPU to the `--fit` compute projection).  Non-HIP keeps its `getenv` path.
+
 ### `0002` — F1 · the hybrid HIP all-reduce
 *+1659 / −9 · 3 files · absorbed r382 01 (51 %)*
 
@@ -3976,6 +3990,8 @@ context has no internal pipeline (`ar_pipeline == nullptr`, i.e. every mixed-arc
 amendment.
 
 **r525 (contributor PR #514, @zhq445078388): `dev_tmp` is skipped when the host-staged large kernel owns the large path (and on 3+ ranks).**  `GGML_CUDA_AR_LARGE_KERNEL=0` restores the 2-rank allocation; `INVARIANTS.md` r525.
+
+**r572 amendment (contributor PR #565, @zhq445078388).**  `wddm-mem.cu` factors the thread-safe `D3DKMT` VMI proc cache (`wddm_vmi_api`) and adds `wddm_local_vmi_avail()` (LOCAL segment-group `Budget - CurrentUsage`); a later block clamps `wddm_free()` to it on discrete GPUs.
 
 ### `0008` — F3 · the expert-cache engine
 
@@ -4782,6 +4798,8 @@ Record: `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-h
 
 **261215.017 (r536, PR #515):** block `0012` also carries the generalized `hc_gate_mix` generalization (exact RDNA4 INT8 `IQ4_NL`/`Q8_0`, BF16 opt-in, RDNA3/3.5 default at `mmb_min_t()`), the `hc_gate_mix:` teardown census and the `DSV4_HC_PRE` test cases (see the 261215.017 amendment above; `ENVIRONMENT.md` §10.9 / `DIAGNOSTIC.md` §10.10).
 
+**r572 amendment (contributor PRs #565 + #569, @zhq445078388, widened to Linux at review).**  (1) `wddm_free()` clamps a discrete GPU's free figure to `Budget - CurrentUsage` and logs `(local-budget clamped)` once (APUs/iGPUs and `GGML_CUDA_WDDM_FREE=0` unchanged).  (2) `optional_alloc_within_free_cap()` takes the incremental request and enforces the slab-inactive free-VRAM floor (`GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB`, default 768 MiB, auto-raised by `GGML_CUDA_LOW_FREE_MIB + 256` / `GGML_CUDA_MIN_FREE_MIB`; `0` or `OPTIONAL_ALLOC_MAX_FREE_PCT=0` disables) on every HIP build, not only `_WIN32` — Linux dense models, declined slabs and `GGML_CUDA_SLAB=0` are covered; `h2d_scratch` is also under the existing slab-active cap on Linux.
+
 ### `0013` — F5/F6 · the MTP draft family
 
 **r571 amendment (issue #571) -- `test-mtp-draft-vocab` uses the non-deprecated batch API.**  The test now builds with `llama_batch_ext_init` / `llama_batch_ext_set_embd_state` / `llama_process` / `llama_batch_ext_free`.
@@ -5001,6 +5019,8 @@ last block that touched each file); both stay, and the fit-path assignment
 like — do not reintroduce it.
 
 **r527 (contributor PR #520, @zhq445078388):** the streamed KV's window and attendance pool accept asymmetric K/V cell geometry.  `kv_window_setup()` tracks uniform `cell_k` and `cell_v` separately (`cell_sum += ck + cv`), so `--kv-window` composes with a compiled mixed K=q8_0 / V=q4_0|q5_1 cache (the VMM region growth and KV stage ring already handled per-tensor `nb1`); the attendance-pool geometry check does the same.  `ggml_kv_pool()` / `ggml_cuda_kv_pool()` now assert per-operand mirror/pool type agreement plus the shared cell grid instead of requiring K and V to share a type (the fill/verify kernels already use each operand's own row stride).  `INVARIANTS.md` r527.
+
+**r572 amendment (contributor PR #565, @zhq445078388).**  `common/fit.cpp`: `margin()` reserves the slab headroom floor on every non-refused discrete GPU when any host experts exist; self-overflowing MoE fits raise discrete margins to the slab headroom floor before sizing targets; Step 4 acceptance checks `fits_up_to(mem_cand, id)` over `jd <= id`.  OS-independent (Linux slab is default on).
 
 ### `0015` — F6 · the UMA GTT expert store
 
@@ -5534,6 +5554,8 @@ visible at `llama-cli`'s default verbosity.  Since r507 `--moe-cache-mib` transl
 that option and keeps the C-API `moe_cache = 1` branch documented.
 
 **Gate** `scripts/gate-two-lane-prefill.sh` (gate 67, 15/15 on gfx1201; `--self-test` on the pre-r502 build).
+
+**r572 amendment (contributor PR #569, @zhq445078388).**  `ggml_backend_sched_pipe_begin()` resets `sched->pipe_n_host = 0` at split-scan entry so stale split ids from a refused `stage_buffer()` / a previous graph cannot be matched by the next graph; OS-independent.
 
 ### `0300` — F0/F1 · TEMPORARY, `-sm relaxed-tensor`
 

@@ -1,4 +1,4 @@
-From d8d46fd4c8bc56a954e13c3cb704ad15e90dca18 Mon Sep 17 00:00:00 2001
+From 81a647342de27da5dc69845ba82c8aba181fef9f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -47,11 +47,13 @@ reporter's host defines `assert(expr)` non-variadically, so Clang 24 rejects the
 it here.  The single-element assertions are parenthesized too, so none relies on the element count.
 
 r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hunk for the RDNA4 GQA-6 prefill attention kernel (fattn-prefill-rdna4.cu in block 0004): include and dispatch call at the top of ggml_cuda_flash_attn_ext, ahead of the tile/mma selection.
+
+r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit MoE slab-headroom and Step 4 monotonicity.  margin() reserves the slab headroom floor on every non-refused discrete device when any host experts exist (arena bytes stay scoped to devices with host_bytes > 0); a MoE fit that overflows experts to host after a pinned-context over-budget Step 2 raises discrete margins to the slab headroom floor before sizing targets; and Step 4 acceptance (false-position plus the extra-layer probes) checks fits_up_to() over jd <= id so fitting a later device cannot push an earlier one past target.
 ---
  common/CMakeLists.txt                         |    2 +
  common/common.cpp                             |  529 +++-
  common/common.h                               |  171 +-
- common/fit.cpp                                | 1130 ++++++-
+ common/fit.cpp                                | 1180 ++++++-
  common/fit.h                                  |    7 +
  common/sampling.cpp                           |  432 ++-
  .../speculative-simple/speculative-simple.cpp |    8 +-
@@ -82,7 +84,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 34 files changed, 6793 insertions(+), 85 deletions(-)
+ 34 files changed, 6835 insertions(+), 93 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -1027,10 +1029,10 @@ index 014039666..6877ec350 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
 diff --git a/common/fit.cpp b/common/fit.cpp
-index e88977f57..f6c5560fb 100644
+index e88977f57..0bb958348 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -55,6 +55,225 @@ private:
+@@ -55,6 +55,230 @@ private:
      ggml_log_level min_level;
  };
  
@@ -1103,15 +1105,20 @@ index e88977f57..f6c5560fb 100644
 +    // The --fit margin for a device that owns `host_bytes` of host-resident experts, over the base
 +    // fit_params_target: max(base, slab headroom) + arena budget.  The headroom is additive-safe because
 +    // the arena lives INSIDE the slab while the headroom stays OUTSIDE it (both draw on the same free
-+    // VRAM); `max` rather than `+` avoids double-counting a large user target.
-+    int64_t margin(ggml_backend_dev_t dev, size_t host_bytes, int64_t base) const {
++    // VRAM); `max` rather than `+` avoids double-counting a large user target.  When `any_host_experts`
++    // is true, every non-refused discrete device gets the slab-headroom floor (even if `host_bytes == 0`,
++    // e.g. GPU 0 under `-sm layer -ncmoe`), while `+ arena` applies only where `host_bytes > 0`.
++    int64_t margin(ggml_backend_dev_t dev, size_t host_bytes, int64_t base, bool any_host_experts = false) const {
 +        int64_t m = base;
-+        if (host_bytes == 0 || arena_refused(dev)) {
++        if ((!any_host_experts && host_bytes == 0) || arena_refused(dev)) {
 +            return m;
 +        }
 +        const int64_t headroom = (int64_t) ggml_backend_dev_slab_headroom_bytes(dev);
 +        if (headroom > m) {
 +            m = headroom;
++        }
++        if (host_bytes == 0) {
++            return m;
 +        }
 +        int64_t arena;
 +        if (!cache_auto) {
@@ -1256,7 +1263,7 @@ index e88977f57..f6c5560fb 100644
  static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          const std::vector<std::string> & paths_model,
          const llama_model_params * mparams,
-@@ -64,7 +283,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -64,7 +288,12 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          uint32_t & hp_ngl_skip,
          uint32_t & hp_n_ctx_train,
          uint32_t & hp_n_expert,
@@ -1270,7 +1277,7 @@ index e88977f57..f6c5560fb 100644
      common_fit_log_scope log_scope(log_level);
  
      llama_model_params mparams_copy = *mparams;
-@@ -87,6 +311,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -87,6 +316,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
  
      llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
  
@@ -1295,7 +1302,7 @@ index e88977f57..f6c5560fb 100644
      for (const auto & [buft, mb] : memory_breakdown) {
          if (ggml_backend_buft_is_host(buft)) {
              ret.back().mb.model   += mb.model;
-@@ -104,6 +346,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -104,6 +351,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                  ret[i].mb.model   += mb.model;
                  ret[i].mb.context += mb.context;
                  ret[i].mb.compute += mb.compute;
@@ -1307,7 +1314,7 @@ index e88977f57..f6c5560fb 100644
                  break;
              }
          }
-@@ -149,7 +396,30 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -149,7 +401,30 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
@@ -1339,7 +1346,7 @@ index e88977f57..f6c5560fb 100644
      hp_ngl         = llama_model_n_layer_weights(model) - llama_model_n_layer_nextn(model);
      if (mparams->load_mtp) {
          hp_ngl    += llama_model_n_layer_nextn(model);
-@@ -159,6 +429,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -159,6 +434,27 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
      hp_n_ctx_train = llama_model_n_ctx_train(model);
      hp_n_expert    = llama_model_n_expert(model);
  
@@ -1367,7 +1374,7 @@ index e88977f57..f6c5560fb 100644
  
      common_memory_breakdown_print(ctx);
  
-@@ -263,11 +554,80 @@ common_device_memory_data_vec common_get_device_memory_data(
+@@ -263,11 +559,80 @@ common_device_memory_data_vec common_get_device_memory_data(
      return ret;
  }
  
@@ -1448,7 +1455,7 @@ index e88977f57..f6c5560fb 100644
      typedef std::vector<llama_device_memory_data> dmds_t;
      const llama_model_params default_mparams = llama_model_default_params();
  
-@@ -309,10 +669,48 @@ static void common_params_fit_impl(
+@@ -309,10 +674,48 @@ static void common_params_fit_impl(
                  measured = common_get_device_memory_data_impl(
                      extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
              } catch (const std::runtime_error & e) {
@@ -1499,7 +1506,7 @@ index e88977f57..f6c5560fb 100644
                  return;
              }
  
-@@ -344,10 +742,30 @@ static void common_params_fit_impl(
+@@ -344,10 +747,30 @@ static void common_params_fit_impl(
          }
      };
  
@@ -1531,7 +1538,7 @@ index e88977f57..f6c5560fb 100644
  
      // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
      const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
-@@ -359,11 +777,26 @@ static void common_params_fit_impl(
+@@ -359,11 +782,26 @@ static void common_params_fit_impl(
          if (n_streams > 1) {
              LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                  __func__, n_ctx_max, n_streams);
@@ -1559,7 +1566,7 @@ index e88977f57..f6c5560fb 100644
  
      const size_t nd = devs.size(); // number of devices
  
-@@ -373,7 +806,627 @@ static void common_params_fit_impl(
+@@ -373,7 +811,627 @@ static void common_params_fit_impl(
          margins.push_back(margins_s[0]);
      } else {
          for (size_t id = 0; id < nd; id++) {
@@ -1609,7 +1616,7 @@ index e88977f57..f6c5560fb 100644
 +            const int64_t before = margins[id];
 +            const bool refused = cache_reserve.arena_refused(devs[id]);
 +            refused_shared = refused_shared || (refused && host_expert_bytes[id] > 0);
-+            margins[id] = cache_reserve.margin(devs[id], host_expert_bytes[id], margins[id]);
++            margins[id] = cache_reserve.margin(devs[id], host_expert_bytes[id], margins[id], /*any_host_experts=*/ true);
 +            reserve_total += margins[id] - before;
 +        }
 +        if (refused_shared) {
@@ -1686,7 +1693,7 @@ index e88977f57..f6c5560fb 100644
 +                }
 +            }
 +            const int64_t tmargin = host_total > 0
-+                ? cache_reserve.margin(tdevs[id], host_bytes_t, (int64_t) margins_s[id])
++                ? cache_reserve.margin(tdevs[id], host_bytes_t, (int64_t) margins_s[id], /*any_host_experts=*/ true)
 +                : (int64_t) margins_s[id];
 +            ttarget[id] = std::max<int64_t>(0, (int64_t) free - tmargin);
 +            target_sum += ttarget[id];
@@ -2188,7 +2195,23 @@ index e88977f57..f6c5560fb 100644
          }
      }
  
-@@ -477,7 +1530,15 @@ static void common_params_fit_impl(
+@@ -459,6 +1517,7 @@ static void common_params_fit_impl(
+ 
+     // step 2: try reducing memory use by reducing the context size
+ 
++    bool step2_over_budget = false;
+     {
+         int64_t global_surplus = sum_projected_free;
+         if (nd == 0) {
+@@ -469,6 +1528,7 @@ static void common_params_fit_impl(
+             }
+         }
+         if (global_surplus < 0) {
++            step2_over_budget = true;
+             if (nd <= 1) {
+                 LOG_TRC("%s: cannot meet free memory target of %" PRId64 " MiB, need to reduce device memory by %" PRId64 " MiB\n",
+                     __func__, margins[0]/MiB, -global_surplus/MiB);
+@@ -477,7 +1537,15 @@ static void common_params_fit_impl(
                      "%s: cannot meet free memory targets on all devices, need to use %" PRId64 " MiB less in total\n",
                      __func__, -global_surplus/MiB);
              }
@@ -2205,7 +2228,15 @@ index e88977f57..f6c5560fb 100644
                  if (n_ctx_max > n_ctx_min_total) {
                      int64_t sum_used_target = sum_free;
                      if (nd == 0) {
-@@ -540,6 +1601,56 @@ static void common_params_fit_impl(
+@@ -524,6 +1592,7 @@ static void common_params_fit_impl(
+                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
+                             return;
+                         }
++                        step2_over_budget = false;
+                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
+                     } else {
+                         const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
+@@ -540,6 +1609,56 @@ static void common_params_fit_impl(
                  }
              } else {
                  LOG_TRC("%s: context size set by user to %" PRIu32 " -> no change\n", __func__, cparams->n_ctx);
@@ -2262,7 +2293,101 @@ index e88977f57..f6c5560fb 100644
              }
          }
      }
-@@ -989,11 +2100,14 @@ enum common_params_fit_status common_fit_params(
+@@ -714,6 +1833,22 @@ static void common_params_fit_impl(
+         return ret;
+     };
+ 
++    // When --fit itself is about to overflow MoE experts to host memory (Step 1 saw host_total == 0
++    // because no -ncmoe was given, yet Step 2 left the model over budget), raise each discrete
++    // device's margin to at least the slab headroom floor before sizing Step 3/4 targets.
++    if (hp_nex > 0 && host_total == 0 && step2_over_budget) {
++        for (size_t id = 0; id < nd; id++) {
++            if (!cache_reserve.shared_pool(devs[id])) {
++                const int64_t headroom = (int64_t) ggml_backend_dev_slab_headroom_bytes(devs[id]);
++                if (headroom > margins[id]) {
++                    LOG_TRC("%s: id=%zu, raising margin from %" PRId64 " to %" PRId64 " MiB (slab headroom for MoE host offload)\n",
++                        __func__, id, margins[id]/MiB, headroom/MiB);
++                    margins[id] = headroom;
++                }
++            }
++        }
++    }
++
+     int64_t global_surplus_cpu_moe = 0;
+     if (hp_nex > 0) {
+         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
+@@ -848,6 +1983,15 @@ static void common_params_fit_impl(
+     }
+     assert(id_dense_start < nd);
+ 
++    auto fits_up_to = [&](const std::vector<int64_t> & mem_cand, const size_t max_id) -> bool {
++        for (size_t jd = 0; jd <= max_id; jd++) {
++            if (mem_cand[jd] > targets[jd]) {
++                return false;
++            }
++        }
++        return true;
++    };
++
+     LOG_TRC("%s: converting dense-only layers to full layers and filling them front-to-back with overflow to next device/system memory:\n", __func__);
+     for (size_t id = 0; id <= id_dense_start && id_dense_start < nd; id++) {
+         std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
+@@ -860,13 +2004,14 @@ static void common_params_fit_impl(
+         size_t id_dense_start_high = nd - 1;
+         std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
+ 
+-        if (mem_high[id] > targets[id]) {
++        if (!fits_up_to(mem_high, id)) {
+             assert(ngl_per_device_high[id].n_full() >= ngl_per_device[id].n_full());
+             uint32_t delta = ngl_per_device_high[id].n_full() - ngl_per_device[id].n_full();
+             while (delta > 1) {
+-                uint32_t step_size = int64_t(delta) * (targets[id] - mem[id]) / (mem_high[id] - mem[id]);
+-                step_size = std::max(step_size, uint32_t(1));
+-                step_size = std::min(step_size, delta - 1);
++                const int64_t raw_step = (mem_high[id] > mem[id] && mem_high[id] > targets[id])
++                    ? int64_t(delta) * (targets[id] - mem[id]) / (mem_high[id] - mem[id])
++                    : int64_t(delta) / 2;
++                const uint32_t step_size = (uint32_t) std::min<int64_t>(std::max<int64_t>(raw_step, 1), int64_t(delta) - 1);
+ 
+                 std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
+                 size_t id_dense_start_test = id_dense_start;
+@@ -884,7 +2029,7 @@ static void common_params_fit_impl(
+                 }
+                 const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
+ 
+-                if (mem_test[id] <= targets[id]) {
++                if (fits_up_to(mem_test, id)) {
+                     ngl_per_device = ngl_per_device_test;
+                     mem            = mem_test;
+                     id_dense_start = id_dense_start_test;
+@@ -926,7 +2071,7 @@ static void common_params_fit_impl(
+             }
+             LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
+             std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+-            if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
++            if (fits_up_to(mem_test, id) && mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                 ngl_per_device = ngl_per_device_test;
+                 overflow_bufts = overflow_bufts_test;
+                 mem            = mem_test;
+@@ -937,7 +2082,7 @@ static void common_params_fit_impl(
+                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
+                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
+                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+-                if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
++                if (fits_up_to(mem_test, id) && mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                     ngl_per_device = ngl_per_device_test;
+                     overflow_bufts = overflow_bufts_test;
+                     mem            = mem_test;
+@@ -949,7 +2094,7 @@ static void common_params_fit_impl(
+                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
+                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
+                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+-                if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
++                if (fits_up_to(mem_test, id) && mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                     ngl_per_device = ngl_per_device_test;
+                     overflow_bufts = overflow_bufts_test;
+                     mem            = mem_test;
+@@ -989,11 +2134,14 @@ enum common_params_fit_status common_fit_params(
          ggml_log_level log_level) {
      const int64_t t0_us = llama_time_us();
      common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
@@ -2853,7 +2978,7 @@ index d7f79f501..ad7f13734 100644
              message(FATAL_ERROR "FlashAttention: no tile instance TU for ${COMBINATION}")
          endif()
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 2935191d4..8f1779716 100644
+index 38d1029c4..7ac029512 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -122,11 +122,32 @@ void     ggml_cuda_graph_mem_freed(int device);
@@ -2889,7 +3014,7 @@ index 2935191d4..8f1779716 100644
      virtual bool set_wide_routing(bool /*on*/) { return true; }
  };
  
-@@ -1570,12 +1591,17 @@ struct ggml_backend_cuda_context {
+@@ -1656,12 +1677,17 @@ struct ggml_backend_cuda_context {
      // `obj` is the host-side wrapper the `del` callback destroys; `dev` is the DEVICE buffer inside it, which is
      // what the pool's LIFO is about (the two are different address spaces -- handing the wrapper to the pool would
      // compare a heap pointer against a device VA and defer every release).
@@ -2907,7 +3032,7 @@ index 2935191d4..8f1779716 100644
          while (!pool_stack.empty() && pool_stack.back().dead) {
              // A kill only frees the block when it is REALLY the pool's newest allocation.  `pool_stack` holds
              // the cached blocks and cannot see the plain `ggml_cuda_pool_alloc` temporaries of every caller, so
-@@ -1584,6 +1610,9 @@ struct ggml_backend_cuda_context {
+@@ -1670,6 +1696,9 @@ struct ggml_backend_cuda_context {
              // three plain blocks above it, and the clear at ITS exit would then free offset 0 below them -- the
              // r414 class again, measured on gfx1201 as TODO #444's `pool free OUT OF ORDER` abort.  A block that
              // is not the newest stays dead and is drained (top first) by `pool_stack_release_all` at graph end.
@@ -2917,7 +3042,7 @@ index 2935191d4..8f1779716 100644
              pool_stack.back().del(pool_stack.back().obj);
              pool_stack.pop_back();
          }
-@@ -1689,6 +1718,7 @@ struct ggml_backend_cuda_context {
+@@ -1775,6 +1804,7 @@ struct ggml_backend_cuda_context {
          }
          bf16_src1_cache_clear();
          auto * buf = new ggml_cuda_pool_alloc<nv_bfloat16>(pool(), n);
@@ -3032,7 +3157,7 @@ index 3563ef7da..8d7bffebc 100644
      return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
  }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 96b18bcca..253cf11a8 100644
+index f9e3ddd89..6400ece7c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -306,6 +306,8 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
@@ -5957,7 +6082,7 @@ index 96b18bcca..253cf11a8 100644
  static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buft) {
      // r307: the pageable model mapping behind the pool (`ROCm_HostMap`) is the second half of the tier.  It is
      // recognised by its name because `ggml_backend_buft_is_cuda_host()` above is the PINNED type's identity, and
-@@ -7845,8 +10559,84 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -7855,8 +10569,84 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  

@@ -1,0 +1,298 @@
+From 33ec3de80bbb1da94163ad68c267b0618fad957d Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Fri, 18 Dec 2026 21:33:03 +0800
+Subject: [PATCH] ggml-hip,sched: bound WDDM optional allocs, align SLAB=0 fit
+ parity, and reset pipe_n_host
+
+On Windows/HIP (WDDM), GGML_CUDA_SLAB defaults to 0 so
+ggml_cuda_slab_active(device) is false.
+
+1. Enforce an incremental free-VRAM floor inside
+   optional_alloc_within_free_cap() when !ggml_cuda_slab_active(device)
+   under _WIN32 && GGML_USE_HIP (default 768 MiB, auto-raised to
+   max(768, GGML_CUDA_LOW_FREE_MIB + 256, GGML_CUDA_MIN_FREE_MIB),
+   overridable via GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB and disabled by
+   GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT=0). Route fattn_stage_try_get,
+   h2d_stage_buffer, and h2d_scratch through the incremental request
+   check and emit accurate WDDM floor warnings. On Linux with
+   ggml_cuda_slab_active(device) == true, routing h2d_scratch through
+   optional_alloc_within_free_cap() also places it under the existing G4
+   GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT cap (fail-soft fallback).
+
+2. Align both --fit slab accounting hooks with Windows' default-off
+   GGML_CUDA_SLAB semantics (and replace ad-hoc getenv("GGML_CUDA_SLAB")
+   on Linux HIP with ggml_cuda_slab_configured()):
+   - ggml_backend_cuda_device_slab_headroom_bytes() (ggml-cuda.cu): keep
+     the headroom reserve identically whether GGML_CUDA_SLAB is unset or
+     0 on Windows/HIP (GGML_CUDA_SLAB_HEADROOM_MIB=0 still returns 0).
+   - ggml_backend_cuda_h2d_stage_bound() (ggml-cuda-moe-cache-hooks.cu):
+     omit the static worst-case 6 GiB H2D stage reserve identically for
+     unset and explicit GGML_CUDA_SLAB=0 on Windows/HIP when max_table > 0
+     (live allocations are bounded by the WDDM floor above), eliminating
+     the +6,144 MiB/GPU compute projection jump and -ts 14,35 vs 18,31
+     split divergence under explicit GGML_CUDA_SLAB=0.
+   On Linux HIP, ggml_cuda_slab_configured() gives the same result as
+   the old getenv() forms, and non-HIP keeps its getenv() code, so both
+   hooks return the same values there as before.  Items 1 and 3 do
+   change Linux: h2d_scratch is now under the slab-active G4 cap (see
+   above) and the pipe_n_host reset is OS-independent.
+
+3. Reset sched->pipe_n_host to 0 in ggml_backend_sched_pipe_begin before
+   the stageable-split scan.  The list was only cleared on the narrow
+   (prefill -> decode) release path, which runs only while pipe_held is
+   true.  When stage_buffer() refuses a fill (this WDDM floor, or the
+   slab G4 cap) sched_pipe_issue returns false without setting
+   pipe_held, so the next graph appended to stale split ids from the
+   previous graph; a CPU split of the new graph could then match one,
+   take the pipeline path and hit
+   GGML_ASSERT(backend->iface.event_record != NULL).  Consecutive wide
+   graphs also accumulated duplicate entries.  pipe_host is per-graph
+   state, so every graph now rebuilds it from scratch.
+
+Ported to v20-c4b6890f8-r565: struct ggml_backend_cuda_context moved from
+common.cuh to common-context.cuh upstream; ggml_backend_sched_pipe_begin
+is carried by block 0019.
+---
+ ggml/src/ggml-backend.cpp                     |   4 +
+ ggml/src/ggml-cuda/common-context.cuh         | 113 +++++++++++++++---
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |  19 ++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  12 +-
+ 4 files changed, 130 insertions(+), 18 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 562635731..987ce83ac 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -4640,6 +4640,10 @@ static void ggml_backend_sched_pipe_begin(ggml_backend_sched_t sched) {
+         // not all the same size (gate/up and down of a layer land in different splits -- 231 MiB against 450 MiB on
+         // the field shape), so filling from the first one would reallocate the buffer mid-graph.  One pass, one
+         // size.
++        // The split list is per-graph state, so rebuild it from scratch.  The narrow release below is the only
++        // other reset and it runs only while `pipe_held`; a refused `stage_buffer` leaves `pipe_held` false, and
++        // the previous graph's split ids would then survive for a split of THIS graph to match.
++        sched->pipe_n_host = 0;
+         size_t graph_max = 0;
+         for (int i = 0; i < sched->n_splits && sched->pipe_n_host < (int) (GGML_SCHED_PIPE_SPLITS); i++) {
+             size_t need = 0;
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 8f1779716..3ecad3d42 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -1046,7 +1046,7 @@ struct ggml_backend_cuda_context {
+                 // ran before the narrow floor existed.  The raw allocation stays bounded by the G4 cap.
+             }
+             if (want > new_size) {
+-                if (optional_alloc_within_free_cap(cur_total + want)) {
++                if (optional_alloc_within_free_cap(cur_total + want, want)) {
+                     if (cudaMalloc(&new_arena, want) == cudaSuccess) {
+                         alloc_size = want;
+                     } else {
+@@ -1057,15 +1057,17 @@ struct ggml_backend_cuda_context {
+             if (new_arena == nullptr) {
+                 alloc_size = new_size;
+                 // fit-slab-accounting revival (G4): bound this optional transient by the free VRAM it would
+-                // still leave when the movable-boundary slab is active (see
++                // still leave when the movable-boundary slab is active or under the Windows WDDM floor (see
+                 // `optional_alloc_within_free_cap`).  A refusal falls back to the native K/V read.
+-                if (!optional_alloc_within_free_cap(cur_total + new_size)) {
++                if (!optional_alloc_within_free_cap(cur_total + new_size, new_size)) {
+                     if (!fattn_stage_oom_warned) {
+                         fattn_stage_oom_warned = true;
++                        const char * reason = ggml_cuda_slab_active(device)
++                            ? "the movable-boundary slab is active and free VRAM is tight"
++                            : "WDDM free-VRAM floor";
+                         GGML_LOG_WARN("%s: leaving the FA prefill staging arena at %zu MiB rather than %zu MiB "
+-                                      "(the slab is active and free VRAM is tight); reading the K/V cache "
+-                                      "natively instead (prefill may be slower)\n",
+-                                      __func__, fattn_stage_size[stream_no] >> 20, new_size >> 20);
++                                      "(%s); reading the K/V cache natively instead (prefill may be slower)\n",
++                                      __func__, fattn_stage_size[stream_no] >> 20, new_size >> 20, reason);
+                     }
+                     return nullptr;
+                 }
+@@ -1205,17 +1207,97 @@ struct ggml_backend_cuda_context {
+         return n;
+     }
+ 
+-    // Returns true when growing an optional allocation to a total of `new_total` bytes stays within the
+-    // cap above.  Slab-inactive devices and a 0 cap always allow (the pre-slab behaviour); a failed
+-    // measurement also allows (fail-soft, never invert a working run into a refuse on a driver hiccup).
+-    bool optional_alloc_within_free_cap(size_t new_total) const {
+-        if (!ggml_cuda_slab_active(device)) {
+-            return true;
+-        }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // Free-VRAM floor (bytes) preserved before optional raw cudaMalloc allocations on Windows WDDM
++    // when the movable-boundary slab is inactive.  Default is 768 MiB (512 MiB matching
++    // GGML_CUDA_LOW_FREE_MIB / ggml_cuda_pool_floor_refuses + 256 MiB workspace cushion), raised to
++    // max(768 MiB, GGML_CUDA_LOW_FREE_MIB + 256 MiB, GGML_CUDA_MIN_FREE_MIB) when either is set
++    // higher.  GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB=<MiB> overrides explicitly (0 disables).
++    static size_t optional_alloc_win32_min_free_bytes() {
++        static constexpr long long k_max_mib = (long long) (SIZE_MAX >> 20);
++        static const size_t min_free = []() -> size_t {
++            auto parse_nonneg_mib = [](const char * name, long long & out) -> bool {
++                const char * e = getenv(name);
++                if (e == nullptr || e[0] == '\0') {
++                    return false;
++                }
++                char * end = nullptr;
++                long long v = strtoll(e, &end, 10);
++                if (end == e || *end != '\0' || v < 0) {
++                    return false;
++                }
++                if (v > k_max_mib) {
++                    v = k_max_mib;
++                }
++                out = v;
++                return true;
++            };
++
++            long long explicit_mib = 0;
++            if (parse_nonneg_mib("GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB", explicit_mib)) {
++                return (size_t) explicit_mib << 20;
++            }
++
++            long long floor_mib = 768;
++            long long low_free_mib = 0;
++            if (parse_nonneg_mib("GGML_CUDA_LOW_FREE_MIB", low_free_mib)) {
++                const long long padded = low_free_mib > k_max_mib - 256 ? k_max_mib : low_free_mib + 256;
++                if (padded > floor_mib) {
++                    floor_mib = padded;
++                }
++            }
++            long long min_free_mib = 0;
++            if (parse_nonneg_mib("GGML_CUDA_MIN_FREE_MIB", min_free_mib)) {
++                if (min_free_mib > floor_mib) {
++                    floor_mib = min_free_mib;
++                }
++            }
++            return (size_t) floor_mib << 20;
++        }();
++        return min_free;
++    }
++#endif
++
++    // Returns true when growing an optional allocation to a total of `new_total` bytes (incremental
++    // request `alloc_bytes`, or `new_total` when 0) stays within the cap above.  A 0 cap disables both
++    // the slab-active cap and the Windows WDDM slab-inactive floor; on non-Windows/non-HIP platforms
++    // slab-inactive devices always allow.  A failed measurement also allows (fail-soft, never invert a
++    // working run into a refuse on a driver hiccup).
++    bool optional_alloc_within_free_cap(size_t new_total, size_t alloc_bytes = 0) const {
+         const int pct = optional_alloc_max_free_pct();
+         if (pct <= 0) {
+             return true;
+         }
++        if (!ggml_cuda_slab_active(device)) {
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            const size_t min_free = optional_alloc_win32_min_free_bytes();
++            if (min_free == 0) {
++                return true;
++            }
++            const size_t req = alloc_bytes > 0 ? alloc_bytes : new_total;
++            size_t free_b = 0, total_b = 0;
++            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return true;
++            }
++            if (free_b >= min_free && free_b - min_free >= req) {
++                return true;
++            }
++            static bool warned_win32[GGML_CUDA_MAX_DEVICES] = {};
++            if (device >= 0 && device < GGML_CUDA_MAX_DEVICES && !warned_win32[device]) {
++                warned_win32[device] = true;
++                GGML_LOG_WARN("optional device allocation refused on device %d: %.0f MiB requested against "
++                              "%.0f MiB free (Windows WDDM free-VRAM floor is %.0f MiB).  The caller falls "
++                              "back.  Lower GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB to allow.\n",
++                              device, (double) req / (1024 * 1024), (double) free_b / (1024 * 1024),
++                              (double) min_free / (1024 * 1024));
++            }
++            return false;
++#else
++            GGML_UNUSED(alloc_bytes);
++            return true;
++#endif
++        }
+         size_t free_b = 0, total_b = 0;
+         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+             return true;
+@@ -1381,7 +1463,7 @@ struct ggml_backend_cuda_context {
+             // cudaMalloc fallback (slab-inactive devices / the ring deliberately left outside the slab).
+             // fit-slab-accounting revival (G4, issue #117): bound the ring by the free VRAM it would still
+             // leave.  See `optional_alloc_within_free_cap` above.
+-            if (!optional_alloc_within_free_cap(h2d_stage_total - old_size + new_size)) {
++            if (!optional_alloc_within_free_cap(h2d_stage_total - old_size + new_size, new_size)) {
+                 return nullptr;
+             }
+             if (h2d_stage_slab[slot]) {
+@@ -1499,6 +1581,9 @@ struct ggml_backend_cuda_context {
+         if (size > 256ull*1024*1024) {
+             return nullptr;
+         }
++        if (!optional_alloc_within_free_cap(size, size)) {
++            return nullptr;
++        }
+         if (h2d_scratch_ptr != nullptr) {
+             CUDA_CHECK(cudaFree(h2d_scratch_ptr));
+             h2d_scratch_ptr  = nullptr;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index c44a20ba9..ec22460be 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -506,12 +506,25 @@ size_t ggml_backend_cuda_h2d_stage_bound(ggml_backend_t backend, size_t max_tabl
+     if (ctx == nullptr) {
+         return 0;
+     }
+-    // wip/slab-ring-region: when the movable-boundary slab is enabled (default) the ring lives INSIDE it
+-    // as a reserved hole sized from this same bound, so counting it here as an outside allocation would
+-    // reserve it twice.  `GGML_CUDA_SLAB=0` (or a dense model, max_table == 0) keeps the old accounting.
++    // wip/slab-ring-region: when the movable-boundary slab is enabled (default on Linux) the ring lives
++    // INSIDE it as a reserved hole sized from this same bound, so counting it here as an outside allocation
++    // would reserve it twice.  On Windows/HIP (WDDM), GGML_CUDA_SLAB defaults to 0 and optional H2D stage
++    // allocations are bounded live by optional_alloc_within_free_cap()'s WDDM free-VRAM floor, so unset and
++    // explicit GGML_CUDA_SLAB=0 must both omit the static worst-case reserve identically.  On non-Windows
++    // (Linux), GGML_CUDA_SLAB=0 (or a dense model, max_table == 0) keeps the old accounting.
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    if (max_table > 0) {
++        return 0;
++    }
++#elif defined(GGML_USE_HIP)
++    if (ggml_cuda_slab_configured() && max_table > 0) {
++        return 0;
++    }
++#else
+     const char * env = getenv("GGML_CUDA_SLAB");
+     if ((env == NULL || atoi(env) != 0) && max_table > 0) {
+         return 0;
+     }
++#endif
+     return ggml_backend_cuda_context::h2d_stage_bound(max_table);
+ }
+\ No newline at end of file
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1df4ac74f..cdd4a6834 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -16361,12 +16361,22 @@ static size_t ggml_backend_cuda_device_slab_headroom_bytes(ggml_backend_dev_t de
+     // though the slab is not armed yet.  `--fit` runs BEFORE the MoE preflight arms the slab, and r37
+     // makes `ggml_cuda_slab_enabled()` false until then (`env_on && g_slab_armed`), so it cannot gate
+     // this getter.  Report the headroom whenever the slab could be created (the env kill switch is on);
+-    // the fit only consults it for a model that actually has host-resident experts.
++    // the fit only consults it for a model that actually has host-resident experts.  On Windows/HIP
++    // (WDDM), GGML_CUDA_SLAB defaults to 0 yet `--fit` still needs the headroom reserve, so an explicit
++    // GGML_CUDA_SLAB=0 must match unset (GGML_CUDA_SLAB_HEADROOM_MIB=0 still zeroes the floor).
+     GGML_UNUSED(dev);
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    // Windows WDDM/HIP: GGML_CUDA_SLAB defaults to 0; keep headroom reserve for unset and =0 alike.
++#elif defined(GGML_USE_HIP)
++    if (!ggml_cuda_slab_configured()) {
++        return 0;
++    }
++#else
+     const char * env = getenv("GGML_CUDA_SLAB");
+     if (env != NULL && atoi(env) == 0) {
+         return 0;
+     }
++#endif
+     return ggml_cuda_slab_headroom_bytes();
+ }
+ 
