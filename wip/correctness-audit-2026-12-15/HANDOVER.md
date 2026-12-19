@@ -139,3 +139,37 @@ validate-set.sh, then STOP and ask the maintainer for sign-off before delivery c
 new container worker verification and issue #558 comment (keep #558 open while A5/A6 remain open). Also record
 the r567 container verify result (still 3/6 MISSING at 03:52) and keep the A5 item intact.
 ```
+
+---
+
+## Handoff 2026-12-19 (A6 exact-order progress / performance investigation; 60% context checkpoint)
+
+**State:** delivery repo r567 tree is still clean/unchanged (`patches/`, `release.json` untouched).  A6 source
+work is in `~/llama.cpp/ggml/src/ggml-cuda/mmb.cu` (uncommitted); full diff saved as
+`wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.  See `A6-CHECKPOINT.md` -> "Progress checkpoint
+2026-12-19" for full results, exact GSU3 order, gate table and next actions.
+
+**Key results:**
+* exact-order GSU1 FP32-FMA kernel (BM64, BN64, BK32; BK64 for K>=8192) is bit-identical to pinned stock:
+  KLD 0.000000 / 99.992 % PASS (99.992 % is a base uint16 quantization top-tie artifact; stock-vs-stock reads
+  the same; candidate `.kld` byte-identical to base).  Greedy `638 chars sha=9bd5ee1fc23e` all arms.
+* exact GSU3 small-M kernel (`M<=64, K>=768, T>64`): reverse-engineered pinned `MT128x32x16_SE_AMAS0_GSU3` +
+  `PostGSU3` order (interleaved 16-K blocks `block%3`, each partial sequential fmaf, final `(p0+p1)+p2`),
+  bit-identical, 4–10x faster than rocBLAS GSU3; fixes the ~13.7 % small-M fallback cost.
+* tiny-M branch bug fixed: old tiny-M branch now only for `!mmb_bf16_dense() || mmb_bf16_legacy()`.
+* performance (pinned, prose 5246, `--lazy-mode off`, interleaved 2 rounds): stock 2139 t/s, old WMMA/legacy
+  3109 t/s, new exact **2467 t/s (+15.3 % vs stock, -20.7 % vs old WMMA)**.
+* near-exact BF16 options tested and all FAIL KLD: rotated WMMA 0.013540 / 96.565 %, `v_dot2_f32_bf16` pair
+  dot 0.012987 / 96.597 % (old default 0.011824 / 96.638 %).  Any non-bit-identical summation order is over
+  the 0.005 / 98.0 % limits on this model; exact is required.  Both arms are env-gated in the working tree
+  (`GGML_CUDA_MMB_BF16_WMMA`, `GGML_CUDA_MMB_BF16_DOT2`) for next-session decision (keep documented A/B or
+  drop); `GGML_CUDA_MMB_BF16_LEGACY=1` retains the old divergent arm.
+
+**Pre-GSU3 exact gates already run and recorded in `A6-CHECKPOINT.md` (rerun after final tree):**
+hipBLASLt-on default vs old r567 base `r567-hipblaslt-on.kld` 0.000000 / 100.000 % PASS; greedy; width probe
+P=4096 PASS maxdiff 0 + hashes identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071 (known f16 case);
+census 0/80/0 and legacy arm.  Post-GSU3 exact KLD is 0.000000 / 99.992 %.
+
+**Next:** decide experimental arms, tune/accept exact performance, rerun full A6 gates (including gfx1100/
+gfx1151 A8 defaults + greedy), amend block 0006, regenerate patches/release.json, rerun `validate-set.sh`, then
+STOP for maintainer sign-off.  Keep A5 open, keep r567 container verify still 3/6 MISSING at 03:52 recorded.

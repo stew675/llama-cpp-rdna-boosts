@@ -1,0 +1,413 @@
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 63d2cd128..9898fa01f 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -987,6 +987,317 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
+     }
+ }
+ 
++// Exact-order BF16 dense GEMM for the RDNA4 pinned chain (ROCBLAS_USE_HIPBLASLT=0).  rocBLAS/TensileLite
++// selects Cijk_..._MT64x32x8_SE_AMAS2_..._GSU1 for the large shapes (M>64, T>64, K%64==0): FP32 FMA on
++// widened BF16 operands, one accumulator per output, DepthU=8 K blocks visited cyclically per 64-row M
++// tile with StaggerU offset ((tile & (P/16-1))*16) blocks (P = largest pow2 <= K/8), sequential fmaf
++// j=0..7 inside each block.  A cyclic block rotation is just an ascending K pass split at start_k =
++// offset_blocks*8, so this kernel accumulates in exactly that order (verified bit-identical against the
++// pinned rocBLAS chain on all qwen4exp BF16 dense shapes).  Small-M (M<=64) and short-T (T<=64) shapes
++// select a different pinned kernel (GSU3/other) and are declined to stock rocBLAS in the admission.
++// One workgroup per 64-row M tile and 64-token block, 256 threads; TM=4 rows and TN=BN/16 tokens per
++// thread, strided by 16 so LDS loads are conflict-minimal and stores coalesced across lanes.
++// Near-exact pair-dot helper: v_dot2_f32_bf16 sums the two consecutive BF16 products into the FP32
++// accumulator in one instruction (2x FMA throughput).  The result pairs (k,k+1) before adding to
++// the accumulator, so it is not bit-identical to sequential fmaf; the fallback keeps exact order.
++__device__ __forceinline__ void mmb_dot2_bf16_pair(float & acc, const uint32_t w, const uint32_t x) {
++#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
++    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
++    defined(__gfx1200__) || defined(__gfx1201__)
++    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(w), "v"(x));
++#else
++    const float wl = __uint_as_float(w << 16), wh = __uint_as_float(w & 0xFFFF0000u);
++    const float xl = __uint_as_float(x << 16), xh = __uint_as_float(x & 0xFFFF0000u);
++    acc = fmaf(wl, xl, acc);
++    acc = fmaf(wh, xh, acc);
++#endif
++}
++
++template <int BN, int BK, bool DOT2 = false>
++__global__ void __launch_bounds__(256, 2)
++mmb_bf16_exact_kernel(const uint16_t * __restrict__ W, const uint16_t * __restrict__ X,
++                      float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
++                      const int M, const int K, const int T) {
++    constexpr int BM = 64, LD = BK + 8, TM = 4, TN = BN / 16, MSTEP = 16, TSTEP = 16;
++    static_assert(BK % 8 == 0 && BN % 16 == 0, "exact BF16 tile geometry");
++    __shared__ __align__(16) uint16_t As[BM * LD];
++    __shared__ __align__(16) uint16_t Bs[BN * LD];
++    const int tid = threadIdx.x;
++    const int m0 = blockIdx.x * BM;
++    const int t0 = blockIdx.y * BN;
++    const int nb = K >> 3;
++    int P = 1;
++    while ((P << 1) <= nb) P <<= 1;
++    int pmask = (P >> 4) - 1;
++    if (pmask < 0) pmask = 0;   // K < 128: no StaggerU rotation (offset 0)
++    const int start_k = ((int) blockIdx.x & pmask) * 128;
++    const int tx = tid & 15;
++    const int ty = tid >> 4;
++    float acc[TM][TN];
++#pragma unroll
++    for (int i = 0; i < TM; ++i)
++#pragma unroll
++        for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
++
++    auto load_panel = [&](uint16_t * dst, const int nrows, const int row0, const int total_rows,
++                          const uint16_t * src, const int k0) {
++        constexpr int VECS = BK / 8;
++        constexpr int ROWS_PER = 256 / VECS;
++        const int rbase = tid / VECS;
++        const int c8 = (tid % VECS) * 8;
++        for (int r = rbase; r < nrows; r += ROWS_PER) {
++            const int gr = row0 + r;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (gr < total_rows) v = *reinterpret_cast<const uint4 *>(src + (size_t) gr * K + k0 + c8);
++            *reinterpret_cast<uint4 *>(dst + r * LD + c8) = v;
++        }
++    };
++
++    const int ranges[2][2] = {{start_k, K}, {0, start_k}};
++    for (int ri = 0; ri < 2; ++ri) {
++        const int kbegin = ranges[ri][0], kend = ranges[ri][1];
++        for (int k0 = kbegin; k0 < kend; k0 += BK) {
++            load_panel(As, BM, m0, M, W, k0);
++            load_panel(Bs, BN, t0, T, X, k0);
++            __syncthreads();
++#pragma unroll
++            for (int kk = 0; kk < BK; kk += 8) {
++                uint4 wv[TM], xv[TN];
++#pragma unroll
++                for (int i = 0; i < TM; ++i) wv[i] = *reinterpret_cast<const uint4 *>(As + (tx + i * MSTEP) * LD + kk);
++#pragma unroll
++                for (int j = 0; j < TN; ++j) xv[j] = *reinterpret_cast<const uint4 *>(Bs + (ty + j * TSTEP) * LD + kk);
++#pragma unroll
++                for (int p = 0; p < 4; ++p) {
++                    if constexpr (DOT2) {
++#pragma unroll
++                        for (int i = 0; i < TM; ++i) {
++                            const uint32_t uw = (p == 0) ? wv[i].x : (p == 1) ? wv[i].y : (p == 2) ? wv[i].z : wv[i].w;
++#pragma unroll
++                            for (int j = 0; j < TN; ++j) {
++                                const uint32_t ux = (p == 0) ? xv[j].x : (p == 1) ? xv[j].y : (p == 2) ? xv[j].z : xv[j].w;
++                                mmb_dot2_bf16_pair(acc[i][j], uw, ux);
++                            }
++                        }
++                    } else {
++                    uint32_t wlo[TM], whi[TM], xlo[TN], xhi[TN];
++#pragma unroll
++                    for (int i = 0; i < TM; ++i) {
++                        const uint32_t u = (p == 0) ? wv[i].x : (p == 1) ? wv[i].y : (p == 2) ? wv[i].z : wv[i].w;
++                        wlo[i] = u << 16; whi[i] = u & 0xFFFF0000u;
++                    }
++#pragma unroll
++                    for (int j = 0; j < TN; ++j) {
++                        const uint32_t u = (p == 0) ? xv[j].x : (p == 1) ? xv[j].y : (p == 2) ? xv[j].z : xv[j].w;
++                        xlo[j] = u << 16; xhi[j] = u & 0xFFFF0000u;
++                    }
++#pragma unroll
++                    for (int i = 0; i < TM; ++i) {
++                        const float wl = __uint_as_float(wlo[i]);
++#pragma unroll
++                        for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(wl, __uint_as_float(xlo[j]), acc[i][j]);
++                    }
++#pragma unroll
++                    for (int i = 0; i < TM; ++i) {
++                        const float wh = __uint_as_float(whi[i]);
++#pragma unroll
++                        for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(wh, __uint_as_float(xhi[j]), acc[i][j]);
++                    }
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < TM; ++i) {
++        const int m = m0 + tx + i * MSTEP;
++        if (m >= M) continue;
++#pragma unroll
++        for (int j = 0; j < TN; ++j) {
++            const int t = t0 + ty + j * TSTEP;
++            if (t < T) {
++                const float v = acc[i][j];
++                if (store_f32) D[(size_t) t * M + m] = v;
++                if (Dh) Dh[(size_t) t * M + m] = mmb_f2bf(v);
++            }
++        }
++    }
++}
++
++
++// Exact-order BF16 dense GEMM for the pinned chain's small-M kernel
++// (Cijk_..._MT128x32x16_SE_AMAS0_..._GSU3 + Cijk_S_PostGSU3).  Pinned arithmetic: K blocks of 16 are
++// dealt to 3 partial accumulators by block index % 3, each partial accumulates its blocks in
++// increasing block order with sequential fmaf inside each 16-K block, and PostGSU3 reduces
++// (p0 + p1) + p2.  M <= 64 selects it (K >= 768 on this ROCm line); the probe verified bit-identity
++// across all M rows and token columns of the model shapes.  BM is chosen from M so a small-M GEMM
++// does not pad to 64 rows; the block index does not depend on M here (single MT128 macro tile).
++template <int BM, int BN, int BK>
++__global__ void __launch_bounds__(256, 2)
++mmb_bf16_exact_gsu3_kernel(const uint16_t * __restrict__ W, const uint16_t * __restrict__ X,
++                           float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
++                           const int M, const int K, const int T) {
++    constexpr int LD = BK + 8, TM = BM / 16, TN = BN / 16;
++    static_assert(BM % 16 == 0 && BN % 16 == 0, "GSU3 tile geometry");
++    __shared__ __align__(16) uint16_t As[BM * LD];
++    __shared__ __align__(16) uint16_t Bs[BN * LD];
++    const int tid = threadIdx.x;
++    const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
++    const int tx = tid & 15, ty = tid >> 4;
++    float a0[TM][TN], a1[TM][TN], a2[TM][TN];
++#pragma unroll
++    for (int i = 0; i < TM; ++i)
++#pragma unroll
++        for (int j = 0; j < TN; ++j) { a0[i][j] = 0.f; a1[i][j] = 0.f; a2[i][j] = 0.f; }
++    auto load_panel = [&](uint16_t * dst, const int nrows, const int row0, const int total_rows, const uint16_t * src, const int k0) {
++        constexpr int VECS = BK / 8, ROWS_PER = 256 / VECS;
++        const int rbase = tid / VECS, c8 = (tid % VECS) * 8;
++        for (int r = rbase; r < nrows; r += ROWS_PER) {
++            const int gr = row0 + r;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (gr < total_rows) v = *reinterpret_cast<const uint4 *>(src + (size_t) gr * K + k0 + c8);
++            *reinterpret_cast<uint4 *>(dst + r * LD + c8) = v;
++        }
++    };
++    auto compute_block = [&](float (&acc)[TM][TN], const int kk0) {
++#pragma unroll
++        for (int kk = kk0; kk < kk0 + 16; kk += 8) {
++            uint4 wv[TM], xv[TN];
++#pragma unroll
++            for (int i = 0; i < TM; ++i) wv[i] = *reinterpret_cast<const uint4 *>(As + (tx + i * 16) * LD + kk);
++#pragma unroll
++            for (int j = 0; j < TN; ++j) xv[j] = *reinterpret_cast<const uint4 *>(Bs + (ty + j * 16) * LD + kk);
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                uint32_t wlo[TM], whi[TM], xlo[TN], xhi[TN];
++#pragma unroll
++                for (int i = 0; i < TM; ++i) {
++                    const uint32_t u = (p == 0) ? wv[i].x : (p == 1) ? wv[i].y : (p == 2) ? wv[i].z : wv[i].w;
++                    wlo[i] = u << 16; whi[i] = u & 0xFFFF0000u;
++                }
++#pragma unroll
++                for (int j = 0; j < TN; ++j) {
++                    const uint32_t u = (p == 0) ? xv[j].x : (p == 1) ? xv[j].y : (p == 2) ? xv[j].z : xv[j].w;
++                    xlo[j] = u << 16; xhi[j] = u & 0xFFFF0000u;
++                }
++#pragma unroll
++                for (int i = 0; i < TM; ++i) {
++                    const float wl = __uint_as_float(wlo[i]);
++#pragma unroll
++                    for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(wl, __uint_as_float(xlo[j]), acc[i][j]);
++                }
++#pragma unroll
++                for (int i = 0; i < TM; ++i) {
++                    const float wh = __uint_as_float(whi[i]);
++#pragma unroll
++                    for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(wh, __uint_as_float(xhi[j]), acc[i][j]);
++                }
++            }
++        }
++    };
++    const int nb = K / 16;
++    for (int b0 = 0; b0 < nb; b0 += BK / 16) {
++        load_panel(As, BM, m0, M, W, b0 * 16);
++        load_panel(Bs, BN, t0, T, X, b0 * 16);
++        __syncthreads();
++        const int nblk = (b0 + BK / 16 <= nb) ? (BK / 16) : (nb - b0);
++        for (int s = 0; s < nblk; ++s) {
++            const int block_idx = b0 + s;
++            const int p = block_idx % 3;
++            const int kk0 = s * 16;
++            if (p == 0)      compute_block(a0, kk0);
++            else if (p == 1) compute_block(a1, kk0);
++            else             compute_block(a2, kk0);
++        }
++        __syncthreads();
++    }
++#pragma unroll
++    for (int i = 0; i < TM; ++i) {
++        const int m = m0 + tx + i * 16;
++        if (m >= M) continue;
++#pragma unroll
++        for (int j = 0; j < TN; ++j) {
++            const int t = t0 + ty + j * 16;
++            if (t < T) {
++                const float v = __fadd_rn(__fadd_rn(a0[i][j], a1[i][j]), a2[i][j]);
++                if (store_f32) D[(size_t) t * M + m] = v;
++                if (Dh) Dh[(size_t) t * M + m] = mmb_f2bf(v);
++            }
++        }
++    }
++}
++
++// NEAR-EXACT experimental arm (GGML_CUDA_MMB_BF16_WMMA=1): the old BF16 WMMA tile with the pinned
++// chain's StaggerU cyclic K rotation applied per 64-row M tile (BM=64, BN=128).  Within each 16-K
++// WMMA fragment the hardware sums in its own order, so this is not bit-identical: it exists to
++// measure how much of the pinned chain's divergence came from the missing rotation vs the WMMA
++// accumulation tree.  Off by default; the default path remains the exact-order FP32-FMA kernel.
++template <int BN, int BK>
++__global__ void __launch_bounds__(256, 2)
++mmb_bf16_wmma_rot_kernel(const uint16_t * __restrict__ W, const uint16_t * __restrict__ X,
++                         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
++                         const int M, const int K, const int T) {
++    constexpr int BM = 64, LD = BK + 8, WTM = 16, WTN = 64, TM = 1, TN = WTN / 16;
++    __shared__ __align__(16) uint16_t As[BM * LD];
++    __shared__ __align__(16) uint16_t Bs[BN * LD];
++    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
++    const int m0 = blockIdx.x * BM, t0 = blockIdx.y * BN;
++    const int wm = wave % 4, wn = wave / 4;
++    const int nb = K >> 3;
++    int P = 1;
++    while ((P << 1) <= nb) P <<= 1;
++    int pmask = (P >> 4) - 1;
++    if (pmask < 0) pmask = 0;
++    const int start_chunk = ((int) blockIdx.x & pmask) * 2;   // 128-K offset = 2 BK=64 chunks
++    const int nks = K / BK;
++    v8f acc[TM][TN];
++#pragma unroll
++    for (int i = 0; i < TM; ++i)
++#pragma unroll
++        for (int j = 0; j < TN; ++j)
++#pragma unroll
++            for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.f;
++    auto load_panel = [&](uint16_t * dst, const int nrows, const int row0, const int total_rows, const uint16_t * src, const int k0) {
++        constexpr int VECS = BK / 8, ROWS_PER = 256 / VECS;
++        const int rbase = tid / VECS, c8 = (tid % VECS) * 8;
++        for (int r = rbase; r < nrows; r += ROWS_PER) {
++            const int gr = row0 + r;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (gr < total_rows) v = *reinterpret_cast<const uint4 *>(src + (size_t) gr * K + k0 + c8);
++            *reinterpret_cast<uint4 *>(dst + r * LD + c8) = v;
++        }
++    };
++    for (int step = 0; step < nks; ++step) {
++        const int k0 = ((start_chunk + step) % nks) * BK;
++        load_panel(As, BM, m0, M, W, k0);
++        load_panel(Bs, BN, t0, T, X, k0);
++        __syncthreads();
++#pragma unroll
++        for (int kk = 0; kk < BK; kk += 16) {
++            const int r = lane & 15, hi = lane >> 4;
++            mmb_frag_t a[TM], b[TN];
++#pragma unroll
++            for (int i = 0; i < TM; ++i) a[i] = mmb_ld_frag(As + (wm * WTM + i * 16 + r) * LD + kk, hi);
++#pragma unroll
++            for (int j = 0; j < TN; ++j) b[j] = mmb_ld_frag(Bs + (wn * WTN + j * 16 + r) * LD + kk, hi);
++#pragma unroll
++            for (int i = 0; i < TM; ++i)
++#pragma unroll
++                for (int j = 0; j < TN; ++j) acc[i][j] = mmb_wmma_bf16(b[j], a[i], acc[i][j]);
++        }
++        __syncthreads();
++    }
++    float * stg = (float *) Bs + wave * 256;
++#pragma unroll
++    for (int i = 0; i < TM; ++i)
++#pragma unroll
++        for (int j = 0; j < TN; ++j)
++            mmb_store_tile(acc[i][j], stg, D, Dh, store_f32, M,
++                [&](int n) { return (t0 + n < T) ? t0 + n : -1; },
++                wn * WTN + j * 16, m0 + wm * WTM + i * 16, lane);
++}
++
+ template <int BM, int BN, int WTM, int WTN, int WTYPE, bool DBUF = false, bool DBUF2 = false>
+ __global__ void __launch_bounds__(MMB_NT, 2)
+ mmb_dense_kernel(const uint8_t * __restrict__ W, const uint16_t * __restrict__ Xh, float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32, const int M, const int K, const int T) {
+@@ -7015,6 +7326,23 @@ static bool mmb_hipblaslt_off() {
+ // BF16 dense weights on MMB independently of mmb_dense_flag().  The arch default applies only while hipBLASLt is
+ // off: with hipBLASLt on, these GEMMs stay on it.  GGML_CUDA_MMB_BF16_DENSE=0 / 1 forces off / on.
+ static bool mmb_bf16_dense() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_BF16_DENSE"); return e ? atoi(e) : (mmb_cfg_for_device(d).bf16_dense && mmb_hipblaslt_off() ? 1 : 0); }) != 0; }
++// A/B only: restores the pre-r568 divergent BF16 dense WMMA/tiny-M family (the WMMA tile, the tiny-M
++// warp-per-token kernel and the SMALL_TILE geometry) instead of the exact-order FP32-FMA kernel.
++// Off by default; the default path is bit-identical to the pinned rocBLAS chain.
++static bool mmb_bf16_legacy() {
++    static const bool v = [] { const char * e = getenv("GGML_CUDA_MMB_BF16_LEGACY"); return e != nullptr && atoi(e) != 0; }();
++    return v;
++}
++// Experimental near-exact arm: BF16 WMMA with the pinned chain's StaggerU rotation.  A/B only.
++static bool mmb_bf16_wmma_rot() {
++    static const bool v = [] { const char * e = getenv("GGML_CUDA_MMB_BF16_WMMA"); return e != nullptr && atoi(e) != 0; }();
++    return v;
++}
++// Experimental near-exact arm: pair consecutive BF16 products with v_dot2_f32_bf16 (A/B only).
++static bool mmb_bf16_dot2() {
++    static const bool v = [] { const char * e = getenv("GGML_CUDA_MMB_BF16_DOT2"); return e != nullptr && atoi(e) != 0; }();
++    return v;
++}
+ // Lowest n_tokens for a BF16 dense weight on MMB.  Never below MMVF_MAX_BATCH_SIZE_FLAT + 1, like the F32 split
+ // tile: the decode/verify band must stay on MMVF.  GGML_CUDA_MMB_BF16_MIN_T overrides.
+ static int mmb_bf16_min_t() {
+@@ -7410,7 +7738,15 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
+     if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) && K % 256 != 0) return false;   // whole 256-value super-blocks
+     // BF16 dense weights where mmb_bf16_dense() routes them have their own floor (mmb_bf16_min_t); every
+     // other MMB GEMM keeps min_t.
+-    const bool bf16_path = src0->type == GGML_TYPE_BF16 && mmb_bf16_dense();
++    const bool bf16_path  = src0->type == GGML_TYPE_BF16 && mmb_bf16_dense();
++    const bool bf16_exact = bf16_path && !mmb_bf16_legacy();
++    if (bf16_exact) {
++        // Pinned chain selection: M>64 takes MT64x32x8_SE_AMAS2_GSU1 (exact-order large kernel);
++        // M<=64 with K>=768 takes MT128x32x16_SE_AMAS0_GSU3 + PostGSU3 (exact-order small-M kernel).
++        // Short T and the small-K shapes where selection was not verified stay on stock rocBLAS.
++        if (T <= 64) return false;
++        if (M <= 64 && K < 768) return false;
++    }
+     const int64_t t_min = bf16_path ? mmb_bf16_min_t() : mmb_min_t();
+     if (T < t_min || T > INT32_MAX / 4) return false;
+     // ggml_cuda_mul_mat keys its MMVF band on ne11 alone; a 3D/4D src1 must not leave it via T.
+@@ -7535,7 +7871,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         }
+         CUDA_CHECK(cudaGetLastError()); return;
+     }
+-    if (src0->type == GGML_TYPE_BF16 && mmb_tiny_m_bf16_ok(K, M)) {
++    if (src0->type == GGML_TYPE_BF16 && mmb_tiny_m_bf16_ok(K, M) && (!mmb_bf16_dense() || mmb_bf16_legacy())) {
+         // tiny-M BF16 weight: the warp-per-token kernel instead of padding the dense tile.  It reads the
+         // bf16 activation copy: the kernel is bandwidth-bound (84 MB F32 for the hc inject at T 2048), and
+         // the copy is usually already in the MMB activation cache from the pair's other GEMM (inject [10240 -> 320],
+@@ -7580,6 +7916,40 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         Dh = (uint16_t *) dst->data; store_f32 = false;
+         static unsigned h = 0; if (mmb_dbg() && h++ < 2) fprintf(stderr, "MMB_BLK16 dense BF16 in place: M=%d K=%d T=%d\n", M, K, T);
+     }
++    if (src0->type == GGML_TYPE_BF16 && mmb_bf16_dense() && !mmb_bf16_legacy()) {
++        static const int lg = [] { const char * e = getenv("GGML_CUDA_MMB_LOG"); return e ? atoi(e) : 0; }();
++        if (M <= 64) {
++            // Exact-order GSU3 small-M kernel (pinned MT128x32x16_SE_AMAS0_GSU3 + PostGSU3).
++            if (lg) { static unsigned cnt = 0; if (cnt++ < 80) fprintf(stderr, "MMB_BF16_EXACT %s M=%d K=%d T=%d order=gsu3\n", src0->name, M, K, T); }
++            const dim3 gsu((M + 15) / 16, (T + 31) / 32);
++            if (M <= 16)      mmb_bf16_exact_gsu3_kernel<16, 32, 64><<<gsu, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            else if (M <= 32) mmb_bf16_exact_gsu3_kernel<32, 32, 64><<<gsu, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            else              mmb_bf16_exact_gsu3_kernel<64, 32, 64><<<dim3((M + 63) / 64, (T + 31) / 32), 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++        if (mmb_bf16_wmma_rot()) {
++            if (lg) { static unsigned cnt = 0; if (cnt++ < 80) fprintf(stderr, "MMB_BF16_EXACT %s M=%d K=%d T=%d order=wmma_rot\n", src0->name, M, K, T); }
++            const dim3 gw((M + 63) / 64, (T + 127) / 128);
++            mmb_bf16_wmma_rot_kernel<128, 64><<<gw, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++        if (mmb_bf16_dot2()) {
++            if (lg) { static unsigned cnt = 0; if (cnt++ < 80) fprintf(stderr, "MMB_BF16_EXACT %s M=%d K=%d T=%d order=dot2\n", src0->name, M, K, T); }
++            const dim3 gd((M + 63) / 64, (T + 63) / 64);
++            mmb_bf16_exact_kernel<64, 32, true><<<gd, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++        // Exact-order FP32-FMA BF16 dense GEMM (pinned-chain MT64x32x8_SE_AMAS2_GSU1 order).
++        if (lg) { static unsigned cnt = 0; if (cnt++ < 80) fprintf(stderr, "MMB_BF16_EXACT %s M=%d K=%d T=%d order=gsu1\n", src0->name, M, K, T); }
++        const dim3 gex((M + 63) / 64, (T + 63) / 64);
++        if (K >= 8192) mmb_bf16_exact_kernel<64, 64><<<gex, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++        else           mmb_bf16_exact_kernel<64, 32><<<gex, 256, 0, stream>>>((const uint16_t *) W, xhp, D, Dh, store_f32, M, K, T);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
+     dim3 grid((M + 127) / 128, big ? (T + 255) / 256 : (T + 127) / 128);
+     const uint16_t * shadow = shadow_pre;
+     // S10 per-arch dense geometry.  On RDNA4 the gfx1151-tuned 128x256/128x128 split is replaced by

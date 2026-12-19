@@ -91,4 +91,12 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
+**A6 progress checkpoint 2026-12-19 (still OPEN, handoff at 60% context):** exact-order GSU1 FP32-FMA +
+reverse-engineered exact GSU3 small-M kernels are implemented in the `~/llama.cpp` working tree
+(`A6-exact-opt-wip.patch`), pinned KLD 0.000000 / 99.992 % PASS (99.992 % base-quantization artifact,
+stock-vs-stock same), prefill 2467 t/s vs stock 2139 (+15.3 %) / old WMMA 3109 (-20.7 %); near-exact
+rotated-WMMA (0.013540 / 96.565 %) and `v_dot2_f32_bf16` pair-dot (0.012987 / 96.597 %) arms both FAIL
+KLD, so exact is required.  See `A6-CHECKPOINT.md` -> Progress checkpoint for measurements, gates already
+run and next actions.  Delivery `patches/` and `release.json` remain at r567 (no delivery commit yet).
+
 Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post), `v20-c4b6890f8-r567` (A2 exact Q8_0-up mixer; tag published, fork refreshed to tip `a4a57ac91`, issue #558 comment posted; r567 container verify at 03:52 still MISSING the r567 tags, worker inspection/retry needed).

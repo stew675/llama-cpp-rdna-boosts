@@ -120,3 +120,91 @@ so activation conversion is already aligned and the divergence is purely summati
 coverage has no image to grade.  Moving tags (`full-rocm-10.2`, `rocm-10.2`, `latest`) still point at pre-r567
 sha256 `8b5885bcffeb`.  The watcher picked up r567 at 03:20; by 03:52 the new tags were not pushed.  Needs
 worker-side inspection/retry.
+
+## Progress checkpoint 2026-12-19 (handoff at 60% context; A6 still OPEN)
+
+**Working tree state:** source work is in `~/llama.cpp/ggml/src/ggml-cuda/mmb.cu` (uncommitted; delivery
+`patches/` and `release.json` are UNCHANGED at r567).  Full diff saved as
+`wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch` (372 insertions).  It contains:
+* **Exact-order GSU1 FP32-FMA kernel** (`mmb_bf16_exact_kernel<BN,BK>`, BM=64, BN=64, BK=32 for K<8192,
+  BK=64 for K>=8192; `MMB_BF16_EXACT ... order=gsu1`) replacing the WMMA/tiny default for M>64, T>64.
+* **Exact-order GSU3 small-M FP32-FMA kernel** (`mmb_bf16_exact_gsu3_kernel<BM,BN,BK>`, BM=16/32/64 by M,
+  BN=32, BK=64; `order=gsu3`) for M<=64, K>=768, T>64.  Pinned GSU3 arithmetic was reverse-engineered and
+  verified bit-identical across all M rows / token columns: K blocks of 16 are dealt to 3 partials by
+  `block_index % 3`; each partial accumulates its blocks in increasing block order with sequential `fmaf`
+  inside each 16-K block; `Cijk_S_PostGSU3` reduces `(p0 + p1) + p2` (verified via CPU probe on M=1/4/24/64,
+  K=2560/10240, N=42/2048/2626/4096/5252, and model-shape standalone diff 0).  Selection boundary: M<=64
+  & K>=768 -> GSU3 on this ROCm line; M>64 -> GSU1; K<768 small-M left declined to stock pending a boundary
+  sweep.
+* **Tiny-M gate fixed**: the old BF16 tiny-M branch in `ggml_cuda_mul_mat_mmb` now runs only when
+  `!mmb_bf16_dense() || mmb_bf16_legacy()`; previously it preempted the new GSU3 path for M=1/4 and made the
+  new exact arm read 0.012089 / 96.720 % FAIL.  After the fix the exact arm reads **0.000000 / 99.992 %
+  PASS** vs `r336-pinned-stock.kld` (same stock-vs-stock reading — the 99.992 % is a uint16 base-file
+  logprob quantization top-tie artifact; stock-vs-stock control on the same base also reads 0.000000 /
+  99.992 %, and the candidate `.kld` file was byte-identical to the base (0 differing bytes) in the earlier
+  exact run; record this honestly in the resolution).
+* **Experimental A/B near-exact arms in the working tree only** (env-gated, default off; evaluate/remove
+  before delivery and document if kept):
+  * `GGML_CUDA_MMB_BF16_WMMA=1`: BM=64, BN=128 WMMA with the pinned StaggerU rotation applied per 64-row M
+    tile.  KLD **0.013540 / 96.565 % FAIL** (worse than old default 0.011824 / 96.638 %), prefill 2881 t/s
+    (vs stock 2139 / legacy 3109).  The WMMA 16-K accumulation tree is the divergence; rotation alone does
+    not rescue it.
+  * `GGML_CUDA_MMB_BF16_DOT2=1`: exact-order kernel using `v_dot2_f32_bf16` on consecutive K pairs.  KLD
+    **0.012987 / 96.597 % FAIL**.  Pairing two products before the accumulator already moves the model over
+    the limits; no near-exact BF16 arithmetic option tested so far is viable on this point.
+  * `GGML_CUDA_MMB_BF16_LEGACY=1`: old divergent WMMA/tiny arm (A/B only); retains baseline behaviour.
+
+**Measured performance (gfx1201, 2x R9700 `HIP_VISIBLE_DEVICES=0,2`, Flash-Next GSQ-RCO-IQ3_S, pinned
+`ROCBLAS_USE_HIPBLASLT=0`, prose prompt 5246 tokens, `-c 8192 -b/-ub 6144 --lazy-mode off`, interleaved,
+never parallel; 2 rounds):**
+
+| arm | prompt t/s (r1 / r2) | mean | vs stock |
+|---|---|---:|---:|
+| stock (`GGML_CUDA_MMB_BF16_DENSE=0`) | 2121.0 / 2157.7 | 2139.4 | — |
+| old WMMA (`GGML_CUDA_MMB_BF16_LEGACY=1`) | 3103.4 / 3115.6 | 3109.5 | +45.4 % |
+| **new exact (GSU1+1 GSU3)** | 2468.7 / 2465.4 | **2467.1** | **+15.3 %** |
+| rotated WMMA (`BF16_WMMA=1`, FAIL KLD) | 2873.6 / 2889.3 | 2881.5 | +34.7 % |
+
+So the exact FMA path now recovers **+15.3 %** over stock pinned (was +6.8 % before the exact GSU3 kernel;
+the GSU3 small-M/GSU3 path was ~13.7 % of prefill GPU time in the stock profile) — still **-20.7 % vs old
+WMMA**.  Profile: exact large kernel 718 ms GPU-time (before tuning; standalone ~1.3–1.4x faster than
+pinned rocBLAS, BK64 helps K=10240 M=320), stock GSU3 573 ms; exact GSU3 arm is 4–10x faster than rocBLAS on
+the small-M shapes.  Scalar FP32 FMA peak on this box measured ~11.6 TMAC/s (16-acc microbench ~10.2, 64-acc
+~11.6); old WMMA is faster than the FP32 FMA roofline, so matching legacy exactly requires WMMA/tensor cores,
+and every non-bit-identical WMMA/dot2 option tested fails KLD.  Possible remaining exact tuning for next
+session: reduce FMA-kernel instruction/LDS overhead (current ~54–61 % of measured FMA peak; variants with
+higher register tiles hit 256 VGPR and lost occupancy; F32 LDS was slower; swizzle was neutral; BK64 helps
+some shapes), double-buffered LDS/prefetch, and confirm the GSU3 selection threshold (K 512 vs 768) with a
+boundary sweep.  Do NOT choose default-off as a fallback without maintainer sign-off.
+
+**Already verified on the pre-GSU3 exact build (rerun on the new tree before delivery)**:
+* pinned exact vs `r336-pinned-stock.kld`: 0.000000 / 99.992 % PASS (byte-identical `.kld`; stock-vs-stock
+  control also 0.000000 / 99.992 % due base uint16 quantization top tie);
+* hipBLASLt-on default vs old r567 hipBLASLt-on base: 0.000000 / 100.000 % PASS (base
+  `~/a6-probe/bases/r567-hipblaslt-on.kld`, recorded from `~/a6-probe/bin-r567/llama-perplexity`);
+* greedy text (`prompts/code-python.txt`, seed 42, temp 0, n=24, -c 2048): all four arms (hipBLASLt-on,
+  pinned exact, pinned stock, pinned legacy) = `638 chars sha=9bd5ee1fc23e`;
+* `test-logits-width-probe` pinned P=4096 ub=2048 on the BF16-dense model: `width_purity=PASS (worst maxdiff
+  0)` on flat and boundary arms, row0/row1 hashes identical to pinned stock;
+* `test-backend-ops -o MUL_MAT -b ROCm0` pinned: 3070/3071, only known `f16 n=2105344` failure;
+* census with `GGML_CUDA_MMB_LOG=1`: hipBLASLt-on 0 exact, pinned >0 exact (large `order=gsu1` + small
+  `order=gsu3`), pinned `BF16_DENSE=0` 0 exact, pinned `BF16_LEGACY=1` 0 exact / old `MMB_DENSE` 80;
+* width probe etc after GSU3 integration should be rerun; exact KLD after GSU3 fix is 0.000000 / 99.992 %.
+
+**Next actions for the next session (in order):**
+1. Decide whether to keep the two experimental near-exact envs (`BF16_WMMA`, `BF16_DOT2`) as documented
+   A/B switches or drop them; they fail KLD and must not be defaults.  If kept, catalogue them in
+   `DIAGNOSTIC.md`/`ENVIRONMENT.md` §10.2; otherwise remove from the block 0006 patch.
+2. Finish exact performance work if desired (FMA kernel occupancy/instruction tuning; consider whether a
+   pure-FMA implementation can ever reach the old WMMA number — measurements say it cannot on large shapes;
+   report to maintainer).
+3. Run the full A6 gate set above on the final tree: interleaved perf (include exact vs old WMMA vs stock),
+   pinned KLD, hipBLASLt-on KLD, census, greedy text, width probe, backend-ops MUL_MAT, canonical gate, gfx1100
+   (`fingon`) / gfx1151 (`halo`) sync/rebuild/A8-default/greedy checks, whole-set `all` build, `validate-set.sh`,
+   `check-rung-file-sets.py --old v20-c4b6890f8-r567`, `check-block-closure.py`, `check-block-syntax.py`,
+   `check-shlib-symbols.sh`, `check-gen-docs.sh`, `check-gpu-faults.sh`.
+4. Amend block `0006` (`mmb.cu` only; `mmb.cuh` unchanged) in `~/llama.cpp`, regenerate `patches/` and
+   `release.json` only after source is final, rerun `validate-set.sh`, then STOP for maintainer sign-off before
+   any delivery commit/tag/push, fork refresh, container worker verification, or issue #558 comment.
+5. Keep A5 open and unchanged; keep the r567 container verify record (03:52 FAILED 3/6, r567 tags MISSING,
+   worker inspection/retry needed) intact.
