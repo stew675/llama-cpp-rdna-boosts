@@ -287,3 +287,99 @@ hint absent on both; whole-set `all` build rc 0; `validate-set.sh` PASS; rung 0 
 closure 0; syntax 66; shlib 16/16; gen-docs OK; GPU journal clean for our windows.  **A5 (`LLAMA_SEQPAR`) remains
 open and untouched; issue #558 stays open.**  r567 container verify at 03:52 was 3/6 MISSING; r568 containers are
 built by the `radiance` watcher after the tag and need `scripts/build-containers.sh --verify-only`.
+
+
+---
+
+## Handoff 2026-12-19 — A5 (`LLAMA_SEQPAR`) preparation (fresh session)
+
+**State:** delivery is at `v20-c4b6890f8-r568` (tag on `925a8145`, release-actions on `d919d324`, tree
+`22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`, fork refreshed).  **A1, A2, A3, A4, A6, A7,
+A8 are resolved and released; A5 is the sole remaining Tier A item.**  No A5 source change has been made.  The
+r568 baseline and first experiment are recorded in `A5-CHECKPOINT.md` (raw gate log
+`A5-baseline-261219.log`).
+
+**Baseline result that changes the plan.**  On the r568 exact-default chain, the old A5 numbers are superseded:
+at the gate point (Flash-Next GSQ-IQ3_XXS, 2 devices `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`,
+`MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`, ub512 ctx512 ch40) the **F32 gather wire**
+(`LLAMA_SEQPAR_GATHER_BF16=0`) is **bit-identical to `LLAMA_SEQPAR=0`** (-0.000000 / 100.000 %), while the
+shipped **BF16 wire** is **0.012732 / 96.461 %** (over 0.005 / 98.0 %) and the same-kernel `-ub 256` control is
+0.010572 / 96.863 %.  At `ub=2048`/ctx2048/ch10 F32 wire reads **0.000000 / 99.990 %**.  So the likely resolution
+is to make the exact F32 wire the default (keep the BF16 wire as the opt-in A/B lossy arm), verify across the
+matrix, and recover/measure the ~4 % wire cost.  Current throughput (r568, p31500 ub4096, 2 runs):
+OFF 2238.2/2313.8, F32 2441.6/2477.5, BF16 2550.8/2554.9 t/s — F32 is **+8.1 % over OFF**, ~3.8 % below BF16.
+Recorded r568 bases/sha256 and full numbers are in `A5-CHECKPOINT.md` §2.
+
+## Continuation prompt (fresh session — A5)
+
+```
+Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
+at the r568 checkpoint (release v20-c4b6890f8-r568, tag on 925a8145, tree 22c63e23e9cc4595624eac1f8581c36ef3354720,
+derived tip 2601c33a0, delivery release-actions commit d919d324, fork rdna-boosts refreshed to 2601c33a0).
+A1/A2/A3/A4/A6/A7/A8 are resolved; A5 (LLAMA_SEQPAR, sequence-parallel prefill) is the sole remaining Tier A item
+and is OPEN. Resolve it in the campaign's preferred shape: a performant, at-or-near-exact (ideally bit-identical)
+default-ON path that does not give up the sequence-parallel speed-up — not a default-off holding action.
+
+Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md, A5-CHECKPOINT.md (r568 baseline
+and the F32-wire finding), HANDOVER.md, AUDIT.md §A5, AUDIT-r542.md (A5 row), benchmarks/2026-11-15-seqpar.md,
+benchmarks/2026-12-19-mmb-bf16-exact-order.md, the resolution records RESOLUTION-A1.md, RESOLUTION-A2.md,
+RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A6.md, RESOLUTION-A7.md, RESOLUTION-A8.md, scripts/gate-seqpar.sh,
+scripts/gate-prefill-logits.sh, src/models/qwen4exp.cpp (qwen4exp_seqpar_enabled, build graph sp_wire/sp_gather/
+sp_scatter), ggml/src/ggml-backend-meta.cpp (all_gather_token_axis/reduce_scatter/token scatter), ggml/src/ggml-cuda/
+ggml-cuda.cu (seqpar CE/declines), ggml/src/ggml-cuda/allreduce-hip.cu (ar_ce_all_gather_raw), ENVIRONMENT.md §21,
+DIAGNOSTIC.md §21, INVARIANTS.md r291/r485/r482/r296/r470, GREEDY-PURITY.md §46/§92, MANIFESTS.md gate 12.
+
+r568 baseline (already measured 2026-12-19; raw log A5-baseline-261219.log; bases recorded in
+~/.cache/rdna-boosts/gates/ — do NOT re-record them on a candidate tree):
+- gate command: ./scripts/gate-seqpar.sh --record -> PASS rc 0 on r568.
+- Model /llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf,
+  HIP_VISIBLE_DEVICES=0,1, -sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU, MOE_EXPERT_HEATMAP=load,
+  ROCBLAS_USE_HIPBLASLT=0 (exported by the gate).
+- OFF text 91ef8940d66e; ON default BF16 text 80e0fa129344; relaxed-tensor == ON; inertness layer 3205db133b1d,
+  belowmin 91ef8940d66e.
+- vs OFF base at ub512 ctx512 ch40: same-kernel -ub256 control 0.010572 / 96.863 %; F32 wire
+  (LLAMA_SEQPAR_GATHER_BF16=0) -0.000000 / 100.000 % (bit-identical); BF16 wire default 0.012732 / 96.461 %;
+  round-only control (GGML_SEQPAR_GATHER_ROUND=1) same 0.012732 / 96.461 %.  ub2048/ctx2048/ch10 F32 wire:
+  0.000000 / 99.990 %.  F32-wire ablations (FUSED_HC_MIX=0, FUSED_DSV4_HC_PRE=0, POST=0, GGML_CUDA_MMB=0,
+  DISABLE_FUSION=1, SHEXP_FIRST=0) all keep the same bit-identical result.
+- Throughput (r568, llama-bench -n 0 -b 4096 -ub 4096, interleaved, never parallel): p31500 OFF 2238.2/2313.8,
+  F32 2441.6/2477.5, BF16 2550.8/2554.9 t/s; p8192 OFF 2424.4/2460.2, F32 2639.9/2666.8, BF16 2763.9/2774.6 t/s.
+  F32 is +8.1 % over OFF and ~3.8 % below the lossy BF16 arm.
+- Recorded bases in ~/.cache/rdna-boosts/gates/ (filenames in A5-CHECKPOINT.md §2): OFF gate base sha c8464a0f,
+  control-ub256 sha e4d70140, ub2048-ch10 sha 826b56e7.
+
+Goal / plan:
+1) Establish that the F32 gather wire is exact across the matrix (not just the gate point): 2 devices
+   ub512/1024/2048/4096, ctx/chunks variations, 3 devices -sm tensor (reduce-scatter declines at 3 ranks; gathers
+   over N peers), LLAMA_SEQPAR_RS=0 vs 3, -sm relaxed-tensor, GGML_CUDA_ALLREDUCE=auto and ce; qwen4exp models
+   (Flash-Next GSQ-IQ3_XXS, GSQ-RCO-IQ3_S, IQ4_NL/STEW675-IQ4_NL, Qwen4-35B-A3B UD-Q4_K_XL/IQ4_XS/Q8_0).
+   LLAMA_SEQPAR=0 must remain bit-identical to r568.  If any point still diverges with F32 wire, isolate the
+   T-dependent op (fused HC/DSV4, MMB exact paths, shared-expert/norm dispatch) and make it width-independent or
+   gather before it.
+2) Flip the default so the exact F32 wire ships: src/models/qwen4exp.cpp sp_wire (the LLAMA_SEQPAR_GATHER_BF16
+   line is currently in block 0012; confirm ownership with grep in patches/ and keep block closure; comm/meta
+   gather lines live in block 0016 — amend the owning block(s), never add/renumber a block without maintainer
+   approval).  Keep LLAMA_SEQPAR_GATHER_BF16=1 as the opt-in lossy A/B wire with GGML_SEQPAR_GATHER_ROUND=1 as
+   its control; keep LLAMA_SEQPAR platform default and the floor of 17 untouched; do not change decode/verify.
+3) Measure and, if worthwhile, recover the ~4 % BF16-wire gap without restoring rounding (copy-engine gather
+   chunking/overlap/vectorisation; GGML_SEQPAR_CE_GATHER / GGML_SEQPAR_GATHER_CHUNK).  Re-measure OFF/F32/BF16
+   interleaved at p8192 and p31500, ub4096, 2 and 3 devices, auto and ce, plus llama-batched-bench -npl 1,4,8
+   (and MTP if reachable).  Report honestly; never trade exactness back for the wire speed.
+4) Re-cut the gate: scripts/gate-seqpar.sh currently treats BF16 as the shipped default (arms 3a/3b) and expects
+   the family-switch calibration; after the flip make the default arm compare against OFF (absolute limits, expect
+   0.000000/99.990-100.000 %) and keep the BF16 wire its own opt-in round-only control.  Update MANIFESTS gate 12,
+   ENVIRONMENT.md/DIAGNOSTIC.md §21, GREEDY-PURITY.md §92 + new entry, INVARIANTS.md new r569, patches/README.md,
+   TODO.md #474, README.md, WORKLOG.md, campaign RESOLUTION-A5.md/A5-CHECKPOINT.md/HANDOVER.md/README.md,
+   wip/CAMPAIGNS.md; benchmarks record; issue #558 comment (keep #558 open until A5 is resolved and released).
+5) Gates on the final tree: gate-seqpar.sh, gate-prefill-logits.sh on the A5 points + canonical, whole-set all
+   build, validate-set.sh, check-rung-file-sets.py --old v20-c4b6890f8-r568, check-block-closure.py,
+   check-block-syntax.py, check-shlib-symbols.sh, check-gen-docs.sh, check-gpu-faults.sh; if touching the comm/meta
+   gather path also its gates (gate-q8ce-single.sh/module checks as applicable).  Regenerate patches/ and
+   release.json only after source is final (next revision r569), then STOP for maintainer sign-off before
+   delivery commit/tag/push, fork refresh, container verification and issue #558 comment.
+
+Record keeping: campaign records are wip-only, never applied; amend the owning delivery block(s) in ~/llama.cpp,
+regenerate via scripts/make-patches.sh + scripts/make-release.sh from the canonical chain, and keep A6's
+load-time hint and all other resolved items untouched.  ALWAYS ask before creating/renumbering a delivery block;
+maintainer sign-off is required before any release commit/tag/push/fork refresh/container publish/issue comment.
+```

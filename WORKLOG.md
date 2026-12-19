@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.007 (r568) -- correctness audit A5 preparation: r568 baseline recorded; F32 gather wire is bit-identical to seqpar off on the gate point
+
+**Docs-only preparation; no delivery source, patch, release.json or container changed.**  A5 (`LLAMA_SEQPAR`) is
+the sole remaining Tier A item after A1/A2/A3/A4/A6/A7/A8.  Ran `./scripts/gate-seqpar.sh --record` on the r568
+tree (`22c63e23e9cc4595624eac1f8581c36ef3354720`, tip `2601c33a0`; raw log
+`wip/correctness-audit-2026-12-15/A5-baseline-261219.log`): **PASS rc 0**.  Model
+`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS`, 2x R9700 gfx1201, ROCm 10.2, `MOE_EXPERT_HEATMAP=load
+ROCBLAS_USE_HIPBLASLT=0`, `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`: OFF text `91ef8940d66e`, ON
+default BF16 text `80e0fa129344`, relaxed-tensor == ON, inertness arms identical.  **Key finding (supersedes the
+r291/r485 numbers on the r568 exact-default chain):** F32 gather wire (`LLAMA_SEQPAR_GATHER_BF16=0`) vs
+`LLAMA_SEQPAR=0` base at the ub512 gate point is **-0.000000 / 100.000 %** (bit-identical), and `0.000000 /
+99.990 %` at ub2048/ctx2048/ch10; the shipped BF16 wire is **0.012732 / 96.461 %** (same-kernel `-ub 256` control
+0.010572 / 96.863 %, round-only control identical).  F32-wire ablations (`LLAMA_FUSED_HC_MIX=0`,
+`LLAMA_FUSED_DSV4_HC_PRE=0`/`POST=0`, `GGML_CUDA_MMB=0`, `GGML_CUDA_DISABLE_FUSION=1`, `LLAMA_SHEXP_FIRST=0`) all
+keep the bit-identical result.  Throughput on r568 (`llama-bench -n 0 -b 4096 -ub 4096`, interleaved, p31500):
+OFF 2238.2/2313.8, F32 2441.6/2477.5, BF16 2550.8/2554.9 t/s (p8192: OFF 2424.4/2460.2, F32 2639.9/2666.8, BF16
+2763.9/2774.6) — F32 is +8.1 % over OFF and ~3.8 % below the lossy BF16 arm.  Bases recorded in
+`~/.cache/rdna-boosts/gates/` (filenames/sha in `A5-CHECKPOINT.md` §2; do not re-record them on a candidate).
+
+**Prepared for next session:** `wip/correctness-audit-2026-12-15/A5-CHECKPOINT.md` (item, baseline, bases,
+throughput, likely resolution: F32 wire default ON in block 0012, keep BF16 as opt-in lossy arm, verify 2/3 devices
+ub512..4096/models/arches, recover/report the wire gap, re-cut `gate-seqpar.sh`, full gate/record list),
+`A5-baseline-261219.log`, `HANDOVER.md` continuation prompt, campaign `README.md`, `TODO.md` #474,
+`wip/CAMPAIGNS.md`.  **A5 remains open; issue #558 stays open; r568 release/tag/fork/containers untouched.**
+
 ## 261219.006 (r568) -- release actions: tag v20-c4b6890f8-r568, delivery push, fork refresh (tip 2601c33a0, tree 22c63e23), containers verified 6/6, issue #558 A6 summary
 
 **What was published.**  The r568 fix/records commit `925a8145ed5927e98de12ec303e8c575b2d0d75f` on delivery `main`

@@ -178,7 +178,16 @@ left the original Tier A items and every policy recommendation open, and added o
   `mix_op` HARD in `gate-hc-fusions.sh` for exact Q8_0/Q6_K classes, BF16-vs-Q8_0 record contradiction reconciled;
   cost -1.0 % Qwen4 / +1.2 % STEW675 / -4.4 % gfx1151.  Record: `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`.
 
-* **A5 unchanged and untriaged** — `LLAMA_SEQPAR` (0.014184 / 96.373 %).
+* **A5 OPEN — r568 baseline prepared (2026-12-19)** — `LLAMA_SEQPAR`: the old r291/r485 numbers are superseded on
+  the r568 exact-default chain.  `gate-seqpar.sh --record` PASS on r568 (OFF text `91ef8940d66e`, ON default
+  `80e0fa129344`); F32 wire (`LLAMA_SEQPAR_GATHER_BF16=0`) is bit-identical to `LLAMA_SEQPAR=0` on the 2-device
+  gate point (`-0.000000 / 100.000 %`; 0.000000 / 99.990 % at ub2048), while the shipped BF16 wire is
+  `0.012732 / 96.461 %` (same-kernel `-ub 256` control 0.010572 / 96.863 %, round-only control identical).
+  Throughput (r568, p31500 ub4096, interleaved): OFF 2238.2/2313.8, F32 2441.6/2477.5, BF16 2550.8/2554.9 t/s
+  (F32 +8.1 % over OFF, ~3.8 % below BF16).  Likely resolution: make the exact F32 wire the default (keep BF16 as
+  opt-in lossy A/B arm), verify across 2/3 devices, ub512..4096, models and arches, recover/report the ~4 % wire
+  gap, re-cut `gate-seqpar.sh`; preparative record `wip/correctness-audit-2026-12-15/A5-CHECKPOINT.md` +
+  `A5-baseline-261219.log` + next-session prompt in `HANDOVER.md`.
 * **A6 is RESOLVED at r568** — the RDNA4 pinned-mode BF16 dense MMB path
   (`GGML_CUDA_MMB_BF16_DENSE` / `TINY_BF16_XH`) now uses exact-order FP32-FMA kernels in block `0006`
   (`mmb.cu` only): `mmb_bf16_exact_kernel` replays the measured `MT64x32x8_SE_AMAS2...GSU1` order (64x128 8x8
@@ -254,8 +263,10 @@ left the original Tier A items and every policy recommendation open, and added o
   remaining items, no gate instrumentation requiring a default-on over-limit mechanism to name its exception.
 
 **Next actions.**  (1) A6 is signed off and released as `v20-c4b6890f8-r568` (exact-order GSU1+GSU3 plus the
-block-`0000` load-time hint; `RESOLUTION-A6.md`); resolve A5 (default-off `=1` opt-in or a recorded maintainer
-exception with a confident-point KLD/PPL table and a visible switch); the r568 container images were verified 6/6 after the tag
+block-`0000` load-time hint; `RESOLUTION-A6.md`); resolve A5 (`LLAMA_SEQPAR`: r568 baseline in
+`A5-CHECKPOINT.md` — F32 wire bit-identical on the gate point, default BF16 wire is the only lossy arm, F32
++8.1 % over OFF; fresh-session prompt in `HANDOVER.md`; implement F32 default + matrix verification + gate re-cut);
+the r568 container images were verified 6/6 after the tag
 (261219.006; r567's watcher attempt 2 also succeeded at 05:03:44 and closed issue #570); keep #558 open while
 A5 remains open.  (2) Write the default-on numeric policy and
 resolve the r536 `BF16 never default-on` arch scoping.  (3) Reconcile the remaining record contradictions (§5)
