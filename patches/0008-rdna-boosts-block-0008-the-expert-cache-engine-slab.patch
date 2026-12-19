@@ -1,4 +1,4 @@
-From 0f263a695f710ea838b6dc7d7804b611e61f2bcd Mon Sep 17 00:00:00 2001
+From bb2ceebdd430fdc0586a428fe89c85436b59084c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -36,7 +36,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmq.cu                     |     6 +
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13330 ++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13353 ++++++++++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |   322 +
  ggml/src/ggml-cuda/rope.cu                    |     2 +
  ggml/src/ggml-cuda/topk-moe.cu                |     1 +
@@ -47,7 +47,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-kv-region.cpp                       |    23 +
  src/llama-model-loader.h                      |    23 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 26 files changed, 14820 insertions(+), 1 deletion(-)
+ 26 files changed, 14843 insertions(+), 1 deletion(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -1760,10 +1760,10 @@ index fa77ab930..5d2412df8 100644
      const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
      const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index e4ee68f48..9503f1639 100644
+index e4ee68f48..e961d1897 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,51 +1,8948 @@
+@@ -1,51 +1,8971 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -5428,6 +5428,29 @@ index e4ee68f48..9503f1639 100644
 +        res.first->second.failed = true;
 +    }
 +    return res.first->second.failed ? nullptr : &res.first->second;
++}
++
++// Non-blocking drain check across all devices for one host-pool slot.  Every caller that frees or
++// overwrites a live/retiring pool slot must observe all recorded per-device `slot_ev` events drained
++// first, because a process-wide pool slot can be read asynchronously by another stream or another device.
++// Caller holds `g_mutex`.
++static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
++        if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
++            continue;
++        }
++#if defined(GGML_USE_HIP)
++        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
++#else
++        const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
++#endif
++        (void) cudaGetLastError();
++        if (!ready) {
++            return false;
++        }
++    }
++    return true;
 +}
 +
 +// ADDITIVE lifecycle: free every pool slot whose arena copy has drained.  The pool holds the experts the
@@ -10712,7 +10735,7 @@ index e4ee68f48..9503f1639 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -57,13 +8954,4446 @@ void moe_cache_set_host_pool(bool on) {
+@@ -57,13 +8977,4446 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.

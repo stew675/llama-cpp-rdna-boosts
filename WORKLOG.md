@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.023 (r576) -- contributor PR #577 folded: host-pool slot drain before saturated reclaim / rerank overwrite (blocks 0008 + 0012); trailing-blank-line warning cleanup; release v20-c4b6890f8-r576
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r576`, base `c4b6890f8`, derived tip
+`177dfa61b`, applied tree `3e5e9be40a16d7e1eaa2019fef8dab029c89885a`, 20 official + 0300 temporary = 21 default, 0
+optional).**  PR #577 (`wip/fix-moe-sink-reclaim-slot-ev-drain-r574/`, @zhq445078388, patch SHA-256
+`0c1ddbe2b9ba47cb9cef530cda100876a953dfc19c1088b98bae920e51324598`, 1 file +35/-19) was assessed as accurate on
+both hazards and folded.  In `ggml/src/ggml-cuda/moe-expert-cache.cu`, `expert_src_done()` records one
+`slot_ev` per `(slot, device)` and `pool_slot_event()` reuses that event; the saturated-pool duplicate-reclaim in
+`access_locked()` checked neither `slot_state[s2]` nor any device's `slot_ev` before the async D2H overwrite of
+`pool->base + s2 * host_bytes` and `cudaEventRecord()`, racing in-flight H2D reads on another stream/device, and
+`pool_rerank_from_heat_locked()`'s live-slot free loop freed state-1 slots without checking their events.  The fold
+factors `pool_slot_drained_locked()` out of `pool_reap_locked()`, guards the saturated scan with
+`slot_state == 1` + drain (declining through `g_sink_decl_noslot++`), and guards the rerank free loop.  No new env
+variables or knobs.
+
+**Block placement.**  The submission named `0008`; by current line ownership the helper (hunk 1) lands in block
+`0008`, while hunks 2-4 (`pool_reap_locked` loop rewrite + `pool_rerank_from_heat_locked` / `access_locked`
+conditions, whose context is block-`0012`-owned) apply only at block `0012`.  Closure stays 0; block syntax stays
+66 == ratchet; rung reconciliation 0 unexplained / 0 new.
+
+**Trailing-newline cleanup (requested in this session).**  The re-cut removes the trailing blank line at EOF that
+`git apply --whitespace=error` flagged in blocks `0000`/`0001`/`0003`/`0007`/`0012`/`0016`; all 21 regenerated
+patches and `rdna-boosts-all.patch` now apply with `--whitespace=error` clean.  Beyond the PR, the r575 -> r576
+tree diff is the PR (+35/-19) plus one blank line removed at EOF from `ggml-cuda-instrument.cuh` and `rope.cuh`.
+
+**Verification on the r576 tree (gfx1201, ROCm 10.2).**  Whole-set `all` build rc 0; `validate-set.sh` PASS (strict
+21/21, tree `3e5e9be40a16`, closure 0, syntax 66, rung 0 unexplained/new, hub-header churn 0, Windows lints OK);
+`check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `test-backend-ops -o MUL_MAT_ID` 1617/1617 (ROCm0);
+`gate-prefill-logits.sh` PASS 0.000017 / 99.922 %; `gate-host-expert-text.sh --quick` PASS 2/2 `337 chars
+sha=bed4f0c88454`; `gate-host-pool.sh` 61/61 (ref `83d058e8af9c`, tsplit `e8e834bc572a`, KLD 0.000000 / 100.000 %;
+sink arm `9591 demoted`, `reclaimed 0`); `gate-stage-keepup.sh` PASS A-G (text `bfe4242c6a53`, layer `4c86f56df048`,
+in-place `e2dde701fc04`); GPU journal clean over the gate windows.  Non-vacuity on Qwen4-35B-A3B UD-Q4_K_M 1 GPU
+(`--cpu-moe -lme 8 --moe-cache-mib 4096 --load-mode mmap --lazy-mode on -c 8192`, `prompts/kld-corpus-35b-in-domain.txt`,
+greedy `-n 128`, `MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0`): r575 base `sink reclaimed 822 saturated slots`
+(`declined 155 no-free-slot`, `1579 demoted`) vs folded tree `0` (`632` declined, `1102` demoted), same greedy text
+`595 chars sha=8c1775c5843b`.  Remote builds: gfx1100 (`fingon`) and gfx1151 (`halo`) built the same tree
+`3e5e9be40a16` rc 0.  The contributor's Windows 11 / 2x R9700 arms remain theirs, including their honest note that
+the `R1_en` bimodality is a separate residency-trajectory effect.
+
+**Records:** `patches/README.md` 261219.023; `INVARIANTS.md` r576; `CONTRIBUTORS.md` (@zhq445078388, PR #577);
+`archive/work/fix-moe-sink-reclaim-slot-ev-drain-r574/`; `release.json`.
+
 ## 261219.022 (r575) -- release actions: tag v20-c4b6890f8-r575, delivery push, fork refresh (tip 16654a0fc, tree 113879973a68), PR #568 answered and closed, containers pending
 
 **What was published.**  The r575 fold commit `bc9f224827ab363e7bd6206895732ec7e10b5333` on delivery `main`

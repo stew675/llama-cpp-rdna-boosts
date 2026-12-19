@@ -1,0 +1,116 @@
+From cb3c9b229281452187de584db76f25ef9eb3cc5c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 04:47:15 +0800
+Subject: [PATCH] ggml-cuda: check slot_state and per-device slot_ev drain
+ before reclaiming host-pool slots
+
+In access_locked(), when the host expert pool is saturated and the sink
+demotion path scans for a duplicate pool slot to reclaim, it skipped only
+empty slots, victim, and hsrc.pool_slot.  Unlike pool_reap_locked(), it
+never checked pool->slot_state[s2] or whether every device's recorded
+slot_ev[s2 * GGML_CUDA_MAX_DEVICES + d] event had drained.  It then
+immediately issued an async D2H overwrite into pool->base + s2 * host_bytes
+and recorded a new event into pool_slot_event(), racing with any in-flight
+H2D copy from that slot on another stream (such as prefill copy_stream) or
+another device sharing the process-wide host pool.
+
+Factor the per-device event query loop out of pool_reap_locked() into
+pool_slot_drained_locked() (clearing any sticky CUDA/HIP error after each
+query) and enforce it before reclaiming a saturated duplicate slot in
+access_locked() (skipping non-live / retiring slot_state != 1 slots as
+well, declining cleanly via g_sink_decl_noslot++ if every duplicate is
+still in flight).  Apply the same drain guard to the sibling live-slot
+free loop in pool_rerank_from_heat_locked().
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 54 +++++++++++++++++---------
+ 1 file changed, 35 insertions(+), 19 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index dc0920b..528ee16 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -4269,6 +4269,29 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     return res.first->second.failed ? nullptr : &res.first->second;
+ }
+ 
++// Non-blocking drain check across all devices for one host-pool slot.  Every caller that frees or
++// overwrites a live/retiring pool slot must observe all recorded per-device `slot_ev` events drained
++// first, because a process-wide pool slot can be read asynchronously by another stream or another device.
++// Caller holds `g_mutex`.
++static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
++        if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
++            continue;
++        }
++#if defined(GGML_USE_HIP)
++        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
++#else
++        const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
++#endif
++        (void) cudaGetLastError();
++        if (!ready) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // ADDITIVE lifecycle: free every pool slot whose arena copy has drained.  The pool holds the experts the
+ // arena does NOT, so once a block has been copied into the arena its pool entry is dead weight.  Slots
+ // still in transit (state 2) are skipped; non-blocking.  Caller holds `g_mutex`.
+@@ -4277,24 +4300,7 @@ static void pool_reap_locked(host_pool_t & p) {
+         if (p.slot_state[(size_t) s] != 2) {
+             continue;
+         }
+-        bool drained = true;
+-        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+-            const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
+-            if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
+-                continue;
+-            }
+-#if defined(GGML_USE_HIP)
+-            const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
+-#else
+-            const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
+-#endif
+-            if (!ready) {
+-                drained = false;
+-                break;
+-            }
+-            (void) cudaGetLastError();
+-        }
+-        if (!drained) {
++        if (!pool_slot_drained_locked(p, s)) {
+             continue;
+         }
+         const int32_t e = p.slot_expert[(size_t) s];
+@@ -5095,7 +5101,8 @@ static void pool_rerank_from_heat_locked(table_t & t) {
+     int freed = 0;
+     for (int sl = 0; sl < pool->slots; sl++) {
+         const int32_t e = pool->slot_expert[(size_t) sl];
+-        if (e < 0 || pool->slot_state[(size_t) sl] != 1 || keep.count(e) != 0) {
++        if (e < 0 || pool->slot_state[(size_t) sl] != 1 || keep.count(e) != 0 ||
++            !pool_slot_drained_locked(*pool, sl)) {
+             continue;
+         }
+         pool->expert_slot.erase(e);
+@@ -6089,9 +6096,18 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                         if (e2 < 0 || e2 == victim || s2 == hsrc.pool_slot) {
+                             continue;
+                         }
++                        // Skip slots still being retired (state 2) or not live (state 0).
++                        if ((size_t) s2 >= pool->slot_state.size() || pool->slot_state[(size_t) s2] != 1) {
++                            continue;
++                        }
+                         if (t.expert_slot.find(e2) == t.expert_slot.end()) {
+                             continue;   // not a duplicate: this is the pool's only copy -- keep it
+                         }
++                        // Do not overwrite `pool->base + s2 * host_bytes` or clobber `slot_ev` while any
++                        // device/stream H2D copy from this slot is still in flight.
++                        if (!pool_slot_drained_locked(*pool, s2)) {
++                            continue;
++                        }
+                         const int32_t l2 = e2 < (int32_t) pool->last.size() ? (int32_t) pool->last[(size_t) e2] : 0;
+                         if (best < 0 || l2 < best_last) {
+                             best = s2;

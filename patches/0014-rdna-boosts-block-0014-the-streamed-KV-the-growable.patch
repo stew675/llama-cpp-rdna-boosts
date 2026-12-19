@@ -1,4 +1,4 @@
-From ddf31a8583d1233e851505edccd4e62a6e5904d3 Mon Sep 17 00:00:00 2001
+From 4a6fe1197d14993d5eef056831ba1f569fcb4d20 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -72,7 +72,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  src/llama-kv-cache.cpp                        |   10 +-
  src/llama-kv-cache.h                          |   23 +
  src/llama-kv-park.cpp                         |    5 +
- src/llama-kv-region.cpp                       |  725 ++++-
+ src/llama-kv-region.cpp                       |  726 ++++-
  src/llama-kv-region.h                         |   40 +
  src/llama-memory-hybrid-idx.cpp               |   41 +
  src/llama-memory-hybrid.cpp                   |    5 +
@@ -84,7 +84,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 34 files changed, 6835 insertions(+), 93 deletions(-)
+ 34 files changed, 6836 insertions(+), 93 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -6920,7 +6920,7 @@ index b6f593aa2..9b2b331c5 100644
      // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
      // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
-index 4fb472ac6..a35cdc444 100644
+index d948631c8..a35cdc444 100644
 --- a/src/llama-kv-region.cpp
 +++ b/src/llama-kv-region.cpp
 @@ -1,4 +1,21 @@
@@ -7338,7 +7338,7 @@ index 4fb472ac6..a35cdc444 100644
      if ((!kv_region && kv_pool_page == 0) || ctxs_bufs.empty()) {
          return;
      }
-@@ -718,46 +968,508 @@ bool llama_kv_cache_context::kv_pool_serves(uint32_t n_rows) const {
+@@ -718,49 +968,523 @@ bool llama_kv_cache_context::kv_pool_serves(uint32_t n_rows) const {
      // exists.  The windowed KV's spill boundary follows the used extent (issue #314 F7): with the padded one a
      // coarse `LLAMA_KV_N_PAD_PREFILL` step (8192 cells on a multi-device split) spilled cells that do not exist
      // into pinned RAM and out of the resident window, so fewer than W used cells stayed in VRAM.
@@ -7389,7 +7389,7 @@ index 4fb472ac6..a35cdc444 100644
 +
  bool llama_kv_cache::has_kv_pool() const {
 +    return kv_pool_page != 0;
- }
++}
 +
 +
 +
@@ -7406,7 +7406,7 @@ index 4fb472ac6..a35cdc444 100644
 +            ggml_row_size(t->type, n_embd_gqa),
 +            ggml_row_size(t->type, n_embd_gqa*n_cells),
 +            0);
-+}
+ }
 +
  ggml_tensor * llama_kv_cache::get_k_pool(ggml_context * ctx, int32_t il) const {
 +    const int32_t ikv = map_layer_ids.at(il);
@@ -7585,12 +7585,12 @@ index 4fb472ac6..a35cdc444 100644
 +                    ctr_d = pc.second;
                      break;
 +                }
-+            }
+             }
 +            if (ctr_d == nullptr) {
 +                ctr_d = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 12 + (int64_t) kv_pool_n_pages + 256);
 +                ggml_format_name(ctr_d, "kvpool_%sctr_%s", name_tag, ggml_backend_dev_name(dev_layer));
 +                pool_ctrs.emplace_back(dev_layer, ctr_d);
-             }
++            }
 +            pl.ctr = ctr_d;
 +        }
 +    }
@@ -7847,10 +7847,10 @@ index 4fb472ac6..a35cdc444 100644
  
  //
  // the last whole function of this block: `get_n_kv_used` (the windowed KV's spill boundary and the pinned-RAM
-@@ -765,3 +1477,14 @@ ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggm
+ // accounting follow the cells that EXIST, never the graph's padded extent -- issue #314 F7).  patch-restructure
  // T5, moved VERBATIM; T7: the context's derived-mask forwards (block 05) left for `llama-kv-mask.cpp`.
  //
- 
++
 +uint32_t llama_kv_cache::get_n_kv_used(const slot_info & sinfo) const {
 +    // the cells that actually exist, with no padding: the windowed KV's spill boundary and the pinned-RAM
 +    // accounting follow this, never the graph's padded extent (issue #314 F7)

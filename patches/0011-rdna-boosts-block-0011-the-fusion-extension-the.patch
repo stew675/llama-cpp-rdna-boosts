@@ -1,4 +1,4 @@
-From 3a069259e694db76965837d11504cc9387d6306c Mon Sep 17 00:00:00 2001
+From 74a9a82586c0a15c13c42821ff4800a88bf09e1f Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -35,7 +35,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/fusion.cuh             |   39 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5176 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5177 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  958 +---
@@ -49,7 +49,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/rope.cu                |  124 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 19 files changed, 6615 insertions(+), 821 deletions(-)
+ 19 files changed, 6616 insertions(+), 821 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -302,10 +302,10 @@ index 99f39aedc..9e96a4ef8 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index 8e0c3360b..bd18b3752 100644
+index c502e7ebc..bd18b3752 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,49 +1,5225 @@
+@@ -1,48 +1,5225 @@
 +#include "common-context.cuh"
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
@@ -936,7 +936,7 @@ index 8e0c3360b..bd18b3752 100644
 +    if (!ggml_cuda_gdn_conv_match_at_concat(cgraph, g->second.concat, m) || !m.snap || m.T > 16 ||
 +            gdn_gather_root_of(m.state) != gr || m.state->data != gr->data || ggml_nelements(gr) != 3 * m.C ||
 +            gr->src[1]->ne[0] != 1 || ggml_nrows(gr) != 1) {
-         return false;
++        return false;
 +    }
 +    const auto w = idx.writers.find(gdn_gather_root_of(gr->src[0]));
 +    if (w != idx.writers.end()) {
@@ -950,9 +950,9 @@ index 8e0c3360b..bd18b3752 100644
 +            }
 +        }
 +    }
-     return true;
- }
- 
++    return true;
++}
++
 +static bool ggml_cuda_topk_moe_fusion_disabled() {
 +    // A/B kill-switch for the fused MoE router.  The fused kernel is bit-identical to the generic
 +    // softmax -> argsort -> get_rows -> norm chain (both the softmax reduction/normalization and
@@ -1164,10 +1164,10 @@ index 8e0c3360b..bd18b3752 100644
 +    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
 +        args.scale = true;
 +    }
- 
-+    return true;
-+}
 +
+     return true;
+ }
+ 
 +// A leaf (GGML_OP_NONE) src that a fusion-window alias check may ignore: it is not produced inside the window, and
 +// its memory cannot have been handed to a graph result.  A scheduler copy of a host weight (`--ncmoe`/`--cpu-moe`
 +// plus op offload) is a leaf too, but it lives in the COMPUTE buffer, and the allocator's last-use rule is computed
@@ -1199,7 +1199,7 @@ index 8e0c3360b..bd18b3752 100644
 +    const size_t ts_bias = ggml_type_size(bias->type);
 +    const size_t ts_dst  = ggml_type_size(dst->type);
 +    if (bias->nb[0] != ts_bias || dst->nb[0] != ts_dst) {
-+        return false;
+         return false;
 +    }
 +    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
 +        if (bias->nb[i] / ts_bias != dst->nb[i] / ts_dst) {
@@ -7789,16 +7789,15 @@ index b5dcd19ab..aaeb0973f 100644
      }
 +}
 diff --git a/ggml/src/ggml-cuda/rope.cuh b/ggml/src/ggml-cuda/rope.cuh
-index e76d2ce2e..283690749 100644
+index 89e8c312f..ba711360d 100644
 --- a/ggml/src/ggml-cuda/rope.cuh
 +++ b/ggml/src/ggml-cuda/rope.cuh
-@@ -23,5 +23,6 @@ void ggml_cuda_op_rms_norm_mul_rope_qk_pair_fwht(ggml_backend_cuda_context & ctx
+@@ -23,4 +23,5 @@ void ggml_cuda_op_rms_norm_mul_rope_qk_pair_fwht(ggml_backend_cuda_context & ctx
  
  void ggml_cuda_op_rms_norm_mul_rope_qk_pair(ggml_backend_cuda_context & ctx,
          ggml_tensor * q_norm, ggml_tensor * q_mul, ggml_tensor * q_rope,
 +        ggml_tensor * k_norm, ggml_tensor * k_mul, ggml_tensor * k_rope, ggml_tensor * k_set_rows, ggml_tensor * v_set_rows,
          const ggml_tensor * v_norm = nullptr);
- 
 diff --git a/tests/test-fusion-gate-beta-multiseq.cpp b/tests/test-fusion-gate-beta-multiseq.cpp
 index f51cc5336..1d43e59c8 100644
 --- a/tests/test-fusion-gate-beta-multiseq.cpp

@@ -50262,10 +50262,10 @@ index 000000000..d4eeaef39
 +int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-instrument.cuh b/ggml/src/ggml-cuda/ggml-cuda-instrument.cuh
 new file mode 100644
-index 000000000..569f9cacc
+index 000000000..6663ce743
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-instrument.cuh
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,98 @@
 +// Shared temporary instrumentation counters (delivery) used by both ggml-cuda.cu and mm.cu.
 +#pragma once
 +#include "common-context.cuh"
@@ -50364,7 +50364,6 @@ index 000000000..569f9cacc
 +    }
 +    ~cuda_gc_timer() { if (t0) { g_cgc_us += ggml_time_us() - t0; g_cgc_nodes += cg->n_nodes; g_cgc_calls += 1; } }
 +};
-+
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 new file mode 100644
 index 000000000..05c421b28
@@ -113509,10 +113508,10 @@ index 0fbe23d3d..ab81ca375 100644
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..92b7b8477
+index 000000000..2a482bd46
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,16093 @@
+@@ -0,0 +1,16109 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -117784,6 +117783,29 @@ index 000000000..92b7b8477
 +    return res.first->second.failed ? nullptr : &res.first->second;
 +}
 +
++// Non-blocking drain check across all devices for one host-pool slot.  Every caller that frees or
++// overwrites a live/retiring pool slot must observe all recorded per-device `slot_ev` events drained
++// first, because a process-wide pool slot can be read asynchronously by another stream or another device.
++// Caller holds `g_mutex`.
++static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
++        if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
++            continue;
++        }
++#if defined(GGML_USE_HIP)
++        const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
++#else
++        const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
++#endif
++        (void) cudaGetLastError();
++        if (!ready) {
++            return false;
++        }
++    }
++    return true;
++}
++
 +// ADDITIVE lifecycle: free every pool slot whose arena copy has drained.  The pool holds the experts the
 +// arena does NOT, so once a block has been copied into the arena its pool entry is dead weight.  Slots
 +// still in transit (state 2) are skipped; non-blocking.  Caller holds `g_mutex`.
@@ -117792,24 +117814,7 @@ index 000000000..92b7b8477
 +        if (p.slot_state[(size_t) s] != 2) {
 +            continue;
 +        }
-+        bool drained = true;
-+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
-+            const size_t idx = (size_t) s * GGML_CUDA_MAX_DEVICES + (size_t) d;
-+            if (idx >= p.slot_ev.size() || p.slot_ev[idx] == nullptr) {
-+                continue;
-+            }
-+#if defined(GGML_USE_HIP)
-+            const bool ready = hipEventQuery((hipEvent_t) p.slot_ev[idx]) != hipErrorNotReady;
-+#else
-+            const bool ready = cudaEventQuery(p.slot_ev[idx]) != cudaErrorNotReady;
-+#endif
-+            if (!ready) {
-+                drained = false;
-+                break;
-+            }
-+            (void) cudaGetLastError();
-+        }
-+        if (!drained) {
++        if (!pool_slot_drained_locked(p, s)) {
 +            continue;
 +        }
 +        const int32_t e = p.slot_expert[(size_t) s];
@@ -118610,7 +118615,8 @@ index 000000000..92b7b8477
 +    int freed = 0;
 +    for (int sl = 0; sl < pool->slots; sl++) {
 +        const int32_t e = pool->slot_expert[(size_t) sl];
-+        if (e < 0 || pool->slot_state[(size_t) sl] != 1 || keep.count(e) != 0) {
++        if (e < 0 || pool->slot_state[(size_t) sl] != 1 || keep.count(e) != 0 ||
++            !pool_slot_drained_locked(*pool, sl)) {
 +            continue;
 +        }
 +        pool->expert_slot.erase(e);
@@ -119604,8 +119610,17 @@ index 000000000..92b7b8477
 +                        if (e2 < 0 || e2 == victim || s2 == hsrc.pool_slot) {
 +                            continue;
 +                        }
++                        // Skip slots still being retired (state 2) or not live (state 0).
++                        if ((size_t) s2 >= pool->slot_state.size() || pool->slot_state[(size_t) s2] != 1) {
++                            continue;
++                        }
 +                        if (t.expert_slot.find(e2) == t.expert_slot.end()) {
 +                            continue;   // not a duplicate: this is the pool's only copy -- keep it
++                        }
++                        // Do not overwrite `pool->base + s2 * host_bytes` or clobber `slot_ev` while any
++                        // device/stream H2D copy from this slot is still in flight.
++                        if (!pool_slot_drained_locked(*pool, s2)) {
++                            continue;
 +                        }
 +                        const int32_t l2 = e2 < (int32_t) pool->last.size() ? (int32_t) pool->last[(size_t) e2] : 0;
 +                        if (best < 0 || l2 < best_last) {
@@ -134876,10 +134891,10 @@ index 90d931f46..aaeb0973f 100644
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/rope.cuh b/ggml/src/ggml-cuda/rope.cuh
-index 4d0b66457..283690749 100644
+index 4d0b66457..ba711360d 100644
 --- a/ggml/src/ggml-cuda/rope.cuh
 +++ b/ggml/src/ggml-cuda/rope.cuh
-@@ -9,4 +9,20 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+@@ -9,4 +9,19 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  // out: the SET_ROWS or CPY that takes the rope result
  void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * out);
  
@@ -134900,7 +134915,6 @@ index 4d0b66457..283690749 100644
 +        ggml_tensor * q_norm, ggml_tensor * q_mul, ggml_tensor * q_rope,
 +        ggml_tensor * k_norm, ggml_tensor * k_mul, ggml_tensor * k_rope, ggml_tensor * k_set_rows, ggml_tensor * v_set_rows,
 +        const ggml_tensor * v_norm = nullptr);
-+
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
 index cc8ddf4ac..ba09e79b3 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
