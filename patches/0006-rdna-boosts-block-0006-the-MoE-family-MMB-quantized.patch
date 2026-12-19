@@ -1,4 +1,4 @@
-From 65ae739b5d9f67d37d650f50e5892355e5555064 Mon Sep 17 00:00:00 2001
+From 15b985bcc8562522cb09edd54ecb724ae3ecef0d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -202,6 +202,21 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
   stream-keyed form is defensive hardening: branch streams only rotate under the opt-in GGML_CUDA_GRAPH_OPT=1
   scheduler (the two-lane prefill shares each backend's stream).  No arithmetic change on the default path and
   no new knob.  Credit: CONTRIBUTORS.md.
+
+r568 (correctness audit A6): the RDNA4 pinned-mode BF16 dense MMB path is now exact-order FP32-FMA and
+bit-identical to the pinned rocBLAS/TensileLite chain (0.000000 / 99.992 % vs the pinned stock base, the
+candidate .kld byte-identical to the base; the 99.992 % is the gate's uint16 base top-tie artifact).
+`mmb_bf16_exact_kernel<TM,TN,BK,BLOCK>` replays `MT64x32x8_SE_AMAS2...GSU1` (cyclic StaggerU DepthU=8
+blocks per 64-row M tile, sequential `fmaf` j=0..7; 64x128 8x8 128-thread tile with 203 VGPR when the grid
+reaches 3*nsm workgroups, else 64x64 4x4 256-thread) and `mmb_bf16_exact_gsu3_kernel<BM,BN,BK>` replays
+`MT128x32x16_SE_AMAS0...GSU3` + `PostGSU3` (K blocks of 16 dealt by index % 3, (p0+p1)+p2).  Measured
+selection boundaries (K=64..10240, M=1..140, N=33..4096): decline T <= 64; M > 64 or (M == 64 && T < 128)
+or K < 768 -> GSU1; M <= 64 && K >= 768 -> GSU3.  `GGML_CUDA_MMB_BF16_DENSE=0` stays stock rocBLAS;
+hipBLASLt-on default is untouched; `GGML_CUDA_MMB_BF16_LEGACY=1` restores the pre-r568 divergent
+WMMA/tiny-M arm for A/B (TINY_M_BF16, TINY_BF16_XH, SMALL_TILE, PRODUCER_BF16 still govern it); the
+experimental BF16_WMMA / BF16_DOT2 arms were dropped.  Headline pinned prefill 2537.4 t/s vs stock 2145.1
+(+18.3 %) and legacy 3109.6 (-18.4 %); record benchmarks/2026-12-19-mmb-bf16-exact-order.md, INVARIANTS.md
+r568.
 ---
  ggml/src/ggml-backend-meta.cpp                |   10 +-
  ggml/src/ggml-cuda/common-context.cuh         |   10 +-

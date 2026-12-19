@@ -45,8 +45,9 @@ caps a perfectly packed loop near 80 %.  Rejected with measurements: 32-acc layo
 (spills/slower), FP32 and hybrid LDS panels (slower: 2× LDS load instructions), double-buffered/prefetched panels
 (slower; panel load is ~3 % of time), BK16/BK64 (slower), 256 VGPR super-tiles (spills), higher min-blocks.
 
-**Verification (tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`, local `release.json`
-`v20-c4b6890f8-r568`; delivery not committed/tagged/pushed — awaiting sign-off).**
+**Verification (pre-hint tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`; the final
+r568 tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`, adds only the block-`0000`
+load-time hint of the follow-up below; `release.json` `v20-c4b6890f8-r568`).**
 * Pinned default vs pinned stock base `r336-pinned-stock.kld`: **0.000000 / 99.992 % PASS**; candidate `.kld`
   is **byte-identical** to the base (sha256 `9c06af09...`), as is the stock-vs-stock control
   (`a6-self-pinned-stock.kld`); the 99.992 % is the gate's uint16 base-quantization top-tie artifact.
@@ -72,7 +73,26 @@ caps a perfectly packed loop near 80 %.  Rejected with measurements: 32-acc layo
 2026-12-19 03:52 still **FAILED — 3/6 present**; r567 versioned tags MISSING (manifest unknown), worker
 inspection/retry needed.  **A5 remains open and untouched** (`LLAMA_SEQPAR`); issue #558 stays open.
 
+## r568 follow-up — load-time hint for the legacy arm (block `0000`)
+
+The maintainer's A6 decision keeps exact-order GSU1+GSU3 as the default and `GGML_CUDA_MMB_BF16_LEGACY=1` as the
+documented faster-but-divergent A/B arm.  `src/llama-model.cpp` (block `0000`) now ends `load_tensors` (after a
+real load; `no_alloc` fit probes skip it) with a scan for eligible BF16 dense MMB weights on an RDNA4 device
+buffer and prints one `warn:` line to **stderr** (the arg-notice channel; `llama-cli`'s default verbosity filters
+`LLAMA_LOG_WARN`) naming the count/MiB (full 2-device Flash-Next pinned load 340 tensors / 1449.4 MiB), the exact
+default, `GGML_CUDA_MMB_BF16_LEGACY=1`, the measured benefit (~3110 vs ~2537 t/s: +23 % over exact, +45 % over
+pinned stock) and the fidelity cost (~0.0118 KLD / ~96.6 % same-top-p vs pinned stock, over 0.005 / 98.0 %).  It
+is silent when an arm is already chosen (`BF16_LEGACY` set, `BF16_DENSE=0`), `GGML_CUDA_MMB=0`,
+`GGML_CUDA_MMB_BF16W=0`, hipBLASLt not pinned off, `-ngl 0`/no GPU weights, no eligible weights or < 8 MiB, and
+on gfx1100/gfx1151; a Meta tensor-split device is unwrapped and the arch parsed from `(gfxNNNN)`.  Verified:
+hint present by default in `llama-cli`/`llama-perplexity`/`llama-server` and on a 2-device `-sm tensor` Meta
+setup, absent on every negative arm above and on both gfx11 remotes; no arithmetic change (pinned KLD 0.000000 /
+99.992 % PASS, canonical 0.000017 / 99.922 % PASS, greedy local `638 9bd5ee1fc23e`, remote `922 29c25dbc361b` /
+`1026 4166b4906a48` unchanged, remote A8 -0.000005 / 100.000 % both); whole-set build rc 0, `validate-set.sh`
+PASS (tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, tip `2601c33a0`), rung 0 unexplained / 4 new, closure 0,
+syntax 66, shlib 16/16, gen-docs OK.  Block `0006`'s commit message also carries the r568 exact-order note.
+
 Full record: `benchmarks/2026-12-19-mmb-bf16-exact-order.md`; `INVARIANTS.md` r568; `GREEDY-PURITY.md` §44
 addendum / §124; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2; `MANIFESTS.md` gate 06; `patches/README.md`
-261219.004; `WORKLOG.md` 261219.004.  **This resolves A6 only, pending maintainer sign-off; no delivery commit,
-tag, push, fork refresh, container worker action or issue comment was made.**
+261219.004/261219.005; `WORKLOG.md` 261219.004/261219.005.  The r568 tree is the A6 resolution (exact-order
+GSU1+GSU3 + the load-time hint); A5 remains open and issue #558 stays open.

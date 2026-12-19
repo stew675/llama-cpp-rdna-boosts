@@ -455,7 +455,11 @@ arch and is not pin-gated.  From r568 the pinned RDNA4 BF16 dense path is **exac
 (`INVARIANTS.md` r568) and is bit-identical to the pinned rocBLAS chain (0.000000 / 99.992 % against the pinned
 stock base, candidate `.kld` byte-identical; the 99.992 % is the base-file uint16 top-tie artifact).
 `GGML_CUDA_MMB_BF16_DENSE=0` restores stock rocBLAS; the old divergent WMMA/tiny arm is the diagnostic A/B switch
-`GGML_CUDA_MMB_BF16_LEGACY=1` (catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.2).
+`GGML_CUDA_MMB_BF16_LEGACY=1` (catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.2).  A one-line `warn:` hint on
+**stderr** at model load tells an operator when the pinned exact default is active on RDNA4 with substantial BF16
+dense weights, naming the `GGML_CUDA_MMB_BF16_LEGACY=1` option, its measured speed benefit and its KLD cost; it is
+visible in `llama-cli`/`llama-perplexity`/`llama-server` without `-lv` and is silent when a switch above already
+chose an arm or on gfx11 (`DIAGNOSTIC.md` §10.2).
 
 | variable | default | class | what it does |
 |---|---|---|---|

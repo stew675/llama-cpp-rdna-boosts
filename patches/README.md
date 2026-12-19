@@ -54,6 +54,40 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.005 amendment (r568 follow-up, correctness audit A6): load-time hint for the BF16 dense legacy arm, block `0000`
+
+**What it carries.**  `src/llama-model.cpp` (block `0000`; no block added or renumbered): at the end of
+`llama_model_base::load_tensors` (after a real load, so `ml.no_alloc` fit probes return early and skip it), when
+`ROCBLAS_USE_HIPBLASLT=0` on an RDNA4 device and the model has at least 8 MiB of eligible BF16 dense MMB weights
+placed in a non-host buffer (2-D BF16, `view_src == nullptr`, `K % 64 == 0`, `M >= 8`, `token_embd` skipped), it
+prints one `warn:` line to **stderr** with the tensor count/MiB, the exact-order default, the
+`GGML_CUDA_MMB_BF16_LEGACY=1` opt-in, the measured pinned Flash-Next benefit (~3110 vs ~2537 t/s: +23 % over
+exact, +45 % over pinned stock) and the fidelity cost (mean KLD ~0.0118 / same-top-p ~96.6 % vs pinned stock,
+over the 0.005 / 98.0 % limits).  It is silent when `GGML_CUDA_MMB_BF16_LEGACY` is set, `BF16_DENSE=0`,
+`GGML_CUDA_MMB=0`, `GGML_CUDA_MMB_BF16W=0`, hipBLASLt is not pinned off, the weights are not on a GPU (`-ngl 0`),
+the model has no eligible BF16 dense weights (Qwen3.5-4B Q8_0) or under 8 MiB, and on gfx1100/gfx1151 (RDNA4
+only; the device arch comes from the `(gfxNNNN)` token of the backend description after unwrapping a Meta
+tensor-split device).  The message goes to stderr rather than `LLAMA_LOG_WARN` because `llama-cli`'s default
+verbosity (`LOG_LEVEL_ERROR`) would filter a library WARN; this is the channel `common/arg.cpp` already uses for
+notices that must be visible without `-lv`.
+
+**Why.**  Maintainer decision on the A6 exact default: bit-identical exact-order FP32-FMA is the default
+(~2537 t/s pinned Flash-Next), while `GGML_CUDA_MMB_BF16_LEGACY=1` restores the faster but divergent
+WMMA/tiny-M arm (~3110 t/s, 0.011824 / 96.638 % vs pinned stock).  The faster arm stays opt-in; the hint makes
+the trade-off deliberate instead of silent.
+
+**Verified (final r568 tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`).**
+`llama-cli` (default verbosity), `llama-perplexity` and `llama-server` all print the hint by default on the
+Flash-Next pinned point (full 2-device load: 340 tensors / 1449.4 MiB; `-ngl 1`: 2 / 12.5 MiB; a 2-device
+`-sm tensor` Meta setup: 1 line).  Silent on hipBLASLt unset / `=1`, `BF16_DENSE=0`, `BF16_LEGACY=0` / `=1`,
+`GGML_CUDA_MMB=0`, `GGML_CUDA_MMB_BF16W=0`, `-ngl 0`, Qwen3.5-4B Q8_0, and both gfx11 remotes.  No arithmetic
+change: pinned KLD **0.000000 / 99.992 % PASS**, canonical **0.000017 / 99.922 % PASS**, greedy pinned local
+`638 chars sha=9bd5ee1fc23e`, remotes gfx1100 `922 chars sha=29c25dbc361b` / gfx1151 `1026 chars sha=4166b4906a48`
+unchanged (and remote A8 Q5_0 -0.000005 / 100.000 % PASS on both); whole-set `all` build rc 0; `validate-set.sh`
+PASS; rung reconciliation 0 unexplained / 4 new (3 env reads in block `0000`, `BF16_LEGACY` in block `0006`);
+closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK.  Also folded the r568 exact-order note into block
+`0006`'s commit message.  Record: `INVARIANTS.md` r568, `DIAGNOSTIC.md` §10.2, `WORKLOG.md` 261219.005.
+
 ### 261219.004 amendment (r568, correctness audit A6): the RDNA4 pinned-mode BF16 dense MMB path is exact-order GSU1 + GSU3, block `0006`
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`; `mmb.cuh` unchanged): with `ROCBLAS_USE_HIPBLASLT=0`
@@ -77,8 +111,9 @@ arms were removed; their record is `wip/correctness-audit-2026-12-15/A6-exact-op
 product per 16-K lane (16x waste) and is ~13x slower than scalar FMA, so the fast lossy path was closed and the
 exact scalar FMA order shipped instead.
 
-**Measured (tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`, local `release.json`
-`v20-c4b6890f8-r568`).**  Pinned default vs pinned stock base **0.000000 / 99.992 % PASS** with candidate `.kld`
+**Measured (pre-hint tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`; the final r568
+tree `22c63e23e9cc4595624eac1f8581c36ef3354720` / tip `2601c33a0` adds only the block-`0000` load-time hint of
+261219.005, no arithmetic change).**  Pinned default vs pinned stock base **0.000000 / 99.992 % PASS** with candidate `.kld`
 **byte-identical** to the base (`sha256 9c06af09...`; stock-vs-stock control identical; 99.992 % is the base-file
 uint16 top-tie artifact); hipBLASLt-on default vs r567 base **0.000000 / 100.000 % PASS**; legacy arms reproduce
 0.011824 / 96.638 %, `TINY_M_BF16=0` 0.012710 / 96.817 %, `TINY_BF16_XH=0` 0.012474 / 96.760 %; census 0

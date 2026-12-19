@@ -1,6 +1,6 @@
 # A6 checkpoint — baseline reproduced; redirected to an exact-order BF16 dense MMB fix
 
-**STATUS:** **RESOLVED at r568 pending maintainer sign-off** — see the FINAL checkpoint at the end of this file and `RESOLUTION-A6.md`.
+**STATUS:** **RESOLVED at r568 (exact-order GSU1+GSU3 + block-`0000` load-time hint; final tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, tip `2601c33a0`)** — see the FINAL follow-up at the end of this file and `RESOLUTION-A6.md`.
 
 **Date** 2026-12-19.  **Base tree** `0808beb8a4b77cdc90955a557d5dc67ead85b4df` (`v20-c4b6890f8-r567`, derived tip
 `a4a57ac91`).  **State:** no delivery source, patch, release or delivery-contract file changed in this baseline
@@ -212,7 +212,7 @@ boundary sweep.  Do NOT choose default-off as a fallback without maintainer sign
    worker inspection/retry needed) intact.
 
 
-## FINAL checkpoint 2026-12-19 — A6 resolved (pending maintainer sign-off)
+## FINAL checkpoint 2026-12-19 — A6 resolved (exact-order; hint follow-up below moved the final tree)
 
 **State:** source is final in `~/llama.cpp` `ggml/src/ggml-cuda/mmb.cu` (and folded into block `0006` in the
 working chain, tip `47d560b6e`); `mmb.cuh` unchanged; no block added/renumbered.  Delivery `patches/` and
@@ -256,3 +256,29 @@ t/s (+18.3 % vs stock; +2.8 % over the previous exact checkpoint 2467.1)**, lega
 **r567 container verify at 03:52 remains FAILED 3/6 present** (r567 tags MISSING; worker inspection/retry needed;
 no worker action taken).  **A5 remains open and unchanged.**  Records: `RESOLUTION-A6.md`,
 `benchmarks/2026-12-19-mmb-bf16-exact-order.md`, `WORKLOG.md` 261219.004, `INVARIANTS.md` r568.
+
+
+## FINAL follow-up 2026-12-19 — load-time hint implemented (final r568 tree, block `0000`)
+
+Maintainer decision recorded in `HANDOVER.md`: exact-order GSU1+GSU3 stays the default; `GGML_CUDA_MMB_BF16_LEGACY=1`
+stays the documented faster-but-divergent A/B arm.  The hint is now in `src/llama-model.cpp` (block `0000`): at
+the end of `llama_model_base::load_tensors` (after a real load; `no_alloc` fit probes return before it), when
+`ROCBLAS_USE_HIPBLASLT=0` on RDNA4 and the model has >= 8 MiB of eligible BF16 dense MMB weights in a non-host
+device buffer (2-D BF16, `view_src == nullptr`, `K % 64 == 0`, `M >= 8`, `token_embd` skipped; Meta devices
+unwrapped, `(gfxNNNN)` parsed from the backend description), print one `warn:` line to **stderr** with the
+count/MiB (full 2-device Flash-Next pinned load 340 tensors / 1449.4 MiB), the exact default,
+`GGML_CUDA_MMB_BF16_LEGACY=1`, the ~3110 vs ~2537 t/s benefit and the ~0.0118 / ~96.6 % KLD cost.  Why stderr:
+`llama-cli`'s default verbosity (`LOG_LEVEL_ERROR`) filters `LLAMA_LOG_WARN`; this is the `common/arg.cpp` notice
+channel and is visible in `llama-cli`, `llama-perplexity` and `llama-server` without `-lv`.
+
+Tests: positive in all three tools and on a 2-device `-sm tensor` Meta setup; silent on hipBLASLt unset/`=1`,
+`BF16_DENSE=0`, `BF16_LEGACY=0|1`, `GGML_CUDA_MMB=0`, `GGML_CUDA_MMB_BF16W=0`, `-ngl 0`, Qwen3.5-4B Q8_0 and both
+gfx11 remotes (synced + rebuilt).  No arithmetic change: pinned KLD 0.000000 / 99.992 % PASS; canonical
+0.000017 / 99.922 % PASS; greedy pinned local `638 chars sha=9bd5ee1fc23e` (extraction clean with the hint in the
+log); remotes gfx1100/gfx1151 A8 -0.000005 / 100.000 % PASS and greedy `922 29c25dbc361b` / `1026 4166b4906a48`
+unchanged.  Whole-set `all` build rc 0; `validate-set.sh` PASS (strict 21/21, tree
+`22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`); rung 0 unexplained / 4 new env reads;
+closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean for the final windows.  Block
+`0006`'s commit message also carries the r568 exact-order note.  Records: `patches/README.md` 261219.005,
+`WORKLOG.md` 261219.005, `INVARIANTS.md` r568, `DIAGNOSTIC.md`/`ENVIRONMENT.md` §10.2, `README.md`,
+`MANIFESTS.md` gate 06, `GREEDY-PURITY.md` §44/§124, campaign `RESOLUTION-A6.md`/`README.md`/`HANDOVER.md`.

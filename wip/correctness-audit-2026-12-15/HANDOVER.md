@@ -1,18 +1,17 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r567 release + A6 local resolution (2026-12-19; released tag `v20-c4b6890f8-r567`, fix commit
-`d0230968`, tree `0808beb8a4b77cdc90955a557d5dc67ead85b4df`, derived tip `a4a57ac91`; delivery main `a58c2334`;
-**A6 source final locally as `v20-c4b6890f8-r568`, tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip
-`a8b632f9f`, NOT committed/tagged/pushed — awaiting maintainer sign-off**):**
+**State after r568 (2026-12-19; released tag `v20-c4b6890f8-r568`, final tree
+`22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`; previous release `v20-c4b6890f8-r567` on
+commit `d0230968`, tree `0808beb8a4b77cdc90955a557d5dc67ead85b4df`, derived tip `a4a57ac91`):**
 A1 (r564), A2 (r567: Q8_0-up fused hc mixer bit-identical to the chain, default ON; `RESOLUTION-A2.md` /
 `benchmarks/2026-12-19-hc-mix-q8-exact.md`), A3 (r566: DSV4_HC_PRE/_POST and post+rms kernel bit-identical to
 the chain; `RESOLUTION-A3.md` / `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565 exact path; r555
 opt-in revert was a holding action), A7 (r558/r559) and A8 (r556, Option B exact gfx11 dense at r557) are
-resolved.  A6 is **RESOLVED locally at r568 pending maintainer sign-off** (exact-order GSU1+GSU3 BF16 dense MMB in block
-`0006`, bit-identical to the pinned chain; see `RESOLUTION-A6.md`, `benchmarks/2026-12-19-mmb-bf16-exact-order.md`,
-`A6-CHECKPOINT.md`); **A5 (`LLAMA_SEQPAR`) remains open** under `TODO.md` #474.  No delivery commit/tag/push, fork
-refresh, container worker verification or issue #558 comment was made for r568.  `README.md` carries the per-item status table; `AUDIT.md`
-and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
+resolved.  A6 is **RESOLVED at r568** (exact-order GSU1+GSU3 BF16 dense MMB in block `0006` plus the
+block-`0000` load-time stderr hint for the `GGML_CUDA_MMB_BF16_LEGACY=1` trade-off; see `RESOLUTION-A6.md`,
+`benchmarks/2026-12-19-mmb-bf16-exact-order.md`, `A6-CHECKPOINT.md`); **A5 (`LLAMA_SEQPAR`) remains open**
+under `TODO.md` #474.  `README.md` carries the per-item status table; `AUDIT.md` and `AUDIT-r542.md` are dated
+snapshots (do not rewrite them).
 
 **r567 container verification (recorded):** `./scripts/build-containers.sh --verify-only` at 2026-12-19 03:52
 returned **FAILED — 3/6 present**: `full-rocm-10.2-v20-c4b6890f8-r567` and `rocm-10.2-v20-c4b6890f8-r567` are
@@ -180,7 +179,7 @@ STOP for maintainer sign-off.  Keep A5 open, keep r567 container verify still 3/
 
 ---
 
-## Handoff 2026-12-19 — A6 resolved (local r568 tree, awaiting sign-off)
+## Handoff 2026-12-19 — A6 resolved (historical checkpoint; superseded by the final handoff below)
 
 **State:** A6 source final in `~/llama.cpp/ggml/src/ggml-cuda/mmb.cu` folded into block `0006` (working chain tip
 `47d560b6e`); delivery `patches/` and `release.json` regenerated locally (`v20-c4b6890f8-r568`, tree
@@ -256,3 +255,35 @@ with the exact-default source, clean working tree; delivery `patches/`/`release.
 `v20-c4b6890f8-r568` (tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`) and committed as a
 WIP checkpoint; **no tag/push/fork refresh/container worker action/#558 comment**.  r567 container verify at 03:52
 still 3/6 present (r567 versioned tags MISSING, worker inspection/retry needed).  **A5 remains open and untouched.**
+
+
+---
+
+## Handoff 2026-12-19 — A6 hint implemented, r568 cut (release-ready)
+
+**State:** exact-order GSU1+GSU3 BF16 dense MMB remains the default (block `0006`); the maintainer-requested
+load-time hint is implemented in `src/llama-model.cpp` (block `0000`) and folded into the same r568 release.
+Final delivery tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`, `release.json`
+`v20-c4b6890f8-r568` (20 official + 1 temporary = 21 default, 0 optional).  Block `0006`'s commit message also
+carries the r568 exact-order note.
+
+**Hint.**  `llama_model_base::load_tensors` (after a real load; `no_alloc` fit probes return before it) scans
+for eligible BF16 dense MMB weights (`GGML_TYPE_BF16`, `view_src == nullptr`, 2-D, `K % 64 == 0`, `M >= 8`,
+`token_embd` skipped, non-host buffer whose device unwraps to RDNA4 via the `(gfxNNNN)` description token) and,
+when `ROCBLAS_USE_HIPBLASLT=0`, `GGML_CUDA_MMB`/`BF16W`/`BF16_DENSE` are not disabled and
+`GGML_CUDA_MMB_BF16_LEGACY` is unset, totals >= 8 MiB -> one `warn:` line on **stderr** naming the count/MiB
+(full 2-device Flash-Next pinned load: 340 tensors / 1449.4 MiB), the exact default,
+`GGML_CUDA_MMB_BF16_LEGACY=1`, the measured ~3110 vs ~2537 t/s benefit (+23 % vs exact, +45 % vs pinned stock)
+and the ~0.0118 KLD / ~96.6 % same-top-p cost (over 0.005 / 98.0 %).  Stderr is deliberate: `llama-cli` default
+verbosity (`LOG_LEVEL_ERROR`) filters `LLAMA_LOG_WARN`; `common/arg.cpp` uses this channel for notices that must
+be visible without `-lv`.  Tested visible in `llama-cli`/`llama-perplexity`/`llama-server` and on a 2-device
+`-sm tensor` Meta setup; silent on hipBLASLt unset/`=1`, `BF16_DENSE=0`, `BF16_LEGACY=0|1`, `GGML_CUDA_MMB=0`,
+`GGML_CUDA_MMB_BF16W=0`, `-ngl 0`, Qwen3.5-4B Q8_0 and both gfx11 remotes.
+
+**Verified on final tree.**  Pinned KLD 0.000000 / 99.992 % PASS; canonical 0.000017 / 99.922 % PASS; greedy
+pinned local `638 chars sha=9bd5ee1fc23e` (extraction clean with hint present); remotes `fingon`/`halo` synced +
+rebuilt: A8 Q5_0 -0.000005 / 100.000 % PASS both and greedy `922 29c25dbc361b` / `1026 4166b4906a48` unchanged,
+hint absent on both; whole-set `all` build rc 0; `validate-set.sh` PASS; rung 0 unexplained / 4 new env reads;
+closure 0; syntax 66; shlib 16/16; gen-docs OK; GPU journal clean for our windows.  **A5 (`LLAMA_SEQPAR`) remains
+open and untouched; issue #558 stays open.**  r567 container verify at 03:52 was 3/6 MISSING; r568 containers are
+built by the `radiance` watcher after the tag and need `scripts/build-containers.sh --verify-only`.

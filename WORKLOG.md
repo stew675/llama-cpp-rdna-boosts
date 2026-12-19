@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.005 (r568) -- correctness audit A6 follow-up: load-time hint for the BF16 dense legacy arm; block 0000 amended, final r568 tree regenerated
+
+**What changed.**  `src/llama-model.cpp` (block `0000`; no block added/renumbered): at the end of
+`llama_model_base::load_tensors` (after a real load; `no_alloc` fit probes return before it), when
+`ROCBLAS_USE_HIPBLASLT=0` on an RDNA4 device and the model has >= 8 MiB of eligible BF16 dense MMB weights in a
+non-host device buffer (2-D BF16, `view_src == nullptr`, `K % 64 == 0`, `M >= 8`, `token_embd` skipped; Meta
+tensor-split devices unwrapped and the arch parsed from the backend description `(gfxNNNN)` token), print one
+`warn:` line to **stderr** with the tensor count/MiB (full 2-device Flash-Next pinned load: 340 tensors / 1449.4
+MiB), the exact-order default, `GGML_CUDA_MMB_BF16_LEGACY=1`, the measured pinned Flash-Next benefit (~3110 vs
+~2537 t/s: +23 % over exact, +45 % over pinned stock) and the fidelity cost (mean KLD ~0.0118 / same-top-p
+~96.6 % against the pinned stock chain, over the 0.005 / 98.0 % limits).  Silent when an arm is already chosen
+(`GGML_CUDA_MMB_BF16_LEGACY` set, `BF16_DENSE=0`), when `GGML_CUDA_MMB=0` or `GGML_CUDA_MMB_BF16W=0`, when
+hipBLASLt is not pinned off, when the eligible weights are not on a GPU (`-ngl 0`), on a model with no eligible
+BF16 dense weights or < 8 MiB, and on gfx1100/gfx1151.  Stderr rather than `LLAMA_LOG_WARN` is deliberate:
+`llama-cli`'s default verbosity (`LOG_LEVEL_ERROR`) filters library WARN, and this is the channel `common/arg.cpp`
+already uses for notices that must be visible without `-lv`.  Block `0006`'s commit message also gained the r568
+exact-order note.  Final delivery tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`,
+`release.json` `v20-c4b6890f8-r568`.
+
+**Verified.**  Hint printed by `llama-cli` (default verbosity), `llama-perplexity` and `llama-server` on the
+Flash-Next pinned point; present on a 2-device `-sm tensor` Meta setup; absent on hipBLASLt unset/`=1`,
+`BF16_DENSE=0`, `BF16_LEGACY=0|1`, `GGML_CUDA_MMB=0`, `GGML_CUDA_MMB_BF16W=0`, `-ngl 0`, Qwen3.5-4B Q8_0 and
+both gfx11 remotes (`fingon`/`halo` synced + rebuilt, 0 hits).  No arithmetic change: pinned KLD **0.000000 /
+99.992 % PASS**; canonical **0.000017 / 99.922 % PASS**; greedy pinned local `638 chars sha=9bd5ee1fc23e`
+(extraction clean with the hint in the log); remotes gfx1100 `922 chars sha=29c25dbc361b` / gfx1151 `1026 chars
+sha=4166b4906a48` unchanged and remote A8 Q5_0 **-0.000005 / 100.000 % PASS** on both.  Whole-set `all` build rc
+0; `validate-set.sh` PASS (strict 21/21); rung reconciliation 0 unexplained / 4 new env reads (3 in block `0000`,
+`BF16_LEGACY` in block `0006`); closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean for
+our windows (the only journal fault is the previous session's 05:07 `gsusel` probe).
+
+**Records:** `patches/README.md` 261219.005, `DIAGNOSTIC.md` §10.2, `ENVIRONMENT.md` §10.2, `INVARIANTS.md` r568,
+`README.md`, `MANIFESTS.md` gate 06, `GREEDY-PURITY.md` §44/§124, `TODO.md` #474,
+`benchmarks/2026-12-19-mmb-bf16-exact-order.md` §9, campaign `RESOLUTION-A6.md`/`A6-CHECKPOINT.md`/`HANDOVER.md`/
+`README.md`, `wip/CAMPAIGNS.md`.  **A5 (`LLAMA_SEQPAR`) remains open; issue #558 stays open.**
+
 ## 261219.004 (r568, pending sign-off) -- correctness audit A6 resolved: exact-order GSU1+GSU3 BF16 dense MMB is bit-identical to the pinned chain; block 0006 amended and delivery tree regenerated locally
 
 **What A6 was.**  On RDNA4 with `ROCBLAS_USE_HIPBLASLT=0`, `GGML_CUDA_MMB_BF16_DENSE` routed qwen4exp's BF16 dense
@@ -77,6 +112,11 @@ inspection/retry needed; no worker action taken here).  Records: `benchmarks/202
 `TODO.md` #474, `INVARIANTS.md` r568, `GREEDY-PURITY.md` §44 addendum/§124, `DIAGNOSTIC.md` §10.2,
 `ENVIRONMENT.md` §10.2, `MANIFESTS.md` gate 06, `patches/README.md` 261219.004, `wip/CAMPAIGNS.md`.
 **A5 (`LLAMA_SEQPAR`) remains open and untouched; issue #558 stays open.**
+
+**Amendment (261219.005):** the maintainer's decision kept exact-order GSU1+GSU3 as the default and
+`GGML_CUDA_MMB_BF16_LEGACY=1` as the documented faster-but-divergent A/B arm; the block-`0000` load-time stderr
+hint was added on the same r568 release, moving the final tree to `22c63e23e9cc4595624eac1f8581c36ef3354720`
+(derived tip `2601c33a0`).  See 261219.005.
 
 ## 261219.003 (r567) -- correctness audit A6 baseline + redirected fix plan (exact-order BF16 dense MMB); r567 container verify still missing
 

@@ -1010,7 +1010,11 @@ measured selection boundary is `T<=64` declined to stock, `M>64` GSU1, `M==64 &&
 base with a **byte-identical `.kld`** (sha256 `9c06af09...`; the 99.992 % is the gate's uint16 base logprob top-tie
 artifact, reproduced by stock-vs-stock), hipBLASLt-on stays 0.000000 / 100.000 %, stale r336 bases remain valid
 for the pinned arm, and the old divergent WMMA/tiny family lives only behind `GGML_CUDA_MMB_BF16_LEGACY=1` for
-A/B evidence (reproducing 0.011824 / 96.638 %).
+A/B evidence (reproducing 0.011824 / 96.638 %).  A load-time `warn:` hint on stderr (visible without `-lv` in
+`llama-cli`, `llama-perplexity` and `llama-server`) announces when the pinned exact default is active on RDNA4
+with >= 8 MiB of eligible BF16 dense weights, naming `GGML_CUDA_MMB_BF16_LEGACY=1`, its ~3110 vs ~2537 t/s
+benefit and its ~0.0118 / ~96.6 % KLD cost; it is silent when an arm is already chosen, on gfx11 and when the
+weights are not on a GPU (`INVARIANTS.md` r568 item 7, `DIAGNOSTIC.md` §10.2).
 
 **A fast WMMA path cannot be made exact.**  A 16x16x16 BF16 WMMA sums 16 products in hardware's tree order;
 the products are exact in FP32 but the rounding is not sequential FMA.  Every non-bit-identical option measured
@@ -4062,7 +4066,11 @@ quantization top-tie artifact, not a divergence.  (4) **An exact WMMA emulation 
 one product per 16-K lane (16x waste) and is ~13x slower than scalar FMA because WMMA is only 1.23x faster
 end-to-end here; report the ceiling and stop, do not churn on ~0.013 variants.  (5) **The exact FMA kernel's
 ceiling is the widen-ALU/FMA ratio (1:4 -> ~80 % of the measured 12.9 TMAC/s FP32 peak); the 8x8 64-acc tile
-reaches 63-70 % and is 1.27-1.75x faster than pinned rocBLAS on model shapes, all `diff=0`.**
+reaches 63-70 % and is 1.27-1.75x faster than pinned rocBLAS on model shapes, all `diff=0`.  (6) **A faster
+lossy alternative behind an opt-in is announced, not silent**: the load-time stderr `warn:` hint names
+`GGML_CUDA_MMB_BF16_LEGACY=1`, the measured benefit and the KLD cost when the exact default is active, and is
+silent once the operator has chosen an arm or on gfx11; write it to stderr because `llama-cli`'s default
+verbosity filters library WARN.
 
 **Numbers.**  Pinned base `r336-pinned-stock.kld` (PPL 2.7322, sha256 `9c06af09...`): default **0.000000 /
 99.992 % PASS**, `.kld` byte-identical; hipBLASLt-on **0.000000 / 100.000 % PASS**; legacy `=1` 0.011824 /
@@ -4073,6 +4081,13 @@ identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071 (known `f16`); canon
 99.922 % PASS; remotes gfx1100/gfx1151 A8 Q5_0 -0.000005 / 100.000 % PASS with greedy `922 29c25dbc361b` /
 `1026 4166b4906a48`; performance stock 2145.1, exact **2537.4** (+18.3 %), legacy 3109.6 t/s.
 
-Record: `WORKLOG.md` 261219.004; `INVARIANTS.md` r568; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
-`MANIFESTS.md` gate 06; `patches/README.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
+**Hint numbers (r568 follow-up, final tree `22c63e23...`).**  The stderr hint fires by default in `llama-cli`
+(default verbosity), `llama-perplexity` and `llama-server` on the pinned Flash-Next point (340 tensors / 1449.4
+MiB full load; 2 / 12.5 MiB at `-ngl 1`; 2-device `-sm tensor` Meta setup 1 line), and is silent on hipBLASLt
+unset/`=1`, `BF16_DENSE=0`, `BF16_LEGACY=0|1`, `GGML_CUDA_MMB=0`, `GGML_CUDA_MMB_BF16W=0`, `-ngl 0`,
+Qwen3.5-4B Q8_0 and gfx1100/gfx1151; pinned KLD 0.000000 / 99.992 %, canonical 0.000017 / 99.922 %, greedy
+unchanged.
+
+Record: `WORKLOG.md` 261219.004/261219.005; `INVARIANTS.md` r568; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
+`MANIFESTS.md` gate 06; `patches/README.md` 261219.004/261219.005; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`.

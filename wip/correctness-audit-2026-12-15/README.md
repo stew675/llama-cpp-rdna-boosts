@@ -1,6 +1,6 @@
 # Correctness-divergence audit campaign
 
-**Status: OPEN (`TODO` #474), A1, A2, A3, A4, A6, A7 and A8 resolved (A1 at r564; A2 at r567; A3 at r566; A4 exact default-on at r565; A6 exact at r568 pending maintainer sign-off; A7 at r558; A8 Option B at r557); A5 (`LLAMA_SEQPAR`) remains open.**  The campaign records here are `wip/`-only and are
+**Status: OPEN (`TODO` #474), A1, A2, A3, A4, A6, A7 and A8 resolved (A1 at r564; A2 at r567; A3 at r566; A4 exact default-on at r565; A6 exact + load-time hint at r568; A7 at r558; A8 Option B at r557); A5 (`LLAMA_SEQPAR`) remains open.**  The campaign records here are `wip/`-only and are
 never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
 they are resolved (A4 exact path at r565 after the r555 opt-in holding action, A8 at r556, A8 Option B exact gfx11 dense at r557, A7 at r558).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
 rewritten; this `README.md` carries the current item status and the active list.
@@ -62,7 +62,7 @@ stop and ask the maintainer before choosing a fallback.
 | A3 | `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` | **RESOLVED at r566** -- explicit RN mul/add in the PRE/POST ops and post+rms kernel, non-contracted mixer collapse, retired `ggml_hc_mix_set_dsv4_pre`, post+rms matcher priority fixed; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10-/40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous, exactness cost within noise; opt-in HC16 producer arm remains separate (`RESOLUTION-A3.md`) |
 | A4 | `GGML_CUDA_MOE_KQ_F16` | **RESOLVED at r565** -- exact INT8-WMMA k-quant routed-expert path default ON (Q4_K / Q5_K / Q6_K), confident-point default vs chain 0.000000 / 100.000 % on Qwen4 and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in (`=1`) and reproduces 0.007674 / 97.434 %; +5.3 % / +4.9 % pp512/pp2048 over r564 exact chain, -3.5 % / -3.8 % vs old f16 opt-in. The r555 holding revert to opt-in is superseded (`RESOLUTION-A4-EXACT.md`, `RESOLUTION-A4.md`) |
 | A5 | `LLAMA_SEQPAR` | **OPEN** |
-| A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **RESOLVED at r568 (pending maintainer sign-off)** -- the RDNA4 pinned-mode BF16 dense MMB path is exact-order FP32-FMA GSU1 (`MT64x32x8_SE_AMAS2`, 64x128 8x8 / 64x64 4x4) + GSU3 (`MT128x32x16_SE_AMAS0` + `PostGSU3`), with measured admission (`M>64`, `M==64&&T<128`, `K<768` -> GSU1; `M<=64&&K>=768` -> GSU3; `T<=64` declined); default ON while `ROCBLAS_USE_HIPBLASLT=0`; pinned default vs pinned stock **0.000000 / 99.992 % PASS** with candidate `.kld` byte-identical to base (stock-vs-stock identical; 99.992 % is the base uint16 top-tie artifact), hipBLASLt-on **0.000000 / 100.000 %**, legacy arm reproduces 0.011824 / 96.638 % behind `GGML_CUDA_MMB_BF16_LEGACY=1`, census 0/160/0, greedy all arms `638 chars sha=9bd5ee1fc23e`, width probe PASS maxdiff 0 with stock hashes, canonical 0.000017 / 99.922 %, remotes A8 -0.000005 / 100.000 % and greedy unchanged, exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %) / old WMMA 3109.6 (-18.4 %); near-exact WMMA/dot2 fail ~0.013 and were removed; local tree `799eb649...` `release.json` `v20-c4b6890f8-r568` (no commit/tag/push until sign-off) (`RESOLUTION-A6.md`) |
+| A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **RESOLVED at r568** -- the RDNA4 pinned-mode BF16 dense MMB path is exact-order FP32-FMA GSU1 (`MT64x32x8_SE_AMAS2`, 64x128 8x8 / 64x64 4x4) + GSU3 (`MT128x32x16_SE_AMAS0` + `PostGSU3`), with measured admission (`M>64`, `M==64&&T<128`, `K<768` -> GSU1; `M<=64&&K>=768` -> GSU3; `T<=64` declined); default ON while `ROCBLAS_USE_HIPBLASLT=0`; pinned default vs pinned stock **0.000000 / 99.992 % PASS** with candidate `.kld` byte-identical to base (stock-vs-stock identical; 99.992 % is the base uint16 top-tie artifact), hipBLASLt-on **0.000000 / 100.000 %**, legacy arm reproduces 0.011824 / 96.638 % behind `GGML_CUDA_MMB_BF16_LEGACY=1`, census 0/160/0, greedy all arms `638 chars sha=9bd5ee1fc23e`, width probe PASS maxdiff 0 with stock hashes, canonical 0.000017 / 99.922 %, remotes A8 -0.000005 / 100.000 % and greedy unchanged, exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %) / old WMMA 3109.6 (-18.4 %); near-exact WMMA/dot2 fail ~0.013 and were removed; **r568 follow-up** adds a load-time stderr `warn:` hint (block `0000`) announcing the `GGML_CUDA_MMB_BF16_LEGACY=1` trade-off when the pinned exact default is active on RDNA4 with >= 8 MiB eligible BF16 dense weights (silent on every negative arm and gfx11; no arithmetic change); final tree `22c63e23...` / tip `2601c33a0` / `release.json` `v20-c4b6890f8-r568` (`RESOLUTION-A6.md`) |
 | A7 | `GGML_CUDA_MMB_ROUTED` | **RESOLVED at r558/r559** -- exact gfx11 routed MMB for IQ4_NL/IQ4_XS, other routed types stand down to stock MMQ; default on gfx1100/gfx1151, PASS -0.000004 / 100.000 % vs `MMB_ROUTED=0`, `MUL_MAT_ID` 1617/1617, +12.7/+12.9/+13.1 % vs fallback on gfx1151 and +7.2/+7.5 % vs stock on gfx1100 (r558/r559 record: `archive/work/rdna3-mmb-exact-routed/`, `RESOLUTION-A7.md`, `INVARIANTS.md` r558/r559) |
 | A8 | non-RDNA4 generic BF16 MMB dense | **RESOLVED at r556** -- reverted to opt-in (`GGML_CUDA_MMB_DENSE=1`); **Option B at r557** makes the exact per-32 Q8_1 x INT8-WMMA dense paths default ON on gfx11 (`Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S`), -0.000005 / 100.000 % vs `MMB=0` on both gfx1100/gfx1151, faster than both r556 default and the old BF16 opt-in; `MMB_DENSE=1` still restores the 0.015982 / 96.848 % trade (r557 record: `archive/work/rdna3-mmb-exact-dense/`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`, `INVARIANTS.md` r557) |
 
@@ -71,9 +71,10 @@ stop and ask the maintainer before choosing a fallback.
 Tracked as `TODO` **#474**:
 
 1. Resolve A5 (default-off opt-in or a recorded exception with a confident-point KLD/PPL table and a visible
-   switch).  A6 was redirected to an exact-order BF16 dense MMB fix and resolved at r568 pending maintainer
-   sign-off (`RESOLUTION-A6.md`, `benchmarks/2026-12-19-mmb-bf16-exact-order.md`); its local delivery tree is
-   `799eb649e0413948021df022f75650e5aa17e15d` / `v20-c4b6890f8-r568`, no delivery commit/tag/push yet.  (A1
+   switch).  A6 was redirected to an exact-order BF16 dense MMB fix and resolved at r568, with a block-`0000` load-time
+   stderr hint for the legacy arm (`RESOLUTION-A6.md`, `benchmarks/2026-12-19-mmb-bf16-exact-order.md`); its
+   final delivery tree is `22c63e23e9cc4595624eac1f8581c36ef3354720` / tip `2601c33a0` / `v20-c4b6890f8-r568`,
+   tagged and pushed.  (A1
    resolved at r564 -- exact fused Q6_K mixer default ON, `RESOLUTION-A1.md`; A2 resolved at r567 -- exact
    Q8_0-up mixer default ON, `RESOLUTION-A2.md`; A3 resolved at r566 -- DSV4 pre/post exact, `RESOLUTION-A3.md`;
    A4 resolved at r565 -- `RESOLUTION-A4-EXACT.md`; A8 resolved at r556 and its Option B exact gfx11 dense path
@@ -93,7 +94,8 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
-**A6 resolution 2026-12-19 (source final, pending sign-off):** exact-order GSU1 FP32-FMA (`mmb_bf16_exact_kernel`,
+**A6 resolution 2026-12-19 (final r568 tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip
+`2601c33a0`):** exact-order GSU1 FP32-FMA (`mmb_bf16_exact_kernel`,
 64x128 8x8 128-thread tile with 203 VGPR/no spills for large grids, 64x64 4x4 256-thread below `3*nsm`) and
 reverse-engineered exact GSU3 small-M (`mmb_bf16_exact_gsu3_kernel`) kernels in block `0006`; selection boundaries
 measured (`M>64`/`M==64&&T<128`/`K<768` -> GSU1, `M<=64&&K>=768` -> GSU3, `T<=64` declined).  Pinned default vs
@@ -105,9 +107,10 @@ sha=9bd5ee1fc23e`, width probe PASS maxdiff 0 with stock hashes, `MUL_MAT` 3070/
 rung/closure/syntax/shlib/gen-docs all PASS.  Near-exact WMMA (0.013540) and dot2 (0.012987) fail KLD and were
 removed; the old WMMA arm is only 1.23x faster end-to-end than exact (3109.6 vs 2537.4 t/s), so a 16x-waste exact
 WMMA emulation is ~13x slower than scalar FMA.  Exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %; +2.8 % over
-the checkpoint exact 2467.1) / legacy 3109.6 (-18.4 %).  Local delivery tree `799eb649...`, `release.json`
-`v20-c4b6890f8-r568`; no delivery commit/tag/push/fork refresh/worker action/issue comment until sign-off.  A5
-remains open; r567 container verify at 03:52 still MISSING 3/6.  See `RESOLUTION-A6.md`,
+the checkpoint exact 2467.1) / legacy 3109.6 (-18.4 %).  Final r568 tree `22c63e23...` (the block-`0000` load-time stderr hint of
+261219.005 was added on the same release; exact-order arithmetic unchanged, pinned/canonical KLD re-verified,
+all hint positive/negative arms and both gfx11 remotes tested; `release.json` `v20-c4b6890f8-r568`).  A5 remains
+open; r567 container verify at 03:52 was MISSING 3/6.  See `RESOLUTION-A6.md`,
 `benchmarks/2026-12-19-mmb-bf16-exact-order.md`, `A6-CHECKPOINT.md`.
 
 Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post), `v20-c4b6890f8-r567` (A2 exact Q8_0-up mixer; tag published, fork refreshed to tip `a4a57ac91`, issue #558 comment posted; r567 container verify at 03:52 still MISSING the r567 tags, worker inspection/retry needed).

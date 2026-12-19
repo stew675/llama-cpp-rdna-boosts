@@ -214,5 +214,40 @@ path).  The ceiling is reported honestly rather than choosing a default-off fall
 * r567 container verify at 03:52 remains **FAILED 3/6 present** (r567 tags missing, worker inspection/retry
   needed); not re-run here because the release pipeline is held for sign-off.
 
-Record: `RESOLUTION-A6.md`, `WORKLOG.md` 261219.004, `INVARIANTS.md` r568, `GREEDY-PURITY.md` §44 addendum /
-§124, `DIAGNOSTIC.md` §10.2, `ENVIRONMENT.md` §10.2, `MANIFESTS.md` gate 06, `patches/README.md` 261219.004.
+## 9. r568 follow-up: load-time hint for the legacy arm (block `0000`, no arithmetic change)
+
+The maintainer's A6 decision keeps exact-order GSU1+GSU3 as the default and `GGML_CUDA_MMB_BF16_LEGACY=1` as the
+documented faster-but-divergent A/B arm.  A load-time `warn:` hint on **stderr** (the arg-notice channel, so
+`llama-cli`'s default `LOG_LEVEL_ERROR` verbosity shows it too) fires when the pinned exact default is active on
+RDNA4 with >= 8 MiB of eligible BF16 dense MMB weights on a non-host device buffer (2-D BF16, `view_src ==
+nullptr`, `K % 64 == 0`, `M >= 8`, `token_embd` skipped; Meta tensor-split devices unwrapped, `(gfxNNNN)` parsed
+from the backend device description `>= gfx1200`).  It prints the tensor count/MiB (full 2-device Flash-Next
+pinned load: **340 tensors / 1449.4 MiB**; `-ngl 1`: 2 / 12.5 MiB), the exact default, `GGML_CUDA_MMB_BF16_LEGACY=1`,
+the measured benefit (~3110 vs ~2537 t/s: +23 % over exact, +45 % over pinned stock) and the cost (~0.0118 KLD /
+~96.6 % same-top-p vs pinned stock, over 0.005 / 98.0 %).
+
+| hint test (final tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`) | result |
+|---|---|
+| `llama-cli` default verbosity, Flash-Next pinned point | **1 line** (no `-lv` needed) |
+| `llama-perplexity` default, Flash-Next pinned point | **1 line** in the log |
+| `llama-server` default, Flash-Next pinned point | **1 line** in the log |
+| 2-device `-sm tensor` Meta device (pinned) | **1 line** (Meta children unwrapped) |
+| `-ngl 0` (eligible weights on CPU) | **0** |
+| hipBLASLt unset / `ROCBLAS_USE_HIPBLASLT=1` | **0 / 0** |
+| `GGML_CUDA_MMB_BF16_DENSE=0` | **0** |
+| `GGML_CUDA_MMB_BF16_LEGACY=0` / `=1` | **0 / 0** |
+| `GGML_CUDA_MMB=0` / `GGML_CUDA_MMB_BF16W=0` | **0 / 0** |
+| non-BF16-dense model (Qwen3.5-4B Q8_0) | **0** |
+| gfx1100 `fingon` / gfx1151 `halo` (synced + rebuilt) | **0 / 0** |
+| pinned KLD vs `r336-pinned-stock.kld` (final tree) | **0.000000 / 99.992 % PASS** |
+| canonical `gate-prefill-logits.sh` (final tree) | **0.000017 / 99.922 % PASS** |
+| greedy pinned local `code-python.txt` n=24 | **638 chars sha=9bd5ee1fc23e** (hint present in log, extraction clean) |
+| remotes gfx1100/gfx1151 A8 Q5_0 + greedy | **-0.000005 / 100.000 % PASS** both; `922 29c25dbc361b` / `1026 4166b4906a48` unchanged |
+| whole-set `all` build / `validate-set.sh` | **rc 0** / **PASS** (strict 21/21, tree `22c63e23...`) |
+| rung reconciliation (old r567) | 0 unexplained / 4 new env reads (3 in block `0000`, `BF16_LEGACY` in block `0006`) |
+| closure / block syntax / shlib / gen-docs | **0** / **66 == ratchet** / **16/16** / **OK** |
+| GPU journal for the final windows | clean (the only journal fault is the previous session's 05:07 `gsusel` probe) |
+
+Record: `RESOLUTION-A6.md`, `WORKLOG.md` 261219.004/261219.005, `INVARIANTS.md` r568, `GREEDY-PURITY.md` §44
+addendum / §124, `DIAGNOSTIC.md` §10.2, `ENVIRONMENT.md` §10.2, `MANIFESTS.md` gate 06, `patches/README.md`
+261219.004/261219.005.

@@ -178295,10 +178295,10 @@ index 4fce1ea67..21f026511 100644
      void unmap_weight(const llama_tensor_weight & w) const;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 0d41abe18..4022b2a46 100644
+index 0d41abe18..6e1dfed71 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -23,6 +23,7 @@
+@@ -23,12 +23,14 @@
  #include "models/models.h"
  
  #include "ggml.h"
@@ -178306,7 +178306,14 @@ index 0d41abe18..4022b2a46 100644
  #include "ggml-cpp.h"
  
  #include <algorithm>
-@@ -427,8 +428,22 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <cmath>
+@@ -427,8 +429,22 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
  
      if (model != nullptr) {
          model->arch = arch;
@@ -178331,7 +178338,7 @@ index 0d41abe18..4022b2a46 100644
          }
      }
  
-@@ -447,7 +462,67 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
+@@ -447,7 +463,67 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
  struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
      const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
      const llama_hparams & hparams = ud->model->hparams;
@@ -178400,7 +178407,7 @@ index 0d41abe18..4022b2a46 100644
      const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
          (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
      const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
-@@ -737,6 +812,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -737,6 +813,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              if (is_dsv4) {
                  return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
              }
@@ -178412,7 +178419,7 @@ index 0d41abe18..4022b2a46 100644
              return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
          }
          if (std::regex_match(tensor_name, pattern_output_bias)) {
-@@ -1062,6 +1142,47 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+@@ -1062,6 +1143,47 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                  std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
              const int64_t blck_size_perf = std::lcm(blck_size, 128);
              GGML_ASSERT(segments.size() == 1);
@@ -178460,7 +178467,7 @@ index 0d41abe18..4022b2a46 100644
              return {blck_size_perf};
          }
  
-@@ -1488,6 +1609,10 @@ struct llama_model::impl {
+@@ -1488,6 +1610,10 @@ struct llama_model::impl {
      // objects representing data potentially being locked in memory
      llama_mlocks mlock_bufs;
      llama_mlocks mlock_mmaps;
@@ -178471,7 +178478,7 @@ index 0d41abe18..4022b2a46 100644
  
      // contexts where the model tensors metadata is stored as well as the corresponding buffers:
      std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
-@@ -1507,6 +1632,10 @@ struct llama_model::impl {
+@@ -1507,6 +1633,10 @@ struct llama_model::impl {
      bool has_tensor_overrides;
  
      std::vector<float> tensor_split_owned;
@@ -178482,7 +178489,7 @@ index 0d41abe18..4022b2a46 100644
  };
  
  bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
-@@ -1872,6 +2001,17 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
+@@ -1872,6 +2002,108 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
      prec_policy.load(ml, *this);
  }
  
@@ -178497,10 +178504,101 @@ index 0d41abe18..4022b2a46 100644
 +    return on;
 +}
 +
++// Load-time hint for the RDNA4 pinned-mode BF16 dense path (correctness audit A6, r568).  When
++// ROCBLAS_USE_HIPBLASLT=0 on RDNA4 and a model has substantial BF16 dense MMB weights, the default is the
++// exact-order FP32-FMA path, which is bit-identical to the pinned rocBLAS chain.  The pre-r568 WMMA/tiny-M
++// arm is faster but diverges past the prefill-logit limits, so say so once, with how to opt in and what it
++// costs.  Written to stderr rather than LLAMA_LOG_WARN so llama-cli's default verbosity (LOG_LEVEL_ERROR)
++// shows it too; the delivery's other load/arg notices use the same channel (common/arg.cpp).
++// The conditions mirror mmb.cu's routing, spelled here without a block-0006 symbol (block closure).
++static bool llama_hint_env_flag(const char * name) {
++    const char * e = getenv(name);
++    return e == nullptr || atoi(e) != 0;
++}
++
++static bool llama_hint_device_rdna4(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    if (ggml_backend_dev_is_meta(dev)) {
++        const size_t n = ggml_backend_meta_dev_n_devs(dev);
++        for (size_t i = 0; i < n; ++i) {
++            if (llama_hint_device_rdna4(ggml_backend_meta_dev_simple_dev(dev, i))) {
++                return true;
++            }
++        }
++        return false;
++    }
++    const char * desc = ggml_backend_dev_description(dev);
++    if (desc == nullptr) {
++        return false;
++    }
++    const char * p = strstr(desc, "gfx");
++    if (p == nullptr) {
++        return false;
++    }
++    return strtol(p + 3, nullptr, 16) >= 0x1200;   // gfx1200/gfx1201 = RDNA4
++}
++
++static void llama_model_hint_bf16_dense(
++        const std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs) {
++    if (!llama_hint_env_flag("GGML_CUDA_MMB") ||
++        !llama_hint_env_flag("GGML_CUDA_MMB_BF16W")) {
++        return;
++    }
++    {
++        const char * e = getenv("GGML_CUDA_MMB_BF16_DENSE");
++        if (e != nullptr && atoi(e) == 0) {
++            return;
++        }
++    }
++    {
++        const char * e = getenv("GGML_CUDA_MMB_BF16_LEGACY");
++        if (e != nullptr && e[0] != '\0') {
++            return;   // the operator already chose one arm
++        }
++    }
++    {
++        const char * e = getenv("ROCBLAS_USE_HIPBLASLT");
++        if (e == nullptr || atoi(e) != 0) {
++            return;   // hipBLASLt-on default does not take the BF16 dense MMB path
++        }
++    }
++    size_t n_tensors = 0;
++    size_t n_bytes   = 0;
++    for (const auto & [ctx, bufs] : ctxs_bufs) {
++        (void) bufs;
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
++            if (t->type != GGML_TYPE_BF16 || t->view_src != nullptr) continue;
++            if (t->ne[2] != 1 || t->ne[3] != 1) continue;
++            if (t->ne[0] % 64 != 0 || t->ne[1] < 8) continue;   // 1-D norms / tiny tables
++            if (t->name[0] != '\0' && strstr(t->name, "token_embd") != nullptr) continue;   // GET_ROWS, not a GEMM
++            if (t->buffer == nullptr) continue;
++            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
++            if (ggml_backend_buft_is_host(buft)) continue;
++            if (!llama_hint_device_rdna4(ggml_backend_buft_get_device(buft))) continue;
++            n_tensors++;
++            n_bytes += ggml_nbytes(t);
++        }
++    }
++    if (n_tensors == 0 || n_bytes < 8u * 1024u * 1024u) {
++        return;
++    }
++    fprintf(stderr,
++            "warn: load_tensors: RDNA4 with ROCBLAS_USE_HIPBLASLT=0: %zu BF16 dense weight tensor(s) (%.1f MiB) "
++            "take the exact-order FP32-FMA BF16 dense path (bit-identical to the pinned rocBLAS chain).  "
++            "The pre-r568 WMMA/tiny-M BF16 path is faster -- measured pinned Flash-Next ~3110 vs ~2537 t/s "
++            "(+23 %% vs exact, +45 %% vs pinned stock) -- but is NOT bit-identical: mean KLD ~0.0118 / "
++            "same-top-p ~96.6 %% against the pinned stock chain, over the 0.005 / 98.0 %% limits.  "
++            "Enable it deliberately with GGML_CUDA_MMB_BF16_LEGACY=1; use GGML_CUDA_MMB_BF16_DENSE=0 for stock rocBLAS.\n",
++            n_tensors, (double) n_bytes / (1024.0 * 1024.0));
++    fflush(stderr);
++}
++
  bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const auto & split_mode   = params.split_mode;
      const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
-@@ -1961,32 +2101,86 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1961,32 +2193,86 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
      }
  
@@ -178546,8 +178644,7 @@ index 0d41abe18..4022b2a46 100644
 +    for (int ip = 0; ip <= n_layer_place; ++ip) {
 +        dev_place[ip] = get_place_buft_list(ip);
 +    }
- 
--    // assign the repeating layers to the devices according to the splits
++
 +    // assign the input layer.  Default: the upstream host placement.  On a discrete multi-GPU box
 +    // the input embedding then lives in host memory and the scheduler peels a CPU split off every
 +    // graph; the 0029 single-thread heuristic keeps that split from spinning the OpenMP pool, and
@@ -178563,7 +178660,8 @@ index 0d41abe18..4022b2a46 100644
 +    } else {
 +        pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 +    }
-+
+ 
+-    // assign the repeating layers to the devices according to the splits
 +    // assign the repeating layers to the devices according to the splits, each cache slot with the
 +    // placement unit whose weights it reads (see `layer_weights()`)
      pimpl->dev_layer.resize(n_layer_all);
@@ -178601,7 +178699,7 @@ index 0d41abe18..4022b2a46 100644
  
      const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
  
-@@ -2003,6 +2197,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2003,6 +2289,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          layers.resize(n_layer_all);
  
@@ -178637,7 +178735,7 @@ index 0d41abe18..4022b2a46 100644
          // call the per-model loading function
          load_arch_tensors(ml);
  
-@@ -2037,6 +2260,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2037,6 +2352,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -178647,7 +178745,7 @@ index 0d41abe18..4022b2a46 100644
      load_prec_policy(ml);
  
      // simple heuristic to disable prefetch when it is (probably) not helpful
-@@ -2049,6 +2275,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2049,6 +2367,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
      }
      ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
@@ -178661,7 +178759,7 @@ index 0d41abe18..4022b2a46 100644
      pimpl->mappings.reserve(ml.mappings.size());
  
      // create the backend buffers
-@@ -2085,10 +2318,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2085,10 +2410,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
          std::vector<ggml_backend_buffer_ptr> bufs;
  
@@ -178718,7 +178816,7 @@ index 0d41abe18..4022b2a46 100644
              GGML_ASSERT(!ml.no_alloc);
              const size_t max_size = ggml_get_max_tensor_size(ctx);
  
-@@ -2109,6 +2386,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2109,6 +2478,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                      bufs.emplace_back(buf);
                  }
              }
@@ -178735,7 +178833,7 @@ index 0d41abe18..4022b2a46 100644
          } else {
              ggml_backend_buffer_t buf;
              if (ml.no_alloc) {
-@@ -2157,7 +2444,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2157,7 +2536,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      if (llama_supports_gpu_offload()) {
@@ -178746,7 +178844,7 @@ index 0d41abe18..4022b2a46 100644
  
          int n_repeating = n_gpu;
          if (n_repeating > 0) {
-@@ -2166,8 +2455,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2166,8 +2547,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
          LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
  
@@ -178757,7 +178855,7 @@ index 0d41abe18..4022b2a46 100644
  
          LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
      }
-@@ -2199,6 +2488,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2199,6 +2580,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
      }
  
@@ -178783,7 +178881,7 @@ index 0d41abe18..4022b2a46 100644
      if (use_mmap_buffer) {
          for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
              pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
-@@ -2212,6 +2520,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2212,6 +2612,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -178796,10 +178894,12 @@ index 0d41abe18..4022b2a46 100644
 +    // `load_all_data`), so the placement is only readable afterwards -- the same point the tier census uses.
 +    check_host_expert_split_shares();
 +
++    llama_model_hint_bf16_dense(pimpl->ctxs_bufs);
++
      return true;
  }
  
-@@ -2225,9 +2542,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2225,9 +2636,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
          }
  
          // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
@@ -178817,7 +178917,7 @@ index 0d41abe18..4022b2a46 100644
          }
  
          if ((hadamard_version == 2) != hdmd.tied_output) {
-@@ -2693,6 +3015,73 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
+@@ -2693,6 +3109,73 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
      return ret;
  }
  
@@ -178891,7 +178991,7 @@ index 0d41abe18..4022b2a46 100644
  uint64_t llama_model::n_elements() const {
      return pimpl->n_elements;
  }
-@@ -2924,6 +3313,18 @@ void llama_model::print_info() const {
+@@ -2924,6 +3407,18 @@ void llama_model::print_info() const {
      vocab.print_info();
  }
  
@@ -178910,7 +179010,7 @@ index 0d41abe18..4022b2a46 100644
  ggml_backend_dev_t llama_model::dev_layer(int il) const {
      return pimpl->dev_layer.at(il).dev;
  }
-@@ -3028,6 +3429,232 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
+@@ -3028,6 +3523,232 @@ llama_rope_params llama_model::get_rope_params_indexer(const llama_cparams & cpa
      return res;
  }
  
@@ -179143,7 +179243,7 @@ index 0d41abe18..4022b2a46 100644
  float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
      auto get_mscale = [](float scale, float mscale) {
          return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
-@@ -3081,6 +3708,85 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
+@@ -3081,6 +3802,85 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
      return layers[il].rope_short;
  }
  
@@ -179229,7 +179329,7 @@ index 0d41abe18..4022b2a46 100644
  llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      llama_memory_i * res;
  
-@@ -3454,10 +4160,51 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3454,10 +4254,51 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
          default:
              {
                  // Dense MTP heads use a plain attention KV cache instead of the hybrid wrapper.
@@ -179282,7 +179382,7 @@ index 0d41abe18..4022b2a46 100644
  
                  const bool mtp_on_hybrid_nemotron =
                      params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
-@@ -3472,7 +4219,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3472,7 +4313,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              std::max((uint32_t) 1, cparams.n_seq_max),
                              cparams.n_seq_max,
                              cparams.n_rs_seq,
@@ -179291,7 +179391,7 @@ index 0d41abe18..4022b2a46 100644
                              nullptr);
                  } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                      // The main difference between hybrid architectures is the
-@@ -3547,6 +4294,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3547,6 +4388,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
@@ -179299,7 +179399,7 @@ index 0d41abe18..4022b2a46 100644
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
-@@ -3572,7 +4320,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3572,7 +4414,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
                              /* filter_recr       */ std::move(filter_recr),
@@ -179310,7 +179410,7 @@ index 0d41abe18..4022b2a46 100644
                      } else {
                          res = new llama_memory_hybrid(
                              /* model             */ *this,
-@@ -3592,7 +4342,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3592,7 +4436,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),
@@ -179321,7 +179421,7 @@ index 0d41abe18..4022b2a46 100644
                      }
                  } else {
                      llama_kv_cache::layer_filter_cb filter = nullptr;
-@@ -3672,6 +4424,69 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3672,6 +4518,69 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      } else {
                          GGML_ASSERT(!hparams.is_swa_any());
  
@@ -179391,7 +179491,7 @@ index 0d41abe18..4022b2a46 100644
                          res = new llama_kv_cache(
                                  *this,
                                  params.no_alloc,
-@@ -3681,14 +4496,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3681,14 +4590,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                                  !cparams.flash_attn,
                                  cparams.offload_kqv,
                                  cparams.kv_unified,
@@ -179416,7 +179516,7 @@ index 0d41abe18..4022b2a46 100644
                      }
                  }
              }
-@@ -3737,7 +4558,10 @@ llama_model_params llama_model_default_params() {
+@@ -3737,7 +4652,10 @@ llama_model_params llama_model_default_params() {
          /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
          /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
          /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
@@ -179427,7 +179527,7 @@ index 0d41abe18..4022b2a46 100644
          /*.tensor_split                =*/ nullptr,
          /*.progress_callback           =*/ nullptr,
          /*.progress_callback_user_data =*/ nullptr,
-@@ -3748,6 +4572,8 @@ llama_model_params llama_model_default_params() {
+@@ -3748,6 +4666,8 @@ llama_model_params llama_model_default_params() {
          /*.no_host                     =*/ false,
          /*.no_alloc                    =*/ false,
          /*.load_mtp                    =*/ false,
@@ -179436,7 +179536,7 @@ index 0d41abe18..4022b2a46 100644
      };
  
      return result;
-@@ -3758,6 +4584,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
+@@ -3758,6 +4678,12 @@ const llama_vocab * llama_model_get_vocab(const llama_model * model) {
  }
  
  void llama_model_free(llama_model * model) {
@@ -179449,7 +179549,7 @@ index 0d41abe18..4022b2a46 100644
      delete model;
  }
  
-@@ -3781,16 +4613,12 @@ int32_t llama_model_n_layer(const llama_model * model) {
+@@ -3781,16 +4707,12 @@ int32_t llama_model_n_layer(const llama_model * model) {
      return model->hparams.n_layer();
  }
  
@@ -179470,7 +179570,7 @@ index 0d41abe18..4022b2a46 100644
  }
  
  llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
-@@ -3830,6 +4658,17 @@ int32_t llama_model_n_swa(const llama_model * model) {
+@@ -3830,6 +4752,17 @@ int32_t llama_model_n_swa(const llama_model * model) {
      return model->hparams.n_swa;
  }
  
@@ -179488,7 +179588,7 @@ index 0d41abe18..4022b2a46 100644
  uint32_t llama_model_n_cls_out(const struct llama_model * model) {
      return model->hparams.n_cls_out;
  }
-@@ -4233,10 +5072,123 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
+@@ -4233,10 +5166,123 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
      return model->tensors_by_name;
  }
  
@@ -179612,7 +179712,7 @@ index 0d41abe18..4022b2a46 100644
  int32_t llama_model_n_devices(const struct llama_model * model) {
      return (int32_t)model->devices.size();
  }
-@@ -4263,6 +5215,7 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
+@@ -4263,6 +5309,7 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
      TENSOR_SKIP_IF_VIRTUAL(llama_model_loader::TENSOR_SKIP_IF_VIRTUAL),
      TENSOR_ALLOW_RESHAPE  (llama_model_loader::TENSOR_ALLOW_RESHAPE),
      TENSOR_READ_LAZY      (llama_model_loader::TENSOR_READ_LAZY),
@@ -179620,7 +179720,7 @@ index 0d41abe18..4022b2a46 100644
      TENSOR_NO_SCALE       (llama_model_loader::TENSOR_NO_SCALE) {}
  
  ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-@@ -4390,6 +5343,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
+@@ -4390,6 +5437,14 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
      }
  }
  
@@ -179635,7 +179735,7 @@ index 0d41abe18..4022b2a46 100644
  uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
      if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
          return 0;
-@@ -4431,3 +5392,99 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
+@@ -4431,3 +5486,99 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
  
      return n_tokens * (uint32_t) tensor->ne[0];
  }

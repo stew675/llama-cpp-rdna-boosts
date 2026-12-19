@@ -567,6 +567,22 @@ The `MMB_BF16_EXACT ... order=gsu1|gsu3` lines under `GGML_CUDA_MMB_LOG=1` are t
 controls the generic dense tile on every arch; off by default since r556, A8, and on gfx11 from r557 the exact
 INT8-WMMA dense path is the default); its row is in the table below.
 
+**Load-time hint (r568 follow-up, block `0000`).**  When the pinned exact default is active on an RDNA4 device
+(`ROCBLAS_USE_HIPBLASLT=0`) and the model carries at least 8 MiB of eligible BF16 dense MMB weights (2-D BF16,
+`K % 64 == 0`, `M >= 8`, not `token_embd`, in a non-host buffer on an RDNA4 device -- Meta devices unwrapped),
+`load_tensors` writes one `warn:` line to **stderr**, the same channel as the delivery's arg notices, so it is
+visible in `llama-cli` (whose default verbosity hides `LLAMA_LOG_WARN`), `llama-perplexity` and `llama-server`
+without `-lv`.  It names the tensor count/MiB, the exact default, `GGML_CUDA_MMB_BF16_LEGACY=1`, the measured
+pinned Flash-Next benefit (~3110 vs ~2537 t/s: +23 % over exact, +45 % over pinned stock) and the fidelity cost
+(mean KLD ~0.0118 / same-top-p ~96.6 % against the pinned stock chain, over the 0.005 / 98.0 % limits).  It is
+silent when the operator has already chosen an arm (`GGML_CUDA_MMB_BF16_LEGACY` set to any value, or
+`BF16_DENSE=0`), when `GGML_CUDA_MMB=0` or `GGML_CUDA_MMB_BF16W=0`, when hipBLASLt is not pinned off, when the
+eligible weights are not on a GPU device (`-ngl 0`), when the model has no eligible BF16 dense weights (e.g.
+Qwen3.5-4B Q8_0) or under 8 MiB, and it never fires on gfx1100/gfx1151 (RDNA4 only).  `no_alloc` fit probes skip
+`load_tensors`' tail before the hint.  Tested on gfx1201 (positive on the Flash-Next pinned point in
+`llama-cli`, `llama-perplexity` and `llama-server`, and on a 2-device `-sm tensor` Meta setup; all negative arms
+above and both gfx11 remotes silent).  It changes no arithmetic and no logits.
+
 | variable | default | class | what it does |
 |---|---|---|---|
 | `GGML_CUDA_MMB_BF16_DENSE` | **on** (RDNA4, and only while `ROCBLAS_USE_HIPBLASLT=0`) | kill-switch (+ force) | `=0` restores the rocBLAS/Tensile path (the exact pinned chain); `=1` forces the MMB exact-order path on even with hipBLASLt on (A/B only — the output then moves).  The arch default is an RDNA4 row field; on RDNA3_5/RDNA3_0 the generic BF16 dense path itself is opt-in since r556 (see `GGML_CUDA_MMB_DENSE`). |

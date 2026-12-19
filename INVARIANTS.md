@@ -7541,12 +7541,28 @@ Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §
    `P=4096 ub=2048` PASS worst maxdiff 0 with hashes identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071
    (known `f16 n=2105344`); canonical prefill-logit 0.000017 / 99.922 % PASS; remotes gfx1100/gfx1151 A8 Q5_0
    -0.000005 / 100.000 % PASS with greedy hashes unchanged (`922 29c25dbc361b` / `1026 4166b4906a48`); whole-set
-   `all` build rc 0; `validate-set.sh` PASS (tree `799eb649...`); rung 0 unexplained / 1 new; closure 0; syntax 66 ==
-   ratchet; shlib 16/16; gen-docs OK; final gate windows GPU-journal clean.
+   `all` build rc 0; `validate-set.sh` PASS (pre-hint tree `799eb649...`; final r568 tree
+   `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`, adds only the block-`0000` hint of item
+   7); rung 0 unexplained / 1 new (the hint makes it 4 new env reads: 3 in block `0000`, `BF16_LEGACY` in block
+   `0006`); closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK; final gate windows GPU-journal clean.
 6. **Cost of exactness is recorded.**  Pinned prose 5246 (2 rounds interleaved, `--lazy-mode off`): stock 2145.1
    t/s, exact 2537.4 t/s (+18.3 % vs stock; +2.8 % over the r567-checkpoint exact 2467.1), old WMMA legacy 3109.6
    t/s (-18.4 % vs legacy).  The gap to old WMMA is the price of bit-exactness on a scalar FP32 FMA roofline; no
    fallback to default-off was chosen.
+7. **A load-time hint names the legacy BF16 dense arm's trade-off (block `0000`, r568 follow-up).**  When
+   `ROCBLAS_USE_HIPBLASLT=0` on RDNA4 and a model carries at least 8 MiB of eligible BF16 dense MMB weights in a
+   non-host device buffer (2-D BF16, `view_src == nullptr`, `K % 64 == 0`, `M >= 8`, `token_embd` skipped),
+   `llama_model_base::load_tensors` prints one `warn:` line to **stderr** (not `LLAMA_LOG_WARN`: `llama-cli`'s
+   default verbosity filters WARN; the arg-notice channel is the precedent) with the tensor count/MiB, the exact
+   default, `GGML_CUDA_MMB_BF16_LEGACY=1`, the measured benefit (~3110 vs ~2537 t/s: +23 % over exact, +45 % over
+   pinned stock) and the fidelity cost (~0.0118 KLD / ~96.6 % same-top-p vs pinned stock, over the 0.005 / 98.0 %
+   limits).  Silent when an arm is already chosen (`GGML_CUDA_MMB_BF16_LEGACY` set, `BF16_DENSE=0`), when MMB or
+   the BF16 weights are disabled (`GGML_CUDA_MMB=0`, `GGML_CUDA_MMB_BF16W=0`), when hipBLASLt is not pinned off,
+   when the weights are not on a GPU (`-ngl 0`), on models with no eligible BF16 dense weights or under 8 MiB, and
+   on gfx1100/gfx1151.  RDNA4 detection unwraps a Meta tensor-split device and parses `(gfxNNNN)` from the backend
+   device description (`>= gfx1200`); `no_alloc` fit probes return from `load_tensors` before the hint.  No
+   arithmetic or logit change: final-tree pinned KLD 0.000000 / 99.992 % PASS, canonical 0.000017 / 99.922 %,
+   greedy unchanged locally and on both gfx11 remotes, remote A8 -0.000005 / 100.000 %.
 
 Record: `WORKLOG.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
