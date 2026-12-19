@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Fri, 18 Dec 2026 19:48:39 +0100
+Subject: [PATCH] speculative : DFlash2 drafts stop where the chain's
+ cumulative argmax probability falls below LLAMA_DFLASH2_P_CUM
+
+Greedy only, default off. Scored offline on a Qwen3.8 27B lattice dump (388 steps) against a measured verify
+cost by batch width on an RX 9070: a cut at 0.4 keeps 5.10 of 5.30 tokens per step with 5.0 instead of 7 drafts,
++8.6 % tokens per unit verify cost; r555's per-row --spec-draft-p-min 0.5 scores +6.5 %.
+
+Assisted-by: Claude Opus 5.5
+---
+ common/speculative.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 6797a5a87..c4ab90103 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1989,6 +1989,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            // LLAMA_DFLASH2_P_CUM=<p> (greedy only, default off): stop the draft where the product of the argmax
++            // probabilities along the chain falls below p, so the verify batch skips rows that are unlikely to be accepted
++            static const float p_cum = [] {
++                const char * v = getenv("LLAMA_DFLASH2_P_CUM");
++                return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f;
++            }();
++            float cum = 1.0f;
++
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1997,6 +2005,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
++                if (p_cum > 0.0f && !sample) {
++                    float sum = 0.0f;
++                    for (int32_t k = 0; k < top_k; ++k) {
++                        sum += std::exp(scores[k] - scores[predecessor]);
++                    }
++                    cum /= sum;
++                    if (cum < p_cum) {
++                        break;
++                    }
++                }
+                 if (params.p_min > 0.0f || sample) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+-- 
+2.53.0
+
