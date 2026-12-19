@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.002 (r567) -- release actions: tag `v20-c4b6890f8-r567`, delivery push, fork re-cut (tip `a4a57ac91`, tree `0808beb8`), issue #558 A2 summary
+
+**What was published.**  The r567 fix/records commit `d023096807662b6716812e28908c1af462952ba0` on delivery `main`
+(applied tree `0808beb8a4b77cdc90955a557d5dc67ead85b4df`, `validate-set.sh` PASS, 20 official + 1 temporary = 21
+default, 0 optional, derived tip `a4a57ac91`) carries `release.json` `release=v20-c4b6890f8-r567`.  Annotated tag
+**`v20-c4b6890f8-r567`** (tag object `8662cd67`) was placed on `d0230968` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` (50470023897) and both
+`Validate delivery set` runs (50470023869, 50470023081) completed **success**.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `0808beb8a4b77cdc90955a557d5dc67ead85b4df` == `release.json`, deterministic tip
+`a4a57ac917a73be6b8d2a23ff45a9e7ff715aac6` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit
+0.000017 / 99.922 %); force-with-lease replaced `e93e0195d` on the personal fork, and `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `a4a57ac917a73be6b8d2a23ff45a9e7ff715aac6`.
+
+**Container images.**  The r566 worker build finished after the 00:05 verify check (`watch.log`: `v20-c4b6890f8-r566
+pushed` at 00:08); that check had read 3/6 present while the versioned tags were still absent, and r566 was not
+re-verified after `release.json` moved to r567.  The `radiance` watcher picked up **r567** at 03:20 (`new release
+v20-c4b6890f8-r567 (last built: v20-c4b6890f8-r566); building (attempt 1/3)`) and is building the published ROCm
+10.2 `full` image; `scripts/build-containers.sh --verify-only` should be re-run once it finishes (immediate check at
+03:20 read 3/6 present, versioned r567 tags absent while building).
+
+**Issue #558.**  A2 summary comment `#issuecomment-7864556193` posted to the correctness-audit issue covering the
+r567 exact Q8_0-up fused hc mixer (blocks `0010` + `0012`), the 0.000000 / 100.000 % table across Qwen4
+UD-Q4_K_XL in-domain ub 8 layer/tensor, STEW675-IQ4_NL lowrank-320 and gfx1100/gfx1151, the `mix_op` HARD
+`gate-hc-fusions.sh` PASS both splits and `band320-rows-exact` census, the record-contradiction reconciliation,
+the performance table, the restore switches, the release checks, and the campaign status: A1, A2, A3, A4, A7 and A8
+resolved; A5 and A6 still open; issue #558 left open.
+
+Record: `WORKLOG.md` 261219.001-.002; `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`;
+`benchmarks/2026-12-19-hc-mix-q8-exact.md`; logs `~/gate-a2-local/logs/fork-refresh-r567.log`,
+`~/gate-a2-local/logs/issue558-r567.log`.
+
 ## 261219.001 (r567) -- correctness audit A2 resolved: the Q8_0-up fused hc mixer made bit-identical to the chain and kept default ON (blocks `0010` + `0012`)
 
 **What was wrong.**  Item **A2** of `wip/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the default-on
