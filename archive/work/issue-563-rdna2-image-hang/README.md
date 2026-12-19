@@ -155,7 +155,7 @@ that needs the exact failing path confirmed first and is a delivery block amendm
    invalid ordinals keep the old grant logic (the VMM selftest is unchanged), and RDNA4's validated path is inert
    (`cudaDeviceCanAccessPeer` true on the R9700 pairs, no RDNA2 endpoint).  There is no second RDNA2 card on this
    box, so the hang itself is not reproducible here; the reporter's NO_PEER_COPY build reaching listening is the
-   RDNA2 evidence, and the gfx1036 device pass compiles.
+   RDNA2 evidence, and the gfx1036 `ggml-cuda-slab.cu` and `ggml-backend.cpp` objects compile (the full target link was not waited for).
 2. **`GGML_CUDA_NO_PEER_COPY` also disables events, so the staging pipeline declines.**  That build's
    `caps.events` is false and `event_new` returns null; the pipeline had checked only the slot function pointers
    and passed a NULL event into `ggml_backend_cuda_stage_wait` -> SIGSEGV (the reporter's segfault log).

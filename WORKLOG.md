@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.012 (r570) -- release actions: tag v20-c4b6890f8-r570, delivery push, fork refresh (tip f6ca9b9bc, tree e3d4153f), CI green, issue #563 answered and closed, containers pending
+
+**What was published.**  The r570 resolution commit `87bce03e73e0d2c627848c22fe33dc46a26d646d` on delivery `main`
+(applied tree `e3d4153f20f38859f750bf3fcd5cfca28300a884`, derived tip `f6ca9b9bc`, `validate-set.sh` PASS, 20
+official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r570` (issue #563:
+RDNA2/no-bidirectional-P2P cross-device copies stage through host memory, block `0016`; staging pipeline declines
+a no-events backend so `GGML_CUDA_NO_PEER_COPY` no longer NULL-derefs in `stage_wait`, block `0000`).  Annotated
+tag **`v20-c4b6890f8-r570`** (tag object `3fdc82df`) was placed on `87bce03e` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  CI: `Release patch set` and both `Validate delivery set` runs
+(tag and main) completed **success**.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `e3d4153f20f38859f750bf3fcd5cfca28300a884` == `release.json`, deterministic tip
+`f6ca9b9bc46364d825dd81e4789c77eb75a5ac26` == `.tip`; gates green (shlib 16/16, coherence, canonical
+prefill-logit 0.000017 / 99.922 %, GPU journal clean); force-with-lease replaced `617e05cec` on the personal fork
+(`rdna-boosts` only) and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`f6ca9b9bc46364d825dd81e4789c77eb75a5ac26`.
+
+**Gates and verification on the r570 tree.**  `validate-set.sh` PASS (strict 21/21, tree
+`e3d4153f...`, rung reconciliation 0 unexplained / 0 new, closure 0, syntax 66 == ratchet, Windows/header/hygiene
+OK, credit OK); `check-credit.sh` OK; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; canonical
+`gate-prefill-logits.sh` **PASS 0.000017 / 99.922 %**; GPU journal clean since 09:50 (the only fault in the boot
+journal is the pre-session 05:07 one recorded at r568); whole-set `all` build rc 0 (build-rocm, UI=0).  Text arms:
+dense 4B `634 chars sha=56c8c4e51a4c`, Qwen4-35B-A3B Q4_K_XL 2-GPU `-sm layer` and `-sm tensor` both `593 chars
+sha=b1d6f73e511b` (all == r569); fixed `build-nopeer` repro now exit 0 with the `pipeline staging off` line and the
+same `94 chars sha=6eb2f35ba14d` as the default staged arm (pre-fix was exit 139).  The gfx1036 `ggml-cuda-slab.cu`
+and `ggml-backend.cpp` objects compile.
+
+**Issue #563.**  Reply `#issuecomment-7870477451` posted (no em dashes; text saved at
+`archive/work/issue-563-rdna2-image-hang/ISSUE-REPLY-r570.md`) covering the RDNA2 host-staged copy fix, the
+NO_PEER_COPY pipeline event guard, the r570 tag/fork, and the container image queue note; **issue #563 closed** as
+completed.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` at 10:20 and 10:24 read **3/6 present** (moving
+tags still `sha256:5a9cff71e1f8`; the versioned r570 tags and module coverage missing).  The off-host `radiance`
+watcher was still building the r569 images (maintainer report: about 45 minutes remaining), so the r570 build is
+queued behind it; **re-run `scripts/build-containers.sh --verify-only` after the watcher finishes and confirm 6/6
+r570 tags + module coverage** (owes follow-up, same state r569 recorded at 261219.009).
+
 ## 261219.011 (r570) -- issue #563: RDNA2 cross-device slab copies stage through host memory, and the staging pipeline declines a no-events backend (`GGML_CUDA_NO_PEER_COPY`)
 
 **What changed (blocks `0000` + `0016`; no block added or renumbered).**
@@ -41,8 +80,8 @@ guard -> exit 0, `-lv 4` line `pipeline staging off: ROCm0 reports no event supp
 completes (94 chars sha=`6eb2f35ba14d`).  Default build (build-rocm) text arms unchanged from r569: dense 4B
 `634 chars sha=56c8c4e51a4c`, Qwen4 Q4_K_XL 2-GPU `-sm layer` and `-sm tensor` both `593 chars
 sha=b1d6f73e511b` (pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`).  Canonical
-`gate-prefill-logits.sh`: **PASS 0.000017 / 99.922 %**, GPU journal clean.  gfx1036 device pass compiles
-(`build-gfx1036 --target ggml-hip` rc 0).  RDNA2 two-card hardware is not present on this box; the reporter's
+`gate-prefill-logits.sh`: **PASS 0.000017 / 99.922 %**, GPU journal clean.  the gfx1036 `ggml-cuda-slab.cu` and
+`ggml-backend.cpp` objects compile (the full target link was not waited for).  RDNA2 two-card hardware is not present on this box; the reporter's
 NO_PEER_COPY observation is the RDNA2 evidence.  Gates and release actions recorded in 261219.012.
 
 **Records:** `patches/README.md` 261219.011 (blocks `0000`/`0016` amendment notes), `INVARIANTS.md` r570,

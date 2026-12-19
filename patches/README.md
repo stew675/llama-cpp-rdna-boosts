@@ -74,7 +74,7 @@ with `MOE_EXPERT_PREFILL_IN_PLACE=0 GGML_SCHED_DEVGATHER=0`, 5237-token prompt (
 `ggml_backend_cuda_stage_wait`); after the guard exit 0, the `pipeline staging off: ... reports no event support`
 line present, and the 16-token greedy arm completes (`94 chars sha=6eb2f35ba14d`).  Default r570 build text arms
 unchanged: dense 4B `634 chars sha=56c8c4e51a4c`, 2-GPU `-sm layer` and `-sm tensor` Qwen4 Q4_K_XL `593 chars
-sha=b1d6f73e511b` (all three equal the r569 build), and the gfx1036 device pass compiles.  Release gates: see
+sha=b1d6f73e511b` (all three equal the r569 build), and the gfx1036 `ggml-cuda-slab.cu` and `ggml-backend.cpp` objects compile (the full target link was not waited for).  Release gates: see
 `WORKLOG.md` 261219.011.
 
 **Credit:** @kyylvisa (issue #563: the RDNA2 two-card hang logs, the split-mode/tensor observations, and the

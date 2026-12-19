@@ -7635,7 +7635,7 @@ Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`;
    source stream, H2D on the destination stream), not a new transport.  RDNA4's validated path is unchanged: on this
    box `cudaDeviceCanAccessPeer` is true for every pair and no endpoint is RDNA2, and the 2-device `-sm layer` and
    `-sm tensor` Qwen4 Q4_K_XL text arms read the same `593 chars sha=b1d6f73e511b` as before (dense 4B
-   `634 chars sha=56c8c4e51a4c`).  The gfx1036 device pass compiles.  RDNA2 hardware evidence is the reporter's
+   `634 chars sha=56c8c4e51a4c`).  The gfx1036 `ggml-cuda-slab.cu` object and `ggml-backend.cpp` compile (the full target link was not waited for).  RDNA2 hardware evidence is the reporter's
    NO_PEER_COPY observation; the delivery has only a single RDNA2 iGPU, so the two-card RDNA2 peer-copy hang itself is
    not reproducible on this box.
 2. **`GGML_CUDA_NO_PEER_COPY` makes event support false, so the staging pipeline must decline instead of passing a
