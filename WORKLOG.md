@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.016 (r572) -- release actions: tag v20-c4b6890f8-r572, delivery push, fork refresh (tip e1115a4b2, tree 75d32cb5), PRs #565/#569 answered and closed, containers pending
+
+**What was published.**  The r572 fix/records commit `4c95c51119c93165eecca80b1db1d758461c631d` on delivery
+`main` (applied tree `75d32cb512c6d5f911be12393eb900d9e73578d0`, derived tip `e1115a4b2`, `validate-set.sh` PASS,
+20 official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r572`
+(contributor PRs #565 + #569 folded: WDDM local-budget clamp and `--fit` MoE slab headroom,
+blocks `0007` + `0012` + `0014`; HIP slab-inactive optional-allocation floor with `h2d_stage_bound` Linux widening
+and the OS-independent scheduler `pipe_n_host` reset, blocks `0001` + `0012` + `0019`).  Annotated tag
+**`v20-c4b6890f8-r572`** (tag object `d0ff72a9`) was placed on `4c95c511` and
+pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  CI: `Release patch set` completed
+**success**; `Validate delivery set` (tag + main) started on `4c95c511`.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `75d32cb512c6d5f911be12393eb900d9e73578d0` == `release.json`, deterministic tip `e1115a4b2` ==
+`.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %, GPU journal clean);
+force-with-lease replaced `1d1f91b7e` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`e1115a4b201ec267e2805f5b39e097b40a5bb0e9`.
+
+**Pull requests.**  Both PRs commented with the r572 fold, Linux widening, gates, and archived records, then
+**closed** as integrated: #565 comment `7872461704`, #569 comment `7872462245`.  Submissions archived under
+`archive/work/fix-fit-wddm-local-vmi-and-moe-slab-headroom-r565/` and
+`archive/work/fix-win32-optional-alloc-floor-and-slab-headroom-r565/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3/6 present**
+(moving tags still at `sha256:4fe761726bf7`; the versioned r572 tags and module coverage missing).  The off-host
+`radiance` watcher poll builds the release images off the tag; **re-run `scripts/build-containers.sh --verify-only`
+after the watcher finishes and confirm 6/6 r572 tags plus module coverage** (pending follow-up, same state as
+r569-r571).
+
+**Records:** `patches/README.md` 261219.015; `INVARIANTS.md` r572; `CONTRIBUTORS.md` (@zhq445078388, PRs #565/#569);
+`ENVIRONMENT.md`/`DIAGNOSTIC.md` §1.3; `archive/work/fix-fit-wddm-local-vmi-and-moe-slab-headroom-r565/`;
+`archive/work/fix-win32-optional-alloc-floor-and-slab-headroom-r565/`; `WORKLOG.md` 261219.015.
+
 ## 261219.015 (r572) -- contributor PRs #565 + #569 folded: WDDM local-budget clamp and `--fit` MoE slab headroom, plus the HIP slab-inactive optional-allocation floor widened to Linux
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r572`, base `c4b6890f8`, derived tip
