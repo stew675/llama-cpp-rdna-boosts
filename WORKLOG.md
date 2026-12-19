@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.030 (r565) -- release actions: tag `v20-c4b6890f8-r565`, delivery push, fork re-cut (tip `b547ebf67`, tree `b5fb0462`), issue #558 A4 summary posted
+
+**What was published.**  The r565 fix commit `debe9a7301e94c34a9ffd301596556c35d94b8f1` on delivery `main` (applied tree `b5fb04620ccea7c08ef494a8e84771ce1a9d987e`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional, derived tip `b547ebf67`) carries `release.json` `release=v20-c4b6890f8-r565`.  Annotated tag **`v20-c4b6890f8-r565`** was placed on `debe9a73` and pushed with `main` to `origin` (`github.com/stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` workflow and both `Validate delivery set` runs completed success.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply, applied tree `b5fb04620ccea7c08ef494a8e84771ce1a9d987e` == `release.json`, deterministic tip `b547ebf67352690c84bff3072caab7e96a77e293` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %); force-with-lease replaced `4974c59d0` on the personal fork, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `b547ebf67352690c84bff3072caab7e96a77e293`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the push read **3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present**: the `radiance` worker was still building the r564 container images (its r564 build held the lock from 18:20 local, multi-arch gfx1152 stage at the check); the r565 tag is queued behind it.  Per the session instruction this session did not wait on the worker; the tag is published and the off-host watcher picks it up once the r564 build releases the lock.
+
+**Issue #558.**  A4 summary comment `#issuecomment-7858244646` posted to the correctness-audit issue covering the r555 holding revert, the exact INT8-WMMA k-quant default-on fix (blocks `0006` + `0012`), the confident-point 0.000000 / 100.000 % results on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6, the preserved old f16 arm at 0.007674 / 97.434 %, the performance table, restore switches, and the campaign status: A1, A4, A7 and A8 resolved, A2-A3 and A5-A6 still open; issue #558 left open.  Also updated the campaign `README.md` and `HANDOVER.md` to stress the resolution approach: prefer a performant, high-fidelity exact replacement for a divergent mechanism, default ON when exact and beneficial, with a revert-to-opt-in only as a holding action.
+
+Record: `WORKLOG.md` 261218.029-.030; `wip/correctness-audit-2026-12-15/RESOLUTION-A4-EXACT.md`; `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`; logs `~/gate-a1-local/fork-refresh-r565.log`, `verify-containers-r565*.log`, `issue558-r565.md`.
+
 ## 261218.029 (r565) -- correctness audit A4 resolved: exact INT8-WMMA k-quant routed-expert path default ON (blocks `0006` + `0012`)
 
 **What was wrong.**  The r555 holding action had reverted the routed-expert f16 GEMM (`GGML_CUDA_MOE_KQ_F16`) to opt-in

@@ -10,6 +10,21 @@ numeric/correctness divergences** against the delivery's own prefill-logit limit
 same-top-p >= 98.0 %) and the default-on policy.  The audits themselves are documentation-only; the
 session that resolves an item applies its fix, gates and release record through the normal flow.
 
+## Resolution approach — high-fidelity replacement, not disable-by-default
+
+**When an item is reopened or triaged, the preferred resolution is a performant, high-fidelity replacement of
+the divergent mechanism: implement an exact (bit-identical, or rounding-level exact with a recorded reason)
+default-ON path that keeps the mechanism's performance, rather than reverting it to default-off or accepting a
+compromise.**  A revert-to-opt-in is a holding action only.  The templates are A1 (r564, exact fused Q6_K hc
+mixer default ON), A4 (r565, exact INT8-WMMA k-quant routed-expert path default ON: 0.000000 / 100.000 % vs
+the chain, +5.3 % / +4.9 % pp512/pp2048 over the r564 exact chain and within ~3.5 % of the old divergent f16
+arm), A7 (r558/r559, exact gfx11 routed MMB default ON) and A8 Option B (r557, exact gfx11 dense paths default
+ON).  Reuse the delivery's existing exact arithmetic, quantizers, fragment shims and censuses; keep the old
+divergent arm behind its documented opt-in switch when it is still useful for A/B/direction evidence, keep an
+exact fallback switch, and report the exactness delta and cost of exactness honestly.  A default over the
+0.005 / 98.0 % limits is never acceptable; if an exact replacement is infeasible on the available hardware,
+stop and ask the maintainer before choosing a fallback.
+
 ## Files
 
 * [`AUDIT.md`](AUDIT.md) -- the original audit, base `4c391996` (`v19-8e821c729-r527`).  It identified
