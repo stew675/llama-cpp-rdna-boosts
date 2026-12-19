@@ -1,0 +1,1156 @@
+From 846f6169242a79cb44c9b5082687fbc0b53780ac Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 00:28:08 +0800
+Subject: [PATCH] llama: add Win32 DirectIO backend for llama_lazy_reader
+ (default-on)
+
+Add a Windows FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED DirectIO
+backend for llama_lazy_reader using an I/O Completion Port (IOCP) with
+QD = min(64, n_threads * 8) sector-aligned bounce buffers, consecutive-page
+coalescing (up to 16 pages), first/last-page EOF probe on init, and
+buffered synchronous fallback on runtime I/O errors.
+
+Release unused Windows file mappings (shards with no live host-backed
+tensor ranges, such as a standalone PLE shard) after tensor load so NTFS
+does not retain an active DataSectionObject that serializes concurrent
+FILE_FLAG_NO_BUFFERING reads to QD=1 (~9-11x faster overlapped PLE reads).
+
+Enable the 512 MiB bounded DirectIO managed PLE reader by default on
+Windows under LAZY_MODE_AUTO for large (>4 GiB) lazy tables, with
+LLAMA_LAZY_DIRECT_IO=0 (or LLAMA_LAZY_BUF_MB=0) restoring the mmap lazy
+path. POSIX code paths and defaults are unchanged.
+---
+ src/llama-lazy-reader.cpp  | 525 ++++++++++++++++++++++++++++++++++++-
+ src/llama-lazy-reader.h    |  26 +-
+ src/llama-model.cpp        |   9 +
+ src/llama.cpp              |  20 +-
+ src/models/qwen4exp.cpp    |  56 +++-
+ tests/CMakeLists.txt       |   3 +
+ tests/test-lazy-reader.cpp | 288 +++++++++++++++++++-
+ 7 files changed, 906 insertions(+), 21 deletions(-)
+
+diff --git a/src/llama-lazy-reader.cpp b/src/llama-lazy-reader.cpp
+index 9f9779b8c..8e0c2308c 100644
+--- a/src/llama-lazy-reader.cpp
++++ b/src/llama-lazy-reader.cpp
+@@ -15,6 +15,21 @@
+ #include <fcntl.h>
+ #endif
+ 
++#if LLAMA_LAZY_READER_WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <cstddef>
++#include <cstring>
++#include <malloc.h>
++#include <new>
++#include <utility>
++#endif
++
+ namespace {
+ 
+ size_t lazy_page_size(size_t row_bytes, size_t cfg_page_size) {
+@@ -38,8 +53,333 @@ size_t lazy_n_pages(uint64_t n_rows, size_t rows_per_page) {
+     return size_t((n_rows + rows_per_page - 1) / rows_per_page);
+ }
+ 
++#if LLAMA_LAZY_READER_WIN32
++bool utf8_to_wide(const std::string & s, std::wstring & out) {
++    if (s.empty()) {
++        return false;
++    }
++    const int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
++    if (need <= 0) {
++        return false;
++    }
++    out.resize((size_t) need);
++    const int wrote = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), &out[0], need);
++    return wrote == need;
++}
++#endif
++
+ } // namespace
+ 
++#if LLAMA_LAZY_READER_WIN32
++struct llama_lazy_reader::win32_state {
++    struct io_slot {
++        OVERLAPPED ov{};          // must stay first for lpOverlapped -> io_slot *
++        size_t     slot_idx = 0;
++        uint8_t *  buf      = nullptr;
++        size_t     run_idx  = 0;
++        bool       busy     = false;
++    };
++
++    std::wstring                  wpath;
++    HANDLE                        h_dio       = INVALID_HANDLE_VALUE;
++    HANDLE                        h_iocp      = nullptr;
++    size_t                        sector_size = 4096;
++    size_t                        qd          = 32;
++    size_t                        slot_cap    = 0;
++    std::vector<io_slot>          slots;
++    std::vector<OVERLAPPED_ENTRY> completions;
++    static_assert(offsetof(io_slot, ov) == 0, "OVERLAPPED must be the first member of io_slot");
++};
++
++size_t llama_lazy_reader::sector_align() const {
++    return w32 ? w32->sector_size : 0;
++}
++
++size_t llama_lazy_reader::queue_depth() const {
++    return w32 ? w32->qd : 0;
++}
++
++void llama_lazy_reader::win32_cleanup() {
++    is_ready = false;
++    if (arena != nullptr) {
++        free(arena);
++        arena = nullptr;
++    }
++    if (w32 != nullptr) {
++        for (auto & s : w32->slots) {
++            if (s.buf != nullptr) {
++                _aligned_free(s.buf);
++                s.buf = nullptr;
++            }
++        }
++        w32->slots.clear();
++        if (w32->h_iocp != nullptr) {
++            CloseHandle(w32->h_iocp);
++            w32->h_iocp = nullptr;
++        }
++        if (w32->h_dio != INVALID_HANDLE_VALUE) {
++            CloseHandle(w32->h_dio);
++            w32->h_dio = INVALID_HANDLE_VALUE;
++        }
++        delete w32;
++        w32 = nullptr;
++    }
++}
++
++bool llama_lazy_reader::win32_read_page_probe(uint32_t page) {
++    if (w32 == nullptr || w32->slots.empty() || w32->h_dio == INVALID_HANDLE_VALUE || w32->h_iocp == nullptr) {
++        return false;
++    }
++    const uint64_t row0 = (uint64_t) page * rows_per_page;
++    const uint64_t row1 = std::min(row0 + rows_per_page, n_rows);
++    const uint64_t off  = (uint64_t) data_offs + row0 * (uint64_t) row_bytes;
++    const size_t   len  = (size_t) (row1 - row0) * row_bytes;
++
++    const size_t   sec         = w32->sector_size;
++    const uint64_t aligned_off = off & ~((uint64_t) sec - 1);
++    const size_t   head_pad    = (size_t) (off - aligned_off);
++    const size_t   needed      = head_pad + len;
++    const size_t   aligned_len = (needed + sec - 1) & ~(sec - 1);
++    if (aligned_len == 0 || aligned_len > w32->slot_cap || aligned_len > (size_t) 0x7fffffffu) {
++        return false;
++    }
++
++    auto & slot = w32->slots[0];
++    std::memset(&slot.ov, 0, sizeof(slot.ov));
++    slot.ov.Offset     = (DWORD) (aligned_off & 0xffffffffull);
++    slot.ov.OffsetHigh = (DWORD) (aligned_off >> 32);
++
++    const BOOL started = ReadFile(w32->h_dio, slot.buf, (DWORD) aligned_len, nullptr, &slot.ov);
++    if (!started && GetLastError() != ERROR_IO_PENDING) {
++        return false;
++    }
++
++    DWORD        got = 0;
++    ULONG_PTR    key = 0;
++    LPOVERLAPPED pov = nullptr;
++    const BOOL   ok  = GetQueuedCompletionStatus(w32->h_iocp, &got, &key, &pov, INFINITE);
++    if (!ok) {
++        if (pov == nullptr) {
++            return false;
++        }
++        const DWORD err = GetLastError();
++        return err == ERROR_HANDLE_EOF && (size_t) got >= needed;
++    }
++    return pov == &slot.ov && (size_t) got >= needed;
++}
++
++void llama_lazy_reader::win32_read_buffered_or_abort(uint64_t off, size_t len, uint8_t * dst, unsigned long dio_err) {
++    if (w32 == nullptr || w32->wpath.empty()) {
++        GGML_ABORT("%s: Win32 DirectIO read failed at offset %llu len %zu (err=%lu) and no fallback path is available",
++                __func__, (unsigned long long) off, len, dio_err);
++    }
++    const HANDLE h_buf = CreateFileW(
++        w32->wpath.c_str(),
++        GENERIC_READ,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++        nullptr,
++        OPEN_EXISTING,
++        FILE_ATTRIBUTE_NORMAL,
++        nullptr);
++    if (h_buf == INVALID_HANDLE_VALUE) {
++        GGML_ABORT("%s: Win32 DirectIO read failed at offset %llu len %zu (dio_err=%lu); buffered open failed (err=%lu)",
++                __func__, (unsigned long long) off, len, dio_err, (unsigned long) GetLastError());
++    }
++
++    LARGE_INTEGER pos{};
++    pos.QuadPart = (LONGLONG) off;
++    if (!SetFilePointerEx(h_buf, pos, nullptr, FILE_BEGIN)) {
++        const DWORD seek_err = GetLastError();
++        CloseHandle(h_buf);
++        GGML_ABORT("%s: Win32 DirectIO read failed at offset %llu len %zu (dio_err=%lu); buffered seek failed (err=%lu)",
++                __func__, (unsigned long long) off, len, dio_err, (unsigned long) seek_err);
++    }
++
++    size_t got_total = 0;
++    while (got_total < len) {
++        const size_t left  = len - got_total;
++        const DWORD  chunk = (DWORD) (left > (size_t) (1u << 30) ? (size_t) (1u << 30) : left);
++        DWORD got = 0;
++        if (!ReadFile(h_buf, dst + got_total, chunk, &got, nullptr)) {
++            const DWORD read_err = GetLastError();
++            CloseHandle(h_buf);
++            GGML_ABORT("%s: Win32 DirectIO read failed at offset %llu len %zu (dio_err=%lu); buffered retry failed at +%zu (err=%lu)",
++                    __func__, (unsigned long long) off, len, dio_err, got_total, (unsigned long) read_err);
++        }
++        if (got == 0) {
++            CloseHandle(h_buf);
++            GGML_ABORT("%s: Win32 DirectIO read failed at offset %llu len %zu (dio_err=%lu); unexpected EOF on buffered retry at +%zu",
++                    __func__, (unsigned long long) off, len, dio_err, got_total);
++        }
++        got_total += (size_t) got;
++    }
++    CloseHandle(h_buf);
++}
++
++void llama_lazy_reader::win32_fetch_misses(const std::vector<uint32_t> & misses) {
++    const size_t M = misses.size();
++    if (M == 0) {
++        return;
++    }
++    if (M == 1) {
++        ensure_page(misses[0]);
++        return;
++    }
++
++    const size_t sec = w32->sector_size;
++    struct run_t {
++        size_t   miss_begin;
++        size_t   miss_end;
++        uint64_t aligned_off;
++        size_t   aligned_len;
++        size_t   needed;
++    };
++
++    // Coalesce consecutive sorted misses whose sector-aligned spans touch or
++    // overlap, up to 16 pages and slot_cap bytes, to cut IOPS and read
++    // amplification without reading any gap sectors.
++    std::vector<run_t> runs;
++    runs.reserve(M);
++    for (size_t i = 0; i < M; i++) {
++        const uint32_t page = misses[i];
++        const uint64_t row0 = (uint64_t) page * rows_per_page;
++        const uint64_t row1 = std::min(row0 + rows_per_page, n_rows);
++        const uint64_t off  = (uint64_t) data_offs + row0 * (uint64_t) row_bytes;
++        const size_t   len  = (size_t) (row1 - row0) * row_bytes;
++        const uint64_t end  = off + len;
++        const uint64_t a0   = off & ~((uint64_t) sec - 1);
++        const uint64_t a1   = (end + (uint64_t) sec - 1) & ~((uint64_t) sec - 1);
++
++        if (!runs.empty()) {
++            run_t & cur = runs.back();
++            if ((cur.miss_end - cur.miss_begin) < 16 &&
++                a0 <= cur.aligned_off + cur.aligned_len &&
++                (a1 - cur.aligned_off) <= w32->slot_cap) {
++                cur.miss_end    = i + 1;
++                cur.aligned_len = (size_t) (a1 - cur.aligned_off);
++                cur.needed      = (size_t) (end - cur.aligned_off);
++                continue;
++            }
++        }
++        runs.push_back({ i, i + 1, a0, (size_t) (a1 - a0), (size_t) (end - a0) });
++    }
++
++    const size_t qd = std::min(w32->qd, runs.size());
++    std::vector<size_t> free_slots;
++    free_slots.reserve(qd);
++    for (size_t s = 0; s < qd; s++) {
++        free_slots.push_back(qd - 1 - s);
++    }
++
++    auto commit_run = [&](size_t r_idx, const uint8_t * buf) {
++        const run_t & r = runs[r_idx];
++        for (size_t m = r.miss_begin; m < r.miss_end; m++) {
++            const uint32_t page = misses[m];
++            const uint64_t row0 = (uint64_t) page * rows_per_page;
++            const uint64_t row1 = std::min(row0 + rows_per_page, n_rows);
++            const uint64_t off  = (uint64_t) data_offs + row0 * (uint64_t) row_bytes;
++            const size_t   len  = (size_t) (row1 - row0) * row_bytes;
++            const size_t   rel  = (size_t) (off - r.aligned_off);
++            const size_t   slot = evict_one();
++            GGML_ASSERT(slot < n_slots);
++            std::memcpy(arena + slot * page_size, buf + rel, len);
++            page_to_slot[page] = (int32_t) slot;
++            slot_page[slot]    = (int32_t) page;
++            slot_ref[slot]     = 1;
++            n_bytes_read      += len;
++            n_misses++;
++        }
++    };
++
++    std::vector<std::pair<size_t, DWORD>> failed_runs;
++    size_t next_run  = 0;
++    size_t in_flight = 0;
++
++    while (next_run < runs.size() || in_flight > 0) {
++        while (next_run < runs.size() && !free_slots.empty()) {
++            const size_t s = free_slots.back();
++            free_slots.pop_back();
++            auto & io_s = w32->slots[s];
++            const run_t & r = runs[next_run];
++
++            std::memset(&io_s.ov, 0, sizeof(io_s.ov));
++            io_s.ov.Offset     = (DWORD) (r.aligned_off & 0xffffffffull);
++            io_s.ov.OffsetHigh = (DWORD) (r.aligned_off >> 32);
++            io_s.run_idx       = next_run;
++            io_s.busy          = true;
++            next_run++;
++
++            const BOOL ok = ReadFile(w32->h_dio, io_s.buf, (DWORD) r.aligned_len, nullptr, &io_s.ov);
++            if (ok || GetLastError() == ERROR_IO_PENDING) {
++                in_flight++;
++            } else {
++                const DWORD err = GetLastError();
++                io_s.busy = false;
++                free_slots.push_back(s);
++                failed_runs.push_back({ io_s.run_idx, err });
++            }
++        }
++
++        if (in_flight > 0) {
++            ULONG n_got = 0;
++            const ULONG max_reap = (ULONG) std::min(w32->completions.size(), in_flight);
++            if (!GetQueuedCompletionStatusEx(w32->h_iocp, w32->completions.data(), max_reap, &n_got, INFINITE, FALSE)) {
++                GGML_ABORT("%s: GetQueuedCompletionStatusEx failed (err=%lu)", __func__, (unsigned long) GetLastError());
++            }
++            for (ULONG k = 0; k < n_got; k++) {
++                const OVERLAPPED_ENTRY & e = w32->completions[k];
++                auto * io_s = reinterpret_cast<win32_state::io_slot *>(e.lpOverlapped);
++                GGML_ASSERT(io_s != nullptr && io_s->busy);
++                const run_t & r = runs[io_s->run_idx];
++
++                bool  io_ok  = false;
++                DWORD io_err = ERROR_SUCCESS;
++                if (e.Internal == 0) {
++                    io_ok = (size_t) e.dwNumberOfBytesTransferred >= r.needed;
++                    if (!io_ok) {
++                        io_err = ERROR_HANDLE_EOF;
++                    }
++                } else {
++                    DWORD res_got = 0;
++                    const BOOL res_ok = GetOverlappedResult(w32->h_dio, e.lpOverlapped, &res_got, FALSE);
++                    io_err = res_ok ? ERROR_SUCCESS : GetLastError();
++                    io_ok  = (res_ok || io_err == ERROR_HANDLE_EOF) && ((size_t) res_got >= r.needed);
++                }
++
++                if (io_ok) {
++                    commit_run(io_s->run_idx, io_s->buf);
++                } else {
++                    failed_runs.push_back({ io_s->run_idx, io_err });
++                }
++
++                io_s->busy = false;
++                free_slots.push_back(io_s->slot_idx);
++                in_flight--;
++            }
++        }
++    }
++
++    for (const auto & fr : failed_runs) {
++        const run_t & r = runs[fr.first];
++        for (size_t m = r.miss_begin; m < r.miss_end; m++) {
++            const uint32_t page = misses[m];
++            const uint64_t row0 = (uint64_t) page * rows_per_page;
++            const uint64_t row1 = std::min(row0 + rows_per_page, n_rows);
++            const uint64_t off  = (uint64_t) data_offs + row0 * (uint64_t) row_bytes;
++            const size_t   len  = (size_t) (row1 - row0) * row_bytes;
++            const size_t   slot = evict_one();
++            GGML_ASSERT(slot < n_slots);
++            win32_read_buffered_or_abort(off, len, arena + slot * page_size, (unsigned long) fr.second);
++            page_to_slot[page] = (int32_t) slot;
++            slot_page[slot]    = (int32_t) page;
++            slot_ref[slot]     = 1;
++            n_bytes_read      += len;
++            n_misses++;
++        }
++    }
++}
++#endif // LLAMA_LAZY_READER_WIN32
++
+ llama_lazy_reader::llama_lazy_reader(const config & cfg) :
+     fd(cfg.fd),
+     data_offs(cfg.data_offs),
+@@ -56,9 +396,11 @@ llama_lazy_reader::llama_lazy_reader(const config & cfg) :
+     slot_ref(n_slots, 0),
+     slot_page(n_slots, -1),
+     arena(nullptr) {
++#if LLAMA_LAZY_READER_POSIX
+     if (fd < 0) {
+         GGML_ABORT("%s: invalid fd", __func__);
+     }
++#endif
+     if (row_bytes == 0 || n_rows == 0 || row_nelems <= 0 || cfg.budget == 0) {
+         GGML_ABORT("%s: invalid config (row_bytes=%zu, n_rows=%llu, row_nelems=%lld, budget=%zu)",
+                 __func__, row_bytes, (unsigned long long) n_rows, (long long) row_nelems, cfg.budget);
+@@ -70,28 +412,149 @@ llama_lazy_reader::llama_lazy_reader(const config & cfg) :
+     if (n_slots > INT32_MAX) {
+         GGML_ABORT("%s: too many slots (%zu), page_to_slot is int32", __func__, n_slots);
+     }
+-#if !LLAMA_LAZY_READER_POSIX
+-    GGML_ABORT("%s: pread not available on this platform (managed lazy loading is POSIX-only for now)", __func__);
+-#endif
+-    arena = (uint8_t *) malloc(budget_bytes);
+-    if (arena == nullptr) {
+-        GGML_ABORT("%s: failed to allocate %zu bytes for the managed buffer", __func__, budget_bytes);
+-    }
+ 
+     int thr = cfg.n_threads > 0 ? cfg.n_threads : 1;
+     if (const char * env = getenv("LLAMA_LAZY_IO_THREADS")) {
+         thr = atoi(env);
+     }
+     n_threads = thr > 0 ? thr : 1;
++
++#if LLAMA_LAZY_READER_POSIX
++    arena = (uint8_t *) malloc(budget_bytes);
++    if (arena == nullptr) {
++        GGML_ABORT("%s: failed to allocate %zu bytes for the managed buffer", __func__, budget_bytes);
++    }
++    is_ready = true;
++#elif LLAMA_LAZY_READER_WIN32
++    if (const char * env = getenv("LLAMA_LAZY_DIRECT_IO")) {
++        if (atoi(env) == 0) {
++            win32_cleanup();
++            return;
++        }
++    }
++    if (cfg.path.empty() || cfg.path == "(file*)") {
++        win32_cleanup();
++        return;
++    }
++
++    w32 = new (std::nothrow) win32_state();
++    if (w32 == nullptr || !utf8_to_wide(cfg.path, w32->wpath)) {
++        win32_cleanup();
++        return;
++    }
++
++    w32->h_dio = CreateFileW(
++        w32->wpath.c_str(),
++        GENERIC_READ,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++        nullptr,
++        OPEN_EXISTING,
++        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS,
++        nullptr);
++    if (w32->h_dio == INVALID_HANDLE_VALUE) {
++        win32_cleanup();
++        return;
++    }
++
++#if defined(NTDDI_VERSION) && defined(NTDDI_WIN8) && (NTDDI_VERSION >= NTDDI_WIN8)
++    FILE_STORAGE_INFO storage_info{};
++    if (!GetFileInformationByHandleEx(
++            w32->h_dio,
++            FileStorageInfo,
++            &storage_info,
++            (DWORD) sizeof(storage_info))) {
++        win32_cleanup();
++        return;
++    }
++    const size_t queried = std::max<size_t>({
++        (size_t) storage_info.LogicalBytesPerSector,
++        (size_t) storage_info.PhysicalBytesPerSectorForAtomicity,
++        (size_t) storage_info.PhysicalBytesPerSectorForPerformance,
++        (size_t) storage_info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity
++    });
++    if (queried <= 1 || (queried & (queried - 1)) != 0) {
++        win32_cleanup();
++        return;
++    }
++    w32->sector_size = std::max<size_t>(4096, queried);
++#else
++    win32_cleanup();
++    return;
++#endif
++
++    LARGE_INTEGER fsize{};
++    if (!GetFileSizeEx(w32->h_dio, &fsize) || fsize.QuadPart < 0) {
++        win32_cleanup();
++        return;
++    }
++    if (n_rows > (UINT64_MAX - (uint64_t) data_offs) / (uint64_t) row_bytes) {
++        win32_cleanup();
++        return;
++    }
++    const uint64_t table_end = (uint64_t) data_offs + n_rows * (uint64_t) row_bytes;
++    if ((uint64_t) fsize.QuadPart < table_end) {
++        win32_cleanup();
++        return;
++    }
++
++    w32->h_iocp = CreateIoCompletionPort(w32->h_dio, nullptr, 1, 1);
++    if (w32->h_iocp == nullptr) {
++        win32_cleanup();
++        return;
++    }
++
++    w32->qd = std::min<size_t>(64, std::max<size_t>(1, (size_t) n_threads * 8));
++    const size_t sec = w32->sector_size;
++    auto align_up_sec = [sec](size_t v) -> size_t {
++        return (v + sec - 1) & ~(sec - 1);
++    };
++    const size_t min_one_page = align_up_sec(page_size + sec - 1);
++    const size_t target_coal  = align_up_sec(std::min<size_t>(16 * page_size, (size_t) 256 * 1024) + sec - 1);
++    w32->slot_cap = std::max(min_one_page, target_coal);
++
++    w32->slots.resize(w32->qd);
++    w32->completions.resize(w32->qd);
++    for (size_t s = 0; s < w32->qd; s++) {
++        w32->slots[s].slot_idx = s;
++        w32->slots[s].buf = (uint8_t *) _aligned_malloc(w32->slot_cap, sec);
++        if (w32->slots[s].buf == nullptr) {
++            win32_cleanup();
++            return;
++        }
++    }
++
++    if (!win32_read_page_probe(0)) {
++        win32_cleanup();
++        return;
++    }
++    if (n_pages > 1 && !win32_read_page_probe((uint32_t) (n_pages - 1))) {
++        win32_cleanup();
++        return;
++    }
++
++    arena = (uint8_t *) malloc(budget_bytes);
++    if (arena == nullptr) {
++        win32_cleanup();
++        return;
++    }
++    is_ready = true;
++#else
++    GGML_ABORT("%s: pread not available on this platform (managed lazy loading is POSIX/Win32 only)", __func__);
++#endif
+ }
+ 
+ llama_lazy_reader::~llama_lazy_reader() {
++#if LLAMA_LAZY_READER_WIN32
++    win32_cleanup();
++    GGML_UNUSED(fd);
++#else
+     free(arena);
+ #if LLAMA_LAZY_READER_POSIX
+     close(fd);
+ #else
+     GGML_UNUSED(fd);
+ #endif
++#endif
+ }
+ 
+ size_t llama_lazy_reader::evict_one() {
+@@ -145,6 +608,48 @@ void llama_lazy_reader::ensure_page(uint32_t page) {
+         }
+         got += (size_t) r;
+     }
++#elif LLAMA_LAZY_READER_WIN32
++    uint8_t *      dst         = arena + (size_t) slot * page_size;
++    const uint64_t off64       = (uint64_t) data_offs + row0 * (uint64_t) row_bytes;
++    const size_t   sec         = w32->sector_size;
++    const uint64_t aligned_off = off64 & ~((uint64_t) sec - 1);
++    const size_t   head_pad    = (size_t) (off64 - aligned_off);
++    const size_t   needed      = head_pad + want;
++    const size_t   aligned_len = (needed + sec - 1) & ~(sec - 1);
++
++    auto & io_s = w32->slots[0];
++    std::memset(&io_s.ov, 0, sizeof(io_s.ov));
++    io_s.ov.Offset     = (DWORD) (aligned_off & 0xffffffffull);
++    io_s.ov.OffsetHigh = (DWORD) (aligned_off >> 32);
++
++    bool  io_ok  = false;
++    DWORD io_err = ERROR_SUCCESS;
++    const BOOL started = ReadFile(w32->h_dio, io_s.buf, (DWORD) aligned_len, nullptr, &io_s.ov);
++    if (!started && GetLastError() != ERROR_IO_PENDING) {
++        io_err = GetLastError();
++    } else {
++        DWORD        got = 0;
++        ULONG_PTR    key = 0;
++        LPOVERLAPPED pov = nullptr;
++        const BOOL   ok  = GetQueuedCompletionStatus(w32->h_iocp, &got, &key, &pov, INFINITE);
++        if (!ok) {
++            io_err = GetLastError();
++            if (pov != nullptr && io_err == ERROR_HANDLE_EOF && (size_t) got >= needed) {
++                io_ok = true;
++            }
++        } else if (pov == &io_s.ov && (size_t) got >= needed) {
++            io_ok = true;
++        } else {
++            io_err = ERROR_HANDLE_EOF;
++        }
++    }
++
++    if (io_ok) {
++        std::memcpy(dst, io_s.buf + head_pad, want);
++    } else {
++        win32_read_buffered_or_abort(off64, want, dst, (unsigned long) io_err);
++    }
++    GGML_UNUSED(off);
+ #else
+     GGML_ABORT("%s: pread not available on this platform", __func__);
+ #endif
+@@ -156,6 +661,7 @@ void llama_lazy_reader::ensure_page(uint32_t page) {
+ }
+ 
+ void llama_lazy_reader::gather(const int32_t * rows, size_t n, float * dst) {
++    GGML_ASSERT(is_ready);
+     std::lock_guard<std::mutex> lock(mtx);
+ 
+     // pass 1: split the distinct pages this gather needs into resident hits and
+@@ -247,6 +753,10 @@ void llama_lazy_reader::fetch_misses(const std::vector<uint32_t> & misses) {
+         return;
+     }
+ 
++#if LLAMA_LAZY_READER_WIN32
++    win32_fetch_misses(misses);
++    return;
++#else
+     // small fetches (decode, shallow prefills): keep the direct serial path
+     if (n_threads <= 1 || M <= 16) {
+         for (const uint32_t page : misses) {
+@@ -327,4 +837,5 @@ void llama_lazy_reader::fetch_misses(const std::vector<uint32_t> & misses) {
+         slot_ref[slot] = 1;
+         n_bytes_read += e.len;
+     }
++#endif // LLAMA_LAZY_READER_WIN32
+ }
+diff --git a/src/llama-lazy-reader.h b/src/llama-lazy-reader.h
+index bff603a21..6ddf8ce6e 100644
+--- a/src/llama-lazy-reader.h
++++ b/src/llama-lazy-reader.h
+@@ -6,6 +6,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <mutex>
++#include <string>
+ #include <vector>
+ 
+ #if defined(__unix__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__HAIKU__)
+@@ -14,6 +15,12 @@
+ #define LLAMA_LAZY_READER_POSIX 0
+ #endif
+ 
++#if defined(_WIN32)
++#define LLAMA_LAZY_READER_WIN32 1
++#else
++#define LLAMA_LAZY_READER_WIN32 0
++#endif
++
+ // Managed on-demand reader for a single "lazy" tensor: rows live on disk in a
+ // file, a fixed-size host arena caches a subset, and eviction is a clock LRU.
+ // All access goes through gather(), which is internally synchronized so that
+@@ -36,6 +43,7 @@ public:
+         size_t       budget;     // managed buffer size in bytes (> 0)
+         size_t       page_size = 4096;
+         int          n_threads = 4; // I/O threads for cold-page fetches (env LLAMA_LAZY_IO_THREADS overrides)
++        std::string  path;       // UTF-8 file path (used by the Win32 DirectIO backend)
+     };
+ 
+     llama_lazy_reader(const config & cfg);
+@@ -49,8 +57,13 @@ public:
+     // one lock hold so no page can disappear mid-gather.
+     void gather(const int32_t * rows, size_t n, float * dst);
+ 
+-    uint64_t n_pages_total() const { return n_pages; }
++    bool     ready()          const { return is_ready; }
++    uint64_t n_pages_total()  const { return n_pages; }
+     size_t   budget()         const { return budget_bytes; }
++#if LLAMA_LAZY_READER_WIN32
++    size_t   sector_align()   const;
++    size_t   queue_depth()    const;
++#endif
+ 
+     // counters
+     uint64_t hits()        const { return n_hits.load(); }
+@@ -88,4 +101,15 @@ private:
+ 
+     // stats
+     std::atomic<uint64_t>  n_hits{0}, n_misses{0}, n_bytes_read{0};
++
++    bool                   is_ready = false;
++#if LLAMA_LAZY_READER_WIN32
++    struct win32_state;
++    win32_state *          w32 = nullptr;
++
++    void win32_cleanup();
++    bool win32_read_page_probe(uint32_t page);
++    void win32_read_buffered_or_abort(uint64_t off, size_t len, uint8_t * dst, unsigned long dio_err);
++    void win32_fetch_misses(const std::vector<uint32_t> & misses);
++#endif
+ };
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 6e1dfed71..88081aff3 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2601,6 +2601,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     if (use_mmap_buffer) {
+         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
++#if defined(_WIN32)
++            // On Windows, retaining an unused file mapping keeps the file's
++            // DataSectionObject alive and causes NTFS to serialize concurrent
++            // FILE_FLAG_NO_BUFFERING reads on that file to QD=1 (~9x slower).
++            // Release mappings that have no live host-backed tensor ranges.
++            if (!use_mlock && idx < ml.mmaps_used.size() && ml.mmaps_used[idx].empty()) {
++                continue;
++            }
++#endif
+             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+             pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
+         }
+diff --git a/src/llama.cpp b/src/llama.cpp
+index 0f8c8fa24..131f15114 100644
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -416,15 +416,25 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
+     return true;
+ }
+ 
+-// managed PLE buffer size for the LAZY_MODE_AUTO reader, opt-in via LLAMA_LAZY_BUF_MB (MiB).
+-// Unset (or non-positive) disables the managed reader: LAZY_MODE_AUTO then behaves as the
+-// classic upstream auto (mmap lazy for large tensors where the mmap path is available).
+-// The managed reader is kept for future work but is OFF by default because it measured slower
+-// than both the mmap and the resident path on gfx1151 (see wip/closing-the-gap).
++// managed PLE buffer size for the LAZY_MODE_AUTO reader, opt-in via LLAMA_LAZY_BUF_MB (MiB)
++// on POSIX. On Windows, DirectIO managed reading defaults to 512 MiB under LAZY_MODE_AUTO
++// (keeping large PLE tables out of the Windows Standby List without hurting throughput);
++// LLAMA_LAZY_DIRECT_IO=0 or LLAMA_LAZY_BUF_MB=0 restores the mmap lazy path.
+ static size_t llama_lazy_managed_budget() {
++#if defined(_WIN32)
++    if (const char * dio = getenv("LLAMA_LAZY_DIRECT_IO")) {
++        if (atoi(dio) == 0) {
++            return 0;
++        }
++    }
++#endif
+     const char * env = getenv("LLAMA_LAZY_BUF_MB");
+     if (env == nullptr) {
++#if defined(_WIN32)
++        return (size_t) 512 * 1024 * 1024;
++#else
+         return 0;
++#endif
+     }
+     const long mb = strtol(env, nullptr, 10);
+     return mb > 0 ? (size_t) mb * 1024 * 1024 : 0;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 05db9e099..23323d10a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -794,6 +794,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             ple_rows = ple_w->tensor->ne[1];
+         }
+ 
++        bool used_managed_reader = false;
+ #if LLAMA_LAZY_READER_POSIX
+         if (ml.lazy.managed_budget > 0 && ple_w != nullptr) {
+             // managed path: cache the rows on demand in a fixed-size host buffer.
+@@ -818,9 +819,44 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             ml.lazy.add_range(ple_name, *ple_w);
+             per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                                { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
+-        } else
+-#endif // LLAMA_LAZY_READER_POSIX
+-        {
++            used_managed_reader = true;
++        }
++#elif LLAMA_LAZY_READER_WIN32
++        if (ml.lazy.managed_budget > 0 && ple_w != nullptr && !ml.files.empty() && ple_w->idx < ml.files.size() &&
++                (getenv("LLAMA_LAZY_BUF_MB") != nullptr ||
++                 (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && ggml_nbytes(ple_w->tensor) > 4ull * 1024 * 1024 * 1024))) {
++            const int64_t row_nelems = ple_w->tensor->ne[0];
++            const size_t  row_bytes  = (size_t) row_nelems * ggml_type_size(ple_w->tensor->type)
++                                                    / ggml_blck_size(ple_w->tensor->type);
++            GGML_ASSERT(row_nelems % ggml_blck_size(ple_w->tensor->type) == 0);
++            auto reader = std::make_shared<llama_lazy_reader>(llama_lazy_reader::config{
++                /*fd*/         -1,
++                /*data_offs*/  ple_w->offs,
++                /*row_bytes*/  row_bytes,
++                /*n_rows*/     (uint64_t) ple_rows,
++                /*type*/       ple_w->tensor->type,
++                /*row_nelems*/ row_nelems,
++                /*budget*/     ml.lazy.managed_budget,
++                /*page_size*/  4096,
++                /*n_threads*/  4,
++                /*path*/       ml.files[ple_w->idx]->path(),
++            });
++            if (reader->ready()) {
++                lazy_reader = std::move(reader);
++                LLAMA_LOG_INFO("%s: %s using Win32 DirectIO managed lazy reader (budget = %zu MiB, sector = %zu B, qd = %zu)\n",
++                        __func__, ple_name.c_str(), lazy_reader->budget() / (1024 * 1024),
++                        lazy_reader->sector_align(), lazy_reader->queue_depth());
++                ml.lazy.add_range(ple_name, *ple_w);
++                per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
++                                                   { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP_MANAGED);
++                used_managed_reader = true;
++            } else {
++                LLAMA_LOG_INFO("%s: %s Win32 DirectIO managed lazy reader declined; falling back to mmap lazy path\n",
++                        __func__, ple_name.c_str());
++            }
++        }
++#endif // LLAMA_LAZY_READER_POSIX / LLAMA_LAZY_READER_WIN32
++        if (!used_managed_reader) {
+             per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                                { hparams.ple_head_dim, ple_rows },
+                                                ml.files.empty() ? 0 : TENSOR_READ_LAZY);
+@@ -4000,9 +4036,17 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
+         // managed path: dequantize the needed rows straight into the graph input.
+         // gather() lays dst out as dst[(i*n_heads + h)*ple_head_dim + d], which is
+         // exactly the flat layout of emb ([ple_head_dim*n_heads, n_tokens])
+-        emb_scratch.resize(idx.size() * pmodel.hparams.ple_head_dim);
+-        pmodel.lazy_reader->gather(idx.data(), idx.size(), emb_scratch.data());
+-        ggml_backend_tensor_set(emb, emb_scratch.data(), 0, emb_scratch.size()*sizeof(float));
++        static const bool direct_ok = [] { const char * e = getenv("LLAMA_PLE_DIRECT"); return e == nullptr || atoi(e) != 0; }();
++        const ggml_backend_buffer_t buf = emb->view_src ? emb->view_src->buffer : emb->buffer;
++        const bool direct = direct_ok && buf != nullptr && ggml_backend_buffer_is_host(buf) &&
++                            ggml_nbytes(emb) == idx.size() * (size_t) pmodel.hparams.ple_head_dim * sizeof(float);
++        if (direct) {
++            pmodel.lazy_reader->gather(idx.data(), idx.size(), (float *) emb->data);
++        } else {
++            emb_scratch.resize(idx.size() * pmodel.hparams.ple_head_dim);
++            pmodel.lazy_reader->gather(idx.data(), idx.size(), emb_scratch.data());
++            ggml_backend_tensor_set(emb, emb_scratch.data(), 0, emb_scratch.size()*sizeof(float));
++        }
+ 
+         if (debug) {
+             fprintf(stderr, "ple managed: %" PRId64 " tokens, cache hits=%" PRIu64 " misses=%" PRIu64 " bytes=%" PRIu64 "\n",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 35789c6e2..d29e0fcd7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -243,6 +243,9 @@ endif()
+ 
+ llama_build(test-llama-archs.cpp)
+ llama_build_and_test(test-lazy-reader.cpp)
++if (WIN32 AND BUILD_SHARED_LIBS)
++    target_sources(test-lazy-reader PRIVATE ${PROJECT_SOURCE_DIR}/src/llama-lazy-reader.cpp)
++endif()
+ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+     llama_build(test-fp8.cpp)
+     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
+diff --git a/tests/test-lazy-reader.cpp b/tests/test-lazy-reader.cpp
+index f4fd3f599..5ec4bfada 100644
+--- a/tests/test-lazy-reader.cpp
++++ b/tests/test-lazy-reader.cpp
+@@ -20,6 +20,19 @@
+ #define TEST_HAS_POSIX 0
+ #endif
+ 
++#if defined(_WIN32)
++#define TEST_HAS_WIN32 1
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#define TEST_HAS_WIN32 0
++#endif
++
+ // ---------------------------------------------------------------------------
+ // tiny Q8_0 implementation (block = fp16 scale + 32 x int8), matching
+ // ggml's quantize_row_q8_0_ref / dequantize_row_q8_0 byte for byte
+@@ -254,10 +267,281 @@ int main() {
+     }
+ }
+ 
+-#else // !TEST_HAS_POSIX
++#elif TEST_HAS_WIN32
++
++struct temp_file_guard {
++    std::wstring wpath;
++    ~temp_file_guard() {
++        if (!wpath.empty()) {
++            DeleteFileW(wpath.c_str());
++        }
++    }
++};
++
++static std::string test_wide_to_utf8(const std::wstring & ws) {
++    const int need = WideCharToMultiByte(CP_UTF8, 0, ws.data(), (int) ws.size(), nullptr, 0, nullptr, nullptr);
++    test_assert(need > 0, "WideCharToMultiByte size failed");
++    std::string out((size_t) need, '\0');
++    const int wrote = WideCharToMultiByte(CP_UTF8, 0, ws.data(), (int) ws.size(), &out[0], need, nullptr, nullptr);
++    test_assert(wrote == need, "WideCharToMultiByte convert failed");
++    return out;
++}
++
++static std::string test_make_win32_file(uint64_t n_rows, int64_t row_nelems, size_t prefix_bytes,
++        std::vector<uint8_t> & data, temp_file_guard & guard) {
++    const size_t row_bytes = (size_t) row_nelems * ggml_type_size(GGML_TYPE_Q8_0) / ggml_blck_size(GGML_TYPE_Q8_0);
++    data.resize((size_t) n_rows * row_bytes);
++    std::vector<float> row(row_nelems);
++    std::vector<block_q8_0_t> blocks(row_nelems / 32);
++    for (uint64_t i = 0; i < n_rows; i++) {
++        for (int64_t d = 0; d < row_nelems; d++) {
++            row[d] = test_row_value(i, d);
++        }
++        test_quantize_row_q8_0(row.data(), blocks.data(), row_nelems);
++        std::memcpy(data.data() + (size_t) i * row_bytes, blocks.data(), row_bytes);
++    }
++
++    wchar_t dir[MAX_PATH] = {};
++    const DWORD dir_len = GetTempPathW(MAX_PATH, dir);
++    test_assert(dir_len > 0 && dir_len < MAX_PATH, "GetTempPathW failed");
++    wchar_t tmp[MAX_PATH] = {};
++    test_assert(GetTempFileNameW(dir, L"llr", 0, tmp) != 0, "GetTempFileNameW failed");
++    guard.wpath = tmp;
++
++    HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    test_assert(h != INVALID_HANDLE_VALUE, "CreateFileW write failed");
++    if (prefix_bytes > 0) {
++        std::vector<uint8_t> pad(prefix_bytes, 0x5A);
++        DWORD wrote = 0;
++        test_assert(WriteFile(h, pad.data(), (DWORD) pad.size(), &wrote, nullptr) && wrote == pad.size(),
++                "WriteFile prefix failed");
++    }
++    size_t off = 0;
++    while (off < data.size()) {
++        const DWORD chunk = (DWORD) std::min<size_t>(data.size() - off, 1u << 20);
++        DWORD wrote = 0;
++        test_assert(WriteFile(h, data.data() + off, chunk, &wrote, nullptr) && wrote > 0, "WriteFile failed");
++        off += (size_t) wrote;
++    }
++    CloseHandle(h);
++    return test_wide_to_utf8(guard.wpath);
++}
++
++static void test_check_gather_win32(llama_lazy_reader & reader, const std::vector<uint8_t> & data,
++        const std::vector<int32_t> & rows, int64_t row_nelems) {
++    const size_t row_bytes = (size_t) row_nelems * ggml_type_size(GGML_TYPE_Q8_0) / ggml_blck_size(GGML_TYPE_Q8_0);
++    std::vector<float> got(rows.size() * (size_t) row_nelems);
++    std::vector<float> ref(rows.size() * (size_t) row_nelems);
++    reader.gather(rows.data(), rows.size(), got.data());
++    for (size_t j = 0; j < rows.size(); j++) {
++        test_dequantize_row_q8_0((const block_q8_0_t *) (data.data() + (size_t) rows[j] * row_bytes),
++                ref.data() + j * row_nelems, row_nelems);
++    }
++    test_assert(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0, "gather != reference decode");
++}
++
++int main() {
++    try {
++        _putenv_s("LLAMA_LAZY_DIRECT_IO", "1");
++
++        const uint64_t n_rows = 10000;
++        const int64_t  row_nelems = 160; // Q8_0: 170 B/row, 24 rows/page, file = 1,700,000 B (not sector-multiple)
++        const size_t   row_bytes = (size_t) row_nelems * ggml_type_size(GGML_TYPE_Q8_0) / ggml_blck_size(GGML_TYPE_Q8_0);
++        const size_t   rows_per_page = 4096 / row_bytes;
++        const size_t   n_pages = (size_t) ((n_rows + rows_per_page - 1) / rows_per_page);
++        test_assert(row_bytes == 170, "row size");
++        test_assert(rows_per_page == 24, "rows per page");
++        test_assert(n_pages == 417, "page count");
++
++        temp_file_guard guard0;
++        std::vector<uint8_t> data;
++        const std::string path0 = test_make_win32_file(n_rows, row_nelems, 0, data, guard0);
++
++        // case 1: correctness -- page interior, page boundaries, final partial
++        // page (EOF edge, non-sector-multiple size), repeats, full warm sweep
++        {
++            llama_lazy_reader reader(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ (n_pages + 1) * 4096, 4096, 4, path0});
++            test_assert(reader.ready(), "win32 reader ready (case 1)");
++            test_assert(reader.n_pages_total() == n_pages, "n_pages_total");
++
++            const std::vector<int32_t> rows = {
++                0, 1, 23, 24, 25, 47, 48, 5,
++                9999, // last row (partial page at EOF)
++                9984, // first row of the last page
++                23, 24, 5,
++            };
++            test_check_gather_win32(reader, data, rows, row_nelems);
++
++            std::vector<int32_t> all(n_rows);
++            for (uint64_t i = 0; i < n_rows; i++) {
++                all[i] = (int32_t) i;
++            }
++            test_check_gather_win32(reader, data, all, row_nelems);
++            test_check_gather_win32(reader, data, all, row_nelems);
++
++            test_assert(reader.misses() == n_pages, "one miss per page on cold table");
++            test_assert(reader.hits() == n_pages + 4, "all hits on warm table");
++            test_assert(reader.bytes_read() == (size_t) n_rows * row_bytes,
++                    "bytes read == table size (partial page clamped)");
++        }
++
++        // case 2: non-zero unaligned data_offs (137 B) + non-sector-multiple
++        // file size so every row/page straddles sector boundaries and last page
++        // sits at an unaligned EOF edge
++        {
++            const uint64_t n_rows2 = 2001; // 2001 * 170 = 340,170; +137 = 340,307 B
++            const size_t   offs2   = 137;
++            temp_file_guard guard2;
++            std::vector<uint8_t> data2;
++            const std::string path2 = test_make_win32_file(n_rows2, row_nelems, offs2, data2, guard2);
++            const size_t n_pages2 = (size_t) ((n_rows2 + rows_per_page - 1) / rows_per_page);
++
++            llama_lazy_reader reader(llama_lazy_reader::config{
++                -1, offs2, row_bytes, n_rows2, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ (n_pages2 + 1) * 4096, 4096, 4, path2});
++            test_assert(reader.ready(), "win32 reader ready (unaligned offs)");
++
++            // exercise small overlapped batch (M <= 16) first, then full sweep
++            test_check_gather_win32(reader, data2, {0, 23, 24, 25, 48, 96, 1999, 2000}, row_nelems);
++            std::vector<int32_t> all2(n_rows2);
++            for (uint64_t i = 0; i < n_rows2; i++) {
++                all2[i] = (int32_t) i;
++            }
++            test_check_gather_win32(reader, data2, all2, row_nelems);
++            test_assert(reader.bytes_read() == (size_t) n_rows2 * row_bytes,
++                    "bytes read == unaligned table size");
++        }
++
++        // case 3: eviction -- budget below working set
++        {
++            llama_lazy_reader reader(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 8 * 4096, 4096, 4, path0});
++            test_assert(reader.ready(), "win32 reader ready (eviction)");
++            std::vector<int32_t> win(rows_per_page * 4);
++            for (uint64_t page0 = 0; page0 + 4 <= n_pages; page0 += 3) {
++                for (size_t k = 0; k < win.size(); k++) {
++                    win[k] = (int32_t) ((page0 + k / rows_per_page) * rows_per_page + k % rows_per_page);
++                }
++                test_check_gather_win32(reader, data, win, row_nelems);
++            }
++            std::vector<int32_t> spread;
++            for (uint64_t i = 0; i < n_rows; i += 97) {
++                spread.push_back((int32_t) i);
++            }
++            spread.push_back((int32_t) (n_rows - 1));
++            test_check_gather_win32(reader, data, spread, row_nelems);
++            test_assert(reader.misses() > 0 && reader.hits() > 0, "eviction exercised both paths");
++        }
++
++        // case 4: budget below one page clamps to a single slot
++        {
++            llama_lazy_reader reader(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 1000, 4096, 4, path0});
++            test_assert(reader.ready(), "win32 reader ready (single slot)");
++            test_assert(reader.budget() == 4096, "budget clamps to one page");
++            test_check_gather_win32(reader, data, {0, 23, 24, 9999}, row_nelems);
++            test_check_gather_win32(reader, data, {0, 23, 24, 9999}, row_nelems);
++            test_check_gather_win32(reader, data, {5, 9984, 1}, row_nelems);
++            test_assert(reader.misses() > 0, "single slot must miss");
++        }
++
++        // case 5: row_bytes > page_size bumps the page size
++        {
++            llama_lazy_reader reader(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ (n_pages + 1) * 4096, /*page_size*/ 64, 4, path0});
++            test_assert(reader.ready(), "win32 reader ready (page bump)");
++            test_assert(reader.n_pages_total() == n_pages, "page size bump keeps row mapping");
++            test_check_gather_win32(reader, data, {0, 23, 24, 9999}, row_nelems);
++        }
++
++        // case 6: 4-thread contention -- results identical to serial
++        {
++            llama_lazy_reader reader(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 16 * 4096, 4096, 4, path0});
++            test_assert(reader.ready(), "win32 reader ready (threaded)");
++            const int n_thr = 4;
++            const int per_thread = 500;
++            std::vector<std::vector<int32_t>> row_sets(n_thr);
++            for (int t = 0; t < n_thr; t++) {
++                row_sets[t].reserve(per_thread);
++                for (int k = 0; k < per_thread; k++) {
++                    row_sets[t].push_back((int32_t) ((t * 997 + k * 101) % n_rows));
++                }
++            }
++            std::vector<std::vector<float>> got(n_thr);
++            std::vector<std::thread> threads;
++            for (int t = 0; t < n_thr; t++) {
++                got[t].resize(per_thread * (size_t) row_nelems);
++                threads.emplace_back([&reader, &row_sets, &got, t]() {
++                    reader.gather(row_sets[t].data(), row_sets[t].size(), got[t].data());
++                });
++            }
++            for (auto & th : threads) {
++                th.join();
++            }
++            for (int t = 0; t < n_thr; t++) {
++                std::vector<float> ref(per_thread * (size_t) row_nelems);
++                reader.gather(row_sets[t].data(), row_sets[t].size(), ref.data());
++                test_assert(std::memcmp(got[t].data(), ref.data(), ref.size() * sizeof(float)) == 0,
++                        "threaded gather != serial gather");
++            }
++        }
++
++        // case 7: kill switch LLAMA_LAZY_DIRECT_IO=0 -> ready() == false
++        {
++            _putenv_s("LLAMA_LAZY_DIRECT_IO", "0");
++            llama_lazy_reader disabled(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 4 * 4096, 4096, 4, path0});
++            test_assert(!disabled.ready(), "LLAMA_LAZY_DIRECT_IO=0 must leave ready()==false");
++            _putenv_s("LLAMA_LAZY_DIRECT_IO", "1");
++            llama_lazy_reader enabled(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 4 * 4096, 4096, 4, path0});
++            test_assert(enabled.ready(), "LLAMA_LAZY_DIRECT_IO=1 must restore ready()==true");
++        }
++
++        // case 8: forced failures (bad path, empty path, "(file*)", truncated extent) -> ready() == false
++        {
++            llama_lazy_reader bad_path(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 4 * 4096, 4096, 4, path0 + ".nonexistent_lazy_reader_file"});
++            test_assert(!bad_path.ready(), "nonexistent path must leave ready()==false");
++
++            llama_lazy_reader empty_path(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 4 * 4096, 4096, 4, ""});
++            test_assert(!empty_path.ready(), "empty path must leave ready()==false");
++
++            llama_lazy_reader file_star(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 4 * 4096, 4096, 4, "(file*)"});
++            test_assert(!file_star.ready(), "(file*) path must leave ready()==false");
++
++            llama_lazy_reader truncated(llama_lazy_reader::config{
++                -1, 0, row_bytes, n_rows + 1, GGML_TYPE_Q8_0, row_nelems,
++                /*budget*/ 4 * 4096, 4096, 4, path0});
++            test_assert(!truncated.ready(), "truncated extent must leave ready()==false");
++        }
++
++        printf("test-lazy-reader: all win32 tests passed\n");
++        return 0;
++    } catch (const std::exception & e) {
++        fprintf(stderr, "test-lazy-reader: %s\n", e.what());
++        return 1;
++    }
++}
++
++#else // !TEST_HAS_POSIX && !TEST_HAS_WIN32
+ 
+ int main() {
+-    printf("test-lazy-reader: skipped (POSIX only)\n");
++    printf("test-lazy-reader: skipped (POSIX/Win32 only)\n");
+     return 0;
+ }
+ 
