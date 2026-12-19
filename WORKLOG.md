@@ -16,6 +16,68 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.004 (r568, pending sign-off) -- correctness audit A6 resolved: exact-order GSU1+GSU3 BF16 dense MMB is bit-identical to the pinned chain; block 0006 amended and delivery tree regenerated locally
+
+**What A6 was.**  On RDNA4 with `ROCBLAS_USE_HIPBLASLT=0`, `GGML_CUDA_MMB_BF16_DENSE` routed qwen4exp's BF16 dense
+GEMMs to MMB's BF16 WMMA/tiny-M kernels, whose summation order differs from the pinned rocBLAS/TensileLite chain.
+Flash-Next GSQ-RCO-IQ3_S pinned baseline: default vs pinned stock (`BF16_DENSE=0`) **0.011824 / 96.638 % FAIL**;
+`TINY_BF16_XH=0` 0.012474 / 96.760 %; `TINY_M_BF16=0` 0.012710 / 96.817 %; any subset on MMB still ~0.012.
+
+**Fix (block `0006` amended, `ggml/src/ggml-cuda/mmb.cu` only; `mmb.cuh` unchanged; no block added or
+renumbered; block `0006` commit rewritten and later blocks replayed; patches/ and release.json regenerated
+locally, tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`, release `v20-c4b6890f8-r568`).**
+The pinned path now uses exact-order FP32-FMA kernels: `mmb_bf16_exact_kernel` for the measured GSU1 order
+(cyclic StaggerU DepthU=8 blocks, sequential `fmaf`; 64x128 8x8 128-thread tile with 203 VGPR/no spills for
+large grids, 64x64 4x4 256-thread tile below `3*nsm` workgroups) and `mmb_bf16_exact_gsu3_kernel` for the measured
+GSU3 + PostGSU3 order (K blocks of 16 dealt by `block % 3`, `(p0+p1)+p2`).  Selection boundaries were measured
+in-process against rocBLAS (K=64..10240, M=1..140, N=33..4096): decline `T<=64`; `M>64` -> GSU1; `M==64 &&
+T<128` -> GSU1; `M<=64` otherwise `K>=768` -> GSU3, `K<768` -> GSU1 (K=512 GSU1 vs K=768 GSU3 confirmed; the
+`M=64, T=65..127` GSU1 window fixed a real boundary bug in the earlier candidate).  `GGML_CUDA_MMB_BF16_DENSE=0`
+remains stock; `GGML_CUDA_MMB_BF16_LEGACY=1` restores the old divergent WMMA/tiny arm (A/B only; `TINY_M_BF16`,
+`TINY_BF16_XH`, `SMALL_TILE`, `PRODUCER_BF16` still govern it).  The experimental `BF16_WMMA` and `BF16_DOT2`
+arms were removed from the delivery (record in `A6-exact-opt-wip.patch`).
+
+**Track 1 (fast lossy WMMA) closed with the ceiling measured.**  Any 16-term WMMA dot changes the FP32
+association (rotated WMMA 0.013540 / 96.565 %, `v_dot2_f32_bf16` 0.012987 / 96.597 %); a bit-exact WMMA use
+would have to put one product per 16-wide K dot (16x waste), and the old WMMA arm is only 1.23x faster than the
+exact kernel (3109.6 vs 2537.4 t/s), so that ceiling is ~13x slower than scalar FMA.  No feasible exact or
+error-corrected WMMA scheme exists; stopped track instead of churning.
+
+**Track 2 (exact FMA optimisation) — bit-identical throughout, standalone `diff=0` on the full 28-shape sweep.**
+The 8x8 64-accumulator 128-thread tile raised the large kernel from ~50-55 % to **63-70 % of the measured
+12.9 TMAC/s FP32 FMA peak** (`vfmapeek`; the earlier 11.6 figure was a scalarised loop); the 1:4 widen-ALU/FMA
+ratio caps a perfectly packed loop near 80 %, and panel load+barriers are ~3-7 %.  Rejected with measurements:
+32-acc layouts, `uint2` 4-K loads (spills), FP32/hybrid LDS (2x load instructions), double-buffering/prefetch
+(panel load ~3 %), BK16/BK64, 256-VGPR super-tiles, higher min-block limits.  Standalone new kernel is 1.27-1.75x
+faster than pinned rocBLAS across the model shapes.
+
+**Verification (final tree; delivery patches/release regenerated locally, NOT committed/tagged/pushed — sign-off
+owed).**  Pinned default vs pinned stock base `r336-pinned-stock.kld`: **0.000000 / 99.992 % PASS** with the
+candidate `.kld` **byte-identical** to the base (sha256 `9c06af09...`; stock-vs-stock `a6-self-pinned-stock.kld`
+also identical; the 99.992 % is the gate's uint16 base-quantization top-tie artifact).  hipBLASLt-on default vs
+r567 base **0.000000 / 100.000 % PASS**.  Legacy arms reproduce 0.011824 / 96.638 %, `TINY_M_BF16=0` 0.012710 /
+96.817 %, `TINY_BF16_XH=0` 0.012474 / 96.760 %.  Census 0 hipBLASLt-on / 160 exact lines pinned (80 gsu1 + 80
+gsu3) / 0 pinned `BF16_DENSE=0` / 0 exact + 80 old pinned legacy.  Greedy all four arms `638 chars
+sha=9bd5ee1fc23e`; width probe `P=4096 ub=2048` PASS maxdiff 0, hashes identical to stock; `test-backend-ops -o
+MUL_MAT` 3070/3071 (known `f16 n=2105344`); canonical `gate-prefill-logits.sh` **0.000017 / 99.922 % PASS**.
+Remotes `fingon` gfx1100 / `halo` gfx1151 source synced + rebuilt: A8 Q5_0 **-0.000005 / 100.000 % PASS**, greedy
+`922 29c25dbc361b` / `1026 4166b4906a48` unchanged.  Whole-set `all` build rc 0; `validate-set.sh` PASS (strict
+21/21, tree `799eb649...`); rung reconciliation 0 unexplained / 1 new (`GGML_CUDA_MMB_BF16_LEGACY`); closure 0;
+block syntax 66 == ratchet; shlib 16/16; gen-docs OK; final gate windows GPU-journal clean (the session's only
+journal fault was the standalone `gsusel` sweep probe at 05:07, buffer sized for M<=64 while walking M<=140;
+fixed and rerun, not a delivery binary).
+
+**Performance (pinned, prose 5246, `--lazy-mode off`, interleaved 2 rounds/4 runs each):** stock 2145.1 t/s,
+**exact default 2537.4 t/s (+18.3 % vs stock; +2.8 % over the r567 checkpoint exact 2467.1)**, old WMMA legacy
+3109.6 t/s (-18.4 % vs legacy — the exactness price of the scalar FMA roofline).
+
+**r567 container verify at 03:52 still FAILED 3/6 present** (r567 versioned tags missing, worker
+inspection/retry needed; no worker action taken here).  Records: `benchmarks/2026-12-19-mmb-bf16-exact-order.md`,
+`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`, `A6-CHECKPOINT.md`, `HANDOVER.md`, campaign `README.md`,
+`TODO.md` #474, `INVARIANTS.md` r568, `GREEDY-PURITY.md` §44 addendum/§124, `DIAGNOSTIC.md` §10.2,
+`ENVIRONMENT.md` §10.2, `MANIFESTS.md` gate 06, `patches/README.md` 261219.004, `wip/CAMPAIGNS.md`.
+**A5 (`LLAMA_SEQPAR`) remains open and untouched; issue #558 stays open.**
+
 ## 261219.003 (r567) -- correctness audit A6 baseline + redirected fix plan (exact-order BF16 dense MMB); r567 container verify still missing
 
 **A6 baseline (RDNA4 gfx1201, ROCm 10.2, Flash-Next GSQ-RCO-IQ3_S pinned point `--device 0,2 --sm tensor --ctx 8192

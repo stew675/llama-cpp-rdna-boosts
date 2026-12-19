@@ -996,6 +996,31 @@ version probe (`INVARIANTS.md` r336).
 
 *Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §44.
 
+### §44 addendum (r568, correctness audit A6) — the pinned BF16 dense GEMMs are now bit-identical to the stock chain; the r336 family switch is gone
+**The rule is unchanged: the delivery never pins hipBLASLt.**  What changed is that a user who *does* pin it
+no longer moves the arithmetic.  At r336 the pinned qwen4exp BF16 dense GEMMs (hyper-connection mixer, BF16
+router, shared-expert gate) switched from rocBLAS/TensileLite to MMB's BF16 WMMA/tiny kernels: prefill recovered
++30 % over the stock pinned chain, but the pinned arm became a different kernel family (0.011824 / 96.638 % vs
+stock on the Flash-Next pinned point).  **At r568 the pinned path is exact-order FP32-FMA kernels matching the
+pinned chain bit for bit**: `mmb_bf16_exact_kernel` replays the measured `MT64x32x8_SE_AMAS2...GSU1` order
+(per-64-row-tile cyclic StaggerU DepthU=8 blocks, sequential `fmaf`) and `mmb_bf16_exact_gsu3_kernel` replays
+`MT128x32x16_SE...GSU3` + `PostGSU3` (16-K blocks dealt to 3 partials by `block % 3`, `(p0+p1)+p2`).  The
+measured selection boundary is `T<=64` declined to stock, `M>64` GSU1, `M==64 && T<128` GSU1, `M<=64` otherwise
+`K>=768` GSU3 / `K<768` GSU1.  The pinned default now reads **0.000000 / 99.992 % PASS** against the pinned stock
+base with a **byte-identical `.kld`** (sha256 `9c06af09...`; the 99.992 % is the gate's uint16 base logprob top-tie
+artifact, reproduced by stock-vs-stock), hipBLASLt-on stays 0.000000 / 100.000 %, stale r336 bases remain valid
+for the pinned arm, and the old divergent WMMA/tiny family lives only behind `GGML_CUDA_MMB_BF16_LEGACY=1` for
+A/B evidence (reproducing 0.011824 / 96.638 %).
+
+**A fast WMMA path cannot be made exact.**  A 16x16x16 BF16 WMMA sums 16 products in hardware's tree order;
+the products are exact in FP32 but the rounding is not sequential FMA.  Every non-bit-identical option measured
+on this model reads ~0.013 KLD (rotated WMMA 0.013540 / 96.565 %, `v_dot2_f32_bf16` 0.012987 / 96.597 %), and a
+bit-exact WMMA emulation would have to use one nonzero product per 16-K lane (16x waste), ~13x slower than the
+exact scalar FMA kernel because the old WMMA arm is only 1.23x faster end-to-end (3109.6 vs 2537.4 t/s).  So the
+fast lossy path was closed rather than promoted; the exact path recovers +18.3 % prefill over stock pinned
+(2537.4 vs 2145.1 t/s) and pays -18.4 % against the old WMMA arm.  See `INVARIANTS.md` r568 and
+`benchmarks/2026-12-19-mmb-bf16-exact-order.md`.
+
 ### §44 addendum (r340, `TODO` #362) — the 10.2 mapping is measured **structurally**: 10.2 offers ONE solution where 10.1 offers 18
 **The rule is unchanged, and the delivery still never pins it.**  What is new is that the ROCm-version mapping
 above was measured here, and that the measurement had to be made on the *container*, not on the logits: on this
@@ -4014,3 +4039,40 @@ arm, resolved at r566 (now 0.000000 / 100.000 % between both arms).
 Record: `WORKLOG.md` 261214.001 and 261218.027; `INVARIANTS.md` r514/r564; `DIAGNOSTIC.md` §59;
 `benchmarks/2026-12-18-hc-mix-q6k-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`;
 `archive/work/hc-mix-q6k-r512/`.
+
+## 124 (r568, block `0006`, correctness audit A6) — a bit-exact BF16 dense GEMM must replay the pinned FMA order; WMMA tree accumulation is a numeric arm, and its exact emulation wastes 16x
+
+**Claim.**  Under `ROCBLAS_USE_HIPBLASLT=0` on RDNA4, rocBLAS/TensileLite serves qwen4exp's BF16 dense GEMMs with
+`MT64x32x8_SE_AMAS2...GSU1` (FP32 FMA on widened BF16 operands, per-M-tile cyclic StaggerU DepthU=8 blocks,
+sequential `fmaf`) or `MT128x32x16_SE_AMAS0...GSU3` + `PostGSU3` (16-K blocks dealt to 3 partials by `block % 3`,
+`(p0+p1)+p2`).  MMB's previous BF16 WMMA/tiny path was a different summation order and read 0.011824 / 96.638 %
+against the pinned stock chain on Flash-Next GSQ-RCO-IQ3_S; every non-bit-identical variant tried (rotated WMMA
+0.013540 / 96.565 %, `v_dot2_f32_bf16` 0.012987 / 96.597 %) also failed the 0.005 / 98.0 % limits.  The r568
+fix replaces the default pinned path with exact-order FP32-FMA kernels and keeps the old divergent path behind
+`GGML_CUDA_MMB_BF16_LEGACY=1`.
+
+**Rule.**  (1) **Replay the pinned chain's FMA order when claiming an exact fast path** — widening BF16 to FP32
+is exact, so the only variable is summation order; a WMMA/tensor-core 16-term dot is a different association and
+is a numeric arm, never a default.  (2) **Measure the kernel selection boundary, including the N/T window**: the
+sweep gives `T<=64` declined to stock, `M>64` GSU1, `M==64 && T<128` GSU1, `M<=64` otherwise `K>=768` GSU3 /
+`K<768` GSU1; `M<=64 -> GSU3` alone is wrong for `M=64, T=65..127` and `K<768`.  (3) **The bit-identical oracle is
+the `.kld` bytes plus KLD**: the candidate `.kld` is byte-identical to the pinned stock base and to the
+stock-vs-stock control (sha256 `9c06af09...`); 99.992 % same-top-p with 0.000000 KLD is the gate's uint16 base
+quantization top-tie artifact, not a divergence.  (4) **An exact WMMA emulation is not an escape**: it requires
+one product per 16-K lane (16x waste) and is ~13x slower than scalar FMA because WMMA is only 1.23x faster
+end-to-end here; report the ceiling and stop, do not churn on ~0.013 variants.  (5) **The exact FMA kernel's
+ceiling is the widen-ALU/FMA ratio (1:4 -> ~80 % of the measured 12.9 TMAC/s FP32 peak); the 8x8 64-acc tile
+reaches 63-70 % and is 1.27-1.75x faster than pinned rocBLAS on model shapes, all `diff=0`.**
+
+**Numbers.**  Pinned base `r336-pinned-stock.kld` (PPL 2.7322, sha256 `9c06af09...`): default **0.000000 /
+99.992 % PASS**, `.kld` byte-identical; hipBLASLt-on **0.000000 / 100.000 % PASS**; legacy `=1` 0.011824 /
+96.638 %, `LEGACY+TINY_M_BF16=0` 0.012710 / 96.817 %, `LEGACY+TINY_BF16_XH=0` 0.012474 / 96.760 %; census 0
+hipBLASLt-on / 160 pinned exact lines (80 gsu1 + 80 gsu3) / 0 pinned `BF16_DENSE=0` / 0 exact + 80 old pinned
+legacy; greedy all arms `638 chars sha=9bd5ee1fc23e`; width probe `P=4096 ub=2048` PASS maxdiff 0 with hashes
+identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071 (known `f16`); canonical prefill-logit 0.000017 /
+99.922 % PASS; remotes gfx1100/gfx1151 A8 Q5_0 -0.000005 / 100.000 % PASS with greedy `922 29c25dbc361b` /
+`1026 4166b4906a48`; performance stock 2145.1, exact **2537.4** (+18.3 %), legacy 3109.6 t/s.
+
+Record: `WORKLOG.md` 261219.004; `INVARIANTS.md` r568; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
+`MANIFESTS.md` gate 06; `patches/README.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`.

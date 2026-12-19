@@ -48,6 +48,13 @@ gated-delta-net prefill, BF16 KV and WMMA flash-attention, fused MoE and
 k-quant decode paths, a hybrid all-reduce, qwen4exp (Qwen3.8-Flash-Next)
 support, and an attention-memory campaign that frees several GiB of VRAM.
 
+**Correctness note (A6, r568).**  On RDNA4 with a user's `ROCBLAS_USE_HIPBLASLT=0` determinism pin, the
+pinned-mode BF16 dense GEMMs now run exact-order FP32-FMA MMB kernels that reproduce rocBLAS/TensileLite's
+`MT64x32x8_SE_AMAS2...GSU1` and `MT128x32x16_SE...GSU3` orders bit for bit (0.000000 KLD against the pinned
+stock chain; candidate logits file byte-identical), so the pin is cheap without moving numerics; the old
+divergent WMMA/tiny arm remains available only as the diagnostic A/B switch `GGML_CUDA_MMB_BF16_LEGACY=1`
+(see `INVARIANTS.md` r568, `DIAGNOSTIC.md` §10.2 and `benchmarks/2026-12-19-mmb-bf16-exact-order.md`).
+
 **Everything this delivery adds is default-on — you should not need to set any environment variable.**
 [`ENVIRONMENT.md`](ENVIRONMENT.md) documents every end-user variable the set adds or repoints — the opt-ins,
 the tuning values and the options, with their defaults — and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) holds the

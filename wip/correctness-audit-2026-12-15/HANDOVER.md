@@ -1,13 +1,17 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r567 release (2026-12-19, tag `v20-c4b6890f8-r567`, fix commit `d0230968`, tree
-`0808beb8a4b77cdc90955a557d5dc67ead85b4df`, derived tip `a4a57ac91`; delivery main `a58c2334`):**
+**State after r567 release + A6 local resolution (2026-12-19; released tag `v20-c4b6890f8-r567`, fix commit
+`d0230968`, tree `0808beb8a4b77cdc90955a557d5dc67ead85b4df`, derived tip `a4a57ac91`; delivery main `a58c2334`;
+**A6 source final locally as `v20-c4b6890f8-r568`, tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip
+`a8b632f9f`, NOT committed/tagged/pushed — awaiting maintainer sign-off**):**
 A1 (r564), A2 (r567: Q8_0-up fused hc mixer bit-identical to the chain, default ON; `RESOLUTION-A2.md` /
 `benchmarks/2026-12-19-hc-mix-q8-exact.md`), A3 (r566: DSV4_HC_PRE/_POST and post+rms kernel bit-identical to
 the chain; `RESOLUTION-A3.md` / `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565 exact path; r555
 opt-in revert was a holding action), A7 (r558/r559) and A8 (r556, Option B exact gfx11 dense at r557) are
-resolved.  A5 and A6 remain open under `TODO.md` #474; **A6 is redirected to an exact-order BF16 dense MMB fix**
-(not a fallback) — see below and `A6-CHECKPOINT.md`.  `README.md` carries the per-item status table; `AUDIT.md`
+resolved.  A6 is **RESOLVED locally at r568 pending maintainer sign-off** (exact-order GSU1+GSU3 BF16 dense MMB in block
+`0006`, bit-identical to the pinned chain; see `RESOLUTION-A6.md`, `benchmarks/2026-12-19-mmb-bf16-exact-order.md`,
+`A6-CHECKPOINT.md`); **A5 (`LLAMA_SEQPAR`) remains open** under `TODO.md` #474.  No delivery commit/tag/push, fork
+refresh, container worker verification or issue #558 comment was made for r568.  `README.md` carries the per-item status table; `AUDIT.md`
 and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
 
 **r567 container verification (recorded):** `./scripts/build-containers.sh --verify-only` at 2026-12-19 03:52
@@ -173,3 +177,82 @@ census 0/80/0 and legacy arm.  Post-GSU3 exact KLD is 0.000000 / 99.992 %.
 **Next:** decide experimental arms, tune/accept exact performance, rerun full A6 gates (including gfx1100/
 gfx1151 A8 defaults + greedy), amend block 0006, regenerate patches/release.json, rerun `validate-set.sh`, then
 STOP for maintainer sign-off.  Keep A5 open, keep r567 container verify still 3/6 MISSING at 03:52 recorded.
+
+---
+
+## Handoff 2026-12-19 — A6 resolved (local r568 tree, awaiting sign-off)
+
+**State:** A6 source final in `~/llama.cpp/ggml/src/ggml-cuda/mmb.cu` folded into block `0006` (working chain tip
+`47d560b6e`); delivery `patches/` and `release.json` regenerated locally (`v20-c4b6890f8-r568`, tree
+`799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`), `validate-set.sh` PASS.  **No delivery commit,
+tag or push, fork refresh, container worker verification or issue #558 comment was made** — maintainer sign-off is
+the next gate (AGENTS.md authorization stop).
+
+**What landed.**  Exact-order FP32-FMA BF16 dense MMB: `mmb_bf16_exact_kernel` (GSU1 order, 64x128 8x8 128-thread
+203-VGPR tile for large grids, 64x64 4x4 below `3*nsm`) and `mmb_bf16_exact_gsu3_kernel` (GSU3 + PostGSU3);
+measured admission (`T<=64` declined; `M>64`, `M==64&&T<128`, `K<768` -> GSU1; `M<=64&&K>=768` -> GSU3);
+`GGML_CUDA_MMB_BF16_LEGACY=1` keeps the old divergent arm A/B-only; `BF16_WMMA`/`BF16_DOT2` removed.
+Pinned KLD 0.000000 / 99.992 % PASS (candidate `.kld` byte-identical to base sha256 `9c06af09...`; stock-vs-stock
+identical; 99.992 % base uint16 top-tie artifact); hipBLASLt-on 0.000000 / 100.000 %; legacy arms reproduce
+0.011824/96.638 %, `TINY_M_BF16=0` 0.012710, `TINY_BF16_XH=0` 0.012474; census 0/160/0; greedy all arms `638 chars
+sha=9bd5ee1fc23e`; width probe PASS maxdiff 0 with stock hashes; `MUL_MAT` 3070/3071; canonical 0.000017 /
+99.922 %; remotes gfx1100/gfx1151 A8 -0.000005 / 100.000 % and greedy `922 29c25dbc361b` / `1026 4166b4906a48`
+unchanged; whole-set build/validate-set/rung/closure/syntax/shlib/gen-docs PASS.  Performance: stock 2145.1,
+exact **2537.4 t/s (+18.3 %; +2.8 % over previous exact 2467.1)**, old WMMA legacy 3109.6 t/s (-18.4 %).
+
+**Track 1 (fast lossy WMMA) closed with ceiling:** every non-bit-identical order reads ~0.013 KLD; exact WMMA
+emulation needs 1 of 16 K lanes (16x waste), ~13x slower than scalar FMA since old WMMA is only 1.23x faster
+end-to-end.  **Track 2:** exact 8x8 tile reaches 63-70 % of the measured 12.9 TMAC/s FP32 peak (1:4 ALU/FMA ratio
+caps ~80 %); 28-shape standalone `diff=0`, 1.27-1.75x pinned rocBLAS.
+
+**Still pending / open:** (1) maintainer sign-off on the local r568 tree before delivery commit/tag/push, fork
+refresh, worker verification, issue #558 comment; (2) **A5 (`LLAMA_SEQPAR`) remains open and untouched**, issue
+#558 stays open; (3) r567 container verify at 2026-12-19 03:52 still **FAILED 3/6 present** (r567 versioned tags
+MISSING; worker inspection/retry needed); (4) the §6 default-on numeric policy / instrumentation recommendations.
+**Raw logs:** `~/a6-probe/logs/`, `~/a6-probe/shape-bench.txt`, bases under `~/a6-probe/bases/` (candidate
+`new-exact-final.kld` sha256 equals base `9c06af09...`).
+
+---
+
+## Handoff 2026-12-19 — maintainer decision + legacy warning hint design (NEW SESSION NEEDED for release)
+
+**Maintainer decision (2026-12-19, recorded):** keep the **exact-order GSU1+GSU3 path as the default**
+(~2537 t/s pinned Flash-Next; bit-identical to pinned stock).  `GGML_CUDA_MMB_BF16_LEGACY=1` is the documented
+way to restore the old faster WMMA/tiny-M path (~3109 t/s, +45 % vs pinned stock / +23 % over exact, but
+0.011824 / 96.638 % KLD vs pinned stock, over the 0.005 / 98.0 % limits).  The maintainer also asked for a
+**load-time WARN hint** when the legacy path would be beneficial speed-wise, telling users how to enable it,
+the measured performance benefit and the fidelity trade-off so the choice is deliberate.
+
+**Hint status:** designed, **not yet implemented**.  Proposed implementation (next session):
+* Add a load-time check at the end of `llama_model_base::load_tensors` (`src/llama-model.cpp`, block `0000`)
+  after placement/load, skipped when `ml.no_alloc` is set (and naturally silenced in fit probes).
+* Scan `pimpl->ctxs_bufs` tensors for eligible BF16 dense MMB weights: `type == GGML_TYPE_BF16`,
+  `view_src == nullptr`, `ne[2] == 1 && ne[3] == 1`, `ne[0] % 64 == 0`, `ne[1] >= 8` (filters 1-D norms),
+  skip `token_embd` names; require e.g. total `>= 8 MiB` so tiny/no-impact models stay quiet.
+* Fire only when: `GGML_CUDA_MMB_BF16_LEGACY` is **unset** (suppress if user already chose either arm),
+  `GGML_CUDA_MMB` not `0`, `GGML_CUDA_MMB_BF16W` not `0`, `GGML_CUDA_MMB_BF16_DENSE` not `0`,
+  `ROCBLAS_USE_HIPBLASLT=0`, and at least one used model device is RDNA4 (unwrapping Meta devices with
+  `ggml_backend_dev_is_meta` / `ggml_backend_meta_dev_n_devs/simple_dev`, and parsing `(gfxNNNN)` from
+  `ggml_backend_dev_description` >= `gfx1200` — or add a small CUDA backend proc-address hook if preferred).
+* Emit one `LLAMA_LOG_WARN` with: number of eligible BF16 dense tensors / MiB, the exact default statement,
+  `GGML_CUDA_MMB_BF16_LEGACY=1`, measured pinned Flash-Next benefit (~3110 vs ~2537 t/s; +23 % vs exact,
+  +45 % vs pinned stock) and fidelity cost (mean KLD ~0.0118 / same-top-p ~96.6 % vs pinned stock, over
+  0.005 / 98.0 % limits).
+* Negative tests: no warning with hipBLASLt on, with `BF16_DENSE=0`, with `BF16_LEGACY=0/1`, on a non-BF16-dense
+  model, on gfx11; warning present by default on the Flash-Next pinned point.  Note `llama-cli` default
+  `params.verbosity = LOG_LEVEL_ERROR` (1) filters library WARN (2) unless `-lv 2`; decide in the new session
+  whether to document `-lv 2` or emit via the common/stderr channel so it is visible without `-lv` (task said
+  "warning level message"; check visibility explicitly on `llama-cli`, `llama-perplexity`, `llama-server`).
+* Amend the owning block(s) (llama-model.cpp is currently block `0000`; if a backend proc hook is added it is
+  block `0006`), regenerate `patches/` + `release.json` (r568), rerun `validate-set.sh` and the hint tests, update
+  `DIAGNOSTIC.md`/`ENVIRONMENT.md` §10.2, `patches/README.md`, `INVARIANTS.md` r568, `MANIFESTS.md`,
+  `GREEDY-PURITY.md`, `TODO.md` #474, `WORKLOG.md`, `README.md`, campaign docs.
+* Then **STOP for maintainer sign-off** before any delivery commit/tag/push, fork refresh, container worker
+  verification or issue #558 comment.  **A new session is recommended** to finish the hint, re-gate and run the
+  release sequence cleanly (this session is at the 75 % context checkpoint).
+
+**Current local state at this checkpoint:** `~/llama.cpp` (`rdna-boosts`) tip `47d560b6e`, block `0006` amended
+with the exact-default source, clean working tree; delivery `patches/`/`release.json` regenerated locally as
+`v20-c4b6890f8-r568` (tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`) and committed as a
+WIP checkpoint; **no tag/push/fork refresh/container worker action/#558 comment**.  r567 container verify at 03:52
+still 3/6 present (r567 versioned tags MISSING, worker inspection/retry needed).  **A5 remains open and untouched.**

@@ -1,5 +1,7 @@
 # A6 checkpoint — baseline reproduced; redirected to an exact-order BF16 dense MMB fix
 
+**STATUS:** **RESOLVED at r568 pending maintainer sign-off** — see the FINAL checkpoint at the end of this file and `RESOLUTION-A6.md`.
+
 **Date** 2026-12-19.  **Base tree** `0808beb8a4b77cdc90955a557d5dc67ead85b4df` (`v20-c4b6890f8-r567`, derived tip
 `a4a57ac91`).  **State:** no delivery source, patch, release or delivery-contract file changed in this baseline
 session; `~/llama.cpp` was restored clean.  **Focus:** A6 is **not** being resolved by falling back to
@@ -208,3 +210,49 @@ boundary sweep.  Do NOT choose default-off as a fallback without maintainer sign
    any delivery commit/tag/push, fork refresh, container worker verification, or issue #558 comment.
 5. Keep A5 open and unchanged; keep the r567 container verify record (03:52 FAILED 3/6, r567 tags MISSING,
    worker inspection/retry needed) intact.
+
+
+## FINAL checkpoint 2026-12-19 — A6 resolved (pending maintainer sign-off)
+
+**State:** source is final in `~/llama.cpp` `ggml/src/ggml-cuda/mmb.cu` (and folded into block `0006` in the
+working chain, tip `47d560b6e`); `mmb.cuh` unchanged; no block added/renumbered.  Delivery `patches/` and
+`release.json` were regenerated locally: release `v20-c4b6890f8-r568`, derived tip `a8b632f9f`, tree
+`799eb649e0413948021df022f75650e5aa17e15d`; **not committed, tagged or pushed** — maintainer sign-off owed before
+any delivery commit/tag/push, fork refresh, container worker verification or issue #558 comment.
+
+**Implementation.**  `mmb_bf16_exact_kernel<TM,TN,BK,BLOCK>` (exact GSU1 order; BM=64, flat cyclic panel loop;
+64x128 128-thread TM=8/TN=8 64-acc tile with 203 VGPR/no spills when `grid >= 3*nsm`, else 64x64 256-thread 4x4
+tile with 100 VGPR) and `mmb_bf16_exact_gsu3_kernel<BM,BN,BK>` (exact GSU3 + PostGSU3, BM 16/32/64 by M, BN=32,
+BK=64).  Measured admission boundaries (`gsusel` sweep K=64..10240, M=1..140, N=33..4096): `T<=64` declined to
+stock; `M>64` or `M==64 && T<128` or `K<768` -> GSU1; `M<=64 && K>=768` -> GSU3 (K=512 GSU1 vs K=768 GSU3
+confirmed; M=64 T=65..127 GSU1 window fixed).  `GGML_CUDA_MMB_BF16_LEGACY=1` is the A/B-only restore of the old
+divergent WMMA/tiny arm; `BF16_WMMA` and `BF16_DOT2` were removed (record `A6-exact-opt-wip.patch`).
+
+**Track 1 closed:** rotated WMMA 0.013540 / 96.565 % and `v_dot2_f32_bf16` 0.012987 / 96.597 % fail KLD; a
+bit-exact WMMA needs 1 nonzero product per 16-K lane (16x waste), ~13x slower than scalar FMA because old WMMA is
+only 1.23x faster end-to-end than exact (3109.6 vs 2537.4 t/s).  No feasible exact/error-corrected WMMA path.
+
+**Track 2:** exact FMA kernel raised large shapes from ~50-55 % to 63-70 % of measured 12.9 TMAC/s FP32 peak
+(`vfmapeek`; 1:4 widen-ALU/FMA ratio caps ~80 %); 28-shape standalone sweep vs pinned rocBLAS all `diff=0`,
+1.27-1.75x faster.  Rejected with measurements: 32-acc layouts, uint2 4-K loads, FP32/hybrid LDS panels,
+double-buffering/prefetch, BK16/BK64, 256-VGPR super-tiles, higher min-blocks.
+
+**Final gates (final tree):** pinned KLD **0.000000 / 99.992 % PASS** with candidate `.kld` **byte-identical** to
+`r336-pinned-stock.kld` (`sha256 9c06af09...`; stock-vs-stock identical; 99.992 % is the base uint16 top-tie
+artifact); hipBLASLt-on **0.000000 / 100.000 % PASS**; legacy arms reproduce 0.011824 / 96.638 % (and
+`TINY_M_BF16=0` 0.012710 / `TINY_BF16_XH=0` 0.012474); census 0 hipBLASLt-on / 160 exact pinned (80 gsu1 + 80
+gsu3) / 0 pinned `BF16_DENSE=0` / 0 exact + 80 old legacy; greedy all arms `638 chars sha=9bd5ee1fc23e`; width
+probe `P=4096 ub=2048` PASS maxdiff 0 with hashes identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071
+(known `f16 n=2105344`); canonical `gate-prefill-logits.sh` 0.000017 / 99.922 % PASS; remotes `fingon`/`halo`
+source synced + rebuilt, A8 Q5_0 -0.000005 / 100.000 % PASS and greedy `922 29c25dbc361b` / `1026 4166b4906a48`
+unchanged; whole-set `all` build rc 0; `validate-set.sh` PASS; `check-rung-file-sets.py --old v20-c4b6890f8-r567`
+0 unexplained / 1 new (`GGML_CUDA_MMB_BF16_LEGACY`); closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK;
+final gate windows GPU-journal clean (the session's only journal fault was the standalone `gsusel` sweep probe at
+05:07 mis-sizing its buffer for M>64; fixed and rerun; not a delivery binary).
+
+**Performance (pinned, prose 5246, `--lazy-mode off`, interleaved 2 rounds):** stock 2145.1 t/s, **exact 2537.4
+t/s (+18.3 % vs stock; +2.8 % over the previous exact checkpoint 2467.1)**, legacy 3109.6 t/s (-18.4 %).
+
+**r567 container verify at 03:52 remains FAILED 3/6 present** (r567 tags MISSING; worker inspection/retry needed;
+no worker action taken).  **A5 remains open and unchanged.**  Records: `RESOLUTION-A6.md`,
+`benchmarks/2026-12-19-mmb-bf16-exact-order.md`, `WORKLOG.md` 261219.004, `INVARIANTS.md` r568.

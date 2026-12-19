@@ -451,7 +451,11 @@ rocBLAS call.
 
 The `GGML_CUDA_MMB_BF16_*` variables below are gated on the user's hipBLASLt pin (the BF16 dense GEMMs take MMB
 only while `ROCBLAS_USE_HIPBLASLT=0` on RDNA4); `GGML_CUDA_MMB_DENSE` is the generic dense-tile opt-in on every
-arch and is not pin-gated.
+arch and is not pin-gated.  From r568 the pinned RDNA4 BF16 dense path is **exact-order FP32-FMA GSU1 + GSU3**
+(`INVARIANTS.md` r568) and is bit-identical to the pinned rocBLAS chain (0.000000 / 99.992 % against the pinned
+stock base, candidate `.kld` byte-identical; the 99.992 % is the base-file uint16 top-tie artifact).
+`GGML_CUDA_MMB_BF16_DENSE=0` restores stock rocBLAS; the old divergent WMMA/tiny arm is the diagnostic A/B switch
+`GGML_CUDA_MMB_BF16_LEGACY=1` (catalogued in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.2).
 
 | variable | default | class | what it does |
 |---|---|---|---|

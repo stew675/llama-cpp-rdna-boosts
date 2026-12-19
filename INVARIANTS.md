@@ -7493,3 +7493,61 @@ Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §
    `validate-set.sh` PASS; closure 0; block syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean.
    `patches/README.md` 261219.001; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61/§123;
    `benchmarks/2026-12-19-hc-mix-q8-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`.
+
+## r568 (2026-12-19, correctness audit A6) — BF16 dense MMB is exact-order GSU1 + GSU3, bit-identical to the pinned rocBLAS chain (block `0006`)
+
+1. **The pinned BF16 dense chain has two measured arithmetic orders and a measured selection boundary.**
+   With `ROCBLAS_USE_HIPBLASLT=0`, rocBLAS/TensileLite selects `Cijk_..._MT64x32x8_SE_AMAS2_..._GSU1` (FP32 FMA on
+   widened BF16 operands; `nb=K/8`, `P=largest pow2 <= nb`, per-64-row-M-tile cyclic StaggerU offset
+   `(tile & (P/16-1))*16` blocks, sequential `fmaf` `j=0..7` inside each 8-K block) or
+   `Cijk_..._MT128x32x16_SE_AMAS0_..._GSU3` + `Cijk_S_PostGSU3` (K blocks of 16 dealt to 3 partials by
+   `block_idx % 3`, each partial in increasing block order with sequential `fmaf`, final `(p0+p1)+p2`).  The sweep
+   against rocBLAS (`K=64..10240`, `M=1..140`, `N=33..4096`) gives: `N<=64` is a third kernel (declined to stock);
+   `M>64` is GSU1 for all K/N>64; `M==64 && N=64..127` is **GSU1**; `M<=64` otherwise is **GSU3 for K>=768** and
+   **GSU1 for K<768** (K=512 -> GSU1, K=768 -> GSU3).  The `M=64, T=65..127` GSU1 window is a real boundary, not a
+   rounding residual; an admission of `M<=64 -> GSU3` alone is wrong there.
+2. **The exact kernels reproduce both orders bit-for-bit.**  `mmb_bf16_exact_kernel` (block `0006`, `mmb.cu`) is
+   the GSU1 exact-order FP32-FMA kernel: BM=64 fixed, flat cyclic panel loop, BF16 LDS panels widened in registers
+   (`u<<16`/`u&0xFFFF0000`) and sequential `fmaf`; a 64x128 128-thread TM=8/TN=8 tile (64 accumulators, 203 VGPR,
+   no spills, two blocks/SM) is used when the 64x128 grid is `>= 3*nsm` workgroups (RDNA4 `nsm=32` WGPs -> 96),
+   else the 64x64 256-thread TM=4/TN=4 tile (100 VGPR).  `mmb_bf16_exact_gsu3_kernel<BM,BN,BK>` is the exact GSU3 +
+   PostGSU3 kernel (BM 16/32/64 by M, BN=32, BK=64).  Admission declines `T<=64` to stock rocBLAS and otherwise
+   takes the measured boundary above.  `GGML_CUDA_MMB_BF16_DENSE=0` stays stock; hipBLASLt-on still takes 0 BF16
+   MMB launches; `GGML_CUDA_MMB_BF16_LEGACY=1` restores the old divergent WMMA/tiny arm for A/B only (the old
+   `TINY_M_BF16`/`TINY_BF16_XH`/`SMALL_TILE`/`PRODUCER_BF16` switches still govern that arm).  `BF16_WMMA` and
+   `BF16_DOT2` were removed from the delivery.
+3. **No feasible bit-exact WMMA/tensor-core path exists for this chain.**  A 16x16x16 BF16 WMMA sums 16 terms in
+   hardware's tree order; BF16 products are exact in FP32 but the rounding is not sequential FMA.  Every non-bit-
+   identical variant fails this model's limits at ~0.013 KLD (rotated WMMA 0.013540 / 96.565 %, `v_dot2_f32_bf16`
+   0.012987 / 96.597 %, old WMMA 0.011824 / 96.638 %).  The only bit-exact WMMA emulation puts one product per
+   16-wide K dot (15 zero lanes, 16x waste); since the old WMMA arm is only 1.23x faster end-to-end than the exact
+   kernel (3109.6 vs 2537.4 t/s), the 16x scheme is ~13x slower than scalar FMA.  Near-exact is not viable here;
+   bit-exact requires the scalar FP32 FMA order.
+4. **The exact FMA kernel's performance ceiling is ALU-bound, not LDS-bound.**  Measured vector FP32 FMA peak on
+   one R9700: ~12.9 TMAC/s (32..128 accumulators; the earlier 11.6 figure was a scalarised loop).  The 8x8 inner
+   loop is 512 FMA + 128 widen ALU per 8-K block (1:4 ratio), capping a perfectly packed VOPD loop near 80 %; the
+   kernel reaches 63-70 % of peak on the large shapes (old 4x4 ~50-55 %).  Standalone it is 1.27-1.75x faster than
+   pinned rocBLAS on the model shapes, `diff=0` on the full 28-shape sweep.  Measured rejected alternatives: 32-acc
+   layouts, `uint2` 4-K loads (spills), FP32/hybrid LDS panels (2x LDS load instructions), double-buffered panels
+   (panel load is ~3 % of time), BK16/BK64, 256-VGPR super-tiles, higher min-blocks.
+5. **Bit-exactness is 0.000000 / 99.992 % with a byte-identical `.kld`, and the 99.992 % is a base-file artifact.**
+   Pinned default vs `r336-pinned-stock.kld`: mean KLD 0.000000 / 99.992 % PASS; the candidate `.kld` has the same
+   sha256 `9c06af09...` as the base and as the stock-vs-stock control `a6-self-pinned-stock.kld`.  The gate compares
+   the run's f32 logits to the uint16 logprobs stored in the base file, so a uint16 top-token tie reads 0.008 %
+   different even for identical logits.  hipBLASLt-on default is 0.000000 / 100.000 % vs the r567 base.  Legacy
+   arms reproduce 0.011824 / 96.638 %, `TINY_M_BF16=0` 0.012710 / 96.817 %, `TINY_BF16_XH=0` 0.012474 / 96.760 %.
+   Census 0 hipBLASLt-on / 160 exact lines pinned (80 gsu1 + 80 gsu3 across two devices) / 0 pinned `BF16_DENSE=0`
+   / 0 exact + 80 old pinned legacy; greedy text all arms `638 chars sha=9bd5ee1fc23e`; width probe pinned
+   `P=4096 ub=2048` PASS worst maxdiff 0 with hashes identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071
+   (known `f16 n=2105344`); canonical prefill-logit 0.000017 / 99.922 % PASS; remotes gfx1100/gfx1151 A8 Q5_0
+   -0.000005 / 100.000 % PASS with greedy hashes unchanged (`922 29c25dbc361b` / `1026 4166b4906a48`); whole-set
+   `all` build rc 0; `validate-set.sh` PASS (tree `799eb649...`); rung 0 unexplained / 1 new; closure 0; syntax 66 ==
+   ratchet; shlib 16/16; gen-docs OK; final gate windows GPU-journal clean.
+6. **Cost of exactness is recorded.**  Pinned prose 5246 (2 rounds interleaved, `--lazy-mode off`): stock 2145.1
+   t/s, exact 2537.4 t/s (+18.3 % vs stock; +2.8 % over the r567-checkpoint exact 2467.1), old WMMA legacy 3109.6
+   t/s (-18.4 % vs legacy).  The gap to old WMMA is the price of bit-exactness on a scalar FP32 FMA roofline; no
+   fallback to default-off was chosen.
+
+Record: `WORKLOG.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
+`MANIFESTS.md` gate 06; `patches/README.md` 261219.004; `GREEDY-PURITY.md` §44 addendum/§124.

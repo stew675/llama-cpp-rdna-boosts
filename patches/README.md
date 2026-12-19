@@ -54,6 +54,45 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.004 amendment (r568, correctness audit A6): the RDNA4 pinned-mode BF16 dense MMB path is exact-order GSU1 + GSU3, block `0006`
+
+**What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`; `mmb.cuh` unchanged): with `ROCBLAS_USE_HIPBLASLT=0`
+and `GGML_CUDA_MMB_BF16_DENSE` on, the BF16 dense GEMMs now run **exact-order FP32-FMA kernels** instead of MMB's
+BF16 WMMA tile and tiny-M warp kernel.  `mmb_bf16_exact_kernel<TM,TN,BK,BLOCK>` replays the pinned
+`Cijk_..._MT64x32x8_SE_AMAS2_..._GSU1` order (BM=64 per StaggerU tile, cyclic DepthU=8 blocks from the tile's
+`offset_blocks`, sequential `fmaf` `j=0..7`, BF16 LDS panels widened to FP32 in registers): a 64x128 128-thread
+TM=8/TN=8 tile (64 accumulators, 203 VGPR, no spills) when the grid reaches `3*nsm` workgroups, otherwise the
+64x64 256-thread TM=4/TN=4 tile (100 VGPR).  `mmb_bf16_exact_gsu3_kernel<BM,BN,BK>` replays
+`Cijk_..._MT128x32x16_SE_AMAS0_..._GSU3` + `Cijk_S_PostGSU3` (BM 16/32/64 by M, BN=32, BK=64: K blocks of 16 dealt
+to 3 partials by `block_idx % 3`, increasing block order per partial, final `(p0+p1)+p2`).  The measured selection
+boundary is `M>64` GSU1, `M==64 && T<128` GSU1, `M<=64` otherwise `K>=768` GSU3 / `K<768` GSU1; `T<=64` declines to
+stock rocBLAS.  `GGML_CUDA_MMB_BF16_DENSE=0` remains the stock fallback; hipBLASLt-on still takes 0 launches;
+`GGML_CUDA_MMB_BF16_LEGACY=1` is a new A/B-only restore of the old divergent WMMA/tiny family (old `TINY_M_BF16`,
+`TINY_BF16_XH`, `SMALL_TILE`, `PRODUCER_BF16` still govern that arm).  The experimental `BF16_WMMA`/`BF16_DOT2`
+arms were removed; their record is `wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.
+
+**Why.**  The old pinned BF16 dense path was a different summation order from the pinned rocBLAS chain: default
+0.011824 / 96.638 % FAIL on the Flash-Next pinned point; every non-bit-identical WMMA/tree option tested reads
+~0.013 KLD (rotated WMMA 0.013540, `v_dot2_f32_bf16` 0.012987).  A bit-exact WMMA use would need one nonzero
+product per 16-K lane (16x waste) and is ~13x slower than scalar FMA, so the fast lossy path was closed and the
+exact scalar FMA order shipped instead.
+
+**Measured (tree `799eb649e0413948021df022f75650e5aa17e15d`, derived tip `a8b632f9f`, local `release.json`
+`v20-c4b6890f8-r568`).**  Pinned default vs pinned stock base **0.000000 / 99.992 % PASS** with candidate `.kld`
+**byte-identical** to the base (`sha256 9c06af09...`; stock-vs-stock control identical; 99.992 % is the base-file
+uint16 top-tie artifact); hipBLASLt-on default vs r567 base **0.000000 / 100.000 % PASS**; legacy arms reproduce
+0.011824 / 96.638 %, `TINY_M_BF16=0` 0.012710 / 96.817 %, `TINY_BF16_XH=0` 0.012474 / 96.760 %; census 0
+hipBLASLt-on / 160 exact lines pinned (80 gsu1 + 80 gsu3) / 0 pinned `BF16_DENSE=0` / 0 exact + 80 old pinned
+legacy; greedy all four arms `638 chars sha=9bd5ee1fc23e`; width probe pinned `P=4096 ub=2048` PASS maxdiff 0 with
+hashes identical to stock; `test-backend-ops -o MUL_MAT` 3070/3071 (known `f16 n=2105344`); canonical
+`gate-prefill-logits.sh` 0.000017 / 99.922 % PASS; remotes gfx1100/gfx1151 A8 Q5_0 -0.000005 / 100.000 % PASS with
+greedy `922 29c25dbc361b` / `1026 4166b4906a48` unchanged; whole-set `all` build rc 0; `validate-set.sh` PASS;
+rung reconciliation 0 unexplained / 1 new (`GGML_CUDA_MMB_BF16_LEGACY`); closure 0; syntax 66 == ratchet; shlib
+16/16; gen-docs OK; final gate windows GPU-journal clean.  Performance (pinned, prose 5246, `--lazy-mode off`,
+interleaved): stock 2145.1, **exact 2537.4 t/s (+18.3 % vs stock; +2.8 % over the r567 checkpoint exact 2467.1)**,
+legacy 3109.6 t/s (-18.4 % vs legacy).  Record: `benchmarks/2026-12-19-mmb-bf16-exact-order.md`,
+`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`.
+
 ### 261219.001 amendment (r567, correctness audit A2): the Q8_0-up fused hc mixer made bit-identical to the chain, blocks `0010` + `0012`
 
 **What it carries.**  The default-on Q8_0-up fused hyper-connection mixer (`LLAMA_FUSED_HC_MIX`) now reproduces the
