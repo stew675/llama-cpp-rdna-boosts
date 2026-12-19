@@ -227,7 +227,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§117** | a "bit-identical" fold is a claim about the EMITTED per-launch arithmetic, so its instrument is a per-call byte compare against the launches it replaces -- not text, not perplexity, not the prefill logits -- and the portability of that claim is per ARCH (the contraction is decided per kernel and per device pass), which is what an arch-gated default set means: gfx1151 compared equal and is on, RDNA2/CDNA and the non-AMD backends are off with `=1` as the escape hatch.  Two corollaries: a reorder that exists to FEED a matcher belongs to that matcher's switch (a kill switch that leaves the reorder running is a different graph under a name that says it is stock), and the fold's value must pass an empty `asm` before an F16 cache cast or the compiler folds the product into the conversion and rounds once where the standalone path rounds twice | doctrine + fix (r428, block `0011`, contributor PR #402; `scripts/gate-gemma4-decode-fusions.sh`, `benchmarks/2026-12-04-gemma4-decode2-fusions.md`) |
 | **§116** | a graph-shape matcher is code that DIES SILENTLY: upstream re-expressing the same chain (a per-expert scale moved onto the matmul operand) makes the matcher dead code, a bit-identical fusion that stops matching reads the same text as one that runs -- so the census is the claim -- and a fusion that reuses its input's memory needs its OWN alias rule, because the general no-overlap checker does not protect it, it disables it | doctrine + fix (r411, block `0011`, contributor PR #396; `scripts/gate-gemma4-decode-fusions.sh`) |
 | **§122** | a fused TWO-DESTINATION arm owes the `-1` slot its zero in every destination it writes (an unwritten one reads back NaN), and "no test can select this arm" must be checked against the test matrix — `-o MUL_MAT_FUSION` selects the routed MMQ pair on its `skip=1, 17-token` row | doctrine + fix (r491, blocks `0011`/`0012`; `TODO` #405 retired) |
-| **§123** | the fused hc mixer for a Q6_K up weight is a **NUMERIC ARM** against the unfused chain, not a rounding-level no-op: the Q6_K-hc class's ub<=8 point is re-baselined (mean KLD 0.0225-0.0239 / same-top-p ~93.8 %, the same class as the shipped Q8_0 mixer's 0.0226 / 93.9 %), its oracle is width purity (W=1..8 maxdiff 0 on all three arches: gfx1201, gfx1100 and gfx1151) plus the distribution check, and a shared op constructor that admits a new type pair owes the CPU reference and `test-backend-ops` oracle | doctrine + fix (r514, blocks `0003`/`0010`/`0012`, contributor PR #516; `DIAGNOSTIC.md` §59) |
+| **§123** | a fused mixer for a Q6_K up weight must either **replay the unfused chain bit for bit** (then it may be default-on with a kill-switch) or be recorded as an over-limit numeric arm; r514 shipped it as a numeric arm (0.0225-0.0239 / ~93.8 %, over the 0.005 / 98.0 % limits), and **r564 made it exact and default-on** (0.000000 / 100.000 % vs `LLAMA_HC_MIX_Q6K=0` on gfx1201/gfx1100/gfx1151; width purity W=1..8 maxdiff 0; greedy text identical; census non-vacuous), keeping `LLAMA_HC_MIX_Q6K=0` as the chain fallback; a shared op constructor that admits a new type pair still owes the CPU reference and `test-backend-ops` oracle | doctrine + fix (r514 and r564, blocks `0003`/`0010`/`0012`, contributor PR #516; `DIAGNOSTIC.md` §59) |
 
 ---
 
@@ -3950,41 +3950,60 @@ selects).  With the helper taking a second destination (`dst2`, zeroed in the sa
 Record: `WORKLOG.md` 261211.021, `INVARIANTS.md` r491 items 3-4, `DIAGNOSTIC.md` §40, `MANIFESTS.md` gate-table row
 `0011`.
 
-## 123 (r514, blocks `0003`/`0010`/`0012`; contributor PR #516) — the fused hc mixer for a Q6_K up weight is a NUMERIC ARM, not a rounding-level no-op, and its oracle is width purity + the distribution check
+## 123 (r514, blocks `0003`/`0010`/`0012`; contributor PR #516; **exact default-on at r564**) — the fused hc mixer for a Q6_K up weight is exact and default-on; its r514 numeric arm was superseded at r564
 
-**Claim.**  Qwen4-35B-A3B `UD-IQ4_XS` stores `hc_attn_up` / `hc_ffn_up` as Q6_K beside a Q8_0 down/inject.  The fused
-hc mixer now takes that pair at low rank 256 (blocks `0010`/`0012`), so the class stops running the exact unfused chain
-and takes the fused mixer's own arithmetic — the same class the delivered Q8_0 fused mixer already runs (measured
-0.0226 / 93.9 % against its chain on UD-Q4_K_XL).  Separately the RDNA3_0 dense Q6_K short-K mmvq block (block `0003`)
-is bit-identical: at `K <= 512` the 8-warp ksplit block leaves warps 1..7 idle and they only added +0.0f.
+**Claim.**  Qwen4-35B-A3B `UD-IQ4_XS` stores `hc_attn_up` / `hc_ffn_up` as Q6_K beside a Q8_0 down/inject.  The r514
+fused hc mixer took that pair at low rank 256 with its own arithmetic and measured mean KLD 0.022543 / 93.817 %
+(gfx1201), 0.023572 / 93.836 % (gfx1100), 0.023945 / 93.824 % (gfx1151) against stock r513 at `ub = 8` -- over the
+0.005 / 98.0 % limits, the same class as the shipped Q8_0 mixer's 0.0226 / 93.9 %.  The r564 resolution (correctness
+audit A1) replaced that arithmetic with a path that **replays the unfused chain bit for bit** and kept the mixer
+default ON; `LLAMA_HC_MIX_Q6K=0` remains the exact chain fallback.  Separately, the RDNA3_0 dense Q6_K short-K mmvq
+block (block `0003`) is bit-identical at every width.
 
-**Rule.**  (1) **A fused mixer is its own arithmetic**, so a release shipping it for a new weight class moves that
-class's default logits at the decode/verify band (here ub <= 8): the change is a **numeric arm / re-baseline**, not a
-purity failure and not a gate-passing rounding-level result — judge it by width purity and the distribution check, and
-record the numbers (`DIAGNOSTIC.md` §59, `INVARIANTS.md` r514).  (2) **Width purity is the hard oracle**: W = 1..8
-`test-logits-width-probe` maxdiff **0** on gfx1201, gfx1100 and gfx1151 (base == 0001-only hashes; the PR default
-differs only by the fused mixer).  (3) **The verification gate is not the canonical one**: the
-dense-27B `gate-prefill-logits.sh` point has no qwen4exp hc mixer and reads 0.000000 / 100.000 %; the reaching point is
-the ub <= 8 one on a Q6_K-hc file and `gate-hc-fusions.sh`'s `mix_op` numeric/anchored arm.  (4) **A shared op
-constructor that admits a new type pair owes the CPU reference and the op oracle**: `ggml_hc_mix`'s constructor is
-shared, so without a Q6_K-up branch in `ggml/src/ggml-cpu/ops.cpp` both the CUDA and any CPU fallback abort (the
-existing Q8_0/BF16 pairs are CPU-supported); the `test-backend-ops -o HC_MIX` / `-o HC_COMBINE_MIX` Q6_K-up cases at
-`nt = 1..8` are the op oracle, and the combine+mix matcher carries the same rank-256 shape predicate as `supports_op`
-and the kernel assert.  (5) The two halves have **separate kill switches**: `LLAMA_HC_MIX_Q6K` (chain) and
-`GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` (the 8-warp block).
+**Rule.**  (1) **A fused mixer is either bit-identical to its chain or it is a numeric arm.**  A path that replays the
+chain may be default-on with a kill-switch (the r564 rule); a path that is its own arithmetic moves the class's default
+logits and must be recorded as an over-limit numeric arm/re-baseline (the r514 rule, still true of the Q8_0 mixer,
+audit A2).  The r564 exact Q6_K path fixes three independent arithmetic differences from the chain: the Q8_0 down
+dots' per-arch `mul_mat_vec_q_ksplit` split/reduction (`hc_mix_down_dots_exact<NT,NW,BPR>`, nwarps RDNA4=1 /
+RDNA3_5=2 / RDNA3_0=8, same item mapping and reduction order, BPR=256 unrolled K loop, hoisted weight block, w_up L2
+prefetch blocks), the Q6_K up dot entry point (`vec_dot_q6_K_q8_1` on RDNA3_5/generic/VDR1, `_vdr2` on RDNA3_0/RDNA4),
+and the `DSV4_HC_PRE` FMA contraction in the collapse (`ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)`,
+op param 3, `__fmaf_rn` only when the chain runs DSV4_HC_PRE).
+(2) **The exactness gate has four oracles**: full reaching-point (`UD-IQ4_XS`, `-c 512 -b 512 -ub 8 --chunks 64`)
+mean KLD **0.000000 / 100.000 %** default vs `LLAMA_HC_MIX_Q6K=0` on gfx1201, gfx1100 and gfx1151 (both arms against
+the chain base); greedy 256-token text identical on all three; width probe W=1..8 PASS maxdiff **0** with default and
+off logs identical; and the `gate-hc-fusions.sh` census non-vacuous (default prints a `w_up=q6_K` `lowrank256-rows8`
+line, `LLAMA_HC_MIX_Q6K=0` prints no Q6_K line).  (3) **The verification gate is not the canonical one**: the
+dense-27B `gate-prefill-logits.sh` point has no qwen4exp hc mixer and reads 0.000017 / 99.922 %; the reaching point is
+the ub <= 8 Q6_K-hc one.  (4) **A shared op constructor that admits a new type pair owes the CPU reference and the op
+oracle**: `ggml_hc_mix`'s constructor is shared, the CPU `ggml-cpu/ops.cpp` has the Q6_K-up branch, and
+`test-backend-ops -o HC_MIX` / `-o HC_COMBINE_MIX` carry Q6_K-up cases at `nt = 1..8` (23/23 per backend on gfx1201
+and both gfx11 boxes).  (5) **The two halves have separate kill switches**: `LLAMA_HC_MIX_Q6K` (default-on exact
+fused path; `=0` chain) and `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` (the 8-warp block).  (6) The collapse's DSV4_HC_PRE
+emulation is carried as a finding for audit A3: adding `#pragma clang fp contract(off)` to `dsv4_hc_pre` /
+`dsv4_hc_pre_f32_vec4` makes `LLAMA_FUSED_DSV4_HC_PRE=1` bit-identical to `=0` on gfx1201, but is NOT shipped here
+because it moves every qwen4exp default text/anchor.
 
-**Numbers.**  UD-IQ4_XS, base r513 vs PR default, `llama-perplexity -c 512 -b 512 -ub 8 --chunks 64`:
+**Numbers (r564 exact default-on; tree `5ac4c796127e9cc16e07a71a816d18047348e6e1`, derived tip `4974c59d0`).**
 
-| arch | mean KLD ± | same-top p | PPL stock -> fused | width probe | tg128 stock -> fused (0001-only) |
-|---|---:|---:|---|---|---|
-| gfx1201 | 0.022543 ± 0.000498 | 93.817 % | 7.1738 -> 7.2054 | PASS 0 | 94.17 -> 119.13 (+27 %) (94.10) |
-| gfx1100 | 0.023572 ± 0.000598 | 93.836 % | 7.2054 -> 7.1888 | PASS 0 | 102.94 -> 146.31 (+42 %) (112.84) |
-| gfx1151 | 0.023945 ± 0.000552 | 93.824 % | 7.1932 -> 7.1863 | PASS 0 | 55.26 -> 60.99 (+10 %) (55.25) |
+| arch / box | default vs chain | `LLAMA_HC_MIX_Q6K=0` vs chain | greedy 256 (default == off) | width probe W=1..8 | tg128 default vs off |
+|---|---:|---:|---|---|---:|
+| gfx1201 (3× R9700) | **0.000000 / 100.000 %** | **0.000000 / 100.000 %** | 1064 chars `8e1cc9de1f6b` | PASS maxdiff 0 | **110.65/110.54 vs 76.77/76.02 (+44.8 %)** |
+| gfx1100 (`fingon`) | **-0.000000 / 100.000 %** | **-0.000000 / 100.000 %** | 1140 chars `1c3534fdf5f4` | PASS maxdiff 0 | **144.85/145.63 vs 112.95/112.45 (+28.8 %)** |
+| gfx1151 (`halo`) | **-0.000000 / 100.000 %** | **-0.000000 / 100.000 %** | 1186 chars `c3cd95203ee5` | PASS maxdiff 0 | **59.15/59.16 vs 55.93/55.92 (+5.8 %)** |
 
-The `LLAMA_HC_MIX_Q6K=0` arm reads mean KLD **-0.000000 / 100.000 %** on every arch (0001 bit-identical: the
-width-probe hashes and 256-token greedy text equal stock's).  Prefill at ub > 8 is the exact chain and unchanged.
-`test-backend-ops -o HC_MIX` 62/62 and `-o HC_COMBINE_MIX` 23/23 include the new Q6_K-up cases (with and without
-`GGML_CUDA_HC_MIX_PIPE=0`).
+The exact path recovers the r514 speed: local gfx1201 110.6 tg128 against the old divergent kernel's ~111.6 (about
+-0.9 %), versus the ~30-45 % loss of a default-off revert; pp128 is flat on all three boxes.  On halo the default
+`DSV4_HC_PRE=1` matches the chain pre1 exactly; the pre0-vs-pre1 difference is the pre-existing A3 numeric arm.
+`gate-hc-fusions.sh` PASS on gfx1201 (`464 1dc9d7654a91`), gfx1100 (`462 dd4b8b6abb62`) and gfx1151
+(`442 121688d4cf5f`); canonical prefill-logit 0.000017 / 99.922 %; `check-shlib-symbols.sh` 16/16;
+`check-gen-docs.sh` OK; GPU journal clean; `validate-set.sh` PASS.
 
-Record: `WORKLOG.md` 261214.001, `INVARIANTS.md` r514, `DIAGNOSTIC.md` §59, `benchmarks/2026-12-14-hc-mix-q6k-up.md`,
+**Historical r514 numeric-arm numbers (superseded at r564).**  `UD-IQ4_XS`, stock r513 vs r514 default,
+`llama-perplexity -c 512 -b 512 -ub 8 --chunks 64`: gfx1201 0.022543 / 93.817 % (PPL 7.1738 -> 7.2054), gfx1100
+0.023572 / 93.836 % (7.2054 -> 7.1888), gfx1151 0.023945 / 93.824 % (7.1932 -> 7.1863); the `=0` arm read
+-0.000000 / 100.000 % on all three.  Full r514 record: `benchmarks/2026-12-14-hc-mix-q6k-up.md`.
+
+Record: `WORKLOG.md` 261214.001 and 261218.027; `INVARIANTS.md` r514/r564; `DIAGNOSTIC.md` §59;
+`benchmarks/2026-12-18-hc-mix-q6k-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`;
 `archive/work/hc-mix-q6k-r512/`.

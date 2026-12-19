@@ -5917,6 +5917,8 @@ Record: `WORKLOG.md` 261213.024; `patches/README.md` (the `261213.024` amendment
 
 Record: `WORKLOG.md` 261214.001/002; `patches/README.md` blocks `0003` / `0010` / `0012`; `DIAGNOSTIC.md` §59;
 `GREEDY-PURITY.md` §123; `benchmarks/2026-12-14-hc-mix-q6k-up.md`; `archive/work/hc-mix-q6k-r512/`.
+**Superseded at r564:** the fused Q6_K mixer now replays the unfused chain bit for bit and stays default ON
+(`LLAMA_HC_MIX_Q6K=0` is the chain fallback) -- see r564 below.
 
 ## r515 (2026-12-14, contributor PR #500) -- the Windows WDDM `-sm tensor` + `GGML_CUDA_SLAB=1` crash is a missing
 `ggml_cuda_set_device()` on the async copy paths, and a WDDM `hipMemMap` bills 1x host RAM + 2x commit
@@ -7319,3 +7321,47 @@ Record: `WORKLOG.md` 261218.023; `archive/work/issue-556-mmproj-speed/README.md`
 
 Record: `WORKLOG.md` 261218.025; `archive/work/issue-562-multiar-spec-decode/README.md`; `patches/README.md` block
 `0000` (261218.025).
+
+## r564 (2026-12-18, correctness audit A1) — the fused Q6_K hc mixer is made bit-identical to the unfused chain and stays default ON
+
+1. **Three independent arithmetic differences made the r514 Q6_K fused mixer a numeric arm (0.0225-0.0239 KLD /
+   ~93.8 % same-top-p).**  (a) The down Q8_0 dots did not match the chain's `mul_mat_vec_q_ksplit`: the chain takes
+   per-arch nwarps **RDNA4 = 1, RDNA3_5 = 2, RDNA3_0 = 8** (`calc_nwarps_weight`), and its per-lane K-split partials
+   plus cross-warp reduction order were replaced by an 8-warp kernel that reduced in a different order.  (b) The Q6_K
+   up dot always called `vec_dot_q6_K_q8_1_vdr2`; the chain selects `vec_dot_q6_K_q8_1` on RDNA3_5, generic/CUDA
+   builds and under `-DGGML_HIP_Q6K_DENSE_VDR1`, and `_vdr2` only on RDNA3_0/RDNA4.  (c) With the default
+   `LLAMA_FUSED_DSV4_HC_PRE=1`, the chain's collapse contracts `sum += x*g` with an FMA; the fused collapse used
+   `#pragma clang fp contract(off)`.
+2. **The exact path keeps default ON and `LLAMA_HC_MIX_Q6K=0` as the chain kill-switch.**  `hc_mix_down_dots_exact<NT,
+   NW, BPR>` replays the chain's item mapping, sequential K order and reduction order per arch, hoists the weight block
+   load out of the token loop, templates `BPR = 256` for the `hc_dim = 8192` shape (compile-time unrolled K loop) and
+   adds prefetch-only leading blocks for `w_up` (all arithmetic-preserving).  A separate `hc_mix_quant_v_exact` covers
+   the `QV=false` path, and the rows8 kernel calls the same Q6_K dot entry point the chain dispatch selects per
+   arch/build.  `ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)` (new op param 3 setter in block `0010`,
+   called from block `0012`'s `build_hc_mix`) makes the collapse use `__fmaf_rn` when the chain runs DSV4_HC_PRE;
+   `up_q6k` also requires `w_inject_f` to be Q8_0 or absent.  Block ownership: `hc-mix.cu` + `ggml.h` + `ggml.c`
+   setter in block `0010`, `qwen4exp.cpp` in block `0012`; no block was added or renumbered.  The Q8_0-up mixer is
+   unchanged (audit A2 remains open).
+3. **Exactness and speed on the folded tree (`5ac4c796127e9cc16e07a71a816d18047348e6e1`, derived tip `4974c59d0`).**
+   Reaching point Qwen4-35B-A3B `UD-IQ4_XS`, `-c 512 -b 512 -ub 8 --chunks 64 -ngl 99 -fa on -lzm on`,
+   `ROCBLAS_USE_HIPBLASLT=0`: default vs chain base and `LLAMA_HC_MIX_Q6K=0` vs chain base both read **0.000000 /
+   100.000 %** on gfx1201 (3x R9700), gfx1100 (`fingon`) and gfx1151 (`halo`); greedy 256-token default == off on all
+   three (`8e1cc9de1f6b`, `1c3534fdf5f4`, `c3cd95203ee5`); width probe W=1..8 PASS maxdiff 0 with identical logs;
+   `gate-hc-fusions.sh` PASS on all three (`464 1dc9d7654a91`, `462 dd4b8b6abb62`, `442 121688d4cf5f`) with
+   non-vacuous census; `test-backend-ops -o HC_MIX -o HC_COMBINE_MIX` 23/23 per backend on all three; canonical
+   `gate-prefill-logits.sh` 0.000017 / 99.922 %; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; GPU journal
+   clean; whole-set `all` build rc 0; `validate-set.sh` PASS (closure 0, rung 0 unexplained / 3 new defines).
+   Performance (`llama-bench -fa 1 -ctk q8_0 -ctv q8_0 -p 128 -n 128 -r 2 --lazy-mode off`, interleaved): gfx1201 1x
+   R9700 tg128 **110.65/110.54 vs 76.77/76.02 (+44.8 %)**; gfx1100 **145.2 vs 112.7 (+28.8 %)**; gfx1151 **59.2
+   vs 55.9 (+5.8 %)**; pp128 flat on all three.  Against a fresh build of the old divergent r563 tree (interleaved,
+   same flags, temporary build dirs removed after): gfx1100 exact **145.8 vs 145.6 (flat, +0.1 %)**, gfx1151 exact
+   **59.15 vs 61.72 (-4.2 %)**, local gfx1201 exact 110.6 vs old-divergent ~111.6 (~-0.9 %).  So the exact path is
+   free on gfx1100, ~1 % below on gfx1201 and ~4 % below on gfx1151.  On
+   halo the default `DSV4_HC_PRE=1` matches chain pre1 exactly; the pre0/pre1 difference is the pre-existing A3 arm.
+4. **A3 carried-over finding (not shipped).**  Adding `#pragma clang fp contract(off)` to `dsv4_hc_pre` and
+   `dsv4_hc_pre_f32_vec4` makes `LLAMA_FUSED_DSV4_HC_PRE=1` bit-identical to `=0` on gfx1201; it is not shipped here
+   because it moves every qwen4exp default text/anchor (audit A3 remains open).
+
+Record: `WORKLOG.md` 261218.027; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123; `ENVIRONMENT.md` §59;
+`patches/README.md` 261218.027; `benchmarks/2026-12-18-hc-mix-q6k-exact.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`.

@@ -54,6 +54,62 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.027 amendment (r564, correctness audit A1): the fused Q6_K hc mixer replays the unfused chain bit for bit and stays default ON, blocks `0010` + `0012`
+
+**What it carries.**  The exact-path resolution of the r514 Q6_K hc-up fused mixer (`LLAMA_HC_MIX_Q6K`, audit A1).
+Three arithmetic differences from the unfused chain were removed so the default fused mixer is bit-identical to the
+chain while keeping the speed:
+
+* **Block `0010` (`hc-mix.cu`, `ggml.h`, `ggml.c`).**  `hc_mix_down_dots_exact<NT, NW, BPR>` replays the chain's
+  `mul_mat_vec_q_ksplit` row arithmetic for the Q8_0 down/inject dots: the chain's per-arch nwarps (**RDNA4 = 1,
+  RDNA3_5 = 2, RDNA3_0 = 8**), the same per-lane K-item mapping and cross-warp reduction order, one block per row;
+  it hoists the weight-block load out of the token loop, templates `BPR = 256` for the `hc_dim = 8192` shape (an
+  unrolled compile-time K loop) and adds prefetch-only leading blocks that warm `w_up` into L2.  Every
+  per-thread addition and reduction is unchanged.  `hc_mix_quant_v_exact` covers `silu(lo/hc)` + Q8_1 quantize for
+  the `QV=false` path (RDNA3_5 / `HC_MIX_PIPE=0`); `hc_mix_up_collapse_q8_rows8<NT, QV, Q6K>` selects
+  `vec_dot_q6_K_q8_1` on RDNA3_5, generic/CUDA builds and under `-DGGML_HIP_Q6K_DENSE_VDR1`, and
+  `vec_dot_q6_K_q8_1_vdr2` only on RDNA3_0/RDNA4, matching the chain dispatch; its collapse takes a `dsv4_fma` flag
+  that uses `__fmaf_rn` when the chain runs the DSV4_HC_PRE op and contract(off) otherwise.  `ggml_hc_mix_set_dsv4_pre()`
+  (op param 3) is the new setter (`ggml.h` + `ggml.c`).  The Q8_0-up mixer is unchanged (audit A2 remains open).
+* **Block `0012` (`src/models/qwen4exp.cpp`).**  `build_hc_mix` keeps `LLAMA_HC_MIX_Q6K` default ON (`=0` is the
+  unstaked chain kill-switch), requires `w_inject_f` to be Q8_0 or absent for the Q6_K-up admission, and calls
+  `ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)` on the fused `GGML_OP_HC_MIX` node.
+
+**Why.**  r514 measured the fused Q6_K mixer at mean KLD 0.0225-0.0239 / ~93.8 % same-top-p vs the chain (over the
+0.005 / 98.0 % limits).  Reverting it to opt-in restored `-0.000000 / 100.000 %` but cost ~30-45 % decode; the
+maintainer ruled that loss unacceptable and directed an exact fused path instead.  The earlier default-off draft was
+discarded.
+
+**Performance (folded tree, interleaved `llama-bench -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -p 128 -n 128 -r 2
+--lazy-mode off`, `ROCBLAS_USE_HIPBLASLT=0`).**  Local gfx1201 1x R9700 tg128 **110.65 / 110.54 t/s** default vs
+**76.77 / 76.02** `LLAMA_HC_MIX_Q6K=0` (**+44.8 %**), pp128 flat.  gfx1100 (`fingon`) **144.85 / 145.63 vs 112.95 /
+112.45 (+28.8 %)**; gfx1151 (`halo`) **59.15 / 59.16 vs 55.93 / 55.92 (+5.8 %)**; pp128 flat on both remotes.
+Against a fresh old-divergent r563 build (interleaved, same flags): gfx1100 exact **145.80/145.76** vs old-divergent
+**145.60/145.56** (flat, +0.1 %); gfx1151 exact **59.14/59.16** vs old-divergent **61.71/61.74** (**-4.2 %**); local
+gfx1201 exact 110.6 vs ~111.6 (~-0.9 %).  Exactness is free on gfx1100, ~1 % below on gfx1201 and ~4 % below on
+gfx1151 relative to the old divergent kernel.
+
+**Verified (tree `5ac4c796127e9cc16e07a71a816d18047348e6e1`, derived tip `4974c59d0`).**  Reaching point Qwen4-35B-A3B
+`UD-IQ4_XS`, `-c 512 -b 512 -ub 8 --chunks 64 -ngl 99 -fa on -lzm on`: default vs chain base and
+`LLAMA_HC_MIX_Q6K=0` vs chain base both **0.000000 / 100.000 %** on gfx1201, gfx1100 and gfx1151; greedy 256-token
+default == off on all three (`1064 8e1cc9de1f6b`, `1140 1c3534fdf5f4`, `1186 c3cd95203ee5`); width probe W=1..8 PASS
+maxdiff 0 with identical default/off logs; `gate-hc-fusions.sh` PASS on all three (`464 1dc9d7654a91`,
+`462 dd4b8b6abb62`, `442 121688d4cf5f`), census non-vacuous (`w_up=q6_K` `lowrank256-rows8` default, no Q6_K line
+with `LLAMA_HC_MIX_Q6K=0`); `test-backend-ops -o HC_MIX -o HC_COMBINE_MIX` 23/23 per backend on all three; canonical
+`gate-prefill-logits.sh` **0.000017 / 99.922 %**; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; GPU journal
+clean; whole-set `all` build rc 0; `validate-set.sh` PASS (strict 21/21, tree match, closure 0, rung 0 unexplained /
+3 new defines).  On halo the default `DSV4_HC_PRE=1` matches chain pre1 exactly; the pre0/pre1 difference is the
+pre-existing A3 numeric arm.  **A3 carried finding:** adding `#pragma clang fp contract(off)` to `dsv4_hc_pre` /
+`dsv4_hc_pre_f32_vec4` makes DSV4_HC_PRE=1 bit-identical to pre=0 on gfx1201; not shipped here because it moves all
+qwen4exp default text/anchors.
+
+**Tree.**  Blocks `0010` + `0012` amended; all other blocks replayed strictly; 21 default patches, no block added or
+renumbered; `release.json` re-derived to `v20-c4b6890f8-r564`.
+
+Record: `WORKLOG.md` 261218.027; `INVARIANTS.md` r564; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123;
+`ENVIRONMENT.md` §59; `benchmarks/2026-12-18-hc-mix-q6k-exact.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`.
+
 ### 261218.025 amendment (r563, GitHub issue #562): HOP-11 compute-buffer sharing declines Meta (`-sm tensor`) splits, block `0000`
 
 **What it carries.**  `src/llama-context.cpp` (`llama_context::sched_shared_parent()`, block `0000`): before
@@ -3816,22 +3872,23 @@ this box, so it is a review read and an accepted limitation, not a test.
 
 **r462 (PR #458, register @zhq445078388): the fused indexer's rotation is bit-identical to `ggml_rope_multi` (`TODO` #459 closed).**  `indexer-score.cu` rotates `(x0, x1)` by `theta` in two places — `indexer_score_kernel`'s pass 3 and `indexer_fill_kernel` — and neither carried the `#pragma clang fp contract(off)` that `rope.cu` has carried since issue #67, so clang fused `x0*cos - x1*sin` into FMA and the fused score and the derived-pool fill sat **1 ULP** off the per-op chain's `ggml_rope_multi` output on ~15 % of the rotated channels.  Over the QSA layers' hard `top_k` selection that flips borderline blocks: measured against the chain, the opt-in prefill pool read +0.0040 (f16) / +0.0055 (bf16) / +0.0061 (q8_0) mean KLD, which is why `LLAMA_QSA_PREFILL_POOL` shipped OPT-IN at r456.  Both rotation sites and `indexer_score_rope_yarn()` now scope the same pragma (leaving pass 4's `mmvf` contraction alone), and `indexer_score_rope_yarn()` gains the YaRN term `mscale *= 1.0f + 0.1f*logf(1.0f/freq_scale)` that `rope.cu` applies.  The block also gains the op's **CPU reference** (`ggml_compute_forward_indexer_fill`, multi-threaded over the rows `rng[from, lim)` selects, rows outside the range untouched) and the `INDEXER_FILL` `test-backend-ops` cases: full and incremental (`[32, 96)`) sentinel checks over six K types, multi-stream, and YaRN, plus whole-graph `vs_chain` cases at a 5e-8 (sub-1-ULP) limit on ROCm/CUDA.  Measured on gfx1201: `-o INDEXER_FILL` **22/22** on ROCm (every `vs_chain` case `err = 0`) and **22/22** on CPU; `-o INDEXER_TOPK` 14/14 and `-o FLASH_ATTN_QSA` 33/33 unchanged; and `LLAMA_QSA_PREFILL_POOL=1` against the chain now reads **mean KLD -0.000000 / same-top-p 100.000 %** at f16 AND at q8_0 (ctx 4096, chunks 2, `-device 0,1,2 -sm tensor -ncmoe 48`, Qwen4-35B-A3B Q8_0), where it failed the 0.005 limit before.  `INVARIANTS.md` r462, `WORKLOG.md` 261209.001.
 
-**r514 (PR #516, register @briansp2020): the fused hc mixer takes a Q6_K up weight at low rank 256.**  Qwen4
-UD-IQ4_XS stores `hc_attn_up` / `hc_ffn_up` as Q6_K (256 x 8192) beside a Q8_0 down/inject, so the Q8_0 arm declined
-and every mixer ran the unfused chain.  `hc_mix_up_collapse_q8_rows8` gains a `Q6K` template arm: the dot calls
-`vec_dot_q6_K_q8_1_vdr2` for items `4g + p` of each `(row, p)` thread and reduces in the 1-warp mmvq order; the QV
-prologue, collapse, Q8_1 epilogue, down dots and combine are the Q8_0 path's unchanged.  A Q6_K up always takes the
-rows8 kernel (the Q8_0 A/B knobs `GGML_CUDA_HC_MIX_PREQ` / `_UP_PRELOAD` / `_UP_FUSE` / `_UP_ROWS` do not apply to it);
-`LLAMA_HC_MIX_Q6K=0` keeps the chain.  Gates widened with the same rank-256 shape predicate: `supports_op`'s
-`GGML_OP_HC_MIX` case, `ggml_hc_mix`'s constructor (`ggml.c`), the **CPU Q6_K-up reference** in `ggml-cpu/ops.cpp`
-(so a CPU fallback does not abort), the combine+mix matcher (`ggml_cuda_hc_combine_mix_fusable`), and
-`test-backend-ops`' `HC_MIX` / `HC_COMBINE_MIX` Q6_K-up cases at nt = 1..8 (62/62 and 23/23 with `HC_MIX_PIPE=0`).
-`GGML_CUDA_HC_UP_CENSUS=1` now prints `w_up=<type>` at the END of its `hc up:` line (the existing
-`up= … nt= … pipe= …` field order is kept so `gate-hc-fusions.sh`'s parsers keep matching), and
-`scripts/gate-hc-fusions.sh` learns the class (`census` requires a `w_up=q6_K` line, `census_off` stands down with
-`LLAMA_HC_MIX_Q6K=0`).  **The fused mixer is its own arithmetic, not the chain's**: the Q6_K-hc class becomes a
-numeric arm of the same class as the shipped Q8_0 mixer -- see `GREEDY-PURITY.md` §123 and `DIAGNOSTIC.md` §59 for
-the 3-arch KLD/PPL/tg128 matrix (0.0225/0.0236/0.0239, +42/+27/+10 %).
+**r514 (PR #516, register @briansp2020): the fused hc mixer takes a Q6_K up weight at low rank 256; exact
+default-on at r564.**  Qwen4 UD-IQ4_XS stores `hc_attn_up` / `hc_ffn_up` as Q6_K (256 x 8192) beside a Q8_0
+down/inject, so the Q8_0 arm declined and every mixer ran the unfused chain.  `hc_mix_up_collapse_q8_rows8` gains a
+`Q6K` template arm; a Q6_K up always takes the rows8 kernel (the Q8_0 A/B knobs `GGML_CUDA_HC_MIX_PREQ` /
+`_UP_PRELOAD` / `_UP_FUSE` / `_UP_ROWS` do not apply to it), and `LLAMA_HC_MIX_Q6K=0` keeps the chain.  Gates widened
+with the same rank-256 shape predicate: `supports_op`'s `GGML_OP_HC_MIX` case, `ggml_hc_mix`'s constructor
+(`ggml.c`), the **CPU Q6_K-up reference** in `ggml-cpu/ops.cpp` (so a CPU fallback does not abort), the combine+mix
+matcher (`ggml_cuda_hc_combine_mix_fusable`), and `test-backend-ops`' `HC_MIX` / `HC_COMBINE_MIX` Q6_K-up cases at
+nt = 1..8 (62/62 and 23/23 with `HC_MIX_PIPE=0`).  `GGML_CUDA_HC_UP_CENSUS=1` prints `w_up=<type>` at the END of its
+`hc up:` line, and `scripts/gate-hc-fusions.sh` learns the class (`census` requires a `w_up=q6_K` line, `census_off`
+stands down with `LLAMA_HC_MIX_Q6K=0`).  **r564 (audit A1): the Q6_K fused mixer is now exact and default ON.**
+`hc_mix_down_dots_exact<NT,NW,BPR>` replays the chain's Q8_0 down dots (per-arch nwarps 1/2/8, same item mapping and
+reduction order, BPR=256 unrolled K loop, hoisted weight block, `w_up` L2 prefetch blocks), `hc_mix_quant_v_exact`
+covers the QV=false path, the Q6_K up dot selects the same entry point per arch/build as the chain dispatch, and the
+collapse follows `cparams.fused_dsv4_hc_pre` (`ggml_hc_mix_set_dsv4_pre` op param 3, `__fmaf_rn` when the chain runs
+DSV4_HC_PRE).  Default vs chain is 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151; full record `DIAGNOSTIC.md`
+§59, `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-hc-mix-q6k-exact.md`.
 
 ### `0011` — F4 · the fusion extension
 *+5940 / −2682 · 22 files · absorbed r382 10 (20 %), 12 (8 %)*
@@ -4386,12 +4443,15 @@ at a 3-device `-sm tensor` point, `gate-host-pool.sh`'s `-sm tensor` arms, the `
 `GGML_META_SS_VERIFY=1` sweeps.
 
 **r514 (PR #516, register @briansp2020): `build_hc_mix` admits the fused hc mixer for a Q6_K up weight at low rank
-256.**  The gate (`up_q6k`) requires `w_up` Q6_K, `ne[0] == 256`, `ne[1] == hc_dim`, contiguous at one Q6_K block
-(`nb[1] == ggml_row_size(Q6_K, 256)`), `w_down_f` rank 256, `hc == 4`, `n_embd % 32 == 0`, and both hc weights in a
-non-host buffer; `LLAMA_HC_MIX_Q6K=0` keeps the chain (the flag is read once per process).  The fused mixer is its own
-arithmetic (a documented numeric arm -- `GREEDY-PURITY.md` §123, `DIAGNOSTIC.md` §59), so the ub <= 8 point on a
-Q6_K-hc model is re-baselined while prefill at ub > 8 stays the exact chain.  The CPU op/reference and the op oracle
-are updated in blocks `0010`/`0012`'s shared files so every backend stays consistent.
+256; exact default-on at r564.**  The gate (`up_q6k`) requires `w_up` Q6_K, `ne[0] == 256`, `ne[1] == hc_dim`,
+contiguous at one Q6_K block (`nb[1] == ggml_row_size(Q6_K, 256)`), `w_down_f` rank 256, `hc == 4`,
+`n_embd % 32 == 0`, `w_inject_f` Q8_0 or absent, and both hc weights in a non-host buffer; `LLAMA_HC_MIX_Q6K` is
+default ON and `=0` keeps the chain (the flag is read once per process).  r564 makes the fused path exact: `build_hc_mix`
+calls `ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)` so the collapse follows the chain's DSV4_HC_PRE
+FMA contraction, and the CUDA kernel replays the chain's down split/reduction and Q6_K up dot.  Default vs chain is
+0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151; prefill at ub > 8 stays the exact chain.  The CPU op/reference and
+the op oracle are updated in blocks `0010`/`0012`'s shared files so every backend stays consistent.  Record:
+`DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-hc-mix-q6k-exact.md`.
 
 **r525 (contributor PR #514, @zhq445078388): the large-kernel geometry constants and `GGML_CUDA_AR_LARGE_KERNEL` / `GGML_CUDA_AR_LARGE_BLOCKS` init reads.**  The behaviour is in block `0002`, `DIAGNOSTIC.md` §6 and `ENVIRONMENT.md` §6; `INVARIANTS.md` r525.
 

@@ -16,6 +16,62 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.027 (r564) -- correctness audit A1 resolved: the fused Q6_K hc mixer replays the unfused chain bit for bit and stays default ON (blocks `0010` + `0012`)
+
+**What was wrong.**  The r514 Q6_K hc-up fused mixer (`LLAMA_HC_MIX_Q6K`, Qwen4-35B-A3B UD-IQ4_XS) was default-on with
+mean KLD **0.0225-0.0239 / ~93.8 %** same-top-p against the unfused chain at `ub = 8` (limits 0.005 / 98.0 %).  Three
+independent arithmetic differences caused it: (1) the down Q8_0 dots did not match `mul_mat_vec_q_ksplit`'s per-arch
+nwarps (RDNA4=1 / RDNA3_5=2 / RDNA3_0=8) item mapping and cross-warp reduction order; (2) the Q6_K up dot always
+called `vec_dot_q6_K_q8_1_vdr2`, while the chain selects `vec_dot_q6_K_q8_1` on RDNA3_5/generic/VDR1 and `_vdr2` on
+RDNA3_0/RDNA4; (3) the collapse did not reproduce the chain's `DSV4_HC_PRE` FMA contraction.  Reverting to opt-in
+restored `-0.000000 / 100.000 %` but cost ~30-45 % decode; the maintainer ruled that loss unacceptable and directed an
+exact fused path instead.
+
+**What landed.**  Block `0010`: `hc_mix_down_dots_exact<NT,NW,BPR>` (chain-exact Q8_0 down/inject dots per arch, with
+hoisted weight block, compile-time `BPR=256` unrolled K loop and `w_up` L2 prefetch blocks), `hc_mix_quant_v_exact`
+for the QV=false path, the rows8 Q6_K dot entry point selection per arch/build, collapse `dsv4_fma` via `__fmaf_rn`,
+and the `ggml_hc_mix_set_dsv4_pre()` op-param-3 setter (`ggml.h`/`ggml.c`).  Block `0012`: `build_hc_mix` keeps
+`LLAMA_HC_MIX_Q6K` default ON (`=0` chain kill-switch), requires Q8_0-or-null inject for `up_q6k`, and calls
+`ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)`.  The Q8_0-up mixer is unchanged (A2 remains open).  No
+block was added, renumbered or removed; the WIP `a1-exact-wip` branch was folded into the existing block chain at
+base `c4b6890f8`.
+
+**Verified (folded tree `5ac4c796127e9cc16e07a71a816d18047348e6e1`, derived tip `4974c59d0`, r564).**  Reaching point
+Qwen4-35B-A3B `UD-IQ4_XS`, `-c 512 -b 512 -ub 8 --chunks 64 -ngl 99 -fa on -lzm on`, `ROCBLAS_USE_HIPBLASLT=0`:
+default vs chain base and `LLAMA_HC_MIX_Q6K=0` vs chain base both read **0.000000 / 100.000 %** on gfx1201
+(`0,1,2`), gfx1100 (`fingon`) and gfx1151 (`halo`).  Greedy 256-token text default == off on all three (`1064
+8e1cc9de1f6b`, `1140 1c3534fdf5f4`, `1186 c3cd95203ee5`); width probe W=1..8 PASS maxdiff 0 with identical logs;
+`test-backend-ops -o HC_MIX -o HC_COMBINE_MIX` 23/23 per backend on all three; `gate-hc-fusions.sh` PASS on all
+three (`464 1dc9d7654a91`, `462 dd4b8b6abb62`, `442 121688d4cf5f`) with non-vacuous census (`w_up=q6_K`
+`lowrank256-rows8` default, no Q6_K line with `LLAMA_HC_MIX_Q6K=0`).  Canonical `gate-prefill-logits.sh` **0.000017 /
+99.922 %**; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-gpu-faults.sh` clean; whole-set `all` build
+rc 0; `validate-set.sh` PASS (strict 21/21, tree match, closure 0, rung 0 unexplained / 3 new defines, block syntax
+66 unchanged); `check-rung-file-sets.py --old v20-c4b6890f8-r563` 0 unexplained / 0 moved.  On halo the default
+`DSV4_HC_PRE=1` matches chain pre1 exactly; the pre0/pre1 difference is the pre-existing A3 arm.
+
+**Performance** (`llama-bench -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -p 128 -n 128 -r 2 --lazy-mode off`, interleaved
+default/off): gfx1201 1× R9700 tg128 **110.65/110.54 vs 76.77/76.02 (+44.8 %)**; gfx1100 **144.85/145.63 vs
+112.95/112.45 (+28.8 %)**; gfx1151 **59.15/59.16 vs 55.93/55.92 (+5.8 %)**; pp128 flat on all three.  Against a
+fresh build of the old divergent r563 tree on the same remotes (temporary `build-rocm-olddiv`, interleaved, same
+command/model/flags; source restored and old build dirs removed after): gfx1100 exact **145.80/145.76** vs
+old-divergent **145.60/145.56** (flat, +0.1 %); gfx1151 exact **59.14/59.16** vs old-divergent **61.71/61.74**
+(**-4.2 %**); local gfx1201 exact 110.6 vs old divergent ~111.6 (~-0.9 %).  Exactness is therefore free on gfx1100,
+costs ~1 % on gfx1201 and ~4 % on gfx1151 relative to the old divergent kernel.
+
+**Records / delivery state.**  `release.json` re-derived to `v20-c4b6890f8-r564` (20 official + 1 temporary = 21
+default, 0 optional) with regenerated `patches/` and `rdna-boosts-all.patch`; docs updated: `DIAGNOSTIC.md` §59,
+`GREEDY-PURITY.md` §123, `ENVIRONMENT.md` §59, `INVARIANTS.md` r564 (including the A3 `dsv4_hc_pre` contract(off)
+finding), `patches/README.md` 261218.027 + block notes, `scripts/gate-hc-fusions.sh` comments,
+`benchmarks/2026-12-18-hc-mix-q6k-exact.md`, `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`, campaign
+`README.md` and `TODO.md` #474 status.  Release commit/tag/fork-refresh/container actions are NOT performed in this
+entry; they await maintainer sign-off.
+
+**Campaign status.**  A1 resolved; A2-A3 and A5-A6 remain open, as do the remaining record contradictions and §6
+policy/instrumentation recommendations (`TODO` #474 remains OPEN).
+
+Record: `benchmarks/2026-12-18-hc-mix-q6k-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`;
+`INVARIANTS.md` r564; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123; `patches/README.md` 261218.027.
+
 ## 261218.026 (r563) -- release actions: tag `v20-c4b6890f8-r563`, delivery push, fork re-cut (tip `41ee00549`, tree `f497881a`), containers verified 6/6, issue #562 answered and closed
 
 **What was published.**  The r563 fix commit `743d05c73ae6196023bcbdf9ff87edc459c29e6a` on delivery `main` (applied tree `f497881ae5457e10fcedc0f1cc381b008ab26ca2`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional, derived tip `41ee00549`) carries `release.json` `release=v20-c4b6890f8-r563`.  Annotated tag **`v20-c4b6890f8-r563`** was placed on `743d05c7` and pushed with `main` to `origin` (`github.com/stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` workflow completed success and its GitHub release carries its four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`); both `Validate delivery set` runs (main and tag) completed success.

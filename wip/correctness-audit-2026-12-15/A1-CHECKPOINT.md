@@ -1,7 +1,7 @@
 # A1 (`LLAMA_HC_MIX_Q6K`) — exact-fused Q6_K mixer checkpoint (2026-12-18)
 
-**Status:** implemented and verified on all three delivery arches in a WIP source branch; delivery
-patches/docs/release not yet re-cut.  No delivery block was added or renumbered.  The earlier
+**Status:** **CLOSED at r564** -- folded into blocks `0010` + `0012`, verified and recorded in
+`RESOLUTION-A1.md`; this file is the r564 pre-fold checkpoint history.  No delivery block was added or renumbered.  The earlier
 "revert default to opt-in" draft was abandoned (it cost ~30 % decode) and its delivery-repo diffs
 were reverted; only this checkpoint + the WIP source patch/branch remain.
 

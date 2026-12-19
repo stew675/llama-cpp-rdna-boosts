@@ -1,6 +1,6 @@
 # Correctness-divergence audit campaign
 
-**Status: OPEN (`TODO` #474), A4, A7 and A8 resolved (A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
+**Status: OPEN (`TODO` #474), A1, A4, A7 and A8 resolved (A1 at r564; A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
 never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
 they are resolved (A4 at r555, A8 at r556, A8 Option B exact gfx11 dense at r557, A7 at r558).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
 rewritten; this `README.md` carries the current item status and the active list.
@@ -20,6 +20,7 @@ session that resolves an item applies its fix, gates and release record through 
   A1-A7, the new **A8** non-RDNA4 generic BF16 MMB dense divergence (measured FAIL on gfx1100 and
   gfx1151, deferred in `wip/rdna3-mmb-bf16-precision/`), the still-open documentation contradictions, and
   the still-outstanding §6 recommendations.
+* [`RESOLUTION-A1.md`](RESOLUTION-A1.md) -- the r564 resolution of A1 (the fused Q6_K hc mixer made bit-identical to the chain and kept default ON; record `benchmarks/2026-12-18-hc-mix-q6k-exact.md`).
 * [`RESOLUTION-A4.md`](RESOLUTION-A4.md) -- the r555 resolution of A4 (`GGML_CUDA_MOE_KQ_F16` reverted to
   opt-in, exact INT8-WMMA IQ path decoupled; record `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
 * [`RESOLUTION-A8.md`](RESOLUTION-A8.md) -- the r556 resolution of A8 (non-RDNA4 generic BF16 MMB dense
@@ -31,7 +32,7 @@ session that resolves an item applies its fix, gates and release record through 
 
 | ID | Mechanism | Status |
 |---|---|---|
-| A1 | `LLAMA_HC_MIX_Q6K` | **OPEN** |
+| A1 | `LLAMA_HC_MIX_Q6K` | **RESOLVED at r564** -- exact fused Q6_K mixer (bit-identical to the unfused chain) kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS with non-vacuous census, tg128 +44.8/+28.8/+5.8 % vs `=0`; `=0` remains the chain kill-switch (`RESOLUTION-A1.md`) |
 | A2 | `LLAMA_FUSED_HC_MIX` | **OPEN** |
 | A3 | `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` | **OPEN** |
 | A4 | `GGML_CUDA_MOE_KQ_F16` | **RESOLVED at r555** -- reverted to opt-in (`=1`), exact INT8-WMMA IQ path decoupled; confident-point A/B 0.007674 / 97.434 % (Qwen4) and 0.020436 / 97.886 % (Qwen3.6 Q6_K); BF16 direction retained on the opt-in arm (`RESOLUTION-A4.md`) |
@@ -44,10 +45,10 @@ session that resolves an item applies its fix, gates and release record through 
 
 Tracked as `TODO` **#474**:
 
-1. Triage A1-A3 and A5-A6: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL
-   table and a visible switch.  (A4 is resolved at r555; A8 resolved at r556 and its Option B exact gfx11 dense
-   path landed at r557 -- see the item status table, `RESOLUTION-A4.md`, `RESOLUTION-A8.md`, and
-   `archive/work/rdna3-mmb-exact-dense/`.)
+1. Triage A2-A3 and A5-A6: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL
+   table and a visible switch.  (A1 resolved at r564 -- exact fused Q6_K mixer default ON, `RESOLUTION-A1.md`; A4 is
+   resolved at r555; A8 resolved at r556 and its Option B exact gfx11 dense path landed at r557 -- see the item
+   status table, `RESOLUTION-A1.md`, `RESOLUTION-A4.md`, `RESOLUTION-A8.md`, and `archive/work/rdna3-mmb-exact-dense/`.)
 2. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
 3. Reconcile the remaining record contradictions (DSV4 pre/post, Q8_0 mixer, `q8ce` floor wording,
    `MMB_TINY_BF16_XH` vs `MMB_HC16`, `MOE_KQ_F16` reach; the `MOE_KQ_F16` purity-vs-flip contradiction is
@@ -60,4 +61,4 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7).
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1).

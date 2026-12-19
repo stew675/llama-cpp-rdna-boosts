@@ -1605,8 +1605,10 @@ documented here only because the delivery sets its default.  The verification is
 ## 59. (pointer) the Q6_K hc-up fused mixer and the RDNA3_0 Q6_K short-K mmvq block — diagnostics, not end-user variables
 
 `LLAMA_HC_MIX_Q6K`, `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` and the `GGML_CUDA_HC_UP_CENSUS=1` `w_up=` field are
-kill-switches and a census, not end-user tuning.  The 3-arch KLD/tg128 matrix, the numeric-arm/re-baseline note for
-the ub <= 8 Q6_K-hc point, and the two switches are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §59.
+kill-switches and a census, not end-user tuning.  Since r564 the fused Q6_K hc mixer is bit-identical to the unfused
+chain on gfx1201/gfx1100/gfx1151 (0.000000 / 100.000 % default vs `LLAMA_HC_MIX_Q6K=0`) and remains default ON, with
+`=0` the exact chain fallback; the 3-arch KLD/tg128 matrix, the r514 numeric-arm history and the short-K block are
+[`DIAGNOSTIC.md`](DIAGNOSTIC.md) §59.
 
 ## 60. (pointer) the CPU multimodal-projector file mapping — a kill switch, not an end-user variable
 
