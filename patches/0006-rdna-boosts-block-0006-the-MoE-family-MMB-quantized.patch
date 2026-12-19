@@ -1,4 +1,4 @@
-From 15b985bcc8562522cb09edd54ecb724ae3ecef0d Mon Sep 17 00:00:00 2001
+From 0c1b82f4c7e9ac42eba3d2927d9228aace0f342a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -217,13 +217,18 @@ WMMA/tiny-M arm for A/B (TINY_M_BF16, TINY_BF16_XH, SMALL_TILE, PRODUCER_BF16 st
 experimental BF16_WMMA / BF16_DOT2 arms were dropped.  Headline pinned prefill 2537.4 t/s vs stock 2145.1
 (+18.3 %) and legacy 3109.6 (-18.4 %); record benchmarks/2026-12-19-mmb-bf16-exact-order.md, INVARIANTS.md
 r568.
+
+r569 (correctness audit A5): `ggml_cuda_mmb_supported_mm` reads the `ggml_mul_mat_set_full_tokens`
+hint for its token-count floors (`mmb_min_t` / `bf16_min_t` / the GSU3 admission boundary), so a
+seqpar token-local GEMM picks the same MMB family as the full-token OFF graph.  Fixes the Qwen4
+shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.000000 / 100.000 %).
 ---
  ggml/src/ggml-backend-meta.cpp                |   10 +-
  ggml/src/ggml-cuda/common-context.cuh         |   10 +-
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
- ggml/src/ggml-cuda/mmb.cu                     | 8274 +++++++++++++++++
+ ggml/src/ggml-cuda/mmb.cu                     | 8284 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   28 +
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 4878 ++++++++++
  ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   28 +
@@ -241,7 +246,7 @@ r568.
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops.cpp                    |   24 +
- 23 files changed, 15305 insertions(+), 89 deletions(-)
+ 23 files changed, 15315 insertions(+), 89 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -413,7 +418,7 @@ index c1d0704ae..ebb1dbc26 100644
      // GGML_CUDA_MWR_EXACT=0: the fold's pre-r324 fma-contracted sum (the standalone kernels contract too, one knob)
      bool red_contract = false;
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index f1c640939..1ed0f0314 100644
+index f1c640939..8f720af08 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -1,27 +1,6623 @@
@@ -1206,7 +1211,7 @@ index f1c640939..1ed0f0314 100644
 +        arow[j/2]      = mmb_pack2(lo0, lo1);
 +        arow[16 + j/2] = mmb_pack2(hi0, hi1);
 +    }
-+}
+ }
 +
 +// dequantize one weight row's 64-value quarter of a Q6_K super-block (210 B: ql[128], qh[64],
 +// scales[16] int8, half d) into 64 bf16.  value = d * scales[..] * (q6 - 32); q6 = 4-bit ql |
@@ -1478,7 +1483,7 @@ index f1c640939..1ed0f0314 100644
 +            }
 +        }
 +    }
- }
++}
 +
 +// Exact-order BF16 dense GEMM for the pinned chain's small-M kernel
 +// (Cijk_..._MT128x32x16_SE_AMAS0_..._GSU3 + Cijk_S_PostGSU3).  Pinned arithmetic: K blocks of 16 are
@@ -2341,11 +2346,11 @@ index f1c640939..1ed0f0314 100644
 +static int mmb_i8_min_t() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_I8_MIN_T"); return e ? atoi(e) : 128; }();
 +    return v;
- }
++}
 +static bool mmb_i8_glu_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_I8_GLU"); return e ? atoi(e) : 1; }();
 +    return v != 0;
-+}
+ }
 +static bool mmb_q80_i8_enabled() {
 +    static const int v = [] { const char * e = getenv("GGML_CUDA_MMB_Q80_I8"); return e ? atoi(e) : 1; }();
 +    return v != 0;
@@ -7040,7 +7045,7 @@ index f1c640939..1ed0f0314 100644
  }
  int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GGML_CUDA_MMB_MIN_T"); return e ? atoi(e) : mmb_cfg_for_device(d).min_t; }); }
  // F32 dense weights: historically DEFAULT OFF (the 2026-09-19 session-4 note); SUPERSEDED by the
-@@ -49,31 +6645,726 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
+@@ -49,31 +6645,736 @@ int mmb_min_t() { return mmb_policy<int>([](int d) { const char * e = getenv("GG
  //
  // Modes: 0 = off (all rocBLAS), 1 = shape-aware (default), 2 = every F32 GEMM through MMB (the
  // pre-2026-09-19 behaviour, kept for A/B).
@@ -7420,7 +7425,7 @@ index f1c640939..1ed0f0314 100644
 +    g_mmb_shadow.clear();
 +    g_mmb_shadow_pair.clear();
 +    g_mmb_shadow_bytes = 0;
-+}
+ }
 +uint16_t * ggml_cuda_mmb_cache_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n) {
 +    if (!mmb_enabled() || ggml_nrows(t) < mmb_min_t()) return nullptr;
 +    return ggml_cuda_mmb_slot_reserve(ctx, 0, t, n);
@@ -7433,6 +7438,15 @@ index f1c640939..1ed0f0314 100644
 +}
 +
 +bool ggml_cuda_mmb_hc16() { return mmb_hc16(); }
++
++// Sequence parallelism (LLAMA_SEQPAR): a MUL_MAT on a token-split slice runs T/n tokens, while the
++// full-token OFF graph it must match runs T.  The arithmetic-family floors (mmb_min_t / bf16_min_t /
++// q80 min_t) key on the token count, so the graph marks the local GEMMs with the full token count
++// (`ggml_mul_mat_set_full_tokens`) and the floors read THAT; the shape/grid checks keep the actual T.
++static int64_t mmb_token_count(const ggml_tensor * dst, const int64_t T) {
++    const int32_t full = dst != nullptr ? ggml_get_op_params_i32(dst, 2) : 0;
++    return full > 0 ? (int64_t) full : T;
++}
 +
 +bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device, bool capturing) {
 +    // Null-safe: the fusion matchers ask this predicate about arbitrary graph node pairs (TODO #115),
@@ -7449,10 +7463,11 @@ index f1c640939..1ed0f0314 100644
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 +    const int64_t K = src0->ne[0], M = src0->ne[1];
 +    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
++    const int64_t T_sel = mmb_token_count(dst, T);
 +    // The quantized types go through the generic dense tile GEMM, which on RDNA4 is a per-type
 +    // decision (see mmb_dense_type_ok / the S10 note); the HC tall-M tile is model-specific and
 +    // keeps its path.
-+    const bool quant   = mmb_wtype_ok_glu(src0->type) && (mmb_dense_type_ok(src0->type) || mmb_tall_shape(src0->type, K, M, T));
++    const bool quant   = mmb_wtype_ok_glu(src0->type) && (mmb_dense_type_ok(src0->type) || mmb_tall_shape(src0->type, K, M, T_sel));
 +    const bool bf16w   = src0->type == GGML_TYPE_BF16 && mmb_bf16w() && (mmb_dense_flag() || mmb_bf16_dense());
 +    const bool f32cand = src0->type == GGML_TYPE_F32;
 +    if (!quant && !bf16w && !f32cand) return false;
@@ -7486,14 +7501,14 @@ index f1c640939..1ed0f0314 100644
 +        //   M == 64 and T <= 127     -> GSU1 (pinned switches to GSU1 for N 64..127).
 +        //   M <= 64 otherwise, K>=768 -> MT128x32x16_SE_AMAS0_GSU3 + PostGSU3 (exact GSU3 kernel).
 +        //   M <= 64 otherwise, K<768  -> GSU1 (pinned uses MT64 GSU1 below K=768).
-+        if (T <= 64) return false;
++        if (T_sel <= 64) return false;
 +    }
 +    const int64_t t_min = bf16_path ? mmb_bf16_min_t() : mmb_min_t();
-+    if (T < t_min || T > INT32_MAX / 4) return false;
++    if (T_sel < t_min || T_sel > INT32_MAX / 4) return false;
 +    // ggml_cuda_mul_mat keys its MMVF band on ne11 alone; a 3D/4D src1 must not leave it via T.
 +    if (bf16_path && src1->ne[1] <= MMVF_MAX_BATCH_SIZE_FLAT) return false;
 +    return ggml_nrows(dst) == T;
- }
++}
 +
 +// True when this MMB GEMM reads its activation through the bf16 activation cache (i.e. the
 +// activation's F32 buffer is not required): every weight type except F32 does, and of the F32
@@ -7767,7 +7782,7 @@ index f1c640939..1ed0f0314 100644
  bool ggml_cuda_mmb_active() { return mmb_enabled(); }
  // NOTE (TODO #115): there is deliberately no type-only "would MMB take this weight" predicate here.
  // A fusion that stands down for MMB must ask ggml_cuda_mmb_supported_mm()/_supported_mmid(), the
-@@ -87,5 +7378,988 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -87,5 +7388,988 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).

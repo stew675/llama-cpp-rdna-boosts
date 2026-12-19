@@ -996,6 +996,14 @@ block's `hc_mixed` input for the feature-split parts, and reduce-scatters the at
 token.  PLE layers and the last layer run on the gathered streams.  It is OFF-path inert and **not part of
 decode or a verify batch** (those graphs are below `MIN` and say so once).  Gate `scripts/gate-seqpar.sh`.
 
+**The shipped gather wire is the exact F32 wire (r569, correctness audit A5):** the per-layer `hc_mixed`
+all-gathers are bit-identical to `LLAMA_SEQPAR=0` (mean KLD 0.000000 / same-top-p 99.990-100.000 % across the
+2/3-device Flash-Next ub512..4096 and Qwen4-35B-A3B UD-Q4_K_XL/UD-IQ4_XS/Q8_0 matrix; greedy text identical) and
+the seqpar speed-up is kept (+8.8-9.0 % over OFF at p8192/p31500 on 2 devices, +4.3-5.4 % on 3).  The old lossy
+BF16 wire is an opt-in A/B arm only (`LLAMA_SEQPAR_GATHER_BF16=1`, `DIAGNOSTIC.md` §21).  Token-split local
+GEMMs dispatch their MMB token-count floors on the full batch token count (`ggml_mul_mat_set_full_tokens`,
+blocks `0000`/`0006`/`0012`) so a Qwen4 shared-expert gate takes the same arithmetic as the OFF graph.
+
 **The default is per platform: `LLAMA_SEQPAR` ships ON, but OFF on Windows (`_WIN32`).**  The split's token-axis
 gather is a `hipMemcpyPeerAsync`, and WDDM grants no GPU-to-GPU peer access, so every gather is staged through
 host memory there (80 of them per 2048-token `Qwen4-35B-A3B` ubatch, 2 per layer over 40 layers) and the copies

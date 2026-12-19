@@ -1,6 +1,15 @@
 # A5 checkpoint — `LLAMA_SEQPAR` baseline on the r568 tree (pre-change)
 
-**STATUS:** **OPEN, prepared for a fresh session.**  This session made no delivery-source change; it recorded
+**STATUS: RESOLVED at r569 (2026-12-19, local tree ready for maintainer sign-off).**  The exact F32 gather wire
+is default ON and bit-identical to `LLAMA_SEQPAR=0` across the full matrix (Flash-Next and Qwen4, 2/3 devices,
+ub512..4096, RS=0, relaxed-tensor, ce; 0.000000 / 99.990-100.000 %), the Qwen4 shared-expert MMB floor crossing
+is fixed with `ggml_mul_mat_set_full_tokens`, the BF16 wire is opt-in only, `gate-seqpar.sh` is re-cut and PASS,
+and `release.json` is `v20-c4b6890f8-r569` (tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`, derived tip
+`617e05cec`).  **No delivery commit/tag/push, fork refresh, container publish or issue #558 comment yet.**  See
+`RESOLUTION-A5.md`, `A5-final-261219.log`, `A5-matrix-261219.txt`, `benchmarks/2026-12-19-seqpar-f32-exact.md`.
+The r568 baseline text below is kept as the historical checkpoint.
+
+**Historical status (r568, pre-change):** **OPEN, prepared for a fresh session.**  This session made no delivery-source change; it recorded
 the r568 baseline and the first resolution experiment.  **Base tree** `22c63e23e9cc4595624eac1f8581c36ef3354720`
 (derived tip `2601c33a0`, release `v20-c4b6890f8-r568`; delivery tag `v20-c4b6890f8-r568` on `925a8145`,
 release-actions commit `d919d324`).

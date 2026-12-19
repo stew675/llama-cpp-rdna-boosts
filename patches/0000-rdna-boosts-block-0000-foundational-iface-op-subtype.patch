@@ -1,4 +1,4 @@
-From 7664c7934e708d077bfc7af32939a04e56378848 Mon Sep 17 00:00:00 2001
+From 89d6b1feb7dacaf5b7a66c9e8840e3bf642f7706 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -73,6 +73,12 @@ prefill-logit limits.  Silenced when the operator has already chosen an arm (`GG
 set, `BF16_DENSE=0`), when `GGML_CUDA_MMB=0` or `GGML_CUDA_MMB_BF16W=0`, when hipBLASLt is not pinned off,
 or for no_alloc/fit probes.  RDNA4 detection unwraps the Meta tensor-split device and parses the
 `(gfxNNNN)` token of the backend device description; DIAGNOSTIC.md §10.2.
+
+r569 (correctness audit A5): `ggml_mul_mat_set_full_tokens` records a MUL_MAT's full token count
+in op_params[2] for a token-split (seqpar) activation slice, so kernel-family dispatch floors read
+the full batch's token count while the shape/grid checks keep the local slice.  A graph that does
+not mark a node (including every LLAMA_SEQPAR=0 graph) is unchanged.  ENVIRONMENT.md/DIAGNOSTIC.md
+§21, INVARIANTS.md r569.
 ---
  common/arg.cpp                                |    9 +
  common/chat.cpp                               |    2 +
@@ -89,7 +95,7 @@ or for no_alloc/fit probes.  RDNA4 detection unwraps the Meta tensor-split devic
  ggml/include/ggml-backend.h                   |  232 +
  ggml/include/ggml-cuda.h                      |    1 +
  ggml/include/ggml-rpc.h                       |   12 +-
- ggml/include/ggml.h                           |  285 +-
+ ggml/include/ggml.h                           |  292 +-
  ggml/src/ggml-alloc.c                         |  280 +-
  ggml/src/ggml-backend-impl.h                  |  176 +
  ggml/src/ggml-backend-meta.cpp                | 2774 ++++++++++-
@@ -183,7 +189,7 @@ or for no_alloc/fit probes.  RDNA4 detection unwraps the Meta tensor-split devic
  ggml/src/ggml-webgpu/ggml-webgpu.cpp          |    8 +
  ggml/src/ggml-zdnn/ggml-zdnn.cpp              |    8 +
  ggml/src/ggml-zendnn/ggml-zendnn.cpp          |    7 +
- ggml/src/ggml.c                               |  658 ++-
+ ggml/src/ggml.c                               |  666 ++-
  ggml/src/gguf.cpp                             |    5 +
  include/llama.h                               |    1 +
  src/llama-context.cpp                         | 4106 +++++++++++++++--
@@ -241,7 +247,7 @@ or for no_alloc/fit probes.  RDNA4 detection unwraps the Meta tensor-split devic
  tools/server/server-slot-sched.cpp            |  237 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 167 files changed, 25594 insertions(+), 5859 deletions(-)
+ 167 files changed, 25609 insertions(+), 5859 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/common-rdna-dev.cuh
  create mode 100644 ggml/src/ggml-cuda/common-rdna-host.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa3.cu
@@ -1088,7 +1094,7 @@ index fd97b3a87..aa04103ee 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd988ce17..a56f7a1cb 100644
+index fd988ce17..357724763 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -48,7 +48,26 @@
@@ -1181,7 +1187,21 @@ index fd988ce17..a56f7a1cb 100644
      GGML_API struct ggml_tensor * ggml_add(
              struct ggml_context * ctx,
              struct ggml_tensor  * a,
-@@ -2356,6 +2416,171 @@ extern "C" {
+@@ -1358,6 +1418,13 @@ extern "C" {
+             struct ggml_tensor * a,
+             enum ggml_op_hint    hint);
+ 
++    // sequence parallelism: record the FULL token count of a MUL_MAT whose activation is a
++    // token-split slice.  Kernel-family dispatch floors (MMB min_t, ...) key on the token count, and
++    // the sliced op has to choose the same family the full batch would.  0 = no hint (use the tensor).
++    GGML_API void ggml_mul_mat_set_full_tokens(
++            struct ggml_tensor * a,
++            int32_t               n_tokens);
++
+     // indirect matrix multiplication
+     // an id of -1 skips the slot and zeroes the matching row of the result
+     GGML_API struct ggml_tensor * ggml_mul_mat_id(
+@@ -2356,6 +2423,171 @@ extern "C" {
              struct ggml_tensor * bias,
              struct ggml_tensor * bias_idxs),
              "use ggml_flash_attn_ext_set_bias instead");
@@ -1353,7 +1373,7 @@ index fd988ce17..a56f7a1cb 100644
  
      // TODO: needs to be adapted to ggml_flash_attn_ext
      GGML_API struct ggml_tensor * ggml_flash_attn_back(
-@@ -2494,10 +2719,21 @@ extern "C" {
+@@ -2494,10 +2726,21 @@ extern "C" {
      //
      // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
      //
@@ -1378,7 +1398,7 @@ index fd988ce17..a56f7a1cb 100644
      //   pend_k  : [S_k, H_k, n_pend, n_seqs]
      //   pend_v  : [S_v, H_v, n_pend, n_seqs]
      //   pend_gb : [g0, H_v, 2*n_pend, n_seqs], the gates of the n_pend tokens, then their betas (in element 0)
-@@ -2518,19 +2754,6 @@ extern "C" {
+@@ -2518,19 +2761,6 @@ extern "C" {
              struct ggml_tensor  * n_rep,
              bool                  keep);
  
@@ -1398,7 +1418,7 @@ index fd988ce17..a56f7a1cb 100644
  
      // DSA lightning indexer
      //
-@@ -2618,6 +2841,32 @@ extern "C" {
+@@ -2618,6 +2848,32 @@ extern "C" {
              struct ggml_tensor  * score,
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
@@ -1431,7 +1451,7 @@ index fd988ce17..a56f7a1cb 100644
  
      // custom operators
  
-@@ -2807,6 +3056,8 @@ extern "C" {
+@@ -2807,6 +3063,8 @@ extern "C" {
      GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
      GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
      GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
@@ -27142,7 +27162,7 @@ index 8ebb5993d..e7b0f9e3d 100644
  };
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 741da34e4..afa5905a1 100644
+index 741da34e4..1b43f7d9d 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1109,6 +1109,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -27238,8 +27258,8 @@ index 741da34e4..afa5905a1 100644
 -        GGML_LOG_WARN("%s: overflow detected in cur_end (%zu) + size_needed (%zu) + GGML_OBJECT_SIZE (%zu)\n", __func__,
 -                cur_end, size_needed, (size_t) GGML_OBJECT_SIZE);
 -        return NULL;
--    }
--
+     }
+ 
 -    if (cur_end + size_needed + GGML_OBJECT_SIZE > ctx->mem_size) {
 -        GGML_LOG_WARN("%s: not enough space in the context's memory pool (needed %zu, available %zu)\n",
 -                __func__, cur_end + size_needed + GGML_OBJECT_SIZE, ctx->mem_size);
@@ -27263,8 +27283,8 @@ index 741da34e4..afa5905a1 100644
 -    } else {
 -        // this is the first object in this context
 -        ctx->objects_begin = obj_new;
-     }
- 
+-    }
+-
 -    ctx->objects_end = obj_new;
 -
 -    //printf("%s: inserted new object at %zu, size = %zu\n", __func__, cur_end, obj_new->size);
@@ -27325,7 +27345,22 @@ index 741da34e4..afa5905a1 100644
  }
  
  // ggml_add
-@@ -5647,6 +5649,15 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
+@@ -3493,6 +3495,14 @@ void ggml_mul_mat_set_hint(
+     ggml_set_op_params_i32(a, 1, hint_i32);
+ }
+ 
++void ggml_mul_mat_set_full_tokens(
++        struct ggml_tensor * a,
++        int32_t               n_tokens) {
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
++
++    ggml_set_op_params_i32(a, 2, n_tokens > 0 ? n_tokens : 0);
++}
++
+ // ggml_mul_mat_id
+ 
+ /*
+@@ -5647,6 +5657,15 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
      return (enum ggml_prec) prec_i32;
  }
  
@@ -27341,7 +27376,7 @@ index 741da34e4..afa5905a1 100644
  void ggml_flash_attn_ext_set_n_kv_max(
          struct ggml_tensor * a,
          int32_t              n_kv_max) {
-@@ -5656,6 +5667,13 @@ void ggml_flash_attn_ext_set_n_kv_max(
+@@ -5656,6 +5675,13 @@ void ggml_flash_attn_ext_set_n_kv_max(
      ggml_set_op_params_i32(a, 4, n_kv_max);
  }
  
@@ -27355,7 +27390,7 @@ index 741da34e4..afa5905a1 100644
  void ggml_flash_attn_ext_set_sinks(
          struct ggml_tensor * a,
          struct ggml_tensor * sinks) {
-@@ -5761,6 +5779,427 @@ void ggml_flash_attn_ext_add_indexed_bias(
+@@ -5761,6 +5787,427 @@ void ggml_flash_attn_ext_add_indexed_bias(
      ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
  }
  
@@ -27783,7 +27818,7 @@ index 741da34e4..afa5905a1 100644
  // ggml_flash_attn_back
  
  struct ggml_tensor * ggml_flash_attn_back(
-@@ -6912,6 +7351,90 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6912,6 +7359,90 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -27874,7 +27909,7 @@ index 741da34e4..afa5905a1 100644
  ////////////////////////////////////////////////////////////////////////////////
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
-@@ -7971,6 +8494,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
+@@ -7971,6 +8502,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
      return cgraph->n_nodes;
  }
  
@@ -27885,7 +27920,7 @@ index 741da34e4..afa5905a1 100644
  void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
      GGML_ASSERT(cgraph->size > cgraph->n_nodes);
      cgraph->nodes[cgraph->n_nodes] = tensor;
-@@ -8064,19 +8591,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8064,19 +8599,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                  const int *                outputs,
                                  int                        num_outputs) {
      GGML_ASSERT(outputs && num_outputs > 0);
@@ -27915,7 +27950,7 @@ index 741da34e4..afa5905a1 100644
              return false;
          }
  
-@@ -8085,6 +8622,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8085,6 +8630,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -27923,7 +27958,7 @@ index 741da34e4..afa5905a1 100644
              return false;
          }
  
-@@ -8099,6 +8637,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8099,6 +8645,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (subgraph_uses != ggml_node_get_use_count(cgraph, node_idxs[i])) {
@@ -27931,7 +27966,7 @@ index 741da34e4..afa5905a1 100644
              return false;
          }
  
-@@ -8107,6 +8646,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8107,6 +8654,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          struct ggml_tensor * view_src = node->view_src;
          while (view_src) {
              if (ggml_node_list_find_tensor(cgraph, node_idxs, count, view_src) == -1 && !ggml_is_constant(view_src)) {

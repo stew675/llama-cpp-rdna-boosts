@@ -7567,3 +7567,52 @@ Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §
 Record: `WORKLOG.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
 `MANIFESTS.md` gate 06; `patches/README.md` 261219.004; `GREEDY-PURITY.md` §44 addendum/§124.
+
+## r569 (2026-12-19, correctness audit A5) — the seqpar default wire is exact F32, bit-identical to seqpar off; a token-split GEMM dispatches its token-count floors on the FULL batch (blocks `0000`/`0006`/`0012`)
+
+1. **`LLAMA_SEQPAR`'s shipped gather wire is the exact F32 wire, bit-identical to `LLAMA_SEQPAR=0` across the
+   verified matrix.**  The per-layer `hc_mixed` gathers use the F32 wire by default; `LLAMA_SEQPAR_GATHER_BF16=1`
+   is the opt-in lossy A/B arm (rounds its activation to bf16; its own control is
+   `LLAMA_SEQPAR_GATHER_BF16=1 GGML_SEQPAR_GATHER_ROUND=1`, both 0.012732 / 96.461 % on the Flash-Next gate
+   point, over the limits by construction).  Default vs the recorded `LLAMA_SEQPAR=0` base: Flash-Next GSQ-IQ3_XXS
+   gate point -0.000000 / 100.000 %, ub1024/2048/4096 -0.000000 / 100.000 %, ub2048 ctx2048 ch10 0.000000 /
+   99.990 % (base top-tie), 3 devices -sm tensor -0.000000 / 100.000 %, `LLAMA_SEQPAR_RS=0` -0.000000 / 100.000 %,
+   `-sm relaxed-tensor` -0.000000 / 100.000 %, `GGML_CUDA_ALLREDUCE=ce` -0.000000 / 100.000 %; GSQ-RCO-IQ3_S,
+   IQ4_NL PROJFIX and STEW675-IQ4_NL 100.000 % (STEW base top-tie 99.961 %); Qwen4-35B-A3B UD-Q4_K_XL
+   ub512/1024/2048, UD-IQ4_XS and Q8_0 3 devices 0.000000 / 100.000 %.  Greedy text (`-n 64`, ub1024, seed 42):
+   Flash-Next OFF = default F32 `91ef8940d66e` (BF16 opt-in `80e0fa129344`), Qwen4 UD-Q4_K_XL OFF = default F32
+   `f6dca7b22ebd`.  `LLAMA_SEQPAR`'s platform default and the floor of 17 are untouched; decode/verify never split.
+2. **A seqpar token-local GEMM's arithmetic-family dispatch must key its token-count floors on the FULL batch, not
+   the T/n slice.**  Qwen4-35B-A3B UD-Q4_K_XL/UD-IQ4_XS/Q8_0 read 0.020393 / 94.608 %, 0.023367 / 94.902 % and
+   0.021819 / 93.971 % at ub512 with the F32 wire: the F32 shared-expert gate (`ffn_gate_inp_shexp`, F32 weight;
+   BF16 in Flash-Next files) takes the MMB tiny-M path at `T >= mmb_min_t` (512) in the OFF graph, while the
+   seqpar local slice (`T/n` = 256 on 2 devices, 171 on 3) fell below the floor to a different kernel.
+   `GGML_CUDA_MMB_MIN_T=256` restored 0.000000 / 100.000 % on 2 devices, `GGML_CUDA_MMB_TINY_M=0` on the OFF arm
+   reproduced 0.020393 vs the default, and `GGML_CUDA_MMB_Q80_I8=0` read -0.000000 (the exact Q8_0 path is
+   bit-identical to stock).  Fix: `ggml_mul_mat_set_full_tokens` stores the full token count in `op_params[2]`
+   (block `0000`), `ggml_cuda_mmb_supported_mm` reads it for `mmb_min_t`/`bf16_min_t`/the GSU3 admission boundary
+   and the tall-shape test while shape/grid keep the local slice (block `0006`), and `build_layer_ffn` marks the
+   shared gate under seqpar (block `0012`).  A future token-split local GEMM must carry the hint or be proved
+   width-invariant; never lower a global floor (that changes the `LLAMA_SEQPAR=0` path).
+3. **Per-site / per-gather BF16 wire selection is not exact on quantized qwen4exp models.**  On the Flash-Next gate
+   point BF16 wire on the attention gathers only reads 0.012924 KLD, on the FFN gathers only 0.012326, both
+   0.012732 (vs OFF): every gathered `hc_mixed` also feeds quantized-weight GEMMs whose src1 quantization is not
+   bf16-equivalent.  Declined; only an all-BF16-consumer model could use a BF16 site, and no shipped qwen4exp
+   quant file is one.
+4. **The remaining ~4 % exact-wire gap is PCIe link bytes, not kernel inefficiency.**  96 `all_gather` nodes per
+   ubatch x `[2560, T]` F32 with a `T/n` slice per rank is ~2.0 GiB/rank/ubatch at ub4096 (1.0 GiB BF16).  Raw
+   `hipMemcpyPeerAsync` on this box reads 14.03 GB/s one-way and 27.34 GB/s aggregate bidirectional; the measured
+   p8192 delta (~130 ms) equals ~16 GB/s, so the gather is at the SDMA ceiling.  Final-tree interleaved
+   throughput: F32 default +8.8-9.0 % over OFF on 2 devices (auto and ce) and +4.3-5.4 % on 3, 4.1-4.8 % (2 dev) /
+   7.1-7.3 % (3 dev) below the lossy BF16 arm; `llama-batched-bench -npl 1,4,8` prefill +5.4 / +11.0 / +11.4 % over
+   OFF with decode flat.  `GGML_CUDA_AR_CE_PEER=1` was sampled at +1.9 % (non-interleaved) and is not taken (r165
+   records the decode host-submission cost); exact recovery is compute/DMA overlap, `wip/seqpar-gather-overlap/`.
+   Never trade exactness back for the wire speed.
+5. **A dispatch-floor hint must not move the OFF path.**  `LLAMA_SEQPAR=0` graphs set no hint; canonical
+   `gate-prefill-logits.sh` 0.000017 / 99.922 % PASS; `scripts/gate-seqpar.sh` (re-cut) PASS; whole-set `all` build
+   rc 0; `validate-set.sh` PASS (tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`, derived tip `617e05cec`); rung 0
+   unexplained; closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean.
+
+Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `GREEDY-PURITY.md` §92/§125; `MANIFESTS.md` gate 12;
+`patches/README.md` 261219.008; `wip/seqpar-gather-overlap/README.md`.

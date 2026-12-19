@@ -7420,7 +7420,7 @@ index fd97b3a87..aa04103ee 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd988ce17..cf44fd57f 100644
+index fd988ce17..5c7df6f1d 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -48,7 +48,26 @@
@@ -7513,7 +7513,21 @@ index fd988ce17..cf44fd57f 100644
      GGML_API struct ggml_tensor * ggml_add(
              struct ggml_context * ctx,
              struct ggml_tensor  * a,
-@@ -2356,6 +2416,234 @@ extern "C" {
+@@ -1358,6 +1418,13 @@ extern "C" {
+             struct ggml_tensor * a,
+             enum ggml_op_hint    hint);
+ 
++    // sequence parallelism: record the FULL token count of a MUL_MAT whose activation is a
++    // token-split slice.  Kernel-family dispatch floors (MMB min_t, ...) key on the token count, and
++    // the sliced op has to choose the same family the full batch would.  0 = no hint (use the tensor).
++    GGML_API void ggml_mul_mat_set_full_tokens(
++            struct ggml_tensor * a,
++            int32_t               n_tokens);
++
+     // indirect matrix multiplication
+     // an id of -1 skips the slot and zeroes the matching row of the result
+     GGML_API struct ggml_tensor * ggml_mul_mat_id(
+@@ -2356,6 +2423,234 @@ extern "C" {
              struct ggml_tensor * bias,
              struct ggml_tensor * bias_idxs),
              "use ggml_flash_attn_ext_set_bias instead");
@@ -7748,7 +7762,7 @@ index fd988ce17..cf44fd57f 100644
  
      // TODO: needs to be adapted to ggml_flash_attn_ext
      GGML_API struct ggml_tensor * ggml_flash_attn_back(
-@@ -2494,16 +2782,34 @@ extern "C" {
+@@ -2494,16 +2789,34 @@ extern "C" {
      //
      // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
      //
@@ -7787,7 +7801,7 @@ index fd988ce17..cf44fd57f 100644
      GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
-@@ -2518,20 +2824,6 @@ extern "C" {
+@@ -2518,20 +2831,6 @@ extern "C" {
              struct ggml_tensor  * n_rep,
              bool                  keep);
  
@@ -7808,7 +7822,7 @@ index fd988ce17..cf44fd57f 100644
      // DSA lightning indexer
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
-@@ -2618,6 +2910,53 @@ extern "C" {
+@@ -2618,6 +2917,53 @@ extern "C" {
              struct ggml_tensor  * score,
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
@@ -7862,7 +7876,7 @@ index fd988ce17..cf44fd57f 100644
  
      // custom operators
  
-@@ -2807,6 +3146,8 @@ extern "C" {
+@@ -2807,6 +3153,8 @@ extern "C" {
      GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
      GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
      GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
@@ -87192,10 +87206,10 @@ index e3f98d3dc..892abe76d 100644
 +int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
 new file mode 100644
-index 000000000..4b4443b45
+index 000000000..9fefc3835
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmb.cu
-@@ -0,0 +1,9123 @@
+@@ -0,0 +1,9133 @@
 +#include "common-context.cuh"
 +#include "common-float.cuh"
 +#include "common.cuh"
@@ -94788,6 +94802,15 @@ index 000000000..4b4443b45
 +
 +bool ggml_cuda_mmb_hc16() { return mmb_hc16(); }
 +
++// Sequence parallelism (LLAMA_SEQPAR): a MUL_MAT on a token-split slice runs T/n tokens, while the
++// full-token OFF graph it must match runs T.  The arithmetic-family floors (mmb_min_t / bf16_min_t /
++// q80 min_t) key on the token count, so the graph marks the local GEMMs with the full token count
++// (`ggml_mul_mat_set_full_tokens`) and the floors read THAT; the shape/grid checks keep the actual T.
++static int64_t mmb_token_count(const ggml_tensor * dst, const int64_t T) {
++    const int32_t full = dst != nullptr ? ggml_get_op_params_i32(dst, 2) : 0;
++    return full > 0 ? (int64_t) full : T;
++}
++
 +bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device, bool capturing) {
 +    // Null-safe: the fusion matchers ask this predicate about arbitrary graph node pairs (TODO #115),
 +    // where a short op with no src[1] can sit in front of a MUL_MAT.
@@ -94803,10 +94826,11 @@ index 000000000..4b4443b45
 +    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
 +    const int64_t K = src0->ne[0], M = src0->ne[1];
 +    const int64_t T = src1->ne[1] * src1->ne[2] * src1->ne[3];
++    const int64_t T_sel = mmb_token_count(dst, T);
 +    // The quantized types go through the generic dense tile GEMM, which on RDNA4 is a per-type
 +    // decision (see mmb_dense_type_ok / the S10 note); the HC tall-M tile is model-specific and
 +    // keeps its path.
-+    const bool quant   = mmb_wtype_ok_glu(src0->type) && (mmb_dense_type_ok(src0->type) || mmb_tall_shape(src0->type, K, M, T));
++    const bool quant   = mmb_wtype_ok_glu(src0->type) && (mmb_dense_type_ok(src0->type) || mmb_tall_shape(src0->type, K, M, T_sel));
 +    const bool bf16w   = src0->type == GGML_TYPE_BF16 && mmb_bf16w() && (mmb_dense_flag() || mmb_bf16_dense());
 +    const bool f32cand = src0->type == GGML_TYPE_F32;
 +    if (!quant && !bf16w && !f32cand) return false;
@@ -94840,10 +94864,10 @@ index 000000000..4b4443b45
 +        //   M == 64 and T <= 127     -> GSU1 (pinned switches to GSU1 for N 64..127).
 +        //   M <= 64 otherwise, K>=768 -> MT128x32x16_SE_AMAS0_GSU3 + PostGSU3 (exact GSU3 kernel).
 +        //   M <= 64 otherwise, K<768  -> GSU1 (pinned uses MT64 GSU1 below K=768).
-+        if (T <= 64) return false;
++        if (T_sel <= 64) return false;
 +    }
 +    const int64_t t_min = bf16_path ? mmb_bf16_min_t() : mmb_min_t();
-+    if (T < t_min || T > INT32_MAX / 4) return false;
++    if (T_sel < t_min || T_sel > INT32_MAX / 4) return false;
 +    // ggml_cuda_mul_mat keys its MMVF band on ne11 alone; a 3D/4D src1 must not leave it via T.
 +    if (bf16_path && src1->ne[1] <= MMVF_MAX_BATCH_SIZE_FLAT) return false;
 +    return ggml_nrows(dst) == T;
@@ -159653,7 +159677,7 @@ index 8ebb5993d..e7b0f9e3d 100644
  };
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 741da34e4..63156bed1 100644
+index 741da34e4..86173458c 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1109,6 +1109,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -159782,7 +159806,22 @@ index 741da34e4..63156bed1 100644
  // ggml_add
  
  static struct ggml_tensor * ggml_add_impl(
-@@ -5647,6 +5712,17 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
+@@ -3493,6 +3558,14 @@ void ggml_mul_mat_set_hint(
+     ggml_set_op_params_i32(a, 1, hint_i32);
+ }
+ 
++void ggml_mul_mat_set_full_tokens(
++        struct ggml_tensor * a,
++        int32_t               n_tokens) {
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
++
++    ggml_set_op_params_i32(a, 2, n_tokens > 0 ? n_tokens : 0);
++}
++
+ // ggml_mul_mat_id
+ 
+ /*
+@@ -5647,6 +5720,17 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
      return (enum ggml_prec) prec_i32;
  }
  
@@ -159800,7 +159839,7 @@ index 741da34e4..63156bed1 100644
  void ggml_flash_attn_ext_set_n_kv_max(
          struct ggml_tensor * a,
          int32_t              n_kv_max) {
-@@ -5656,6 +5732,37 @@ void ggml_flash_attn_ext_set_n_kv_max(
+@@ -5656,6 +5740,37 @@ void ggml_flash_attn_ext_set_n_kv_max(
      ggml_set_op_params_i32(a, 4, n_kv_max);
  }
  
@@ -159838,7 +159877,7 @@ index 741da34e4..63156bed1 100644
  void ggml_flash_attn_ext_set_sinks(
          struct ggml_tensor * a,
          struct ggml_tensor * sinks) {
-@@ -5761,6 +5868,494 @@ void ggml_flash_attn_ext_add_indexed_bias(
+@@ -5761,6 +5876,494 @@ void ggml_flash_attn_ext_add_indexed_bias(
      ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
  }
  
@@ -160333,7 +160372,7 @@ index 741da34e4..63156bed1 100644
  // ggml_flash_attn_back
  
  struct ggml_tensor * ggml_flash_attn_back(
-@@ -6912,6 +7507,92 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6912,6 +7515,92 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -160426,7 +160465,7 @@ index 741da34e4..63156bed1 100644
  ////////////////////////////////////////////////////////////////////////////////
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
-@@ -7971,6 +8652,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
+@@ -7971,6 +8660,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
      return cgraph->n_nodes;
  }
  
@@ -160437,7 +160476,7 @@ index 741da34e4..63156bed1 100644
  void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
      GGML_ASSERT(cgraph->size > cgraph->n_nodes);
      cgraph->nodes[cgraph->n_nodes] = tensor;
-@@ -8064,19 +8749,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8064,19 +8757,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                  const int *                outputs,
                                  int                        num_outputs) {
      GGML_ASSERT(outputs && num_outputs > 0);
@@ -160467,7 +160506,7 @@ index 741da34e4..63156bed1 100644
              return false;
          }
  
-@@ -8085,6 +8780,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8085,6 +8788,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -160475,7 +160514,7 @@ index 741da34e4..63156bed1 100644
              return false;
          }
  
-@@ -8099,6 +8795,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8099,6 +8803,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (subgraph_uses != ggml_node_get_use_count(cgraph, node_idxs[i])) {
@@ -160483,7 +160522,7 @@ index 741da34e4..63156bed1 100644
              return false;
          }
  
-@@ -8107,6 +8804,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8107,6 +8812,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          struct ggml_tensor * view_src = node->view_src;
          while (view_src) {
              if (ggml_node_list_find_tensor(cgraph, node_idxs, count, view_src) == -1 && !ggml_is_constant(view_src)) {
@@ -182047,7 +182086,7 @@ index 42c863821..c94caefcb 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index c907e0f37..8bcacf552 100644
+index c907e0f37..5330948e8 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,8 +4,562 @@
@@ -183197,10 +183236,10 @@ index c907e0f37..8bcacf552 100644
 +        n_sp_scatter++;
 +        return t;
 +    };
-+    // the per-layer hc_mixed gathers ship bf16 (the BF16 GEMMs over them round their src1 to bf16 anyway; it rounds
-+    // exactly as its F32-wire round-only control, GGML_SEQPAR_GATHER_ROUND=1); the residual-stream gathers stay F32.
-+    // Default on, LLAMA_SEQPAR_GATHER_BF16=0: F32 wire
-+    static const int sp_wire = [] { const char * e = getenv("LLAMA_SEQPAR_GATHER_BF16"); return e == nullptr || atoi(e) != 0 ? 1 : 0; }();
++    // the per-layer hc_mixed gathers ship F32 by default: the exact wire is bit-identical to LLAMA_SEQPAR=0
++    // (A5).  LLAMA_SEQPAR_GATHER_BF16=1 selects the opt-in lossy bf16 wire (it rounds its activation to bf16,
++    // exactly as its F32-wire round-only control GGML_SEQPAR_GATHER_ROUND=1); the residual-stream gathers stay F32.
++    static const int sp_wire = [] { const char * e = getenv("LLAMA_SEQPAR_GATHER_BF16"); return e != nullptr && atoi(e) != 0 ? 1 : 0; }();
 +    auto sp_gather = [&](ggml_tensor * t, int wire = 0) {
 +        t = ggml_all_gather_wire(ctx0, t, wire);
 +        ggml_build_forward_expand(gf, t);
@@ -185388,13 +185427,13 @@ index c907e0f37..8bcacf552 100644
 +        ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
 +        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
 +        cb(cur, "kqv_out", il);
-+
+ 
+-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
 +        // the rotation is its own inverse, so undo it on the value side of the output
 +        if (ggml_tensor * v_rot = inp->self_v_rot[il]) {
 +            cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
 +        }
- 
--        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++
 +        return cur;
      }
 +
@@ -185747,7 +185786,7 @@ index c907e0f37..8bcacf552 100644
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -1535,17 +3814,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1535,19 +3814,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -185772,8 +185811,17 @@ index c907e0f37..8bcacf552 100644
 +    if (ffn_shexp != nullptr) {
          // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
          ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
++        if (cur_full != nullptr) {
++            // A5/Qwen4: the shared-expert gate is an F32 weight; its tiny-M MMB path is admitted on a
++            // token-count floor, so the token-split local slice below the floor would take a different
++            // kernel than the full-token OFF run.  Tell the dispatch the full token count (the shape and
++            // grid still use the local slice) -- same arithmetic as OFF, no gather, no split change.
++            ggml_mul_mat_set_full_tokens(shared_gate, (int32_t) n_tokens);
++        }
          cb(shared_gate, "shared_expert_gate", il);
-@@ -1569,49 +3846,91 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ 
+         shared_gate = ggml_sigmoid(ctx0, shared_gate);
+@@ -1569,49 +3853,91 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -185882,7 +185930,7 @@ index c907e0f37..8bcacf552 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -1653,29 +3972,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1653,29 +3979,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
  
          for (int64_t n = 2; n <= n_gram; ++n) {
@@ -186079,7 +186127,7 @@ index c907e0f37..8bcacf552 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -1693,10 +4168,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1693,10 +4175,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
      }
  
@@ -186095,7 +186143,7 @@ index c907e0f37..8bcacf552 100644
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
  
-@@ -1714,7 +4194,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -1714,7 +4201,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
@@ -186119,7 +186167,7 @@ index c907e0f37..8bcacf552 100644
  
      return conv_input;
  }
-@@ -1724,7 +4219,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1724,7 +4226,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -186166,7 +186214,7 @@ index c907e0f37..8bcacf552 100644
  
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
-@@ -1799,31 +4332,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -1799,31 +4339,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
              ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
              hist, hc_dim, il);
  

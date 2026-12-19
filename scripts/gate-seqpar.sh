@@ -9,19 +9,19 @@
 #     * the OFF path must be *the graph it was*.  `LLAMA_SEQPAR=0` is the kill switch and has to be
 #       bit-identical to a build without the feature -- a default-on feature whose off-arm drifts is a
 #       bisect hazard, and the prefill-logit gate is the only instrument that sees a uniform shift.
-#     * the ON path is a *rounding-level* change of the whole per-token chain (half the batch width), so it
-#       cannot meet the prefill-logit gate's absolute limits and must be judged against a same-kernel
-#       reordering control (`--family-switch`, `GREEDY-PURITY.md` §46/§92).  That is a separate, recorded
-#       point -- not something a coherence run can decide.
+#     * the ON default path is the exact F32 gather wire (A5, r569): it is bit-identical to the OFF graph
+#       at the gate point (mean KLD 0.000000, same-top-p 99.990-100.000 %) and is judged against the OFF
+#       base with the ABSOLUTE prefill-logit limits.  The BF16 gather wire (`LLAMA_SEQPAR_GATHER_BF16=1`)
+#       is an opt-in lossy A/B arm only: it is over the limits by construction and must agree with its own
+#       F32+round control (`LLAMA_SEQPAR_GATHER_BF16=1 GGML_SEQPAR_GATHER_ROUND=1`), which is arm 3b.
 #     * it must never engage outside a 2+-device `-sm tensor` prefill ubatch: decode and verify batches are
 #       1..n_draft+1 tokens, `-sm layer` and a single device have no meta device, and a ubatch below
 #       `LLAMA_SEQPAR_MIN` (512) has to say so and split nothing.  A feature that silently splits a decode
 #       graph would change the *decode* numerics of a default-on path -- the one thing the delivery's
 #       purity rules forbid.
-#
-#   And one measured limitation it keeps honest: with `LLAMA_SEQPAR_MIN` forced below 128 a token-split
-#   ubatch can overflow the thread stack inside the Meta split-state recursion (block 09's cache, section 6
-#   below).  The default cannot reach it, and this gate asserts the default still does not.
+#     * the floor is the fused hyper-connection decode band (17 tokens): a token-split ubatch inside that
+#       band selects ops the split cannot serve, so `LLAMA_SEQPAR_MIN` is clamped to 17 with one WARN and
+#       arm 6 asserts the clamp and the 16/17 boundary.
 #
 # THE ARMS (each is a fresh process; `ROCBLAS_USE_HIPBLASLT=0` throughout, `INVARIANTS.md` §44 -- qwen4exp
 # `-sm tensor` text is NOT stable across processes without the pin, so no hash below may be compared without it)
@@ -30,19 +30,17 @@
 #                               anchor is the real signal and `gate-prefill-logits.sh` is the recorded one)
 #   2  OFF identity, logits:    `gate-prefill-logits.sh --candidate-env "LLAMA_SEQPAR=0"` against the recorded
 #                               base -- mean KLD <= 0.005 / same-top-p >= 98 %, i.e. the off arm is the base
-#   3  ON calibration, logits:  TWO arms, because the wire is a choice and the mechanism is not.
-#                               3a the **F32 wire** (`LLAMA_SEQPAR_GATHER_BF16=0`), i.e. the mechanism alone, must be
-#                                  no worse than the same-kernel `-ub 256` control on both metrics
-#                                  (`gate-prefill-logits.sh --family-switch --allow-control-pass`);
-#                               3b the **shipped bf16 wire** must be its own round-only control
-#                                  (`GGML_SEQPAR_GATHER_ROUND=1`): both are measured and their KLD/top-p must agree
-#                                  within the gate's tolerance.  That is the correct control for a wire rounding,
-#                                  and it is why the bf16 wire can ship even though it is 4 % above the ubatch
-#                                  control on KLD (the F32 wire is better on both metrics and 2.1 % SLOWER than
-#                                  seqpar-off on the default chain -- `ENVIRONMENT.md` §21)
-#   4  ON text + census:        2 devices, greedy text != OFF_SHA (it engages and the numbers move), and the
-#                               `-lv 4` log must carry the engaged line, the *executed-form* census, and (with
-#                               `GGML_CUDA_ALLREDUCE=ce`) `reduce-scatter N by the comm backend`
+#   3  ON default, logits:       the shipped default (exact F32 gather wire) against the recorded OFF base, with
+#                               the ABSOLUTE limits -- expected 0.000000 / 99.990-100.000 %.  No family-switch
+#                               calibration is needed: the default IS the OFF graph's arithmetic.
+#                               3b (opt-in, not the default): the lossy BF16 wire (`LLAMA_SEQPAR_GATHER_BF16=1`)
+#                                  against its own F32+round control (`LLAMA_SEQPAR_GATHER_BF16=1
+#                                  GGML_SEQPAR_GATHER_ROUND=1`): both are compared against the OFF base and
+#                                  their KLD/top-p must agree within the gate's tolerance.  Both are over the
+#                                  absolute limits by construction (that is the cost of the opt-in arm).
+#   4  ON text + census:        2 devices, greedy text == OFF_SHA (the exact F32 wire is bit-identical to the OFF
+#                               arm), and the `-lv 4` log must carry the engaged line, the *executed-form*
+#                               census, and (with `GGML_CUDA_ALLREDUCE=ce`) `reduce-scatter N by the comm backend`
 #   5  inertness:               for every layout that must NOT split, the ON and OFF text must be identical
 #                               (`-sm layer` ON == `-sm layer` OFF; a ubatch below `LLAMA_SEQPAR_MIN` == OFF) --
 #                               a self-contained comparison, no recorded anchor -- and the `-lv 4` run of each must
@@ -67,16 +65,17 @@
 #   every arm: exit 0, non-empty text, and a GPU-fault scan of this gate's own window
 #
 # NOT covered (do not "simplify" the gate to these): the throughput claim (that is
-# `benchmarks/2026-11-15-seqpar.md`, a measurement not a gate) and the 3-card *split* numerics at 3 devices
-# (a family-switch point of their own; measured in the same record).
+# `benchmarks/2026-11-15-seqpar.md` and `benchmarks/2026-12-19-seqpar-f32-exact.md`, measurements not a gate)
+# and the 3-device split numerics (verified in the A5 matrix, not a gate arm here).
 #
 # Usage: ./scripts/gate-seqpar.sh [--model FILE.gguf] [--bin DIR] [--gpu LIST] [--record] [--keep]
-#         --record   record the prefill-logit base + control from THIS build's `LLAMA_SEQPAR=0` arm, then
-#                    run every arm (a first run on a new tree must use it; without it arm 2 needs a base
-#                    recorded from a build of the same default path).  **Run it on the PRE-change tree** --
-#                    the base is the reference a change is measured AGAINST, so recording it on the candidate
-#                    would make the candidate its own reference.  Since 2026-12-01 (after r400) a missing base says exactly that
-#                    instead of reading as a red gate (it still exits non-zero: the arm measured nothing).
+#         --record   record the prefill-logit OFF base from THIS build's `LLAMA_SEQPAR=0` arm, then run every
+#                    arm (a first run on a new tree must use it; without it arm 2/3 need a base recorded from a
+#                    build of the same OFF path; the r568->r569 transition already has the OFF base recorded in
+#                    `~/.cache/rdna-boosts/gates`).  **Run it on the PRE-change tree** -- the base is the
+#                    reference a change is measured AGAINST, so recording it on the candidate would make the
+#                    candidate its own reference.  A missing base says exactly that instead of reading as a red
+#                    gate (it still exits non-zero: the arm measured nothing).
 #         --keep     keep the log dir (`$TMP`) on a PASS; a failing run keeps it either way and prints the path.
 # Env: MODEL, BUILD_BIN, GPU, CTX, UB, N_PREDICT, EXTRA_ARGS, CHAIN (default: the build's own `auto`)
 set -uo pipefail
@@ -90,11 +89,10 @@ BUILD_BIN="${BUILD_BIN:-$HOME/llama.cpp/build-rocm/bin}"
 GPU="${GPU:-0,1}"
 CTX="${CTX:-8192}"
 UB="${UB:-1024}"
-# 64, not 32 (r470): arm 4's oracle is "the ON text differs from the OFF anchor", and at 32 tokens the
-# greedy continuation of the default Flash-Next arm no longer separates the two chains -- the mechanism is
-# live (arm 3a's F32-wire arm reads KLD 0.0105 against a 0.0144 same-kernel control) but the rounding flip
-# lands after token 32.  Measured on the r469 tree: `-n 32` ON == OFF, `-n 64` ON 91ef8940d66e != OFF
-# 55a50dee05e0.  A shorter arm is what makes this gate read as "seqpar is inert" when it is not.
+# 64, not 32 (r470): the opt-in BF16 wire arm's 64-token greedy continuation separates it from the exact/
+# OFF anchor (OFF 91ef8940d66e -> BF16 80e0fa129344) where a 32-token arm did not; the exact default wire
+# reads the OFF text and arm 4 compares them equal.  A shorter arm is what made the old gate read as
+# "seqpar is inert" when the lossy wire was not.
 N_PREDICT="${N_PREDICT:-64}"
 EXTRA_ARGS="${EXTRA_ARGS:--ncmoe 47 -ot per_layer_token_embd.*=CPU}"
 CHAIN="${CHAIN:-auto}"
@@ -158,8 +156,8 @@ missing_base() { # $1 arm label, $2 the gate-prefill-logits.sh log
     echo "      has none.  Record it ONCE, from a PRE-change tree -- the build the change under test is measured"
     echo "      against, never the build under test itself -- then re-run this gate:"
     echo "          ./scripts/gate-seqpar.sh --record"
-    echo "      ('--record' records from this gate's own \`LLAMA_SEQPAR=0\` arm plus the family-switch control, and"
-    echo "      then runs every arm.  Running it on the candidate would record the candidate AS the reference.)"
+    echo "      ('--record' records the OFF base from this gate's own \`LLAMA_SEQPAR=0\` arm and then runs every"
+    echo "      arm.  Running it on the candidate would record the candidate AS the reference.)"
     fails=$((fails + 1))
 }
 
@@ -216,39 +214,33 @@ if [ $rc -ne 0 ]; then
     fi
 fi
 
-# ---------------------------------------------------------------- arm 3: the ON calibration
+# ---------------------------------------------------------------- arm 3: the ON default logits (exact F32 wire)
 echo
-echo "==> 3a/7 ON calibration (3a: the F32-wire mechanism against the same-kernel control)"
-if [ "$RECORD" = 1 ]; then
-    "$SCRIPTS/gate-prefill-logits.sh" --ppl "$BUILD_BIN/llama-perplexity" --model "$MODEL" \
-        --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" --family-switch --record \
-        --ab "LLAMA_SEQPAR=0" --candidate-env "LLAMA_SEQPAR_GATHER_BF16=0" --allow-control-pass \
-        > "$TMP/kld-on.log" 2>&1
-    rc=$?
-else
-    "$SCRIPTS/gate-prefill-logits.sh" --ppl "$BUILD_BIN/llama-perplexity" --model "$MODEL" \
-        --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" --family-switch \
-        --candidate-env "LLAMA_SEQPAR_GATHER_BF16=0" --allow-control-pass > "$TMP/kld-on.log" 2>&1
-    rc=$?
-fi
-grep -E "mean KLD|same top p|control|PASS|FAIL|base not found" "$TMP/kld-on.log" | sed 's/^/    /'
+echo "==> 3/7 ON default (exact F32 gather wire) vs the recorded OFF base (absolute limits)"
+"$SCRIPTS/gate-prefill-logits.sh" --ppl "$BUILD_BIN/llama-perplexity" --model "$MODEL" \
+    --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" \
+    > "$TMP/kld-default.log" 2>&1
+rc=$?
+grep -E "mean KLD|same top p|PASS|FAIL|base not found" "$TMP/kld-default.log" | sed 's/^/    /'
 if [ $rc -ne 0 ]; then
-    if grep -q "base not found:" "$TMP/kld-on.log"; then
-        missing_base "arm 3a (the F32-wire mechanism vs the same-kernel control)" "$TMP/kld-on.log"
+    if grep -q "base not found:" "$TMP/kld-default.log"; then
+        missing_base "arm 3 (the default exact F32 wire vs OFF)" "$TMP/kld-default.log"
     else
-        bad "arm 3a: the F32-wire mechanism is worse than the same-kernel control"
+        bad "arm 3: the default exact F32 wire diverged from the OFF base"
     fi
 fi
 
 echo
-echo "==> 3b/7 the shipped bf16 wire against its own round-only control (no link saving, same values)"
-kld_arm() {   # $1 tag, $2 extra env (may be empty)
+echo "==> 3b/7 the opt-in lossy bf16 wire against its own round-only control (not the shipped default)"
+# Both arms are over the absolute limits by construction; the assertion is that the bf16 wire's KLD/top-p
+# equals the F32-wire-then-round-in-place control (GGML_SEQPAR_GATHER_ROUND=1 needs the graph wire=1 too).
+kld_arm() {   # $1 tag, $2 extra env (word-split)
     env $2 "$SCRIPTS/gate-prefill-logits.sh" --ppl "$BUILD_BIN/llama-perplexity" --model "$MODEL" \
-        --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" --family-switch \
+        --device "$GPU" --sm tensor --extra "$EXTRA_ARGS" \
         --candidate-env "LLAMA_SEQPAR=1" > "$TMP/kld-$1.log" 2>&1
 }
-kld_arm bf16  "GGML_SEQPAR_GATHER_BF16=1"
-kld_arm round "GGML_SEQPAR_GATHER_ROUND=1"
+kld_arm bf16  "LLAMA_SEQPAR_GATHER_BF16=1"
+kld_arm round "LLAMA_SEQPAR_GATHER_BF16=1 GGML_SEQPAR_GATHER_ROUND=1"
 kld_val() { grep -oE "mean KLD = [-0-9.]+" "$TMP/kld-$1.log" | head -1 | grep -oE "[-0-9.]+$"; }
 top_val() { grep -oE "same top p = [-0-9.]+" "$TMP/kld-$1.log" | head -1 | grep -oE "[-0-9.]+$"; }
 KLD_BF16="$(kld_val bf16)";   TOPP_BF16="$(top_val bf16)"
@@ -256,14 +248,13 @@ KLD_ROUND="$(kld_val round)"; TOPP_ROUND="$(top_val round)"
 note "bf16 wire:  KLD $KLD_BF16  top-p $TOPP_BF16 %"
 note "round-only: KLD $KLD_ROUND  top-p $TOPP_ROUND %"
 if [ -z "$KLD_BF16" ] || [ -z "$KLD_ROUND" ]; then
-    # 3b compares against the family-switch base arm 3a records, so a box with no base fails HERE too
     if grep -q "base not found:" "$TMP/kld-bf16.log" 2>/dev/null; then
-        missing_base "arm 3b (the shipped bf16 wire vs its round-only control)" "$TMP/kld-bf16.log"
+        missing_base "arm 3b (the opt-in bf16 wire vs its round-only control)" "$TMP/kld-bf16.log"
     else
         bad "arm 3b: one of the two wire arms produced no KLD"
     fi
 else
-    python3 - "$KLD_BF16" "$KLD_ROUND" "$TOPP_BF16" "$TOPP_ROUND" <<'PYEOF' || bad "arm 3b: the bf16 wire is not its own round-only control"
+    python3 - "$KLD_BF16" "$KLD_ROUND" "$TOPP_BF16" "$TOPP_ROUND" <<'PYEOF' || bad "arm 3b: the opt-in bf16 wire is not its own round-only control"
 import sys
 kb, kr, tb, tr = (float(x) for x in sys.argv[1:5])
 if abs(kb - kr) > max(0.001, 0.10 * max(kb, kr)):
@@ -281,7 +272,10 @@ cli on "$TMP/on.log" "$GPU" || true
 ON_SHA="$(sha "$TMP/on.log")"
 note "sha=$ON_SHA  (the OFF anchor is $OFF_SHA)"
 [ -n "$ON_SHA" ] || bad "arm 4: no generated text"
-[ "$ON_SHA" != "$OFF_SHA" ] || bad "arm 4: the ON arm engaged but produced the OFF text -- check that -ub >= LLAMA_SEQPAR_MIN"
+# A5 (r569): the shipped default wire is the exact F32 wire, so the ON text must be the OFF text; the census
+# below is what proves the split actually engaged (non-vacuity).  The opt-in BF16 wire is the arm whose text
+# moves, and arm 3b grades its logits.
+[ "$ON_SHA" = "$OFF_SHA" ] || bad "arm 4: the default ON text differs from OFF (expected the exact F32 wire to be bit-identical)"
 cli on4 "$TMP/on-lv4.log" "$GPU" || true   # same arm, -lv 4: a census arm is a SEPARATE run (AGENTS.md, -lv table)
 env GGML_CUDA_ALLREDUCE="$CHAIN" HIP_VISIBLE_DEVICES="$GPU" \
     timeout 1800 "$BUILD_BIN/llama-cli" -m "$MODEL" -sm tensor $EXTRA_ARGS \
@@ -423,9 +417,10 @@ fi
 
 echo
 if [ $fails -eq 0 ]; then
-    echo "==> PASS: sequence parallelism (off inert, the mechanism within the same-kernel calibration, the shipped"
-    echo "          wire its own round-only control, never splits a non-prefill graph, MIN is clamped to the"
-    echo "          fused-HC band's floor of 17, and -sm relaxed-tensor engages with the -sm tensor text)"
+    echo "==> PASS: sequence parallelism (off inert, the default exact F32 wire within the absolute limits and"
+    echo "          reading the OFF text, the opt-in bf16 wire its own round-only control, never splits a"
+    echo "          non-prefill graph, MIN is clamped to the fused-HC band's floor of 17, and -sm relaxed-tensor"
+    echo "          engages with the -sm tensor text)"
     exit 0
 fi
 echo "==> FAIL: $fails check(s) failed"

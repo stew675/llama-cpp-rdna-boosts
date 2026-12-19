@@ -54,6 +54,44 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.008 amendment (r569, correctness audit A5): exact F32 seqpar gather wire default ON + full-batch MMB dispatch hint, blocks `0000` + `0006` + `0012`
+
+**What it carries.**  (1) Block `0012` (`src/models/qwen4exp.cpp`): `sp_wire` now defaults to **0** — the exact
+F32 gather wire for the per-layer `hc_mixed` gathers (`LLAMA_SEQPAR_GATHER_BF16=1` keeps the old lossy bf16 wire
+as an opt-in A/B arm, with `GGML_SEQPAR_GATHER_BF16=1 GGML_SEQPAR_GATHER_ROUND=1` its round-only control); the
+shared-expert gate (`ffn_gate_inp_shexp`, an F32 weight) marks its MUL_MAT with the full token count when seqpar
+splits (`cur_full != nullptr`).  (2) Block `0000` (`ggml.h`/`ggml.c`): new `ggml_mul_mat_set_full_tokens(t, n)`
+API storing the full batch token count in `op_params[2]` for a MUL_MAT on a token-split slice; unmarked nodes
+(including every `LLAMA_SEQPAR=0` graph) are unchanged.  (3) Block `0006` (`mmb.cu`): `ggml_cuda_mmb_supported_mm`
+reads that hint for its token-count floors (`mmb_min_t` / `bf16_min_t` / the GSU3 admission boundary and the tall
+shape test) while shape and grid use the actual local token count.
+
+**Why.**  The r568 baseline showed the bf16 gather wire was the only over-limit A5 arm (0.012732 / 96.461 % at
+the Flash-Next gate point) while the F32 wire was bit-identical to `LLAMA_SEQPAR=0`.  The matrix then found the
+Qwen4-35B-A3B family at 0.020393 / 94.608 % (UD-Q4_K_XL), 0.023367 / 94.902 % (UD-IQ4_XS) and 0.021819 / 93.971 %
+(Q8_0) at ub512 with the F32 wire: the F32 shared-expert gate's MMB tiny-M path is admitted only at
+`T >= mmb_min_t` (512), so seqpar's token-local `T/n` slice fell below the floor to a different kernel than the
+OFF graph.  The full-batch hint restores OFF's arithmetic without changing the local slice's shape or grid; the
+OFF path and `LLAMA_SEQPAR=0` are bit-identical to r568.  Per-site bf16 wire selection was measured and declined
+(attention-only 0.012924, FFN-only 0.012326, both 0.012732 KLD: every gathered `hc_mixed` also feeds a
+quantized-weight GEMM whose src1 quantization is not bf16-equivalent).  The remaining ~4 % wire cost is PCIe link
+bytes (campaign `wip/seqpar-gather-overlap/`).
+
+**Verified (local r569 tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`, derived tip `617e05cec`).**  Default F32
+wire vs the recorded pre-change `LLAMA_SEQPAR=0` bases: **0.000000 / 99.990-100.000 %** across the Flash-Next
+GSQ-IQ3_XXS gate point, ub1024/2048/4096, ub2048 ctx2048 ch10, 3 devices, `LLAMA_SEQPAR_RS=0`,
+`-sm relaxed-tensor`, `GGML_CUDA_ALLREDUCE=ce`, GSQ-RCO-IQ3_S / IQ4_NL PROJFIX / STEW675-IQ4_NL, and Qwen4-35B-A3B
+UD-Q4_K_XL (ub512/1024/2048) / UD-IQ4_XS / Q8_0 (3 devices); greedy text Flash-Next OFF = default F32
+`91ef8940d66e` (BF16 opt-in `80e0fa129344`), Qwen4 UD-Q4_K_XL OFF = default F32 `f6dca7b22ebd`.  `gate-seqpar.sh`
+re-cut PASS (default exact F32 arm -0.000000 / 100.000 %; opt-in BF16 0.012732 / 96.461 % == round-only control;
+ON text == OFF text; census executed `reduce-scatter 3 / token all_gather 5` by the copy engine; inertness/floor/
+relaxed arms PASS; GPU faults clean); canonical `gate-prefill-logits.sh` 0.000017 / 99.922 % PASS; whole-set `all`
+build rc 0; `validate-set.sh` PASS; rung 0 unexplained; closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK;
+GPU journal clean.  Throughput (interleaved, `llama-bench -p 8192/31500 -b/-ub 4096`): F32 default +8.8-9.0 % over
+OFF on 2 devices (auto/ce), +4.3-5.4 % on 3; 4.1-4.8 % (2 dev) / 7.1-7.3 % (3 dev) below the bf16 arm; batched
+`-npl 1,4,8` prefill +5.4 / +11.0 / +11.4 % with decode flat.  Record: `benchmarks/2026-12-19-seqpar-f32-exact.md`,
+`wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`, `INVARIANTS.md` r569, `WORKLOG.md` 261219.008.
+
 ### 261219.005 amendment (r568 follow-up, correctness audit A6): load-time hint for the BF16 dense legacy arm, block `0000`
 
 **What it carries.**  `src/llama-model.cpp` (block `0000`; no block added or renumbered): at the end of

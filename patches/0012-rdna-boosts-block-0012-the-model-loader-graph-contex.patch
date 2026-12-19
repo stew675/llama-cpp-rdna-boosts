@@ -1,4 +1,4 @@
-From d1fcb3fae540e9a41d78b05be2ee87cd3ddc2ed0 Mon Sep 17 00:00:00 2001
+From 51a2724361c5c1aa111b4ae040d4ce27d94bff7c Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -284,6 +284,15 @@ r561 (contributor PR #559, register @zhq445078388): `llama_state_seq_compat_id` 
 window/pool/MTP/fusion flags, and per-layer indexer RoPE parameters when the model
 has an indexer; KV rotation (`n_rot_k`/`n_rot_v`) was already covered by the memory layout hash.  This
 keeps the server's disk prompt-cache compat id sensitive to the resolved context state.
+
+r569 (correctness audit A5): the shipped seqpar gather wire is the exact F32 wire
+(`LLAMA_SEQPAR_GATHER_BF16` default 0; `=1` remains the opt-in lossy bf16 A/B arm and
+`GGML_SEQPAR_GATHER_ROUND=1` its F32+round control).  The shared-expert gate (`ffn_gate_inp_shexp`,
+F32 weight) marks its MUL_MAT with the full token count (`ggml_mul_mat_set_full_tokens`) under
+seqpar so its tiny-M MMB floor matches the OFF graph: bit-identical to `LLAMA_SEQPAR=0` across the
+A5 matrix (Flash-Next and Qwen4, 2/3 devices, auto/ce, relaxed-tensor).  Per-site BF16 wire was
+tested and declined (both gather sites diverge on quantized models).  Record RESOLUTION-A5.md,
+benchmarks/2026-12-19-seqpar-f32-exact.md, INVARIANTS.md r569.
 ---
  common/common.cpp                             |   30 +
  common/common.h                               |   21 +
@@ -330,7 +339,7 @@ keeps the server's disk prompt-cache compat id sensitive to the resolved context
  ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  531 ++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  434 ++-
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh     |   13 +
- ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  170 ++
+ ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  170 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |  698 +++++
  ggml/src/ggml-cuda/graph.cuh                  |    4 +
  ggml/src/ggml-cuda/gtt-expert-store.cu        |   83 +
@@ -349,7 +358,7 @@ keeps the server's disk prompt-cache compat id sensitive to the resolved context
  ggml/src/ggml-cuda/mmvf.cu                    |    6 +-
  ggml/src/ggml-cuda/mmvq-ksplit-body.inc       |    1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |    5 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 2211 +++++++++++++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 2211 ++++++++++++-
  ggml/src/ggml-cuda/moe-expert-cache.h         |   42 +
  ggml/src/ggml-cuda/norm-gated.cu              |    4 +
  ggml/src/ggml-cuda/norm.cu                    |   38 +-
@@ -422,7 +431,7 @@ keeps the server's disk prompt-cache compat id sensitive to the resolved context
  src/models/dflash2.cpp                        |   19 +-
  src/models/gemma4-assistant.cpp               |   16 +-
  src/models/models.h                           |  122 +-
- src/models/qwen4exp.cpp                       | 2717 ++++++++++++++---
+ src/models/qwen4exp.cpp                       | 2724 ++++++++++++++---
  src/models/step35.cpp                         |   16 +-
  tests/CMakeLists.txt                          |    5 +-
  tests/test-backend-meta-plan.cpp              |  187 ++
@@ -434,7 +443,7 @@ keeps the server's disk prompt-cache compat id sensitive to the resolved context
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 149 files changed, 19468 insertions(+), 1231 deletions(-)
+ 149 files changed, 19475 insertions(+), 1231 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -685,10 +694,10 @@ index a662f4701..fb413c14e 100644
  GGML_BACKEND_API int  ggml_backend_cuda_transport_bufs(void);
  GGML_BACKEND_API void ggml_backend_cuda_transport_bufs_set(int n);
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 02f22e497..cf44fd57f 100644
+index be91b5d89..5c7df6f1d 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2483,6 +2483,25 @@ extern "C" {
+@@ -2490,6 +2490,25 @@ extern "C" {
      // a token's own sequence is a per-SEQUENCE property and one row per stream cannot express it.
      // `q_vis_col` is [n_tps, n_stream] I32 and names the token's column; NULL = a one-sequence batch
      // (column 0, the pre-#445 form, byte-identical).
@@ -714,7 +723,7 @@ index 02f22e497..cf44fd57f 100644
      GGML_API struct ggml_tensor * ggml_kv_pool(
              struct ggml_context * ctx,
              struct ggml_tensor  * ids,
-@@ -2542,6 +2561,30 @@ extern "C" {
+@@ -2549,6 +2568,30 @@ extern "C" {
              int                   k);
  
      // issue #445: the per-token column into `cell_pos` (see ggml_flash_attn_qsa_set_vis_col).
@@ -745,7 +754,7 @@ index 02f22e497..cf44fd57f 100644
      GGML_API bool ggml_indexer_key_type_supported(enum ggml_type type);
  
      GGML_API struct ggml_tensor * ggml_indexer_score(
-@@ -2552,6 +2595,7 @@ extern "C" {
+@@ -2559,6 +2602,7 @@ extern "C" {
              struct ggml_tensor  * q,
              struct ggml_tensor  * w,
              struct ggml_tensor  * bias,
@@ -753,7 +762,7 @@ index 02f22e497..cf44fd57f 100644
              int                   r,
              float                 eps,
              int                   n_dims,
-@@ -2746,6 +2790,7 @@ extern "C" {
+@@ -2753,6 +2797,7 @@ extern "C" {
      // op params: [0] = K, [1] = n_pend (replay only, 0 without), [2] = keep (replay only).
      // The delivery's rollback is the REPLAY form (ggml_gated_delta_net_ext below, campaign TODO #401); the
      // K-snapshot form is upstream's deprecated one and is kept for upstream's callers and tests.
@@ -761,7 +770,7 @@ index 02f22e497..cf44fd57f 100644
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
              struct ggml_tensor  * k,
-@@ -2753,12 +2798,18 @@ extern "C" {
+@@ -2760,12 +2805,18 @@ extern "C" {
              struct ggml_tensor  * g,
              struct ggml_tensor  * beta,
              struct ggml_tensor  * state,
@@ -781,7 +790,7 @@ index 02f22e497..cf44fd57f 100644
      GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
-@@ -2773,7 +2824,6 @@ extern "C" {
+@@ -2780,7 +2831,6 @@ extern "C" {
              struct ggml_tensor  * n_rep,
              bool                  keep);
  
@@ -789,7 +798,7 @@ index 02f22e497..cf44fd57f 100644
      // DSA lightning indexer
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
-@@ -2860,6 +2910,27 @@ extern "C" {
+@@ -2867,6 +2917,27 @@ extern "C" {
              struct ggml_tensor  * score,
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
@@ -14503,7 +14512,7 @@ index c3c13163e..5ffb9f625 100644
          for (int j=1;j<4;++j) { if (t->nb[j]%ts != 0) { return false; } }
      }
 diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
-index e56035e03..6b8518dcb 100644
+index 925576bd4..c9c5dab5d 100644
 --- a/ggml/src/ggml-cuda/mmb.cu
 +++ b/ggml/src/ggml-cuda/mmb.cu
 @@ -91,6 +91,7 @@ __device__ __forceinline__ v8f mmb_wmma_f16(mmb_frag_t a, mmb_frag_t b, v8f c) {
@@ -15391,7 +15400,7 @@ index e56035e03..6b8518dcb 100644
      if (e.buf && cap < n) { ctx.pool_stack_kill(e.buf); e.buf = nullptr; }
      if (!e.buf) {
          e.buf = new ggml_cuda_pool_alloc<uint16_t>(ctx.pool(), n);
-@@ -7221,10 +7748,12 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -7231,10 +7758,12 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
          const ggml_tensor * x_root = src1;
          while (x_root->view_src) x_root = x_root->view_src;
          const uint16_t * Xh = ggml_cuda_mmb_is_bf16_only(x_root) ? ggml_cuda_mmb_cache_lookup(x_root)
@@ -15404,7 +15413,7 @@ index e56035e03..6b8518dcb 100644
      const uint8_t * W = (const uint8_t *) src0->data; float * D = (float *) dst->data;
      // The tall tile is a 384-row panel, so an M below this wastes most of it.  The model emits an M=4
      // (HC inject) GEMM that otherwise takes the tall tile for 4 of 384 rows; the reference routes it
-@@ -7248,6 +7777,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
+@@ -7258,6 +7787,7 @@ void ggml_cuda_mul_mat_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor *
      // consumer reads that BF16 copy instead of round-tripping the F32 tensor.  The mark alone is
      // enough to allocate the slot; mmb_hc16() keeps the historical "always allocate" behaviour
      // for A/B (with an F32 store left in place because the mark is what suppresses it).
@@ -15412,7 +15421,7 @@ index e56035e03..6b8518dcb 100644
      bool store_f32 = !(Dh && ggml_cuda_mmb_is_bf16_only(dst));
      if (ggml_cuda_mmb_blk16() && !Dh && ggml_cuda_mmb_is_bf16_only(dst) && (M & 7) == 0) {
          Dh = (uint16_t *) dst->data; store_f32 = false;
-@@ -7396,30 +7926,178 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
+@@ -7406,30 +7936,178 @@ bool ggml_cuda_mmb_res16() { return mmb_policy<int>([](int d) { const char * e =
  // Validated weight layouts for hc_gate_mix_kernel: 0=IQ4_NL, 1=Q8_0, 2=BF16.
  // F16 is deliberately excluded (converting F16 -> BF16 loses 3 mantissa bits);
  // Q5_K/Q5_0 are excluded (no real-model T >= 256 KLD validation; only seen on nextn layers).
@@ -15591,7 +15600,7 @@ index e56035e03..6b8518dcb 100644
          const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
          const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
      if (w->type == GGML_TYPE_Q4_K) {
-@@ -7516,6 +8194,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -7526,6 +8204,7 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
      ggml_cuda_pool_alloc<uint32_t> desc_small(ctx.pool(), nsmall_max);
      mmb_build_desc2<<<1, 1024, 0, stream>>>(bounds.get(), desc_big.get(), desc_small.get(), E, nbig_max, nsmall_max, BN, BN_SMALL, THRESH);
  
@@ -15599,7 +15608,7 @@ index e56035e03..6b8518dcb 100644
      uint16_t * Dh = (mmb_down16_flag() && ggml_cuda_mmb_is_bf16_only(dst)) ? (uint16_t *) dst->data : nullptr;
      const bool store_f32 = Dh == nullptr;
      if (Dh) { static unsigned hits = 0; if (mmb_dbg() && hits++ < 2) fprintf(stderr, "MMB_DOWN16 routed down BF16 in place: M=%d K=%d rows=%d\n", M, K, n_rows); }
-@@ -7547,6 +8226,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
+@@ -7557,6 +8236,7 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
  }
  
  static void mmb_routed_glu_kernel_dispatch(const ggml_tensor * gw, dim3 gbig, dim3 gsmall, cudaStream_t stream,
@@ -15607,7 +15616,7 @@ index e56035e03..6b8518dcb 100644
          const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
          const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
      if (gw->type == GGML_TYPE_Q4_K) {
-@@ -7668,6 +8348,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -7678,6 +8358,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
      if (!w) return;
      if (mmb_is_resident_q6k(w)) {
          if (!mmb_shadow_q6k() || g_mmb_shadow.count(w->data) > 0) return;
@@ -15615,7 +15624,7 @@ index e56035e03..6b8518dcb 100644
          if (g_mmb_shadow_bytes + bytes > mmb_shadow_cap()) { fprintf(stderr, "MMB_SHADOW cap reached; %s stays Q6_K\n", w->name); return; }
          uint16_t * buf = nullptr;
          if (cudaMalloc((void **) &buf, bytes) != cudaSuccess) { fprintf(stderr, "MMB_SHADOW alloc failed (%zu bytes)\n", bytes); return; }
-@@ -7681,10 +8362,13 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
+@@ -7691,10 +8372,13 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
      const bool concat = mmb_is_row_concat(w);
      if (!concat && !mmb_is_resident_iq4(w)) return;
      if (concat ? g_mmb_shadow_pair.count({w->src[0]->data, w->src[1]->data}) > 0 : g_mmb_shadow.count(w->data) > 0) return;
@@ -15629,7 +15638,7 @@ index e56035e03..6b8518dcb 100644
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n0 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[0]->data, buf, n0 / 32);
          mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);
          g_mmb_shadow_pair[{w->src[0]->data, w->src[1]->data}] = buf;
-@@ -8153,6 +8837,24 @@ void ggml_cuda_mmb_fp8_note_declined(int device, const ggml_tensor * src0, const
+@@ -8163,6 +8847,24 @@ void ggml_cuda_mmb_fp8_note_declined(int device, const ggml_tensor * src0, const
  void ggml_cuda_mmb_fp8_log_census(int device) {
  #if defined(GGML_USE_HIP)
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
@@ -22398,10 +22407,10 @@ index 16df68a7a..0f7b0bd02 100644
          if (MASK_ENABLE && (!USE_MASK_OPT || (mask_opt_bits != MASK_OPT_ALL_ZERO && mask_opt_bits != MASK_OPT_ALL_NEG_INF))) {
              if (tid < Bc && col_live[tid] == 0) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7c615c650..2b996c106 100644
+index f992ff32c..d8c3a976b 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5914,6 +5914,7 @@ struct ggml_tensor * ggml_flash_attn_qsa(
+@@ -5922,6 +5922,7 @@ struct ggml_tensor * ggml_flash_attn_qsa(
          GGML_ASSERT(cell_vis->type == GGML_TYPE_I32 && q_vis->type == GGML_TYPE_I32);
          // [n_kv, n_col, n_stream]: n_col is the number of distinct sequences of the ubatch (issue #445;
          // 1 for the single-sequence case, where the layout is the pre-#445 [n_kv, n_stream])
@@ -22409,7 +22418,7 @@ index 7c615c650..2b996c106 100644
          GGML_ASSERT(q_vis->ne[0]    == q->ne[1] && q_vis->ne[1]    == q->ne[3]);
      }
  
-@@ -5958,6 +5959,8 @@ void ggml_flash_attn_qsa_set_packed(
+@@ -5966,6 +5967,8 @@ void ggml_flash_attn_qsa_set_packed(
  
      const struct ggml_tensor * k = a->src[1];   // permuted [D, n_kv, n_head_kv]
      GGML_ASSERT(packed_keys->type   == GGML_TYPE_F16 || packed_keys->type   == GGML_TYPE_BF16 || packed_keys->type   == GGML_TYPE_Q8_0);
@@ -22418,7 +22427,7 @@ index 7c615c650..2b996c106 100644
      GGML_ASSERT(ggml_is_contiguous(packed_keys) && ggml_is_contiguous(packed_values));
      // the natural view swaps k's dims 1 and 2: [D, n_head_kv, n_kv]
      GGML_ASSERT(packed_keys->ne[0]   == k->ne[0] && packed_keys->ne[1]   == k->ne[2] && packed_keys->ne[2]   == k->ne[1] && packed_keys->ne[3]   == 1);
-@@ -5968,6 +5971,23 @@ void ggml_flash_attn_qsa_set_packed(
+@@ -5976,6 +5979,23 @@ void ggml_flash_attn_qsa_set_packed(
  }
  
  // issue #445: the per-token cell column of the derived visibility (cell_vis is [n_kv, n_col, n_stream])
@@ -22442,7 +22451,7 @@ index 7c615c650..2b996c106 100644
  void ggml_flash_attn_qsa_set_kv_idx(
          struct ggml_tensor * a,
          struct ggml_tensor * kv_idx) {
-@@ -6112,6 +6132,7 @@ struct ggml_tensor * ggml_indexer_top_k(
+@@ -6120,6 +6140,7 @@ struct ggml_tensor * ggml_indexer_top_k(
          GGML_ASSERT(q_pos != NULL && cell_pos->type == GGML_TYPE_I32 && q_pos->type == GGML_TYPE_I32);
          GGML_ASSERT(cell_pos->ne[0] == cell_blk->ne[0]);
          // [n_kv, n_col, n_stream]: one cell column per distinct sequence of the ubatch (issue #445)
@@ -22450,7 +22459,7 @@ index 7c615c650..2b996c106 100644
          GGML_ASSERT(q_pos->ne[0] == score->ne[1]);
          GGML_ASSERT(q_pos->ne[1] == score->ne[2]);
      }
-@@ -6149,6 +6170,22 @@ struct ggml_tensor * ggml_indexer_top_k(
+@@ -6157,6 +6178,22 @@ struct ggml_tensor * ggml_indexer_top_k(
  }
  
  // issue #445: the per-token cell_pos column of a batch with more than one sequence
@@ -22473,7 +22482,7 @@ index 7c615c650..2b996c106 100644
  bool ggml_indexer_key_type_supported(enum ggml_type type) {
      switch (type) {
          case GGML_TYPE_F32:
-@@ -6174,6 +6211,7 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6182,6 +6219,7 @@ struct ggml_tensor * ggml_indexer_score(
          struct ggml_tensor  * q,
          struct ggml_tensor  * w,
          struct ggml_tensor  * bias,
@@ -22481,7 +22490,7 @@ index 7c615c650..2b996c106 100644
          int                   r,
          float                 eps,
          int                   n_dims,
-@@ -6193,11 +6231,16 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6201,11 +6239,16 @@ struct ggml_tensor * ggml_indexer_score(
      GGML_ASSERT(blk_pos->type  == GGML_TYPE_I32);
      GGML_ASSERT(q->type        == GGML_TYPE_F32);
      GGML_ASSERT(w->type        == GGML_TYPE_F32);
@@ -22498,7 +22507,7 @@ index 7c615c650..2b996c106 100644
      GGML_ASSERT(q->ne[2] == k->ne[2]);
      // derived-cache path: both or neither; the pool must match the block geometry and the
      // range leaf must carry 2*n_stream per-stream limits
-@@ -6211,6 +6254,8 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6219,6 +6262,8 @@ struct ggml_tensor * ggml_indexer_score(
      const int64_t n_blocks = blk_cells->ne[0] / r;
  
      // the fused path serves the decode/verify band (n_tps <= 8 query tokens per stream)
@@ -22507,7 +22516,7 @@ index 7c615c650..2b996c106 100644
      result->op     = GGML_OP_INDEXER_SCORE;
      result->src[0] = k;
      result->src[1] = blk_cells;
-@@ -6237,6 +6282,8 @@ struct ggml_tensor * ggml_indexer_score(
+@@ -6245,6 +6290,8 @@ struct ggml_tensor * ggml_indexer_score(
      ggml_set_op_params_i32(result, 12, sections[2]);
      ggml_set_op_params_i32(result, 13, sections[3]);
      ggml_set_op_params_f32(result, 14, eps);
@@ -22516,7 +22525,7 @@ index 7c615c650..2b996c106 100644
      return result;
  }
  
-@@ -6271,6 +6318,7 @@ struct ggml_tensor * ggml_indexer_fill(
+@@ -6279,6 +6326,7 @@ struct ggml_tensor * ggml_indexer_fill(
      GGML_ASSERT(blk_cells->ne[0] % r == 0);
      GGML_ASSERT(k->ne[0] == w->ne[0]);
      GGML_ASSERT(n_dims <= k->ne[0] && n_dims % 2 == 0);
@@ -32382,7 +32391,7 @@ index 5c53fe70f..0825386be 100644
  
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index a66763017..23e53f80f 100644
+index a66763017..bfa7839ba 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,10 +4,23 @@
@@ -33198,10 +33207,10 @@ index a66763017..23e53f80f 100644
 +        n_sp_scatter++;
 +        return t;
 +    };
-+    // the per-layer hc_mixed gathers ship bf16 (the BF16 GEMMs over them round their src1 to bf16 anyway; it rounds
-+    // exactly as its F32-wire round-only control, GGML_SEQPAR_GATHER_ROUND=1); the residual-stream gathers stay F32.
-+    // Default on, LLAMA_SEQPAR_GATHER_BF16=0: F32 wire
-+    static const int sp_wire = [] { const char * e = getenv("LLAMA_SEQPAR_GATHER_BF16"); return e == nullptr || atoi(e) != 0 ? 1 : 0; }();
++    // the per-layer hc_mixed gathers ship F32 by default: the exact wire is bit-identical to LLAMA_SEQPAR=0
++    // (A5).  LLAMA_SEQPAR_GATHER_BF16=1 selects the opt-in lossy bf16 wire (it rounds its activation to bf16,
++    // exactly as its F32-wire round-only control GGML_SEQPAR_GATHER_ROUND=1); the residual-stream gathers stay F32.
++    static const int sp_wire = [] { const char * e = getenv("LLAMA_SEQPAR_GATHER_BF16"); return e != nullptr && atoi(e) != 0 ? 1 : 0; }();
 +    auto sp_gather = [&](ggml_tensor * t, int wire = 0) {
 +        t = ggml_all_gather_wire(ctx0, t, wire);
 +        ggml_build_forward_expand(gf, t);
@@ -35490,7 +35499,7 @@ index a66763017..23e53f80f 100644
              model.layers[il].ffn_gate_inp,
              model.layers[il].ffn_up_exps,
              model.layers[il].ffn_gate_exps,
-@@ -2294,16 +3835,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -2294,18 +3835,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
      }
  
      // shared experts, as in the Qwen3Next reference
@@ -35507,8 +35516,17 @@ index a66763017..23e53f80f 100644
 +    if (ffn_shexp != nullptr) {
          // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
          ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
++        if (cur_full != nullptr) {
++            // A5/Qwen4: the shared-expert gate is an F32 weight; its tiny-M MMB path is admitted on a
++            // token-count floor, so the token-split local slice below the floor would take a different
++            // kernel than the full-token OFF run.  Tell the dispatch the full token count (the shape and
++            // grid still use the local slice) -- same arithmetic as OFF, no gather, no split change.
++            ggml_mul_mat_set_full_tokens(shared_gate, (int32_t) n_tokens);
++        }
          cb(shared_gate, "shared_expert_gate", il);
-@@ -2327,11 +3859,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ 
+         shared_gate = ggml_sigmoid(ctx0, shared_gate);
+@@ -2327,11 +3866,40 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
  // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
  
@@ -35553,7 +35571,7 @@ index a66763017..23e53f80f 100644
      llm_graph_input_ple(const llama_model_qwen4exp & pmodel,
                          const llama_kv_cache_context * mctx,
                          int n_threads) : pmodel(pmodel), mctx(mctx), n_threads(n_threads) {}
-@@ -2341,19 +3902,17 @@ public:
+@@ -2341,19 +3909,17 @@ public:
  
      bool can_reuse(const llm_graph_params & params) override {
          mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
@@ -35575,7 +35593,7 @@ index a66763017..23e53f80f 100644
      // the predecessor tokens live in the attention KV cells (ext.tok)
      const llama_kv_cache_context * mctx;
  
-@@ -2365,25 +3924,26 @@ public:
+@@ -2365,25 +3931,26 @@ public:
      std::vector<float> emb_scratch;
  };
  
@@ -35611,7 +35629,7 @@ index a66763017..23e53f80f 100644
      const int64_t n_prev   = n_gram - 1;
  
      std::vector<int32_t> idx(n_heads * n_tokens);
-@@ -2425,35 +3985,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -2425,35 +3992,185 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
          }
  
          for (int64_t n = 2; n <= n_gram; ++n) {
@@ -35808,7 +35826,7 @@ index a66763017..23e53f80f 100644
  }
  
  // Read a conv history out of its own recurrent row and write the new tail back.
-@@ -2471,10 +4181,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -2471,10 +4188,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
          return ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
      }
  
@@ -35823,7 +35841,7 @@ index a66763017..23e53f80f 100644
  
      const int64_t n_seqs    = ubatch.n_seqs;
      const int64_t row_total = conv_states_all->ne[0];
-@@ -2494,6 +4208,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -2494,6 +4215,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
      build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
@@ -35832,7 +35850,7 @@ index a66763017..23e53f80f 100644
  
      return conv_input;
  }
-@@ -2503,7 +4219,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -2503,7 +4226,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
      const int64_t n_heads = hparams.ple_n_heads;
  
      // the attention cells see every ubatch regardless of the layer types
@@ -35879,7 +35897,7 @@ index a66763017..23e53f80f 100644
  
      ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
      ggml_set_input(ple_inp->rows);
-@@ -2578,31 +4332,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+@@ -2578,31 +4339,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
              ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
              hist, hc_dim, il);
  

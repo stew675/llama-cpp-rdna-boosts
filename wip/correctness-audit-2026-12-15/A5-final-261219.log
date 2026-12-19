@@ -1,0 +1,50 @@
+==> sequence-parallelism gate (block 12, LLAMA_SEQPAR)
+    bin=/home/stew675/llama.cpp/build-rocm/bin  model=Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf  gpu=0,1 (2)  ctx=8192 ub=1024 n=64
+    extra='-ncmoe 47 -ot per_layer_token_embd.*=CPU'  chain=auto  logs=/tmp/tmp.eMa3p14fPc
+
+==> 1/7 OFF identity (text): LLAMA_SEQPAR=0
+    sha=91ef8940d66e
+
+==> 2/7 OFF identity (prefill logits) vs the recorded base
+        thresholds: mean KLD <= 0.005, same-top-p >= 98.0%
+        mean KLD = -0.000000   (limit 0.005)
+        same top p = 100.000 %   (floor 98.0 %)
+    ==> PASS: prefill logits within rounding tolerance of the base
+
+==> 3/7 ON default (exact F32 gather wire) vs the recorded OFF base (absolute limits)
+        thresholds: mean KLD <= 0.005, same-top-p >= 98.0%
+        mean KLD = -0.000000   (limit 0.005)
+        same top p = 100.000 %   (floor 98.0 %)
+    ==> PASS: prefill logits within rounding tolerance of the base
+
+==> 3b/7 the opt-in lossy bf16 wire against its own round-only control (not the shipped default)
+    bf16 wire:  KLD 0.012732  top-p 96.461 %
+    round-only: KLD 0.012732  top-p 96.461 %
+    identical within the gate's tolerance (KLD <= 1e-3 or 10 %, top-p <= 0.2 pt)
+
+==> 4/7 ON text + executed-form census (2 devices, GGML_CUDA_ALLREDUCE=auto)
+    sha=91ef8940d66e  (the OFF anchor is 91ef8940d66e)
+    I ggml_backend_cuda_comm_ce_reserve: copy-engine scratch now 3 x 5.00 MiB per device (seqpar all_gather; was 3 x 0.00 MiB, kept until teardown)
+    I ggml_backend_meta_graph_compute: sequence parallelism engaged: T = 1024, 5 token_scatter nodes (3 fold an all-reduce, 2 are local slices), 5 all_gather nodes, 9 subgraphs
+    I ggml_backend_meta_graph_compute: sequence parallelism executed so far: reduce-scatter 3 by the comm backend (copy engine), 0 as all-reduce + slice, 0 as fallback all-reduce + slice; token all_gather 5 by the comm backend (copy engine), 0 as generic copies
+
+==> 5/7 inertness: a layout that cannot split must give the OFF text, in that layout
+    layer: OFF 3205db133b1d  ON 3205db133b1d
+    belowmin: OFF 91ef8940d66e  ON 91ef8940d66e
+
+==> 6/7 the floor guard: LLAMA_SEQPAR_MIN is clamped to the fused-HC band's floor (17)
+    MIN=2 -ub 32 (clamped to 17): exit=0
+    MIN=2 -ub 16 (inside the fused HC band): exit=0
+    MIN=2 -ub 17 (a 17-token split + a sub-floor tail): exit=0
+    MIN=128 -ub 128: exit=0
+
+
+==> 7/7 -sm relaxed-tensor: the tensor-like split must ENGAGE and read the -sm tensor text
+    relaxed-tensor ON 91ef8940d66e  (the -sm tensor ON anchor is 91ef8940d66e)
+    GPU faults: clean
+
+==> PASS: sequence parallelism (off inert, the default exact F32 wire within the absolute limits and
+          reading the OFF text, the opt-in bf16 wire its own round-only control, never splits a
+          non-prefill graph, MIN is clamped to the fused-HC band's floor of 17, and -sm relaxed-tensor
+          engages with the -sm tensor text)
+    logs kept in /tmp/tmp.eMa3p14fPc

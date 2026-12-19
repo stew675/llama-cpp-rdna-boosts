@@ -383,3 +383,41 @@ regenerate via scripts/make-patches.sh + scripts/make-release.sh from the canoni
 load-time hint and all other resolved items untouched.  ALWAYS ask before creating/renumbering a delivery block;
 maintainer sign-off is required before any release commit/tag/push/fork refresh/container publish/issue comment.
 ```
+
+---
+
+## Handoff 2026-12-19 — A5 resolved, r569 local tree ready for maintainer sign-off (NEW SESSION for release actions only)
+
+**State.** All Tier A audit items A1-A8 are now resolved (A5 at r569).  Local delivery tree is
+`v20-c4b6890f8-r569` (`release.json`: base `c4b6890f8`, derived tip `617e05cec`, tree
+`416d7fddd6d26a52b2faab1138f8a5f9c68ac614`; local working chain tip in `~/llama.cpp` is `08065618b`, same tree;
+blocks `0000` + `0006` + `0012` amended; `patches/` regenerated; `validate-set.sh` PASS).  **No delivery commit,
+tag, push, fork refresh, container publish or issue #558 comment has been made** — maintainer sign-off is the
+next gate (AGENTS.md authorization stop).
+
+**What landed.** Exact F32 seqpar gather wire default ON in block `0012` (`LLAMA_SEQPAR_GATHER_BF16=1` stays the
+opt-in lossy A/B arm with `GGML_SEQPAR_GATHER_ROUND=1` its control); block `0000` `ggml_mul_mat_set_full_tokens`
+(full batch token count in op_params[2]); block `0006` `ggml_cuda_mmb_supported_mm` reads it for its token-count
+floors; block `0012` marks the shared-expert gate under seqpar.  `LLAMA_SEQPAR` platform default and floor 17
+untouched; decode/verify unchanged.  Exactness matrix: 0.000000 / 99.990-100.000 % on every point (Flash-Next
+IQ3_XXS ub512/1024/2048/4096, ctx2048 ch10, 3 devices, RS=0, relaxed-tensor, ce, IQ3_S/IQ4_NL/STEW675; Qwen4
+UD-Q4_K_XL ub512/1024/2048, UD-IQ4_XS, Q8_0 3 dev), greedy text OFF = default F32 (`91ef8940d66e` Flash-Next,
+`f6dca7b22ebd` Qwen4), BF16 opt-in `80e0fa129344`.  Per-site BF16 explored and declined (attention 0.012924, FFN
+0.012326, both 0.012732 KLD).  Performance: F32 default +8.8-9.0 % over OFF on 2 devices (auto/ce) and +4.3-5.4 %
+on 3, 4.1-4.8 % (2 dev) / 7.1-7.3 % (3 dev) below BF16; batched `-npl 1,4,8` prefill +5.4/11.0/11.4 %, decode
+flat.  The remaining ~4 % link gap is the new wip-only campaign `wip/seqpar-gather-overlap/` (overlap; structural
+byte ideas included; PEER trade declined per r165; no xGMI/NVLink).
+
+**Gates run on the final tree.** `scripts/gate-seqpar.sh` re-cut PASS (`A5-final-261219.log`),
+`gate-prefill-logits.sh` canonical 0.000017 / 99.922 % PASS + A5 matrix points (`A5-matrix-261219.txt`), whole-set
+`all` build rc 0, `validate-set.sh` PASS, `check-rung-file-sets.py --old v20-c4b6890f8-r568` 0 unexplained,
+`check-block-closure.py` 0, `check-block-syntax.py` 66, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK,
+`check-gpu-faults.sh` clean.  Comm/meta gather code untouched, so q8ce/module gates not owed.
+
+**Next (after maintainer sign-off).** Commit the delivery repo changes (source record docs + regenerated
+`patches/`/`release.json` + `scripts/gate-seqpar.sh` + new campaign), tag `v20-c4b6890f8-r569`, push delivery main,
+run `scripts/fork-refresh.sh --build --gates --push` (personal fork only, never upstream), let the `radiance`
+container watcher build the tag then run `scripts/build-containers.sh --verify-only` (r567/r568 container history
+noted in WORKLOG), post the issue #558 A5 summary (keep #558 open until A5 is released), and verify the release
+tag/fork tip `617e05cec`/tree `416d7fdd…`.  Then the remaining `TODO` #474 items are the policy/record work only.
+

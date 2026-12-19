@@ -87,6 +87,10 @@ re-base; release `v20-8e821c729-r535`).  `release.json` is authoritative; the nu
   whose base carries upstream's own commit; the two `src/models/qwen4exp.cpp` adaptations it needed live in
   [block 0010](patches/README.md#0010--f3--the-qwen4exp-hyper-connection--lightning-indexer--qsa-family) now
   (`TODO` #426).  A Qwen4 checkpoint loads from the base itself.
+- **exact sequence-parallel prefill (r569, correctness audit A5):** `LLAMA_SEQPAR` ships ON on non-Windows and
+  its per-layer gathers now use the **exact F32 wire**, bit-identical to `LLAMA_SEQPAR=0` (the lossy BF16 wire
+  is opt-in via `LLAMA_SEQPAR_GATHER_BF16=1`); see [block 0012](patches/README.md#0012--f5--the-modelloadergraphcontext-seams)
+  and [`ENVIRONMENT.md`](ENVIRONMENT.md) §21.
 
 Each block is one `git am` commit, and the series is linear (a block assumes its predecessors), so the set
 is applied whole.
