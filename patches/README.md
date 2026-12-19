@@ -54,6 +54,32 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.011 amendment (r570, issue #563): a backend without event support declines the staging pipeline (`0000`), and RDNA2/no-P2P cross-device copies stage through host memory (`0016`)
+
+**What it carries.**  (1) Block `0000` (`ggml/src/ggml-backend.cpp`): `ggml_backend_sched_new()`'s pipeline
+capability check now also requires `props.caps.events` on every staging backend before `pipe_on` can stay true.
+`GGML_CUDA_NO_PEER_COPY` sets that cap false (and `event_new` returns `nullptr`), so the old check left the
+pipeline armed and the first staged split passed a NULL event into `ggml_backend_cuda_stage_wait` (the reporter's
+segfault on issue #563).  The fallback is the existing whole-split upload; the `-lv 4` line names the cause.
+(2) Block `0016` (`ggml/src/ggml-cuda/ggml-cuda-slab.cu`): `ggml_cuda_peer_copy_must_stage()` stages a cross-device
+copy through pinned host memory whenever either physical endpoint is RDNA2 (`GGML_CUDA_CC_IS_RDNA2`) or the
+runtime reports bidirectional `cudaDeviceCanAccessPeer` false for the pair.  A granted VMM mapping is not proof that
+a raw `cudaMemcpyPeerAsync` can complete on RDNA2: the issue #563 two-card `gfx1030` box wedged SDMA (`ring sdma3
+timeout`, SMU no response) during warmup while a NO_PEER_COPY build reached listening.  Same-device / invalid
+ordinal calls keep the existing grant logic (VMM selftest unchanged), and RDNA4's validated path is inert
+(`hipDeviceCanAccessPeer` true, no RDNA2 endpoint).  The decision logs one `-lv 4` line per physical pair.
+
+**Verified.**  `build-nopeer` (r569 pre-change) reproduced the SIGSEGV on Qwen4-35B-A3B UD-Q4_K_XL 1 GPU `-ncmoe 20`
+with `MOE_EXPERT_PREFILL_IN_PLACE=0 GGML_SCHED_DEVGATHER=0`, 5237-token prompt (exit 139 in
+`ggml_backend_cuda_stage_wait`); after the guard exit 0, the `pipeline staging off: ... reports no event support`
+line present, and the 16-token greedy arm completes (`94 chars sha=6eb2f35ba14d`).  Default r570 build text arms
+unchanged: dense 4B `634 chars sha=56c8c4e51a4c`, 2-GPU `-sm layer` and `-sm tensor` Qwen4 Q4_K_XL `593 chars
+sha=b1d6f73e511b` (all three equal the r569 build), and the gfx1036 device pass compiles.  Release gates: see
+`WORKLOG.md` 261219.011.
+
+**Credit:** @kyylvisa (issue #563: the RDNA2 two-card hang logs, the split-mode/tensor observations, and the
+NO_PEER_COPY build that reached server listening and produced the stage-wait segfault log).
+
 ### 261219.008 amendment (r569, correctness audit A5): exact F32 seqpar gather wire default ON + full-batch MMB dispatch hint, blocks `0000` + `0006` + `0012`
 
 **What it carries.**  (1) Block `0012` (`src/models/qwen4exp.cpp`): `sp_wire` now defaults to **0** — the exact
@@ -2832,6 +2858,8 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 ### `0000` — F0 · the foundational iface
 *+7363 / −390 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
+**261219.011 amendment (r570, issue #563) -- the staging pipeline declines a backend with no event support.**  `ggml_backend_sched_new()` now also requires `props.caps.events` on every staging backend before `pipe_on` stays true; `GGML_CUDA_NO_PEER_COPY` sets that cap false (and `event_new` returns null), so the first staged split no longer passes a NULL event into `stage_wait`/`stage_upload`.  The split takes the whole-split upload and `-lv 4` names the cause (see the 261219.011 amendment above).
+
 **r557 amendment (GitHub issue #557, @noctrex) -- the Win32+HIP flush declaration.**  `mm.cuh` declares `ggml_cuda_win32_flush_active_comm(int)` with external linkage under `#if defined(_WIN32) && defined(GGML_USE_HIP)`, so `mm.cu`'s three call sites (this block's) and `ggml-cuda.cu`'s host-malloc site see it before use; the definition is block `0016`'s.  Linux and non-HIP builds preprocess identically (`INVARIANTS.md` r554).
 
 **r560 amendment (GitHub issue #560, @DanoPTT) -- narrow-2 is for an UNSHARED draft only.**  With HOP-11's shared draft/target compute buffers (`sched_child`), the draft allocates in the target's shared pool and `backend_buf_exp_size` is the parent's wide layout; the narrow-2 floor and routing are therefore gated on `!sched_child` so a shared draft pins no narrow-2 region (issue #560, `INVARIANTS.md` r560).
@@ -4975,6 +5003,8 @@ arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/W
 
 ### `0016` — F6 · the server
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
+
+**261219.011 amendment (r570, issue #563) -- RDNA2 and non-bidirectional-P2P cross-device copies stage through host memory.**  `ggml_cuda_peer_copy_must_stage()` returns true when either physical endpoint is RDNA2 or the runtime answers `cudaDeviceCanAccessPeer` false in either direction; `ggml_cuda_slab_peer_copy_ok()` calls it before the slab grant check, so all four peer-copy sites take the existing pinned-host `ggml_cuda_peer_copy_staged()` path on those shapes, with one `-lv 4` census line per physical pair.  RDNA4's validated path is inert (see the 261219.011 amendment above).
 
 **r557 amendment (GitHub issue #557, @noctrex) -- Windows+HIP declaration order and external linkage.**  Removes `ggml-cuda.cu`'s `static` forward declaration of `ggml_cuda_win32_flush_active_comm` and drops `static` from its definition, completing the external declaration `mm.cuh` carries in block `0000`.  Fixes the Windows+HIP compile stop at `ggml-cuda.cu:256` and the cross-TU call from `mm.cu`; guard-only, Linux token stream byte-identical (`INVARIANTS.md` r554).
 

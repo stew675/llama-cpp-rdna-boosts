@@ -1,4 +1,4 @@
-From 89d6b1feb7dacaf5b7a66c9e8840e3bf642f7706 Mon Sep 17 00:00:00 2001
+From 66f0b06554fd7c6c53cecffbbc516994f5e872a8 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -99,7 +99,7 @@ not mark a node (including every LLAMA_SEQPAR=0 graph) is unchanged.  ENVIRONMEN
  ggml/src/ggml-alloc.c                         |  280 +-
  ggml/src/ggml-backend-impl.h                  |  176 +
  ggml/src/ggml-backend-meta.cpp                | 2774 ++++++++++-
- ggml/src/ggml-backend.cpp                     | 2132 ++++++++-
+ ggml/src/ggml-backend.cpp                     | 2147 ++++++++-
  ggml/src/ggml-blas/ggml-blas.cpp              |    7 +
  ggml/src/ggml-cann/ggml-cann.cpp              |    8 +
  ggml/src/ggml-cpu/ggml-cpu.c                  |    3 +
@@ -247,7 +247,7 @@ not mark a node (including every LLAMA_SEQPAR=0 graph) is unchanged.  ENVIRONMEN
  tools/server/server-slot-sched.cpp            |  237 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 167 files changed, 25609 insertions(+), 5859 deletions(-)
+ 167 files changed, 25624 insertions(+), 5859 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/common-rdna-dev.cuh
  create mode 100644 ggml/src/ggml-cuda/common-rdna-host.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa3.cu
@@ -5594,7 +5594,7 @@ index 09c210020..b5567b7e6 100644
  
  bool ggml_backend_is_meta(ggml_backend_t backend) {
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 019f4141c..5b0f4d4e8 100644
+index 019f4141c..0ef17d783 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -21,9 +21,27 @@
@@ -7981,7 +7981,7 @@ index 019f4141c..5b0f4d4e8 100644
          if (sched->n_copies > 1) {
              for (int c = 0; c < sched->n_copies; c++) {
                  sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
-@@ -2588,6 +4555,104 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2588,6 +4555,119 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
      sched->op_offload = op_offload;
@@ -8016,6 +8016,21 @@ index 019f4141c..5b0f4d4e8 100644
 +                    sched->pipe_on = false;
 +                    GGML_LOG_INFO("%s: pipeline staging off: %s stages per device (`stage_input`), and the "
 +                                  "pipeline needs backend slots -- a split uses the whole-split upload\n",
++                                  __func__, ggml_backend_name(sched->backends[b]));
++                    break;
++                }
++                // The pipeline's slots are ordered by per-buffer free/done EVENTS.  A backend that reports no
++                // event support (CUDA/HIP with GGML_CUDA_NO_PEER_COPY sets caps.events = false and its
++                // event_new returns null) cannot fill them: asking for an event would hand a NULL handle to
++                // stage_wait/stage_upload and crash in the first staged split (issue #563).  Decline here
++                // instead; the whole-split upload is the same transport a non-pipelined backend uses.
++                struct ggml_backend_dev_props props;
++                ggml_backend_dev_get_props(sched->backends[b]->device, &props);
++                if (!props.caps.events) {
++                    sched->pipe_on = false;
++                    GGML_LOG_INFO("%s: pipeline staging off: %s reports no event support (`caps.events` is "
++                                  "false, e.g. a GGML_CUDA_NO_PEER_COPY build) -- its slots need the per-buffer "
++                                  "free/done events, so a split uses the whole-split upload\n",
 +                                  __func__, ggml_backend_name(sched->backends[b]));
 +                    break;
 +                }
@@ -8086,7 +8101,7 @@ index 019f4141c..5b0f4d4e8 100644
  
      ggml_backend_sched_reset(sched);
  
-@@ -2603,6 +4668,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2603,6 +4683,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -8100,7 +8115,7 @@ index 019f4141c..5b0f4d4e8 100644
      }
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
-@@ -2669,6 +4741,13 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+@@ -2669,6 +4756,13 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
      return true;
  }
  
@@ -8114,7 +8129,7 @@ index 019f4141c..5b0f4d4e8 100644
  ggml_backend_sched_t ggml_backend_sched_new_child(
          ggml_backend_sched_t parent,
          ggml_backend_t * backends,
-@@ -2734,13 +4813,26 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -2734,13 +4828,26 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
          }
      }
  
@@ -8141,7 +8156,7 @@ index 019f4141c..5b0f4d4e8 100644
      }
      if (!sched->is_alloc) {
          // if the graph is not already allocated, always use copy 0 after a synchronization
-@@ -2828,6 +4920,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+@@ -2828,6 +4935,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
  bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
      switch (op) {
          case GGML_OP_FLASH_ATTN_EXT:
@@ -8150,7 +8165,7 @@ index 019f4141c..5b0f4d4e8 100644
          case GGML_OP_MUL_MAT:
          case GGML_OP_MUL_MAT_ID:
          case GGML_OP_CUMSUM:
-@@ -3143,6 +5237,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
+@@ -3143,6 +5252,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -8158,7 +8173,7 @@ index 019f4141c..5b0f4d4e8 100644
  };
  
  static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
-@@ -3160,6 +5255,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
+@@ -3160,6 +5270,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -8166,7 +8181,7 @@ index 019f4141c..5b0f4d4e8 100644
  };
  
  // CPU backend buffer type
-@@ -3206,6 +5302,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
+@@ -3206,6 +5317,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -8176,7 +8191,7 @@ index 019f4141c..5b0f4d4e8 100644
          },
          /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
          /* .context = */ NULL,
-@@ -3231,6 +5330,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
+@@ -3231,6 +5345,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,

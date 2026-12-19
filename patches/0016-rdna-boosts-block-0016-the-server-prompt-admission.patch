@@ -1,4 +1,4 @@
-From ec9c069d71d9026910798a08b73b071fbd429daa Mon Sep 17 00:00:00 2001
+From 25a03ba903bebd8190781235cd871a75acba29b2 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -216,7 +216,7 @@ flushing on sleep when `--cache-disk` is active.  `test-server-component` gains 
  ggml/src/ggml-cuda/fattn-tile.cu              |   15 -
  ggml/src/ggml-cuda/fattn.cu                   |  171 +-
  ggml/src/ggml-cuda/ggml-cuda-instrument.cuh   |   95 +
- ggml/src/ggml-cuda/ggml-cuda-slab.cu          |   60 +
+ ggml/src/ggml-cuda/ggml-cuda-slab.cu          |  121 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  626 ++
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  135 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |    6 +
@@ -260,7 +260,7 @@ flushing on sleep when `--cache-disk` is active.  `test-server-component` gains 
  tools/server/server-slot-sched.h              |   53 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |   46 +-
- 58 files changed, 11482 insertions(+), 621 deletions(-)
+ 58 files changed, 11543 insertions(+), 621 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -3003,7 +3003,7 @@ index eb498d76a..569f9cacc 100644
 +};
 +
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-index 1205fc433..7de32f238 100644
+index 1205fc433..ceaa074e6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 @@ -3,6 +3,7 @@
@@ -3014,7 +3014,67 @@ index 1205fc433..7de32f238 100644
  #include "common.cuh"
  #include "common-rdna-host.cuh"
  #include "ggml-cuda.h"
-@@ -938,22 +939,77 @@ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
+@@ -928,6 +929,59 @@ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
+     return total;
+ }
+ 
++// RDNA2 (gfx103x) direct cross-device copies are not safe on every topology: on the issue #563 two-card box
++// a raw `cudaMemcpyPeerAsync` between the two RDNA2 slabs wedged the SDMA engine during the first warmup
++// forward (`ring sdma3 timeout`, then SMU no-response), while a NO_PEER_COPY build completed the same warmup
++// through the host bounce.  A granted VMM mapping is therefore not proof that a peer DMA can complete on
++// RDNA2, and a pair the runtime answers has no bidirectional P2P cannot take one on any arch.  This predicate
++// decides a cross-device copy that touches slab/VMM memory: true stages it through pinned host memory.
++// Same-device and invalid ordinals are left to the caller's existing grant logic (the VMM selftest probes an
++// ungranted ordinal and expects that answer).
++static bool ggml_cuda_peer_copy_must_stage(int src_physical, int dst_physical) {
++    if (src_physical == dst_physical) {
++        return false;
++    }
++    const ggml_cuda_device_info & info = ggml_cuda_info();
++    const bool valid_src = src_physical >= 0 && src_physical < GGML_CUDA_MAX_DEVICES &&
++                           info.physical_to_device[src_physical] >= 0;
++    const bool valid_dst = dst_physical >= 0 && dst_physical < GGML_CUDA_MAX_DEVICES &&
++                           info.physical_to_device[dst_physical] >= 0;
++    if (!valid_src || !valid_dst) {
++        return false;
++    }
++    const int cc_src = info.devices[info.physical_to_device[src_physical]].cc;
++    const int cc_dst = info.devices[info.physical_to_device[dst_physical]].cc;
++    if (GGML_CUDA_CC_IS_RDNA2(cc_src) || GGML_CUDA_CC_IS_RDNA2(cc_dst)) {
++        return true;
++    }
++    static std::once_flag   p2p_once;
++    static bool             can_p2p[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
++    std::call_once(p2p_once, [] {
++        int n = 0;
++        if (cudaGetDeviceCount(&n) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return;
++        }
++        if (n > GGML_CUDA_MAX_DEVICES) {
++            n = GGML_CUDA_MAX_DEVICES;
++        }
++        for (int a = 0; a < n; ++a) {
++            for (int b = 0; b < n; ++b) {
++                if (a == b) {
++                    continue;
++                }
++                int ok = 0;
++                if (cudaDeviceCanAccessPeer(&ok, a, b) == cudaSuccess) {
++                    can_p2p[a][b] = ok != 0;
++                } else {
++                    (void) cudaGetLastError();
++                }
++            }
++        }
++    });
++    return !(can_p2p[src_physical][dst_physical] && can_p2p[dst_physical][src_physical]);
++}
++
+ // May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
+ // A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU (or access-violates
+ // inside HIP) instead of returning an error, because the grant is best effort: three ~29 GiB slabs leave the
+@@ -938,22 +992,85 @@ size_t ggml_cuda_slab_mapped_bytes_other(int exclude_device) {
  // fell back to plain `cudaMalloc`) are otherwise approved by a `pending` set that holds only the slabbed
  // device's bit.  Neither endpoint in a slab: plain memory peer copies stage inside the driver, so `true`.
  // false => stage the copy through pinned host memory.
@@ -3022,6 +3082,14 @@ index 1205fc433..7de32f238 100644
      if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
          return true;
      }
++    if (ggml_cuda_peer_copy_must_stage(src_physical, dst_physical)) {
++        static std::set<std::pair<int, int>> staged_warned;
++        if (staged_warned.insert({ src_physical, dst_physical }).second) {
++            GGML_LOG_INFO("%s: peer copy %d -> %d stages through host memory (RDNA2 or no bidirectional P2P "
++                          "on this pair)\n", __func__, src_physical, dst_physical);
++        }
++        return false;
++    }
 +    std::unique_lock<std::mutex> lock(g_slab_mutex);
      int      n_live  = 0;
 +    uint32_t pending = 0;                         // physical ordinals that have a live slab (matches s.peer_mask)
@@ -3048,7 +3116,7 @@ index 1205fc433..7de32f238 100644
 +            (src != nullptr && src_hi >= s_lo && src_lo <= s_hi)) {
              in_slab = true;
 +        }
-+    }
+     }
 +    if (n_live == 0 || !in_slab) {
 +        // Neither endpoint sits inside a live slab: plain `cudaMalloc` peer copies stage inside the driver,
 +        // unless an endpoint lies inside a live VMM region (e.g. `--kv-window`) whose grants are incomplete.
@@ -3081,7 +3149,7 @@ index 1205fc433..7de32f238 100644
 +                          __func__, src_physical, dst_physical, common, need);
 +        }
 +        return false;
-     }
++    }
 +    lock.unlock();
 +    return ggml_cuda_vmm_region_peer_copy_ok(dst, dst_physical, src, src_physical, nbytes);
 +}
@@ -3092,7 +3160,7 @@ index 1205fc433..7de32f238 100644
  bool ggml_cuda_slab_cache_unusable(int device) {
      std::lock_guard<std::mutex> lock(g_slab_mutex);
      return g_slabs[device].cache_unusable;
-@@ -1947,6 +2003,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1947,6 +2064,7 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
  // boundary free for as long as the arena has slack, and a boundary move walks through empty chunks and
  // evicts nothing.  A bottom-up fill would put the very first table hard against the boundary and make
  // every growth of the work pool cost a table even when the arena is nearly empty.
@@ -3100,7 +3168,7 @@ index 1205fc433..7de32f238 100644
      if (size == 0) {
          return nullptr;
      }
-@@ -1969,6 +2026,9 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
+@@ -1969,6 +2087,9 @@ void * ggml_cuda_slab_work_alloc(int device, size_t need) {
          }
          return (void *) (uintptr_t) ((char *) s.base + (run_off + run_sz - want));
      }

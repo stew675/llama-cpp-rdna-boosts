@@ -140,3 +140,32 @@ See `ISSUE-REPLY.md` in this directory (draft reply, no emdashes). In short:
 Wait for the reporter's split-mode and triage answers before touching delivery code. If layer split plus
 tensor split on the same build reproduces it, the next step is a code-level RDNA2 peer-copy/slab fix, but
 that needs the exact failing path confirmed first and is a delivery block amendment (maintainer decision).
+
+## Resolution (r570, 2026-12-19)
+
+**Fixed in release `v20-c4b6890f8-r570`** (blocks `0000` / `0016`):
+
+1. **RDNA2 cross-device copies stage through host memory.**  The reporter's `-DGGML_CUDA_NO_PEER_COPY=ON` build
+   reached `server_on_listen: listening` on the same model, while the default build wedged `ring sdma3` and the
+   SMU during the first warmup forward.  `ggml_cuda_slab_peer_copy_ok()` was trusting the VMM peer grants and
+   issuing raw `cudaMemcpyPeerAsync` into the slab ranges; on RDNA2 that granted mapping does not mean the peer
+   SDMA copy can complete.  `ggml_cuda_peer_copy_must_stage()` now returns true when either endpoint is RDNA2
+   (`GGML_CUDA_CC_IS_RDNA2`) or the runtime reports bidirectional `cudaDeviceCanAccessPeer` false for the pair,
+   so all four copy sites take the existing pinned-host `ggml_cuda_peer_copy_staged()` path.  Same-device and
+   invalid ordinals keep the old grant logic (the VMM selftest is unchanged), and RDNA4's validated path is inert
+   (`cudaDeviceCanAccessPeer` true on the R9700 pairs, no RDNA2 endpoint).  There is no second RDNA2 card on this
+   box, so the hang itself is not reproducible here; the reporter's NO_PEER_COPY build reaching listening is the
+   RDNA2 evidence, and the gfx1036 device pass compiles.
+2. **`GGML_CUDA_NO_PEER_COPY` also disables events, so the staging pipeline declines.**  That build's
+   `caps.events` is false and `event_new` returns null; the pipeline had checked only the slot function pointers
+   and passed a NULL event into `ggml_backend_cuda_stage_wait` -> SIGSEGV (the reporter's segfault log).
+   `ggml_backend_sched_new()` now also requires `props.caps.events` before `pipe_on` stays true and logs the
+   decline at `-lv 4`; the split falls back to the whole-split upload.  Reproduced on the r569 `build-nopeer` on
+   Qwen4-35B-A3B UD-Q4_K_XL (exit 139 before, exit 0 and the `pipeline staging off` line after).
+
+**Verification on the r570 tree:** default-build dense 4B text `634 chars sha=56c8c4e51a4c`; Qwen4-35B-A3B
+Q4_K_XL 2-GPU `-sm layer` and `-sm tensor` both `593 chars sha=b1d6f73e511b` (all equal the r569 build); fixed
+NO_PEER_COPY build completes the previously crashing arm; canonical prefill-logit `0.000017 / 99.922 % PASS`;
+release gates in `WORKLOG.md` 261219.011/.012.
+
+**Issue #563 was answered and closed with the r570 release.**

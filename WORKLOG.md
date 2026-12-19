@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.011 (r570) -- issue #563: RDNA2 cross-device slab copies stage through host memory, and the staging pipeline declines a no-events backend (`GGML_CUDA_NO_PEER_COPY`)
+
+**What changed (blocks `0000` + `0016`; no block added or renumbered).**
+* **Block `0016` (`ggml/src/ggml-cuda/ggml-cuda-slab.cu`).**  `ggml_cuda_peer_copy_must_stage()` stages a
+  cross-device copy through the existing pinned-host `ggml_cuda_peer_copy_staged()` path when either physical
+  endpoint is RDNA2 (`GGML_CUDA_CC_IS_RDNA2`) or the runtime answers `cudaDeviceCanAccessPeer` false in either
+  direction; `ggml_cuda_slab_peer_copy_ok()` calls it before its slab grant scan and logs one `-lv 4` line per
+  physical pair.  Same-device and invalid-ordinal calls fall through to the existing grant logic (the VMM
+  selftest's same-device / freed-region arms unchanged).  Issue #563: the reporter's two-card `gfx1030` box wedged
+  SDMA (`ring sdma3 timeout`, SMU `No response`) during the first warmup forward, while their
+  `-DGGML_CUDA_NO_PEER_COPY=ON` build reached `listening` on the same model.  A successful VMM grant is not proof
+  that a raw `cudaMemcpyPeerAsync` can complete on RDNA2.
+* **Block `0000` (`ggml/src/ggml-backend.cpp`).**  `ggml_backend_sched_new()`'s pipeline capability check now also
+  requires `props.caps.events` on every staging backend.  `GGML_CUDA_NO_PEER_COPY` sets `caps.events = false` and
+  its `event_new` returns null; the old check left `pipe_on` true and the first staged split passed a NULL event
+  to `ggml_backend_cuda_stage_wait` (the reporter's segfault log).  The pipeline now declines with an INFO line
+  naming the cause and the split takes the whole-split upload.
+
+**Reproduction and verification.**  Pre-fix r569 `build-nopeer` (`-DGGML_CUDA_NO_PEER_COPY=ON`): Qwen4-35B-A3B
+UD-Q4_K_XL, 1 GPU, `-ncmoe 20`, `MOE_EXPERT_PREFILL_IN_PLACE=0 GGML_SCHED_DEVGATHER=0`, 5237-token prompt + `-lv 4`
+-> exit 139 (SIGSEGV) in `ggml_backend_cuda_stage_wait` via `sched_pipe_issue`/`sched_pipe_begin`; after the
+guard -> exit 0, `-lv 4` line `pipeline staging off: ROCm0 reports no event support`, and the `-n 16` greedy arm
+completes (94 chars sha=`6eb2f35ba14d`).  Default build (build-rocm) text arms unchanged from r569: dense 4B
+`634 chars sha=56c8c4e51a4c`, Qwen4 Q4_K_XL 2-GPU `-sm layer` and `-sm tensor` both `593 chars
+sha=b1d6f73e511b` (pinned `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0`).  Canonical
+`gate-prefill-logits.sh`: **PASS 0.000017 / 99.922 %**, GPU journal clean.  gfx1036 device pass compiles
+(`build-gfx1036 --target ggml-hip` rc 0).  RDNA2 two-card hardware is not present on this box; the reporter's
+NO_PEER_COPY observation is the RDNA2 evidence.  Gates and release actions recorded in 261219.012.
+
+**Records:** `patches/README.md` 261219.011 (blocks `0000`/`0016` amendment notes), `INVARIANTS.md` r570,
+`CONTRIBUTORS.md` (@kyylvisa, issue #563), `archive/work/issue-563-rdna2-image-hang/` (moved from `wip/`),
+`wip/CAMPAIGNS.md`.
+
 ## 261219.010 -- HIGH-SPEED.md: the opt-in lossy high-speed one-liner and table
 
 **Docs-only (no patch, `release.json` or gate changed).**  Added [`HIGH-SPEED.md`](HIGH-SPEED.md) for users who

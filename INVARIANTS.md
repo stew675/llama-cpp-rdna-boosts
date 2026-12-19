@@ -7616,3 +7616,40 @@ Record: `WORKLOG.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`
 Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`;
 `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `GREEDY-PURITY.md` §92/§125; `MANIFESTS.md` gate 12;
 `patches/README.md` 261219.008; `wip/seqpar-gather-overlap/README.md`.
+
+
+## r570 (2026-12-19, issue #563) — a granted slab is not proof a peer DMA can complete on RDNA2, and the staging pipeline must decline when a backend reports no events (blocks `0000`/`0016`)
+
+1. **RDNA2 cross-device copies stage through host memory even when the VMM peer grants succeed.**  On the issue
+   #563 two-card RDNA2 (`gfx1030`) box `llama-server` wedged during the first warmup forward with `ring sdma3
+   timeout` and SMU `No response` on the host-expert slab path; the reporter's `-DGGML_CUDA_NO_PEER_COPY=ON` build
+   reached `server_on_listen: listening` on the same model/config and then hit a separate crash (item 2).
+   `ggml_cuda_slab_peer_copy_ok()` approved direct `cudaMemcpyPeerAsync` whenever `cuMemSetAccess` had granted both
+   endpoints, but on RDNA2 a granted VMM mapping is not proof that the copy engine can complete a peer DMA (the
+   granted Linux path can still wedge the SDMA ring rather than return an error).  `ggml_cuda_peer_copy_must_stage()`
+   now stages a cross-device copy when either endpoint's physical device is RDNA2 (`GGML_CUDA_CC_IS_RDNA2`) OR the
+   runtime answers `cudaDeviceCanAccessPeer` false in either direction for the pair.  Same-device and invalid-ordinal
+   calls keep the caller's grant logic, so the VMM selftest's same-device and freed-region arms are unchanged.  All
+   four peer-copy sites route through the slab predicate, so the decision is one predicate and one `-lv 4` census
+   line per physical pair; the staged path is the existing pinned-host `ggml_cuda_peer_copy_staged()` (D2H on the
+   source stream, H2D on the destination stream), not a new transport.  RDNA4's validated path is unchanged: on this
+   box `cudaDeviceCanAccessPeer` is true for every pair and no endpoint is RDNA2, and the 2-device `-sm layer` and
+   `-sm tensor` Qwen4 Q4_K_XL text arms read the same `593 chars sha=b1d6f73e511b` as before (dense 4B
+   `634 chars sha=56c8c4e51a4c`).  The gfx1036 device pass compiles.  RDNA2 hardware evidence is the reporter's
+   NO_PEER_COPY observation; the delivery has only a single RDNA2 iGPU, so the two-card RDNA2 peer-copy hang itself is
+   not reproducible on this box.
+2. **`GGML_CUDA_NO_PEER_COPY` makes event support false, so the staging pipeline must decline instead of passing a
+   NULL event into `stage_wait`/`stage_upload`.**  Upstream's CUDA/HIP device reports `caps.events = false` and
+   `ggml_backend_cuda_device_event_new()` returns `nullptr` under `GGML_CUDA_NO_PEER_COPY`; the delivery's staging
+   pipeline in `ggml_backend_sched_new()` checked only the slot function pointers, so `pipe_on` stayed true and the
+   first staged split took `sched_pipe_issue()` -> `ggml_backend_cuda_stage_wait()` with a NULL event and SIGSEGV.
+   That was the reporter's segfault log on the NO_PEER_COPY build.  The scheduler now also requires
+   `props.caps.events` on every staging backend and declines the pipeline with an `INFO` line naming the cause; a
+   non-pipelined split takes the whole-split upload unchanged.  Reproduced on the r569 `build-nopeer` on Qwen4-35B-A3B
+   UD-Q4_K_XL (1 GPU, `-ncmoe 20`, `MOE_EXPERT_PREFILL_IN_PLACE=0 GGML_SCHED_DEVGATHER=0`, 5237-token prompt): exit
+   139 in `ggml_backend_cuda_stage_wait` before the guard; exit 0 with
+   `pipeline staging off: ROCm0 reports no event support` after it, and the 16-token greedy arm completes cleanly.
+   The guard is inert on a normal build (`caps.events` is true).
+
+Record: `WORKLOG.md` 261219.011; `patches/README.md` 261219.011; `CONTRIBUTORS.md` (@kyylvisa);
+`archive/work/issue-563-rdna2-image-hang/`.

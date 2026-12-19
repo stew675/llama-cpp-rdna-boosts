@@ -13974,7 +13974,7 @@ index 680463cfa..5118a533a 100644
      ggml_backend_load_best("metal",    silent, dir_path);
      ggml_backend_load_best("rpc",      silent, dir_path);
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 019f4141c..562635731 100644
+index 019f4141c..2bc12739f 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -21,9 +21,32 @@
@@ -17016,13 +17016,13 @@ index 019f4141c..562635731 100644
 -        prev_backend_id = split_backend_id;
 -    }
 +        st.prev_backend_id = split_backend_id;
-+
+ 
 +        return GGML_STATUS_SUCCESS;
 +}
 +
 +static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
 +    GGML_ASSERT(sched);
- 
++
 +    sched_moe_register_tables(sched, sched->splits);
 +    ggml_backend_sched_clear_input_events(sched);
 +    ggml_backend_sched_pipe_begin(sched);
@@ -17113,7 +17113,7 @@ index 019f4141c..562635731 100644
          if (sched->n_copies > 1) {
              for (int c = 0; c < sched->n_copies; c++) {
                  sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
-@@ -2588,6 +5149,107 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2588,6 +5149,122 @@ ggml_backend_sched_t ggml_backend_sched_new(
  
      sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
      sched->op_offload = op_offload;
@@ -17148,6 +17148,21 @@ index 019f4141c..562635731 100644
 +                    sched->pipe_on = false;
 +                    GGML_LOG_INFO("%s: pipeline staging off: %s stages per device (`stage_input`), and the "
 +                                  "pipeline needs backend slots -- a split uses the whole-split upload\n",
++                                  __func__, ggml_backend_name(sched->backends[b]));
++                    break;
++                }
++                // The pipeline's slots are ordered by per-buffer free/done EVENTS.  A backend that reports no
++                // event support (CUDA/HIP with GGML_CUDA_NO_PEER_COPY sets caps.events = false and its
++                // event_new returns null) cannot fill them: asking for an event would hand a NULL handle to
++                // stage_wait/stage_upload and crash in the first staged split (issue #563).  Decline here
++                // instead; the whole-split upload is the same transport a non-pipelined backend uses.
++                struct ggml_backend_dev_props props;
++                ggml_backend_dev_get_props(sched->backends[b]->device, &props);
++                if (!props.caps.events) {
++                    sched->pipe_on = false;
++                    GGML_LOG_INFO("%s: pipeline staging off: %s reports no event support (`caps.events` is "
++                                  "false, e.g. a GGML_CUDA_NO_PEER_COPY build) -- its slots need the per-buffer "
++                                  "free/done events, so a split uses the whole-split upload\n",
 +                                  __func__, ggml_backend_name(sched->backends[b]));
 +                    break;
 +                }
@@ -17221,7 +17236,7 @@ index 019f4141c..562635731 100644
  
      ggml_backend_sched_reset(sched);
  
-@@ -2603,16 +5265,25 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2603,16 +5280,25 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
              ggml_backend_event_free(sched->events[b][c]);
          }
          ggml_backend_event_free(sched->prefetch_events[b]);
@@ -17247,7 +17262,7 @@ index 019f4141c..562635731 100644
      free(sched->hv_tensor_copies);
      free(sched->hv_tensor_requires_copy);
      free(sched->node_backend_ids);
-@@ -2633,6 +5304,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+@@ -2633,6 +5319,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
          memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
          memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
          memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -17255,7 +17270,7 @@ index 019f4141c..562635731 100644
          sched->is_reset = true;
      }
      sched->is_alloc = false;
-@@ -2669,6 +5341,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
+@@ -2669,6 +5356,17 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
      return true;
  }
  
@@ -17273,7 +17288,7 @@ index 019f4141c..562635731 100644
  ggml_backend_sched_t ggml_backend_sched_new_child(
          ggml_backend_sched_t parent,
          ggml_backend_t * backends,
-@@ -2734,13 +5417,372 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+@@ -2734,13 +5432,372 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
          }
      }
  
@@ -17646,7 +17661,7 @@ index 019f4141c..562635731 100644
      }
      if (!sched->is_alloc) {
          // if the graph is not already allocated, always use copy 0 after a synchronization
-@@ -2828,6 +5870,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+@@ -2828,6 +5885,8 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
  bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
      switch (op) {
          case GGML_OP_FLASH_ATTN_EXT:
@@ -17655,7 +17670,7 @@ index 019f4141c..562635731 100644
          case GGML_OP_MUL_MAT:
          case GGML_OP_MUL_MAT_ID:
          case GGML_OP_CUMSUM:
-@@ -3143,6 +6187,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
+@@ -3143,6 +6202,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -17663,7 +17678,7 @@ index 019f4141c..562635731 100644
  };
  
  static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
-@@ -3160,6 +6205,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
+@@ -3160,6 +6220,7 @@ static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_from_ptr_i = {
      /* .set_tensor_n    = */ NULL,
      /* .get_tensor_n    = */ NULL,
      /* .cpy_tensor_n    = */ NULL,
@@ -17671,7 +17686,7 @@ index 019f4141c..562635731 100644
  };
  
  // CPU backend buffer type
-@@ -3206,6 +6252,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
+@@ -3206,6 +6267,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -17681,7 +17696,7 @@ index 019f4141c..562635731 100644
          },
          /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
          /* .context = */ NULL,
-@@ -3231,6 +6280,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
+@@ -3231,6 +6295,9 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
              /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
              /* .get_alloc_size_n    = */ NULL,
              /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
@@ -50639,10 +50654,10 @@ index 000000000..4d32925fb
 +const struct ggml_cuda_moe_cache_ops * ggml_cuda_moe_cache_ops(void);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-slab.cu b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
 new file mode 100644
-index 000000000..7de32f238
+index 000000000..ceaa074e6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-slab.cu
-@@ -0,0 +1,2568 @@
+@@ -0,0 +1,2629 @@
 +#include "common-context.cuh"
 +// Movable-boundary slab (OPEN 2 / r42): the per-device VMM reserve + work/arena boundary move.
 +// Split out of ggml-cuda.cu (an upstream hub); the API is declared in ggml-cuda-vmm.h.
@@ -51574,6 +51589,59 @@ index 000000000..7de32f238
 +    return total;
 +}
 +
++// RDNA2 (gfx103x) direct cross-device copies are not safe on every topology: on the issue #563 two-card box
++// a raw `cudaMemcpyPeerAsync` between the two RDNA2 slabs wedged the SDMA engine during the first warmup
++// forward (`ring sdma3 timeout`, then SMU no-response), while a NO_PEER_COPY build completed the same warmup
++// through the host bounce.  A granted VMM mapping is therefore not proof that a peer DMA can complete on
++// RDNA2, and a pair the runtime answers has no bidirectional P2P cannot take one on any arch.  This predicate
++// decides a cross-device copy that touches slab/VMM memory: true stages it through pinned host memory.
++// Same-device and invalid ordinals are left to the caller's existing grant logic (the VMM selftest probes an
++// ungranted ordinal and expects that answer).
++static bool ggml_cuda_peer_copy_must_stage(int src_physical, int dst_physical) {
++    if (src_physical == dst_physical) {
++        return false;
++    }
++    const ggml_cuda_device_info & info = ggml_cuda_info();
++    const bool valid_src = src_physical >= 0 && src_physical < GGML_CUDA_MAX_DEVICES &&
++                           info.physical_to_device[src_physical] >= 0;
++    const bool valid_dst = dst_physical >= 0 && dst_physical < GGML_CUDA_MAX_DEVICES &&
++                           info.physical_to_device[dst_physical] >= 0;
++    if (!valid_src || !valid_dst) {
++        return false;
++    }
++    const int cc_src = info.devices[info.physical_to_device[src_physical]].cc;
++    const int cc_dst = info.devices[info.physical_to_device[dst_physical]].cc;
++    if (GGML_CUDA_CC_IS_RDNA2(cc_src) || GGML_CUDA_CC_IS_RDNA2(cc_dst)) {
++        return true;
++    }
++    static std::once_flag   p2p_once;
++    static bool             can_p2p[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
++    std::call_once(p2p_once, [] {
++        int n = 0;
++        if (cudaGetDeviceCount(&n) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return;
++        }
++        if (n > GGML_CUDA_MAX_DEVICES) {
++            n = GGML_CUDA_MAX_DEVICES;
++        }
++        for (int a = 0; a < n; ++a) {
++            for (int b = 0; b < n; ++b) {
++                if (a == b) {
++                    continue;
++                }
++                int ok = 0;
++                if (cudaDeviceCanAccessPeer(&ok, a, b) == cudaSuccess) {
++                    can_p2p[a][b] = ok != 0;
++                } else {
++                    (void) cudaGetLastError();
++                }
++            }
++        }
++    });
++    return !(can_p2p[src_physical][dst_physical] && can_p2p[dst_physical][src_physical]);
++}
++
 +// May a raw cross-device peer copy run between `(src, src_physical)` and `(dst, dst_physical)` for `nbytes`?
 +// A peer copy touching ANY slab range the driver's grants do not cover FAULTS the GPU (or access-violates
 +// inside HIP) instead of returning an error, because the grant is best effort: three ~29 GiB slabs leave the
@@ -51587,6 +51655,14 @@ index 000000000..7de32f238
 +bool ggml_cuda_slab_peer_copy_ok(const void * dst, int dst_physical, const void * src, int src_physical, size_t nbytes) {
 +    if (nbytes == 0 || (dst == nullptr && src == nullptr)) {
 +        return true;
++    }
++    if (ggml_cuda_peer_copy_must_stage(src_physical, dst_physical)) {
++        static std::set<std::pair<int, int>> staged_warned;
++        if (staged_warned.insert({ src_physical, dst_physical }).second) {
++            GGML_LOG_INFO("%s: peer copy %d -> %d stages through host memory (RDNA2 or no bidirectional P2P "
++                          "on this pair)\n", __func__, src_physical, dst_physical);
++        }
++        return false;
 +    }
 +    std::unique_lock<std::mutex> lock(g_slab_mutex);
 +    int      n_live  = 0;
