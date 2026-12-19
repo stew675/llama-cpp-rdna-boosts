@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.018 (r573) -- release actions: tag v20-c4b6890f8-r573, delivery push, fork refresh (tip 555cd5804, tree afa8125a), PR #566 answered and closed, containers pending
+
+**What was published.**  The r573 fix/records commit `76af474020d6615e2edfab4293b883730571a14d` on delivery
+`main` (applied tree `afa8125ad6f5e2ac6a7a6c20522150be7c652f0c`, derived tip `555cd5804`, `validate-set.sh` PASS,
+20 official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r573`
+(contributor PR #566 folded: H2D stage ring-slot tail padding and zeroing, blocks `0000` + `0001` + `0007` +
+`0012` + `0016`).  Annotated tag **`v20-c4b6890f8-r573`** (tag object `71e1b9dacb8268415108b168c0fcd15fe2dda958`)
+was placed on `76af4740` and pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).
+`gh run list` immediately after showed `Release patch set` and both `Validate delivery set` runs (tag + main)
+in progress on `76af4740`.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `afa8125ad6f5e2ac6a7a6c20522150be7c652f0c` == `release.json`, deterministic tip `555cd5804` ==
+`.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %, GPU journal clean);
+force-with-lease replaced `e1115a4b2` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`555cd5804a0364d0416b0d15779740e77474645e`.
+
+**Pull request.**  PR #566 commented with the accepted fold, the block-placement correction, the two accuracy
+notes and the Linux gate results (`#issuecomment-7873109260`), then **closed** as integrated
+(`#issuecomment-7873109522`).  Submission archived under `archive/work/fix-h2d-stage-ring-slot-mmq-tail-r565/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3/6 present**
+(moving tags now at `sha256:229c059e815d`; the versioned r573 tags and module coverage missing).  The off-host
+`radiance` watcher poll builds the release images off the tag; **re-run `scripts/build-containers.sh --verify-only`
+after the watcher finishes and confirm 6/6 r573 tags plus module coverage** (pending follow-up, same state as
+r569-r572).
+
+**Records:** `patches/README.md` 261219.017; `INVARIANTS.md` r573; `CONTRIBUTORS.md` (@zhq445078388, PR #566);
+`archive/work/fix-h2d-stage-ring-slot-mmq-tail-r565/`; `WORKLOG.md` 261219.017.
+
 ## 261219.017 (r573) -- contributor PR #566 folded: H2D stage ring-slot tail padding and zeroing (blocks 0000 + 0001 + 0007 + 0012 + 0016)
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r573`, base `c4b6890f8`, derived tip `555cd5804`,
