@@ -38,7 +38,9 @@ tables (`off` eager-resident not pinned, `on` on-demand over every transport, `a
 whose cap must be real via DIO/`DONTNEED`); one shared fit predicate (`whole_gate`/`resident_bytes`); generic
 gather contract for all lazy arches; `--lazy-mode mlock`/`mlockr` and the managed reader retired with warning;
 API keeps `llama_lazy_mode` enum plus a cap field; default stays `auto` for >RAM safety; initial-load carve-out
-and exact CLI spelling listed as open feedback points (§5).
+and exact CLI spelling listed as open feedback points (§5).  The write-up carries the `--load-mode` ×
+`--lazy-mode` relationship matrix (§2.1.1) and the legacy → unified mapping table (§2.1.2) as the working
+representation.
 
 **PR response.**  Posted a reply on PR #572
 ([`#issuecomment-7876093121`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/572#issuecomment-7876093121))

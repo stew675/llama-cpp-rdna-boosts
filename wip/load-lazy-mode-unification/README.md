@@ -82,6 +82,36 @@ and the transport choice must not depend on `--lazy-mode`.  The single shared pr
 `whole_gate()` / `resident_bytes()` stays the one place that decides what a load makes resident, so the fit
 arithmetic and the loader cannot disagree.
 
+### 2.1.1 Relationship matrix — `--load-mode` × `--lazy-mode`
+
+What actually happens to a table marked `TENSOR_READ_LAZY` for each policy under each transport (the
+resolutions in §2.2 applied; open points marked):
+
+| policy for a marked table | `mmap` | `buffered` | `dio` | `none` | `auto` |
+|---|---|---|---|---|---|
+| **`off`** (eager, resident — not pinned) | ordinary tensor; eager whole-table load into its host backing, no mapping shortcut | eager load via buffered `pread` | eager load via `O_DIRECT` / Win32 unbuffered | eager load via plain non-mmap read | eager load via the transport `auto` selects |
+| **`on`** (on-demand, unbounded) | mapping fault — the mapping/page cache is the cache | buffered `pread` per miss | unbuffered per miss (`O_DIRECT` / Win32 DirectIO) | buffered `pread` per miss | adaptive map → buffered → dio ladder |
+| **`auto`** (upstream threshold) | `on` for tables over the 4 GiB threshold, `off` below (fit-aware refinement is open, §5.2) | same | same | same | same |
+| **`<MiB>`** (bounded row cache, per model shared across marked tables) | bounded cache; the miss path must drop page cache (`DONTNEED`/unbuffered) or the combination warns/declines the cap (§5.3) | bounded cache; `DONTNEED` or unbuffered misses required for the bound to be real | bounded cache with unbuffered misses — the clean true-cap arm | bounded cache, `pread` + `DONTNEED` | bounded cache over the transport the adaptive arm selected |
+
+**Residency modifiers** (`mlock` / `mmap+mlock`) layer on top of the chosen transport: they change whether the
+table's pages are pinned, not how misses are read, and both charge the whole table in the fit arithmetic.
+The initial bulk-load path is the subject of the carve-out question in §5.7; until that is confirmed,
+`--load-mode` is the authority for it as well.
+
+### 2.1.2 Legacy → unified mapping
+
+| before | in the unified design |
+|---|---|
+| managed `llama_lazy_reader` (`LLAMA_LAZY_BUF_MB`, only under `LAZY_MODE_AUTO`, qwen4exp only) | retired as a private transport; replaced by the generic `<MiB>` bounded cache whose misses use the `--load-mode` transport |
+| `--lazy-mode mlock` / `mlockr` (and `LLAMA_LAZY_MLOCK_RESERVE_MIB`) | retired; warn/map to the eager `off` path (and/or `--load-mode mlock` residency), never silently redefined |
+| `--lazy-mode off` under `--load-mode mmap` (the `add_resident()` mapping bypass) | one eager path: the marked table becomes an ordinary tensor loaded into its host backing, resident but not pinned |
+| `LLAMA_LAZY_BUF_MB` | deprecated alias of the cap (or removed with a warning); one canonical cap authority |
+| `LLAMA_LAZY_IO_THREADS` / `LLAMA_LAZY_READER_STATS` | retained as diagnostics on the unified bounded reader |
+| `--load-mode mlock` / `mmap+mlock` | retained as residency modifiers, not transports |
+| `--load-mode mmap` / `buffered` / `dio` / `none` / `auto` | same names, now the single transport definition for bulk load and runtime/on-demand reads |
+| PR #572 `LLAMA_LAZY_DIRECT_IO` + Windows 512 MiB default | dropped; the Win32 DirectIO engine becomes the `dio` transport backend, and the default policy is the same on every OS |
+
 ### 2.2 Settled design resolutions (2026-12-19 review)
 
 1. **A `<MiB>` cap must be a real memory bound.**  A fixed arena plus buffered `pread` still leaves a second
