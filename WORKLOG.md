@@ -16,6 +16,48 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.029 (r565) -- correctness audit A4 resolved: exact INT8-WMMA k-quant routed-expert path default ON (blocks `0006` + `0012`)
+
+**What was wrong.**  The r555 holding action had reverted the routed-expert f16 GEMM (`GGML_CUDA_MOE_KQ_F16`) to opt-in
+because its divergent arithmetic failed the confident exact-fallback points (0.007674 / 97.434 % on Qwen4-35B-A3B
+UD-Q4_K_XL; 0.020436 / 97.886 % on all-Q6_K Qwen3.6-35B-A3B).  A4 is now superseded by an exact default-on path in the
+r564 A1 pattern.
+
+**What landed.**  `mmq-moe-kq-f16.cu` (block `0006`) gains `mkqk_*` exact-integer INT8-WMMA kernels for routed Q4_K /
+Q5_K / Q6_K experts: exact `quantize_mmq_q8_1` activation quantization (DS4 half2 `(d, sum)` for Q4_K/Q5_K, D4 float
+`d` for Q6_K), register-resident integer weight codes and exact half2 scale pairs, MMQ's accumulation order,
+`v_wmma_i32_16x16x16_iu8`, J=32/J=64 non-GLU tiles and fused gate+up+SwiGLU.  Default ON on RDNA4.
+`GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` disables the early exact path and the in-mmq int8 kernel, restoring stock routed MMQ;
+`GGML_CUDA_MOE_KQ_GEMM_CHECK=1` keeps the old Q4_K/Q5_K bit-for-bit checker arm; `GGML_CUDA_MOE_KQ_F16=1` still
+selects the old divergent f16 k-quant arm (unset/`=0` now uses the exact path, not the old chain);
+`GGML_CUDA_MOE_KQ_F16_GLU=0` / `_J64=0` also gate the exact k-quant fusion/non-GLU J=64 tile.  Headers/comments updated
+(block `0006`); `mmq.cu` three call-site comments updated (block `0012`).  No block added or renumbered.
+
+**Verified (tree `b5fb04620ccea7c08ef494a8e84771ce1a9d987e`, derived tip `b547ebf67`).**  Confident Qwen4 point default vs
+exact-chain base **0.000000 / 100.000 % PASS**; `GGML_CUDA_MOE_KQ_F16=1` still **0.007674 / 97.434 % FAIL**; all-Q6_K
+Qwen3.6 **0.000000 / 100.000 % PASS**; Qwen3.8-Flash-Next GSQ-RCO-IQ3_S exact IQ control vs `I8_IQ=0` **0.000000 /
+100.000 % PASS**; `test-backend-ops -o MUL_MAT_ID` **1617/1617**; width probe PASS maxdiff 0; greedy 256-token default
+== disabled == `GLU=0` (`1070 chars sha=20aff136f206` Qwen4; `859 chars sha=0e1e59e500e8` Qwen3.6 Q6_K); MTP plain ==
+draft-mtp n64 (`251 chars sha=c3edb08344b5`); census default `f16=126/108 f16_glu=63/54 int8=0`, `GLU=0` `f16_glu=0`,
+disabled `f16=0 f16_declined=126/108 mmq_j=63/54 mmq_other=126/108`; `GEMM_CHECK=1` logs 0 differing values.
+Canonical `gate-prefill-logits.sh` **0.000017 / 99.922 % PASS**; whole-set `all` build rc 0; `validate-set.sh` PASS
+(strict 21/21, applied tree match, closure 0, block syntax 66 == ratchet); `check-rung-file-sets.py --old
+v20-c4b6890f8-r564` 0 unexplained / 0 moved; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-gpu-faults.sh`
+clean; `mmq-moe-kq-f16.cu` compiles clean on gfx1100/gfx1151 (RDNA4-gated, no non-RDNA4 runtime change).
+
+**Performance (`llama-bench -p 512,2048 -n 64 -r 5 -t 8 --lazy-mode off`, Qwen4 UD-Q4_K_XL, 2 devices `-sm layer -fa 1`,
+`ROCBLAS_USE_HIPBLASLT=0`).**  r564 exact chain **4263.20 / 4295.32 t/s**, new exact default **4489.48 / 4506.67 t/s**
+(**+5.3 % / +4.9 %**), old opt-in f16 **4651.99 / 4683.83 t/s** (new default **-3.5 % / -3.8 %** below the divergent
+arm; decode flat 77.5-77.8 t/s).  `llama-batched-bench -npp 512 -ntg 128 -npl 1,4,8`: exact default PP
+3897/4084/4092 vs disabled 3053/3720/3776 and old f16 3978/4225/4310 t/s, TG flat.
+
+**Records / delivery state.**  `release.json` re-derived to `v20-c4b6890f8-r565` (20 official + 1 temporary = 21
+default, 0 optional) with regenerated `patches/` and `rdna-boosts-all.patch`; docs updated: `DIAGNOSTIC.md` §53,
+`ENVIRONMENT.md` §53, `INVARIANTS.md` r565, `patches/README.md` 261218.029 + block notes,
+`benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
+`wip/correctness-audit-2026-12-15/RESOLUTION-A4-EXACT.md`, campaign README/TODO #474/CAMPAIGNS.  Release
+commit/tag/fork-refresh/container actions are NOT performed; they await maintainer sign-off.
+
 ## 261218.028 (r564) -- release actions: tag `v20-c4b6890f8-r564`, delivery push, fork re-cut (tip `4974c59d0`, tree `5ac4c796`), issue #558 A1 summary posted
 
 **What was published.**  The r564 fix commit `866a07b77bd210e7689fb03659ece39b2bd7a033` on delivery `main` (applied tree `5ac4c796127e9cc16e07a71a816d18047348e6e1`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional, derived tip `4974c59d0`) carries `release.json` `release=v20-c4b6890f8-r564`.  Annotated tag **`v20-c4b6890f8-r564`** was placed on `866a07b7` and pushed with `main` to `origin` (`github.com/stew675/llama-cpp-rdna-boosts`).  Both `Validate delivery set` runs (main and tag) completed success; the tag-triggered `Release patch set` workflow completed success and its GitHub release carries the four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`).

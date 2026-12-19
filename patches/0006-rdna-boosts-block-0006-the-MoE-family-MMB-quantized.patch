@@ -1,4 +1,4 @@
-From 9ad478845424d463f2fda53a02387fe18ffb6621 Mon Sep 17 00:00:00 2001
+From ba5cb7e87485e10999843d16b3506d53ac46a1ab Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -204,16 +204,16 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
   no new knob.  Credit: CONTRIBUTORS.md.
 ---
  ggml/src/ggml-backend-meta.cpp                |   10 +-
- ggml/src/ggml-cuda/common-context.cuh         |    7 +-
+ ggml/src/ggml-cuda/common-context.cuh         |   10 +-
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
  ggml/src/ggml-cuda/mm.cuh                     |    4 +
  ggml/src/ggml-cuda/mmb.cu                     | 8011 +++++++++++++++++
  ggml/src/ggml-cuda/mmb.cuh                    |   28 +
- ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 4001 ++++++++
- ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   25 +
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 4878 ++++++++++
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh         |   28 +
  ggml/src/ggml-cuda/mmq-moe-kq.cu              |  394 +
- ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   37 +
+ ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   38 +
  ggml/src/ggml-cuda/mmq.cu                     |   19 +
  ggml/src/ggml-cuda/mmq.cuh                    |   37 +-
  ggml/src/ggml-cuda/mmvf.cu                    |    5 +
@@ -226,7 +226,7 @@ IQ4_NL 0.000000 / 100.000 %), and the census breaks its counts out per type
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops.cpp                    |   24 +
- 23 files changed, 14159 insertions(+), 88 deletions(-)
+ 23 files changed, 15042 insertions(+), 89 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -286,7 +286,7 @@ index b308f1881..448c43bce 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index cc5dd0ee2..ac6fc63b9 100644
+index cc5dd0ee2..3c5f1a7d9 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -528,6 +528,9 @@ struct ggml_backend_cuda_context {
@@ -299,13 +299,16 @@ index cc5dd0ee2..ac6fc63b9 100644
      int                 mwr_fold_idx     = -1;
      const ggml_cgraph * mwr_fold_graph   = nullptr;
      // The fold's two family decisions, taken by the layer that OWNS the reduction (ggml_cuda_mwr_exact()/_debug(), in
-@@ -586,10 +589,12 @@ struct ggml_backend_cuda_context {
+@@ -585,11 +588,14 @@ struct ggml_backend_cuda_context {
+     // (mmq-moe-kq.cu), per routed-compact MMQ launch of a Q4_K / Q5_K / Q6_K expert matrix: [0] taken (with
      // GGML_CUDA_MOE_KQ_GEMM_CHECK=1: run as a check after MMQ), left to MMQ because [1] J != 32, [2] the activations are Q4,
      // [3] the expert source is in place, [4] another reason (Q6_K -- this kernel's Q6_K variant measured 2.3x slower than MMQ and
-     // always declines -- not RDNA4, several samples, a CUDA pass, GGML_CUDA_DISABLE_MOE_KQ_GEMM=1).  The f16 kernel
+-    // always declines -- not RDNA4, several samples, a CUDA pass, GGML_CUDA_DISABLE_MOE_KQ_GEMM=1).  The f16 kernel
 -    // (mmq-moe-kq-f16.cu, default ON since r494, `GGML_CUDA_MOE_KQ_F16=0` disables), per MUL_MAT_ID or gate / up
-+    // (mmq-moe-kq-f16.cu: the exact INT8-WMMA IQ path is default ON, `GGML_CUDA_MOE_KQ_I8_IQ=0` disables it; the f16
-+    // k-quant path is opt-in `GGML_CUDA_MOE_KQ_F16=1` since r555), per MUL_MAT_ID or gate / up
++    // always declines -- not RDNA4, several samples, a CUDA pass, GGML_CUDA_DISABLE_MOE_KQ_GEMM=1).  The early WMMA path
++    // (mmq-moe-kq-f16.cu: the exact INT8-WMMA k-quant path and exact INT8-WMMA IQ path are default ON,
++    // `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` disables the k-quant path and `GGML_CUDA_MOE_KQ_I8_IQ=0` disables the IQ path;
++    // the f16 k-quant / IQ paths are opt-in `GGML_CUDA_MOE_KQ_F16=1` / `GGML_CUDA_MOE_KQ_F16_IQ=1`), per MUL_MAT_ID or gate / up
      // pair: [5] taken, [6] declined (type, shape, expert count, a fusion, not RDNA4), [7] taken as the fused
      // {gate, up, SwiGLU} triple (GGML_CUDA_MOE_KQ_F16_GLU=0 turns that fusion off; the counter proves it ran, because
      // a bit-identical fusion is invisible to a text arm).  Host-side calls: a replayed graph adds nothing.
@@ -8533,21 +8536,28 @@ index 6ae5b0b45..99c5ff2d0 100644
  void ggml_cuda_mmb_release_all();
 diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
 new file mode 100644
-index 000000000..3997bad3c
+index 000000000..f4ed13f3f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
-@@ -0,0 +1,4001 @@
+@@ -0,0 +1,4878 @@
 +#include "common-context.cuh"
 +#include "common-reduce.cuh"
-+// Routed-expert k-quant GEMM in f16: the Q4_K / Q5_K / Q6_K expert matrices of a MUL_MAT_ID batch on RDNA4 in place of the
-+// q8_1 quantize and the routed MMQ kernel.  Each wave reads its own weight rows straight into registers and dequantizes them to
-+// f16 there: a Q4_K / Q5_K value is put in the mantissa of the half 1024 + q (0x6400 | q) and w = (q) * (d*sc) + (-dmin*m) in one
-+// packed half fma, with the scale pair in half as load_tiles_q4_K computes it; a Q6_K value is (q - 32) * (d*sc) in half.  The
-+// activations are the f32 rows of src1, rounded once to f16 when they are staged in LDS (gate / up, where src1 is one row per
-+// token, through a small f16 pre-pass instead).  f16 WMMA accumulates in f32 over the whole row: no per-sub-block scaling of
-+// integer dot products.  K is permuted the same way in A and B (each lane takes 8 consecutive values).  A workgroup covers 256
-+// rows for the 32 tokens of one (expert, tile) descriptor; a lane writes its 8 consecutive rows of a token with two 16-byte
-+// stores.  See mmq-moe-kq-f16.cuh for the switch.
++// Routed-expert GEMMs on RDNA4 (MUL_MAT_ID for Q4_K / Q5_K / Q6_K, and the six IQ / Q2_0 layouts), taken over after
++// the routing (mm_ids_helper) and before the q8_1 quantization of the activations.
++//
++// Default exact paths (bit-identical to the routed MMQ chain, same Q8_1 quantization, integer codes and FP32 scale
++// accumulation order):
++//   * Q4_K / Q5_K / Q6_K: the exact-integer INT8-WMMA kernels (mkqk_* below, v_wmma_i32_16x16x16_iu8), with fused
++//     gate+up+SwiGLU and the J=32/J=64 tiles.  `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` turns this path off (and the
++//     in-mmq int8 kernel) so stock routed MMQ runs; `GGML_CUDA_MOE_KQ_GEMM_CHECK=1` also keeps the old Q4_K/Q5_K
++//     bit-for-bit check arm.
++//   * IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS / IQ4_NL / Q2_0: the exact-integer INT8-WMMA IQ kernels (mkqi_* below);
++//     `GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ for those six layouts.
++//
++// Opt-in divergent f16 paths (`GGML_CUDA_MOE_KQ_F16=1` for k-quants; `GGML_CUDA_MOE_KQ_F16_IQ=1` for IQ/Q2_0):
++// weights and activations are rounded to f16 and f16 WMMA accumulates in f32 over the whole row.  They exceed the
++// delivery's prefill-logit limits at the confident reaching points (A4, r555) and are never default; see
++// mmq-moe-kq-f16.cuh and DIAGNOSTIC.md §53.
 +
 +#include "mmq-moe-kq-f16.cuh"
 +
@@ -8561,13 +8571,14 @@ index 000000000..3997bad3c
 +
 +#include "mmq.cuh"
 +
-+// OFF by default since r555: this kernel changes values (weights and activations are rounded to f16 instead of MMQ's
++// OFF by default: this f16 kernel changes values (weights and activations are rounded to f16 instead of MMQ's
 +// exact per-32 int8 arithmetic) and its exact-fallback A/B exceeds the delivery's prefill-logit limits at the confident
 +// reaching points (Qwen4-35B-A3B UD-Q4_K_XL: mean KLD 0.007674 / same-top-p 97.434 %; Qwen3.6-35B-A3B UD-Q6_K:
 +// 0.020436 / 97.886 %; limit 0.005 / 98.0 %), so by the delivery rule a path over the limits is never a default.
-+// `GGML_CUDA_MOE_KQ_F16=1` opts in; without it the bit-identical int8 kernel of mmq-moe-kq.cu runs for Q4_K / Q5_K and
-+// Q6_K keeps the routed MMQ kernel.  The r494 direction measurement (the f16 product is closer to the BF16/f32
-+// reference than int8 on the reaching model) is recorded with the r555 revert in DIAGNOSTIC.md §53.
++// `GGML_CUDA_MOE_KQ_F16=1` opts in; without it the exact INT8-WMMA k-quant path below runs (and restores the same
++// values as the exact chain; `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` restores stock routed MMQ).  The r494 direction
++// measurement (the f16 product is closer to the BF16/f32 reference than int8 on the reaching model) is recorded in
++// DIAGNOSTIC.md §53.
 +int ggml_cuda_moe_kq_f16_mode() {
 +    static const int mode = [] {
 +        const char * e = getenv("GGML_CUDA_MOE_KQ_F16");
@@ -8591,6 +8602,33 @@ index 000000000..3997bad3c
 +        return e != nullptr && atoi(e) != 0;
 +    }();
 +    return on;
++}
++
++// Exact-integer Q8_1 x Q4_K/Q5_K/Q6_K INT8-WMMA path on RDNA4 (default ON): the k-quant sibling of the
++// exact INT8-WMMA IQ path below.  It keeps MMQ's exact per-32 Q8_1 activation quantization and integer
++// weight codes / scale pairs, uses v_wmma_i32_16x16x16_iu8 with MMQ's own accumulation order, and keeps
++// the fused gate+up+SwiGLU and J=32/J=64 structure.  `GGML_CUDA_MOE_KQ_F16=1` still selects the old
++// divergent f16 k-quant arm ahead of it; the shared mmq-moe-kq.cu controls decide this early path:
++// `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` restores stock routed MMQ for every k-quant (and the in-mmq int8
++// kernel), and `GGML_CUDA_MOE_KQ_GEMM_CHECK=1` keeps the old Q4_K/Q5_K bit-for-bit check arm.
++static bool ggml_cuda_moe_kq_i8_k_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_MOE_KQ_F16");
++        const bool f16 = e != nullptr && atoi(e) != 0;
++        return !f16 && ggml_cuda_moe_kq_mode() == 1;
++    }();
++    return on;
++}
++
++static bool mkqk_use_for_type(const ggml_type type) {
++    switch (type) {
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q6_K:
++            return ggml_cuda_moe_kq_i8_k_enabled();
++        default:
++            return false;
++    }
 +}
 +
 +// Exact-integer Q8_1 x IQ/Q2_0 INT8-WMMA path on RDNA4 (v_wmma_i32_16x16x16_iu8, 383 TOPS):
@@ -8628,7 +8666,7 @@ index 000000000..3997bad3c
 +        case GGML_TYPE_Q4_K:
 +        case GGML_TYPE_Q5_K:
 +        case GGML_TYPE_Q6_K:
-+            return ggml_cuda_moe_kq_f16_mode() == 1;
++            return ggml_cuda_moe_kq_f16_mode() == 1 || ggml_cuda_moe_kq_i8_k_enabled();
 +        case GGML_TYPE_IQ2_S:
 +        case GGML_TYPE_IQ3_XXS:
 +        case GGML_TYPE_IQ3_S:
@@ -12260,6 +12298,826 @@ index 000000000..3997bad3c
 +    return true;
 +}
 +
++// =================================================================================================
++// Exact-integer Q8_1 x Q4_K/Q5_K/Q6_K RDNA4 INT8-WMMA routed-expert kernels (v_wmma_i32_16x16x16_iu8)
++// =================================================================================================
++// MMQ's exact arithmetic for the k-quant routed-expert path, replicated bit for bit:
++//   Q4_K / Q5_K: per 32-value sub-block, C = sum(q_weight * q8_activation) in int32, then
++//     sum += (half(d*sc)_f * half(d_y)_f) * float(C); sum += (half(-dmin*m)_f * half(s_y)_f);
++//     (the weight scale pair and the activation (d, sum) pair are the same half2 values the MMQ path
++//     computes with load_tiles_q4_K/q5_K and quantize_mmq_q8_1's DS4 layout).
++//   Q6_K: per 16-value chunk, C = sum((q_weight-32) * q8_activation) in int32, then
++//     sum += (float(C) * (float(sc) * float(d))) * d_y; (D4 activation layout, float d per 32 values).
++// The activation quantization is quantize_mmq_q8_1's formula (roundf(x * 127/amax), the same reduction
++// order for the DS4 partial sum), and the WMMA accumulator is our direct iu8 call with the same
++// lane/K-offset mapping the exact IQ path above uses.
++
++struct mkqk_q45k_blk {
++    int4 hd;             // dm (half2) + scales[12]
++    int  qsraw[4][2][2]; // [group g][c][word]: 8 bytes of the 32-byte qs segment
++    int  qhraw[2][2];    // [c][word]: Q5_K only
++};
++
++struct mkqk_q6k_blk {
++    int qlraw[2][2][2][2]; // [half nn][offset 0/32][c][word]
++    int qhraw[2][2][2];    // [half nn][c][word]
++    int scraw[4];
++    unsigned short draw;
++};
++
++template <int QT> struct mkqk_blk_t;
++template <> struct mkqk_blk_t<0> { using type = mkqk_q45k_blk; };
++template <> struct mkqk_blk_t<1> { using type = mkqk_q45k_blk; };
++template <> struct mkqk_blk_t<2> { using type = mkqk_q6k_blk; };
++template <int QT> using mkqk_blk = typename mkqk_blk_t<QT>::type;
++
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++template <int QT>
++static __device__ __forceinline__ void mkqk_q45k_load(const char * __restrict__ b, const int h, mkqk_q45k_blk & dst) {
++    constexpr int QS_OFF = QT == 1 ? 48 : 16;
++    __builtin_memcpy(&dst.hd, __builtin_assume_aligned(b, 16), 16);
++#pragma unroll
++    for (int g = 0; g < 4; ++g) {
++#pragma unroll
++        for (int c = 0; c < 2; ++c) {
++            int2 t;
++            __builtin_memcpy(&t, __builtin_assume_aligned(b + QS_OFF + 32*g + 16*c + 8*h, 8), 8);
++            dst.qsraw[g][c][0] = t.x;
++            dst.qsraw[g][c][1] = t.y;
++        }
++    }
++    if constexpr (QT == 1) {
++#pragma unroll
++        for (int c = 0; c < 2; ++c) {
++            int2 t;
++            __builtin_memcpy(&t, __builtin_assume_aligned(b + 16 + 16*c + 8*h, 8), 8);
++            dst.qhraw[c][0] = t.x;
++            dst.qhraw[c][1] = t.y;
++        }
++    }
++}
++
++static __device__ __forceinline__ void mkqk_q6k_load(const char * __restrict__ b, const int h, mkqk_q6k_blk & dst) {
++#pragma unroll
++    for (int nn = 0; nn < 2; ++nn) {
++#pragma unroll
++        for (int off = 0; off < 2; ++off) {
++#pragma unroll
++            for (int c = 0; c < 2; ++c) {
++                int2 t;
++                __builtin_memcpy(&t, __builtin_assume_aligned(b + 64*nn + 32*off + 16*c + 8*h, 2), 8);
++                dst.qlraw[nn][off][c][0] = t.x;
++                dst.qlraw[nn][off][c][1] = t.y;
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < 2; ++c) {
++            int2 t;
++            __builtin_memcpy(&t, __builtin_assume_aligned(b + 128 + 32*nn + 16*c + 8*h, 2), 8);
++            dst.qhraw[nn][c][0] = t.x;
++            dst.qhraw[nn][c][1] = t.y;
++        }
++    }
++    int4 sc;
++    __builtin_memcpy(&sc, __builtin_assume_aligned(b + 192, 2), 16);
++    dst.scraw[0] = sc.x; dst.scraw[1] = sc.y; dst.scraw[2] = sc.z; dst.scraw[3] = sc.w;
++    __builtin_memcpy(&dst.draw, __builtin_assume_aligned(b + 208, 2), 2);
++}
++
++template <int QT>
++static __device__ __forceinline__ void mkqk_load(const char * __restrict__ b, const int h, mkqk_blk<QT> & dst) {
++    if constexpr (QT == 2) {
++        mkqk_q6k_load(b, h, dst);
++    } else {
++        mkqk_q45k_load<QT>(b, h, dst);
++    }
++}
++#endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++
++// Exact 32-element Q8_1 quantizer matching quantize_mmq_q8_1: DS4 stores the (d, sum) half2 pair as the
++// floats __half22float2 would read back; D4 stores the float d per 32-value block.
++template <bool DS4>
++static __global__ void mkqk_quantize_q8_1_kernel(
++        const float * __restrict__ src1, const int64_t ys11, const int64_t ys12, const int yne11,
++        const int K, int8_t * __restrict__ yq, void * __restrict__ ysc_v) {
++    const int64_t r   = blockIdx.x;
++    const int64_t tok = yne11 == 1 ? r : (r / yne11);
++    const int64_t slt = yne11 == 1 ? 0 : (r % yne11);
++    const float * xrow = src1 + tok*ys12 + slt*ys11;
++    const int n_blocks32 = K >> 5;
++    const int lane8 = threadIdx.x & 7;
++    const int gstep = blockDim.x >> 3;
++    char4 * yq4 = (char4 *) (yq + r * K);
++    half2 * ysh = (half2 *) ysc_v + r * n_blocks32;
++    float * ysf = (float *) ysc_v + r * n_blocks32;
++
++    for (int ib = (threadIdx.x >> 3); ib < n_blocks32; ib += gstep) {
++        const float4 xi = *(const float4 *) (xrow + ib*32 + lane8*4);
++        float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, WARP_SIZE));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, WARP_SIZE));
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, WARP_SIZE));
++        const float d_inv = 127.0f / amax;
++        char4 q;
++        q.x = (int8_t) roundf(xi.x * d_inv);
++        q.y = (int8_t) roundf(xi.y * d_inv);
++        q.z = (int8_t) roundf(xi.z * d_inv);
++        q.w = (int8_t) roundf(xi.w * d_inv);
++        yq4[ib*8 + lane8] = q;
++        const float d = 1.0f / d_inv;
++        if constexpr (DS4) {
++            int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++            sum_q += ggml_cuda_shfl_xor(sum_q, 4, WARP_SIZE);
++            sum_q += ggml_cuda_shfl_xor(sum_q, 2, WARP_SIZE);
++            sum_q += ggml_cuda_shfl_xor(sum_q, 1, WARP_SIZE);
++            const float sum = d * float(sum_q);
++            if (lane8 == 0) {
++                ysh[ib] = make_half2(d, sum);
++            }
++        } else {
++            if (lane8 == 0) {
++                ysf[ib] = d;
++            }
++        }
++    }
++}
++
++template <bool DS4>
++static __global__ void mkqk_quantize_q8_1_flat_kernel(
++        const float * __restrict__ src, const int64_t total_blocks32,
++        int8_t * __restrict__ yq, void * __restrict__ ysc) {
++    const int64_t ib = (int64_t(blockIdx.x) * (blockDim.x >> 3)) + (threadIdx.x >> 3);
++    if (ib >= total_blocks32) {
++        return;
++    }
++    const int lane8 = threadIdx.x & 7;
++    const float4 xi = *(const float4 *) (src + ib*32 + lane8*4);
++    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
++    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, WARP_SIZE));
++    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, WARP_SIZE));
++    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, WARP_SIZE));
++    const float d_inv = 127.0f / amax;
++    char4 q;
++    q.x = (int8_t) roundf(xi.x * d_inv);
++    q.y = (int8_t) roundf(xi.y * d_inv);
++    q.z = (int8_t) roundf(xi.z * d_inv);
++    q.w = (int8_t) roundf(xi.w * d_inv);
++    ((char4 *) yq)[ib*8 + lane8] = q;
++    const float d = 1.0f / d_inv;
++    if constexpr (DS4) {
++        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++        sum_q += ggml_cuda_shfl_xor(sum_q, 4, WARP_SIZE);
++        sum_q += ggml_cuda_shfl_xor(sum_q, 2, WARP_SIZE);
++        sum_q += ggml_cuda_shfl_xor(sum_q, 1, WARP_SIZE);
++        const float sum = d * float(sum_q);
++        if (lane8 == 0) {
++            ((half2 *) ysc)[ib] = make_half2(d, sum);
++        }
++    } else {
++        if (lane8 == 0) {
++            ((float *) ysc)[ib] = d;
++        }
++    }
++}
++
++struct mkqk_args {
++    const char * x;
++    const char * x_up;
++    const int32_t * ids_dst;
++    const int32_t * expert_bounds;
++    const uint32_t * descriptors;
++    int max_descriptors;
++    int descriptor_blocks;
++    float * dst;
++    int nrows_x;
++    int stride_row_x;
++    int64_t stride_channel_x;
++    int stride_col_dst;
++    int nkb;
++    int ydiv;
++    const int8_t * yq;
++    const void * ysc;
++};
++
++template <int QT, int J>
++__launch_bounds__(256, 2)
++static __global__ void mkqk_kernel(
++        const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const void * __restrict__ ysc, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW    = 8;
++    constexpr int I     = NW*16;
++    constexpr int NTJ   = J / 16;
++    constexpr int KS    = 256 + 16;
++    constexpr int NTHR  = NW*32;
++    constexpr int NY_LP = (J * 16) / NTHR;
++    constexpr int ND_LP = (J * 8) / NTHR;
++    constexpr int NY_STEP = NTHR >> 4;
++    constexpr int ND_STEP = NTHR >> 3;
++    constexpr int BS    = QT == 0 ? int(sizeof(block_q4_K)) : QT == 1 ? int(sizeof(block_q5_K)) : int(sizeof(block_q6_K));
++
++    __shared__ int ids_sh[J];
++    __shared__ __attribute__((aligned(16))) int8_t ytile[J][KS];
++    __shared__ __attribute__((aligned(16))) float2 ystile[8][J];
++
++    const int lane = threadIdx.x;
++    const int wave = threadIdx.y;
++    const int tid  = wave*32 + lane;
++    const int it   = blockIdx.x;
++    const int l16  = lane & 15;
++    const int h    = lane >> 4;
++    const int m0_y = tid >> 4;
++    const int k16  = 16*(tid & 15);
++    const int r0_d = tid >> 3;
++    const int ib_d = tid & 7;
++    const int K    = nkb*256;
++    const int n32  = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row = min(it*I + wave*16 + l16, nrows_x - 1);
++        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float2   ysv[ND_LP];
++        mkqk_blk<QT> wcur;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = m0_y + NY_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    const int e = ids_sh[r];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + ND_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    const int e = ids_sh[r];
++                    if constexpr (QT < 2) {
++                        ysv[p] = __half22float2(((const half2 *) ysc)[int64_t(e / ydiv)*n32 + doff]);
++                    } else {
++                        ysv[p] = make_float2(((const float *) ysc)[int64_t(e / ydiv)*n32 + doff], 0.0f);
++                    }
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = m0_y + NY_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    *(mkqf_v4i *) &ytile[r][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + ND_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    ystile[ib_d][r] = ysv[p];
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqk_load<QT>(xrow, h, wcur);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++            }
++
++            if constexpr (QT < 2) {
++                half2 sdm[8];
++                mkqf_q4k_scales(wcur.hd, 0, &sdm[0]);
++                mkqf_q4k_scales(wcur.hd, 1, &sdm[4]);
++#pragma unroll
++                for (int ib = 0; ib < 8; ++ib) {
++                    const int g   = ib >> 1;
++                    const int nib = ib & 1;
++                    int a00 = (wcur.qsraw[g][0][0] >> (4*nib)) & 0x0F0F0F0F;
++                    int a01 = (wcur.qsraw[g][0][1] >> (4*nib)) & 0x0F0F0F0F;
++                    if constexpr (QT == 1) {
++                        a00 |= ((wcur.qhraw[0][0] >> ib) & 0x01010101) << 4;
++                        a01 |= ((wcur.qhraw[0][1] >> ib) & 0x01010101) << 4;
++                    }
++                    int a10 = (wcur.qsraw[g][1][0] >> (4*nib)) & 0x0F0F0F0F;
++                    int a11 = (wcur.qsraw[g][1][1] >> (4*nib)) & 0x0F0F0F0F;
++                    if constexpr (QT == 1) {
++                        a10 |= ((wcur.qhraw[1][0] >> ib) & 0x01010101) << 4;
++                        a11 |= ((wcur.qhraw[1][1] >> ib) & 0x01010101) << 4;
++                    }
++                    const mkqi_v2i A0 = {a00, a01};
++                    const mkqi_v2i A1 = {a10, a11};
++                    const float2 dmf = __half22float2(sdm[ib]);
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B0 = *(const mkqi_v2i *) &ytile[16*t + l16][32*ib + 8*h];
++                            const mkqi_v2i B1 = *(const mkqi_v2i *) &ytile[16*t + l16][32*ib + 16 + 8*h];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                const float2 dsB = ystile[ib][16*t + 8*h + e];
++                                const float cf = float(iacc[e]);
++                                acc[t][e] += dmf.x*dsB.x*cf;
++                                acc[t][e] += dmf.y*dsB.y;
++                            }
++                        }
++                    }
++                }
++            } else {
++                const float d_f = (float) __builtin_bit_cast(_Float16, wcur.draw);
++#pragma unroll
++                for (int chunk = 0; chunk < 16; ++chunk) {
++                    const int nn  = chunk >> 3;
++                    const int rem = chunk & 7;
++                    const int g   = rem >> 1;
++                    const int c   = rem & 1;
++                    const int off = g & 1;
++                    const int nib = g >> 1;
++                    const int ql0 = wcur.qlraw[nn][off][c][0];
++                    const int ql1 = wcur.qlraw[nn][off][c][1];
++                    const int qh0 = wcur.qhraw[nn][c][0];
++                    const int qh1 = wcur.qhraw[nn][c][1];
++                    const int a0 = __vsub4(((ql0 >> (4*nib)) & 0x0F0F0F0F) | (((qh0 >> (2*g)) & 0x03030303) << 4), 0x20202020);
++                    const int a1 = __vsub4(((ql1 >> (4*nib)) & 0x0F0F0F0F) | (((qh1 >> (2*g)) & 0x03030303) << 4), 0x20202020);
++                    const mkqi_v2i A = {a0, a1};
++                    const int sb = (wcur.scraw[chunk >> 2] >> (8*(chunk & 3))) & 0xFF;
++                    const float sx = (float) (int8_t) sb * d_f;
++                    const int s32 = chunk >> 1;
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B = *(const mkqi_v2i *) &ytile[16*t + l16][16*chunk + 8*h];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                const float db = ystile[s32][16*t + 8*h + e].x;
++                                acc[t][e] += ((float) iacc[e] * sx) * db;
++                            }
++                        }
++                    }
++                }
++            }
++
++            if (kb + 1 < nkb) {
++                mkqk_load<QT>(xrow + int64_t(kb + 1)*BS, h, wcur);
++            }
++        }
++
++        const int r_out = it*I + wave*16 + l16;
++        if (r_out < nrows_x) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = acc[t][e];
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, ysc, ydiv);
++#endif
++}
++
++template <int QT, int J>
++__launch_bounds__(512, 1)
++static __global__ void mkqk_glu_kernel(
++        const char * __restrict__ x_gate, const char * __restrict__ x_up,
++        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
++        const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
++        const int8_t * __restrict__ yq, const void * __restrict__ ysc, const int ydiv) {
++#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
++    constexpr int NW     = 16;
++    constexpr int N_TILE = 128;
++    constexpr int NTJ    = J / 16;
++    constexpr int KS     = 256 + 16;
++    constexpr int NTHR   = NW*32;
++    constexpr int NY_LP  = (J * 16 + NTHR - 1) / NTHR;
++    constexpr int ND_LP  = (J * 8 + NTHR - 1) / NTHR;
++    constexpr int NY_STEP = NTHR >> 4;
++    constexpr int ND_STEP = NTHR >> 3;
++    constexpr int BS     = QT == 0 ? int(sizeof(block_q4_K)) : QT == 1 ? int(sizeof(block_q5_K)) : int(sizeof(block_q6_K));
++
++    __shared__ int ids_sh[J];
++    __shared__ union {
++        __attribute__((aligned(16))) int8_t ytile[J][KS];
++        __attribute__((aligned(16))) float  g_sh[8][J][16];
++    } sh;
++    __shared__ __attribute__((aligned(16))) float2 ystile[8][J];
++
++    const int lane   = threadIdx.x;
++    const int wave   = threadIdx.y;
++    const int tid    = wave*32 + lane;
++    const int it     = blockIdx.x;
++    const int l16    = lane & 15;
++    const int h      = lane >> 4;
++    const int nslice = wave & 7;
++    const bool is_up = wave >= 8;
++    const int m0_y   = tid >> 4;
++    const int k16    = 16*(tid & 15);
++    const int r0_d   = tid >> 3;
++    const int ib_d   = tid & 7;
++    const int K      = nkb*256;
++    const int n32    = nkb*8;
++
++    for (int di = blockIdx.y; di < max_descriptors; di += gridDim.y) {
++        const uint32_t desc = descriptors[di];
++        if (desc == UINT32_MAX) {
++            return;
++        }
++        const int zt = desc & 0xFFFF;
++        const int jt = desc >> 16;
++        const int col_low  = expert_bounds[zt + 0];
++        const int col_diff = expert_bounds[zt + 1] - col_low;
++        bool has_t[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            has_t[t] = (t == 0) || (jt*J + 16*t < col_diff);
++        }
++
++        if (di != int(blockIdx.y)) {
++            __syncthreads();
++        }
++        if (tid < J) {
++            ids_sh[tid] = jt*J + tid < col_diff ? ids_dst[col_low + jt*J + tid] : ids_dst[col_low + col_diff - 1];
++        }
++        __syncthreads();
++
++        const int row0 = it*N_TILE + nslice*16;
++        const int row  = min(row0 + l16, nrows_x - 1);
++        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++
++        mkqf_f8 acc[NTJ];
++#pragma unroll
++        for (int t = 0; t < NTJ; ++t) {
++            acc[t] = mkqf_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        }
++
++        mkqf_v4i yv[NY_LP];
++        float2   ysv[ND_LP];
++        mkqk_blk<QT> wcur;
++
++        auto fetch_y = [&](const int kb) __attribute__((always_inline)) {
++            const int koff = kb*256 + k16;
++            const int doff = kb*8 + ib_d;
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = m0_y + NY_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    const int e = ids_sh[r];
++                    yv[p] = *(const mkqf_v4i *) (yq + int64_t(e / ydiv)*K + koff);
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + ND_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    const int e = ids_sh[r];
++                    if constexpr (QT < 2) {
++                        ysv[p] = __half22float2(((const half2 *) ysc)[int64_t(e / ydiv)*n32 + doff]);
++                    } else {
++                        ysv[p] = make_float2(((const float *) ysc)[int64_t(e / ydiv)*n32 + doff], 0.0f);
++                    }
++                }
++            }
++        };
++        auto store_y = [&]() __attribute__((always_inline)) {
++#pragma unroll
++            for (int p = 0; p < NY_LP; ++p) {
++                const int r = m0_y + NY_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    *(mkqf_v4i *) &sh.ytile[r][k16] = yv[p];
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < ND_LP; ++p) {
++                const int r = r0_d + ND_STEP*p;
++                if (r < J && (r < 16 || has_t[r >> 4])) {
++                    ystile[ib_d][r] = ysv[p];
++                }
++            }
++        };
++
++        fetch_y(0);
++        mkqk_load<QT>(xrow, h, wcur);
++
++        for (int kb = 0; kb < nkb; ++kb) {
++            if (kb > 0) {
++                __syncthreads();
++            }
++            store_y();
++            __syncthreads();
++
++            if (kb + 1 < nkb) {
++                fetch_y(kb + 1);
++            }
++
++            if constexpr (QT < 2) {
++                half2 sdm[8];
++                mkqf_q4k_scales(wcur.hd, 0, &sdm[0]);
++                mkqf_q4k_scales(wcur.hd, 1, &sdm[4]);
++#pragma unroll
++                for (int ib = 0; ib < 8; ++ib) {
++                    const int g   = ib >> 1;
++                    const int nib = ib & 1;
++                    int a00 = (wcur.qsraw[g][0][0] >> (4*nib)) & 0x0F0F0F0F;
++                    int a01 = (wcur.qsraw[g][0][1] >> (4*nib)) & 0x0F0F0F0F;
++                    if constexpr (QT == 1) {
++                        a00 |= ((wcur.qhraw[0][0] >> ib) & 0x01010101) << 4;
++                        a01 |= ((wcur.qhraw[0][1] >> ib) & 0x01010101) << 4;
++                    }
++                    int a10 = (wcur.qsraw[g][1][0] >> (4*nib)) & 0x0F0F0F0F;
++                    int a11 = (wcur.qsraw[g][1][1] >> (4*nib)) & 0x0F0F0F0F;
++                    if constexpr (QT == 1) {
++                        a10 |= ((wcur.qhraw[1][0] >> ib) & 0x01010101) << 4;
++                        a11 |= ((wcur.qhraw[1][1] >> ib) & 0x01010101) << 4;
++                    }
++                    const mkqi_v2i A0 = {a00, a01};
++                    const mkqi_v2i A1 = {a10, a11};
++                    const float2 dmf = __half22float2(sdm[ib]);
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B0 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][32*ib + 8*h];
++                            const mkqi_v2i B1 = *(const mkqi_v2i *) &sh.ytile[16*t + l16][32*ib + 16 + 8*h];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B0, true, A0, iacc, false);
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B1, true, A1, iacc, false);
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                const float2 dsB = ystile[ib][16*t + 8*h + e];
++                                const float cf = float(iacc[e]);
++                                acc[t][e] += dmf.x*dsB.x*cf;
++                                acc[t][e] += dmf.y*dsB.y;
++                            }
++                        }
++                    }
++                }
++            } else {
++                const float d_f = (float) __builtin_bit_cast(_Float16, wcur.draw);
++#pragma unroll
++                for (int chunk = 0; chunk < 16; ++chunk) {
++                    const int nn  = chunk >> 3;
++                    const int rem = chunk & 7;
++                    const int g   = rem >> 1;
++                    const int c   = rem & 1;
++                    const int off = g & 1;
++                    const int nib = g >> 1;
++                    const int ql0 = wcur.qlraw[nn][off][c][0];
++                    const int ql1 = wcur.qlraw[nn][off][c][1];
++                    const int qh0 = wcur.qhraw[nn][c][0];
++                    const int qh1 = wcur.qhraw[nn][c][1];
++                    const int a0 = __vsub4(((ql0 >> (4*nib)) & 0x0F0F0F0F) | (((qh0 >> (2*g)) & 0x03030303) << 4), 0x20202020);
++                    const int a1 = __vsub4(((ql1 >> (4*nib)) & 0x0F0F0F0F) | (((qh1 >> (2*g)) & 0x03030303) << 4), 0x20202020);
++                    const mkqi_v2i A = {a0, a1};
++                    const int sb = (wcur.scraw[chunk >> 2] >> (8*(chunk & 3))) & 0xFF;
++                    const float sx = (float) (int8_t) sb * d_f;
++                    const int s32 = chunk >> 1;
++#pragma unroll
++                    for (int t = 0; t < NTJ; ++t) {
++                        if (has_t[t]) {
++                            const mkqi_v2i B = *(const mkqi_v2i *) &sh.ytile[16*t + l16][16*chunk + 8*h];
++                            mkqi_v8i iacc = {0, 0, 0, 0, 0, 0, 0, 0};
++                            iacc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, B, true, A, iacc, false);
++#pragma unroll
++                            for (int e = 0; e < 8; ++e) {
++                                const float db = ystile[s32][16*t + 8*h + e].x;
++                                acc[t][e] += ((float) iacc[e] * sx) * db;
++                            }
++                        }
++                    }
++                }
++            }
++
++            if (kb + 1 < nkb) {
++                mkqk_load<QT>(xrow + int64_t(kb + 1)*BS, h, wcur);
++            }
++        }
++
++        __syncthreads();
++        if (!is_up) {
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        sh.g_sh[nslice][16*t + 8*h + e][l16] = acc[t][e];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (is_up && row0 + l16 < nrows_x) {
++            const int r_out = row0 + l16;
++#pragma unroll
++            for (int t = 0; t < NTJ; ++t) {
++                if (has_t[t]) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        const int col = 16*t + 8*h + e;
++                        if (jt*J + col < col_diff) {
++                            const float gv = sh.g_sh[nslice][col][l16];
++                            const float u  = acc[t][e];
++                            dst[int64_t(ids_sh[col])*stride_col_dst + r_out] = (gv / (1.0f + expf(-gv))) * u;
++                        }
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, ysc, ydiv);
++#endif
++}
++
++template <int QT>
++static void mkqk_launch(const mkqk_args & a, const bool use_j64, cudaStream_t stream) {
++    if (a.x_up != nullptr) {
++        const dim3 block(32, 16, 1);
++        const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++        mkqk_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++            a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++            a.stride_col_dst, a.nkb, a.yq, a.ysc, a.ydiv);
++        return;
++    }
++    const dim3 block(32, 8, 1);
++    const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
++    if (use_j64) {
++        mkqk_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.ysc, a.ydiv);
++    } else {
++        mkqk_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
++            a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
++            a.nkb, a.yq, a.ysc, a.ydiv);
++    }
++}
++
++static void mkqk_dispatch_launch(const ggml_type type, const mkqk_args & a, const bool use_j64, cudaStream_t stream) {
++    switch (type) {
++        case GGML_TYPE_Q4_K: mkqk_launch<0>(a, use_j64, stream); break;
++        case GGML_TYPE_Q5_K: mkqk_launch<1>(a, use_j64, stream); break;
++        case GGML_TYPE_Q6_K: mkqk_launch<2>(a, use_j64, stream); break;
++        default: GGML_ABORT("unsupported type in mkqk_dispatch_launch");
++    }
++}
++
++static bool mkqk_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
++        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
++        ggml_tensor * glu_dst, const bool fused_glu) {
++    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2];
++    const int64_t n_experts   = src0s[0]->ne[2];
++    const int64_t ne_get_rows = ne12 * n_expert_used;
++    const bool    per_token   = ne11 == 1;
++    if (!per_token && ne11 != n_expert_used) {
++        return false;
++    }
++    const bool    use_j64     = !fused_glu && mkqf_j64_enabled() && ne_get_rows > 24 * n_experts;
++
++    const int64_t nrows_y = per_token ? ne12 : ne_get_rows;
++    const int64_t n32     = ne10 >> 5;
++    ggml_cuda_pool_alloc<int8_t> yq(ctx.pool(), nrows_y * ne10);
++    const bool ds4 = src0s[0]->type != GGML_TYPE_Q6_K;
++    ggml_cuda_pool_alloc<char> yscb(ctx.pool(), nrows_y * n32 * (ds4 ? int64_t(sizeof(half2)) : int64_t(sizeof(float))));
++    void * ysc = yscb.get();
++    const bool contiguous_y = (per_token && src1->nb[2] == (size_t) ne10 * sizeof(float)) ||
++                              (!per_token && ne11 == n_expert_used &&
++                               src1->nb[1] == (size_t) ne10 * sizeof(float) &&
++                               src1->nb[2] == (size_t) ne11 * src1->nb[1]);
++    if (contiguous_y) {
++        const int64_t total_blocks32 = nrows_y * n32;
++        const int grid = int((total_blocks32 + 31) / 32);
++        if (ds4) {
++            mkqk_quantize_q8_1_flat_kernel<true><<<grid, 256, 0, stream>>>(
++                (const float *) src1->data, total_blocks32, yq.get(), ysc);
++        } else {
++            mkqk_quantize_q8_1_flat_kernel<false><<<grid, 256, 0, stream>>>(
++                (const float *) src1->data, total_blocks32, yq.get(), ysc);
++        }
++    } else {
++        if (ds4) {
++            mkqk_quantize_q8_1_kernel<true><<<int(nrows_y), 256, 0, stream>>>(
++                (const float *) src1->data, int64_t(src1->nb[1] / sizeof(float)), int64_t(src1->nb[2] / sizeof(float)),
++                int(ne11), int(ne10), yq.get(), ysc);
++        } else {
++            mkqk_quantize_q8_1_kernel<false><<<int(nrows_y), 256, 0, stream>>>(
++                (const float *) src1->data, int64_t(src1->nb[1] / sizeof(float)), int64_t(src1->nb[2] / sizeof(float)),
++                int(ne11), int(ne10), yq.get(), ysc);
++        }
++    }
++
++    const int J_tile = use_j64 ? 64 : 32;
++    const int max_descriptors = int((ne_get_rows + J_tile - 1) / J_tile + n_experts);
++    ggml_cuda_pool_alloc<uint32_t> descriptors(ctx.pool(), max_descriptors);
++    if (use_j64) {
++        build_mmq_routed_descriptors<64><<<1, MMQ_ROUTED_MAX_EXPERTS, 0, stream>>>(expert_bounds, descriptors.get(), int(n_experts), max_descriptors);
++    } else {
++        build_mmq_routed_descriptors<32><<<1, MMQ_ROUTED_MAX_EXPERTS, 0, stream>>>(expert_bounds, descriptors.get(), int(n_experts), max_descriptors);
++    }
++
++    if (fused_glu) {
++        const ggml_tensor * wg = src0s[0];
++        const ggml_tensor * wu = src0s[1];
++        const size_t ts = ggml_type_size(wg->type);
++        mkqk_args a = {};
++        a.x = (const char *) wg->data;
++        a.x_up = (const char *) wu->data;
++        a.ids_dst = ids_dst;
++        a.expert_bounds = expert_bounds;
++        a.descriptors = descriptors.get();
++        a.max_descriptors = max_descriptors;
++        a.descriptor_blocks = use_j64 ? max_descriptors : int((ne_get_rows + 31) / 32);
++        a.dst = (float *) glu_dst->data;
++        a.nrows_x = int(wg->ne[1]);
++        a.stride_row_x = int(wg->nb[1] / ts);
++        a.stride_channel_x = int64_t(wg->nb[2] / ts);
++        a.stride_col_dst = int(glu_dst->nb[1] / sizeof(float));
++        a.nkb = int(ne10 / 256);
++        a.ydiv = int(n_expert_used);
++        a.yq = yq.get();
++        a.ysc = ysc;
++        mkqk_dispatch_launch(wg->type, a, use_j64, stream);
++        return true;
++    }
++
++    for (int i = 0; i < n; ++i) {
++        const ggml_tensor * w = src0s[i];
++        ggml_tensor * d = dsts[i];
++        const size_t ts = ggml_type_size(w->type);
++        mkqk_args a = {};
++        a.x = (const char *) w->data;
++        a.ids_dst = ids_dst;
++        a.expert_bounds = expert_bounds;
++        a.descriptors = descriptors.get();
++        a.max_descriptors = max_descriptors;
++        a.descriptor_blocks = use_j64 ? max_descriptors : int((ne_get_rows + 31) / 32);
++        a.dst = (float *) d->data;
++        a.nrows_x = int(w->ne[1]);
++        a.stride_row_x = int(w->nb[1] / ts);
++        a.stride_channel_x = int64_t(w->nb[2] / ts);
++        a.stride_col_dst = int(d->nb[1] / sizeof(float));
++        a.nkb = int(ne10 / 256);
++        a.ydiv = per_token ? int(n_expert_used) : 1;
++        a.yq = yq.get();
++        a.ysc = ysc;
++        mkqk_dispatch_launch(w->type, a, use_j64, stream);
++    }
++    return true;
++}
++
 +// the activation rows this kernel reads, as f16: row r is token r (per_token: gate / up, src1 broadcast to the experts); one rounding
 +static __global__ void mkqf_rows_to_f16(const float * __restrict__ src1, const int64_t s12, const int K, _Float16 * __restrict__ yh) {
 +    const int64_t r = blockIdx.x;
@@ -12384,6 +13242,27 @@ index 000000000..3997bad3c
 +            return mkqi_mul_mat_id(ctx, src0s, dsts, n, src1, n_expert_used, ids_dst, expert_bounds, stream, glu_dst, fused_glu);
 +        }
 +    }
++    {
++        bool any_k = false, all_k = true, all_q45 = true, all_q6 = true;
++        for (int i = 0; i < n; ++i) {
++            const bool k = mkqk_use_for_type(src0s[i]->type);
++            any_k = any_k || k;
++            all_k = all_k && k;
++            if (k) {
++                if (src0s[i]->type == GGML_TYPE_Q6_K) {
++                    all_q45 = false;
++                } else {
++                    all_q6 = false;
++                }
++            }
++        }
++        if (any_k) {
++            if (!all_k || !(all_q45 || all_q6)) {
++                return false;
++            }
++            return mkqk_mul_mat_id(ctx, src0s, dsts, n, src1, n_expert_used, ids_dst, expert_bounds, stream, glu_dst, fused_glu);
++        }
++    }
 +    bool use_j64 = false;
 +    if (mkqf_j64_enabled() && ne_get_rows > 24 * n_experts) {
 +        if (fused_glu) {
@@ -12489,7 +13368,8 @@ index 000000000..3997bad3c
 +bool ggml_cuda_moe_kq_f16_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
 +        const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, const bool eligible,
 +        cudaStream_t stream, ggml_tensor * glu_dst) {
-+    if (ggml_cuda_moe_kq_f16_mode() != 1 && !ggml_cuda_moe_kq_f16_iq_enabled() && !ggml_cuda_moe_kq_i8_iq_enabled()) {
++    if (ggml_cuda_moe_kq_f16_mode() != 1 && !ggml_cuda_moe_kq_f16_iq_enabled() && !ggml_cuda_moe_kq_i8_iq_enabled() &&
++            !ggml_cuda_moe_kq_i8_k_enabled()) {
 +        return false;
 +    }
 +    const bool took = eligible && mkqf_mul_mat_id(ctx, src0s, dsts, n, src1, n_expert_used, ids_dst, expert_bounds, stream, glu_dst);
@@ -12540,18 +13420,20 @@ index 000000000..3997bad3c
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
 new file mode 100644
-index 000000000..791e00b74
+index 000000000..e0aff8c59
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,28 @@
 +#pragma once
 +#include "common-context.cuh"
 +
-+// Routed-expert k-quant GEMM in f16 (mmq-moe-kq-f16.cu): the Q4_K / Q5_K / Q6_K experts of a MUL_MAT_ID batch on RDNA4, taken over
-+// after the routing (mm_ids_helper) and before the q8_1 quantization of the activations.  The weights are dequantized to f16 in
-+// registers, the activations are read from src1 as f32 and rounded once to f16, f16 WMMA accumulates in f32 over the whole row:
-+// no q8_1 quantize and no MMQ kernel.  Changes values (closer to an f32 product than MMQ, whose activations are int8).
-+// Opt-in: GGML_CUDA_MOE_KQ_F16=1 (any RDNA4 device; off by default).  Without it the bit-identical int8 kernel of mmq-moe-kq.cuh runs.
++// Routed-expert k-quant/IQ GEMMs on RDNA4 (mmq-moe-kq-f16.cu): the Q4_K / Q5_K / Q6_K and IQ/Q2_0 experts of a MUL_MAT_ID
++// batch, taken over after the routing (mm_ids_helper) and before the q8_1 quantization of the activations.  The default paths
++// are exact-integer INT8-WMMA (`mkqk_*` for Q4_K/Q5_K/Q6_K, `mkqi_*` for IQ/Q2_0): same Q8_1 quantization, integer codes and
++// MMQ accumulation order, bit-identical to the exact chain.  The opt-in f16 paths (`GGML_CUDA_MOE_KQ_F16=1` for k-quants,
++// `GGML_CUDA_MOE_KQ_F16_IQ=1` for IQ/Q2_0) round weights and activations to f16 and change values; they are never default.
++// `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` turns the exact k-quant path off (stock routed MMQ runs); `GGML_CUDA_MOE_KQ_I8_IQ=0`
++// restores stock MMQ for the six IQ/Q2_0 layouts.
 +
 +#include "common.cuh"
 +
@@ -12563,7 +13445,8 @@ index 000000000..791e00b74
 +        const ggml_tensor * glu_dst, bool eligible);
 +
 +// the products of n weight tensors (1, or the gate / up pair) that share src1 and the routing: ids_dst and expert_bounds from
-+// mm_ids_helper with tile width 32 or any other; true = done (dst written), false = not handled (the caller goes on with MMQ).
++// mm_ids_helper with tile width 32 or any other (tile width is chosen inside this API; the helper's ids_dst/expert_bounds mapping
++// is tile-width independent); true = done (dst written), false = not handled (the caller goes on with MMQ).
 +// eligible: the caller's own conditions (RDNA4, no fusion); false only counts the call as declined in the census (common.cuh).
 +// When n == 2 and glu_dst != nullptr, src0s[0] is gate, src0s[1] is up, and silu(gate)*up is fused in registers into glu_dst.
 +bool ggml_cuda_moe_kq_f16_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, int n,
@@ -12971,10 +13854,10 @@ index 000000000..0bda55fa0
 +#endif // defined(GGML_USE_HIP)
 diff --git a/ggml/src/ggml-cuda/mmq-moe-kq.cuh b/ggml/src/ggml-cuda/mmq-moe-kq.cuh
 new file mode 100644
-index 000000000..06377f6c6
+index 000000000..d0675208d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmq-moe-kq.cuh
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,38 @@
 +#pragma once
 +#include "common-context.cuh"
 +
@@ -12983,7 +13866,8 @@ index 000000000..06377f6c6
 +// GGML_CUDA_DISABLE_MOE_KQ_GEMM=1 turns it off (the routed MMQ kernel runs); GGML_CUDA_MOE_KQ_GEMM_CHECK=1 runs the MMQ kernel,
 +// then this one into a NaN-filled copy of dst, and logs how many values differ bit for bit (slow, a diagnostic).
 +// GGML_CUDA_MOE_KQ_CENSUS=1 logs, when the context is freed, how many launches it took and why it left the others to MMQ.
-+// GGML_CUDA_MOE_KQ_F16=1 (mmq-moe-kq-f16.cuh) takes these experts over earlier, in f16, so this kernel is not reached then.
++// mmq-moe-kq-f16.cuh takes these experts over earlier in its default exact INT8-WMMA k-quant path (and, with
++// GGML_CUDA_MOE_KQ_F16=1, in its opt-in f16 path); this kernel remains the fallback for the shapes that path declines.
 +
 +#include "common.cuh"
 +

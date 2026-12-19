@@ -7365,3 +7365,39 @@ Record: `WORKLOG.md` 261218.025; `archive/work/issue-562-multiar-spec-decode/REA
 Record: `WORKLOG.md` 261218.027; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123; `ENVIRONMENT.md` §59;
 `patches/README.md` 261218.027; `benchmarks/2026-12-18-hc-mix-q6k-exact.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`.
+
+
+## r565 (2026-12-18, correctness audit A4) — exact INT8-WMMA routed-expert k-quant GEMM default ON
+
+1. **The default routed Q4_K / Q5_K / Q6_K path is an exact-integer INT8-WMMA kernel**, not the old int8/MMQ chain and
+   not the divergent f16 arm: `mkqk_*` in `mmq-moe-kq-f16.cu` (block `0006`) uses MMQ's exact `quantize_mmq_q8_1`
+   activation quantization (DS4 half2 `(d, sum)` for Q4_K/Q5_K, D4 float `d` for Q6_K), register-resident integer
+   weight codes and exact half2 scale pairs, `v_wmma_i32_16x16x16_iu8`, and the reference accumulation order
+   (`sum += dmA.x*dsB.x*float(C); sum += dmA.y*dsB.y` for Q4_K/Q5_K; `sum += (float(C)*(float(sc)*float(d)))*d_y` for
+   Q6_K), with J=32/J=64 non-GLU tiles and a fused gate+up+SwiGLU kernel.  Confident Qwen4-35B-A3B UD-Q4_K_XL
+   (`-c 2048 --chunks 8 -ub 2048 --device 0,1 -sm layer`) and all-Q6_K Qwen3.6-35B-A3B points read **0.000000 /
+   100.000 %** against the exact chain; Qwen3.8-Flash-Next GSQ-RCO-IQ3_S exact IQ control stays 0.000000 / 100.000 %
+   vs `GGML_CUDA_MOE_KQ_I8_IQ=0`.
+2. **Switches are preserved with one deliberate default change.**  `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` disables the
+   early exact k-quant path AND the in-mmq int8 kernel, restoring stock routed MMQ for all three types;
+   `GGML_CUDA_MOE_KQ_GEMM_CHECK=1` keeps the old Q4_K/Q5_K bit-for-bit checker arm (new path off; `MUL_MAT_ID`
+   1617/1617 on the default arm); `GGML_CUDA_MOE_KQ_F16=1` still selects the old divergent f16 k-quant arm and
+   reproduces its recorded **0.007674 / 97.434 %** on the confident Qwen4 point; unset/`=0` now means the exact fast
+   path, not the old chain; `GGML_CUDA_MOE_KQ_F16_GLU=0` and `GGML_CUDA_MOE_KQ_F16_J64=0` also gate the exact
+   k-quant fusion/non-GLU J=64 tile; `GGML_CUDA_MOE_KQ_I8_IQ=0` and `GGML_CUDA_MOE_KQ_F16_IQ=1` are unchanged.
+   Census `f16`/`f16_declined`/`f16_glu` covers the exact early path too (Qwen4 prefill default `f16=126/108
+   f16_declined=0 f16_glu=63/54 int8=0`; `GLU=0` `f16_glu=0`; disabled `f16=0 mmq_j=63/54 mmq_other=126/108`).
+3. **Performance cost of exactness is recorded, not hidden.**  On Qwen4 UD-Q4_K_XL, 2 devices `-sm layer -fa 1
+   --lazy-mode off`, `llama-bench -p 512,2048 -n 64 -r 5`: r564 exact chain **4263.20 / 4295.32 t/s**, r565 exact
+   default **4489.48 / 4506.67 t/s** (+5.3 / +4.9 %), old f16 opt-in **4651.99 / 4683.83 t/s** (exact default is
+   -3.5 / -3.8 % below the divergent arm), decode flat.  `llama-batched-bench -npl 1,4,8`: default PP
+   3897/4084/4092 vs disabled 3053/3720/3776 and old f16 3978/4225/4310 t/s, TG flat.
+4. **The new path is RDNA4-gated and compiles clean on gfx1100/gfx1151** (device TU compile verified on both);
+   no non-RDNA4 runtime path changes.  Canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**, greedy 256-token
+   text default == disabled == `GLU=0` (`1070 chars sha=20aff136f206` on Qwen4; `859 chars sha=0e1e59e500e8` on
+   Qwen3.6 Q6_K), width probe PASS maxdiff 0, whole-set `all` build rc 0, `validate-set.sh` PASS, rung 0 unexplained,
+   closure 0, syntax 66 == ratchet, shlib 16/16, gen-docs OK, GPU journal clean.
+
+Record: `WORKLOG.md` 261218.029; `DIAGNOSTIC.md` §53; `ENVIRONMENT.md` §53; `patches/README.md` 261218.029;
+`benchmarks/2026-12-18-moe-kq-f16-exact-default.md`;
+`wip/correctness-audit-2026-12-15/RESOLUTION-A4-EXACT.md`.

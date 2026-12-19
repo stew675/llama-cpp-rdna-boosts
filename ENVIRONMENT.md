@@ -1515,23 +1515,28 @@ exists only to disable it for an A/B, a bisect or a report.
 
 ## 53. (pointer) the routed-expert k-quant GEMMs, and the opt-in IQ/Q2_0 extension — diagnostics, not end-user variables
 
-The RDNA4 routed-expert GEMMs for Q4_K / Q5_K experts are bit-identical to the MMQ dispatch they replace and are on
-by default.  The f16 variant that was default-on at r494 is not bit-identical, and **since r555 it is opt-in
-(`GGML_CUDA_MOE_KQ_F16=1`, default off)**: its confident-point exact-fallback A/B reads mean KLD 0.007674 / same-top-p
-97.434 % on Qwen4-35B-A3B UD-Q4_K_XL and 0.020436 / 97.886 % on the all-Q6_K Qwen3.6-35B-A3B point, over the 0.005 /
-98.0 % limits, so a path over the limits is not a default (its product is still closer to the BF16/f32 reference than
-int8 — 0.015559 vs 0.016493 KLD against a BF16 base — and the opt-in arm keeps the fused gate+up+SwiGLU and +8.8 %
-pp512 / +8.6 % pp2048 at 2 devices).  The IQ / Q2_0 routed-expert layouts (`IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` /
-`IQ4_NL` / `Q2_0`) have **two** paths: since r516 (contributor PR #499) the default is an exact-integer Q8_1 x integer
-code INT8-WMMA path (`mmq-moe-kq-f16.cu`), bit-identical to stock MMQ on the prefill-logit gate and a measured
-prefill win (+24.6 % pp4096 at `-ub 512`, +9.7 % at `-ub 2048` on `Qwen3.8-Flash-Next IQ3_S`, decode flat), disabled
-only by `GGML_CUDA_MOE_KQ_I8_IQ=0` and (since r555) independent of `GGML_CUDA_MOE_KQ_F16`; the r505 opt-in f16 IQ arm
-(`GGML_CUDA_MOE_KQ_F16_IQ=1`, contributor PR #495) is still selectable and still off by default because it costs mean
-KLD **0.0229** / 96.2 % same-top-p against the int8 arm, over the delivery's 0.005 / 98.0 % limit (MMQ keeps the IQ
-codes exact and quantises only the activation; that kernel rounds both the dequantized weight and the activation to
-f16).  With `GGML_CUDA_MOE_KQ_F16_IQ` unset the r505 arm never runs, and disabling all routed-expert WMMA takes both
-`GGML_CUDA_MOE_KQ_F16=0` (its default) and `GGML_CUDA_MOE_KQ_I8_IQ=0`.  Their kill switches, the bit-for-bit checker
-and the census are documented in `DIAGNOSTIC.md` §53.  Nothing in this section is needed to run the delivery.
+The RDNA4 routed-expert GEMMs for Q4_K / Q5_K / Q6_K are now served by the **exact-int32 INT8-WMMA path** default
+ON since r565 (`mmq-moe-kq-f16.cu`): same Q8_1 quantization, integer weight codes and MMQ accumulation order, so it is
+bit-identical to the exact chain (confident Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6-35B-A3B points: 0.000000 / 100.000 %
+vs the chain; +5.3 % / +4.9 % pp512/pp2048 over the r564 exact chain).  `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` restores
+stock routed MMQ for all k-quants.  The f16 variant that was default-on at r494 is not bit-identical, and **since r555
+it is opt-in (`GGML_CUDA_MOE_KQ_F16=1`, default off)**: its confident-point exact-fallback A/B reads mean KLD 0.007674 /
+same-top-p 97.434 % on Qwen4-35B-A3B UD-Q4_K_XL and 0.020436 / 97.886 % on the all-Q6_K Qwen3.6-35B-A3B point, over
+the 0.005 / 98.0 % limits, so a path over the limits is not a default (its product is still closer to the BF16/f32
+reference than int8 — 0.015559 vs 0.016493 KLD against a BF16 base — and the opt-in arm keeps the fused
+gate+up+SwiGLU, measured +8.8 % pp512 / +8.6 % pp2048 at 2 devices in its r555 record).  The IQ / Q2_0 routed-expert
+layouts (`IQ2_S` / `IQ3_XXS` / `IQ3_S` / `IQ4_XS` / `IQ4_NL` / `Q2_0`) have **two** paths: since r516 (contributor
+PR #499) the default is an exact-integer Q8_1 x integer code INT8-WMMA path (`mmq-moe-kq-f16.cu`), bit-identical to
+stock MMQ on the prefill-logit gate and a measured prefill win (+24.6 % pp4096 at `-ub 512`, +9.7 % at `-ub 2048` on
+`Qwen3.8-Flash-Next IQ3_S`, decode flat), disabled only by `GGML_CUDA_MOE_KQ_I8_IQ=0` and (since r555) independent of
+`GGML_CUDA_MOE_KQ_F16`; the r505 opt-in f16 IQ arm (`GGML_CUDA_MOE_KQ_F16_IQ=1`, contributor PR #495) is still
+selectable and still off by default because it costs mean KLD **0.0229** / 96.2 % same-top-p against the int8 arm,
+over the delivery's 0.005 / 98.0 % limit (MMQ keeps the IQ codes exact and quantises only the activation; that kernel
+rounds both the dequantized weight and the activation to f16).  With `GGML_CUDA_MOE_KQ_F16_IQ` unset the r505 arm
+never runs, and disabling all routed-expert WMMA takes `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` (k-quant exact path) and
+`GGML_CUDA_MOE_KQ_I8_IQ=0` (IQ/Q2_0 exact path); `GGML_CUDA_MOE_KQ_F16=0` is its default and does not disable the
+exact paths.  Their kill switches, the bit-for-bit checker and the census are documented in `DIAGNOSTIC.md` §53.
+Nothing in this section is needed to run the delivery.
 
 ## 54. (pointer) the RDNA4 dense K-quant large-batch route — a diagnostic, not an end-user variable
 

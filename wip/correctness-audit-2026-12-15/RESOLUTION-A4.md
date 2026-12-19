@@ -1,5 +1,9 @@
 # A4 resolution — `GGML_CUDA_MOE_KQ_F16` reverts to opt-in (r555, 2026-12-18)
 
+> **Superseded at r565 by [`RESOLUTION-A4-EXACT.md`](RESOLUTION-A4-EXACT.md):** the r555 opt-in revert was a
+> holding action; the exact INT8-WMMA k-quant default-on path now replaces it and keeps the old divergent f16 arm
+> available behind `GGML_CUDA_MOE_KQ_F16=1`.  This file is kept as the r555 record.
+
 **Item:** A4 of `AUDIT.md` / `AUDIT-r542.md` (default-on routed-expert f16 GEMM, accepted at r494 on an
 unconfident flip point + direction argument; the audit asked for a confident-point KLD A/B or an explicit
 decision).

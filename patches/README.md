@@ -54,6 +54,40 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261218.029 amendment (r565, correctness audit A4): exact INT8-WMMA k-quant routed-expert path default ON, blocks `0006` + `0012`
+
+**What it carries.**  `mmq-moe-kq-f16.cu` (block `0006`) gains the exact-integer `mkqk_*` INT8-WMMA family for routed
+Q4_K / Q5_K / Q6_K experts: the exact `quantize_mmq_q8_1` activation quantization (DS4 half2 `(d, sum)` for Q4_K/Q5_K,
+D4 float `d` for Q6_K), register-resident integer weight codes and exact half2 scale pairs, the MMQ accumulation order,
+`v_wmma_i32_16x16x16_iu8`, J=32/J=64 non-GLU tiles and fused gate+up+SwiGLU.  Default ON on RDNA4;
+`GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` restores stock routed MMQ (and disables the in-mmq int8 kernel); the old
+Q4_K/Q5_K bit-for-bit checker (`GGML_CUDA_MOE_KQ_GEMM_CHECK=1`) turns the early path off and still runs;
+`GGML_CUDA_MOE_KQ_F16=1` still selects the old divergent f16 k-quant arm (unset/`=0` now means the exact fast path,
+not the old chain); `GGML_CUDA_MOE_KQ_F16_GLU=0` / `_J64=0` also gate the exact k-quant fusion/non-GLU J=64 tile.
+`mmq-moe-kq-f16.cuh`, `mmq-moe-kq.cuh` and `common-context.cuh` (census comment) updated; `mmq.cu` (block `0012`)
+carries comment-only updates to the three routed-GEMM call sites.
+
+**Why.**  The r555 holding action reverted `GGML_CUDA_MOE_KQ_F16` to opt-in because the f16 kernel read 0.007674 /
+97.434 % (Qwen4 UD-Q4_K_XL) and 0.020436 / 97.886 % (all-Q6_K Qwen3.6) on the confident exact-fallback points.  This
+replaces the holding action with an exact default-on path (the r564 A1 pattern).
+
+**Measured (tree `b5fb04620ccea7c08ef494a8e84771ce1a9d987e`, derived tip `b547ebf67`).**  Confident Qwen4 point default
+vs exact-chain base **0.000000 / 100.000 % PASS**; old `GGML_CUDA_MOE_KQ_F16=1` still **0.007674 / 97.434 % FAIL**;
+all-Q6_K Qwen3.6 **0.000000 / 100.000 % PASS**; GSQ-RCO-IQ3_S exact IQ control vs `I8_IQ=0` **0.000000 / 100.000 %**;
+`test-backend-ops -o MUL_MAT_ID` 1617/1617; width probe PASS maxdiff 0; greedy 256-token default == disabled ==
+`GLU=0` (`1070 chars sha=20aff136f206` Qwen4; `859 chars sha=0e1e59e500e8` Qwen3.6 Q6_K); MTP plain == draft-mtp
+(`251 chars sha=c3edb08344b5`); census default `f16=126/108 f16_glu=63/54 int8=0`, `GLU=0` `f16_glu=0`, disabled
+`f16=0 mmq_j=63/54 mmq_other=126/108`; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; whole-set `all`
+build rc 0; `validate-set.sh` PASS; `check-rung-file-sets.py --old v20-c4b6890f8-r564` 0 unexplained / 0 moved;
+closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean; gfx1100/gfx1151 TU compile clean.
+Performance (`llama-bench -p 512,2048 -n 64 -r 5 -t 8 --lazy-mode off`, Qwen4, 2 devices): r564 exact 4263.20 /
+4295.32 t/s, new exact default **4489.48 / 4506.67 t/s** (+5.3 / +4.9 %), old f16 opt-in 4651.99 / 4683.83 t/s (new
+default -3.5 / -3.8 %), decode flat.  Record: `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`.
+
+**Tree.**  Blocks `0006` + `0012` amended; 21 default patches, no block added or renumbered; tree
+`b5fb04620ccea7c08ef494a8e84771ce1a9d987e`, derived tip `b547ebf67`, `release.json` re-derived to
+`v20-c4b6890f8-r565`.
+
 ### 261218.027 amendment (r564, correctness audit A1): the fused Q6_K hc mixer replays the unfused chain bit for bit and stays default ON, blocks `0010` + `0012`
 
 **What it carries.**  The exact-path resolution of the r514 Q6_K hc-up fused mixer (`LLAMA_HC_MIX_Q6K`, audit A1).
@@ -3384,10 +3418,10 @@ dropped**: it measured at ~6 % of this kernel's gain (~0.06 % of a prefill) and 
 | lines | file | what it is |
 |---:|---|---|
 | 2628 | `ggml/src/ggml-cuda/mmb.cu` | the MMB quantized prefill GEMM (dense and routed, the BF16/NVFP4 weight arms) |
-| 494 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the routed-expert k-quant GEMM in f16 (default-on since r494, changes values toward f32) and the exact-integer IQ/Q2_0 INT8-WMMA path (default-on since r516, bit-identical) |
+| 4878 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cu` | the exact-integer k-quant (Q4_K/Q5_K/Q6_K, default-on since r565) and IQ/Q2_0 (default-on since r516) INT8-WMMA paths, plus the opt-in f16 k-quant/IQ arms |
 | 393 | `ggml/src/ggml-cuda/mmq-moe-kq.cu` | the routed-expert k-quant GEMM in int8 (Q4_K / Q5_K, bit-identical) |
-| 36 | `ggml/src/ggml-cuda/mmq-moe-kq.cuh` | its args, its switch and its bit-for-bit checker |
-| 18 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh` | the f16 variant's entry point |
+| 38 | `ggml/src/ggml-cuda/mmq-moe-kq.cuh` | its args, its switch and its bit-for-bit checker |
+| 28 | `ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh` | the early WMMA paths' entry point |
 | 504 | `ggml/src/ggml-cuda/mmvq-moe.cu` | the routed decode family (the MoE mat-vec with ids) |
 | 376 | `ggml/src/ggml-cuda/moe-weighted-reduction.cu` | the weighted reduction and its fold (the down-fold's epilogue) |
 | 372 | `ggml/src/ggml-cuda/topk-moe.cu` | the top-k routing kernel |
@@ -3469,8 +3503,9 @@ BF16 tile (0.015982 / 96.848 % recorded cost).  The routed MMB launchers now pas
 `GGML_CUDA_MMB_Q80_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ4NL_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_Q50_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_IQ3S_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_I8`/`_GLU`/`_MIN_T`, `GGML_CUDA_MMB_FP8`/`_GLU`/`_MIN_T`,
 `GGML_CUDA_MOE_GLU_Q8`/`_SHARED_GLU_Q8`, `GGML_CUDA_MWR_EXACT`/`_FOLD_FIRST`, `GGML_CUDA_DISABLE_WEIGHTED_DOWN`,
 `GGML_Q6_COMPACT_J`; the routed-expert k-quant GEMMs' `GGML_CUDA_DISABLE_MOE_KQ_GEMM`, `GGML_CUDA_MOE_KQ_GEMM_CHECK`,
-`GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (now a kill switch, `=0`), `GGML_CUDA_MOE_KQ_F16_GLU`,
-`GGML_CUDA_MOE_KQ_F16_IQ`, `GGML_CUDA_MOE_KQ_F16_J64` and `GGML_CUDA_MOE_KQ_I8_IQ` (`DIAGNOSTIC.md` §53,
+`GGML_CUDA_MOE_KQ_CENSUS`, `GGML_CUDA_MOE_KQ_F16` (opt-in f16 k-quant arm, `=1`; unset/`=0` = default exact
+INT8-WMMA k-quant path), `GGML_CUDA_MOE_KQ_F16_GLU`, `GGML_CUDA_MOE_KQ_F16_IQ`, `GGML_CUDA_MOE_KQ_F16_J64` and
+`GGML_CUDA_MOE_KQ_I8_IQ` (`DIAGNOSTIC.md` §53,
 `ENVIRONMENT.md` §53).
 
 **Notes — the routed-expert k-quant GEMMs (r480, contributor PR #477, @overdoingism).**  Two kernels replace the
@@ -3487,14 +3522,17 @@ points).  Measured prefill pp8192, one R9700: **+10.0 %** Qwen3.6-35B-A3B Q4_K_M
 decode flat.  **Q6_K always declines**: that variant of the kernel measured 2.27-2.37x SLOWER than MMQ's routed kernel
 (`rocprofv3`: 2.76 ms against 1.16 ms), and Qwen4 mixes enough Q6_K experts that it made the change a **-3.9 %** net
 regression there -- the reason this block carries the Q4_K / Q5_K kernel only, and the reason the PR's own Qwen4 row
-(+4.1..5.0 %) does not reproduce.  `mmq-moe-kq-f16.cu` is the f16 variant over all three types, taken before the q8_1
+(+4.1..5.0 %) does not reproduce.  `mmq-moe-kq-f16.cu` is also the home of the **exact-integer INT8-WMMA k-quant path** default ON since r565
+(`mkqk_*`, Q4_K/Q5_K/Q6_K): MMQ's exact Q8_1 quantization, integer weight codes / scale pairs, MMQ accumulation order,
+fusion and J=32/J=64 tiles, bit-identical to the exact chain (confident Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6 both
+0.000000 / 100.000 %; `patches/README.md` 261218.029).  The f16 variant over all three types is taken before the q8_1
 quantize; **it changes values** toward f32 (PPL 6.4835 against 6.5028) and since r555 it is **opt-in**
-(`GGML_CUDA_MOE_KQ_F16=1`; the default is the exact chain), with r494's occupancy work and the fused
-`{gate, up, SwiGLU}` triple on top (`GGML_CUDA_MOE_KQ_F16_GLU=0`; `f16_glu` in the census is its oracle).  The r555
-confident-point exact-fallback A/B fails the 0.005 / 98.0 % limits (0.007674 / 97.434 % on Qwen4-35B-A3B UD-Q4_K_XL;
-0.020436 / 97.886 % on all-Q6_K Qwen3.6-35B-A3B), so the default reverted to the exact chain; the opt-in arm keeps
-+8.8 % pp512 / +8.6 % pp2048 at 2 devices (decode flat) and is 0.00093 KLD closer to a BF16 reference
-(`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
+(`GGML_CUDA_MOE_KQ_F16=1`; unset/`=0` now uses the exact INT8-WMMA path; `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` restores
+stock routed MMQ), with r494's occupancy work and the fused `{gate, up, SwiGLU}` triple on top
+(`GGML_CUDA_MOE_KQ_F16_GLU=0`; `f16_glu` in the census is its oracle).  The r555 confident-point exact-fallback A/B
+fails the 0.005 / 98.0 % limits (0.007674 / 97.434 % on Qwen4-35B-A3B UD-Q4_K_XL; 0.020436 / 97.886 % on all-Q6_K
+Qwen3.6-35B-A3B), so it stays opt-in; the opt-in arm keeps +8.8 % pp512 / +8.6 % pp2048 at 2 devices (decode flat)
+and is 0.00093 KLD closer to a BF16 reference (`benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
 Both TUs are AMD-only behind
 `defined(GGML_USE_HIP)` with a stub host API, so a CUDA pass of a hybrid tree keeps MMQ (the `nvcc` rule,
 `INVARIANTS.md` 261208.015).
@@ -4055,6 +4093,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+**261218.029 amendment (r565, correctness audit A4):** `ggml/src/ggml-cuda/mmq.cu`'s three routed-expert GEMM call-site comments updated to name the default-on exact INT8-WMMA k-quant path (comment-only; block `0006` carries the code).
+
 *+19644 / −1599 · 155 files · absorbed r382 12 (30 %), 00 (24 %), 09 (13 %)*
 
 **r545 amendment (issue #547):** `tests/CMakeLists.txt` passes `-s 1` to `test-generate-models`, fixing the fixture seed so `test-llama-context` and `test-recurrent-state-depth` stop flaking on `std::random_device` weights (`INVARIANTS.md` r545).

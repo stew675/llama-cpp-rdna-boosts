@@ -1,8 +1,8 @@
 # Correctness-divergence audit campaign
 
-**Status: OPEN (`TODO` #474), A1, A4, A7 and A8 resolved (A1 at r564; A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
+**Status: OPEN (`TODO` #474), A1, A4, A7 and A8 resolved (A1 at r564; A4 exact default-on at r565; A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
 never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
-they are resolved (A4 at r555, A8 at r556, A8 Option B exact gfx11 dense at r557, A7 at r558).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
+they are resolved (A4 exact path at r565 after the r555 opt-in holding action, A8 at r556, A8 Option B exact gfx11 dense at r557, A7 at r558).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
 rewritten; this `README.md` carries the current item status and the active list.
 
 This campaign holds the correctness-divergence audits of the delivery. The scope is **documented
@@ -21,8 +21,11 @@ session that resolves an item applies its fix, gates and release record through 
   gfx1151, deferred in `wip/rdna3-mmb-bf16-precision/`), the still-open documentation contradictions, and
   the still-outstanding §6 recommendations.
 * [`RESOLUTION-A1.md`](RESOLUTION-A1.md) -- the r564 resolution of A1 (the fused Q6_K hc mixer made bit-identical to the chain and kept default ON; record `benchmarks/2026-12-18-hc-mix-q6k-exact.md`).
-* [`RESOLUTION-A4.md`](RESOLUTION-A4.md) -- the r555 resolution of A4 (`GGML_CUDA_MOE_KQ_F16` reverted to
+* [`RESOLUTION-A4.md`](RESOLUTION-A4.md) -- the r555 holding resolution of A4 (`GGML_CUDA_MOE_KQ_F16` reverted to
   opt-in, exact INT8-WMMA IQ path decoupled; record `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
+* [`RESOLUTION-A4-EXACT.md`](RESOLUTION-A4-EXACT.md) -- the r565 resolution of A4 (exact INT8-WMMA k-quant
+  routed-expert path default ON, old divergent f16 arm kept opt-in; record
+  `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`).
 * [`RESOLUTION-A8.md`](RESOLUTION-A8.md) -- the r556 resolution of A8 (non-RDNA4 generic BF16 MMB dense
   reverted to opt-in `GGML_CUDA_MMB_DENSE=1`; record
   `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`).
@@ -35,7 +38,7 @@ session that resolves an item applies its fix, gates and release record through 
 | A1 | `LLAMA_HC_MIX_Q6K` | **RESOLVED at r564** -- exact fused Q6_K mixer (bit-identical to the unfused chain) kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS with non-vacuous census, tg128 +44.8/+28.8/+5.8 % vs `=0`; `=0` remains the chain kill-switch (`RESOLUTION-A1.md`) |
 | A2 | `LLAMA_FUSED_HC_MIX` | **OPEN** |
 | A3 | `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` | **OPEN** |
-| A4 | `GGML_CUDA_MOE_KQ_F16` | **RESOLVED at r555** -- reverted to opt-in (`=1`), exact INT8-WMMA IQ path decoupled; confident-point A/B 0.007674 / 97.434 % (Qwen4) and 0.020436 / 97.886 % (Qwen3.6 Q6_K); BF16 direction retained on the opt-in arm (`RESOLUTION-A4.md`) |
+| A4 | `GGML_CUDA_MOE_KQ_F16` | **RESOLVED at r565** -- exact INT8-WMMA k-quant routed-expert path default ON (Q4_K / Q5_K / Q6_K), confident-point default vs chain 0.000000 / 100.000 % on Qwen4 and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in (`=1`) and reproduces 0.007674 / 97.434 %; +5.3 % / +4.9 % pp512/pp2048 over r564 exact chain, -3.5 % / -3.8 % vs old f16 opt-in. The r555 holding revert to opt-in is superseded (`RESOLUTION-A4-EXACT.md`, `RESOLUTION-A4.md`) |
 | A5 | `LLAMA_SEQPAR` | **OPEN** |
 | A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **OPEN** |
 | A7 | `GGML_CUDA_MMB_ROUTED` | **RESOLVED at r558/r559** -- exact gfx11 routed MMB for IQ4_NL/IQ4_XS, other routed types stand down to stock MMQ; default on gfx1100/gfx1151, PASS -0.000004 / 100.000 % vs `MMB_ROUTED=0`, `MUL_MAT_ID` 1617/1617, +12.7/+12.9/+13.1 % vs fallback on gfx1151 and +7.2/+7.5 % vs stock on gfx1100 (r558/r559 record: `archive/work/rdna3-mmb-exact-routed/`, `RESOLUTION-A7.md`, `INVARIANTS.md` r558/r559) |
@@ -61,4 +64,4 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1).
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default).
