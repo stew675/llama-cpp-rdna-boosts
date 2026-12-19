@@ -16,6 +16,39 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.024 (r576) -- release actions: tag v20-c4b6890f8-r576, delivery push, fork refresh (tip 177dfa61b, tree 3e5e9be40a16), PR #577 answered and closed, containers pending
+
+**What was published.**  The r576 fold commit `6f66e4462a16dbab615f33fd72db9be2545ec90c` on delivery `main`
+(applied tree `3e5e9be40a16d7e1eaa2019fef8dab029c89885a`, derived tip `177dfa61b`, `validate-set.sh` PASS, 20
+official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r576` (contributor
+PR #577 folded: host-pool slot `slot_state`/per-device `slot_ev` drain before saturated reclaim and rerank
+overwrite, blocks `0008` + `0012`, plus the trailing-blank-line-at-EOF patch cleanup).  Annotated tag
+**`v20-c4b6890f8-r576`** (tag object `015c09dae19d5090701fe9de514c409917a51bad`) was placed on `6f66e446` and
+pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  `gh run list` showed **Release patch
+set** `success` on the tag and both **Validate delivery set** runs in progress at the time of recording.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates --build` at `.base` (`c4b6890f8`): strict 21/21
+apply, applied tree `3e5e9be40a16d7e1eaa2019fef8dab029c89885a` == `release.json`, deterministic tip `177dfa61b` ==
+`.tip`; whole-set build rc 0; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %,
+GPU journal clean); force-with-lease replaced `16654a0fc` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`177dfa61ba18dedf58ff59fab38770e964a981b8`.  Remote builds on gfx1100 (`fingon`) and gfx1151 (`halo`) built the
+same tree `3e5e9be40a16` rc 0.
+
+**Pull request.**  PR #577 commented with the accepted fold, the `0008` + `0012` block-placement correction, the
+Linux non-vacuity/accuracy notes, the trailing-newline cleanup and the gate results
+(`#issuecomment-7875989290`), then **closed** as integrated.  Submission archived under
+`archive/work/fix-moe-sink-reclaim-slot-ev-drain-r574/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3/6 present**
+(moving tags at `sha256:c9500a39a3d4`; the versioned r576 tags and module coverage missing).  The off-host
+`radiance` watcher poll builds the release images off the tag; **re-run `scripts/build-containers.sh --verify-only`
+after the watcher finishes and confirm 6/6 r576 tags plus module coverage** (pending follow-up, same state as
+r569-r575).
+
+**Records:** `patches/README.md` 261219.023; `INVARIANTS.md` r576; `CONTRIBUTORS.md` (@zhq445078388, PR #577);
+`archive/work/fix-moe-sink-reclaim-slot-ev-drain-r574/`; `WORKLOG.md` 261219.023.
+
 ## 261219.023 (r576) -- contributor PR #577 folded: host-pool slot drain before saturated reclaim / rerank overwrite (blocks 0008 + 0012); trailing-blank-line warning cleanup; release v20-c4b6890f8-r576
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r576`, base `c4b6890f8`, derived tip
