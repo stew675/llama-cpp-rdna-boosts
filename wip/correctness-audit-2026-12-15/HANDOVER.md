@@ -3,11 +3,13 @@
 **State after r566 release (2026-12-18, tag `v20-c4b6890f8-r566`, fix commit `24e00f71`, tree
 `6b25d8f39592a9d51a65fc6c5163faa731e01133`, derived tip `e93e0195d`; release published, fork refreshed, container
 image build still running on the off-host worker):**
-A1 (r564), A3 (r566: DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain, both ops HARD in
-`gate-hc-fusions.sh`; record `RESOLUTION-A3.md` / `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565
-exact path; the r555 opt-in revert was a holding action), A7 (r558/r559) and A8 (r556, with Option B exact gfx11
-dense landing at r557) are resolved.  A2, A5-A6, the remaining record contradictions and the policy/instrumentation
-work remain open under `TODO.md` #474.  `README.md` carries the per-item status table and the active list;
+A1 (r564), A2 (r567: Q8_0-up fused hc mixer bit-identical to the chain, default ON; `RESOLUTION-A2.md` /
+`benchmarks/2026-12-19-hc-mix-q8-exact.md`), A3 (r566: DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical
+to the chain, both ops HARD in `gate-hc-fusions.sh`; record `RESOLUTION-A3.md` /
+`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565 exact path; the r555 opt-in revert was a holding
+action), A7 (r558/r559) and A8 (r556, with Option B exact gfx11 dense landing at r557) are resolved.  A5-A6, the
+remaining record contradictions and the policy/instrumentation work remain open under `TODO.md` #474; r567 is
+prepared and awaits maintainer sign-off before commit/tag/push.  `README.md` carries the per-item status table and the active list;
 `AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
 
 ## Resolution approach -- high-fidelity replacement, not disable-by-default
@@ -24,7 +26,7 @@ structure; keep the old divergent arm behind its documented opt-in switch if it 
 direction evidence, and keep an exact fallback switch.  Report the exactness delta and the performance cost of
 exactness honestly; do not hide a regression behind an unconfident point or a text-only oracle.
 
-**For the remaining items (A2, A5, A6):** first identify the exact chain arithmetic the fused/alternate
+**For the remaining items (A5, A6):** first identify the exact chain arithmetic the fused/alternate
 mechanism replaces, build a bit-identical (or rounding-level exact) replacement that keeps the mechanism's
 performance, and gate it on a confident-point exact-fallback KLD/PPL table plus the mechanism census and any
 op-level oracle.  If exact replacement is not feasible on the available hardware, record the reason and the
@@ -58,7 +60,8 @@ to upstream.
 Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
 at the r566 checkpoint (tree 6b25d8f39592a9d51a65fc6c5163faa731e01133, derived tip e93e0195d; working tree
 is released as r566 (container image verify pending); A1 resolved r564, A3 resolved r566, A4 exact path resolved
-r565, A7 resolved r558/r559, A8 resolved r556 + Option B r557; A2 and A5-A6 remain open).
+r565, A7 resolved r558/r559, A8 resolved r556 + Option B r557, A2 resolved r567); A5-A6 remain open; r567 awaits
+maintainer sign-off).
 
 Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md and HANDOVER.md,
 AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md,

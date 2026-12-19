@@ -432,15 +432,15 @@ case "$HC_TYPE" in
 esac
 anchors_for() { # $1 = hc class, $2 = split state (meta|local)
     case "$1/$2" in
-        # RE-ANCHORED 2026-12-18 (r566, correctness audit A3): DSV4_HC_PRE/_POST are now exact to the
-        # chain, so `dsv4_pre_op`/`dsv4_post_op` are HARD arms and the shipped states are re-derived on
-        # the r566 tree, 3 devices, both split states (SOFT_EXPECT="" run per state).  Old pre/post
-        # anchors are historical: meta pre 24065b62aaa1 / post 613e8584cff1 / all_ops 01e567764365 /
-        # ops_no_post 67c702f37641; local pre d9198ab910b6 / post 613e8584cff1 / all_ops 5fa243ee997e /
-        # ops_no_post f346d80be400.  On the fused-mixer class the Q8_0-up mixer (audit A2) still differs
-        # from the chain in the local state (`mix_op`), while on meta the mixer text happens to coincide.
+        # RE-ANCHORED 2026-12-18 (r566, correctness audit A3 + A2): DSV4_HC_PRE/_POST are exact to the chain
+        # (r566), and the Q8_0-up fused mixer is exact to the chain too (A2), so `mix_op` is a HARD arm on the
+        # fused-mixer class (when the up weight is Q8_0 or Q6_K; a BF16 mixer keeps its rounding-level soft arm)
+        # and every row is re-derived together on the r566+A2 tree, 3 devices, both split states (SOFT_EXPECT=""
+        # run per state).  Old pre/post/anchor history: meta pre 24065b62aaa1 / post 613e8584cff1 / all_ops
+        # 01e567764365 / ops_no_post 67c702f37641; local pre d9198ab910b6 / post 613e8584cff1 / all_ops
+        # 5fa243ee997e / ops_no_post f346d80be400; local mix_op was f346d80be400 before A2.
         fusedmixer/meta)  echo "chain_chain=f346d80be400 mix_op=f346d80be400 all_ops=f346d80be400 ops_no_post=f346d80be400" ;;
-        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=f346d80be400 all_ops=f346d80be400 ops_no_post=f346d80be400" ;;
+        fusedmixer/local) echo "chain_chain=01e567764365 mix_op=01e567764365 all_ops=01e567764365 ops_no_post=01e567764365" ;;
         # Chain-mixer class: the mixer switch is inert and both DSV4 ops are now exact, so every soft arm
         # coincides with the chain and needs no anchor (the hard arms compare against the chain directly).
         iq4nl/meta)       echo "" ;;
@@ -452,6 +452,18 @@ mixer_class="$mixer_builds"
 [ "$mixer_class" = "chain" ]   && echo "    mixer: chain (this class never builds GGML_OP_HC_MIX: the mix_op arm is inert)"
 [ "$mixer_class" = "fused" ]   && echo "    mixer: fused (the model builds GGML_OP_HC_MIX in the decode band)"
 [ "$mixer_class" = "unknown" ] && echo "    mixer: UNKNOWN (no hc_attn_down type line; mix_op is graded as numeric, never as inert)"
+LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
+MIXER="$(types_of "$MODEL" | sed -n 's/^mixer: //p' | head -1)"
+UP_TYPE="$(types_of "$MODEL" | sed -n 's/^blk\.0\.hc_attn_up\.weight[[:space:]]*//p' | head -1)"
+HC_DOWN_TYPE="$(types_of "$MODEL" | awk '/^blk\.0\.hc_attn_(down|down_inject)\.weight/{print $2; exit}')"
+# The Q8_0-up fused mixer (A2) and the Q6_K-up fused mixer (A1) both replay the unfused chain bit for bit
+# since r564/r566+A2, so `mix_op` is a HARD arm on those classes.  A BF16 mixer (GSQ-RCO) stays the
+# rounding-level numeric arm it has always been (the BF16 chain's inject/up is a different kernel family).
+mix_op_exact=0
+if [ "$mixer_class" != "chain" ] && [ "$HC_DOWN_TYPE" = "Q8_0" ] &&
+   { [ "$UP_TYPE" = "Q8_0" ] || [ "$UP_TYPE" = "Q6_K" ]; }; then
+    mix_op_exact=1
+fi
 
 declare -A RC_OF=()
 declare -A SHA_OF=()
@@ -520,11 +532,10 @@ for arm in "${ARMS[@]}"; do
     rc="${RC_OF[$name]:-1}"; chars="${CHARS_OF[$name]:-0}"; sha="${SHA_OF[$name]:-none}"
     soft=0
     for s in "${SOFT_ARMS[@]}"; do [ "${s%%:*}" = "${arm%%:*}" ] && soft=1; done
-    # on a class that BUILDS the fused mixer, mix_op is a numeric arm too: the op's inject half is
-    # the fused band dot kernel where the chain's is the lora GEMM, so its logits are rounding-level
-    # but not bit-identical (measured: KLD 0.000000 / same-top-p 100.000 %, 20 x 512 wikitext), and a
-    # greedy near-tie can flip.  On a chain-mixer class the switch is inert and it stays hard.
-    if [ "$name" = "mix_op" ] && [ "$mixer_class" != "chain" ]; then soft=1; fi
+    # on a class that BUILDS the fused mixer, mix_op is HARD when the class's fused mixer is exact (Q8_0
+    # up since A2, Q6_K up since A1) and numeric only for the BF16 mixer family (rounding-level vs the
+    # BF16 chain, a greedy near-tie can flip).  On a chain-mixer class the switch is inert and stays hard.
+    if [ "$name" = "mix_op" ] && [ "$mixer_class" != "chain" ] && [ "$mix_op_exact" != 1 ]; then soft=1; fi
     log="$KEEPOUT/$name.log"
     verdict=""
     if [ "$rc" -ne 0 ]; then
@@ -619,9 +630,6 @@ done
 # always takes the rows8 kernel -- the Q8_0 A/B knobs do not apply to it -- so its stand-down is
 # `LLAMA_HC_MIX_Q6K=0` (the chain), not UP_PRELOAD; the model's Q8_0 head mixer (output_hc_up) may still print its
 # own line beside it.  The default fused Q6_K path is bit-identical to the chain on all three arches.
-LOWRANK="$(types_of "$MODEL" | sed -n 's/^lowrank: //p' | head -1)"
-MIXER="$(types_of "$MODEL" | sed -n 's/^mixer: //p' | head -1)"
-UP_TYPE="$(types_of "$MODEL" | sed -n 's/^blk\.0\.hc_attn_up\.weight[[:space:]]*//p' | head -1)"
 census_case() { # $1 = arm name, $2 = env prefix
     local clog="$KEEPOUT/$1.log"
     # shellcheck disable=SC2086
@@ -654,7 +662,7 @@ for cname in census census_off; do
             bf16:256) want="bf16-lowrank256" ;;
             bf16:320) want="bf16-band320"    ;;
             q8:256)   want="lowrank256-"     ;;
-            q8:320)   want="band320-fused"   ;;
+            q8:320)   want="band320-rows-exact" ;;
             *)        want=""                ;;
         esac
         verdict="ok"
@@ -692,7 +700,7 @@ for cname in census census_off; do
         verdict="ok"
         if [ "$crc" -ne 0 ]; then verdict="FAIL (exit $crc)"
         elif [ -z "$kinds" ]; then verdict="FAIL (no 'hc up:' line in the kill-switch arm)"
-        elif printf '%s' "$kinds" | grep -Eq 'lowrank256-|band320-fused'; then
+        elif printf '%s' "$kinds" | grep -Eq 'lowrank256-|band320-fused|band320-rows-exact'; then
             verdict="FAIL (reads '${kinds% }' with GGML_CUDA_HC_UP_PRELOAD=0: the census is not tracking the decision)"
         elif [ -n "$want" ] && ! printf '%s' "$kinds" | grep -q "$want"; then
             verdict="FAIL (reads '${kinds% }', expected '$want')"

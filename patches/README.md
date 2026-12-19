@@ -54,6 +54,45 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.001 amendment (r567, correctness audit A2): the Q8_0-up fused hc mixer made bit-identical to the chain, blocks `0010` + `0012`
+
+**What it carries.**  The default-on Q8_0-up fused hyper-connection mixer (`LLAMA_FUSED_HC_MIX`) now reproduces the
+unfused chain bit for bit on every reaching class while keeping the fused fast path.
+
+* **Block `0010` (`ggml/src/ggml-cuda/hc-mix.cu`, `ggml/src/ggml.c`, `ggml/include/ggml.h`).**
+  `hc_mix_down_dots_exact<NT, NW, BPR>` is shared by the Q8_0-up and Q6_K-up classes with the chain's per-arch
+  `mul_mat_vec_q_ksplit` nwarps (**RDNA4 long-K 1 / short-K 8, RDNA3_5 2, RDNA3_0 8**) and its item mapping /
+  reduction order; it gains an optional per-group `y_v` finisher (one 32-row completion counter; one warp quantizes
+  `silu(lo/hc)` for every token with `hc_mix_quant_v_exact`'s arithmetic, saving a launch) and templates
+  `BPR = 320` beside `BPR = 256` for the compile-time unrolled K loop.  `hc_mix_up_collapse_q8_rows8` becomes
+  `hc_mix_up_collapse_q8_exact<NT, QV, Q6K, BPR>` (BPR 8/10): at BPR 10 (Flash-Next lowrank 320) the chain's
+  two-warp ksplit map is `x[a] = d[a] + (a < 2 ? d[8+a] : 0)` before the xor 16,8,4 / xor 2,1 butterfly; BPR 8
+  (Qwen4 lowrank 256) is the unchanged expression.  The exact Q8_0 path is taken on the default fast shape
+  (lowrank 256/320, inject null or Q8_0, `up_rows && fuse && down_mt`, hc 4); the old Q8_0 A/B knobs
+  (`GGML_CUDA_HC_UP_ROWS=0`, `_UP_PRELOAD=0`, `_MIX_PREQ=0`, `_UP_FUSE=0`, `_DOWN_MT=0`) restore the previous
+  divergent kernels for A/B evidence only, and `LLAMA_FUSED_HC_MIX=0` is the chain fallback.  The up census adds
+  `band320-rows-exact`; `ggml.h`/`ggml.c` comments updated.
+* **Block `0012` (`src/models/qwen4exp.cpp`).** Comment-only update: `build_hc_mix` records that both the
+  Q8_0-up (A2) and Q6_K-up (A1) fused mixers replay the chain bit for bit, with `LLAMA_FUSED_HC_MIX=0` the chain
+  fallback for both and `LLAMA_HC_MIX_Q6K=0` for the Q6_K pair.
+
+**Why.**  The audit's 0.0226 / 93.9 % row was the Q8_0-up fused mixer class (Qwen4 UD-Q4_K_XL at ub 8); the
+0.000000 / 100 % "inject half" row is the BF16-hc class at a different point (now labelled in the benchmark record).
+The pre-A2 fused path hardcoded an 8-warp down/inject reduction and a lowrank-320 rows reduction that did not
+match the chain's two-warp ksplit map.
+
+**Measured (tree `0808beb8a4b77cdc90955a557d5dc67ead85b4df`, derived tip `a4a57ac91`).**  Qwen4 UD-Q4_K_XL in-domain
+(`ctx 2048`, ch 8, `ub 8`) layer and tensor **-0.000000 / 100.000 % PASS** (pre-A2 0.007951 / 97.214 % and 0.007472 /
+97.617 %); STEW675-IQ4_NL lowrank-320 (`ctx 512`, ch 2, `ub 8`) **-0.000000 / 100.000 %**; remotes gfx1100 Q4_K_M and
+gfx1151 Q8_0 **0.000000 / 100.000 %**; greedy 256 text default == chain on all arms; width probe Q4_K_XL PASS
+maxdiff 0; `test-backend-ops` HC_MIX/HC_COMBINE_MIX **23/23** on all three arches; canonical prefill-logit
+**0.000017 / 99.922 %**; `gate-hc-fusions.sh` STEW675 both split states PASS with `mix_op` HARD for exact
+Q8_0/Q6_K classes and anchors `fusedmixer/local` 436 `01e567764365`, `fusedmixer/meta` 438 `f346d80be400`;
+`validate-set.sh` PASS; rung reconciliation 0 unexplained / 1 new; closure 0; block syntax 66 == ratchet; shlib
+16/16; gen-docs OK; GPU journal clean.  Performance (`--lazy-mode off`, interleaved): Qwen4 decode -1.0..-1.1 %,
+STEW675 lowrank-320 decode +1.2 % (pp512 +0.5 %), gfx1100 flat, gfx1151 -4.4 % decode (pp128 +1.7 %).  Record:
+`benchmarks/2026-12-19-hc-mix-q8-exact.md`.
+
 ### 261218.031 amendment (r566, correctness audit A3): DSV4_HC_PRE/_POST made bit-identical to the chain, blocks `0010` + `0012`
 
 **What it carries.**  The DSV4 hyper-connection pre/post fused ops and their fused consumers no longer contract `MUL` +
@@ -3970,6 +4009,12 @@ MUL/ADD roundings) and retired the setter, so the collapse no longer needs the F
 default ON.  Default vs chain is 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151; full record `DIAGNOSTIC.md` §59,
 `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-hc-mix-q6k-exact.md`.
 
+**261219.001 amendment (r567, correctness audit A2):** `hc-mix.cu` Q8_0-up fused mixer made bit-identical to the
+chain: `hc_mix_down_dots_exact` shared by Q8_0-up/Q6_K-up with per-arch chained ksplit nwarps, optional `y_v`
+finisher and `BPR=320` template; `hc_mix_up_collapse_q8_exact<NT,QV,Q6K,BPR>` BPR 8/10 with the BPR-10 two-warp
+`x[a] = d[a] + (a<2 ? d[8+a] : 0)` reduction; census `band320-rows-exact`; `ggml.h`/`ggml.c` comments; `qwen4exp.cpp`
+comment in block `0012` (see the 261219.001 amendment above).
+
 ### `0011` — F4 · the fusion extension
 *+5940 / −2682 · 22 files · absorbed r382 10 (20 %), 12 (8 %)*
 
@@ -4135,6 +4180,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+**261219.001 amendment (r567, correctness audit A2):** `qwen4exp.cpp`'s `build_hc_mix` comment records that the Q8_0-up (A2) and Q6_K-up (A1) fused mixers replay the chain bit for bit; block `0010` carries the kernel code (see the 261219.001 amendment above).
+
 **261218.031 amendment (r566, correctness audit A3):** `dsv4-hc.cu` / `norm.cu` explicit RN mul/add in the DSV4 HC pre/post ops and post+rms kernel, `hyperconn.cu` DSV4_HC_PRE lowering without `use_fma`, `ggml-cuda-try-fuse.cu` post+rms matcher priority, `qwen4exp.cpp`/`llama-context.cpp` setter/default comment updates; `ggml.h`/`ggml.c`'s retired setter declaration and the `hc-mix.cu` collapse are block `0010` (see the 261218.031 amendment above).
 
 **261218.029 amendment (r565, correctness audit A4):** `ggml/src/ggml-cuda/mmq.cu`'s three routed-expert GEMM call-site comments updated to name the default-on exact INT8-WMMA k-quant path (comment-only; block `0006` carries the code).

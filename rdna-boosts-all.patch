@@ -7420,7 +7420,7 @@ index fd97b3a87..aa04103ee 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd988ce17..4a4d38a08 100644
+index fd988ce17..cf44fd57f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -48,7 +48,26 @@
@@ -7808,7 +7808,7 @@ index fd988ce17..4a4d38a08 100644
      // DSA lightning indexer
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
-@@ -2618,6 +2910,51 @@ extern "C" {
+@@ -2618,6 +2910,53 @@ extern "C" {
              struct ggml_tensor  * score,
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
@@ -7826,11 +7826,13 @@ index fd988ce17..4a4d38a08 100644
 +    //   mixed  = (1/hc) * sum_c xn * gate
 +    //   inject = w_inject^T xn / hc (w_inject may be null: no tail, no inject)
 +    // Bit-exactness: the CUDA kernels mirror the unfused ops (rms_norm_f32,
-+    // the gamma MUL rounding, the mmvq Q8_0 accumulation at M = 1, and the
-+    // mmvf float2-pair FMA accumulation for the F32 inject), so mixed and
-+    // inject are byte-identical to the unfused chain outputs.  The 1/hc on
-+    // `inject` is build_hc_mix's SCALE: the tail is the *scatter logit* the
-+    // combine consumes, not the raw dot product.
++    // the gamma MUL rounding, the chain's per-arch Q8_0 ksplit accumulation
++    // for the down/inject/up dots, and the mmvf float2-pair FMA accumulation
++    // for the BF16/F32 inject), so mixed and inject are byte-identical to the
++    // unfused chain outputs for Q8_0-up and Q6_K-up (A2/A1); the BF16 mixer
++    // stays its rounding-level family.  The 1/hc on `inject` is
++    // build_hc_mix's SCALE: the tail is the *scatter logit* the combine
++    // consumes, not the raw dot product.
 +    GGML_API struct ggml_tensor * ggml_hc_mix(
 +            struct ggml_context * ctx,
 +            struct ggml_tensor  * x,
@@ -7860,7 +7862,7 @@ index fd988ce17..4a4d38a08 100644
  
      // custom operators
  
-@@ -2807,6 +3144,8 @@ extern "C" {
+@@ -2807,6 +3146,8 @@ extern "C" {
      GGML_API struct ggml_tensor *  ggml_graph_node   (struct ggml_cgraph * cgraph, int i); // if i < 0, returns nodes[n_nodes + i]
      GGML_API struct ggml_tensor ** ggml_graph_nodes  (struct ggml_cgraph * cgraph);
      GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
@@ -77256,10 +77258,10 @@ index 000000000..ae7567213
 +void ggml_cuda_gtt_store_free();
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
 new file mode 100644
-index 000000000..f8dbbba73
+index 000000000..faea8228b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
-@@ -0,0 +1,3058 @@
+@@ -0,0 +1,3162 @@
 +#include "common-context.cuh"
 +#include "common-launch.cuh"
 +#include "common-math.cuh"
@@ -77992,11 +77994,13 @@ index 000000000..f8dbbba73
 +    }
 +}
 +
-+// Exact Q8_0 down dots for the Q6_K-up class: replay the unfused chain's mul_mat_vec_q_ksplit row
++// Exact Q8_0 down dots for the Q8_0-up and Q6_K-up classes: replay the unfused chain's mul_mat_vec_q_ksplit row
 +// arithmetic (same item mapping, same per-lane accumulation, same cross-warp reduction order)
 +// with the chain's per-arch nwarps (1 RDNA4, 2 RDNA3_5, 8 RDNA3_0).  A block holds one weight row
 +// and computes all NT tokens; every token keeps its own sequential K order, so the result is
 +// bit-identical to the unfused chain at every width of the decode/verify band.
++// When y_v != nullptr the lo rows also produce the Q8_1 of v = silu(lo/hc) once per 32-row group (the
++// down_mt finisher's counter protocol, same arithmetic as hc_mix_quant_v_exact -- one launch fewer).
 +template <int NT, int NW, int BPR = 0>
 +static __global__ void __launch_bounds__(32*NW, 1) hc_mix_down_dots_exact(
 +        const block_q8_0 * w_down, float * lo, const int nrows_down,
@@ -78004,7 +78008,8 @@ index 000000000..f8dbbba73
 +        const block_q8_1 * y, const int blocks_per_row,
 +        const int64_t y_stride_t, const int64_t lo_stride_t, const int64_t inject_stride_t,
 +        const float inv_hc,
-+        const int4 * pf = nullptr, const int pf_n = 0, const int pf_blocks = 0) {
++        const int4 * pf = nullptr, const int pf_n = 0, const int pf_blocks = 0,
++        block_q8_1 * y_v = nullptr, const int blocks_up = 0, unsigned int * done = nullptr) {
 +    constexpr int qi  = QI8_0;
 +    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
 +    const int tid      = 32*threadIdx.y + threadIdx.x;
@@ -78086,6 +78091,45 @@ index 000000000..f8dbbba73
 +            float * dst = is_inject ? inject + (int64_t) t*inject_stride_t : lo + (int64_t) t*lo_stride_t;
 +            dst[r] = is_inject ? acc[t] * inv_hc : acc[t];
 +        }
++    }
++    if (y_v == nullptr || is_inject) {
++        return;
++    }
++    // one warp (threadIdx.y == 0) finished this row: signal its 32-row q8_1 group; the block that completes
++    // the group quantizes v for every token, exactly hc_mix_quant_v_exact's per-lane arithmetic.
++    const int kb   = r / 32;
++    const int lane = threadIdx.x;
++    unsigned int prev = 0;
++    if (lane == 0) {
++        __threadfence();
++        prev = atomicAdd(&done[kb], 1u);
++    }
++    prev = ggml_cuda_shfl(prev, 0, 32);
++    if (prev != 31) {
++        return;
++    }
++    __threadfence();
++    float lov[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        lov[t] = GGML_CUDA_NT_LOAD(&lo[(int64_t) t*lo_stride_t + kb*32 + lane]);
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        const float x = ggml_cuda_op_silu_single(lov[t] * inv_hc);
++        float amax = fabsf(x);
++        amax = warp_reduce_max<32>(amax);
++        const float  d = amax / 127.0f;
++        const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(x / d);
++        const int isum = warp_reduce_sum<32, true>((int) q);
++        block_q8_1 * b = y_v + (int64_t) t*blocks_up + kb;
++        b->qs[lane] = q;
++        if (lane == 0) {
++            b->ds = make_half2(d, d * isum);
++        }
++    }
++    if (lane == 0) {
++        done[kb] = 0;
 +    }
 +}
 +
@@ -78802,32 +78846,45 @@ index 000000000..f8dbbba73
 +    }
 +}
 +
-+// hc_mix_up_collapse_q8_rows for 8-block up rows (Qwen4-35B-A3B, low-rank 256).  In the reference
-+// (the rpb-8 per-token kernel, or the rpb-16 reference blocks of hc_mix_up_collapse_q8; vdr 2, 8 warps) the 8 items
-+// of row i are it = 8*i + g, g = 0..7, all in ONE warp with lane = 4*g + p: that warp's butterfly (xor 16, 8, 4 over g,
-+// then 2, 1 over p) is the row's value and every other warp adds the +0.0 its partial starts from.  Here one thread
-+// holds one (row, p): its 8 weight items preloaded, the leaves 0.0f + dot per token, the g-levels of the butterfly in
-+// registers ((l0+l4)+(l2+l6))+((l1+l5)+(l3+l7)) and the p-levels by two lane xors among the 4 lanes of the row; the
-+// final + 0.0f stands for the other warps' zero partials (it maps -0.0 to +0.0 exactly as the reference's sum does).
-+// Grid n_embd/32 x 512 threads: warp = (stream c, column octet), lane = 4*column + p.  The collapse and its Q8_1
-+// epilogue are hc_mix_up_collapse_q8's.  GGML_CUDA_HC_UP_ROWS=0: hc_mix_up_collapse_q8<NT, S, 8, 2>.
-+// QV (RDNA3_0/RDNA4): v = silu(lo/hc) and its Q8_1 are computed here from the raw lo rows (lo, packed at 8*32 per token)
-+// instead of by the finisher blocks of the down launch -- the finisher's arithmetic verbatim, one warp per q8_1
-+// group -- so the down launch ends without its counter / reload tail and the lo loads overlap the weight fetch.
++// Exact rows kernel for the Q8_0-up and Q6_K-up fused hc mixer (decode/verify band), BPR Q8 blocks per up row
++// (8 = Qwen4-35B-A3B low rank 256, 10 = Flash-Next low rank 320) and one thread per (row, column, phase p).
++//
++// Q8_0 (correctness audit A2, exact default-on): replays the unfused chain's dense Q8_0 MUL_MAT (mul_mat_vec_q_ksplit)
++// row arithmetic.  That kernel takes nwarps = calc_nwarps_weight(Q8_0, ncols <= 8, ...) (RDNA4 1 except the short-K
++// 8-warp override, RDNA3_5 2, RDNA3_0 8 unless the row-scoped small_m) and maps the blocks of a row to
++// tid = 4*block + p across the active warps:
++//   BPR = 8 : blocks 0..7 in warp 0 lanes 0..31, every other warp adds +0.0 -> per-lane leaves d[0..7] reduced by the
++//             warp butterfly (xor 16, 8, 4 over the 3 block bits, then 2, 1 over p).
++//   BPR = 10: warp 0 holds blocks 0..7, warp 1 lanes 0..7 hold blocks 8..9; the ksplit body adds the warps' per-lane
++//             partials before the butterfly, so lane 4*a+p carries x[a] = d[a] + (a < 2 ? d[8+a] : 0) before the same
++//             (xor 16, 8, 4) + (2, 1) butterfly.
++// Both therefore reduce in registers as ((x0+x4)+(x2+x6)) + ((x1+x5)+(x3+x7)) then two lane xors (the RDNA DPP arm
++// and the plain __shfl_xor fallback apply 16,8,4,2,1; -DGGML_HIP_WARP_REDUCE_UPSTREAM selects the old emulation).
++// The final + 0.0f stands for the inactive warps' zero partials (it maps -0.0 to +0.0 exactly as the reference's sum
++// does).  For BPR == 8 this is the pre-A2 rows8 expression unchanged arithmetic; for BPR == 10 it replaces the
++// reference-block chunk reduction (hc_mix_up_collapse_q8_rows), which did not match the chain's ksplit two-warp map.
++//
 +// Q6K: Q6_K up rows (Unsloth Qwen4-35B-A3B UD-IQ4_XS stores hc_*_up as Q6_K, 256 x hc_dim: one super-block per
 +// row).  The thread's (row, p) items are it = 4*g + p, g = 0..3, of the mmvq Q6_K vdr-2 dot (16 items per super-block,
 +// iqs = 2*it), each leaf 0.0f + dot, reduced (d0 + d2) + (d1 + d3) then over p by the two lane xors -- the 1-warp
-+// mmvq row's butterfly (xor 16 adds +0.0; xor 8, 4 over g; 2, 1 over p).  Everything else (QV prologue, collapse, Q8_1
-+// epilogue) is the Q8_0 kernel's.  For a Q6_K up weight the fused mixer replays the unfused chain bit for bit
-+// (exact down dots, the same up butterfly, and the same non-contracted collapse as DSV4_HC_PRE / its chain);
-+// LLAMA_HC_MIX_Q6K=0 keeps the chain.  The Q8_0-up mixer remains its own arithmetic.
-+template <int NT, bool QV = false, bool Q6K = false>
-+static __global__ void __launch_bounds__(512, 1) hc_mix_up_collapse_q8_rows8(
++// mmvq row's butterfly (xor 16 adds +0.0; xor 8, 4 over g; 2, 1 over p).  BPR is 8 for the Q6_K shape.
++// Everything else (QV prologue, collapse, Q8_1 epilogue) is the Q8_0 kernel's.  For a Q6_K up weight the fused mixer
++// replays the unfused chain bit for bit (exact down dots, the same up butterfly, and the same non-contracted collapse
++// as DSV4_HC_PRE / its chain); LLAMA_HC_MIX_Q6K=0 keeps the chain.
++//
++// Grid n_embd/32 x 512 threads: warp = (stream c, column octet), lane = 4*column + p.  The collapse and its Q8_1
++// epilogue are hc_mix_up_collapse_q8's.  GGML_CUDA_HC_UP_ROWS=0: hc_mix_up_collapse_q8<NT, S, BPR, 2>.
++// QV (RDNA3_0/RDNA4): v = silu(lo/hc) and its Q8_1 are computed here from the raw lo rows (lo, packed at BPR*32 per
++// token) instead of by the finisher blocks of the down launch -- the finisher's arithmetic verbatim, one warp per
++// q8_1 group -- so the down launch ends without its counter / reload tail and the lo loads overlap the weight fetch.
++template <int NT, bool QV = false, bool Q6K = false, int BPR = 8>
++static __global__ void __launch_bounds__(512, 1) hc_mix_up_collapse_q8_exact(
 +        const block_q8_1 * y_pre, const void * wv, const float * xn, float * dst,
 +        const int n_embd, const int hc, const float inv_hc,
 +        const int64_t xn_stride_t, const int64_t dst_stride_t, block_q8_1 * q8, const int64_t q8_stride_t,
 +        const float * lo = nullptr) {
-+    constexpr int BPR = 8;
++    static_assert(BPR == 8 || BPR == 10, "the exact rows kernel supports low rank 256 (8 blocks) and 320 (10 blocks)");
++    static_assert(!Q6K || BPR == 8, "the Q6_K up shape is low rank 256 (8 blocks)");
 +    constexpr int HC  = 4;
 +    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
 +    static_assert(vdr == 2 && QI8_0/vdr == 4, "the row geometry assumes 4 lanes per item (vdr 2)");
@@ -78938,7 +78995,21 @@ index 000000000..f8dbbba73
 +                acc += vec_dot_q8_0_q8_1_impl<float, vdr>(wq[k], u, wd[k], __low2half(yb->ds));
 +                d[k] = acc;
 +            }
-+            wa = ((d[0] + d[4]) + (d[2] + d[6])) + ((d[1] + d[5]) + (d[3] + d[7]));
++            // x[a] is the chain's per-lane value for block slot a = lane/4 before the warp butterfly (see the header
++            // comment): warp 1's blocks 8..9 are added onto lanes a = 0..1 at the same phase p.
++            float x[8];
++#pragma unroll
++            for (int a = 0; a < 8; ++a) {
++                if constexpr (BPR == 8) {
++                    x[a] = d[a];
++                } else {
++                    x[a] = d[a];
++                    if (a < 2) {
++                        x[a] = x[a] + d[8 + a];
++                    }
++                }
++            }
++            wa = ((x[0] + x[4]) + (x[2] + x[6])) + ((x[1] + x[5]) + (x[3] + x[7]));
 +        }
 +        wa += ggml_cuda_shfl_xor(wa, 2, 32);
 +        wa += ggml_cuda_shfl_xor(wa, 1, 32);
@@ -79612,13 +79683,15 @@ index 000000000..f8dbbba73
 +    static const bool hc_pipe_env = [] { const char * e = getenv("GGML_CUDA_HC_MIX_PIPE"); return !e || std::atoi(e); }();
 +    const bool hc_pipe = hc_pipe_env && (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc) ||
 +                                         GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
-+    // Exact Q6_K-up down dots: the chain's per-arch mvq nwarps (RDNA4 1, RDNA3_5 2, RDNA3_0 8)
++    // Exact Q8_0 down/inject dots (shared by the Q8_0-up and Q6_K-up classes): replay the unfused chain's
++    // dense Q8_0 MUL_MAT ksplit nwarps: calc_nwarps_weight(Q8_0, ncols <= 8, table, long_k = K >= 4096, small_m)
++    // gives RDNA4 1 for long K and the 8-warp short-K override below 4096, RDNA3_5 2, RDNA3_0 8 (its Q8_0
++    // small_m band starts at 2048 rows, while the hc_lr rows are 256/320).
 +    const int  cc_dev  = ggml_cuda_info().devices[ctx.device].cc;
-+    const int  exact_nw = w_up->type != GGML_TYPE_Q6_K ? 0 :
-+                          (GGML_CUDA_CC_IS_RDNA4(cc_dev) ? 1 :
-+                           GGML_CUDA_CC_IS_RDNA3_5(cc_dev) ? 2 :
-+                           GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 : 0);
-+    const bool exact_q6k = exact_nw > 0 && n_tokens >= 1 && n_tokens <= 8 &&
++    const int  exact_nw = GGML_CUDA_CC_IS_RDNA4(cc_dev) ? (hc_dim >= 4096 ? 1 : 8) :
++                          GGML_CUDA_CC_IS_RDNA3_5(cc_dev) ? 2 :
++                          GGML_CUDA_CC_IS_RDNA3_0(cc_dev) ? 8 : 0;
++    const bool exact_q6k = w_up->type == GGML_TYPE_Q6_K && exact_nw > 0 && n_tokens >= 1 && n_tokens <= 8 &&
 +                           (w_inject == nullptr || w_inject->type == GGML_TYPE_Q8_0);
 +
 +    cudaStream_t stream = ctx.stream();
@@ -79723,8 +79796,8 @@ index 000000000..f8dbbba73
 +    // with lane = 4*kblock + phase, which is also how the rpb-16 reference blocks of hc_mix_up_collapse_q8 reduce them
 +    // (items 8*warp + g and 8*warp + g + 64 -> rows warp and warp + 8), so the gates, the mixed row and its Q8_1 are
 +    // bit-identical to the generic path (hc_mix_up_silu_dot<8, 8> + collapse).
-+    // A Q6_K up weight has only the rows8 kernel (hc_mix_up_collapse_q8_rows8<NT, QV, true>), so the Q8_0 A/B knobs
-+    // (PREQ / UP_PRELOAD / UP_FUSE / UP_ROWS) do not apply to it; its shape is checked below.
++    // A Q6_K up weight has only the exact rows kernel (hc_mix_up_collapse_q8_exact<NT, QV, true>), so the Q8_0 A/B
++    // knobs (PREQ / UP_PRELOAD / UP_FUSE / UP_ROWS) do not apply to it; its shape is checked below.
 +    const bool up_q6k     = w_up->type == GGML_TYPE_Q6_K;
 +    const bool k1         = (up_q6k || (preq && up_preload && up_fuse >= 1 && up_fuse <= 3)) && blocks_up == 8 &&
 +                            rpb_up == 8 && hc == 4 && n_embd % 32 == 0 && hc_dim == 4*n_embd && n_tokens <= 8;
@@ -79744,9 +79817,9 @@ index 000000000..f8dbbba73
 +    constexpr bool up_rows_arm = true;
 +#endif
 +    static const bool up_rows_env = up_rows_arm && [] { const char * e = getenv("GGML_CUDA_HC_UP_ROWS"); return !e || std::atoi(e); }();
-+    // A Q6_K up weight takes the rows8 kernel in every build: it replays no reference reduction (the fused mixer is its
-+    // own arithmetic), so the butterfly order of the build's warp_reduce_sum does not matter for it, and its rows are the
-+    // same at every token count either way.
++    // A Q6_K up weight takes the exact rows kernel in every build: it replays no reference reduction (the fused
++    // mixer is its own arithmetic), so the butterfly order of the build's warp_reduce_sum does not matter for it, and
++    // its rows are the same at every token count either way.
 +    const bool up_rows = up_rows_env || up_q6k;
 +    GGML_ASSERT(!up_q6k || (k1 && w_up->ne[0] == QK_K && w_up->nb[1] == sizeof(block_q6_K)));  // the low-rank-256 shape
 +    // up + collapse in one launch (hc_mix_up_collapse_q8; GGML_CUDA_HC_UP_FUSE 1/2/3 = S 4/2/1 sub-blocks, default 1,
@@ -79760,7 +79833,19 @@ index 000000000..f8dbbba73
 +    // bit-identical to the previous kernels, so neither a text arm nor the up-kernel NAME can say which one ran, and
 +    // a gate that only reads the text cannot see this path stop matching.  These fields are that oracle.
 +    static const bool down_mt = [] { const char * e = getenv("GGML_CUDA_HC_DOWN_MT"); return !e || std::atoi(e); }();
-+    const bool   qv        = hc_pipe && k1 && up_rows && down_mt && n_tokens <= 8 && blocks_up == 8;
++    // Exact Q8_0-up fused mixer (correctness audit A2): on the default fast paths (low-rank-256 rows8 / low-rank-320
++    // rows) the down/inject ksplit dots, the up ksplit butterfly and the non-contracted collapse replay the unfused
++    // chain bit for bit.  The old Q8_0 A/B knobs (GGML_CUDA_HC_UP_ROWS=0 / _UP_PRELOAD=0 / _MIX_PREQ=0 / _DOWN_MT=0
++    // / ...) keep selecting the previous kernels for A/B evidence; LLAMA_FUSED_HC_MIX=0 is the chain fallback.
++    const bool exact_q8   = w_up->type == GGML_TYPE_Q8_0 && exact_nw > 0 && hc == 4 && n_embd % 32 == 0 &&
++                            hc_dim == 4*n_embd && n_tokens >= 1 && n_tokens <= 8 &&
++                            (w_inject == nullptr || w_inject->type == GGML_TYPE_Q8_0) &&
++                            up_rows && fuse && down_mt && (blocks_up == 8 || blocks_up == 10);
++    // qv (v = silu(lo/hc) + Q8_1 inside the up launch) is the low-rank-256 shape's path; the low-rank-320
++    // rows kernel runs QV=false and takes the separately quantized y_v (hc_mix_quant_v_exact on the exact path),
++    // so the 10-group vector is not re-quantized in every one of the n_embd/32 up blocks.
++    const bool   qv        = hc_pipe && down_mt && n_tokens <= 8 && blocks_up == 8 &&
++                             (exact_q8 || (k1 && up_rows));
 +    const bool   bpr256    = hc_pipe && blocks_down == 256;
 +    const size_t w_up_bytes = ggml_nbytes(w_up);
 +    const bool   pf        = qv && bpr256 && w_up_bytes % 16 == 0 && ((uintptr_t) w_up->data) % 16 == 0 &&
@@ -79773,13 +79858,14 @@ index 000000000..f8dbbba73
 +    // and a bench delta is not reproducible enough to be the oracle.  This line is.
 +    static const bool up_census = [] { const char * e = getenv("GGML_CUDA_HC_UP_CENSUS"); return e && std::atoi(e); }();
 +    if (up_census && n_tokens >= 1 && n_tokens <= 8) {
-+        static unsigned char seen[9][6] = {};
-+        const int var = k1 ? (up_rows ? 0 : 1) : fuse ? 2 : band ? 3 : rpb_up == 16 ? 4 : 5;
++        static unsigned char seen[9][7] = {};
++        const int var = (exact_q8 && blocks_up == 10) ? 6 :
++                        k1 ? (up_rows ? 0 : 1) : fuse ? 2 : band ? 3 : rpb_up == 16 ? 4 : 5;
 +        if (!seen[n_tokens - 1][var]) {
 +            seen[n_tokens - 1][var] = 1;
-+            static const char * const names[6] = {
++            static const char * const names[7] = {
 +                "lowrank256-rows8", "lowrank256-emulated", "band320-fused", "band320-unfused",
-+                "silu-dot16", "silu-dot-generic"
++                "silu-dot16", "silu-dot-generic", "band320-rows-exact"
 +            };
 +            GGML_LOG_INFO("hc up: up=%s nt=%d n_embd=%d hc_lr=%d rpb_up=%d blocks_up=%d fuse=%d pipe=%d kn=%d"
 +                          " pfc=%d bpr=%d pf=%d qv=%d w_up=%s\n",
@@ -79807,11 +79893,13 @@ index 000000000..f8dbbba73
 +            done = done_alloc.get();
 +        }
 +    }
-+    // the rows8 up kernel computes v = silu(lo/hc) and its Q8_1 in the up launch (qv,
-+    // hc_mix_up_collapse_q8_rows8<NT, true>) instead of the down launch's finisher blocks; hc_dim 8192: the
++    // the exact rows up kernel computes v = silu(lo/hc) and its Q8_1 in the up launch (qv,
++    // hc_mix_up_collapse_q8_exact<NT, true, ...>) instead of the down launch's finisher blocks; hc_dim 8192: the
 +    // compile-time K loop (bpr256); the w_up prefetch by the leading blocks of the down launch (pf).  All identical.
-+    if (exact_q6k) {
++    if (exact_q6k || exact_q8) {
++        const bool exact_yv     = pre && !qv;
 +        const bool exact_bpr256 = blocks_down == 256;
++        const bool exact_bpr320 = blocks_down == 320;   // Flash-Next n_embd 2560, hc 4: hc_dim 10240
 +        const size_t ex_w_up_bytes = ggml_nbytes(w_up);
 +        const bool   exact_pf = exact_bpr256 && ex_w_up_bytes % 16 == 0 &&
 +                                ((uintptr_t) w_up->data) % 16 == 0 && ex_w_up_bytes/16 < INT_MAX;
@@ -79823,9 +79911,11 @@ index 000000000..f8dbbba73
 +                (const block_q8_0 *) w_down->data, lo, (int) hc_lr, \
 +                n_inject_q8 ? (const block_q8_0 *) w_inject->data : nullptr, inject, n_inject_q8, \
 +                y_xn, blocks_down, (int64_t) blocks_down, (int64_t) hc_lr, inject_stride_t, 1.0f / (float) hc, \
-+                exact_pf ? (const int4 *) w_up->data : nullptr, ex_pf_n, ex_pf_blocks)
++                exact_pf ? (const int4 *) w_up->data : nullptr, ex_pf_n, ex_pf_blocks, \
++                exact_yv ? y_v : nullptr, blocks_up, exact_yv ? done : nullptr)
 +#define HC_DOWN_EXACT_BPR(NT, NW) do { \
 +            if (exact_bpr256) { HC_DOWN_EXACT(NT, NW, 256); } \
++            else if (exact_bpr320) { HC_DOWN_EXACT(NT, NW, 320); } \
 +            else { HC_DOWN_EXACT(NT, NW, 0); } } while (0)
 +#define HC_DOWN_EXACT_NW(NW) do { \
 +            switch (n_tokens) { \
@@ -79844,7 +79934,7 @@ index 000000000..f8dbbba73
 +#undef HC_DOWN_EXACT_NW
 +#undef HC_DOWN_EXACT_BPR
 +#undef HC_DOWN_EXACT
-+        if (!qv) {
++        if (!qv && !exact_yv) {
 +            const dim3 qgrid((unsigned) blocks_up, (unsigned) n_tokens, 1);
 +            const ggml_cuda_kernel_launch_params qlp = {qgrid, dim3(32), 0, stream};
 +            ggml_cuda_kernel_launch(hc_mix_quant_v_exact, qlp, lo, y_v, blocks_up, (int64_t) hc_lr, (int64_t) blocks_up, 1.0f / (float) hc);
@@ -79916,8 +80006,8 @@ index 000000000..f8dbbba73
 +        } } while (0)
 +        if (k1 && up_rows) {
 +            const ggml_cuda_kernel_launch_params lp = {block_nums, dim3(32, 16), smem, stream};
-+#define HC_UP_ROWS8(NT) ggml_cuda_kernel_launch(up_q6k ? (qv ? hc_mix_up_collapse_q8_rows8<NT, true, true> : hc_mix_up_collapse_q8_rows8<NT, false, true>) \
-+                                                       : (qv ? hc_mix_up_collapse_q8_rows8<NT, true> : hc_mix_up_collapse_q8_rows8<NT>), lp, y_v, (const void *) w_up->data, xn, dst_d, (int) n_embd, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t, (const float *) lo)
++#define HC_UP_ROWS8(NT) ggml_cuda_kernel_launch(up_q6k ? (qv ? hc_mix_up_collapse_q8_exact<NT, true, true> : hc_mix_up_collapse_q8_exact<NT, false, true>) \
++                                                       : (qv ? hc_mix_up_collapse_q8_exact<NT, true> : hc_mix_up_collapse_q8_exact<NT>), lp, y_v, (const void *) w_up->data, xn, dst_d, (int) n_embd, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t, (const float *) lo)
 +            switch (n_tokens) {
 +                case 1: HC_UP_ROWS8(1); break;
 +                case 2: HC_UP_ROWS8(2); break;
@@ -79929,6 +80019,22 @@ index 000000000..f8dbbba73
 +                default: HC_UP_ROWS8(8); break;
 +            }
 +#undef HC_UP_ROWS8
++        } else if (exact_q8) {
++            // low rank 320 (10 Q8 blocks per up row) on the exact rows kernel: the chain's ksplit two-warp map
++            const ggml_cuda_kernel_launch_params lp = {block_nums, dim3(32, 16), smem, stream};
++#define HC_UP_ROWS10(NT) ggml_cuda_kernel_launch(qv ? hc_mix_up_collapse_q8_exact<NT, true, false, 10> \
++                                                     : hc_mix_up_collapse_q8_exact<NT, false, false, 10>, lp, y_v, (const void *) w_up->data, xn, dst_d, (int) n_embd, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t, (const float *) lo)
++            switch (n_tokens) {
++                case 1: HC_UP_ROWS10(1); break;
++                case 2: HC_UP_ROWS10(2); break;
++                case 3: HC_UP_ROWS10(3); break;
++                case 4: HC_UP_ROWS10(4); break;
++                case 5: HC_UP_ROWS10(5); break;
++                case 6: HC_UP_ROWS10(6); break;
++                case 7: HC_UP_ROWS10(7); break;
++                default: HC_UP_ROWS10(8); break;
++            }
++#undef HC_UP_ROWS10
 +        } else if (k1) {
 +            switch (n_tokens) {
 +                case 1: HC_UP_FUSE_K1(1); break;
@@ -159284,7 +159390,7 @@ index 8ebb5993d..e7b0f9e3d 100644
  };
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 741da34e4..eeced55c2 100644
+index 741da34e4..63156bed1 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1109,6 +1109,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -159964,7 +160070,7 @@ index 741da34e4..eeced55c2 100644
  // ggml_flash_attn_back
  
  struct ggml_tensor * ggml_flash_attn_back(
-@@ -6912,6 +7507,91 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6912,6 +7507,92 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -159982,7 +160088,8 @@ index 741da34e4..eeced55c2 100644
 +    GGML_ASSERT(x->type        == GGML_TYPE_F32);
 +    GGML_ASSERT(w_norm->type   == GGML_TYPE_F32);
 +    // Q8_0 down/up (inject F32 or Q8_0), or BF16 down/up/inject (Flash-Next GSQ-RCO keeps the hc weights in BF16);
-+    // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS; a numeric arm, DIAGNOSTIC.md section 59)
++    // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS); both Q8_0-up and Q6_K-up fused mixers are exact to
++    // the unfused chain (r566 A2 / r564 A1, DIAGNOSTIC.md section 59)
 +    const bool hc_bf16 = w_down->type == GGML_TYPE_BF16;
 +    GGML_ASSERT(w_down->type   == GGML_TYPE_Q8_0 || hc_bf16);
 +    GGML_ASSERT(w_up->type     == w_down->type || (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K));
@@ -160056,7 +160163,7 @@ index 741da34e4..eeced55c2 100644
  ////////////////////////////////////////////////////////////////////////////////
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
-@@ -7971,6 +8651,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
+@@ -7971,6 +8652,10 @@ int ggml_graph_n_nodes(struct ggml_cgraph * cgraph) {
      return cgraph->n_nodes;
  }
  
@@ -160067,7 +160174,7 @@ index 741da34e4..eeced55c2 100644
  void ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor) {
      GGML_ASSERT(cgraph->size > cgraph->n_nodes);
      cgraph->nodes[cgraph->n_nodes] = tensor;
-@@ -8064,19 +8748,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8064,19 +8749,29 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                  const int *                outputs,
                                  int                        num_outputs) {
      GGML_ASSERT(outputs && num_outputs > 0);
@@ -160097,7 +160204,7 @@ index 741da34e4..eeced55c2 100644
              return false;
          }
  
-@@ -8085,6 +8779,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8085,6 +8780,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -160105,7 +160212,7 @@ index 741da34e4..eeced55c2 100644
              return false;
          }
  
-@@ -8099,6 +8794,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8099,6 +8795,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          }
  
          if (subgraph_uses != ggml_node_get_use_count(cgraph, node_idxs[i])) {
@@ -160113,7 +160220,7 @@ index 741da34e4..eeced55c2 100644
              return false;
          }
  
-@@ -8107,6 +8803,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
+@@ -8107,6 +8804,7 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
          struct ggml_tensor * view_src = node->view_src;
          while (view_src) {
              if (ggml_node_list_find_tensor(cgraph, node_idxs, count, view_src) == -1 && !ggml_is_constant(view_src)) {
@@ -181577,7 +181684,7 @@ index 42c863821..c94caefcb 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index c907e0f37..d8e8625b4 100644
+index c907e0f37..8bcacf552 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,8 +4,562 @@
@@ -182462,11 +182569,11 @@ index c907e0f37..d8e8625b4 100644
 +                            n_embd >= 1024 && hc_dim % 512 == 0 && w_down_f->type == GGML_TYPE_BF16 && w_up->type == GGML_TYPE_BF16 &&
 +                            (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_BF16) &&
 +                            w_down_buf->buffer != nullptr && !ggml_backend_buffer_is_host(w_down_buf->buffer);
-+    // Q6_K up rows (Unsloth UD-IQ4_XS: hc_*_up Q6_K beside a Q8_0 down/inject) at low rank 256: the CUDA rows8
-+    // kernel has a Q6_K arm and the CPU reference handles the pair; a host buffer keeps the CPU-only path on its
-+    // chain, as for the BF16 variant.  The fused Q6_K mixer replays the unfused chain bit for bit (the Q8_0 down
-+    // dots take the down mmvq split and the collapse uses the chain's non-contracted MUL/ADD roundings, matching
-+    // DSV4_HC_PRE after r566); LLAMA_HC_MIX_Q6K=0 keeps the chain.
++    // Q6_K up rows (Unsloth UD-IQ4_XS: hc_*_up Q6_K beside a Q8_0 down/inject) at low rank 256: the CUDA exact
++    // rows kernel has a Q6_K arm and the CPU reference handles the pair; a host buffer keeps the CPU-only path on
++    // its chain, as for the BF16 variant.  Both fused Q8_0-up (r566/A2) and Q6_K-up (r564/A1) mixers replay the
++    // unfused chain bit for bit (exact per-arch Q8_0 ksplit dots and up butterfly, non-contracted collapse matching
++    // DSV4_HC_PRE after r566); LLAMA_HC_MIX_Q6K=0 keeps the chain for the Q6_K pair, LLAMA_FUSED_HC_MIX=0 for both.
 +    static const bool hc_mix_q6k = [] { const char * e = getenv("LLAMA_HC_MIX_Q6K"); return !e || atoi(e) != 0; }();
 +    const bool up_q6k = hc_mix_q6k && w_up->type == GGML_TYPE_Q6_K && w_up->ne[0] == 256 && w_up->ne[1] == hc_dim &&
 +                        w_up->nb[1] == ggml_row_size(GGML_TYPE_Q6_K, 256) && w_down_f != nullptr &&

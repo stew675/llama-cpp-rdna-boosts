@@ -379,13 +379,18 @@ in CI.  The model-level gates are manual:
    is read from the `-lv 4` resolve log (`fused DeepSeek V4 HC post enabled` = meta) rather than from a hash;
    the `defaults` arm (no env at all) must still equal the expected explicit state.  **Numeric arms, sha-anchored
    per (hc-down class, split state)**: the two **shipping states** (`all_ops` on a tensor split, `ops_no_post`
-   otherwise), and — r309 — `mix_op` on a **fused-mixer** class, because its inject half is the fused band dot
-   where the chain's is the lora GEMM (**mean KLD 0.000000 / same-top-p 100.000 %** vs the chain, 20 x 512
-   wikitext, but a greedy near-tie can flip on a tensor split: that class reads 449 `d62340fbf566` through the
-   chain and 449 `6a102dbc62d6` through the mixer).  An arm that moves off its anchor **FAILs**, which is the
-   regression signal a "reported" arm used to swallow; a flip in the split-dependent default is a FAIL too.
-   The r566 re-anchor on Flash-Next STEW675-IQ4_NL 3 devices reads `fusedmixer/meta` chain/all/numeric
-   `438 f346d80be400` and `fusedmixer/local` chain `436 01e567764365`, mix/all/ops_no_post `438 f346d80be400`.
+   otherwise), and — r309 — `mix_op` on a **BF16 fused-mixer** class, because its inject half is the BF16 chain's
+   different kernel family (**mean KLD 0.000000 / same-top-p 100.000 %** vs the chain, 20 x 512 wikitext, but a
+   greedy near-tie can flip on a tensor split).  **Since r567/A2 the Q8_0-up fused mixer is bit-identical to the
+   chain, and since r564 the Q6_K-up one is too, so `mix_op` is a HARD arm on those classes** (only the BF16 mixer
+   stays numeric/soft).  An arm that moves off its anchor **FAILs**; a flip in the split-dependent default is a
+   FAIL too.  The r567 re-anchor on Flash-Next STEW675-IQ4_NL 3 devices reads `fusedmixer/meta`
+   chain/mix/all/ops_no_post `438 f346d80be400` and `fusedmixer/local` chain/mix/all/ops_no_post
+   **`436 01e567764365`** (pre-A2 local mix was `438 f346d80be400`).  The up-kernel census default is
+   `lowrank256-rows8` (256) / `band320-rows-exact` (320) and the `GGML_CUDA_HC_UP_PRELOAD=0` control still reads
+   `silu-dot-generic` / `band320-unfused`.  The Q8_0-up exactness row is
+   `benchmarks/2026-12-19-hc-mix-q8-exact.md` (Qwen4 UD-Q4_K_XL in-domain ub 8 layer/tensor 0.000000 / 100 %,
+   STEW675 lowrank-320 0.000000 / 100 %, remotes gfx1100/gfx1151 0.000000 / 100 %, width probe maxdiff 0).
    The new **post+rms census** section forces `LLAMA_FUSED_DSV4_HC_POST=1` with `GGML_CUDA_HC_POST_RMS_DEBUG=1`
    and requires a `hc-post-rms: ... fused=1` line, silenced by `GGML_CUDA_HC_POST_RMS=0`.  (Historical, for
    scale only: the pre-r566 DSV4 pre/post numeric-arm records were 0.013217 / 96.392 % and 0.013198 / 96.186 %

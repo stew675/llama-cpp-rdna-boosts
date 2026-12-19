@@ -227,7 +227,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§117** | a "bit-identical" fold is a claim about the EMITTED per-launch arithmetic, so its instrument is a per-call byte compare against the launches it replaces -- not text, not perplexity, not the prefill logits -- and the portability of that claim is per ARCH (the contraction is decided per kernel and per device pass), which is what an arch-gated default set means: gfx1151 compared equal and is on, RDNA2/CDNA and the non-AMD backends are off with `=1` as the escape hatch.  Two corollaries: a reorder that exists to FEED a matcher belongs to that matcher's switch (a kill switch that leaves the reorder running is a different graph under a name that says it is stock), and the fold's value must pass an empty `asm` before an F16 cache cast or the compiler folds the product into the conversion and rounds once where the standalone path rounds twice | doctrine + fix (r428, block `0011`, contributor PR #402; `scripts/gate-gemma4-decode-fusions.sh`, `benchmarks/2026-12-04-gemma4-decode2-fusions.md`) |
 | **§116** | a graph-shape matcher is code that DIES SILENTLY: upstream re-expressing the same chain (a per-expert scale moved onto the matmul operand) makes the matcher dead code, a bit-identical fusion that stops matching reads the same text as one that runs -- so the census is the claim -- and a fusion that reuses its input's memory needs its OWN alias rule, because the general no-overlap checker does not protect it, it disables it | doctrine + fix (r411, block `0011`, contributor PR #396; `scripts/gate-gemma4-decode-fusions.sh`) |
 | **§122** | a fused TWO-DESTINATION arm owes the `-1` slot its zero in every destination it writes (an unwritten one reads back NaN), and "no test can select this arm" must be checked against the test matrix — `-o MUL_MAT_FUSION` selects the routed MMQ pair on its `skip=1, 17-token` row | doctrine + fix (r491, blocks `0011`/`0012`; `TODO` #405 retired) |
-| **§123** | a fused mixer for a Q6_K up weight must either **replay the unfused chain bit for bit** (then it may be default-on with a kill-switch) or be recorded as an over-limit numeric arm; r514 shipped it as a numeric arm (0.0225-0.0239 / ~93.8 %, over the 0.005 / 98.0 % limits), and **r564 made it exact and default-on** (0.000000 / 100.000 % vs `LLAMA_HC_MIX_Q6K=0` on gfx1201/gfx1100/gfx1151; width purity W=1..8 maxdiff 0; greedy text identical; census non-vacuous), keeping `LLAMA_HC_MIX_Q6K=0` as the chain fallback; a shared op constructor that admits a new type pair still owes the CPU reference and `test-backend-ops` oracle | doctrine + fix (r514 and r564, blocks `0003`/`0010`/`0012`, contributor PR #516; `DIAGNOSTIC.md` §59) |
+| **§123** | a fused mixer for a Q6_K **or Q8_0** up weight must either **replay the unfused chain bit for bit** (then it may be default-on with a kill-switch) or be recorded as an over-limit numeric arm; r514 shipped the Q6_K mixer as a numeric arm (0.0225-0.0239 / ~93.8 %) and **r564 made it exact and default-on**; the Q8_0-up mixer was 0.0226 / 93.9 % on UD-Q4_K_XL at ub 8 and **r567/A2 made it exact and default-on** (exact down/inject ksplit nwarps + BPR 8/10 up butterfly + BPR=320 unroll and `y_v` finisher; -0.000000 / 100.000 % vs chain on Qwen4 UD-Q4_K_XL in-domain ub 8 layer/tensor, STEW675 lowrank-320 and gfx1100/gfx1151, greedy identical, width probe maxdiff 0, census `band320-rows-exact`), with `LLAMA_FUSED_HC_MIX=0` the chain fallback (and `LLAMA_HC_MIX_Q6K=0` for the Q6_K pair); the BF16-hc 0.000000/100 % reading is a different class/point and stays rounding-level, not a text-hard arm; a shared op constructor that admits a new type pair still owes the CPU reference and `test-backend-ops` oracle | doctrine + fix (r514/r564/r567, blocks `0003`/`0010`/`0012`, contributor PR #516; `DIAGNOSTIC.md` §59) |
 
 ---
 
@@ -3967,14 +3967,14 @@ default ON; `LLAMA_HC_MIX_Q6K=0` remains the exact chain fallback.  Separately, 
 block (block `0003`) is bit-identical at every width.
 
 **Rule.**  (1) **A fused mixer is either bit-identical to its chain or it is a numeric arm.**  A path that replays the
-chain may be default-on with a kill-switch (the r564 rule); a path that is its own arithmetic moves the class's default
-logits and must be recorded as an over-limit numeric arm/re-baseline (the r514 rule, still true of the Q8_0 mixer,
-audit A2).  The r564 exact Q6_K path fixes three independent arithmetic differences from the chain: the Q8_0 down
-dots' per-arch `mul_mat_vec_q_ksplit` split/reduction (`hc_mix_down_dots_exact<NT,NW,BPR>`, nwarps RDNA4=1 /
-RDNA3_5=2 / RDNA3_0=8, same item mapping and reduction order, BPR=256 unrolled K loop, hoisted weight block, w_up L2
-prefetch blocks), the Q6_K up dot entry point (`vec_dot_q6_K_q8_1` on RDNA3_5/generic/VDR1, `_vdr2` on RDNA3_0/RDNA4),
-and the `DSV4_HC_PRE` FMA contraction in the collapse (`ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)`,
-op param 3, `__fmaf_rn` only when the chain runs DSV4_HC_PRE).
+chain may be default-on with a kill-switch (the r564/r567 rule); a path that is its own arithmetic moves the class's
+default logits and must be recorded as an over-limit numeric arm/re-baseline (the r514 rule).  The r564 exact Q6_K
+path fixes the Q8_0 down dots' per-arch `mul_mat_vec_q_ksplit` split/reduction, the Q6_K up dot entry point
+(`vec_dot_q6_K_q8_1` on RDNA3_5/generic/VDR1, `_vdr2` on RDNA3_0/RDNA4) and the collapse contraction (r566/A3).  The
+r567 exact Q8_0-up path shares the down/inject ksplit kernel (`hc_mix_down_dots_exact<NT,NW,BPR>` with the chain's
+per-arch nwarps RDNA4 long-K 1 / short-K 8, RDNA3_5 2, RDNA3_0 8, BPR 256/320 unroll, hoisted weight block, w_up L2
+prefetch, optional per-group `y_v` finisher) and adds `hc_mix_up_collapse_q8_exact<NT,QV,Q6K,BPR>` with the chain's
+BPR 8/10 up butterfly (`x[a] = d[a] + (a<2 ? d[8+a] : 0)` at BPR 10) and the non-contracted collapse.
 (2) **The exactness gate has four oracles**: full reaching-point (`UD-IQ4_XS`, `-c 512 -b 512 -ub 8 --chunks 64`)
 mean KLD **0.000000 / 100.000 %** default vs `LLAMA_HC_MIX_Q6K=0` on gfx1201, gfx1100 and gfx1151 (both arms against
 the chain base); greedy 256-token text identical on all three; width probe W=1..8 PASS maxdiff **0** with default and

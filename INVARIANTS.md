@@ -7446,3 +7446,50 @@ Record: `WORKLOG.md` 261218.029; `DIAGNOSTIC.md` §53; `ENVIRONMENT.md` §53; `p
 Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61;
 `patches/README.md` 261218.031; `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`;
 `wip/correctness-audit-2026-12-15/RESOLUTION-A3.md`.
+
+## r567 (2026-12-19, correctness audit A2) — the fused Q8_0-up hc mixer is bit-identical to the unfused chain and remains default ON
+
+1. **The divergence was the down/inject ksplit reduction and the lowrank-320 up mapping, not a design choice.**  The
+   unfused chain runs one dense Q8_0 `MUL_MAT` (`build_lora_mm(w_down_inject, xn)`) through
+   `mul_mat_vec_q_ksplit` with per-arch nwarps from `calc_nwarps_weight(Q8_0, ncols<=8, arch, long_k = K >= 4096,
+   small_m)` — **RDNA4 = 1** for the 8192/10240-column hc down (8 for short K), **RDNA3_5 = 2**, **RDNA3_0 = 8**
+   (its Q8_0 `small_m` band starts at 2048 rows; hc low ranks are 256/320) — and its per-lane partials + cross-warp
+   reduction order.  The old fused down kernel hardcoded 8 warps and a different reduction, so both `lo` and
+   `inject` moved.  For the up GEMM the chain's ksplit maps lane = 4·block + p: at **BPR = 8** (lowrank 256) one warp
+   holds blocks 0..7 and the RDNA butterfly is xor 16, 8, 4 over the three block bits then 2, 1 over p; at
+   **BPR = 10** (lowrank 320) warp 0 holds blocks 0..7 and warp 1 lanes 0..7 hold blocks 8..9, and the ksplit body
+   adds warps' per-lane partials **before** the butterfly, so lane 4·a+p carries `x[a] = d[a] + (a < 2 ? d[8+a] : 0)`.
+   The old lowrank-320 rows kernel reduced with a reference-block chunk split that did not match that two-warp map.
+2. **The fix (blocks `0010` + `0012`) keeps the fast kernels and adds no block.**  `hc_mix_down_dots_exact<NT, NW,
+   BPR>` is shared by the Q8_0-up and Q6_K-up classes with the chain's `exact_nw`, gains an optional per-group `y_v`
+   finisher (one 32-row completion counter; one warp quantizes `silu(lo/hc)` for every token with
+   `hc_mix_quant_v_exact`'s arithmetic, saving a launch) and templates `BPR = 320` beside `BPR = 256` (Flash-Next
+   `hc_dim = 10240` vs Qwen4 `8192`).  `hc_mix_up_collapse_q8_rows8` becomes
+   `hc_mix_up_collapse_q8_exact<NT, QV, Q6K, BPR>` (BPR 8/10) with the `x[a]` mapping at BPR 10 and the unchanged
+   BPR-8 expression.  The exact Q8_0 path is selected on the default fast shape (lowrank 256/320, inject null or
+   Q8_0, `up_rows && fuse && down_mt`, hc 4); the old Q8_0 A/B knobs (`GGML_CUDA_HC_UP_ROWS=0`, `_UP_PRELOAD=0`,
+   `_MIX_PREQ=0`, `_UP_FUSE=0`, `_DOWN_MT=0`) still restore the previous kernels for A/B evidence, and
+   `LLAMA_FUSED_HC_MIX=0` is the chain fallback.  The up census adds `band320-rows-exact`; `qv` stays the
+   lowrank-256 path only (the lowrank-320 path uses the exact down launch's `y_v` finisher and QV=false, because
+   computing v in every one of the n_embd/32 up blocks cost ~4-8 % decode).
+3. **A2's two recorded numbers were different classes/arms/points and are now labelled.**  The `0.0226 / 93.9 %`
+   row is the **Q8_0-up fused mixer class** (Qwen4 UD-Q4_K_XL at wikitext `-c 512 -b 512 -ub 8 --chunks 64`, gfx1100);
+   the `0.000000 / 100 %` "inject half" row is the **BF16-hc class** (Flash-Next GSQ-IQ3_XXS, BF16 hc weights/up,
+   BF16 mixer kernel family) at 20 × 512 wikitext `-sm tensor`, where the arms are rounding-level and can flip a
+   greedy near-tie.  The Q8_0-up row is superseded by this exact path; the BF16 mixer stays the rounding-level soft
+   gate arm.  The r567 exact readings are **-0.000000 / 100.000 %** on Qwen4 UD-Q4_K_XL in-domain (`ctx 2048`, ch 8,
+   `ub 8` — the r566 ub-2048 base never reaches the fused band) layer and tensor, Flash-Next STEW675-IQ4_NL lowrank
+   320 (`ctx 512`, ch 2, `ub 8`) layer, and remotes gfx1100 (`Q4_K_M`) / gfx1151 (`Q8_0`); greedy 256 text default ==
+   chain on every arm; width probe Q4_K_XL `P=1024 ub=512` PASS maxdiff 0; canonical prefill-logit 0.000017 /
+   99.922 %.  `gate-hc-fusions.sh` PASS on STEW675 both split states, with `mix_op` HARD for exact Q8_0/Q6_K
+   fused-mixer classes (soft only for BF16), anchors `fusedmixer/local` 436 `01e567764365` and `fusedmixer/meta`
+   438 `f346d80be400`.
+4. **Cost of exactness is recorded honestly.**  Interleaved old-divergent r566 vs exact r567 (`--lazy-mode off`):
+   Qwen4 UD-Q4_K_XL 2-device layer tg64 -1.1 %, 3-device tensor -1.0 %, prefill flat/noisy; STEW675 lowrank-320
+   3-device layer tg64 +1.2 %, pp512 +0.5 % (the BPR 320 unroll + `y_v` finisher recover the old rows kernel's
+   speed); gfx1100 flat/slightly better; gfx1151 Q8_0 -4.4 % decode (pp128 +1.7 %) — the same iGPU exact-spread
+   cost class A1 recorded (-4.2 %), the chain's RDNA3_5 `nwarps=2` Q8_0 association.  Oracles:
+   `test-backend-ops -o HC_MIX -o HC_COMBINE_MIX` 23/23 on all three arches; whole-set `all` build rc 0;
+   `validate-set.sh` PASS; closure 0; block syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean.
+   `patches/README.md` 261219.001; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61/§123;
+   `benchmarks/2026-12-19-hc-mix-q8-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`.

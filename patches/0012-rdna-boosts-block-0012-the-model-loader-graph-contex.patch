@@ -1,4 +1,4 @@
-From eb1234fb7fc22e9e434f23967a044ab345878f20 Mon Sep 17 00:00:00 2001
+From 2b9aff508ca0f60059d35ffcf1bde33c4f5f91ee Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -292,7 +292,7 @@ keeps the server's disk prompt-cache compat id sensitive to the resolved context
  ggml/include/ggml-alloc.h                     |    2 +
  ggml/include/ggml-backend.h                   |   29 +
  ggml/include/ggml-cuda.h                      |    1 +
- ggml/include/ggml.h                           |   73 +-
+ ggml/include/ggml.h                           |   75 +-
  ggml/src/ggml-alloc.c                         |   12 +-
  ggml/src/ggml-backend-impl.h                  |  199 ++
  ggml/src/ggml-backend-meta.cpp                |  708 ++++-
@@ -434,7 +434,7 @@ keeps the server's disk prompt-cache compat id sensitive to the resolved context
  tests/test-qsa-multiseq-purity.cpp            |  264 ++
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
- 149 files changed, 19466 insertions(+), 1231 deletions(-)
+ 149 files changed, 19468 insertions(+), 1231 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-state-pipe.cpp
  create mode 100644 tests/test-qsa-multiseq-purity.cpp
@@ -685,7 +685,7 @@ index a662f4701..fb413c14e 100644
  GGML_BACKEND_API int  ggml_backend_cuda_transport_bufs(void);
  GGML_BACKEND_API void ggml_backend_cuda_transport_bufs_set(int n);
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 02f22e497..4a4d38a08 100644
+index 02f22e497..cf44fd57f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -2483,6 +2483,25 @@ extern "C" {
@@ -789,7 +789,7 @@ index 02f22e497..4a4d38a08 100644
      // DSA lightning indexer
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
-@@ -2860,6 +2910,25 @@ extern "C" {
+@@ -2860,6 +2910,27 @@ extern "C" {
              struct ggml_tensor  * score,
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
@@ -807,11 +807,13 @@ index 02f22e497..4a4d38a08 100644
 +    //   mixed  = (1/hc) * sum_c xn * gate
 +    //   inject = w_inject^T xn / hc (w_inject may be null: no tail, no inject)
 +    // Bit-exactness: the CUDA kernels mirror the unfused ops (rms_norm_f32,
-+    // the gamma MUL rounding, the mmvq Q8_0 accumulation at M = 1, and the
-+    // mmvf float2-pair FMA accumulation for the F32 inject), so mixed and
-+    // inject are byte-identical to the unfused chain outputs.  The 1/hc on
-+    // `inject` is build_hc_mix's SCALE: the tail is the *scatter logit* the
-+    // combine consumes, not the raw dot product.
++    // the gamma MUL rounding, the chain's per-arch Q8_0 ksplit accumulation
++    // for the down/inject/up dots, and the mmvf float2-pair FMA accumulation
++    // for the BF16/F32 inject), so mixed and inject are byte-identical to the
++    // unfused chain outputs for Q8_0-up and Q6_K-up (A2/A1); the BF16 mixer
++    // stays its rounding-level family.  The 1/hc on `inject` is
++    // build_hc_mix's SCALE: the tail is the *scatter logit* the combine
++    // consumes, not the raw dot product.
      GGML_API struct ggml_tensor * ggml_hc_mix(
              struct ggml_context * ctx,
              struct ggml_tensor  * x,
@@ -13534,10 +13536,10 @@ index dcf55c8e1..ae7567213 100644
  
  #include "ggml.h"
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
-index a0ce5463f..f8dbbba73 100644
+index 6142b6fe5..faea8228b 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cu
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
-@@ -2641,6 +2641,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor
+@@ -2729,6 +2729,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor
      // gate_raw = w_up^T v: 10240 rows x 320 dots (short K -> rpb override)
      if (fuse) {
          const dim3 block_nums(n_embd / 32);
@@ -13545,7 +13547,7 @@ index a0ce5463f..f8dbbba73 100644
  #define HC_UP_FUSE(NT) do { switch (up_fuse) { \
              case 1: ggml_cuda_kernel_launch(hc_mix_up_collapse_q8<NT, 4>, ggml_cuda_kernel_launch_params{block_nums, dim3(32, 32), smem, stream}, y_v, (const block_q8_0 *) w_up->data, xn, dst_d, (int) n_embd, (int) hc_dim, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t); break; \
              case 2: ggml_cuda_kernel_launch(hc_mix_up_collapse_q8<NT, 2>, ggml_cuda_kernel_launch_params{block_nums, dim3(32, 16), smem, stream}, y_v, (const block_q8_0 *) w_up->data, xn, dst_d, (int) n_embd, (int) hc_dim, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t); break; \
-@@ -2719,6 +2720,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor
+@@ -2823,6 +2824,7 @@ static void ggml_cuda_op_hc_mix_q8(ggml_backend_cuda_context & ctx, ggml_tensor
      if (band) {
          const dim3 block_nums((hc_dim + rpb_up - 1) / rpb_up);
          const dim3 block_dims(32, 8);
@@ -22396,7 +22398,7 @@ index 16df68a7a..0f7b0bd02 100644
          if (MASK_ENABLE && (!USE_MASK_OPT || (mask_opt_bits != MASK_OPT_ALL_ZERO && mask_opt_bits != MASK_OPT_ALL_NEG_INF))) {
              if (tid < Bc && col_live[tid] == 0) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index d653239ea..2cedbae3e 100644
+index 7c615c650..2b996c106 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -5914,6 +5914,7 @@ struct ggml_tensor * ggml_flash_attn_qsa(
@@ -32380,7 +32382,7 @@ index 5c53fe70f..0825386be 100644
  
  // Qwen4 MoE backbone evaluated without memory, with the clef decision head
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index a66763017..abecb2830 100644
+index a66763017..23e53f80f 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -4,10 +4,23 @@
@@ -32939,11 +32941,11 @@ index a66763017..abecb2830 100644
 +                            n_embd >= 1024 && hc_dim % 512 == 0 && w_down_f->type == GGML_TYPE_BF16 && w_up->type == GGML_TYPE_BF16 &&
 +                            (w_inject_f == nullptr || w_inject_f->type == GGML_TYPE_BF16) &&
 +                            w_down_buf->buffer != nullptr && !ggml_backend_buffer_is_host(w_down_buf->buffer);
-+    // Q6_K up rows (Unsloth UD-IQ4_XS: hc_*_up Q6_K beside a Q8_0 down/inject) at low rank 256: the CUDA rows8
-+    // kernel has a Q6_K arm and the CPU reference handles the pair; a host buffer keeps the CPU-only path on its
-+    // chain, as for the BF16 variant.  The fused Q6_K mixer replays the unfused chain bit for bit (the Q8_0 down
-+    // dots take the down mmvq split and the collapse uses the chain's non-contracted MUL/ADD roundings, matching
-+    // DSV4_HC_PRE after r566); LLAMA_HC_MIX_Q6K=0 keeps the chain.
++    // Q6_K up rows (Unsloth UD-IQ4_XS: hc_*_up Q6_K beside a Q8_0 down/inject) at low rank 256: the CUDA exact
++    // rows kernel has a Q6_K arm and the CPU reference handles the pair; a host buffer keeps the CPU-only path on
++    // its chain, as for the BF16 variant.  Both fused Q8_0-up (r566/A2) and Q6_K-up (r564/A1) mixers replay the
++    // unfused chain bit for bit (exact per-arch Q8_0 ksplit dots and up butterfly, non-contracted collapse matching
++    // DSV4_HC_PRE after r566); LLAMA_HC_MIX_Q6K=0 keeps the chain for the Q6_K pair, LLAMA_FUSED_HC_MIX=0 for both.
 +    static const bool hc_mix_q6k = [] { const char * e = getenv("LLAMA_HC_MIX_Q6K"); return !e || atoi(e) != 0; }();
 +    const bool up_q6k = hc_mix_q6k && w_up->type == GGML_TYPE_Q6_K && w_up->ne[0] == 256 && w_up->ne[1] == hc_dim &&
 +                        w_up->nb[1] == ggml_row_size(GGML_TYPE_Q6_K, 256) && w_down_f != nullptr &&
