@@ -312,7 +312,9 @@ HIP_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-cli -m <model> -ngl 99 -sm tensor -m
 >
 > **KV-cache quantisation:** a **source build** compiles native flash-attention K/V pairs for `f16`, `bf16`,
 > `q8_0`, `q5_1`, `q4_0`, `iq4_nl` and `f8_e4m3` (seven; `q4_1` and `q5_0` were retired at r443), so every
-> KV cache type a consumer has a reason to pick is read natively.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
+> KV cache type a consumer has a reason to pick is read natively.  Use `iq4_nl` where a model recipe names
+> `q4_1` (same-or-smaller cache, lower KLD at depth) and `q5_1` where it names `q5_0`; both are in the
+> default pair set.  The **images** ship five of them (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`) for their own size
 > budget: a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` cache in an image still works but stages through f16 -- correctness
 > unaffected, decode slower at depth (measured -22 % with a q4_0 27B cache at d98304) -- so in an image use
 > `-ctk q8_0 -ctv q8_0` (or `q5_1`) for a long context:

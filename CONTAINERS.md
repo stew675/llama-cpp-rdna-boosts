@@ -224,15 +224,19 @@ f16 and the attention runs on the f16 path** (correct, and slower at depth).
 natively.  That is the `ggml/CMakeLists.txt` default: the pair set belongs to the user's `-ctk`/`-ctv`
 choice, not to the packaging.  r433 dropped `q4_1` and `q5_0` **on a measurement, not a size budget**: at
 4.5-6.0 bpw neither earns a pair (`q4_1` carries 11 % more KV than `iq4_nl` for a 34 % higher mean KLD at
-16k depth and no speed difference; `q5_0` is beaten by `q5_1` on size, quality and decode speed), and both
-stay one `-DGGML_CUDA_FA_QUANTS=` away -- `benchmarks/2026-12-05-kv-type-size-speed-quality.md`.
+16k depth; `q5_0` is beaten by `q5_1` on size, quality and decode speed).  r443 then retired both outright:
+their instance TUs were deleted and naming either in `GGML_CUDA_FA_QUANTS` is now a configure error.  A
+`q4_1` / `q5_0` cache still works through the f16-staging fallback with a warning naming `iq4_nl` / `q5_1`
+as the replacements (`benchmarks/2026-12-05-kv-type-size-speed-quality.md`,
+`benchmarks/2026-12-19-issue-578-retired-kv-types.md`).
 
 **The published images ship five of them** (`f16`, `bf16`, `q8_0`, `q5_1`, `f8_e4m3`), pinned by
 `-DGGML_CUDA_FA_QUANTS=` in `.devops/rdna-rocm.Dockerfile`'s build stage.  The reason is the image's own
 size budget, not a preference: each `libggml-hip-<arch>.so` carries every instance, the x86-64 link floor
 allows 4-5 arches per library (`INVARIANTS.md` r401), and nine pairs cost 422 HIP TUs against 267 at the
-five (`INVARIANTS.md` r404).  A KV cache of **`q4_0`, `q4_1`, `q5_0` or `iq4_nl`** in an IMAGE therefore takes
-the f16-staging fallback, and the dispatcher says so once per type
+five (`INVARIANTS.md` r404).  A KV cache of **`q4_0` or `iq4_nl`** in an IMAGE, and of the retired
+**`q4_1` or `q5_0`** in every build, therefore takes the f16-staging fallback, and the dispatcher says so
+once per type
 (`no FlashAttention tile/MMA kernel compiled for K/V type q4_0 ... converting K and V to f16 instead (slow)`).
 `q8_0` (`-ctk q8_0 -ctv q8_0`) and `q5_1` are the fast quantised choices in an image, and `f16`/`bf16` the
 reference ones.

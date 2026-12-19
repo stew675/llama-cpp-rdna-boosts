@@ -54,6 +54,14 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.026 amendment (r577, issue #578): retired `q4_1`/`q5_0` fallback warnings name `iq4_nl`/`q5_1`; the types are not restored (`0004` + `0010` + `0012`)
+
+**What it carries.**  The `no FlashAttention ... kernel compiled ... Add "T-T" to GGML_CUDA_FA_QUANTS to compile it` warnings in `fattn-tile.cu` (block `0004`), the MMA path in `fattn.cu` (block `0010`) and the vec path in `fattn.cu` (block `0012`) now detect the retired K/V types `q4_1`/`q5_0` and say so, naming `iq4_nl` (for `q4_1`) and `q5_1` (for `q5_0`) instead of suggesting a configure-time option that r443 made a configure error.  Missing-pair warnings for the compiled types still name `GGML_CUDA_FA_QUANTS`.  No kernel, dispatch, default pair or env variable changes.
+
+**Decision.**  Issue #578 asked to restore the native `q4_1-q4_1` vec instance and add it to the default `GGML_CUDA_FA_QUANTS` for a Muse Glimmer recipe suggestion tied to still-open upstream PR #35154.  No model requires `q4_1`/`q5_0`; `iq4_nl` is already native and in the default seven-pair set, 10 % smaller than `q4_1` and 34 % lower KLD at 16k depth, and measured faster at depth on Muse Glimmer 30B (`benchmarks/2026-12-19-issue-578-retired-kv-types.md`); `q5_1` dominates `q5_0`.  r433's retirement decision stands, and the r443 instance/files retirement stays.
+
+**Verified.**  See `WORKLOG.md` 261219.026.
+
 ### 261219.023 amendment (r576, contributor PR #577, register @zhq445078388): host-pool slots must drain every device's event before a reclaim or rerank overwrites them (`0008` + `0012`)
 
 **What it carries.**  `ggml/src/ggml-cuda/moe-expert-cache.cu`: `expert_src_done()` records one `slot_ev` per `(slot, device)` for every H2D read of a pool slot, and `pool_slot_event()` reuses that event object.  `pool_reap_locked()` already waited for all devices' events before freeing a state-2 slot, but the saturated-pool duplicate-reclaim scan in `access_locked()` checked neither `slot_state` nor `slot_ev` before issuing the async D2H overwrite of `pool->base + s2 * host_bytes` and recording a new event -- racing an in-flight H2D on another stream/device (or overwriting a state-0/state-2 slot) -- and the sibling live-slot free loop in `pool_rerank_from_heat_locked()` freed state-1 slots without checking whether their recorded events had drained.  The fold factors `pool_slot_drained_locked()` out of `pool_reap_locked()` (non-blocking per-device query, clears the sticky CUDA/HIP error after each query), guards the saturated duplicate scan with `slot_state[s2] == 1` and a drain check (declining through the existing `g_sink_decl_noslot++`), and guards the rerank free loop with the drain check.  No environment variable, knob or policy change.
@@ -3014,8 +3022,10 @@ than `iq4_nl` for a **34 % higher mean KLD at 16k depth** and no speed differenc
 (`q4_0`, `q5_1`, `q8_0`, `iq4_nl`) are the ones with a distinct point on the size/quality curve;
 `benchmarks/2026-12-05-kv-type-size-speed-quality.md` carries the tables.  The r404 rule still holds and is
 why the cut stops there: a dropped pair is a depth-growing decode loss for whoever uses it, so the pairs that
-remain are the ones a consumer has a reason to pick.  Both dropped pairs keep every instance TU in the tree
-(one `-DGGML_CUDA_FA_QUANTS=...` restores them).  The
+remain are the ones a consumer has a reason to pick.  r443 then retired `q4_1` and `q5_0` outright: their
+instance TUs were deleted, the generator and `FA_TYPES` no longer name them, and `-DGGML_CUDA_FA_QUANTS=`
+naming either is a configure error.  A `q4_1`/`q5_0` cache still takes the f16-staging path with a warning
+that names `iq4_nl`/`q5_1` as the replacements (r577, issue #578).  The
 **container** keeps the five-pair set: it is pinned in `.devops/rdna-rocm.Dockerfile`
 (`FA_QUANTS_IMAGE`), where the arch-library size budget actually lives — `CONTAINERS.md` ->
 "Flash-attention KV-cache quantisation: seven pairs from source, five in the image".  So the divergence is
@@ -3627,10 +3637,13 @@ generated instance (`generate_cu_files.py` is mode 755 and part of the tree; a m
 
 **Notes** the FA family is where a shape decision costs the most: the band is only taken where its work gate says it
 pays, the GQA-6 fold is a dedicated kernel copy (re-sync it whenever the tile kernel changes), and a KV pair the
-kernels do not stage must not be reserved for (`--fit`).  **r401 and r433 narrow only what the DEFAULT build
-COMPILES** (`GGML_CUDA_FA_QUANTS`, owned by `0000`): every instance TU for the six pairs they dropped stays in
-the tree, so `-DGGML_CUDA_FA_QUANTS=...` and `=all` still reach them.  Do not confuse that with the emitted-file
-prune in `TODO` #411, which is not done and is not a build-time win.  Greedy text is a per-device-count reference here.  The
+kernels do not stage must not be reserved for (`--fit`).  **r401 narrowed only what the DEFAULT build COMPILES**
+(`GGML_CUDA_FA_QUANTS`, owned by `0000`) and was reverted at r404; **r433 dropped `q4_1` and `q5_0`**, and
+**r443 retired those two outright** by deleting their instance TUs and removing them from `FA_TYPES` and the
+generator, so naming them in `GGML_CUDA_FA_QUANTS` is now a configure error (a `q4_1`/`q5_0` cache still stages
+through f16 with a warning naming `iq4_nl`/`q5_1`; `benchmarks/2026-12-19-issue-578-retired-kv-types.md`).  The
+other pairs r401 dropped stay in the tree and `=all` still reaches them.  Do not confuse that with the
+emitted-file prune in `TODO` #411, which is not done and is not a build-time win.  Greedy text is a per-device-count reference here.  The
 derived kq mask's readers in this block name their slots through `GGML_FA_EXT_SRC_KQ_DERIVED_*` (declared by
 `0000`) — never a literal index, or a later upstream slot silently becomes the mask (D101).  An indexed-bias
 carrying `FLASH_ATTN_EXT` is **declined** by the chooser and runs on upstream's CPU reference: the delivery does

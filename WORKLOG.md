@@ -16,6 +16,47 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.026 (r577) -- issue #578: retired `q4_1`/`q5_0` K/V types stay retired, and their fallback warnings name `iq4_nl`/`q5_1` (`0004` + `0010` + `0012`; docs); release v20-c4b6890f8-r577
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r577`, base `c4b6890f8`, derived tip
+`d1720c109`, applied tree `0306142766247d8fd00cc628ed2bd334640f31f3`, 20 official + 0300 temporary = 21 default,
+0 optional).**  Issue #578 asked to restore the native `q4_1-q4_1` FA vec instance and add it to the default
+`GGML_CUDA_FA_QUANTS`, for a Muse Glimmer 1.5 recipe suggestion tied to still-open upstream PR #35154
+(`--cache-type-k-swa` / `--cache-type-v-swa`).  The decision is **not to restore `q4_1` or `q5_0`**: nothing
+forces either type, `iq4_nl` is already native and in the seven-pair default (18/32 bytes = 4.5 bpw against
+`q4_1`'s 20/32 = 5.0 bpw, with 34 % lower mean KLD at 16k depth: 0.007427 against 0.009983), and `q5_1` beats
+`q5_0` on size, quality and decode.  On Muse Glimmer 30B Q8_0 (3 x R9700, gfx1201, `-sm tensor`, `llama-bench
+-n 32 -d 0,32768,65536 -r 2`, default seven-pair build), native `iq4_nl` reads 38.42/36.38/35.59 t/s against
+staged `q4_1` 38.39/35.80/34.64, with native `q5_1` 39.01/36.62/36.00 and `q8_0` 39.69/37.43/36.71
+(`benchmarks/2026-12-19-issue-578-retired-kv-types.md`).  r433's retirement stands and r443 deleted the retired
+instance TUs.
+
+**What landed.**  The three FA fallback warnings now detect the retired types and name their replacements instead
+of telling users to add them to `GGML_CUDA_FA_QUANTS` (which has been a configure error since r443): the tile
+warning in `fattn-tile.cu` (block `0004`), the MMA warning in `fattn.cu` (block `0010`), and the vec warning in
+`fattn.cu` (block `0012`).  Missing-pair warnings for the compiled types keep the `GGML_CUDA_FA_QUANTS` message.
+No kernel, dispatch, default pair, option or env variable changed.  Current-state docs were corrected:
+`README.md` and `CONTAINERS.md` now point `q4_1`/`q5_0` users at `iq4_nl`/`q5_1` and state the r443 retirement;
+`patches/README.md` drops the stale claim that the retired pairs can be restored with `-DGGML_CUDA_FA_QUANTS=...`
+and carries the 261219.026 amendment; `INVARIANTS.md` r577 and the benchmark record above carry the decision and
+measurements.
+
+**Operational finding fixed.**  The local `~/bin/build-llama-rocm` had its active default left at the four-pair
+arm (`q8_0-q5_1;q8_0-q8_0;bf16-bf16;f16-f16`), so `~/llama.cpp/build-rocm` staged `iq4_nl` too.  Restored the
+active default to the documented seven pairs before the measurements and release gates; the existing cache was
+reconfigured and rebuilt cleanly.
+
+**Verification (gfx1201, ROCm 10.2).**  `validate-set.sh` PASS (strict 21/21, tree `0306142766247d8fd00cc628ed2bd334640f31f3`,
+closure 0, syntax 66 == ratchet, rung 0 unexplained/new, hub-header churn 0, Windows lints OK); whole-set `all`
+build rc 0 (via `scripts/fork-refresh.sh --build --gates`); `test-backend-ops -o FLASH_ATTN_EXT` **7835/7835**;
+`check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; canonical `gate-prefill-logits.sh` PASS **0.000017 /
+99.922 %**; coherence gate clean; new warning verified on Muse Glimmer with `-ctk/-ctv q4_1` and `q5_0` (names
+`iq4_nl`/`q5_1`) and absent for `iq4_nl`; `check-gpu-faults.sh --since "2026-12-19 16:20:00"` clean (the journal
+holds an older 05:07 fault from before this session).
+
+**Records:** `patches/README.md` 261219.026; `INVARIANTS.md` r577; `benchmarks/2026-12-19-issue-578-retired-kv-types.md`;
+`release.json`.
+
 ## 261219.025 (wip) -- PR #572 review opens `wip/load-lazy-mode-unification/`: retire the managed PLE reader; make `--load-mode` the transport authority and `--lazy-mode` the policy axis
 
 **What happened.**  Reviewing contributor PR #572 (`wip: Win32 DirectIO backend for llama_lazy_reader PLE table
