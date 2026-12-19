@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.028 (r564) -- release actions: tag `v20-c4b6890f8-r564`, delivery push, fork re-cut (tip `4974c59d0`, tree `5ac4c796`), issue #558 A1 summary posted
+
+**What was published.**  The r564 fix commit `866a07b77bd210e7689fb03659ece39b2bd7a033` on delivery `main` (applied tree `5ac4c796127e9cc16e07a71a816d18047348e6e1`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional, derived tip `4974c59d0`) carries `release.json` `release=v20-c4b6890f8-r564`.  Annotated tag **`v20-c4b6890f8-r564`** was placed on `866a07b7` and pushed with `main` to `origin` (`github.com/stew675/llama-cpp-rdna-boosts`).  Both `Validate delivery set` runs (main and tag) completed success; the tag-triggered `Release patch set` workflow completed success and its GitHub release carries the four assets (`patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply, applied tree `5ac4c796127e9cc16e07a71a816d18047348e6e1` == `release.json`, deterministic tip `4974c59d09e1b18f5940dbe38261149687766dbf` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %); force-with-lease replaced `41ee00549` on the personal fork, and `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `4974c59d09e1b18f5940dbe38261149687766dbf`.
+
+**Container images.**  An immediate/follow-up `scripts/build-containers.sh --verify-only` read **3 missing, 0 stale, 0 module-coverage, 0 unverifiable, 3/6 present** (the `radiance` worker was still on r562/r563).  Per the maintainer's instruction this session did not wait on the worker; the tag is published and the off-host watcher is expected to pick it up.
+
+**Issue #558.**  A1 summary comment `#issuecomment-7857146131` posted to the correctness-audit issue covering the r514 divergence and its three root causes, the exact-path implementation (blocks `0010` + `0012`), the three-arch 0.000000 / 100.000 % KLD and greedy/width/gate results, the exact-vs-chain and exact-vs-old-divergent performance tables, the A3 `dsv4_hc_pre` carried finding, and the campaign status: A1, A4, A7 and A8 resolved, A2-A3 and A5-A6 still open, issue #558 left open.
+
+Record: `WORKLOG.md` 261218.027-.028; `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`; `benchmarks/2026-12-18-hc-mix-q6k-exact.md`; logs `~/gate-a1-local/fork-refresh-r564.log`, `verify-containers-r564*.log`, `issue558-comment-r564.log`.
+
 ## 261218.027 (r564) -- correctness audit A1 resolved: the fused Q6_K hc mixer replays the unfused chain bit for bit and stays default ON (blocks `0010` + `0012`)
 
 **What was wrong.**  The r514 Q6_K hc-up fused mixer (`LLAMA_HC_MIX_Q6K`, Qwen4-35B-A3B UD-IQ4_XS) was default-on with
