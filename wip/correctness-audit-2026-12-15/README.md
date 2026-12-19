@@ -45,6 +45,10 @@ stop and ask the maintainer before choosing a fallback.
 * [`RESOLUTION-A8.md`](RESOLUTION-A8.md) -- the r556 resolution of A8 (non-RDNA4 generic BF16 MMB dense
   reverted to opt-in `GGML_CUDA_MMB_DENSE=1`; record
   `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`).
+* [`A6-CHECKPOINT.md`](A6-CHECKPOINT.md) -- the r567 baseline and the **redirected A6 approach**: fix the BF16 dense
+  MMB path to reproduce the pinned chain's measured summation order (Exact-order FP32-FMA kernel for the
+  `MT64x32x8_SE_AMAS2_GSU1` StaggerU shapes; small-M GSU3 shapes declined to stock rocBLAS first), rather than
+  reverting it to default-off.
 * [`HANDOVER.md`](HANDOVER.md) -- the next-session cold-start prompt and current checkpoint.
 
 ## Item status
@@ -56,7 +60,7 @@ stop and ask the maintainer before choosing a fallback.
 | A3 | `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` | **RESOLVED at r566** -- explicit RN mul/add in the PRE/POST ops and post+rms kernel, non-contracted mixer collapse, retired `ggml_hc_mix_set_dsv4_pre`, post+rms matcher priority fixed; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10-/40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous, exactness cost within noise; opt-in HC16 producer arm remains separate (`RESOLUTION-A3.md`) |
 | A4 | `GGML_CUDA_MOE_KQ_F16` | **RESOLVED at r565** -- exact INT8-WMMA k-quant routed-expert path default ON (Q4_K / Q5_K / Q6_K), confident-point default vs chain 0.000000 / 100.000 % on Qwen4 and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in (`=1`) and reproduces 0.007674 / 97.434 %; +5.3 % / +4.9 % pp512/pp2048 over r564 exact chain, -3.5 % / -3.8 % vs old f16 opt-in. The r555 holding revert to opt-in is superseded (`RESOLUTION-A4-EXACT.md`, `RESOLUTION-A4.md`) |
 | A5 | `LLAMA_SEQPAR` | **OPEN** |
-| A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **OPEN** |
+| A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **OPEN — REDIRECTED at r567+** -- fix the RDNA4 pinned-mode BF16 dense MMB path, not a fallback: replace the WMMA/tiny BF16 dense arithmetic with an exact-order FP32-FMA kernel reproducing the pinned chain's measured `MT64x32x8_SE_AMAS2_GSU1` order (cyclic DepthU=8 blocks with StaggerU offset `(tile & (P/16-1))*16`, sequential FMA within each block; widen BF16 operands; F32 accumulation) for the large-M shapes, declining small-M GSU3 shapes to stock rocBLAS first (or emulating GSU3 later). Dual goal: bit-identical/rounding-level exact and sustain as much of the r336 pinned prefill gain as possible. Baseline at r567: default vs pinned stock 0.011824 / 96.638 %; census 0/80/0; greedy text identical; see `A6-CHECKPOINT.md` |
 | A7 | `GGML_CUDA_MMB_ROUTED` | **RESOLVED at r558/r559** -- exact gfx11 routed MMB for IQ4_NL/IQ4_XS, other routed types stand down to stock MMQ; default on gfx1100/gfx1151, PASS -0.000004 / 100.000 % vs `MMB_ROUTED=0`, `MUL_MAT_ID` 1617/1617, +12.7/+12.9/+13.1 % vs fallback on gfx1151 and +7.2/+7.5 % vs stock on gfx1100 (r558/r559 record: `archive/work/rdna3-mmb-exact-routed/`, `RESOLUTION-A7.md`, `INVARIANTS.md` r558/r559) |
 | A8 | non-RDNA4 generic BF16 MMB dense | **RESOLVED at r556** -- reverted to opt-in (`GGML_CUDA_MMB_DENSE=1`); **Option B at r557** makes the exact per-32 Q8_1 x INT8-WMMA dense paths default ON on gfx11 (`Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S`), -0.000005 / 100.000 % vs `MMB=0` on both gfx1100/gfx1151, faster than both r556 default and the old BF16 opt-in; `MMB_DENSE=1` still restores the 0.015982 / 96.848 % trade (r557 record: `archive/work/rdna3-mmb-exact-dense/`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`, `INVARIANTS.md` r557) |
 
@@ -64,12 +68,15 @@ stop and ask the maintainer before choosing a fallback.
 
 Tracked as `TODO` **#474**:
 
-1. Triage A5-A6: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL table and a
-   visible switch.  (A1 resolved at r564 -- exact fused Q6_K mixer default ON, `RESOLUTION-A1.md`; A2 resolved at r567 -- exact Q8_0-up mixer default ON, `RESOLUTION-A2.md`; A3
-   resolved at r566 -- DSV4 pre/post exact, `RESOLUTION-A3.md`; A4 resolved at r565 -- `RESOLUTION-A4-EXACT.md`;
-   A8 resolved at r556 and its Option B exact gfx11 dense path landed at r557 -- see the item status table,
-   `RESOLUTION-A1.md`, `RESOLUTION-A3.md`, `RESOLUTION-A4-EXACT.md`, `RESOLUTION-A8.md`, and
-   `archive/work/rdna3-mmb-exact-dense/`.)
+1. Resolve A5 (default-off opt-in or a recorded exception with a confident-point KLD/PPL table and a visible
+   switch) and **A6 (redirected: exact-order BF16 dense MMB fix, not a fallback)**.  A6 has a reproduced baseline
+   and a concrete fixed-order design in `A6-CHECKPOINT.md`; implement it in block 0006 (amend block 0003 only for
+   dispatch if needed), gate it, and record the exactness/performance table.  (A1 resolved at r564 -- exact fused
+   Q6_K mixer default ON, `RESOLUTION-A1.md`; A2 resolved at r567 -- exact Q8_0-up mixer default ON,
+   `RESOLUTION-A2.md`; A3 resolved at r566 -- DSV4 pre/post exact, `RESOLUTION-A3.md`; A4 resolved at r565 --
+   `RESOLUTION-A4-EXACT.md`; A8 resolved at r556 and its Option B exact gfx11 dense path landed at r557 -- see
+   the item status table, `RESOLUTION-A1.md`, `RESOLUTION-A3.md`, `RESOLUTION-A4-EXACT.md`, `RESOLUTION-A8.md`,
+   and `archive/work/rdna3-mmb-exact-dense/`.)
 2. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
 3. Reconcile the remaining record contradictions (the DSV4 pre/post table is reconciled by r566 in
    `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md` §2; the Q8_0/BF16-hc mixer row is reconciled by r567 in
@@ -84,4 +91,4 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post), `v20-c4b6890f8-r567` (A2 exact Q8_0-up mixer; tag published, fork refreshed to tip `a4a57ac91`, issue #558 comment posted, r567 container image building on the off-host worker).
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post), `v20-c4b6890f8-r567` (A2 exact Q8_0-up mixer; tag published, fork refreshed to tip `a4a57ac91`, issue #558 comment posted; r567 container verify at 03:52 still MISSING the r567 tags, worker inspection/retry needed).

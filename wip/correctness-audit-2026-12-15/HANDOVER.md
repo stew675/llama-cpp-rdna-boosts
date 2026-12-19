@@ -1,85 +1,141 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r566 release (2026-12-18, tag `v20-c4b6890f8-r566`, fix commit `24e00f71`, tree
-`6b25d8f39592a9d51a65fc6c5163faa731e01133`, derived tip `e93e0195d`; release published, fork refreshed, container
-image build still running on the off-host worker):**
+**State after r567 release (2026-12-19, tag `v20-c4b6890f8-r567`, fix commit `d0230968`, tree
+`0808beb8a4b77cdc90955a557d5dc67ead85b4df`, derived tip `a4a57ac91`; delivery main `a58c2334`):**
 A1 (r564), A2 (r567: Q8_0-up fused hc mixer bit-identical to the chain, default ON; `RESOLUTION-A2.md` /
-`benchmarks/2026-12-19-hc-mix-q8-exact.md`), A3 (r566: DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical
-to the chain, both ops HARD in `gate-hc-fusions.sh`; record `RESOLUTION-A3.md` /
-`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565 exact path; the r555 opt-in revert was a holding
-action), A7 (r558/r559) and A8 (r556, with Option B exact gfx11 dense landing at r557) are resolved.  A5-A6, the
-remaining record contradictions and the policy/instrumentation work remain open under `TODO.md` #474; r567 is
-released as `v20-c4b6890f8-r567` (tag on `d0230968`, fork refreshed to `a4a57ac91`, issue #558 comment posted; r567 container image building on the off-host worker).  `README.md` carries the per-item status table and the active list;
-`AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
+`benchmarks/2026-12-19-hc-mix-q8-exact.md`), A3 (r566: DSV4_HC_PRE/_POST and post+rms kernel bit-identical to
+the chain; `RESOLUTION-A3.md` / `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565 exact path; r555
+opt-in revert was a holding action), A7 (r558/r559) and A8 (r556, Option B exact gfx11 dense at r557) are
+resolved.  A5 and A6 remain open under `TODO.md` #474; **A6 is redirected to an exact-order BF16 dense MMB fix**
+(not a fallback) — see below and `A6-CHECKPOINT.md`.  `README.md` carries the per-item status table; `AUDIT.md`
+and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
 
-## Resolution approach -- high-fidelity replacement, not disable-by-default
+**r567 container verification (recorded):** `./scripts/build-containers.sh --verify-only` at 2026-12-19 03:52
+returned **FAILED — 3/6 present**: `full-rocm-10.2-v20-c4b6890f8-r567` and `rocm-10.2-v20-c4b6890f8-r567` are
+MISSING (manifest unknown) and module coverage has no image to grade; moving tags still point at pre-r567 sha256
+`8b5885bcffeb`.  The watcher picked up r567 at 03:20; worker-side inspection/retry is needed.  Issue #558 stays
+open while A5/A6 remain open.
+
+## Resolution approach — high-fidelity replacement, not disable-by-default
 
 **The preferred resolution for a divergent item is a performant, high-fidelity exact replacement of the
-divergent mechanism, made default ON when it is bit-identical (or within rounding) and beneficial.**  A revert to
-opt-in/default-off is a holding action only, not the goal: it costs the feature's speed and leaves the default
-path poorer.  The template is set by A1 (r564 exact fused Q6_K hc mixer, bit-identical to the chain and default
-ON), A4 (r565 exact INT8-WMMA k-quant routed-expert path, 0.000000 / 100.000 % vs the chain, +5.3 % / +4.9 %
-pp512/pp2048 over r564 and within ~3.5 % of the old divergent f16 arm), A7 (r558/r559 exact gfx11 routed MMB,
-0.000000 / 100.000 % vs the chain, faster than the fallback) and A8 Option B (r557 exact gfx11 dense paths,
-default ON).  Reuse the delivery's existing exact arithmetic, fragment shims, quantizers and census/correlation
-structure; keep the old divergent arm behind its documented opt-in switch if it remains useful for A/B or
-direction evidence, and keep an exact fallback switch.  Report the exactness delta and the performance cost of
-exactness honestly; do not hide a regression behind an unconfident point or a text-only oracle.
+divergent mechanism, made default ON when it is bit-identical (or within rounding with a recorded reason) and
+beneficial.**  A revert to opt-in/default-off is a holding action only, not the goal.  Templates: A1 (r564 exact
+fused Q6_K hc mixer default ON), A4 (r565 exact INT8-WMMA k-quant routed-expert path default ON, 0.000000 /
+100.000 % vs the chain, +5.3 % / +4.9 % pp512/pp2048 over r564 and within ~3.5 % of the old divergent f16
+arm), A7 (r558/r559 exact gfx11 routed MMB), A8 Option B (r557 exact gfx11 dense paths default ON).  Reuse the
+delivery's existing exact arithmetic/quantizers/WMMA/fragment shims/censuses; keep the old divergent arm behind
+its documented opt-in switch if useful, keep an exact fallback switch, and report exactness delta and cost
+honestly.  A default over the 0.005 / 98.0 % limits is never acceptable; if exact replacement is infeasible on the
+available hardware, stop and ask the maintainer before choosing a fallback.
 
-**For the remaining items (A5, A6):** first identify the exact chain arithmetic the fused/alternate
-mechanism replaces, build a bit-identical (or rounding-level exact) replacement that keeps the mechanism's
-performance, and gate it on a confident-point exact-fallback KLD/PPL table plus the mechanism census and any
-op-level oracle.  If exact replacement is not feasible on the available hardware, record the reason and the
-exception explicitly; do not silently accept a default over the 0.005 / 98.0 % limits.
+## A6 redirected — fix BF16 dense MMB, do not fall back
 
-**Follow-up cleanup requested 2026-12-18 (after A7):** the old divergent BF16 routed MMB path
-(`mmb_routed_kernel` / `mmb_routed_glu_kernel` and their dispatchers) is superseded on gfx11 by the exact routed
-path; drop it in a later block `0006` amendment without tombstones once the release is cut and sign-off allows.
+Baseline reproduced at r567 on gfx1201 / ROCm 10.2, Flash-Next GSQ-RCO-IQ3_S pinned point (`--device 0,2
+--sm tensor --ctx 8192 --chunks 3 --ub 4096 --extra "-ncmoe 47 -lme 47 --load-mode dio" --pin
+"ROCBLAS_USE_HIPBLASLT=0"`): default vs pinned stock (`GGML_CUDA_MMB_BF16_DENSE=0`) = **0.011824 / 96.638 %**
+FAIL; `TINY_BF16_XH=0` = 0.012474 / 96.760 %; `TINY_M_BF16=0` = 0.012710 / 96.817 %; `PRODUCER_BF16=0` =
+0.011824 (bit-identical to default); census 0/80/0; greedy text identical `638 chars sha=9bd5ee1fc23e`.  Base
+file `~/a6-probe/bases/r336-pinned-stock.kld` (PPL 2.7322, sha256 `9c06af09…`).  Any subset left on MMB still
+reads ~0.012 KLD, so every BF16 dense GEMM must match the pinned chain.
 
-**Files to read first:** `AGENTS.md`, `TODO.md` #474, this campaign's `README.md`, `AUDIT-r542.md` (item details
-and §5/§6), the resolution records (`RESOLUTION-A1.md`, `RESOLUTION-A3.md`, `RESOLUTION-A4.md` +
-`RESOLUTION-A4-EXACT.md`, `RESOLUTION-A7.md`, `RESOLUTION-A8.md`), and the benchmark records
-(`benchmarks/2026-12-18-hc-mix-q6k-exact.md`,
-`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`,
-`benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
-`benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`,
-`benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`).
+**What the pinned chain computes (measured):** rocBLAS/TensileLite under `ROCBLAS_USE_HIPBLASLT=0` runs
+`Cijk_Alik_Bljk_BSS_BH_MT64x32x8_SE_AMAS2_..._GSU1` for the large-M shapes (`M=512,K=2560` router;
+`M=320,K=10240` / `M=10240,K=320` hc mixer; PLE; indexer): `depthU=8, staggerU=32, staggerStrideShift=4,
+workGroupMapping=8, GSU1`, **FP32 FMA** (`v_fmac_f32`) on widened BF16 operands with a deterministic StaggerU
+order: `nb=K/8` blocks, `P=largest power of two <= nb`, offset_blocks = `(tile & (P/16-1))*16` for M tile
+`tile=m/64`, blocks visited cyclically `(kb+offset_blocks)%nb`, and within each 8-K block sequential FMA
+`j=0..7`.  Verified bit-identical to rocBLAS on all tested outputs/tiles for `M=512/10240 K=2560`,
+`M=320/512 K=10240`, `M=10240 K=320/640/1280`.  Small-M shapes (`M=1,4,24`) use
+`MT128x32x16_SE_AMAS0...GSU3` + `Cijk_S_PostGSU3`; `M=128` at N=128 matched GSU1 — confirm the selection boundary
+at real T before coding admission.  Activation conversion already matches bit-for-bit (`mmb_f2bf` ==
+`__float2bfloat16` RNE on gfx1201).
+
+**Implementation target (block `0006`, own `mmb.cu`; block `0003` owns `mm.cu`):** tiled exact-order FP32-FMA
+kernel (one workgroup per 64-row M tile with BN token block, LDS panels, cyclic K-block order per tile,
+sequential `fmaf` `j=0..7` per output, F32 output) replacing the BF16 WMMA/tiny default under the pin; decline
+small-M GSU3 shapes to stock rocBLAS first (or emulate GSU3 later if the tiny-M win is worth it).  Admission must
+only take shapes proven bit-identical; keep `GGML_CUDA_MMB_BF16_DENSE=0` as stock fallback, hipBLASLt-on default
+untouched, and existing A/B switches documented/honest (old WMMA/tiny arm only behind explicit opt-in if kept).
+Dual goal: **bit-identical (or very close, recorded reason) AND sustain as much of the r336 +30 % pinned prefill
+win as possible.**  Measure exact-order FMA tile vs old WMMA and stock rocBLAS with `--lazy-mode off`, interleaved,
+never parallel.  If the FMA tile cannot sustain meaningful performance, report the cost and consider emulating
+GSU3 rather than silently falling back; any fallback needs maintainer sign-off.
+
+## Files to read first
+
+`AGENTS.md`, `TODO.md` #474, this campaign's `README.md`, `A6-CHECKPOINT.md`, `AUDIT-r542.md`, the resolution
+records (`RESOLUTION-A1.md`, `RESOLUTION-A2.md`, `RESOLUTION-A3.md`, `RESOLUTION-A4.md` + `RESOLUTION-A4-EXACT.md`,
+`RESOLUTION-A7.md`, `RESOLUTION-A8.md`), and the benchmark records
+(`benchmarks/2026-12-18-hc-mix-q6k-exact.md`, `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`,
+`benchmarks/2026-12-18-moe-kq-f16-exact-default.md`, `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`,
+`benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`, `benchmarks/2026-12-19-hc-mix-q8-exact.md`,
+`benchmarks/2026-11-21-mmb-bf16-pinned.md`).
 
 **Environment:** this repo (`~/llama-cpp-rdna-boosts`) holds `patches/` and the records; `~/llama.cpp`
-(`rdna-boosts` branch, build with `~/bin/build-llama-rocm`, ROCm 10.2) is where blocks are amended and rebuilt;
-local models live under `/llm/models/` (including the Qwen4-35B-A3B BF16 baseline at
-`/llm/models/Qwen4/35B-A3B/BF16/`).  Remote gfx11 boxes: `fingon` (gfx1100) and `halo` (gfx1151), each with
+(`rdna-boosts` branch at r567 tip `a4a57ac91`, build with `~/bin/build-llama-rocm`, ROCm 10.2) is where blocks are
+amended and rebuilt.  Local models: `/llm/models/Qwen3.8/Flash-Next/GSQ-RCO-IQ3_S/`, `…/GSQ-IQ3_XXS/`,
+`…/STEW675-IQ4_NL/`, `/llm/models/Qwen4/35B-A3B/...`.  Remotes: `fingon` (gfx1100), `halo` (gfx1151), each with
 `~/llama-scratch` (`build-rocm`) and `~/gate529`; sync source with `rsync -a --no-times` (or touch changed
-sources), never overwrite remote build dirs.  Always pin `HIP_VISIBLE_DEVICES` / `ROCBLAS_USE_HIPBLASLT=0` and
-use `--lazy-mode off` for performance arms; never run benchmarks in parallel; never push from `~/llama.cpp` or
-to upstream.
+sources), never overwrite remote build dirs.  Always pin `HIP_VISIBLE_DEVICES` / `ROCBLAS_USE_HIPBLASLT=0`, use
+`--lazy-mode off` for performance arms; never run benchmarks in parallel; never push from `~/llama.cpp` or to
+upstream.  The gate does not compare ub in `check_base_compat`: always pass `--ub` explicitly and record bases per
+point.  A6 base is recorded at `~/a6-probe/bases/r336-pinned-stock.kld`.
 
-## Continuation prompt
+## Continuation prompt (fresh session)
 
 ```
 Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
-at the r566 checkpoint (tree 6b25d8f39592a9d51a65fc6c5163faa731e01133, derived tip e93e0195d; working tree
-is released as r566 (container image verify pending); A1 resolved r564, A3 resolved r566, A4 exact path resolved
-r565, A7 resolved r558/r559, A8 resolved r556 + Option B r557, A2 resolved r567 and released)); A5-A6 remain open).
+at the r567 checkpoint (release v20-c4b6890f8-r567, tag on d0230968, tree 0808beb8, derived tip a4a57ac91,
+delivery main a58c2334). A1/A2/A3/A4/A7/A8 are resolved; A5 is open; A6 is OPEN and REDIRECTED: fix the RDNA4
+pinned-mode BF16 dense MMB path (GGML_CUDA_MMB_BF16_DENSE / TINY_BF16_XH / TINY_M_BF16 / SMALL_TILE /
+PRODUCER_BF16) with an exact-order FP32-FMA kernel, not a fallback to default-off. Also note r567 container
+verify at 03:52 FAILED 3/6 (r567 tags MISSING; worker inspection/retry needed).
 
-Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md and HANDOVER.md,
-AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md,
-RESOLUTION-A8.md.
+Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md, A6-CHECKPOINT.md, HANDOVER.md,
+AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A2.md, RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md,
+RESOLUTION-A8.md, benchmarks/2026-11-21-mmb-bf16-pinned.md and benchmarks/2026-12-19-hc-mix-q8-exact.md.
 
-Goal: for the next open item, prefer a performant high-fidelity exact replacement of the divergent mechanism --
-bit-identical (or rounding-level exact) to its chain, default ON when it is exact and beneficial, with the old
-divergent arm kept behind its documented opt-in switch if still useful.  Reuse existing exact kernels,
-quantizers, fragment shims, censuses and op oracles; do not settle for a revert-to-opt-in holding action when an
-exact path is feasible, and do not accept a default over the 0.005 / 98.0 % prefill-logit limits.  If an exact
-replacement is infeasible on the available hardware, say so, record the concrete blocker, and ask the maintainer
-before choosing a fallback.
+A6 baseline (already reproduced/recorded, base ~/a6-probe/bases/r336-pinned-stock.kld, PPL 2.7322, sha256
+9c06af09...): gfx1201/ROCm 10.2, Flash-Next GSQ-RCO-IQ3_S, --device 0,2 --sm tensor --ctx 8192 --chunks 3 --ub
+4096 --extra "-ncmoe 47 -lme 47 --load-mode dio" --pin "ROCBLAS_USE_HIPBLASLT=0":
+default vs pinned stock (BF16_DENSE=0) 0.011824 / 96.638% FAIL; TINY_BF16_XH=0 0.012474 / 96.760%;
+TINY_M_BF16=0 0.012710 / 96.817%; PRODUCER_BF16=0 bit-identical to default; census 0 hipBLASLt-on / >0 pinned /
+0 pinned+BF16_DENSE=0; greedy text identical 638 chars sha=9bd5ee1fc23e.
 
-Workflow: reproduce the item's baseline first, implement in the owning block (check closure before cross-block
-hunks), amend the block chain in ~/llama.cpp, regenerate patches/ and release.json, run validate-set.sh, the
-whole-set all build and the gate named by AGENTS.md for the changed code, with a confident-point exact-fallback
-KLD/PPL table, mechanism census non-vacuity, op/width oracles and greedy text, plus performance with
---lazy-mode off (never parallel).  Update WORKLOG.md, INVARIANTS.md, DIAGNOSTIC.md/ENVIRONMENT.md,
-patches/README.md, TODO.md #474, wip/CAMPAIGNS.md, the campaign README and a benchmark record.  Post an issue
-#558 follow-up comment (no emdashes) only after the release is published and verified, and stop for sign-off
-before committing/tagging/pushing a release or creating/renumbering a block.
+Pinned-chain arithmetic identified: rocBLAS/TensileLite with ROCBLAS_USE_HIPBLASLT=0 uses for large-M shapes
+(router M=512,K=2560; hc M=320,K=10240 and M=10240,K=320; PLE; indexer)
+Cijk_..._MT64x32x8_SE_AMAS2_..._GSU1 (depthU=8, staggerU=32, staggerStrideShift=4, WGM=8, GSU1), FP32 FMA on
+widened BF16 operands, deterministic order per M tile m/64: nb=K/8, P=largest power of two <= nb,
+offset_blocks=(tile & (P/16-1))*16, blocks visited cyclic (kb+offset_blocks)%nb, within each 8-K block
+sequential FMA j=0..7. Verified bit-identical on many tiles/shapes (M=512/10240 K=2560, M=320/512 K=10240,
+M=10240 K=320/640/1280). Small-M shapes (M=1,4,24) use MT128x32x16_SE_AMAS0...GSU3 + Cijk_S_PostGSU3; M=128 at
+N=128 matched GSU1; confirm the selection boundary at real T before coding admission.
+
+Goal: implement in block 0006 (own ggml/src/ggml-cuda/mmb.cu; amend block 0003 mm.cu dispatch only if needed) an
+exact-order tiled FP32-FMA BF16 dense kernel reproducing that pinned-chain arithmetic (one workgroup per 64-row M
+tile, BN token block, LDS panels, cyclic K-block order per tile, sequential fmaf j=0..7 per output, F32 output),
+replacing the WMMA/tiny default under the pin. First decline small-M GSU3 shapes to stock rocBLAS (normal
+dispatch = exact chain) and only emulate GSU3 later if needed for tiny-M perf. Keep GGML_CUDA_MMB_BF16_DENSE=0 as
+stock fallback, hipBLASLt-on default untouched and bit-identical, existing A/B switches documented; old divergent
+WMMA/tiny arm only behind an explicit opt-in if kept. Dual goal: bit-identical (or very close/rounding-level with
+recorded reason) AND sustain as much of the r336 pinned prefill gain as possible; measure exact-order FMA vs old
+WMMA vs stock rocBLAS interleaved with --lazy-mode off, never parallel; report costs honestly, and if FMA cannot
+sustain meaningful speed report it before choosing any fallback.
+
+Gates: pinned default vs pinned stock base <=0.005 / >=98.0% (expect 0.000000 / 100.000% for bit-identical);
+hipBLASLt-on default vs its old base -0.000000 / 100.000%; census non-vacuity (0 hipBLASLt-on, >0 pinned exact,
+0 pinned+BF16_DENSE=0) and honest switch arms; greedy text on reaching shapes; test-backend-ops -o MUL_MAT
+(pinned) and any op oracle; test-logits-width-probe pinned P>=4096 on BF16-dense model PASS maxdiff 0; canonical
+gate-prefill-logits.sh; update MANIFESTS.md r336 gate row; gfx1100/gfx1151 sync/rebuild check A8 exact defaults
+unchanged + greedy text; whole-set all build, validate-set.sh, check-rung-file-sets.py --old v20-c4b6890f8-r567,
+check-block-closure.py, check-block-syntax.py, check-shlib-symbols.sh, check-gen-docs.sh, check-gpu-faults.sh.
+
+Records: RESOLUTION-A6.md, A6-CHECKPOINT.md update, benchmark record with exactness table by class/point/arm,
+dated WORKLOG entry, INVARIANTS.md new r, GREEDY-PURITY.md relevant sections, DIAGNOSTIC.md/ENVIRONMENT.md
+§10.2, MANIFESTS.md, patches/README.md, TODO.md #474, wip/CAMPAIGNS.md, campaign README/HANDOVER. Do not rewrite
+dated AUDIT.md/AUDIT-r542.md. Regenerate patches/ and release.json only after source changes, rerun
+validate-set.sh, then STOP and ask the maintainer for sign-off before delivery commit/tag/push, fork refresh,
+new container worker verification and issue #558 comment (keep #558 open while A5/A6 remain open). Also record
+the r567 container verify result (still 3/6 MISSING at 03:52) and keep the A5 item intact.
 ```

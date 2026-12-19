@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.003 (r567) -- correctness audit A6 baseline + redirected fix plan (exact-order BF16 dense MMB); r567 container verify still missing
+
+**A6 baseline (RDNA4 gfx1201, ROCm 10.2, Flash-Next GSQ-RCO-IQ3_S pinned point `--device 0,2 --sm tensor --ctx 8192
+--chunks 3 --ub 4096 --extra \"-ncmoe 47 -lme 47 --load-mode dio\" --pin ROCBLAS_USE_HIPBLASLT=0`).**  Base recorded
+with `GGML_CUDA_MMB_BF16_DENSE=0` (pinned stock), PPL 2.7322, sha256 `9c06af09...`
+(`~/a6-probe/bases/r336-pinned-stock.kld`).  Default vs pinned stock **0.011824 / 96.638 % FAIL**;
+`GGML_CUDA_MMB_TINY_BF16_XH=0` 0.012474 / 96.760 %; `GGML_CUDA_MMB_TINY_M_BF16=0` 0.012710 / 96.817 %;
+`GGML_CUDA_MMB_PRODUCER_BF16=0` identical to default (0.011824 / 96.638 %).  Census `GGML_CUDA_MMB_LOG=1`: 0
+BF16 dense launches with hipBLASLt on, 80 (cap) pinned, 0 pinned + `BF16_DENSE=0`.  Greedy text (`code-python`,
+seed 42, temp 0, n=24): all three arms `638 chars sha=9bd5ee1fc23e`.  Any partial subset left on MMB still reads
+~0.012 KLD (skip router 0.012119; skip small-M 0.012282; skip hc mixer 0.012647; skip all 0.012978), so every BF16
+dense GEMM must match the pinned chain.
+
+**Redirected A6 fix (not a fallback).**  The pinned chain's arithmetic was measured: rocBLAS/TensileLite uses
+`MT64x32x8_SE_AMAS2...GSU1` (depthU=8, staggerU=32, staggerStrideShift=4, WGM=8) for the large-M shapes with FP32
+FMA on widened BF16 operands and a deterministic per-M-tile cyclic StaggerU order (`nb=K/8`, `P=largest power of
+two <= nb`, `offset_blocks=(tile & (P/16-1))*16`, blocks `(kb+offset_blocks)%nb`, sequential `j=0..7` inside each
+8-K block), verified bit-identical on all tested outputs/tiles (`M=512/10240 K=2560`, `M=320/512 K=10240`,
+`M=10240 K=320/640/1280`); small-M shapes (`M=1,4,24`) use `MT128x32x16_SE...GSU3` + `Cijk_S_PostGSU3`.
+`mmb_f2bf` matches `__float2bfloat16` (RNE) bit-for-bit on gfx1201.  Next session implements a tiled exact-order
+FP32-FMA BF16 dense kernel in block `0006` matching that order for large-M shapes, declining small-M GSU3 shapes
+to stock rocBLAS first (or emulating GSU3 later), keeping `BF16_DENSE=0` stock fallback and hipBLASLt-on default
+untouched; dual goal bit-identical/rounding-level exact and sustaining as much of the r336 pinned prefill gain as
+possible.  Full baseline/design/gates and the fresh-session prompt: `wip/correctness-audit-2026-12-15/A6-CHECKPOINT.md`
+and `HANDOVER.md`; campaign `README.md`, `TODO.md` #474, `wip/CAMPAIGNS.md` updated.  No delivery source, patch,
+release or delivery-contract file changed; docs-only checkpoint.
+
+**r567 container verification.**  `./scripts/build-containers.sh --verify-only` at 03:52 returned **FAILED — 3/6
+present**: `full-rocm-10.2-v20-c4b6890f8-r567` and `rocm-10.2-v20-c4b6890f8-r567` MISSING (manifest unknown), module
+coverage has no image to grade; moving tags still point at pre-r567 sha256 `8b5885bcffeb`.  Watcher picked up r567
+at 03:20; worker inspection/retry needed.
+
 ## 261219.002 (r567) -- release actions: tag `v20-c4b6890f8-r567`, delivery push, fork re-cut (tip `a4a57ac91`, tree `0808beb8`), issue #558 A2 summary
 
 **What was published.**  The r567 fix/records commit `d023096807662b6716812e28908c1af462952ba0` on delivery `main`
