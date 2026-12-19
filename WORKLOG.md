@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.017 (r573) -- contributor PR #566 folded: H2D stage ring-slot tail padding and zeroing (blocks 0000 + 0001 + 0007 + 0012 + 0016)
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r573`, base `c4b6890f8`, derived tip `555cd5804`,
+applied tree `afa8125ad6f5e2ac6a7a6c20522150be7c652f0c`, 20 official + 0300 temporary = 21 default, 0 optional).**
+PR #566 (`wip/fix-h2d-stage-ring-slot-mmq-tail-r565/`, @zhq445078388, patch SHA-256 `dadeaffc…`) was assessed as
+accurate on its core diagnosis and fix and folded.  A staged quantized device slice whose `ne[0] % MATRIX_ROW_PADDING != 0`
+(Flash-Next `ffn_down_exps`, `ne[0] = 640` split 256/384 under 2-device `-sm tensor`) has a target-device allocation
+larger than `ggml_nbytes`; the H2D ring slot and the scheduler's packed pipeline entries must reserve that padded
+size and **zero** its tail.  The fold adds `ggml_backend_meta_stage_tensor_alloc_size()` (block `0000`) and
+`sched_stage_tensor_alloc_size()` (block `0012`) querying the target device buffer type's `get_alloc_size`, threads
+`tail_zero = alloc_bytes - copy_bytes` through `stage_upload` / `stage_gather` (block `0012` iface, block `0016`
+`stage_chunk` field), zeroes it on the copy stream before the done event on every fill path (cache, pageable, plain
+H2D, pinned 2-D, 2-D compaction; blocks `0001` + `0012`), sizes the gather slot as `total + tail_zero` (block `0007`),
+and raises `H2D_STAGE_TAIL_RESERVE` and the `llama_context` slab transport unit from 512 B to 2048 B (blocks `0001` +
+`0000`).  This closes the stale-tail read under `moe_cache_pass_view` (where `src0c.buffer = nullptr` skips MMQ/MMVQ's
+compute-buffer padding clear) and the cross-entry overwrite when a packed pipeline entry's consumer clears its own
+padded tail.
+
+**Assessment / placement corrections.**  Core claims verified against the code and the submitted patch (7 files,
++128/-44; all seven final files byte-identical to the PR patch on r572).  Submission named fold blocks
+`0000`/`0001`/`0012`/`0016`/`0019`; by current r572 line ownership two changed lines are block `0007`'s and the
+meta/hook call sites split across `0000`/`0007`/`0012`, so the fold lands in `0000`/`0001`/`0007`/`0012`/`0016` and
+`0019` is untouched.  Two accuracy notes: the ring slot already had 512 B internal slack from `h2d_stage_buffer`
+(adequate for the observed Q5_0/Q8_0 pads) so the necessary halves are the explicit tail zeroing and the per-entry /
+slab-unit reserve; and on this Linux box the reporter's collapse did not reproduce — `Qwen3.8-Flash-Next UD-IQ4_XS`
+2-GPU `-sm tensor -ncmoe 24 --moe-cache-mib 6144 -lme auto` read coherent 341-char greedy text
+`sha=760748e683b5` with 0 `"!!!!"` both pre- and post-fix, so the fix is carried on the audited path and the
+contributor's Windows 11 / 2x R9700 arms.
+
+**Verification on the r573 tree (gfx1201, ROCm 10.2).**  Whole-set `all` build rc 0 (`build-rocm`, UI=0);
+`validate-set.sh` PASS (strict 21/21, tree `afa8125ad6f5e2ac6a7a6c20522150be7c652f0c`, rung reconciliation 0
+unexplained / 0 new, closure **0**, syntax 66 == ratchet, credit OK, hub-header churn real code change in
+`common-context.cuh`, Windows portability/paths OK); `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16;
+canonical `gate-prefill-logits.sh` **PASS 0.000017 / 99.922 %**; `gate-host-expert-text.sh --quick` **PASS**
+(2/2 `337 chars sha=bed4f0c88454`, same as r572); `gate-stage-keepup.sh` **PASS** (A-D probe/decline/kill-switch/
+text, E layer-split stage-slot ownership, F per-device floor, G tensor-split in-place consume `set=234 served=234
+declined=0`, one text `e2dde701fc04`); `gate-host-pool.sh` **61/61**; `gate-fit-staging.sh` **PASS**;
+`gate-two-lane-prefill.sh` **15/15**; `test-backend-ops -o MUL_MAT_ID` **1617/1617**; `test-arg-parser` all tests
+OK; `check-gpu-faults.sh` clean since 12:54.  `fingon`/`halo` remote builds were not run: no arch-specific code
+changed (generic host staging/backend interface only).
+
+**Records:** `patches/README.md` 261219.017; `INVARIANTS.md` r573; `CONTRIBUTORS.md` (@zhq445078388, PR #566);
+`archive/work/fix-h2d-stage-ring-slot-mmq-tail-r565/` (README, AS-SUBMITTED patch, RESOLUTION); `release.json`.
+
 ## 261219.016 (r572) -- release actions: tag v20-c4b6890f8-r572, delivery push, fork refresh (tip e1115a4b2, tree 75d32cb5), PRs #565/#569 answered and closed, containers pending
 
 **What was published.**  The r572 fix/records commit `4c95c51119c93165eecca80b1db1d758461c631d` on delivery

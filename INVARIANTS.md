@@ -7754,3 +7754,38 @@ whole-set `all` build rc 0, coherence 4B `1c5d32ac537d`, host-expert pinned arms
 61/61, `gate-stage-keepup` PASS, `gate-fit-staging` PASS, `gate-kv-window-split` PASS, `gate-two-lane-prefill`
 15/15, `gate-host-expert-text --quick` PASS, canonical `gate-prefill-logits` 0.000017 / 99.922 %, `check-shlib-symbols`
 16/16, `check-gen-docs` ok, Windows portability/paths OK.
+
+## r573 (2026-12-19, contributor PR #566, @zhq445078388, register) — H2D stage ring-slot tails are sized from the target device's `get_alloc_size` and zeroed before the done event
+
+1. **A staged quantized slice's allocation can exceed `ggml_nbytes`, and the tail must be zeroed, not merely
+   present.**  For a quantized tensor whose `ne[0] % MATRIX_ROW_PADDING != 0` (Flash-Next `ffn_down_exps`
+   `ne[0] = 640` split 256/384 under 2-device `-sm tensor`, Q5_0/Q8_0/Q5_1 etc), the CUDA buffer type's
+   `get_alloc_size` adds one padded row; `ggml_nbytes` does not.  A reused H2D ring slot therefore holds stale
+   bytes in `[copy_bytes, alloc_bytes)` unless they are explicitly cleared.  When `moe_cache_pass_view` serves
+   the slot in place, `ggml_cuda_mul_mat_id` sets `src0c.buffer = nullptr`, so MMQ/MMVQ skip their compute-buffer
+   padding clear (`ggml_backend_buffer_get_usage(NULL)` is `ANY`) and can read that stale tail.  `stage_upload`
+   and `stage_gather` now take `tail_zero = alloc_bytes - copy_bytes` and enqueue
+   `cudaMemsetAsync(dst + payload, 0, tail_zero, copy_stream)` strictly before `cudaEventRecord(done_ev)` on every
+   fill path (cache, pageable, plain H2D, pinned 2-D, 2-D compaction).  Blocks `0001`/`0007`/`0012`/`0016`.
+2. **Packed non-Meta pipeline entries must be laid out by the target device's `get_alloc_size`, not raw
+   `ggml_nbytes`.**  The pipeline packed entries on 256-byte alignment with one global 512 B slot slack, so a
+   consumer's own padded-tail clear could write into the next entry (or a generic placement past a slot).  Both
+   `sched_pipe_split_set()` and `sched_pipe_issue()` use `sched_stage_tensor_alloc_size(backend, input)` and
+   advance by the padded size; Meta `stage_input` does the same with
+   `ggml_backend_meta_stage_tensor_alloc_size(simple_backend, simple_tensor)`.  The helper queries the target
+   device buffer type, never the host weight's CPU buffer (whose `get_alloc_size` reports no padding).  Block
+   `0012` (helpers in `0000`/`0012`).
+3. **`H2D_STAGE_TAIL_RESERVE` / the slab transport unit need 2048 B, not 512 B.**  Max row pad is <= 584 B
+   (conservatively the full padded row; the current types' pads are <= 510 B), plus 256-byte packing alignment and
+   `h2d_stage_buffer`'s internal 512 B slack: 2048 B fits a padded slot request in the slab's per-slot capacity
+   and `h2d_stage_bound`.  Blocks `0001` + `0000`.
+4. **Linux verification was neutral on the tested arm.**  gfx1201/ROCm 10.2, Qwen3.8-Flash-Next UD-IQ4_XS
+   2-GPU `-sm tensor -ncmoe 24 --moe-cache-mib 6144 -lme auto`: coherent 341-char greedy text
+   `sha=760748e683b5`, 0 `"!!!!"`, identical pre-fix and post-fix; the reporter's Windows silent collapse was not
+   reproduced here, so the code path is carried on the audited defect + the contributor's Windows arms.  Canonical
+   `gate-prefill-logits` 0.000017 / 99.922 % (unchanged); `gate-stage-keepup` PASS A-G; `gate-host-pool` 61/61;
+   `gate-fit-staging` PASS; `gate-two-lane-prefill` 15/15; `gate-host-expert-text --quick` 2/2 `337 chars
+   sha=bed4f0c88454`; `test-backend-ops -o MUL_MAT_ID` 1617/1617.
+
+Record: `WORKLOG.md` 261219.017; `patches/README.md` 261219.017;
+`archive/work/fix-h2d-stage-ring-slot-mmq-tail-r565/`.

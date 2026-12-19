@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.017 amendment (r573, contributor PR #566, register @zhq445078388): H2D stage ring-slot tail padding and zeroing (`0000` + `0001` + `0007` + `0012` + `0016`)
+
+**What it carries.**  A staged quantized device slice whose `ne[0] % MATRIX_ROW_PADDING != 0` (e.g. Flash-Next `ffn_down_exps`, `ne[0] = 640` split 256/384 under 2-device `-sm tensor`) has a target-device allocation larger than `ggml_nbytes`; the H2D ring slot and the scheduler's packed pipeline entries must hold that padded size and zero its tail.  The fold adds `ggml_backend_meta_stage_tensor_alloc_size()` and `sched_stage_tensor_alloc_size()` (query the target device buffer type's `get_alloc_size`, never the host source buffer), threads `tail_zero = alloc_bytes - copy_bytes` through `stage_upload` / `stage_gather` and the Meta `stage_chunk`, and enqueues `cudaMemsetAsync(dst + payload, 0, tail_zero, copy_stream)` strictly before the done event on every fill path (cache, pageable, plain H2D, pinned 2-D, 2-D compaction).  `H2D_STAGE_TAIL_RESERVE` in `common-context.cuh` and the slab transport unit headroom in `llama-context.cpp` rise from 512 B to 2048 B (max row pad + 256 B packing alignment + `h2d_stage_buffer`'s internal slack).  This closes the stale-tail read under `moe_cache_pass_view` (`src0c.buffer = nullptr` skips MMQ/MMVQ's compute-buffer padding clear) and the cross-entry overwrite when a packed pipeline entry's consumer clears its own padded tail.
+
+**Block placement.**  The submission named `0000`/`0001`/`0012`/`0016`/`0019`; by current r572 line ownership the fold lands in `0000` (Meta alloc-size helper, `llama_context` unit/log), `0001` (CUDA hooks, `H2D_STAGE_TAIL_RESERVE`), `0007` (`stage_gather` slot sizing), `0012` (iface contract, scheduler pipe packing, Meta `stage_input` loop, plain-upload fallback) and `0016` (`stage_chunk.tail_zero`); `0019` is untouched.  The code is byte-identical to the submitted patch on the seven files.  Closure stays 0; syntax 66 == ratchet; rung reconciliation 0 new.
+
+**Verified.**  Linux gfx1201/ROCm 10.2: whole-set `all` build rc 0; `validate-set.sh` PASS; `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `gate-prefill-logits.sh` 0.000017 / 99.922 %; `gate-host-expert-text.sh --quick` PASS (`337 chars sha=bed4f0c88454`, 2/2); `gate-stage-keepup.sh` PASS A-G; `gate-host-pool.sh` 61/61; `gate-fit-staging.sh` PASS; `gate-two-lane-prefill.sh` 15/15; `test-backend-ops -o MUL_MAT_ID` 1617/1617; GPU journal clean.  The reporter's Windows 11 / 2x R9700 arms remain theirs (`archive/work/fix-h2d-stage-ring-slot-mmq-tail-r565/`).
+
+**Credit:** @zhq445078388 (`yikuaier <445078388@qq.com>`, PR #566).
+
 ### 261219.015 amendment (r572, contributor PRs #565 + #569, register @zhq445078388): WDDM local-budget clamp and `--fit` MoE slab headroom (`0007` + `0012` + `0014`), and the Windows optional-alloc floor / `SLAB=0` parity / scheduler `pipe_n_host` reset (`0001` + `0012` + `0019`)
 
 **What it carries.**  (1) PR #565: `wddm-mem.cu` factors the thread-safe `D3DKMT` VMI proc cache (`wddm_vmi_api`) and adds `wddm_local_vmi_avail()` (LOCAL segment group `Budget - CurrentUsage`); `wddm_free()` clamps a discrete GPU (`!integrated`) to it and logs `(local-budget clamped)` once, leaving APUs/iGPUs and `GGML_CUDA_WDDM_FREE=0` unchanged (blocks `0007` for the proc cache / helper, `0012` for the clamp and log).  `common/fit.cpp` (block `0014`): `common_fit_cache_reserve::margin()` takes `any_host_experts` so every non-refused discrete device gets the `ggml_backend_dev_slab_headroom_bytes()` floor whenever any host experts exist (arena bytes stay scoped to devices with `host_bytes > 0`); a MoE fit that self-overflows experts to host after a pinned-context over-budget Step 2 raises discrete margins to the slab headroom floor before sizing targets; and Step 4's false-position and extra-layer acceptance checks use `fits_up_to(mem_cand, id)` over `jd <= id`, so fitting a later device cannot push an earlier one past target.  (2) PR #569: `common-context.cuh` (block `0012`) makes `optional_alloc_within_free_cap()` take the incremental request (`alloc_bytes`) and, when the movable-boundary slab is inactive, refuse an optional allocation that would leave less than `GGML_CUDA_OPTIONAL_ALLOC_MIN_FREE_MIB` (default 768 MiB, auto-raised by `GGML_CUDA_LOW_FREE_MIB + 256` / `GGML_CUDA_MIN_FREE_MIB`; `0` disables; `GGML_CUDA_OPTIONAL_ALLOC_MAX_FREE_PCT=0` disables both) free, routing `fattn_stage_try_get`, `h2d_stage_buffer` and `h2d_scratch` through it; **widened at review so the floor applies on every HIP build when the slab is inactive** (Windows WDDM's default-off slab; on Linux dense models, a declined slab or `GGML_CUDA_SLAB=0`), not only `_WIN32`; `h2d_scratch` also goes through the existing slab-active cap on Linux (fail-soft fallback).  `ggml-cuda.cu` + `ggml-cuda-moe-cache-hooks.cu` (block `0001`) make both `--fit` slab hooks treat unset and explicit `GGML_CUDA_SLAB=0` identically on Windows HIP (headroom kept unless `GGML_CUDA_SLAB_HEADROOM_MIB=0`; no static H2D reserve), use `ggml_cuda_slab_configured()` for the Linux HIP headroom getter (same values as before), and **widened at review** omit the static H2D stage reserve on Linux too whenever the slab is inactive (since the slab-inactive free-VRAM floor now bounds live H2D allocations there as well; `GGML_CUDA_SLAB=0` stops adding the +6144 MiB/GPU compute-projection jump to `--fit`); non-HIP keeps its `getenv` path.  `ggml-backend.cpp` (block `0019`) resets `sched->pipe_n_host = 0` at `ggml_backend_sched_pipe_begin()` split-scan entry: the list was only cleared on the narrow release path (which runs only while `pipe_held`), so a refused `stage_buffer()` left stale split ids for a split of the next graph to match.
@@ -2911,6 +2921,8 @@ code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the ch
 
 ### `0000` — F0 · the foundational iface
 
+**r573 amendment (contributor PR #566, @zhq445078388).** Adds `ggml_backend_meta_stage_tensor_alloc_size()` and raises the `llama_context` slab transport unit headroom to 2048 B (with its log line) for quantized `MATRIX_ROW_PADDING` tails; see `INVARIANTS.md` r573.
+
 **r571 amendment (issue #571) -- delivery-only API declarations leave `ggml.h`; compile warnings fixed.**  The delivery-only constructors/setters moved verbatim to the four narrow headers `ggml-meta.h`, `ggml-ext.h`, `ggml-hc.h`, `ggml-qsa.h` (none included by `ggml.h`; added to `GGML_PUBLIC_HEADERS`), with call-site includes and warning fixes in `mm.cu`/`ggml.c`/`llama-context.cpp`/`test-backend-ops.cpp`/`test-llama-archs.cpp`.
 *+7363 / −390 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
@@ -3028,6 +3040,8 @@ blocks on rank 0 first).  A backend that does not register the proc leaves it nu
 The 261209.009 amendment above has the mechanism and the Windows evidence.
 
 ### `0001` — F1 · the CUDA backend scaffolding
+
+**r573 amendment (contributor PR #566, @zhq445078388).** `stage_upload` / `stage_gather` carry `tail_zero` and zero the trailing row-padding bytes on the copy stream before recording the done event on every fill path; `H2D_STAGE_TAIL_RESERVE = 2048` raises `h2d_stage_bound`.
 *+14627 / −2588 · 90 files · absorbed r382 10 (30 %), 14 (26 %), 12 (7 %)*
 
 **261214.003 amendment (contributor PR #500, @zhq445078388) -- the slab's Windows WDDM cost rationale and the mapped-bytes query.**  `ggml-cuda-slab.cu` takes the `<windows.h>` include under `_WIN32 && GGML_USE_HIP`, updates the Windows default comment/log from the stale `hipMemSetAccess` crash note to the measured `hipMemMap` cost (1x host RAM + 2x commit), and adds `ggml_cuda_slab_mapped_bytes_other(exclude_device)` with its `ggml-cuda-vmm.h` prototype, so the engine's pinned-pool cap (block `0008`) can see the other GPUs' slabs.  Inert off Windows (`INVARIANTS.md` r515).
@@ -3882,6 +3896,8 @@ description.
 
 ### `0007` — F3 · the small kernels
 
+**r573 amendment (contributor PR #566, @zhq445078388).** `stage_gather` requests the ring slot as `total + tail_zero` so a quantized device slice's `MATRIX_ROW_PADDING` tail fits.
+
 **r571 amendment (issue #571) -- declaration fixes follow the moved API; unused constants removed.**  The `ggml_flash_attn_ext_add_kq_derived` / QSA setter fixes moved with the declarations into `ggml-ext.h` / `ggml-qsa.h`.
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
@@ -4386,6 +4402,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+
+**r573 amendment (contributor PR #566, @zhq445078388).** The `stage_upload` / `stage_gather` interface carries `tail_zero` and documents the zeroing contract; `sched_stage_tensor_alloc_size()` sizes packed pipeline entries from the target device buffer type and `stage_upload` receives `tail_zero`; Meta `stage_input` reserves each slice's padded `alloc_bytes` and passes the tail; `stage_upload`'s plain fallback zeroes its tail.
 
 **r571 amendment (issue #571) -- hc declarations leave `ggml.h`; second-path unused locals removed.**  `ggml_hc_mix` / `ggml_hc_combine` and their call-site includes moved to `ggml-hc.h`; the synchronous `decode()` loop drops the unused `layer_inp_read` / `nextn_read` locals.
 **261219.001 amendment (r567, correctness audit A2):** `qwen4exp.cpp`'s `build_hc_mix` comment records that the Q8_0-up (A2) and Q6_K-up (A1) fused mixers replay the chain bit for bit; block `0010` carries the kernel code (see the 261219.001 amendment above).
@@ -5080,6 +5098,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r573 amendment (contributor PR #566, @zhq445078388).** `stage_chunk` carries `tail_zero` (`alloc_bytes - copy_bytes`) so the Meta transport zeroes a quantized slice's row-padding tail on the copy stream.
 
 **r571 amendment (issue #571) -- warning cleanup.**  `ggml-cuda.cu` escapes the literal `%%` in its all-reduce INFO line; Meta/RPC device initializers name `mem_pool_separate`; `fattn-tile.cu` uses `ggml_flash_attn_ext_bias_is_indexed`.
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*

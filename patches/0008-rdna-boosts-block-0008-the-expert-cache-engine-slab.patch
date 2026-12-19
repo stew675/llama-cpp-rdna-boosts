@@ -1,4 +1,4 @@
-From a2db068c1767ce2485371386c9b033221a848e0f Mon Sep 17 00:00:00 2001
+From 31c9339689600e9facb06849d86e760d6b2849cd Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -227,7 +227,7 @@ index f20caaaf4..44ffc887d 100644
  
          // block 0019 (two-lane-prefill): milliseconds between two event records (a first, b second),
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 92948b76b..eff487f36 100644
+index 24c3ac77a..2510a06b4 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -371,8 +371,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
@@ -281,7 +281,7 @@ index 92948b76b..eff487f36 100644
          if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE && tensor->src[0] != nullptr &&
                  ggml_can_repeat(tensor->src[1], tensor->src[0])) {
              return src_ss[0];
-@@ -4846,7 +4857,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
+@@ -4869,7 +4880,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
  static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
      const size_t n_backends = ggml_backend_meta_n_backends(backend);
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
@@ -292,7 +292,7 @@ index 92948b76b..eff487f36 100644
      return false;
  }
  
-@@ -4871,6 +4885,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
+@@ -4894,6 +4908,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
      bool all = true;
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
          ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
@@ -303,7 +303,7 @@ index 92948b76b..eff487f36 100644
      return all;
  }
  
-@@ -4956,7 +4974,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
+@@ -4979,7 +4997,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
      if (gather_read != nullptr) { *gather_read = 0; }
      int64_t cov = 0, all = 0, rd = 0;
          ggml_backend_t simple = ggml_backend_meta_simple_backend(backend, j);
@@ -315,7 +315,7 @@ index 92948b76b..eff487f36 100644
          cov += c;
          all += h;
          rd  += r;
-@@ -5093,11 +5115,13 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -5116,11 +5138,13 @@ static const ggml_backend_i ggml_backend_meta_i = {
      /* .stage_input             = */ ggml_backend_meta_stage_input,
      /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
      /* .moe_cache_update        = */ ggml_backend_meta_moe_cache_update,
@@ -329,7 +329,7 @@ index 92948b76b..eff487f36 100644
      /* .moe_cache_register     = */ ggml_backend_meta_moe_cache_register,
      /* .moe_cache_in_place     = */ ggml_backend_meta_moe_cache_in_place,
      /* .moe_cache_prefill_stream = */ nullptr,
-@@ -5105,6 +5129,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -5128,6 +5152,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
      // stages per device through `stage_input`, so it has none (which is also why the pipeline declines on a Meta
      // split instead of calling it).
      /* .stage_release           = */ nullptr,
@@ -517,7 +517,7 @@ index 7cb4f2c9c..f26ea2180 100644
          kv_is_native ? K + off_KV : nullptr,
          kv_is_native ? V + off_KV : nullptr,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
-index eb4150bfa..8c86befcf 100644
+index eeaf5b3fe..f620bc6f1 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
 @@ -6,6 +6,8 @@
@@ -531,7 +531,7 @@ index eb4150bfa..8c86befcf 100644
  #include <cstring>
 @@ -63,7 +65,9 @@ void ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot) {
  static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_ctx, const void * src, size_t offset,
-         size_t width, size_t stride_src, size_t n_copies, void * dst, ggml_backend_event_t ev, bool defer) {
+         size_t width, size_t stride_src, size_t n_copies, void * dst, size_t tail_zero, ggml_backend_event_t ev, bool defer) {
      GGML_UNUSED(defer);
 +    if (!moe_cache_enabled()) {
          return false;
@@ -539,7 +539,7 @@ index eb4150bfa..8c86befcf 100644
      static cudaEvent_t order_ev[GGML_CUDA_MAX_DEVICES] = {};
      const int dev = cuda_ctx->device;
      if (order_ev[dev] == nullptr && cudaEventCreateWithFlags(&order_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
-@@ -347,7 +351,16 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
+@@ -359,7 +363,16 @@ bool ggml_backend_cuda_moe_cache_update(ggml_backend_t backend, const ggml_tenso
  // Session 7 identity fast path (see moe-expert-cache.h).  Called by the scheduler before it reads the
  // routing ids back to the host: a true lets it skip the readback, the full device synchronize it forces,
  // the used-expert pruning and the copy, because the consumer reads the compact arena with the raw ids.
@@ -556,7 +556,7 @@ index eb4150bfa..8c86befcf 100644
  bool ggml_backend_cuda_moe_cache_prefill_stream(ggml_backend_t backend, const ggml_tensor * weight,
          const ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok) {
      ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-@@ -373,8 +386,16 @@ bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct g
+@@ -385,8 +398,16 @@ bool ggml_backend_cuda_moe_cache_register(ggml_backend_t backend, const struct g
                                     slices, n_slices) >= 0;
  }
  
