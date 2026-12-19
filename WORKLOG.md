@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.027 (r577) -- release actions: tag v20-c4b6890f8-r577, delivery push, fork refresh (tip d1720c109, tree 0306142766247d8fd00cc628ed2bd334640f31f3), issue #578 replied to and closed, containers pending
+
+**What was published.**  The r577 commit `bdcde9b999c282c03e4f0b45046746a06f69b5b9` on delivery `main`
+(applied tree `0306142766247d8fd00cc628ed2bd334640f31f3`, derived tip `d1720c109`, `validate-set.sh` PASS,
+20 official + 1 temporary = 21 default, 0 optional) carries the issue #578 decision, the retired-type
+fallback warning fixes (blocks `0004`, `0010`, `0012`), the docs corrections and `release.json`
+`release=v20-c4b6890f8-r577`.  Annotated tag **`v20-c4b6890f8-r577`** (tag object
+`0d4a707a434f0ada64dfd3eb8afd7066c6db4b16`) was placed on `bdcde9b9` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  Both **Validate delivery set** runs (50553223530, 50553223835)
+and **Release patch set** (50553223856) completed **success** on `bdcde9b9`.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --build --gates` at `.base` (`c4b6890f8`): strict 21/21 apply
+produced tree `0306142766247d8fd00cc628ed2bd334640f31f3` == `release.json`, deterministic tip `d1720c109` ==
+`.tip`; whole-set `all` build rc 0; gates green (shlib 16/16, coherence, canonical prefill-logit
+**0.000017 / 99.922 %**, GPU journal clean in the prefill-logit window, `test-backend-ops -o FLASH_ATTN_EXT`
+**7835/7835**, `check-gen-docs.sh` OK, `check-gpu-faults.sh --since "2026-12-19 16:20:00"` clean).  Then
+`scripts/fork-refresh.sh --push --yes` force-with-lease replaced `177dfa61b` on the personal fork
+(`rdna-boosts` only); `gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`d1720c109151d3154bd49f28d9af81c0963e3eaa`.
+
+**Issue #578.**  Reproduced the retired-type fallback on Muse Glimmer 30B Q8_0: `-ctk/-ctv q4_1` stages through
+F16 with the old warning suggesting an impossible `GGML_CUDA_FA_QUANTS` pair, while `iq4_nl` is native and in the
+default seven-pair set.  Reply posted at
+[`#issuecomment-7876591099`](https://github.com/stew675/llama-cpp-rdna-boosts/issues/578#issuecomment-7876591099)
+(no emdashes) with the size/KLD/decode evidence and the `iq4_nl` / `q5_1` recommendation; issue **closed**
+(`NOT_PLANNED`), no restoration of `q4_1`/`q5_0`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` right after the tag read **3/6 present**
+(moving tags at `sha256:85b4ec9f4dfa`, versioned r577 tags and module coverage missing).  The off-host
+`radiance` watcher polls for the new tag and builds the ROCm 10.2 `full` image; re-run
+`scripts/build-containers.sh --verify-only` after it finishes to confirm 6/6.
+
+**Records:** `WORKLOG.md` 261219.026/.027; `patches/README.md` 261219.026; `INVARIANTS.md` r577;
+`benchmarks/2026-12-19-issue-578-retired-kv-types.md`; `release.json`;
+`/tmp/fork-refresh-r577-pregate.log` (local run log).
+
 ## 261219.026 (r577) -- issue #578: retired `q4_1`/`q5_0` K/V types stay retired, and their fallback warnings name `iq4_nl`/`q5_1` (`0004` + `0010` + `0012`; docs); release v20-c4b6890f8-r577
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r577`, base `c4b6890f8`, derived tip
