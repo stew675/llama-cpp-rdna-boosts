@@ -53,10 +53,10 @@ support, and an attention-memory campaign that frees several GiB of VRAM.
 pinned-mode BF16 dense GEMMs now run exact-order FP32-FMA MMB kernels that reproduce rocBLAS/TensileLite's
 `MT64x32x8_SE_AMAS2...GSU1` and `MT128x32x16_SE...GSU3` orders bit for bit (0.000000 KLD against the pinned
 stock chain; candidate logits file byte-identical), so the pin is cheap without moving numerics; the old
-divergent WMMA/tiny arm remains available only as the diagnostic A/B switch `GGML_CUDA_MMB_BF16_LEGACY=1`
-(see `INVARIANTS.md` r568, `DIAGNOSTIC.md` §10.2 and `benchmarks/2026-12-19-mmb-bf16-exact-order.md`).  A
-load-time `warn:` line on stderr (visible without `-lv`) announces this choice when the pinned default is active
-and `GGML_CUDA_MMB_BF16_LEGACY=1` would be faster but lossy.
+divergent WMMA/tiny arm remains available only as an opt-in lossy diagnostic arm (see `INVARIANTS.md` r568,
+`DIAGNOSTIC.md` §10.2 and `benchmarks/2026-12-19-mmb-bf16-exact-order.md`).  A load-time `warn:` line on stderr
+(visible without `-lv`) announces this choice when the pinned default is active and the legacy lossy arm would be
+faster; the opt-in lossy speed settings are listed in [`HIGH-SPEED.md`](HIGH-SPEED.md).
 
 **Everything this delivery adds is default-on — you should not need to set any environment variable.**
 If you want maximum benchmark numbers and accept changed numerics, [`HIGH-SPEED.md`](HIGH-SPEED.md) collects the
@@ -91,9 +91,10 @@ re-base; release `v20-8e821c729-r535`).  `release.json` is authoritative; the nu
   [block 0010](patches/README.md#0010--f3--the-qwen4exp-hyper-connection--lightning-indexer--qsa-family) now
   (`TODO` #426).  A Qwen4 checkpoint loads from the base itself.
 - **exact sequence-parallel prefill (r569, correctness audit A5):** `LLAMA_SEQPAR` ships ON on non-Windows and
-  its per-layer gathers now use the **exact F32 wire**, bit-identical to `LLAMA_SEQPAR=0` (the lossy BF16 wire
-  is opt-in via `LLAMA_SEQPAR_GATHER_BF16=1`); see [block 0012](patches/README.md#0012--f5--the-modelloadergraphcontext-seams)
-  and [`ENVIRONMENT.md`](ENVIRONMENT.md) §21.
+  its per-layer gathers now use the **exact F32 wire**, bit-identical to `LLAMA_SEQPAR=0`; the lossy wire remains
+  opt-in (see [`HIGH-SPEED.md`](HIGH-SPEED.md)).  See
+  [block 0012](patches/README.md#0012--f5--the-modelloadergraphcontext-seams) and
+  [`ENVIRONMENT.md`](ENVIRONMENT.md) §21.
 
 Each block is one `git am` commit, and the series is linear (a block assumes its predecessors), so the set
 is applied whole.
