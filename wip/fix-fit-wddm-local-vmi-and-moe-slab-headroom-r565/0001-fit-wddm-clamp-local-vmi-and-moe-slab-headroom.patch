@@ -1,0 +1,365 @@
+From 134f90e29a3c3de9debfd5d4015c62e979d4d967 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Fri, 18 Dec 2026 15:56:49 +0800
+Subject: [PATCH] fit, hip/wddm: clamp WDDM local VRAM budget and reserve MoE
+ slab headroom
+
+Fix three compounding defects causing --fit on Windows WDDM to pack discrete
+GPUs past WDDM's per-process VMI.LOCAL.Budget on multi-GPU host-expert MoE runs:
+
+1. ggml/src/ggml-cuda/wddm-mem.cu: factor shared D3DKMT VMI proc resolution
+   and add wddm_local_vmi_avail() (LOCAL segment group only) to clamp
+   wddm_free() on discrete GPUs (!integrated) to Budget - CurrentUsage while
+   keeping GGML_CUDA_WDDM_FREE=0 as the kill-switch and leaving APUs untouched.
+2. common/fit.cpp: extend common_fit_cache_reserve::margin() with
+   any_host_experts so every non-refused discrete device gets the slab headroom
+   floor when host_total > 0 (while keeping +arena only where host_bytes > 0).
+3. common/fit.cpp: when --fit itself overflows MoE experts to host in Step 3/4
+   (hp_nex > 0 && host_total == 0 && step2_over_budget), raise discrete device
+   margins to at least ggml_backend_dev_slab_headroom_bytes() before sizing
+   targets, and guard Step 4 acceptance with fits_up_to() across jd <= id.
+---
+ common/fit.cpp                 |  60 +++++++++++++++-----
+ ggml/src/ggml-cuda/wddm-mem.cu | 100 +++++++++++++++++++++++++--------
+ 2 files changed, 124 insertions(+), 36 deletions(-)
+
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 932dee7fe..43a733dda 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -124,16 +124,21 @@ struct common_fit_cache_reserve {
+     // The --fit margin for a device that owns `host_bytes` of host-resident experts, over the base
+     // fit_params_target: max(base, slab headroom) + arena budget.  The headroom is additive-safe because
+     // the arena lives INSIDE the slab while the headroom stays OUTSIDE it (both draw on the same free
+-    // VRAM); `max` rather than `+` avoids double-counting a large user target.
+-    int64_t margin(ggml_backend_dev_t dev, size_t host_bytes, int64_t base) const {
++    // VRAM); `max` rather than `+` avoids double-counting a large user target.  When `any_host_experts`
++    // is true, every non-refused discrete device gets the slab-headroom floor (even if `host_bytes == 0`,
++    // e.g. GPU 0 under `-sm layer -ncmoe`), while `+ arena` applies only where `host_bytes > 0`.
++    int64_t margin(ggml_backend_dev_t dev, size_t host_bytes, int64_t base, bool any_host_experts = false) const {
+         int64_t m = base;
+-        if (host_bytes == 0 || arena_refused(dev)) {
++        if ((!any_host_experts && host_bytes == 0) || arena_refused(dev)) {
+             return m;
+         }
+         const int64_t headroom = (int64_t) ggml_backend_dev_slab_headroom_bytes(dev);
+         if (headroom > m) {
+             m = headroom;
+         }
++        if (host_bytes == 0) {
++            return m;
++        }
+         int64_t arena;
+         if (!cache_auto) {
+             // G1: an explicit budget is reserved verbatim (per device).  r507: a TOTAL is reserved as this
+@@ -856,7 +861,7 @@ static void common_params_fit_impl(
+             const int64_t before = margins[id];
+             const bool refused = cache_reserve.arena_refused(devs[id]);
+             refused_shared = refused_shared || (refused && host_expert_bytes[id] > 0);
+-            margins[id] = cache_reserve.margin(devs[id], host_expert_bytes[id], margins[id]);
++            margins[id] = cache_reserve.margin(devs[id], host_expert_bytes[id], margins[id], /*any_host_experts=*/ true);
+             reserve_total += margins[id] - before;
+         }
+         if (refused_shared) {
+@@ -934,7 +939,7 @@ static void common_params_fit_impl(
+                 }
+             }
+             const int64_t tmargin = host_total > 0
+-                ? cache_reserve.margin(tdevs[id], host_bytes_t, (int64_t) margins_s[id])
++                ? cache_reserve.margin(tdevs[id], host_bytes_t, (int64_t) margins_s[id], /*any_host_experts=*/ true)
+                 : (int64_t) margins_s[id];
+             ttarget[id] = std::max<int64_t>(0, (int64_t) free - tmargin);
+             target_sum += ttarget[id];
+@@ -1521,6 +1526,7 @@ static void common_params_fit_impl(
+ 
+     // step 2: try reducing memory use by reducing the context size
+ 
++    bool step2_over_budget = false;
+     {
+         int64_t global_surplus = sum_projected_free;
+         if (nd == 0) {
+@@ -1531,6 +1537,7 @@ static void common_params_fit_impl(
+             }
+         }
+         if (global_surplus < 0) {
++            step2_over_budget = true;
+             if (nd <= 1) {
+                 LOG_TRC("%s: cannot meet free memory target of %" PRId64 " MiB, need to reduce device memory by %" PRId64 " MiB\n",
+                     __func__, margins[0]/MiB, -global_surplus/MiB);
+@@ -1594,6 +1601,7 @@ static void common_params_fit_impl(
+                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
+                             return;
+                         }
++                        step2_over_budget = false;
+                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
+                     } else {
+                         const int64_t memory_reduction = sum_projected_used - sum_projected_used_min_ctx;
+@@ -1834,6 +1842,22 @@ static void common_params_fit_impl(
+         return ret;
+     };
+ 
++    // When --fit itself is about to overflow MoE experts to host memory (Step 1 saw host_total == 0
++    // because no -ncmoe was given, yet Step 2 left the model over budget), raise each discrete
++    // device's margin to at least the slab headroom floor before sizing Step 3/4 targets.
++    if (hp_nex > 0 && host_total == 0 && step2_over_budget) {
++        for (size_t id = 0; id < nd; id++) {
++            if (!cache_reserve.shared_pool(devs[id])) {
++                const int64_t headroom = (int64_t) ggml_backend_dev_slab_headroom_bytes(devs[id]);
++                if (headroom > margins[id]) {
++                    LOG_TRC("%s: id=%zu, raising margin from %" PRId64 " to %" PRId64 " MiB (slab headroom for MoE host offload)\n",
++                        __func__, id, margins[id]/MiB, headroom/MiB);
++                    margins[id] = headroom;
++                }
++            }
++        }
++    }
++
+     int64_t global_surplus_cpu_moe = 0;
+     if (hp_nex > 0) {
+         const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
+@@ -1968,6 +1992,15 @@ static void common_params_fit_impl(
+     }
+     assert(id_dense_start < nd);
+ 
++    auto fits_up_to = [&](const std::vector<int64_t> & mem_cand, const size_t max_id) -> bool {
++        for (size_t jd = 0; jd <= max_id; jd++) {
++            if (mem_cand[jd] > targets[jd]) {
++                return false;
++            }
++        }
++        return true;
++    };
++
+     LOG_TRC("%s: converting dense-only layers to full layers and filling them front-to-back with overflow to next device/system memory:\n", __func__);
+     for (size_t id = 0; id <= id_dense_start && id_dense_start < nd; id++) {
+         std::vector<ngl_t> ngl_per_device_high = ngl_per_device;
+@@ -1980,13 +2013,14 @@ static void common_params_fit_impl(
+         size_t id_dense_start_high = nd - 1;
+         std::vector<int64_t> mem_high = get_memory_for_layers(__func__, ngl_per_device_high, overflow_bufts);
+ 
+-        if (mem_high[id] > targets[id]) {
++        if (!fits_up_to(mem_high, id)) {
+             assert(ngl_per_device_high[id].n_full() >= ngl_per_device[id].n_full());
+             uint32_t delta = ngl_per_device_high[id].n_full() - ngl_per_device[id].n_full();
+             while (delta > 1) {
+-                uint32_t step_size = int64_t(delta) * (targets[id] - mem[id]) / (mem_high[id] - mem[id]);
+-                step_size = std::max(step_size, uint32_t(1));
+-                step_size = std::min(step_size, delta - 1);
++                const int64_t raw_step = (mem_high[id] > mem[id] && mem_high[id] > targets[id])
++                    ? int64_t(delta) * (targets[id] - mem[id]) / (mem_high[id] - mem[id])
++                    : int64_t(delta) / 2;
++                const uint32_t step_size = (uint32_t) std::min<int64_t>(std::max<int64_t>(raw_step, 1), int64_t(delta) - 1);
+ 
+                 std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
+                 size_t id_dense_start_test = id_dense_start;
+@@ -2004,7 +2038,7 @@ static void common_params_fit_impl(
+                 }
+                 const std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts);
+ 
+-                if (mem_test[id] <= targets[id]) {
++                if (fits_up_to(mem_test, id)) {
+                     ngl_per_device = ngl_per_device_test;
+                     mem            = mem_test;
+                     id_dense_start = id_dense_start_test;
+@@ -2046,7 +2080,7 @@ static void common_params_fit_impl(
+             }
+             LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP\n", __func__);
+             std::vector<int64_t> mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+-            if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
++            if (fits_up_to(mem_test, id) && mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                 ngl_per_device = ngl_per_device_test;
+                 overflow_bufts = overflow_bufts_test;
+                 mem            = mem_test;
+@@ -2057,7 +2091,7 @@ static void common_params_fit_impl(
+                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_GATE;
+                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_GATE\n", __func__);
+                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+-                if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
++                if (fits_up_to(mem_test, id) && mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                     ngl_per_device = ngl_per_device_test;
+                     overflow_bufts = overflow_bufts_test;
+                     mem            = mem_test;
+@@ -2069,7 +2103,7 @@ static void common_params_fit_impl(
+                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
+                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
+                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
+-                if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
++                if (fits_up_to(mem_test, id) && mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
+                     ngl_per_device = ngl_per_device_test;
+                     overflow_bufts = overflow_bufts_test;
+                     mem            = mem_test;
+diff --git a/ggml/src/ggml-cuda/wddm-mem.cu b/ggml/src/ggml-cuda/wddm-mem.cu
+index 57ad291b3..5d591a5ca 100644
+--- a/ggml/src/ggml-cuda/wddm-mem.cu
++++ b/ggml/src/ggml-cuda/wddm-mem.cu
+@@ -50,6 +50,26 @@ wddm_query_fn wddm_query() {
+     return fn;
+ }
+ 
++struct wddm_vmi_procs {
++    wddm_open_luid_fn open_luid = nullptr;
++    wddm_close_adp_fn close_adp = nullptr;
++    wddm_query_vmi_fn query_vmi = nullptr;
++};
++
++const wddm_vmi_procs & wddm_vmi_api() {
++    static const wddm_vmi_procs api = [] {
++        wddm_vmi_procs p;
++        HMODULE gdi = wddm_gdi();
++        if (gdi != nullptr) {
++            p.open_luid = (wddm_open_luid_fn) GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
++            p.close_adp = (wddm_close_adp_fn) GetProcAddress(gdi, "D3DKMTCloseAdapter");
++            p.query_vmi = (wddm_query_vmi_fn) GetProcAddress(gdi, "D3DKMTQueryVideoMemoryInfo");
++        }
++        return p;
++    }();
++    return api;
++}
++
+ bool wddm_query_vmi(const LUID & luid,
+                     D3DKMT_QUERYVIDEOMEMORYINFO & nonlocal_out,
+                     D3DKMT_QUERYVIDEOMEMORYINFO * local_out = nullptr,
+@@ -57,24 +77,13 @@ bool wddm_query_vmi(const LUID & luid,
+     if (local_ok_out != nullptr) {
+         *local_ok_out = false;
+     }
+-    static const auto open_luid = [] {
+-        HMODULE gdi = wddm_gdi();
+-        return gdi ? (wddm_open_luid_fn) GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : nullptr;
+-    }();
+-    static const auto close_adp = [] {
+-        HMODULE gdi = wddm_gdi();
+-        return gdi ? (wddm_close_adp_fn) GetProcAddress(gdi, "D3DKMTCloseAdapter") : nullptr;
+-    }();
+-    static const auto query_vmi = [] {
+-        HMODULE gdi = wddm_gdi();
+-        return gdi ? (wddm_query_vmi_fn) GetProcAddress(gdi, "D3DKMTQueryVideoMemoryInfo") : nullptr;
+-    }();
+-    if (open_luid == nullptr || close_adp == nullptr || query_vmi == nullptr) {
++    const wddm_vmi_procs & api = wddm_vmi_api();
++    if (api.open_luid == nullptr || api.close_adp == nullptr || api.query_vmi == nullptr) {
+         return false;
+     }
+     D3DKMT_OPENADAPTERFROMLUID open = {};
+     open.AdapterLuid = luid;
+-    if (open_luid(&open) != 0) {
++    if (api.open_luid(&open) != 0) {
+         return false;
+     }
+     D3DKMT_QUERYVIDEOMEMORYINFO vmi = {};
+@@ -82,14 +91,14 @@ bool wddm_query_vmi(const LUID & luid,
+     vmi.hAdapter             = open.hAdapter;
+     vmi.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL;
+     vmi.PhysicalAdapterIndex = 0;
+-    const NTSTATUS st = query_vmi(&vmi);
++    const NTSTATUS st = api.query_vmi(&vmi);
+     if (local_out != nullptr) {
+         D3DKMT_QUERYVIDEOMEMORYINFO vloc = {};
+         vloc.hProcess             = GetCurrentProcess();
+         vloc.hAdapter             = open.hAdapter;
+         vloc.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
+         vloc.PhysicalAdapterIndex = 0;
+-        if (query_vmi(&vloc) == 0) {
++        if (api.query_vmi(&vloc) == 0) {
+             *local_out = vloc;
+             if (local_ok_out != nullptr) {
+                 *local_ok_out = true;
+@@ -98,7 +107,7 @@ bool wddm_query_vmi(const LUID & luid,
+     }
+     D3DKMT_CLOSEADAPTER close = {};
+     close.hAdapter = open.hAdapter;
+-    (void) close_adp(&close);
++    (void) api.close_adp(&close);
+     if (st != 0) {
+         return false;
+     }
+@@ -106,6 +115,35 @@ bool wddm_query_vmi(const LUID & luid,
+     return true;
+ }
+ 
++// Returns this process's remaining WDDM local-VRAM budget (Budget - CurrentUsage).
++// Past Budget, WDDM silently demotes allocations to SYSMEM instead of refusing them,
++// leading to 0xC0000005 / TDR faults in amdhip64_7.dll (issue #219).
++bool wddm_local_vmi_avail(const LUID & luid, size_t & avail_out) {
++    const wddm_vmi_procs & api = wddm_vmi_api();
++    if (api.open_luid == nullptr || api.close_adp == nullptr || api.query_vmi == nullptr) {
++        return false;
++    }
++    D3DKMT_OPENADAPTERFROMLUID open = {};
++    open.AdapterLuid = luid;
++    if (api.open_luid(&open) != 0) {
++        return false;
++    }
++    D3DKMT_QUERYVIDEOMEMORYINFO vloc = {};
++    vloc.hProcess             = GetCurrentProcess();
++    vloc.hAdapter             = open.hAdapter;
++    vloc.MemorySegmentGroup   = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
++    vloc.PhysicalAdapterIndex = 0;
++    const NTSTATUS st = api.query_vmi(&vloc);
++    D3DKMT_CLOSEADAPTER close = {};
++    close.hAdapter = open.hAdapter;
++    (void) api.close_adp(&close);
++    if (st != 0 || vloc.Budget == 0 || vloc.Budget == ~0ULL || vloc.CurrentUsage == ~0ULL) {
++        return false;
++    }
++    avail_out = vloc.CurrentUsage < vloc.Budget ? (size_t) (vloc.Budget - vloc.CurrentUsage) : 0;
++    return true;
++}
++
+ void wddm_query_aperture_stats(const LUID & luid, unsigned long long & seg_limit_out, unsigned long long & resident_out) {
+     seg_limit_out = 0;
+     resident_out  = 0;
+@@ -186,11 +224,16 @@ bool wddm_luid(int ordinal, LUID & out, bool * integrated_out = nullptr) {
+     return d.luid_ok;
+ }
+ 
+-// every process's free memory in the adapter's local segments (by runtime ORDINAL)
+-bool wddm_free(int ordinal, size_t & free_out) {
++// every process's free memory in the adapter's local segments (by runtime ORDINAL),
++// clamped on discrete GPUs to this process's remaining WDDM local-VRAM budget.
++bool wddm_free(int ordinal, size_t & free_out, bool * budget_clamped_out = nullptr) {
++    if (budget_clamped_out != nullptr) {
++        *budget_clamped_out = false;
++    }
+     const wddm_query_fn query = wddm_query();
+     LUID luid;
+-    if (query == nullptr || !wddm_luid(ordinal, luid)) {
++    bool integrated = false;
++    if (query == nullptr || !wddm_luid(ordinal, luid, &integrated)) {
+         return false;
+     }
+     D3DKMT_QUERYSTATISTICS q = {};
+@@ -220,6 +263,13 @@ bool wddm_free(int ordinal, size_t & free_out) {
+         return false;
+     }
+     free_out = resident < limit ? (size_t) (limit - resident) : 0;
++    size_t vmi_avail = 0;
++    if (!integrated && wddm_local_vmi_avail(luid, vmi_avail) && vmi_avail < free_out) {
++        free_out = vmi_avail;
++        if (budget_clamped_out != nullptr) {
++            *budget_clamped_out = true;
++        }
++    }
+     return true;
+ }
+ 
+@@ -239,12 +289,16 @@ hipError_t ggml_hip_mem_get_info(size_t * free, size_t * total) {
+         return err;
+     }
+     size_t free_wddm = 0;
+-    if (!wddm_free(device, free_wddm)) {
++    bool budget_clamped = false;
++    if (!wddm_free(device, free_wddm, &budget_clamped)) {
+         return err;
+     }
+     std::call_once(g_wddm_device[device].log_once, [&] {
+-        GGML_LOG_INFO("%s: device %d: free memory %zu MiB by WDDM, %zu MiB by HIP (the smaller is used; "
+-                      "GGML_CUDA_WDDM_FREE=0 keeps HIP's)\n", __func__, device, free_wddm >> 20, *free >> 20);
++        GGML_LOG_INFO("%s: device %d: free memory %zu MiB by WDDM%s, %zu MiB by HIP (the smaller is used; "
++                      "GGML_CUDA_WDDM_FREE=0 keeps HIP's)\n",
++                      __func__, device, free_wddm >> 20,
++                      budget_clamped ? " (local-budget clamped)" : "",
++                      *free >> 20);
+     });
+     if (free_wddm < *free) {
+         *free = free_wddm;
