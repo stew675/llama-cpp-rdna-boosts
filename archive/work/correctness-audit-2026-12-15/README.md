@@ -1,5 +1,12 @@
 # Correctness-divergence audit campaign
 
+**ARCHIVED 2026-12-19 (r569):** all Tier A items A1-A8 are resolved and released (A5 at
+`v20-c4b6890f8-r569`, tag `v20-c4b6890f8-r569` on `f7469e21`, derived tip `617e05cec`, tree
+`416d7fddd6d26a52b2faab1138f8a5f9c68ac614`); this campaign record moved whole from `wip/` to
+`archive/work/`.  Remaining `TODO.md` #474 items are record/policy work (default-on numeric policy, record
+contradictions, instrumentation), not Tier A findings.  The follow-up exact-wire overlap campaign is
+`wip/seqpar-gather-overlap/`.
+
 **Status: OPEN (`TODO` #474) for the remaining policy/record items; A1, A2, A3, A4, A5, A6, A7 and A8 are resolved (A1 at r564; A2 at r567; A3 at r566; A4 exact default-on at r565; A5 at r569 — exact F32 seqpar gather wire default ON, local tree ready for maintainer sign-off; A6 exact + load-time hint at r568; A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
 never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
 they are resolved (A4 exact path at r565 after the r555 opt-in holding action, A8 at r556, A8 Option B exact gfx11 dense at r557, A7 at r558).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
@@ -54,7 +61,7 @@ stop and ask the maintainer before choosing a fallback.
   the per-site BF16 wire exploration declined; performance + new `wip/seqpar-gather-overlap/` campaign; gate and
   record list).  Raw gate log [`A5-final-261219.log`](A5-final-261219.log), matrix summary
   [`A5-matrix-261219.txt`](A5-matrix-261219.txt), benchmark
-  [`benchmarks/2026-12-19-seqpar-f32-exact.md`](../../benchmarks/2026-12-19-seqpar-f32-exact.md).
+  [`benchmarks/2026-12-19-seqpar-f32-exact.md`](../../../benchmarks/2026-12-19-seqpar-f32-exact.md).
 * [`RESOLUTION-A6.md`](RESOLUTION-A6.md) -- the r568 resolution of A6 (exact-order BF16 dense MMB default ON,
   bit-identical to the pinned chain; legacy divergent WMMA/tiny arm kept A/B-only behind
   `GGML_CUDA_MMB_BF16_LEGACY=1`; record `benchmarks/2026-12-19-mmb-bf16-exact-order.md`).

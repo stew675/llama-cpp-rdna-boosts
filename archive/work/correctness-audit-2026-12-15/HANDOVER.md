@@ -88,14 +88,14 @@ point.  A6 base is recorded at `~/a6-probe/bases/r336-pinned-stock.kld`.
 ## Continuation prompt (fresh session)
 
 ```
-Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
+Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/archive/work/correctness-audit-2026-12-15/
 at the r567 checkpoint (release v20-c4b6890f8-r567, tag on d0230968, tree 0808beb8, derived tip a4a57ac91,
 delivery main a58c2334). A1/A2/A3/A4/A7/A8 are resolved; A5 is open; A6 is OPEN and REDIRECTED: fix the RDNA4
 pinned-mode BF16 dense MMB path (GGML_CUDA_MMB_BF16_DENSE / TINY_BF16_XH / TINY_M_BF16 / SMALL_TILE /
 PRODUCER_BF16) with an exact-order FP32-FMA kernel, not a fallback to default-off. Also note r567 container
 verify at 03:52 FAILED 3/6 (r567 tags MISSING; worker inspection/retry needed).
 
-Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md, A6-CHECKPOINT.md, HANDOVER.md,
+Read first: AGENTS.md, TODO.md #474, archive/work/correctness-audit-2026-12-15/README.md, A6-CHECKPOINT.md, HANDOVER.md,
 AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A2.md, RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md,
 RESOLUTION-A8.md, benchmarks/2026-11-21-mmb-bf16-pinned.md and benchmarks/2026-12-19-hc-mix-q8-exact.md.
 
@@ -149,7 +149,7 @@ the r567 container verify result (still 3/6 MISSING at 03:52) and keep the A5 it
 
 **State:** delivery repo r567 tree is still clean/unchanged (`patches/`, `release.json` untouched).  A6 source
 work is in `~/llama.cpp/ggml/src/ggml-cuda/mmb.cu` (uncommitted); full diff saved as
-`wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.  See `A6-CHECKPOINT.md` -> "Progress checkpoint
+`archive/work/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.  See `A6-CHECKPOINT.md` -> "Progress checkpoint
 2026-12-19" for full results, exact GSU3 order, gate table and next actions.
 
 **Key results:**
@@ -313,14 +313,14 @@ Recorded r568 bases/sha256 and full numbers are in `A5-CHECKPOINT.md` §2.
 ## Continuation prompt (fresh session — A5)
 
 ```
-Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
+Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/archive/work/correctness-audit-2026-12-15/
 at the r568 checkpoint (release v20-c4b6890f8-r568, tag on 925a8145, tree 22c63e23e9cc4595624eac1f8581c36ef3354720,
 derived tip 2601c33a0, delivery release-actions commit d919d324, fork rdna-boosts refreshed to 2601c33a0).
 A1/A2/A3/A4/A6/A7/A8 are resolved; A5 (LLAMA_SEQPAR, sequence-parallel prefill) is the sole remaining Tier A item
 and is OPEN. Resolve it in the campaign's preferred shape: a performant, at-or-near-exact (ideally bit-identical)
 default-ON path that does not give up the sequence-parallel speed-up — not a default-off holding action.
 
-Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md, A5-CHECKPOINT.md (r568 baseline
+Read first: AGENTS.md, TODO.md #474, archive/work/correctness-audit-2026-12-15/README.md, A5-CHECKPOINT.md (r568 baseline
 and the F32-wire finding), HANDOVER.md, AUDIT.md §A5, AUDIT-r542.md (A5 row), benchmarks/2026-11-15-seqpar.md,
 benchmarks/2026-12-19-mmb-bf16-exact-order.md, the resolution records RESOLUTION-A1.md, RESOLUTION-A2.md,
 RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A6.md, RESOLUTION-A7.md, RESOLUTION-A8.md, scripts/gate-seqpar.sh,

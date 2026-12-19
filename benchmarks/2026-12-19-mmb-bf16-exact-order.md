@@ -10,7 +10,7 @@ held for the maintainer's sign-off.
 
 ## 1. What A6 was and the baseline
 
-Item **A6** of `wip/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: on RDNA4 with
+Item **A6** of `archive/work/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: on RDNA4 with
 `ROCBLAS_USE_HIPBLASLT=0`, `GGML_CUDA_MMB_BF16_DENSE` (default on while the user pins hipBLASLt off) routed the
 qwen4exp BF16 dense GEMMs to MMB's BF16/WMMA tile and tiny-M warp kernel, whose summation order differs from the
 pinned rocBLAS/TensileLite chain.  Pinned reaching point: Flash-Next `GSQ-RCO-IQ3_S`, `--device 0,2 --sm tensor
@@ -81,7 +81,7 @@ No block added/renumbered/moved; `mmb.cuh` is unchanged.  `ggml/src/ggml-cuda/mm
   It reproduces the baseline table above exactly.
 * The two experimental near-exact arms from the checkpoint (`GGML_CUDA_MMB_BF16_WMMA`, `GGML_CUDA_MMB_BF16_DOT2`)
   and their kernels were **removed** from the delivery; their evidence lives in the checkpoint and in
-  `wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.
+  `archive/work/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.
 
 ## 4. Track 1 — "fix correctness of the fast lossy path": stopped early, with the ceiling measured
 

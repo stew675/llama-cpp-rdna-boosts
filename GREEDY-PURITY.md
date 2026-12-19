@@ -4041,7 +4041,7 @@ arm, resolved at r566 (now 0.000000 / 100.000 % between both arms).
 -0.000000 / 100.000 % on all three.  Full r514 record: `benchmarks/2026-12-14-hc-mix-q6k-up.md`.
 
 Record: `WORKLOG.md` 261214.001 and 261218.027; `INVARIANTS.md` r514/r564; `DIAGNOSTIC.md` §59;
-`benchmarks/2026-12-18-hc-mix-q6k-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`;
+`benchmarks/2026-12-18-hc-mix-q6k-exact.md`; `archive/work/correctness-audit-2026-12-15/RESOLUTION-A1.md`;
 `archive/work/hc-mix-q6k-r512/`.
 
 ## 124 (r568, block `0006`, correctness audit A6) — a bit-exact BF16 dense GEMM must replay the pinned FMA order; WMMA tree accumulation is a numeric arm, and its exact emulation wastes 16x
@@ -4090,7 +4090,7 @@ unchanged.
 
 Record: `WORKLOG.md` 261219.004/261219.005; `INVARIANTS.md` r568; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
 `MANIFESTS.md` gate 06; `patches/README.md` 261219.004/261219.005; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A6.md`.
 
 ## 125 (r569, blocks `0000`/`0006`/`0012`, correctness audit A5) — a sequence-parallel wire must be exact by default, and a token-split GEMM's dispatch floor must read the FULL batch's token count
 
@@ -4125,4 +4125,4 @@ PCIe link bytes (96 gathers/ubatch x `[2560,T]` F32; ~2.0 GiB/rank at ub4096; ra
 bidirectional); overlap campaign `wip/seqpar-gather-overlap/`.
 
 Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`; `INVARIANTS.md` r569;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `MANIFESTS.md` gate 12; `patches/README.md` 261219.008.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `MANIFESTS.md` gate 12; `patches/README.md` 261219.008.

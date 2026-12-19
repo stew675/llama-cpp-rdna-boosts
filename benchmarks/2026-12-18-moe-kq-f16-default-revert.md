@@ -136,4 +136,4 @@ HIP_VISIBLE_DEVICES=0,1 ROCBLAS_USE_HIPBLASLT=0 ./build-rocm/bin/llama-bench \
 ```
 
 Record: `INVARIANTS.md` r555; `DIAGNOSTIC.md` §53; `ENVIRONMENT.md` §53; `patches/README.md` 261218.006;
-`WORKLOG.md` 261218.006; `wip/correctness-audit-2026-12-15/RESOLUTION-A4.md`.
+`WORKLOG.md` 261218.006; `archive/work/correctness-audit-2026-12-15/RESOLUTION-A4.md`.

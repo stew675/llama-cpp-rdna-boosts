@@ -127,7 +127,7 @@ worker-side inspection/retry.
 
 **Working tree state:** source work is in `~/llama.cpp/ggml/src/ggml-cuda/mmb.cu` (uncommitted; delivery
 `patches/` and `release.json` are UNCHANGED at r567).  Full diff saved as
-`wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch` (372 insertions).  It contains:
+`archive/work/correctness-audit-2026-12-15/A6-exact-opt-wip.patch` (372 insertions).  It contains:
 * **Exact-order GSU1 FP32-FMA kernel** (`mmb_bf16_exact_kernel<BN,BK>`, BM=64, BN=64, BK=32 for K<8192,
   BK=64 for K>=8192; `MMB_BF16_EXACT ... order=gsu1`) replacing the WMMA/tiny default for M>64, T>64.
 * **Exact-order GSU3 small-M FP32-FMA kernel** (`mmb_bf16_exact_gsu3_kernel<BM,BN,BK>`, BM=16/32/64 by M,

@@ -57,4 +57,4 @@ r558 default measures **-0.000004 / 100.000 %** against the same-base `MMB_ROUTE
 
 Raw logs: `logs/`.  Record: `WORKLOG.md` 261218.012-.013; `INVARIANTS.md` r558/r559; `DIAGNOSTIC.md` §10.1;
 `ENVIRONMENT.md` §10; `patches/README.md` 261218.012; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A7.md`.

@@ -361,6 +361,6 @@ hide a regression:
 - No file under `patches/`, `rdna-boosts-all.patch`, `release.json`, `optional/`, `beta/`,
   `benchmarks/`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`, `GREEDY-PURITY.md`, `INVARIANTS.md`,
   `MANIFESTS.md`, `TODO.md`, `WORKLOG.md`, or `wip/CAMPAIGNS.md` was modified.
-- Only this `wip/correctness-audit-2026-12-15/AUDIT.md` file was created.
+- Only this `archive/work/correctness-audit-2026-12-15/AUDIT.md` file was created.
 - Findings are based on the repository's own written records; no live measurement was re-run for
   this audit. Where the records disagree, that is recorded in §5 rather than resolved by guess.

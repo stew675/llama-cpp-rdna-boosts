@@ -7,7 +7,7 @@ blocks `0010` + `0012` amended, all other blocks replayed strictly.
 
 ## 1. What A1 was and the chosen outcome
 
-Item **A1** of `wip/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the r514 Q6_K hc-up fused mixer
+Item **A1** of `archive/work/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the r514 Q6_K hc-up fused mixer
 (`LLAMA_HC_MIX_Q6K`, Qwen4-35B-A3B UD-IQ4_XS) was default-on with a documented divergence of **0.0225-0.0239
 mean KLD / ~93.8 % same-top-p** against the unfused chain at `ub = 8` (limits 0.005 / 98.0 %).  Making the mixer
 opt-in restored `-0.000000 / 100.000 %` but cost ~30-45 % decode.  The maintainer's direction (2026-12-18): a
@@ -104,7 +104,7 @@ exact path from ~97-104 tg128 to ~110.6 on the local R9700.
 
 `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `ENVIRONMENT.md` §59, `INVARIANTS.md` r564,
 `patches/README.md` 261218.027 (and blocks `0010`/`0012` notes), `WORKLOG.md` 261218.027,
-`wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`; raw logs `~/gate-a1-local/` (local) and
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A1.md`; raw logs `~/gate-a1-local/` (local) and
 `~/gate529/logs-a1/` (remotes, including `cmp-{exact,olddiv}-{1..4}.log` for the old-divergent
 comparison; the temporary remote `build-rocm-olddiv` directories were removed and the exact source restored
 byte-identically after measurement).

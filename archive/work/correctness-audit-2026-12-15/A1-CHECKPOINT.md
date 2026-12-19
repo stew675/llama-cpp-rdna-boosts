@@ -47,7 +47,7 @@ Non-causes eliminated: `GGML_CUDA_HC_DOWN_MT`, `HC_MIX_PIPE`, `HC_MIX_PREQ`, `HC
   `169d464e775b9494699e051c4d5498a46018b825` (one commit on top of local `rdna-boosts` HEAD
   `cf903ab00ceb77fea608c5bcae3cc0a9ac78a5b1`, which is the earlier amended block chain carrying
   the now-superseded default-off comment; `rdna-boosts` is checked out clean at `cf903ab00`).
-- Saved diff vs `cf903ab00`: `wip/correctness-audit-2026-12-15/A1-exact-mixer-wip.patch`.
+- Saved diff vs `cf903ab00`: `archive/work/correctness-audit-2026-12-15/A1-exact-mixer-wip.patch`.
 - Files changed (4):
   - `src/models/qwen4exp.cpp`: `LLAMA_HC_MIX_Q6K` default ON again (`=0` kill-switch); `up_q6k`
     requires Q8_0-or-null inject; calls `ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)`.
@@ -112,7 +112,7 @@ vs chain base (`LLAMA_HC_MIX_Q6K=0`, same build/base recorded before the exact p
    docs edits were reverted): `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `ENVIRONMENT.md` §59,
    `patches/README.md` (new r564 amendment + block notes), `INVARIANTS.md` r564, `WORKLOG.md`
    `261218.027`, benchmark record `benchmarks/2026-12-18-hc-mix-q6k-exact.md`,
-   `wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`, campaign `README.md`, `TODO.md` #474
+   `archive/work/correctness-audit-2026-12-15/RESOLUTION-A1.md`, campaign `README.md`, `TODO.md` #474
    status, `scripts/gate-hc-fusions.sh` comments (original restored; only comment diff was made and
    reverted).  `LLAMA_HC_MIX_Q6K` is now a default-on exact kill-switch, not an opt-in.
 4. Regenerate `patches/` + `rdna-boosts-all.patch` + `release.json` for the new block tree

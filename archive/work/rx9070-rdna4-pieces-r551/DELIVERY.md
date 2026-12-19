@@ -38,7 +38,7 @@ Tree `00234bdecdd079f5d923ed46226d9c5572dab8a9` (derived tip `cee87d33a`).
   `GGML_CUDA_PP_ATTN=0` == `GGML_CUDA_GDN_HILO=1` (`0fcee4c7c9cb` / `7e6229b260f6`).
 * Op-level accuracy of the opt-in hi/lo GDN kernel: NMSE ~1.5e-12 (~1e-6 RMS) against the f32 sequential kernel
   vs ~4.9e-7 (~1e-3 RMS) for the default single-pass bf16 kernel; ~0.9 % prefill cost (the PR's claim).
-* It does **not** solve any Tier A/A8 item in `wip/correctness-audit-2026-12-15/`; it tightens B1
+* It does **not** solve any Tier A/A8 item in `archive/work/correctness-audit-2026-12-15/`; it tightens B1
   (`GGML_CUDA_GDN_CHUNKED_BF16`, already inside the limits), so it ships opt-in rather than default-on.
 * The PR's KV page-pool comparison was not ported: answered on the PR as not-in-this-release / needs a validated
   optional-or-block proposal with design notes first.

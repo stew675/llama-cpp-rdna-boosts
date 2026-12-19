@@ -7,7 +7,7 @@ non-RDNA4 instead of `~0ull`; the default on gfx1100/gfx1151 is the exact MMQ/BL
 verification on both boxes: default vs same-tree `GGML_CUDA_MMB=0` **-0.000005 / 100.000 % PASS**, opt-in
 `GGML_CUDA_MMB_DENSE=1` preserves the recorded cost **0.015982 / 96.848 %** (the failure below); the cost is
 pp512/2048/4096 -1.9 / -3.6 / -3.5 % on gfx1100 and -23.1 / -7.4 / -8.0 % on gfx1151 (`--lazy-mode off`).
-Recorded in `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`,
+Recorded in `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `archive/work/correctness-audit-2026-12-15/RESOLUTION-A8.md`,
 `INVARIANTS.md` r556, `DIAGNOSTIC.md` §10.2/§10.3 and `ENVIRONMENT.md` §10.2/§10.7/§10.8; raw logs in
 `logs/` here.  This campaign existed because the r532 Q5_0 precision fix (contributor PR #529) was deliberately
 **scoped to RDNA4**; the measurements below are the original debt record.

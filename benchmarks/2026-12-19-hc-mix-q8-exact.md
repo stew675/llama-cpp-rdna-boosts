@@ -7,7 +7,7 @@ amended, all other blocks replayed strictly.
 
 ## 1. What A2 was and the record contradiction
 
-Item **A2** of `wip/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the default-on Q8_0-up fused
+Item **A2** of `archive/work/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the default-on Q8_0-up fused
 hyper-connection mixer (`LLAMA_FUSED_HC_MIX`) was its own arithmetic rather than the unfused chain's.  The
 **0.0226 / 93.9 %** row is the **Q8_0-up fused mixer class** (`UD-Q4_K_XL` / `Qwen4-35B-A3B UD-Q4_K_XL`,
 Q8_0 `hc_attn_down_inject` + Q8_0 `hc_attn_up`, low rank 256) at `llama-perplexity -c 512 -b 512 -ub 8 --chunks 64`
@@ -155,5 +155,5 @@ HIP_VISIBLE_DEVICES=0 ./build/bin/test-backend-ops -o DSV4_HC_PRE -o DSV4_HC_POS
 
 Record: `INVARIANTS.md` r567; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61/§123;
 `patches/README.md` 261219.001; `WORKLOG.md` 261219.001;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`.  Raw logs `~/gate-a2-local/` (local) and
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A2.md`.  Raw logs `~/gate-a2-local/` (local) and
 `~/gate529/logs-a1/a2-*` / `~/gate529/bases-a2/` (remotes).

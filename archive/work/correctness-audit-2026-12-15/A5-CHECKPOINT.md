@@ -30,7 +30,7 @@ Box: `soar`, 2 x R9700 gfx1201, ROCm 10.2.0.  Model:
 Pins/args: `MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0` (exported by the gate), `HIP_VISIBLE_DEVICES=0,1`,
 `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`.  Gate command:
 `./scripts/gate-seqpar.sh --record` → **PASS rc 0**; raw log:
-`wip/correctness-audit-2026-12-15/A5-baseline-261219.log`.
+`archive/work/correctness-audit-2026-12-15/A5-baseline-261219.log`.
 
 Key gate values (r568):
 

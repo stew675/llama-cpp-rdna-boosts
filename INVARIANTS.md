@@ -7065,7 +7065,7 @@ Record: `WORKLOG.md` 261217.027; `patches/README.md` 261217.027; `archive/work/t
 
 1. **RDNA4 int8 WMMA accumulation can avoid `v_cvt_f32_i32` exactly.**  Each K block starts its int32 accumulator at the bits of `1.5 * 2^23` (`0x4B400000`); the 32 int8 products sum to at most `2^19`, so the bits read as a float are `12582912 + sum` exactly, and subtracting `12582912.0f` returns the same integer as the convert.  The `q8_0`/`q8_1`/`q8_0_16`/`q6_K` WMMA sites use it; the `q2_K` WMMA path still uses the original convert (not a correctness defect; not in the tested families).  Bit-identical: greedy text `37d23b4253ec` (Qwen3.8-27B IQ3_S) and `7386359e5dac` (Qwen3.5-4B Q8_0) unchanged from r552, `MUL_MAT` 3068/3068.  With the narrow-J dense rule (take the narrowest valid J when the default launch has fewer than `nsm/4` tiles; each output keeps its K-block sum order) one R9700 measures Qwen3.8-27B IQ3_S pp512 1388 -> 1424 t/s (+2.6 %) and pp2048 1291 -> 1319 (+2.2 %).
 2. **The RDNA4 GQA-6 head-256 q8_0-K/V prefill attention kernel is default ON (`GGML_CUDA_PP_ATTN=0` kill switch).**  It is a separate kernel family (f16 output accumulation, key-part merge by log-sum-exp, 6144-token parts) over q8_0 K and q8_0/q4_0 V, `n_q >= 32`; `gate-prefill-logits.sh --family-switch --ab "GGML_CUDA_PP_ATTN=0" --kv q8_0 --ctx 2048 --chunks 10` reads mean KLD **0.002208 / same-top-p 98.798 %** against its own `=0` arm (same-kernel ubatch control **0.002313 / 98.729 %**; absolute limits 0.005 / 98.0 % both pass), `gate-spec-purity.sh` PASS (plain == draft-mtp on q8_0 and bf16, 3-device `-sm tensor`), `FLASH_ATTN_EXT` 7843/7843 (mixed-quant build 7872/7872), q8_0 K/V prefill pp4096/pp16384 +2.5 / +5.0 % on one R9700.  Its q4_0-V branch is unreachable on the default `GGML_CUDA_FA_QUANTS` build.
-3. **The exact hi/lo bf16 chunked GDN prefill kernel is opt-in (`GGML_CUDA_GDN_HILO=1`, default off), not a correctness-audit fix.**  On RDNA4 / S_v = 128 / f32 q/k/v it splits each f32 WMMA operand into bf16 hi/lo parts and runs three passes into f32 accumulators; op-level NMSE **~1.5e-12** (~1e-6 RMS) against the f32 sequential kernel where the default single-pass bf16 kernel is **~4.9e-7** (~1e-3 RMS); `GATED_DELTA_NET` 118/118 on both arms; ~0.9 % prefill cost; replay ops stay on the other kernels.  It tightens B1 (`GGML_CUDA_GDN_CHUNKED_BF16`, inside the prefill-logit limits), not any Tier A/A8 item of `wip/correctness-audit-2026-12-15/`, so it ships as an opt-in exactness arm.
+3. **The exact hi/lo bf16 chunked GDN prefill kernel is opt-in (`GGML_CUDA_GDN_HILO=1`, default off), not a correctness-audit fix.**  On RDNA4 / S_v = 128 / f32 q/k/v it splits each f32 WMMA operand into bf16 hi/lo parts and runs three passes into f32 accumulators; op-level NMSE **~1.5e-12** (~1e-6 RMS) against the f32 sequential kernel where the default single-pass bf16 kernel is **~4.9e-7** (~1e-3 RMS); `GATED_DELTA_NET` 118/118 on both arms; ~0.9 % prefill cost; replay ops stay on the other kernels.  It tightens B1 (`GGML_CUDA_GDN_CHUNKED_BF16`, inside the prefill-logit limits), not any Tier A/A8 item of `archive/work/correctness-audit-2026-12-15/`, so it ships as an opt-in exactness arm.
 4. **Verification (r553 tree `00234bdecdd079f5d923ed46226d9c5572dab8a9`, derived tip `cee87d33a`, gfx1201 ROCm 10.2 unless noted).**  `validate-set.sh` **OK** (strict 21/21 fresh tarball, tree match, closure 0, syntax 66 == ratchet, credit clean, rung 0 unexplained / 2 new); whole-set `all` build rc 0; canonical prefill-logit 0.000017 / 99.922 %; `gate-prefill-logits --family-switch` PASS (above); `gate-spec-purity.sh` PASS; `test-backend-ops` `MUL_MAT` 3068/3068, `FLASH_ATTN_EXT` 7843/7843 (mixed-quant build 7872/7872), `GATED_DELTA_NET` 118/118 default and HILO; coherence Qwen3.8-27B IQ3_S `37d23b4253ec` and Qwen3.5-4B Q8_0 `7386359e5dac` == r552; gfx1100 (`fingon`) and gfx1151 (`halo`) `all` builds rc 0 and default == `GGML_CUDA_PP_ATTN=0` == `GGML_CUDA_GDN_HILO=1` (`0fcee4c7c9cb` / `7e6229b260f6`).
 
 Record: `WORKLOG.md` 261218.001; `patches/README.md` 261218.001; `CONTRIBUTORS.md` (PR #554); `archive/work/rx9070-rdna4-pieces-r551/`.
@@ -7152,7 +7152,7 @@ Record: `WORKLOG.md` 261218.003; `patches/README.md` 261218.003 (and blocks `000
 
 Record: `WORKLOG.md` 261218.008; `patches/README.md` 261218.008; `DIAGNOSTIC.md` §10.2/§10.3; `ENVIRONMENT.md`
 §10.2/§10.7/§10.8; `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A8.md`; `archive/work/rdna3-mmb-bf16-precision/`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A8.md`; `archive/work/rdna3-mmb-bf16-precision/`.
 
 ## r557 (2026-12-18) — exact per-32 Q8_1 x INT8-WMMA dense kernels on gfx11 (Option B), and routed MMB skipped-slot zeroing
 
@@ -7221,7 +7221,7 @@ Record: `WORKLOG.md` 261218.010-.011; `patches/README.md` 261218.010; `DIAGNOSTI
 
 Record: `WORKLOG.md` 261218.012; `patches/README.md` 261218.012; `DIAGNOSTIC.md` §10.1; `ENVIRONMENT.md`
 §10; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`; `archive/work/rdna3-mmb-exact-routed/`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A7.md`.
 
 ## r559 (2026-12-18, correctness audit A7 follow-up) — exact routed MMB default extended to RDNA3_0 (gfx1100)
 
@@ -7236,7 +7236,7 @@ Record: `WORKLOG.md` 261218.012; `patches/README.md` 261218.012; `DIAGNOSTIC.md`
 
 Record: `WORKLOG.md` 261218.013; `patches/README.md` 261218.012 amendment; `DIAGNOSTIC.md` §10.1;
 `ENVIRONMENT.md` §10; `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A7.md`; `archive/work/rdna3-mmb-exact-routed/`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A7.md`; `archive/work/rdna3-mmb-exact-routed/`.
 
 ## r560 (2026-12-18, GitHub issue #560, @DanoPTT) — a draft that shares its parent's compute buffers must not pin a narrow-2 region from the parent's buffer size
 
@@ -7368,7 +7368,7 @@ Record: `WORKLOG.md` 261218.025; `archive/work/issue-562-multiar-spec-decode/REA
 
 Record: `WORKLOG.md` 261218.027; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123; `ENVIRONMENT.md` §59;
 `patches/README.md` 261218.027; `benchmarks/2026-12-18-hc-mix-q6k-exact.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A1.md`.
 
 
 ## r565 (2026-12-18, correctness audit A4) — exact INT8-WMMA routed-expert k-quant GEMM default ON
@@ -7404,7 +7404,7 @@ Record: `WORKLOG.md` 261218.027; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123;
 
 Record: `WORKLOG.md` 261218.029; `DIAGNOSTIC.md` §53; `ENVIRONMENT.md` §53; `patches/README.md` 261218.029;
 `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A4-EXACT.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A4-EXACT.md`.
 
 ## r566 (2026-12-18, correctness audit A3) — DSV4_HC_PRE/_POST are bit-identical to the unfused chain and remain default on their existing graph-selected arms
 
@@ -7445,7 +7445,7 @@ Record: `WORKLOG.md` 261218.029; `DIAGNOSTIC.md` §53; `ENVIRONMENT.md` §53; `p
 
 Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61;
 `patches/README.md` 261218.031; `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A3.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A3.md`.
 
 ## r567 (2026-12-19, correctness audit A2) — the fused Q8_0-up hc mixer is bit-identical to the unfused chain and remains default ON
 
@@ -7492,7 +7492,7 @@ Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §
    `test-backend-ops -o HC_MIX -o HC_COMBINE_MIX` 23/23 on all three arches; whole-set `all` build rc 0;
    `validate-set.sh` PASS; closure 0; block syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean.
    `patches/README.md` 261219.001; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61/§123;
-   `benchmarks/2026-12-19-hc-mix-q8-exact.md`; `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`.
+   `benchmarks/2026-12-19-hc-mix-q8-exact.md`; `archive/work/correctness-audit-2026-12-15/RESOLUTION-A2.md`.
 
 ## r568 (2026-12-19, correctness audit A6) — BF16 dense MMB is exact-order GSU1 + GSU3, bit-identical to the pinned rocBLAS chain (block `0006`)
 
@@ -7565,7 +7565,7 @@ Record: `WORKLOG.md` 261218.031; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §
    greedy unchanged locally and on both gfx11 remotes, remote A8 -0.000005 / 100.000 %.
 
 Record: `WORKLOG.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A6.md`; `DIAGNOSTIC.md` §10.2; `ENVIRONMENT.md` §10.2;
 `MANIFESTS.md` gate 06; `patches/README.md` 261219.004; `GREEDY-PURITY.md` §44 addendum/§124.
 
 ## r569 (2026-12-19, correctness audit A5) — the seqpar default wire is exact F32, bit-identical to seqpar off; a token-split GEMM dispatches its token-count floors on the FULL batch (blocks `0000`/`0006`/`0012`)
@@ -7614,5 +7614,5 @@ Record: `WORKLOG.md` 261219.004; `benchmarks/2026-12-19-mmb-bf16-exact-order.md`
    unexplained; closure 0; syntax 66 == ratchet; shlib 16/16; gen-docs OK; GPU journal clean.
 
 Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `GREEDY-PURITY.md` §92/§125; `MANIFESTS.md` gate 12;
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `GREEDY-PURITY.md` §92/§125; `MANIFESTS.md` gate 12;
 `patches/README.md` 261219.008; `wip/seqpar-gather-overlap/README.md`.

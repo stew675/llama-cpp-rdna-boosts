@@ -4,7 +4,7 @@
 shipped gather wire for the per-layer `hc_mixed` all-gathers is the **exact F32 wire**, bit-identical to
 `LLAMA_SEQPAR=0`, and the old lossy BF16 wire is the opt-in A/B arm (`LLAMA_SEQPAR_GATHER_BF16=1`, rounded
 exactly as its `GGML_SEQPAR_GATHER_ROUND=1` control).  Full resolution record:
-`wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`.
 
 **Box / pins.**  2 x R9700 gfx1201 (3-device arms add GPU 2), ROCm 10.2.0,
 `MOE_EXPERT_HEATMAP=load`, `ROCBLAS_USE_HIPBLASLT=0`; model

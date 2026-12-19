@@ -90,7 +90,7 @@ build rc 0; `validate-set.sh` PASS; rung 0 unexplained; closure 0; syntax 66 == 
 GPU journal clean.  Throughput (interleaved, `llama-bench -p 8192/31500 -b/-ub 4096`): F32 default +8.8-9.0 % over
 OFF on 2 devices (auto/ce), +4.3-5.4 % on 3; 4.1-4.8 % (2 dev) / 7.1-7.3 % (3 dev) below the bf16 arm; batched
 `-npl 1,4,8` prefill +5.4 / +11.0 / +11.4 % with decode flat.  Record: `benchmarks/2026-12-19-seqpar-f32-exact.md`,
-`wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`, `INVARIANTS.md` r569, `WORKLOG.md` 261219.008.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`, `INVARIANTS.md` r569, `WORKLOG.md` 261219.008.
 
 ### 261219.005 amendment (r568 follow-up, correctness audit A6): load-time hint for the BF16 dense legacy arm, block `0000`
 
@@ -141,7 +141,7 @@ boundary is `M>64` GSU1, `M==64 && T<128` GSU1, `M<=64` otherwise `K>=768` GSU3 
 stock rocBLAS.  `GGML_CUDA_MMB_BF16_DENSE=0` remains the stock fallback; hipBLASLt-on still takes 0 launches;
 `GGML_CUDA_MMB_BF16_LEGACY=1` is a new A/B-only restore of the old divergent WMMA/tiny family (old `TINY_M_BF16`,
 `TINY_BF16_XH`, `SMALL_TILE`, `PRODUCER_BF16` still govern that arm).  The experimental `BF16_WMMA`/`BF16_DOT2`
-arms were removed; their record is `wip/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.
+arms were removed; their record is `archive/work/correctness-audit-2026-12-15/A6-exact-opt-wip.patch`.
 
 **Why.**  The old pinned BF16 dense path was a different summation order from the pinned rocBLAS chain: default
 0.011824 / 96.638 % FAIL on the Flash-Next pinned point; every non-bit-identical WMMA/tree option tested reads
@@ -164,7 +164,7 @@ rung reconciliation 0 unexplained / 1 new (`GGML_CUDA_MMB_BF16_LEGACY`); closure
 16/16; gen-docs OK; final gate windows GPU-journal clean.  Performance (pinned, prose 5246, `--lazy-mode off`,
 interleaved): stock 2145.1, **exact 2537.4 t/s (+18.3 % vs stock; +2.8 % over the r567 checkpoint exact 2467.1)**,
 legacy 3109.6 t/s (-18.4 % vs legacy).  Record: `benchmarks/2026-12-19-mmb-bf16-exact-order.md`,
-`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A6.md`.
 
 ### 261219.001 amendment (r567, correctness audit A2): the Q8_0-up fused hc mixer made bit-identical to the chain, blocks `0010` + `0012`
 
@@ -333,7 +333,7 @@ renumbered; `release.json` re-derived to `v20-c4b6890f8-r564`.
 
 Record: `WORKLOG.md` 261218.027; `INVARIANTS.md` r564; `DIAGNOSTIC.md` §59; `GREEDY-PURITY.md` §123;
 `ENVIRONMENT.md` §59; `benchmarks/2026-12-18-hc-mix-q6k-exact.md`;
-`wip/correctness-audit-2026-12-15/RESOLUTION-A1.md`.
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A1.md`.
 
 ### 261218.025 amendment (r563, GitHub issue #562): HOP-11 compute-buffer sharing declines Meta (`-sm tensor`) splits, block `0000`
 
@@ -518,7 +518,7 @@ patches, no block added or renumbered; tree `104b15260eec61035db9a9e8a329195457e
 
 **What it carries.**  `ggml/src/ggml-cuda/mmb.cu` (block `0006`): `mmb_dense_flag()` now defaults false on every arch (it was true on non-RDNA4 and false on RDNA4), and `mmb_dense_tmask()` returns `0` on non-RDNA4 instead of `~0ull` so `mmb_dense_type_ok()` no longer admits every quantized type while the flag is off.  `GGML_CUDA_MMB_DENSE=1` restores the pre-S10 generic dense path (all quantized types and BF16 dense weights), `=0` forces it off, `GGML_CUDA_MMB_DENSE_TYPES=<csv>` opts in individual types.  RDNA4's dense set (`Q4_1`), the RDNA4 exact per-32 Q8_0/IQ4_NL/Q5_0/IQ3_S paths and the routed/HC paths are untouched; only the comments change around the r532/r533 debt notes.
 
-**Why.**  Correctness audit A8 (`wip/correctness-audit-2026-12-15/AUDIT-r542.md`): on gfx1100 (`fingon`) and gfx1151 (`halo`) the generic BF16 dequantizing dense tile served every quantized type (`Q5_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q8_0`, `IQ*`, FP4, ...) and failed the 0.005 / 98.0 % prefill-logit limits on the confident 27B Q5_0 GDN point (`/home/stew675/models/Qwen3.8-27B-Q5_0.gguf`, `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB=0`, base PPL 2.5097): **0.015982 / 96.848 %** on both.  A path over the limits is not a default; the faster pre-S10 path stays available behind the existing opt-in switch.
+**Why.**  Correctness audit A8 (`archive/work/correctness-audit-2026-12-15/AUDIT-r542.md`): on gfx1100 (`fingon`) and gfx1151 (`halo`) the generic BF16 dequantizing dense tile served every quantized type (`Q5_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q8_0`, `IQ*`, FP4, ...) and failed the 0.005 / 98.0 % prefill-logit limits on the confident 27B Q5_0 GDN point (`/home/stew675/models/Qwen3.8-27B-Q5_0.gguf`, `prompts/kld-corpus-35b-in-domain.txt`, ctx 2048 x 8 chunks, ub 2048, 1 device, `ROCBLAS_USE_HIPBLASLT=0`, base `GGML_CUDA_MMB=0`, base PPL 2.5097): **0.015982 / 96.848 %** on both.  A path over the limits is not a default; the faster pre-S10 path stays available behind the existing opt-in switch.
 
 **Measured (tree `ece748036456367d26483e1d558e72c5c44a596e`, derived tip `44bdd6682`, both gfx11 boxes unless noted).**  Default vs same-tree `GGML_CUDA_MMB=0` reads **-0.000005 / 100.000 % PASS** on both boxes; `GGML_CUDA_MMB_DENSE=1` vs the same base preserves **0.015982 / 96.848 % FAIL** on both.  `GGML_CUDA_MMB_LOG=1` generic dense launches: default 0, opt-in 80 (cap); greedy text default == `MMB=0` == opt-in `595 chars sha=4851e9241294` on both; `test-backend-ops -o MUL_MAT type_a=q5_0` passed default and opt-in.  `llama-bench --lazy-mode off` (2 interleaved rounds, pp512/2048/4096) default vs opt-in: gfx1100 -1.9 / -3.6 / -3.5 %, gfx1151 -23.1 / -7.4 / -8.0 %.  Local RDNA4: canonical prefill-logit **0.000017 / 99.922 %**, `gate-mmb-fp8.sh` and `gate-mmb-i8.sh` PASS, `validate-set.sh` PASS, whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16.  Record: `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`.
 
@@ -528,7 +528,7 @@ patches, no block added or renumbered; tree `104b15260eec61035db9a9e8a329195457e
 
 **What it carries.**  `mmq-moe-kq-f16.cu` (block `0006`): `ggml_cuda_moe_kq_f16_mode()` now defaults OFF (`GGML_CUDA_MOE_KQ_F16=1` opts in), the k-quant `type_ok` predicate requires that mode while the IQ/Q2_0 predicate stays the default-on exact path (`GGML_CUDA_MOE_KQ_I8_IQ=0` restores stock MMQ, `GGML_CUDA_MOE_KQ_F16_IQ=1` still selects the opt-in f16 IQ arm), the fused-GLU admission no longer requires the k-quant mode, and the host guard admits when any of the three paths is enabled.  `common-context.cuh` (block `0006`) updates the `moe_kq_census` comment; `mmq.cu` (block `0012`) drops the k-quant-only mode clause from the triple-fusion matcher and updates the two call-site comments.  The default tree is the exact chain again: the bit-identical int8 kernel (`mmq-moe-kq.cu`) for Q4_K / Q5_K, routed MMQ for Q6_K, and the exact INT8-WMMA IQ path for IQ/Q2_0.
 
-**Why.**  Correctness audit A4 (`wip/correctness-audit-2026-12-15/AUDIT-r542.md`): the r494 default flip was accepted on an unconfident flip A/B (0.024373 / 94.941 % at base PPL 8.04) plus the direction argument.  At confident in-domain points the exact-fallback A/B **fails the 0.005 / 98.0 % limits**: **0.007674 / 97.434 %** on Qwen4-35B-A3B UD-Q4_K_XL (ctx 2048 x 8, ub 2048, base PPL 2.0085; same-kernel ubatch control 0.007690 / 97.067 %) and **0.020436 / 97.886 %** on the all-Q6_K Qwen3.6-35B-A3B UD-Q6_K point (base PPL 1.4920).  A per-type sweep found no safe subset (Q4_K-only 0.007947 / 97.226 %, Q5_K-only 0.007760 / 97.397 %, Q6_K-only 0.002803 / 98.448 % on Qwen4's down-only Q6_K, but the all-Q6_K point fails).  The r494 direction argument is confirmed against a BF16 baseline of Qwen4-35B-A3B (int8 KLD 0.016493 / 96.029 % vs f16 0.015559 / 96.053 %) and is preserved on the opt-in arm; a path over the limits is not a default.
+**Why.**  Correctness audit A4 (`archive/work/correctness-audit-2026-12-15/AUDIT-r542.md`): the r494 default flip was accepted on an unconfident flip A/B (0.024373 / 94.941 % at base PPL 8.04) plus the direction argument.  At confident in-domain points the exact-fallback A/B **fails the 0.005 / 98.0 % limits**: **0.007674 / 97.434 %** on Qwen4-35B-A3B UD-Q4_K_XL (ctx 2048 x 8, ub 2048, base PPL 2.0085; same-kernel ubatch control 0.007690 / 97.067 %) and **0.020436 / 97.886 %** on the all-Q6_K Qwen3.6-35B-A3B UD-Q6_K point (base PPL 1.4920).  A per-type sweep found no safe subset (Q4_K-only 0.007947 / 97.226 %, Q5_K-only 0.007760 / 97.397 %, Q6_K-only 0.002803 / 98.448 % on Qwen4's down-only Q6_K, but the all-Q6_K point fails).  The r494 direction argument is confirmed against a BF16 baseline of Qwen4-35B-A3B (int8 KLD 0.016493 / 96.029 % vs f16 0.015559 / 96.053 %) and is preserved on the opt-in arm; a path over the limits is not a default.
 
 **Measured (gfx1201, 2 devices `-sm layer -fa 1`, `--lazy-mode off`, `ROCBLAS_USE_HIPBLASLT=0`).**  `llama-bench -p 512,2048 -n 64 -r 5`: default pp512 4231.56 / pp2048 4303.65 / tg64 78.17 t/s; `GGML_CUDA_MOE_KQ_F16=1` pp512 4602.71 (+8.8 %) / pp2048 4675.00 (+8.6 %) / tg64 78.07 (flat).  `MOE_KQ_CENSUS`: default `f16=0 int8=58/36` (dev0/dev1), opt-in `f16=42/38 f16_glu=21/19` (Qwen4 Q4_K_XL), `GLU=0` `f16_glu=0`; IQ exact default same-tree 0.000000 / 100.000 % vs `I8_IQ=0` (`f16=68/64/60 f16_glu=34/32/30`).  `test-backend-ops -o MUL_MAT_ID` 1609/1609 both default and opt-in; width probe PASS maxdiff 0 both; MTP plain == draft-mtp `474178b72629` (acceptance 0.56552).  Record: `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`.
 
@@ -596,7 +596,7 @@ kernel `GATED_DELTA_NET` 118/118 on both arms and op-level NMSE **~1.5e-12** vs 
 (~1e-6 vs ~1e-3 RMS).  The PR's q4_0-V path is unreachable on the default `GGML_CUDA_FA_QUANTS` build (as the PR
 notes); the mixed-pair variant build exercises it (`7872/7872`).  It chose default-off for `0004`'s GDN kernel on
 purpose: it tightens B1 (`GGML_CUDA_GDN_CHUNKED_BF16`, already inside the prefill-logit limits), not any Tier
-A/A8 item in `wip/correctness-audit-2026-12-15/`, so it ships as an opt-in exactness arm, not a default.  One
+A/A8 item in `archive/work/correctness-audit-2026-12-15/`, so it ships as an opt-in exactness arm, not a default.  One
 recorded nit: the PR's `0001` note says every K block converts, while the `q2_K` WMMA path still uses the original
 `(float) C.x[l]`; not a correctness defect and not in the tested quant families.
 

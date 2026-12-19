@@ -144,4 +144,4 @@ HIP_VISIBLE_DEVICES=0 ./build/bin/test-backend-ops -o DSV4_HC_PRE -o DSV4_HC_POS
 ```
 
 Record: `INVARIANTS.md` r566; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61;
-`patches/README.md` 261218.031; `WORKLOG.md` 261218.031; `wip/correctness-audit-2026-12-15/RESOLUTION-A3.md`.
+`patches/README.md` 261218.031; `WORKLOG.md` 261218.031; `archive/work/correctness-audit-2026-12-15/RESOLUTION-A3.md`.

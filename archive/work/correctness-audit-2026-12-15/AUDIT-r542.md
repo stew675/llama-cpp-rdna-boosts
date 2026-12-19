@@ -188,7 +188,7 @@ default initializer for A1-A7 changed between r527 and r542.
    `halo` was not run; r542 is test-only and did not run cross-arch either. The r538/r540 cross-arch
    arms were partial (gfx1100 unavailable in r540). `LLAMA_HC_GATEMIX=1`'s RDNA3/3.5 generalized
    default is validated on only two model points. These are the open validation gaps on r542.
-8. **Housekeeping:** `wip/correctness-audit-2026-12-15/` is not indexed in `wip/CAMPAIGNS.md`
+8. **Housekeeping:** `archive/work/correctness-audit-2026-12-15/` is not indexed in `wip/CAMPAIGNS.md`
    (the original audit has no `WORKLOG.md` entry either); `rdna3-mmb-bf16-precision/` is indexed.
 
 ---
@@ -198,6 +198,6 @@ default initializer for A1-A7 changed between r527 and r542.
 * No file under `patches/`, `rdna-boosts-all.patch`, `release.json`, `optional/`, `beta/`,
   `benchmarks/`, `ENVIRONMENT.md`, `DIAGNOSTIC.md`, `GREEDY-PURITY.md`, `INVARIANTS.md`,
   `MANIFESTS.md`, `TODO.md`, `WORKLOG.md`, or `wip/CAMPAIGNS.md` was modified.
-* Only this `wip/correctness-audit-2026-12-15/AUDIT-r542.md` file was created.
+* Only this `archive/work/correctness-audit-2026-12-15/AUDIT-r542.md` file was created.
 * Findings are based on the repository's own written records and current default initializers; no
   live measurement was re-run. Where the records disagree, that is recorded in §6.

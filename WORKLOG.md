@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.009 (r569) -- release actions: tag v20-c4b6890f8-r569, delivery push, fork refresh (tip 617e05cec, tree 416d7fdd), CI green, issue #558 A5 summary + closed, campaign archived
+
+**What was published.**  The r569 resolution commit `f7469e21d1bfd176f7557f54c8460f5f00944297` on delivery `main`
+(applied tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`, derived tip `617e05cec`, `validate-set.sh` PASS, 20
+official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r569` (A5 exact
+F32 seqpar gather wire default ON, Qwen4 full-batch MMB dispatch hint, blocks `0000` + `0006` + `0012`).  Annotated
+tag **`v20-c4b6890f8-r569`** (tag object `866d4feb`) was placed on `f7469e21` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  CI: `Release patch set` and both `Validate delivery set` runs
+(tag and main) completed **success**.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614` == `release.json`, deterministic tip
+`617e05cecb465a473fd8eb772573ed5fc860f52f` == `.tip`; gates green (shlib 16/16, canonical prefill-logit 0.000017 /
+99.922 %, GPU journal clean); force-with-lease replaced `2601c33a0` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`617e05cecb465a473fd8eb772573ed5fc860f52f`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` at 09:13 and 09:14 read **3/6 present** (the
+versioned r569 tags missing; moving tags still point at r568 `sha256:5a9cff71e1f8`) — the off-host `radiance`
+watcher image build was still pending when the session moved on per the maintainer; **re-run
+`scripts/build-containers.sh --verify-only` after the watcher finishes and confirm 6/6 r569 tags + module
+coverage**.
+
+**Issue #558.**  A5 summary comment `#issuecomment-7869477325` posted (exact F32 seqpar default + matrix, Qwen4
+full-batch MMB dispatch hint, per-site BF16 exploration declined, performance numbers, gates, release/fork tip,
+container verification pending, campaign archive path) and **issue #558 closed** as completed (all Tier A items
+A1-A8 resolved).  Remaining `TODO` #474 items are policy/record work only.
+
+**Campaign archived.**  `wip/correctness-audit-2026-12-15/` moved whole to
+`archive/work/correctness-audit-2026-12-15/` (with its resolution records, checkpoints, handover and logs),
+references updated throughout the records, and the active row removed from `wip/CAMPAIGNS.md` (an ARCHIVED note
+added at the top).  The exact-wire overlap campaign `wip/seqpar-gather-overlap/` stays open as the follow-up
+scoping note; `TODO` #474 stays open for the remaining policy/record items.
+
 ## 261219.008 (r569) -- correctness audit A5 resolved: exact F32 seqpar gather wire default ON (bit-identical to seqpar off), Qwen4 full-batch MMB dispatch hint
 
 **Local release tree ready for maintainer sign-off; no delivery commit/tag/push, fork refresh, container publish or issue #558 comment yet.**  A5 (`LLAMA_SEQPAR`) was the sole remaining Tier A audit item.  Blocks amended: `0012` (`src/models/qwen4exp.cpp`: exact F32 gather wire default ON — `LLAMA_SEQPAR_GATHER_BF16=1` stays the opt-in lossy A/B arm with `GGML_SEQPAR_GATHER_ROUND=1` its round-only control; shared-expert gate marked with the full token count under seqpar), `0000` (`ggml_mul_mat_set_full_tokens` API storing the full batch token count in `op_params[2]`; unmarked/OFF graphs unchanged), `0006` (`ggml_cuda_mmb_supported_mm` reads the hint for its token-count floors while shape/grid keep the local slice).  New `release.json` is **`v20-c4b6890f8-r569`** (base `c4b6890f8`, derived tip `617e05cec`, tree `416d7fddd6d26a52b2faab1138f8a5f9c68ac614`; local working chain tip `08065618b`); `validate-set.sh` PASS.
@@ -26,14 +60,14 @@ otherwise look its day up in the index.
 
 **Gates**: `scripts/gate-seqpar.sh` re-cut PASS (default exact F32 arm -0.000000 / 100.000 %, opt-in BF16 0.012732 / 96.461 % == round-only control, ON text == OFF text, census non-vacuous, inertness/floor/relaxed arms, GPU faults clean; `A5-final-261219.log`); `gate-prefill-logits.sh` canonical 0.000017 / 99.922 % PASS + all A5 matrix points; whole-set `all` build rc 0; `validate-set.sh` PASS; `check-rung-file-sets.py --old v20-c4b6890f8-r568` 0 unexplained; `check-block-closure.py` 0; `check-block-syntax.py` 66 == ratchet; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-gpu-faults.sh` clean.  Comm/meta gather code not changed, so q8ce/module gates not owed.
 
-**Records:** `wip/correctness-audit-2026-12-15/RESOLUTION-A5.md`, `A5-CHECKPOINT.md`, `HANDOVER.md`, `README.md`, `A5-final-261219.log`, `A5-matrix-261219.txt`; `benchmarks/2026-12-19-seqpar-f32-exact.md`; `wip/seqpar-gather-overlap/README.md`; `MANIFESTS.md` gate 12; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §21; `GREEDY-PURITY.md` §92/§125; `INVARIANTS.md` r569; `patches/README.md` 261219.008; `TODO.md` #474; `wip/CAMPAIGNS.md`.  **Issue #558 stays open** until A5 is released.
+**Records:** `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`, `A5-CHECKPOINT.md`, `HANDOVER.md`, `README.md`, `A5-final-261219.log`, `A5-matrix-261219.txt`; `benchmarks/2026-12-19-seqpar-f32-exact.md`; `wip/seqpar-gather-overlap/README.md`; `MANIFESTS.md` gate 12; `ENVIRONMENT.md`/`DIAGNOSTIC.md` §21; `GREEDY-PURITY.md` §92/§125; `INVARIANTS.md` r569; `patches/README.md` 261219.008; `TODO.md` #474; `wip/CAMPAIGNS.md`.  **Issue #558 stays open** until A5 is released.
 
 ## 261219.007 (r568) -- correctness audit A5 preparation: r568 baseline recorded; F32 gather wire is bit-identical to seqpar off on the gate point
 
 **Docs-only preparation; no delivery source, patch, release.json or container changed.**  A5 (`LLAMA_SEQPAR`) is
 the sole remaining Tier A item after A1/A2/A3/A4/A6/A7/A8.  Ran `./scripts/gate-seqpar.sh --record` on the r568
 tree (`22c63e23e9cc4595624eac1f8581c36ef3354720`, tip `2601c33a0`; raw log
-`wip/correctness-audit-2026-12-15/A5-baseline-261219.log`): **PASS rc 0**.  Model
+`archive/work/correctness-audit-2026-12-15/A5-baseline-261219.log`): **PASS rc 0**.  Model
 `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS`, 2x R9700 gfx1201, ROCm 10.2, `MOE_EXPERT_HEATMAP=load
 ROCBLAS_USE_HIPBLASLT=0`, `-sm tensor -ncmoe 47 -ot per_layer_token_embd.*=CPU`: OFF text `91ef8940d66e`, ON
 default BF16 text `80e0fa129344`, relaxed-tensor == ON, inertness arms identical.  **Key finding (supersedes the
@@ -47,7 +81,7 @@ OFF 2238.2/2313.8, F32 2441.6/2477.5, BF16 2550.8/2554.9 t/s (p8192: OFF 2424.4/
 2763.9/2774.6) — F32 is +8.1 % over OFF and ~3.8 % below the lossy BF16 arm.  Bases recorded in
 `~/.cache/rdna-boosts/gates/` (filenames/sha in `A5-CHECKPOINT.md` §2; do not re-record them on a candidate).
 
-**Prepared for next session:** `wip/correctness-audit-2026-12-15/A5-CHECKPOINT.md` (item, baseline, bases,
+**Prepared for next session:** `archive/work/correctness-audit-2026-12-15/A5-CHECKPOINT.md` (item, baseline, bases,
 throughput, likely resolution: F32 wire default ON in block 0012, keep BF16 as opt-in lossy arm, verify 2/3 devices
 ub512..4096/models/arches, recover/report the wire gap, re-cut `gate-seqpar.sh`, full gate/record list),
 `A5-baseline-261219.log`, `HANDOVER.md` continuation prompt, campaign `README.md`, `TODO.md` #474,
@@ -176,7 +210,7 @@ fixed and rerun, not a delivery binary).
 
 **r567 container verify at 03:52 still FAILED 3/6 present** (r567 versioned tags missing, worker
 inspection/retry needed; no worker action taken here).  Records: `benchmarks/2026-12-19-mmb-bf16-exact-order.md`,
-`wip/correctness-audit-2026-12-15/RESOLUTION-A6.md`, `A6-CHECKPOINT.md`, `HANDOVER.md`, campaign `README.md`,
+`archive/work/correctness-audit-2026-12-15/RESOLUTION-A6.md`, `A6-CHECKPOINT.md`, `HANDOVER.md`, campaign `README.md`,
 `TODO.md` #474, `INVARIANTS.md` r568, `GREEDY-PURITY.md` §44 addendum/§124, `DIAGNOSTIC.md` §10.2,
 `ENVIRONMENT.md` §10.2, `MANIFESTS.md` gate 06, `patches/README.md` 261219.004, `wip/CAMPAIGNS.md`.
 **A5 (`LLAMA_SEQPAR`) remains open and untouched; issue #558 stays open.**
@@ -209,7 +243,7 @@ two <= nb`, `offset_blocks=(tile & (P/16-1))*16`, blocks `(kb+offset_blocks)%nb`
 FP32-FMA BF16 dense kernel in block `0006` matching that order for large-M shapes, declining small-M GSU3 shapes
 to stock rocBLAS first (or emulating GSU3 later), keeping `BF16_DENSE=0` stock fallback and hipBLASLt-on default
 untouched; dual goal bit-identical/rounding-level exact and sustaining as much of the r336 pinned prefill gain as
-possible.  Full baseline/design/gates and the fresh-session prompt: `wip/correctness-audit-2026-12-15/A6-CHECKPOINT.md`
+possible.  Full baseline/design/gates and the fresh-session prompt: `archive/work/correctness-audit-2026-12-15/A6-CHECKPOINT.md`
 and `HANDOVER.md`; campaign `README.md`, `TODO.md` #474, `wip/CAMPAIGNS.md` updated.  No delivery source, patch,
 release or delivery-contract file changed; docs-only checkpoint.
 
@@ -247,13 +281,13 @@ UD-Q4_K_XL in-domain ub 8 layer/tensor, STEW675-IQ4_NL lowrank-320 and gfx1100/g
 the performance table, the restore switches, the release checks, and the campaign status: A1, A2, A3, A4, A7 and A8
 resolved; A5 and A6 still open; issue #558 left open.
 
-Record: `WORKLOG.md` 261219.001-.002; `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`;
+Record: `WORKLOG.md` 261219.001-.002; `archive/work/correctness-audit-2026-12-15/RESOLUTION-A2.md`;
 `benchmarks/2026-12-19-hc-mix-q8-exact.md`; logs `~/gate-a2-local/logs/fork-refresh-r567.log`,
 `~/gate-a2-local/logs/issue558-r567.log`.
 
 ## 261219.001 (r567) -- correctness audit A2 resolved: the Q8_0-up fused hc mixer made bit-identical to the chain and kept default ON (blocks `0010` + `0012`)
 
-**What was wrong.**  Item **A2** of `wip/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the default-on
+**What was wrong.**  Item **A2** of `archive/work/correctness-audit-2026-12-15/AUDIT.md` / `AUDIT-r542.md`: the default-on
 Q8_0-up fused hyper-connection mixer (`LLAMA_FUSED_HC_MIX`) was its own arithmetic.  The pre-A2 Qwen4 UD-Q4_K_XL
 in-domain point at the only ubatch that reaches the fused band (`--ctx 2048 --chunks 8 --ub 8`) read **0.007951 /
 97.214 %** on 2-device `-sm layer` and **0.007472 / 97.617 %** on 3-device `-sm tensor` against the true chain
@@ -318,7 +352,7 @@ Nothing in this session published a new image, tag, fork branch or issue comment
 **Next / sign-off gate.**  `patches/` and `release.json` (`v20-c4b6890f8-r567`) are regenerated and `validate-set.sh`
 is green.  **STOP for the maintainer's sign-off before the delivery commit/tag/push, fork refresh, new container
 verification and issue #558 comment.**  Issue #558 remains open (A5-A6 and the policy/record items remain under
-`TODO` #474).  Record: `wip/correctness-audit-2026-12-15/RESOLUTION-A2.md`;
+`TODO` #474).  Record: `archive/work/correctness-audit-2026-12-15/RESOLUTION-A2.md`;
 `benchmarks/2026-12-19-hc-mix-q8-exact.md`; `INVARIANTS.md` r567; `DIAGNOSTIC.md` §7.4/§59; `ENVIRONMENT.md`
 §7.4/§59; `GREEDY-PURITY.md` §61/§123; `MANIFESTS.md` gate 9; `patches/README.md` 261219.001; `TODO.md` #474;
 `wip/CAMPAIGNS.md`; campaign README/HANDOVER.
