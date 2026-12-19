@@ -54,6 +54,40 @@ tags still `sha256:5a9cff71e1f8`; the versioned r570 tags and module coverage mi
 watcher was still building the r569 images (maintainer report: about 45 minutes remaining), so the r570 build is
 queued behind it; **re-run `scripts/build-containers.sh --verify-only` after the watcher finishes and confirm 6/6
 r570 tags + module coverage** (owes follow-up, same state r569 recorded at 261219.009).
+## 261219.014 (r571) -- release actions: tag v20-c4b6890f8-r571, delivery push, fork refresh (tip 1d1f91b7e, tree 312ccaf052), issue #571 answered and closed, containers pending
+
+**What was published.**  The r571 fix commit `f5721a2b` on delivery `main` (parent r570 release-actions
+`938893a6`; applied tree `312ccaf052aca3db9f02d2196ac2926846e019f1`, derived tip `1d1f91b7e`, `validate-set.sh`
+PASS, 20 official + 0300 temporary = 21 default, 0 optional) carries `release.json`
+`release=v20-c4b6890f8-r571` (issue #571: delivery-only ggml API declarations moved out of the hub header
+`ggml.h` into narrow feature headers, the hub-header churn check, and all delivery-caused compile warnings
+removed).  Annotated tag **`v20-c4b6890f8-r571`** was placed on `f5721a2b` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  CI: `Release patch set` completed success; `Validate delivery
+set` runs started on `f5721a2b`.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `312ccaf052aca3db9f02d2196ac2926846e019f1` == `release.json`, deterministic tip
+`1d1f91b7e` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %, GPU
+journal clean); force-with-lease replaced `f6ca9b9bc` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`1d1f91b7ee78382c947d0da679893d597873a833`.
+
+**Issue #571.**  Reply `#issuecomment-7870700711` posted (plain ASCII, no em dashes; saved at
+`archive/work/issue-571-hub-header-churn/ISSUE-REPLY.md`) covering the four narrow headers, the 259 -> 1/2/1/1
+object fan-out, the new `check-hub-header-churn.py` validate-set check, the warning cleanup, and the release
+verification; **issue #571 closed** as completed.  Campaign record at
+`archive/work/issue-571-hub-header-churn/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3/6 present**
+(moving tags still at `sha256:5a9cff71e1f8`; the versioned r571 tags and module coverage missing).  The off-host
+`radiance` watcher was still working through the r569/r570 queue; **re-run `scripts/build-containers.sh
+--verify-only` after the watcher finishes and confirm 6/6 r571 tags plus module coverage** (pending follow-up,
+same state r569/r570 recorded).
+
+**Records:** `patches/README.md` 261219.013; `INVARIANTS.md` r571; `MANIFESTS.md` check 13; `CONTRIBUTORS.md`
+(@noctrex); `archive/work/issue-571-hub-header-churn/`; `scripts/check-hub-header-churn.py`; `WORKLOG.md`
+261219.013 (the fix/verification entry).
+
 ## 261219.013 (r571) -- issue #571: delivery-only ggml API declarations moved out of the hub header (`ggml.h`) into narrow feature headers; all delivery-caused compile warnings removed
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r571`, base `c4b6890f8`, derived tip
