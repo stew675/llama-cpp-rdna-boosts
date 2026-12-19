@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.025 (wip) -- PR #572 review opens `wip/load-lazy-mode-unification/`: retire the managed PLE reader; make `--load-mode` the transport authority and `--lazy-mode` the policy axis
+
+**What happened.**  Reviewing contributor PR #572 (`wip: Win32 DirectIO backend for llama_lazy_reader PLE table
+(default-on, r571)`, `@zhq445078388`, OPEN) showed it extends a mechanism the delivery already keeps dormant:
+`llama_lazy_reader` is POSIX-only (`LLAMA_LAZY_READER_POSIX == 0` on Windows; the ctor aborts and qwen4exp's
+managed branch is compiled out), opt-in via `LLAMA_LAZY_BUF_MB` and only under `LAZY_MODE_AUTO`, hard-coded
+`pread`, and wired only to qwen4exp while `deepseek41`/`gemma4`/`hy-v4-flash` also mark `TENSOR_READ_LAZY`.
+At the same time `--lazy-mode` is mapping-only and ignores `--load-mode` (the `TENSOR_READ_LAZY` comment still
+says mmap required; `AUTO` is forced `OFF` when `!use_mmap`), the delivery's `mlock`/`mlockr` lazy modes are
+supplanted by the faster eager `off`, and `--load-mode` mixes transport (`mmap`/`buffered`/`dio`/`none`/`auto`)
+with residency (`mlock`/`mmap+mlock`, documented as residency not transport).  PR #572 brought this tech-debt
+knot to attention; the decision is to unify it rather than bolt a Windows special case onto the reader being
+retired.
+
+**Design recorded.**  New campaign `wip/load-lazy-mode-unification/README.md` (scoping note, nothing in
+`patches/`, no block proposed, no `TODO` handle): `--load-mode` is the single transport authority on Linux and
+Windows (Win32 DirectIO and the unused-mapping NTFS fix salvaged from PR #572 as the `dio` backend / general
+Windows fix, with `@zhq445078388` credited if used); `--lazy-mode` is the single policy for `TENSOR_READ_LAZY`
+tables (`off` eager-resident not pinned, `on` on-demand over every transport, `auto`, and `<MiB>` bounded cache
+whose cap must be real via DIO/`DONTNEED`); one shared fit predicate (`whole_gate`/`resident_bytes`); generic
+gather contract for all lazy arches; `--lazy-mode mlock`/`mlockr` and the managed reader retired with warning;
+API keeps `llama_lazy_mode` enum plus a cap field; default stays `auto` for >RAM safety; initial-load carve-out
+and exact CLI spelling listed as open feedback points (§5).
+
+**PR response.**  Posted a reply on PR #572 pointing at the campaign, explaining the mess and the proposed
+two-axis direction, inviting feedback on the design, and asking that the next PR be changes adapted to this
+design as it fits Windows operations; either the submitter or the maintainer can take the implementation PR once
+the design is solid.  PR stays open pending that.
+
+**Records:** `wip/load-lazy-mode-unification/README.md`; `wip/CAMPAIGNS.md`; PR #572 reply (posted this entry).
+
 ## 261219.024 (r576) -- release actions: tag v20-c4b6890f8-r576, delivery push, fork refresh (tip 177dfa61b, tree 3e5e9be40a16), PR #577 answered and closed, containers pending
 
 **What was published.**  The r576 fold commit `6f66e4462a16dbab615f33fd72db9be2545ec90c` on delivery `main`
