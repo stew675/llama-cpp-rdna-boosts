@@ -47,10 +47,13 @@ representation.
 pointing at the campaign, explaining the mess and the proposed
 two-axis direction, inviting feedback on the design, and asking that the next PR be changes adapted to this
 design as it fits Windows operations; either the submitter or the maintainer can take the implementation PR once
-the design is solid.  PR stays open pending that.
+the design is solid.  A follow-up comment
+([`#issuecomment-7876112367`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/572#issuecomment-7876112367))
+cross-posted the `--load-mode` × `--lazy-mode` relationship matrix and legacy mapping.  PR stays open pending
+that.
 
-**Records:** `wip/load-lazy-mode-unification/README.md`; `wip/CAMPAIGNS.md`; PR #572 reply
-`#issuecomment-7876093121`.
+**Records:** `wip/load-lazy-mode-unification/README.md`; `wip/CAMPAIGNS.md`; PR #572 replies
+`#issuecomment-7876093121` and `#issuecomment-7876112367`.
 
 ## 261219.024 (r576) -- release actions: tag v20-c4b6890f8-r576, delivery push, fork refresh (tip 177dfa61b, tree 3e5e9be40a16), PR #577 answered and closed, containers pending
 
