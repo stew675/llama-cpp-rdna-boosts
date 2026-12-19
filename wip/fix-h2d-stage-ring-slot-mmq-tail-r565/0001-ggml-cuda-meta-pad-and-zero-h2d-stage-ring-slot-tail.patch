@@ -1,0 +1,432 @@
+From 60cd0d099e6a9c5d5ef0c31d1f3e57553bcc9e9c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Fri, 18 Dec 2026 15:56:49 +0800
+Subject: [PATCH] ggml-cuda,meta: pad and zero H2D stage ring slot tail
+
+Quantized tensors with ne[0] % MATRIX_ROW_PADDING != 0 (such as tensor-split
+ffn_down_exps on 2 GPUs with ne[0] in {256, 384}) require up to MATRIX_ROW_PADDING
+trailing bytes beyond ggml_nbytes(tensor) to be allocated and zeroed so MMQ/MMVQ
+K-tile over-reads never multiply by stale FP16 NaN scales from a prior larger
+layer in a reused H2D ring slot.
+
+Previously, ggml_backend_meta_stage_input and ggml_backend.cpp pipeline staging
+sized ring slots and packed offsets from ggml_nbytes() without target-device
+MATRIX_ROW_PADDING tail headroom and never zeroed the tail on slot reuse. Under
+moe_cache_pass_view (src0c.buffer = nullptr), mmq.cu/mmvq.cu skip their
+compute-buffer padding clear, exposing stale bytes and causing silent NaN
+collapse; under direct redirect or cache-off, mmq.cu/mmvq.cu could memset past
+the end of the ring slot or into an adjacent packed pipeline entry.
+
+Fix both halves (Bug B6a + B6b) across Meta and non-Meta H2D staging paths:
+- Query target-device buft get_alloc_size (never the host source buffer) to
+  reserve alloc_bytes >= copy_bytes in stage_buffer and 256-byte packed
+  pipeline offsets while keeping H2D payload copies strictly copy_bytes.
+- Pass tail_zero = alloc_bytes - copy_bytes through stage_upload and
+  stage_gather and enqueue cudaMemsetAsync(dst + copy_bytes, 0, tail_zero,
+  copy_stream) strictly before done_ev is recorded across all fill paths
+  (moe_cache_stage_table, upload_pageable, plain H2D, 2-D pinned H2D,
+  host_gather, and h2d_scratch D2D).
+- Bump H2D_STAGE_TAIL_RESERVE and slab transport unit headroom from 512 B to
+  2048 B so GGML_CUDA_SLAB=1 ring slots always fit padded alloc_bytes.
+
+Ported to v20-c4b6890f8-r565: struct ggml_backend_cuda_context (and with it
+H2D_STAGE_TAIL_RESERVE / h2d_stage_bound) moved from common.cuh to
+common-context.cuh upstream; the fix semantics are unchanged.
+---
+ ggml/src/ggml-backend-impl.h                  | 19 +++--
+ ggml/src/ggml-backend-meta.cpp                | 74 +++++++++++++------
+ ggml/src/ggml-backend.cpp                     | 35 ++++++++-
+ ggml/src/ggml-cuda/common-context.cuh         |  6 +-
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    | 27 +++++--
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cuh   |  4 +-
+ src/llama-context.cpp                         |  7 +-
+ 7 files changed, 128 insertions(+), 44 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index 9902eb9b0..d3c28f465 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -249,21 +249,26 @@ extern "C" {
+         // (optional) op-offload H2D staging (issue #50 WIP): overlap a whole-tensor host->device
+         // weight upload with the previous split's compute.  `stage_buffer` returns a device buffer of
+         // at least `size` bytes for ring `slot` (NULL on allocation failure); `stage_upload` issues the
+-        // host->device copy into `dst` on the backend's auxiliary copy stream and records `ev` there;
+-        // `stage_wait` makes that copy stream wait for `ev` (recorded on the main stream); `stage_d2d`
+-        // copies the staged bytes to their destination on the main stream.  A backend that does not
+-        // implement these leaves all four NULL and the scheduler keeps the in-order copy path.
++        // host->device copy into `dst` on the backend's auxiliary copy stream, zeroes `tail_zero`
++        // trailing row-padding bytes `[size, size + tail_zero)` on that same stream when non-zero
++        // (so in-place consumers such as `moe_cache_pass_view` never over-read stale slot bytes), and
++        // records `ev` there; `stage_wait` makes that copy stream wait for `ev` (recorded on the main
++        // stream); `stage_d2d` copies the staged bytes to their destination on the main stream.  A
++        // backend that does not implement these leaves all four NULL and the scheduler keeps the
++        // in-order copy path.
+         void * (*stage_buffer)(ggml_backend_t backend, int slot, size_t size);
+-        void   (*stage_upload)(ggml_backend_t backend, void * dst, const void * data, size_t size, ggml_backend_event_t ev);
++        void   (*stage_upload)(ggml_backend_t backend, void * dst, const void * data, size_t size, size_t tail_zero, ggml_backend_event_t ev);
+         // (optional) like `stage_upload`, but for a split upload whose device slice is strided in the
+         // source weight: the device owns `n_copies` blocks of `width` bytes, `stride_src` apart, starting
+         // `offset` bytes into the contiguous host source `src`.  The implementation assembles the compacted
+         // slice into ring `slot` (a host gather for a small `n_copies`, else a whole-range H2D plus a device
+-        // 2-D compaction) and records `ev` on the copy stream.  Returns false if it cannot stage.
++        // 2-D compaction), zeroes `tail_zero` trailing row-padding bytes `[width * n_copies, width * n_copies
++        // + tail_zero)` on the copy stream when non-zero, and records `ev` on the copy stream.  Returns false
++        // if it cannot stage.
+         // `src_pinned` is true when `src` is device-accessible pinned host memory (a GPU host buffer, not
+         // the pageable model mmap), which lets a backend copy the strided slice directly with a 2-D H2D
+         // instead of staging the whole contiguous range.
+-        bool   (*stage_gather)(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, ggml_backend_event_t ev, bool src_pinned);
++        bool   (*stage_gather)(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, size_t tail_zero, ggml_backend_event_t ev, bool src_pinned);
+         void   (*stage_wait)  (ggml_backend_t backend, ggml_backend_event_t ev);
+         void   (*stage_d2d)   (ggml_backend_t backend, void * dst, const void * src, size_t size);
+         // (optional) measured H2D bandwidth in GB/s (one-off calibration, cached); 0 if unknown.  The
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index ab0d213b5..cb090c997 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -3610,15 +3610,16 @@ struct ggml_backend_meta_context {
+     // `graph_compute` waits for those copies, points the simple tensors at the slots and frees them
+     // once the child graphs are launched.
+     struct stage_chunk {
+-        ggml_backend_t backend = nullptr; // the simple backend that owns the slot
+-        size_t         device  = 0;
+-        void *         slot    = nullptr; // that backend's ring slot for this upload
+-        size_t         size    = 0;       // bytes per block (gather) or of the whole copy
+-        size_t         src     = 0;       // offset into the host source (0 for a MIRRORED split)
+-        size_t         stride  = 0;       // host-source stride between blocks (gather only)
+-        size_t         n_copies= 0;       // number of blocks to gather (0 = plain contiguous upload)
+-        void *         orig    = nullptr; // the simple tensor's data, restored after the launch
+-        bool           view    = false;   // the expert cache serves this slot in place (TODO #388)
++        ggml_backend_t backend   = nullptr; // the simple backend that owns the slot
++        size_t         device    = 0;
++        void *         slot      = nullptr; // that backend's ring slot for this upload
++        size_t         size      = 0;       // bytes per block (gather) or of the whole copy
++        size_t         tail_zero = 0;       // backend row-padding tail to zero after payload (alloc - copy)
++        size_t         src       = 0;       // offset into the host source (0 for a MIRRORED split)
++        size_t         stride    = 0;       // host-source stride between blocks (gather only)
++        size_t         n_copies  = 0;       // number of blocks to gather (0 = plain contiguous upload)
++        void *         orig      = nullptr; // the simple tensor's data, restored after the launch
++        bool           view      = false;   // the expert cache serves this slot in place (TODO #388)
+     };
+     struct stage_entry {
+         ggml_tensor * tensor = nullptr;   // the split input (a tensor of this backend)
+@@ -4128,6 +4129,29 @@ static int ggml_backend_meta_transport_bufs(ggml_backend_t meta_backend) {
+     return n > 0 ? n : 3;
+ }
+ 
++// Target device's required allocation size for a staged tensor slice, including any backend-specific
++// row padding (e.g. CUDA/HIP MATRIX_ROW_PADDING for quantized rows whose ne[0] % 512 != 0).
++// Always queries the target simple backend's device buffer type rather than the host source buffer.
++static size_t ggml_backend_meta_stage_tensor_alloc_size(ggml_backend_t backend, const ggml_tensor * tensor) {
++    const size_t nbytes = ggml_nbytes(tensor);
++    if (backend == nullptr || tensor == nullptr) {
++        return nbytes;
++    }
++    if (ggml_is_quantized(tensor->type) && tensor->nb[0] != ggml_element_size(tensor)) {
++        return nbytes;
++    }
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (dev == nullptr) {
++        return nbytes;
++    }
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
++    if (buft == nullptr) {
++        return nbytes;
++    }
++    const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, tensor);
++    return alloc_size > nbytes ? alloc_size : nbytes;
++}
++
+ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor * input, ggml_tensor * input_cpy) {
+     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+@@ -4204,22 +4228,27 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+         if (chunk_size_j == 0) {
+             continue;
+         }
+-        // The ring slot request comes from the shared split-size rule, so the slab hole (sized from the
+-        // same rule, `llama_model::max_host_expert_slice_bytes`) always holds it.
+-        const size_t copy_bytes = ggml_backend_meta_split_dev_bytes(input_cpy, &split_state, n_backends, j);
++        // The ring slot request comes from the shared split-size rule plus any target-device
++        // row-padding tail (e.g. MATRIX_ROW_PADDING for quantized rows whose ne[0] % 512 != 0), so
++        // in-place consumers (`moe_cache_pass_view` and direct tensor redirects) always see an
++        // in-bounds, zeroed tail while the H2D payload copy remains strictly `copy_bytes`.
++        const size_t copy_bytes  = ggml_backend_meta_split_dev_bytes(input_cpy, &split_state, n_backends, j);
+         GGML_ASSERT(copy_bytes == (gather ? n_chunks * chunk_size_j : chunk_size_j));
+-        void * slot_ptr = simple_backend->iface.stage_buffer(simple_backend, slot, copy_bytes);
++        const size_t alloc_bytes = std::max(copy_bytes, ggml_backend_meta_stage_tensor_alloc_size(simple_backend, simple_tensor));
++        const size_t tail_zero   = alloc_bytes - copy_bytes;
++        void * slot_ptr = simple_backend->iface.stage_buffer(simple_backend, slot, alloc_bytes);
+         if (slot_ptr == nullptr) {
+             return false;
+         }
+         ggml_backend_meta_context::stage_chunk chunk;
+-        chunk.backend  = simple_backend;
+-        chunk.device   = j;
+-        chunk.slot     = slot_ptr;
+-        chunk.size     = chunk_size_j;
+-        chunk.src      = mirrored ? 0 : offset_j;
+-        chunk.stride   = gather ? chunk_size_full : 0;
+-        chunk.n_copies = gather ? n_chunks : 0;
++        chunk.backend   = simple_backend;
++        chunk.device    = j;
++        chunk.slot      = slot_ptr;
++        chunk.size      = chunk_size_j;
++        chunk.tail_zero = tail_zero;
++        chunk.src       = mirrored ? 0 : offset_j;
++        chunk.stride    = gather ? chunk_size_full : 0;
++        chunk.n_copies  = gather ? n_chunks : 0;
+         entry.chunks.push_back(chunk);
+         if (!mirrored) {
+             offset_j += chunk_size_j;
+@@ -4251,7 +4280,7 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+         chunk.backend->iface.stage_wait(chunk.backend, backend_ctx->stage_free_ev[chunk.device][slot]);
+         if (chunk.n_copies > 0) {
+             if (!chunk.backend->iface.stage_gather(chunk.backend, slot, (const char *) input->data, chunk.src,
+-                                              chunk.size, chunk.stride, chunk.n_copies,
++                                              chunk.size, chunk.stride, chunk.n_copies, chunk.tail_zero,
+                                               backend_ctx->stage_done_ev[chunk.device][slot], src_pinned)) {
+                 // A device could not stage its slice (e.g. `stage_gather`'s whole-range scratch is
+                 // bounded at 256 MiB and this range exceeds it).  Abort the whole attempt: the caller
+@@ -4262,7 +4291,8 @@ static bool ggml_backend_meta_stage_input(ggml_backend_t backend, ggml_tensor *
+             }
+         } else {
+             chunk.backend->iface.stage_upload(chunk.backend, chunk.slot, (const char *) input->data + chunk.src,
+-                                              chunk.size, backend_ctx->stage_done_ev[chunk.device][slot]);
++                                              chunk.size, chunk.tail_zero,
++                                              backend_ctx->stage_done_ev[chunk.device][slot]);
+         }
+     }
+     backend_ctx->stage_pending.push_back(std::move(entry));
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 562635731..70954391a 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -3267,6 +3267,30 @@ static int sched_pipe_choose_bufs(ggml_backend_sched_t sched, const char ** sour
+     return hook_depth > 0 && hook_depth < vram ? hook_depth : vram;
+ }
+ 
++// Target device's required allocation size for a staged tensor, including any backend-specific
++// row padding (e.g. CUDA/HIP MATRIX_ROW_PADDING for quantized rows whose ne[0] % 512 != 0).
++// Always queries the target backend's device buffer type rather than tensor->buffer, because a
++// host-resident weight tensor's own buffer is CPU/Host and reports zero padding.
++static size_t sched_stage_tensor_alloc_size(ggml_backend_t backend, const struct ggml_tensor * tensor) {
++    const size_t nbytes = ggml_nbytes(tensor);
++    if (backend == NULL || tensor == NULL) {
++        return nbytes;
++    }
++    if (ggml_is_quantized(tensor->type) && tensor->nb[0] != ggml_element_size(tensor)) {
++        return nbytes;
++    }
++    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++    if (dev == NULL) {
++        return nbytes;
++    }
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
++    if (buft == NULL) {
++        return nbytes;
++    }
++    const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, tensor);
++    return alloc_size > nbytes ? alloc_size : nbytes;
++}
++
+ // Does this split carry a host-resident weight that would be STAGED (a gatherable input is left to the gather)?
+ static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+                               size_t * bytes) {
+@@ -3296,8 +3320,9 @@ static int sched_pipe_split_set(ggml_backend_sched_t sched, struct ggml_backend_
+             if (bytes != NULL) { *bytes = 0; }
+             return 0;
+         }
++        const size_t alloc_size = sched_stage_tensor_alloc_size(split_backend, input);
+         n++;
+-        total += (ggml_nbytes(input) + 255u) & ~(size_t) 255u;   // 256-byte aligned layout
++        total += (alloc_size + 255u) & ~(size_t) 255u;   // 256-byte aligned layout (reserves backend tail padding)
+     }
+     if (n == 0) {
+         // Nothing to stage: return BEFORE the width gate.  `sched_stage_min_tokens()` runs the one-off H2D
+@@ -3445,15 +3470,17 @@ static bool sched_pipe_issue(ggml_backend_sched_t sched, struct ggml_backend_sch
+         if (sched_input_gatherable(sched, split, input, input_cpy)) {
+             continue;
+         }
+-        const size_t size = ggml_nbytes(input);
+-        backend->iface.stage_upload(backend, (char *) base + off, input->data, size,
++        const size_t size       = ggml_nbytes(input);
++        const size_t alloc_size = sched_stage_tensor_alloc_size(backend, input);
++        const size_t tail_zero  = alloc_size > size ? alloc_size - size : 0;
++        backend->iface.stage_upload(backend, (char *) base + off, input->data, size, tail_zero,
+                                     sched_stage_ev(sched, split->backend_id, buf, true));
+         sched->pipe_ent[buf][k].dst  = input_cpy;
+         sched->pipe_ent[buf][k].off  = off;
+         sched->pipe_ent[buf][k].size = size;
+         sched->pipe_ent[buf][k].orig = NULL;
+         k++;
+-        off += (size + 255u) & ~(size_t) 255u;
++        off += (alloc_size + 255u) & ~(size_t) 255u;
+     }
+     sched->pipe_n_ent[buf] = k;
+     sched->pipe_held       = true;
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 8f1779716..7124b028f 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -1113,6 +1113,10 @@ struct ggml_backend_cuda_context {
+         return h2d_stage_total;
+     }
+ 
++    // Reserve headroom per staged slot for quantized MATRIX_ROW_PADDING tails (<= 584 B),
++    // 256-byte pipeline entry packing alignment, and h2d_stage_buffer's internal slack.
++    static constexpr size_t H2D_STAGE_TAIL_RESERVE = 2048;
++
+     // Worst-case bytes the transport region can grow to for a model whose largest host-resident weight
+     // tensor is `max_table` bytes, capped by the region's own CAP (`ggml_cuda_h2d_stage_cap_bytes`): the region
+     // cannot exceed it, and `max_table` can be a 27 GiB MERGED host tensor, so the uncapped bound would be a
+@@ -1122,7 +1126,7 @@ struct ggml_backend_cuda_context {
+         if (max_table == 0) {
+             return 0;
+         }
+-        const size_t bound = (size_t) h2d_stage_slots() * (max_table + 512);
++        const size_t bound = (size_t) h2d_stage_slots() * (max_table + H2D_STAGE_TAIL_RESERVE);
+         const size_t cap   = ggml_cuda_h2d_stage_cap_bytes();
+         return cap > 0 && bound > cap ? cap : bound;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index c44a20ba9..872948db8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -73,7 +73,7 @@ void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t s
+ // `GGML_MOE_CACHE_STAGE=0`.  The deferred (in-place) read of the r36 design is not used: `defer` is
+ // ignored and the destination is always filled.
+ static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_ctx, const void * src, size_t offset,
+-        size_t width, size_t stride_src, size_t n_copies, void * dst, ggml_backend_event_t ev, bool defer) {
++        size_t width, size_t stride_src, size_t n_copies, void * dst, size_t tail_zero, ggml_backend_event_t ev, bool defer) {
+     GGML_UNUSED(defer);
+     if (!moe_cache_enabled()) {
+         return false;
+@@ -90,11 +90,14 @@ static bool ggml_backend_cuda_stage_from_cache(ggml_backend_cuda_context * cuda_
+                                cuda_ctx->stream(), s, order_ev[dev])) {
+         return false;
+     }
++    if (tail_zero > 0) {
++        CUDA_CHECK(cudaMemsetAsync((char *) dst + width * n_copies, 0, tail_zero, s));
++    }
+     CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
+     return true;
+ }
+ 
+-void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const void * data, size_t size, ggml_backend_event_t ev) {
++void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const void * data, size_t size, size_t tail_zero, ggml_backend_event_t ev) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_cuda_set_device(cuda_ctx->device);
+     // `defer` is the scheduler ring's stage-then-D2D form: the copy is resolved when the ring slot is drained
+@@ -103,7 +106,7 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+     // filling the slot from the arena + the pinned host pool -- so a pooled table is staged without a
+     // pageable transfer.  The plain fallback below (a 1-D pageable H2D) stays for a table the cache does
+     // not manage; it is legal, only slower.
+-    if (ggml_backend_cuda_stage_from_cache(cuda_ctx, data, 0, size, size, 1, dst, ev, /*defer =*/ true)) {
++    if (ggml_backend_cuda_stage_from_cache(cuda_ctx, data, 0, size, size, 1, dst, tail_zero, ev, /*defer =*/ true)) {
+         return;
+     }
+     cudaStream_t s = cuda_ctx->copy_stream();
+@@ -114,6 +117,9 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+     const struct ggml_cuda_moe_cache_ops * ops = ggml_cuda_moe_cache_ops();
+     if (ops->upload_pageable != nullptr &&
+         ops->upload_pageable(dst, data, size, s, cuda_ctx->device)) {
++        if (tail_zero > 0) {
++            CUDA_CHECK(cudaMemsetAsync((char *) dst + size, 0, tail_zero, s));
++        }
+         CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
+         return;
+     }
+@@ -126,6 +132,9 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+         }
+     }
+     CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, s));
++    if (tail_zero > 0) {
++        CUDA_CHECK(cudaMemsetAsync((char *) dst + size, 0, tail_zero, s));
++    }
+     CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
+ }
+ 
+@@ -138,7 +147,7 @@ void ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const vo
+ //     gather is hundreds of thousands of `memcpy` calls, so H2D the contiguous range once into the device
+ //     scratch and let a device D2D 2-D copy do the compaction.  Prefer the host gather where it is cheap
+ //     because it moves only the device's half, while the scratch path moves the whole range.
+-bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, ggml_backend_event_t ev, bool src_pinned) {
++bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, size_t tail_zero, ggml_backend_event_t ev, bool src_pinned) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_cuda_set_device(cuda_ctx->device);
+     // wip/host-expert-master-drop (TODO #55): the caller derives `src_pinned` from the buffer type of the
+@@ -151,11 +160,11 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
+         src_pinned = false;
+     }
+     const size_t total = width * n_copies;                 // the device's compacted slice
+-    void * dst = cuda_ctx->h2d_stage_buffer(slot, total);
++    void * dst = cuda_ctx->h2d_stage_buffer(slot, total + tail_zero);
+     if (dst == nullptr) {
+         return false;
+     }
+-    if (ggml_backend_cuda_stage_from_cache(cuda_ctx, src, offset, width, stride_src, n_copies, dst, ev, /*defer =*/ true)) {
++    if (ggml_backend_cuda_stage_from_cache(cuda_ctx, src, offset, width, stride_src, n_copies, dst, tail_zero, ev, /*defer =*/ true)) {
+         return true;
+     }
+     cudaStream_t s = cuda_ctx->copy_stream();
+@@ -166,6 +175,9 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
+     static const bool force_scratch = [] { const char * e = getenv("GGML_STAGE_GATHER_SCRATCH"); return e != nullptr && atoi(e) != 0; }();
+     if (src_pinned && !force_scratch) {
+         CUDA_CHECK(cudaMemcpy2DAsync(dst, width, (const char *) src + offset, stride_src, width, n_copies, cudaMemcpyHostToDevice, s));
++        if (tail_zero > 0) {
++            CUDA_CHECK(cudaMemsetAsync((char *) dst + total, 0, tail_zero, s));
++        }
+         CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
+         return true;
+     }
+@@ -199,6 +211,9 @@ bool ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void
+         CUDA_CHECK(cudaMemcpyAsync(scratch, src, whole, cudaMemcpyHostToDevice, s));
+         CUDA_CHECK(cudaMemcpy2DAsync(dst, width, (const char *) scratch + offset, stride_src, width, n_copies, cudaMemcpyDeviceToDevice, s));
+     }
++    if (tail_zero > 0) {
++        CUDA_CHECK(cudaMemsetAsync((char *) dst + total, 0, tail_zero, s));
++    }
+     CUDA_CHECK(cudaEventRecord((cudaEvent_t) ev->context, s));
+     return true;
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
+index 4d32925fb..b2278fb2b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cuh
+@@ -12,8 +12,8 @@
+ 
+ void * ggml_backend_cuda_stage_buffer(ggml_backend_t backend, int slot, size_t size);
+ void   ggml_backend_cuda_stage_release(ggml_backend_t backend, int slot);
+-void   ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const void * data, size_t size, ggml_backend_event_t ev);
+-bool   ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, ggml_backend_event_t ev, bool src_pinned);
++void   ggml_backend_cuda_stage_upload(ggml_backend_t backend, void * dst, const void * data, size_t size, size_t tail_zero, ggml_backend_event_t ev);
++bool   ggml_backend_cuda_stage_gather(ggml_backend_t backend, int slot, const void * src, size_t offset, size_t width, size_t stride_src, size_t n_copies, size_t tail_zero, ggml_backend_event_t ev, bool src_pinned);
+ void   ggml_backend_cuda_stage_wait(ggml_backend_t backend, ggml_backend_event_t ev);
+ void   ggml_backend_cuda_stage_d2d(ggml_backend_t backend, void * dst, const void * src, size_t size);
+ float  ggml_backend_cuda_stage_h2d_gbps(ggml_backend_t backend);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 17e5804f8..7023da73d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1288,7 +1288,10 @@ llama_context::llama_context(
+                     // it (the draft vocabulary, the scheduler reserve, the output buffers) and leave a half-built
+                     // context behind.  Skip the transport sizing only.
+                     if (unit > 0) {
+-                        unit += 512;
++                        // Reserve headroom matching H2D_STAGE_TAIL_RESERVE (quantized MATRIX_ROW_PADDING tail
++                        // + 256-byte pipeline packing alignment + h2d_stage_buffer slack) so slab stage slots
++                        // always accept padded alloc_bytes without refusal.
++                        unit += 2048;
+                         size_t vram_cap = (size_t) -1;
+                         for (const auto & kv : model.moe_host_expert_bytes) {
+                             size_t free_b = 0, total_b = 0;
+@@ -1305,7 +1308,7 @@ llama_context::llama_context(
+                         const std::string cap_str = vram_cap == (size_t) -1 ? std::string("n/a")
+                                                                            : std::to_string(vram_cap >> 20) + " MiB";
+                         LLAMA_LOG_INFO("%s: transport buffer: %zu MiB (the largest host expert tensor per device, "
+-                                "%zu MiB + 512 B -- one split input), VRAM/4 cap %s; the DEPTH is chosen from the "
++                                "%zu MiB + 2048 B -- one split input), VRAM/4 cap %s; the DEPTH is chosen from the "
+                                 "expert-cache residency once the arena settles (provisional: %zu buffer(s) of %zu MiB "
+                                 "= %zu MiB)\n",
+                                 __func__, unit >> 20, slice >> 20,
