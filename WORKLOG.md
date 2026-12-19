@@ -16,6 +16,18 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.010 -- HIGH-SPEED.md: the opt-in lossy high-speed one-liner and table
+
+**Docs-only (no patch, `release.json` or gate changed).**  Added [`HIGH-SPEED.md`](HIGH-SPEED.md) for users who
+want maximum benchmark numbers and accept changed numerics: it opens with the repo's purpose and its
+numeric-fidelity-over-speed default contract, explains that every lossy path is strictly opt-in, then gives a
+copy-paste one-liner (`GGML_CUDA_ALLREDUCE=q8ce LLAMA_SEQPAR_GATHER_BF16=1 GGML_CUDA_MMB_BF16_LEGACY=1
+GGML_CUDA_MMB_FP8=1 GGML_CUDA_MMB_I8=1 GGML_CUDA_MOE_KQ_F16=1 GGML_CUDA_MOE_KQ_F16_IQ=1 GGML_CUDA_MMB_HC16=1`)
+and a two-column table of each option with a <= 20-word description, plus the arch/pin notes and the legacy lossy
+switches deliberately omitted because they are slower than the current exact defaults or A/B-only
+(`GGML_CUDA_MMB_DENSE=1`, `GGML_CUDA_MMB_ROUTED=1`, `LLAMA_HC_GATEMIX=2`, `GGML_CUDA_MMB_BF16_DENSE=1`).
+Linked from `README.md` (default-on note and "What to read next").  No gates owed (docs-only).
+
 ## 261219.009 (r569) -- release actions: tag v20-c4b6890f8-r569, delivery push, fork refresh (tip 617e05cec, tree 416d7fdd), CI green, issue #558 A5 summary + closed, campaign archived
 
 **What was published.**  The r569 resolution commit `f7469e21d1bfd176f7557f54c8460f5f00944297` on delivery `main`

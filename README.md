@@ -20,6 +20,7 @@
   - run a prebuilt ROCm image (10.2, `ghcr.io/stew675/llama-cpp-rdna-boosts`): [`CONTAINERS.md`](CONTAINERS.md).
 - **What to read next**: [`patches/README.md`](patches/README.md) (per block, its knobs),
   [`ENVIRONMENT.md`](ENVIRONMENT.md) and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) (every variable),
+  [`HIGH-SPEED.md`](HIGH-SPEED.md) (opt-in lossy high-speed one-liner), 
   [`COMMUNITY-CONFIG.md`](COMMUNITY-CONFIG.md) (measured configuration tables), the top of
   [`WORKLOG.md`](WORKLOG.md) (what changed recently).
 
@@ -58,6 +59,8 @@ load-time `warn:` line on stderr (visible without `-lv`) announces this choice w
 and `GGML_CUDA_MMB_BF16_LEGACY=1` would be faster but lossy.
 
 **Everything this delivery adds is default-on — you should not need to set any environment variable.**
+If you want maximum benchmark numbers and accept changed numerics, [`HIGH-SPEED.md`](HIGH-SPEED.md) collects the
+lossy speed switches into a copy-paste one-liner and a short table.
 [`ENVIRONMENT.md`](ENVIRONMENT.md) documents every end-user variable the set adds or repoints — the opt-ins,
 the tuning values and the options, with their defaults — and [`DIAGNOSTIC.md`](DIAGNOSTIC.md) holds the
 kill-switches, A/B arms and diagnostics, which you only reach for when something is wrong or you are bisecting.
