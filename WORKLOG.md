@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.022 (r575) -- release actions: tag v20-c4b6890f8-r575, delivery push, fork refresh (tip 16654a0fc, tree 113879973a68), PR #568 answered and closed, containers pending
+
+**What was published.**  The r575 fold commit `bc9f224827ab363e7bd6206895732ec7e10b5333` on delivery `main`
+(applied tree `113879973a68a66ea3d823c691d81bafb13f08c7`, derived tip `16654a0fc`, `validate-set.sh` PASS, 20
+official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r575` (contributor
+PR #568 folded: `moe_cache_stage_table` cross-stream ordering on the pooled host-expert paths and persistent async
+PRS upload source, block `0012`).  Annotated tag **`v20-c4b6890f8-r575`** (tag object
+`baee7187158092647396526389933ad877aa30d8`) was placed on `bc9f2248` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  `gh run list` showed **Release patch set** `success` on `bc9f2248`
+and both **Validate delivery set** runs in progress.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `113879973a68a66ea3d823c691d81bafb13f08c7` == `release.json`, deterministic tip `16654a0fc` ==
+`.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %, GPU journal clean);
+force-with-lease replaced `ad20e6c77` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`16654a0fcf66476797a21b6db78241788b9f0c16`.  Remote builds on gfx1100 (`fingon`) and gfx1151 (`halo`) built the
+same tree rc 0.
+
+**Pull request.**  PR #568 commented with the accepted fold, the block-placement and accuracy notes and the
+Linux/remote gate results (`#issuecomment-7875062732`), then **closed** as integrated.  Submission archived under
+`archive/work/fix-moe-stage-table-stream-order-and-stack-dma-r565/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3/6 present**
+(moving tags at `sha256:26c2cc169815`; the versioned r575 tags and module coverage missing).  The off-host
+`radiance` watcher poll builds the release images off the tag; **re-run `scripts/build-containers.sh --verify-only`
+after the watcher finishes and confirm 6/6 r575 tags plus module coverage** (pending follow-up, same state as
+r569-r574).
+
+**Records:** `patches/README.md` 261219.021; `INVARIANTS.md` r575; `CONTRIBUTORS.md` (@zhq445078388, PR #568);
+`archive/work/fix-moe-stage-table-stream-order-and-stack-dma-r565/`; `WORKLOG.md` 261219.021.
+
 ## 261219.021 (r575) -- contributor PR #568 folded: `moe_cache_stage_table` cross-stream ordering on the pooled paths and persistent async PRS upload source (block 0012)
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r575`, base `c4b6890f8`, derived tip
