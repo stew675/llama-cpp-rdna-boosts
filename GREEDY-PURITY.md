@@ -167,7 +167,7 @@ is worth keeping moves it to that archive under its own number rather than growi
 | **§58** | a per-device scalar is sound only if its inverse is applied to that device's own partial *before* the reduction — a mode, not a default | doctrine, temporary (r137, block 14; `TODO` #104) |
 | **§59** | a fused window must read a tensor the graph keeps alive for it — the one the emitter pins — never an unpinned ancestor whose last graph use runs *before* the window; and a fusion of a norm must reduce in the *same grouping* as the kernel it replaces, or it is only approximately that kernel | fix (r140 + r141, issue #226) |
 | **§60** | a reduction-order change is a new numerics reference: one reduction (the strided one), and every fused norm kernel reduces like the chain it replaces | doctrine (r145, issue #229) |
-| **§61** | a fused op must reproduce the *model's own chain*, not its fused sibling: an intermediate tensor's scale convention belongs to the emitter, so a pair of fused ops that agree with each other can still be wrong — and the arms they select into are the oracle | fix + doctrine (r148, issue #228; the DSV4 pre/post pair re-baselined to a reported arm at r157) |
+| **§61** | a fused op must reproduce the *model's own chain*, not its fused sibling: an intermediate tensor's scale convention belongs to the emitter, so a pair of fused ops that agree with each other can still be wrong — and the arms they select into are the oracle | fix + doctrine (r148, issue #228; the DSV4 pre/post pair was re-baselined to a reported arm at r157 and made exact/hard at r566; the opt-in HC16 producer arm is the separate numerics arm) |
 | **§62** | a captured graph is pure only while its **key** names every dimension the subgraph varies in and its **property compare** still sees every baked pointer: a cache key is not a guard, and an identity-free compare is not "purity-neutral" — it is the removal of the only check that a replay's baked kernel arguments still point at the tensors they were captured from. The compare runs on *every* `graph_compute` (its `uid` early-out cannot fire), so its cost is reduced by comparing the live tensors in place over a source-packed store, never by comparing less | doctrine (r149, TODO #107; r158 compare rework; `archive/work/graph-replay-keys/`) |
 | **§63** | a verify batch is only as cheap as its *widest* sequence set: aligning the sequences of one step into one ubatch changes a slot's verify width, so the text-level oracle is the single-sequence arm and a verify-width control -- never a two-slot text diff, and a two-slot *aligned* pair is not stable run to run either, so per-config determinism is a single-slot statement.  **r185** bounds that width where there is no arena (`LLAMA_SPEC_ALIGN_WIDTH_BAND`, default 16): it is inert with one or two drafting sequences (`16/2-1 = 7 = n_max`, byte-identical text), and on a 3+ slot config it changes the width **by design**, so such a config is a new numerics reference exactly as `--spec-draft-n-max 4` vs `5` is -- judge it by the single-slot arms, the per-step ms per accepted token and the gate's bound line, never by a multi-slot text diff | fix + doctrine (r153, issue #234; the 2026-10-28 addendum scoped the determinism claim; the r185 width bound: `benchmarks/2026-10-31-multislot-verify-width.md`; `archive/work/spec-align-234/`) |
 | **§64** | a restored state may stand in for a fresh save only because the restore re-establishes *everything* a save would capture: the guard is the position alone, so a new per-checkpoint payload must be restored (or stashed before the keep check), and the path only exists where a restore lands on the checkpoint's own position (a hybrid/recurrent memory) | doctrine (r155, PR #236; `archive/work/server-ckpt-reuse/`) |
@@ -1641,8 +1641,9 @@ written hand in hand stays mutually consistent and can still both be wrong.
    hide a defect.  The converse bites too: `GGML_CUDA_DISABLE_HC_FUSION` / `_HC_MIX` / `_HC_COMB` look for
    patterns in the **unfused chain**, so on a default build they are **inert** and a "byte-identical" A/B with
    them proves nothing.  Verify the knob changes the graph or kernel under the arm being compared.  When an
-   arm is approximate by design (the DSV4 `HC_POST` op on one device, §59), the gate reports it, never passes
-   it silently.
+   arm is approximate by design, the gate reports it, never passes it silently.  Since r566 the DSV4 pre/post
+   ops are exactly the chain's arithmetic and are HARD arms; only the opt-in HC16 producer-slot arm
+   (`GGML_CUDA_MMB_HC16=1`, §59) remains a separate documented numerics arm.
 4. **Re-base checklist item:** a re-base that touches a model definition can invert an intermediate's
    convention.  Diff the model's `build_*` emitters against the fused ops' contract and run the
    fusion-equivalence gate -- "block 11 owns the HC ops" is not enough.
@@ -1653,11 +1654,16 @@ GSQ-RCO IQ3_XXS = BF16/fused mixer): all 6 hard arms byte-identical to the chain
 produces an **empty generation** on the BF16-hc model's combine-off arm.  The arm the delivery had right does
 not move (`246463129328` before and after) -- which is why ten releases passed.  The fusions pay: GSQ-IQ3_XXS
 `-p 512 -n 64` **34.78 t/s** vs **31.73** with both arms off (+8.7 %), prefill flat; IQ4_NL 34.49/34.35 and
-Q5_K 33.80/33.57 (parity, chain-mixer class).  The DSV4 `HC_PRE` op is a **reported** arm (r157): its default
-reads mean KLD **0.021542 / 95.814 %** against its own F32 chain, the same order the combine+norm fusion has
-always shown, because `dsv4_hc_pre_f32`'s `wbf16`/`xbf16` arms read the HC16 bf16 producer slots by design --
-so `LLAMA_FUSED_DSV4_HC_PRE=0` swaps the producer precision as well as the fusion.  The Flash-Next IQ4_NL base
-is recorded from the shipped default (`base_ppl` 2.7527) and the hard oracle is unchanged.
+Q5_K 33.80/33.57 (parity, chain-mixer class).  The DSV4 `HC_PRE` / `_POST` ops were **reported** arms from r157 on
+(mean KLD 0.021542 / 95.814 % on the old Flash-Next IQ4_NL 40-chunk record; 0.023725 / 96.588 % on the PROJFIX
+10-chunk re-measure), because their collapse contracted MUL+ADD into an FMA where the chain rounds each product
+before the add.  **r566 made both ops, the post+RMS kernel and the fused mixer collapse replay the chain's separate
+MUL and ADD roundings and fixed the post+rms matcher priority**, so every reaching class/split now reads
+**0.000000 / 100.000 %** against its chain (Qwen4 UD-Q4_K_XL and UD-IQ4_XS in-domain layer/tensor; Flash-Next IQ4_NL
+PROJFIX 10- and 40-chunk; BF16-hc GSQ-IQ3_XXS 10-chunk) and `dsv4_pre_op` / `dsv4_post_op` are **HARD** arms in
+`gate-hc-fusions.sh`.  The opt-in HC16 producer-slot arm (`GGML_CUDA_MMB_HC16=1`, 0.015575 / 95.259 % at its own
+point) is the remaining separate BF16-rounding numerics arm and is off by default.  The Flash-Next IQ4_NL base is
+recorded from the shipped default and the hard oracle is unchanged.
 
 **r309 correction (`TODO` #341).**  With every switch pinned the picture is sharper, and one earlier claim was
 too strong.  On the IQ4_NL class at 3 devices `-sm tensor` the true chain, `mix_op`, `comb_op`, `both_ops` and
@@ -3980,9 +3986,9 @@ oracle**: `ggml_hc_mix`'s constructor is shared, the CPU `ggml-cpu/ops.cpp` has 
 `test-backend-ops -o HC_MIX` / `-o HC_COMBINE_MIX` carry Q6_K-up cases at `nt = 1..8` (23/23 per backend on gfx1201
 and both gfx11 boxes).  (5) **The two halves have separate kill switches**: `LLAMA_HC_MIX_Q6K` (default-on exact
 fused path; `=0` chain) and `GGML_CUDA_MMVQ_RDNA3_Q6K_SHORT_K` (the 8-warp block).  (6) The collapse's DSV4_HC_PRE
-emulation is carried as a finding for audit A3: adding `#pragma clang fp contract(off)` to `dsv4_hc_pre` /
-`dsv4_hc_pre_f32_vec4` makes `LLAMA_FUSED_DSV4_HC_PRE=1` bit-identical to `=0` on gfx1201, but is NOT shipped here
-because it moves every qwen4exp default text/anchor.
+emulation was carried as a finding for audit A3 at r564; **r566 resolved it** by making `dsv4_hc_pre` /
+`dsv4_hc_pre_f32_vec4` / `dsv4_hc_post` / `dsv4_hc_post_rms_f32` use explicit RN mul/add and removing
+`ggml_hc_mix_set_dsv4_pre`, so `LLAMA_FUSED_DSV4_HC_PRE=1` and `=0` are bit-identical on every reaching class/split.
 
 **Numbers (r564 exact default-on; tree `5ac4c796127e9cc16e07a71a816d18047348e6e1`, derived tip `4974c59d0`).**
 
@@ -3994,7 +4000,8 @@ because it moves every qwen4exp default text/anchor.
 
 The exact path recovers the r514 speed: local gfx1201 110.6 tg128 against the old divergent kernel's ~111.6 (about
 -0.9 %), versus the ~30-45 % loss of a default-off revert; pp128 is flat on all three boxes.  On halo the default
-`DSV4_HC_PRE=1` matches the chain pre1 exactly; the pre0-vs-pre1 difference is the pre-existing A3 numeric arm.
+`DSV4_HC_PRE=1` matched the chain pre1 exactly at r564; the pre0-vs-pre1 difference was the pre-existing A3 numeric
+arm, resolved at r566 (now 0.000000 / 100.000 % between both arms).
 `gate-hc-fusions.sh` PASS on gfx1201 (`464 1dc9d7654a91`), gfx1100 (`462 dd4b8b6abb62`) and gfx1151
 (`442 121688d4cf5f`); canonical prefill-logit 0.000017 / 99.922 %; `check-shlib-symbols.sh` 16/16;
 `check-gen-docs.sh` OK; GPU journal clean; `validate-set.sh` PASS.

@@ -16,6 +16,60 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.031 (r566) -- correctness audit A3 resolved: DSV4_HC_PRE/_POST made bit-identical to the chain (blocks `0010` + `0012`)
+
+**What was wrong.**  The DeepSeek-V4 hyper-connection pre/post fused ops (`LLAMA_FUSED_DSV4_HC_PRE` / `_POST`, also built by
+qwen4exp) and their fused consumers contracted `MUL` + `ADD` into an FMA where the unfused chain runs separate MUL and ADD
+kernels and rounds each product before the add.  The r566 resolution also found and fixed a separate matcher-priority defect:
+the standalone `SCALE,UNARY,SCALE,DSV4_HC_POST` fold pre-empted the `DSV4_HC_POST -> RMS_NORM -> MUL`
+(`GGML_CUDA_HC_POST_RMS`) matcher whenever that window followed, so the combined post+norm pass was not reached on prefill.
+The opt-in HC16 producer-slot arm (`GGML_CUDA_MMB_HC16=1`, 0.015575 / 95.259 % at its own point) is a separate BF16
+producer-rounding numerics arm, stays opt-in and is not part of this F32-class claim.
+
+**What landed.**  Block `0010`: `hc-mix.cu` collapse arithmetic non-contracted (`hc_mix_collapse_inject`, BF16 up
+collapses, the A1 `dsv4_fma` branch removed); `ggml_hc_mix_set_dsv4_pre` declaration/setter retired from
+`ggml.h`/`ggml.c` (two decision rows in `patches/FILE-SET-RETIREMENTS.tsv`, `v20-c4b6890f8-r565`, block `0010`).  Block
+`0012`: `dsv4-hc.cu` explicit RN mul/add (`dsv4_mul_rn`/`dsv4_add_rn`, HIP `v_mul_f32_e32` / `v_add_f32_e32`) in
+`dsv4_hc_pre` (gated/affine/non-gated), `dsv4_hc_pre_f32_vec4` and `dsv4_hc_post` (sums start at the first term; gated and
+affine do sigmoid then multiply); `norm.cu` `dsv4_hc_post_rms_f32` explicit `norm_mul_rn`/`norm_add_rn` for the post sum;
+`hyperconn.cu` `DSV4_HC_PRE` lowering no longer passes `use_fma=true`; `qwen4exp.cpp` drops the setter call;
+`llama-context.cpp` records the split-dependent `meta_split_active` POST default as historical; `ggml-cuda-try-fuse.cu`
+`hc_post_rms_candidate()` gives the post+rms matcher priority over both standalone post folds.  No block added or renumbered;
+tree `6b25d8f39592a9d51a65fc6c5163faa731e01133`, derived tip `e93e0195d`, `release.json` `v20-c4b6890f8-r566`.
+
+**Verified (final tree, local gfx1201 3x R9700, `ROCBLAS_USE_HIPBLASLT=0`; full table in
+`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`).**  Qwen4 UD-Q4_K_XL in-domain (`ctx 2048`, `chunks 8`, `ub 2048`)
+2-device layer and 3-device tensor: default, `PRE=1 POST=0`, `PRE=0 POST=1` and `GGML_CUDA_HC_POST_RMS=0` all
+**-0.000000 / 100.000 % PASS** (old pre-fix baseline 0.0077-0.0079 / ~97.2-97.4 %); Qwen4 UD-IQ4_XS in-domain layer and
+tensor default/pre/post **0.000000 / 100.000 % PASS** (old 0.0075-0.0082 / ~97.1-97.4 %); Flash-Next IQ4_NL PROJFIX
+10-chunk (base PPL 1.7875) default/pre/post **-0.000000 / 100.000 % PASS** (old PRE 0.023725 / 96.588 %), and its newly
+recorded 40-chunk point (base PPL 2.7506) **0.000000 / 100.000 % PASS**; Flash-Next BF16-hc GSQ-IQ3_XXS 10-chunk (base
+PPL 1.9397) default/pre/post **-0.000000 / 100.000 % PASS** (old PRE 0.016071 / 97.020 %, POST 0.016490 / 97.255 %).
+Greedy 256: Qwen4 IQ4_XS layer/tensor, Flash-Next PROJFIX layer/tensor and BF16-hc layer/tensor default == chain; Qwen4
+Q4_K_XL with `LLAMA_FUSED_HC_MIX=0` default == chain on layer (`1108 9cf3ea554a81`) and tensor (`971 ddf47480161c`),
+isolating A3; the remaining default residual (layer `1019 a5a711bf8bbd`, tensor `927 b0ff1b1b318a`) is A2.  Oracles/gates:
+`test-backend-ops` DSV4 29/29 and HC_MIX/HC_COMBINE_MIX 23/23; width probe Q4_K_XL + IQ4_XS `P=1024 ub=512` PASS
+maxdiff 0; `gate-hc-fusions.sh` PASS on STEW675 tensor (chain and every hard arm 438 `f346d80be400`, post+rms census
+834 `fused=1`) and layer (chain 436 `01e567764365`, mix/all 438 `f346d80be400`, hard arms exact, 273 `fused=1`);
+`GGML_CUDA_HC_POST_RMS=0` silent; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; whole-set `all` build rc 0;
+`validate-set.sh` PASS (strict 21/21, tree match, closure 0, syntax 66 == ratchet); `check-rung-file-sets.py --old
+v20-c4b6890f8-r565` 0 unexplained / 2 allowed; shlib 16/16; gen-docs OK; GPU journal clean.  Remotes re-synced with the
+final `ggml-cuda-try-fuse.cu` and rebuilt rc 0: `fingon` gfx1100 and `halo` gfx1151 both DSV4 29/29, post+rms census 154
+`fused=1` lines, Qwen4 IQ4_XS greedy default == chain (`fingon` 344 `352f02f0d76c`, `halo` 320 `65d0c4d26999`).
+Performance (`--lazy-mode off`, interleaved old r565): exactness cost within noise (<1 %); Qwen4 Q4_K_XL 2-dev layer
+pp512/pp2048 4418/4430 vs 4424/4407, 4497/4469 vs 4481/4475, 3-dev tensor 4086/4128 vs 4103/4121, 3914/3895 vs
+3914/3903, tg64 flat; with the priority fix POST default is on par or slightly better than the chain (3-dev tensor pp512
+~4242 vs ~4245, pp2048 ~3986/3989 vs ~3951/3971); PRE neutral; batched-bench -npl 1,4,8 flat.
+
+The delivery working tree carries the r566 patches/release.json/gate/destination updates; per sign-off policy it is
+**not committed, tagged or pushed yet** -- awaiting maintainer sign-off before the delivery commit, tag, fork refresh,
+container worker verify and issue #558 comment.  A2 and A5-A6 remain open under `TODO` #474.
+
+Record: `WORKLOG.md` 261218.031; `wip/correctness-audit-2026-12-15/RESOLUTION-A3.md`;
+`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`; `INVARIANTS.md` r566; `DIAGNOSTIC.md` §7.4/§59;
+`ENVIRONMENT.md` §7.4/§59; `GREEDY-PURITY.md` §61; `patches/README.md` 261218.031; `TODO.md` #474;
+`wip/CAMPAIGNS.md`.
+
 ## 261218.030 (r565) -- release actions: tag `v20-c4b6890f8-r565`, delivery push, fork re-cut (tip `b547ebf67`, tree `b5fb0462`), issue #558 A4 summary posted
 
 **What was published.**  The r565 fix commit `debe9a7301e94c34a9ffd301596556c35d94b8f1` on delivery `main` (applied tree `b5fb04620ccea7c08ef494a8e84771ce1a9d987e`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional, derived tip `b547ebf67`) carries `release.json` `release=v20-c4b6890f8-r565`.  Annotated tag **`v20-c4b6890f8-r565`** was placed on `debe9a73` and pushed with `main` to `origin` (`github.com/stew675/llama-cpp-rdna-boosts`).  The tag-triggered `Release patch set` workflow and both `Validate delivery set` runs completed success.

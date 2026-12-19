@@ -396,8 +396,8 @@ to match.
 | `GGML_CUDA_GRAPH_MEM_GEN` | on | kill-switch | `0` disables the per-device graph memory generation: a graph that captured pool temporary / FA-staging / H2D-ring memory freed since is otherwise recaptured. |
 | `GGML_CUDA_Q8_1_ARENA_FREE_OLD` | off | kill-switch (**opt-in**) | `1` restores the immediate `cudaFree` of a grown-out Q8_1 input arena.  Captured graphs keep pointers into it, so this reintroduces the `quantize_q8_1` page fault. |
 | `GGML_CUDA_BF16_SRC1_CACHE` | on | kill-switch | `0` disables the per-graph reuse of the BF16 copy of a shared F32 src1 across the qwen4exp hc-mixer cuBLAS BF16 GEMMs (prefill only).  Bit-identical either way. |
-| `GGML_CUDA_HC_POST_RMS` | **on** | kill-switch | Fuses the qwen4exp prefill chain `DSV4_HC_POST -> RMS_NORM -> MUL(gamma)` into one launch, computing the hc_post sum with the hc_post kernel's own statements and then the norm's own reduction.  Bit-identical to the three ops.  Only reachable under a Meta device and only at prefill width; stands down under `GGML_CUDA_RMS_NORM_VEC=1` and on an aliasing window.  Gate `scripts/gate-prefill-logits.sh --sm tensor` + `scripts/gate-hc-fusions.sh`. |
-| `GGML_CUDA_HC_POST_RMS_DEBUG` | off | **diagnostic** | `1` logs one `fused=1` / `declined=<reason>` line per candidate node at INFO, which is how a gate proves the fusion is live instead of assuming it. |
+| `GGML_CUDA_HC_POST_RMS` | **on** | kill-switch | Fuses the qwen4exp prefill chain `DSV4_HC_POST -> RMS_NORM -> MUL(gamma)` into one launch, computing the hc_post sum with the hc_post kernel's own statements (explicit RN mul/add since r566, matching the unfused chain) and then the norm's own reduction.  Bit-identical to the three ops.  Reachable with the DSV4_HC_POST op in the graph (the Meta/tensor-split default, or `LLAMA_FUSED_DSV4_HC_POST=1`) and only at prefill width; since r566 the post+rms matcher takes priority over the standalone post fold when this window follows, so it fires by default and the standalone fold no longer pre-empts it; stands down under `GGML_CUDA_RMS_NORM_VEC=1` and on an aliasing window.  Gate `scripts/gate-prefill-logits.sh --sm tensor` + `scripts/gate-hc-fusions.sh` (which includes the `GGML_CUDA_HC_POST_RMS_DEBUG=1` census, silent under `GGML_CUDA_HC_POST_RMS=0`). |
+| `GGML_CUDA_HC_POST_RMS_DEBUG` | off | **diagnostic** | `1` logs one `fused=1` / `declined=<reason>` line per candidate node at INFO, which is how a gate proves the fusion is live instead of assuming it.  Since r566 the gate's forced-POST arm counts `fused=1` lines on both split states (834 tensor / 273 layer on gfx1201). |
 | `GGML_CUDA_BF16_PRODUCER` | **on** | kill-switch / diagnostic | Lets the qwen4exp prefill producers of the BF16 GEMM activations write the RNE BF16 copy of their output in the same pass, so the GEMM skips its own conversion.  The F32 output is always written too.  `0` disables both producers; `2` is a debug mode that re-converts every cache hit and compares element by element (it allocates and synchronises, so never time it).  Same gate conditions as the GEMM lookup, so decode is untouched. |
 | `LLAMA_HC_PIN_BLOCK_OUT` | off | kill-switch (**opt-in**) | `1` restores pinning every qwen4exp layer's `block_out` as a prefill graph output (costs ~1.9 GiB of the `-ub 2048` compute buffer). |
 | `LLAMA_HC_MIX_PLANAR` | on | kill-switch | `0` restores the interleaved HC_MIX output instead of the planar layout (both CUDA ops, BF16 and Q8_0).  Byte-identical either way. |
@@ -2638,12 +2638,14 @@ and fixed in blocks `0010` (CUDA kernel / `ggml.c` / `ggml.h`) and `0012` (`buil
 2. **Q6_K up dot entry point.**  The chain selects `vec_dot_q6_K_q8_1` on RDNA3_5, generic/CUDA builds and under
    `-DGGML_HIP_Q6K_DENSE_VDR1`, and `vec_dot_q6_K_q8_1_vdr2` on RDNA3_0/RDNA4; the fused rows8 kernel now selects
    the same entry point per arch/build.
-3. **`DSV4_HC_PRE` FMA contraction.**  With the default `LLAMA_FUSED_DSV4_HC_PRE=1`, the chain collapse contracts
-   `sum += x*g` with an FMA.  `ggml_hc_mix_set_dsv4_pre(dst_t, cparams.fused_dsv4_hc_pre)` (op param 3, setter in
-   block `0010`, call in block `0012`) makes the fused collapse use `__fmaf_rn` when the chain would run the
-   DSV4_HC_PRE op, and keep `#pragma clang fp contract(off)` otherwise.  The `QV=false` path (RDNA3_5 / `HC_MIX_PIPE=0`)
-   also has `hc_mix_quant_v_exact` mirroring `silu(lo/hc)` + the Q8_1 quantizer.  The Q8_0-up mixer is unchanged
-   (audit A2 remains open).
+3. **`DSV4_HC_PRE` FMA contraction (resolved at r566, correctness audit A3).**  With the default
+   `LLAMA_FUSED_DSV4_HC_PRE=1`, the chain collapse contracted `sum += x*g` with an FMA; the fused collapse followed it
+   via `ggml_hc_mix_set_dsv4_pre()` (op param 3, block `0010`).  r566 removed that contraction everywhere: the PRE/POST
+   ops and `dsv4_hc_post_rms_f32` now use explicit RN mul/add (`dsv4_mul_rn`/`dsv4_add_rn`, `norm_mul_rn`/`norm_add_rn`),
+   the `hc_gate_mix` lowering and the hc-mixer collapses are non-contracted, the setter is retired, and the post+rms
+   matcher takes priority over the standalone post fold.  The `QV=false` path (RDNA3_5 / `HC_MIX_PIPE=0`) has
+   `hc_mix_quant_v_exact` mirroring `silu(lo/hc)` + the Q8_1 quantizer.  The Q8_0-up mixer is unchanged (audit A2
+   remains open).
 
 **Historical r514 numeric-arm record (superseded at r564).**  At r514 the same fused Q6_K mixer (default ON) measured
 mean KLD 0.022543 / 93.817 % (gfx1201), 0.023572 / 93.836 % (gfx1100), 0.023945 / 93.824 % (gfx1151) against stock
@@ -2693,9 +2695,11 @@ exact path is free on gfx1100, ~1 % below on gfx1201 and ~4 % below on gfx1151, 
 
 **Notes.**  The canonical `gate-prefill-logits.sh` point (dense 27B) has no qwen4exp hc mixer and reads
 0.000017 / 99.922 % (unchanged); the reaching point is the ub <= 8 Q6_K-hc table above and `gate-hc-fusions.sh` on a
-Q6_K-hc file (`mix_op` now coincides with the chain on this class).  **A3 carried-over finding:** adding
-`#pragma clang fp contract(off)` to `dsv4_hc_pre` / `dsv4_hc_pre_f32_vec4` makes `LLAMA_FUSED_DSV4_HC_PRE=1` bit-identical to
-`=0` on gfx1201; it is NOT shipped here because it moves every qwen4exp default text / anchor (A3 remains open).
+Q6_K-hc file (`mix_op` now coincides with the chain on this class).  **A3 carried-over finding (resolved at r566):** adding `#pragma clang fp contract(off)` to `dsv4_hc_pre` /
+`dsv4_hc_pre_f32_vec4` made `LLAMA_FUSED_DSV4_HC_PRE=1` bit-identical to `=0` on gfx1201 at r564; r566 shipped the
+complete exact fix (explicit RN mul/add in the PRE/POST ops and the post+rms kernel, non-contracted mixer collapse,
+retired setter, post+rms matcher priority) and re-anchored `gate-hc-fusions.sh`; both DSV4 ops are hard arms and every
+reaching class/split reads 0.000000 / 100.000 % against the chain.
 
 ## 60. The CPU multimodal-projector file mapping (`MTMD_MMAP`) — block `0018`, r534
 

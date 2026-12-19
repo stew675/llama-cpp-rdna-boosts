@@ -39,7 +39,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A1 resolved at r564 (fused Q6_K hc mixer made bit-identical to the unfused chain and kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS; tg128 +44.8/+28.8/+5.8 % vs `=0`); A4 resolved at r565 (exact INT8-WMMA k-quant routed-expert path default ON, Q4_K/Q5_K/Q6_K; default vs chain 0.000000 / 100.000 % on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in `GGML_CUDA_MOE_KQ_F16=1` at 0.007674 / 97.434 %; +5.3 %/+4.9 % pp512/pp2048 over r564 exact chain, -3.5 %/-3.8 % vs old f16 opt-in; the r555 opt-in revert is superseded); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A2-A3, A5-A6 still untriaged, §6 recommendations outstanding — §474 |
+| **474** | correctness-divergence audit follow-up (campaign `wip/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A1 resolved at r564 (fused Q6_K hc mixer made bit-identical to the unfused chain and kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS; tg128 +44.8/+28.8/+5.8 % vs `=0`); A3 resolved at r566 (DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain via explicit RN mul/add and non-contracted collapses; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10- and 40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous; exactness cost within noise; opt-in HC16 producer arm remains separate); A4 resolved at r565 (exact INT8-WMMA k-quant routed-expert path default ON, Q4_K/Q5_K/Q6_K; default vs chain 0.000000 / 100.000 % on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in `GGML_CUDA_MOE_KQ_F16=1` at 0.007674 / 97.434 %; +5.3 %/+4.9 % pp512/pp2048 over r564 exact chain, -3.5 %/-3.8 % vs old f16 opt-in; the r555 opt-in revert is superseded); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A2 and A5-A6 still untriaged, §6 recommendations outstanding — §474 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -170,11 +170,20 @@ fixed several live default-on divergences (r531 few-row WMMA removal, r537 Q8_1 
 r530/r532/r533 RDNA4 exact dense paths, r536 exact gatemix and the r538/r540/r541/r542 correctness fixes), but
 left the original Tier A items and every policy recommendation open, and added one new default-on finding.
 
-**What remains open (after r557, tree `104b15260eec61035db9a9e8a329195457e3ed7d`).**
+**What remains open (after r566, tree `6b25d8f39592a9d51a65fc6c5163faa731e01133`).**
 
-* **A2-A3 and A5-A6 unchanged and untriaged** — `LLAMA_FUSED_HC_MIX` (0.0226 / 93.9 %),
-  `LLAMA_FUSED_DSV4_HC_PRE`/`_POST` (0.0132-0.0279 / ~96 %; POST split-dependent), `LLAMA_SEQPAR` (0.014184 / 96.373 %),
+* **A2 and A5-A6 unchanged and untriaged** — `LLAMA_FUSED_HC_MIX` (0.0226 / 93.9 %),
+  `LLAMA_SEQPAR` (0.014184 / 96.373 %),
   `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` (0.014143 / 96.402 %; 0.013781 / 96.427 %).
+* **A3 is RESOLVED at r566** — `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` (and the `DSV4_HC_POST -> RMS_NORM -> MUL` fused
+  kernel) now use explicit RN mul/add and the chain's non-contracted collapse; Qwen4 UD-Q4_K_XL and UD-IQ4_XS
+  in-domain layer/tensor default, PRE-only, POST-only and `GGML_CUDA_HC_POST_RMS=0` all read 0.000000 / 100.000 %
+  against their chain bases; Flash-Next IQ4_NL PROJFIX 10-/40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk all
+  0.000000 / 100.000 %; `dsv4_pre_op`/`dsv4_post_op` are HARD arms in `gate-hc-fusions.sh` (PASS on tensor and
+  layer, post+rms census non-vacuous); greedy 256 identical default vs chain on those classes/splits; exactness
+  cost within noise.  The opt-in HC16 producer-slot arm (`GGML_CUDA_MMB_HC16=1`, 0.015575 / 95.259 %) remains a
+  separate numerics arm and stays off by default.  Record: `wip/correctness-audit-2026-12-15/RESOLUTION-A3.md`,
+  `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`, `INVARIANTS.md` r566.
 * **A1 is RESOLVED at r564** — the fused Q6_K hc mixer (`LLAMA_HC_MIX_Q6K`) is now bit-identical to the unfused chain
   and stays default ON (`=0` kill-switch); default vs chain and `=0` vs chain both 0.000000 / 100.000 % on
   gfx1201/gfx1100/gfx1151, greedy 256-token text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS with
@@ -209,14 +218,15 @@ left the original Tier A items and every policy recommendation open, and added o
   0.015982 / 96.848 % cost, and prefill beats both r556 default and the old BF16 path on both boxes; the
   routed MMB skipped-slot zeroing was fixed in the same block 0006 amendment.  Record:
   `archive/work/rdna3-mmb-exact-dense/`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`, `INVARIANTS.md` r557.
-* **Record contradictions (§5 of both audits)** — DSV4 pre/post numbers across classes/points; the Q8_0 fused
-  mixer reported as 0.0226 / 93.9 % and as 0.000000 / 100 %; the `q8ce` "below the 98.0 % floor" sentence
+* **Record contradictions (§5 of both audits)** — the DSV4 pre/post table is now reconciled by class/point/arm at
+  r566 (`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md` §2); the Q8_0 fused mixer reported as 0.0226 / 93.9 %
+  and as 0.000000 / 100 %; the `q8ce` "below the 98.0 % floor" sentence
   against 98.196 -> 98.549 %; `TINY_BF16_XH` default-on vs `HC16` default-off; `MOE_KQ_F16`'s RDNA4-only reach
   in its table row.  (The `MOE_KQ_F16` hunk-purity-vs-flip contradiction is resolved by r555.)
 * **§6 recommendations not implemented** — no explicit default-on numeric policy, no Tier A triage for the
   remaining items, no gate instrumentation requiring a default-on over-limit mechanism to name its exception.
 
-**Next actions.**  (1) Triage A2-A3 and A5-A6 one by one: default-off (`=1` opt-in) or a recorded maintainer
+**Next actions.**  (1) Triage A2 and A5-A6 one by one: default-off (`=1` opt-in) or a recorded maintainer
 exception with a confident-point KLD/PPL table and a visible switch.  (2) Write the default-on numeric policy and
 resolve the r536 `BF16 never default-on` arch scoping.  (3) Reconcile the remaining record contradictions (§5)
 and `MOE_KQ_F16`'s reach row.  (4) Add the evidence-instrumentation check from recommendation 4.  (5) Decide
@@ -229,9 +239,10 @@ matches it; A8 is fixed or explicitly accepted on both gfx11 boxes with measurem
 reconciled in one table per item; and the policy plus instrumentation exist and are cited by the next audit.
 
 **Record.**  `wip/correctness-audit-2026-12-15/AUDIT.md` (r527), `AUDIT-r542.md` (r542), `README.md`,
-`RESOLUTION-A1.md` (r564), `RESOLUTION-A4.md` (r555 holding), `RESOLUTION-A4-EXACT.md` (r565), `RESOLUTION-A8.md` (r556); `archive/work/rdna3-mmb-bf16-precision/README.md`;
-`WORKLOG.md` 261215.001-.034, 261218.006, 261218.008, 261218.010-.011;
+`RESOLUTION-A1.md` (r564), `RESOLUTION-A3.md` (r566), `RESOLUTION-A4.md` (r555 holding), `RESOLUTION-A4-EXACT.md` (r565), `RESOLUTION-A8.md` (r556); `archive/work/rdna3-mmb-bf16-precision/README.md`;
+`WORKLOG.md` 261215.001-.034, 261218.006, 261218.008, 261218.010-.011, 261218.031;
 `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`, `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
+`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`,
 `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`.
 
 ---

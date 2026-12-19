@@ -367,28 +367,31 @@ in CI.  The model-level gates are manual:
    four switches** (`LLAMA_FUSED_HC_MIX`, `LLAMA_FUSED_HC_COMBINE`, `LLAMA_FUSED_DSV4_HC_PRE`,
    `LLAMA_FUSED_DSV4_HC_POST`; the table is checked at startup), so each hard arm differs from the reference
    by exactly **one** switch and must be **byte-identical to the true unfused chain (all four off)** — that is
-   `comb_op`, `both_ops` (graded against `mix_op`, so the combine stays hard with the mixer on), `cuda_fuse_off`
-   and, on a chain-mixer class, `mix_op`.  Pinning is the r309 fix (`TODO` #341, `INVARIANTS.md` r309): with
-   the DSV4 switches left at their defaults the reference arm was *not* the chain, because
+   `comb_op`, `both_ops` (graded against `mix_op`, so the combine stays hard with the mixer on), `cuda_fuse_off`,
+   `dsv4_pre_op` and `dsv4_post_op` (both HARD since r566, when the DSV4 pre/post ops became bit-identical to
+   the chain), and, on a chain-mixer class, `mix_op`.  Pinning is the r309 fix (`TODO` #341, `INVARIANTS.md`
+   r309): with the DSV4 switches left at their defaults the reference arm was *not* the chain, because
    `fused_dsv4_hc_post` defaults to `meta_split_active` and the DSV4 ops are mutually exclusive with the
    mix/combine ops — so a `-sm tensor` run compared DSV4_HC_POST against HC_COMBINE and read 446 vs 459 on
-   Flash-Next IQ4_NL.  With them isolated the IQ4_NL class is **5/5 hard arms identical to the chain** at
-   `-sm tensor` (true chain, `mix_op`, `comb_op`, `both_ops`, `cuda_fuse_off` all 450 `bc46095cf4c6`).
-   **Numeric arms, sha-anchored per (hc-down class, split state)**: the DSV4 HC pre/post pair (r236, `TODO`
-   #292 — they own the HC16 bf16 producer slots, so `LLAMA_FUSED_DSV4_HC_PRE=0` swaps the producer precision as
-   well as the fusion; 3 devices `-sm layer`, wikitext 512 x 40, base PPL 2.8489: pre **0.013217 / 96.392 %**,
-   post **0.013198 / 96.186 %** against their own chain, and 0.015568 / 96.451 % for the pre op re-measured
-   at 20 chunks), the two **shipping states** (`all_ops` on a tensor split, `ops_no_post` otherwise), and
-   — r309 — `mix_op` on a **fused-mixer** class, because its inject half is the fused band dot where the
-   chain's is the lora GEMM (**mean KLD 0.000000 / same-top-p 100.000 %** vs the chain, 20 x 512 wikitext, but
-   a greedy near-tie can flip on a tensor split: that class reads 449 `d62340fbf566` through the chain and 449
-   `6a102dbc62d6` through the mixer).  An arm that moves off its anchor **FAILs**, which is the regression
-   signal a "reported" arm used to swallow; the `defaults` arm (no env at all) must equal one of the two
-   explicit states and prints which, so a flip in the split-dependent default is a FAIL too.  (Historical,
-   for scale only: the IQ4_NL class read 0.027936 / 96.471 % at base PPL 1.7888 in the gate's own r156 record
-   and 0.021542 / 95.814 % in gate 11's r148 row — different points, neither is a target.  The r148 row's
-   "BF16-hc 449 chars `6a102dbc62d6`" is the *chain* of that date; the true chain now reads `d62340fbf566`
-   under `-sm tensor`, which is what #292 mistook for drift.)
+   Flash-Next IQ4_NL.  With them isolated the IQ4_NL class is **7/7 hard arms identical to the chain** at
+   `-sm tensor` (true chain, `mix_op`, `comb_op`, `both_ops`, `cuda_fuse_off`, `dsv4_pre_op`, `dsv4_post_op`).
+   **State and numeric anchors**: since r566 the two explicit DSV4 states are text-identical, so the split state
+   is read from the `-lv 4` resolve log (`fused DeepSeek V4 HC post enabled` = meta) rather than from a hash;
+   the `defaults` arm (no env at all) must still equal the expected explicit state.  **Numeric arms, sha-anchored
+   per (hc-down class, split state)**: the two **shipping states** (`all_ops` on a tensor split, `ops_no_post`
+   otherwise), and — r309 — `mix_op` on a **fused-mixer** class, because its inject half is the fused band dot
+   where the chain's is the lora GEMM (**mean KLD 0.000000 / same-top-p 100.000 %** vs the chain, 20 x 512
+   wikitext, but a greedy near-tie can flip on a tensor split: that class reads 449 `d62340fbf566` through the
+   chain and 449 `6a102dbc62d6` through the mixer).  An arm that moves off its anchor **FAILs**, which is the
+   regression signal a "reported" arm used to swallow; a flip in the split-dependent default is a FAIL too.
+   The r566 re-anchor on Flash-Next STEW675-IQ4_NL 3 devices reads `fusedmixer/meta` chain/all/numeric
+   `438 f346d80be400` and `fusedmixer/local` chain `436 01e567764365`, mix/all/ops_no_post `438 f346d80be400`.
+   The new **post+rms census** section forces `LLAMA_FUSED_DSV4_HC_POST=1` with `GGML_CUDA_HC_POST_RMS_DEBUG=1`
+   and requires a `hc-post-rms: ... fused=1` line, silenced by `GGML_CUDA_HC_POST_RMS=0`.  (Historical, for
+   scale only: the pre-r566 DSV4 pre/post numeric-arm records were 0.013217 / 96.392 % and 0.013198 / 96.186 %
+   on BF16-hc 40 chunks, 0.015568 / 96.451 % wikitext, and 0.027936 / 96.471 % / 0.021542 / 95.814 % on the old
+   IQ4_NL 10-/40-chunk points — different classes and points, all superseded by r566's 0.000000 / 100.000 %; the
+   opt-in HC16 producer-slot arm `GGML_CUDA_MMB_HC16=1` is a separate BF16-rounding numerics arm, not mixed here.)
    Required for any change to `build_hc_mix`, `build_hc_combine`,
    `GGML_OP_HC_MIX` / `GGML_OP_HC_COMBINE` (kernel, CPU reference or op definition) or a matcher that fuses
    either.  **Run it once per hc-down weight class** — Q8_0/BF16 `hc_attn_down` takes the fused mixer, any

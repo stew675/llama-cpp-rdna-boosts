@@ -1,7 +1,7 @@
 # A3 (`LLAMA_FUSED_DSV4_HC_PRE` / `_POST`) checkpoint -- 2026-12-18 (handover to next session)
 
-**Status: implementation folded and mostly verified; delivery docs/gates/release NOT committed yet (awaiting
-completion + maintainer sign-off).**  Source is in `~/llama.cpp` branch **`a3-exact-wip`**, tip **`5eb6a3396`**
+**Status: COMPLETE BUT NOT SHIPPED — implementation folded, all verification/gates/docs done; the delivery
+working tree carries r566 and is NOT committed/tagged/pushed yet (awaiting maintainer sign-off).**  Source is in `~/llama.cpp` branch **`a3-exact-wip`**, tip **`5eb6a3396`**
 (working chain; base `c4b6890f8`; tree `6b25d8f39592a9d51a65fc6c5163faa731e01133`).  The delivery repo working
 tree is **dirty** (patches + release.json + gate script + retirement rows); do not lose those changes.
 
@@ -96,36 +96,38 @@ and `--ub 2048` gate runs both read `-0.000000 / 100.000 %`.
   **Need re-sync `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu`** (the one file changed after that remote build),
   rebuild and re-run a quick check on both.
 
-## Remaining work (next session)
+## Completed in the next session (2026-12-18 evening)
 
-1. **Local final KLD rerun** (with correct `--ub 2048` / point flags):
-   - Qwen4 UD-Q4_K_XL layer + tensor: default / PRE=1 POST=0 / PRE=0 POST=1 / `GGML_CUDA_HC_POST_RMS=0`
-     vs `~/gate-a3-local/bases/qwen4-q4kxl-indomain-dev0{1,12}-*.kld` (expect 0.000000 / 100.000 %).
-   - Qwen4 UD-IQ4_XS layer + tensor default/pre/post vs bases.
-   - Flash-Next IQ4_NL PROJFIX 10-chunk base; and **record + verify the 40-chunk point** (base not yet recorded).
-   - BF16-hc GSQ-IQ3_XXS 10-chunk base; HC16 opt-in (`GGML_CUDA_MMB_HC16=1`) is a separate producer-rounding
-     arm (historical 0.015575 / 95.259 %); halo Q8_0 ch2 HC16 vs base read 0.000000 there (inert/no move on
-     that point) -- keep it out of the A3 F32-class table.
-2. **Greedy 256** final: Flash-Next PROJFIX layer/tensor default == chain; BF16-hc; Q4_K_XL with
-   `LLAMA_FUSED_HC_MIX=0` default vs chain (isolate A3; record A2 residual separately).
-3. Re-run op oracles (DSV4 29/29, HC_MIX/COMBINE 23/23), width probe, canonical
-   `scripts/gate-prefill-logits.sh` (expected **0.000017 / 99.922 %**), whole-set `all` build rc 0,
-   `check-gpu-faults.sh`, `check-shlib-symbols.sh`, `check-gen-docs.sh`.
-4. **Final `gate-hc-fusions.sh`** (new script with post-rms census) on STEW675 `-sm tensor` and `-sm layer`
-   (anchors updated; earlier pre-census run PASSED both states: tensor 438 `f346d80be400`, layer chain 436
-   `01e567764365` / defaults 438 `f346d80be400`).  Optionally run PROJFIX (`SOFT_EXPECT=""`) and BF16-hc
-   class for hard-arm coverage; these take ~7-15 min on 3 devices.
-5. Resync `ggml-cuda-try-fuse.cu` to fingon/halo, rebuild, quick exactness re-check (post_rms now fires).
-6. Delivery gates on final tree: re-run `validate-set.sh`, `check-rung-file-sets.py --old v20-c4b6890f8-r565`,
-   `check-block-closure.py` (expect 0), `check-block-syntax.py`, plus the checks in (3).
-7. Write all records per the task list (WORKLOG `261218.031`, `RESOLUTION-A3.md`,
-   `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md` with the reconciled DSV4 §6.1 table by class/point/arm,
-   `INVARIANTS.md` r566, correct r309/r328/GREEDY §61/MANIFESTS gate 7+9/DIAGNOSTIC §59/ENVIRONMENT §7+§59,
-   `patches/README.md` amendment + block 0010/0012 notes, `TODO.md` #474, `wip/CAMPAIGNS.md`, campaign
-   README/HANDOVER).  Do **not** rewrite AUDIT.md/AUDIT-r542.md snapshots.
-8. Regenerate patches/release if any source changes, re-run `validate-set.sh`, then **STOP and ask maintainer
-   sign-off** before delivery commit/tag `v20-c4b6890f8-r566`, push, fork-refresh, container worker verify,
-   and issue #558 comment (keep issue open while A2/A5/A6 remain).
+1. **Local final KLD rerun (with `--ub 2048`)** — done, all PASS: Qwen4 UD-Q4_K_XL and UD-IQ4_XS layer+tensor
+   default/PRE/POST/`GGML_CUDA_HC_POST_RMS=0` all 0.000000 / 100.000 %; Flash-Next IQ4_NL PROJFIX 10-chunk
+   default/PRE/POST -0.000000 / 100.000 %; new 40-chunk base recorded (`base PPL 2.7506`) and default/PRE/POST
+   0.000000 / 100.000 %; BF16-hc GSQ-IQ3_XXS 10-chunk default/PRE/POST -0.000000 / 100.000 %.  Old r565
+   baselines also measured for the reconciled table (IQ4_XS layer/tensor added).  HC16 kept out of the F32 table.
+2. **Greedy 256 final** — Qwen4 IQ4_XS layer/tensor, Flash-Next PROJFIX layer/tensor and BF16-hc layer/tensor
+   default == chain; Q4_K_XL with `LLAMA_FUSED_HC_MIX=0` default == chain (A3 isolated), A2 residual recorded.
+3. **Oracles/checks** — DSV4 29/29, HC_MIX/COMBINE_MIX 23/23, width probe Q4_K_XL+IQ4_XS PASS maxdiff 0,
+   canonical prefill-logit 0.000017 / 99.922 %, whole-set `all` build rc 0, GPU journal clean, shlib 16/16,
+   gen-docs OK.
+4. **`gate-hc-fusions.sh`** — PASS tensor (438 `f346d80be400`; post+rms census 834 `fused=1`) and layer (chain
+   436 `01e567764365`, mix/all 438 `f346d80be400`; 273 `fused=1`), `GGML_CUDA_HC_POST_RMS=0` silent.
+5. **Remotes** — `ggml-cuda-try-fuse.cu` synced to fingon/halo (only source file that differed for A3), rebuilt
+   rc 0; DSV4 29/29 both, post+rms census 154 `fused=1` lines both, Qwen4 IQ4_XS greedy 64 default == chain
+   (`fingon` 344 `352f02f0d76c`, `halo` 320 `65d0c4d26999`).
+6. **Delivery gates** — `validate-set.sh` PASS (strict 21/21, tree 6b25d8f…, closure 0, syntax 66 == ratchet);
+   `check-rung-file-sets.py --old v20-c4b6890f8-r565` 0 unexplained / 2 allowed.
+7. **Records written** — WORKLOG `261218.031`, `RESOLUTION-A3.md`, `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`,
+   `INVARIANTS.md` r566 (+ r309/r311/r328/r564 corrections), `GREEDY-PURITY.md` §61/§123,
+   `MANIFESTS.md` gate 9, `DIAGNOSTIC.md` §7.4/§59, `ENVIRONMENT.md` §7.4/§59, `patches/README.md` 261218.031 +
+   block 0010/0012 notes, `TODO.md` #474, `wip/CAMPAIGNS.md`, campaign README/HANDOVER, this checkpoint.
+
+## Remaining work (needs maintainer sign-off first)
+
+1. **STOP and ask maintainer sign-off** before delivery commit/tag `v20-c4b6890f8-r566`, push, fork-refresh,
+   container worker verify, and issue #558 comment (keep issue open while A2/A5/A6 remain).  Working tree has
+   `patches/` + `release.json` + `scripts/gate-hc-fusions.sh` + `patches/FILE-SET-RETIREMENTS.tsv` + docs
+   uncommitted by policy.
+2. After approval: commit delivery tree, tag `v20-c4b6890f8-r566`, run release actions (push, fork-refresh,
+   container worker verify, issue #558 A3 comment with no emdashes), and continue with A2 / A5 / A6.
 
 ## Useful paths
 - Local bases: `~/gate-a3-local/bases/` (recorded `--ub 2048` for Qwen4 in-domain; check `.meta` for point flags).

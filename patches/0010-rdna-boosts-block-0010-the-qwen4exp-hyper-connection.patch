@@ -1,4 +1,4 @@
-From 3bcd40541d8bd8c00b8b3e2828be605f4e6a2810 Mon Sep 17 00:00:00 2001
+From 2be3686f0ffe165fe725749a563457cb6c40e6c3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/20] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -92,7 +92,6 @@ gfx1151 55.3 -> 61.0 (+10 %).  DIAGNOSTIC.md section 59 records the arms and the
 Co-authored-by: yikuaier <445078388@qq.com>
 ---
  ggml/cmake/common.cmake                       |    6 +-
- ggml/include/ggml.h                           |    1 +
  ggml/src/ggml-backend-meta.cpp                |    1 +
  ggml/src/ggml-cpu/ggml-cpu.c                  |    5 +
  ggml/src/ggml-cpu/ops.cpp                     |  169 +
@@ -103,7 +102,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/fattn.cu                   |    3 +
  ggml/src/ggml-cuda/gdn-conv.cu                |   51 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   34 +
- ggml/src/ggml-cuda/hc-mix.cu                  | 3041 +++++++++++++++++
+ ggml/src/ggml-cuda/hc-mix.cu                  | 3050 +++++++++++++++++
  ggml/src/ggml-cuda/hc-mix.cuh                 |   23 +
  ggml/src/ggml-cuda/hyperconn.cu               | 1190 +++++++
  ggml/src/ggml-cuda/hyperconn.cuh              |   74 +
@@ -116,10 +115,10 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmvf.cuh                   |    5 +-
  .../template-instances/generate_cu_files.py   |    4 +
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
- ggml/src/ggml.c                               |    6 +
+ ggml/src/ggml.c                               |    1 +
  src/models/qwen4exp.cpp                       |  204 ++
  tools/llama-bench/llama-bench.cpp             |    1 +
- 28 files changed, 7151 insertions(+), 66 deletions(-)
+ 27 files changed, 7154 insertions(+), 66 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index 2b94d088f..90d681ece 100644
@@ -142,18 +141,6 @@ index 2b94d088f..90d681ece 100644
      list(APPEND SRCS ${GQA6_SRCS})
  
      set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
-diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 02f22e497..0cae569d5 100644
---- a/ggml/include/ggml.h
-+++ b/ggml/include/ggml.h
-@@ -2456,6 +2456,7 @@ extern "C" {
-     // ([n_embd, T] then [hc, T]) instead of one [n_embd + hc] row per token, so both outputs are
-     // contiguous views (no copy before batched consumers).  Same bytes; identical at T == 1.
-     GGML_API void ggml_hc_mix_set_planar(struct ggml_tensor * a);
-+    GGML_API void ggml_hc_mix_set_dsv4_pre(struct ggml_tensor * a, bool on);
- 
-     GGML_API void ggml_flash_attn_qsa_set_packed(
-             struct ggml_tensor * a,
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
 index a1d15decb..d2f1e8a60 100644
 --- a/ggml/src/ggml-backend-meta.cpp
@@ -792,10 +779,10 @@ index 1cbd34624..03af0185a 100644
              // only F32 is implemented, and rows must be contiguous (same as the CPU implementation)
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
 diff --git a/ggml/src/ggml-cuda/hc-mix.cu b/ggml/src/ggml-cuda/hc-mix.cu
-index 3afd9db9b..000f99a88 100644
+index 3afd9db9b..a0ce5463f 100644
 --- a/ggml/src/ggml-cuda/hc-mix.cu
 +++ b/ggml/src/ggml-cuda/hc-mix.cu
-@@ -1,6 +1,3047 @@
+@@ -1,6 +1,3056 @@
 +#include "common-context.cuh"
 +#include "common-launch.cuh"
 +#include "common-math.cuh"
@@ -1981,16 +1968,20 @@ index 3afd9db9b..000f99a88 100644
 +    if (j >= n_embd) {
 +        return;
 +    }
-+    float pp[8];
-+    for (int c = 0; c < hc; ++c) {
-+        const float g = 1.0f / (1.0f + expf(-gate_t[c*n_embd + j]));
-+        pp[c] = xn_t[c*n_embd + j] * g;
++    float xi;
++    {
++#pragma clang fp contract(off)
++        float pp[8];
++        for (int c = 0; c < hc; ++c) {
++            const float g = 1.0f / (1.0f + expf(-gate_t[c*n_embd + j]));
++            pp[c] = xn_t[c*n_embd + j] * g;
++        }
++        float sum = pp[0];
++        for (int c = 1; c < hc; ++c) {
++            sum = sum + pp[c];
++        }
++        xi = sum * inv_hc;
 +    }
-+    float sum = pp[0];
-+    for (int c = 1; c < hc; ++c) {
-+        sum = sum + pp[c];
-+    }
-+    const float xi = sum * inv_hc;
 +    dst_t[j] = xi;
 +    if (q8 == nullptr) {
 +        return;
@@ -2351,14 +2342,14 @@ index 3afd9db9b..000f99a88 100644
 +// iqs = 2*it), each leaf 0.0f + dot, reduced (d0 + d2) + (d1 + d3) then over p by the two lane xors -- the 1-warp
 +// mmvq row's butterfly (xor 16 adds +0.0; xor 8, 4 over g; 2, 1 over p).  Everything else (QV prologue, collapse, Q8_1
 +// epilogue) is the Q8_0 kernel's.  For a Q6_K up weight the fused mixer replays the unfused chain bit for bit
-+// (exact down dots, the same up butterfly, and dsv4_fma matching DSV4_HC_PRE when that op is on); LLAMA_HC_MIX_Q6K=0
-+// keeps the chain.  The Q8_0-up mixer remains its own arithmetic.
++// (exact down dots, the same up butterfly, and the same non-contracted collapse as DSV4_HC_PRE / its chain);
++// LLAMA_HC_MIX_Q6K=0 keeps the chain.  The Q8_0-up mixer remains its own arithmetic.
 +template <int NT, bool QV = false, bool Q6K = false>
 +static __global__ void __launch_bounds__(512, 1) hc_mix_up_collapse_q8_rows8(
 +        const block_q8_1 * y_pre, const void * wv, const float * xn, float * dst,
 +        const int n_embd, const int hc, const float inv_hc,
 +        const int64_t xn_stride_t, const int64_t dst_stride_t, block_q8_1 * q8, const int64_t q8_stride_t,
-+        const float * lo = nullptr, const bool dsv4_fma = false) {
++        const float * lo = nullptr) {
 +    constexpr int BPR = 8;
 +    constexpr int HC  = 4;
 +    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
@@ -2491,20 +2482,10 @@ index 3afd9db9b..000f99a88 100644
 +        gate[cc] = gate_s[t][cc][lane];
 +    }
 +    // hc_mix_up_collapse_q8's collapse and Q8_1 epilogue verbatim (QV: hc == HC, xn loaded up front).
-+    // dsv4_fma: the chain's DSV4_HC_PRE op (= cparams.fused_dsv4_hc_pre) contracts xv*g into the sum
-+    // with an FMA; rebuild that exact expression so the fused mixer matches that chain bit for bit.
++    // The chain stores every sigmoid product (MUL) and every stream ADD separately, and r566 makes the
++    // DSV4_HC_PRE op reproduce that same order/rounding, so contraction stays off here.
 +    float xi;
-+    if (dsv4_fma) {
-+        const float * xn_t = QV ? nullptr : xn + (int64_t) t*xn_stride_t;
-+        float sum = 0.0f;
-+#pragma unroll
-+        for (int cc = 0; cc < HC; ++cc) {
-+            const float g = 1.0f / (1.0f + expf(-gate[cc]));
-+            const float xc = QV ? xv[cc] : xn_t[cc*n_embd + j];
-+            sum = __fmaf_rn(xc, g, sum);
-+        }
-+        xi = sum * inv_hc;
-+    } else if constexpr (QV) {
++    if constexpr (QV) {
 +#pragma clang fp contract(off)
 +        float pp[HC];
 +#pragma unroll
@@ -2704,18 +2685,26 @@ index 3afd9db9b..000f99a88 100644
 +        }
 +        __syncthreads();
 +
-+        // gated collapse of column r, as dsv4_hc_pre_f32<gated> computes it
++        // gated collapse of column r, as dsv4_hc_pre_f32<gated> computes it (separate MUL/ADD roundings)
 +        if (threadIdx.x < nt) {
 +            const int t = threadIdx.x;
-+            float sum = 0.0f;
-+            for (int ih = 0; ih < hc; ++ih) {
-+                const float xv = xn[t*xn_stride_t + ih*n_embd + r];
-+                const float wr = s_gate[ih][t];
-+                const float wv = 1.0f / (1.0f + expf(-wr));
-+                sum += xv * wv;
++            float xi;
++            {
++#pragma clang fp contract(off)
++                float pp[hc];
++                for (int ih = 0; ih < hc; ++ih) {
++                    const float xv = xn[t*xn_stride_t + ih*n_embd + r];
++                    const float wr = s_gate[ih][t];
++                    const float wv = 1.0f / (1.0f + expf(-wr));
++                    pp[ih] = xv * wv;
++                }
++                float sum = pp[0];
++                for (int ih = 1; ih < hc; ++ih) {
++                    sum = sum + pp[ih];
++                }
++                xi = inv_hc * sum;
 +            }
-+            const float v = inv_hc * sum;
-+            dst[t*dst_stride_t + r] = v;
++            dst[t*dst_stride_t + r] = xi;
 +        }
 +        __syncthreads();
 +    }
@@ -2840,15 +2829,23 @@ index 3afd9db9b..000f99a88 100644
 +        const int i = idx / nt;
 +        const int t = idx % nt;
 +        const int r = r0 + i*rstep;
-+        float sum = 0.0f;
-+        for (int ih = 0; ih < hc; ++ih) {
-+            const float xv = xn[t*xn_stride_t + ih*n_embd + r];
-+            const float wr = s_gate[i][ih][t];
-+            const float wv = 1.0f / (1.0f + expf(-wr));
-+            sum += xv * wv;
++        float xi;
++        {
++#pragma clang fp contract(off)
++            float pp[hc];
++            for (int ih = 0; ih < hc; ++ih) {
++                const float xv = xn[t*xn_stride_t + ih*n_embd + r];
++                const float wr = s_gate[i][ih][t];
++                const float wv = 1.0f / (1.0f + expf(-wr));
++                pp[ih] = xv * wv;
++            }
++            float sum = pp[0];
++            for (int ih = 1; ih < hc; ++ih) {
++                sum = sum + pp[ih];
++            }
++            xi = inv_hc * sum;
 +        }
-+        const float v = inv_hc * sum;
-+        dst[t*dst_stride_t + r] = v;
++        dst[t*dst_stride_t + r] = xi;
 +    }
 +
 +    // Q8_1 of the mixed rows for the mmvq consumers (q8 != nullptr), replacing their quantize_q8_1 launch.  The rows
@@ -3138,7 +3135,6 @@ index 3afd9db9b..000f99a88 100644
 +    static const bool hc_pipe_env = [] { const char * e = getenv("GGML_CUDA_HC_MIX_PIPE"); return !e || std::atoi(e); }();
 +    const bool hc_pipe = hc_pipe_env && (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc) ||
 +                                         GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc));
-+    const bool dsv4_fma = ggml_get_op_params_i32(dst, 3) != 0;
 +    // Exact Q6_K-up down dots: the chain's per-arch mvq nwarps (RDNA4 1, RDNA3_5 2, RDNA3_0 8)
 +    const int  cc_dev  = ggml_cuda_info().devices[ctx.device].cc;
 +    const int  exact_nw = w_up->type != GGML_TYPE_Q6_K ? 0 :
@@ -3443,7 +3439,7 @@ index 3afd9db9b..000f99a88 100644
 +        if (k1 && up_rows) {
 +            const ggml_cuda_kernel_launch_params lp = {block_nums, dim3(32, 16), smem, stream};
 +#define HC_UP_ROWS8(NT) ggml_cuda_kernel_launch(up_q6k ? (qv ? hc_mix_up_collapse_q8_rows8<NT, true, true> : hc_mix_up_collapse_q8_rows8<NT, false, true>) \
-+                                                       : (qv ? hc_mix_up_collapse_q8_rows8<NT, true> : hc_mix_up_collapse_q8_rows8<NT>), lp, y_v, (const void *) w_up->data, xn, dst_d, (int) n_embd, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t, (const float *) lo, up_q6k && dsv4_fma)
++                                                       : (qv ? hc_mix_up_collapse_q8_rows8<NT, true> : hc_mix_up_collapse_q8_rows8<NT>), lp, y_v, (const void *) w_up->data, xn, dst_d, (int) n_embd, hc, 1.0f / (float) hc, hc_dim, mixed_stride_t, q8, q8_stride_t, (const float *) lo)
 +            switch (n_tokens) {
 +                case 1: HC_UP_ROWS8(1); break;
 +                case 2: HC_UP_ROWS8(2); break;
@@ -7705,22 +7701,10 @@ index 3d564da61..4aa87d7e3 100644
  # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
  file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index ced1435d0..b29c5a5a8 100644
+index ced1435d0..d653239ea 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5944,6 +5944,11 @@ void ggml_hc_mix_set_planar(struct ggml_tensor * a) {
-     ggml_set_op_params_i32(a, 2, 1);
- }
- 
-+void ggml_hc_mix_set_dsv4_pre(struct ggml_tensor * a, bool on) {
-+    GGML_ASSERT(a->op == GGML_OP_HC_MIX);
-+    ggml_set_op_params_i32(a, 3, on ? 1 : 0);   // collapse follows DSV4_HC_PRE (FMA contraction)
-+}
-+
- void ggml_flash_attn_qsa_set_packed(
-         struct ggml_tensor * a,
-         struct ggml_tensor * packed_keys,
-@@ -7474,6 +7479,7 @@ struct ggml_tensor * ggml_hc_mix(
+@@ -7474,6 +7474,7 @@ struct ggml_tensor * ggml_hc_mix(
      // a Q8_0 down may come with a Q6_K up (Unsloth UD-IQ4_XS; a numeric arm, DIAGNOSTIC.md section 59)
      const bool hc_bf16 = w_down->type == GGML_TYPE_BF16;
      GGML_ASSERT(w_down->type   == GGML_TYPE_Q8_0 || hc_bf16);

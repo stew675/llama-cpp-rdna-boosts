@@ -1,6 +1,6 @@
 # Correctness-divergence audit campaign
 
-**Status: OPEN (`TODO` #474), A1, A4, A7 and A8 resolved (A1 at r564; A4 exact default-on at r565; A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
+**Status: OPEN (`TODO` #474), A1, A3, A4, A7 and A8 resolved (A1 at r564; A3 at r566; A4 exact default-on at r565; A7 at r558; A8 Option B at r557).**  The campaign records here are `wip/`-only and are
 never applied to a checkout; the fixes an item drives ship in `patches/` as ordinary delivery blocks when
 they are resolved (A4 exact path at r565 after the r555 opt-in holding action, A8 at r556, A8 Option B exact gfx11 dense at r557, A7 at r558).  `AUDIT.md` and `AUDIT-r542.md` are dated snapshots and are not
 rewritten; this `README.md` carries the current item status and the active list.
@@ -36,6 +36,7 @@ stop and ask the maintainer before choosing a fallback.
   gfx1151, deferred in `wip/rdna3-mmb-bf16-precision/`), the still-open documentation contradictions, and
   the still-outstanding §6 recommendations.
 * [`RESOLUTION-A1.md`](RESOLUTION-A1.md) -- the r564 resolution of A1 (the fused Q6_K hc mixer made bit-identical to the chain and kept default ON; record `benchmarks/2026-12-18-hc-mix-q6k-exact.md`).
+* [`RESOLUTION-A3.md`](RESOLUTION-A3.md) -- the r566 resolution of A3 (DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain; both ops HARD in `gate-hc-fusions.sh`; record `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`).
 * [`RESOLUTION-A4.md`](RESOLUTION-A4.md) -- the r555 holding resolution of A4 (`GGML_CUDA_MOE_KQ_F16` reverted to
   opt-in, exact INT8-WMMA IQ path decoupled; record `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`).
 * [`RESOLUTION-A4-EXACT.md`](RESOLUTION-A4-EXACT.md) -- the r565 resolution of A4 (exact INT8-WMMA k-quant
@@ -52,7 +53,7 @@ stop and ask the maintainer before choosing a fallback.
 |---|---|---|
 | A1 | `LLAMA_HC_MIX_Q6K` | **RESOLVED at r564** -- exact fused Q6_K mixer (bit-identical to the unfused chain) kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS with non-vacuous census, tg128 +44.8/+28.8/+5.8 % vs `=0`; `=0` remains the chain kill-switch (`RESOLUTION-A1.md`) |
 | A2 | `LLAMA_FUSED_HC_MIX` | **OPEN** |
-| A3 | `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` | **OPEN** |
+| A3 | `LLAMA_FUSED_DSV4_HC_PRE` / `_POST` | **RESOLVED at r566** -- explicit RN mul/add in the PRE/POST ops and post+rms kernel, non-contracted mixer collapse, retired `ggml_hc_mix_set_dsv4_pre`, post+rms matcher priority fixed; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10-/40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous, exactness cost within noise; opt-in HC16 producer arm remains separate (`RESOLUTION-A3.md`) |
 | A4 | `GGML_CUDA_MOE_KQ_F16` | **RESOLVED at r565** -- exact INT8-WMMA k-quant routed-expert path default ON (Q4_K / Q5_K / Q6_K), confident-point default vs chain 0.000000 / 100.000 % on Qwen4 and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in (`=1`) and reproduces 0.007674 / 97.434 %; +5.3 % / +4.9 % pp512/pp2048 over r564 exact chain, -3.5 % / -3.8 % vs old f16 opt-in. The r555 holding revert to opt-in is superseded (`RESOLUTION-A4-EXACT.md`, `RESOLUTION-A4.md`) |
 | A5 | `LLAMA_SEQPAR` | **OPEN** |
 | A6 | `GGML_CUDA_MMB_TINY_BF16_XH` / `MMB_BF16_DENSE` | **OPEN** |
@@ -63,12 +64,15 @@ stop and ask the maintainer before choosing a fallback.
 
 Tracked as `TODO` **#474**:
 
-1. Triage A2-A3 and A5-A6: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL
-   table and a visible switch.  (A1 resolved at r564 -- exact fused Q6_K mixer default ON, `RESOLUTION-A1.md`; A4 is
-   resolved at r555; A8 resolved at r556 and its Option B exact gfx11 dense path landed at r557 -- see the item
-   status table, `RESOLUTION-A1.md`, `RESOLUTION-A4.md`, `RESOLUTION-A8.md`, and `archive/work/rdna3-mmb-exact-dense/`.)
+1. Triage A2 and A5-A6: default-off (`=1` opt-in) or a recorded exception with a confident-point KLD/PPL
+   table and a visible switch.  (A1 resolved at r564 -- exact fused Q6_K mixer default ON, `RESOLUTION-A1.md`; A3
+   resolved at r566 -- DSV4 pre/post exact, `RESOLUTION-A3.md`; A4 resolved at r565 -- `RESOLUTION-A4-EXACT.md`;
+   A8 resolved at r556 and its Option B exact gfx11 dense path landed at r557 -- see the item status table,
+   `RESOLUTION-A1.md`, `RESOLUTION-A3.md`, `RESOLUTION-A4-EXACT.md`, `RESOLUTION-A8.md`, and
+   `archive/work/rdna3-mmb-exact-dense/`.)
 2. Write the default-on numeric policy and resolve the `BF16 never default-on` arch scoping from r536.
-3. Reconcile the remaining record contradictions (DSV4 pre/post, Q8_0 mixer, `q8ce` floor wording,
+3. Reconcile the remaining record contradictions (the DSV4 pre/post table is reconciled by r566 in
+   `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md` §2; Q8_0 mixer, `q8ce` floor wording,
    `MMB_TINY_BF16_XH` vs `MMB_HC16`, `MOE_KQ_F16` reach; the `MOE_KQ_F16` purity-vs-flip contradiction is
    resolved by r555).
 4. Add the gate/evidence instrumentation check (recommendation 4).
@@ -79,4 +83,4 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default).
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post; working tree awaiting sign-off at the time of this record).

@@ -1,11 +1,13 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r565 (2026-12-18, tree `b5fb04620ccea7c08ef494a8e84771ce1a9d987e`, derived tip `b547ebf67`,
-tag `v20-c4b6890f8-r565`):**
-A1 (r564), A4 (r565 exact path; the r555 opt-in revert was a holding action), A7 (r558/r559), A8 (r556, with
-Option B exact gfx11 dense landing at r557) are resolved.  A2-A3, A5-A6, the record contradictions and the
-policy/instrumentation work remain open under `TODO.md` #474.  `README.md` carries the per-item status table and
-the active list; `AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
+**State after r566 work (2026-12-18, tree `6b25d8f39592a9d51a65fc6c5163faa731e01133`, derived tip `e93e0195d`;
+release `v20-c4b6890f8-r566` prepared in the working tree, awaiting maintainer sign-off before commit/tag/push):**
+A1 (r564), A3 (r566: DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain, both ops HARD in
+`gate-hc-fusions.sh`; record `RESOLUTION-A3.md` / `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565
+exact path; the r555 opt-in revert was a holding action), A7 (r558/r559) and A8 (r556, with Option B exact gfx11
+dense landing at r557) are resolved.  A2, A5-A6, the remaining record contradictions and the policy/instrumentation
+work remain open under `TODO.md` #474.  `README.md` carries the per-item status table and the active list;
+`AUDIT.md` and `AUDIT-r542.md` are dated snapshots (do not rewrite them).
 
 ## Resolution approach -- high-fidelity replacement, not disable-by-default
 
@@ -21,7 +23,7 @@ structure; keep the old divergent arm behind its documented opt-in switch if it 
 direction evidence, and keep an exact fallback switch.  Report the exactness delta and the performance cost of
 exactness honestly; do not hide a regression behind an unconfident point or a text-only oracle.
 
-**For the remaining items (A2, A3, A5, A6):** first identify the exact chain arithmetic the fused/alternate
+**For the remaining items (A2, A5, A6):** first identify the exact chain arithmetic the fused/alternate
 mechanism replaces, build a bit-identical (or rounding-level exact) replacement that keeps the mechanism's
 performance, and gate it on a confident-point exact-fallback KLD/PPL table plus the mechanism census and any
 op-level oracle.  If exact replacement is not feasible on the available hardware, record the reason and the
@@ -32,9 +34,10 @@ exception explicitly; do not silently accept a default over the 0.005 / 98.0 % l
 path; drop it in a later block `0006` amendment without tombstones once the release is cut and sign-off allows.
 
 **Files to read first:** `AGENTS.md`, `TODO.md` #474, this campaign's `README.md`, `AUDIT-r542.md` (item details
-and §5/§6), the resolution records (`RESOLUTION-A1.md`, `RESOLUTION-A4.md` + `RESOLUTION-A4-EXACT.md`,
-`RESOLUTION-A7.md`, `RESOLUTION-A8.md`), and the benchmark records
+and §5/§6), the resolution records (`RESOLUTION-A1.md`, `RESOLUTION-A3.md`, `RESOLUTION-A4.md` +
+`RESOLUTION-A4-EXACT.md`, `RESOLUTION-A7.md`, `RESOLUTION-A8.md`), and the benchmark records
 (`benchmarks/2026-12-18-hc-mix-q6k-exact.md`,
+`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`,
 `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
 `benchmarks/2026-12-18-rdna3-mmb-exact-routed.md`,
 `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`).
@@ -52,12 +55,13 @@ to upstream.
 
 ```
 Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
-at the r565 checkpoint (tag v20-c4b6890f8-r565, tree b5fb04620ccea7c08ef494a8e84771ce1a9d987e, derived tip
-b547ebf67; A1 resolved r564, A4 exact path resolved r565, A7 resolved r558/r559, A8 resolved r556 + Option B
-r557; A2-A3 and A5-A6 remain open).
+at the r566 checkpoint (tree 6b25d8f39592a9d51a65fc6c5163faa731e01133, derived tip e93e0195d; working tree
+carries r566 awaiting sign-off; A1 resolved r564, A3 resolved r566, A4 exact path resolved r565, A7 resolved
+r558/r559, A8 resolved r556 + Option B r557; A2 and A5-A6 remain open).
 
 Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md and HANDOVER.md,
-AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md, RESOLUTION-A8.md.
+AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md,
+RESOLUTION-A8.md.
 
 Goal: for the next open item, prefer a performant high-fidelity exact replacement of the divergent mechanism --
 bit-identical (or rounding-level exact) to its chain, default ON when it is exact and beneficial, with the old
