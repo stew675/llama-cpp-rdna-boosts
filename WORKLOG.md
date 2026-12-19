@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.020 (r574) -- release actions: tag v20-c4b6890f8-r574, delivery push, fork refresh (tip ad20e6c77, tree 77b56e75), PR #567 answered and closed, containers pending
+
+**What was published.**  The r574 fold commit `ae6ec03c2201fe573e27055a1016cf634213e05f` on delivery `main`
+(applied tree `77b56e7540ed8f8a3997a4c22a72e8f97e2502f5`, derived tip `ad20e6c77`, `validate-set.sh` PASS, 20
+official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r574` (contributor
+PR #567 folded: MoE expert-cache take-over repair promises across shrink, release, Meta subgraphs and fused lanes,
+blocks `0000` + `0012` + `0016`).  Annotated tag **`v20-c4b6890f8-r574`** (tag object
+`a40f05c6868e15af80c57c3abbdec096f082feb1`) was placed on `ae6ec03c` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `77b56e7540ed8f8a3997a4c22a72e8f97e2502f5` == `release.json`, deterministic tip `ad20e6c77` ==
+`.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit 0.000017 / 99.922 %, GPU journal clean);
+force-with-lease replaced `555cd5804` on the personal fork (`rdna-boosts` only) and
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`ad20e6c77fb8db9d81888da860bb2476e41ee28d`.
+
+**Pull request.**  PR #567 commented with the accepted fold, the two review fixes (`moe_cache_release_arena`
+resident accounting + selftest live-cache guard), the block-placement correction and the Linux/remote gate results
+(`#issuecomment-7874315977`), then **closed** as integrated.  Submission archived under
+`archive/work/fix-moe-cache-takeover-repair-promises-r565/`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the tag read **3/6 present**
+(moving tags at `sha256:26c2cc169815`; the versioned r574 tags and module coverage missing).  The off-host
+`radiance` watcher poll builds the release images off the tag; **re-run `scripts/build-containers.sh --verify-only`
+after the watcher finishes and confirm 6/6 r574 tags plus module coverage** (pending follow-up, same state as
+r569-r573).
+
+**Records:** `patches/README.md` 261219.019; `INVARIANTS.md` r574; `CONTRIBUTORS.md` (@zhq445078388, PR #567);
+`DIAGNOSTIC.md` §1.2; `archive/work/fix-moe-cache-takeover-repair-promises-r565/`; `WORKLOG.md` 261219.019.
+
 ## 261219.019 (r574) -- contributor PR #567 folded: MoE expert-cache take-over repair promises across shrink, release, Meta subgraphs and fused lanes (blocks 0000 + 0012 + 0016)
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r574`, base `c4b6890f8`, derived tip `ad20e6c77`,
