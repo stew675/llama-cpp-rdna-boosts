@@ -1,4 +1,4 @@
-From e0fd13229db7861d257daa1cbca66ed0917cb20c Mon Sep 17 00:00:00 2001
+From 8c6b5f651ed2b9eb6f6c81927dc052f11d80b591 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -65,7 +65,7 @@ r550 (follow-up): the BF16 gate/beta pair (mmvf.cu) and the MMQ matmul pair (mmq
 
 r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): RDNA4 int8 WMMA accumulation and narrow dense MMQ tiles. Every K block starts its int32 accumulator at the bits of 1.5*2^23 and subtracts that in float instead of v_cvt_f32_i32 (exact: |sum| <= 2^19), and dense RDNA4 launches with fewer than nsm/4 tiles take the narrowest valid J. Bit-exact; Qwen3.8-27B IQ3_S pp512/pp2048 +2.6/+2.2 % on one R9700.
 ---
- ggml/include/ggml.h                           |  11 +
+ ggml/include/ggml-qsa.h                       |  11 +
  ggml/src/ggml-backend-impl.h                  |  12 +
  ggml/src/ggml-backend-meta.cpp                |  10 +
  ggml/src/ggml-backend.cpp                     |   2 +
@@ -130,11 +130,11 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): RDNA4 in
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna-params.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-rdna.cuh
 
-diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 357724763..54007bddc 100644
---- a/ggml/include/ggml.h
-+++ b/ggml/include/ggml.h
-@@ -2450,6 +2450,8 @@ extern "C" {
+diff --git a/ggml/include/ggml-qsa.h b/ggml/include/ggml-qsa.h
+index 4f7afb15c..97eebcf95 100644
+--- a/ggml/include/ggml-qsa.h
++++ b/ggml/include/ggml-qsa.h
+@@ -18,6 +18,8 @@ extern "C" {
              struct ggml_tensor  * v,
              struct ggml_tensor  * idx,
              struct ggml_tensor  * mask,
@@ -143,7 +143,7 @@ index 357724763..54007bddc 100644
              struct ggml_tensor  * cell_vis,
              struct ggml_tensor  * q_vis);
  
-@@ -2557,6 +2559,15 @@ extern "C" {
+@@ -117,6 +119,15 @@ extern "C" {
              int                   n_ctx_orig,
              float                 freq_base,
              float                 freq_scale,
@@ -1353,7 +1353,7 @@ index fe2d3c17e..a680e1060 100644
 +
 diff --git a/ggml/src/ggml-cuda/fusion-predicates.cuh b/ggml/src/ggml-cuda/fusion-predicates.cuh
 new file mode 100644
-index 000000000..a4493aee4
+index 000000000..e812822f1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fusion-predicates.cuh
 @@ -0,0 +1,39 @@
@@ -1372,7 +1372,7 @@ index 000000000..a4493aee4
 +
 +// Can the sigmoid -> MUL -> ADD chain (`sig`, `mul`, `add`) run as one launch?  In-place destinations are allowed
 +// where the allocator picks them (the ADD may BE x or y), but never over the gate and never partially.
-+static inline static bool ggml_cuda_sigmoid_mul_add_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
++static inline bool ggml_cuda_sigmoid_mul_add_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
 +    const char * a0 = (const char *) a->data;
 +    const char * b0 = (const char *) b->data;
 +    return a0 + ggml_nbytes(a) <= b0 || b0 + ggml_nbytes(b) <= a0;
@@ -7480,10 +7480,10 @@ index c4c7d7c59..16df68a7a 100644
                          }
                      }
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 31f394f9b..ed7725a25 100644
+index db3850817..0c21348e1 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5856,6 +5856,8 @@ struct ggml_tensor * ggml_flash_attn_qsa(
+@@ -5860,6 +5860,8 @@ struct ggml_tensor * ggml_flash_attn_qsa(
          struct ggml_tensor  * v,
          struct ggml_tensor  * idx,
          struct ggml_tensor  * mask,
@@ -7492,7 +7492,7 @@ index 31f394f9b..ed7725a25 100644
          struct ggml_tensor  * cell_vis,
          struct ggml_tensor  * q_vis) {
      GGML_ASSERT(ggml_can_mul_mat(k, q));
-@@ -5893,6 +5895,12 @@ struct ggml_tensor * ggml_flash_attn_qsa(
+@@ -5897,6 +5899,12 @@ struct ggml_tensor * ggml_flash_attn_qsa(
      }
  
      // permute(0, 2, 1, 3)

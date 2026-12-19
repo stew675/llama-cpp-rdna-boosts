@@ -54,6 +54,59 @@ tags still `sha256:5a9cff71e1f8`; the versioned r570 tags and module coverage mi
 watcher was still building the r569 images (maintainer report: about 45 minutes remaining), so the r570 build is
 queued behind it; **re-run `scripts/build-containers.sh --verify-only` after the watcher finishes and confirm 6/6
 r570 tags + module coverage** (owes follow-up, same state r569 recorded at 261219.009).
+## 261219.013 (r571) -- issue #571: delivery-only ggml API declarations moved out of the hub header (`ggml.h`) into narrow feature headers; all delivery-caused compile warnings removed
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r571`, base `c4b6890f8`, derived tip
+`1d1f91b7e`, applied tree `312ccaf052aca3db9f02d2196ac2926846e019f1`, 20 official + 0300 temporary = 21 default).**
+* **Hub-header placement (issue #571, blocks `0000` + `0003` + `0007` + `0012`).**  The 25 delivery-only
+  function declarations were moved verbatim out of `ggml/include/ggml.h` into four narrow headers that
+  `ggml.h` does not include: `ggml-meta.h` (3 meta/seqpar collectives), `ggml-ext.h` (5 FA/graph/mul_mat
+  extensions), `ggml-hc.h` (3 hc mixer constructors/setters) and `ggml-qsa.h` (14 QSA/KV-pool/indexer
+  functions), added to `GGML_PUBLIC_HEADERS`.  Only the macros (`GGML_MAX_SRC 12` and the three
+  `GGML_FA_EXT_SRC_KQ_DERIVED_*` slots), the `GGML_OP_*` enum slots and the GDN declaration wording remain in
+  `ggml.h`.  The callers include the header they need (`ggml.c`, `llama-context.cpp`, `llama-graph.cpp`,
+  `llama-kv-region.cpp`, `llama-memory-hybrid-idx.cpp`, `models/qwen4exp.cpp`, `models/dflash2.cpp`, `fattn.cu`,
+  `test-backend-ops.cpp`, `test-backend-meta-plan.cpp`).  Four `patches/FILE-SET-RETIREMENTS.tsv` rows scoped to
+  `v20-c4b6890f8-r570` record the deliberate `ggml.h` shrink (content moved, not retired).
+* **New re-cut check.**  `scripts/check-hub-header-churn.py` (validate-set check 13, `--self-test` included)
+  reconstructs the hub headers (`ggml.h`, `ggml-backend.h`, `llama.h`, `common.cuh`, `common-context.cuh`,
+  `fattn-common.cuh`, `fattn-rdna.cuh`, `vecdotq.cuh`, `mm.cuh`, `mmq-vec-dot.cuh`) from the previous release
+  tag and from the working patch set on `release.json.base`, and FAILS a comment/whitespace-only change (equal
+  normalized token stream); a real code change is reported and allowed, `--strict` fails any change.  It is
+  wired into `validate-set.sh` after the rung reconciliation.
+* **Compile-warning cleanup across the touch sites (blocks `0000`/`0003`/`0004`/`0007`/`0008`/`0010`/`0012`/
+  `0013`/`0014`/`0015`/`0016`/`0019`/`0300`).**  Missing appended interface fields named explicitly in
+  Meta/CPU/RPC backend and test initializers (`mem_pool_separate`, `moe_cache_pass_view`); deprecated
+  `ggml_flash_attn_ext_has_indexed_bias` -> `ggml_flash_attn_ext_bias_is_indexed` in `fattn-tile.cu`;
+  `CUDA_CHECK(cudaMemGetInfo(...))` in `mm.cu`; literal `%%` in the `ggml-cuda.cu` all-reduce INFO line;
+  duplicate `static` removed in `fusion-predicates.cuh`; unused `kiB`/`MiB`/`GiB` constants removed from
+  `llama-expert-gtt.cpp`/`llama-expert-tier.cpp`; `llama-kv-region.cpp`'s `snprintf` consumes `cost.text`
+  through its own `%s`; the second `decode()` path drops the unused `layer_inp_read`/`nextn_read` locals; and
+  `tests/test-mtp-draft-vocab.cpp` now uses `llama_batch_ext_init`/`llama_batch_ext_set_embd_state`/
+  `llama_process`/`llama_batch_ext_free` instead of the deprecated `llama_batch_init`/`llama_decode`/
+  `llama_batch_free`.
+
+**Reproduction and measurement.**  On the r569 tree `archive/work/fa-tu-decoupling/tools/rebuild-matrix.sh`
+(`ggml-hip` target, gfx1201) read `ggml.h` **259 objects (100 FA instances)**; the new headers read
+`ggml-meta.h` **1**, `ggml-ext.h` **2**, `ggml-hc.h` **1**, `ggml-qsa.h` **1** object (plus their call-site TUs
+in `llama`), so a feature-declaration recut no longer touches the whole tree.  `check-hub-header-churn.py`
+against `v20-c4b6890f8-r570` reports `ggml.h: 0 token(s) added, 684 removed` (code change, no cosmetic churn);
+a synthetic comment/whitespace edit is classified COSMETIC by `--self-test`.
+
+**Verification (tree `312ccaf052aca3db9f02d2196ac2926846e019f1`, derived tip `1d1f91b7e`).**  Clean no-cache
+whole-set `all` build (`CCACHE_DISABLE=1 cmake --build build-rocm --clean-first -j 16`) **rc 0, 0 compiler
+warnings** (13 `ld.lld` loop-unroll device-codegen notices remain); `validate-set.sh` **PASS** (strict 21/21,
+applied tree `312ccaf052`, checksums/counts, 4 rung rows explained 0 unexplained, hub-header churn OK, closure
+0, syntax 66 <= ratchet 76, macro-brace clean, credit 0 debt); `check-offline-tests.sh` **PASS** (4
+environment-exempt tests, 1 stale-cache refresh); canonical `gate-prefill-logits.sh` **PASS 0.000017 /
+99.922 %** (base 10.2); coherence dense 4B `111 chars sha=7e6229b260f6` (long-standing anchor), Qwen4-35B-A3B
+UD-Q4_K_XL 2-GPU `-sm layer` `307 chars sha=ec06c5216387`; `check-shlib-symbols.sh` 16/16 resolved;
+`check-gen-docs.sh` OK; `check-windows-paths.sh` safe (6597 paths); GPU journal clean; `make-release.sh`
+derived tip/tree from a fresh apply at `c4b6890f8`.
+
+**Records:** `patches/README.md` 261219.013 (+ per-block r571 notes); `INVARIANTS.md` r571; `MANIFESTS.md`
+check 13 paragraph; `AGENTS.md` verification row; `scripts/README.md`;
+`patches/FILE-SET-RETIREMENTS.tsv`; `scripts/check-hub-header-churn.py`; `CONTRIBUTORS.md` (@noctrex).
 
 ## 261219.011 (r570) -- issue #563: RDNA2 cross-device slab copies stage through host memory, and the staging pipeline declines a no-events backend (`GGML_CUDA_NO_PEER_COPY`)
 

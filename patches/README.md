@@ -54,6 +54,48 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261219.013 amendment (r571, issue #571): delivery-only ggml API declarations leave the hub header (`ggml.h`) for narrow feature headers; delivery-caused compile warnings removed
+
+**What it carries.**  (1) **Hub-header placement (issue #571).**  The delivery-only function
+declarations that used to live in `ggml/include/ggml.h` are moved verbatim into four narrow headers that
+`ggml.h` does NOT include: `ggml/include/ggml-meta.h` (`ggml_all_gather`, `ggml_all_gather_wire`,
+`ggml_token_scatter`), `ggml/include/ggml-ext.h` (`ggml_mul_mat_set_full_tokens`,
+`ggml_set_fa_tensor_parallel`, `ggml_get_fa_tensor_parallel`,
+`ggml_flash_attn_ext_add_kq_derived`, `ggml_graph_n_leafs`), `ggml/include/ggml-hc.h`
+(`ggml_hc_mix_set_planar`, `ggml_hc_mix`, `ggml_hc_combine`), and `ggml/include/ggml-qsa.h` (the
+QSA/KV-pool/indexer constructors and setters).  `ggml.h` keeps only the macros (`GGML_MAX_SRC` 12 and
+the three `GGML_FA_EXT_SRC_KQ_DERIVED_*` slots), the `GGML_OP_*` enum additions and the GDN declaration
+wording; the callers include the feature header they need (`ggml.c`, `llama-context.cpp`, `llama-graph.cpp`,
+`llama-kv-region.cpp`, `llama-memory-hybrid-idx.cpp`, `models/qwen4exp.cpp`, `models/dflash2.cpp`, `fattn.cu`,
+`test-backend-ops.cpp`, `test-backend-meta-plan.cpp`).  The four headers are added to
+`GGML_PUBLIC_HEADERS`.  A recut that edits an HC/QSA/FA-extension declaration now invalidates only its
+call-site cone instead of the whole tree (measured object fan-out before/after in `INVARIANTS.md` r571).
+Blocks `0000` / `0003` / `0007` / `0012` own the declarations at the rung they are introduced/updated; the
+four `FILE-SET-RETIREMENTS.tsv` rows for `v20-c4b6890f8-r570` record the `ggml.h` shrink (content moved,
+not retired).  (2) **Delivery-caused compile warnings removed** (blocks `0000`/`0003`/`0004`/`0007`/`0008`/
+`0010`/`0012`/`0013`/`0014`/`0015`/`0016`/`0019`/`0300` as each touched the site): missing appended
+`ggml_backend_device_i`/`ggml_backend_i` fields named explicitly (`mem_pool_separate`, `moe_cache_pass_view`)
+in the Meta/CPU/RPC backends and the test fixtures; deprecated `ggml_flash_attn_ext_has_indexed_bias` ->
+`ggml_flash_attn_ext_bias_is_indexed` in `fattn-tile.cu`; `CUDA_CHECK(cudaMemGetInfo(...))` in `mm.cu`; a
+literal `%%` in `ggml-cuda.cu`'s all-reduce INFO string; the duplicate `static` in
+`fusion-predicates.cuh`; unused `kiB`/`MiB`/`GiB` constants removed from `llama-expert-gtt.cpp`/
+`llama-expert-tier.cpp`; the `snprintf` argument count fixed in `llama-kv-region.cpp` (`cost.text` now
+has its own `%s`); the second `decode()` path's unused `layer_inp_read`/`nextn_read` removed in
+`llama-context.cpp`; and `tests/test-mtp-draft-vocab.cpp` moved to `llama_batch_ext_init` /
+`llama_batch_ext_set_embd_state` / `llama_process` / `llama_batch_ext_free` (no deprecated
+`llama_batch_init`/`llama_decode`/`llama_batch_free`).
+
+**New check.**  `scripts/check-hub-header-churn.py` (validate-set check 13) reconstructs the hub headers
+from the previous release tag and from the working patch set on `release.json.base`; a comment/whitespace-only
+change (equal normalized token stream) FAILS, a code change is reported, `--strict` fails any change.  It is
+the instrument that catches the issue #571 class before a tag.
+
+**Verified.**  See `WORKLOG.md` 261219.013 for the clean no-cache `all` build with zero delivery warnings,
+coherence, prefill-logit, validate-set, closure, syntax, rung, shlib, gen-doc and offline-test results.
+
+**Credit:** @noctrex (issue #571: the r565->r568 rebuild measurement, the ccache-depend analysis and the
+placement/check proposal).
+
 ### 261219.011 amendment (r570, issue #563): a backend without event support declines the staging pipeline (`0000`), and RDNA2/no-P2P cross-device copies stage through host memory (`0016`)
 
 **What it carries.**  (1) Block `0000` (`ggml/src/ggml-backend.cpp`): `ggml_backend_sched_new()`'s pipeline
@@ -2856,6 +2898,8 @@ options (the full catalogue with defaults is `ENVIRONMENT.md`/`DIAGNOSTIC.md`); 
 code (the purity rules behind it are `GREEDY-PURITY.md` §N); **Gate** is the check that would catch a regression.
 
 ### `0000` — F0 · the foundational iface
+
+**r571 amendment (issue #571) -- delivery-only API declarations leave `ggml.h`; compile warnings fixed.**  The delivery-only constructors/setters moved verbatim to the four narrow headers `ggml-meta.h`, `ggml-ext.h`, `ggml-hc.h`, `ggml-qsa.h` (none included by `ggml.h`; added to `GGML_PUBLIC_HEADERS`), with call-site includes and warning fixes in `mm.cu`/`ggml.c`/`llama-context.cpp`/`test-backend-ops.cpp`/`test-llama-archs.cpp`.
 *+7363 / −390 · 74 files · absorbed r382 00 (19 %), 09 (19 %), 10 (10 %)*
 
 **261219.011 amendment (r570, issue #563) -- the staging pipeline declines a backend with no event support.**  `ggml_backend_sched_new()` now also requires `props.caps.events` on every staging backend before `pipe_on` stays true; `GGML_CUDA_NO_PEER_COPY` sets that cap false (and `event_new` returns null), so the first staged split no longer passes a NULL event into `stage_wait`/`stage_upload`.  The split takes the whole-split upload and `-lv 4` names the cause (see the 261219.011 amendment above).
@@ -3315,6 +3359,8 @@ no Windows host exists in this repo's validation set.  `DIAGNOSTIC.md` §6; `INV
 **r525 (contributor PR #514, @zhq445078388): the host-staged full-duplex large-tensor all-reduce.**  The pipeline now keeps a `large_arrival` ring and runs the large-tensor branch for `>= copy_threshold`, `!p2p_large`, `!fused`; `GGML_CUDA_AR_LARGE_KERNEL=0` restores the fallback, and the `-lv 4` teardown census names served calls/chunks.  The kernel body lives in block `0003`, the `dev_tmp` skip in `0007`, the constants/init reads in `0012` and the `bf16_tmp` skip in `0016`; docs in `DIAGNOSTIC.md` §6 / `ENVIRONMENT.md` §6, facts in `INVARIANTS.md` r525.
 
 ### `0003` — F2 · the quantize / dispatch API
+
+**r571 amendment (issue #571) -- declaration updates follow the moved API.**  The `ggml_flash_attn_qsa` / `ggml_indexer_score` signature updates moved with their declarations into `ggml-qsa.h`; `fusion-predicates.cuh` drops the duplicate `static`.
 *+5684 / −665 · 51 files · absorbed r382 07 (88 %), 08 (37 %)*
 
 | lines | file | what it is |
@@ -3821,6 +3867,8 @@ down epilogue's rounding), @noctrex (the RDNA3_0 routed stand-down, issue #385).
 description.
 
 ### `0007` — F3 · the small kernels
+
+**r571 amendment (issue #571) -- declaration fixes follow the moved API; unused constants removed.**  The `ggml_flash_attn_ext_add_kq_derived` / QSA setter fixes moved with the declarations into `ggml-ext.h` / `ggml-qsa.h`.
 *+7081 / −594 · 137 files · absorbed r382 08 (42 %), 10 (12 %)*
 
 **r531: the RDNA few-row MMQ WMMA arm is deleted (no tombstone).**  The block owns `mmq-few.cu` and carried D112's
@@ -3930,6 +3978,8 @@ amendment.
 **r525 (contributor PR #514, @zhq445078388): `dev_tmp` is skipped when the host-staged large kernel owns the large path (and on 3+ ranks).**  `GGML_CUDA_AR_LARGE_KERNEL=0` restores the 2-rank allocation; `INVARIANTS.md` r525.
 
 ### `0008` — F3 · the expert-cache engine
+
+**r571 amendment (issue #571) -- backend interface initializers name the appended fields.**  Meta/CPU/RPC `ggml_backend_device_i` / `ggml_backend_i` initializers add `mem_pool_separate` and `moe_cache_pass_view` (missing-field warnings, zero behaviour change).
 *+14574 / −24 · 28 files · absorbed r382 09 (37 %), 12 (37 %), 15 (63 %)*
 
 **261214.013 amendment (contributor PR #502, @zhq445078388) -- the host-pool ceiling logs name the ceiling that bound.**  `g_pool_ram_cap_src` (`0` = `MOE_HOST_POOL_RAM_PCT`, `1` = `MOE_HOST_POOL_WIN32_SHM_PCT`, `2` = the WDDM 30 % fallback) and `g_pool_ram_cap_win32_pct` record which ceiling set `g_pool_ram_cap`; `pool_ram_cap_desc()` feeds the `pool_clamp_slots_to_ram()` line and both `pool_report_layout_once_locked()` budget strings, with `scaled[144]` / `budget[320]` widened for the longer Windows text.  Non-Windows/non-HIP builds keep source `0`, so the Linux strings are unchanged (`INVARIANTS.md` r520).
@@ -4320,6 +4370,8 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+
+**r571 amendment (issue #571) -- hc declarations leave `ggml.h`; second-path unused locals removed.**  `ggml_hc_mix` / `ggml_hc_combine` and their call-site includes moved to `ggml-hc.h`; the synchronous `decode()` loop drops the unused `layer_inp_read` / `nextn_read` locals.
 **261219.001 amendment (r567, correctness audit A2):** `qwen4exp.cpp`'s `build_hc_mix` comment records that the Q8_0-up (A2) and Q6_K-up (A1) fused mixers replay the chain bit for bit; block `0010` carries the kernel code (see the 261219.001 amendment above).
 
 **261218.031 amendment (r566, correctness audit A3):** `dsv4-hc.cu` / `norm.cu` explicit RN mul/add in the DSV4 HC pre/post ops and post+rms kernel, `hyperconn.cu` DSV4_HC_PRE lowering without `use_fma`, `ggml-cuda-try-fuse.cu` post+rms matcher priority, `qwen4exp.cpp`/`llama-context.cpp` setter/default comment updates; `ggml.h`/`ggml.c`'s retired setter declaration and the `hc-mix.cu` collapse are block `0010` (see the 261218.031 amendment above).
@@ -4731,6 +4783,8 @@ Record: `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-h
 **261215.017 (r536, PR #515):** block `0012` also carries the generalized `hc_gate_mix` generalization (exact RDNA4 INT8 `IQ4_NL`/`Q8_0`, BF16 opt-in, RDNA3/3.5 default at `mmb_min_t()`), the `hc_gate_mix:` teardown census and the `DSV4_HC_PRE` test cases (see the 261215.017 amendment above; `ENVIRONMENT.md` §10.9 / `DIAGNOSTIC.md` §10.10).
 
 ### `0013` — F5/F6 · the MTP draft family
+
+**r571 amendment (issue #571) -- `test-mtp-draft-vocab` uses the non-deprecated batch API.**  The test now builds with `llama_batch_ext_init` / `llama_batch_ext_set_embd_state` / `llama_process` / `llama_batch_ext_free`.
 *+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*
 
 *(The counts above are the block commit's own `diff --shortstat` at r477: the earlier `+1517 / −77 · 9 files` and
@@ -4844,6 +4898,8 @@ block therefore also carries the removal of the compute-loop copy, unchanged fro
 block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md` §49.
 
 ### `0014` — F6 · the streamed KV
+
+**r571 amendment (issue #571) -- unused GiB/MiB/kiB constants removed and KV warning format fixed.**  `llama-expert-gtt.cpp` / `llama-expert-tier.cpp` drop unused constants; `llama-kv-region.cpp` prints `cost.text` through its own `%s` so the format string consumes every argument.
 *+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*
 
 | lines | file | what it is |
@@ -4947,6 +5003,8 @@ like — do not reintroduce it.
 **r527 (contributor PR #520, @zhq445078388):** the streamed KV's window and attendance pool accept asymmetric K/V cell geometry.  `kv_window_setup()` tracks uniform `cell_k` and `cell_v` separately (`cell_sum += ck + cv`), so `--kv-window` composes with a compiled mixed K=q8_0 / V=q4_0|q5_1 cache (the VMM region growth and KV stage ring already handled per-tensor `nb1`); the attendance-pool geometry check does the same.  `ggml_kv_pool()` / `ggml_cuda_kv_pool()` now assert per-operand mirror/pool type agreement plus the shared cell grid instead of requiring K and V to share a type (the fill/verify kernels already use each operand's own row stride).  `INVARIANTS.md` r527.
 
 ### `0015` — F6 · the UMA GTT expert store
+
+**r571 amendment (issue #571) -- unused size constants removed.**  `llama-expert-gtt.cpp` / `llama-expert-tier.cpp` have no unused `kiB`/`MiB`/`GiB` warnings.
 *+919 / −0 · 5 files · absorbed r382 15 (13 %), 09 (5 %)*
 
 | lines | file | what it is |
@@ -5002,6 +5060,8 @@ since r436 the `devpool*` pair on a faked ceiling), `gate-host-pool.sh` (discret
 arithmetic and the kill switch's ordering, issue #435), @dolmario (the Windows/WDDM pool accounting, issue #439).
 
 ### `0016` — F6 · the server
+
+**r571 amendment (issue #571) -- warning cleanup.**  `ggml-cuda.cu` escapes the literal `%%` in its all-reduce INFO line; Meta/RPC device initializers name `mem_pool_separate`; `fattn-tile.cu` uses `ggml_flash_attn_ext_bias_is_indexed`.
 *+16717 / −4798 · 55 files · absorbed r382 16 (91 %), 00 (2 %)*
 
 **261219.011 amendment (r570, issue #563) -- RDNA2 and non-bidirectional-P2P cross-device copies stage through host memory.**  `ggml_cuda_peer_copy_must_stage()` returns true when either physical endpoint is RDNA2 or the runtime answers `cudaDeviceCanAccessPeer` false in either direction; `ggml_cuda_slab_peer_copy_ok()` calls it before the slab grant check, so all four peer-copy sites take the existing pinned-host `ggml_cuda_peer_copy_staged()` path on those shapes, with one `-lv 4` census line per physical pair.  RDNA4's validated path is inert (see the 261219.011 amendment above).
@@ -5439,6 +5499,8 @@ the retired block carried their `From:` line with the PR's three `Co-authored-by
 
 ### `0019` — F5/F6 · the two-lane prefill
 
+**r571 amendment (issue #571) -- warning cleanup.**  The appended `ggml_backend_device_i` / `ggml_backend_i` fields are named in the Meta/CPU/RPC initializers (zero behaviour change).
+
 *+1301 / −131 · 17 files · promoted from optional `0100` at r535 (PRs #268/#279/#284/#296/#301, @slavap, co-author)*
 
 **Off by default; enable with `--two-lane-prefill` / `-tlp`.**  A second backend scheduler with its own compute
@@ -5474,6 +5536,8 @@ that option and keeps the C-API `moe_cache = 1` branch documented.
 **Gate** `scripts/gate-two-lane-prefill.sh` (gate 67, 15/15 on gfx1201; `--self-test` on the pre-r502 build).
 
 ### `0300` — F0/F1 · TEMPORARY, `-sm relaxed-tensor`
+
+**r571 amendment (issue #571) -- call-site includes.**  The Meta/dflash2 call sites include `ggml-meta.h` after the declarations left `ggml.h`.
 *+175 / −41 · 12 files · absorbed r382 0300 (100 %)*
 
 | lines | file | what it is |

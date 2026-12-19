@@ -1,4 +1,4 @@
-From 65e256b64a49f680ae1b23d477e63489c5a689db Mon Sep 17 00:00:00 2001
+From d8d46fd4c8bc56a954e13c3cb704ad15e90dca18 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -64,13 +64,13 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  ggml/src/ggml-cuda/kv-pool.cu                 |    5 +
  .../template-instances/generate_cu_files.py   |   36 +-
  ggml/src/ggml.c                               |    2 +
- src/llama-expert-gtt.cpp                      |   54 +
- src/llama-expert-tier.cpp                     |  371 +++
+ src/llama-expert-gtt.cpp                      |   51 +
+ src/llama-expert-tier.cpp                     |  368 +++
  src/llama-graph.cpp                           |   17 +
  src/llama-kv-cache.cpp                        |   10 +-
  src/llama-kv-cache.h                          |   23 +
  src/llama-kv-park.cpp                         |    5 +
- src/llama-kv-region.cpp                       |  722 +++++
+ src/llama-kv-region.cpp                       |  725 ++++-
  src/llama-kv-region.h                         |   40 +
  src/llama-memory-hybrid-idx.cpp               |   41 +
  src/llama-memory-hybrid.cpp                   |    5 +
@@ -82,7 +82,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 34 files changed, 6797 insertions(+), 84 deletions(-)
+ 34 files changed, 6793 insertions(+), 85 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index c454f6bb3..e71880dbb 100644
@@ -2953,7 +2953,7 @@ index 03854937a..badbe4639 100644
          const fattn_bias_indexed bias) {
      ggml_cuda_pdl_lc();
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index ce4fce7ab..ba610122c 100644
+index 3563ef7da..8d7bffebc 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -8,6 +8,7 @@
@@ -2962,9 +2962,9 @@ index ce4fce7ab..ba610122c 100644
  #include "fattn.cuh"
 +#include "fattn-prefill-rdna4.cuh"
  #include "ggml-cuda-moe-cache-hooks.cuh"
+ #include "ggml-ext.h"
  
- #include <cstring>
-@@ -1431,9 +1432,52 @@ thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
+@@ -1432,9 +1433,52 @@ thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
  // on this op?  `GGML_CUDA_FA_STAGE_PROBE=1` prints one line per FLASH_ATTN_EXT launch (capped) naming the chosen
  // kernel family and every operand that decides whether the launcher can read the cache natively -- which is the
  // precondition for the stage.  It measures and reports; it changes no decision.
@@ -3018,7 +3018,7 @@ index ce4fce7ab..ba610122c 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
-@@ -1448,6 +1492,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1449,6 +1493,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
      }
  }
  
@@ -6141,10 +6141,10 @@ index 9690ec24f..47bb2efb4 100755
                  # its UNTYPED TU duplicated the whole kernel chain once per K/V type (8-case files
                  # ~200 s each); a typed TU instantiates one pair, so the heads can share it again.
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index d8c3a976b..86173458c 100644
+index 385c9e350..25576bcc3 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -6051,6 +6051,8 @@ struct ggml_tensor * ggml_kv_pool(
+@@ -6055,6 +6055,8 @@ struct ggml_tensor * ggml_kv_pool(
      // K and V may have different cache types (the mixed K=q8_0 / V=q4_0|q5_1 pair); each operand's
      // mirror and pool copy must agree, and the two operands share the cell grid.
      GGML_ASSERT(mirror_k->type == pool_k->type);
@@ -6154,10 +6154,10 @@ index d8c3a976b..86173458c 100644
      GGML_ASSERT(mirror_v->ne[0] == pool_v->ne[0]);
      GGML_ASSERT(tbl->ne[0] > 0 && inv->ne[0] > 0);  // one table entry per block, one inverse entry per slot
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-index 30d98179e..9c2e17223 100644
+index 30d98179e..33b43c259 100644
 --- a/src/llama-expert-gtt.cpp
 +++ b/src/llama-expert-gtt.cpp
-@@ -1,4 +1,58 @@
+@@ -1,4 +1,55 @@
 +// The UMA GTT EXPERT STORE -- block 15's placement (`-lme` on an APU sizes a registered GTT region holding
 +// the expert set, with an arena fallback below the budget).
 +//
@@ -6187,9 +6187,6 @@ index 30d98179e..9c2e17223 100644
  #include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
 +#include <unordered_set>
 +
-+static const size_t kiB = 1024;
-+static const size_t MiB = 1024*kiB;
-+static const size_t GiB = 1024*MiB;
 +
 +// ---------------------------------------------------------------------------------------------
 +// wip/apu-expert-gtt P2: the `-lme` budget on a UMA device is the SIZE OF THE REGISTERED GTT EXPERT STORE.
@@ -6217,10 +6214,10 @@ index 30d98179e..9c2e17223 100644
      // Today's state and today's message, so `MOE_EXPERT_GTT=0` reproduces the log byte for byte.
  }
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 222eba4fc..160e42338 100644
+index 222eba4fc..9ae5e4e2c 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
-@@ -1,4 +1,48 @@
+@@ -1,4 +1,45 @@
 +// The host expert tier's loader side -- block 09's placement (a pinned host master, or the bounded pinned
 +// pool in front of it) and the census that reports it.
 +//
@@ -6253,9 +6250,6 @@ index 222eba4fc..160e42338 100644
 +#include <regex>
 +#include <unordered_set>
 +
-+static const size_t kiB = 1024;
-+static const size_t MiB = 1024*kiB;
-+static const size_t GiB = 1024*MiB;
 +
 +// wip/host-expert-dio-cache Phase 1 (plumbing, inert): the host-expert on-disk source registry and the
 +// host-pool enable live in ggml-cuda.  They are routed through the device API (issue #130) instead of a
@@ -6269,7 +6263,7 @@ index 222eba4fc..160e42338 100644
  void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, const char * func) {
      if (host_experts_mode == LLAMA_HOST_EXPERTS_MODE_MMAP) {
          LLAMA_LOG_WARN("%s: host_experts_mode=MMAP is unsupported (a pageable host master cannot be read "
-@@ -30,17 +74,344 @@ size_t host_experts_available_bytes() {
+@@ -30,17 +71,344 @@ size_t host_experts_available_bytes() {
  int host_expert_layer_of(const std::string & name) {
  }
  void llama_model_loader::set_host_experts_umem(bool on) {
@@ -6615,7 +6609,7 @@ index 222eba4fc..160e42338 100644
 +                                               : "the pinned host master (ROCm_Host)");
  }
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 0e7cde9d6..3e6cbbafc 100644
+index 0a6392b1b..6c1196484 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -15,6 +15,7 @@
@@ -6626,7 +6620,7 @@ index 0e7cde9d6..3e6cbbafc 100644
  #include "llama-memory-hybrid.h"
  #include "llama-memory-hybrid-iswa.h"
  #include "llama-memory-recurrent.h"
-@@ -32,6 +33,10 @@
+@@ -33,6 +34,10 @@
  
  // dedup helpers
  
@@ -6637,7 +6631,7 @@ index 0e7cde9d6..3e6cbbafc 100644
  static constexpr int64_t LLM_KQ_MASK_DERIVED_KV_STRIDE = 256;
  
  // V3: build the packed kq mask for a cache context, and register the compact per-cell state that the
-@@ -3701,6 +3706,18 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3702,6 +3707,18 @@ ggml_tensor * llm_graph_context::build_attn(
          // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
          // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
          // cannot stage exports no proc address and the hook is null.
@@ -6801,10 +6795,10 @@ index b6f593aa2..9b2b331c5 100644
      // wip/kv-residency (TODO #118): a park MOVES cells, and park_bound() is the top of the CACHE -- above the cell
      // watermark a growable/windowed region has mapped.  The move is `ggml_backend_tensor_copy` (the copy engine),
 diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
-index 4fb472ac6..365b37eb7 100644
+index 4fb472ac6..a35cdc444 100644
 --- a/src/llama-kv-region.cpp
 +++ b/src/llama-kv-region.cpp
-@@ -1,4 +1,20 @@
+@@ -1,4 +1,21 @@
 +// The KV cache's region providers -- see `llama-kv-region.h` for what this file is and why it is its own TU
 +// (patch-restructure T5; split into one TU per block at T7).  Moved VERBATIM out of `src/llama-kv-cache.cpp`;
 +// no behaviour changed.  This file is block 14's; the two other groups T5 had parked here moved to their own
@@ -6819,13 +6813,14 @@ index 4fb472ac6..365b37eb7 100644
 +#include "llama-ext.h"
 +#include "llama-impl.h"
 +#include "llama-model.h"
++#include "ggml-qsa.h"
 +
 +#include <cstdlib>
 +#include <cstring>
  #include <stdexcept>  // std::runtime_error (MSVC's STL does not pull it in; issue #406)
  
  //
-@@ -60,6 +76,8 @@ static ggml_backend_reg_t llama_kv_region_answer_reg(ggml_backend_dev_t dev) {
+@@ -60,6 +77,8 @@ static ggml_backend_reg_t llama_kv_region_answer_reg(ggml_backend_dev_t dev) {
  // probe context, so O1's KNOWN LIMIT (the slab takes the uncommitted VRAM) cannot bite.
  typedef ggml_backend_buffer_type_t (*llama_kv_region_buft_fn)(ggml_backend_dev_t dev);
  
@@ -6834,7 +6829,7 @@ index 4fb472ac6..365b37eb7 100644
  ggml_backend_buffer_type_t llama_kv_region_buft(ggml_backend_dev_t dev) {
      if (!llama_kv_region_enabled() || dev == nullptr) {
          return nullptr;
-@@ -134,15 +152,73 @@ ggml_backend_buffer_type_t llama_kv_pool_mirror_buft(ggml_backend_dev_t dev) {
+@@ -134,15 +153,73 @@ ggml_backend_buffer_type_t llama_kv_pool_mirror_buft(ggml_backend_dev_t dev) {
  // byte mismatches against the pool's own mirror and each run gives a different text).  So the pool is NOT
  // SUPPORTED there -- refused by design, one line, placement unchanged (TODO #300, retired in r264; the window
  // (Goal A) and the sparse decode arm are unaffected and validated on the same box).
@@ -6908,7 +6903,7 @@ index 4fb472ac6..365b37eb7 100644
  void llama_kv_region_set_resident_cells(uint32_t cells) {
      g_kv_resident_cells_override = cells;
      g_kv_resident_cells_decided  = true;
-@@ -169,6 +245,7 @@ void llama_kv_region_set_probe(bool on) {
+@@ -169,6 +246,7 @@ void llama_kv_region_set_probe(bool on) {
      g_kv_region_probe = on;
  }
  
@@ -6916,7 +6911,7 @@ index 4fb472ac6..365b37eb7 100644
      if (g_kv_resident_cells_override != 0) {
          return g_kv_resident_cells_override;
      }
-@@ -178,6 +255,11 @@ void llama_kv_region_set_probe(bool on) {
+@@ -178,6 +256,11 @@ void llama_kv_region_set_probe(bool on) {
      if (g_kv_resident_cells_request > 0) {
          return (uint32_t) g_kv_resident_cells_request;
      }
@@ -6928,7 +6923,7 @@ index 4fb472ac6..365b37eb7 100644
  typedef size_t (*llama_kv_spill_budget_fn)(void);
  
  typedef float (*llama_kv_link_gbps_fn)(ggml_backend_dev_t dev);
-@@ -341,6 +423,33 @@ llama_kv_region_grow_fn llama_kv_region_grow_hook() {
+@@ -341,6 +424,33 @@ llama_kv_region_grow_fn llama_kv_region_grow_hook() {
  // wip/adaptive-kv-stream-comparison (DESIGN §2.5): the overlapped KV stage's declare hook, resolved exactly like
  // the grow hook above.  It is null on a build whose backend does not export it, and on a cache that is not
  // windowed the caller never asks (llama_memory_context_i::kv_stage_active).
@@ -6962,7 +6957,7 @@ index 4fb472ac6..365b37eb7 100644
  llama_kv_pool_grow_fn llama_kv_pool_mirror_grow_hook() {
      static llama_kv_pool_grow_fn fn = nullptr;
      static bool done = false;
-@@ -459,11 +568,25 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -459,11 +569,25 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
              w = 0;
          }
          const uint32_t n_tail = (w != 0 && kv_size > w) ? kv_size - w : 0;
@@ -6988,7 +6983,7 @@ index 4fb472ac6..365b37eb7 100644
          size_t spill_cap_bytes = 0;   // > 0 when the RAM budget clamped the window
          size_t w_eff = w;
          // The budget and the reserve are the SPILL's, so they are read only when there is a tail to spill.
-@@ -476,6 +599,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -476,6 +600,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
              // cells) until the worst case -- every tail cell of the context -- fits the RAM budget the
              // backend's `LLAMA_KV_SPILL_RAM_PCT` ceiling allows.  This is the creation-time decision; the
              // backend keeps a run-time check for RAM that disappears under a running process.
@@ -6996,7 +6991,7 @@ index 4fb472ac6..365b37eb7 100644
              const size_t budget   = llama_kv_region_spill_budget(model.dev_layer(0));
              const size_t spill_worst = (size_t) n_tail * cell_all;
              if (budget != SIZE_MAX && spill_worst > budget) {
-@@ -505,13 +629,31 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -505,24 +630,44 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                             "across layers); the KV stays fully resident\n", __func__);
          } else if (w_eff < kv_size) {
              const size_t tail = (size_t) kv_size - w_eff;
@@ -7028,7 +7023,12 @@ index 4fb472ac6..365b37eb7 100644
              LLAMA_LOG_WARN("%s: WINDOWED KV ENABLED: the newest %zu of up to %u cells stay in VRAM, everything "
                             "older spills to pinned system RAM (%.1f KiB per cell%s: one cell of EVERY K/V tensor "
                             "in the cache, which is what the spill below is counted in).  The spill grows with the "
-@@ -523,6 +665,8 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+                            "used extent, up to %.2f MiB at full context, and %s -- in about %.1f ms, and that is "
+                            "linear in how far a request outgrows the window, so judge W against the depth you "
+                            "actually run; a card that reads its host aperture below its DMA link scales it up "
+-                           "from there.  %s  Unset LLAMA_KV_RESIDENT_CELLS or LLAMA_KV_REGION to keep the KV "
++                           "from there (%s).  %s  Unset LLAMA_KV_RESIDENT_CELLS or LLAMA_KV_REGION to keep the KV "
+                            "fully resident.%s\n",
                             __func__, w_eff, kv_size,
                             (double) cell_all / 1024.0, n_stream > 1 ? ", per stream" : "",
                             spill_mib,
@@ -7037,7 +7037,7 @@ index 4fb472ac6..365b37eb7 100644
                             cost.any ? cost.text.c_str()
                                      : "the in-place read rate could not be calibrated on this device",
                             kv_meta ? "  On this tensor split every device keeps its own slice of the window (one "
-@@ -553,6 +697,10 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -553,6 +698,10 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
              uint32_t page = 0;
              bool     uniform_page = true;
              bool     uniform_cell = true;
@@ -7048,7 +7048,7 @@ index 4fb472ac6..365b37eb7 100644
                  if (!hparams.has_kv(il) || (filter && !filter(il))) {
                      continue;
                  }
-@@ -567,6 +715,17 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -567,6 +716,17 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                  uniform_page = uniform_page && r == page;
  
                  const size_t ck = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
@@ -7066,7 +7066,7 @@ index 4fb472ac6..365b37eb7 100644
              const char * why = nullptr;
              if (!offload || other != nullptr || v_trans || is_mla || !v_enabled || n_stream != 1) {
                  why = "this cache's shape (it needs a device-offloaded, single-stream, non-MLA K/V cache)";
-@@ -609,6 +768,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -609,6 +769,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                  }
              }
              // the pinned mirror is bounded by the same ceiling as the windowed KV's spill: it is NON-SWAPPABLE RAM
@@ -7074,7 +7074,7 @@ index 4fb472ac6..365b37eb7 100644
              if (why == nullptr) {
                  const size_t budget = llama_kv_region_spill_budget(model.dev_layer(0));
                  if (budget != SIZE_MAX && mirror_worst > budget) {
-@@ -663,7 +823,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -663,7 +824,9 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                                 "mirror (~%.2f MiB/token at a 90%% hit rate); prefill reads the mirror over the "
                                 "PCIe link.%s  `--kv-attendance-pool off` keeps the KV fully in VRAM.\n",
                                 __func__,
@@ -7084,7 +7084,7 @@ index 4fb472ac6..365b37eb7 100644
                                 dev_note.c_str());
              }
          }
-@@ -676,41 +838,128 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
+@@ -676,41 +839,128 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
  // Whole member definitions with no file-local dependency: they read members and the provider above, nothing
  // else, so the move costs no interface at all.
  
@@ -7213,7 +7213,7 @@ index 4fb472ac6..365b37eb7 100644
      if ((!kv_region && kv_pool_page == 0) || ctxs_bufs.empty()) {
          return;
      }
-@@ -718,46 +967,508 @@ bool llama_kv_cache_context::kv_pool_serves(uint32_t n_rows) const {
+@@ -718,46 +968,508 @@ bool llama_kv_cache_context::kv_pool_serves(uint32_t n_rows) const {
      // exists.  The windowed KV's spill boundary follows the used extent (issue #314 F7): with the padded one a
      // coarse `LLAMA_KV_N_PAD_PREFILL` step (8192 cells on a multi-device split) spilled cells that do not exist
      // into pinned RAM and out of the resident window, so fewer than W used cells stayed in VRAM.
@@ -7722,7 +7722,7 @@ index 4fb472ac6..365b37eb7 100644
  
  //
  // the last whole function of this block: `get_n_kv_used` (the windowed KV's spill boundary and the pinned-RAM
-@@ -765,3 +1476,14 @@ ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggm
+@@ -765,3 +1477,14 @@ ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggm
  // T5, moved VERBATIM; T7: the context's derived-mask forwards (block 05) left for `llama-kv-mask.cpp`.
  //
  
@@ -7795,10 +7795,10 @@ index 5ea1fc3c6..9123086d7 100644
 +// process (the provider is one per process).
  extern bool g_kv_region_probe;
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 0e1c09521..c192b84e2 100644
+index e3c56ea70..4bb2f28e0 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
-@@ -562,6 +562,18 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
+@@ -563,6 +563,18 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
      return mem_idx.get();
  }
  
@@ -7817,7 +7817,7 @@ index 0e1c09521..c192b84e2 100644
  bool llama_memory_hybrid_idx::attn_idx_in_step(llama_seq_id seq_id) const {
      const auto & cells_attn = get_mem_attn()->get_cells(seq_id);
      const auto & cells_idx  = mem_idx->get_cells(seq_id);
-@@ -580,12 +592,41 @@ bool llama_memory_hybrid_idx::attn_idx_in_step(llama_seq_id seq_id) const {
+@@ -581,12 +593,41 @@ bool llama_memory_hybrid_idx::attn_idx_in_step(llama_seq_id seq_id) const {
  }
  
  bool llama_memory_hybrid_idx::seq_park(llama_seq_id seq_id, bool park) {
@@ -7961,10 +7961,10 @@ index f862021c0..3a5f7c48f 100644
          vram = 0;
          ram  = 0;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index bfa7839ba..0994d1f55 100644
+index f1403e7c3..fe2d3e400 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -116,6 +116,7 @@ static int qsa_arch_gfx() {
+@@ -120,6 +120,7 @@ static int qsa_arch_gfx() {
  // cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
  static bool qwen4exp_mtp_sparse_enabled() {
      static const bool enabled = [] {
@@ -7972,7 +7972,7 @@ index bfa7839ba..0994d1f55 100644
          return env == nullptr || std::atoi(env) != 0;
      }();
      return enabled;
-@@ -634,15 +635,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -638,15 +639,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
      qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
      ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false);
  
@@ -7990,7 +7990,7 @@ index bfa7839ba..0994d1f55 100644
              int32_t trunk_r = 0;
              for (uint32_t j = 0; j < hparams.n_layer(); ++j) {
                  if (hparams.dsv4_compress_ratios[j] > 0) { trunk_r = hparams.dsv4_compress_ratios[j]; }
-@@ -654,19 +651,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -658,19 +655,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                  }
              }
          }

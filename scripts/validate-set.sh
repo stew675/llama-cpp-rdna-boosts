@@ -64,6 +64,11 @@
 #      comma to a macro invocation (`assert(p.types == std::vector<T>{A, B})`, issue #544): a
 #      non-variadic `assert(expr)` on the reporter's libc splits the argument at the brace comma
 #      (scripts/check-macro-brace-init.py).
+#  13. no hub header (ggml.h, ggml-backend.h, llama.h, common.cuh, mm.cuh, ...) changed
+#      COSMETICALLY against the previous release (comments or whitespace only): ccache hashes
+#      dependency contents, so such an edit forces a full-tree rebuild for zero behaviour
+#      (issue #571; scripts/check-hub-header-churn.py).  A real code change is reported, not
+#      failed; --strict fails both.
 #
 # Checks 3-5 are the ones that would have caught the 2026-09-13 CI break (a
 # stale fork point) in a minute instead of after three failed matrix jobs.
@@ -319,6 +324,17 @@ else
     || fail "file-set reconciliation failed: a file/symbol/block the previous release carried is missing
        from this set.  Restore it, or record the retirement in patches/FILE-SET-RETIREMENTS.tsv
        (TODO #358, INVARIANTS r331)."
+fi
+
+echo "==> checking hub-header churn against the previous release (issue #571)"
+if [ "$(git -C "$REPO_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+  python3 "$REPO_DIR/scripts/check-hub-header-churn.py" --repo "$REPO_DIR" --allow-skip \
+    || fail "hub-header churn check failed (see above)"
+else
+  python3 "$REPO_DIR/scripts/check-hub-header-churn.py" --repo "$REPO_DIR" \
+    || fail "hub-header churn check failed: a hub header changed only cosmetically vs the previous
+       release.  Restore its bytes; comment/whitespace edits still invalidate every dependent object
+       through ccache (issue #571)."
 fi
 
 echo "==> checking that every system symbol the delivery calls reaches its header (issue #348)"

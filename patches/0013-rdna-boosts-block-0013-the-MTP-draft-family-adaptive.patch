@@ -1,4 +1,4 @@
-From 4fcb930876d4171b4393b8cdda965716cd3df74f Mon Sep 17 00:00:00 2001
+From ea23c67e3a0666af7b26e045ab8b7de38b923f77 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
@@ -14,8 +14,8 @@ Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
  src/models/qwen35.cpp          |   45 +-
  src/models/qwen35moe.cpp       |   43 +-
  tests/CMakeLists.txt           |    5 +
- tests/test-mtp-draft-vocab.cpp |  298 ++++++++++
- 11 files changed, 1841 insertions(+), 112 deletions(-)
+ tests/test-mtp-draft-vocab.cpp |  305 ++++++++++
+ 11 files changed, 1848 insertions(+), 112 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
@@ -2244,10 +2244,10 @@ index 7d1fa06ec..c41bdf2de 100644
      target_link_libraries(test-chat PRIVATE server-context)
 diff --git a/tests/test-mtp-draft-vocab.cpp b/tests/test-mtp-draft-vocab.cpp
 new file mode 100644
-index 000000000..380f0381b
+index 000000000..d06346570
 --- /dev/null
 +++ b/tests/test-mtp-draft-vocab.cpp
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,305 @@
 +// Regression test for llama_context_params::mtp_draft_vocab.
 +//
 +// The draft vocabulary subset belongs to the MTP context that asked for it. Contexts over the same model with a
@@ -2319,25 +2319,32 @@ index 000000000..380f0381b
 +    const int32_t n_embd  = llama_model_n_embd_out(model);
 +    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 +
-+    llama_batch batch = llama_batch_init(1, n_embd, 1);
-+    batch.token = (llama_token *) malloc(sizeof(llama_token));
++    llama_batch_ext * batch = llama_batch_ext_init(ctx);
++    const int32_t idx = llama_batch_ext_add_token(batch, 0, (llama_token) ((pos * 7919 + 13) % 30000));
++    if (idx < 0) {
++        llama_batch_ext_free(batch);
++        fprintf(stderr, "llama_batch_ext_add_token failed: %d\n", idx);
++        return false;
++    }
 +
 +    std::mt19937 rng(1000 + pos);
 +    std::normal_distribution<float> dist(0.0f, 1.0f);
++    std::vector<float> state((size_t) n_embd);
 +    for (int32_t i = 0; i < n_embd; ++i) {
-+        batch.embd[i] = dist(rng);
++        state[(size_t) i] = dist(rng);
 +    }
-+    batch.token[0]     = (llama_token) ((pos * 7919 + 13) % 30000);
-+    batch.pos[0]       = pos;
-+    batch.n_seq_id[0]  = 1;
-+    batch.seq_id[0][0] = 0;
-+    batch.logits[0]    = 1;
-+    batch.n_tokens     = 1;
++    if (!llama_batch_ext_set_embd_state(batch, idx, { state.data(), 1, (size_t) n_embd }) ||
++        !llama_batch_ext_set_pos(batch, idx, &pos) ||
++        !llama_batch_ext_set_output_logits(batch, idx, true)) {
++        llama_batch_ext_free(batch);
++        fprintf(stderr, "failed to populate the draft batch\n");
++        return false;
++    }
 +
-+    const int rc = llama_decode(ctx, batch);
-+    llama_batch_free(batch);
++    const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
++    llama_batch_ext_free(batch);
 +    if (rc != 0) {
-+        fprintf(stderr, "llama_decode failed: %d\n", rc);
++        fprintf(stderr, "llama_process failed: %d\n", rc);
 +        return false;
 +    }
 +    const float * logits = llama_get_logits_ith(ctx, -1);

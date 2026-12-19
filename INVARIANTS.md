@@ -7653,3 +7653,43 @@ Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`;
 
 Record: `WORKLOG.md` 261219.011; `patches/README.md` 261219.011; `CONTRIBUTORS.md` (@kyylvisa);
 `archive/work/issue-563-rdna2-image-hang/`.
+
+## r571 (2026-12-19, issue #571) -- delivery-only API declarations live in narrow feature headers, not in `ggml.h`; a hub header must not be edited cosmetically at a re-cut
+
+**The fact.**  `ggml/include/ggml.h` is included transitively by almost every translation unit (227 direct
+includes on this tree; 259 `ggml-hip` objects, 100 of them FlashAttention instances, rebuilt on a touch), and
+ccache in depend mode hashes every dependency's CONTENTS -- so a comment-only or whitespace-only edit to a hub
+header invalidates every dependent object just as a code edit does.  Issue #571 measured the r565 -> r568 recut
+(11 files, `ggml.h` delta of one removed declaration plus comment edits) rebuilding 563 objects with 0 cache
+hits.  This is the same include-cone class as r508/r509, one level up at the public API header.
+
+**The rule.**  Divide the surface by **placement**:
+* `ggml/include/ggml.h` holds only what must be there for the ABI/type system: the `GGML_MAX_SRC 12` /
+  `GGML_FA_EXT_SRC_KQ_DERIVED_*` macros, the `GGML_OP_*` enum slots and the (upstream-shaped) GDN API.
+* Delivery-only function declarations live in narrow feature headers `ggml-meta.h`, `ggml-ext.h`, `ggml-hc.h`,
+  `ggml-qsa.h` that `ggml.h` does NOT include; only the call-site TUs include the one they use (plus `ggml.c`
+  for the definitions).  All four are in `GGML_PUBLIC_HEADERS`.
+* Any edit to a declaration updates its narrow header, so a recut invalidates that header's caller cone rather
+  than the whole tree.  Measured on the r571 tree with `rebuild-matrix.sh` (`ggml-hip` target, gfx1201):
+  `ggml.h` 259 objects (unchanged; the remaining content is the unavoidable enum/macro surface), `ggml-meta.h`
+  **1**, `ggml-ext.h` **2**, `ggml-hc.h` **1**, `ggml-qsa.h` **1** object (plus the caller TUs that include each
+  header).  Do not "inline the declarations back into `ggml.h` for one include": re-adding them silently
+  restores the whole-tree tax.
+* `scripts/check-hub-header-churn.py` (validate-set check 13, `MANIFESTS.md` gate list) reconstructs the hub
+  headers from the previous release tag and the working patch set on `release.json.base` and FAILS a
+  comment/whitespace-only change (equal normalized token stream); a genuine code change is reported; `--strict`
+  fails any change.  A hub-header change that is only a declaration move belongs in the narrow header instead.
+
+**Clean warnings too.**  The same change removed every delivery-caused compiler warning on the r571 `all`
+build: the appended `ggml_backend_device_i` / `ggml_backend_i` fields are named explicitly in the Meta/CPU/RPC
+initializers and test fixtures (missing-field warnings), `fattn-tile.cu` uses
+`ggml_flash_attn_ext_bias_is_indexed`, `mm.cu` checks `cudaMemGetInfo`, the `ggml-cuda.cu` all-reduce INFO line
+escapes `%%`, the duplicate `static` in `fusion-predicates.cuh` is gone, the unused `kiB`/`MiB`/`GiB` constants
+are gone from `llama-expert-gtt.cpp`/`llama-expert-tier.cpp`, the KV warning format uses every argument, the
+second `decode()` path drops its unused locals, and `tests/test-mtp-draft-vocab.cpp` uses
+`llama_batch_ext_*` / `llama_process` instead of the deprecated batch API.  A clean
+`CCACHE_DISABLE=1 cmake --build build-rocm --clean-first` reads **0 compiler warnings** (13 `ld.lld` loop-unroll
+notices remain, they are device-codegen notices, not compiler diagnostics).
+
+Record: `WORKLOG.md` 261219.013; `patches/README.md` 261219.013; `patches/FILE-SET-RETIREMENTS.tsv`
+(4 r570->r571 rows for the `ggml.h` shrink); `scripts/check-hub-header-churn.py`; `MANIFESTS.md` check 13.

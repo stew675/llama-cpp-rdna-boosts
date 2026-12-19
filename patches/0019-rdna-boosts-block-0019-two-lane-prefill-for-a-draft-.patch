@@ -1,4 +1,4 @@
-From 8d0636ae6cf173b5d884232a96544609daeb9276 Mon Sep 17 00:00:00 2001
+From 1f37c9741b30b880159c25d8e30fdedc7e4033dd Mon Sep 17 00:00:00 2001
 From: stew675 <stew675@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:03 -0600
 Subject: [PATCH 19/20] rdna-boosts: block 0019: two-lane prefill for a
@@ -63,11 +63,11 @@ because this layer introduces those fields.
  common/common.h                    |  10 +
  ggml/include/ggml-backend.h        |  33 ++
  ggml/src/ggml-backend-impl.h       |   1 +
- ggml/src/ggml-backend-meta.cpp     |   1 +
+ ggml/src/ggml-backend-meta.cpp     |   2 +
  ggml/src/ggml-backend.cpp          | 746 ++++++++++++++++++++++++++---
- ggml/src/ggml-cpu/ggml-cpu.cpp     |   1 +
+ ggml/src/ggml-cpu/ggml-cpu.cpp     |   2 +
  ggml/src/ggml-cuda/ggml-cuda.cu    |  50 +-
- ggml/src/ggml-rpc/ggml-rpc.cpp     |   1 +
+ ggml/src/ggml-rpc/ggml-rpc.cpp     |   2 +
  include/llama.h                    |  12 +
  src/llama-context.cpp              |   1 +
  src/llama-context.h                |  45 +-
@@ -77,7 +77,7 @@ because this layer introduces those fields.
  tools/completion/README.md         |   1 +
  tools/server/README.md             |   1 +
  tools/server/server-slot-sched.cpp |   1 +
- 19 files changed, 877 insertions(+), 58 deletions(-)
+ 19 files changed, 880 insertions(+), 58 deletions(-)
 
 diff --git a/common/arg.cpp b/common/arg.cpp
 index f12f920c6..a9bf975f5 100644
@@ -230,13 +230,14 @@ index ecdc38e5e..9902eb9b0 100644
  
  
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 0dd586124..e4c3c0f1f 100644
+index 55c0f5164..76669670c 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -414,6 +414,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+@@ -414,6 +414,8 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
      /* .gtt_store_arena                = */ nullptr,
      /* .gtt_store_free_bytes           = */ nullptr,
      /* .gtt_store_arena_min            = */ nullptr,
++    /* .mem_pool_separate              = */ nullptr,
 +    /* .event_elapsed_time             = */ nullptr,
  };
  
@@ -1408,19 +1409,20 @@ index e4b22fbbe..2bc12739f 100644
          sched->copy_event_used[i] = 0;
      }
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 26d925e8f..60e071e54 100644
+index 21c359ad1..22ada5791 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -892,6 +892,7 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
+@@ -893,6 +893,8 @@ static const struct ggml_backend_device_i ggml_backend_cpu_device_i = {
      /* .gtt_store_arena           = */ nullptr,
      /* .gtt_store_free_bytes      = */ nullptr,
      /* .gtt_store_arena_min       = */ nullptr,
-+/* .event_elapsed_time             = */ nullptr,
++    /* .mem_pool_separate              = */ nullptr,
++    /* .event_elapsed_time             = */ nullptr,
  };
  
  // CPU backend - backend (reg)
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a408ea641..1df4ac74f 100644
+index c091d0c33..784790d2b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -15559,12 +15559,20 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
@@ -1507,14 +1509,15 @@ index a408ea641..1df4ac74f 100644
      for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
          if (ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i) == dev) {
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index ba01d2f3c..279716ffc 100644
+index 267d3b5cb..47e1eb780 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -3186,6 +3186,7 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
+@@ -3187,6 +3187,8 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
      /* .gtt_store_arena           = */ nullptr,
      /* .gtt_store_free_bytes      = */ nullptr,
      /* .gtt_store_arena_min       = */ nullptr,
-+/* .event_elapsed_time             = */ nullptr,
++    /* .mem_pool_separate              = */ nullptr,
++    /* .event_elapsed_time             = */ nullptr,
  };
  
  // backend reg interface
@@ -1562,10 +1565,10 @@ index 4f1c2aa96..34e10aeaa 100644
  
      // r143: the inverse of the preflight -- the model that registered host-resident expert tables is going
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 1d2adf0e3..9acdbcc9e 100644
+index 87b4d5767..4c5f6fca4 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -5650,6 +5650,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -5649,6 +5649,7 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.n_threads);
      add(cparams.n_threads_batch);
      add(cparams.rs_replay);

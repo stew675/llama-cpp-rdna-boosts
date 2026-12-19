@@ -188,6 +188,15 @@ std::vector<T>{A, B})`).  The reporter's non-variadic `assert(expr)`/Clang rejec
 while this box's variadic glibc accepted it; the fix is `std::vector<T>({A, B})`.  The gate is scoped like
 `check-windows-portability.sh` (added files whole, edited files on inserted lines).
 
+**Hub headers are kept byte-stable for cosmetic edits (r571, issue #571).**
+`scripts/check-hub-header-churn.py` (**check 13** of `validate-set.sh`) reconstructs the hub headers
+(`ggml.h`, `ggml-backend.h`, `llama.h`, `common.cuh`, `common-context.cuh`, `fattn-common.cuh`,
+`fattn-rdna.cuh`, `vecdotq.cuh`, `mm.cuh`, `mmq-vec-dot.cuh`) from the previous release tag and from the
+working patch set, both on `release.json.base`, and fails when a hub header changed only in comments or
+whitespace.  ccache hashes every dependency's contents, so even a comment-only edit to `ggml.h` charges every
+consumer a full rebuild; delivery-only API declarations live in the narrow `ggml-meta.h` / `ggml-ext.h` /
+`ggml-hc.h` / `ggml-qsa.h` headers included only by their callers (`INVARIANTS.md` r571).
+
 `scripts/validate-set.sh` covers patch integrity only (checksums + a fresh-tarball strict apply) and runs
 in CI.  The model-level gates are manual:
 
