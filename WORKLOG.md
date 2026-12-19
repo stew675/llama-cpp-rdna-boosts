@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.006 (r568) -- release actions: tag v20-c4b6890f8-r568, delivery push, fork refresh (tip 2601c33a0, tree 22c63e23), containers verified 6/6, issue #558 A6 summary
+
+**What was published.**  The r568 fix/records commit `925a8145ed5927e98de12ec303e8c575b2d0d75f` on delivery `main`
+(applied tree `22c63e23e9cc4595624eac1f8581c36ef3354720`, derived tip `2601c33a0`, `validate-set.sh` PASS, 20
+official + 1 temporary = 21 default, 0 optional) carries `release.json` `release=v20-c4b6890f8-r568` (exact-order
+GSU1+GSU3 BF16 dense MMB in block `0006` + the block-`0000` load-time legacy hint).  Annotated tag
+**`v20-c4b6890f8-r568`** (tag object `82ff8f0b`) was placed on `925a8145` and pushed with `main` to `origin`
+(`github.com:stew675/llama-cpp-rdna-boosts`).  CI: `Release patch set` (50486450879) and both `Validate delivery
+set` runs (50486450820 for the tag, 50486449547 for main) completed **success**.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `22c63e23e9cc4595624eac1f8581c36ef3354720` == `release.json`, deterministic tip
+`2601c33a0a5ff1742ed2b531ec7c1c15dd319088` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit
+0.000017 / 99.922 %); force-with-lease replaced `a4a57ac91` on the personal fork and `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`2601c33a0a5ff1742ed2b531ec7c1c15dd319088`.
+
+**Container images.**  The r567 watcher build succeeded at 05:03:44 (`attempt 2/3`, closing auto-filed issue
+#570), superseding the 03:52 missing-tag record in 261219.004.  The r568 watcher picked up the tag at 06:20:02
+and pushed at 06:32:05; `scripts/build-containers.sh --verify-only` then read **6/6 tags PRESENT** at moving-tag
+sha256 `5a9cff71e1f8`, module coverage covering all 11 image arches (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103
+gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`) -- **OK: all 6 tags for v20-c4b6890f8-r568 resolve and every
+moving tag carries this release**.
+
+**Issue #558.**  A6 summary comment `#issuecomment-7866934236` posted covering the exact-order GSU1+GSU3 fix,
+the gate table (pinned 0.000000 / 99.992 %, hipBLASLt-on 0.000000 / 100.000 %, canonical 0.000017 / 99.922 %,
+legacy 0.011824 / 96.638 %, greedy/width/backend-ops/remote A8), the exactness-vs-WMMA performance analysis, the
+load-time stderr hint for `GGML_CUDA_MMB_BF16_LEGACY=1`, and the scope note that the exact BF16 dense mode is
+RDNA4-only while gfx1100/gfx1151 have the A7/A8 exact quantized dense/routed paths and keep generic BF16 dense
+opt-in.  Issue #558 stays **OPEN** while A5 (`LLAMA_SEQPAR`) remains open.
+
 ## 261219.005 (r568) -- correctness audit A6 follow-up: load-time hint for the BF16 dense legacy arm; block 0000 amended, final r568 tree regenerated
 
 **What changed.**  `src/llama-model.cpp` (block `0000`; no block added/renumbered): at the end of

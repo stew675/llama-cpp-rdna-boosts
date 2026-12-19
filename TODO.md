@@ -255,9 +255,9 @@ left the original Tier A items and every policy recommendation open, and added o
 
 **Next actions.**  (1) A6 is signed off and released as `v20-c4b6890f8-r568` (exact-order GSU1+GSU3 plus the
 block-`0000` load-time hint; `RESOLUTION-A6.md`); resolve A5 (default-off `=1` opt-in or a recorded maintainer
-exception with a confident-point KLD/PPL table and a visible switch); verify the r568 container images after
-the tag and inspect/retry the r567 container build (verify-only at 03:52 reported 3/6 missing; keep #558 open
-while A5 remains open).  (2) Write the default-on numeric policy and
+exception with a confident-point KLD/PPL table and a visible switch); the r568 container images were verified 6/6 after the tag
+(261219.006; r567's watcher attempt 2 also succeeded at 05:03:44 and closed issue #570); keep #558 open while
+A5 remains open.  (2) Write the default-on numeric policy and
 resolve the r536 `BF16 never default-on` arch scoping.  (3) Reconcile the remaining record contradictions (§5)
 and `MOE_KQ_F16`'s reach row.  (4) Add the evidence-instrumentation check from recommendation 4.  (5) Decide
 whether the documented issue-#538 `--kv-unified` prefix placement residual remains accepted, and close the
