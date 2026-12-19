@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261218.032 (r566) -- release actions: tag `v20-c4b6890f8-r566`, delivery push, fork re-cut (tip `e93e0195d`, tree `6b25d8f`), issue #558 A3 summary
+
+**What was published.**  The r566 fix commit `24e00f71ead7ec702ec040089df36729dda779a1` on delivery `main` (applied tree
+`6b25d8f39592a9d51a65fc6c5163faa731e01133`, `validate-set.sh` PASS, 20 official + 1 temporary = 21 default, 0 optional,
+derived tip `e93e0195d`) carries `release.json` `release=v20-c4b6890f8-r566`.  Annotated tag **`v20-c4b6890f8-r566`**
+was placed on `24e00f71` and pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  The
+tag-triggered `Release patch set` workflow and both `Validate delivery set` runs completed success.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes --gates` at `.base` (`c4b6890f8`): strict 21/21 apply,
+applied tree `6b25d8f39592a9d51a65fc6c5163faa731e01133` == `release.json`, deterministic tip
+`e93e0195d8da5f9739314aaaf35e38d95a3d44f9` == `.tip`; gates green (shlib 16/16, coherence, canonical prefill-logit
+0.000017 / 99.922 %); force-with-lease replaced `b547ebf67` on the personal fork, and `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `e93e0195d8da5f9739314aaaf35e38d95a3d44f9`.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` immediately after the push read **3 missing, 0
+stale, 0 module-coverage, 0 unverifiable, 3/6 present**: the `radiance` worker picked up the r566 tag at 22:40 and is
+building the published ROCm 10.2 `full` image (a full 11-architecture recompile, expected another ~90 min from start);
+per the session instruction this session did not wait on the worker.  The tag is published and the off-host watcher
+owned the build; re-run `scripts/build-containers.sh --verify-only` once the worker finishes.
+
+**Issue #558.**  A3 summary comment `#issuecomment-7860914388` posted to the correctness-audit issue covering the
+r566 exact DSV4_HC_PRE/_POST fix (blocks `0010` + `0012`), the 0.000000 / 100.000 % table across Qwen4 UD-Q4_K_XL /
+UD-IQ4_XS, Flash-Next IQ4_NL PROJFIX 10-/40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk, the hard-arm `gate-hc-fusions.sh`
+PASS and post+rms census, the noise-level performance delta (<1 %), the restore switches, the release checks, and the
+campaign status: A1, A3, A4, A7 and A8 resolved, A2, A5 and A6 still open; issue #558 left open.
+
+Record: `WORKLOG.md` 261218.031-.032; `wip/correctness-audit-2026-12-15/RESOLUTION-A3.md`;
+`benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`; logs `~/gate-a3-local/logs/final4/fork-refresh-r566.log`,
+`verify-containers-r566-0.log`, `~/gate-a3-local/issue558-r566.md`.
+
 ## 261218.031 (r566) -- correctness audit A3 resolved: DSV4_HC_PRE/_POST made bit-identical to the chain (blocks `0010` + `0012`)
 
 **What was wrong.**  The DeepSeek-V4 hyper-connection pre/post fused ops (`LLAMA_FUSED_DSV4_HC_PRE` / `_POST`, also built by

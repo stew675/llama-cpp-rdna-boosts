@@ -1,7 +1,8 @@
 # Correctness-audit campaign handover (next session)
 
-**State after r566 work (2026-12-18, tree `6b25d8f39592a9d51a65fc6c5163faa731e01133`, derived tip `e93e0195d`;
-release `v20-c4b6890f8-r566` prepared in the working tree, awaiting maintainer sign-off before commit/tag/push):**
+**State after r566 release (2026-12-18, tag `v20-c4b6890f8-r566`, fix commit `24e00f71`, tree
+`6b25d8f39592a9d51a65fc6c5163faa731e01133`, derived tip `e93e0195d`; release published, fork refreshed, container
+image build still running on the off-host worker):**
 A1 (r564), A3 (r566: DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain, both ops HARD in
 `gate-hc-fusions.sh`; record `RESOLUTION-A3.md` / `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`), A4 (r565
 exact path; the r555 opt-in revert was a holding action), A7 (r558/r559) and A8 (r556, with Option B exact gfx11
@@ -56,8 +57,8 @@ to upstream.
 ```
 Continue the correctness-divergence campaign in ~/llama-cpp-rdna-boosts/wip/correctness-audit-2026-12-15/
 at the r566 checkpoint (tree 6b25d8f39592a9d51a65fc6c5163faa731e01133, derived tip e93e0195d; working tree
-carries r566 awaiting sign-off; A1 resolved r564, A3 resolved r566, A4 exact path resolved r565, A7 resolved
-r558/r559, A8 resolved r556 + Option B r557; A2 and A5-A6 remain open).
+is released as r566 (container image verify pending); A1 resolved r564, A3 resolved r566, A4 exact path resolved
+r565, A7 resolved r558/r559, A8 resolved r556 + Option B r557; A2 and A5-A6 remain open).
 
 Read first: AGENTS.md, TODO.md #474, wip/correctness-audit-2026-12-15/README.md and HANDOVER.md,
 AUDIT-r542.md, RESOLUTION-A1.md, RESOLUTION-A3.md, RESOLUTION-A4-EXACT.md, RESOLUTION-A7.md,

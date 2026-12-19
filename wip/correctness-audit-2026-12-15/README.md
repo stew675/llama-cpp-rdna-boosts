@@ -83,4 +83,4 @@ Tracked as `TODO` **#474**:
    exact routed path (and was already default off/lossy on RDNA3_0/RDNA4).  Drop the dead code in a later
    block `0006` amendment without tombstones once the r558 release is cut.
 
-Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post; working tree awaiting sign-off at the time of this record).
+Record: `TODO.md` #474; `wip/CAMPAIGNS.md`; releases `v20-c4b6890f8-r555` (A4 opt-in holding action), `v20-c4b6890f8-r556` (A8), `v20-c4b6890f8-r557` (A8 Option B), `v20-c4b6890f8-r558` (A7), `v20-c4b6890f8-r564` (A1), `v20-c4b6890f8-r565` (A4 exact default), `v20-c4b6890f8-r566` (A3 exact DSV4 pre/post; tag published, fork refreshed, image verification pending the off-host worker).

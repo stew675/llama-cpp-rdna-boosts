@@ -1,7 +1,8 @@
 # A3 (`LLAMA_FUSED_DSV4_HC_PRE` / `_POST`) checkpoint -- 2026-12-18 (handover to next session)
 
-**Status: COMPLETE BUT NOT SHIPPED — implementation folded, all verification/gates/docs done; the delivery
-working tree carries r566 and is NOT committed/tagged/pushed yet (awaiting maintainer sign-off).**  Source is in `~/llama.cpp` branch **`a3-exact-wip`**, tip **`5eb6a3396`**
+**Status: SHIPPED (2026-12-18) — r566 committed, tagged `v20-c4b6890f8-r566` (commit `24e00f71`), pushed,
+fork refreshed to deterministic tip `e93e0195d`, CI green, issue #558 A3 comment posted; only the off-host
+container image build/verify on `radiance` remains in progress.**  Source is in `~/llama.cpp` branch **`a3-exact-wip`**, tip **`5eb6a3396`**
 (working chain; base `c4b6890f8`; tree `6b25d8f39592a9d51a65fc6c5163faa731e01133`).  The delivery repo working
 tree is **dirty** (patches + release.json + gate script + retirement rows); do not lose those changes.
 
@@ -120,14 +121,13 @@ and `--ub 2048` gate runs both read `-0.000000 / 100.000 %`.
    `MANIFESTS.md` gate 9, `DIAGNOSTIC.md` §7.4/§59, `ENVIRONMENT.md` §7.4/§59, `patches/README.md` 261218.031 +
    block 0010/0012 notes, `TODO.md` #474, `wip/CAMPAIGNS.md`, campaign README/HANDOVER, this checkpoint.
 
-## Remaining work (needs maintainer sign-off first)
+## Remaining work
 
-1. **STOP and ask maintainer sign-off** before delivery commit/tag `v20-c4b6890f8-r566`, push, fork-refresh,
-   container worker verify, and issue #558 comment (keep issue open while A2/A5/A6 remain).  Working tree has
-   `patches/` + `release.json` + `scripts/gate-hc-fusions.sh` + `patches/FILE-SET-RETIREMENTS.tsv` + docs
-   uncommitted by policy.
-2. After approval: commit delivery tree, tag `v20-c4b6890f8-r566`, run release actions (push, fork-refresh,
-   container worker verify, issue #558 A3 comment with no emdashes), and continue with A2 / A5 / A6.
+1. **Container images** — the `radiance` worker picked up `v20-c4b6890f8-r566` at 22:40 and is building the
+   published ROCm 10.2 `full` image (full 11-architecture recompile, ~90 min from start).  Once it finishes run
+   `scripts/build-containers.sh --verify-only` and expect all 6 tags present with module coverage, then record it
+   in `WORKLOG.md` (amend/a follow-up entry).
+2. Continue the campaign with A2 / A5 / A6 under `TODO` #474; issue #558 remains open.
 
 ## Useful paths
 - Local bases: `~/gate-a3-local/bases/` (recorded `--ub 2048` for Qwen4 in-domain; check `.meta` for point flags).
