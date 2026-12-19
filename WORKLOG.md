@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.030 -- PR #575 (DFlash/DFlash2 cumulative-probability draft cut) rejected for promotion and closed
+
+**What was assessed.**  Contributor PR #575 (`@katalystnord`, branch `wip/dflash-cum-cut-r573`, base r573)
+adds two WIP patches for `LLAMA_DFLASH_P_CUM` / `LLAMA_DFLASH2_P_CUM`: stop a draft when the product of the
+sampler's top probabilities falls below a threshold, both default off.  Both patches apply cleanly on r578.
+
+**Decision: not accepted for promotion; PR answered and closed** (reply
+[`#issuecomment-7876918619`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/575#issuecomment-7876918619)).
+The cut idea is sound, and the DFlash2 half works on r578 (quick single-run check: 27B UD-Q4_K_XL +
+DFlash2-Q4_K_M and 35B-A3B UD-Q4_K_M + DFlash2-Q8_0, greedy 512-token prose, `n_max 7`, one GPU, identical text
+across unset/0.3/0.5 `4037cad3b983` and `c8ddb191ebcf`; generation 69.0 -> 73.0/73.1 and 180.0 -> 191.4/195.0
+t/s), but the submission is not promotion-ready:
+
+* WIP-only and both switches default off (the delivery's default-on policy; no docs or block fold; no
+  `wip/CAMPAIGNS.md` row).
+* The probability claim is inaccurate: plain DFlash reads `cur_p->data[0].p` renormalized over its top-10
+  sampler chain, and DFlash2 sums over `selector_top_k = 16` only; the product is a top-k-conditioned heuristic,
+  not the drafter's full-acceptance probability; DFlash2 silently ignores it under probabilistic sampling.
+* Verification is thin/stale/self-contradictory: no plain DFlash head locally to reproduce the claimed +17 % on
+  z-lab DFlash; table omits `n_max` on rows 2-3 and contradicts the commit message's 53.3 vs 73.1; one run per
+  row despite the submitter's own documented ~10 t/s mixed-prompt swing; DFlash2 +1.9 % is from stale r555 vs
+  ~+6-8 % on our r578 quick check; no MTP four-axis, batched-bench, multi-device or gfx1100/gfx1151 arms.
+
+**Records:** `archive/work/dflash-cum-cut-r573/` (`README.md`, `RESOLUTION.md`, both patches `.AS-SUBMITTED`);
+PR #575 comment `#issuecomment-7876918619`.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
 ## 261219.029 (r578) -- release actions: tag v20-c4b6890f8-r578, delivery push, fork refresh (tip fe15904dd, tree a3a3593e124da0a268aa9204b3b6b0159d003837), PR #574 answered and closed, containers pending
 
 **What was published.**  The r578 commit `874647ad3ce9874935078152867a14e40e2de0ca` on delivery `main`
