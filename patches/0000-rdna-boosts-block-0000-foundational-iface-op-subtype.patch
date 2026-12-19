@@ -1,4 +1,4 @@
-From 8c8c282e5d3e717f8455a4ca69b01dbd1a986c15 Mon Sep 17 00:00:00 2001
+From 8a9c5542247c8e51110c9d955d5fa56d870bf306 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -145,7 +145,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |    3 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |  131 +-
  ggml/src/ggml-cuda/inkling2.cu                |    1 +
- ggml/src/ggml-cuda/mm.cu                      |  797 +++-
+ ggml/src/ggml-cuda/mm.cu                      |  800 +++-
  ggml/src/ggml-cuda/mm.cuh                     |    9 +
  ggml/src/ggml-cuda/mmb.cu                     |   12 +
  ggml/src/ggml-cuda/mmid.cu                    |  346 +-
@@ -158,9 +158,9 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  ggml/src/ggml-cuda/mmvf.cu                    |    5 +-
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            |    8 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |    5 +
- ggml/src/ggml-cuda/mmvq.cu                    | 3316 ++++++++++---
+ ggml/src/ggml-cuda/mmvq.cu                    | 3317 ++++++++++---
  ggml/src/ggml-cuda/moe-expert-cache.cu        |   24 +
- ggml/src/ggml-cuda/moe-expert-cache.h         |   44 +
+ ggml/src/ggml-cuda/moe-expert-cache.h         |   50 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |   15 +-
  ggml/src/ggml-cuda/moe-weighted-reduction.cuh |    1 +
  ggml/src/ggml-cuda/norm.cu                    |   12 +
@@ -253,7 +253,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  tools/server/server-slot-sched.cpp            |  237 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 171 files changed, 25721 insertions(+), 5860 deletions(-)
+ 171 files changed, 25731 insertions(+), 5860 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -19214,7 +19214,7 @@ index d0fbf6904..e1dfb1d1d 100644
      const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2] | query->nb[1]) % 16 == 0 &&
          ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index ab739452d..ff12c942d 100644
+index ab739452d..0f5abf649 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
 @@ -1,14 +1,25 @@
@@ -19711,8 +19711,9 @@ index ab739452d..ff12c942d 100644
 +    if (mem_log) {
 +        ggml_cuda_cublas_mem_log_after(ctx);
 +    }
-+}
-+
+ }
+ 
+-// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 +bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 +                                          const ggml_tensor * ffn_gate,
 +                                          const ggml_tensor * glu,
@@ -19848,9 +19849,8 @@ index ab739452d..ff12c942d 100644
 +
 +    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
 +    return turing_mma_available(ggml_cuda_info().devices[device].cc);
- }
- 
--// returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
++}
++
 +bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
 +    // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
 +    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
@@ -20106,7 +20106,7 @@ index ab739452d..ff12c942d 100644
      }
  
      if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
-@@ -558,20 +1012,90 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+@@ -558,20 +1012,93 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
  
  // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
  static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -20180,9 +20180,12 @@ index ab739452d..ff12c942d 100644
 +            dst->src[2] = saved_s2;
 +            return folded;
 +        }
-+        // TODO #335/#336: the cache declined this table.  If a take-over hook had told the scheduler to skip
-+        // `input_cpy` for it (and the slab then took its arena before this launch), that buffer holds stale or
-+        // uninitialised bytes; re-fill it from the host master.  No promise outstanding -> no work.
++    }
++    // TODO #335/#336: the cache declined this table (or was disabled mid-pass by `moe_cache_release_arena`).
++    // If a take-over hook had told the scheduler to skip `input_cpy` for it, that buffer holds stale or
++    // uninitialised bytes; re-fill it from the host master.  Fast-path atomic check: zero work when no
++    // promise is outstanding.
++    if (moe_cache_has_pending_promises()) {
 +        moe_cache_repair_copy(src0, ctx.device, ctx.stream());
 +    }
  
@@ -20200,7 +20203,7 @@ index ab739452d..ff12c942d 100644
          src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
          ggml_is_contiguous(ggml_get_src_scale(dst, 0));
      ggml_cuda_mm_fusion_args_host fusion = {};
-@@ -581,43 +1105,54 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -581,43 +1108,54 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
      }
  
      // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -20272,7 +20275,7 @@ index ab739452d..ff12c942d 100644
              ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
              return false;
          }
-@@ -653,6 +1188,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -653,6 +1191,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
  
      std::vector<char> ids_host(ggml_nbytes(ids));
      CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
@@ -20282,7 +20285,7 @@ index ab739452d..ff12c942d 100644
      CUDA_CHECK(cudaStreamSynchronize(stream));
  
      for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-@@ -660,6 +1198,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -660,6 +1201,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
              for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                  const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
                  assert(expert_to_use >= -1 && expert_to_use < ne02);
@@ -20290,7 +20293,7 @@ index ab739452d..ff12c942d 100644
                  if (expert_to_use == i02) {
                      ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                      ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-@@ -686,6 +1225,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -686,6 +1228,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
      ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
  
      CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -20300,7 +20303,7 @@ index ab739452d..ff12c942d 100644
      CUDA_CHECK(cudaStreamSynchronize(stream));
  
      const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
-@@ -755,6 +1297,22 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -755,6 +1300,22 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
          ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
          ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
          nb1, nb2, nb3, stream);
@@ -20323,7 +20326,7 @@ index ab739452d..ff12c942d 100644
      return false;
  }
  
-@@ -766,7 +1324,6 @@ static __global__ void mul_mat_scale_dense(ggml_cuda_float_type_t<type_dst> * ds
+@@ -766,7 +1327,6 @@ static __global__ void mul_mat_scale_dense(ggml_cuda_float_type_t<type_dst> * ds
          int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
          size_t snb0, size_t snb1, size_t snb2, size_t snb3) {
      typedef ggml_cuda_float_type_t<type_dst> dst_t;
@@ -20331,7 +20334,7 @@ index ab739452d..ff12c942d 100644
      const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
      if (i >= ne0*ne1*ne2*ne3) {
          return;
-@@ -785,7 +1342,6 @@ static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst,
+@@ -785,7 +1345,6 @@ static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst,
          int64_t ne0, int64_t ne1, int64_t ne2, int64_t ids_s0, int64_t ids_s1,
          size_t channel_stride, size_t expert_stride) {
      typedef ggml_cuda_float_type_t<type_dst> dst_t;
@@ -20339,7 +20342,7 @@ index ab739452d..ff12c942d 100644
      const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
      if (i >= ne0*ne1*ne2) {
          return;
-@@ -803,7 +1359,6 @@ static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst,
+@@ -803,7 +1362,6 @@ static __global__ void mul_mat_scale_id(ggml_cuda_float_type_t<type_dst> * dst,
  template <ggml_type type_dst>
  static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      typedef ggml_cuda_float_type_t<type_dst> dst_t;
@@ -21366,7 +21369,7 @@ index 000000000..ed00d5c7d
 +#define WMMA(sa, a, sb, b, c) __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(sa, a, sb, b, c, false)
 +#define WMMA(sa, a, sb, b, c) (c)
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index e27db826d..4283c7fc9 100644
+index e27db826d..4efe079b2 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -5,16 +5,51 @@
@@ -24165,7 +24168,7 @@ index e27db826d..4283c7fc9 100644
  void ggml_cuda_op_mul_mat_vec_q(
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
-@@ -1827,8 +2858,1105 @@ void ggml_cuda_op_mul_mat_vec_q(
+@@ -1827,8 +2858,1106 @@ void ggml_cuda_op_mul_mat_vec_q(
  
      ggml_cuda_mm_fusion_args_device fusion_local{};
      mul_mat_vec_q_switch_type(
@@ -24324,7 +24327,8 @@ index e27db826d..4283c7fc9 100644
 +int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 +    static const bool disable_weighted_down = [] { const char * e = getenv("GGML_CUDA_DISABLE_WEIGHTED_DOWN"); return e != nullptr && std::atoi(e); }();
 +    ggml_tensor * node = cgraph->nodes[i];
-+    if (disable_weighted_down || moe_cache_enabled() || node->op != GGML_OP_MUL_MAT_ID ||
++    if (disable_weighted_down || moe_cache_enabled() || moe_cache_has_pending_promises() ||
++            node->op != GGML_OP_MUL_MAT_ID ||
 +            i + 20 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL) {
 +        return 0;
 +    }
@@ -25304,10 +25308,10 @@ index 000000000..21eb35c1e
 +bool moe_cache_serves_in_place(const ggml_tensor * weight, int64_t n_tok, int device) {
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
 new file mode 100644
-index 000000000..43db864dd
+index 000000000..9f1eb1cb1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,50 @@
 +bool moe_cache_preflight(int device, size_t host_expert_bytes, size_t aux_reserve_bytes);
 +
 +// wip/apu-expert-gtt P3: enable the cache with the GTT store as its arena and `extent_bytes` as its budget.
@@ -25352,6 +25356,12 @@ index 000000000..43db864dd
 +// prefill MoE fusion down for a served-in-place table must ask this too, or the kill-switch arm would also
 +// lose its fusions and would no longer be the pre-r258 path -- every A/B of this feature, including the
 +// prefill-logit gate's `--ab` arm, would then measure two changes at once.
++// Lock-free fast-path predicate: true iff at least one table has an unconsumed take-over promise.
++// Consumers and `moe_cache_pass_end` check this instead of `moe_cache_enabled()` so promises made before a
++// mid-pass arena release (`g_enabled = false`) are still repaired/cleaned, while steady-state passes with no
++// promises pay one atomic load and zero mutex traffic.
++bool moe_cache_has_pending_promises();
++
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 index 637223dc3..4ba505aed 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu

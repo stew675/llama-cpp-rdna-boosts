@@ -16,6 +16,55 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.019 (r574) -- contributor PR #567 folded: MoE expert-cache take-over repair promises across shrink, release, Meta subgraphs and fused lanes (blocks 0000 + 0012 + 0016)
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r574`, base `c4b6890f8`, derived tip `ad20e6c77`,
+applied tree `77b56e7540ed8f8a3997a4c22a72e8f97e2502f5`, 20 official + 0300 temporary = 21 default, 0 optional).**
+PR #567 (`wip/fix-moe-cache-takeover-repair-promises-r565/`, @zhq445078388, patch SHA-256 `81ad0a7c…`, 5 files
++531/-75) was assessed as accurate on all six claimed promise hazards and folded.  `B1` `stand_down_table_locked`
+erased the active `taken_cpy` alias; `B2` `moe_cache_release_arena` cleared `g_enabled` so repair hooks skipped the
+live promise; `B3` `moe_cache_pass_end(device)` dropped every promise on the device at Meta child subgraph 0 (so
+`i >= 1` lost theirs); `C-W1` the RDNA3_5 weighted-down gate ignored pending promises; `C-GTT` the repair path had
+no pageable fallback when the pinned tier refused; `C-MIXED` fused probing consumed a lane promise before both
+lanes committed.  The fold routes every `taken_cpy` mutation through `set_taken_cpy_locked` with atomic
+`g_pending_promises`/`moe_cache_has_pending_promises()`, repairs on pending promises after `g_enabled` is false with
+`device_guard` + `copy_slot_pageable`, scopes `moe_cache_pass_end(device, cgraph)` to promises referenced in `cgraph`
+and passes `cgraph` from `ggml_backend_cuda_graph_compute`, makes fused probes non-consuming and commits both lanes
+atomically in `moe_cache_redirect_fused`, extends `MOE_EXPERT_TAKEOVER_FAULT` to `2|shrink`/`3|release` and wires
+`MOE_EXPERT_CACHE_SELFTEST=1` with deterministic B1/B2/B3 byte-verified sub-tests.
+
+**Review findings fixed in flight.**  (1) `moe_cache_release_arena` freed each table's arena without
+`arena_bytes_delta`, leaving `g_arena_bytes`/the per-device mirror stale (the new B2 selftest showed
+`resident=0.1 MiB` with `tables=0`); the release loop now updates the accounting.  (2) The submitted selftest could
+register a synthetic table on a cache that already had live tables and orphan it; it now skips with an INFO line
+when `g_tables` is non-empty.  (3) Block placement: the submission named `0000`, `0001`+`0008`+`0012`, `0016`; the
+fold lands in `0000` (`mm.cu` repair outside `moe_cache_enabled()`, `mmvq.cu` pending-promise stand-down, and the
+`moe_cache_has_pending_promises()` declaration its callers need), `0012` (`moe-expert-cache.cu` promise funnel,
+repair/fusion/Meta-scoped pass-end/selftest and the `moe_cache_pass_end` declaration) and `0016` (`ggml-cuda.cu`
+pass guard carrying `cgraph`).  Closure stays 0; syntax 66 == ratchet; rung reconciliation 0 unexplained / 1 new
+env (`MOE_EXPERT_CACHE_SELFTEST`).  Docs: `DIAGNOSTIC.md` §1.2 updated/new rows; `INVARIANTS.md` r574;
+`CONTRIBUTORS.md` (@zhq445078388, PR #567, `register`); `patches/README.md` 261219.019; submission archived under
+`archive/work/fix-moe-cache-takeover-repair-promises-r565/`.
+
+**Verification on the r574 tree (gfx1201, ROCm 10.2).**  Whole-set `all` build rc 0; `validate-set.sh` PASS (strict
+21/21, tree `77b56e75…`, closure 0, syntax 66, credit OK, hub-header OK, Windows lints OK); `check-gen-docs.sh` OK;
+`check-shlib-symbols.sh` 16/16; `MOE_EXPERT_CACHE_SELFTEST=1 test-backend-ops -o ADD` **PASS** (`180/180`,
+`B1=PASS B2=PASS B3=PASS`, exit `tables=0 resident=0.0 MiB`); `gate-moe-promise.sh` **PASS** (`seq`: `broken=0
+repaired=0 stale=2256`, repeated prompt identical; `fault`: `broken=240 repaired=240`, `stale=0`, one text
+`c16ca3874bc2`); `gate-prefill-logits.sh` **PASS 0.000017 / 99.922 %**; `gate-host-expert-text.sh --quick`
+**PASS** (2/2 `337 chars sha=bed4f0c88454`); `gate-host-pool.sh` **61/61** (pool arms `83d058e8af9c`, tsplit
+`e8e834bc572a`); `gate-moe-residency-repro.sh` **PASS** (claim 8/8 `86b796d314e3`, rows-host 4/4, pressure/trigger
+agree, evictions 8962, acceptance 0.68836); `gate-meta-slot.sh` **PASS** (plain/fused/chain 568
+`50ef4385ff0b`, role control `a3165603391a` diverges); `test-backend-ops -o MUL_MAT_ID` **1617/1617** (ROCm0);
+`test-arg-parser` all tests OK; 3-GPU `-sm tensor` `MOE_EXPERT_TAKEOVER_FAULT=0/2/3` one 595-char text
+`c16ca3874bc2` (`2/3`: `broken=repaired=718`); GPU journal clean.  Remote builds on gfx1100 (`fingon`) and gfx1151
+(`halo`) built the tree rc 0, ran `MOE_EXPERT_CACHE_SELFTEST=1` PASS (`B1/B2/B3`) and 35B-A3B host-expert
+`TAKEOVER_FAULT=0/2/3` one text `73 chars sha=86b7f9b5aa80` on both.
+
+**Records:** `patches/README.md` 261219.019; `INVARIANTS.md` r574; `DIAGNOSTIC.md` §1.2; `CONTRIBUTORS.md`
+(@zhq445078388, PR #567); `archive/work/fix-moe-cache-takeover-repair-promises-r565/` (README, AS-SUBMITTED patch,
+RESOLUTION); `release.json`.
+
 ## 261219.018 (r573) -- release actions: tag v20-c4b6890f8-r573, delivery push, fork refresh (tip 555cd5804, tree afa8125a), PR #566 answered and closed, containers pending
 
 **What was published.**  The r573 fix/records commit `76af474020d6615e2edfab4293b883730571a14d` on delivery
