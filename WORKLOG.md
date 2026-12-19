@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.029 (r578) -- release actions: tag v20-c4b6890f8-r578, delivery push, fork refresh (tip fe15904dd, tree a3a3593e124da0a268aa9204b3b6b0159d003837), PR #574 answered and closed, containers pending
+
+**What was published.**  The r578 commit `874647ad3ce9874935078152867a14e40e2de0ca` on delivery `main`
+(applied tree `a3a3593e124da0a268aa9204b3b6b0159d003837`, derived tip `fe15904dd`, `validate-set.sh` PASS,
+20 official + 1 temporary = 21 default, 0 optional) carries the contributor PR #574 fold (block `0000`, the
+shared-pool child re-reserve guard plus the `test_sched_share_buffers_parent_shrink` regression test), the docs
+and credit register, and `release.json` `release=v20-c4b6890f8-r578`.  Annotated tag
+**`v20-c4b6890f8-r578`** (tag object `f529aa6ac099a82880832c2b0181bc29c61fab6f`) was placed on `874647ad` and
+pushed with `main` to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  Both **Validate delivery set**
+runs and **Release patch set** completed **success** on `874647ad`.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --build --gates` at `.base` (`c4b6890f8`): strict 21/21 apply
+produced tree `a3a3593e124da0a268aa9204b3b6b0159d003837` == `release.json`, deterministic tip `fe15904dd` ==
+`.tip`; whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; coherence Qwen3.5-4B Q8_0 seed 42 n24
+`111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; `check-gen-docs.sh` OK;
+`check-offline-tests.sh` PASS (4 environment-exempt); `gate-glu-inplace.sh` PASS; GPU journal clean.  Remote
+builds on gfx1100 (`fingon`) and gfx1151 (`halo`) applied the same tree strictly 21/21, built `all` rc 0, ran
+`test-alloc` 40/40 and read coherent greedy text.  Then `scripts/fork-refresh.sh --push --yes` force-with-lease
+replaced `d1720c109` on the personal fork (`rdna-boosts` only);
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`fe15904dd4880f2cc66a7aef2b4b03f280ae213c`.
+
+**PR #574.**  Accepted for its accurate diagnosis and 15-line guard, folded into block `0000` with the added
+regression test; the reply notes the one wording imprecision in the submission's `n_max 7` table row (the
+drop fires at that width too; what does not happen is a re-reserved pool smaller than the child's layout) and
+that the exact z-lab DFlash Q4_K_M server arm remains the contributor's while the generic mechanism is
+reproduced in `test-alloc` (pre-fix abort at `ggml_backend_tensor_alloc`, post-fix pass).  Reply posted at
+[`#issuecomment-7876844537`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/574#issuecomment-7876844537);
+PR **closed** as integrated.
+
+**Container images.**  `scripts/build-containers.sh --verify-only` right after the tag read **3/6 present**
+(moving tags at `sha256:85b4ec9f4dfa`, versioned r578 tags and module coverage missing).  The off-host
+`radiance` watcher polls for the new tag and builds the ROCm 10.2 `full` image; re-run `--verify-only` after it
+finishes to confirm 6/6.
+
+**Records:** `WORKLOG.md` 261219.028/.029; `patches/README.md` 261219.028; `INVARIANTS.md` r578;
+`CONTRIBUTORS.md` (@katalystnord, PR #574); `archive/work/shared-pool-realloc-r573/`; `release.json`;
+`/tmp/fork-refresh-r578-pregate.log`, `/tmp/fork-refresh-r578-push.log` (local run logs).
+
 ## 261219.028 (r578) -- contributor PR #574 folded: ggml-alloc shared-pool child re-reserve when another user shrinks the buffers (block `0000`) + regression test; release v20-c4b6890f8-r578
 
 **What changed (no block added or renumbered; release `v20-c4b6890f8-r578`, base `c4b6890f8`, derived tip
