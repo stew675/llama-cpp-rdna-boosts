@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.021 (r575) -- contributor PR #568 folded: `moe_cache_stage_table` cross-stream ordering on the pooled paths and persistent async PRS upload source (block 0012)
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r575`, base `c4b6890f8`, derived tip
+`16654a0fc`, applied tree `113879973a68a66ea3d823c691d81bafb13f08c7`, 20 official + 0300 temporary = 21 default, 0
+optional).**  PR #568 (`wip/fix-moe-stage-table-stream-order-and-stack-dma-r565/`, @zhq445078388, patch SHA-256
+`be0487d446d55df544a2e64a2874ced84191972ebde0d29ecb1cedeb7b752cc9`, 1 file +53/-32) was assessed as accurate on all
+three claimed hazards and folded.  `B4a` the pooled hybrid branch and `B4b` the pooled two-tier branch read
+`t.arena` / the pool alias on `copy_stream` with no `order_event` barrier against prior compute-stream arena fills
+and `pool_sink` D2H demotions; the fold hoists the `g_write_seq` snapshot and shares `ensure_ordered()` across all
+three branches (hybrid arena kernel before launch; two-tier after `stage_span_fill` before the per-expert loop and
+batch kernel; pinned branch unification).  `D-STACK` the pooled hybrid branch passed stack-local `prs_new.data()`
+to `cudaMemcpyAsync`; it now uploads from persistent `t.prs_host`, and the dead `n_arena == 0` PRS upload + no-op
+kernel launch is skipped.  Review accuracy notes: on a full-coverage pool mirror the host-run DMAs read CPU-filled
+host memory (the exchange is inert), so the barrier is required specifically for the arena read (and for the
+two-tier pool alias); the stack source is an API lifetime violation even if the driver may stage pageable copies
+synchronously, and the persistent source matches the sibling paths.  The submission's delta ends at r565; on r574
+the code still had the hazard and the patch applied cleanly (76-line offset), and the three r574 block-`0016`
+`t.prs_gen = g_write_seq.load()` lines inside the function are superseded by the hoisted `seq`.
+
+**Block placement.**  The submission named `0008` + `0012`; the fold lands entirely in block `0012` (where the
+pooled staging branches live, matching the PR #567 fold convention for `moe-expert-cache.cu`), with block `0016`
+dropping the three superseded `t.prs_gen` lines.  Closure stays 0; block syntax stays 66 == ratchet; rung
+reconciliation 0 unexplained / 0 new.
+
+**Verification on the r575 tree (gfx1201, ROCm 10.2).**  Whole-set `all` build rc 0; `validate-set.sh` PASS (strict
+21/21, tree `113879973a68`, closure 0, syntax 66, credit OK, hub-header OK, Windows lints OK); `check-gen-docs.sh`
+OK; `check-shlib-symbols.sh` 16/16; `test-backend-ops -o MUL_MAT_ID` 1617/1617 (ROCm0); `test-arg-parser` all tests
+OK; `gate-prefill-logits.sh` PASS 0.000017 / 99.922 %; `gate-host-expert-text.sh --quick` PASS 2/2 `337 chars
+sha=bed4f0c88454`; `gate-host-pool.sh` 61/61 (ref `83d058e8af9c`, tsplit `e8e834bc572a`, KLD 0.000000 / 100.000 %);
+`gate-stage-keepup.sh` PASS A-G (text `bfe4242c6a53`, layer `4c86f56df048`, in-place `e2dde701fc04`); GPU journal
+clean over the run window.  Remote builds: gfx1100 (`fingon`) and gfx1151 (`halo`) built the same tree
+`113879973a68` rc 0.  The contributor's Windows 11 / 2x R9700 arms remain theirs.
+
+**Records:** `patches/README.md` 261219.021; `INVARIANTS.md` r575; `CONTRIBUTORS.md` (@zhq445078388, PR #568);
+`archive/work/fix-moe-stage-table-stream-order-and-stack-dma-r565/`; `release.json`.
+
 ## 261219.020 (r574) -- release actions: tag v20-c4b6890f8-r574, delivery push, fork refresh (tip ad20e6c77, tree 77b56e75), PR #567 answered and closed, containers pending
 
 **What was published.**  The r574 fold commit `ae6ec03c2201fe573e27055a1016cf634213e05f` on delivery `main`

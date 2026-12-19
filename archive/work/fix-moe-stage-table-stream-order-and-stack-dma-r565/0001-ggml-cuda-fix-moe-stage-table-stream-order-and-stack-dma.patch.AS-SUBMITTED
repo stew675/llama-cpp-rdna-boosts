@@ -1,0 +1,167 @@
+From d864dae28819d085dba9bd3e128935bfbae980b9 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Fri, 18 Dec 2026 15:56:49 +0800
+Subject: [PATCH] ggml-cuda: fix moe_cache_stage_table stream order and stack
+ DMA
+
+In moe_cache_stage_table (ggml/src/ggml-cuda/moe-expert-cache.cu):
+- Hoist g_write_seq snapshot and share an ensure_ordered() helper guarded
+  by device bounds, ordered_valid[], and stream/event checks so
+  copy_stream orders after compute_stream via order_event whenever
+  g_write_seq advances.
+- Hybrid pooled branch: pass persistent t.prs_host.data() instead of
+  stack-local prs_new.data() to cudaMemcpyAsync; call ensure_ordered()
+  before moe_cache_stage_kernel when n_arena > 0 and skip the no-op
+  arena upload/kernel launch when n_arena == 0.
+- Two-tier pooled branch: call ensure_ordered() before the per-expert
+  copy loop and batch moe_cache_stage_kernel so reads of t.arena and
+  pool->base/base_dev wait for compute_stream writes and pool_sink D2H
+  demotions.
+- Pinned branch: reuse ensure_ordered() in place of the inline
+  ordered_seq check.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 85 ++++++++++++++++----------
+ 1 file changed, 53 insertions(+), 32 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 535e8c3dc..c286fdf6d 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -11791,7 +11791,8 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+     if (!g_stage_cache || !g_enabled || host_src == nullptr || dst == nullptr || width == 0 || n_copies == 0) {
+         return false;
+     }
+-    static uint64_t ordered_seq[GGML_CUDA_MAX_DEVICES] = {};
++    static uint64_t ordered_seq[GGML_CUDA_MAX_DEVICES]   = {};
++    static bool     ordered_valid[GGML_CUDA_MAX_DEVICES] = {};
+     std::lock_guard<std::mutex> lock(g_mutex);
+     bool matched = false;
+     for (table_t & t : g_tables) {
+@@ -11857,6 +11858,28 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+ 
+         device_guard dg(device);
+ 
++        const uint64_t seq = g_write_seq.load();
++        auto ensure_ordered = [&]() -> bool {
++            if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++                return false;
++            }
++            if (compute_stream == nullptr || compute_stream == copy_stream) {
++                return true;
++            }
++            if (ordered_valid[device] && ordered_seq[device] == seq) {
++                return true;
++            }
++            if (order_event == nullptr ||
++                cudaEventRecord((cudaEvent_t) order_event, (cudaStream_t) compute_stream) != cudaSuccess ||
++                cudaStreamWaitEvent((cudaStream_t) copy_stream, (cudaEvent_t) order_event, 0) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++            ordered_seq[device]   = seq;
++            ordered_valid[device] = true;
++            return true;
++        };
++
+         // wip/host-expert-master-drop (TODO #55): a POOL-BACKED (pageable) master is not readable by the
+         // staging kernel, so the bytes come from the two pinned tiers instead: the arena (a D2D copy) and
+         // the pinned pool (a device-readable mapped alias).  Only the source of the bytes changes; the
+@@ -12029,32 +12052,33 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                         // accounts the whole fill again, and counting before the DMAs would have a failed hybrid
+                         // fill report its arena bytes twice (the census is the evidence for the transport, so a
+                         // double count is a measurement defect even though the text is unaffected).
+-                        {
+-                            int64_t n_arena = 0;
+-                            for (int e = 0; e < ne; e++) { if (prs_new[(size_t) e] >= 0) { n_arena++; } }
+-                            g_stage_arena_bytes += n_arena * (int64_t) t.expert_bytes;
+-                        }
++                        int64_t n_arena = 0;
++                        for (int e = 0; e < ne; e++) { if (prs_new[(size_t) e] >= 0) { n_arena++; } }
++                        g_stage_arena_bytes += n_arena * (int64_t) t.expert_bytes;
+                         // (b) the arena side: ONE launch, no PCIe.  Every non-arena entry is `-1`, which
+                         // `skip_miss` makes a no-op -- the host runs above already wrote those.
+-                        if (t.prs_dev == nullptr || t.prs_n != ne) {
+-                            if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
+-                            if (cudaMalloc((void **) &t.prs_dev, (size_t) ne * sizeof(int32_t)) != cudaSuccess) {
++                        if (n_arena > 0) {
++                            if (t.prs_dev == nullptr || t.prs_n != ne) {
++                                if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
++                                if (cudaMalloc((void **) &t.prs_dev, (size_t) ne * sizeof(int32_t)) != cudaSuccess) {
++                                    (void) cudaGetLastError();
++                                    t.prs_dev = nullptr;
++                                    return false;   // let the caller fall back to the plain upload
++                                }
++                                t.prs_n = ne;
++                            }
++                            t.prs_host.assign(prs_new.begin(), prs_new.end());
++                            if (cudaMemcpyAsync(t.prs_dev, t.prs_host.data(), (size_t) ne * sizeof(int32_t),
++                                                cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
+                                 (void) cudaGetLastError();
+-                                t.prs_dev = nullptr;
+-                                return false;   // let the caller fall back to the plain upload
++                                return false;
++                            }
++                            t.prs_gen   = seq;
++                            t.prs_arena = (void *) t.arena;
++                            t.prs_slots = t.slots;
++                            if (!ensure_ordered()) {
++                                return false;
+                             }
+-                            t.prs_n = ne;
+-                        }
+-                        t.prs_host.assign(prs_new.begin(), prs_new.end());
+-                        t.prs_gen   = g_write_seq.load();
+-                        t.prs_arena = (void *) t.arena;
+-                        t.prs_slots = t.slots;
+-                        if (cudaMemcpyAsync(t.prs_dev, prs_new.data(), (size_t) ne * sizeof(int32_t),
+-                                            cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
+-                            (void) cudaGetLastError();
+-                            return false;
+-                        }
+-                        if (ne > 0) {
+                             moe_cache_stage_kernel<<<ne, 256, 0, (cudaStream_t) copy_stream>>>(
+                                 (char *) dst, (const char *) t.arena, (const char *) t.host_dev, t.prs_dev,
+                                 t.slots, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
+@@ -12128,7 +12152,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                 (void) cudaGetLastError();
+                 return false;
+             }
+-            t.prs_gen   = g_write_seq.load();
++            t.prs_gen   = seq;
+             t.prs_arena = (void *) t.arena;
+             t.prs_slots = t.slots;
+             g_prs_rebuilds++;
+@@ -12149,6 +12173,9 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+             if (span_geom) {
+                 err = stage_span_fill(t, pool, t.prs_host.data(), device, (char *) dst, copy_stream, span_done);
+             }
++            if (err == cudaSuccess && !ensure_ordered()) {
++                return false;
++            }
+             for (int e = 0; e < t.n_experts && err == cudaSuccess; e++) {
+                 if (!span_done.empty() && span_done[(size_t) e] != 0) {
+                     continue;   // already copied from a coalesced span read above
+@@ -12211,7 +12238,6 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+         }
+ 
+         // Refresh the immutable snapshot when the cache wrote since we built it, or the arena moved.
+-        const uint64_t seq = g_write_seq.load();
+         if (t.prs_dev == nullptr || t.prs_n != t.n_experts) {
+             if (t.prs_dev != nullptr) {
+                 (void) cudaFree(t.prs_dev);
+@@ -12257,13 +12283,8 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+         // Order the copy stream after the compute stream ONLY when the arena may have been written since
+         // the last staging on this device (a decode admission between prefill ubatches).  During a pure
+         // prefill nothing writes, so the staging keeps overlapping the previous split's compute.
+-        if (ordered_seq[device] != seq) {
+-            if (cudaEventRecord((cudaEvent_t) order_event, (cudaStream_t) compute_stream) != cudaSuccess ||
+-                cudaStreamWaitEvent((cudaStream_t) copy_stream, (cudaEvent_t) order_event, 0) != cudaSuccess) {
+-                (void) cudaGetLastError();
+-                return false;
+-            }
+-            ordered_seq[device] = seq;
++        if (!ensure_ordered()) {
++            return false;
+         }
+ 
+         {
