@@ -16,6 +16,46 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.028 (r578) -- contributor PR #574 folded: ggml-alloc shared-pool child re-reserve when another user shrinks the buffers (block `0000`) + regression test; release v20-c4b6890f8-r578
+
+**What changed (no block added or renumbered; release `v20-c4b6890f8-r578`, base `c4b6890f8`, derived tip
+`fe15904dd`, applied tree `a3a3593e124da0a268aa9204b3b6b0159d003837`, 20 official + 1 temporary = 21 default,
+0 optional).**  Contributor PR #574 (`@katalystnord`, David, `register` in `CONTRIBUTORS.md`) reported that a
+DFlash draft context's scheduler (`ggml_gallocr_new_child` of the target's shared compute pool) kept
+`layout_valid` over non-NULL buffers that the target's post-prefill `ggml_gallocr_drop_buffers()` plus narrower
+re-reserve had shrunk under it; the reused offsets tripped `ggml_backend_tensor_alloc()`'s bounds assert when a
+draft came out shorter than `--spec-draft-n-max`.  The fix makes `ggml_gallocr_needs_realloc()` verify every
+buffer chunk still holds the allocator's `ggml_dyn_tallocr_max_size()` layout and re-reserve when it no longer
+does (block `0000`, `ggml/src/ggml-alloc.c` +15).  The fold adds the regression test
+`tests/test-alloc.cpp::test_sched_share_buffers_parent_shrink` (36 lines): a parent drop and smaller re-reserve,
+then the child rebuilding its unchanged 64 B graph.  On the pre-fix r577 tree it aborts at the same
+`ggml_backend_tensor_alloc()` bounds assert; with the guard it re-reserves and passes.  No kernel, dispatch,
+option, environment variable or arithmetic changed.
+
+**Accuracy note.**  The PR's root cause and fix are accurate.  Its verification table's parenthetical that
+`--spec-draft-n-max 7` makes "the drop never fires" is imprecise: the drop fires at that width too (our r577
+Qwen3.6-35B-A3B UD-Q4_K_M + DFlash2 Q8_0 arm logged four drop/re-arm attempts at `n_max` clamped to 7), but the
+target's post-drop reservation still holds the child's layout there; the crash needs the re-reserved pool to be
+smaller than the child's layout, which the unit test pins.  The contributor's exact server model (z-lab DFlash
+Q4_K_M) is not local; the generic mechanism is directly reproduced in `test-alloc`.
+
+**Block placement.**  The submission named block `0000`; the change lands there (block `0000` owns
+`ggml_gallocr_needs_realloc` and `tests/test-alloc.cpp`).  Closure 0; block syntax 66 == ratchet; rung
+reconciliation 0 unexplained / 0 new.
+
+**Verification (gfx1201, ROCm 10.2).**  Whole-set `all` build rc 0; `validate-set.sh` PASS (strict 21/21, tree
+`a3a3593e124da0a268aa9204b3b6b0159d003837`, closure 0, syntax 66, rung 0 unexplained/new, credit OK, hub-header
+churn 0, Windows lints OK); `check-gen-docs.sh` OK; `check-shlib-symbols.sh` 16/16; `check-offline-tests.sh`
+PASS (4 environment-exempt; `test-alloc` 40/40 including the new case); `gate-glu-inplace.sh` PASS (test-alloc
+40/40, non-vacuity fails with `GGML_GLU_INPLACE=0`, saving 149.60 MiB, dense/moe text identical, GPU journal
+clean); coherence Qwen3.5-4B Q8_0 seed 42 n24 `111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh`
+PASS `0.000017 / 99.922 %` (GPU journal clean).  Remote builds: gfx1100 (`fingon`) and gfx1151 (`halo`) applied
+the same tree `a3a3593e124d` strictly 21/21, built `all` rc 0, ran `test-alloc` rc 0, and read coherent greedy
+text.
+
+**Records:** `patches/README.md` 261219.028; `INVARIANTS.md` r578; `CONTRIBUTORS.md` (@katalystnord, PR #574);
+`archive/work/shared-pool-realloc-r573/`; `release.json`; `gate-evidence.sh` rows for tree `a3a3593e124d`.
+
 ## 261219.027 (r577) -- release actions: tag v20-c4b6890f8-r577, delivery push, fork refresh (tip d1720c109, tree 0306142766247d8fd00cc628ed2bd334640f31f3), issue #578 replied to and closed, containers pending
 
 **What was published.**  The r577 commit `bdcde9b999c282c03e4f0b45046746a06f69b5b9` on delivery `main`

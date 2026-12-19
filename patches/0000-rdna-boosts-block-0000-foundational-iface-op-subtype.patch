@@ -1,4 +1,4 @@
-From 9170a90bf42eb4808fed4f1f41eae7a52430f3ba Mon Sep 17 00:00:00 2001
+From 67f0f95a2d28c379478967202bf0f76c1cde8f96 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -102,7 +102,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  ggml/include/ggml-qsa.h                       |  154 +
  ggml/include/ggml-rpc.h                       |   12 +-
  ggml/include/ggml.h                           |   61 +-
- ggml/src/ggml-alloc.c                         |  280 +-
+ ggml/src/ggml-alloc.c                         |  295 +-
  ggml/src/ggml-backend-impl.h                  |  176 +
  ggml/src/ggml-backend-meta.cpp                | 2797 ++++++++++-
  ggml/src/ggml-backend.cpp                     | 2147 ++++++++-
@@ -232,7 +232,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  src/models/models.h                           |    2 +
  src/models/qwen4exp.cpp                       |  180 +-
  tests/CMakeLists.txt                          |   29 +
- tests/test-alloc.cpp                          |   67 +-
+ tests/test-alloc.cpp                          |  103 +-
  tests/test-backend-meta-plan.cpp              |  276 ++
  tests/test-backend-ops.cpp                    | 1643 ++++++-
  tests/test-backend-sched.cpp                  |    7 +-
@@ -253,7 +253,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  tools/server/server-slot-sched.cpp            |  237 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 171 files changed, 25724 insertions(+), 5860 deletions(-)
+ 171 files changed, 25775 insertions(+), 5860 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -1536,7 +1536,7 @@ index fd988ce17..9bdc0bc66 100644
  
      GGML_API size_t ggml_graph_overhead(void);
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index a608f38a3..82cb80635 100644
+index a608f38a3..dfe4f0c06 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
 @@ -17,6 +17,24 @@
@@ -1927,7 +1927,29 @@ index a608f38a3..82cb80635 100644
      // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
      for (int i = 0; i < galloc->n_buffers; i++) {
          if (galloc->buffers[i] == NULL) {
-@@ -1104,6 +1319,15 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+@@ -1090,6 +1305,21 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+         }
+     }
+ 
++    // the layout must still fit the buffers: another user of a shared pool can have dropped them
++    // (ggml_gallocr_drop_buffers) and re-reserved them smaller for its own graph, which leaves this
++    // allocator's layout_valid set and its buffers non-NULL while its offsets point past their end
++    // (a draft context after the target's post-prefill drop: ggml_backend_tensor_alloc's bounds assert)
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
++            if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c)) {
++#ifndef NDEBUG
++                GGML_LOG_DEBUG("%s: buffer %d chunk %d is smaller than the layout (shrunk by another allocator)\n", __func__, i, c);
++#endif
++                return true;
++            }
++        }
++    }
++
+     if (galloc->n_nodes != graph->n_nodes) {
+ #ifndef NDEBUG
+         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
+@@ -1104,6 +1334,15 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
          return true;
      }
  
@@ -37150,7 +37172,7 @@ index 263e20b62..c23d9dcec 100644
  llama_build_and_test(test-backend-sched.cpp LINK ggml)
  
 diff --git a/tests/test-alloc.cpp b/tests/test-alloc.cpp
-index cddee0229..db7032f9d 100644
+index cddee0229..5ceb3a9c4 100644
 --- a/tests/test-alloc.cpp
 +++ b/tests/test-alloc.cpp
 @@ -683,6 +683,69 @@ static void test_graph_optimize_alloc_dep() {
@@ -37233,7 +37255,49 @@ index cddee0229..db7032f9d 100644
  
  // Check that the size reported by ggml_backend_alloc_ctx_tensors_from_buft_size
  // matches the actual size of the buffer allocated for the ctx tensors
-@@ -1422,6 +1484,7 @@ int main() {
+@@ -1367,6 +1429,41 @@ static void test_sched_share_buffers_reset() {
+     GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_b.get()));
+ }
+ 
++// a parent drop/re-reserve shrinks the shared buffer under a child whose layout no longer fits it
++static void test_sched_share_buffers_parent_shrink() {
++    dummy_backend backend = dummy_backend_init(SIZE_MAX);
++    ggml_backend_t             backend_ptr = &backend.context->backend;
++    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
++
++    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
++    make_scale_graph(ctx_a, graph_a, 256);
++    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
++    make_scale_graph(ctx_b, graph_b, 64);
++
++    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
++    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
++    const size_t size_big = backend.context->allocated_total();
++    GGML_ASSERT(size_big >= 256);
++    GGML_ASSERT(size_big < SIZE_MAX);
++
++    // the parent drops the shared buffers and re-reserves a smaller layout for its own graph
++    ggml_backend_sched_drop_buffers(sched_a.get());
++    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
++    make_scale_graph(ctx_a2, graph_a2, 16);
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
++    GGML_ASSERT(backend.context->allocated_total() < size_big);
++
++    // the child builds the same graph again (new tensors, same topology/fingerprint), but the
++    // shared buffer no longer holds its layout: it must re-reserve rather than reuse stale offsets
++    auto [ctx_b2, graph_b2, ctx_b2_ptr] = make_context();
++    make_scale_graph(ctx_b2, graph_b2, 64);
++    ggml_backend_sched_reset(sched_b.get());
++    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b2));
++    GGML_ASSERT(backend.context->allocated_total() >= 64);
++}
++
+ static size_t test_alloc_limit = SIZE_MAX;
+ 
+ static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer_limited(ggml_backend_buffer_type_t buft, size_t size) {
+@@ -1422,11 +1519,13 @@ int main() {
      run("test_buffer_size_zero", test_buffer_size_zero);
      run("test_reallocation", test_reallocation);
      run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
@@ -37241,6 +37305,12 @@ index cddee0229..db7032f9d 100644
      run("test_graph_optimize_scratch", test_graph_optimize_scratch);
      run("test_sched_grow_graph_size", test_sched_grow_graph_size);
      run("test_sched_share_buffers", test_sched_share_buffers);
+     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
+     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
++    run("test_sched_share_buffers_parent_shrink", test_sched_share_buffers_parent_shrink);
+     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
+     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
+     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
 diff --git a/tests/test-backend-meta-plan.cpp b/tests/test-backend-meta-plan.cpp
 new file mode 100644
 index 000000000..960c1654a

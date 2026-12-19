@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Sat, 19 Dec 2026 01:48:33 +0100
+Subject: [PATCH] ggml-alloc : re-reserve when a shared pool's buffers no
+ longer hold the layout
+
+A draft context shares its target's compute buffers (ggml_gallocr_new_child,
+ggml/src/ggml-alloc.c:677; both DFlash draft schedulers are children, since
+sched_alt_select builds the second one with sched == nullptr,
+src/llama-context.cpp:1835). The target's post-prefill drop
+(src/llama-context.cpp:3435 and 3543) frees the pool with
+ggml_gallocr_drop_buffers (ggml-alloc.c:1238) and re-reserves it for the
+target's own verify graph only (llama-context.cpp:3580). That clears
+layout_valid on the target's allocator alone. The DFlash noise-block
+allocator (its own scheduler, llama-context-seams.cpp:94) keeps the same
+graph every step, so ggml_gallocr_needs_realloc (ggml-alloc.c:1304) saw a
+valid layout, non-NULL buffers and an unchanged fingerprint and reused
+offsets computed against the wider buffer: ggml_backend_tensor_alloc's
+bounds assert from common_speculative_impl_draft_dflash::draft.
+
+The drop only fires on a verify of 8 tokens or fewer after a wider pass,
+so n_max 15 with full drafts (16-token verifies) never reached it; any
+draft shortening (LLAMA_DFLASH_P_CUM, p_min, a short n-gram draft) does.
+The bug predates the P_CUM cut.
+
+needs_realloc now also checks that every buffer chunk is at least the
+layout's size, so the allocator re-reserves (and grows the shared buffer)
+instead.
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-alloc.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 43432d0b5..5c0525f5f 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -1316,6 +1316,21 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+         }
+     }
+ 
++    // the layout must still fit the buffers: another user of a shared pool can have dropped them
++    // (ggml_gallocr_drop_buffers) and re-reserved them smaller for its own graph, which leaves this
++    // allocator's layout_valid set and its buffers non-NULL while its offsets point past their end
++    // (a draft context after the target's post-prefill drop: ggml_backend_tensor_alloc's bounds assert)
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
++            if (ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c)) {
++#ifndef NDEBUG
++                GGML_LOG_DEBUG("%s: buffer %d chunk %d is smaller than the layout (shrunk by another allocator)\n", __func__, i, c);
++#endif
++                return true;
++            }
++        }
++    }
++
+     if (galloc->n_nodes != graph->n_nodes) {
+ #ifndef NDEBUG
+         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
+-- 
+2.53.0
+
