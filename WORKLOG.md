@@ -16,6 +16,20 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.037 (wip) -- v0.2 design overview posted to PR #572; implementation after today's fresh upstream rebase
+
+Posted the v0.2 design overview as a reply on contributor PR #572
+([`#issuecomment-7887095028`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/572#issuecomment-7887095028)):
+separated `--load-mode` transport, `--lazy-mode` policy, `--lazy-size` capacity and `--lazy-threshold` auto
+cutoff; `off`/auto-below bypass the manager as ordinary tensors; bounded manager is the row-granular
+`ple-residency` design with uncached `--load-mode` reads, fit accounting and best-effort pinning; legacy
+reader/mlock/mlockr/env removals with migration messages; PR #572 Win32 DirectIO salvaged with credit;
+qwen4exp-first consumer scope with explicit `on` fallback for the other three lazy arches.  Told the
+contributor we will likely start work on this after today's fresh upstream rebase, and kept PR #572 open
+pending the unified implementation.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
+**Records:** PR #572 comment `#issuecomment-7887095028`; `wip/load-lazy-mode-unification/README.md`.
+
 ## 261219.036 (wip) -- `load-lazy-mode-unification/` design rewritten as v0.2 (orthogonal transport/policy/capacity/threshold axes)
 
 **What changed.**  Rewrote `wip/load-lazy-mode-unification/README.md` as the clean v0.2 design and removed the
