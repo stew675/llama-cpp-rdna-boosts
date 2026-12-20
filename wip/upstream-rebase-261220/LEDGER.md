@@ -13,7 +13,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 |---|---|---|---|---|---|---|---|---|---|
 | **HOP-0** | baseline `fe15904dd` (r578) | – | `a3a3593e` | PASS | ok (`all`) | `1c5d32ac537d` (4B Q8_0 3-GPU baseline) | – | baseline KLD base recorded (PPL 5.9322; self-compare 0.000000/100.000%), guard baseline PASS | **DONE** 2026-12-20 |
 | **HOP-1** | `c4b6890f8..4e3b93a46` | 15 (+1 tip fixup `c56c10187` = `2d69dd657`) | `59750de94` (`c56c10187`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; MUL_MAT_ID `1701/1701`; gpu-faults clean; evidence recorded on `59750de94` | **DONE** 2026-12-20 |
-| **HOP-2** | `4e3b93a46..b8d32bd4f` | 15 | — | — | — | — | – | — | **PENDING** |
+| **HOP-2** | `4e3b93a46..b8d32bd4f` | 15 | `e0de758ac` (`657795dd6`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1/HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; `gate-glu-inplace` PASS (test-alloc 41 cases + non-vacuity, saving 149.60 MiB, dense/MoE text identical); `test-mtmd-model` 98 OK / 0 FAIL; gpu-faults clean; evidence recorded on `e0de758ac` | **DONE** 2026-12-20 |
 | **HOP-3** | `b8d32bd4f..be2804a4b` | 15 | — | — | — | — | – | — | **PENDING** (`2d69dd657` already carried; will skip) |
 | **HOP-4** | `be2804a4b..f6caa9ecb` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-5** | `f6caa9ecb..611fd6b58` | 15 | — | — | — | — | – | — | **PENDING** |
@@ -101,7 +101,47 @@ HOP-3 per T-115). Carry tip `c56c10187`, tree `59750de941efbd3f97d9825acb74bb2a6
 
 ---
 
-## HOP-2 … HOP-12 — carry notes
+## HOP-2 — allocator zero-size blocks, moe-cache fusion hunk, mtmd reallocs (#16–#30) — DONE 2026-12-20
+
+**Landed:** `4e3b93a46..b8d32bd4f` (15 commits, #16–#30), all carried with `hop.sh` cleanly (no manual
+conflict resolutions needed). Carry tip `657795dd6`, tree `e0de758ac81b422f5186a23d9221d182b493ca02`.
+
+**Commits:** opencl FA test/binary-kernel/events/barriers/X2E defaults, `e9be3d8f6` + `15f00d216` mtmd reallocs
+(kimi k2.5/k3.1, granite4 vision, deepseek-ocr; minicpm-v, nemotron omni, lfm2), ui settings, `2da4b2ec9`
+server localhost URL, `7dcd1aff8` + `e2dd959de` SYCL top-k-rows/scalar transpose, `afaa31378` ggml-cpu skipped
+nodes in `ggml_graph_plan`, `f48d38cc2` ggml-alloc zero-size free blocks, `4fd791031` Gate/Up/Swiglu fusion
+(upstream MoE cache only), `b8d32bd4f` metal memory ranges.
+
+**Conflict review:** `git merge-tree` had sized the hop at 2 shared files (`mmvq.cu`, `tests/CMakeLists.txt` —
+both from HOP-1's already-resolved touch); every pick auto-merged. Read every hunk on the 9 shared files this
+hop touched (`ggml-alloc.c`, `ggml-cpu.c`, `ggml-opencl.cpp`, `ggml-sycl.cpp`, `llama-moe-cache.cpp`,
+`test-alloc.cpp`, `test-backend-ops.cpp`, `mtmd-model.{cpp,h}`): all add upstream-only capability and preserve
+delivery lines. `4fd791031` touches only `src/llama-moe-cache.cpp` (+6 lines, `ggml_build_forward_order` for
+gate/up views) — upstream's host MoE cache engine stays separate/dormant per D402; the delivery fusion
+dispatcher was untouched. T-3 multiset check: every shared file OK except the known HOP-1 residues
+`tests/CMakeLists.txt` (0 delivery minus lines missing) and `mmvq.cu` (10 re-expressed delivery signature/launch
+lines from the HOP-1 resolution); this hop's own files had 0 delivery lines missing.
+
+**Verification on tree `e0de758ac`:**
+- `tools/preserve.py --before 4e3b93a46 c56c10187 --after b8d32bd4f HEAD` **PASS** (7733 FA instances, 1195
+  added files, 19 CLI options, 204 defines, 619 env vars; 0 LOST/RENAMED; 24 pre-existing unreachable tile
+  instances noted, not a loss).
+- `~/bin/build-llama-rocm` (`all`) **ok** (exit 0).
+- coherence `1c5d32ac537d` == HOP-1/HOP-0 baseline.
+- `scripts/gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (existing base; not re-recorded).
+- `test-backend-ops -o FLASH_ATTN_EXT` **7982/7982** on each of 3 devices, 4/4 backends.
+- `scripts/gate-glu-inplace.sh` **PASS** (test-alloc 41 cases + `GGML_GLU_INPLACE=0` non-vacuity, compute
+  buffer `431.40` vs `581.00` MiB = 149.60 MiB saving, dense/MoE text identical ON vs OFF, GPU faults clean).
+- `test-mtmd-model` **98 OK / 0 FAIL / 4 TODO / 1 not covered** (mtmd realloc hunks touched this hop).
+- `scripts/check-gpu-faults.sh` clean (kernel journal + all hop-2 arm logs).
+- Evidence recorded via `scripts/gate-evidence.sh record --tree e0de758ac...` for `coherence`,
+  `gate-prefill-logits`, `test-backend-ops`, `gate-glu-inplace`, `check-gpu-faults`.
+
+No structural stop, no re-cut, no decision needed.
+
+---
+
+## HOP-3 … HOP-12 — carry notes
 
 *(Appended per session. Record: range, carried commits/skips, per-file conflicts and resolution class, guard
 verdict, build result, coherence hash, gates and evidence records, re-cut set/carry tree and checksum checks,

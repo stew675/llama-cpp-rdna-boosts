@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.003 (wip) -- HOP-2 carried (15 commits), ladder green; no conflicts, no re-cut
+
+**What changed.** Carried HOP-2 `4e3b93a46..b8d32bd4f` (15 commits, #16-#30) onto `rebase-261220/carry` with
+`tools/hop.sh`: all 15 cherry-picked cleanly (no manual conflict resolutions). Carry tip `657795dd6`, tree
+`e0de758ac81b422f5186a23d9221d182b493ca02`. Re-checked `origin/master` per T-42: still `18e1bd7e5`.
+The hop's shared-file hunks were read and are upstream-only capability on top of preserved delivery lines:
+`e9be3d8f6`/`15f00d216` mtmd realloc fixes (`mtmd-model.cpp/.h` + model files), `afaa31378` ggml-cpu skip
+non-compute nodes in `ggml_graph_plan`, `f48d38cc2` ggml-alloc zero-size free blocks (`test-alloc` case added),
+`4fd791031` Gate/Up/Swiglu fusion **only in `src/llama-moe-cache.cpp`** (+6 lines, `ggml_build_forward_order`
+for gate/up views; upstream host MoE-cache engine stays separate/dormant per D402, delivery fusion dispatcher
+untouched), plus opencl/sycl/metal/server/ui commits. T-3 multiset check: 0 delivery lines missing on all 9
+shared files HOP-2 touched; the only `DIFFERS` files are the known HOP-1 residues (`mmvq.cu` re-expressed
+signature/launch lines, `tests/CMakeLists.txt` with 0 missing).
+
+**Verification on tree `e0de758ac`.** `preserve.py --before 4e3b93a46 c56c10187 --after b8d32bd4f HEAD` **PASS**
+(all categories LOST 0/RENAMED 0; 24 pre-existing unreachable tile instances noted); `~/bin/build-llama-rocm`
+(`all`) **ok**; coherence `1c5d32ac537d` == HOP-1/HOP-0; `scripts/gate-prefill-logits.sh` **PASS** `0.000000 /
+100.000 %` against the existing base (not re-recorded); `test-backend-ops -o FLASH_ATTN_EXT` **7982/7982** on
+each of 3 devices, 4/4 backends; `scripts/gate-glu-inplace.sh` **PASS** (test-alloc 41 cases + non-vacuity,
+compute buffer 431.40 vs 581.00 MiB = 149.60 MiB saving, dense/MoE text identical ON vs OFF); `test-mtmd-model`
+**98 OK / 0 FAIL** (4 TODO, 1 not covered); `check-gpu-faults.sh` clean (kernel journal + all hop-2 logs);
+evidence recorded via `scripts/gate-evidence.sh record` on tree `e0de758ac` for `coherence`,
+`gate-prefill-logits`, `test-backend-ops`, `gate-glu-inplace`, `check-gpu-faults`.
+
+**Records:** `wip/upstream-rebase-261220/LEDGER.md` (HOP-2 row + section), `HANDOFF.md` (next action HOP-3,
+`b8d32bd4f..be2804a4b`), `wip/CAMPAIGNS.md`.  Nothing in `patches/`, `release.json`, a block, a gate, a knob or
+a release moved; `~/llama.cpp` clean, `rdna-boosts` untouched at `fe15904dd`.
+
 ## 261220.002 (wip) -- HOP-1 carried (15 commits + FA fixup), ladder green; D401/D405 rulings recorded
 
 **What changed.** Recorded the maintainer's rulings (2026-12-20) in `wip/upstream-rebase-261220/DECISIONS.md`:
