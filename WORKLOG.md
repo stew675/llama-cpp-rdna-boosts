@@ -28,6 +28,9 @@ qwen4exp-first consumer scope with explicit `on` fallback for the other three la
 contributor we will likely start work on this after today's fresh upstream rebase, and kept PR #572 open
 pending the unified implementation.  Nothing in `patches/` changed; no block, gate, knob or release moved.
 
+The comment was then updated in place to include the axes, policy × capacity and transport-contract mode
+decision tables.
+
 **Records:** PR #572 comment `#issuecomment-7887095028`; `wip/load-lazy-mode-unification/README.md`.
 
 ## 261219.036 (wip) -- `load-lazy-mode-unification/` design rewritten as v0.2 (orthogonal transport/policy/capacity/threshold axes)
