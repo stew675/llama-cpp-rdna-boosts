@@ -16,6 +16,15 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.032 -- PR #576 reopened for revision; repair path posted
+
+**What changed.**  The maintainer reopened contributor PR #576 after the 261219.031 rejection/close was judged too harsh.  The assessment found the test-reference fix (patches 0003/0004) independently sound and the feature (ngram-v2 + deep replay) a recoverable port, not a dead end.  A repair path was posted at
+[`#issuecomment-7879905535`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/576#issuecomment-7879905535): split the test fix into its own promotion PR (with `DIAGNOSTIC.md` rows for `LLAMA_TEST_RS_*` and gfx1100/gfx1151 validation of the `{8,32}` bands), keep the feature as WIP or promotion candidate with the corrected README (including the zero-draft replay text movement and the Qwen4 host-expert result), add `wip/CAMPAIGNS.md` if WIP, document the env vars/options/regenerate docs, add `CONTRIBUTORS.md`/MIT attribution, decide the default policy, and run the full promotion gate set on gfx1201/gfx1100/gfx1151.
+
+**Technical clarification in the comment.**  On r578 the replay architectures already use the replay engine when `n_rs_seq > 0`; MTP/DFlash model drafters raise `n_rs_seq` up to the 15-token clamp.  The PR's gap is real: model-free n-gram drafters do not raise `n_rs_seq`, so their long drafts exceed the target depth and fall back to the server host-checkpoint path; `n_rs_seq_replay` raises the target depth so they take the existing device `seq_rm`/replay path.  Stale comments in `src/llama-cparams.h` and `src/llama-graph.h` still say replay is off by default / `LLAMA_RS_REPLAY=1`, contradicting current `llama-context.cpp` and `INVARIANTS.md` r417; noted for a separate cleanup.
+
+**Records:** `archive/work/ngram-v2-replay-r573/RESOLUTION.md` (reopened update); PR #576 comment `#issuecomment-7879905535`.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
 ## 261219.031 -- PR #576 (ngram-v2 drafter + deep replay rollback + test-reference fix) rejected for promotion as submitted and closed
 
 **What was assessed.**  Contributor PR #576 (`@katalystnord`, branch `wip/ngram-v2-replay-r573`, base r573)

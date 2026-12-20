@@ -85,6 +85,10 @@ PR closed 2026-12-19.
    a context whose tensor is on the meta buffer (`-sm tensor`).  Saved states at depth > 15 therefore
    do not load between a `-sm layer`/single-GPU writer and a `-sm tensor` reader.
 
+## Update 261219.032: PR reopened for revision
+
+After the maintainer reopened PR #576, a follow-up comment (`#issuecomment-7879905535`) laid out the repair path: split the test-reference fix into its own promotion PR; keep the feature as WIP with `wip/CAMPAIGNS.md` or pursue promotion with the corrected README, docs/catalogue rows, regenerated generated docs, `CONTRIBUTORS.md`/MIT attribution, default-policy decision, and the full gfx1201/gfx1100/gfx1151 gate set.  The technical clarification: r578 already uses the replay engine for model drafters up to the 15-token clamp; model-free n-gram drafters do not raise `n_rs_seq`, so long n-gram drafts currently fall back to the server host-checkpoint path, and the PR's `n_rs_seq_replay` extends the existing device replay path to them.  The stale comments in `src/llama-cparams.h`/`src/llama-graph.h` claiming replay is off by default are noted for separate cleanup.
+
 ## What a revived submission would need
 
 * Correct the `LLAMA_NGRAM_V2_REPLAY` README claims: state that arming it raises the target's
