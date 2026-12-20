@@ -49,10 +49,12 @@ and `4e3b93a46` one-column `MUL_MAT_ID` store fix).
   **required re-cut**. HOP-8 (`b8cf501a3` moves `create_memory` into the model classes; `a537382b2` server
   unified-KV full preempt) — check re-cut. HOP-12 — final required re-cut.
 
-## 3. Open decisions
+## 3. Decisions
 
-- **D401** (TQ1_0/TQ2_0 union vs block `0009`) — ask/confirm at HOP-7.
-- **D405** (NextN hidden width vs `n_embd_out_impl`) — ask/confirm at HOP-6.
+- **D401** (TQ1_0/TQ2_0 vs block `0009`) — **maintainer ruling 2026-12-20:** measure both; if upstream is
+  at least as performant, retire the delivery version (measurement reported). Owed at HOP-7.
+- **D405** (NextN hidden width vs `n_embd_out_impl`) — **maintainer ruling 2026-12-20:** keep both; verify no
+  correctness issues (`gate-embeddings.sh` + MTP/NextN arm). Owed at HOP-6.
 - D402/D403/D404/D406 are carried policy rows (see `DECISIONS.md`).
 
 ## 4. Temporary files / branches

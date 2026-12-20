@@ -26,9 +26,11 @@ new load-path/instance table as an additional route while the delivery's kernel 
 is the desired outcome the union with a census naming which ran, or should upstream's support be kept
 unreachable/inert on the delivery path? Any competing dispatch hunk is a stop-and-ask.
 
-**Suggested resolution until answered:** union where both are compatible, keep the delivery's kernel family
-as the default and its `gate-tq.sh` as the oracle; if a hunk would displace a delivery TQ arm, stop and ask.
-**Status:** OPEN (asked at campaign open, 2026-12-20).
+**Maintainer's ruling (2026-12-20).** Measure both implementations. If upstream's TQ path is at least as
+performant as the delivery's, retire the delivery's version (the measurement is reported and the drop is
+recorded; do not replace on performance parity unattested by an op-level/end-to-end measurement). Until that
+measurement exists, keep the delivery's TQ path and its `gate-tq.sh` oracle.
+**Status:** OPEN — measurement owed at HOP-7; conditional drop approved on measured parity/better upstream.
 
 ---
 
@@ -91,8 +93,9 @@ narrowing the delivery's `n_embd_out_impl`/embeddings behaviour.
 runtime graph width), confirm the union shape: keep `n_embd_out_impl` as the graph-produced width and add
 upstream's separate NextN width alongside it.
 
-**Suggested resolution until answered:** union (widen), run `gate-embeddings.sh` and an MTP/NextN model-load
-arm. **Status:** OPEN (asked at campaign open, 2026-12-20).
+**Maintainer's ruling (2026-12-20).** Keep both capabilities, and verify there are no correctness issues:
+run `gate-embeddings.sh`, an MTP/NextN model-load + decode arm, and the prefill-logit/coherence oracles.
+**Status:** CARRIED — keep both; correctness verification owed at HOP-6.
 
 ---
 
