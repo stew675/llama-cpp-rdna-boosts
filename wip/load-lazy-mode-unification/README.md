@@ -1,12 +1,13 @@
 # load-mode / lazy-mode unification — one transport axis, one lazy-policy axis, and the managed PLE reader retired
 
-**Status: OPEN scoping / design note (opened 2026-12-19 from the PR #572 review).  Nothing in `patches/`, no
-block proposed, no `TODO` handle yet (a `TODO` row needs the maintainer's approval first).**  This campaign is
-the design record for cleaning up the current overlap between `--load-mode`, `--lazy-mode`, and the managed
-PLE reader.  The proposal was posted as a reply on contributor PR #572 so the direction can be refined in the
-open before anyone cuts delivery code.
+**Status: OPEN scoping / design note (opened 2026-12-19 from the PR #572 review; contributor feedback assessed
+2026-12-19 in §2.4).  Nothing in `patches/`, no block proposed, no `TODO` handle yet (a `TODO` row needs the
+maintainer's approval first).**  This campaign is the design record for cleaning up the current overlap
+between `--load-mode`, `--lazy-mode`, and the managed PLE reader.  The proposal was posted as a reply on
+contributor PR #572 so the direction can be refined in the open before anyone cuts delivery code.
 
-Baseline: delivery `v20-c4b6890f8-r576` (`release.json`).  Related records / constraints:
+Baseline: delivery `v20-c4b6890f8-r578` (`release.json`; the design opened at r576 and the contributor's
+claims below were checked against the r578 tree).  Related records / constraints:
 
 * PR #572 — `wip: Win32 DirectIO backend for llama_lazy_reader PLE table (default-on, r571)` (OPEN,
   `@zhq445078388`).  Its Win32 DirectIO engine, sector/EOF handling and unused-mapping release are the
@@ -74,7 +75,7 @@ reader class.
 |---|---|
 | `off` | eager whole-table load at model load (ordinary tensor, resident in whatever backing the transport gives it).  This is **eager/resident, not an mlock pin**; pinning stays with the residency modifier. |
 | `on` | on-demand row reads, no explicit arena; the OS page cache / mapping is the cache.  Must work under every transport, not only `mmap`. |
-| `auto` | current upstream policy (on for marked tables over the 4 GiB threshold; off below).  May become fit-aware if measurement supports it — see §5. |
+| `auto` | current upstream policy (`on` for marked tables over the 4 GiB threshold; `off` below), with a **fit-aware refinement** to be measured (W0): plenty of headroom → eager `off`; moderate → unbounded `on`; RAM-tight → bounded `<MiB>` over an unbuffered transport — see §2.3/§2.4.  The resolved mode and inputs are logged once. |
 | `<MiB>` | `on` with a bounded host-side row cache of that many MiB (one shared implementation across all marked tables and both OSes). |
 
 **Orthogonality invariant:** the lazy decision (`off`/`on`/`auto`/cap) must not depend on `--load-mode`,
@@ -91,8 +92,8 @@ resolutions in §2.2 applied; open points marked):
 |---|---|---|---|---|---|
 | **`off`** (eager, resident — not pinned) | ordinary tensor; eager whole-table load into its host backing, no mapping shortcut | eager load via buffered `pread` | eager load via `O_DIRECT` / Win32 unbuffered | eager load via plain non-mmap read | eager load via the transport `auto` selects |
 | **`on`** (on-demand, unbounded) | mapping fault — the mapping/page cache is the cache | buffered `pread` per miss | unbuffered per miss (`O_DIRECT` / Win32 DirectIO) | buffered `pread` per miss | adaptive map → buffered → dio ladder |
-| **`auto`** (upstream threshold) | `on` for tables over the 4 GiB threshold, `off` below (fit-aware refinement is open, §5.2) | same | same | same | same |
-| **`<MiB>`** (bounded row cache, per model shared across marked tables) | bounded cache; the miss path must drop page cache (`DONTNEED`/unbuffered) or the combination warns/declines the cap (§5.3) | bounded cache; `DONTNEED` or unbuffered misses required for the bound to be real | bounded cache with unbuffered misses — the clean true-cap arm | bounded cache, `pread` + `DONTNEED` | bounded cache over the transport the adaptive arm selected |
+| **`auto`** (upstream threshold, optionally fit-aware) | threshold / fit decision (`off`, `on`, or `<MiB>`); the selected policy then follows its own row | same | same | same | same |
+| **`<MiB>`** (bounded row cache, per model shared across marked tables) | **cap is not enforceable over the active mapping** (`POSIX_FADV_DONTNEED` skips mapped pages on Linux): either a dedicated unbuffered handle serves the capped table while the rest stays mapped, or the cap is declined with a warning (§2.2.1) | same: DONTNEED is not a real bound while the file is mapped; require a dedicated unbuffered handle or decline | bounded cache with unbuffered misses — the clean true-cap arm | `pread` + `DONTNEED` may work for unmapped pages; verify it is not mapped and decline if it cannot bound | bounded cache over the selected transport; decline/force unbuffered when that transport cannot enforce the bound |
 
 **Residency modifiers** (`mlock` / `mmap+mlock`) layer on top of the chosen transport: they change whether the
 table's pages are pinned, not how misses are read, and both charge the whole table in the fit arithmetic.
@@ -103,10 +104,10 @@ The initial bulk-load path is the subject of the carve-out question in §5.7; un
 
 | before | in the unified design |
 |---|---|
-| managed `llama_lazy_reader` (`LLAMA_LAZY_BUF_MB`, only under `LAZY_MODE_AUTO`, qwen4exp only) | retired as a private transport; replaced by the generic `<MiB>` bounded cache whose misses use the `--load-mode` transport |
-| `--lazy-mode mlock` / `mlockr` (and `LLAMA_LAZY_MLOCK_RESERVE_MIB`) | retired; warn/map to the eager `off` path (and/or `--load-mode mlock` residency), never silently redefined |
+| managed `llama_lazy_reader` (`LLAMA_LAZY_BUF_MB`, only under `LAZY_MODE_AUTO`, qwen4exp POSIX only) | retired as a private transport; replaced by the generic `<MiB>` bounded cache whose misses use the `--load-mode` transport |
+| `--lazy-mode mlock` / `mlockr` (and `LLAMA_LAZY_MLOCK_RESERVE_MIB`) | **deprecated and removed entirely**: neither is 1-to-1 with `off` or `--load-mode mlock` (targeted lazy-table pin / populate-then-`munlock`), and on r578 both are inert (`lazy_read::add()` returns early on `whole_t::off_or_pin`, so `lazy.pin` is never populated, §2.4).  No compatibility mapping to `off`; reject with a migration message naming the replacements |
 | `--lazy-mode off` under `--load-mode mmap` (the `add_resident()` mapping bypass) | one eager path: the marked table becomes an ordinary tensor loaded into its host backing, resident but not pinned |
-| `LLAMA_LAZY_BUF_MB` | deprecated alias of the cap (or removed with a warning); one canonical cap authority |
+| `LLAMA_LAZY_BUF_MB` | only read when `lazy_mode == AUTO` today and only consumed by qwen4exp on POSIX; deprecated alias of the unified cap **only once the cross-arch/cross-OS bounded reader exists**, otherwise reject with a migration error.  One canonical cap authority |
 | `LLAMA_LAZY_IO_THREADS` / `LLAMA_LAZY_READER_STATS` | retained as diagnostics on the unified bounded reader |
 | `--load-mode mlock` / `mmap+mlock` | retained as residency modifiers, not transports |
 | `--load-mode mmap` / `buffered` / `dio` / `none` / `auto` | same names, now the single transport definition for bulk load and runtime/on-demand reads |
@@ -115,35 +116,45 @@ The initial bulk-load path is the subject of the carve-out question in §5.7; un
 ### 2.2 Settled design resolutions (2026-12-19 review)
 
 1. **A `<MiB>` cap must be a real memory bound.**  A fixed arena plus buffered `pread` still leaves a second
-   copy in the OS page cache, and `mmap` *is* the page cache.  Therefore a capped mode's miss path must not
-   leave unbounded page cache behind: use the unbuffered transport (`dio` / Win32 `FILE_FLAG_NO_BUFFERING`)
-   or issue `fadvise(DONTNEED)` after filling the arena (Windows unbuffered is required for the Standby List
-   benefit PR #572 measured).  Under `--load-mode mmap`, either the bounded reader uses the non-caching miss
-   path (while the rest of the model stays mapped) or the combination warns/declines the cap; the rule is
-   stated per transport and tested.  The cap is **per model, shared across all marked tables**.
+   copy in the OS page cache, and `mmap` *is* the page cache.  The contributor verified the OS limits:
+   `POSIX_FADV_DONTNEED` skips pages still mapped on Linux, and Win32 `VirtualUnlock` demotes pages to the
+   Standby List rather than dropping them; **only unbuffered I/O (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING`)
+   enforces a real bound on both OSes**.  Therefore a capped mode's miss path must be unbuffered.  Under
+   `--load-mode mmap`/`buffered`, either a dedicated unbuffered handle serves the capped table (while the
+   rest of the model stays mapped) or the combination warns and declines the cap — DONTNEED alone is not
+   sufficient while the file is mapped.  The rule is stated per transport and tested.  The cap is **per
+   model, shared across all marked tables**; sizing must stay conservative because 4 KiB page granularity
+   has ~43x read amplification on 90 B PLE rows (`wip/ple-residency/`).
 2. **API/parser shape keeps the C enum stable.**  `llama_lazy_mode` stays `OFF`/`AUTO`/`ON` (the delivery's
-   temporary `MLOCK`/`MLOCKR` values are retired); add a sibling cap field in `llama_model_params` (MiB) and
-   accept `--lazy-mode <MiB>` (or `on:<MiB>`) as CLI sugar.  The exact spelling is open for feedback; what is
-   fixed is one canonical authority for the cap and no duplicated env path.  `LLAMA_LAZY_BUF_MB` is
-   deprecated to an alias of the cap or removed with a warning; `LLAMA_LAZY_IO_THREADS` / stats remain
-   diagnostics under the unified reader.
-3. **`off` defaults stay safe for >RAM models.**  Keep upstream's `auto` as the default (or let `auto` consult
-   the fit arithmetic), never default `off` — eager loading is the fastest measured path when the table fits
-   but an OOM/refusal when it does not.
+   temporary `MLOCK`/`MLOCKR` values are **deprecated and removed entirely**); add a sibling cap field in
+   `llama_model_params` (MiB).  Keep `LLAMA_LOAD_MODE_MLOCK` / `MMAP_MLOCK` values in `enum llama_load_mode`
+   for C ABI stability — `use_mlock`/`--mlock`/`--no-mmap` do not exist in the `c4b6890f8` base, so removing
+   those values would break C callers.  Keep `on` in the enum and CLI even if the everyday surface is
+   `off`/`auto`/`<MiB>` (needed as the explicit unbounded fallback).  Contributor preference is bare
+   `--lazy-mode <MiB>` as CLI sugar; `on:<MiB>` stays an alternative.  `LLAMA_LAZY_BUF_MB` is deprecated to
+   an alias of the cap only once the generic reader exists (today it is `AUTO`-only and qwen4exp-POSIX-only),
+   otherwise rejected with a migration error; `LLAMA_LAZY_IO_THREADS` / stats remain diagnostics under the
+   unified reader.
+3. **`off` defaults stay safe for >RAM models.**  Keep upstream's `auto` as the default; fit-aware `auto` is
+   a measured refinement (§2.3/§2.4), never a default `off` — eager loading is the fastest measured path when
+   the table fits but an OOM/refusal when it does not.
 4. **Generic consumer contract for lazy tables.**  A bounded or non-mmap lazy mode cannot expose the table as
    a dereferenceable mapping pointer.  `TENSOR_READ_LAZY` tables are read through an explicit gather contract
-   (the qwen4exp `llm_graph_input_ple` pattern, or a reader-aware CPU `get_rows`).  `deepseek41`, `gemma4` and
-   `hy-v4-flash` need the same treatment, or the first cut must state which arches fall back to `on`/unbounded
-   rather than quietly keeping the feature qwen4exp-only.
-5. **Retire the private mechanisms with a warning, not a silent meaning change:**
+   (the qwen4exp `llm_graph_input_ple` pattern, or a reader-aware CPU `get_rows`).  First cut: qwen4exp (the
+   contributor can validate it on Windows silicon); `deepseek41`, `gemma4` and `hy-v4-flash` keep an
+   **explicit `on` fallback** with a warning/census until they get the same gather contract — never a silent
+   qwen4exp-only limitation.
+5. **Deprecate and remove the private mechanisms entirely (no silent meaning change):**
    * delete `llama_lazy_reader` as a separate class and its `LLAMA_LAZY_BUF_MB`/`LLAMA_LAZY_READER_STATS`
      special path, `TENSOR_SKIP_MANAGED`, `add_range()`, `managed_budget`, the qwen4exp `lazy_reader` branch,
      and the POSIX-only guards in `scripts/check-windows-portability.sh`;
-   * retire `--lazy-mode mlock` / `mlockr` (and `LLAMA_LAZY_MLOCK_RESERVE_MIB`): warn and map them to the
-     unified eager/policy path (or reject in a later breaking step), updating the gates/records that pass
-     them;
-   * keep `--load-mode mlock` / `mmap+mlock` as residency modifiers unless the maintainer decides to split
-     residency out as its own axis.
+   * **deprecate `--lazy-mode mlock` / `mlockr` and `LLAMA_LAZY_MLOCK_RESERVE_MIB` entirely** (maintainer
+     direction 2026-12-19): remove the CLI values, enum entries and pin machinery; reject old configs with a
+     migration message naming `--lazy-mode off` (eager resident), `--lazy-mode on` (on-demand) and
+     `--load-mode mlock` (whole-model pin) rather than mapping them as if equivalent.  Update the
+     gates/records that pass them;
+   * keep `--load-mode mlock` / `mmap+mlock` as residency modifiers; the contributor also recommends keeping
+     them inside `--load-mode` for C ABI compatibility unless the maintainer chooses a later API pass.
 6. **Windows parity is a transport feature, not a PLE-reader feature.**  Salvage from PR #572:
    * the Win32 IOCP `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` row-fetch engine, sector alignment, EOF
      probe and buffered fallback — as the Windows `dio` backend of the unified transport/reader;
@@ -154,11 +165,10 @@ The initial bulk-load path is the subject of the carve-out question in §5.7; un
    Drop the 512 MiB Windows-only default, `LLAMA_LAZY_DIRECT_IO` special case and the managed-reader glue.
    Any shipped code from PR #572 keeps `@zhq445078388`'s credit per `CONTRIBUTORS.md`.
 7. **Initial-load carve-out.**  The bulk load follows `--load-mode` today (mapping under `mmap`, the loader's
-   staging under `none`/non-mmap, unbuffered file open under `dio`, Win32 included).  If the design wants a
-   deliberate single fixed mechanism for the initial bulk load regardless of `--load-mode`, that exception is
-   written down explicitly as such; otherwise `--load-mode` stays authority across initial load and runtime
-   reads.  (The current prose “initial load is `dio` only on purpose” is ambiguous and is called out for
-   confirmation before coding.)
+   staging under `none`/non-mmap, unbuffered file open under `dio`, Win32 included).  The contributor agrees
+   there is no need for a carve-out: `--load-mode` stays the single authority across initial load and runtime
+   reads (Win32 synchronous `FILE_FLAG_NO_BUFFERING` already exists in `llama_file` with buffered fallback).
+   Awaiting only the maintainer's confirmation of the wording; the design assumes no exception.
 
 ### 2.3 Fit / residency arithmetic
 
@@ -167,12 +177,57 @@ agree.  The unified policy keeps that single predicate and charges:
 
 * `off` → full table resident;
 * `on` → 0 (reclaimable page cache);
-* `auto` → threshold decision, as today;
+* `auto` → threshold decision, as today, or the fit-aware decision below;
 * `<MiB>` → `min(cap, table size)` (cap shared per model);
 * `mlock` / `mmap+mlock` → full table, as today.
 
 The `TENSOR_READ_LAZY` decision must remain independent of the memory-fit pass's `no_alloc`/no-mmap state (the
 existing comment in `create_tensor()` is the rule).
+
+**Fit-aware `auto` (contributor proposal, to measure in W0).**  Resolve deterministically from host RAM
+available (`MemAvailable` / cgroup v2 on Linux, `GlobalMemoryStatusEx` on Windows) minus non-lazy host
+weights and a conservative safety margin: plenty of headroom → eager `off`; moderate → unbounded `on`;
+RAM-tight → bounded `<MiB>` over the unbuffered transport.  Log the resolved mode and inputs once.  Three
+caveats are part of the design: (a) `kv_budget_bytes` is not known inside `llama_model_load()`, so use a
+conservative margin or an explicit hint; (b) Windows `ullAvailPhys` does not capture WDDM shared-GPU
+spillover or Standby List dynamics, so only `FILE_FLAG_NO_BUFFERING` enforces a real bound; (c) 4 KiB pages
+on 90 B PLE rows have ~43x read amplification, so a conservative cap is safer than a large page cache.
+
+### 2.4 Contributor feedback (PR #572 author, 2026-12-19)
+
+**Verified against r578.**  Three claims were checked in the tree and hold:
+
+* `lazy_read::add()` returns `false` at `whole_t::off_or_pin` before reaching the branch that appends to
+  `pin`, so `--lazy-mode mlock`/`mlockr` never populate `lazy.pin` today (the pin is inert; the code reads as
+  a normal mapped tensor while `resident_bytes()` still charges the whole table).  This reinforces retiring
+  those two values rather than relying on them as a baseline.
+* `LLAMA_LAZY_BUF_MB` is read only when `lazy_mode == AUTO` (`src/llama.cpp`) and only qwen4exp on POSIX has
+  the managed gather hook; `deepseek41`, `gemma4` and `hy-v4-flash` mark the same table `TENSOR_READ_LAZY`
+  without a managed consumer, and Windows compiles the qwen4exp branch out (`LLAMA_LAZY_READER_POSIX == 0`).
+* `mlock`/`mlockr` are not 1-to-1 with `off` or `--load-mode mlock`; `--mlock`/`--no-mmap`/`use_mlock` are
+  not in the `c4b6890f8` base, so `LLAMA_LOAD_MODE_MLOCK`/`MMAP_MLOCK` values must stay for C ABI stability.
+
+**Adopted into the design.**  Keep `on` as an explicit enum/CLI fallback even if the everyday surface is
+`off`/`auto`/`<MiB>`; fit-aware `auto` with the three deterministic outcomes and its caveats (§2.3); a
+real `<MiB>` bound requires unbuffered I/O on both OSes, so DONTNEED/`VirtualUnlock` over an active mapping
+is not a bound (§2.2.1); non-1-to-1 retirement semantics for `mlock`/`mlockr` and the `LLAMA_LAZY_BUF_MB`
+scope caveat (§2.2.5); no initial-load carve-out — `--load-mode` governs initial bulk load and runtime
+reads, and Win32's synchronous `FILE_FLAG_NO_BUFFERING` already exists in `llama_file` with buffered
+fallback; qwen4exp-first consumer scope with explicit `on` fallback for the other three arches.
+
+**Maintainer direction (2026-12-19).**  `--lazy-mode mlock`/`mlockr` and the pin machinery are to be
+**deprecated and removed entirely**, with old configs refused via a migration message rather than mapped
+onto `off` or `--load-mode mlock` (they are not equivalent, and their r578 pin path is dead anyway).
+
+**Contributor test scope (W5).**  They are finishing their own out-of-VRAM PR series first and are happy for
+us to drive the unified implementation.  Once a branch/PR is ready they can test Windows 11 + 1x/2x R9700
+(`gfx1201`) on qwen4exp (`Qwen3.8-Flash-Next` IQ3_S and Q4_K_M, ±MTP, Standby List, KLD, bit-exact text)
+and the Win32 `dio` unit tests; they do not have local weights for `deepseek41`, `gemma4` or `hy-v4-flash`,
+so those three are the explicit `on` fallback in the first cut.
+
+**Still the maintainer's call.**  Whether a later API pass splits residency out of `--load-mode`; the final
+CLI spelling (`<MiB>` vs `on:<MiB>`); and whether `auto` becomes fit-aware in the same cut or after W0
+measurements.
 
 ## 3. Files / seams this touches (delivery map)
 
@@ -197,12 +252,12 @@ existing comment in `create_tensor()` is the rule).
 
 | # | item | oracle / gate |
 |---|---|---|
-| **W0** | Confirm the measurement baseline on the current r576 tree: `--lazy-mode off` vs `on`/`auto`/`mlock`/`mlockr`, on qwen4exp and at least one non-qwen4exp `TENSOR_READ_LAZY` arch; Linux and Windows where available. Pin `--load-mode` arms. Record before changing semantics. | rate + RSS/page-cache census + same-seed text; fit arithmetic |
+| **W0** | Confirm the measurement baseline on the current r578 tree: `--lazy-mode off` vs `on`/`auto` (and record that `mlock`/`mlockr` are inert on r578, §2.4), on qwen4exp and at least one non-qwen4exp `TENSOR_READ_LAZY` arch; Linux and Windows where available. Pin `--load-mode` arms. Record before changing semantics. | rate + RSS/page-cache census + same-seed text; fit arithmetic |
 | **W1** | Define the transport read API and route all four consumers (bulk loader, host-expert pool, lazy miss, and the new bounded cache) through it; add/centralize POSIX `O_DIRECT` and Win32 DirectIO (salvaging PR #572's engine + mapping release). | `gate-host-read-transport.sh`, `gate-host-pool.sh`, `gate-stage-keepup.sh`, `gate-prefill-logits.sh`, text identity across transports |
-| **W2** | Rework `--lazy-mode` policy: `off` = eager (no mapping short-cut), `on` works under every transport, `auto` no longer forced off when `!use_mmap`; retire `mlock`/`mlockr` with warning/mapping; keep fit predicate single. | lazy-mode text identity across `off`/`on`/`auto` × load modes; fit/over-commit tests; `check-offline-tests.sh` (`test-arg-parser`) |
-| **W3** | Add `--lazy-mode <MiB>` (enum + cap field; CLI sugar; env alias/deprecation); implement the generic bounded row cache (page/row granularity, clock LRU, multi-context safety, stats) and the real-bound rule (DIO or `DONTNEED`; mmap rule); migrate lazy-table consumers or state the fallback. | new/updated lazy-mode gate; same-seed text vs `on`/`off`; `-lv 4` cache census non-vacuous; `gate-ple-advise-once.sh` (host gather), `gate-prefill-logits.sh` |
+| **W2** | Rework `--lazy-mode` policy: `off` = eager (no mapping short-cut), `on` works under every transport (explicit fallback for non-qwen4exp arches), `auto` no longer forced off when `!use_mmap`; deprecate and remove `mlock`/`mlockr` entirely (reject old configs with migration message); keep fit predicate single. | lazy-mode text identity across `off`/`on`/`auto` × load modes; fit/over-commit tests; `check-offline-tests.sh` (`test-arg-parser`) |
+| **W3** | Add `--lazy-mode <MiB>` (enum + cap field; CLI sugar; env alias/deprecation); implement the generic bounded row cache (page/row granularity, clock LRU, multi-context safety, stats) and the real-bound rule (unbuffered misses; dedicated handle or decline under mapped transports); qwen4exp consumer first with explicit `on` fallback for `deepseek41`/`gemma4`/`hy-v4-flash`. | new/updated lazy-mode gate; same-seed text vs `on`/`off`; `-lv 4` cache census non-vacuous; `gate-ple-advise-once.sh` (host gather), `gate-prefill-logits.sh` |
 | **W4** | Retire `llama_lazy_reader` private glue and `LLAMA_LAZY_BUF_MB` special path; update `check-windows-portability.sh` rule for the removed POSIX macro; update `ENVIRONMENT.md`/`DIAGNOSTIC.md`/`INVARIANTS.md` and any gate using `--lazy-mode mlock*` (`gate-mmb-hc16.sh`). | `validate-set.sh`, `check-windows-portability.sh --diff-from`, `check-gen-docs.sh`, `check-credit.sh` |
-| **W5** | Cross-platform verification: Linux gfx1201/gfx1151/gfx1100 and Windows arms (contributor or maintainer) on the same mode matrix; same-seed greedy text, prefill-logit KLD, memory/Standby / RSS census; check `check-shlib-symbols.sh` on both config shapes. | gates per changed file (`MANIFESTS.md` quick table), plus Windows evidence is the contributor's until validated here |
+| **W5** | Cross-platform verification: Linux gfx1201/gfx1151/gfx1100 and Windows arms on the same mode matrix — contributor Windows 11 + 1x/2x R9700 `qwen4exp` (IQ3_S/Q4_K_M, ±MTP, Standby List, KLD, bit-exact) and Win32 `dio` unit tests; same-seed greedy text, prefill-logit KLD, memory/Standby / RSS census; check `check-shlib-symbols.sh` on both config shapes. | gates per changed file (`MANIFESTS.md` quick table), plus Windows evidence is the contributor's until validated here |
 | **W6** | Record and credit: `WORKLOG.md`, `patches/README.md` block notes, `INVARIANTS.md`, `CONTRIBUTORS.md` if PR #572 code is used; answer/close PR #572 per the final outcome. | record audit / `check-credit.sh` |
 
 **Nothing here is cut into `patches/` until the maintainer decides the block shape** (a new block or an
@@ -212,27 +267,45 @@ without the same approval.
 ## 5. Open points for feedback (including from PR #572's author)
 
 1. CLI grammar: bare `--lazy-mode <MiB>` as sugar for `on` + cap, or `--lazy-mode on:<MiB>`?  Keep
-   `LLAMA_LAZY_BUF_MB` as a deprecated alias or remove it?
+   `LLAMA_LAZY_BUF_MB` as a deprecated alias or remove it?  **Contributor leans toward bare `<MiB>` and
+   keeping `on` in the enum/CLI; the env alias is only 1-to-1 once the cross-arch/cross-OS reader exists
+   (today it is `AUTO`-only and qwen4exp-POSIX-only), so otherwise reject with a migration error.**
 2. Should `auto` stay the simple >4 GiB threshold, or become fit-aware (prefer eager `off` when the table
-   fits and on/cap when it does not)?  If fit-aware, the default can win `off`'s speed without risking >RAM
-   loads.
+   fits and on/cap when it does not)?  **Contributor favors fit-aware with three deterministic outcomes
+   (`off` / `on` / bounded `<MiB>`), logging the resolved mode and inputs once; caveats on unknown
+   `kv_budget_bytes`, Windows `ullAvailPhys`, and ~43x page amplification are in §2.3.**
 3. Under `--load-mode mmap`, does a `<MiB>` cap switch the lazy miss path to `DONTNEED`/unbuffered, or is
    that combination warned and declined?  Same question for `buffered` + `<MiB>` (page cache retention).
+   **Contributor verified DONTNEED skips mapped pages on Linux and `VirtualUnlock` only demotes to Standby
+   on Windows, so only unbuffered I/O enforces a real bound: use a dedicated unbuffered handle for the
+   capped table or warn/decline.**
 4. Is `off` strictly eager-resident (reclaimable memory) with pinning exclusively via `--load-mode mlock` /
-   `mmap+mlock`, or is any part of `off` expected to pin?
+   `mmap+mlock`, or is any part of `off` expected to pin?  **Contributor agrees: `off` is eager resident,
+   not pinned.**
 5. Exact mapping for retired `--lazy-mode mlock`/`mlockr` configs (warn → `off`? refuse with a message naming
    `--lazy-mode off` / `--load-mode mlock`?).
+   **Resolved (maintainer direction 2026-12-19): deprecate and remove them entirely — refuse old configs
+   with a migration message; do not map them onto `off`/`--load-mode mlock`.  The r578 pin path is inert
+   anyway (§2.4).**
 6. First-cut consumer scope: all `TENSOR_READ_LAZY` arches (needs the gather contract for `deepseek41`,
    `gemma4`, `hy-v4-flash`) or qwen4exp first with the others falling back to `on` until migrated?
+   **Contributor can validate qwen4exp on Windows and has no weights for the other three; qwen4exp first
+   with explicit `on` fallback fits.**
 7. Confirmation of the initial-load carve-out wording: does `--load-mode` govern the initial bulk load too,
    or is initial load deliberately one fixed mechanism while `--load-mode` governs post-load reads?
+   **Contributor agrees `--load-mode` should be single authority; Win32 synchronous
+   `FILE_FLAG_NO_BUFFERING` already exists in `llama_file` with buffered fallback — no carve-out.**
 8. Whether residency (`mlock` / `mmap+mlock`) should remain values inside `--load-mode` (upstream spelling) or
    become a separate modifier in a later API pass.
+   **Contributor recommends keeping them inside `--load-mode` for now; removing `LLAMA_LOAD_MODE_MLOCK` /
+   `MMAP_MLOCK` would break C ABI callers because `use_mlock`/`--mlock` do not exist in the base.**
 
 ## 6. Constraints / do-not list
 
 * Do not add another private transport or another Windows-only default-on path while this design is open.
-* Do not silently change `--lazy-mode mlock`/`mlockr` semantics; warn/map or refuse.
+* Do not treat `POSIX_FADV_DONTNEED` or Win32 `VirtualUnlock` as enforcing a real `<MiB>` bound over an
+  active mapping; only unbuffered I/O is a bound on both OSes.
+* Do not silently change or map `--lazy-mode mlock`/`mlockr`: they are deprecated and removed entirely.
 * The `--load-mode` semantics table and the fit arithmetic must be updated together; a change to one without
   the other is the defect class r434 already recorded.
 * Text/hash purity is the first oracle; rate or memory claims need their own census and an idle box

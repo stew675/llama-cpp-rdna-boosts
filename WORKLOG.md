@@ -16,6 +16,29 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.033 (wip) -- PR #572 author feedback assessed and folded into `wip/load-lazy-mode-unification/`
+
+**What was assessed.**  The PR #572 author's reply (`#issuecomment-7878697463`) was checked against the r578
+tree and folded into `wip/load-lazy-mode-unification/README.md` (§2.4).  Verified true: `lazy_read::add()`
+returns early on `whole_t::off_or_pin` before populating `lazy.pin`, so `--lazy-mode mlock`/`mlockr` are inert
+on r578; `LLAMA_LAZY_BUF_MB` is read only under `LAZY_MODE_AUTO` and consumed only by qwen4exp on POSIX;
+`mlock`/`mlockr` are not 1-to-1 with `off` or `--load-mode mlock`; and `--mlock`/`--no-mmap`/`use_mlock` do
+not exist in the `c4b6890f8` base, so `LLAMA_LOAD_MODE_MLOCK`/`MMAP_MLOCK` must stay for C ABI stability.
+
+**Adopted into the design.**  Keep `on` as explicit enum/CLI fallback; candidate fit-aware `auto` with three
+deterministic outcomes and caveats (unknown `kv_budget_bytes`, Windows `ullAvailPhys`, ~43x 4 KiB page
+amplification on 90 B PLE rows); a real `<MiB>` bound requires unbuffered I/O on both OSes (`DONTNEED` skips
+mapped Linux pages; `VirtualUnlock` only demotes to Standby); no initial-load carve-out; qwen4exp-first
+consumer scope with explicit `on` fallback for `deepseek41`/`gemma4`/`hy-v4-flash`; contributor Windows
+validation scope (Windows 11 + 1x/2x R9700 qwen4exp IQ3_S/Q4_K_M, ±MTP, Standby List, KLD, bit-exact, Win32
+`dio` unit tests).  Maintainer direction: deprecate and remove `--lazy-mode mlock`/`mlockr` and
+`LLAMA_LAZY_MLOCK_RESERVE_MIB` entirely, rejecting old configs with a migration message rather than mapping
+them onto `off`/`--load-mode mlock`.  Remaining maintainer calls: CLI spelling (`<MiB>` vs `on:<MiB>`),
+fit-aware `auto` timing, later API split of residency.
+
+**Records:** `wip/load-lazy-mode-unification/README.md`; `wip/CAMPAIGNS.md`.  Nothing in `patches/` changed;
+no block, gate, knob or release moved.
+
 ## 261219.032 -- PR #576 reopened for revision; repair path posted
 
 **What changed.**  The maintainer reopened contributor PR #576 after the 261219.031 rejection/close was judged too harsh.  The assessment found the test-reference fix (patches 0003/0004) independently sound and the feature (ngram-v2 + deep replay) a recoverable port, not a dead end.  A repair path was posted at
