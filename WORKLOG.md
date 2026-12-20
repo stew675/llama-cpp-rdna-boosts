@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.008 (wip) -- HOP-7 (7 commits incl test-backend-ops split, compute-buffer union, upstream CUDA TQ) + REQUIRED re-cut at base e3f4539a8; ladder green
+
+**What changed.** Carried `3fc1b0741..e3f4539a8` (7 commits, #84–#90) with `tools/hop.sh`: `ef5421c58` split
+`tests/test-backend-ops.cpp` into `tests/test-backend-ops/{attention,conv,fusion,gemm,recurrent,other,common,main,example}.cpp`
+(modify/delete), `87a9305f0` jinja dictsort, `c000059b9` llama do not share compute buffers with split mode
+tensor, `775593b4b` cuda add TQ1_0/TQ2_0 support, `baee2e4c9` ui, `630552ef9` test_share_prompt without op
+offload, `e3f4539a8` metal MUL_MAT_ID rows.  Carry tip `73de6c810`, tree `7dc8e8b3`.  `origin/master` re-checked
+per T-42: still `18e1bd7e5`.  Resolutions: (D404) took upstream's split tree and deleted the old file; ported all
+1598 delivery added test/hook lines (harness hooks in `common.cpp`; `ggml-ext/hc/qsa.h` includes in `common.h`;
+HC/indexer/QSA structs and cases into `fusion.cpp`/`other.cpp`/`attention.cpp`; block 0004's 15 q8_0/q4_0 K/V FA
+cases into `attention.cpp`; block 0006's 24 MMB cases into `gemm.cpp`/`fusion.cpp`; added `GGML_OP_FLASH_ATTN_QSA`
+to the attention group, group overrides, `GGML_OP_COUNT==110`); `--check-groups` 39468 OK.  (D401/T-101) kept
+delivery block 0009 `tq.cu`/`tq.cuh`/`GGML_CUDA_TQ`/supports_op routing and contributor authorship; unioned
+upstream CUDA TQ arithmetic (convert/dequantize/vecdotq/mmq/mmq-load-tiles/configs/quantize-types/mmvq-vecdot) and
+adapted conflicts to the delivery 4-arg mmq util funcs / moved mmvq selectors / moved quantize ds-layout helper;
+removed duplicate TQ cases in convert/getrows in favour of delivery paths; added float2 dequant wrappers in
+convert.cu.  No retirement: upstream's TQ MMQ is disabled on AMD by its own `!GGML_CUDA_CC_IS_AMD` guard and its
+MUL_MAT TQ arm is shadowed by delivery supports_op, so delivery TQ remains default; `gate-tq.sh` 18/18 PASS.
+(T-106) unioned `c000059b9` tensor-split decline in `sched_shared_parent` beside delivery Meta decline +
+`LLAMA_SHARE_COMPUTE_BUFFERS=0` in `sched_shareable`; `gate-meta-slot.sh` PASS and graphs-reused census PASS
+(`graphs reused=3`, Meta-decline line fired).  T-3/T-74: delivery-line missing count 0 on convert/getrows/mmq.cuh/
+quantize-types/quantize.cu; only pre-existing hop re-expressions remain; all 1598 test lines survive (46
+de-indented).
+
+**Re-cut at `e3f4539a8` (REQUIRED, PROCEDURE §6).**  Rebuilt 21-block chain on pristine `e3f4539a8` by mapping the
+r578 line ownership onto the carry tree (old-chain blame/deletion simulation; test-split lines re-homed to group
+files; `common/arg.cpp` re-attributed with git Myers diff and old block-0000 fragments re-homed to 0017;
+`quantize.cu` deletions to 0007), then `recut-chain.py` with 4 R2(c) symbol deferrals.  `rebase-261220/set` tip
+`9bde9cdfe`, tree `7dc8e8b3` == carry tree.  `make-patches.sh`/`make-release.sh` regenerated patches,
+`rdna-boosts-all.patch`, `release.json` (base `e3f4539a8`, base_tree `521a92bf`, derived tip `9bde9cdfe`, tree
+`7dc8e8b3`, 20 official + 1 temporary = 21 default, 0 optional, release string inherited
+`v20-c4b6890f8-r578`).  `validate-set.sh` **PASS** (strict 21/21 fresh tarball, tree match, closure strict 0,
+syntax 72 <= 76, credit 0 debt, rung 0 unexplained; 9 FILE-SET decision rows + 2 closure allow rows added;
+`scripts/check-hub-header-churn.py` made per-side-base aware for re-bases, then PASS); `check-credit.sh` PASS;
+`check-gen-docs.sh` PASS (docs already match, no regen needed); `check-offline-tests.sh` **PASS** (4
+environment-exempt tests).
+
+**Verification on tree `7dc8e8b3`.** `preserve.py` PASS (7733 FA instances, 1195 files, 19 options, 204 defines,
+619 env vars; 24 pre-existing dead tile instances); build `all` ok; coherence `1c5d32ac537d` == HOP-0..6;
+`gate-prefill-logits.sh` PASS `0.000000 / 100.000 %`; `test-backend-ops` FA **7992/7992** x3, MUL_MAT
+**3116/3116** x3, MUL_MAT_ID **1764/1764** x3, `--check-groups` 39468; `gate-tq.sh` **PASS 18/18**;
+`gate-meta-slot.sh` **PASS** (`50ef4385ff0b`, role `a3165603391a`); graphs-reused census PASS; `check-gpu-faults.sh`
+clean; **cross-arch fingon** gfx1100 build rc0, check-groups 39468, FA **7936/7936**, MUL_MAT **3116/3116**, 9B Q8_0
+greedy `aa6691ba9089`.  Evidence recorded on tree `7dc8e8b3` for coherence, gate-prefill-logits, test-backend-ops,
+gate-tq, gate-meta-slot, graph-reuse-census, check-offline-tests, check-gen-docs, check-gpu-faults,
+cross-arch-fingon.  D401 recorded: no retirement; upstream TQ arm inert on AMD; delivery TQ gate green.
+`~/llama.cpp` clean on carry `73de6c810`; `rdna-boosts` untouched at `fe15904dd`.
+
 ## 261220.007 (wip) -- HOP-6 carried (8 commits), ladder green incl gate-embeddings + qwen4exp MTP arm + gfx1100; no re-cut
 
 **What changed.** Carried HOP-6 `611fd6b58..3fc1b0741` (8 commits, #76-#83) with `tools/hop.sh`: llama NextN

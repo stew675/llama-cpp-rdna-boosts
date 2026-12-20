@@ -1,72 +1,52 @@
 # HANDOFF — read this first in a new session
 
-**Rewritten at the end of the HOP-6 session, 2026-12-20.** If this file and `LEDGER.md` disagree, the ledger
-wins.
+**Rewritten at the end of the HOP-7 session, 2026-12-20.** If this file and `LEDGER.md` disagree, the ledger wins.
 
 ## 0. The one-line state
 
-**Campaign `upstream-rebase-261220`: HOP-0 … HOP-6 are DONE and green. Next action is HOP-7
-(`3fc1b0741..e3f4539a8`, 7 commits, #84–#90) — a REQUIRED structural re-cut.**
+**Campaign `upstream-rebase-261220`: HOP-0 … HOP-7 are DONE and green, and the set is RE-CUT at base
+`e3f4539a8` (HOP-7 required structural re-cut). Next action is HOP-8 (`e3f4539a8..58a8fd55d`, 15 commits,
+#91–#105) — a check re-cut.**
 
 | | |
 |---|---|
-| delivery set | `v20-c4b6890f8-r578`, base `c4b6890f8`, tip `fe15904dd`, tree `a3a3593e`, 21 default blocks (20 official `0000`–`0019` + temporary `0300`), 0 optional |
+| delivery set | re-cut at base `e3f4539a8`, tip `9bde9cdfe`, tree `7dc8e8b3b9da3b3d66f2c6de59e688928ca8dd56`, 21 default blocks (20 official `0000`–`0019` + temporary `0300`), 0 optional; release string inherited `v20-c4b6890f8-r578` (no tag cut) |
 | new upstream snapshot | `18e1bd7e5` (pinned; re-check `origin/master` per T-42) |
-| carry branch | `rebase-261220/carry` @ `b1adb77fc99eea9c01e6cd2a3aa03accbc56bb5d` (tree `bd295c79320f79c4d147eb483ec145c08f14fdfe`) |
-| carried so far | `c4b6890f8..3fc1b0741` (#1–#83, with `2d69dd657` (#42) brought forward at HOP-1 and skipped in HOP-3) |
-| branch layout in `~/llama.cpp` | `master` = `18e1bd7e5`; `rebase-261220/up` = `3fc1b0741` (move to `e3f4539a8` for HOP-7); `rebase-261220/carry` = `b1adb77fc`; `rdna-boosts` untouched = `fe15904dd` |
-| delivery repo branch | `rebase-261220` (campaign records committed; `main` stable) |
+| carry branch | `rebase-261220/carry` @ `73de6c81086e3a02f8103251d2c5b4ae0204bbb2` (tree `7dc8e8b3…`), clean, build matches |
+| set branch | `rebase-261220/set` @ `9bde9cdfeaf2adc125d2d0812dc872aa6771a35b` (tree `7dc8e8b3…` == carry) |
+| carried so far | `c4b6890f8..e3f4539a8` (#1–#90), with `2d69dd657` (#42) brought forward at HOP-1 and skipped in HOP-3 (do not re-carry it) |
+| branch layout in `~/llama.cpp` | `master` = `18e1bd7e5`; `rebase-261220/up` = `e3f4539a8`; `rebase-261220/carry` = `73de6c810`; `rebase-261220/set` = `9bde9cdfe`; `rdna-boosts` untouched = `fe15904dd` |
+| delivery repo branch | `rebase-261220` (campaign records + re-cut committed; `main` stable) |
 | baseline records | coherence `1c5d32ac537d` (4B Q8_0 3-GPU tensor seed42); KLD base recorded from `fe15904dd` (PPL `5.9322`), `~/.cache/rdna-boosts/gates/` |
-| evidence | `59750de94` (HOP-1), `e0de758ac` (HOP-2), `967ae6c45` (HOP-3), `9b751988a` (HOP-4), `235498e35` (HOP-5), `bd295c793` (HOP-6) — PASS recorded (see `LEDGER.md`) |
-| remotes | `fingon` (gfx1100, ROCm 10.2.0-gfx1100) on carry `b1adb77fc` built (FA 7936/7936, 9B text `aa6691ba9089`, arg-parser/chat OK); `halo` (gfx1151) still at `rdna-boosts` `fe15904dd` baseline (not synced since HOP-0) |
+| evidence | trees `59750de94` … `bd295c793` (HOP-1..6), and **`7dc8e8b3b9da3b3d66f2c6de59e688928ca8dd56` (HOP-7)** — PASS recorded |
+| remotes | `fingon` (gfx1100, ROCm 10.2.0-gfx1100) on HOP-7 carry `73de6c810` built (check-groups 39468, FA 7936/7936, MUL_MAT 3116/3116, 9B text `aa6691ba9089`); `halo` (gfx1151) still at r578 `fe15904dd` (not synced since HOP-0) |
 
-## 1. Next action — HOP-7 (REQUIRED structural stop + re-cut)
+## 1. Next action — HOP-8 (`e3f4539a8..58a8fd55d`, 15 commits, #91–#105; check re-cut)
 
-HOP-7 carries `3fc1b0741..e3f4539a8` (7 commits, #84–#90) and MUST end with a re-cut:
+- In `~/llama.cpp`: confirm clean tree on `rebase-261220/carry` @ `73de6c810`; `git branch -f rebase-261220/up 58a8fd55d`; size conflicts with `git merge-tree --write-tree --name-only rebase-261220/carry 58a8fd55d > work/hop-8-conflicts.txt`.
+- Carry: `wip/upstream-rebase-261220/tools/hop.sh e3f4539a8..58a8fd55d`.
+- Watch for:
+  - `a537382b2` server pause/recompute when unified KV cache is full (10 shared files) — delivery block `0016` admission/KV-full-stop/parking/slot-sched; **D406** one union with delivery priority; run `gate-kv-admit.sh` (+ `--self-test`), `gate-park-idle-slots.sh`, `gate-cache-ram.sh`, `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`, `gate-server-text-reuse.sh`, `gate-prefill-progress.sh`, `test-server-component`.
+  - `b8cf501a3` llama move `create_memory` into model classes (31 files) — large move, read every `src/models/*` + `models.h` + `llama-model.*` hunk; re-home delivery loader/graph hooks (`qwen4exp.cpp` etc); run `preserve.py` + a model-load arm; check whether a re-cut is needed (check re-cut).
+  - `000778bff` moe-cache in-graph lookup after experts pinned — upstream host MoE cache stays separate/dormant (D402); keep delivery's two `llama-moe-cache.cpp` edits.
+  - `9eb67f8fe` CUDA/HIP sparse-tile FA masking RDNA tuning (block `0004`) — union with delivery band predicates; FA op matrix.
+  - `5079a9723` reverts HOP-6 `42d85ab2d` HIP compression — keep both commits in order (T-114).
+  - `58a8fd55d` tests count overtaking requests in KV preemption test — adapt to test layout.
+  - Other commits auto-merge (likely).
+- Re-cut: check whether `create_memory` move forces it; if re-cut, use the HOP-7 procedure: reconstruct 21-block chain on pristine `rebase-261220/up` from line ownership mapped to carry tree (`scripts/recut-chain.py`, `RECUT_DEFER_TSV` from `check-block-closure.py`), `set` tree == carry tree, `make-patches.sh`, `make-release.sh`, `validate-set.sh`, `check-rung-file-sets.py`, `check-credit.sh`, `check-block-closure.py --strict`.
+- Run guard (`preserve.py --before e3f4539a8 73de6c810 --after 58a8fd55d HEAD`), T-3 multiset + T-74 per-line checks, `all` build, coherence, KLD, FA/MUL_MAT op matrices, gates applicable to the touched areas, `check-gpu-faults.sh`, cross-arch as applicable; record PASS evidence on the new tree with `gate-evidence.sh record`.
+- Update `LEDGER.md`, `HANDOFF.md`, `WORKLOG.md` (next id `261220.009 (wip)`) and `wip/CAMPAIGNS.md`, commit on `rebase-261220`, push `origin rebase-261220` and personal fork `rebase-261220/carry` + `rebase-261220/up` (never upstream `ggml-org/llama.cpp`; never touch `rdna-boosts` before a release).
 
-- `ef5421c58` tests: split `tests/test-backend-ops.cpp` into `tests/test-backend-ops/{attention,conv,fusion,gemm,recurrent,other,common,main,example}.cpp` — **modify/delete conflict**. Never resurrect the old file and never drop a delivery test/hook: port every delivery `+` line from blocks `0000`/`0004`/`0006` (harness hooks `LLAMA_TEST_SEED`/`LLAMA_TEST_OP_NMSE`/`GDN_DBG_*` in `common.{cpp,h}`; hc/new-op/fusion tests; q8_0/q4_0 K/V FA cases in `attention.cpp`; MMB dense/routed `MUL_MAT`/`MUL_MAT_ID`/`mul_mat_fusion` in `gemm.cpp`; rest in `other.cpp`); follow upstream's new `tests/CMakeLists.txt`; verify T-74 after the split (T-100, D404).
-- `775593b4b` cuda: add TQ1_0/TQ2_0 support — 13 shared files, meets delivery block `0009` (whole-cloth PR #358, `gate-tq.sh`, contributor authorship). **D401**: never renumber/replace/narrow delivery TQ types/predicates/instances; union where feasible, classify every hunk; if paths compete for the same dispatch, stop and ask; measure delivery vs upstream TQ at op level/end to end and report before any conditional retirement (`gate-tq.sh`, op matrix).
-- `c000059b9` llama: do not share compute buffers with split mode tensor — union with delivery Meta decline r563/issue #562 (`LLAMA_SHARE_COMPUTE_BUFFERS=0` kill switch; T-106); do not let one predicate hide the other; verify `gate-meta-slot.sh` + `graphs reused` census.
-- `630552ef9` tests: run `test_share_prompt` without op offload (adapt to new test layout); `87a9305f0` jinja dictsort; `baee2e4c9` ui; `e3f4539a8` metal MUL_MAT_ID rows.
-- **Re-cut at the hop end** (`PROCEDURE.md` §6): start from pristine `rebase-261220/up` (`e3f4539a8`), `RDNA_BRANCH=rebase-261220/set bash scripts/apply-all.sh <~/llama.cpp> <this repo>`, re-cut conflicted blocks from the source tree, require `set` tree == `carry` tree, then `scripts/make-patches.sh`, `scripts/make-release.sh`, `scripts/validate-set.sh`, `scripts/check-rung-file-sets.py`, `scripts/check-credit.sh`, `scripts/check-block-closure.py`. Also fold in the accumulated owed work: regenerate generated docs (`llama-gen-docs` + `scripts/check-gen-docs.sh`, options now include HOP-3 `--dkl-probe`/`--probe-chunks` and HOP-4 `--moe-cache-fit`) and `scripts/check-offline-tests.sh`.
+## 2. Named risks / HOP-7 decisions to keep in front
 
-## 2. Named risks to keep in front of every session
+- **HOP-7 re-cut facts:** `patches/` was regenerated from the new 21-block chain on `e3f4539a8`; `release.json` base `e3f4539a8`, base_tree `521a92bf`, tip `9bde9cdfe`, tree `7dc8e8b3`, 21 default (20+1), 0 optional, release string inherited `v20-c4b6890f8-r578`. `validate-set.sh` **PASS** (strict 21/21, closure strict 0, syntax 72 <= 76, credit 0 debt, rung 0 unexplained). 9 `FILE-SET-RETIREMENTS.tsv` rows and 2 `BLOCK-CLOSURE-ALLOW.tsv` rows are scoped to transition `v20-c4b6890f8-r578` (the previous tag; keep them while no new tag exists). `scripts/check-hub-header-churn.py` now resolves the previous tag's own `release.json.base` for the old side on a re-base (minimal per-side-base fix; keep it).
+- **D404 test split:** `tests/test-backend-ops` is one file per group; delivery tests/hooks live in `common.{cpp,h}` (LLAMA_TEST_SEED / LLAMA_TEST_OP_NMSE / GDN_DBG_*), `fusion.cpp` (whole-graph hc/indexer), `attention.cpp` (FA/QSA + block 0004 K/V cases), `gemm.cpp` (block 0006 MMB + MUL_MAT/MUL_MAT_ID), `recurrent.cpp` (gated_delta_net), `other.cpp` (remaining new-op/argsort/indexer_fill). `GGML_OP_COUNT == 110`; `--check-groups` 39468 OK.
+- **D401 TQ:** upstream `775593b4b` CUDA TQ support is unioned additively but inert on AMD (upstream's own `!GGML_CUDA_CC_IS_AMD` MMQ guard; delivery `supports_op`/`mul_mat` routes TQ to `tq.cu`). Delivery block `0009` remains active, no retirement; `gate-tq.sh` 18/18 PASS (NMSE 0). Keep contributor authorship/credit in block 0009.
+- **T-106 compute buffers:** union kept in `src/llama-context.cpp` (`sched_shareable`: Meta decline + `LLAMA_SHARE_COMPUTE_BUFFERS=0`; `sched_shared_parent`: upstream tensor-split decline). `gate-meta-slot.sh` PASS (`50ef4385ff0b`, role `a3165603391a`); graphs-reused census (`graphs reused=3`, Meta-decline line) PASS.
+- **D402 MoE cache** separate/dormant; delivery's two `llama-moe-cache.cpp` edits intact. **D403 qwen4exp** delivery graph default; **D405** NextN/`n_embd_out_impl` both kept (do not regress).
+- **Traps carried:** `gate-gdn-epi.sh` needs `GPU_MERGED=0,1,2`; `gate-moe-cache-cli.sh` F SKIPS (no pre-fix binary); `gate-lora-fusion.sh` and fresh-process comparisons need `ROCBLAS_USE_HIPBLASLT=0`; MoE arms `MOE_EXPERT_HEATMAP=load`; `gate-kv-residency.sh` needs `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"`; `gate-embeddings.sh` local `EMBD_MODEL=/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`; `gate-park-idle-slots.sh` E==E1 pre-existing failure; NemoChonk use `-sm layer`; Qwen4 MTP sidecar text `21760620d4ab` (pin env vars, clean heatmap files); fingon has no 4B Qwen3.5 model — use Qwen3.5-9B Q8_0 (`aa6691ba9089`); `--offload-compress` remote full rebuild once (already built at HOP-7).
+- **Structural keeps for later hops:** HOP-8 check (create_memory move, server full preempt D406, revert 5079a9723, MoE cache in-graph 000778bff); HOP-12 REQUIRED final.
 
-- **(a) MoE cache:** upstream `src/llama-moe-cache.cpp` engine is separate/dormant vs the delivery CUDA slab cache (D402). Delivery's two edits must stay (`llm_split_mode_is_tensor_like(model.split_mode())` and the `GGML_OP_RESHAPE` `sel` cross-check). Remaining upstream MoE-cache commit: `000778bff` (HOP-8).
-- **(b) qwen4exp:** upstream commits `b8cf501a3` (HOP-8), `79513e8fb` (HOP-9); delivery graph wins; measure additions (D403). The r578 PLE validation from HOP-5 (`858a5fe92`) is installed additively; do not drop it.
-- **(c) D405 / NextN width (DONE at HOP-6, do not regress):** delivery keeps `n_embd_out_impl` (the `gate-embeddings.sh` row-width non-vacuity: Qwen4 `n_embd=2048`, `n_embd_out=8192`) AND upstream's `n_embd_nextn_impl`/`n_embd_nextn()` in qwen4exp/deepseek4 (`deepseek41`: `out_impl=n_embd`, `nextn_impl=0`). Verified: `gate-embeddings.sh` 4/4 PASS + Qwen4 MTP sidecar decode same `21760620d4ab`.
-- **(d) T-114 HIP compression:** `42d85ab2d` (HOP-6) is ON by default; HOP-8 carries the revert `5079a9723`. Keep both commits in order; do not drop either.
-- **(e) Structural stops:** HOP-7 required (above); HOP-8 check re-cut (`b8cf501a3` moves `create_memory` into model classes; `a537382b2` server unified-KV full preempt — D406; `000778bff` MoE cache in-graph); HOP-12 final required re-cut.
-- **Generated docs + `check-gen-docs.sh` + `check-offline-tests.sh`:** still owed at re-cut/release work (accumulated options: HOP-3 `--dkl-probe`/`--probe-chunks`, HOP-4 `--moe-cache-fit`, HOP-5/HOP-6 no new option).
-- **`--moe-cache-fit` is whole/separate/dormant (D402):** default false, `moe_cache_size` default 0; the delivery `--moe-cache-mib`/`--moe-cache-cpu-share` behaviour untouched.
+## 3. Temporary files / branches
 
-## 3. Decisions
-
-- **D401** (TQ1_0/TQ2_0 vs block `0009`) — maintainer ruling 2026-12-20: measure both; if upstream is at least as performant, retire the delivery version (measurement reported). Owed at **HOP-7**.
-- **D405** (NextN hidden width vs `n_embd_out_impl`) — maintainer ruling 2026-12-20: keep both; correctness verified at **HOP-6** (union implemented; `gate-embeddings.sh` + qwen4exp MTP arm green).
-- D402/D403/D406 are carried policy rows (see `DECISIONS.md`).
-
-## 4. Notes / traps from HOP-6 (and carried from HOP-3/4/5)
-
-- **HOP-6 carry facts:** `qwen4exp.cpp`/`deepseek4.cpp` set BOTH `n_embd_out_impl` and `n_embd_nextn_impl` to `hc_mult * n_embd`; `deepseek41.cpp` sets `n_embd_out_impl = n_embd` and `n_embd_nextn_impl = 0`. Keeping only upstream's rename would make `gate-embeddings.sh` SKIP (model would declare `n_embd_out == n_embd`); do not narrow it. `common/arg.cpp` keeps delivery's `common_params_moe_cache_total`/`common_params_moe_cache_cpu_share` helpers before upstream's `optnone`/`O0` attribute block. `ggml-hip/CMakeLists.txt` keeps the delivery per-arch variant block then upstream's `--offload-compress` block.
-- **`gate-embeddings.sh` model path:** local split file is `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, not the script's default `UD-Q4_K_M-00001-of-00002.gguf` — set `EMBD_MODEL=/llm/models/Qwen4/35B-A3B/Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`.
-- **qwen4exp MTP sidecar arm:** `/llm/models/Qwen4/35B-A3B/Q4_K_M/mtp-Qwen4-35B-A3B-Q4_0.gguf` with `--spec-type draft-mtp` on `-sm tensor` 3 GPUs, pin `ROCBLAS_USE_HIPBLASLT=0` and `MOE_EXPERT_HEATMAP=load`; target text no-MTP == draft-mtp `21760620d4ab` (clean up any `(file*).moe-heatmap` in cwd).
-- **`test-llama-archs`:** run arch groups separately where possible; one combined run with `deepseek4` before `deepseek41` OOMed on GPU allocation (`deepseek41` passes alone 4/4; pre-existing process-accumulation test-order issue).
-- **`gate-park-idle-slots.sh` pre-existing failure (REPORTED, not a regression):** with `ROCBLAS_USE_HIPBLASLT=0`, A–D park==lazyoff and compaction PASS, but the `E == E1` concurrent-prefix guard fails; reproduces identically on HOP-4 `89ada0370` and baseline r578 `fe15904dd`. Reported to maintainer; recorded `REPORTED` on tree `235498e35`.
-- **NemoChonk:** upstream `llm_arch_supports_sm_tensor` returns false for `nemochonk`, so use `-sm layer` on 3 GPUs; local Q8_K_XL loads/decodes (`48a3f7167b7e`) and MTP sidecar keeps target text.
-- **HOP-5 server union:** `7de71dc21` prompt sharing stays gated on `llama_uses_kv_rows` (delivery kv_rows opt-in default off per r359); delivery parking/admission priority (D406) preserved.
-- **`gate-gdn-epi.sh` needs `GPU_MERGED=0,1,2` on this box** (merged Qwen4 Q8_0 ~38 GB OOMs on the default single-card pin).
-- **`gate-moe-cache-cli.sh`** arms A-E PASS; arm F SKIPs (no `~/.cache/rdna-boosts/pre-fix-r506/llama-cli`).
-- **`gate-mixed-kv.sh`** only when mixed K/V dispatch/instances move (needs `--build`, second build).
-- **`gate-lora-fusion.sh` and fresh-process comparison gates need `ROCBLAS_USE_HIPBLASLT=0`** (T-23); pin `MOE_EXPERT_HEATMAP=load` on MoE arms.
-- **gfx1201/ROCm 10.2 `gate-kv-residency.sh` needs `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"`** (documented r518 fact; `REUSE=1` to regrade).
-- **Cross-arch build:** `git bundle create /tmp/hopN-carry.bundle rebase-261220/carry ^<prev>`; scp bundle + script; on remote `git fetch /tmp/hopN-carry.bundle rebase-261220/carry && git reset --hard FETCH_HEAD` (fingon's clone is on branch `rebase-261220/carry`); start remote jobs with `setsid nohup ... < /dev/null &` (T-76) and poll a log file. `fingon` has no 4B Q8_0 model; use `/llm/models/Qwen3.5/9B/Q8_0/Qwen3.5-9B-Q8_0.gguf` for text/width arms (`-sm layer`, text hash `aa6691ba9089`). Note: `--offload-compress` makes the remote build recompile device code from scratch once (~8 min).
-- **Generated-model note:** local qwen35moe GGUFs are separate-tensor format; the new merged `wqkv_z`/`ssm_beta_alpha_cat` graph branch is upstream-only and not exercised by a local model.
-- **`preserve.py` and T-72/T-74:** always measure the delivery-line multiset/per-line check from `release.json.tip` (`fe15904dd`), never the previous carry tip.
-
-## 5. Temporary files / branches
-
-`~/llama.cpp` on `rebase-261220/carry` @ `b1adb77fc` (clean, build matches tree `bd295c793`);
-`rebase-261220/up` @ `3fc1b0741` (move to `e3f4539a8` for HOP-7); `master` @ `18e1bd7e5`; `rdna-boosts` @
-`fe15904dd` untouched.  HOP-6 logs are `/tmp/hop6-*` and `/tmp/fingon-hop6-*`; evidence ledger under
-`~/.cache/rdna-boosts/evidence/`.  `work/hop-6-conflicts.txt` and `work/hop-7-conflicts.txt` are written.
+`~/llama.cpp` clean on `rebase-261220/carry` @ `73de6c810` (tree `7dc8e8b3`); `rebase-261220/set` @ `9bde9cdfe` (same tree); `rebase-261220/up` @ `e3f4539a8`; `master` @ `18e1bd7e5`; `rdna-boosts` @ `fe15904dd` untouched.  HOP-7 logs are `/tmp/hop7-*` and `/tmp/fingon-hop7-*`; evidence ledger under `~/.cache/rdna-boosts/evidence/`.  Re-cut scratch working repos `/home/stew675/recut7` (synthetic chain) and `/home/stew675/recut7out` (recut-chain output, tree `7dc8e8b3`) are the audit trail.

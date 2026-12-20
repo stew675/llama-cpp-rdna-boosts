@@ -30,7 +30,16 @@ unreachable/inert on the delivery path? Any competing dispatch hunk is a stop-an
 performant as the delivery's, retire the delivery's version (the measurement is reported and the drop is
 recorded; do not replace on performance parity unattested by an op-level/end-to-end measurement). Until that
 measurement exists, keep the delivery's TQ path and its `gate-tq.sh` oracle.
-**Status:** OPEN — measurement owed at HOP-7; conditional drop approved on measured parity/better upstream.
+**HOP-7 outcome (tree `7dc8e8b3`, 2026-12-20).** Upstream `775593b4b` is unioned additively and **inert on AMD**:
+upstream's own `ggml_cuda_should_use_mmq()` sets `mmq_supported = !GGML_CUDA_CC_IS_AMD(cc)` for TQ1_0/TQ2_0, and
+delivery `supports_op` / `ggml_cuda_mul_mat` routes TQ MUL_MAT to `tq.cu` on HIP (upstream's MMQ/MMVQ TQ arms are
+not dispatched; GET_ROWS uses the delivery kq path).  No competing dispatch existed to choose between, so **no
+delivery TQ code was retired**; block `0009` stays the active path.  Measurement report: delivery TQ
+`gate-tq.sh` **PASS 18/18** (NMSE exactly 0 on 61 MUL_MAT + 16 GET_ROWS, three-arm text identity, census
+default/fuse-off/CPU-off, dense neutrality); upstream path could not be measured as an arm on this box without a
+temporary dispatch switch because its AMD guard and the delivery `supports_op` shadow it.  Keep delivery TQ;
+upstream's CUDA TQ support (convert/dequantize/vecdotq/mmq/mmvq/load-tiles/configs/instances) remains as an
+additional capability.  **Status:** CARRIED — no retirement; delivery TQ path is the default and is gate-green.
 
 ---
 

@@ -293,9 +293,22 @@ def main() -> int:
 
     subprocess.run(['git', '-C', repo, 'rev-parse', '--verify', f'{old}^{{commit}}'],
                    capture_output=True, check=True)
-    base = base_hub_files(repo, a.base_rev)
-    old_files = apply_patch_set(base, load_tag_patches(repo, old))
-    new_files = apply_patch_set(base, load_work_patches(repo))
+    old_base_rev = a.base_rev
+    if old_base_rev is None:
+        # A re-base moves release.json.base: the previous tag's patches are cut against ITS base, so apply
+        # the old tag to its own recorded base rather than the new base (the old patches do not apply to a
+        # drifted new base; comparing in the same base is only meaningful when the base did not move).
+        p = subprocess.run(['git', '-C', repo, 'show', f'{old}:release.json'], capture_output=True, text=True)
+        if p.returncode == 0:
+            try:
+                import json
+                old_base_rev = json.loads(p.stdout).get('base')
+            except Exception:
+                old_base_rev = None
+    old_base = base_hub_files(repo, old_base_rev)
+    new_base = base_hub_files(repo, a.base_rev)
+    old_files = apply_patch_set(old_base, load_tag_patches(repo, old))
+    new_files = apply_patch_set(new_base, load_work_patches(repo))
 
     bad = 0
     changed = 0

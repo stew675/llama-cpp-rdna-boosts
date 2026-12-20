@@ -1,4 +1,4 @@
-From 8830a096515c1f37059155e0723a0bd2034c1f00 Mon Sep 17 00:00:00 2001
+From 217440513c52b78c43c6dc33d9c5019dd784df22 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 05/20] rdna-boosts: block 0005: the GDN family: chunked
@@ -6,25 +6,25 @@ Subject: [PATCH 05/20] rdna-boosts: block 0005: the GDN family: chunked
 r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exact hi/lo bf16 chunked GDN prefill kernel (gated_delta_net_chunked_hilo.cu), opt-in GGML_CUDA_GDN_HILO=1 on RDNA4 for S_v=128 f32 q/k/v; every WMMA product splits each f32 operand into bf16 hi/lo parts and runs three passes into f32 accumulators (~1e-6 vs the f32 sequential kernel where the single-pass bf16 kernel is ~1e-3). The header declaration and dispatch hunk are an r553 glue hunk in block 0012.
 ---
  ggml/src/ggml-cuda/cpy-batch.cu               |    3 +
- ggml/src/ggml-cuda/gated_delta_net.cu         |  405 ++++++-
+ ggml/src/ggml-cuda/gated_delta_net.cu         |  400 ++++++-
  ggml/src/ggml-cuda/gated_delta_net.cuh        |    7 +
  ggml/src/ggml-cuda/gated_delta_net_chunked.cu |  698 ++++++++++++
  .../src/ggml-cuda/gated_delta_net_chunked.cuh |   47 +
- .../ggml-cuda/gated_delta_net_chunked_bf16.cu |  978 ++++++++++++++++
+ .../ggml-cuda/gated_delta_net_chunked_bf16.cu |  977 ++++++++++++++++
  .../gated_delta_net_chunked_bf16_gfx11.cu     | 1002 +++++++++++++++++
  .../ggml-cuda/gated_delta_net_chunked_hilo.cu |  541 +++++++++
  ggml/src/ggml-cuda/gdn-conv-store.cu          |  373 ++++++
  ggml/src/ggml-cuda/gdn-conv-store.cuh         |   34 +
- ggml/src/ggml-cuda/gdn-conv.cu                |  529 +++++++++
+ ggml/src/ggml-cuda/gdn-conv.cu                |  531 +++++++++
  ggml/src/ggml-cuda/gdn-conv.cuh               |   27 +
- ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu      |   55 +
+ ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu      |   56 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh     |    4 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh     |   11 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |    3 +
  ggml/src/ggml-cuda/quantize.cu                |    6 +-
  src/llama-context-seams.cpp                   |    8 +
  src/llama-context.h                           |    1 +
- 19 files changed, 4730 insertions(+), 2 deletions(-)
+ 19 files changed, 4727 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cu
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
@@ -52,7 +52,7 @@ index a01fb8418..cebecf8ea 100644
      }
      if (n < 2) return 0;
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 23e5bdafd..f5966825a 100644
+index 081421e01..885381727 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
 @@ -4,6 +4,7 @@
@@ -73,10 +73,10 @@ index 23e5bdafd..f5966825a 100644
                                       const gdn_ng_args ng) {
      static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, S_v 128 without KDA");
      const uint32_t h_idx    = blockIdx.x;
-@@ -109,6 +113,11 @@ gated_delta_net_cuda(const T *     q,
-     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
- 
+@@ -111,6 +115,11 @@ gated_delta_net_cuda(const T *     q,
      ggml_cuda_pdl_sync();
+     // s_ids: the input state is read straight from the cache rows a deferred GET_ROWS would have gathered
+     // (row s_ids[sequence], s_row_stride floats apart); the gather is a plain copy, so the values are the same
 +    if (s_ids != nullptr) {
 +        curr_state += (int64_t) s_ids[sequence] * s_row_stride + h_idx * S_v * S_v + col * S_v;
 +    } else {
@@ -85,7 +85,7 @@ index 23e5bdafd..f5966825a 100644
  #pragma unroll
      for (int r = 0; r < rows_per_lane; r++) {
          const int i = r * lanes_per_col + lane_in_col;
-@@ -172,6 +181,10 @@ gated_delta_net_cuda(const T *     q,
+@@ -174,6 +183,10 @@ gated_delta_net_cuda(const T *     q,
          const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
  
          float beta_val = *beta_t;
@@ -96,7 +96,7 @@ index 23e5bdafd..f5966825a 100644
  
          // Cache k and q in registers
          float k_reg[rows_per_lane];
-@@ -331,6 +344,7 @@ static void launch_gated_delta_net(
+@@ -333,6 +346,7 @@ static void launch_gated_delta_net(
          int64_t sb1,   int64_t sb2, int64_t sb3,
          int64_t neqk1, int64_t rq3,
          float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream, bool prologue = false) {
@@ -104,7 +104,7 @@ index 23e5bdafd..f5966825a 100644
      //TODO: Add chunked kernel for even faster pre-fill
      const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
      // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
-@@ -440,6 +454,24 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor
+@@ -442,6 +456,24 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor
          // replay: with the stores the kernel runs all the tokens of the ubatch
          return cache.in_dst[0] != nullptr;
      }
@@ -129,7 +129,7 @@ index 23e5bdafd..f5966825a 100644
      ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
      args.state_out = cache.data;
      return !ggml_cuda_gdn_mma_supported(device, args);
-@@ -483,6 +515,11 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -485,6 +517,11 @@ static void ggml_cuda_op_gated_delta_net_t(
      const T *     v_d = (const T *) src_v->data;
      const float * g_d = (const float *) src_g->data;
      const float * b_d = (const float *) src_beta->data;
@@ -141,7 +141,7 @@ index 23e5bdafd..f5966825a 100644
      if constexpr (std::is_same_v<T, float>) {
          // with a prologue the kernel reads what the q, k, g and beta nodes read
          if (pro) {
-@@ -498,6 +535,22 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -500,6 +537,22 @@ static void ggml_cuda_op_gated_delta_net_t(
      const float * s_d   = (const float *) src_state->data;
      float *       dst_d = (float *) dst->data;
  
@@ -164,7 +164,7 @@ index 23e5bdafd..f5966825a 100644
  
      GGML_ASSERT(ggml_is_contiguous_rows(src_q));
      GGML_ASSERT(ggml_is_contiguous_rows(src_k));
-@@ -535,6 +588,10 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -537,6 +590,10 @@ static void ggml_cuda_op_gated_delta_net_t(
          state_slot_stride = cache->slot_stride;
      }
  
@@ -175,7 +175,7 @@ index 23e5bdafd..f5966825a 100644
      const ggml_tensor * src_pend  = dst->src[6];
  
      gdn_replay_args rep = {};
-@@ -543,6 +600,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -545,6 +602,7 @@ static void ggml_cuda_op_gated_delta_net_t(
          const ggml_tensor * src_pgb = dst->src[8];
  
          GGML_ASSERT(K == 1);
@@ -183,7 +183,7 @@ index 23e5bdafd..f5966825a 100644
          rep.pk     = (const float *) src_pend->data;
          rep.pv     = (const float *) src_pv->data;
          rep.pgb    = (const float *) src_pgb->data;
-@@ -567,6 +625,189 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -569,6 +627,182 @@ static void ggml_cuda_op_gated_delta_net_t(
          }
      }
  
@@ -305,6 +305,7 @@ index 23e5bdafd..f5966825a 100644
 +                // bound only (a constant 16 for K <= 16) -- see the note above for why n_rs_batch is
 +                // not a factor and what that bought (issue #309).
 +                const int64_t GDN_CHUNKED_MIN_TOKENS = K > 16 ? (int64_t) K : 16;
++                // GGML_CUDA_GDN_HILO=1 on RDNA4 takes the exact hi/lo bf16 chunked kernel before any of the below.
 +                // GGML_CUDA_GDN_CHUNKED_BF16 / arch selection: the bf16/WMMA chunked kernel is the
 +                // DEFAULT for S_v == 128 prefill on RDNA3/RDNA4 (opt out with `=0`).  It is
 +                // near-lossless, NOT bit-exact (bf16 operands, fp32 accumulation, ~1e-5 op NMSE);
@@ -312,8 +313,6 @@ index 23e5bdafd..f5966825a 100644
 +                // bug (llama-cpp-rdna-boosts#113), fixed in r30.  The fp32 chunked kernel is the
 +                // opt-out and the non-RDNA fallback.  n_tokens_limit > 0 truncates to a single-seq
 +                // prefix.
-+                    // a replay op: run the pending tokens of the previous ubatch into the state output first,
-+                    // then let the chunked kernel start from that state instead of the cache rows
 +                                const float * q_t = q_d + n_head * sq2;
 +                                const float * k_t = k_d + n_head * sq2;
 +                                const float * v_t = v_d + n_head * sv2;
@@ -343,12 +342,6 @@ index 23e5bdafd..f5966825a 100644
 +                            }
 +                            return;
 +                        GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
-+                    // Multi-sequence ubatch: the kernel choice must not depend on how many sequences
-+                    // share the ubatch, or a sequence's logits depend on its neighbours.  Use the same
-+                    // per-token threshold as the single-sequence branch above; the whole-batch chunked
-+                    // path is then only taken for batches a solo decode would also chunk.
-+                    // A replay op needs the state output named (the replay step writes it, the chunk reads
-+                    // it); the output's default tail is exactly that address.
 +                    float * const state_out = cache ? cache->data : dst_d + S_v * H * n_tokens * n_seqs;
 +                    if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
 +                        if (launch_chunked(state_out, 0)) {
@@ -373,7 +366,7 @@ index 23e5bdafd..f5966825a 100644
  #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
      launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
          S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
-@@ -579,6 +820,9 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -581,6 +815,9 @@ static void ggml_cuda_op_gated_delta_net_t(
          rep.qk_scale = pro->qk_scale;
          rep.dt       = pro->dt;
          rep.a        = pro->a;
@@ -383,7 +376,7 @@ index 23e5bdafd..f5966825a 100644
          if (src_pend) {
              launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                  S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-@@ -658,10 +902,169 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
+@@ -660,8 +897,169 @@ void ggml_cuda_op_gated_delta_net_fused_cache(
      ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
  }
  
@@ -528,7 +521,7 @@ index 23e5bdafd..f5966825a 100644
 +}
 +
 +// gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache.
- int ggml_cuda_gdn_cache_cpy_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++int ggml_cuda_gdn_cache_cpy_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 +    static const bool disable_gdn_cpy = [] { const char * e = getenv("GGML_CUDA_DISABLE_GDN_CPY"); return e != nullptr && std::atoi(e); }();
 +    const ggml_tensor * node = cgraph->nodes[i];
 +    if (disable_gdn_cpy || node->op != GGML_OP_GATED_DELTA_NET) {
@@ -545,7 +538,7 @@ index 23e5bdafd..f5966825a 100644
 +        return nodes_to_skip;
 +    }
 +    return 0;
- }
++}
 +
 +
  void ggml_cuda_op_gated_delta_net_prologue(
@@ -1330,10 +1323,10 @@ index 000000000..8f3d63724
 +// state_in: read the input state from here instead of the op's src[5] (a replay op chunks from the
 +// state the pending tokens just replayed into, gated_delta_net.cu).
 diff --git a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
-index 83776d04e..976a34dcb 100644
+index dcdae9a3f..976a34dcb 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net_chunked_bf16.cu
-@@ -1,2 +1,980 @@
+@@ -1,3 +1,980 @@
 +#include "common-context.cuh"
 +#include "common-fastdiv.cuh"
 +#include "common-launch.cuh"
@@ -1431,7 +1424,7 @@ index 83776d04e..976a34dcb 100644
 +// ---------------------------------------------------------------------------------------------
  typedef __bf16 gdn_v8bf __attribute__((ext_vector_type(8)));
  typedef float  gdn_v8f  __attribute__((ext_vector_type(8)));
-+
+ 
 +__device__ __forceinline__ unsigned short gdn_f2bf(float f) {
 +    return (unsigned short)((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16);
 +}
@@ -4295,10 +4288,10 @@ index ee14f86bb..387ee9f0c 100644
 +// the conv-state GET_ROWS at node_idx feeds a store match that reads the cache row itself
  bool ggml_cuda_gdn_store_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index 16cf6478e..9d866ce2a 100644
+index 16cf6478e..e71bd38b6 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
-@@ -1,4 +1,533 @@
+@@ -1,4 +1,535 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -4752,12 +4745,14 @@ index 16cf6478e..9d866ce2a 100644
 +    // buffer that must not be aliased.  This is the CPY-snapshot verify shape (2..16 tokens, one sequence); the rollback
 +    // SET_ROWS store takes its own path (gdn-conv-store.cu) and never reaches this matcher.
 +    // The replay-row form reads the cache row (and the row / column ids) instead of the window, whose gather never runs.
++    if (ctx != nullptr && !m.from_win) {
 +        const ggml_tensor * root = m.state;
 +        while (root->view_src != nullptr) root = root->view_src;
 +        if (std::find(ctx->gdn_deferred_gathers.begin(), ctx->gdn_deferred_gathers.end(), root) != ctx->gdn_deferred_gathers.end()) {
 +            GGML_ASSERT(root->src[0] != nullptr);
 +            state_read = root->src[0];
 +        }
++    }
 +        for (const ggml_tensor * src : { m.x, m.state, m.w, (const ggml_tensor *) m.conv_out }) {
 +            if (overlap(d, src == m.state ? state_read : src)) return -1;
 +        }
@@ -4868,10 +4863,10 @@ index b1678baf5..36c60f9c1 100644
  int  ggml_cuda_gdn_conv_snap_try_fuse(const ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
 new file mode 100644
-index 000000000..571bf5a05
+index 000000000..21282fac1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +    ggml_tensor * node = cgraph->nodes[i];
 +    if (disable_ssm_conv_in || node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
 +            !ggml_cuda_should_fuse_mul_mat_vec_q(node)) {
@@ -4884,8 +4879,9 @@ index 000000000..571bf5a05
 +    }
 +int ggml_cuda_gdn_epi_verify_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 +    ggml_tensor * node = cgraph->nodes[i];
++    // The pair can span two concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join.
 +    // at most 256 rows: the fused and the unfused launches both take one row per block (no block straddles the segments)
-+    if (node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes || node->ne[1] < 2 || node->ne[1] > MMVQ_MAX_BATCH_SIZE || node->ne[0] > 256 ||
++    if (!ctx.stream_context().concurrent_events.empty() || node->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes ||
 +            !mmvq_gdn_epi_type(node->src[0]->type) || !ggml_cuda_gdn_epi_enabled()) {
 +        return 0;
 +    }
@@ -4960,7 +4956,7 @@ index 1a922e76d..becb43d05 100644
  
  // Per-graph READER COUNTS (TODO #379).  A fusion matcher that elides a node's output must know how many nodes
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index f36f7eeb6..adf0fc755 100644
+index 84c3421de..5113bd0c2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -36,12 +36,15 @@
@@ -4980,7 +4976,7 @@ index f36f7eeb6..adf0fc755 100644
  #include "ggml-cuda/mmf32.cuh"
  #include "ggml-cuda/norm.cuh"
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index e42813301..1ec40020a 100644
+index 3ef002a76..62b32ca5e 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
 @@ -6,6 +6,7 @@
@@ -4991,7 +4987,7 @@ index e42813301..1ec40020a 100644
  #include <cstdint>
  
  // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
-@@ -587,7 +588,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
+@@ -589,7 +590,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
  }
  
  // scatter: grid over tokens, quantize once, write to all the token's compact rows
@@ -5018,10 +5014,10 @@ index 000000000..dd2d25213
 +    // bound is gone with it)
 +}
 diff --git a/src/llama-context.h b/src/llama-context.h
-index a030db806..06cd177fe 100644
+index b0a6cd095..b3fab0c7c 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -301,6 +301,7 @@ public:
+@@ -308,6 +308,7 @@ public:
      // expert cache's verify band when the arena is live (`common` clamps a draftless speculator to
      // `band - 1`), and reserving the unclamped width would take ~5 GiB of arena for a verify the band
      // forbids.  Returns `cparams.n_rs_seq + 1` when there is no band (no arena: nothing to reserve for).

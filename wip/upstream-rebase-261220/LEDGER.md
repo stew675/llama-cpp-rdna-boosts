@@ -18,7 +18,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-4** | `be2804a4b..f6caa9ecb` | 15 | `9b751988a` (`89ada0370`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0/1/2/3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices (+10 indexed-bias cases); MUL_MAT_ID `1728/1728` x3; MUL_MAT q8_0 `133/133`; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `test-fusion-gate-beta-multiseq` `77/77`; `test-mtmd-model` `98 OK`; `test-arg-parser` OK; `test-llama-archs` (aion/exaone4/maion-coder/qwen35moe) `16 OK`; `gate-moe-cache-cli` A-E PASS (F SKIP, no prefix binary); gfx1100 fingon arm PASS (FA `7936/7936`, MUL_MAT q8_0 `133/133`, 9B Q8_0 greedy `aa6691ba9089`); gpu-faults clean; evidence recorded on `9b751988a` | **DONE** 2026-12-20 |
 | **HOP-5** | `f6caa9ecb..611fd6b58` | 15 | `235498e35` (`f1b8150a7`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…4 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices; MUL_MAT full `3116/3116`, MUL_MAT_FUSION `1982/1982`; width probe PASS (P=256/508 maxdiff 0); `gate-gdn-epi` PASS (+`GPU_MERGED=0,1,2`); `gate-kv-admit` PASS + `--self-test` PASS (23 failing checks); `gate-server-text-reuse` 20/20; `gate-cache-ram` PASS; `gate-prefill-fairness`/`duty`/`progress` PASS; `test-server-component` 79/582; `test-kv-cache` PASS; `test-arg-parser` OK; `test-llama-archs` 15/15; `test-mtmd-model` 98 OK; `test-mtmd-impl` 31/904; NemoChonk 3-GPU layer + MTP draft decode `48a3f7167b7e`; `gate-park-idle-slots` A–D + compaction PASS, E==E1 fails (baseline r578 reproduces; REPORTED); gfx1100 fingon PASS (FA 7936/7936, MUL_MAT_FUSION 1982/1982, MUL_MAT q8_0 133/133, 9B greedy `aa6691ba9089`, width probe PASS); gpu-faults clean; evidence recorded on `235498e35` | **DONE** 2026-12-20 |
 | **HOP-6** | `611fd6b58..3fc1b0741` | 8 | `bd295c793` (`b1adb77fc`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…5 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices; `gate-embeddings` 4/4 PASS (Qwen4 2048 vs 8192, MTP arm same `21760620d4ab`); `test-arg-parser`/`test-chat` PASS; `test-llama-archs` 32/32 + deepseek41 4/4; gfx1100 fingon PASS (FA `7936/7936`, 9B `aa6691ba9089`, arg-parser/chat OK); gpu-faults clean; evidence recorded on `bd295c793` | **DONE** 2026-12-20 |
-| **HOP-7** | `3fc1b0741..e3f4539a8` | 7 | — | — | — | — | **REQUIRED** | — | **PENDING** |
+| **HOP-7** | `3fc1b0741..e3f4539a8` | 7 | `7dc8e8b3` (`73de6c810`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…6 | **DONE** `set`=`9bde9cdfe` tree `7dc8e8b3` == carry | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; MUL_MAT `3116/3116` x3; MUL_MAT_ID `1764/1764` x3; `--check-groups` 39468 OK; `gate-tq` 18/18; `gate-meta-slot` PASS; graph-reuse census PASS; `validate-set` PASS; `check-offline-tests` PASS; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `7dc8e8b3` | **DONE** 2026-12-20 |
 | **HOP-8** | `e3f4539a8..58a8fd55d` | 15 | — | — | — | — | check | — | **PENDING** |
 | **HOP-9** | `58a8fd55d..b1c080690` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-10** | `b1c080690..67c5ad3dd` | 15 | — | — | — | — | – | — | **PENDING** |
@@ -491,6 +491,99 @@ No structural stop, no re-cut, no new decision needed.  D405 union implemented a
 `check-gen-docs.sh`; `check-offline-tests.sh` (accumulated `--dkl-probe`/`--probe-chunks`, `--moe-cache-fit`).
 
 ---
+
+---
+
+## HOP-7 — tests split, compute-buffer sharing, upstream CUDA TQ1_0/TQ2_0 (#84–#90, REQUIRED re-cut) — DONE 2026-12-20
+
+**Landed:** `3fc1b0741..e3f4539a8` (7 commits, #84–#90), carried via `hop.sh`. Carry tip
+`73de6c81086e3a02f8103251d2c5b4ae0204bbb2`, tree `7dc8e8b3b9da3b3d66f2c6de59e688928ca8dd56`.
+**Re-cut DONE:** `rebase-261220/set` tip `9bde9cdfeaf2adc125d2d0812dc872aa6771a35b`, tree `7dc8e8b3` == carry;
+`release.json` regenerated for base `e3f4539a8` (base_tree `521a92bf`), 20 official + 1 temporary = 21 default,
+0 optional, release string inherited `v20-c4b6890f8-r578`, derived tip `9bde9cdfe`.
+
+**Commits:** `ef5421c58` tests split into `tests/test-backend-ops/{attention,conv,fusion,gemm,recurrent,other,common,main,example}.cpp` (modify/delete on the old file), `87a9305f0` jinja dictsort, `c000059b9` llama do not share compute buffers with split mode tensor, `775593b4b` cuda add TQ1_0/TQ2_0 support, `baee2e4c9` ui sidebar spacing, `630552ef9` tests run test_share_prompt without op offload, `e3f4539a8` metal MUL_MAT_ID rows.  `origin/master` re-checked per T-42: still `18e1bd7e5`.
+
+**Conflict resolutions (union; delivery mechanism preserved):**
+- **`ef5421c58` tests split (D404/T-100):** never resurrected `tests/test-backend-ops.cpp`, never dropped a test.
+  Took upstream's split tree and CMakeLists; deleted the old `.cpp`; ported every delivery `+` line (1598 added
+  lines; 46 lines of the `test_case::eval` callback were de-indented -4 in `common.cpp`): harness hooks
+  `LLAMA_TEST_SEED`/`LLAMA_TEST_OP_NMSE`/`GDN_DBG_*` in `common.cpp`; `ggml-ext.h/ggml-hc.h/ggml-qsa.h`
+  includes in `common.h`; `test_hc_*`/`test_indexer_*`/`test_flash_attn_qsa` structs and cases into `fusion.cpp`
+  (whole-graph), `other.cpp` (new-op), `attention.cpp` (FA/QSA); `test_gated_delta_net*`/`test_argsort` etc. into
+  `recurrent.cpp`/`other.cpp`; block 0004's 15 q8_0/q4_0 K/V FA cases into `attention.cpp`; block 0006's 24 MMB
+  dense/routed cases into `gemm.cpp`/`fusion.cpp`; added `GGML_OP_FLASH_ATTN_QSA` to `test_op_group`'s attention
+  group, `group()` overrides for `test_gated_delta_net` (RECURRENT) and `test_indexer_fill` (OTHER), updated
+  `static_assert(GGML_OP_COUNT == 110)`; `--check-groups` passes all 39468 cases.
+- **`775593b4b` CUDA TQ1_0/TQ2_0 (D401/T-101):** delivery block `0009` stays the active TQ path (tq.cu/tq.cuh,
+  contributor authorship/credit, `GGML_CUDA_TQ`, `supports_op`/`ggml_cuda_mul_mat` routing, `gate-tq.sh`).
+  Upstream support is unioned additively: `convert.cu`/`dequantize.cuh`/`vecdotq.cuh`/`getrows.cu`/
+  `ggml-cuda.cu`/`mmq.cu`/`mmq-load-tiles.cuh`/`mmq-config-*.cuh`/`quantize-types.cuh`/`mmvq.cu` plus TQ template
+  instances.  `mmq.cuh`: kept the delivery 4-arg `ggml_cuda_mmq_util_funcs` (write_back + prec_src1) and added
+  upstream's TQ cases with Q8_0 dp4a/mma write-back; `mmvq.cu`: kept the delivery moved-selector headers and
+  ported upstream's TQ cases into `mmvq-vecdot.cuh`; `mmvq.cu` TQ switch calls adapted to the delivery
+  no-`type_dst` signature; `quantize.cu`: kept the delivery move of `mmq_get_q8_1_ds_layout` to
+  `quantize-types.cuh` and added the TQ ds-layout cases there; removed duplicate upstream TQ cases in
+  `convert.cu`/`getrows.cu` (delivery's existing row/kq cases kept); added `dequantize_tq{1,2}_0_float2` wrappers
+  in `convert.cu` to disambiguate the upstream float2 overload from the delivery template for the nc cast arms.
+  **D401 report:** no delivery TQ retirement.  Upstream's own `ggml_cuda_should_use_mmq` disables TQ MMQ on AMD
+  (`mmq_supported = !GGML_CUDA_CC_IS_AMD`), and the delivery `supports_op`/`mul_mat` dispatch routes TQ to
+  `tq.cu` on HIP; the upstream MUL_MAT TQ arm is therefore inert on this RDNA delivery and there is no competing
+  dispatch.  `gate-tq.sh` **PASS 18/18** (NMSE exactly 0 on 61 MUL_MAT + 16 GET_ROWS, three-arm text identity,
+  census default/fuse-off/CPU-off, dense neutrality) — delivery TQ remains the measured, bit-identical path.
+- **`c000059b9` compute-buffer sharing (T-106):** union in `src/llama-context.cpp`: the delivery's Meta-backend
+  decline and `LLAMA_SHARE_COMPUTE_BUFFERS=0` kill switch stay in `sched_shareable()`, upstream's
+  `LLAMA_SPLIT_MODE_TENSOR` decline stays in `sched_shared_parent()`; neither hides the other.  `gate-meta-slot.sh`
+  **PASS** (plain == mtp_fused == mtp_chain `50ef4385ff0b`, role arm diverges `a3165603391a`), graphs-reused census
+  **PASS** (Qwen4-35B-A3B Q4_K_M + MTP sidecar 3-GPU tensor: Meta-decline line fired, `graphs reused=3`,
+  `reallocs=0/2`).
+- Other commits (`87a9305f0`, `baee2e4c9`, `630552ef9`, `e3f4539a8`) auto-merged; `test_share_prompt.py` adapted
+  to the new `tests/` layout with op offload disabled as upstream does.
+
+**T-3/T-74 audit:** delivery `+` multiset `DIFFERS` only on pre-existing hop residues and files where upstream
+added lines (measured delivery-line missing count 0 on `convert.cu`, `getrows.cu`, `mmq.cuh`,
+`quantize-types.cuh`, `quantize.cu`); T-74 missing delivery lines only the pre-existing re-expressions
+(`fattn-mma-f16.cuh`, `mmvq.cu`, `llama-context.cpp`, `qwen4exp.cpp`, `common/common.cpp`, `fattn.cu`, `mmid.cu`,
+`server-context.cpp`); all 1598 test-file added lines survive in the split group files (1552 exact + 46
+de-indented).  No delivery arm/knob/kernel/instance/block lost; MoE cache separate/dormant (D402), qwen4exp
+delivery graph intact (D403), D405 NextN union intact.
+
+**Re-cut (PROCEDURE.md §6):** rebuilt the 21-block chain on pristine `e3f4539a8` from the previous r578 line
+ownership mapped onto the carry tree (ownership reconstruction with git-simulated old-chain blame/deletion;
+test-split lines re-homed to the new group files; `common/arg.cpp` re-attributed with git Myers diff and old
+block-0000 fragments re-homed to block 0017; `quantize.cu` deletions to block 0007), then ran
+`scripts/recut-chain.py` with R2(c) symbol deferral (4 closure edges) to materialise `rebase-261220/set` at
+tree `7dc8e8b3` == carry tree.  `make-patches.sh`/`make-release.sh` regenerated patches, `rdna-boosts-all.patch`
+and `release.json`.  `validate-set.sh` **PASS** (strict 21/21 fresh tarball, tree match, closure strict **0**,
+syntax **72** <= ratchet 76, credit 0 debt, rung 0 unexplained with decision rows added, Windows/macro/churn
+checks OK); `check-block-closure.py --strict` 0; `check-credit.sh` 0 debt; `check-gen-docs.sh` PASS (no docs
+regeneration needed); `check-offline-tests.sh` PASS (4 environment-exempt tests).
+- `patches/FILE-SET-RETIREMENTS.tsv`: 9 HOP-7 transition rows added (3 `tests/test-backend-ops.cpp` split
+  retirements for blocks 0000/0004/0006; 6 attribution SHrunk rows: topk-moe 0000, ggml.c 0001/0010,
+  dsv4-hc.cu 0001, ggml-backend-meta.cpp 0003, topk-moe 0003 rows).
+- `patches/BLOCK-CLOSURE-ALLOW.tsv`: 2 HOP-7 attribution rows added (`TOPK_MOE_SUM_ROWS_SHORT_NCOLS` block 0003 ->
+  0006, `dsv4_f2bf` block 0010 -> 0012).
+- `scripts/check-hub-header-churn.py`: on a re-base the previous tag's patches must be applied to the previous
+  tag's own `release.json.base`, not the new base (the old 0003 patch cannot apply to drifted e3f4539a8 hub
+  headers).  Minimal per-side base fix; re-base-aware churn check then PASS.
+
+**Verification on tree `7dc8e8b3`:**
+- `tools/preserve.py --before 3fc1b0741 b1adb77fc --after e3f4539a8 HEAD` **PASS** (0 LOST/0 RENAMED; 7733 FA
+  instances, 1195 added files, 19 CLI options, 204 defines, 619 env vars; 24 pre-existing dead tile instances).
+- `~/bin/build-llama-rocm` (`all`) **ok** at tree; `--check-groups` 39468/39468 correct groups.
+- coherence 4B Q8_0 3-GPU tensor seed42 `1c5d32ac537d` == HOP-0…6.
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` against existing base (not re-recorded).
+- `test-backend-ops`: `FLASH_ATTN_EXT` **7992/7992** x3 devices, `MUL_MAT` **3116/3116** x3, `MUL_MAT_ID`
+  **1764/1764** x3, 4/4 backends each.
+- `gate-tq.sh` **PASS** 18/18; `gate-meta-slot.sh` **PASS**; graph-reuse census **PASS**.
+- `check-offline-tests.sh` **PASS**; `check-gen-docs.sh` **PASS**; `check-credit.sh` **PASS**;
+  `check-block-closure.py --strict` **0**; `check-block-syntax.py` 72 <= 76; `validate-set.sh` **PASS**.
+- **Cross-arch fingon (gfx1100, ROCm 10.2.0-gfx1100, carry bundled/built):** build rc0; `--check-groups` 39468
+  OK; `FLASH_ATTN_EXT` **7936/7936**; `MUL_MAT` **3116/3116**; Qwen3.5-9B Q8_0 greedy `aa6691ba9089`.
+- `scripts/check-gpu-faults.sh` clean (kernel journal + all local/remote logs).
+- Evidence recorded on tree `7dc8e8b3b9da3b3d66f2c6de59e688928ca8dd56` for `coherence`, `gate-prefill-logits`,
+  `test-backend-ops`, `gate-tq`, `gate-meta-slot`, `graph-reuse-census`, `check-offline-tests`,
+  `check-gen-docs`, `check-gpu-faults`, `cross-arch-fingon`.
 
 ## HOP-4 … HOP-12 — carry notes
 

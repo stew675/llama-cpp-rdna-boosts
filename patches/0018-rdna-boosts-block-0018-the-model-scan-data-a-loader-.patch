@@ -1,4 +1,4 @@
-From b6c081184171aceb6c47cd1b6470bc65a1067d40 Mon Sep 17 00:00:00 2001
+From 4dc06134f07fd040aee2c56a274bff58a2b9af20 Mon Sep 17 00:00:00 2001
 From: overdoingism <overdoingism@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 16:42:27 +0800
 Subject: [PATCH 18/20] rdna-boosts: block 0018: the model scan: data a loader
@@ -109,7 +109,7 @@ Reported-by: DanoPTT <petrik@mms-softec.sk>
  common/chat.cpp                      | 675 ++++++++++++++++++++++++++-
  common/chat.h                        |  52 ++-
  common/common.cpp                    |   3 +-
- common/common.h                      |   9 +
+ common/common.h                      |  10 +
  examples/diffusion/diffusion-cli.cpp |   6 +-
  ggml/include/gguf.h                  |  28 ++
  ggml/src/gguf.cpp                    | 305 +++++++++++-
@@ -129,11 +129,11 @@ Reported-by: DanoPTT <petrik@mms-softec.sk>
  tools/mtmd/mtmd.h                    |   3 +
  tools/server/README.md               |   8 +-
  tools/tts/tts.cpp                    |   2 +-
- 25 files changed, 1838 insertions(+), 36 deletions(-)
+ 25 files changed, 1839 insertions(+), 36 deletions(-)
  create mode 100644 tests/test-model-scan.cpp
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
-index e71880dbb..ceb5a845e 100644
+index 10624bf53..1574a400e 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -156,6 +156,7 @@ endif()
@@ -145,7 +145,7 @@ index e71880dbb..ceb5a845e 100644
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
 diff --git a/common/arg.cpp b/common/arg.cpp
-index e2d1c601f..f12f920c6 100644
+index f35a9e943..e0b91a9de 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -14,6 +14,7 @@
@@ -156,7 +156,7 @@ index e2d1c601f..f12f920c6 100644
  #include <cinttypes>
  #include <climits>
  #include <cmath>
-@@ -3294,6 +3295,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3313,6 +3314,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.fit_params_min_ctx = value;
          }
      ).set_env("LLAMA_ARG_FIT_CTX"));
@@ -202,7 +202,7 @@ index e2d1c601f..f12f920c6 100644
      add_opt(common_arg(
          {"--check-tensors"},
          string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
-@@ -4555,9 +4595,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4588,9 +4628,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          string_format(
              "KV cache data type for K for the draft model\n"
              "allowed values: %s\n"
@@ -1009,10 +1009,10 @@ index e4e4aaf54..afc82f0cb 100644
  // override special tokens for testing
  void        common_chat_templates_set_specials(struct common_chat_templates * tmpls, common_peg_tokens specials);
 diff --git a/common/common.cpp b/common/common.cpp
-index 301c673cd..9df39a6e3 100644
+index 26713a505..1833ce243 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -2239,6 +2239,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2698,6 +2698,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      }
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
@@ -1020,7 +1020,7 @@ index 301c673cd..9df39a6e3 100644
      mparams.use_extra_bufts = !params.no_extra_bufts;
      mparams.no_host         = params.no_host;
  
-@@ -2259,7 +2260,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2718,7 +2719,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -1030,10 +1030,10 @@ index 301c673cd..9df39a6e3 100644
  
      return mparams;
 diff --git a/common/common.h b/common/common.h
-index 6877ec350..258105cad 100644
+index 4d8b6c953..1e3be7b24 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -708,6 +708,9 @@ struct common_params {
+@@ -712,6 +712,9 @@ struct common_params {
      bool no_kv_offload     = false; // disable KV offloading
      bool warmup            = true;  // warmup run
      bool check_tensors     = false; // validate tensor data
@@ -1043,10 +1043,11 @@ index 6877ec350..258105cad 100644
      bool no_op_offload     = false; // globally disable offload host tensor operations to device
      bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
      bool no_host           = false; // bypass host buffer allowing extra buffers to be used
-@@ -718,6 +721,12 @@ struct common_params {
+@@ -721,6 +724,13 @@ struct common_params {
+ 
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
- 
++
 +    // `--kv-attendance-pool` (the `--kv-region-pool` spelling is kept as an alias): the ATTENDANCE POOL --
 +    // the attention KV as an AUTHORITATIVE pinned host MIRROR plus a compact device pool of indexer pages
 +    // that the sparse QSA decode arm resolves through.  0 = off, non-zero = on.  Only a qwen4exp trunk cache
@@ -1508,7 +1509,7 @@ index 84e145b0a..512c2607d 100644
  
  void gguf_free(struct gguf_context * ctx) {
 diff --git a/include/llama.h b/include/llama.h
-index 5217bfddf..4f1c2aa96 100644
+index 1f4073a95..4ab7e1040 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -420,6 +420,8 @@ extern "C" {
@@ -1533,10 +1534,10 @@ index 815ad34a8..21f026511 100644
          bool load_mtp,
          bool allow_nextn_cpu_offload,
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 6a0b055cc..e62e38864 100644
+index 54868abd6..53aa079cc 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -3251,7 +3251,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
+@@ -3426,7 +3426,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
      const llama_model_kv_override * kv_overrides = params->kv_overrides;
      std::vector<std::string> splits = {};
      llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
@@ -1561,7 +1562,7 @@ index 5af1d9e2d..df169cb57 100644
          ml.lazy.managed_budget  = params.lazy_mode == LLAMA_LAZY_MODE_AUTO ? llama_lazy_managed_budget() : 0;
  
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 83d193265..35789c6e2 100644
+index 1d8266a41..153ed300a 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -349,6 +349,7 @@ llama_test_cmd(python3
@@ -2152,7 +2153,7 @@ index 000000000..994971109
 +    return 0;
 +}
 diff --git a/tools/cli/README.md b/tools/cli/README.md
-index 16ba7f72c..a4b8d44b2 100644
+index 870011da6..d39887d24 100644
 --- a/tools/cli/README.md
 +++ b/tools/cli/README.md
 @@ -67,10 +67,9 @@
@@ -2165,10 +2166,10 @@ index 16ba7f72c..a4b8d44b2 100644
  | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 +| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 +| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
  | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
- | `-sm, --split-mode {none,layer,row,tensor,relaxed-tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU<br/>  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU<br/>  on backends whose src1 rescale is non-linear; needed for the MoE amax arches (flint, mellum,<br/>  mistral4), which plain tensor split refuses<br/>(env: LLAMA_ARG_SPLIT_MODE) |
-@@ -79,6 +78,9 @@
+@@ -80,6 +79,9 @@
  | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
  | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
  | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
@@ -2179,7 +2180,7 @@ index 16ba7f72c..a4b8d44b2 100644
  | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
  | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
 diff --git a/tools/completion/README.md b/tools/completion/README.md
-index 9fabe1857..4746257c3 100644
+index 164afa080..d4bda2eec 100644
 --- a/tools/completion/README.md
 +++ b/tools/completion/README.md
 @@ -150,10 +150,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
@@ -2192,10 +2193,10 @@ index 9fabe1857..4746257c3 100644
  | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 +| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 +| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
  | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
- | `-sm, --split-mode {none,layer,row,tensor,relaxed-tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU<br/>  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU<br/>  on backends whose src1 rescale is non-linear; needed for the MoE amax arches (flint, mellum,<br/>  mistral4), which plain tensor split refuses<br/>(env: LLAMA_ARG_SPLIT_MODE) |
-@@ -162,6 +161,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+@@ -163,6 +162,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
  | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
  | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
  | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
@@ -2240,7 +2241,7 @@ index 4e219c90b..7f4852470 100644
              // non-causal models need the whole image in one ubatch
              const int n_ubatch = llama_n_ubatch(lctx);
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index d1594d5cd..b26c1c8ba 100644
+index 13a718051..419e3b8f5 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -24,6 +24,100 @@
@@ -2363,7 +2364,7 @@ index d1594d5cd..b26c1c8ba 100644
          if (!ctx_gguf.get()) {
              throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
          }
-@@ -4721,11 +4816,14 @@ struct mtmd_model_loader {
+@@ -4732,11 +4827,14 @@ struct mtmd_model_loader {
                  total_data_size += ggml_nbytes(t);
              }
  
@@ -2381,7 +2382,7 @@ index d1594d5cd..b26c1c8ba 100644
                  size_t data_loaded = 0;
                  for (auto & t : tensors_to_load) {
                      ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-@@ -4756,6 +4854,12 @@ struct mtmd_model_loader {
+@@ -4767,6 +4865,12 @@ struct mtmd_model_loader {
                      }
                  }
                  LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
@@ -2394,7 +2395,7 @@ index d1594d5cd..b26c1c8ba 100644
              } else {
                  LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
              }
-@@ -4922,7 +5026,20 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
+@@ -4933,7 +5037,20 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
      mtmd_model_loader loader(fname,
          /* skip_tensors */ false,
          params.progress_callback,
@@ -2417,7 +2418,7 @@ index d1594d5cd..b26c1c8ba 100644
      auto load = [&](mtmd_modality modality) {
          auto model = std::make_unique<mtmd_model>();
 diff --git a/tools/mtmd/mtmd-model.h b/tools/mtmd/mtmd-model.h
-index 93d715a8c..0d84884e7 100644
+index 1154b177e..2bccc4449 100644
 --- a/tools/mtmd/mtmd-model.h
 +++ b/tools/mtmd/mtmd-model.h
 @@ -7,6 +7,7 @@
@@ -2428,7 +2429,7 @@ index 93d715a8c..0d84884e7 100644
  #include <vector>
  #include <unordered_set>
  #include <cstdint>
-@@ -1252,6 +1253,7 @@ struct mtmd_model {
+@@ -1279,6 +1280,7 @@ struct mtmd_model {
      bool flash_attn_auto = true; // false: MTMD_FLASH_ATTN_TYPE_AUTO resolves to disabled
  
      // weights
@@ -2436,7 +2437,7 @@ index 93d715a8c..0d84884e7 100644
      ggml_context_ptr        ctx_data;
      ggml_backend_buffer_ptr buf;
      std::map<ggml_backend_dev_t, size_t> mem_weights;
-@@ -1696,6 +1698,7 @@ struct mtmd_model_params {
+@@ -1723,6 +1725,7 @@ struct mtmd_model_params {
      int32_t image_min_tokens = -1;
      int32_t image_max_tokens = -1;
      bool no_alloc = false; // only create the tensors, do not read their data
@@ -2479,7 +2480,7 @@ index ff2edf984..81d7e6a6d 100644
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/README.md b/tools/server/README.md
-index 84c26548b..5fee692b0 100644
+index 22e42d2d8..60e5b9ab0 100644
 --- a/tools/server/README.md
 +++ b/tools/server/README.md
 @@ -84,10 +84,9 @@ For the full list of features, please refer to [server's changelog](https://gith
@@ -2492,10 +2493,10 @@ index 84c26548b..5fee692b0 100644
  | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the LAST N trunk layers in the CPU (set<br/>LLAMA_HOST_EXPERTS_FROM_END=0 to restore the historical first-N placement)<br/>(env: LLAMA_ARG_N_CPU_MOE) |
 +| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 +| `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
  | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
  | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
- | `-sm, --split-mode {none,layer,row,tensor,relaxed-tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU<br/>  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU<br/>  on backends whose src1 rescale is non-linear; needed for the MoE amax arches (flint, mellum,<br/>  mistral4), which plain tensor split refuses<br/>(env: LLAMA_ARG_SPLIT_MODE) |
-@@ -96,6 +95,9 @@ For the full list of features, please refer to [server's changelog](https://gith
+@@ -97,6 +96,9 @@ For the full list of features, please refer to [server's changelog](https://gith
  | `-fit, --fit [on\|off]` | whether to adjust unset arguments to fit in device memory ('on' or 'off', default: 'on')<br/>(env: LLAMA_ARG_FIT) |
  | `-fitt, --fit-target MiB0,MiB1,MiB2,...` | target margin per device for --fit, comma-separated list of values, single value is broadcast across all devices, default: 1024<br/>(env: LLAMA_ARG_FIT_TARGET) |
  | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |

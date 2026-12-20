@@ -1,4 +1,4 @@
-From eddbea6553844c11f6d4fe15b0f3f0b52441fb94 Mon Sep 17 00:00:00 2001
+From a16685d38229693460b764b9689062618c3f27e9 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -59,19 +59,20 @@ contributor's Windows WDDM arms (2x R9700, Qwen3.8-27B / Qwen4-35B-A3B) remain t
 Linux arms on gfx1201 are +5.1% pp512 for 2 GPUs and +7.8% for 3 GPUs over baseline, with the prefill-logit
 points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1736 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1737 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |    4 +
+ ggml/src/ggml-cuda/mmvf.cu          |   15 +
  tools/server/server-context.cpp     |    2 +
- 4 files changed, 1766 insertions(+), 6 deletions(-)
+ 5 files changed, 1782 insertions(+), 6 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 new file mode 100644
-index 000000000..67592c5a0
+index 000000000..e3f491f94
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -0,0 +1,1736 @@
+@@ -0,0 +1,1737 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -145,6 +146,7 @@ index 000000000..67592c5a0
 +
 +static __device__ __forceinline__ void ggml_cuda_ar_signal_set(int * p, int token) {
 +    *(volatile int *)p = token;
++}
 +static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
 +    return *(const volatile int *)p;
 +}
@@ -175,7 +177,6 @@ index 000000000..67592c5a0
 +// Env var GGML_CUDA_AR_COPY_CHUNK_BYTES can override with a fixed value.
 +static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
 +    static_cast<int>((GGML_CUDA_AR_COPY_MAX_BYTES + GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN - 1) /
-+                    GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
 +
 +
 +
@@ -1432,6 +1433,7 @@ index 000000000..67592c5a0
 +// of it can serve every rank of a split that spans per-arch libraries; `ggml_cuda_ar_allreduce` below is the
 +// delivery's caller and derives those arguments from its tensors and its contexts.
 +        ggml_cuda_ar_pipeline * p,
++        const bool *            compute_flags) {
 +    GGML_ASSERT(p != nullptr);
 +    const int n = p->n_devices;
 +    GGML_ASSERT(n >= 2);
@@ -1881,11 +1883,47 @@ index 76205d323..ab1d8e688 100644
 +
 +// Called by the CUDA backend during graph capture.  No-op when no hook is
 +// registered for `device` (the common case).
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 88d04d841..609bcd9a7 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -18,6 +18,7 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
+ }
+ 
+ int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
++static __device__ __forceinline__ float mmvf_op_sigmoid(float x) {
+ }
+ template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
+           bool gate_beta = false, bool sig_mul_add = false, typename T_y = float>
+@@ -666,9 +667,23 @@ void launch_mul_mat_vec_f_cuda(
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+ 
++    if constexpr (!is_multi_token_id && std::is_same_v<T_y, float> &&
++            (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) && std::is_same_v<type_acc, float>) {
++        if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 && ids == nullptr && !has_fusion &&
++            niter_best == 1 && nrows >= 3072 && (block_size_best/warp_size)*ncols_dst <= 36) {
++            const auto vb_launch = [&](auto vb_tag) {
++                if constexpr ((c_vb/32)*ncols_dst <= 36) {
++                    ggml_cuda_kernel_launch(mul_mat_vec_f_vb<T, ncols_dst, c_vb, vb_rpb>, vb_params,
++                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++                } else {
++            };
++            switch (block_size_best) {
++            }
+     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
+     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
+     const dim3 block_dims(block_size_best, 1, 1);
++    if (fusion.sma_dst != nullptr) {
++    }
+     if (ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f")) {
+     switch (block_size_best) {
+         case   32: {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 41f03cfca..57c6c28f8 100644
+index 935bcffbb..e88f32f37 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1411,7 +1411,9 @@ private:
+@@ -1456,7 +1456,9 @@ private:
                  const bool state_on_device = !params_base.no_kv_offload && params_base.n_gpu_layers != 0;
                  ggml_backend_dev_t gpu = state_on_device ? spec_ckpt_gpu() : nullptr;
                  if (gpu == nullptr) {
