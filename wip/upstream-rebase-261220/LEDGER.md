@@ -15,7 +15,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-1** | `c4b6890f8..4e3b93a46` | 15 (+1 tip fixup `c56c10187` = `2d69dd657`) | `59750de94` (`c56c10187`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; MUL_MAT_ID `1701/1701`; gpu-faults clean; evidence recorded on `59750de94` | **DONE** 2026-12-20 |
 | **HOP-2** | `4e3b93a46..b8d32bd4f` | 15 | `e0de758ac` (`657795dd6`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1/HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; `gate-glu-inplace` PASS (test-alloc 41 cases + non-vacuity, saving 149.60 MiB, dense/MoE text identical); `test-mtmd-model` 98 OK / 0 FAIL; gpu-faults clean; evidence recorded on `e0de758ac` | **DONE** 2026-12-20 |
 | **HOP-3** | `b8d32bd4f..be2804a4b` | 14 (+1 skipped: `2d69dd657` already carried) | `967ae6c45` (`b6c751907`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0/1/2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; ARGMAX+CROSS_ENTROPY_LOSS 4/4; MUL_MAT q8_0 133/133; `gate-lora-fusion` PASS; `gate-kv-residency` PASS (documented gfx1201 setting); width probe PASS; `test-quantize-target` 32/228; `test-mtmd-model` 98 OK; gfx1100 fingon arm PASS; gpu-faults clean; evidence recorded on `967ae6c45` | **DONE** 2026-12-20 |
-| **HOP-4** | `be2804a4b..f6caa9ecb` | 15 | — | — | — | — | – | — | **PENDING** |
+| **HOP-4** | `be2804a4b..f6caa9ecb` | 15 | `9b751988a` (`89ada0370`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0/1/2/3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices (+10 indexed-bias cases); MUL_MAT_ID `1728/1728` x3; MUL_MAT q8_0 `133/133`; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `test-fusion-gate-beta-multiseq` `77/77`; `test-mtmd-model` `98 OK`; `test-arg-parser` OK; `test-llama-archs` (aion/exaone4/maion-coder/qwen35moe) `16 OK`; `gate-moe-cache-cli` A-E PASS (F SKIP, no prefix binary); gfx1100 fingon arm PASS (FA `7936/7936`, MUL_MAT q8_0 `133/133`, 9B Q8_0 greedy `aa6691ba9089`); gpu-faults clean; evidence recorded on `9b751988a` | **DONE** 2026-12-20 |
 | **HOP-5** | `f6caa9ecb..611fd6b58` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-6** | `611fd6b58..3fc1b0741` | 8 | — | — | — | — | – | — | **PENDING** |
 | **HOP-7** | `3fc1b0741..e3f4539a8` | 7 | — | — | — | — | **REQUIRED** | — | **PENDING** |
@@ -201,6 +201,124 @@ quant predicate functions' lines, names absent from HEAD — T-115), `mmvq.cu` (
   `check-gpu-faults`, `cross-arch-fingon`.
 
 No structural stop, no re-cut, no decision needed.
+
+
+---
+
+## HOP-4 — compiler warnings, `--moe-cache-fit` (D402), FA indexed-bias MMA, Aion/qwen35moe/EXAONE4 (#46–#60) — DONE 2026-12-20
+
+**Landed:** `be2804a4b..f6caa9ecb` (15 commits, #46–#60), all carried via `hop.sh` (no skips). Carry tip
+`89ada03709257b10cee8feb2d91559b2b816f324`, tree `9b751988afc74423cc0ff0af4973e1511ccff1c2`.
+
+**Commits:** `60b2c9740` ci workers, `9bc3a151d` jinja `in` fix, `8ba0c502e` vendored cpp-httplib 0.71.0,
+`34100709e` cuda/ggml compiler warnings (14 shared files), `77aef257b` Aion Instruct, `fdaa26431` convert
+chat_template.jinja, `0c93da0d7` `--moe-cache-fit` (18 shared files, D402), `7b6f97fc5` CUDA indexed bias in FA
+MMA f16 (4 shared files), `1c22f13f1` qwen35moe merged `qkv_gate`/`ssm_beta_alpha_cat`, `ce045362e` server
+realtime UTF-8, `3c7ab9acc` ci workspace ownership, `38edfd25b` codeowners, `6a56d78b9` chat autoparser string
+tool args, `e1c548b6b` mtmd BF16 pixtral accumulation, `f6caa9ecb` EXAONE4 sliding window from GGUF.
+
+**Conflicts and resolutions (union, delivery mechanism preserved):**
+- **`34100709e` (cuda/ggml warnings, 4 conflicted of 14 shared):**
+  - `fattn-mma-f16.cuh`: kept delivery's RDNA4 band fetch-ahead helpers and widened `get_*` calls; added
+    upstream's `flash_attn_ext_f16_add_bias` helper and `bias_indexed` template param on the delivery's `iter`
+    signature; kept delivery's `derived.cell_pos != nullptr` mask condition; dropped upstream's duplicate
+    `KV_indirection` (the delivery replaced that loader mechanism with `kv_native` loaders — T-115).
+  - `mmid.cu`: kept delivery's `mm_ids_write_tile_spec` helper and `expert_bounds` block; applied upstream's
+    warning cast `int(fastdiv(...) * tile_width.z)` inside that moved helper.
+  - `mmvq.cu`: kept delivery's `result_val`/`use_scale`/`use_dst_gate` fusion block; applied upstream's
+    `uint32_t(i)` cast to the row predicate.
+  - `ggml-hip/CMakeLists.txt`: kept the delivery per-arch variant block and added upstream's
+    `target_compile_options(ggml-hip PRIVATE "-include" .../device-pass.h)` after `ggml_add_backend_library`.
+  - Auto-merged upstream-only hunks: `GGML_IS_DEVICE_COMPILE` guards (`ggml.h`/`ggml-backend.h`), new
+    `device-pass.h`, `no_device_code` `int` return, `convert.cu` `const int *`, `fattn-common.cuh` cast,
+    `lightning-indexer.cu` `GGML_UNUSED_VARS`, `mmf.cuh` casts + 16 `mmf-instance-ncols_*` semicolons,
+    `mmvf.cu`/`norm.cu` `[[maybe_unused]]`, `upscale`/`col2im-1d`/`ssm-conv`/`sleep` warning fixes.
+- **`0c93da0d7` (`--moe-cache-fit`, D402 — upstream engine whole/separate/dormant):**
+  - `common/fit.h`: union struct `common_fit_extra_model` — `shares_compute` (upstream) + `reserve_bytes`
+    (delivery) in field order.
+  - `common/common.cpp`: kept delivery `common_draft_reserve_derive` and appended upstream's
+    `common_moe_cache_fit`; `common_fit_extra_model` initializer union in field order (`shares_compute`,
+    `reserve_bytes`).
+  - `src/llama-ext.h` / `src/llama-model.h` / `src/llama-model.cpp`: kept delivery
+    `llama_model_has_kv_indexer`, `max_host_weight_tensor_bytes`, `max_host_expert_slice_bytes`,
+    `kv_cache_split_mirrored`; appended upstream `llama_model_lazy_size` / `lazy_size()`.
+  - `src/llama-context.cpp`: moved the delivery Meta-backend decline into upstream's new
+    `sched_shareable()` (alongside `LLAMA_SHARE_COMPUTE_BUFFERS=0` and `pipeline_parallel`), so
+    `sched_shared_parent()` keeps the delivery kill-switch and Meta decline while taking upstream's shared
+    `ok` check.
+  - `common/arg.cpp`: `--moe-cache-cpu-share` handler keeps delivery
+    `common_params_moe_cache_cpu_share` (accepted-and-ignored + stderr notice) and also records upstream's
+    `moe_cache_fit_keep.cpu_share = true`; upstream's `--moe-cache-fit` option and the other
+    `moe_cache_fit_keep.*` flags applied; delivery `--moe-cache-mib` translation untouched.
+  - `tools/{cli,completion,server}/README.md`: kept the delivery help rows and added the `--moe-cache-fit`
+    row. **Owed at re-cut:** regenerate generated docs (`llama-gen-docs`) + `scripts/check-gen-docs.sh`
+    (HOP-3's `--dkl-probe`/`--probe-chunks` and HOP-4's `--moe-cache-fit` together).
+  - Delivery's two edits in `src/llama-moe-cache.cpp` verified intact (`llm_split_mode_is_tensor_like(
+    model.split_mode())`, `GGML_OP_RESHAPE` `sel` cross-check); upstream engine stays dormant (`moe_cache_fit`
+    default false, `moe_cache_size` default 0). `fit.cpp`/`speculative.cpp`/`llama-context.h`/
+    `llama-moe-cache.cpp`/`server-context.cpp`/`test-arg-parser.cpp` auto-merged (read; additive).
+- **`7b6f97fc5` (FA indexed bias in MMA f16, block `0004`, 18 conflicts in `fattn-mma-f16.cuh`, 2 in
+  `fattn.cu`):**
+  - `fattn-mma-f16.cuh`: added `bias_indexed` template param + `bias` argument through the delivery's
+    reworked `iter` / `process_tile` / `flash_attn_ext_f16` and every call site (stream-k, kq-block skip,
+    RDNA4 band and AMD band branches, NO_DEVICE_CODE lists); kept the delivery band helpers, band fetch-ahead
+    kernel/TU and `band_wide`; upstream's `flash_attn_ext_f16_add_bias` applied at the 3 mask-add sites; kernel
+    split into `case_impl<..., bias_indexed, band_wide>` plus the `flash_attn_ext_mma_f16_case` wrapper that
+    dispatches on `ggml_flash_attn_ext_bias_is_indexed` for `ncols2 == 1 && (DKQ == 64 || 128)`.
+  - `fattn.cu`: `use_gqa_opt` adds `!ggml_flash_attn_ext_bias_is_indexed(dst)`; the indexed-bias branch keeps
+    the delivery rows refusal + head/softcap gate + single-token VEC rule, adds upstream's Turing+/Volta MMA
+    choice (`Q->ne[1] >= 64`) and keeps TILE on AMD (delivery RDNA dispatch untouched);
+    `can_use_vector_kernel` gains `!bias_indexed`.
+  - `tests/test-backend-ops.cpp` (+10 indexed-bias cases) and `scripts/hip/gcn-cdna-metrics.py` auto-merged.
+  - Mixed K/V dispatch/instances did not move (`ggml_cuda_fattn_tile_type_V`, mixed predicate and instance
+    list untouched), so `gate-mixed-kv` is not applicable; FA op matrix + `preserve.py` (7733 instances) cover.
+- **`1c22f13f1` qwen35moe:** `src/models/qwen35moe.cpp` auto-merged — upstream's optional merged
+  `attn_qkv_gate` (`wqkv_z`) and `ssm_beta_alpha_cat` branches fall back to the delivery's separate tensors
+  when absent. Local qwen35moe GGUFs are all separate-tensor format, so the new merged branch is upstream-only
+  and not exercised by a local model. `gate-gdn-epi.sh` PASS + `test-fusion-gate-beta-multiseq` PASS.
+- **Shared-file read (T-3):** `77aef257b` (Aion) additive tables/vocab; `f6caa9ecb` EXAONE4 test update;
+  `ce045362e` server UTF-8 test addition — all auto-merged with zero delivery lines missing (T-74).
+
+**T-3 / T-74 audit:** multiset `DIFFERS` only on resolved/known files; every delivery `+` line accounted
+individually: `common/common.cpp` (initializer alignment), `src/llama-context.cpp` (`return false` in
+`sched_shareable`), `ggml/src/ggml-cuda/fattn.cu` (comment + indexed-bias union lines),
+`ggml/src/ggml-cuda/fattn-mma-f16.cuh` (template/arg lines re-expressed with `bias_indexed`/`bias`),
+`ggml/src/ggml-cuda/mmid.cu` (`int()` cast in moved helper), `ggml/src/ggml-cuda/mmvq.cu` (pre-existing
+HOP-1 re-expressions), `ggml/src/ggml-cuda/fattn-tile.cu` (pre-existing T-115 deletion),
+`tests/CMakeLists.txt` (pre-existing indentation).
+
+**Verification on tree `9b751988a`:**
+- `tools/preserve.py --before be2804a4b b6c751907 --after f6caa9ecb HEAD` **PASS** (7733 FA instances, 1195
+  added files, 19 CLI options, 204 defines, 619 env vars; 0 LOST/0 RENAMED; 24 pre-existing unreachable tile
+  instances noted).
+- `~/bin/build-llama-rocm` (`all`) **ok**.
+- coherence `1c5d32ac537d` == HOP-0/1/2/3 baseline.
+- `scripts/gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` against the existing base (not re-recorded).
+- `test-backend-ops`: `FLASH_ATTN_EXT` **7992/7992** on each of 3 devices, 4/4 backends (+10 indexed-bias
+  cases); `MUL_MAT_ID` **1728/1728** x3 devices; `MUL_MAT -p type_a=q8_0` **133/133**.
+- `scripts/gate-gdn-epi.sh` **PASS** with `GPU_MERGED=0,1,2` (the merged Qwen4 Q8_0 model is ~35 GiB and OOMs
+  on the default single-card pin `GPU=0` — environment fact; all three arms fire in decode + verify and are
+  bit-identical to their fused-off chains at ub 2/4/8/512, GPU faults clean).
+- `test-fusion-gate-beta-multiseq` **PASS** (77/77 shapes fused, 0 failed).
+- `test-mtmd-model` **98 OK / 0 FAIL / 4 TODO / 1 not covered** (e1c548b6b mtmd BF16 pixtral).
+- `test-arg-parser` **all tests OK** (upstream `--moe-cache-fit` assertions + delivery `--moe-cache-cpu-share`).
+- `test-llama-archs -a 'aion|qwen35moe|exaone4'` **16/16 OK** (also covers `maion-coder` via regex).
+- `scripts/gate-moe-cache-cli.sh`: arms **A-E all PASS** (notices visible without `-lv`, `--moe-cache-mib`
+  total/division/census, `--moe-cache-cpu-share` accepted+ignored B11, negative-id readback); **F SKIP** — no
+  pre-fix r506 llama-cli on this box (recorded `REPORTED`, not a vacuous PASS).
+- **Cross-arch (fingon, gfx1100, ROCm 10.2.0-gfx1100, carry bundled and built):** build **ok**; 9B Q8_0 greedy
+  `aa6691ba9089` == gfx1201/HOP-3 (with `ROCBLAS_USE_HIPBLASLT=0`); `FLASH_ATTN_EXT` **7936/7936**;
+  `MUL_MAT -p type_a=q8_0` **133/133**. (`halo` not run — gfx1151 build was at the r578 baseline, and the
+  RDNA3 WMMA path is covered by gfx1100.)
+- `scripts/check-gpu-faults.sh --since '4 hours ago'` clean (kernel journal + all hop-4 local logs).
+- Evidence recorded via `scripts/gate-evidence.sh record --tree 9b751988a...` for `coherence`,
+  `gate-prefill-logits`, `test-backend-ops`, `gate-gdn-epi`, `test-mtmd-model`, `test-arg-parser`,
+  `test-fusion-gate-beta-multiseq`, `test-llama-archs`, `check-gpu-faults`, `cross-arch-fingon`, and
+  `gate-moe-cache-cli` (`REPORTED`, F skip note).
+
+No structural stop, no re-cut, no decision needed. Owed at re-cut: regenerate generated docs +
+`check-gen-docs.sh` and `check-offline-tests.sh` (now includes `--dkl-probe`/`--probe-chunks` from HOP-3 and
+`--moe-cache-fit` from HOP-4).
 
 ---
 
