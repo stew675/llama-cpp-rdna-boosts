@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Sat, 19 Dec 2026 06:48:40 +0100
+Subject: [PATCH] tests : recurrent-state-depth knows the kernel switch at 8
+ columns as well as at 32
+
+The default gate (n_rs_seq 1..15) fails on a real quantized model on plain
+r555: 64 cases on Qwen3.8 27B GSQ-RCO IQ3_S, exactly those whose accepted
+prefix is 8 tokens or fewer behind a verify batch of 9 or more (n_rs_seq
+8..15, 8 rollbacks each). Quantized weights take MMVQ up to
+MMVQ_MAX_BATCH_SIZE = 8 (mmvq.cuh:7) and MMQ above, dense weights MMVF up to
+MMVF_MAX_BATCH_SIZE = 8 (mmvf.cuh:6); the narrow reference and the verify
+batch then sum in a different order. The small generated CI models do not
+show it. With a same-width reference for those cases
+(LLAMA_TEST_RS_EXACT_BAND=8) the gate passes with 0 failures on the same
+model, so the rollback is exact and the reference was at fault, as it was
+at 32 columns for the deep sweep (the previous patch).
+
+LLAMA_TEST_RS_EXACT_BAND is now a list of kernel switches, default 8,32;
+a case whose prefix and verify batch fall on two sides of any of them gets
+the same-width reference. "0" still gives the old narrow check.
+
+Assisted-by: Claude Opus 5.5
+---
+ tests/test-recurrent-state-depth.cpp | 59 ++++++++++++++++++----------
+ 1 file changed, 38 insertions(+), 21 deletions(-)
+
+diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp
+index 960416fd1..04ec7f654 100644
+--- a/tests/test-recurrent-state-depth.cpp
++++ b/tests/test-recurrent-state-depth.cpp
+@@ -23,17 +23,21 @@
+ // leaves every default case at 32.
+ //
+ // The reference decodes the accepted prefix in a narrower batch than the verify batch, so it is exact only while
+-// the backend computes both widths with the same kernels.  ggml-cuda does not across 32 tokens: a dense BF16
+-// weight (qwen35 ssm_alpha and ssm_beta) takes the decode kernel MMVF up to MMVF_MAX_BATCH_SIZE_FLAT = 32 columns
+-// (mm.cu, ne11_mmvf) and from 33 the BF16 GEMM of the BLAS path, or MMB with ROCBLAS_USE_HIPBLASLT=0
+-// (mmb.cu, mmb_bf16_min_t), both of which read the activations as BF16 where MMVF reads them as F32.  A deep case
+-// whose prefix fits in that band while the verify batch does not (depth 63: rollback 32..63) therefore checks
+-// against a reference of the verify batch's width instead: the accepted prefix followed by a different tail of
+-// the same length, rolled back by the same amount.  The same kernels compute the prefix rows in both (every row
+-// is causal and the matmuls are per column), so the replay must match bit for bit, and a removed token that
+-// leaks into the kept state shows as a diff since the two removed tails differ.
+-//   LLAMA_TEST_RS_EXACT_BAND=32       the widest batch the backend computes with its decode kernels; 0 = always
+-//                                     the narrow reference (the old check, which also tests batch-width parity)
++// the backend computes both widths with the same kernels.  ggml-cuda switches kernel at two widths:
++// - 8 columns: quantized weights take MMVQ up to MMVQ_MAX_BATCH_SIZE = 8 and MMQ above, dense weights MMVF up to
++//   MMVF_MAX_BATCH_SIZE = 8 (mmvq.cuh, mmvf.cuh); the two sides sum in a different order.  On a real quantized
++//   model (Qwen3.8 27B IQ3_S) this alone fails the default gate in 64 cases, exactly those with a prefix of 8
++//   tokens or fewer behind a verify batch of 9 or more (n_rs_seq 8..15); the small generated CI models do not show it.
++// - 32 columns: a dense BF16 weight (qwen35 ssm_alpha and ssm_beta) takes MMVF up to MMVF_MAX_BATCH_SIZE_FLAT = 32
++//   (mm.cu, ne11_mmvf) and from 33 the BF16 GEMM of the BLAS path, or MMB with ROCBLAS_USE_HIPBLASLT=0
++//   (mmb.cu, mmb_bf16_min_t), both of which read the activations as BF16 where MMVF reads them as F32.
++// A case whose prefix and verify batch fall on two sides of one of these widths therefore checks against a
++// reference of the verify batch's width instead: the accepted prefix followed by a different tail of the same
++// length, rolled back by the same amount.  The same kernels compute the prefix rows in both (every row is causal
++// and the matmuls are per column), so the replay must match bit for bit, and a removed token that leaks into the
++// kept state shows as a diff since the two removed tails differ.
++//   LLAMA_TEST_RS_EXACT_BAND=8,32     the widths at which the backend switches kernel; 0 = always the narrow
++//                                     reference (the old check, which also tests batch-width parity)
+ 
+ #include "arg.h"
+ #include "common.h"
+@@ -90,18 +94,31 @@ static std::vector<uint32_t> rollbacks_of(uint32_t n_rs_seq) {
+     return out;
+ }
+ 
+-// the widest batch the backend computes with its decode kernels (ggml-cuda: MMVF_MAX_BATCH_SIZE_FLAT)
+-static uint32_t exact_band() {
+-    const char * env = getenv("LLAMA_TEST_RS_EXACT_BAND");
+-    return env != nullptr && *env != '\0' ? (uint32_t) std::atol(env) : 32;
++// the widths at which the backend switches kernel (ggml-cuda: MMVQ/MMVF_MAX_BATCH_SIZE, MMVF_MAX_BATCH_SIZE_FLAT)
++static const std::vector<uint32_t> & exact_bands() {
++    static const std::vector<uint32_t> bands = [] {
++        const char * env = getenv("LLAMA_TEST_RS_EXACT_BAND");
++        if (env == nullptr || *env == '\0') {
++            return std::vector<uint32_t> { 8, 32 };
++        }
++        return env_list("LLAMA_TEST_RS_EXACT_BAND", 1, 255); // "0" gives an empty list: the old check
++    }();
++    return bands;
+ }
+ 
+-// true when the narrow reference (the prefix alone) and the verify batch fall on two sides of the band, so that
+-// the reference takes the verify batch's width (see the top of this file).  Only for a batch that can be rolled
++// true when the narrow reference (the prefix alone) and the verify batch fall on two sides of a kernel switch, so
++// that the reference takes the verify batch's width (see the top of this file).  Only for a batch that can be rolled
+ // back (n_tokens <= n_rs_seq + 1): Phase B's longer batches are refused, and so would the reference's be.
+ static bool same_width_ref(uint32_t n_rs_seq, uint32_t p0, uint32_t n_tokens) {
+-    const uint32_t band = exact_band();
+-    return band > 0 && p0 <= band && n_tokens > band && n_tokens <= n_rs_seq + 1;
++    if (n_tokens > n_rs_seq + 1) {
++        return false;
++    }
++    for (const uint32_t band : exact_bands()) {
++        if (p0 <= band && n_tokens > band) {
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ // a ubatch that holds the rollback tail (split_equal asserts n_ubatch > n_rs_seq + 1) and the whole batch
+@@ -472,8 +489,8 @@ int main(int argc, char ** argv) {
+ 
+     // Phase A: verify-batch shape.  n_tokens = K = n_rs_seq + 1, rollback the
+     // whole allowed range.  This is exactly the speculative verify + partial
+-    // accept path for depth n_max = n_rs_seq.  A prefix of LLAMA_TEST_RS_EXACT_BAND
+-    // tokens or fewer behind a wider verify batch gets the same-width reference.
++    // accept path for depth n_max = n_rs_seq.  A prefix on the narrow side of a kernel
++    // switch (LLAMA_TEST_RS_EXACT_BAND) behind a wider verify batch gets the same-width reference.
+     // LLAMA_TEST_RS_DEPTHS: the deep sweep (see the top of this file); unset, the 1..15 gate as always
+     const std::vector<uint32_t> depths_env = env_list("LLAMA_TEST_RS_DEPTHS", 1, 255);
+     std::vector<uint32_t> depths_a = depths_env;
+-- 
+2.53.0
+

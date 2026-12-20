@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.031 -- PR #576 (ngram-v2 drafter + deep replay rollback + test-reference fix) rejected for promotion as submitted and closed
+
+**What was assessed.**  Contributor PR #576 (`@katalystnord`, branch `wip/ngram-v2-replay-r573`, base r573)
+adds four WIP patches: ngram-v2 (port of rdna-lab D169), deep replay rollback behind
+`LLAMA_NGRAM_V2_REPLAY=1`, and two patches fixing the reference width in `test-recurrent-state-depth`.
+All four apply cleanly in sequence on r578 (`git am --whitespace=error`) and the whole-set `all` build is
+rc 0.
+
+**What reproduced (accurate claims).**  The test-reference diagnosis is exact on r578 / gfx1201:
+Qwen3.8-27B GSQ-RCO IQ3_S (`-ngl 99 -c 512`) fails the pre-patch default gate with exactly 64 Phase-A
+cases at `n_rs_seq` 8..15 (e.g. `n_rs_seq=8 rollback=1 max diff=0.176763`); with patches 0003/0004 the
+default gate is PASS.  `LLAMA_TEST_RS_DEPTHS=63` passed all 126 cases plus Phase D (7m21s, state
+153.08..367.30 MiB), and additional local arms passed: Qwen4-35B-A3B UD-IQ4_XS 3 devices `-sm layer`
+depth 63 (state 64.80..170.27 MiB, PLE history live ranges) and the 27B 2 devices `-sm tensor` depth
+16 (state 207.36..208.30 MiB).  The test fix is sound and can be submitted separately.
+
+**Why rejected for promotion as submitted.**  (1) The `LLAMA_NGRAM_V2_REPLAY` greedy-text claim is
+inaccurate: with `--spec-type ngram-v2 --spec-ngram-v2-n-match 256` and `-n 128` on
+`prompts/reasoning.txt` there are zero drafts (`-lv 4`: `#gen drafts = 0`), yet replay-on changes the
+text from `8253282a6bce` (1040 chars) to `e27482757c80` (1025 chars).  The boundary is between
+`n_max=40` and `n_max=44` because the server's 42-token first prompt chunk becomes a `keep` ubatch and
+takes the sequential GDN kernel once `n_rs_seq + 1 >= 42`; this is not "a verify wider than 32 rows"
+through BF16 paths.  With drafts at n=256, plain `f05c07fcc8f8` vs replay-on `a7c3cbdba13d`, while
+`n_max=7` replay-on matches plain; `--spec-type ngram-mod` with the env var also raised `n_rs_seq` to 64
+and read `a7c3cbdba13d`.  The README must state that arming replay changes GDN arithmetic on every
+2..`n_rs_seq + 1`-token ubatch (and costs 163 -> 367 MiB) even with zero drafts.  (2) WIP-only: no
+`wip/CAMPAIGNS.md` row, no block fold (`0013`/`0005`/`0012`/`0000`), no docs/catalogues for the six new
+env vars or the new options, generated docs not regenerated (`check-gen-docs.sh`), no `CONTRIBUTORS.md`
+row or shipped MIT attribution for the rdna-lab code, and the default-on/opt-in policy question
+(unreported -30% Qwen4 host-expert arm) is undecided.  (3) Verification is thin for promotion: one
+gfx1201 card and one dense 27B model, no gfx1100/gfx1151, multi-device, qwen4exp/qwen35moe/KDA, server
+state, MTP four-axis, batched-bench or prefill-logit arms; the test bands `{8,32}` also need remote
+validation.  A state-format limitation is also undocumented: at depth > 15 live-range states written on
+a non-meta buffer are refused by a `-sm tensor` meta reader.
+
+**Records:** `archive/work/ngram-v2-replay-r573/` (`README.md`, `RESOLUTION.md`, four
+`.AS-SUBMITTED` patches); PR #576 comment `#issuecomment-7877298858`.  Nothing in `patches/` changed;
+no block, gate, knob or release moved.
+
 ## 261219.030 -- PR #575 (DFlash/DFlash2 cumulative-probability draft cut) rejected for promotion and closed
 
 **What was assessed.**  Contributor PR #575 (`@katalystnord`, branch `wip/dflash-cum-cut-r573`, base r573)
