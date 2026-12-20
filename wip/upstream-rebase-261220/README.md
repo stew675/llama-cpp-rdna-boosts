@@ -1,4 +1,4 @@
-# CAMPAIGN — re-base the r578 delivery set onto the 2026-12-20 upstream snapshot, by ping-pong ladder
+# CAMPAIGN — re-base the `v20-c4b6890f8-r578` delivery set onto the 2026-12-20 upstream snapshot (`18e1bd7e5`), by ping-pong ladder
 
 **Status:** OPEN, opened 2026-12-20 (`WORKLOG.md` 261220.001). Owner: the maintainer.
 **Branch:** delivery repo work is on `rebase-261220` (keep `main` stable; merge back at the very end).

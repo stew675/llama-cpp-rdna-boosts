@@ -16,6 +16,38 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.002 (wip) -- HOP-1 carried (15 commits + FA fixup), ladder green; D401/D405 rulings recorded
+
+**What changed.** Recorded the maintainer's rulings (2026-12-20) in `wip/upstream-rebase-261220/DECISIONS.md`:
+**D401** — measure the delivery and upstream TQ1_0/TQ2_0 paths; if upstream is at least as performant, retire
+the delivery version (measurement reported; owed at HOP-7); **D405** — keep both the NextN hidden-width and
+delivery `n_embd_out_impl` capabilities and verify no correctness issues (`gate-embeddings.sh` + MTP/NextN arm;
+owed at HOP-6).  Corrected the campaign README title to name the exact release `v20-c4b6890f8-r578` (verified
+against `release.json` on `main` and the campaign branch; nothing in the campaign referenced r545).
+
+**HOP-0 baseline verified (gfx1201/ROCm 10.2).** `~/bin/build-llama-rocm` ok at `fe15904dd`; coherence
+`1c5d32ac537d` (4B Q8_0, 3-GPU tensor, seed 42, temp 0); `preserve.py` baseline PASS (7733 FA instances, 1195
+added files, 19 CLI options, 204 defines, 619 env vars; 24 pre-existing unreachable tile instances noted);
+prefill-logit base recorded from the known-good build (base PPL 5.9322; self compare 0.000000/100.000 %).
+
+**HOP-1 carried `c4b6890f8..4e3b93a46` (15 commits, #1-#15) + tip fixup `c56c10187` (`2d69dd657`).** Carry tip
+`c56c10187`, tree `59750de941efbd3f97d9825acb74bb2a6c8f824c`.  Conflicts/resolutions: `f3b8dfce8`
+`tests/CMakeLists.txt` — kept upstream's move of `test-backend-tensor` into the `NOT LLAMA_USE_SYSTEM_GGML`
+block and moved delivery's `test-backend-meta-plan` there too (both include `ggml-backend-impl.h`);
+`4e3b93a46` `mmvq.cu` — applied upstream's `nrows_dst` store-bound fix adapted to the delivery's float-dst /
+ksplit / row-concat / rows-per-block architecture (dense call `nrows_dst=ne0`, op call `row_diff`; `mmvq-moe.cu`
+untouched); `83b768e2d` added a quantized FA matrix test whose `hsk=576,hsv=512` separate-V case failed
+(`ERR ~1.9`) until upstream's own fix `2d69dd657` (HOP-3), so that upstream fix was carried forward as a tip
+fixup (T-115; `fattn.cu` gained the `K->ne[0]==576 && !V_is_K_view` tile/none early return, `fattn-tile.cu`
+kept the delivery deletion of the two quant predicates; HOP-3 will skip it as already carried).
+Verification on `59750de94`: `preserve.py` PASS; build ok; coherence `1c5d32ac537d` == HOP-0;
+`gate-prefill-logits.sh` 0.000000 / 100.000 %; `test-backend-ops -o FLASH_ATTN_EXT` 7982/7982 on each of 3
+devices; `-o MUL_MAT_ID` 1701/1701; `check-gpu-faults.sh` clean; evidence recorded on the tree.  Nothing in
+`patches/`, `release.json`, a block, a gate, a knob or a release moved.
+
+**Records:** `wip/upstream-rebase-261220/LEDGER.md` (HOP-0 + HOP-1), `HANDOFF.md`, `DECISIONS.md`, `TRAPS.md`
+(T-115), `README.md`; `wip/CAMPAIGNS.md`.
+
 ## 261220.001 (wip) -- `upstream-rebase-261220/` campaign opened: scoped the 165-commit delta to 12 hops; no deliveries changed
 
 **What changed.** Opened the new `wip/upstream-rebase-261220/` campaign for the re-base of the r578 delivery

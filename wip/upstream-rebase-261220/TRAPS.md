@@ -193,3 +193,15 @@ Preserve every delivery option and its help text/handler.
 `42d85ab2d` (HOP-6) enables embedded device-code compression by default and `5079a9723` (HOP-8) reverts it.
 Carry both commits in order; do not "helpfully" drop either. If a hop boundary splits them, the intermediate
 rung is allowed to have compression on (it is upstream's own sequence).
+
+### T-115 · an upstream test can land before its own fix (HOP-1's `hsk=576` q8_0 separate-V FA case)
+
+`83b768e2d` (HOP-1) added the quantized K/V FA matrix including
+`FLASH_ATTN_EXT(hsk=576,hsv=512,nh=2,nr23=[8,1],kv=1024,nb=64,q8_0/q8_0,permute=[0,2,1,3],v_is_view_of_k=0)`,
+which fails (`ERR ~1.9`) until upstream's own fix `2d69dd657` (HOP-3) makes the chooser use the tile kernel for
+DKQ=576 with a separate V. A red per-hop gate caused by an upstream test/fix pair is **attributed, not ignored**:
+carry the upstream fix forward as a `-x` tip fixup (`2d69dd657` was applied at HOP-1; HOP-3's `hop.sh` skips it
+as already carried) and record the fixup in `LEDGER.md`. In `fattn.cu` keep the delivery's chooser rules and
+add only the `K->ne[0] == 576 && !V_is_K_view` early return; in `fattn-tile.cu` the delivery deleted the two
+quant predicate functions (`tile_can_use_quant` / `tile_shall_use_quant`), so upstream's non-HIP-only tweak
+inside them is not taken (keep the deletion).
