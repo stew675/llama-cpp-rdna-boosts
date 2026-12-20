@@ -17,7 +17,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-3** | `b8d32bd4f..be2804a4b` | 14 (+1 skipped: `2d69dd657` already carried) | `967ae6c45` (`b6c751907`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0/1/2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; ARGMAX+CROSS_ENTROPY_LOSS 4/4; MUL_MAT q8_0 133/133; `gate-lora-fusion` PASS; `gate-kv-residency` PASS (documented gfx1201 setting); width probe PASS; `test-quantize-target` 32/228; `test-mtmd-model` 98 OK; gfx1100 fingon arm PASS; gpu-faults clean; evidence recorded on `967ae6c45` | **DONE** 2026-12-20 |
 | **HOP-4** | `be2804a4b..f6caa9ecb` | 15 | `9b751988a` (`89ada0370`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0/1/2/3 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices (+10 indexed-bias cases); MUL_MAT_ID `1728/1728` x3; MUL_MAT q8_0 `133/133`; `gate-gdn-epi` PASS (`GPU_MERGED=0,1,2`); `test-fusion-gate-beta-multiseq` `77/77`; `test-mtmd-model` `98 OK`; `test-arg-parser` OK; `test-llama-archs` (aion/exaone4/maion-coder/qwen35moe) `16 OK`; `gate-moe-cache-cli` A-E PASS (F SKIP, no prefix binary); gfx1100 fingon arm PASS (FA `7936/7936`, MUL_MAT q8_0 `133/133`, 9B Q8_0 greedy `aa6691ba9089`); gpu-faults clean; evidence recorded on `9b751988a` | **DONE** 2026-12-20 |
 | **HOP-5** | `f6caa9ecb..611fd6b58` | 15 | `235498e35` (`f1b8150a7`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…4 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices; MUL_MAT full `3116/3116`, MUL_MAT_FUSION `1982/1982`; width probe PASS (P=256/508 maxdiff 0); `gate-gdn-epi` PASS (+`GPU_MERGED=0,1,2`); `gate-kv-admit` PASS + `--self-test` PASS (23 failing checks); `gate-server-text-reuse` 20/20; `gate-cache-ram` PASS; `gate-prefill-fairness`/`duty`/`progress` PASS; `test-server-component` 79/582; `test-kv-cache` PASS; `test-arg-parser` OK; `test-llama-archs` 15/15; `test-mtmd-model` 98 OK; `test-mtmd-impl` 31/904; NemoChonk 3-GPU layer + MTP draft decode `48a3f7167b7e`; `gate-park-idle-slots` A–D + compaction PASS, E==E1 fails (baseline r578 reproduces; REPORTED); gfx1100 fingon PASS (FA 7936/7936, MUL_MAT_FUSION 1982/1982, MUL_MAT q8_0 133/133, 9B greedy `aa6691ba9089`, width probe PASS); gpu-faults clean; evidence recorded on `235498e35` | **DONE** 2026-12-20 |
-| **HOP-6** | `611fd6b58..3fc1b0741` | 8 | — | — | — | — | – | — | **PENDING** |
+| **HOP-6** | `611fd6b58..3fc1b0741` | 8 | `bd295c793` (`b1adb77fc`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…5 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices; `gate-embeddings` 4/4 PASS (Qwen4 2048 vs 8192, MTP arm same `21760620d4ab`); `test-arg-parser`/`test-chat` PASS; `test-llama-archs` 32/32 + deepseek41 4/4; gfx1100 fingon PASS (FA `7936/7936`, 9B `aa6691ba9089`, arg-parser/chat OK); gpu-faults clean; evidence recorded on `bd295c793` | **DONE** 2026-12-20 |
 | **HOP-7** | `3fc1b0741..e3f4539a8` | 7 | — | — | — | — | **REQUIRED** | — | **PENDING** |
 | **HOP-8** | `e3f4539a8..58a8fd55d` | 15 | — | — | — | — | check | — | **PENDING** |
 | **HOP-9** | `58a8fd55d..b1c080690` | 15 | — | — | — | — | – | — | **PENDING** |
@@ -412,6 +412,83 @@ two sycl commits, two ggml-hrx commits, docs/build.md.
 
 No structural stop, no re-cut, no new decision needed. Owed at re-cut: regenerate generated docs +
 `check-gen-docs.sh`; `check-offline-tests.sh` (now includes `--dkl-probe`/`--probe-chunks` and `--moe-cache-fit`).
+
+---
+
+## HOP-6 — NextN hidden width / `n_embd_out`, arg.cpp compile split, HIP compression (#76–#83) — DONE 2026-12-20
+
+**Landed:** `611fd6b58..3fc1b0741` (8 commits, #76–#83), all carried via `hop.sh`. Carry tip
+`b1adb77fc99eea9c01e6cd2a3aa03accbc56bb5d`, tree `bd295c79320f79c4d147eb483ec145c08f14fdfe` (`origin/master`
+re-checked per T-42: still `18e1bd7e5`).
+
+**Commits:** `77ea610b2` llama NextN hidden-state width separated from `n_embd_out` (D405/T-103, 15 files),
+`414ec44fc` ui HF share dialog, `518320e0f` vocab ugm tokenizer byte fallback, `9f7ebbcb9` vocab
+`clean_spaces` default false for exaone-moe, `2af321339` ui demo audio, `28c8a81a9` common arg.cpp compile-time
+split (T-113), `42d85ab2d` ggml-hip embedded device-code compression default ON (T-114; revert `5079a9723`
+kept for HOP-8), `3fc1b0741` ci backend-ops workers.
+
+**Conflicts and resolutions (union, delivery capability preserved; D405 widen-not-rename):**
+- **`77ea610b2` (3 conflicted: `common/speculative.cpp`, `src/llama-context.cpp`, `src/models/qwen4exp.cpp`;
+  auto-merge also replaced `n_embd_out_impl` assignments in deepseek4/deepseek41/qwen4exp — restored beside the
+  new fields):** kept every delivery `n_embd_out_impl` assignment AND added upstream's
+  `n_embd_nextn_impl` in `qwen4exp.cpp`/`deepseek4.cpp` (both = `hc_mult * n_embd`) and
+  `deepseek41.cpp` (`n_embd_out_impl = n_embd`, `n_embd_nextn_impl = 0`).  `n_embd_nextn()` therefore returns
+  the wide nextn width while `n_embd_out()` stays wide, so the delivery `embd_row`/`gate-embeddings.sh`
+  row-width contract and its non-vacuity hold (`n_embd=2048`, `n_embd_out=8192` on Qwen4).  In
+  `common/speculative.cpp` kept the `LLAMA_MTP_VOCAB_FALLBACK` block and switched width reads/assert to
+  `llama_model_n_embd_nextn`.  In `src/llama-context.cpp` kept the delivery device `h_nextn` branch and
+  `nextn_unneeded` bookkeeping, switched its row width to `n_embd_nextn`, and in `output_reserve` kept
+  `n_embd_out` and added `n_embd_nextn` (the upstream unused local `n_embd` was not kept because delivery's
+  layer-input host reserve has its own).  `qwen4exp.cpp` MTP head keeps the delivery `hc_dim`/`n_embd_out()`
+  assert and adds upstream's `n_embd_nextn()` assert; `inp->h`/input use `n_embd_nextn()`.  Other upstream
+  hunks (hparams field/accessor, `llama_model_n_embd_nextn`, batch state width, imatrix, glm5-next assert)
+  auto-merged cleanly and were read.
+- **`28c8a81a9` `common/arg.cpp`:** adjacent-insertion conflict; kept delivery's
+  `common_params_moe_cache_total`/`common_params_moe_cache_cpu_share` helpers verbatim and added upstream's
+  `optnone`/`optimize("O0")` attribute block on `common_params_parser_init`.  Every delivery option, help text
+  and handler retained (T-113); generated docs regeneration + `check-gen-docs.sh` remain owed at re-cut.
+- **`42d85ab2d` `ggml/src/ggml-hip/CMakeLists.txt`:** kept the delivery per-arch variant / arch-probe block
+  and added upstream's `GGML_HIP_OFFLOAD_COMPRESS` `--offload-compress` block after the device-pass include.
+  Both this commit and HOP-8's revert `5079a9723` stay in order (T-114).
+- **`518320e0f`/`9f7ebbcb9` vocab:** auto-merged additive (ugm byte fallback; exaone-moe `clean_spaces=false`);
+  delivery vocab paths preserved (T-3 multiset OK for `llama-vocab.cpp`).
+- **T-3/T-74 audit:** multiset `DIFFERS` only on pre-existing residues plus one spacing-only re-expression in
+  `qwen4exp.cpp` (assert line kept in substance with the new `n_embd_nextn` assert beside it); per-line missing
+  delivery `+` lines: `common/common.cpp` 1 (HOP-4 alignment), `src/llama-context.cpp` 2 (HOP-5 re-expressions),
+  `src/models/qwen4exp.cpp` 1 (assert spacing), plus pre-existing `fattn.cu`/`fattn-mma-f16.cuh`/`fattn-tile.cu`/
+  `mmid.cu`/`mmvq.cu`/`tests/CMakeLists.txt`/`server-context.cpp` residues.  No delivery arm/knob/kernel/
+  instance/block lost; MoE cache separate/dormant (D402), qwen4exp delivery graph intact (D403).
+
+**Verification on tree `bd295c793`:**
+- `tools/preserve.py --before 611fd6b58 f1b8150a7 --after 3fc1b0741 HEAD` **PASS** (0 LOST/0 RENAMED; 7733 FA
+  instances, 1195 added files, 19 CLI options, 204 `#define`s, 619 env vars; 24 pre-existing dead tile instances
+  noted).
+- `~/bin/build-llama-rocm` (`all`) **ok** at the tree.
+- coherence 4B Q8_0 3-GPU tensor seed42 `1c5d32ac537d` == HOP-0…5.
+- `scripts/gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` against the existing base (not re-recorded).
+- `test-backend-ops -o FLASH_ATTN_EXT` **7992/7992** on each of 3 gfx1201 devices, 4/4 backends (devices 0/1 in
+  `hop6-fa.log`, device 2 in a separate pinned run).
+- `scripts/gate-embeddings.sh` **PASS** 4/4 with `EMBD_MODEL` set to the local split filename
+  (`Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`; n_embd=2048, n_embd_out=8192): arms 1-3 width 2048, control 4B
+  width 2560.  D405/T-103 correctness verified.
+- **qwen4exp MTP/NextN model-load + decode arm:** Qwen4-35B-A3B Q4_K_M 3-GPU `-sm tensor`, seed42, 16 tokens,
+  `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`: no-MTP `21760620d4ab` ==
+  `-md mtp-Qwen4-35B-A3B-Q4_0.gguf --spec-type draft-mtp` `21760620d4ab` (generation 87.1 -> 112.9 t/s).
+- `test-arg-parser` all tests OK; `test-chat` All tests passed; `test-llama-archs`
+  (`qwen4exp|deepseek4$|glm5-next|exaone`) **32/32 OK** and `deepseek41` **4/4 OK** separately (the combined run
+  OOMs on GPU after the deepseek4 Host-expert case — pre-existing test-order accumulation, not a hop regression;
+  deepseek41 passes alone).
+- **Cross-arch (fingon, gfx1100, ROCm 10.2.0-gfx1100, carry bundled/built there):** build **ok** with
+  `--offload-compress`; 9B Q8_0 greedy `aa6691ba9089` == prior fingon/gfx1201; `FLASH_ATTN_EXT` **7936/7936**;
+  `test-arg-parser` OK; `test-chat` OK.
+- `scripts/check-gpu-faults.sh` clean (kernel journal + all hop-6 local and remote logs).
+- Evidence recorded on tree `bd295c79320f79c4d147eb483ec145c08f14fdfe` for `coherence`, `gate-prefill-logits`,
+  `test-backend-ops`, `gate-embeddings`, `qwen4exp-mtp-arm`, `test-arg-parser`, `test-chat`, `test-llama-archs`,
+  `check-gpu-faults`, `cross-arch-fingon`.
+
+No structural stop, no re-cut, no new decision needed.  D405 union implemented and verified (both
+`n_embd_out_impl` and `n_embd_nextn_impl` kept).  Owed at re-cut: regenerate generated docs +
+`check-gen-docs.sh`; `check-offline-tests.sh` (accumulated `--dkl-probe`/`--probe-chunks`, `--moe-cache-fit`).
 
 ---
 

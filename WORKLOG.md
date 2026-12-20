@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.007 (wip) -- HOP-6 carried (8 commits), ladder green incl gate-embeddings + qwen4exp MTP arm + gfx1100; no re-cut
+
+**What changed.** Carried HOP-6 `611fd6b58..3fc1b0741` (8 commits, #76-#83) with `tools/hop.sh`: llama NextN
+hidden-state width separated from `n_embd_out` (`77ea610b2`, 15 files, D405/T-103), vocab ugm byte fallback
+(`518320e0f`), exaone-moe `clean_spaces` false (`9f7ebbcb9`), common arg.cpp compile-time split (`28c8a81a9`,
+T-113), ggml-hip device-code compression default ON (`42d85ab2d`, T-114; revert `5079a9723` kept for HOP-8), plus
+two ui commits and ci backend-ops workers.  Carry tip `b1adb77fc`, tree `bd295c793`.  `origin/master` re-checked:
+still `18e1bd7e5` (T-42).  Conflicts resolved as union with delivery mechanism preserved: `77ea610b2` keeps every
+delivery `n_embd_out_impl` assignment AND adds upstream `n_embd_nextn_impl` in `qwen4exp.cpp`/`deepseek4.cpp`
+(both `hc_mult*n_embd`) and `deepseek41.cpp` (`out_impl=n_embd`, `nextn_impl=0`), so `n_embd_nextn()` is the wide
+nextn width while `n_embd_out()` stays wide and `gate-embeddings.sh` non-vacuity holds; `speculative.cpp` keeps
+`LLAMA_MTP_VOCAB_FALLBACK` and switches width reads to `llama_model_n_embd_nextn`; `llama-context.cpp` keeps the
+delivery device h_nextn branch/`nextn_unneeded` bookkeeping, switches its row width to `n_embd_nextn`, and
+`output_reserve` keeps `n_embd_out` + adds `n_embd_nextn` (unused upstream local `n_embd` not kept); `qwen4exp`
+MTP head keeps delivery `hc_dim`/`n_embd_out` assert + adds `n_embd_nextn` assert and uses `n_embd_nextn` for
+input h.  `28c8a81a9` arg.cpp keeps delivery `common_params_moe_cache_total`/`_cpu_share` helpers before upstream
+`optnone`/`O0` attribute block; every delivery option/help/handler retained.  `42d85ab2d` ggml-hip CMake keeps
+delivery per-arch variant block then upstream `GGML_HIP_OFFLOAD_COMPRESS` `--offload-compress`.  Vocab commits
+auto-merged additively.  T-3/T-74: all delivery lines accounted (pre-existing residues + one spacing-only
+`qwen4exp.cpp` assert re-expression; 0 missing on new files); no delivery arm/knob/kernel/instance/block lost;
+MoE cache separate/dormant (D402), qwen4exp delivery graph intact (D403).
+
+**Verification on tree `bd295c793`.** `preserve.py` **PASS** (0 LOST/0 RENAMED; 7733 FA instances, 1195 files,
+19 options, 204 defines, 619 env vars; 24 pre-existing dead tile instances); `~/bin/build-llama-rocm` (`all`)
+**ok**; coherence `1c5d32ac537d` == HOP-0..5; `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`;
+`test-backend-ops` FA **7992/7992** on each of 3 gfx1201 devices; `gate-embeddings.sh` **PASS** 4/4 with
+`EMBD_MODEL` set to the local Qwen4-35B-A3B Q4_K_M split (`n_embd=2048`, `n_embd_out=8192`, arms 1-3 width 2048,
+control 4B 2560) -- D405 correctness verified; Qwen4-35B-A3B Q4_K_M 3-GPU `-sm tensor` MTP/NextN arm (seed42,
+16 tok, `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`): no-MTP `21760620d4ab` == `-md
+mtp-Qwen4-35B-A3B-Q4_0.gguf --spec-type draft-mtp` `21760620d4ab` (87.1 -> 112.9 t/s); `test-arg-parser` OK;
+`test-chat` All tests passed; `test-llama-archs` (qwen4exp/deepseek4/glm5-next/exaone/exaone4/exaone-moe) **32/32
+OK** plus `deepseek41` **4/4** separately (combined run OOMs on GPU after deepseek4 Host-expert test, pre-existing
+test-order accumulation); **cross-arch gfx1100 (fingon, ROCm 10.2.0)**: build ok with `--offload-compress`, 9B Q8_0
+greedy `aa6691ba9089` == prior, FA **7936/7936**, arg-parser/chat OK; `check-gpu-faults.sh` clean (kernel journal +
+all local/remote logs).  Evidence recorded on `bd295c793` for coherence, gate-prefill-logits, test-backend-ops,
+gate-embeddings, qwen4exp-mtp-arm, test-arg-parser, test-chat, test-llama-archs, check-gpu-faults,
+cross-arch-fingon.  Owed at re-cut: regenerate generated docs + `check-gen-docs.sh`; `check-offline-tests.sh`.
+
+**Records:** `wip/upstream-rebase-261220/LEDGER.md` (HOP-6 row + section), `HANDOFF.md` (next action HOP-7,
+`3fc1b0741..e3f4539a8`, REQUIRED re-cut), `DECISIONS.md` (D405 verification recorded),
+`wip/CAMPAIGNS.md`.  Nothing in `patches/`, `release.json`, a block, a gate, a knob or a release moved;
+`~/llama.cpp` clean, `rdna-boosts` untouched at `fe15904dd`.
+
 ## 261220.006 (wip) -- HOP-5 carried (15 commits), ladder green incl NemoChonk model/MTP + gfx1100; no re-cut
 
 **What changed.** Carried HOP-5 `f6caa9ecb..611fd6b58` (15 commits, #61-#75) with `tools/hop.sh`: Mistral

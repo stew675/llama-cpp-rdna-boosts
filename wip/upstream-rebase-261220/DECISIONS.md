@@ -95,7 +95,13 @@ upstream's separate NextN width alongside it.
 
 **Maintainer's ruling (2026-12-20).** Keep both capabilities, and verify there are no correctness issues:
 run `gate-embeddings.sh`, an MTP/NextN model-load + decode arm, and the prefill-logit/coherence oracles.
-**Status:** CARRIED — keep both; correctness verification owed at HOP-6.
+**Union shape taken at HOP-6 (tree `bd295c793`).** Both widths are kept: `qwen4exp.cpp`/`deepseek4.cpp` set
+`n_embd_out_impl = n_embd_nextn_impl = hc_mult * n_embd`; `deepseek41.cpp` sets `n_embd_out_impl = n_embd` and
+`n_embd_nextn_impl = 0`.  `n_embd_nextn()` is the wide NextN width and `n_embd_out()` remains wide, so the
+delivery `embd_row`/`gate-embeddings.sh` row-width contract and its non-vacuity hold.  Verification: coherence
+`1c5d32ac537d` == HOP-0..5, prefill-logits KLD `0.000000 / 100.000 %`, `gate-embeddings.sh` 4/4 PASS
+(`n_embd=2048`, `n_embd_out=8192`), Qwen4-35B-A3B Q4_K_M MTP sidecar decode target text `21760620d4ab` == no-MTP.
+**Status:** CARRIED — union implemented and correctness verified at HOP-6.
 
 ---
 
