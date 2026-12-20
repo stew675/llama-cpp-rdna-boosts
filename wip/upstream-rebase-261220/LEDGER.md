@@ -14,7 +14,7 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-0** | baseline `fe15904dd` (r578) | – | `a3a3593e` | PASS | ok (`all`) | `1c5d32ac537d` (4B Q8_0 3-GPU baseline) | – | baseline KLD base recorded (PPL 5.9322; self-compare 0.000000/100.000%), guard baseline PASS | **DONE** 2026-12-20 |
 | **HOP-1** | `c4b6890f8..4e3b93a46` | 15 (+1 tip fixup `c56c10187` = `2d69dd657`) | `59750de94` (`c56c10187`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; MUL_MAT_ID `1701/1701`; gpu-faults clean; evidence recorded on `59750de94` | **DONE** 2026-12-20 |
 | **HOP-2** | `4e3b93a46..b8d32bd4f` | 15 | `e0de758ac` (`657795dd6`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-1/HOP-0 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; `gate-glu-inplace` PASS (test-alloc 41 cases + non-vacuity, saving 149.60 MiB, dense/MoE text identical); `test-mtmd-model` 98 OK / 0 FAIL; gpu-faults clean; evidence recorded on `e0de758ac` | **DONE** 2026-12-20 |
-| **HOP-3** | `b8d32bd4f..be2804a4b` | 15 | — | — | — | — | – | — | **PENDING** (`2d69dd657` already carried; will skip) |
+| **HOP-3** | `b8d32bd4f..be2804a4b` | 14 (+1 skipped: `2d69dd657` already carried) | `967ae6c45` (`b6c751907`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0/1/2 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7982/7982` x3 devices; ARGMAX+CROSS_ENTROPY_LOSS 4/4; MUL_MAT q8_0 133/133; `gate-lora-fusion` PASS; `gate-kv-residency` PASS (documented gfx1201 setting); width probe PASS; `test-quantize-target` 32/228; `test-mtmd-model` 98 OK; gfx1100 fingon arm PASS; gpu-faults clean; evidence recorded on `967ae6c45` | **DONE** 2026-12-20 |
 | **HOP-4** | `be2804a4b..f6caa9ecb` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-5** | `f6caa9ecb..611fd6b58` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-6** | `611fd6b58..3fc1b0741` | 8 | — | — | — | — | – | — | **PENDING** |
@@ -141,7 +141,70 @@ No structural stop, no re-cut, no decision needed.
 
 ---
 
-## HOP-3 … HOP-12 — carry notes
+## HOP-3 — RDNA3 MMQ J=32, FA DKQ=576 (skipped), k-pool reserve, quantize auto-type (#31–#45) — DONE 2026-12-20
+
+**Landed:** `b8d32bd4f..be2804a4b` (15 upstream commits; 14 newly carried + `2d69dd657` skipped as already
+carried on the HOP-1 tip `c56c10187`). Carry tip `b6c751907`, tree
+`967ae6c45e0655f4a0c9cbe353798a1e4eb31e01`.
+
+**Commits carried:** vulkan shaderc, `77a37b367` quantize auto-type (degrade-one delta-KL, `test-quantize-target`
+32 tests/228 assertions PASS; adds `--dkl-probe`/`--probe-chunks` imatrix options), ci debug-drop,
+`da7482f88` CUDA noncontiguous argmax/cross-entropy, `b06819177` CUDA avoid J=32 MMQ spills on RDNA3
+(`#if defined(RDNA3)` rolled k01 loop in `mmq-vec-dot.cuh`), `5e13c87f2` reject LoRA wrong expert count,
+IBM i libutil, zdnn mmap/remote-zAIU, POWER9 VSX, mtmd unsupported-ops warning + short voice-clip crash,
+`0c4e8c850` size k-pool reserve of unified KV by stream count, webgpu RWKV_WKV7.
+
+**Conflicts and resolutions (union, delivery mechanism preserved):**
+- `77a37b367` `src/llama-model.cpp` — append conflict at EOF: kept delivery's
+  `llama_model::check_host_expert_split_shares()` and appended upstream's `llama_quant_get_tensors()` after it
+  (no delivery lines lost).
+- `0c4e8c850` `src/llama-context.cpp` — kept upstream's pre/post `sizes_prev` compute-buffer growth check and
+  delivery's widened `graph_reserve(..., /*split_only =*/ false, nullptr, kq_mask_packed_reachable())` call.
+- `0c4e8c850` `src/llama-memory-hybrid-idx.h` — kept delivery's derived-cache block in the private section and
+  appended upstream's `kpool_shared_update`/`kpool_shared`/`kpool_stale` declarations after it.
+- `2d69dd657` (already carried as `c56c10187`) cherry-picked into a conflict on `fattn.cu`/`fattn-tile.cu`
+  (the fixup is adapted to the delivery chooser and keeps the delivery's deletion of the two quant predicate
+  functions); skipped via `git cherry-pick --skip` with `skipped=2d69dd657...` recorded in hop state, per
+  T-115. Note: `c56c10187` from HOP-1 contains the DKQ=576 `if` block twice (benign identical duplicate in
+  `fattn.cu`); left untouched as HOP-1 carry history.
+
+**T-3 / T-74 audit:** multiset check `DIFFERS` only on pre-existing files: `fattn.cu` (0 delivery minus lines
+missing; upstream fixup adaptation), `fattn-tile.cu` (2 delivery minus lines = the two intentionally deleted
+quant predicate functions' lines, names absent from HEAD — T-115), `mmvq.cu` (10 HOP-1 re-expressed lines),
+`tests/CMakeLists.txt` (0 missing). All 17 shared files this hop touched had 0 delivery lines missing.
+
+**Verification on tree `967ae6c45`:**
+- `tools/preserve.py --before b8d32bd4f 657795dd6 --after be2804a4b HEAD` **PASS** (all categories 0 LOST/0
+  RENAMED; 7733 FA instances, 1195 added files, 19 CLI options, 204 defines, 619 env vars).
+- `~/bin/build-llama-rocm` (`all`) **ok**.
+- coherence `1c5d32ac537d` == HOP-0/1/2 baseline.
+- `scripts/gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` (existing base).
+- `test-backend-ops`: `FLASH_ATTN_EXT` **7982/7982** x3 devices, 4/4 backends; `-o ARGMAX -o
+  CROSS_ENTROPY_LOSS` **4/4**; `-o MUL_MAT -p type_a=q8_0` **133/133**.
+- `scripts/gate-lora-fusion.sh` **PASS** with `ROCBLAS_USE_HIPBLASLT=0` (T-23). The unpinned first run failed
+  arm B (fused 75c2d6395ed3 vs unfused fe967e92321a) while arm A passed and the trace arm matched unfused —
+  attributed to the per-start hipBLASLt lottery (T-23), not the change; pinned rerun: all arms PASS, trace
+  declines LoRA=2 / no-LoRA=0.
+- `scripts/gate-kv-residency.sh` **PASS** with `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"` (documented
+  r518 gfx1201/ROCm 10.2 quarantine-control environment fact, not this hop). First run: every window/pool/
+  two-request/multi-device arm PASS; only the `wselftest0` negative control was red because the hold-off
+  hazard does not reproduce on gfx1201/ROCm 10.2 (pre-existing); `REUSE=1` regrade PASS.
+- `test-logits-width-probe RS=0` **PASS** (P=256 and P=508 boundary, maxdiff 0).
+- `test-quantize-target` **PASS** (32 tests, 228 assertions, 0 failures).
+- `test-mtmd-model` **98 OK / 0 FAIL / 4 TODO / 1 not covered**.
+- **Cross-arch (fingon, gfx1100, ROCm 10.2.0-gfx1100, carry bundled and built there):** `MUL_MAT -p
+  type_a=q8_0` **133/133** (the RDNA3 `#if defined(RDNA3)` kernel change is active there), width probe
+  **PASS**, 9B Q8_0 greedy `aa6691ba9089` == gfx1201 same-seed text.
+- `scripts/check-gpu-faults.sh` clean (kernel journal + all hop-3 local logs).
+- Evidence recorded on tree `967ae6c45`: `coherence`, `gate-prefill-logits`, `test-backend-ops`,
+  `gate-lora-fusion`, `gate-kv-residency`, `test-logits-width-probe`, `test-quantize-target`,
+  `check-gpu-faults`, `cross-arch-fingon`.
+
+No structural stop, no re-cut, no decision needed.
+
+---
+
+## HOP-4 … HOP-12 — carry notes
 
 *(Appended per session. Record: range, carried commits/skips, per-file conflicts and resolution class, guard
 verdict, build result, coherence hash, gates and evidence records, re-cut set/carry tree and checksum checks,

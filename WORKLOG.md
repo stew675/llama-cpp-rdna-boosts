@@ -16,6 +16,37 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.004 (wip) -- HOP-3 carried (14 commits + 1 skipped), ladder green including gfx1100 cross-arch; no re-cut
+
+**What changed.** Carried HOP-3 `b8d32bd4f..be2804a4b` (15 commits, #31-#45): 14 cherry-picked, `2d69dd657`
+skipped because it is already on carry as HOP-1's tip fixup `c56c10187` (T-115). Carry tip `b6c751907`, tree
+`967ae6c45e0655f4a0c9cbe353798a1e4eb31e01`.  Conflicts resolved as union with delivery mechanism preserved:
+`77a37b367` `llama-model.cpp` (kept delivery `check_host_expert_split_shares()`, appended upstream
+`llama_quant_get_tensors()`); `0c4e8c850` `llama-context.cpp` (kept upstream `sizes_prev` buffer-growth check +
+delivery `graph_reserve(..., split_only, nullptr, kq_mask_packed_reachable())` call) and
+`llama-memory-hybrid-idx.h` (kept delivery derived-cache block + appended upstream `kpool_shared_update`/
+`kpool_shared`/`kpool_stale`).  T-3/T-74: all 17 shared files this hop touched had 0 delivery lines missing;
+multiset `DIFFERS` only pre-existing files (`fattn.cu` 0 missing, `fattn-tile.cu` 2 = the intentionally deleted
+quant predicate lines per T-115, `mmvq.cu` 10 HOP-1 re-expressed lines, `tests/CMakeLists.txt` 0).
+
+**Verification on tree `967ae6c45`.** `preserve.py` **PASS** (0 LOST/0 RENAMED; 7733 FA instances, 1195 files,
+19 options, 204 defines, 619 env vars); `~/bin/build-llama-rocm` (`all`) **ok**; coherence `1c5d32ac537d` ==
+HOP-0/1/2; `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`; `test-backend-ops` FA **7982/7982** x3
+devices, ARGMAX+CROSS_ENTROPY_LOSS **4/4**, MUL_MAT q8_0 **133/133**; `gate-lora-fusion.sh` **PASS** with
+`ROCBLAS_USE_HIPBLASLT=0` (T-23: the unpinned run hit the per-start hipBLASLt lottery, arm A passed and trace
+matched unfused); `gate-kv-residency.sh` **PASS** with `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"` (the
+documented r518 gfx1201/ROCm 10.2 quarantine-control fact; every window/pool/two-request/multi-device arm passed
+on the first run); `test-logits-width-probe RS=0` **PASS** (maxdiff 0); `test-quantize-target` **PASS** (32
+tests/228 assertions); `test-mtmd-model` **98 OK / 0 FAIL**; **cross-arch gfx1100 (fingon, ROCm 10.2.0)**
+MUL_MAT q8_0 **133/133** (the `#if defined(RDNA3)` MMQ change is active there), width probe PASS, 9B Q8_0 greedy
+`aa6691ba9089` == gfx1201; `check-gpu-faults.sh` clean.  Evidence recorded on `967ae6c45` for `coherence`,
+`gate-prefill-logits`, `test-backend-ops`, `gate-lora-fusion`, `gate-kv-residency`, `test-logits-width-probe`,
+`test-quantize-target`, `check-gpu-faults`, `cross-arch-fingon`.
+
+**Records:** `wip/upstream-rebase-261220/LEDGER.md` (HOP-3 row + section), `HANDOFF.md` (next action HOP-4,
+`be2804a4b..f6caa9ecb`), `wip/CAMPAIGNS.md`.  Nothing in `patches/`, `release.json`, a block, a gate, a knob or a
+release moved; `~/llama.cpp` clean, `rdna-boosts` untouched at `fe15904dd`.
+
 ## 261220.003 (wip) -- HOP-2 carried (15 commits), ladder green; no conflicts, no re-cut
 
 **What changed.** Carried HOP-2 `4e3b93a46..b8d32bd4f` (15 commits, #16-#30) onto `rebase-261220/carry` with
