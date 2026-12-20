@@ -16,6 +16,24 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.034 (wip) -- bounded `<MiB>` cache design pinned to row-granular PLE entry pool + read-ahead; `ple-residency` park reason revisited
+
+**Design refinement.**  Reviewed why `wip/ple-residency/` was parked and folded the conclusion into
+`wip/load-lazy-mode-unification/README.md` §2.5/W3: the `<MiB>` bounded cache is a **row-granular entry
+pool** (one row/entry, 90 B for Flash-Next PLE; not the shipped 4 KiB page arena), with predicted-row
+read-ahead and misses routed through the `--load-mode` transport.  The parked campaign was stopped for two
+reasons that no longer hold: (1) the Phase 2 lookahead was unresolved because the predictor ran once per
+`decode()` batch and gained only with `n_batch > n_ubatch` (`-b 24576 -ub 6144`: 1736.1 t/s vs 1691.9
+delivered, 192 MiB row store, 1.7 us/row; delivered `-b 6144 -ub 6144` had no runway); (2) r230's
+`--lazy-mode mlock` pinned the whole 27 GiB table and dominated when RAM fit, but `mlock`/`mlockr` are now
+deprecated/removed and their r578 pin path is dead.  Noted the graph-shape constraint: the PLE gather is
+materialised in `set_input()` before `ggml_backend_sched_graph_compute()`, so same-ubatch layer/MoE splits
+cannot hide it; one-chunk-ahead lookahead (server/CLI) works even with `batch == ubatch`, while decode is
+limited to MTP verify-batch prefetch.
+
+**Records:** `wip/load-lazy-mode-unification/README.md` (§2.1, §2.2.1, §2.2.5, new §2.5, W3, §6);
+`wip/CAMPAIGNS.md`.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
 ## 261219.033 (wip) -- PR #572 author feedback assessed and folded into `wip/load-lazy-mode-unification/`
 
 **What was assessed.**  The PR #572 author's reply (`#issuecomment-7878697463`) was checked against the r578
