@@ -16,6 +16,54 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.006 (wip) -- HOP-5 carried (15 commits), ladder green incl NemoChonk model/MTP + gfx1100; no re-cut
+
+**What changed.** Carried HOP-5 `f6caa9ecb..611fd6b58` (15 commits, #61-#75) with `tools/hop.sh`: Mistral
+NemoChonk Nano+Flash (`80ca635e1`, 10 shared files), server shared-prefix prompt across slots (`7de71dc21`, 9
+shared, D406/T-105), app `llama serve` service mode (`bc90d5510`), qwen4exp PLE overlapping-head validation
+(`858a5fe92`, D403 additive), NemoChonk built-in MTP (`3ea58b123`), small-k MMVQ split gate/up reads
+(`8142a9c76`, r419/§118), plus sycl/opencl/hexagon/vulkan/hrx.  Carry tip `f1b8150a7`, tree `235498e35`.
+Conflicts resolved as union with delivery mechanism preserved: `80ca635e1` `llama-context.cpp` kept the
+value-gated `LLAMA_KV_ROWS_DISABLE=0` opt-in default-off (r359) ANDed with upstream's new supported-shape
+predicate (unified cache except NemoChonk, or single-stream k-pool); `7de71dc21` `server-slot-sched.h` unioned
+delivery `admit` with upstream donor fields, `server-context.cpp` kept delivery `kv_admit_cells`/`kv_admit_ok`
++ lazy parking/save-clear/full-stop precedence beside upstream donor/find/start_waiting_slots (one missing
+brace fixed in the pick commit), and the batching loop keeps upstream's slot_batched check + delivery comment,
+prompt-budget gate and existing check; `8142a9c76` `mmvq.cu` kept the delivery flattened item loop and
+cross-warp shared arrays, adopting `has_fusion && !small_k`, upstream's separate small_k gate loop and the GB10
+prefetch block.  T-3/T-74: all delivery `+` lines survive (re-expressions/known residues: common/common
+alignment, fattn HOP-4 template/comment, T-115 tile deletions, mmid cast, mmvq pre-existing + one
+`&& !small_k` re-expression, llama-context 2 resolution lines, tests/CMake indentation, server-context donor
+comment).  Upstream MoE cache separate/dormant (D402), qwen4exp delivery graph intact (D403), generated docs
+owed at re-cut.
+
+**Verification on tree `235498e35`.** `preserve.py` **PASS** (0 LOST/0 RENAMED; 7733 FA instances, 1195 files,
+19 options, 204 defines, 619 env vars; 24 pre-existing dead tile instances); `~/bin/build-llama-rocm` (`all`)
+**ok**; coherence `1c5d32ac537d` == HOP-0..4; `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`;
+`test-backend-ops` FA **7992/7992** x3 devices, MUL_MAT full **3116/3116**, MUL_MAT_FUSION **1982/1982**
+(+6 new small-k gate cases), targeted MUL_MAT q8_0/q4_0/q4_K/q6_K all PASS; `test-logits-width-probe RS=0`
+**PASS** P=256/508 maxdiff 0; `gate-gdn-epi.sh` **PASS** with `GPU_MERGED=0,1,2` + `ROCBLAS_USE_HIPBLASLT=0`;
+`gate-kv-admit.sh` **PASS** (all arms) and `--self-test` **PASS** (23 failing checks); `gate-server-text-reuse`
+**PASS** 20/20; `gate-cache-ram.sh` **PASS**; `gate-prefill-fairness.sh`/`gate-prefill-duty.sh`/
+`gate-prefill-progress.sh` **PASS** (text identical, bounds within limits); `test-server-component` **79
+tests/582 assertions**; `test-kv-cache` PASS; `test-arg-parser` OK; `test-llama-archs` (nemochonk/qwen4exp/
+qwen35moe) **15/15**; `test-mtmd-model` **98 OK**; `test-mtmd-impl` **31/904**; NemoChonk Nano Q8_K_XL
+3-GPU `-sm layer` load+decode `48a3f7167b7e`, and `-md mtp-... --spec-type draft-mtp` same target text
+(`48a3f7167b7e`); **cross-arch gfx1100 (fingon, ROCm 10.2.0)**: build ok, FA **7936/7936**, MUL_MAT q8_0 **133/133**, MUL_MAT_FUSION **1982/1982**, 9B Q8_0 greedy `aa6691ba9089` == gfx1201, width probe 9B P=256/508 PASS worst 0; `check-gpu-faults.sh` clean.  Evidence
+recorded on `235498e35` for coherence, gate-prefill-logits, test-backend-ops, test-logits-width-probe,
+gate-gdn-epi, gate-kv-admit, gate-server-text-reuse, gate-cache-ram, gate-prefill-fairness, gate-prefill-duty,
+gate-prefill-progress, test-server-component, test-kv-cache, test-arg-parser, test-llama-archs,
+test-mtmd-model, test-mtmd-impl, nemochonk-model, check-gpu-faults, cross-arch-fingon, and
+`gate-park-idle-slots` REPORTED.  **Finding reported:** `gate-park-idle-slots.sh` with
+`ROCBLAS_USE_HIPBLASLT=0` passes A-D park==lazyoff and compaction, but its E==E1 concurrent guard fails on
+this box; identical failure reproduces on HOP-4 `89ada0370` and baseline r578 `fe15904dd` (pre-existing
+environment/gate issue, not a HOP-5 regression).  Owed at re-cut: generated docs + `check-gen-docs.sh`,
+`check-offline-tests.sh`.
+
+**Records:** `wip/upstream-rebase-261220/LEDGER.md` (HOP-5 row + section), `HANDOFF.md` (next action HOP-6,
+`611fd6b58..3fc1b0741`), `wip/CAMPAIGNS.md`.  Nothing in `patches/`, `release.json`, a block, a gate, a knob or a
+release moved; `~/llama.cpp` clean, `rdna-boosts` untouched at `fe15904dd`.
+
 ## 261220.005 (wip) -- HOP-4 carried (15 commits), ladder green incl gfx1100; no re-cut
 
 **What changed.** Carried HOP-4 `be2804a4b..f6caa9ecb` (15 commits, #46-#60) with `tools/hop.sh` (no skips):
