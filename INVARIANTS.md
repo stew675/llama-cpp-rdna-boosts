@@ -2193,7 +2193,7 @@ idle between ubatches. Prompt-sized batches now keep one bit per page on the mod
 1. **"Bit-identical" is trivially true here and is therefore not the evidence.** `madvise` moves no bytes; the gathered
    bytes are the same either way and the text reads one hash (`151 chars sha=6f8ff3d2e087` on the gate's prompt pair).
    What actually needs evidence is (2) and (3).
-2. **The marks must be forgotten after reclaim, or the change loses under memory pressure.** `wip/ple-residency`
+2. **The marks must be forgotten after reclaim, or the change loses under memory pressure.** `archive/work/ple-residency`
    measured the per-row loop as load-bearing: removing it costs **40 % of prefill** (1 708 -> 1 046 t/s) because a cold
    row then takes a synchronous ~26 us fault instead of joining one batched hint. So the marks are dropped whenever
    `/proc/vmstat` reports file-page reclaim (`pgsteal_file`, or the `pgsteal_*` sum on an older kernel, plus

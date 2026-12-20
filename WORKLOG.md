@@ -16,9 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.035 (wip) -- `ple-residency/` absorbed into `load-lazy-mode-unification/` as the PLE management system; lazy-mode mapped onto it
+
+**What changed.**  Moved `wip/ple-residency/` to `archive/work/ple-residency/` (reference-only, resolution
+banner added) and integrated it into `wip/load-lazy-mode-unification/README.md` §2.1/§2.5 as the
+**fundamental management unit**: one row/entry of a `TENSOR_READ_LAZY` table (90 B for Flash-Next PLE),
+with open-addressed row index, clock-LRU slot pool, persistent I/O pool, predicted-row read-ahead in token
+order, per-row readiness and a cache census.  `--load-mode` is the single transport authority for how every
+initial load, miss and read-ahead reads bytes from disk; `--lazy-mode off` **bypasses the manager** entirely
+(the PLE table is an ordinary eager-resident tensor), and every non-`off` mode (`on`/`auto`/`<MiB>`) runs
+through the unified manager (unbounded mapping/transport reads vs bounded row pool).
+
+**Read-ahead lessons written into the design.**  Rows are predictable from token ids; prefetch in token
+order (not sorted by row id); size from predicted row counts (32-128 MiB sweet spot; 64 MiB thrashed at
+190k tokens, 192 MiB held 635k rows); cache rows not 4 KiB pages (~43× amplification); keep pass-2
+fallback vs in-flight prefetch and thrashing-store insert-drop hazards visible via counters; sub-page
+`O_DIRECT` (~6× less traffic) as a W3 detail; one-chunk-ahead lookahead for `batch == ubatch` because the
+PLE gather is materialised in `set_input()` before graph compute, while decode is limited to MTP verify-batch
+prefetch.  Also confirmed the `auto` 4 GiB threshold is a hard-coded `constexpr` (`auto_min_size`,
+`src/llama-model-loader.cpp`) with no env/CLI knob.
+
+**References updated:** active refs in `wip/load-lazy-mode-unification/README.md`, `wip/CAMPAIGNS.md`,
+`patches/README.md`, `INVARIANTS.md` and `scripts/gate-ple-advise-once.sh` now point at
+`archive/work/ple-residency/`; the archived README's own apply/reproduce paths were updated and marked
+absorbed.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
 ## 261219.034 (wip) -- bounded `<MiB>` cache design pinned to row-granular PLE entry pool + read-ahead; `ple-residency` park reason revisited
 
-**Design refinement.**  Reviewed why `wip/ple-residency/` was parked and folded the conclusion into
+**Design refinement.**  Reviewed why `archive/work/ple-residency/` was parked and folded the conclusion into
 `wip/load-lazy-mode-unification/README.md` §2.5/W3: the `<MiB>` bounded cache is a **row-granular entry
 pool** (one row/entry, 90 B for Flash-Next PLE; not the shipped 4 KiB page arena), with predicted-row
 read-ahead and misses routed through the `--load-mode` transport.  The parked campaign was stopped for two

@@ -1,6 +1,12 @@
 # PLE residency — how much of the 26.8 GiB per-layer-embedding table a conversation actually uses
 
-**Status: PARKED (2026-11-06) — campaign complete to its Phase 2 first cut; nothing in `patches/`.**
+**Status: ABSORBED into [`wip/load-lazy-mode-unification/`](../../../wip/load-lazy-mode-unification/README.md)
+(2026-12-19) and moved to `archive/work/` — reference only, not a source; nothing here is applied or in
+`patches/`.**  The row-granular store, its measurements and its read-ahead lessons are now the foundational
+design of the unified PLE management system (`load-lazy-mode-unification` §2.5/W3).  The historical status
+below is preserved as written.
+
+**Historical status: PARKED (2026-11-06) — campaign complete to its Phase 2 first cut; nothing in `patches/`.**
 The question was answered, a prototype was built and measured, and the remaining work is a *decision*
 (a lookahead runway) rather than an unknown.  Apply it with §0; resume from §8.
 
@@ -53,8 +59,8 @@ REPO=~/llama-cpp-rdna-boosts
 # in a clean checkout at the r229 tree (scripts/apply-all.sh produces one)
 git rev-parse --short=9 HEAD            # must be 5c3ef0354
 for p in 0001-ple-probe 0002-ple-row-store 0003-ple-row-store-prefetch; do
-    git apply --check "$REPO/wip/ple-residency/$p.patch"
-    git apply         "$REPO/wip/ple-residency/$p.patch"
+    git apply --check "$REPO/archive/work/ple-residency/$p.patch"
+    git apply         "$REPO/archive/work/ple-residency/$p.patch"
 done
 git add -A && git write-tree            # 12b0cc0f3b907b95ed0cbb52c1be1058b03b08df
 ```
@@ -520,9 +526,9 @@ coverage number without saying whether it is self-oracle (40-91 %) or cross-docu
 ```bash
 # 1. the campaign's patches (see §0 for the order and the tree check)
 cd ~/llama.cpp   # at 5c3ef0354
-git apply wip/ple-residency/0001-ple-probe.patch          # measurement only
-git apply wip/ple-residency/0002-ple-row-store.patch      # row-granular store
-git apply wip/ple-residency/0003-ple-row-store-prefetch.patch   # Phase 2 lookahead
+git apply archive/work/ple-residency/0001-ple-probe.patch          # measurement only
+git apply archive/work/ple-residency/0002-ple-row-store.patch      # row-granular store
+git apply archive/work/ple-residency/0003-ple-row-store-prefetch.patch   # Phase 2 lookahead
 cmake --build build-rocm --target llama-cli llama-server -j 16
 
 # 2. trace a run (any arm; the PLE rows do not depend on the expert tier)
@@ -533,13 +539,13 @@ LLAMA_PLE_TRACE=/tmp/ple/code80k.bin \
   -b 6144 -ub 6144 -f /tmp/ple/code80k.txt -n 16 --seed 42 --temp 0 --no-display-prompt
 
 # 3. analyse
-python3 wip/ple-residency/tools/analyze.py /tmp/ple/*.bin     # per-run footprint
-python3 wip/ple-residency/tools/report.py                     # the tables above (needs all traces)
-python3 wip/ple-residency/tools/sim.py                        # row vs page cache LRU
+python3 archive/work/ple-residency/tools/analyze.py /tmp/ple/*.bin     # per-run footprint
+python3 archive/work/ple-residency/tools/report.py                     # the tables above (needs all traces)
+python3 archive/work/ple-residency/tools/sim.py                        # row vs page cache LRU
 
 # 4. validate against the real reader, and the cold/warm pair
 LLAMA_LAZY_BUF_MB=4096 LLAMA_LAZY_IO_THREADS=8 LLAMA_LAZY_READER_STATS=1 <same run as above>
-python3 wip/ple-residency/tools/evict.py && <run again>       # cold, then warm
+python3 archive/work/ple-residency/tools/evict.py && <run again>       # cold, then warm
 ```
 
 Prediction and bulk-read costs (§4b): `tools/predict.c` and `tools/bulkread.c` (`gcc -O2 -o predict

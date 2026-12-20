@@ -4706,7 +4706,7 @@ per_layer_token_embd=CPU` is not needed) called `madvise(MADV_WILLNEED)` once pe
 fan-out, i.e. while the GPUs idle between ubatches.  A prompt-sized batch now keeps one bit per page on the model
 (`llama_model_qwen4exp::ple_advised`) and gives each page once; **the marks are forgotten whenever `/proc/vmstat`
 reports file-page reclaim** (`pgsteal_file`, or the `pgsteal_*` sum on an older kernel, plus `page_cache_drop`) since
-the previous batch, or cannot be read — so a box short of RAM keeps the per-row path `wip/ple-residency` measured as
+the previous batch, or cannot be read — so a box short of RAM keeps the per-row path `archive/work/ple-residency` measured as
 load-bearing (removing that loop costs 40 % of prefill / 1 708 -> 1 046 t/s).  Decode steps (fewer than 4096 gathered
 rows) keep the per-row call, and the marks are **Linux-only**: macOS has no reclaim counter, so a mark could never be
 forgotten there and a reclaimed page would be faulted back one row at a time, which is the cost the hint exists to

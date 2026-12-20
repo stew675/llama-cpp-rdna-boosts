@@ -9,7 +9,7 @@
 #   bit per page and give each page once, and the marks are FORGOTTEN whenever the kernel reports file-page
 #   reclaim (`pgsteal_file`, or the `pgsteal_*` sum on an older kernel, plus `page_cache_drop`, in
 #   `/proc/vmstat`) since the previous batch, or cannot report it -- so a box short of RAM keeps the per-row path
-#   that `wip/ple-residency` measured as load-bearing (removing it costs 40 % of prefill).  Decode steps keep the
+#   that `archive/work/ple-residency` measured as load-bearing (removing it costs 40 % of prefill).  Decode steps keep the
 #   per-row call.
 #
 #   Two things a future refactor can silently break, and neither is visible in an answer:
