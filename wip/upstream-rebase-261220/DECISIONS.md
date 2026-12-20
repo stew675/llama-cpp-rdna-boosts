@@ -73,7 +73,12 @@ ranges — additive validation, keep), `77ea610b2` (NextN width, see D405), `b8c
 `79513e8fb` (attention output gate on strided view, drop `cont` — **measure op-level** against the delivery
 graph before adopting; keep both arms and record owed measurement if not measurable now).
 
-**Status:** CARRIED. No default may be replaced without an op-level measurement.
+**HOP-9 outcome (tree `d8ac284a`, 2026-12-20).** `79513e8fb` (attention output gate on the strided view, drop
+`cont`) is carried for upstream-owned `clef`/`clover-moe`/`qwen35`/`qwen35moe`/`qwen3next`; in delivery-owned
+`src/models/qwen4exp.cpp` the hunk is **not** adopted — the delivery graph (`ggml_cont_2d` gate + 2-D mul) is
+kept as the default per D403.  The op-level A/B measurement of that gate change on qwen4exp remains owed (no
+delivery arm/knob removed; no TODO filed without maintainer approval); qwen4exp MTP target text remains
+`21760620d4ab` on the target tree.  **Status:** CARRIED — delivery graph wins; measurement owed.
 
 ---
 
@@ -126,8 +131,36 @@ delivery arm. Do not drop a delivery gate arm; run `gate-kv-admit.sh` (and `--se
 `gate-park-idle-slots.sh`, `gate-cache-ram.sh`, `gate-prefill-fairness.sh`, `gate-prefill-duty.sh`,
 `gate-server-text-reuse.sh`, `gate-prefill-progress.sh` and `test-server-component`.
 
-**Status:** CARRIED. (If a conflict would require choosing upstream's preempt state machine *instead of* a
-delivery full-stop rule, that is a Q3 stop-and-ask under this row.)
+**HOP-8 outcome (tree `27ad375e`, 2026-12-20).** One union implemented in `server-context.cpp`/`server-slot-sched.cpp`:
+the delivery KV admission verdict still runs first (then upstream's paused-request check); `n_slot_release` and
+upstream `pop_deferred_tasks` coexist with delivery fair-share/duty/parking/`n_batch_fill`.  Two integration
+fixes: (1) paused recompute tokens are included in `share_prompt_budget` and the PREEMPTED batch branch is capped
+by `prompt_budget`/`n_batch_fill` (otherwise the delivery fair-share gate starved a paused slot forever);
+(2) upstream preemption is enabled only when both delivery mechanisms are enabled (`kv_admit && kv_full_stop`),
+so the delivery kill-switch gate arms (`over0`, `full0`) still reproduce the pre-amendment HTTP 500 paths.  No
+delivery gate arm dropped.  Verification: `gate-kv-admit` PASS all arms + `--self-test` PASS (23 failing checks);
+`gate-cache-ram`, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-server-text-reuse` 20/20,
+`gate-prefill-progress` PASS; `test-server-component` 83/587; `gate-park-idle-slots` A–D + compaction PASS with
+E==E1 pre-existing failure (REPORTED).  **Status:** CARRIED — union implemented and verified.
+
+---
+
+## D407 — OPEN (deferred measurement/decision): upstream sparse-tile FA enablement on RDNA3/4 and CDNA1
+
+**Context.** `9eb67f8fe` (HOP-8, #101) optimizes the sparse-tile masking kernel and tunes sparse tile FA for
+RDNA3/4 and CDNA1, including removing the GCN-only guard in the kernel body and adding a HIP sparse-tile
+dispatch heuristic.  The delivery invariant r401/D109 (INVARIANTS.md) deliberately compiles the sparse tile arm
+out of RDNA builds (`#if defined(GGML_USE_HIP) && defined(GCN)` around the dispatch/predicate, `#ifndef GCN`
+`NO_DEVICE_CODE` guard, and no `..._tile_shall_use_sparse` symbol in RDNA `.so`).
+
+**HOP-8 outcome.** Kept the delivery GCN-only compile-time gates and wrapped upstream's new sparse-tile
+dispatch block in the same `defined(GGML_USE_HIP) && defined(GCN)` guard; carried the shared mask-kernel
+compaction optimization, combine-results tuning and MMA sparse changes unaffected by that gate.  No delivery
+arm/kernel/knob removed; build/FA matrix green.
+
+**Question for the maintainer.** Whether to fund an op-level/FA-matrix measurement of upstream's RDNA3/4/CDNA
+sparse-tile path and (if it wins) change the delivery's GCN-only invariant.  Until answered, the existing
+GCN-only invariant is the deliverable default.  **Status:** OPEN — deferred; not blocking HOP-10.
 
 ---
 

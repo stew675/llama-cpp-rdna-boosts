@@ -19,8 +19,8 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-5** | `f6caa9ecb..611fd6b58` | 15 | `235498e35` (`f1b8150a7`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…4 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices; MUL_MAT full `3116/3116`, MUL_MAT_FUSION `1982/1982`; width probe PASS (P=256/508 maxdiff 0); `gate-gdn-epi` PASS (+`GPU_MERGED=0,1,2`); `gate-kv-admit` PASS + `--self-test` PASS (23 failing checks); `gate-server-text-reuse` 20/20; `gate-cache-ram` PASS; `gate-prefill-fairness`/`duty`/`progress` PASS; `test-server-component` 79/582; `test-kv-cache` PASS; `test-arg-parser` OK; `test-llama-archs` 15/15; `test-mtmd-model` 98 OK; `test-mtmd-impl` 31/904; NemoChonk 3-GPU layer + MTP draft decode `48a3f7167b7e`; `gate-park-idle-slots` A–D + compaction PASS, E==E1 fails (baseline r578 reproduces; REPORTED); gfx1100 fingon PASS (FA 7936/7936, MUL_MAT_FUSION 1982/1982, MUL_MAT q8_0 133/133, 9B greedy `aa6691ba9089`, width probe PASS); gpu-faults clean; evidence recorded on `235498e35` | **DONE** 2026-12-20 |
 | **HOP-6** | `611fd6b58..3fc1b0741` | 8 | `bd295c793` (`b1adb77fc`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…5 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3 devices; `gate-embeddings` 4/4 PASS (Qwen4 2048 vs 8192, MTP arm same `21760620d4ab`); `test-arg-parser`/`test-chat` PASS; `test-llama-archs` 32/32 + deepseek41 4/4; gfx1100 fingon PASS (FA `7936/7936`, 9B `aa6691ba9089`, arg-parser/chat OK); gpu-faults clean; evidence recorded on `bd295c793` | **DONE** 2026-12-20 |
 | **HOP-7** | `3fc1b0741..e3f4539a8` | 7 | `7dc8e8b3` (`73de6c810`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…6 | **DONE** `set`=`9bde9cdfe` tree `7dc8e8b3` == carry | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; MUL_MAT `3116/3116` x3; MUL_MAT_ID `1764/1764` x3; `--check-groups` 39468 OK; `gate-tq` 18/18; `gate-meta-slot` PASS; graph-reuse census PASS; `validate-set` PASS; `check-offline-tests` PASS; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `7dc8e8b3` | **DONE** 2026-12-20 |
-| **HOP-8** | `e3f4539a8..58a8fd55d` | 15 | — | — | — | — | check | — | **PENDING** |
-| **HOP-9** | `58a8fd55d..b1c080690` | 15 | — | — | — | — | – | — | **PENDING** |
+| **HOP-8** | `e3f4539a8..58a8fd55d` | 15 | `27ad375e` (`f656d5b91`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…7 | – check re-cut not needed (carry-only) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; qwen4exp MTP `21760620d4ab`; `gate-kv-admit` + `--self-test` PASS; `gate-cache-ram`/`prefill-fairness`/`prefill-duty`/`server-text-reuse`/`prefill-progress` PASS; `test-server-component` 83/587; `gate-park-idle-slots` A–D + compaction PASS / E==E1 pre-existing (REPORTED); `gate-moe-cache-cli` A–E PASS/F SKIP; `check-gen-docs`/`test-arg-parser`/`test-chat`/`check-offline-tests` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `27ad375e` | **DONE** 2026-12-20 |
+| **HOP-9** | `58a8fd55d..b1c080690` | 15 | `d8ac284a` (`ccaa79acb`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…8 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; MUL_MAT `3123/3123` x3; width probe `RS=0` P=256/508 maxdiff 0; qwen4exp MTP `21760620d4ab`; `test-mtmd-model` 99 OK/0 FAIL/4 TODO; `test-mtmd-impl` 31/904; tokenizer/unicode/chat ctest 21/21; `test-chat` PASS; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `d8ac284a` | **DONE** 2026-12-20 |
 | **HOP-10** | `b1c080690..67c5ad3dd` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-11** | `67c5ad3dd..1e74fb875` | 15 | — | — | — | — | – | — | **PENDING** |
 | **HOP-12** | `1e74fb875..18e1bd7e5` | 15 | — | — | — | — | **REQUIRED (final)** | — | **PENDING** |
@@ -584,6 +584,111 @@ regeneration needed); `check-offline-tests.sh` PASS (4 environment-exempt tests)
 - Evidence recorded on tree `7dc8e8b3b9da3b3d66f2c6de59e688928ca8dd56` for `coherence`, `gate-prefill-logits`,
   `test-backend-ops`, `gate-tq`, `gate-meta-slot`, `graph-reuse-census`, `check-offline-tests`,
   `check-gen-docs`, `check-gpu-faults`, `cross-arch-fingon`.
+
+## HOP-8 — server unified-KV preempt, sparse-tile FA mask, create_memory move, HIP compression revert (#91–#105) — DONE 2026-12-20
+
+**Landed:** `e3f4539a8..58a8fd55d` (15 commits, #91–#105) carried with `hop.sh` onto `73de6c810`; carry tip
+`f656d5b914d00c1504cdff9d217239cce48324d5`, tree `27ad375e283e2514f3d881f266f7fdad0b88a850`.  No re-cut
+(check re-cut assessed: no structural stop / no delivery block file lost; `patches/` + `release.json` stay at
+HOP-7 set; final REQUIRED re-cut is HOP-12).  Commits carried clean: T5 validation, jinja numerics, SVE q4_k
+gemv, `000778bff` moe-cache in-graph lookup, SpacemiT IME2/prefix, OpenCL adreno name, CI log waits, plus the
+resolved ones below.
+
+**Conflicts/resolutions (union, delivery mechanism preserved):**
+- **`a537382b2` server pause/recompute when unified KV is full (D406/T-104):** conflicts in
+  `tools/server/server-context.cpp` and `server-slot-sched.cpp`.  Kept every delivery field (`prefill_fair`,
+  `prefill_chunk`, `prefill_skew`, `prefill_duty`, `slot_next`) and added `n_slot_release`; `select()` keeps the
+  delivery KV admission verdict first and adds upstream's paused-request check after it; `pop_deferred_task`
+  renamed to upstream `pop_deferred_tasks` (leftover `-1` call fixed; `server-queue.{cpp,h}` auto-merged).
+  Two integration fixes: (1) added `SLOT_STATE_PREEMPTED` remaining recompute tokens to `share_prompt_budget()`
+  and capped the PREEMPTED batch branch by `prompt_budget`/`min(n_batch, n_batch_fill)` — without this the
+  delivery fair-share gate held a paused slot at budget 0 forever (deadlock reproduced by gate over0);
+  (2) gated upstream preemption on `kv_admit && kv_full_stop`, so the delivery kill-switch arms `over0` and
+  `full0` still reproduce the pre-amendment HTTP 500 paths.  `gate-kv-admit.sh` **PASS** (all arms) and
+  `--self-test` **PASS** (23 failing checks).
+- **`9eb67f8fe` sparse-tile FA masking/tuning (T-110):** conflict `fattn-tile.cuh` body guard.  Kept the delivery
+  r401/D109 rule (sparse tile arm compiled out of RDNA builds): `#ifndef GCN` body guard and
+  `#if defined(GGML_USE_HIP) && defined(GCN)` predicate/dispatch/`..._tile_shall_use_sparse` gate unchanged;
+  wrapped upstream's new HIP sparse-tile dispatch block in `fattn.cu` with the same
+  `defined(GGML_USE_HIP) && defined(GCN)` guard.  Carried upstream's shared mask-compaction kernel,
+  combine-results tuning and MMA sparse changes.  No delivery arm/instance removed; D407 opened for the
+  question of measuring/enabling upstream's new RDNA3/4/CDNA sparse-tile path.
+- **`b8cf501a3` move `create_memory` into model classes (T-102):** conflict `src/llama-model.cpp`; 30
+  `src/models/*` + `models.h` + `llama-model.h` auto-merged.  Rebuilt upstream's new base `create_memory`,
+  `get_memory_layers`, `create_memory_attn`, `get_memory_layers_trunk` and re-homed every delivery hook:
+  `rs_replay` on `llama_memory_hybrid_iswa` (upstream base call omitted it while delivery ctor requires it);
+  `kv_pool`/`kv_pool_cells` on `hybrid_idx`/`hybrid`; the MTP draft KV window (`llama_spec_draft_kv_cells`,
+  `mtp_kv_size`/`mtp_n_swa`/`mtp_swa_type`, `swa_ring`) moved into `create_memory_attn`'s plain cache branch;
+  added `llama_model_qwen4exp::create_memory` override + declaration (hybrid-idx when `LLAMA_MTP_SPARSE` and
+  indexer present, else `create_memory_attn` with `il >= n_layer` filter, else `llama_model_base::create_memory`)
+  preserving blank-graph/plain-dense arm.  T-74 missing llama-model.cpp lines all accounted for as re-homed
+  (qwen4exp override, kv_pool args, draft-window block) or comment-only (`false, // rs_replay` note); qwen4exp
+  MTP arm text `21760620d4ab` both with/without draft sidecar.  `preserve.py` PASS.
+- **`5079a9723` revert HIP compression (T-114):** kept delivery per-arch backend block in
+  `ggml/src/ggml-hip/CMakeLists.txt`, removed the `GGML_HIP_OFFLOAD_COMPRESS`/`--offload-compress` block reverted
+  by upstream; `ggml/CMakeLists.txt` option auto-removed. Both #82 (`42d85ab2d`) and #104 carried in order.
+- **`000778bff` moe-cache in-graph lookup (D402):** auto-merged (`src/llama-moe-cache.cpp` init reorder);
+  delivery's `llm_split_mode_is_tensor_like(model.split_mode())` and `GGML_OP_RESHAPE` `sel` cross-check intact;
+  upstream cache stays dormant; `gate-moe-cache-cli` A–E PASS (F SKIP, no pre-fix binary).
+- Other commits auto-merged; `58a8fd55d` test preemption count adaptation + CI log-wait fixes applied.
+
+**Verification on tree `27ad375e`:** `tools/preserve.py --before e3f4539a8 73de6c810 --after 58a8fd55d HEAD`
+**PASS** (7733 FA instances, 1195 added files, 19 CLI options, 204 defines, 619 env vars; 0 LOST/0 RENAMED; 24
+pre-existing dead tile instances); T-3/T-74 missing delivery lines: `ggml/CMakeLists`/`ggml-hip/CMakeLists`
+compression option intentionally reverted, `src/llama-model.cpp` hooks re-homed, `server-context.cpp` old
+`pop_deferred_task(-1)` renamed, `test_share_prompt.py` three assertions replaced by upstream CI log-wait fixes.
+`~/bin/build-llama-rocm` `all` **ok**; coherence 4B Q8_0 3-GPU tensor `1c5d32ac537d` == HOP-0…7;
+`gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`; `FLASH_ATTN_EXT` **7992/7992** x3 devices;
+qwen4exp MTP arm `21760620d4ab`; `gate-kv-admit.sh` PASS + `--self-test` PASS (23 failing); `gate-cache-ram` PASS;
+`gate-prefill-fairness` PASS; `gate-prefill-duty` PASS; `gate-server-text-reuse` 20/20 PASS;
+`gate-prefill-progress` PASS; `test-server-component` **83 tests / 587 assertions / 0 failures**; `gate-park-idle-slots`
+A–D + compaction PASS and E==E1 pre-existing failure (REPORTED, same as HOP-4/5 baseline); `check-gen-docs.sh` PASS
+(new `--kv-unified-preempt` option already in generated docs); `test-arg-parser` OK; `test-chat` PASS;
+`check-offline-tests.sh` PASS (4 environment-exempt; set unchanged at `e3f4539a8`); `gate-moe-cache-cli` A–E PASS;
+`check-gpu-faults.sh` clean.  **Cross-arch fingon (gfx1100):** build ok; `FLASH_ATTN_EXT` **7936/7936**; 9B Q8_0 greedy `aa6691ba9089`; `test-server-component` 83/587.  Evidence recorded on tree
+`27ad375e283e2514f3d881f266f7fdad0b88a850` — see `gate-evidence.sh show --tree 27ad375e`.
+
+## HOP-9 — Glimmer 1.5, vocab regex engine, attention output gate, MXFP4 few-row MMQ (#106–#120) — DONE 2026-12-20
+
+**Landed:** `58a8fd55d..b1c080690` (15 commits, #106–#120) carried with `hop.sh` onto `f656d5b91`; all 15
+auto-merged (no manual git conflicts); carry tip `ccaa79acb13fccabbc5446dcdbd2b97255b10c64`, tree
+`d8ac284a5375f88b22a22c1f204be676ae65723c`.  No re-cut.  Commits: `b4db4ebf8` Glimmer 1.5 vision/video
+(mtmd+converter, `muse-glimmer-1.5`), `a4e65a860` OpenCL dp4a MoE, SYCL commu_fast/BF16/ADD-UT, `22089e2be`
+WebGPU wg_size, `af0cdb0a1` vocab dedicated pre-tokenizer regex engine (`src/llama-vocab-regex.{cpp,h}`,
+`llama-vocab.cpp`, `unicode.*`, CMake), `e922afc6e` mtmd video chunks, `79513e8fb` attention output gate
+strided view, `76559a2ae` regex match init, `fc811bad2` CUDA few-row MMQ for MXFP4 (`mmq-few.cu`, `gemm.cpp`),
+CI/UI commits.
+
+**Audit / resolutions:**
+- **#106 Glimmer 1.5:** additive mtmd/converter tables/graphs; delivery block `0018` preserved; `test-mtmd-model`
+  **99 OK / 0 FAIL / 4 TODO / 1 not covered** (includes `muse-glimmer-1.5`), `test-mtmd-impl` **31 tests / 904
+  assertions / 0 failures**.
+- **#112 vocab regex engine:** replaced `std::regex` with the new engine; all delivery `llama-vocab.cpp` added
+  lines survived T-74 (0 missing); delivery vocab paths retained; ctest tokenizer/unicode/chat **21/21 Passed**
+  (incl. `test-tokenizer-0-*`, `test-tokenizer-1-llama-spm`, `test-unicode`, `test-chat*`); `test-chat` all passed.
+- **#116 attention output gate (D403/T-108):** carried in upstream-owned `clef`/`clover-moe`/`qwen35`/`qwen35moe`/
+  `qwen3next`; in delivery-owned `src/models/qwen4exp.cpp` the upstream hunk was reverted to the delivery graph
+  (`gate = ggml_cont_2d(...)` + 2-D mul), per D403 (delivery graph default; op-level measurement owed, no TODO
+  filed).  qwen4exp MTP target text stays `21760620d4ab`.
+- **#119 MXFP4 few-row MMQ (T-109):** `mmq-few.cu` additive; `tests/test-backend-ops/gemm.cpp` auto-merged
+  adding `GGML_TYPE_MXFP4` to the existing upstream few-row/skipped-slot lists — existing delivery types/cases
+  preserved (T-74 missing lines are only those two upstream type-list lines re-expressed with MXFP4 appended).
+- Other commits (OpenCL/SYCL/WebGPU/CI/UI) auto-merged; UI T-74 differences are upstream's own `#120` rewrite of
+  earlier carried UI commits, not delivery-owned code.
+
+**Verification on tree `d8ac284a`:** `tools/preserve.py --before 58a8fd55d f656d5b91 --after b1c080690 HEAD`
+**PASS** (7733 FA instances, 1195 files, 19 options, 204 defines, 619 env vars; 0 LOST/0 RENAMED; 24 pre-existing
+dead tile instances); `~/bin/build-llama-rocm` `all` **ok**; coherence 4B Q8_0 3-GPU tensor `1c5d32ac537d` ==
+HOP-0…8; `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`; `FLASH_ATTN_EXT` **7992/7992** x3 devices;
+`MUL_MAT` **3123/3123** x3 devices (4/4 backends); `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and
+boundary P=508 worst maxdiff 0; qwen4exp MTP sidecar target text `21760620d4ab` == no-MTP; `test-mtmd-model`
+99 OK / 0 FAIL / 4 TODO; `test-mtmd-impl` 31/904; ctest tokenizer/unicode/chat 21/21; `test-chat` PASS;
+`check-gen-docs.sh` PASS; `check-gpu-faults.sh` clean.  **Cross-arch fingon (gfx1100):** build ok; 9B Q8_0 greedy
+`aa6691ba9089`; `FLASH_ATTN_EXT` **7936/7936**; `MUL_MAT` q8_0 **133/133**; `test-logits-width-probe RS=0`
+**PASS** P=256/508 worst maxdiff 0; `test-mtmd-model` **99 OK / 0 FAIL / 4 TODO** (evidence `cross-arch-fingon`).
+Evidence recorded on tree `d8ac284a5375f88b22a22c1f204be676ae65723c` for coherence, gate-prefill-logits,
+test-backend-ops, test-logits-width-probe, qwen4exp-mtp-arm, test-mtmd-model, test-mtmd-impl, test-chat,
+test-tokenizer, check-gen-docs, check-gpu-faults and cross-arch-fingon.
 
 ## HOP-4 … HOP-12 — carry notes
 
