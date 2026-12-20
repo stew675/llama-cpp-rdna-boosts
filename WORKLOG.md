@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.005 (wip) -- HOP-4 carried (15 commits), ladder green incl gfx1100; no re-cut
+
+**What changed.** Carried HOP-4 `be2804a4b..f6caa9ecb` (15 commits, #46-#60) with `tools/hop.sh` (no skips):
+compiler warnings (`34100709e`, 14 shared), Aion Instruct (`77aef257b`), `--moe-cache-fit` (`0c93da0d7`, 18
+shared, D402), FA indexed-bias MMA f16 (`7b6f97fc5`, 4 shared), qwen35moe merged qkv_gate/ssm_beta_alpha
+(`1c22f13f1`), mtmd BF16 pixtral (`e1c548b6b`), EXAONE4 sliding window (`f6caa9ecb`), plus ci/jinja/httplib/
+convert/server/autoparser/codeowners.  Carry tip `89ada0370`, tree `9b751988a`.  Conflicts resolved as union
+with delivery mechanism preserved: `34100709e` (fattn-mma-f16 kept delivery band/derived-mask paths +
+`add_bias` + `bias_indexed`; mmid `int()` cast in the delivery's moved helper; mmvq `uint32_t(i)` in the
+delivery fusion block; ggml-hip CMake kept variants + `device-pass.h` include); `0c93da0d7` (D402: upstream
+`common_moe_cache_fit` appended beside delivery `common_draft_reserve_derive`, struct/initializer union
+`shares_compute`+`reserve_bytes`, delivery Meta decline moved into new `sched_shareable()`, `--moe-cache-cpu-share`
+keeps delivery accept+ignore warning and sets upstream `moe_cache_fit_keep.cpu_share`, docs README union rows);
+`7b6f97fc5` (18 conflicts in `fattn-mma-f16.cuh` + 2 in `fattn.cu`: threaded `bias_indexed`/`bias` through the
+delivery iter/process_tile/kernel and all band/derived/stream-k call sites, split `case_impl` + indexed-bias
+wrapper; `use_gqa_opt` gains `!bias_indexed`; indexed-bias chooser keeps delivery rows refusal + VEC rule and
+adds upstream Turing+/Volta MMA, TILE on AMD).  Delivery's two `llama-moe-cache.cpp` edits intact; upstream
+engine dormant.  T-3/T-74: every delivery `+` line accounted (template/arg lines re-expressed with bias,
+comment/alignment changes, pre-existing HOP-1/T-115 residues); 1c22f13f1 qwen35moe auto-merged additive
+merged-tensor branch (local GGUFs are separate-tensor format).
+
+**Verification on tree `9b751988a`.** `preserve.py` **PASS** (0 LOST/RENAMED; 7733 FA instances, 1195 files,
+19 options, 204 defines, 619 env vars); `~/bin/build-llama-rocm` (`all`) **ok**; coherence `1c5d32ac537d` ==
+HOP-0..3; `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %`; `test-backend-ops` FA **7992/7992** x3
+devices (+10 indexed-bias cases), MUL_MAT_ID **1728/1728** x3, MUL_MAT q8_0 **133/133**; `gate-gdn-epi.sh`
+**PASS** with `GPU_MERGED=0,1,2` (merged Qwen4 Q8_0 ~38 GB OOMs on the default single-card pin);
+`test-fusion-gate-beta-multiseq` **77/77**; `test-mtmd-model` **98 OK**; `test-arg-parser` OK;
+`test-llama-archs` (aion/exaone4/maion-coder/qwen35moe) **16 OK**; `gate-moe-cache-cli.sh` arms A-E PASS
+(F SKIP: no prefix-r506 binary, recorded REPORTED); **cross-arch gfx1100 (fingon, ROCm 10.2.0)** build ok,
+FA **7936/7936**, MUL_MAT q8_0 **133/133**, 9B Q8_0 greedy `aa6691ba9089` == gfx1201; `check-gpu-faults.sh`
+clean.  Evidence recorded on `9b751988a` for coherence, gate-prefill-logits, test-backend-ops, gate-gdn-epi,
+test-mtmd-model, test-arg-parser, test-fusion-gate-beta-multiseq, test-llama-archs, check-gpu-faults,
+cross-arch-fingon, gate-moe-cache-cli (REPORTED).  Owed at re-cut: regenerate generated docs +
+`check-gen-docs.sh`, `check-offline-tests.sh` (`--dkl-probe`/`--probe-chunks`/`--moe-cache-fit`).
+
+**Records:** `wip/upstream-rebase-261220/LEDGER.md` (HOP-4 row + section), `HANDOFF.md` (next action HOP-5,
+`f6caa9ecb..611fd6b58`), `wip/CAMPAIGNS.md`.  Nothing in `patches/`, `release.json`, a block, a gate, a knob or a
+release moved; `~/llama.cpp` clean, `rdna-boosts` untouched at `fe15904dd`.
+
 ## 261220.004 (wip) -- HOP-3 carried (14 commits + 1 skipped), ladder green including gfx1100 cross-arch; no re-cut
 
 **What changed.** Carried HOP-3 `b8d32bd4f..be2804a4b` (15 commits, #31-#45): 14 cherry-picked, `2d69dd657`
