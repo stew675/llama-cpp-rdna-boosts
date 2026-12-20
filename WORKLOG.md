@@ -16,7 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261219.036 (wip) -- `load-lazy-mode-unification/` design rewritten as v0.2 (orthogonal transport/policy/capacity/threshold axes)
+
+**What changed.**  Rewrote `wip/load-lazy-mode-unification/README.md` as the clean v0.2 design and removed the
+superseded v0.1 line items so an implementation session has one contract: `--load-mode` = transport only;
+`--lazy-mode off|auto|on` = policy only (default `auto`); `--lazy-size N` MiB = capacity only (`0`/unset =
+unbounded, `N>0` = bounded row pool; no explicit-vs-default trap); `--lazy-threshold N` MiB = `auto` cutoff
+only (default 4096, exposing the previously hard-coded `auto_min_size`).  `off` and `auto` at/below threshold
+bypass the manager as ordinary tensors under `--load-mode` (delivery `add_resident()` bypass removed); `on`
+and `auto` above threshold run the row-granular PLE manager, unbounded with no arena or bounded with the
+`archive/work/ple-residency/` row pool + token-order read-ahead.  Bounded pool charges once per model in the
+shared fit predicate, attempts mlock/VirtualLock with pageable/decline fallback, and reads through a dedicated
+uncached `--load-mode` handle (or warns/declines the cap) so the bound is real.  All open v0.1 questions
+(`on:<MiB>`, `LLAMA_LAZY_BUF_MB` alias, fit-aware auto, warn/map mlock) are gone or explicitly deferred in §4;
+legacy removals (`--lazy-mode mlock`/`mlockr`, `LLAMA_LAZY_BUF_MB`, page-arena reader) are migration errors.
+Updated `wip/CAMPAIGNS.md` row to match.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
 ## 261219.035 (wip) -- `ple-residency/` absorbed into `load-lazy-mode-unification/` as the PLE management system; lazy-mode mapped onto it
+
+**Note:** the preliminary axis layout described here was superseded by v0.2 in `261219.036` (separate
+`--lazy-size` capacity and `--lazy-threshold` auto cutoff; `off` is the ordinary-tensor path; no `<MiB>`
+`--lazy-mode` spelling).
 
 **What changed.**  Moved `wip/ple-residency/` to `archive/work/ple-residency/` (reference-only, resolution
 banner added) and integrated it into `wip/load-lazy-mode-unification/README.md` §2.1/§2.5 as the
