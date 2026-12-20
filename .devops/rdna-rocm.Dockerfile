@@ -230,13 +230,17 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
     FIRST="$(echo $ARCHES | cut -d' ' -f1)"; \
     echo "HIP backend libraries (one per arch): $ARCHES"; \
     cmake_one() { \
+        FA_QUANTS_ARCH="$FA_QUANTS_IMAGE"; \
+        if [ "$2" = "gfx1201" ]; then \
+            FA_QUANTS_ARCH="${FA_QUANTS_IMAGE};q4_0-q4_0;q8_0-q4_0"; \
+        fi; \
         HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
         cmake -S . -B "$1" \
             $GEN \
             -DGGML_HIP=ON \
             -DGGML_HIP_RCCL=ON \
             -DGGML_RPC=ON \
-            -DGGML_CUDA_FA_QUANTS="$FA_QUANTS_IMAGE" \
+            -DGGML_CUDA_FA_QUANTS="$FA_QUANTS_ARCH" \
             -DAMDGPU_TARGETS="$2" \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
