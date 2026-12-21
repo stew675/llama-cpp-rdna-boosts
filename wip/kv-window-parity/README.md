@@ -85,8 +85,8 @@ See [`results/RESULTS.md`](results/RESULTS.md) for the tables, raw JSONL and cav
   The stage really runs (`staged 109/110`, 54 GB/s fill, 0.014 ms wait exposure), so this is not a
   fill-wait failure at 240K.  The PR's `auto` rows were confounded by a 2x-4x smaller resident budget;
   the residual at matched budget is genuine and large.  Candidate mechanism: copy-engine/PCIe contention
-  with the host-expert/CPU path (our stage uses HIP `copy_stream()`; kv-stream uses a separate ROCr SDMA
-  engine).  Need interleaved repeats (10 % spread observed on this CPU-loaded shape) and a copy census.
+  with the host-expert path (our stage uses HIP `copy_stream()`; kv-stream uses a separate ROCr SDMA
+  engine).  Need interleaved repeats (10 % spread observed on this host-expert shape; inference uses ~1 CPU core — see results) and a copy census.
 - **Qwen3.8-27B IQ3_S q4_0**: the window's stage **never engages** (`begin 0 calls`, `RING 0 slots 0 MiB`)
   because the delivery build's default FA pair list has no `q4_0-q4_0`, so q4_0 KV takes the f16-f16
   instance with no native operand; the PR adds native q4_0 paged kernels and its eval kit pins

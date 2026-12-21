@@ -16,6 +16,20 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.026 (wip) -- correction: the Qwen3.6 arms do not hammer the CPU; the 12-core load was the reference build
+
+**Correction to `WORKLOG.md` 261221.024.**  The claim that the Qwen3.6 arms use 12 CPU threads for 22
+`-ncmoe` layers was wrong.  A `GGML_SCHED_DEBUG=2` dump shows all host-expert `MUL_MAT_ID` nodes assigned
+to `ROCm0` (weights in the pinned `ROCm_HostMap`/host-pool buffers); the only CPU split is the `GET_ROWS`
+embedding lookup on `token_embd.weight` (`CPU_Mapped`, `LLAMA_DEVICE_INPUT` defaults off) plus tiny
+DUP/SET_ROWS nodes.  Measured with `/proc/<pid>/task/*/stat`: 0.0 cores idle and **~0.99 cores average**
+over a 115k-token prefill + decode on both the r585 window build and the PR kv-stream reference build.
+The 12-14 core full load seen during the session was the scratch reference build's `JOBS=14` compile
+(`~/bin/build-llama-rocm` in `~/llama-kvs`), not inference.  The ~10 % run-to-run spread on the Qwen3.6
+host-expert shape remains, so interleaved rounds are still owed; no benchmark result changes.
+
+**Records:** `wip/kv-window-parity/results/RESULTS.md` (caveat corrected); `wip/kv-window-parity/README.md`.
+
 ## 261221.025 -- FA head-256 WMMA non-causality on RDNA3/RDNA3_5 root-caused; fix campaign opened
 
 **Finding.**  While taking up the FA fix from the PR #576 review, a fresh-context no-rollback probe on `fingon` (gfx1100, Qwen3.8-27B GSQ-RCO IQ3_S, head 256 GQA 6 f16 KV) showed the pre-existing `BEST_FATTN_KERNEL_MMA_F16` / `AMD_WMMA_256B_AVAILABLE` path makes an odd token `2k+1` leak into the previous even query row `2k` for every `n>=9` (e.g. n=10 tok3->row2, tok5->row4, tok9->row8; with only the last token changed, failures at n=10,12,14,16 and every even n=20..64, first differing row n-2).  `LLAMA_KQ_MASK_DERIVED=0` does not clear it; `GGML_CUDA_FA_WMMA_256=0` (tile kernel) reads 0 at every width 2..64.  Deterministic, not a race/near-tie.  It is not the #576/#589 rollback.

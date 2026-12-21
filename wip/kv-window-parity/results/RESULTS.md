@@ -31,12 +31,18 @@ reads ~62 t/s.  Window/stage text length and wait counts match resident exactly;
 differs (`text_len 560`, different acceptance) as documented.
 
 Caveats on this table:
-- `-ncmoe 22 -t 12` runs 22 MoE layers on **12 CPU threads** (expected; that is the command the PR uses).
-  The box's load average was 3-6 during these runs for that reason, not background load.  One repeat at
-  98K read 104.48 t/s for the staged arm vs 94.80 (and 112.46 for the no-stage/no-graph control vs
-  115.62), so this shape has ~10 % run-to-run spread on a CPU-loaded box; the 240K window-vs-kv-stream
-  gap (+57 %) is far outside that, but the small stage-on/off ordering at 98-160K is **not** yet
-  trusted without interleaved rounds.
+- **CPU use corrected (2026-12-21, 261221.026).**  `-ncmoe 22` keeps the 22 tail layers' experts in
+  host memory, but the **GPU** reads them: a `GGML_SCHED_DEBUG=2` dump shows every host-expert
+  `MUL_MAT_ID` node assigned to `ROCm0` (the weights are in the pinned `ROCm_HostMap`/host-pool
+  buffers), and the only CPU graph is the `GET_ROWS` embedding lookup on `token_embd.weight`
+  (`CPU_Mapped`, because `LLAMA_DEVICE_INPUT` defaults off) plus two tiny DUP/SET_ROWS nodes.  Measured
+  with `/proc/<pid>/task/*/stat`: idle affinity 0.0 cores, a 115k-token prefill + decode ~**0.99 cores
+  average** on both the r585 window build and the PR kv-stream reference build.  The 12-14 core full
+  load seen during this session was the **reference build** (`~/bin/build-llama-rocm` defaults
+  `JOBS=14`) in the scratch `~/llama-kvs` worktree, not inference.  One repeat at 98K read 104.48 t/s
+  for the staged arm vs 94.80 (and 112.46 for the no-stage/no-graph control vs 115.62), so this shape
+  still has ~10 % run-to-run spread; the 240K window-vs-kv-stream gap (+57 %) is far outside that, but
+  the small stage-on/off ordering at 98-160K is **not** yet trusted without interleaved rounds.
 - A `-ncmoe 0` window control at 240K read 60.16 t/s (not 62.02), so moving the MoE experts fully to
   GPU did not remove the deep-spill gap on this configuration; it is only a preliminary control (its
   resident baseline is not recorded yet).
