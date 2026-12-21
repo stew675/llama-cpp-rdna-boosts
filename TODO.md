@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#485`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#491`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -42,6 +42,12 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **474** | correctness-divergence audit follow-up (campaign `archive/work/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A1 resolved at r564 (fused Q6_K hc mixer made bit-identical to the unfused chain and kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS; tg128 +44.8/+28.8/+5.8 % vs `=0`); A3 resolved at r566 (DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain via explicit RN mul/add and non-contracted collapses; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10- and 40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous; exactness cost within noise; opt-in HC16 producer arm remains separate); A4 resolved at r565 (exact INT8-WMMA k-quant routed-expert path default ON, Q4_K/Q5_K/Q6_K; default vs chain 0.000000 / 100.000 % on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in `GGML_CUDA_MOE_KQ_F16=1` at 0.007674 / 97.434 %; +5.3 %/+4.9 % pp512/pp2048 over r564 exact chain, -3.5 %/-3.8 % vs old f16 opt-in; the r555 opt-in revert is superseded); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A2 resolved at r567 (Q8_0-up fused hc mixer bit-identical to the chain default ON: Qwen4 UD-Q4_K_XL in-domain ub8 layer/tensor and STEW675 lowrank-320 -0.000000 / 100.000 %, remote gfx1100/gfx1151 0.000000 / 100.000 %, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS both splits with `mix_op` HARD and census `band320-rows-exact`, cost -1.0 % Qwen4 / +1.2 % STEW675 / -4.4 % gfx1151, BF16-vs-Q8_0 table reconciled; `RESOLUTION-A2.md`); A5 RESOLVED at r569 (exact F32 seqpar gather wire default ON, bit-identical to `LLAMA_SEQPAR=0` across the A5 matrix 0.000000 / 99.990-100.000 %; Qwen4 shared-expert F32 gate fixed with the `ggml_mul_mat_set_full_tokens` full-batch MMB dispatch hint; `LLAMA_SEQPAR_GATHER_BF16=1` kept as opt-in lossy A/B arm; gate-seqpar re-cut PASS, canonical 0.000017 / 99.922 %, validate-set PASS, released as `v20-c4b6890f8-r569` (tag on `f7469e21`, derived tip `617e05cec`, tree `416d7fdd…`, fork refreshed, issue #558 closed) — `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md` / `benchmarks/2026-12-19-seqpar-f32-exact.md`); A6 RESOLVED at r568 (exact-order GSU1 + GSU3 BF16 dense MMB kernels in block 0006 + block 0000 load-time stderr hint, pinned KLD 0.000000 / 99.992 % PASS with candidate .kld byte-identical to the pinned stock base, hipBLASLt-on 0.000000 / 100.000 %, legacy arm reproduces 0.011824 / 96.638 %, greedy all arms `638 chars sha=9bd5ee1fc23e`, width probe PASS maxdiff 0, canonical gate 0.000017 / 99.922 %, remotes A8 -0.000005 / 100.000 % and greedy unchanged, exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %) / old WMMA 3109.6 (-18.4 %); WMMA/dot2 near-exact arms FAIL ~0.013 and were removed; the hint fires by default in llama-cli/perplexity/server on the pinned Flash-Next point, is silent on every negative arm and gfx11, and changes no arithmetic (pinned 0.000000 / 99.992 %, canonical 0.000017 / 99.922 %); final tree 22c63e23 / tip 2601c33a0 / release.json v20-c4b6890f8-r568, validate-set PASS, tagged and pushed — see `RESOLUTION-A6.md` / `benchmarks/2026-12-19-mmb-bf16-exact-order.md`); r567 container verify at 03:52 FAILED 3/6 (r567 tags missing, worker inspection/retry needed); §6 recommendations outstanding — §474 |
 | **483** | D403 follow-up: op-level A/B measurement of upstream `79513e8fb` attention-output-gate strided-view hunk on qwen4exp (delivery graph kept) | measurement / correctness policy | **OPEN** — delivery graph (`ggml_cont_2d` gate + 2-D mul) remains the default per D403; the op-level A/B of the upstream hunk is still owed — §483 |
 | **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
+| **485** | `gate-ffn-even-split` 2-device Flash-Next reference anchors went stale on the `6a72ead81` base (`bb750d655dde`/`f9165b1a6bb7` vs recorded `26b5705fa653`/`499b43e3d185`) | gate policy / anchors | **OPEN** — mechanism, four spellings, inertness and refusal/discovery PASS; the two text anchors need a documented re-record (or confirmation that the move is the expected rebase re-baseline, not an arithmetic regression) — §485 |
+| **486** | `gate-loop-layer-split` section B positive control: `LLAMA_LAYER_WEIGHTS=0` printed no cross-device FA warning on the new base while placement bytes/`-ngl`/`-ts`/text PASS | gate policy / positive control | **OPEN** — either the fused-op probe warning path changed on `6a72ead81` or the control needs updating; placement and text assertions are green — §486 |
+| **487** | `gate-spec-draft-window` logs a benign `failed to find a memory slot for batch of size 2048` warning in both arms while all 6 text, multimodal ring and auto-policy checks PASS | gate policy / genuine investigation | **OPEN** — determine whether the warning is harmless retry noise or a scheduler regression, then narrow the hard grep oracle or fix scheduling — §487 |
+| **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
+| **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
+| **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -330,6 +336,127 @@ then the existing GCN-only invariant is the deliverable default.  **Re-entry:** 
 an upstream change that alters the sparse-tile guards.
 
 **Record.** `DECISIONS.md` D407; `TODO.md` #484; r579 worklog entry (261221.001).
+
+### 485. `gate-ffn-even-split` reference anchors went stale on the `6a72ead81` base
+
+**What the row is.** `scripts/gate-ffn-even-split.sh` checks the default and `-of tp-ffn-even` 2-device
+Flash-Next host-expert greedy text against recorded anchors `26b5705fa653` and `499b43e3d185` (r485).  On
+final tree `075df07d` the gate's mechanism, four switch spellings, refusal/discovery and 3-device inertness arms
+all PASS, but the default arm reads `bb750d655dde` and the opt-in arm `f9165b1a6bb7`.  The gate's own header says
+a deliberate change to the 2-device Flash-Next text owes a re-record here; the `6a72ead81` re-base moved the
+text (or the multi-add fusion alias fix changed a previously racy in-place fusion path), so the anchors are
+stale.  The r579 release recorded the gate as REPORTED rather than updating it.
+
+**Evidence.** `WORKLOG.md` 261221.001; `~/.cache/rdna-boosts/evidence/075df07d.../gate-ffn-even-split.json`;
+`scripts/gate-ffn-even-split.sh`; `MANIFESTS.md` gate 37.
+
+**Next action.** Re-derive the two hashes on the final tree with the pins (`MOE_EXPERT_HEATMAP=load`,
+`ROCBLAS_USE_HIPBLASLT=0`), confirm the move is the expected re-base re-baseline (compare against the pre-fix
+tree or confirm the alias fix path is the only change), update `EXPECT_DEFAULT` / `EXPECT_TAG` in the gate with a
+dated record, and re-run the gate.  **Re-entry:** any change to `get_split_granularity`'s FFN branch, the
+`-of` handler, or the 2-device Flash-Next text.
+
+**Record.** `TODO.md` #485; r579 gate evidence (REPORTED).
+
+### 486. `gate-loop-layer-split` section B positive control has no cross-device FA warning on the new base
+
+**What the row is.** `scripts/gate-loop-layer-split.sh` on Inkling-2-Mini Q8_0 (two devices `-sm layer`) checks
+(A) every repeated-layer cache slot sits on its weights' device and the smaller card carries >= 25 % of the
+larger card's bytes, (B) the fused-op probe prints no cross-device Flash-Attention warning on the fixed arm and
+at least one warning on the `LLAMA_LAYER_WEIGHTS=0` kill-switch control, (C) `-ngl`/`-ts` count weight layers,
+(D) the two placements read one text, (E) GPU journal clean.  On final tree `075df07d` sections A (87 % vs 1 %
+bytes), C (`offloaded 13/25`, partition match), D (identical text), and E PASS; section B's fixed arm reports
+Flash Attention enabled with 0 warnings, but the kill-switch arm also reports 0 warnings, failing only the
+non-vacuity control.  The r579 release recorded it as REPORTED.
+
+**Evidence.** `WORKLOG.md` 261221.001; `/tmp/tmp.RFLFq3mQcZ` logs (gate run); `MANIFESTS.md` gate 55;
+`INVARIANTS.md` r427.
+
+**Next action.** Determine why the `LLAMA_LAYER_WEIGHTS=0` placement no longer reaches the cross-device FA probe
+warning on `6a72ead81` (compare `resolve_fused_ops`/`dev_layer` probe behavior and the warning condition in
+`src/llama-context.cpp` against r578), then either update the positive-control oracle to a reachable mechanism or
+fix the probe so the control is non-vacuous.  **Re-entry:** a change to the repeated-layer layer split, the
+fused-op probe, or the FA device resolution warning.
+
+**Record.** `TODO.md` #486; r579 gate evidence (REPORTED).
+
+### 487. `gate-spec-draft-window` logs `failed to find a memory slot for batch of size 2048` while all checks pass
+
+**What the row is.** On final tree `075df07d`, `scripts/gate-spec-draft-window.sh` PASSes all 6 `win == win0`
+text arms, the multimodal ring fallback, the auto-policy/startup arms, the per-sequence cache sizing and the GPU
+journal, but its hard log grep (`failed to find a memory slot`) fires in both `win` and `win0` target logs
+(`batch of size 2048`).  The requests all answered successfully (`steps.json` has `error: null`), so the line is
+currently either a harmless slot-placement retry warning or an unreported scheduler issue; the gate treats it as
+a hard failure, making the gate RED despite green functional checks.  The r579 release recorded it as REPORTED.
+
+**Evidence.** `WORKLOG.md` 261221.001; `/tmp/tmp.tbXQyZTm0k/{win,win0}/log.txt`; `MANIFESTS.md` gate 17;
+`INVARIANTS.md` r200/r218/r246.
+
+**Next action.** Reproduce the warning with `-lv 4`/`GGML_SCHED_DEBUG` on the 2-slot unified-cache shape, identify
+which context/slot attempt logs it and whether a fallback succeeds, then either fix the scheduler path (or
+suppress an expected retry line) or narrow the gate's hard oracle while keeping the text/ring/acceptance checks.
+**Re-entry:** any change to `gate-spec-draft-window`, `--spec-draft-kv-window`, or unified-KV slot placement.
+
+**Record.** `TODO.md` #487; r579 gate evidence (REPORTED).
+
+### 488. `gate-park-idle-slots` `E != E1` pre-existing failure on the pinned host-expert shape
+
+**What the row is.** `scripts/gate-park-idle-slots.sh` (pinned `ROCBLAS_USE_HIPBLASLT=0`,
+`MOE_EXPERT_HEATMAP=load`) on Flash-Next 3-GPU tensor/traces 8 park/6 unpark moves, passes A–D park == lazyoff,
+and traces post-concurrency solo compaction, but fails the `E != E1` check (compaction changed the cached prefix
+continuation).  The same failure reproduces on the r578 baseline `fe15904dd` and HOP-4 with the same pin, so it
+is pre-existing on this box and not a r579 regression.  The r579 release recorded it as REPORTED.
+
+**Evidence.** `WORKLOG.md` 261221.001; `wip/upstream-rebase-261220/LEDGER.md` HOP-5/HOP-10 notes; `INVARIANTS.md`
+r427/park notes; `MANIFESTS.md` gate 8/57.
+
+**Next action.** Decide whether this is an accepted limitation for this box or an oracle defect: reproduce with
+the concurrent pair trace and inspect whether compaction legitimately changes the cached-prefix continuation or
+whether the reference should be `E == lazyoff` / a spread-aware basin comparison; update the gate's criterion or
+record an accepted limitation with its re-entry condition.  **Re-entry:** any change to idle-slot parking,
+solo compaction, or the unified-KV cell placement.
+
+**Record.** `TODO.md` #488; r579 gate evidence (REPORTED).
+
+### 489. `gate-moe-promise` `fault` arm intermittent HIP capture abort
+
+**What the row is.** `scripts/gate-moe-promise.sh` `seq` arm PASSes on final tree `075df07d` (`no repair line`,
+`broken=0 repaired=0 stale=2304`, S1/S2 identical), but the `fault` arm (`MOE_EXPERT_TAKEOVER_FAULT=1` on an
+identity arena, 0,1,2 `-sm layer -lme 8`) exits 134 with a HIP capture error
+(`operation failed due to a previous error during capture` / `ggml_cuda_kernel_launch`).  `INVARIANTS.md` r562
+item 4 records the same failure as pre-existing intermittency (the same command fails with the PR #543 changes
+reverted; the `seq` arm and all other release gates pass), and it belongs to the `TODO #386` class (that handle
+is closed/no longer an open TODO row).  The r579 release recorded it as REPORTED.
+
+**Evidence.** `WORKLOG.md` 261221.001; `/tmp/tmp.aRJQlur1Kv/fault/log.txt`;
+`INVARIANTS.md` r562 item 4; `MANIFESTS.md` gate 34.
+
+**Next action.** Reproduce under `GGML_CUDA_DISABLE_GRAPHS=1` and/or with the capture path simplified to
+localise whether this is a graph-capture event/lifetime bug in the fault fill or an expected unsupported capture
+sequence; make the gate's fault arm deterministic (or add a graph-off fallback if the capture shape is the flake)
+while preserving the `broken=repaired` byte-for-byte repair assertion.  **Re-entry:** any change to the MoE
+take-over promise, `moe_cache_repair_copy`, or the capture/fault hooks.
+
+**Record.** `TODO.md` #489; r579 gate evidence (REPORTED); `INVARIANTS.md` r562 item 4.
+
+### 490. `gate-moe-cache-cli` F pre-fix control SKIP (no `pre-fix-r506` binary)
+
+**What the row is.** `scripts/gate-moe-cache-cli.sh` A–E PASS on final tree `075df07d` (parse-time translation
+notices, `--moe-cache-mib` division on 1/3/2 devices, explicit env precedence, `--moe-cache-cpu-share` ignored
+with the named `GGML_OP_OFFLOAD_MIN_BATCH`, negative-id readback arms, and the fixed build's reporter shape), but
+the F arm `control-neg` SKIPs with exit 3 because the pre-fix `llama-cli` binary is absent at
+`~/.cache/rdna-boosts/pre-fix-r506/llama-cli`; the gate refuses to pass the negative control vacuously.  The
+r579 release recorded it as REPORTED.
+
+**Evidence.** `WORKLOG.md` 261221.001; `scripts/gate-moe-cache-cli.sh` F-arm; `MANIFESTS.md` gate 68;
+`INVARIANTS.md` r507.
+
+**Next action.** Provision the pinned pre-fix r506 `llama-cli` at the gate's expected path (or set `PREFIX_BIN`
+where a saved control exists) and re-run the gate so `control-neg` proves the readback assert; alternatively
+record the missing control as an accepted environment limitation with its re-entry condition.  **Re-entry:** any
+change to the MoE-cache CLI translation, or availability of a pre-r507 binary.
+
+**Record.** `TODO.md` #490; r579 gate evidence (REPORTED).
 
 ---
 

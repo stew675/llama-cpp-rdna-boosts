@@ -16,6 +16,21 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.004 (r579 follow-up) -- filed the r579 reported gate exceptions into TODO
+
+**What changed.** Per the maintainer's instruction, the r579 REPORTED/known gate exceptions are now tracked in
+`TODO.md` instead of living only in gate-evidence notes: `#485` (`gate-ffn-even-split` stale 2-device
+Flash-Next anchors `bb750d655dde`/`f9165b1a6bb7` vs `26b5705fa653`/`499b43e3d185`; re-record/confirm),
+`#486` (`gate-loop-layer-split` section B positive control prints no cross-device FA warning on `6a72ead81`
+while placement/text PASS), `#487` (`gate-spec-draft-window` logs `failed to find a memory slot for batch of
+size 2048` while all text/mtmd/auto checks PASS), `#488` (`gate-park-idle-slots` `E != E1` pre-existing
+failure on this box), `#489` (`gate-moe-promise` intermittent `fault` arm HIP capture abort, `INVARIANTS.md`
+r562 item 4 / #386 class), and `#490` (`gate-moe-cache-cli` F pre-fix control SKIP / missing
+`~/.cache/rdna-boosts/pre-fix-r506/llama-cli`).  Next free handle incremented to `#491`.  `test-tokenizers-ggml-vocabs`
+(git-lfs pointers) remains the documented environment-exempt fact, not a TODO item.
+
+**Records:** `TODO.md` `#485`-`#490` + index rows + detail sections; `WORKLOG.md` 261221.004.
+
 ## 261221.003 (r579) -- container publish verified on radiance; final state
 
 **Container verification.** The off-host `radiance` worker watcher (refreshed copy of `scripts/container-watch.sh`)
