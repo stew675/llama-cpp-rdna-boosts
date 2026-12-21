@@ -1,4 +1,4 @@
-From f81672a2b1179940289ab630fd995f7f3688f65e Mon Sep 17 00:00:00 2001
+From 1937ff246ce85e7c78462e6b58b7bb6d1742e95a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
@@ -10,20 +10,21 @@ Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
  common/speculative-adaptive.h  |  142 +++++
  common/speculative.cpp         | 1010 +++++++++++++++++++++++++++++---
  common/speculative.h           |   50 +-
+ ggml/src/ggml-backend-meta.cpp |    2 +
  src/llama-context.h            |    7 +
  src/models/qwen35.cpp          |   45 +-
  src/models/qwen35moe.cpp       |   43 +-
- src/models/qwen4exp.cpp        |    4 +
+ src/models/qwen4exp.cpp        |   17 +
  tests/CMakeLists.txt           |    5 +
  tests/test-mtp-draft-vocab.cpp |  305 ++++++++++
- 12 files changed, 1851 insertions(+), 112 deletions(-)
+ 13 files changed, 1866 insertions(+), 112 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
  create mode 100644 tests/test-mtp-draft-vocab.cpp
 
 diff --git a/common/common.h b/common/common.h
-index 5712c000c..8838614cb 100644
+index 1f489b6fc..952e8cd16 100644
 --- a/common/common.h
 +++ b/common/common.h
 @@ -351,6 +351,8 @@ struct common_params_model {
@@ -2085,11 +2086,31 @@ index c6d960f3f..14d30193f 100644
 -common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 +common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt,
 +                                                                       llama_model * model_dft = nullptr);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index b1a77f1fc..509832aab 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -172,6 +172,7 @@ struct ggml_backend_meta_event_context {
+     std::vector<ggml_backend_event_t> simple_events;
+ };
+ 
++static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
+     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+     auto * ev_ctx = new ggml_backend_meta_event_context();
+@@ -193,6 +194,7 @@ static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml
+     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
+     for (ggml_backend_event_t e : ev_ctx->simple_events) {
+         ggml_backend_event_free(e);
++    }
+     delete ev_ctx;
+     delete event;
+ }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 833e301cb..64008e5d6 100644
+index 916e9e1fe..43364fed0 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -670,12 +670,19 @@ private:
+@@ -672,12 +672,19 @@ private:
      ggml_backend_event_ptr  ev_h_nextn_written;
      ggml_backend_event_ptr  ev_h_nextn_read;
      bool ev_h_nextn_written_recorded = false;
@@ -2110,10 +2131,10 @@ index 833e301cb..64008e5d6 100644
      // wip/slab-ring-region: the narrow (decode/verify) work floor was pinned before the first wide view
      // was placed, so the slab could carve the H2D staging ring for the first prefill (not only after the
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 2746b4310..ff887f777 100644
+index 30d246606..f92e4f5ba 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -683,23 +683,40 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+@@ -699,23 +699,40 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
      ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
      GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
      if (model.d2t) {
@@ -2169,10 +2190,10 @@ index 2746b4310..ff887f777 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index 74f9459ed..b7ab303b6 100644
+index 2a20b5646..4b580cb93 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -747,23 +747,38 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+@@ -763,23 +763,38 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
      ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
      GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
      if (model.d2t) {
@@ -2226,26 +2247,26 @@ index 74f9459ed..b7ab303b6 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 2ba1a8128..93c3e6faf 100644
+index 4bbab5793..800559de0 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -80,6 +80,7 @@ static int64_t qsa_env_tokens(const char * name) {
-                 default: break;
+@@ -68,6 +68,7 @@ static constexpr int64_t QSA_DECODE_BAND = 8;
+ // LLAMA_QSA_DENSE_* values: a token count, optionally K/M/G suffixed.  -1 when unset or invalid.
+ static int64_t qsa_env_tokens(const char * name) {
+     const char * env = getenv(name);
++    if (env != nullptr && env[0] != '\0') {
+         char * end = nullptr;
+         const long long v = std::strtoll(env, &end, 10);
+         if (end != env && v >= 0) {
+@@ -101,6 +102,7 @@ static int qsa_arch_gfx() {
              }
-             return (int64_t) v * mult;
-+        }
-     }
-     return -1;
+         }
+         break;   // homogeneous GPU set in practice
++    }
+     return gfx;
  }
-@@ -88,6 +89,7 @@ static int64_t qsa_env_tokens(const char * name) {
- // carry "(gfxNNNN)" for AMD parts), or -1 if none was found.  The QSA arm policy is per-arch.
- static int qsa_arch_gfx() {
-     int gfx = -1;
-+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-         const enum ggml_backend_dev_type ty = ggml_backend_dev_type(dev);
-         if (ty == GGML_BACKEND_DEVICE_TYPE_CPU || ty == GGML_BACKEND_DEVICE_TYPE_META) {
-@@ -116,10 +118,12 @@ static int qsa_arch_gfx() {
+ 
+@@ -115,6 +117,7 @@ static int qsa_arch_gfx() {
  // depth text diverge -- was fixed by the per-context HC16 state + whole-graph consumer scan
  // (patches/0023), so the feature is pure with HC16 on.  LLAMA_MTP_SPARSE=0 disables it (plain KV
  // cache + dense draft attention); the decode/verify arm stays opt-in (LLAMA_MTP_SPARSE_DECODE=1).
@@ -2253,11 +2274,42 @@ index 2ba1a8128..93c3e6faf 100644
      static const bool enabled = [] {
          return env == nullptr || std::atoi(env) != 0;
      }();
-     return enabled;
+@@ -149,7 +152,19 @@ static bool qwen4exp_qsa_off() {
+ // measured the same direction on their Flash-Next head and the other direction on the OLDER Qwen4 head
+ // (neutral with the current one), which is what keeps the switch: a head file that prefers upstream's form is
+ // one `=0` away.
++static bool qwen4exp_mtp_hnorm_grouped() {
++    static const bool grouped = [] {
++        const char * env = getenv("LLAMA_MTP_HNORM_GROUPED");
++        const bool g = env == nullptr || std::atoi(env) != 0;
++        // the arm taken is logged once, so a mechanism arm can prove which one ran (neither form can be seen
++        // in the target's text)
+         LLAMA_LOG_INFO("qwen4exp_mtp_hnorm_grouped: MTP h norm: %s\n", g
++                ? "the GROUPED per-stream form (the default; LLAMA_MTP_HNORM_GROUPED=0 restores upstream's whole-width form)"
++                : "the WHOLE-WIDTH form (LLAMA_MTP_HNORM_GROUPED=0)");
++        return g;
++    }();
++    return grouped;
 +}
  
- // LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference: no
- // indexer store, scoring or sparse selection at any layer).  graph_mtp consults it so the draft
+ // Sequence parallelism (default on, LLAMA_SEQPAR=0: off): in a 2-GPU -sm tensor prefill ubatch the
+ // per-token hyper-connection work (DSV4_HC_POST/PRE, their norms and BF16 GEMMs, the shared expert, the residual
+@@ -268,6 +283,7 @@ static bool qwen4exp_seqpar_enabled(const llama_model & model, const llama_cpara
+     return true;
+ }
+ 
++static ggml_tensor * qsa_get_cell_kq_mask(
+         const llm_graph_context & gctx,
+         const llama_kv_cache_context * mctx_attn,
+         const llm_attn_mask & self_attn_mask,
+@@ -996,6 +1012,7 @@ llama_memory_i * llama_model_qwen4exp::create_memory(const llama_memory_params &
+         // LLAMA_MTP_SPARSE=0 restores the plain cache + dense draft attention;
+         // graph_mtp reads the same env, so the memory type and the graph routing cannot
+         // disagree.
++        const bool mtp_sparse = qwen4exp_mtp_sparse_enabled();
+         if (mtp_sparse && hparams.indexer_head_size > 0) {
+             llama_memory_hybrid_idx::layer_filter_cb f_attn =
+                 [&](uint32_t il) { return il >= hparams.n_layer(); };
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index c6cf5a839..79a9c48ad 100644
 --- a/tests/CMakeLists.txt

@@ -16,6 +16,50 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261220.013 (wip) -- HOP-12 + HOP-13 carried, FINAL RE-CUT at snapshot `6a72ead81`; campaign complete, release pending sign-off
+
+**What changed.**  Carried HOP-12 `1e74fb875..18e1bd7e5` (15 commits, #151–#165) onto `6410c5db0` → carry tip
+`4ba3a272e`, tree `98a0be0fb7f0246df441ce51afee9b612f0bb6e2` (norm.cu `__launch_bounds__` + delivery template
+params union; iq2_xs MMQ re-quant union keeping 4-arg `ggml_cuda_mmq_util_funcs` + `mmq_get_q8_1_ds_layout`;
+mtmd batch_ext/DFlash/metal TQ/OpenCL additive; `MUL_MAT_FUSION` not run at HOP-12).  `origin/master` re-checked
+(T-42) and had moved to `6a72ead81` (+11 commits); HOP-13 carried `18e1bd7e5..6a72ead81` (11 commits, #166–#176)
+onto `4ba3a272e` (MMVQ launch simplification unioned into delivery's reworked launcher; iq2_s MMQ re-quant union;
+GPT-NeoX / Quark / OpenCL / hexagon / convert additive).  Two correctness fixes found by the op/shlib gates and
+folded into the HOP-13 tip (carry) and block 0006 (set): (1) `common-rdna-host.cuh` declines routed `MUL_MAT_ID`
+per-tensor NVFP4 scales — fixed pre-existing HOP-11 upstream #33745 `gate_up_only` `MUL_MAT_FUSION` abort
+(2096/2096 PASS); (2) `mmvq-moe.cu` added `GGML_CUDA_MMVQ_MOE_INSTANTIATE(TQ1_0/TQ2_0)` — fixed undefined
+symbols in `libggml-hip.so` from HOP-7's TQ union (`check-shlib-symbols` 16/16, `gate-tq` 18/18).
+
+**FINAL RE-CUT at `6a72ead81`.**  Reconstructed the 21-block chain on pristine `6a72ead81` from the HOP-7 set
+ownership mapped onto the carry tree via the HOP-7 procedure (`/tmp/recut13_build.py`/`_materialize.py`) and
+`scripts/recut-chain.py` with `RECUT_DEFER_TSV` (1 edge: `qwen4exp_mtp_sparse_enabled` in block 0012); final
+carry tip `436e087ab994ad67988afe938140c1fcf74840c2`, tree
+`9e8d095f499694ab497652ed1d7ba0204e2bca35`; `rebase-261220/set` tip
+`3784507d3308564fb2ef34d84ec79963008a82ac`, tree `9e8d095f` == carry, base `6a72ead81`, base_tree
+`ad1374cb99ebff22069537737abc469c39f47fc1`, 20 official + 1 temporary = 21 default, 0 optional, release string
+inherited `v20-c4b6890f8-r578`.  3 HOP-13 recut attribution rows added to `patches/BLOCK-CLOSURE-ALLOW.tsv`
+(HOP-7/HOP-10/HOP-12 rows kept; `FILE-SET-RETIREMENTS.tsv` unchanged/scoped to `v20-c4b6890f8-r578`).
+`make-patches.sh`/`make-release.sh` regenerated patches, `rdna-boosts-all.patch`, `release.json`.
+
+**Checks on final tree `9e8d095f`:** `validate-set.sh` PASS (strict 21/21 fresh tarball, tree match, closure 0,
+syntax 61 ≤ 76, credit 0 debt, rung 0 unexplained with 5 allowed, hub-header/Windows/macro/hygiene OK);
+`check-rung-file-sets.py`, `check-block-closure.py --strict` 0, `check-credit.sh`, `check-gen-docs.sh`,
+`check-offline-tests.sh` PASS (4 environment-exempt), `preserve.py` PASS (0 LOST/0 RENAMED), `check-shlib-symbols`
+16/16, `build-containers --check-module` PASS.  **Model/op gates:** build ok; coherence `1c5d32ac537d` == HOP-0…12;
+`gate-prefill-logits.sh` KLD `0.000000 / 100.000 %`; FA `7999/7999` x3; MUL_MAT `3136/3136` x3; MUL_MAT_FUSION
+`2096/2096` x3; MUL_MAT_ID `1793/1793` x3; iq2_s `49/49` x3; width probe RS=0 PASS P=256/508 maxdiff 0;
+`gate-tq` 18/18; test-mtmd-model 99 OK/0 FAIL/4 TODO; test-mtmd-impl 32/932; test-chat, test-batch-alloc 63/442,
+test-arg-parser, test-server-component 83/587, test-llama-archs quark 4/4/gptneox 5/5/inkling2 4/4; ctest
+tokenizer/unicode/chat 21/22 (`test-tokenizers-ggml-vocabs` git-lfs exempt REPORTED); `--check-groups` 39744;
+`check-gen-docs` PASS; `check-gpu-faults` clean.  **Cross-arch final tree:** gfx1100 fingon (build ok, 9B Q8_0
+`aa6691ba9089`, FA 7943/7943, iq2_s 49/49, width probe PASS) and gfx1151 halo synced from r578 (build ok, 9B
+`aa6691ba9089`, FA 7943/7943, MUL_MAT q8_0 137/137, width probe PASS).  All PASSes recorded with
+`gate-evidence.sh` on tree `9e8d095f…`; personal fork backup branches `rebase-261220/carry` and
+`rebase-261220/up` pushed, delivery repo `rebase-261220` pushed.  **No tag, no `rdna-boosts` fork refresh, no
+container publish — release awaits maintainer sign-off.**  Open: D403 qwen4exp strided-gate measurement owed;
+D407 open; known pre-existing gemma4 prune-mask assert and git-lfs tokenizer test; full model-level MANIFESTS
+ladder not re-run wholesale on the final tree (see HANDOFF §2).
+
 ## 261220.012 (wip) -- HOP-11 carried (15 commits: MMQ q2_k/Q3_K load re-quants, indexed-bias grouping, Inkling SWA cont, Vulkan BF16); ladder green
 
 **What changed.** Carried `67c5ad3dd..1e74fb875` (15 commits, #136–#150) with `tools/hop.sh` onto HOP-10 carry

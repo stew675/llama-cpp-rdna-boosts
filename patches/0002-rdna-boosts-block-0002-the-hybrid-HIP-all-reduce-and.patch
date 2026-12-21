@@ -1,4 +1,4 @@
-From a16685d38229693460b764b9689062618c3f27e9 Mon Sep 17 00:00:00 2001
+From 467ccdbe4586ec9098e0536b39eca29edbae837e Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -59,20 +59,20 @@ contributor's Windows WDDM arms (2x R9700, Qwen3.8-27B / Qwen4-35B-A3B) remain t
 Linux arms on gfx1201 are +5.1% pp512 for 2 GPUs and +7.8% for 3 GPUs over baseline, with the prefill-logit
 points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
 ---
- ggml/src/ggml-cuda/allreduce-hip.cu | 1737 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/allreduce-hip.cu | 1734 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |    4 +
- ggml/src/ggml-cuda/mmvf.cu          |   15 +
+ ggml/src/ggml-cuda/mmvf.cu          |   10 +-
  tools/server/server-context.cpp     |    2 +
- 5 files changed, 1782 insertions(+), 6 deletions(-)
+ 5 files changed, 1772 insertions(+), 8 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
 new file mode 100644
-index 000000000..e3f491f94
+index 000000000..ae5ec54c1
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/allreduce-hip.cu
-@@ -0,0 +1,1737 @@
+@@ -0,0 +1,1734 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -177,9 +177,6 @@ index 000000000..e3f491f94
 +// Env var GGML_CUDA_AR_COPY_CHUNK_BYTES can override with a fixed value.
 +static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
 +    static_cast<int>((GGML_CUDA_AR_COPY_MAX_BYTES + GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN - 1) /
-+
-+
-+
 +template <typename T_dst, typename T_wire>
 +static __global__ void ggml_cuda_ar_kernel(
 +        const T_dst  *              sendbuf,
@@ -1884,46 +1881,69 @@ index 76205d323..ab1d8e688 100644
 +// Called by the CUDA backend during graph capture.  No-op when no hook is
 +// registered for `device` (the common case).
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 88d04d841..609bcd9a7 100644
+index 921853bda..aec41af8e 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -18,6 +18,7 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
+@@ -29,7 +29,6 @@ static __global__ void mul_mat_vec_f(
+         const int ids_stride, const int nrows) {
+     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
+         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
+-    static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
+     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
+ 
+     const T       * GGML_CUDA_RESTRICT x   = x_ptr;
+@@ -90,7 +89,6 @@ static __global__ void mul_mat_vec_f(
+     if constexpr (has_fusion) {
+         use_gate = fusion.gate != nullptr;
+         use_bias = fusion.x_bias != nullptr;
+-        if constexpr (!std::is_same_v<T_dst, float> && !is_multi_token_id) {
+             // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
+             use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
+             use_bias      = use_bias && !use_bias_bf16;
+@@ -372,6 +370,7 @@ static __global__ void mul_mat_vec_f(
+     ggml_cuda_pdl_lc();
+ #pragma unroll
+     for (int j = 0; j < ncols_dst; ++j) {
++        for (int j = 0; j < ncols_dst; ++j) {
+                 // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
+ #pragma unroll
+         sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
+@@ -479,6 +478,7 @@ static __global__ void mul_mat_vec_f(
+ // sum is the same butterfly, and the per-warp sums are combined by the same butterfly (0 past the virtual warps).
+ // So every output is bit-identical to mul_mat_vec_f<T, float, ncols_dst, vblock> (no fusion, no ids).
+ // Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
++static __global__ void mul_mat_vec_f_vb(
+         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
  }
  
- int64_t ggml_cuda_mmvf_block_size(const int64_t ncols, const int cc, const int warp_size) {
-+static __device__ __forceinline__ float mmvf_op_sigmoid(float x) {
- }
- template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
-           bool gate_beta = false, bool sig_mul_add = false, typename T_y = float>
-@@ -666,9 +667,23 @@ void launch_mul_mat_vec_f_cuda(
+@@ -560,6 +560,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+ 
+ template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
+     typename T_dst = float>
++static void mul_mat_vec_f_switch_fusion(
+         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
+         const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
+ 
+@@ -651,9 +652,14 @@ void launch_mul_mat_vec_f_cuda(
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
  
-+    if constexpr (!is_multi_token_id && std::is_same_v<T_y, float> &&
-+            (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) && std::is_same_v<type_acc, float>) {
-+        if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 && ids == nullptr && !has_fusion &&
-+            niter_best == 1 && nrows >= 3072 && (block_size_best/warp_size)*ncols_dst <= 36) {
-+            const auto vb_launch = [&](auto vb_tag) {
-+                if constexpr ((c_vb/32)*ncols_dst <= 36) {
 +                    ggml_cuda_kernel_launch(mul_mat_vec_f_vb<T, ncols_dst, c_vb, vb_rpb>, vb_params,
 +                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
-+                } else {
-+            };
-+            switch (block_size_best) {
-+            }
      const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
      const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
      const dim3 block_dims(block_size_best, 1, 1);
 +    if (fusion.sma_dst != nullptr) {
++        // one block per block_size-wide slice of the gated rows, each computing the (single) gate row
 +    }
-     if (ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f")) {
      switch (block_size_best) {
          case   32: {
+             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 32, is_multi_token_id>
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 935bcffbb..e88f32f37 100644
+index 6c558e781..178475704 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1456,7 +1456,9 @@ private:
+@@ -1477,7 +1477,9 @@ private:
                  const bool state_on_device = !params_base.no_kv_offload && params_base.n_gpu_layers != 0;
                  ggml_backend_dev_t gpu = state_on_device ? spec_ckpt_gpu() : nullptr;
                  if (gpu == nullptr) {

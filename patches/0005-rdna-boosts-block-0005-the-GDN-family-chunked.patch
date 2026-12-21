@@ -1,4 +1,4 @@
-From 217440513c52b78c43c6dc33d9c5019dd784df22 Mon Sep 17 00:00:00 2001
+From 3532673d345a9e2be9b7c249af3929d849a87043 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 05/20] rdna-boosts: block 0005: the GDN family: chunked
@@ -15,7 +15,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exac
  .../ggml-cuda/gated_delta_net_chunked_hilo.cu |  541 +++++++++
  ggml/src/ggml-cuda/gdn-conv-store.cu          |  373 ++++++
  ggml/src/ggml-cuda/gdn-conv-store.cuh         |   34 +
- ggml/src/ggml-cuda/gdn-conv.cu                |  531 +++++++++
+ ggml/src/ggml-cuda/gdn-conv.cu                |  534 +++++++++
  ggml/src/ggml-cuda/gdn-conv.cuh               |   27 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu      |   56 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh     |    4 +
@@ -24,7 +24,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exac
  ggml/src/ggml-cuda/quantize.cu                |    6 +-
  src/llama-context-seams.cpp                   |    8 +
  src/llama-context.h                           |    1 +
- 19 files changed, 4727 insertions(+), 2 deletions(-)
+ 19 files changed, 4730 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cu
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
@@ -4288,10 +4288,10 @@ index ee14f86bb..387ee9f0c 100644
 +// the conv-state GET_ROWS at node_idx feeds a store match that reads the cache row itself
  bool ggml_cuda_gdn_store_gather_deferrable(const ggml_cgraph * cgraph, int node_idx, const ggml_cuda_gdn_gather_index & idx);
 diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
-index 16cf6478e..e71bd38b6 100644
+index 16cf6478e..cf6bcae7c 100644
 --- a/ggml/src/ggml-cuda/gdn-conv.cu
 +++ b/ggml/src/ggml-cuda/gdn-conv.cu
-@@ -1,4 +1,535 @@
+@@ -1,4 +1,538 @@
 +#include "common-context.cuh"
 +#include "common-math.cuh"
 +#include "common-reduce.cuh"
@@ -4735,6 +4735,8 @@ index 16cf6478e..e71bd38b6 100644
 +                    t->src[s]->view_src == cgraph->nodes[j] || t->src[s]->view_src == cgraph->nodes[j2]) return -1;
 +        }
 +    }
++static int gdn_conv_norm_match(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m, gdn_conv_norm_args & na,
++                               const ggml_backend_cuda_context * ctx = nullptr) {
 +    const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
 +        const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a), b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
 +        return a0 < b1 && b0 < a1;
@@ -4759,6 +4761,7 @@ index 16cf6478e..e71bd38b6 100644
 +    na.dst0 = (float *) cgraph->nodes[j + 1]->data;
 +    na.dst1 = (float *) cgraph->nodes[j2 + 1]->data;
 +    return j2 + 1;
++}
 +
 +// Before allocation: the second SCALE of the q / k l2 norm pair the direct kernel can also write, nullptr when there is none.  Keeping
 +// x and state alive until that SCALE stops the allocator from placing the outputs over them, which would make
@@ -4956,7 +4959,7 @@ index 1a922e76d..becb43d05 100644
  
  // Per-graph READER COUNTS (TODO #379).  A fusion matcher that elides a node's output must know how many nodes
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 84c3421de..5113bd0c2 100644
+index 679b5be63..309dd0098 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -36,12 +36,15 @@
@@ -4976,10 +4979,10 @@ index 84c3421de..5113bd0c2 100644
  #include "ggml-cuda/mmf32.cuh"
  #include "ggml-cuda/norm.cuh"
 diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
-index 3ef002a76..62b32ca5e 100644
+index c4e2cf216..a64e38d53 100644
 --- a/ggml/src/ggml-cuda/quantize.cu
 +++ b/ggml/src/ggml-cuda/quantize.cu
-@@ -6,6 +6,7 @@
+@@ -7,6 +7,7 @@
  #include "common-math.cuh"
  #include "quantize.cuh"
  #include "convert.cuh"
@@ -4987,7 +4990,7 @@ index 3ef002a76..62b32ca5e 100644
  #include <cstdint>
  
  // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
-@@ -589,7 +590,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
+@@ -592,7 +593,10 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
  }
  
  // scatter: grid over tokens, quantize once, write to all the token's compact rows
@@ -5014,7 +5017,7 @@ index 000000000..dd2d25213
 +    // bound is gone with it)
 +}
 diff --git a/src/llama-context.h b/src/llama-context.h
-index b0a6cd095..b3fab0c7c 100644
+index a8503969e..969c1bc54 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -308,6 +308,7 @@ public:

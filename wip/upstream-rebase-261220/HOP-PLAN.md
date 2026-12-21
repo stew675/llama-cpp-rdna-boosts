@@ -1,4 +1,4 @@
-# HOP-PLAN — the 165 commits, split into 12 climbs
+# HOP-PLAN — the 176 commits, split into 13 climbs
 
 Computed on 2026-12-20 from `git log --reverse c4b6890f8..18e1bd7e5` and the per-commit overlap with the
 delivery's 1 480 touched files. **Commit numbers below are the ordinal in that ordered list**, not shas of
@@ -216,3 +216,21 @@ Expected: quantize/MMQ conflicts; run width probe + prefill-logits + relevant op
 `preserve.py`, and the full `MANIFESTS.md` release gate ladder on the final tree across the validated arches
 (gfx1201 local, gfx1100 via `ssh fingon`, gfx1151 via `ssh halo`). No tag / fork push / image publish without
 the maintainer's explicit go-ahead.
+
+---
+
+## HOP-13 — 11 new upstream commits on the snapshot tip (`18e1bd7e5..6a72ead81`, #166–#176)
+
+**Added in-session when `origin/master` moved to `6a72ead81` (11 commits on top of `18e1bd7e5`); the FINAL
+re-cut was moved to this snapshot tip `6a72ead81`.**
+
+| # | commit | risk |
+|---|---|---|
+| #166 `3b72f5d93` | model: default GPT-NeoX to GELU_ERF and save/load hidden activation metadata | `llama-model.cpp/.h` shared loader hooks; model-load / `test-llama-archs` |
+| #167 `60623daf3` | ggml-cuda: simplify MMVQ kernel launches | delivery reworked MMVQ (fusions, flattened loop, ksq, bands r419/§118) — union, keep all delivery paths; width probe + MUL_MAT_FUSION |
+| #168 `9a618ae3f` | CUDA: MMQ re-quant iq2_s to q8_0 on load | same class as HOP-12 iq2_xs: delivery 4-arg `mmq_util_funcs` + `mmq_get_q8_1_ds_layout(type_x, cc)`; `MUL_MAT type_a=iq2_s` + full matrix |
+| #169/#170 | hexagon toolchain manifest; Relic-Y2K convert | parity only |
+| #171–#175 | opencl residual-rms_norm fold, Adreno 850 E17, Q4_0 32-bit transpose, GDN chunked prefill/ssm_scan, head-512 int8 attention | OpenCL/parity; T-74 per-line check |
+| #176 `6a72ead81` | model: add Quark (QuarkForCausalLM) | arch/tensor/model tables (`llama-arch.cpp/.h`, `llama-model.cpp/.h`, `llama-quant.cpp`, `models.h`, models/quark.cpp, `test-llama-archs.cpp`); T-1/T-6 append rows; `test-llama-archs -a quark` |
+
+**Final re-cut after HOP-13 at snapshot `6a72ead81`** (the HOP-12 re-cut was superseded before cutting).

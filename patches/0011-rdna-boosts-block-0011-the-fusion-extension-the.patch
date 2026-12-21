@@ -1,4 +1,4 @@
-From 299fe7503f96050ed40fbf0d2a96f0405a3fd036 Mon Sep 17 00:00:00 2001
+From e1ccc1fedfa9239855a6dc33bebf9792db543125 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -35,7 +35,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/fusion.cuh             |   39 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5166 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5163 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  958 +---
@@ -49,11 +49,11 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 19 files changed, 6615 insertions(+), 823 deletions(-)
+ 19 files changed, 6612 insertions(+), 823 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index 597ed04a0..3cdb6424f 100644
+index a49a2211d..c91a54bf4 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -349,10 +349,38 @@ bool ggml_cuda_fusion_disabled();
@@ -165,7 +165,7 @@ index 597ed04a0..3cdb6424f 100644
      uint64_t            gdn_norm_gate_census[3] = {};
      // census (GGML_CUDA_TQ_CENSUS=1, logged when the context is freed): TQ1_0 / TQ2_0 weights, [0] MUL_MAT through the
      // small-batch kernel, [1] MUL_MAT through the MMA kernel, [2] GET_ROWS, [3] decode launches of the vec kernel, [4] the
-@@ -1281,15 +1329,12 @@ struct ggml_backend_cuda_context {
+@@ -1280,15 +1328,12 @@ struct ggml_backend_cuda_context {
  #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
              if (cublas_workspace_sizes[device] == 0) {
  #if defined(GGML_USE_HIP)
@@ -181,7 +181,7 @@ index 597ed04a0..3cdb6424f 100644
              if (cublas_workspace_sizes[device] != 0) {
                  CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
                  CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
-@@ -1492,9 +1537,19 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -1491,9 +1536,19 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
  // Upstream gate+up+GLU / shared-expert matcher predicate (defined in ggml-cuda.cu).
  // thread_scale: the caller's fused arm threads the pair's weight scales into its kernel, so a scaled pair may be
  // fused.  The caller that cannot (the shared-expert fusion, one launch over four lanes) leaves it false.
@@ -202,10 +202,10 @@ index 597ed04a0..3cdb6424f 100644
  struct ggml_cuda_wide_scratch {
      ggml_cuda_pool_alloc<T> pool;
 diff --git a/ggml/src/ggml-cuda/common-rdna-host.cuh b/ggml/src/ggml-cuda/common-rdna-host.cuh
-index 80d16e91c..c3fc2e55c 100644
+index b68681f2f..bb3f0f824 100644
 --- a/ggml/src/ggml-cuda/common-rdna-host.cuh
 +++ b/ggml/src/ggml-cuda/common-rdna-host.cuh
-@@ -177,3 +177,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
+@@ -180,3 +180,20 @@ static inline bool ggml_cuda_mm_scaled(const struct ggml_tensor * t) {
  //     not instantiated here) -- those pairs keep the class decline.
  // src[3+i] (the INPUT scale) is not part of this: no backend applies it (the CPU reference applies src[2+i]
  // only), so both the fused and the plain chain ignore it.
@@ -221,7 +221,7 @@ index 80d16e91c..c3fc2e55c 100644
 +        return false;
 +    }
 +    if (ggml_is_scalar(s)) {
-+        return true;
++        return t->op != GGML_OP_MUL_MAT_ID;
 +    }
 +    return t->op == GGML_OP_MUL_MAT_ID && s->ne[0] == t->src[0]->ne[2] &&
 +           s->ne[1] == 1 && s->ne[2] == 1 && s->ne[3] == 1;
@@ -302,10 +302,10 @@ index 99f39aedc..9e96a4ef8 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index dbd23c9d2..cb1cb5187 100644
+index e11d3baf5..cb1cb5187 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -1,48 +1,862 @@
+@@ -1,51 +1,862 @@
 +#include "common-context.cuh"
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
@@ -988,17 +988,17 @@ index dbd23c9d2..cb1cb5187 100644
 +    const int n_groups     = nodes[0]->ne[1];
 +    const int n_group_used = nodes[9]->ne[0];
 +
-+    if (nodes[3]->ne[0] != 2 || nodes[12]->src[2] != nodes[11] || ggml_get_op_params_f32(nodes[11], 0) != -INFINITY ||
-+            n_groups > WARP_SIZE) {
+     if (nodes[3]->ne[0] != 2 || nodes[12]->src[2] != nodes[11] || ggml_get_op_params_f32(nodes[11], 0) != -INFINITY ||
+             n_groups > WARP_SIZE) {
          return false;
-+    }
-+
+     }
+ 
 +    args.n_groups     = n_groups;
 +    args.n_group_used = n_group_used;
 +    return true;
 +#endif // defined(GGML_USE_HIP) && HIP_VERSION < 60300000
 +}
- 
++
  bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
 +    args.sigmoid         = false;
 +    args.sqrt_softplus   = false;
@@ -1168,7 +1168,7 @@ index dbd23c9d2..cb1cb5187 100644
      return true;
  }
  
-@@ -51,6 +865,4358 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+@@ -54,6 +865,4358 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
  // plus op offload) is a leaf too, but it lives in the COMPUTE buffer, and the allocator's last-use rule is computed
  // on the UNFUSED graph: a fused window reads the copy before the later node that owns its output runs, so the
  // allocator may already have reused the copy's memory for that output (GitHub issue #287).
@@ -5578,7 +5578,7 @@ index becb43d05..cb4a2c69e 100644
 +// [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 +const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fae376d91..133b84e6c 100644
+index a960f33f5..58096877d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -46,11 +46,15 @@
@@ -5605,7 +5605,7 @@ index fae376d91..133b84e6c 100644
  #include "ggml-cuda-vmm.h"
  #include "ggml-cuda-vmm-region.h"
  #include "ggml-cuda-moe-cache-hooks.cuh"
-@@ -6209,6 +6214,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6191,6 +6196,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              // only F32 is implemented, and rows must be contiguous (same as the CPU implementation)
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                  op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && op->nb[0] == ggml_type_size(op->type);
@@ -6893,7 +6893,7 @@ index 1ce6436f4..ab81ca375 100644
      ggml_backend_cuda_context & ctx,
      const ggml_tensor * conv_input, const ggml_tensor * conv_w,
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index f132c40bf..ea6af9c5d 100644
+index c2bf4876f..3c4453196 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
 @@ -10,6 +10,8 @@

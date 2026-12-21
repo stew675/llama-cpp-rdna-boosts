@@ -23,7 +23,8 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-9** | `58a8fd55d..b1c080690` | 15 | `d8ac284a` (`ccaa79acb`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…8 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; MUL_MAT `3123/3123` x3; width probe `RS=0` P=256/508 maxdiff 0; qwen4exp MTP `21760620d4ab`; `test-mtmd-model` 99 OK/0 FAIL/4 TODO; `test-mtmd-impl` 31/904; tokenizer/unicode/chat ctest 21/21; `test-chat` PASS; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `d8ac284a` | **DONE** 2026-12-20 |
 | **HOP-10** | `b1c080690..67c5ad3dd` | 15 | `2c32f9ae` (`b03f62e14`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…9 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; `gate-kv-residency` PASS; `gate-ckpt-reuse` PASS; `gate-rs-empty-copy` PASS; `gate-kv-admit` + `--self-test` PASS; `gate-park-idle-slots` A–D + compaction PASS with `MOE_EXPERT_HEATMAP=load` (E==E1 pre-existing, REPORTED); `check-offline-tests` PASS; NemoChonk decode+MTP `48a3f7167b7e`; router `context_length` arm PASS; `test-recurrent-state-depth` REPORTED (documented n_rs_seq>=8 band); `test-server-component` 83/587; `test-mtmd-model` 99 OK; `test-mtmd-impl` 32/932; ctest tokenizer/unicode/chat 21/21; `test-llama-archs` 9/9; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `2c32f9ae` | **DONE** 2026-12-20 |
 | **HOP-11** | `67c5ad3dd..1e74fb875` | 15 | `11a7203e` (`6410c5db0`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…10 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7999/7999` x3 (+7 indexed-bias cases); MUL_MAT `3134/3134` x3; MUL_MAT q2_K 66/66, q3_K 64/64 x3; width probe RS=0 P=256/508 maxdiff 0; `gate-inkling-decode` PASS (5 text arms, censuses, op oracle DEPTH_MIX 44/44 LOOP_CTRL 13/13 PAD 39/39 FILL 11/11, RDNA3_0 inert); ctest tokenizer/unicode/chat 21/22 (git-lfs exempt `test-tokenizers-ggml-vocabs` REPORTED); `test-arg-parser` PASS; `test-llama-archs` inkling2 2/2; qwen4exp MTP `21760620d4ab`; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `11a7203e` | **DONE** 2026-12-20 |
-| **HOP-12** | `1e74fb875..18e1bd7e5` | 15 | — | — | — | — | **REQUIRED (final)** | — | **PENDING** |
+| **HOP-12** | `1e74fb875..18e1bd7e5` | 15 | `98a0be0f` (`4ba3a272e`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…11 | – (carry-only; final re-cut moved to HOP-13 snapshot) | KLD `0.000000 / 100.000 %`; FA `7999/7999` x3; MUL_MAT `3134/3134` x3; iq2_xs `49/49` x3; norm ops `209/209` x3; width probe RS=0 PASS; `gate-tq` 18/18; `test-mtmd-model` 99 OK, `test-mtmd-impl` 32/932, `test-chat`, `test-batch-alloc` 63/442, `test-llama-archs` llama 10/10 + qwen3vl 5/5 (gemma4 abort pre-existing, reproduces on HOP-11), `--check-groups` 39742; fingon PASS; gpu-faults clean; evidence recorded on `98a0be0f` | **DONE** 2026-12-20 |
+| **HOP-13** | `18e1bd7e5..6a72ead81` | 11 | `9e8d095f` (`436e087ab`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…12 | **DONE** `set`=`3784507d3` tree `9e8d095f` == carry (final re-cut at `6a72ead81`) | KLD `0.000000 / 100.000 %`; FA `7999/7999` x3; MUL_MAT `3136/3136` x3; MUL_MAT_FUSION `2096/2096` x3; MUL_MAT_ID `1793/1793` x3; iq2_s `49/49` x3; width probe RS=0 PASS; `gate-tq` 18/18; `test-llama-archs` quark 4/4, gptneox 5/5, inkling2 4/4; `test-mtmd-model` 99 OK, `test-mtmd-impl` 32/932, `test-chat`, `test-batch-alloc` 63/442, `test-arg-parser`, `test-server-component` 83/587; ctest tokenizer/unicode/chat 21/22 (git-lfs exempt); `validate-set` PASS (syntax 61≤76, closure strict 0, credit 0 debt, rung 0 unexplained); `check-gen-docs`, `check-offline-tests`, `check-shlib-symbols` 16/16, `check-module`, preserve PASS; fingon+halo PASS; gpu-faults clean; evidence recorded on `9e8d095f` | **DONE** 2026-12-20 |
 
 ---
 
@@ -832,6 +833,91 @@ to q8_0 on load for MMQ MMA, `5ceda6dfc` metal BF16 ops, `517de4be6` vocab Unico
 No structural stop, no re-cut, no new decision.  Next: HOP-12 (`1e74fb875..18e1bd7e5`, 15 commits, **REQUIRED
 FINAL RE-CUT**).  Note for HOP-12 re-cut: the upstream `d2413cefa` bias variant now instantiates for every
 ncols2 of DKQ 64/128 (upstream's own change; cold build time grows — observed on fingon).
+
+---
+
+## HOP-12 — mtmd batch embeddings, DFlash device check, metal TQ, rms_norm launch bounds, iq2_xs MMQ re-quant (`1e74fb875..18e1bd7e5`, 15 commits, #151–#165) — DONE 2026-12-20
+
+**Landed:** `1e74fb875..18e1bd7e5` (15 commits) carried with `hop.sh` onto `6410c5db0`; carry tip
+`4ba3a272e`, tree `98a0be0fb7f0246df441ce51afee9b612f0bb6e2`.  No re-cut at HOP-12 (the final re-cut was
+superseded by HOP-13's new snapshot tip).  `origin/master` re-checked (T-42) and had moved to `6a72ead81`
+(11 new commits), acted on in HOP-13.
+
+**Conflicts/resolutions:**
+- **`f8de65784` `norm.cu`:** union — kept delivery's extra template params (`has_dst16`, `T_convert`,
+  `has_kv`) and added upstream's `__launch_bounds__(block_size, 1)` to all six norm kernels.
+- **`18e1bd7e5` `mmq.cuh` IQ2_XS:** union — kept delivery's 4-arg `ggml_cuda_mmq_util_funcs` +
+  `ggml_cuda_mmq_write_back_mma`, took upstream's re-quant `ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<..., D4>`
+  (delivery `mmq_get_q8_1_ds_layout(type_x, cc)` already maps IQ2_XS to D4); configs/load-tiles auto-merged.
+- `7e9975545` mtmd batch_ext embeddings (14 shared files), `eb5ae1050` DFlash draft-device check, metal TQ
+  `8f504eec6` (additive, D401 delivery block 0009 stays active), OpenCL/SYCL/Metal commits auto-merged additive;
+  T-3/T-74 audit: 0 new delivery-line losses (only known HOP-5/11 re-expressions in mmq.cu, mmq.cuh,
+  llama-context.cpp).
+
+**Verification on tree `98a0be0f`:** preserve PASS; build ok; coherence `1c5d32ac537d`; KLD `0.000000 / 100.000 %`;
+FA `7999/7999` x3; MUL_MAT full `3134/3134` x3; iq2_xs `49/49` x3; norm ops `209/209` x3; width probe RS=0
+PASS; `gate-tq.sh` 18/18; `test-mtmd-model` 99 OK/0 FAIL/4 TODO; `test-mtmd-impl` 32/932; `test-chat` PASS;
+`test-batch-alloc` 63/442; `test-llama-archs` llama 10/10, qwen3vl 5/5 (gemma4 abort is the pre-existing
+INVARIANTS r486 item-4 prune-mask assert, reproduced on 6410c5db0); `--check-groups` 39742; fingon (gfx1100)
+PASS (9B `aa6691ba9089`, FA 7943/7943, MUL_MAT 3134/3134, iq2_xs 49/49, width probe PASS); gpu-faults clean.
+Evidence recorded on `98a0be0f`.
+
+---
+
+## HOP-13 — GPT-NeoX, MMVQ launch refactor, iq2_s re-quant, Quark + FINAL RE-CUT at `6a72ead81` (11 commits, #166–#176) — DONE 2026-12-20
+
+**Landed:** `18e1bd7e5..6a72ead81` (11 commits) carried with `hop.sh` onto `4ba3a272e`; final carry tip
+`436e087ab994ad67988afe938140c1fcf74840c2`, tree `9e8d095f499694ab497652ed1d7ba0204e2bca35`.
+
+**Conflicts/resolutions + in-flight correctness fixes:**
+- **`60623daf3` `mmvq.cu` (upstream launch simplification vs delivery reworked MMVQ):** kept delivery's
+  ksplit/rpb/GDN-epilogue/cat2/RDNA3_0/grid-pad paths and `calc_launch_params`; added upstream's shared
+  `mmvq_has_fusion` helper (delivery superset: gate/x_bias/gate_bias/x_scale/gate_scale/x_scale_channel_dst/
+  conv_input), deleted the old `mul_mat_vec_q_switch_fusion` wrapper and inlined its single launch site into the
+  dispatch lambda (T-74: 11 intentional re-expressions; no delivery path removed).
+- **`9a618ae3f` `mmq.cuh` IQ2_S:** same union as HOP-12 IQ2_XS — delivery 4-arg util funcs/write-back +
+  upstream's D4 q8_0 vec_dot for re-quantized IQ2_S.
+- **`MUL_MAT_FUSION` failure found and fixed:** pre-existing HOP-11 upstream #33745 NVFP4 `gate_up_only` case
+  aborted in `ggml_cuda_mul_mat_vec_q` (scalar/per-tensor NVFP4 scale threaded into a routed `MUL_MAT_ID` while
+  the kernel indexes `x_scale[channel_x]` and asserts `nelements == src0->ne[2]`).  Fixed in
+  `common-rdna-host.cuh` `ggml_cuda_mm_scale_foldable`: routed `MUL_MAT_ID` per-tensor (scalar) scales are
+  declined; the plain `ggml_cuda_op_mul_mat_scale` pass applies them exactly (per-expert scales still threaded).
+  Folded into the HOP-13 tip commit; `MUL_MAT_FUSION` 2096/2096 x3 PASS.
+- **`check-shlib-symbols` failure found and fixed:** `mmvq-moe.cu` explicit instantiations lacked
+  `GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_TQ1_0/TQ2_0)` (missing since HOP-7's upstream CUDA TQ union added TQ
+  cases to `mul_mat_vec_q_switch_type`; undefined symbols only visible to GNU ld.bfd consumers).  Added both
+  instantiations (block 0006 in the set); `check-shlib-symbols` 16/16 PASS and `gate-tq` 18/18 PASS.
+- Auto-merged additive: `3b72f5d93` GPT-NeoX GELU_ERF/activation metadata, `a1b437e12` hexagon manifest,
+  `9431a3955` Relic-Y2K convert, OpenCL commits, `6a72ead81` Quark (llama-arch/model/quant/models/tests tables,
+  T-1/T-6 append rows).  T-74 per-hop: 0 new losses except the mmvq launch re-expressions; 118 pre-existing
+  HOP-8 re-homed llama-model.cpp lines unchanged.
+
+**FINAL RE-CUT at `6a72ead81`:** reconstructed 21-block ownership on pristine `6a72ead81` from the HOP-7 set
+chain (`e3f4539a8..9bde9cdfe`) mapped onto the HOP-13 carry tree, materialised via `scripts/recut-chain.py` with
+RECUT_DEFER_TSV (1 closure edge `qwen4exp_mtp_sparse_enabled`); final tree byte-identical to carry
+`9e8d095f`; set branch
+`rebase-261220/set` tip `3784507d3308564fb2ef34d84ec79963008a82ac` (base `6a72ead81`, base_tree
+`ad1374cb99ebff22069537737abc469c39f47fc1`, 20 official + 1 temporary = 21 default, 0 optional, release string
+inherited `v20-c4b6890f8-r578`).  `patches/BLOCK-CLOSURE-ALLOW.tsv` gained 3 HOP-13 recut attribution rows
+(`ggml_backend_meta_device_event_new`, `moe_cache_has_pending_promises`, `qwen4exp_mtp_hnorm_grouped`) while
+keeping the HOP-7/HOP-10/HOP-12 rows; no FILE-SET-RETIREMENTS changes needed (rows stay scoped to transition
+`v20-c4b6890f8-r578`).  `make-patches.sh`/`make-release.sh` regenerated patches, `rdna-boosts-all.patch` and
+`release.json`; `validate-set.sh` PASS (strict 21/21 fresh tarball, tree `9e8d095f`, closure 0 with allowlist,
+syntax 61 <= ratchet 76, credit 0 debt, rung 0 unexplained with 5 explained rows, hub-header/windows/macro/
+hygiene OK); `check-rung-file-sets.py`, `check-block-closure.py --strict` 0, `check-credit.sh` 0 debt,
+`check-gen-docs.sh`, `check-offline-tests.sh` PASS (4 environment-exempt tests).
+
+**Final-tree validation (tree `9e8d095f`, all recorded with `gate-evidence.sh`):** `~/bin/build-llama-rocm`
+`all` ok; coherence `1c5d32ac537d`; `gate-prefill-logits.sh` KLD `0.000000 / 100.000 %`; `test-backend-ops`
+FA `7999/7999` x3, MUL_MAT `3136/3136` x3, MUL_MAT_FUSION `2096/2096` x3, MUL_MAT_ID `1793/1793` x3,
+iq2_s `49/49` x3; width probe RS=0 PASS P=256/508 maxdiff 0; `gate-tq.sh` 18/18; test-mtmd-model 99 OK,
+test-mtmd-impl 32/932, test-chat, test-batch-alloc 63/442, test-arg-parser, test-server-component 83/587,
+test-llama-archs quark 4/4/gptneox 5/5/inkling2 4/4; ctest tokenizer/unicode/chat 21/22 (git-lfs exempt
+`test-tokenizers-ggml-vocabs` REPORTED); `check-shlib-symbols` 16/16; `build-containers --check-module` PASS;
+`check-gpu-faults.sh` clean.  **Cross-arch final tree `9e8d095f`:** gfx1100 fingon (build ok, 9B `aa6691ba9089`,
+FA 7943/7943, iq2_s 49/49, width probe PASS) and gfx1151 halo synced from r578 (build ok, 9B `aa6691ba9089`,
+FA 7943/7943, MUL_MAT q8_0 137/137, width probe PASS).  No tag, no fork `rdna-boosts` push, no container publish;
+release pending maintainer sign-off.
 
 ---
 

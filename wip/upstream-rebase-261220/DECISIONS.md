@@ -182,3 +182,22 @@ GCN-only invariant is the deliverable default.  **Status:** OPEN — deferred; n
 
 Append here with the next free `D4xx` number. Each row must name the exact question, the evidence, what a
 fix would touch, and the maintainer's answer once given.
+
+---
+
+## HOP-12 / HOP-13 / FINAL RE-CUT outcomes (2026-12-20, final tree `9e8d095f`, snapshot `6a72ead81`)
+
+- **D401 — CARRIED, no retirement.** HOP-12 carried upstream's metal TQ1_0 support (`8f504eec6`) additively;
+  delivery block `0009` remains the active CUDA/HIP TQ path and `gate-tq.sh` passed **18/18** on the final
+  tree.  `mmvq-moe.cu` gained the missing TQ1_0/TQ2_0 explicit instantiations required by HOP-7's upstream
+  CUDA TQ dispatch union (undefined symbols in `libggml-hip.so`); no delivery TQ code retired.
+- **D403 — CARRIED; measurement still owed.** qwen4exp delivery graph kept through HOP-12/13; the op-level A/B
+  of upstream `79513e8fb` strided attention-output-gate hunk on qwen4exp is still owed (no TODO filed).
+- **D406 — CARRIED; unchanged.** HOP-12/13 did not alter the server scheduling union; final-tree evidence
+  includes `test-server-component` 83/587 PASS.
+- **D407 — OPEN (unchanged).** No maintainer decision/measurement on upstream sparse-tile FA for RDNA.
+- **HOP-13 findings fixed in flight (correctness, no decision):** (1) `common-rdna-host.cuh`
+  `ggml_cuda_mm_scale_foldable` now declines routed `MUL_MAT_ID` per-tensor NVFP4 scales (pre-existing
+  HOP-11 upstream #33745 `gate_up_only` abort in `MUL_MAT_FUSION`; plain `ggml_cuda_op_mul_mat_scale` applies
+  it exactly); (2) `mmvq-moe.cu` TQ instantiations above.  Both folded into HOP-13 tip in carry and block
+  ownership in the final re-cut; final tree byte-identical to carry.
