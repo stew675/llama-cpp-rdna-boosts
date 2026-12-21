@@ -1,0 +1,1587 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Achyudh Ram <mail@achyudh.me>
+Date: Mon, 21 Dec 2026 19:50:59 +0100
+Subject: [PATCH 4/6] ggml-cuda : paged decode and paged prefill attention for
+ RDNA4
+
+- Paged decode kernel (fattn-paged-decode): q8_0 or q4_0 K with q4_0 or q8_0 V read through the page table, batches
+  of up to 8 query tokens (speculative verify) and row tiles for paged K/V up to 96, GQA 6 (Qwen3.8) and GQA 8
+  (Qwen3.6, Qwen4), and it writes the log-sum-exp. A K fragment is one aligned LDS read; V scales come from a
+  compact copy; the derived KQ mask has its own instance. It refuses sources it does not read (sinks, an indexed bias).
+- Paged prefill: chunked stock attention over the page runs, merged by log-sum-exp; on RDNA4 the runs go to the
+  prefill kernel, which reads q8_0 K / q4_0 V directly. GQA 8 declines it (its parts run GQA 6 only).
+- Contiguous K/V keeps the stock kernels; GGML_CUDA_PAGED_DECODE_CONTIGUOUS=1 opts in to the decode kernel on a
+  normal cache (and GGML_CUDA_RDNA4_K_Q4_0=1 for q4_0 K), which is how the tests compare it with stock.
+
+Co-authored-by: David <david@katalystnord.com>
+Assisted-by: Claude Opus 5.5
+---
+ .../ggml-cuda/fattn-paged-decode-kernel.cuh   | 511 +++++++++++++++++
+ ggml/src/ggml-cuda/fattn-paged-decode.cu      | 538 ++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-paged-decode.cuh     |  24 +
+ ggml/src/ggml-cuda/fattn-prefill-rdna4.cu     | 114 ++--
+ ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh    |  20 +-
+ ggml/src/ggml-cuda/fattn.cu                   | 103 ++++
+ ggml/src/ggml-cuda/fattn.cuh                  |   7 +
+ 7 files changed, 1281 insertions(+), 36 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/fattn-paged-decode-kernel.cuh
+ create mode 100644 ggml/src/ggml-cuda/fattn-paged-decode.cu
+ create mode 100644 ggml/src/ggml-cuda/fattn-paged-decode.cuh
+
+diff --git a/ggml/src/ggml-cuda/fattn-paged-decode-kernel.cuh b/ggml/src/ggml-cuda/fattn-paged-decode-kernel.cuh
+new file mode 100644
+index 000000000..cc58ddd55
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-paged-decode-kernel.cuh
+@@ -0,0 +1,511 @@
++#pragma once
++
++// Decode attention over contiguous or paged K/V for Q8_0 K and Q4_0 or Q8_0 V (template VQ8), or Q4_0 K and Q4_0 V
++// (template KQ4, for a rotated q4_0 cache), head size 256, GQA 6, 1-8 query tokens, RDNA4 WMMA. The Q8_0 V variant
++// exists for coding work, where a Q4_0 V cache measurably hurt the model's reasoning. Plain HIP (no ggml dependencies);
++// ggml's dispatch lives in fattn-paged-decode.cu.
++
++#include <hip/hip_runtime.h>
++#include <hip/hip_fp16.h>
++#include <cstdint>
++
++#if defined(__gfx1200__) || defined(__gfx1201__)
++#define PD_RDNA4 1
++#else
++#define PD_RDNA4 0
++#endif
++
++// Split-K flash decoding over 64-token chunks. One block = one KV head x a range of chunks, 8 waves of 32.
++// Rows are (query token, GQA head) pairs, packed into one or two 16-row WMMA tiles (nb * 6 <= 32).
++//
++// Per chunk:
++//   1. raw Q8_0 (or Q4_0) K rows and Q4_0 (or Q8_0) V rows go to LDS (coalesced 16 B loads; the next chunk is prefetched into
++//      registers), the Q4_0 V scales also to a token-contiguous array (Q8_0 V reads its scales from the rows);
++//   2. S = Q K^T with WMMA, K dequantized to f16 while building the B fragments; wave w owns 16 tokens of one m-tile;
++//   3. online softmax by row through LDS (P stored as f16, per-row rescale factor);
++//   4. O += P V with WMMA, V dequantized while gathering B fragments; wave w owns 32 output dims.
++// A second kernel combines the splits.
++
++static constexpr int PD_D      = 256;
++static constexpr int PD_GQA    = 6;                        // Qwen3.8 (24/4); GQA 8 (Qwen3.6, Qwen4: 16/2) also has instances
++static constexpr int PD_CHUNK  = 64;
++static constexpr int PD_PAGE   = 256;
++static constexpr int PD_NWARPS = 8;
++static constexpr int PD_QK     = 32;                       // Q8_0 and Q4_0 block size
++static constexpr int PD_Q8_BLK = 34;                       // Q8_0 block bytes
++static constexpr int PD_Q4_BLK = 18;                       // Q4_0 block bytes
++static constexpr int PD_Q8_ROW = PD_D / PD_QK * PD_Q8_BLK; // 272 B (a Q8_0 row)
++static constexpr int PD_Q4_ROW = PD_D / PD_QK * PD_Q4_BLK; // 144 B (a Q4_0 row)
++
++static_assert(PD_Q8_ROW % 16 == 0 && PD_Q4_ROW % 16 == 0, "rows must allow 16 B loads");
++
++// Rows of one KV head. Without a table, token t lives at base + t * nb1 + head * nb2. With one, entry e = table[t / 256]
++// is either a pool page (e >= 0: row e * 256 + t % 256 of base) or a ring page (e < 0: row (-1 - e) * 256 + t % 256 of
++// ring). Pool and ring share the row layout (nb1, nb2).
++struct pd_kv {
++    const char *    base;
++    const int32_t * table = nullptr;
++    const char *    ring  = nullptr;
++    int64_t         nb1;
++    int64_t         nb2;
++
++    // Address of token t0's row for `head`, where t0 starts a chunk: a chunk never straddles a page, so the page is
++    // resolved once per chunk (a uniform load); rows within it are t0's row + r * nb1.
++    __device__ __forceinline__ const char * chunk(const int t0, const int head) const {
++        const int e = table[t0 / PD_PAGE];
++        const char * src = e >= 0 ? base : ring;
++        const int64_t page = e >= 0 ? e : -1 - e;
++        return src + (page * PD_PAGE + t0 % PD_PAGE) * nb1 + head * nb2;
++    }
++
++    // Per-row form for contiguous K/V (the form the nb = 3-4 variant compiled best with at the VGPR limit).
++    __device__ __forceinline__ const char * row(const int t, const int head) const {
++        return base + (int64_t) t * nb1 + head * nb2;
++    }
++};
++
++static constexpr uint64_t PD_SYNC_TIMEOUT = 60ull * 100000000ull; // 60 s of wall_clock64()
++
++// K/V written by another queue (ggml_flash_attn_ext_set_kv_stream, SYNC): the copy queue publishes *ready >= tag once the data has
++// landed; the combine kernel publishes *consumed = tag once every block has read it. Flags are monotonic and compared
++// with >=, so a producer running ahead never aliases a later step's value onto an earlier one. The tag is a graph input
++// in device memory, so one captured graph serves every step. Disabled when `ready` is null.
++struct pd_sync {
++    const int32_t *  tag      = nullptr;
++    const uint32_t * ready    = nullptr;
++    uint32_t *       consumed = nullptr;
++
++    __host__ __device__ __forceinline__ bool enabled() const { return ready != nullptr; }
++
++    // Bounded: a producer that never publishes is a bug, so trap (the process fails with a GPU exception) instead of
++    // blocking the queue forever. wall_clock64() counts at 100 MHz on RDNA.
++    __device__ __forceinline__ void wait() const {
++        const uint32_t t = (uint32_t) *tag;
++        const uint64_t t0 = wall_clock64();
++        while (__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < t) {
++            __builtin_amdgcn_s_sleep(2);
++            if (wall_clock64() - t0 > PD_SYNC_TIMEOUT) {
++                __builtin_trap();
++            }
++        }
++    }
++
++    __device__ __forceinline__ void release() const {
++        __hip_atomic_store(consumed, (uint32_t) *tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++};
++
++#if PD_RDNA4
++typedef _Float16 pd_half8  __attribute__((ext_vector_type(8)));
++typedef float    pd_float8 __attribute__((ext_vector_type(8)));
++
++static __device__ __forceinline__ pd_float8 pd_wmma(const pd_half8 a, const pd_half8 b, const pd_float8 c) {
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
++}
++#endif
++
++// Packed dequantization: 0x6400 is half(1024); OR-ing a byte b < 1024 into the mantissa gives half(1024 + b).
++static __device__ __forceinline__ half2 pd_i8x2(const uint32_t b0, const uint32_t b1) { // two int8 as half2
++    const uint32_t u = 0x64006400u | ((b0 ^ 0x80u) & 0xFFu) | (((b1 ^ 0x80u) & 0xFFu) << 16);
++    return __hsub2(*(const half2 *) &u, __halves2half2(__float2half(1152.0f), __float2half(1152.0f)));
++}
++static __device__ __forceinline__ half2 pd_u4x2(const uint32_t n0, const uint32_t n1) { // two nibbles - 8 as half2
++    const uint32_t u = 0x64006400u | n0 | (n1 << 16);
++    return __hsub2(*(const half2 *) &u, __halves2half2(__float2half(1032.0f), __float2half(1032.0f)));
++}
++
++// PAGED selects table addressing at compile time, so contiguous K/V carries no table logic.
++// Rows are split into tiles of R along grid z (prefill: many query tokens); MT bounds the query tokens one tile spans.
++// DER: the derived kq mask instead of the f16 one (a separate instance, so that the others keep their registers)
++// KQ4: Q4_0 K (only instantiated with Q4_0 V, VQ8 = false) instead of Q8_0 K.
++template <int M_TILES, bool PAGED, int MT = 4, bool VQ8 = false, bool DER = false, bool KQ4 = false, int GQA = PD_GQA>
++#ifndef PD_MIN_WAVES_PER_SIMD
++#define PD_MIN_WAVES_PER_SIMD 6 // keeps every variant at <= 240 VGPRs: 3 blocks of 8 waves per WGP (P-3: the ring variant
++                                 // otherwise reached 256 VGPRs, occupancy 5, and lost about 10%)
++#endif
++// HIP reads the second argument as minimum waves per SIMD (EU), which caps VGPRs at 1536 / waves.
++__launch_bounds__(PD_NWARPS * 32, PD_MIN_WAVES_PER_SIMD)
++static __global__ void pd_partial(
++        const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2,
++        const pd_kv K, const pd_kv V, const pd_sync sync,
++        const char * __restrict__ mask, const int64_t mask_nb1, const int mask_col0,
++        const int * __restrict__ cell_pos, const int * __restrict__ tok_lo, const int * __restrict__ tok_hi,
++        const float scale, const int n_kv, const int nb, const int n_chunks, const int chunks_per_split,
++        float * __restrict__ O_part, float2 * __restrict__ ML_part) {
++#if PD_RDNA4
++    constexpr int R   = M_TILES * 16;          // rows
++    constexpr int TPR = PD_NWARPS * 32 / R;    // softmax threads per row
++    constexpr int TOK = PD_CHUNK / TPR;        // tokens per softmax thread
++    constexpr int V_BLK   = VQ8 ? PD_Q8_BLK : PD_Q4_BLK;
++    constexpr int V_ROW   = PD_D / PD_QK * V_BLK;                                       // 272 or 144 B
++    constexpr int V_VEC   = V_ROW / 16;                                                 // 17 or 9 x 16 B
++    constexpr int V_LOADS = (PD_CHUNK * V_VEC + PD_NWARPS * 32 - 1) / (PD_NWARPS * 32); // 5 or 3
++    static_assert(V_ROW % 16 == 0, "rows must allow 16 B loads");
++    constexpr int K_BLK   = KQ4 ? PD_Q4_BLK : PD_Q8_BLK;
++    constexpr int K_ROW   = PD_D / PD_QK * K_BLK;                                       // 272 or 144 B
++    constexpr int K_VEC   = K_ROW / 16;                                                 // 17 or 9 x 16 B
++    constexpr int K_LOADS = (PD_CHUNK * K_VEC + PD_NWARPS * 32 - 1) / (PD_NWARPS * 32); // 5 or 3
++    static_assert(K_ROW % 16 == 0, "rows must allow 16 B loads");
++
++    __shared__ __align__(16) char      Kr[PD_CHUNK * K_ROW];
++    __shared__ __align__(16) char      Vr[PD_CHUNK * V_ROW];
++    __shared__ __align__(16) half      Vs[VQ8 ? 8 : PD_D / PD_QK * PD_CHUNK]; // Q4_0 V scales by block, then token
++    __shared__ __align__(16) float     Ss[R * PD_CHUNK];
++    __shared__ __align__(16) _Float16  Ps[R * PD_CHUNK];
++    __shared__                float    alpha_s[R];
++    __shared__ __align__(16) half      Ms[MT * PD_CHUNK]; // mask rows of the chunk, one per query token of the tile
++
++    const int tid  = threadIdx.x;
++    const int lane = tid % 32;
++    const int warp = tid / 32;
++    const int head = blockIdx.y;                // KV head
++    const int split = blockIdx.x;
++    const int c0 = split * chunks_per_split;
++    const int c1 = min(n_chunks, c0 + chunks_per_split);
++    const int row0 = blockIdx.z * R;                    // first row of the tile
++    const int tok0 = row0 / GQA;                     // its query token
++    const int n_rows = min(R, nb * GQA - row0);      // valid rows of the tile
++
++    // S phase: wave -> (m-tile, 16-token n-tile). Q fragments stay in registers.
++    const int s_mt = warp / 4;
++    const int s_nt = warp % 4;
++    const bool s_active = s_mt < M_TILES;
++    pd_half8 Qa[PD_D / 16];
++    {
++        const int r = s_mt * 16 + lane % 16;
++        const bool valid = s_active && r < n_rows;
++        const int g = row0 + r;
++        const float4 * q = valid ? (const float4 *) (Q + (g / GQA) * q_nb1 + (head * GQA + g % GQA) * q_nb2) : nullptr;
++#pragma unroll
++        for (int ks = 0; ks < PD_D / 16; ++ks) {
++            const int d0 = ks * 16 + 8 * (lane / 16);
++            const float4 lo = valid ? q[d0 / 4 + 0] : make_float4(0, 0, 0, 0);
++            const float4 hi = valid ? q[d0 / 4 + 1] : make_float4(0, 0, 0, 0);
++            Qa[ks] = pd_half8{(_Float16) (lo.x * scale), (_Float16) (lo.y * scale), (_Float16) (lo.z * scale), (_Float16) (lo.w * scale),
++                              (_Float16) (hi.x * scale), (_Float16) (hi.y * scale), (_Float16) (hi.z * scale), (_Float16) (hi.w * scale)};
++        }
++    }
++
++    // Softmax phase: TPR consecutive threads per row.
++    const int sm_row = tid / TPR;
++    const int sm_sub = tid % TPR;
++    float m_run = -INFINITY;
++    float l_run = 0.0f;
++
++    // PV phase: wave -> 32 output dims.
++    pd_float8 O[M_TILES][2];
++#pragma unroll
++    for (int mt = 0; mt < M_TILES; ++mt) {
++#pragma unroll
++        for (int dt = 0; dt < 2; ++dt) {
++            O[mt][dt] = pd_float8{0, 0, 0, 0, 0, 0, 0, 0};
++        }
++    }
++
++    uint4 kreg[K_LOADS];
++    uint4 vreg[V_LOADS];
++    // Mask values travel with K/V: a separate global read in the S phase would wait for the whole prefetch
++    // (vmcnt waits are in order).
++    constexpr int M_LOADS = MT * PD_CHUNK / (PD_NWARPS * 32);
++    half mreg[M_LOADS];
++    // Blocks that read data from another queue wait once, before any load: with a table only those whose chunks reach
++    // a ring page. (Waiting inside the chunk loop put a conditional barrier and a system-scope fence between the
++    // prefetch and its use, which cost about 6% on every layer even when nothing was streamed.)
++    if (sync.enabled()) {
++        bool need = !PAGED;
++        if (PAGED) {
++            for (int p = c0 * PD_CHUNK / PD_PAGE; c0 < c1 && p <= ((c1 - 1) * PD_CHUNK) / PD_PAGE; ++p) {
++                need |= K.table[p] < 0;
++            }
++        }
++        if (need) {
++            if (tid == 0) {
++                sync.wait();
++            }
++            __syncthreads();
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        }
++    }
++    auto fetch = [&](const int c) {
++        const char * kc = PAGED ? K.chunk(c * PD_CHUNK, head) : nullptr;
++        const char * vc = PAGED ? V.chunk(c * PD_CHUNK, head) : nullptr;
++#pragma unroll
++        for (int j = 0; j < K_LOADS; ++j) {
++            const int i = tid + j * PD_NWARPS * 32;
++            const int r = i / K_VEC, col = i % K_VEC;
++            const int t = c * PD_CHUNK + r;
++            kreg[j] = i < PD_CHUNK * K_VEC && t < n_kv ? ((const uint4 *) (PAGED ? kc + r * K.nb1 : K.row(t, head)))[col] : make_uint4(0, 0, 0, 0);
++        }
++#pragma unroll
++        for (int j = 0; j < V_LOADS; ++j) {
++            const int i = tid + j * PD_NWARPS * 32;
++            const int r = i / V_VEC, col = i % V_VEC;
++            const int t = c * PD_CHUNK + r;
++            vreg[j] = i < PD_CHUNK * V_VEC && t < n_kv ? ((const uint4 *) (PAGED ? vc + r * V.nb1 : V.row(t, head)))[col] : make_uint4(0, 0, 0, 0);
++        }
++#pragma unroll
++        for (int j = 0; j < M_LOADS; ++j) {
++            const int i = tid + j * PD_NWARPS * 32;
++            const int q = tok0 + i / PD_CHUNK, t = c * PD_CHUNK + i % PD_CHUNK;
++            // a narrow mask covers the columns from mask_col0 (ggml_flash_attn_ext_mask_col0), the ones before are visible;
++            // mask points mask_col0 columns before its first one
++            // the derived mask (their src 8 to 10), when given, instead: key t is visible to token q when
++            // tok_lo[q] <= cell_pos[t] <= tok_hi[q] (INT32_MIN: an empty or foreign cell); t indexes the logical K/V
++            // column, as cell_pos does
++            if constexpr (DER) {
++                const bool vis = q < nb && t < n_kv ? cell_pos[t] >= tok_lo[q] && cell_pos[t] <= tok_hi[q] : true;
++                mreg[j] = vis ? __float2half(0.0f) : __float2half(-INFINITY);
++            } else {
++                mreg[j] = mask && q < nb && t < n_kv && t >= mask_col0 ? ((const half *) (mask + q * mask_nb1))[t] : __float2half(0.0f);
++            }
++        }
++    };
++
++    if (c0 < c1) {
++        fetch(c0);
++    }
++    for (int c = c0; c < c1; ++c) {
++        // 1. registers -> LDS, then prefetch the next chunk.
++#pragma unroll
++        for (int j = 0; j < K_LOADS; ++j) {
++            const int i = tid + j * PD_NWARPS * 32;
++            if (i < PD_CHUNK * K_VEC) ((uint4 *) Kr)[i] = kreg[j];
++        }
++#pragma unroll
++        for (int j = 0; j < V_LOADS; ++j) {
++            const int i = tid + j * PD_NWARPS * 32;
++            if (i < PD_CHUNK * V_VEC) {
++                ((uint4 *) Vr)[i] = vreg[j];
++                // Q4_0: 16 B piece v of a row holds the scale of block v at byte 2 * v (v < 8; piece 8 holds none)
++                const int r = i / V_VEC, v = i % V_VEC;
++                if (!VQ8 && v < PD_D / PD_QK) {
++                    const uint32_t w = v < 2 ? vreg[j].x : v < 4 ? vreg[j].y : v < 6 ? vreg[j].z : vreg[j].w;
++                    const uint16_t s = (uint16_t) (v % 2 ? w >> 16 : w);
++                    Vs[v * PD_CHUNK + r] = *(const half *) &s;
++                }
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < M_LOADS; ++j) {
++            Ms[tid + j * PD_NWARPS * 32] = mreg[j];
++        }
++        __syncthreads();
++        if (c + 1 < c1) {
++            fetch(c + 1);
++        }
++
++        // 2. S = Q K^T for this wave's tile.
++        if (s_active) {
++            pd_float8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
++            const int n = s_nt * 16 + lane % 16;
++            const char * krow = Kr + n * K_ROW;
++#pragma unroll
++            for (int ks = 0; ks < PD_D / 16; ++ks) {
++                const int blk = ks / 2;
++                half2 b2[4];
++                if constexpr (KQ4) {
++                    // Q4_0: byte 2 + i of a block holds dim i (low nibble) and dim i + 16 (high nibble). The fragment's
++                    // dims 16 * (ks % 2) + 8 * (lane / 16) + 0..7 of the block are the low (ks even) or high (ks odd)
++                    // nibbles of bytes 8 * (lane / 16) + 0..7, read like the Q8_0 quants below (aligned words, a
++                    // constant shift; rows are 144 B, so 16 B aligned in LDS).
++                    const int sh  = (blk * PD_Q4_BLK + 2) % 8;
++                    const uint64_t * w = (const uint64_t *) (krow + blk * PD_Q4_BLK + 2 - sh + 8 * (lane / 16));
++                    const uint64_t q4 = (sh == 0 ? w[0] : (w[0] >> (8 * sh)) | (w[1] << (64 - 8 * sh))) >> (4 * (ks % 2));
++                    const half d = *(const half *) (krow + blk * PD_Q4_BLK);
++                    const half2 d2 = __halves2half2(d, d);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const uint32_t w2 = (uint32_t) (q4 >> (16 * j));
++                        b2[j] = __hmul2(pd_u4x2(w2 & 0x0F, (w2 >> 8) & 0x0F), d2);
++                    }
++                } else {
++                    // The fragment's 8 quants (dims ks * 16 + 8 * (lane / 16) + 0..7, block ks / 2) start at an even byte o
++                    // of the row; o % 8 depends on the block alone, so they come from the two aligned 8-byte words at
++                    // o - o % 8 with a constant shift instead of four 2-byte reads.
++                    const int sh  = (blk * PD_Q8_BLK + 2) % 8;
++                    const uint64_t * w = (const uint64_t *) (krow + blk * PD_Q8_BLK + 2 - sh + 16 * (ks % 2) + 8 * (lane / 16));
++                    const uint64_t q8 = sh == 0 ? w[0] : (w[0] >> (8 * sh)) | (w[1] << (64 - 8 * sh));
++                    const half d = *(const half *) (krow + blk * PD_Q8_BLK);
++                    const half2 d2 = __halves2half2(d, d);
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const uint32_t w2 = (uint32_t) (q8 >> (16 * j));
++                        b2[j] = __hmul2(pd_i8x2(w2, w2 >> 8), d2);
++                    }
++                }
++                acc = pd_wmma(Qa[ks], *(const pd_half8 *) b2, acc);
++            }
++            const int t_kv = c * PD_CHUNK + n;
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const int r = s_mt * 16 + 8 * (lane / 16) + l;
++                Ss[r * PD_CHUNK + n] = r < n_rows && t_kv < n_kv ? acc[l] + __half2float(Ms[((row0 + r) / GQA - tok0) * PD_CHUNK + n]) : -INFINITY;
++            }
++        }
++        __syncthreads();
++
++        // 3. Online softmax by row.
++        {
++            const float * srow = Ss + sm_row * PD_CHUNK + sm_sub * TOK;
++            float s[TOK];
++            float mx = -INFINITY;
++#pragma unroll
++            for (int j = 0; j < TOK; ++j) {
++                s[j] = srow[j];
++                mx = fmaxf(mx, s[j]);
++            }
++#pragma unroll
++            for (int o = TPR / 2; o > 0; o /= 2) {
++                mx = fmaxf(mx, __shfl_xor(mx, o, 32));
++            }
++            const float m_new = fmaxf(m_run, mx);
++            float sum = 0.0f;
++            _Float16 * prow = Ps + sm_row * PD_CHUNK + sm_sub * TOK;
++#pragma unroll
++            for (int j = 0; j < TOK; ++j) {
++                const float p = m_new == -INFINITY ? 0.0f : __expf(s[j] - m_new);
++                sum += p;
++                prow[j] = (_Float16) p;
++            }
++#pragma unroll
++            for (int o = TPR / 2; o > 0; o /= 2) {
++                sum += __shfl_xor(sum, o, 32);
++            }
++            const float alpha = m_new == -INFINITY ? 1.0f : __expf(m_run - m_new);
++            l_run = l_run * alpha + sum;
++            m_run = m_new;
++            if (sm_sub == 0) {
++                alpha_s[sm_row] = alpha;
++            }
++        }
++        __syncthreads();
++
++        // 4. O = O * alpha + P V for this wave's 32 dims.
++#pragma unroll
++        for (int mt = 0; mt < M_TILES; ++mt) {
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const float a = alpha_s[mt * 16 + 8 * (lane / 16) + l];
++                O[mt][0][l] *= a;
++                O[mt][1][l] *= a;
++            }
++        }
++#pragma unroll
++        for (int ks = 0; ks < PD_CHUNK / 16; ++ks) {
++            const int k0 = ks * 16 + 8 * (lane / 16);
++            pd_half8 a[M_TILES];
++#pragma unroll
++            for (int mt = 0; mt < M_TILES; ++mt) {
++                a[mt] = *(const pd_half8 *) (Ps + (mt * 16 + lane % 16) * PD_CHUNK + k0);
++            }
++            if constexpr (VQ8) {
++                // Q8_0 V: the wave's 32 dims are block `warp`; byte 2 + 16 * dt + lane % 16 of the block is dim
++                // 16 * dt + lane % 16. Token k0 + 2j and k0 + 2j + 1 share a half2, scaled by their blocks' d.
++                half2 s2[4];
++                const char * blk[8];
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    blk[j] = Vr + (k0 + j) * V_ROW + warp * PD_Q8_BLK;
++                }
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    s2[j] = __halves2half2(*(const half *) blk[2*j + 0], *(const half *) blk[2*j + 1]);
++                }
++#pragma unroll
++                for (int dt = 0; dt < 2; ++dt) {
++                    const int o = 2 + 16 * dt + lane % 16;
++                    half2 b2[4];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        b2[j] = __hmul2(pd_i8x2((uint8_t) blk[2*j + 0][o], (uint8_t) blk[2*j + 1][o]), s2[j]);
++                    }
++#pragma unroll
++                    for (int mt = 0; mt < M_TILES; ++mt) {
++                        O[mt][dt] = pd_wmma(a[mt], *(const pd_half8 *) b2, O[mt][dt]);
++                    }
++                }
++            } else {
++                // The wave's 32 dims are block `warp`: byte lane % 16 holds dims lane % 16 (low nibble, dt 0) and lane % 16 + 16
++                // (high nibble, dt 1). The scales of the 8 tokens are one read of Vs.
++                uint32_t xb[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const char * blk0 = Vr + (k0 + 2*j + 0) * V_ROW + warp * PD_Q4_BLK;
++                    const char * blk1 = Vr + (k0 + 2*j + 1) * V_ROW + warp * PD_Q4_BLK;
++                    xb[j] = (uint32_t) (uint8_t) blk0[2 + lane % 16] | ((uint32_t) (uint8_t) blk1[2 + lane % 16] << 8);
++                }
++                const uint4 sv = *(const uint4 *) (Vs + warp * PD_CHUNK + k0);
++                const half2 s2[4] = { *(const half2 *) &sv.x, *(const half2 *) &sv.y, *(const half2 *) &sv.z, *(const half2 *) &sv.w };
++#pragma unroll
++                for (int dt = 0; dt < 2; ++dt) {
++                    const int shift = dt * 4;
++                    half2 b2[4];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const uint32_t q0 = (xb[j] >> shift) & 0x0F;
++                        const uint32_t q1 = (xb[j] >> (8 + shift)) & 0x0F;
++                        b2[j] = __hmul2(pd_u4x2(q0, q1), s2[j]);
++                    }
++#pragma unroll
++                    for (int mt = 0; mt < M_TILES; ++mt) {
++                        O[mt][dt] = pd_wmma(a[mt], *(const pd_half8 *) b2, O[mt][dt]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    // Partial results for valid rows: unnormalized O plus (max, sum) per row.
++    const int64_t base = (((int64_t) split * gridDim.y + head) * gridDim.z + blockIdx.z) * R;
++#pragma unroll
++    for (int mt = 0; mt < M_TILES; ++mt) {
++#pragma unroll
++        for (int dt = 0; dt < 2; ++dt) {
++            const int dim = warp * 32 + dt * 16 + lane % 16;
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const int r = mt * 16 + 8 * (lane / 16) + l;
++                if (r < n_rows) {
++                    O_part[(base + r) * PD_D + dim] = O[mt][dt][l];
++                }
++            }
++        }
++    }
++    if (sm_sub == 0 && sm_row < n_rows) {
++        ML_part[base + sm_row] = make_float2(m_run, l_run);
++    }
++#endif // PD_RDNA4
++}
++
++// One block per (row, KV head), one thread per output dim. With lse, also the row's log-sum-exp (max + log(rowsum),
++// -inf for a fully masked row) at lse[token*n_q_heads + q_head], as the other FA kernels write it.
++static __global__ void pd_combine(
++        const float * __restrict__ O_part, const float2 * __restrict__ ML_part, const int n_splits, const int R,
++        char * __restrict__ dst, const int64_t dst_nb1, const int64_t dst_nb2, const pd_sync sync,
++        float * __restrict__ lse, const int gqa) {
++    // Every partial block has finished (stream order), so the data they read is free again.
++    if (sync.consumed && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
++        sync.release();
++    }
++    const int r = blockIdx.x;
++    const int head = blockIdx.y;
++    const int n_heads = gridDim.y;
++    float M = -INFINITY;
++    for (int s = 0; s < n_splits; ++s) {
++        M = fmaxf(M, ML_part[((int64_t) s * n_heads + head) * R + r].x);
++    }
++    float num = 0.0f, den = 0.0f;
++    for (int s = 0; s < n_splits; ++s) {
++        const int64_t i = ((int64_t) s * n_heads + head) * R + r;
++        const float2 ml = ML_part[i];
++        const float w = ml.x == -INFINITY ? 0.0f : expf(ml.x - M);
++        num += w * O_part[i * PD_D + threadIdx.x];
++        den += w * ml.y;
++    }
++    float * out = (float *) (dst + (r / gqa) * dst_nb2 + (head * gqa + r % gqa) * dst_nb1);
++    out[threadIdx.x] = den == 0.0f ? 0.0f : num / den; // a fully masked row is 0, as in the CPU reference and pd_merge
++    if (lse && threadIdx.x == 0) {
++        lse[(r / gqa) * (n_heads * gqa) + head * gqa + r % gqa] = den == 0.0f ? -INFINITY : M + logf(den);
++    }
++}
+diff --git a/ggml/src/ggml-cuda/fattn-paged-decode.cu b/ggml/src/ggml-cuda/fattn-paged-decode.cu
+new file mode 100644
+index 000000000..633b2892b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-paged-decode.cu
+@@ -0,0 +1,538 @@
++#include "fattn-paged-decode.cuh"
++
++#if defined(GGML_USE_HIP)
++
++#include "fattn-paged-decode-kernel.cuh"
++#include "fattn-prefill-rdna4.cuh"
++#include "fattn.cuh"
++
++#include <cstdlib>
++
++// Contiguous (not paged) K/V: the paged decode kernel can also attend an ordinary KV cache, but it is not the tree's
++// decode kernel and its rounding differs, so a run without --kv-stream would not give the same greedy text as a build
++// without kv-stream. It is therefore opt-in for contiguous K/V: GGML_CUDA_PAGED_DECODE_CONTIGUOUS=1.
++// (GGML_CUDA_DISABLE_PAGED_DECODE, the old opt-out, is still honored.)
++static bool pd_disabled() {
++    static const bool disabled = [] {
++        if (getenv("GGML_CUDA_DISABLE_PAGED_DECODE") != nullptr) {
++            return true;
++        }
++        const char * e = getenv("GGML_CUDA_PAGED_DECODE_CONTIGUOUS");
++        return !(e != nullptr && atoi(e) != 0);
++    }();
++    return disabled;
++}
++
++// Batches of up to this many query tokens (speculative verify) take the decode kernel: up to 5 tokens fill one 32-row
++// tile, 6-8 take two. Larger ones take the chunked prefill when they have page runs (llama attaches them above
++// llama_kv_stream::decode_max_tokens), and otherwise the decode kernel's row tiles for paged K/V or the stock kernels.
++static constexpr int64_t PD_DECODE_MAX_NB = 8;
++
++// Q4_0 K (with Q4_0 V) takes the decode kernel for paged K/V (kv-stream, where it is the only CUDA path). For
++// contiguous K/V the stock kernels keep it unless GGML_CUDA_RDNA4_K_Q4_0=1, so that a plain q4_0 cache keeps the
++// kernels it was measured with.
++static bool pd_q4k_contiguous() {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_RDNA4_K_Q4_0");
++        return env != nullptr && atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++static pd_sync pd_get_sync(const ggml_tensor * dst) {
++    const int32_t * tag = ggml_flash_attn_ext_get_tag(dst);
++    if (!tag) {
++        return {};
++    }
++    return { tag, ggml_flash_attn_ext_get_ready(dst), ggml_flash_attn_ext_get_consumed(dst) };
++}
++
++// Shapes of the paged decode kernel, with up to max_nb query tokens.
++static bool pd_is_derived_src(int i) {
++    return i == GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS || i == GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO || i == GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI;
++}
++
++// the derived mask's inputs (all three, or none)
++struct pd_derived {
++    const int * cell_pos = nullptr;
++    const int * tok_lo   = nullptr;
++    const int * tok_hi   = nullptr;
++
++    explicit pd_derived(const ggml_tensor * dst) {
++        const ggml_tensor * cp = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS];
++        if (cp) {
++            cell_pos = (const int *) cp->data;
++            tok_lo   = (const int *) dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO]->data;
++            tok_hi   = (const int *) dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI]->data;
++        }
++    }
++};
++
++static bool pd_shapes_ok(int device, const ggml_tensor * dst, int64_t max_nb) {
++    const ggml_tensor * Q     = dst->src[0];
++    const ggml_tensor * K     = dst->src[1];
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const bool          paged = ggml_flash_attn_ext_is_paged(dst);
++    float params[3];
++    memcpy(params, dst->op_params, sizeof(params)); // scale, max_bias, logit_softcap
++    if (!GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc)) return false;
++    if (Q->type != GGML_TYPE_F32) return false;
++    // K/V pairs with an instance: Q8_0 K with Q4_0 or Q8_0 V, Q4_0 K with Q4_0 V
++    const bool k_q8 = K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q8_0);
++    const bool k_q4 = K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0;
++    if (!k_q8 && !k_q4) return false;
++    if (k_q4 && !paged && !pd_q4k_contiguous()) return false;
++    if (Q->ne[0] != PD_D || K->ne[0] != PD_D || V->ne[0] != PD_D) return false;
++    if (Q->ne[1] < 1 || Q->ne[1] > max_nb || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1) return false;
++    if (K->ne[2] < 1 || (Q->ne[2] != 6 * K->ne[2] && Q->ne[2] != 8 * K->ne[2]) || V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1]) return false;
++    // GQA 8 (Qwen3.6, Qwen4) only for paged K/V (kv-stream): contiguous K/V keeps the kernels it was measured with
++    if (Q->ne[2] == 8 * K->ne[2] && !paged) return false;
++    if (params[1] != 0.0f || params[2] != 0.0f) return false;
++    // the kernels read Q, K, V, the packed or the derived mask and kv-stream's sources only: not sinks or the indexed bias
++    for (int i = 4; i < GGML_MAX_SRC; ++i) {
++        if (dst->src[i] && i != GGML_FA_EXT_SRC_KV_STREAM && i != GGML_FA_EXT_SRC_KV_RING && !pd_is_derived_src(i)) return false;
++    }
++    // the derived mask: all three, I32, covering every logical column and every query token
++    const ggml_tensor * cell_pos = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS];
++    const ggml_tensor * tok_lo   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO];
++    const ggml_tensor * tok_hi   = dst->src[GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI];
++    if (cell_pos || tok_lo || tok_hi) {
++        if (!cell_pos || !tok_lo || !tok_hi) return false;
++        for (const ggml_tensor * t : { cell_pos, tok_lo, tok_hi }) {
++            if (t->type != GGML_TYPE_I32 || !ggml_is_contiguous(t) || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1) return false;
++        }
++        if (cell_pos->ne[0] < ggml_flash_attn_ext_n_kv(dst) || tok_lo->ne[0] < Q->ne[1] || tok_hi->ne[0] < Q->ne[1]) return false;
++        // llama derives the mask for more than 8 query tokens only (kq_mask_derivable), so only the multi-tile decode
++        // kernels (6 or more tokens) have a derived instance; fewer tokens stay with the other kernels
++        if (Q->ne[1] <= 8) return false;
++    }
++    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) return false;
++    if (K->nb[1] % 16 || K->nb[2] % 16 || V->nb[1] % 16 || V->nb[2] % 16) return false;
++    if (Q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) return false;
++    if (paged) {
++        // the ring has the row layout of the pool (ggml_flash_attn_ext_set_kv_stream)
++        if (ggml_get_op_params_i32(dst, GGML_FA_PARAM_PAGE_SIZE) != PD_PAGE) return false;
++        if (K->ne[1] % PD_PAGE || ggml_flash_attn_ext_n_pages(dst) * PD_PAGE > INT32_MAX) return false;
++    }
++    return true;
++}
++
++bool ggml_cuda_fattn_paged_decode_enabled(int device, const ggml_tensor * dst) {
++    const bool paged = ggml_flash_attn_ext_is_paged(dst);
++    // Paged K/V has no other CUDA path, so the switch only applies to contiguous K/V, and only to a node kv-stream did
++    // not build (no stream descriptor). The choice must not depend on the LSE output pointer: it can be set after the
++    // graph is allocated, and the paged kernel's scratch is sized at allocation.
++    if (!paged && pd_disabled() && ggml_flash_attn_ext_kvs_flags(dst) == 0) {
++        return false;
++    }
++    // Paged K/V with more query tokens: row tiles, for the shapes the chunked prefill does not take (dispatched first).
++    return pd_shapes_ok(device, dst, paged ? INT32_MAX : PD_DECODE_MAX_NB);
++}
++
++static int pd_prefill_chunk_pages() {
++    static const int pages = [] {
++        const char * env = getenv("GGML_CUDA_PREFILL_CHUNK");
++        return std::max(1, (env ? atoi(env) : 6144) / PD_PAGE);
++    }();
++    return pages;
++}
++
++// A stock attention node over n_tok rows of K/V from row row0 of k_base/v_base (pool, ring or contiguous K/V; all share
++// the row layout of dst's K/V) and mask columns from col0, writing its per-row log-sum-exp to lse.
++struct pd_part {
++    ggml_tensor k;
++    ggml_tensor v;
++    ggml_tensor mask;
++    ggml_tensor dst;
++    int         mask_start = 0; // the first column of the part its mask covers (the ones before are visible)
++
++    pd_part(const ggml_tensor * fa, const char * k_base, const char * v_base, int64_t row0, int64_t col0, int64_t n_tok,
++            float * out, float * lse) {
++        const ggml_tensor * K     = fa->src[1];
++        const ggml_tensor * V     = fa->src[2];
++        const ggml_tensor * mask_ = fa->src[3];
++
++        k = *K;
++        v = *V;
++        k.view_src = v.view_src = nullptr;
++        k.ne[1] = v.ne[1] = n_tok;
++        k.data = (char *) k_base + row0*K->nb[1];
++        v.data = (char *) v_base + row0*V->nb[1];
++
++        // the mask columns of the part; rows keep their stride. A narrow mask covers the columns from
++        // ggml_flash_attn_ext_mask_col0(fa): a part before them has none, the part across it starts its mask there.
++        const int64_t m0 = mask_ ? col0 - ggml_flash_attn_ext_mask_col0(fa) : 0;
++        const bool has_mask = mask_ && m0 + n_tok > 0;
++        if (has_mask) {
++            mask_start = (int) std::max<int64_t>(0, -m0);
++            mask = *mask_;
++            mask.view_src = nullptr;
++            mask.ne[0] = n_tok - mask_start;
++            mask.data = (char *) mask_->data + std::max<int64_t>(0, m0)*mask_->nb[0];
++        }
++
++        dst = *fa;
++        dst.src[GGML_FA_SRC_KVS]  = nullptr;
++        dst.src[GGML_FA_SRC_RING] = nullptr;
++        dst.src[1] = &k;
++        dst.src[2] = &v;
++        dst.src[3] = has_mask ? &mask : nullptr;
++        dst.data = out;
++        memset(dst.op_params + GGML_FA_PARAM_PAGE_SIZE, 0, sizeof(dst.op_params) - GGML_FA_PARAM_PAGE_SIZE*sizeof(int32_t));
++        memcpy(dst.op_params + GGML_FA_PARAM_LSE, &lse, sizeof(lse));
++    }
++};
++
++bool ggml_cuda_fattn_paged_prefill_enabled(int device, const ggml_tensor * dst) {
++    const ggml_tensor * Q     = dst->src[0];
++    const bool          paged = ggml_flash_attn_ext_is_paged(dst);
++    // split attention is a decode feature (ggml_cuda_flash_attn_ext_paged_decode)
++    if (Q->ne[1] <= PD_DECODE_MAX_NB || ggml_flash_attn_ext_get_split(dst)) {
++        return false;
++    }
++    // paged K/V needs the runs. Contiguous K/V stays with ggml_cuda_flash_attn_ext, whose opt-in RDNA4 prefill kernel
++    // (GGML_CUDA_PP_ATTN=1) splits it into the same parts.
++    if (!paged || !ggml_flash_attn_ext_get_page_runs(dst)) {
++        return false;
++    }
++    if (!pd_shapes_ok(device, dst, INT32_MAX) || dst->src[4]) {
++        return false;
++    }
++    // the parts run pp_attn_q, which is built for GQA 6 only: GQA 8 (paged decode only) declines, and llama gathers the
++    // pages for its prefill instead
++    if (Q->ne[2] != 6 * dst->src[1]->ne[2]) {
++        return false;
++    }
++    // the parts' float4 loads of Q (the same precondition as ggml_cuda_flash_attn_ext_prefill_rdna4_applies)
++    if ((uintptr_t) Q->data % 16 != 0 || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0) {
++        return false;
++    }
++    // The parts run pp_attn_q (ggml_cuda_pp_attn_part), which merges them by its own log-sum-exp. On this tree the
++    // stock kernels hand back (max, rowsum) partials instead of a log-sum-exp, so they do not serve as parts here.
++    // It reads the f16 mask or the derived one.
++    return true;
++}
++
++// Scratch of the chunked prefill, after dst in its allocation (so that the graph reserves it): the merged log-sum-exp.
++struct pd_prefill_scratch {
++    size_t dst_size;
++    size_t lse_size;
++
++    pd_prefill_scratch(int device, const ggml_tensor * dst) {
++        GGML_UNUSED(device);
++        dst_size = GGML_PAD(ggml_nbytes(dst), 256);
++        lse_size = GGML_PAD(dst->src[0]->ne[1]*dst->src[0]->ne[2]*sizeof(float), 256);
++    }
++
++    size_t total() const { return dst_size + lse_size; }
++};
++
++size_t ggml_cuda_fattn_paged_prefill_alloc_size(int device, const ggml_tensor * dst) {
++    return pd_prefill_scratch(device, dst).total();
++}
++
++// Launch shape of the decode kernel, and its split partials after dst in dst's allocation.
++struct pd_decode_shape {
++    int n_kv, nb, n_heads, gqa, M_TILES, R, n_tiles, n_chunks, n_splits, chunks_per_split;
++    size_t dst_size, o_size, ml_size, lse_size;
++
++    pd_decode_shape(int device, const ggml_tensor * dst) {
++        const ggml_tensor * Q     = dst->src[0];
++        const ggml_tensor * K     = dst->src[1];
++        n_kv     = (int) ggml_flash_attn_ext_n_kv(dst);
++        nb       = (int) Q->ne[1];
++        n_heads  = (int) K->ne[2];
++        gqa      = (int) (Q->ne[2] / K->ne[2]);   // 6 or 8 (pd_shapes_ok)
++        M_TILES  = nb * gqa <= 16 ? 1 : 2;
++        R        = M_TILES * 16;
++        n_tiles  = (nb * gqa + R - 1) / R; // more than one only for prefill
++        n_chunks = (n_kv + PD_CHUNK - 1) / PD_CHUNK;
++
++        // One resident wave of blocks: three 8-wave blocks per WGP (nsm counts WGPs on RDNA4). More splits add partial
++        // traffic, fewer leave WGPs idle; this was fastest from 8k to 262k tokens.
++        const int want = 3 * ggml_cuda_info().devices[device].nsm;
++        n_splits = std::max(1, std::min(n_chunks, (want + n_heads * n_tiles - 1) / (n_heads * n_tiles)));
++        chunks_per_split = (n_chunks + n_splits - 1) / n_splits;
++        n_splits = (n_chunks + chunks_per_split - 1) / chunks_per_split;
++
++        dst_size = GGML_PAD(ggml_nbytes(dst), 256);
++        o_size   = GGML_PAD((size_t) n_splits * n_heads * n_tiles * R * PD_D * sizeof(float), 256);
++        ml_size  = GGML_PAD((size_t) n_splits * n_heads * n_tiles * R * sizeof(float2), 256);
++        // split attention: this part's log-sum-exp, for the merge
++        lse_size = ggml_flash_attn_ext_get_split(dst) ? GGML_PAD((size_t) nb * Q->ne[2] * sizeof(float), 256) : 0;
++    }
++};
++
++size_t ggml_cuda_fattn_paged_decode_alloc_size(int device, const ggml_tensor * dst) {
++    const pd_decode_shape sh(device, dst);
++    return sh.dst_size + sh.o_size + sh.ml_size + sh.lse_size;
++}
++
++// Split attention (ggml_flash_attn_ext_set_kv_stream, SPLIT): Q goes to the other processor before this part attends, and that
++// part's result is merged into dst after it.
++
++// Q [D, nb, n_q_heads] (strided) to q, contiguous
++static __global__ void pd_split_q(const char * __restrict__ Q, const int64_t nb1, const int64_t nb2, float * __restrict__ q) {
++    const int i = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
++    q[((int64_t) h*gridDim.x + i)*PD_D + t] = ((const float *) (Q + i*nb1 + h*nb2))[t];
++    __threadfence_system();
++}
++
++static __global__ void pd_split_signal(const int32_t * tag, uint32_t * q_ready) {
++    __threadfence_system();
++    __hip_atomic_store(q_ready, (uint32_t) tag[1], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++}
++
++// bounded like pd_sync::wait: a part that never arrives is a bug
++static __global__ void pd_split_wait(const int32_t * tag, const uint32_t * out_ready) {
++    const uint32_t t = (uint32_t) tag[1];
++    const uint64_t t0 = wall_clock64();
++    while (__hip_atomic_load(out_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < t) {
++        __builtin_amdgcn_s_sleep(2);
++        if (wall_clock64() - t0 > PD_SYNC_TIMEOUT) {
++            __builtin_trap();
++        }
++    }
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++}
++
++// dst row (token i, head h) and lse merged with the other part's row, by log-sum-exp
++static __global__ void pd_split_merge(char * __restrict__ dst, const int64_t nb1, const int64_t nb2, float * __restrict__ lse,
++        const float * __restrict__ out, const float * __restrict__ out_lse) {
++    const int i = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
++    const int64_t row = (int64_t) i*gridDim.y + h;
++    float * acc = (float *) (dst + i*nb2 + h*nb1);
++    const float L = lse[row];
++    const float l = out_lse[row];
++    const float m = fmaxf(L, l);
++    __syncthreads(); // every thread has read lse[row]
++    if (m == -INFINITY) {
++        return; // neither part sees a key
++    }
++    const float wa = L == -INFINITY ? 0.0f : expf(L - m);
++    const float wb = l == -INFINITY ? 0.0f : expf(l - m);
++    acc[t] = ((wa > 0.0f ? wa*acc[t] : 0.0f) + (wb > 0.0f ? wb*out[row*PD_D + t] : 0.0f)) / (wa + wb);
++    if (t == 0) {
++        lse[row] = m + logf(wa + wb);
++    }
++}
++
++void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q     = dst->src[0];
++    const ggml_tensor * K     = dst->src[1];
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    cudaStream_t stream = ctx.stream();
++
++    float scale;
++    memcpy(&scale, dst->op_params, sizeof(float));
++
++    const pd_decode_shape sh(ctx.device, dst);
++    const int n_kv = sh.n_kv, nb = sh.nb, n_heads = sh.n_heads, gqa = sh.gqa, M_TILES = sh.M_TILES, R = sh.R, n_tiles = sh.n_tiles;
++    const int n_chunks = sh.n_chunks, n_splits = sh.n_splits, chunks_per_split = sh.chunks_per_split;
++
++    const int32_t * table = ggml_flash_attn_ext_is_paged(dst) ? ggml_flash_attn_ext_get_pages(dst) : nullptr;
++    const pd_kv kv_k = { (const char *) K->data, table, ggml_flash_attn_ext_get_ring_k(dst), (int64_t) K->nb[1], (int64_t) K->nb[2] };
++    const pd_kv kv_v = { (const char *) V->data, table, ggml_flash_attn_ext_get_ring_v(dst), (int64_t) V->nb[1], (int64_t) V->nb[2] };
++    const pd_sync sync = pd_get_sync(dst);
++
++    // reserved after dst by ggml_cuda_fattn_paged_decode_alloc_size()
++    float  * O_part  = (float *)  ((char *) dst->data + sh.dst_size);
++    float2 * ML_part = (float2 *) ((char *) O_part + sh.o_size);
++
++    const ggml_fa_split * split = ggml_flash_attn_ext_get_split(dst);
++    const int32_t * tag = ggml_flash_attn_ext_get_tag(dst);
++    if (split) {
++        // the other part starts as soon as Q is out
++        pd_split_q<<<dim3(nb, Q->ne[2]), PD_D, 0, stream>>>((const char *) Q->data, Q->nb[1], Q->nb[2], split->q);
++        pd_split_signal<<<1, 1, 0, stream>>>(tag, split->q_ready);
++        CUDA_CHECK(cudaGetLastError());
++    }
++
++    const dim3 grid(n_splits, n_heads, n_tiles);
++    const int     mask_col0 = (int) ggml_flash_attn_ext_mask_col0(dst);
++    // the kernel indexes mask rows by K/V column; with the derived mask the packed one is not read
++    const pd_derived der(dst);
++    const bool use_mask = mask && !der.cell_pos;
++    const char * mask_data = use_mask ? (const char *) mask->data - (ptrdiff_t) mask_col0*sizeof(half) : nullptr;
++    const int64_t mask_nb1 = use_mask ? mask->nb[1] : 0;
++    const bool vq8 = V->type == GGML_TYPE_Q8_0; // Q8_0 V variant; Q4_0 V otherwise
++    const bool kq4 = K->type == GGML_TYPE_Q4_0; // Q4_0 K variant (Q4_0 V only, pd_shapes_ok); Q8_0 K otherwise
++#define PD_ARGS (const char *) Q->data, Q->nb[1], Q->nb[2], kv_k, kv_v, sync, \
++        mask_data, mask_nb1, mask_col0, der.cell_pos, der.tok_lo, der.tok_hi, scale, n_kv, nb, n_chunks, chunks_per_split, \
++        O_part, ML_part
++#define PD_LAUNCH_D(M, P, MT, D) do { \
++    if (gqa == 8) { \
++        if (kq4)      { pd_partial<M, P, MT, false, D, true, 8><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
++        else if (vq8) { pd_partial<M, P, MT, true,  D, false, 8><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
++        else          { pd_partial<M, P, MT, false, D, false, 8><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
++    } else { \
++        if (kq4)      { pd_partial<M, P, MT, false, D, true><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
++        else if (vq8) { pd_partial<M, P, MT, true,  D><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
++        else          { pd_partial<M, P, MT, false, D><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
++    } \
++} while (0)
++#define PD_LAUNCH(M, P, MT) PD_LAUNCH_D(M, P, MT, false)
++    if (n_tiles > 1) {
++        // a 32-row tile spans at most 7 query tokens; the derived mask only comes with more than 8 query tokens
++        if (der.cell_pos) {
++            if (table) { PD_LAUNCH_D(2, true, 8, true); } else { PD_LAUNCH_D(2, false, 8, true); }
++        } else {
++            if (table) { PD_LAUNCH(2, true, 8); } else { PD_LAUNCH(2, false, 8); }
++        }
++    } else if (M_TILES == 1) {
++        if (table) { PD_LAUNCH(1, true, 4); } else { PD_LAUNCH(1, false, 4); }
++    } else if (nb <= 4) {
++        if (table) { PD_LAUNCH(2, true, 4); } else { PD_LAUNCH(2, false, 4); }
++    } else {
++        // 5 query tokens (30 rows) in one 32-row tile
++        if (table) { PD_LAUNCH(2, true, 8); } else { PD_LAUNCH(2, false, 8); }
++    }
++#undef PD_LAUNCH
++#undef PD_LAUNCH_D
++#undef PD_ARGS
++    CUDA_CHECK(cudaGetLastError());
++    float * lse = nullptr;
++    memcpy(&lse, dst->op_params + GGML_FA_PARAM_LSE, sizeof(lse));
++    if (split && !lse) {
++        lse = (float *) ((char *) ML_part + sh.ml_size);
++    }
++    pd_combine<<<dim3(nb * gqa, n_heads), PD_D, 0, stream>>>(O_part, ML_part, n_splits, n_tiles * R,
++        (char *) dst->data, dst->nb[1], dst->nb[2], sync, lse, gqa);
++    CUDA_CHECK(cudaGetLastError());
++    if (split) {
++        pd_split_wait<<<1, 1, 0, stream>>>(tag, split->out_ready);
++        pd_split_merge<<<dim3(nb, Q->ne[2]), PD_D, 0, stream>>>((char *) dst->data, dst->nb[1], dst->nb[2], lse,
++            split->out, split->lse);
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
++
++void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q = dst->src[0];
++    const ggml_fa_page_runs * runs = ggml_flash_attn_ext_get_page_runs(dst);
++    cudaStream_t stream = ctx.stream();
++
++    GGML_ASSERT(dst->ne[0] == PD_D && ggml_is_contiguous(dst));
++    const int chunk = pd_prefill_chunk_pages();
++
++    const pd_prefill_scratch scratch(ctx.device, dst);
++    float * acc_lse = (float *) ((char *) dst->data + scratch.dst_size);
++
++    ggml_cuda_fattn_sync_wait(ctx, dst);
++
++    float scale;
++    memcpy(&scale, dst->op_params, sizeof(float));
++
++    // with the derived mask the packed one is not read (as in ggml_cuda_flash_attn_ext_prefill_rdna4); cell_pos is
++    // indexed by logical column, so each part reads it from its first column
++    const pd_derived der(dst);
++
++    bool first = true;
++    auto attend = [&](const char * k_base, const char * v_base, int64_t row0, int64_t col0, int64_t n_tok) {
++        const pd_part part(dst, k_base, v_base, row0, col0, n_tok, nullptr, nullptr);
++        const bool has_mask = part.dst.src[3] != nullptr && !der.cell_pos;
++        ggml_cuda_pp_attn_part(stream, part.k.type, part.v.type,
++            (const char *) Q->data, Q->nb[1], Q->nb[2],
++            (const char *) part.k.data, part.k.nb[1], part.k.nb[2],
++            (const char *) part.v.data, part.v.nb[1], part.v.nb[2],
++            has_mask ? (const char *) part.mask.data : nullptr, has_mask ? part.mask.nb[1] : 0, part.mask_start,
++            der.cell_pos ? der.cell_pos + col0 : nullptr, der.tok_lo, der.tok_hi,
++            (float *) dst->data, acc_lse, first, (int) Q->ne[1], (int) n_tok, (int) Q->ne[2], (int) part.k.ne[2], scale);
++        first = false;
++    };
++
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    if (runs) {
++        const char * ring_k = ggml_flash_attn_ext_get_ring_k(dst);
++        const char * ring_v = ggml_flash_attn_ext_get_ring_v(dst);
++        for (int i = 0; i < runs->n; ++i) {
++            const ggml_fa_page_run & r = runs->runs[i];
++            GGML_ASSERT(r.pool || ring_k);
++            for (int off = 0; off < r.n; off += chunk) {
++                const int n = std::min(chunk, r.n - off);
++                attend(r.pool ? (const char *) K->data : ring_k, r.pool ? (const char *) V->data : ring_v,
++                        (int64_t) (r.pos + off)*PD_PAGE, (int64_t) (r.page + off)*PD_PAGE, (int64_t) n*PD_PAGE);
++            }
++        }
++    } else {
++        const int64_t n_kv = K->ne[1];
++        for (int64_t t0 = 0; t0 < n_kv; t0 += (int64_t) chunk*PD_PAGE) {
++            attend((const char *) K->data, (const char *) V->data, t0, t0, std::min<int64_t>((int64_t) chunk*PD_PAGE, n_kv - t0));
++        }
++    }
++    GGML_ASSERT(!first && "paged prefill without K/V");
++
++    ggml_cuda_fattn_sync_release(ctx, dst);
++}
++
++static __global__ void pd_sync_wait(const pd_sync sync) {
++    sync.wait();
++    // Make the producer's writes visible to the kernels that follow on this stream.
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++}
++
++static __global__ void pd_sync_release(const pd_sync sync) {
++    sync.release();
++}
++
++void ggml_cuda_fattn_sync_wait(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    const pd_sync sync = pd_get_sync(dst);
++    if (sync.enabled()) {
++        pd_sync_wait<<<1, 1, 0, ctx.stream()>>>(sync);
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
++
++void ggml_cuda_fattn_sync_release(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    const pd_sync sync = pd_get_sync(dst);
++    if (sync.enabled()) {
++        pd_sync_release<<<1, 1, 0, ctx.stream()>>>(sync);
++        CUDA_CHECK(cudaGetLastError());
++    }
++}
++
++#else
++
++bool ggml_cuda_fattn_paged_decode_enabled(int device, const ggml_tensor * dst) {
++    GGML_UNUSED_VARS(device, dst);
++    return false;
++}
++
++void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_UNUSED_VARS(ctx, dst);
++    GGML_ABORT("paged decode attention is only built for HIP");
++}
++
++bool ggml_cuda_fattn_paged_prefill_enabled(int device, const ggml_tensor * dst) {
++    GGML_UNUSED_VARS(device, dst);
++    return false;
++}
++
++void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_UNUSED_VARS(ctx, dst);
++    GGML_ABORT("paged prefill attention is only built for HIP");
++}
++
++size_t ggml_cuda_fattn_paged_prefill_alloc_size(int device, const ggml_tensor * dst) {
++    GGML_UNUSED(device);
++    return ggml_nbytes(dst);
++}
++
++size_t ggml_cuda_fattn_paged_decode_alloc_size(int device, const ggml_tensor * dst) {
++    GGML_UNUSED(device);
++    return ggml_nbytes(dst);
++}
++
++void ggml_cuda_fattn_sync_wait(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    GGML_UNUSED(ctx);
++    GGML_ASSERT(!ggml_flash_attn_ext_get_tag(dst) && "flash attention sync is only built for HIP");
++}
++
++void ggml_cuda_fattn_sync_release(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    GGML_UNUSED_VARS(ctx, dst);
++}
++
++#endif // defined(GGML_USE_HIP)
+diff --git a/ggml/src/ggml-cuda/fattn-paged-decode.cuh b/ggml/src/ggml-cuda/fattn-paged-decode.cuh
+new file mode 100644
+index 000000000..6b3a7da4c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-paged-decode.cuh
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "common.cuh"
++#include "common-context.cuh"
++
++// Decode attention for Q8_0 K / Q4_0 or Q8_0 V, or Q4_0 K / Q4_0 V, with head size 256, GQA 6 (GQA 8: paged K/V only) and 1-8 query tokens (speculative verify) on RDNA4.
++// Split-K flash decoding with WMMA and in-register dequantization; much faster than the stock vec/tile paths for
++// quantized KV at these shapes. Used automatically where it applies; GGML_CUDA_DISABLE_PAGED_DECODE turns it off for
++// contiguous K/V. Q4_0 K takes it for contiguous K/V only with GGML_CUDA_RDNA4_K_Q4_0=1. It is the only CUDA path for paged K/V (ggml_flash_attn_ext_set_kv_stream, PAGES).
++bool ggml_cuda_fattn_paged_decode_enabled(int device, const ggml_tensor * dst);
++void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++size_t ggml_cuda_fattn_paged_decode_alloc_size(int device, const ggml_tensor * dst); // dst and its split partials
++
++// Prefill (more than 8 query tokens) over paged K/V with page runs (ggml_flash_attn_ext_set_kv_stream, RUNS): the stock
++// kernels attend each contiguous part (runs cut to GGML_CUDA_PREFILL_CHUNK tokens, default 6144, where they are most
++// efficient) and write its per-row log-sum-exp, and the parts are merged.
++bool ggml_cuda_fattn_paged_prefill_enabled(int device, const ggml_tensor * dst);
++size_t ggml_cuda_fattn_paged_prefill_alloc_size(int device, const ggml_tensor * dst); // dst and its scratch
++void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Cross-queue sync (ggml_flash_attn_ext_set_kv_stream, SYNC) around the stock kernels: wait for the producer before them and
++// release the data after them. No-ops without sync.
++void ggml_cuda_fattn_sync_wait(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
++void ggml_cuda_fattn_sync_release(ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
+index 6443917d1..439a183c2 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
+@@ -1,4 +1,5 @@
+-// Prefill attention for head size 256, GQA 6, on RDNA4 WMMA (gfx1201), over q8_0 K and q8_0 or q4_0 V.
++// Prefill attention for head size 256, GQA 6, on RDNA4 WMMA (gfx1201), over q8_0 K and q8_0 or q4_0 V, or q4_0 K and
++// q4_0 V (template k_q4).
+ //
+ // The design packs the GQA heads and transposes the score product:
+ //   * Rows are (query token, head) pairs of one KV head, 16 per wave: a block of PP_NW waves covers 16 * PP_NW rows,
+@@ -80,7 +81,7 @@ static __device__ __forceinline__ uint2 ppq_ld8(const char * p) {
+     return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
+ }
+ 
+-// byte offset of the 8 quants of dims 8 g .. 8 g + 7 in a row, and of their block's scale
++// byte offset of the 8 quants of dims 8 g .. 8 g + 7 in a q8_0 (q8) or q4_0 row, and of their block's scale (K and V)
+ template <bool v_q8>
+ static __device__ __forceinline__ int ppq_v_quants(const int g) {
+     return v_q8 ? 34 * (g / 4) + 2 + 8 * (g % 4) : 18 * (g / 4) + 2 + 8 * (g % 2);
+@@ -96,7 +97,7 @@ static __device__ __forceinline__ int ppq_vi(const int tid, const int j) {
+     return (tid + PPQ_NT - PPQ_K3) % PPQ_NT + j * PPQ_NT;
+ }
+ 
+-template <bool v_q8>
++template <bool v_q8, bool k_q4>
+ static __device__ __forceinline__ void ppq_load(ppq_raw & r, const int tid, const int kv0, const int n_kv,
+         const char * Kh, const int64_t k_nb1, const char * Vh, const int64_t v_nb1) {
+ #pragma unroll
+@@ -106,7 +107,7 @@ static __device__ __forceinline__ void ppq_load(ppq_raw & r, const int tid, cons
+         const int k = kv0 + key;
+         r.kq[j] = make_uint2(0, 0);
+         if (i < PP_TILE * (PP_D / 8) && k < n_kv) {
+-            r.kq[j] = ppq_ld8(Kh + (int64_t) kv0 * k_nb1 + (key * (int) k_nb1 + 34 * (p / 4) + 2 + 8 * (p % 4)));
++            r.kq[j] = ppq_ld8(Kh + (int64_t) kv0 * k_nb1 + (key * (int) k_nb1 + ppq_v_quants<!k_q4>(p)));
+         }
+     }
+ #pragma unroll
+@@ -141,12 +142,26 @@ static __device__ __forceinline__ void ppq_q8(const uint2 q, const uint16_t d, u
+     out[3] = __builtin_bit_cast(uint32_t, (ppq_h2(u1, 0x0c030c02u, 0x00FF00FFu) - off) * d2);
+ }
+ 
++// 8 q4_0 quants of dims 8 g .. 8 g + 7 (the low nibbles of (u0, u1) for g % 4 < 2, the high ones otherwise) times the
++// scale d, as f16 pairs: 1024 + nibble minus 1032 exactly, times d rounded once
++static __device__ __forceinline__ void ppq_q4(const uint2 q, const uint16_t d, const int g, uint32_t out[4]) {
++    const int      shift = g % 4 >= 2 ? 4 : 0; // dims 16..31 of a block are the high nibbles
++    const pp_half2 d2    = __builtin_bit_cast(pp_half2, (uint32_t) d * 0x10001u);
++    const pp_half2 off   = {(_Float16) 1032.0f, (_Float16) 1032.0f};
++    const uint32_t w0 = q.x >> shift, w1 = q.y >> shift;
++    out[0] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c010c00u, 0x000F000Fu) - off) * d2);
++    out[1] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c030c02u, 0x000F000Fu) - off) * d2);
++    out[2] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c010c00u, 0x000F000Fu) - off) * d2);
++    out[3] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c030c02u, 0x000F000Fu) - off) * d2);
++}
++
+ // The scales and the mask are read here, from cache lines the prefetch brought in. The reads are unconditional (indices
+ // clamped, values selected after) so that they are issued together: guarded reads become branches, each with a wait.
+-template <bool v_q8>
++template <bool v_q8, bool k_q4>
+ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int tid, const int kv0, const int n_kv,
+         const int n_q, const int q0, const char * Kh, const int64_t k_nb1, const char * Vh, const int64_t v_nb1,
+-        const char * mask, const int64_t mask_nb1, const int * cell_pos, const int * tok_lo, const int * tok_hi,
++        const char * mask, const int64_t mask_nb1, const int mask_start,
++        const int * cell_pos, const int * tok_lo, const int * tok_hi,
+         _Float16 * sK, _Float16 * sV, _Float16 * sM) {
+     const char * Kt = Kh + (int64_t) kv0 * k_nb1;
+     const char * Vt = Vh + (int64_t) kv0 * v_nb1;
+@@ -157,7 +172,7 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
+     for (int j = 0; j < PPQ_KP; ++j) {
+         const int i = min(tid + j * PPQ_NT, PP_TILE * (PP_D / 8) - 1);
+         const int key = min(i / (PP_D / 8), kl), p = i % (PP_D / 8);
+-        kd[j] = *(const ppq_u16_a2 *) (Kt + (key * (int) k_nb1 + 34 * (p / 4)));
++        kd[j] = *(const ppq_u16_a2 *) (Kt + (key * (int) k_nb1 + ppq_v_scale<!k_q4>(p)));
+     }
+ #pragma unroll
+     for (int j = 0; j < PPQ_VP; ++j) {
+@@ -180,8 +195,8 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
+ #pragma unroll
+         for (int j = 0; j < PPQ_MP; ++j) {
+             const int i = min(tid + j * PPQ_NT, PP_BQ * PP_TILE - 1);
+-            const int t = min(q0 + i / PP_TILE, n_q - 1), k = kv0 + min(i % PP_TILE, kl);
+-            md[j] = ((const uint16_t *) (mask + (int64_t) t * mask_nb1))[k];
++            const int t = min(q0 + i / PP_TILE, n_q - 1), k = max(kv0 + min(i % PP_TILE, kl), mask_start);
++            md[j] = ((const uint16_t *) (mask + (int64_t) t * mask_nb1))[k - mask_start];
+         }
+     }
+ 
+@@ -192,7 +207,11 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
+             const int key = i / (PP_D / 8), p = i % (PP_D / 8);
+             // keys past n_kv: zero quants (r) and scale
+             uint32_t k4[4];
+-            ppq_q8(r.kq[j], key <= kl ? kd[j] : 0, k4);
++            if constexpr (k_q4) {
++                ppq_q4(r.kq[j], key <= kl ? kd[j] : 0, p, k4);
++            } else {
++                ppq_q8(r.kq[j], key <= kl ? kd[j] : 0, k4);
++            }
+             *(uint4 *) (sK + key * PP_KSTR + 8 * p) = make_uint4(k4[0], k4[1], k4[2], k4[3]);
+         }
+     }
+@@ -208,14 +227,7 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
+                 if constexpr (v_q8) {
+                     ppq_q8(r.vq[j][e], d, pk[e]);
+                 } else {
+-                    const int      shift = g % 4 >= 2 ? 4 : 0; // dims 16..31 of a block are the high nibbles
+-                    const pp_half2 d2    = __builtin_bit_cast(pp_half2, (uint32_t) d * 0x10001u);
+-                    const pp_half2 off   = {(_Float16) 1032.0f, (_Float16) 1032.0f};
+-                    const uint32_t w0 = r.vq[j][e].x >> shift, w1 = r.vq[j][e].y >> shift;
+-                    pk[e][0] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c010c00u, 0x000F000Fu) - off) * d2);
+-                    pk[e][1] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c030c02u, 0x000F000Fu) - off) * d2);
+-                    pk[e][2] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c010c00u, 0x000F000Fu) - off) * d2);
+-                    pk[e][3] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c030c02u, 0x000F000Fu) - off) * d2);
++                    ppq_q4(r.vq[j][e], d, g, pk[e]);
+                 }
+             }
+             // transposed: dim rows, a key pair per dword
+@@ -234,7 +246,7 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
+             uint16_t m = 0;
+             if (key > kl) {
+                 m = 0xFC00; // -inf
+-            } else if ((cell_pos || mask) && q0 + t < n_q) {
++            } else if ((cell_pos || (mask && kv0 + key >= mask_start)) && q0 + t < n_q) {
+                 m = md[j];
+             }
+             ((uint16_t *) sM)[i] = m;
+@@ -244,17 +256,17 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
+ #endif // PP_RDNA4
+ 
+ // Q: f32, token t head h at Q + t * q_nb1 + h * q_nb2 (bytes). K: q8_0 rows of PP_D, key k of KV head g at
+-// K + k * k_nb1 + g * k_nb2 (bytes); V: q8_0 or q4_0 likewise. mask: f16, token t key k at mask + t * mask_nb1 (bytes)
+-// + 2 k; may be null. cell_pos, tok_lo, tok_hi: the derived mask, used instead of mask when not null.
++// K + k * k_nb1 + g * k_nb2 (bytes), or q4_0 rows with k_q4 (V then q4_0 too); V: q8_0 or q4_0 likewise. mask: f16, token t key k >= mask_start at
++// mask + t * mask_nb1 (bytes) + 2 (k - mask_start), keys before mask_start visible (a narrow mask); may be null. cell_pos, tok_lo, tok_hi: the derived mask, used instead of mask when not null.
+ // dst: f32 [n_q][n_heads][PP_D]. lse: f32 [n_q][n_heads], base 2, of what dst holds; first: the first part.
+ // 6 waves per SIMD (at most 240 VGPRs): two blocks per WGP
+-template <bool v_q8>
++template <bool v_q8, bool k_q4 = false>
+ __launch_bounds__(PP_NW * 32, 6)
+ static __global__ void pp_attn_q(
+         const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2,
+         const char * __restrict__ K, const int64_t k_nb1, const int64_t k_nb2,
+         const char * __restrict__ V, const int64_t v_nb1, const int64_t v_nb2,
+-        const char * __restrict__ mask, const int64_t mask_nb1,
++        const char * __restrict__ mask, const int64_t mask_nb1, const int mask_start,
+         const int * __restrict__ cell_pos, const int * __restrict__ tok_lo, const int * __restrict__ tok_hi,
+         float * __restrict__ dst, float * __restrict__ lse, const bool first,
+         const int n_q, const int n_kv, const int n_heads, const float scale) {
+@@ -281,7 +293,7 @@ static __global__ void pp_attn_q(
+     const char * Vh = V + (int64_t) kvh * v_nb2;
+ 
+     ppq_raw raw;
+-    ppq_load<v_q8>(raw, tid, 0, n_kv, Kh, k_nb1, Vh, v_nb1);
++    ppq_load<v_q8, k_q4>(raw, tid, 0, n_kv, Kh, k_nb1, Vh, v_nb1);
+ 
+     // Q fragments: dims 16 * ks + 8 * h + 0..7 of this lane's row, in base-2 logit units
+     pp_half8 qf[PP_D / 16];
+@@ -306,12 +318,12 @@ static __global__ void pp_attn_q(
+     float l_run = 0.0f;      // the sum of p over this lane's keys
+ 
+     for (int kv0 = 0; kv0 < n_kv; kv0 += PP_TILE) {
+-        ppq_store<v_q8>(raw, tid, kv0, n_kv, n_q, q0, Kh, k_nb1, Vh, v_nb1, mask, mask_nb1, cell_pos, tok_lo, tok_hi,
+-            sK, sV, sM);
++        ppq_store<v_q8, k_q4>(raw, tid, kv0, n_kv, n_q, q0, Kh, k_nb1, Vh, v_nb1, mask, mask_nb1, mask_start, cell_pos, tok_lo,
++            tok_hi, sK, sV, sM);
+         pp_lds_barrier();
+         // the next tile's loads are in flight during this tile's math
+         if (kv0 + PP_TILE < n_kv) {
+-            ppq_load<v_q8>(raw, tid, kv0 + PP_TILE, n_kv, Kh, k_nb1, Vh, v_nb1);
++            ppq_load<v_q8, k_q4>(raw, tid, kv0 + PP_TILE, n_kv, Kh, k_nb1, Vh, v_nb1);
+         }
+ 
+ #pragma unroll
+@@ -414,8 +426,8 @@ static __global__ void pp_attn_q(
+         *lrow = M == -INFINITY ? -INFINITY : M + log2f(wa + wb);
+     }
+ #else
+-    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2, mask, mask_nb1, cell_pos, tok_lo, tok_hi,
+-        dst, lse, first, n_q, n_kv, n_heads, scale);
++    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2, mask, mask_nb1, mask_start, cell_pos, tok_lo,
++        tok_hi, dst, lse, first, n_q, n_kv, n_heads, scale);
+     NO_DEVICE_CODE;
+ #endif // PP_RDNA4
+ }
+@@ -463,8 +475,13 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(const int device, const ggml
+         return false;
+     }
+ 
+-    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_Q8_0 || (V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_Q4_0) ||
+-        dst->type != GGML_TYPE_F32) {
++    // instances: q8_0 K with q8_0 or q4_0 V, q4_0 K with q4_0 V. Here (contiguous K/V) q4_0 K only with
++    // GGML_CUDA_RDNA4_K_Q4_0=1, so that a plain q4_0 cache keeps the kernels it was measured with; the kv-stream paged
++    // prefill (ggml_cuda_pp_attn_part) takes it regardless.
++    static const bool q4k = pp_env_flag("GGML_CUDA_RDNA4_K_Q4_0", false);
++    const bool kv_ok = (K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0)) ||
++                       (q4k && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0);
++    if (Q->type != GGML_TYPE_F32 || !kv_ok || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+     if (Q->ne[0] != PP_D || K->ne[0] != PP_D || V->ne[0] != PP_D || K->ne[2] == 0 || Q->ne[2] != PP_GQA * K->ne[2] ||
+@@ -493,6 +510,31 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(const int device, const ggml
+     return true;
+ }
+ 
++void ggml_cuda_pp_attn_part(cudaStream_t stream, ggml_type type_K, ggml_type type_V,
++        const char * Q, int64_t q_nb1, int64_t q_nb2,
++        const char * K, int64_t k_nb1, int64_t k_nb2,
++        const char * V, int64_t v_nb1, int64_t v_nb2,
++        const char * mask, int64_t mask_nb1, int mask_start,
++        const int * cell_pos, const int * tok_lo, const int * tok_hi,
++        float * dst, float * lse, bool first, int n_q, int n_kv, int n_q_heads, int n_kv_heads, float scale) {
++    GGML_ASSERT(n_q_heads == PP_GQA * n_kv_heads);
++    const dim3 grid((unsigned) ((n_q + PP_BQ - 1) / PP_BQ), (unsigned) n_kv_heads, 1);
++    if (type_K == GGML_TYPE_Q4_0) {
++        GGML_ASSERT(type_V == GGML_TYPE_Q4_0);
++        pp_attn_q<false, true><<<grid, PP_NW * 32, 0, stream>>>(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2,
++            mask, mask_nb1, mask_start, cell_pos, tok_lo, tok_hi, dst, lse, first, n_q, n_kv, n_q_heads, scale);
++    } else if (type_V == GGML_TYPE_Q8_0) {
++        GGML_ASSERT(type_K == GGML_TYPE_Q8_0);
++        pp_attn_q<true><<<grid, PP_NW * 32, 0, stream>>>(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2,
++            mask, mask_nb1, mask_start, cell_pos, tok_lo, tok_hi, dst, lse, first, n_q, n_kv, n_q_heads, scale);
++    } else {
++        GGML_ASSERT(type_V == GGML_TYPE_Q4_0);
++        pp_attn_q<false><<<grid, PP_NW * 32, 0, stream>>>(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2,
++            mask, mask_nb1, mask_start, cell_pos, tok_lo, tok_hi, dst, lse, first, n_q, n_kv, n_q_heads, scale);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     static const int part = std::max(1, pp_env_int("GGML_CUDA_PREFILL_CHUNK", 6144) / PP_TILE) * PP_TILE;
+ 
+@@ -523,14 +565,18 @@ void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggm
+         const char * Vp = (const char *) V->data + (int64_t) k0 * V->nb[1];
+         const char * mp = mask_data ? mask_data + (int64_t) k0 * sizeof(half) : nullptr;
+         const int  * cpp = cp ? cp + k0 : nullptr;
+-        if (V->type == GGML_TYPE_Q8_0) {
++        if (K->type == GGML_TYPE_Q4_0) {
++            pp_attn_q<false, true><<<grid, PP_NW * 32, 0, stream>>>(
++                (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
++                mp, mask_nb1, 0, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
++        } else if (V->type == GGML_TYPE_Q8_0) {
+             pp_attn_q<true><<<grid, PP_NW * 32, 0, stream>>>(
+                 (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
+-                mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
++                mp, mask_nb1, 0, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+         } else {
+             pp_attn_q<false><<<grid, PP_NW * 32, 0, stream>>>(
+                 (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
+-                mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
++                mp, mask_nb1, 0, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+         }
+     }
+     CUDA_CHECK(cudaGetLastError());
+diff --git a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
+index 4e7c1b5b5..42cb10832 100644
+--- a/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
++++ b/ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
+@@ -4,10 +4,26 @@
+ #include "common-context.cuh"
+ 
+ // Prefill flash attention for head size 256 with 6 query heads per KV head (Qwen3.5 / Qwen3.8 dense) on RDNA4 WMMA,
+-// over q8_0 K and q8_0 or q4_0 V read directly. See fattn-prefill-rdna4.cu. Default ON for RDNA4;
+-// GGML_CUDA_PP_ATTN=0 is the kill switch.
++// over q8_0 K and q8_0 or q4_0 V, or q4_0 K and q4_0 V, read directly. See fattn-prefill-rdna4.cu. Default ON for RDNA4
++// (q4_0 K on contiguous K/V only with GGML_CUDA_RDNA4_K_Q4_0=1); GGML_CUDA_PP_ATTN=0 is the kill switch.
+ 
+ // true when ggml_cuda_flash_attn_ext_prefill_rdna4 takes this op
+ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(int device, const ggml_tensor * dst);
+ 
+ void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// One part of a split attention, for callers that walk K/V themselves (the kv-stream paged prefill): attends n_q query
++// tokens over n_kv keys (at most GGML_CUDA_PREFILL_CHUNK, which bounds the f16 accumulator) and merges the result into
++// dst by the per-row log-sum-exp kept in lse (n_q * n_q_heads floats, base 2, private to this kernel). first = true
++// for the first part of a row set: it writes instead of merging. Q f32 [256, n_q_heads, n_q], K q8_0 with V q8_0 or
++// q4_0, or K q4_0 with V q4_0,
++// rows and strides 16-byte aligned, mask f16 [n_q rows] of the keys from mask_start on (those before are
++// visible) or nullptr; or the derived mask instead (cell_pos for this part's keys, tok_lo / tok_hi per query token, as
++// ggml_flash_attn_ext_add_kq_derived; mask then nullptr); dst laid out as FLASH_ATTN_EXT's.
++void ggml_cuda_pp_attn_part(cudaStream_t stream, ggml_type type_K, ggml_type type_V,
++        const char * Q, int64_t q_nb1, int64_t q_nb2,
++        const char * K, int64_t k_nb1, int64_t k_nb2,
++        const char * V, int64_t v_nb1, int64_t v_nb2,
++        const char * mask, int64_t mask_nb1, int mask_start,
++        const int * cell_pos, const int * tok_lo, const int * tok_hi,
++        float * dst, float * lse, bool first, int n_q, int n_kv, int n_q_heads, int n_kv_heads, float scale);
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 5ff2d160b..ae6ddd404 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -8,6 +8,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include "fattn-paged-decode.cuh"
+ #include "fattn-prefill-rdna4.cuh"
+ #include "ggml-cuda-moe-cache-hooks.cuh"
+ #include "ggml-ext.h"
+@@ -1632,9 +1633,62 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+     return tile_kernel;
+ }
+ 
++// out[r][j] = j < col0 ? 0 : src[r][j - col0] for j < n_cols: a mask narrower than the K/V widened to n_cols columns
++static __global__ void fattn_widen_mask(const char * __restrict__ src, const int64_t src_nb1, const int src_ne0,
++        half * __restrict__ out, const int n_cols, const int col0) {
++    const half * s = (const half *) (src + blockIdx.x * src_nb1);
++    half       * o = out + (int64_t) blockIdx.x * n_cols;
++    for (int j = threadIdx.x; j < n_cols; j += blockDim.x) {
++        const int i = j - col0;
++        o[j] = i < 0 ? __float2half(0.0f) : i < src_ne0 ? s[i] : __float2half(-INFINITY);
++    }
++}
++
++void ggml_cuda_fattn_widen_mask(const ggml_tensor * mask, int64_t n_rows, half * out, int64_t n_cols, int64_t col0,
++        cudaStream_t stream) {
++    GGML_ASSERT(mask->type == GGML_TYPE_F16 && n_rows <= INT32_MAX && n_cols <= INT32_MAX);
++    fattn_widen_mask<<<(unsigned) n_rows, 256, 0, stream>>>((const char *) mask->data, mask->nb[1], (int) mask->ne[0],
++        out, (int) n_cols, (int) col0);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// The stock kernels take a mask of every K/V column: a narrower one (ggml_flash_attn_ext_mask_col0) is widened into the
++// end of dst's allocation, after the kernels' f16 copies of K/V: fattn_widened holds dst with that mask.
++struct fattn_widened {
++    ggml_tensor dst;
++    ggml_tensor mask;
++    size_t      size;
++
++    fattn_widened(const ggml_tensor * fa) {
++        const ggml_tensor * m = fa->src[3];
++        dst  = *fa;
++        mask = *m;
++        mask.view_src = nullptr;
++        mask.ne[0] = fa->src[1]->ne[1];
++        mask.nb[1] = mask.ne[0]*sizeof(half);
++        mask.nb[2] = mask.nb[1]*mask.ne[1];
++        mask.nb[3] = mask.nb[2]*mask.ne[2];
++        dst.src[3] = &mask;
++        size = GGML_PAD(ggml_nbytes(&mask), 256);
++    }
++};
++
++static size_t fattn_stock_alloc_size(int device, const ggml_tensor * dst);
++
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+ 
++    // the paged kernels below read a narrow mask directly
++    if (ggml_flash_attn_ext_mask_col0(dst) > 0 &&
++            !ggml_cuda_fattn_paged_prefill_enabled(device, dst) && !ggml_cuda_fattn_paged_decode_enabled(device, dst)) {
++        fattn_widened w(dst);
++        return GGML_PAD(fattn_stock_alloc_size(device, &w.dst), 256) + w.size;
++    }
++    return fattn_stock_alloc_size(device, dst);
++}
++
++static size_t fattn_stock_alloc_size(int device, const ggml_tensor * dst) {
++
+     const ggml_tensor * Q = dst->src[0];
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+@@ -1642,6 +1696,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
++    // the chunked prefill reserves the f16 copies of one part; the decode kernel needs none
++    if (ggml_cuda_fattn_paged_prefill_enabled(device, dst)) {
++        return ggml_cuda_fattn_paged_prefill_alloc_size(device, dst);
++    }
++    if (ggml_cuda_fattn_paged_decode_enabled(device, dst)) {
++        return ggml_cuda_fattn_paged_decode_alloc_size(device, dst);
++    }
++
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+ 
+     bool need_f16_K = false;
+@@ -1755,8 +1817,27 @@ static void ggml_cuda_fa_stage_probe(const ggml_tensor * dst, best_fattn_kernel
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_cuda_fattn_paged_prefill_enabled(ctx.device, dst)) {
++        ggml_cuda_flash_attn_ext_paged_prefill(ctx, dst);
++        return;
++    }
++    if (ggml_cuda_fattn_paged_decode_enabled(ctx.device, dst)) {
++        ggml_cuda_flash_attn_ext_paged_decode(ctx, dst);
++        return;
++    }
++    if (ggml_flash_attn_ext_mask_col0(dst) > 0) {
++        GGML_ASSERT(!ggml_flash_attn_ext_is_paged(dst));
++        fattn_widened w(dst);
++        w.mask.data = (char *) dst->data + GGML_PAD(fattn_stock_alloc_size(ctx.device, &w.dst), 256);
++        ggml_cuda_fattn_widen_mask(dst->src[3], w.mask.ne[1]*w.mask.ne[2]*w.mask.ne[3], (half *) w.mask.data,
++            w.mask.ne[0], ggml_flash_attn_ext_mask_col0(dst), ctx.stream());
++        ggml_cuda_flash_attn_ext(ctx, &w.dst);
++        return;
++    }
++    ggml_cuda_fattn_sync_wait(ctx, dst);
+     if (ggml_cuda_flash_attn_ext_prefill_rdna4_applies(ggml_cuda_get_device(), dst)) {
+         ggml_cuda_flash_attn_ext_prefill_rdna4(ctx, dst);
++        ggml_cuda_fattn_sync_release(ctx, dst);
+         return;
+     }
+     const best_fattn_kernel probe_kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+@@ -1774,6 +1855,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+             break;
+     }
++    ggml_cuda_fattn_sync_release(ctx, dst);
+ }
+ 
+ // A mixed K/V pair (type_K != type_V) is served ONLY by the pair instances this build compiled: with the default
+@@ -1786,7 +1868,28 @@ static bool ggml_cuda_fattn_mixed_pair_unservable(const ggml_tensor * K, const g
+     return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
+ }
+ 
++bool ggml_cuda_flash_attn_ext_writes_lse(int device, const ggml_tensor * dst) {
++    // the paged decode kernel writes it in its combine step (it runs whenever it takes the shape, see
++    // ggml_cuda_flash_attn_ext). On this tree the MMA kernel hands back (max, rowsum) partials instead, so no stock
++    // kernel writes it. A paged op the paged prefill takes (it is tried first) does not get one either.
++    return ggml_cuda_fattn_paged_decode_enabled(device, dst) && !ggml_cuda_fattn_paged_prefill_enabled(device, dst);
++}
++
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
++    // the sparse K/V set reads the mask's columns as K/V rows
++    if (ggml_flash_attn_ext_mask_col0(dst) > 0 && ggml_get_op_params_i32(dst, 4) != 0) {
++        return false;
++    }
++    // only the paged decode kernel merges a split part
++    if (ggml_flash_attn_ext_get_split(dst)) {
++        return ggml_cuda_fattn_paged_decode_enabled(device, dst);
++    }
++    if (ggml_flash_attn_ext_is_paged(dst)) {
++        return ggml_cuda_fattn_paged_prefill_enabled(device, dst) || ggml_cuda_fattn_paged_decode_enabled(device, dst);
++    }
++    if (ggml_cuda_fattn_paged_decode_enabled(device, dst)) {
++        return true;
++    }
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+     if (kernel == BEST_FATTN_KERNEL_NONE) {
+         return false;
+diff --git a/ggml/src/ggml-cuda/fattn.cuh b/ggml/src/ggml-cuda/fattn.cuh
+index b53f9dda8..f73e89398 100644
+--- a/ggml/src/ggml-cuda/fattn.cuh
++++ b/ggml/src/ggml-cuda/fattn.cuh
+@@ -16,6 +16,9 @@ extern thread_local ggml_cuda_fa_had_req ggml_cuda_fa_had;
+ 
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst);
+ 
++// the kernel that would run dst writes a per-row log-sum-exp when asked (op_params GGML_FA_PARAM_LSE)
++bool ggml_cuda_flash_attn_ext_writes_lse(int device, const ggml_tensor * dst);
++
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
+ 
+ // a new graph evaluation: the attention layers' shared packed KV-group bitmap is rebuilt (fattn.cu,
+@@ -24,3 +27,7 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx);
+ 
+ // the context is freed: print the census (GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1) and free the shared bitmap
+ void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx);
++
++// writes n_rows rows of n_cols columns to out: 0 before col0, then mask's columns (a mask narrower than its K/V widened)
++void ggml_cuda_fattn_widen_mask(const ggml_tensor * mask, int64_t n_rows, half * out, int64_t n_cols, int64_t col0,
++        cudaStream_t stream);
+-- 
+2.53.0
+

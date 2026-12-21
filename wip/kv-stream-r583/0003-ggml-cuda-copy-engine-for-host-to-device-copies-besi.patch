@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Achyudh Ram <mail@achyudh.me>
+Date: Mon, 21 Dec 2026 19:50:59 +0100
+Subject: [PATCH 3/6] ggml-cuda : copy engine for host to device copies beside
+ the compute stream
+
+A backend interface (ggml-copy-engine.h; get_proc_address("ggml_backend_copy_engine")) with a queue for host to
+device copies that runs beside the compute stream, events, and host memory that host and device kernels can both
+poll (the SYNC flags of ggml_flash_attn_ext_set_kv_stream). On AMD the copies go straight to an SDMA engine through
+ROCr, another engine than HIP's, so a copy waiting for kernels on HIP's engine cannot block the stream's pages; HIP
+builds link hsa-runtime64. A graph with paged attention split by page runs is not captured as a CUDA graph, since
+its runs are read on the host at launch.
+
+Co-authored-by: David <david@katalystnord.com>
+Assisted-by: Claude Opus 5.5
+---
+ ggml/include/ggml-copy-engine.h    |  41 +++++
+ ggml/src/ggml-cuda/copy-engine.cu  | 236 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/copy-engine.cuh |  12 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu    |  13 ++
+ ggml/src/ggml-hip/CMakeLists.txt   |   3 +-
+ 5 files changed, 304 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/include/ggml-copy-engine.h
+ create mode 100644 ggml/src/ggml-cuda/copy-engine.cu
+ create mode 100644 ggml/src/ggml-cuda/copy-engine.cuh
+
+diff --git a/ggml/include/ggml-copy-engine.h b/ggml/include/ggml-copy-engine.h
+new file mode 100644
+index 000000000..7ed2ae76a
+--- /dev/null
++++ b/ggml/include/ggml-copy-engine.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include "ggml-backend.h"
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++// Copy engine [EXPERIMENTAL]: a queue for host -> device copies that runs beside a device's compute stream, and host
++// memory that the host and device kernels can both poll (e.g. the sync flags of ggml_flash_attn_ext_set_kv_stream).
++// Backends that have one return a ggml_backend_copy_engine_get_iface_t from get_proc_address("ggml_backend_copy_engine").
++// The functions of one engine may be called from different host threads, but each one from one thread at a time.
++
++typedef struct ggml_backend_copy_engine * ggml_backend_copy_engine_t;
++
++struct ggml_backend_copy_engine_i {
++    // n_events: events that record() and done() address by index
++    ggml_backend_copy_engine_t (*init)(ggml_backend_dev_t dev, int n_events);
++    void (*free)(ggml_backend_copy_engine_t ce);
++
++    // zero-initialized host memory that is coherent with device kernels and has the same address on the device;
++    // freed with the engine
++    void * (*alloc_shared)(ggml_backend_copy_engine_t ce, size_t size);
++
++    // queue a host -> device copy; src must be pinned (e.g. in a host buffer of the device)
++    void (*copy_to_device)(ggml_backend_copy_engine_t ce, void * dst, const void * src, size_t size);
++
++    // event i marks the current end of the queue; done(i) is true once the queue has passed it
++    void (*record)(ggml_backend_copy_engine_t ce, int i);
++    bool (*done)(ggml_backend_copy_engine_t ce, int i);
++
++    // queue a device -> host copy as a kernel on the backend's compute stream, so no DMA queue holds it (see
++    // kvstream/design/copy-stall.md); dst must be pinned; false if not possible (then use ggml_backend_tensor_get_async)
++    bool (*copy_to_host)(ggml_backend_t backend, void * dst, const void * src, size_t size);
++};
++
++typedef const struct ggml_backend_copy_engine_i * (*ggml_backend_copy_engine_get_iface_t)(void);
++
++#ifdef  __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/copy-engine.cu b/ggml/src/ggml-cuda/copy-engine.cu
+new file mode 100644
+index 000000000..8d1096d24
+--- /dev/null
++++ b/ggml/src/ggml-cuda/copy-engine.cu
+@@ -0,0 +1,236 @@
++#include "copy-engine.cuh"
++
++#include "ggml-backend-impl.h"
++#include "ggml-copy-engine.h"
++
++#include <cstdlib>
++#include <vector>
++
++#if defined(GGML_USE_HIP)
++#include <hsa/hsa.h>
++#include <hsa/hsa_ext_amd.h>
++
++#define HSA_CHECK(x)                                                                    \
++    do {                                                                                \
++        const hsa_status_t s_ = (x);                                                    \
++        if (s_ != HSA_STATUS_SUCCESS) {                                                 \
++            const char * m_ = nullptr;                                                  \
++            hsa_status_string(s_, &m_);                                                 \
++            GGML_ABORT("%s failed: %s", #x, m_ ? m_ : "unknown HSA error");             \
++        }                                                                               \
++    } while (0)
++
++// On AMD the copies go straight to an SDMA engine through ROCr, with no dependencies. HIP sends every stream's copies to
++// one engine, and a copy that waits for its stream's kernels (e.g. reading back a graph's output) blocks the engine
++// until they finish; if those kernels wait for this queue's copies (ggml_flash_attn_ext_set_kv_stream, SYNC), nothing moves. So
++// this queue takes another engine: the highest H2D engine (HIP uses the first), or GGML_CUDA_COPY_ENGINE_SDMA (a mask).
++//
++// Events: the copies between two record() calls form a batch that counts down one signal. The signal starts at 1 (a
++// guard, so that the copies that finish early cannot reach 0 first), each copy adds 1 and decrements it when done, and
++// record() drops the guard.
++struct ggml_backend_copy_engine {
++    int                       device;
++    hsa_agent_t               gpu {};
++    hsa_agent_t               cpu {};
++    hsa_amd_sdma_engine_id_t  engine {};
++    std::vector<hsa_signal_t> events;  // the batch of each recorded event
++    hsa_signal_t              batch {}; // the batch being filled
++    std::vector<void *>       shared;
++};
++
++static ggml_backend_copy_engine_t ggml_cuda_copy_engine_init(ggml_backend_dev_t dev, int n_events) {
++    auto * ce = new ggml_backend_copy_engine;
++    ce->device = ggml_cuda_dev_index(dev);
++    ggml_cuda_set_device(ce->device);
++
++    // the GPU agent owns the device's memory
++    void * probe = nullptr;
++    CUDA_CHECK(cudaMalloc(&probe, 256));
++    hsa_amd_pointer_info_t info = {};
++    info.size = sizeof(info);
++    HSA_CHECK(hsa_amd_pointer_info(probe, &info, nullptr, nullptr, nullptr));
++    ce->gpu = info.agentOwner;
++    CUDA_CHECK(cudaFree(probe));
++
++    HSA_CHECK(hsa_iterate_agents([](hsa_agent_t a, void * data) {
++        hsa_device_type_t t;
++        hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t);
++        auto * cpu = (hsa_agent_t *) data;
++        if (t == HSA_DEVICE_TYPE_CPU && !cpu->handle) {
++            *cpu = a;
++        }
++        return HSA_STATUS_SUCCESS;
++    }, &ce->cpu));
++
++    uint32_t mask = 0;
++    HSA_CHECK(hsa_amd_memory_copy_engine_status(ce->gpu, ce->cpu, &mask));
++    if (const char * env = getenv("GGML_CUDA_COPY_ENGINE_SDMA")) {
++        mask = (uint32_t) strtoul(env, nullptr, 0);
++    }
++    GGML_ASSERT(mask != 0 && "no SDMA engine for host to device copies");
++    uint32_t engine = 1u << (31 - __builtin_clz(mask));
++    if (engine == 1) {
++        GGML_LOG_WARN("%s: only SDMA engine 0x1 is available, which HIP also uses: copies may stall\n", __func__);
++    }
++    ce->engine = (hsa_amd_sdma_engine_id_t) engine;
++
++    ce->events.resize(n_events);
++    for (auto & s : ce->events) {
++        HSA_CHECK(hsa_signal_create(0, 0, nullptr, &s));
++    }
++    HSA_CHECK(hsa_signal_create(1, 0, nullptr, &ce->batch));
++
++    GGML_LOG_INFO("%s: host to device copies on SDMA engine 0x%x (available: 0x%x)\n", __func__, engine, mask);
++    return ce;
++}
++
++static void ggml_cuda_copy_engine_free(ggml_backend_copy_engine_t ce) {
++    for (auto & s : ce->events) {
++        hsa_signal_wait_scacquire(s, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++        hsa_signal_destroy(s);
++    }
++    // the open batch still holds its guard
++    hsa_signal_wait_scacquire(ce->batch, HSA_SIGNAL_CONDITION_EQ, 1, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++    hsa_signal_destroy(ce->batch);
++    ggml_cuda_set_device(ce->device);
++    for (void * p : ce->shared) {
++        CUDA_CHECK(cudaFreeHost(p));
++    }
++    delete ce;
++}
++
++static void ggml_cuda_copy_engine_copy_to_device(ggml_backend_copy_engine_t ce, void * dst, const void * src, size_t size) {
++    hsa_signal_add_relaxed(ce->batch, 1);
++    HSA_CHECK(hsa_amd_memory_async_copy_on_engine(dst, ce->gpu, src, ce->cpu, size, 0, nullptr, ce->batch, ce->engine, true));
++}
++
++static void ggml_cuda_copy_engine_record(ggml_backend_copy_engine_t ce, int i) {
++    // the caller only records an event again once it is done, so its old batch signal is free to reuse
++    std::swap(ce->events[i], ce->batch);
++    hsa_signal_subtract_screlease(ce->events[i], 1);
++    hsa_signal_store_relaxed(ce->batch, 1);
++}
++
++static bool ggml_cuda_copy_engine_done(ggml_backend_copy_engine_t ce, int i) {
++    return hsa_signal_load_scacquire(ce->events[i]) == 0;
++}
++
++#else
++
++// A non-blocking stream for host -> device copies.
++struct ggml_backend_copy_engine {
++    int                      device;
++    cudaStream_t             stream;
++    std::vector<cudaEvent_t> events;
++    std::vector<void *>      shared;
++};
++
++static ggml_backend_copy_engine_t ggml_cuda_copy_engine_init(ggml_backend_dev_t dev, int n_events) {
++    auto * ce = new ggml_backend_copy_engine;
++    ce->device = ggml_cuda_dev_index(dev);
++    ggml_cuda_set_device(ce->device);
++    CUDA_CHECK(cudaStreamCreateWithFlags(&ce->stream, cudaStreamNonBlocking));
++    ce->events.resize(n_events);
++    for (auto & e : ce->events) {
++        CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
++    }
++    return ce;
++}
++
++static void ggml_cuda_copy_engine_free(ggml_backend_copy_engine_t ce) {
++    ggml_cuda_set_device(ce->device);
++    CUDA_CHECK(cudaStreamSynchronize(ce->stream));
++    for (auto & e : ce->events) {
++        CUDA_CHECK(cudaEventDestroy(e));
++    }
++    CUDA_CHECK(cudaStreamDestroy(ce->stream));
++    for (void * p : ce->shared) {
++        CUDA_CHECK(cudaFreeHost(p));
++    }
++    delete ce;
++}
++
++static void ggml_cuda_copy_engine_copy_to_device(ggml_backend_copy_engine_t ce, void * dst, const void * src, size_t size) {
++    ggml_cuda_set_device(ce->device);
++    CUDA_CHECK(cudaMemcpyAsync(dst, src, size, cudaMemcpyHostToDevice, ce->stream));
++}
++
++static void ggml_cuda_copy_engine_record(ggml_backend_copy_engine_t ce, int i) {
++    ggml_cuda_set_device(ce->device);
++    CUDA_CHECK(cudaEventRecord(ce->events[i], ce->stream));
++}
++
++static bool ggml_cuda_copy_engine_done(ggml_backend_copy_engine_t ce, int i) {
++    const cudaError_t err = cudaEventQuery(ce->events[i]);
++    if (err == cudaErrorNotReady) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    CUDA_CHECK(err);
++    return true;
++}
++
++#endif // defined(GGML_USE_HIP)
++
++static void * ggml_cuda_copy_engine_alloc_shared(ggml_backend_copy_engine_t ce, size_t size) {
++    ggml_cuda_set_device(ce->device);
++    void * p = nullptr;
++#if defined(GGML_USE_HIP)
++    // the default (HIP_HOST_COHERENT unset) is non-coherent memory, which device kernels cannot poll
++    CUDA_CHECK(hipHostMalloc(&p, size, hipHostMallocCoherent | hipHostMallocMapped));
++#else
++    CUDA_CHECK(cudaHostAlloc(&p, size, cudaHostAllocMapped));
++#endif
++    memset(p, 0, size);
++    ce->shared.push_back(p);
++    return p;
++}
++
++template <typename T>
++static __global__ void k_copy_to_host(const T * __restrict__ src, T * __restrict__ dst, const size_t n) {
++    for (size_t i = (size_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x*blockDim.x) {
++        dst[i] = src[i];
++    }
++}
++
++// On AMD, HIP can put a device -> host copy that waits for earlier kernels on the SDMA queue of the copy engine, and the
++// kernels it waits for can wait for copies behind it in that queue. A kernel on the compute stream uses no SDMA queue.
++static bool ggml_cuda_copy_engine_copy_to_host(ggml_backend_t backend, void * dst, const void * src, size_t size) {
++    if (!ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    auto * ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(ctx->device);
++
++    void * dst_dev = nullptr;
++    if (cudaHostGetDevicePointer(&dst_dev, dst, 0) != cudaSuccess) {
++        (void) cudaGetLastError(); // dst is not pinned
++        return false;
++    }
++
++    const int    block    = 256;
++    const size_t max_grid = 1024;
++    cudaStream_t stream   = ctx->stream();
++    if ((((uintptr_t) src | (uintptr_t) dst_dev | size) % sizeof(int4)) == 0) {
++        const size_t n = size/sizeof(int4);
++        k_copy_to_host<<<std::min((n + block - 1)/block, max_grid), block, 0, stream>>>((const int4 *) src, (int4 *) dst_dev, n);
++    } else {
++        k_copy_to_host<<<std::min((size + block - 1)/block, max_grid), block, 0, stream>>>((const char *) src, (char *) dst_dev, size);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++static const ggml_backend_copy_engine_i ggml_cuda_copy_engine_iface = {
++    /* .init           = */ ggml_cuda_copy_engine_init,
++    /* .free           = */ ggml_cuda_copy_engine_free,
++    /* .alloc_shared   = */ ggml_cuda_copy_engine_alloc_shared,
++    /* .copy_to_device = */ ggml_cuda_copy_engine_copy_to_device,
++    /* .record         = */ ggml_cuda_copy_engine_record,
++    /* .done           = */ ggml_cuda_copy_engine_done,
++    /* .copy_to_host   = */ ggml_cuda_copy_engine_copy_to_host,
++};
++
++const ggml_backend_copy_engine_i * ggml_cuda_copy_engine_get_iface(void) {
++    return &ggml_cuda_copy_engine_iface;
++}
+diff --git a/ggml/src/ggml-cuda/copy-engine.cuh b/ggml/src/ggml-cuda/copy-engine.cuh
+new file mode 100644
+index 000000000..702a9f8a1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/copy-engine.cuh
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include "common.cuh"
++#include "common-context.cuh"
++
++struct ggml_backend_copy_engine_i;
++
++// the copy engine interface of this backend (ggml-copy-engine.h)
++const ggml_backend_copy_engine_i * ggml_cuda_copy_engine_get_iface(void);
++
++// CUDA device index of a device of this backend (ggml-cuda.cu)
++int ggml_cuda_dev_index(ggml_backend_dev_t dev);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 862416d19..a50b8796c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4,6 +4,7 @@
+ #include "ggml-moe-weighted-reduction.h"
+ #include "ggml-backend-impl.h"
+ 
++#include "ggml-cuda/copy-engine.cuh"
+ #include "ggml-cuda/allreduce.cuh"
+ #include "ggml-cuda/allreduce-module.h"
+ #include "ggml-cuda/common-arch.cuh"
+@@ -11903,6 +11904,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+             continue;
+         }
+ 
++        // paged attention split by page runs reads the runs on the host when it is launched
++        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_get_page_runs(node)) {
++            use_cuda_graph = false;
++        }
++
+         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+         if (node->op == GGML_OP_MUL_MAT_ID) {
+             if (cc < 0) {
+@@ -14665,6 +14671,10 @@ struct ggml_backend_cuda_device_context {
+     int op_offload_min_batch_size;
+ };
+ 
++int ggml_cuda_dev_index(ggml_backend_dev_t dev) {
++    return ((ggml_backend_cuda_device_context *) dev->context)->device;
++}
++
+ static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
+     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+     return ctx->name.c_str();
+@@ -16732,6 +16742,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_copy_engine") == 0) {
++        return (void *)ggml_cuda_copy_engine_get_iface;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index cf09a08cb..b1bb88f4c 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -46,6 +46,7 @@ endif()
+ find_package(hip     REQUIRED)
+ find_package(hipblas REQUIRED)
+ find_package(rocblas REQUIRED)
++find_package(hsa-runtime64 REQUIRED) # copy engine (copy-engine.cu)
+ 
+ if (GGML_HIP_RCCL)
+     find_package(rccl REQUIRED)
+@@ -253,7 +254,7 @@ if (GGML_HIP_RCCL)
+     target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
+ endif()
+ 
+-target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
++target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas hsa-runtime64::hsa-runtime64)
+ 
+ # ---- CROSS-ARCHITECTURE COLLECTIVE MODULE (issue #453, TODO #456; wip/mixed-ce-allreduce sec 14) ------------
+ # One module that holds ONLY the collective's kernels, for EVERY architecture in the image's arch list, so a
+-- 
+2.53.0
+

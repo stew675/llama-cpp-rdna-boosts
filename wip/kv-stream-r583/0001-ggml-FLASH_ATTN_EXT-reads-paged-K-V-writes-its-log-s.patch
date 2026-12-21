@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Mon, 21 Dec 2026 19:50:59 +0100
+Subject: [PATCH 1/6] ggml : FLASH_ATTN_EXT reads paged K/V, writes its
+ log-sum-exp, and takes a narrow mask
+
+The op API that KV streaming (--kv-stream) needs; graphs that do not call it are unchanged:
+
+- ggml_flash_attn_ext_set_kv_stream: K and V are a pool of pages, read through a page table (a row of an I32 input
+  that also carries the step tags), with pages that are not in the pool read from a ring. Flags: PAGES, RUNS (the
+  page table also as runs of consecutive pages, so a backend can attend contiguous parts and merge them), SYNC (the
+  op waits for K/V written by another queue, and says when it no longer needs them) and SPLIT (another processor
+  attends earlier rows and the op merges its result by log-sum-exp). Two new sources (11 and 12), GGML_MAX_SRC 14.
+- ggml_flash_attn_ext_set_lse: an optional per-row log-sum-exp output, so results over disjoint K/V merge exactly.
+- A mask with fewer than n_kv columns covers the last K/V rows; the rows before are visible.
+- Vulkan declines paged and narrow-mask flash attention, which its shaders do not read.
+
+Co-authored-by: Achyudh Ram <mail@achyudh.me>
+Assisted-by: Claude Opus 5.5
+---
+ ggml/include/ggml.h                        | 93 +++++++++++++++++++++-
+ ggml/src/ggml-impl.h                       | 92 +++++++++++++++++++++
+ ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp |  2 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp       |  7 ++
+ ggml/src/ggml.c                            | 75 ++++++++++++++++-
+ 5 files changed, 263 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 576a2608a..518794633 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -62,10 +62,14 @@
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS 8
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO   9
+ #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI  10
+-#define GGML_MAX_SRC            12
++// kv-stream (paged K/V, ggml_flash_attn_ext_set_kv_stream) uses 11 (its input) and 12 (the ring)
++#define GGML_FA_EXT_SRC_KV_STREAM          11
++#define GGML_FA_EXT_SRC_KV_RING            12
++#define GGML_MAX_SRC            14
+ 
+ #ifdef __cplusplus
+-static_assert(GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI < GGML_MAX_SRC,
++static_assert(GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI < GGML_FA_EXT_SRC_KV_STREAM &&
++              GGML_FA_EXT_SRC_KV_STREAM < GGML_FA_EXT_SRC_KV_RING && GGML_FA_EXT_SRC_KV_RING < GGML_MAX_SRC,
+               "the fork's FLASH_ATTN_EXT slots must stay inside GGML_MAX_SRC");
+ #endif
+ #define GGML_MAX_N_THREADS      512
+@@ -2321,6 +2325,9 @@ extern "C" {
+     //   n_head % ne32      == 0
+     //   ne3    % ne33      == 0
+     //
++    // A mask with fewer than n_kv columns covers the last mask->ne[0] K/V rows; the rows before them are visible (as a
++    // mask value of 0). Supported by the CPU and CUDA/HIP backends.
++    //
+     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * q,
+@@ -2385,6 +2392,88 @@ extern "C" {
+             struct ggml_tensor * bias_idxs),
+             "use ggml_flash_attn_ext_set_bias instead");
+ 
++    // A run of consecutive logical pages that are also consecutive in the pool (pool != 0) or in the ring
++    struct ggml_fa_page_run {
++        int32_t page; // first logical page
++        int32_t pos;  // its page in the pool or the ring
++        int32_t n;    // pages
++        int32_t pool;
++    };
++
++    struct ggml_fa_page_runs {
++        int32_t                   n;
++        struct ggml_fa_page_run * runs;
++    };
++
++    // Split attention: another processor attends over K/V rows that come before this op's (e.g. the CPU over pages in
++    // host memory), and the op merges that part's result into its own by log-sum-exp. Before it attends, the op copies Q
++    // (f32, [n_embd_k, n_batch, n_head] contiguous) to q and stores *q_ready = tag[1]; after it attends, it waits until
++    // *out_ready >= tag[1] and merges out (f32, the layout of the result, contiguous) and lse (f32, [n_head*n_batch],
++    // at token*n_head + head). The buffers must be visible to the host and the backend; scale is for the other part.
++    struct ggml_fa_split {
++        float          * q;
++        uint32_t       * q_ready;
++        const float    * out;
++        const float    * lse;
++        const uint32_t * out_ready;
++        float            scale;
++    };
++
++    // What ggml_flash_attn_ext_set_kv_stream turns on (flags)
++    enum ggml_fa_kv_stream_flag {
++        // Paged K/V: k and v hold a pool of pages of page_size rows ([n_embd, n_pool_rows, n_head_kv, 1]), and the
++        // attended sequence is n_pages*page_size rows long (n_kv for the mask). The page table is row `table` of the
++        // input: entry i >= 0 is the pool page that holds logical page i, entry i < 0 means logical page i is page
++        // -1 - entry of the ring (the ring tensor: its K rows from byte 0, its V rows from byte ring_v_offs, both in the
++        // row layout of k and v; may be NULL if no entry is negative).
++        GGML_FA_KV_STREAM_PAGES = 1,
++        // Paged K/V, also as runs (kv->runs, host memory the caller keeps current until the graph is computed): lets a
++        // backend split the attention into contiguous parts (and keeps the graph from being captured).
++        GGML_FA_KV_STREAM_RUNS  = 2,
++        // K/V written by another queue (e.g. a copy engine): the op waits until *ready >= tag[0] before it reads them
++        // (only the ring when paged) and stores *consumed = tag[0] once it no longer needs them. ready and consumed must
++        // be visible to the host and the backend (e.g. pinned host memory).
++        GGML_FA_KV_STREAM_SYNC  = 4,
++        // Split attention (kv->split, see ggml_fa_split), tag[1] its step.
++        GGML_FA_KV_STREAM_SPLIT = 8,
++    };
++
++    // The host-visible addresses a kv-stream FLASH_ATTN_EXT uses, in memory the caller owns and keeps valid (and
++    // current) while graphs that use it exist. Every backend that runs the op (or a copy of its graph) reads the same
++    // addresses, so they must be visible to all of them. Only the members its flags turn on are read.
++    struct ggml_fa_kv_stream {
++        const uint32_t                 * ready;    // SYNC
++        uint32_t                       * consumed; // SYNC
++        const struct ggml_fa_page_runs * runs;     // RUNS
++        struct ggml_fa_split           * split;    // SPLIT
++    };
++
++    // kv-stream: input, I32 [n_cols, n_rows] contiguous, carries what changes per ubatch: row 0 the step tag (tag[0],
++    // and tag[1] with SPLIT), rows 1.. the page tables (row `table`, n_pages entries, n_pages <= n_cols). ring holds the
++    // ring's K and V rows (any type, ggml_nbytes(ring) >= ring_v_offs + its V rows), or NULL. table, n_pages,
++    // page_size, ring and ring_v_offs are only used with PAGES.
++    // The ring is laid out like the K/V it stands in for, and ggml cannot check it (it is raw bytes): a table entry
++    // e < 0 means ring slot -1 - e, whose row r of head h is at K->nb[1]*((-1 - e)*page_size + r) + K->nb[2]*h from
++    // the ring's data (V: the same with V's strides, from ring_v_offs). Backends read ring_v_offs with 16-byte
++    // loads, so keep it a multiple of 16.
++    GGML_API void ggml_flash_attn_ext_set_kv_stream(
++            struct ggml_tensor                * a,
++            struct ggml_tensor                * input,
++            struct ggml_tensor                * ring,
++            int64_t                             ring_v_offs,
++            int32_t                             table,
++            int32_t                             n_pages,
++            int32_t                             page_size,
++            const struct ggml_fa_kv_stream    * kv,
++            uint32_t                            flags);
++
++    // Per-row log-sum-exp output: lse (f32, [n_head*n_batch] at token*n_head + head, in the backend's memory) receives
++    // log(sum(exp(scale*q.k + mask))) of every row, so that results over disjoint K/V can be merged exactly. Written by
++    // the CPU kernels and by the CUDA/HIP kernels that support it (ggml_cuda_flash_attn_ext_writes_lse).
++    GGML_API void ggml_flash_attn_ext_set_lse(
++            struct ggml_tensor * a,
++            float              * lse);
++
+     // TODO: needs to be adapted to ggml_flash_attn_ext
+     GGML_API struct ggml_tensor * ggml_flash_attn_back(
+             struct ggml_context * ctx,
+diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
+index 9a04f64b1..34fe1b4e9 100644
+--- a/ggml/src/ggml-impl.h
++++ b/ggml/src/ggml-impl.h
+@@ -215,6 +215,98 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
+     ((float *)(tensor->op_params))[i] = value;
+ }
+ 
++// GGML_OP_FLASH_ATTN_EXT with kv-stream (ggml_flash_attn_ext_set_kv_stream) and the log-sum-exp output
++//   op_params: 0 scale, 1 max_bias, 2 logit_softcap, 3 prec, 4 n_kv_max, 5 indexed bias (upstream), 6 page size,
++//              7-8 struct ggml_fa_kv_stream * (host), 9 page table row of the input, 10 n_pages, 11 flags,
++//              12-13 byte offset of the ring's V rows, 14-15 per-row log-sum-exp output (ggml_flash_attn_ext_set_lse)
++//   src: 5 kv_rows, 6-7 indexed bias table and indices (upstream), 8-10 derived kq mask (rdna-boosts),
++//        11 the kv-stream input (tag in row 0, page tables after), 12 the ring (K rows, then V rows)
++#define GGML_FA_PARAM_PAGE_SIZE 6
++#define GGML_FA_PARAM_KVS       7
++#define GGML_FA_PARAM_PAGES_ROW 9
++#define GGML_FA_PARAM_N_PAGES   10
++#define GGML_FA_PARAM_KVS_FLAGS 11
++#define GGML_FA_PARAM_RING_V    12
++#define GGML_FA_PARAM_LSE       14
++#define GGML_FA_SRC_KVS         GGML_FA_EXT_SRC_KV_STREAM
++#define GGML_FA_SRC_RING        GGML_FA_EXT_SRC_KV_RING
++
++static inline uint32_t ggml_flash_attn_ext_kvs_flags(const struct ggml_tensor * t) {
++    return t->src[GGML_FA_SRC_KVS] ? (uint32_t) t->op_params[GGML_FA_PARAM_KVS_FLAGS] : 0;
++}
++
++static inline const struct ggml_fa_kv_stream * ggml_flash_attn_ext_kvs(const struct ggml_tensor * t) {
++    const struct ggml_fa_kv_stream * p = NULL;
++    if (t->src[GGML_FA_SRC_KVS]) {
++        memcpy(&p, t->op_params + GGML_FA_PARAM_KVS, sizeof(p));
++    }
++    return p;
++}
++
++// paged K/V (GGML_FA_KV_STREAM_PAGES)
++static inline bool ggml_flash_attn_ext_is_paged(const struct ggml_tensor * t) {
++    return (ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_PAGES) != 0;
++}
++
++// the step tag (row 0 of the kv-stream input), or NULL without SYNC and SPLIT
++static inline const int32_t * ggml_flash_attn_ext_get_tag(const struct ggml_tensor * t) {
++    return ggml_flash_attn_ext_kvs_flags(t) & (GGML_FA_KV_STREAM_SYNC | GGML_FA_KV_STREAM_SPLIT)
++        ? (const int32_t *) t->src[GGML_FA_SRC_KVS]->data : NULL;
++}
++
++static inline const uint32_t * ggml_flash_attn_ext_get_ready(const struct ggml_tensor * t) {
++    return ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_SYNC ? ggml_flash_attn_ext_kvs(t)->ready : NULL;
++}
++
++static inline uint32_t * ggml_flash_attn_ext_get_consumed(const struct ggml_tensor * t) {
++    return ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_SYNC ? ggml_flash_attn_ext_kvs(t)->consumed : NULL;
++}
++
++static inline const struct ggml_fa_split * ggml_flash_attn_ext_get_split(const struct ggml_tensor * t) {
++    return ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_SPLIT ? ggml_flash_attn_ext_kvs(t)->split : NULL;
++}
++
++static inline const struct ggml_fa_page_runs * ggml_flash_attn_ext_get_page_runs(const struct ggml_tensor * t) {
++    return ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_RUNS ? ggml_flash_attn_ext_kvs(t)->runs : NULL;
++}
++
++// the ring's K and V rows (same layout as K and V), NULL when not paged or without a ring
++static inline const char * ggml_flash_attn_ext_get_ring_k(const struct ggml_tensor * t) {
++    const struct ggml_tensor * ring = t->src[GGML_FA_SRC_RING];
++    return ring && ggml_flash_attn_ext_is_paged(t) ? (const char *) ring->data : NULL;
++}
++
++static inline const char * ggml_flash_attn_ext_get_ring_v(const struct ggml_tensor * t) {
++    const struct ggml_tensor * ring = t->src[GGML_FA_SRC_RING];
++    int64_t offs;
++    memcpy(&offs, t->op_params + GGML_FA_PARAM_RING_V, sizeof(offs));
++    return ring && ggml_flash_attn_ext_is_paged(t) ? (const char *) ring->data + offs : NULL;
++}
++
++// the number of logical pages of paged K/V
++static inline int64_t ggml_flash_attn_ext_n_pages(const struct ggml_tensor * t) {
++    return t->op_params[GGML_FA_PARAM_N_PAGES];
++}
++
++// the attended K/V length of a GGML_OP_FLASH_ATTN_EXT: the logical rows when paged
++static inline int64_t ggml_flash_attn_ext_n_kv(const struct ggml_tensor * t) {
++    return ggml_flash_attn_ext_is_paged(t)
++        ? ggml_flash_attn_ext_n_pages(t)*t->op_params[GGML_FA_PARAM_PAGE_SIZE] : t->src[1]->ne[1];
++}
++
++// a mask narrower than the K/V covers its last mask->ne[0] columns; the columns before this one are visible (0)
++// with kv_rows (src[5], ggml_flash_attn_ext_rows) the mask columns are the listed rows instead, never narrowed
++static inline int64_t ggml_flash_attn_ext_mask_col0(const struct ggml_tensor * t) {
++    const struct ggml_tensor * mask = t->src[3];
++    return mask && !t->src[5] ? ggml_flash_attn_ext_n_kv(t) - mask->ne[0] : 0;
++}
++
++// the page table of a paged GGML_OP_FLASH_ATTN_EXT, in the kv-stream input's data
++static inline const int32_t * ggml_flash_attn_ext_get_pages(const struct ggml_tensor * t) {
++    const struct ggml_tensor * in = t->src[GGML_FA_SRC_KVS];
++    return (const int32_t *) ((const char *) in->data + t->op_params[GGML_FA_PARAM_PAGES_ROW]*in->nb[1]);
++}
++
+ struct ggml_map_custom1_op_params {
+     ggml_custom1_op_t  fun;
+     int                n_tasks;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+index 45eca8bc1..f4de4722e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp
+@@ -948,7 +948,7 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+     struct ggml_context * ggml_ctx = ggml_init(iparams);
+ 
+     std::array<struct ggml_tensor *, GGML_MAX_SRC> src_clone = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+-    const char * srci_name[GGML_MAX_SRC] = {"src0", "src1", "src2", "src3", "src4", "src5", "src6", "src7", "src8", "src9"};
++    const char * srci_name[GGML_MAX_SRC] = {"src0", "src1", "src2", "src3", "src4", "src5", "src6", "src7", "src8", "src9", "src10", "src11"};
+ 
+     std::map<ggml_tensor *, ggml_tensor *> cloned_tensors;
+     std::vector<void *> cloned_mallocs;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 40586917a..f6a8f97e6 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -19948,6 +19948,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                         return false;
+                     }
+                 }
++
++                // kv-stream extensions the Vulkan shaders do not implement: paged K/V (page table), sync, and a mask that
++                // covers only the last columns. Accepting them computed contiguous attention over the pool (wrong
++                // results, test_flash_attn_ext_paged, 2026-11-27); decline so the scheduler runs them elsewhere.
++                if (op->src[GGML_FA_SRC_KVS] != nullptr || ggml_flash_attn_ext_mask_col0(op) != 0) {
++                    return false;
++                }
+                 bool coopmat2 = device->coopmat2;
+                 uint32_t HSK = op->src[1]->ne[0];
+                 uint32_t HSV = op->src[2]->ne[0];
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 25576bcc3..c1ae10129 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5661,7 +5661,9 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+ 
+     if (mask) {
+         GGML_ASSERT(mask->type == GGML_TYPE_F16);
+-        GGML_ASSERT(ggml_is_contiguous(mask));
++        // rows contiguous, the row stride free: kv-stream's split attention narrows the mask to the GPU's columns
++        // with a view (kernels index mask rows by nb[1])
++        GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type) && mask->nb[1] >= mask->ne[0]*mask->nb[0]);
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+ 
+         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
+@@ -5765,8 +5767,9 @@ void ggml_flash_attn_ext_add_kq_derived(
+     GGML_ASSERT(tok_lo != NULL && tok_hi != NULL);
+     GGML_ASSERT(cell_pos->type == GGML_TYPE_I32 && tok_lo->type == GGML_TYPE_I32 && tok_hi->type == GGML_TYPE_I32);
+     GGML_ASSERT(ggml_is_contiguous(cell_pos) && ggml_is_contiguous(tok_lo) && ggml_is_contiguous(tok_hi));
+-    // cell_pos indexes the K rows (the cache cells), tok_lo/tok_hi the mask rows (the query tokens)
+-    GGML_ASSERT(cell_pos->ne[0] == a->src[1]->ne[1]);
++    // cell_pos indexes the K rows (the cache cells), tok_lo/tok_hi the mask rows (the query tokens); with paged K/V
++    // (ggml_flash_attn_ext_set_kv_stream, applied first) the logical columns, not the pool's rows
++    GGML_ASSERT(cell_pos->ne[0] == ggml_flash_attn_ext_n_kv(a));
+     GGML_ASSERT(tok_lo->ne[0]   == a->src[0]->ne[1]);
+     GGML_ASSERT(tok_hi->ne[0]   == a->src[0]->ne[1]);
+ 
+@@ -6368,6 +6371,72 @@ struct ggml_tensor * ggml_indexer_fill(
+     return result;
+ }
+ 
++void ggml_flash_attn_ext_set_kv_stream(
++        struct ggml_tensor             * a,
++        struct ggml_tensor             * input,
++        struct ggml_tensor             * ring,
++        int64_t                          ring_v_offs,
++        int32_t                          table,
++        int32_t                          n_pages,
++        int32_t                          page_size,
++        const struct ggml_fa_kv_stream * kv,
++        uint32_t                         flags) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    GGML_ASSERT(input->type == GGML_TYPE_I32 && ggml_is_contiguous(input) && input->ne[2] == 1 && input->ne[3] == 1);
++    GGML_ASSERT(kv != NULL && flags != 0);
++    GGML_ASSERT(!(flags & GGML_FA_KV_STREAM_RUNS) || (flags & GGML_FA_KV_STREAM_PAGES));
++    if (flags & (GGML_FA_KV_STREAM_SYNC | GGML_FA_KV_STREAM_SPLIT)) {
++        GGML_ASSERT(input->ne[0] >= ((flags & GGML_FA_KV_STREAM_SPLIT) ? 2 : 1));
++    }
++    if (flags & GGML_FA_KV_STREAM_SYNC) {
++        GGML_ASSERT(kv->ready && kv->consumed);
++    }
++    if (flags & GGML_FA_KV_STREAM_SPLIT) {
++        const struct ggml_fa_split * split = kv->split;
++        GGML_ASSERT(split && split->q && split->q_ready && split->out && split->lse && split->out_ready);
++    }
++    if (flags & GGML_FA_KV_STREAM_RUNS) {
++        GGML_ASSERT(kv->runs);
++    }
++
++    if (flags & GGML_FA_KV_STREAM_PAGES) {
++        GGML_ASSERT(table >= 1 && table < input->ne[1]);
++        GGML_ASSERT(n_pages > 0 && n_pages <= input->ne[0]);
++        GGML_ASSERT(page_size > 0);
++        GGML_ASSERT(ring == NULL || (ring_v_offs >= 0 && (size_t) ring_v_offs < ggml_nbytes(ring)));
++        GGML_ASSERT(a->src[5] == NULL && !ggml_flash_attn_ext_has_indexed_bias(a)); // not combined with kv_rows or the indexed bias
++
++        const struct ggml_tensor * k    = a->src[1];
++        const struct ggml_tensor * v    = a->src[2];
++        const struct ggml_tensor * mask = a->src[3];
++
++        GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
++        GGML_ASSERT(k->ne[1] % page_size == 0 && v->ne[1] == k->ne[1]);
++        if (mask) {
++            GGML_ASSERT(mask->ne[0] <= (int64_t) n_pages*page_size);
++        }
++        // the derived mask is attached after this (ggml_flash_attn_ext_add_kq_derived checks it against n_pages*page_size)
++        GGML_ASSERT(a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] == NULL);
++        ggml_set_op_params_i32(a, GGML_FA_PARAM_PAGE_SIZE, page_size);
++        ggml_set_op_params_i32(a, GGML_FA_PARAM_PAGES_ROW, table);
++        ggml_set_op_params_i32(a, GGML_FA_PARAM_N_PAGES,   n_pages);
++        memcpy(a->op_params + GGML_FA_PARAM_RING_V, &ring_v_offs, sizeof(ring_v_offs));
++        a->src[GGML_FA_SRC_RING] = ring;
++    }
++
++    memcpy(a->op_params + GGML_FA_PARAM_KVS, &kv, sizeof(kv));
++    ggml_set_op_params_i32(a, GGML_FA_PARAM_KVS_FLAGS, (int32_t) flags);
++
++    a->src[GGML_FA_SRC_KVS] = input;
++}
++
++void ggml_flash_attn_ext_set_lse(
++        struct ggml_tensor * a,
++        float              * lse) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    memcpy(a->op_params + GGML_FA_PARAM_LSE, &lse, sizeof(lse));
++}
++
+ // ggml_flash_attn_back
+ 
+ struct ggml_tensor * ggml_flash_attn_back(
+-- 
+2.53.0
+

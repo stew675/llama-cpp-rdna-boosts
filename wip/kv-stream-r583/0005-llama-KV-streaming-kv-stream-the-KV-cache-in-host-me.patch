@@ -1,0 +1,3199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Achyudh Ram <mail@achyudh.me>
+Date: Mon, 21 Dec 2026 19:50:59 +0100
+Subject: [PATCH 5/6] llama : KV streaming (--kv-stream): the KV cache in host
+ memory, resident pages on the GPU [EXPERIMENTAL]
+
+--kv-stream keeps the attention cache in pinned host memory and only --kv-resident-mib of it on the GPU. The cells of
+each layer live in pages and a page map tracks which are resident; the others stream through device slots on the
+copy engine, and the next decode step's first layers are prefetched. Between prefills the pool can take the compute
+memory (--kv-resident-mib-decode). A pool that does not fit fails the batch, not the process. Evicted pages are
+written back by a kernel.
+
+- Needs -fa on, a head size of 256, the same K/V width in every layer, one sequence or a unified cache, and q8_0 K
+  with q4_0 or q8_0 V, or q4_0 K with q4_0 V. Refused with --kv-window or --kv-attendance-pool, and on a backend whose
+  attention does not take the paged op. Draft and MTP contexts do not stream; with kv-stream on, two-lane prefill
+  stays single lane.
+- With host-resident MoE experts (-ncmoe) the resident size is fixed: the expert slab never releases memory, so the
+  trade with the compute buffers would gain nothing.
+- Optional split (LLAMA_KV_SPLIT=auto or a fraction, off by default): in decode the CPU attends the oldest pages in
+  place in host memory; auto finds the share by measuring on the running machine.
+- --fit and the memory breakdown count the host store and the device slots.
+- The generated tool READMEs list the three options.
+
+Co-authored-by: David <david@katalystnord.com>
+Assisted-by: Claude Opus 5.5
+---
+ common/arg.cpp              |   36 ++
+ common/common.cpp           |    5 +
+ common/common.h             |    3 +
+ common/speculative.cpp      |    3 +-
+ include/llama.h             |    7 +
+ src/CMakeLists.txt          |    1 +
+ src/llama-context.cpp       |  186 +++++-
+ src/llama-context.h         |   16 +-
+ src/llama-cparams.h         |    3 +
+ src/llama-graph.cpp         |  114 +++-
+ src/llama-graph.h           |   17 +
+ src/llama-kv-cache.cpp      |  421 ++++++++++++-
+ src/llama-kv-cache.h        |   36 +-
+ src/llama-kv-park.cpp       |    3 +-
+ src/llama-kv-region.cpp     |   11 +
+ src/llama-kv-stream.cpp     | 1131 +++++++++++++++++++++++++++++++++++
+ src/llama-kv-stream.h       |  351 +++++++++++
+ src/llama-memory-hybrid.cpp |   21 +-
+ src/llama-memory-hybrid.h   |    8 +-
+ src/llama-memory.cpp        |    3 +
+ src/llama-memory.h          |   14 +
+ src/llama-model.cpp         |    4 +-
+ tools/cli/README.md         |    3 +
+ tools/completion/README.md  |    3 +
+ tools/server/README.md      |    3 +
+ 25 files changed, 2354 insertions(+), 49 deletions(-)
+ create mode 100644 src/llama-kv-stream.cpp
+ create mode 100644 src/llama-kv-stream.h
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 53f057345..98f59c71f 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -923,6 +923,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
+     }
+ 
++    if (params.kv_resident_size_decode > 0 && !params.kv_stream) {
++        throw std::invalid_argument("error: --kv-resident-mib-decode requires --kv-stream\n");
++    }
++    if (params.kv_stream && params.kv_resident_size == 0) {
++        throw std::invalid_argument("error: --kv-stream requires --kv-resident-mib\n");
++    }
++
+     const bool skip_model_download =
+         // server will call common_params_handle_models() later, so we skip it here
+         ctx_arg.ex == LLAMA_EXAMPLE_SERVER ||
+@@ -3197,6 +3204,35 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_cache_fit = true;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
++    add_opt(common_arg(
++        {"--kv-stream"},
++        "[EXPERIMENTAL] keep the KV cache in host memory and only --kv-resident-mib of it on the GPU (requires -fa on, "
++        "and -ctk q8_0 with -ctv q4_0 or q8_0, or -ctk q4_0 with -ctv q4_0)",
++        [](common_params & params) {
++            params.kv_stream = true;
++        }
++    ).set_env("LLAMA_ARG_KV_STREAM"));
++    add_opt(common_arg(
++        {"--kv-resident-mib"}, "N",
++        "with --kv-stream: GPU memory in MiB for the resident KV pages",
++        [](common_params & params, int value) {
++            if (value <= 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.kv_resident_size = (size_t) value*1024*1024;
++        }
++    ).set_env("LLAMA_ARG_KV_RESIDENT_MIB"));
++    add_opt(common_arg(
++        {"--kv-resident-mib-decode"}, "N",
++        "with --kv-stream: GPU memory in MiB for the resident KV pages and the streaming slots between prefills, when the "
++        "compute buffers shrink to decode size (default: --kv-resident-mib, and the compute buffers keep their prefill size)",
++        [](common_params & params, int value) {
++            if (value <= 0) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.kv_resident_size_decode = (size_t) value*1024*1024;
++        }
++    ).set_env("LLAMA_ARG_KV_RESIDENT_MIB_DECODE"));
+     add_opt(common_arg(
+         {"-ncffn", "--n-cpu-ffn"}, "N",
+         "keep the dense FFN weights of the first N layers in the CPU\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index 188c7a0f6..5ad980b8a 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2794,6 +2794,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
++    cparams.kv_resident_size = params.kv_stream ? params.kv_resident_size : 0;
++    // also given to a draft context that does not stream: it then only shrinks its compute buffers between prefills
++    cparams.kv_resident_size_decode = params.kv_resident_size_decode;
++    // a decode step verifies up to the longest draft plus one token in every slot
++    cparams.n_tokens_decode = (uint32_t) (std::max(params.n_parallel, 1) * (common_speculative_n_max(&params.speculative) + 1));
+ 
+     return cparams;
+ }
+diff --git a/common/common.h b/common/common.h
+index b3ed590be..f01d0b5e7 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -773,6 +773,9 @@ struct common_params {
+     // PER-TYPE crossing resolved in ggml: 5 columns for Q4_K/Q5_K, 8 for Q6_K/IQ4_XS/Q8_0).  Below its own
+     // crossing the family is SLOWER (see ENVIRONMENT.md §7.6 and GREEDY-PURITY.md §91).
+     int32_t wmma_verify = 0;
++    bool   kv_stream        = false; // KV streaming [EXPERIMENTAL]: keep the context in host memory, kv_resident_size of it on the GPU
++    size_t kv_resident_size = 0;     // device bytes for resident K/V pages
++    size_t kv_resident_size_decode = 0; // device bytes for resident K/V pages between prefills, 0 = kv_resident_size
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 3d598a32d..4578aa478 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3944,9 +3944,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
+         result.n_ubatch = params_spec.n_ubatch;
+     }
+ 
+-    // the MoE cache is only used by the target context
++    // the MoE cache and KV streaming are only used by the target context
+     result.moe_cache_size = 0;
+     result.moe_cache_fit  = false;
++    result.kv_stream      = false;
+ 
+     // the ATTENDANCE POOL is the trunk cache's placement (its decode read is the sparse QSA arm); a draft
+     // context reads densely, so it never takes one -- and its layers are nextn/indexer geometry, which the
+diff --git a/include/llama.h b/include/llama.h
+index 197cbff86..b397ee916 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -472,6 +472,13 @@ extern "C" {
+         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+ 
++        size_t kv_resident_size; // KV streaming: device bytes for resident K/V pages, the rest of the context is kept in host memory, 0 = disabled [EXPERIMENTAL]
++        size_t kv_resident_size_decode; // KV streaming: device bytes for the resident pages and the streaming slots between prefills (batches
++                                        // of at most n_tokens_decode tokens), when the compute buffers shrink to decode size; also shrinks a
++                                        // draft (MTP) context's compute buffers then, 0 = disabled [EXPERIMENTAL]
++        uint32_t n_tokens_decode;       // with kv_resident_size_decode: the largest batch that runs with the decode buffers, e.g. the slots
++                                        // times (draft length + 1); 0 = 4
++
+         // Abort callback
+         // if it returns true, execution of llama_decode() will be aborted
+         // currently works only with CPU execution
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 81b9797cb..5cb0c0c46 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -30,6 +30,7 @@ set(LLAMA_CORE_SOURCES
+     llama-kv-mask.cpp
+     llama-kv-park.cpp
+     llama-lazy-reader.cpp
++    llama-kv-stream.cpp
+     llama-kv-cache-iswa.cpp
+     llama-kv-cache-dsa.cpp
+     llama-kv-cache-dsa-iswa.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 206797f55..81264c639 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -15,6 +15,7 @@
+ #include "llama-kv-cache.h"
+ #include "llama-memory-hybrid.h"
+ #include "llama-kv-cache-iswa.h"
++#include "llama-kv-stream.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -1002,6 +1003,31 @@ llama_context::llama_context(
+                                       "dense form (opt-in: LLAMA_KV_ROWS_DISABLE=0; INVARIANTS.md r359)");
+     }
+ 
++    cparams.kv_resident_size = params.kv_resident_size;
++    cparams.kv_resident_size_decode = params.kv_resident_size_decode;
++    cparams.n_tokens_decode         = std::min(params.n_tokens_decode > 0 ? params.n_tokens_decode : 4u, cparams.n_ubatch);
++
++    if (cparams.kv_resident_size > 0 && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
++        throw std::runtime_error("KV streaming requires Flash Attention to be enabled explicitly");
++    }
++
++    // KV streaming attends through page tables (ggml_flash_attn_ext_set_kv_stream), which do not combine with kv_rows
++    if (cparams.kv_resident_size > 0) {
++        cparams.auto_fkvr = false;
++    }
++
++    // KV streaming and this tree's other KV placements are alternatives: the resident window (--kv-window) and the
++    // attendance pool (--kv-attendance-pool) place the same cache another way.
++    if (cparams.kv_resident_size > 0 && (cparams.kv_resident_cells != 0 || cparams.kv_region_pool != 0)) {
++        throw std::runtime_error("KV streaming (--kv-stream) cannot be combined with --kv-window or --kv-attendance-pool");
++    }
++
++    // KV streaming: the paged kernels read the derived kq mask (prefill-shaped batches, as everywhere) and the packed
++    // one (decode, and the GPU part of split attention, whose mask is a narrowed view); the packed mask is reserved.
++    if (cparams.kv_resident_size > 0) {
++        cparams.kq_mask_packed_reserve = 1;
++    }
++
+     // initialized later
+     cparams.pipeline_parallel = false;
+     cparams.training = false;
+@@ -1238,6 +1264,16 @@ llama_context::llama_context(
+             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+         }
+ 
++        // KV streaming with host-resident MoE experts (-ncmoe arms the expert slab): the slab's views never release
++        // memory, so the pool's trade with the compute buffers between prefills would gain nothing. The two run
++        // together with one fixed resident size: the decode size is the prefill size, so there is no trade.
++        // Measured on Qwen3.6 35B-A3B (-ncmoe 22): decode within 1-5 % of dense, agreement at 90K 99.0 %.
++        if (cparams.kv_resident_size > 0 && !model.moe_host_expert_bytes.empty() && cparams.kv_resident_size_decode != 0) {
++            LLAMA_LOG_INFO("%s: KV streaming with host-resident MoE experts: resident size fixed at %zu MiB\n",
++                    __func__, cparams.kv_resident_size >> 20);
++            cparams.kv_resident_size_decode = 0;
++        }
++
+         // wip/slab-ring-region (issue #164): auto-size the transport region (per GPU).  It only has to keep the
+         // prefill staging fed; too large and it evicts more arena on each wide pass.  Capped at 1/4 of the smallest
+         // staging device's VRAM so it scales down on a small card, and the region is one global carve on a split, so
+@@ -1361,6 +1397,27 @@ llama_context::llama_context(
+             }
+         }
+ 
++        // KV streaming: page moves are queued on the stream of the backend that computes the graphs
++        if (llama_kv_stream * kv_stream = memory ? memory->get_kv_stream() : nullptr) {
++            for (auto & backend : backends) {
++                if (ggml_backend_get_device(backend.get()) == kv_stream->device()) {
++                    kv_stream->set_backend(backend.get(), model.hparams.n_head());
++                }
++            }
++            if (cparams.kv_resident_size_decode > 0 && cparams.kv_resident_size_decode < cparams.kv_resident_size) {
++                LLAMA_LOG_WARN("%s: the decode KV budget (%zu MiB) is smaller than the prefill budget (%zu MiB): decode has "
++                        "the smaller compute buffers, so this only keeps fewer pages resident between prefills\n", __func__,
++                        cparams.kv_resident_size_decode/(1024*1024), cparams.kv_resident_size/(1024*1024));
++            }
++        } else if (cparams.kv_resident_size > 0 && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
++            throw std::runtime_error("KV streaming is not supported by this model's memory");
++        }
++
++        if (cparams.kv_resident_size_decode > 0 && params.ctx_other) {
++            phase_leader = params.ctx_other;
++            phase_leader->phase_followers.push_back(this);
++        }
++
+         sched_reserve();
+ 
+         // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
+@@ -1437,6 +1494,11 @@ llama_context::~llama_context() {
+         children.erase(std::remove(children.begin(), children.end(), this), children.end());
+     }
+ 
++    if (phase_leader) {
++        auto & f = phase_leader->phase_followers;
++        f.erase(std::remove(f.begin(), f.end(), this), f.end());
++    }
++
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+     if (!model.no_alloc() && !opt_ctx) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+@@ -1876,6 +1938,14 @@ llama_context * llama_context::sched_shared_parent() const {
+         return nullptr;
+     }
+ 
++    // KV streaming trades compute memory for pool pages at each phase switch (switch_phase): the leader shrinks and
++    // regrows its compute buffers and a follower reserves its own decode-sized graphs, so neither can live in
++    // buffers that the other one resizes
++    if (cparams.kv_resident_size_decode > 0 || parent->get_cparams().kv_resident_size_decode > 0) {
++        LLAMA_LOG_INFO("%s: KV streaming trades the compute buffers per phase, not sharing them\n", __func__);
++        return nullptr;
++    }
++
+     bool ok = parent->sched != nullptr && parent->backend_ptrs.size() == backend_ptrs.size();
+ 
+     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
+@@ -1903,13 +1973,49 @@ void llama_context::sched_sync_family() {
+     }
+ }
+ 
+-void llama_context::sched_reserve() {
++bool llama_context::switch_phase(bool decode, uint32_t n_tokens_next) {
++    if (decode == phase_decode) {
++        return true;
++    }
++    synchronize();
++    const bool streams = memory && memory->get_kv_stream();
++    if (decode) {
++        // the followers' compute buffers shrink first, then ours, then the pool grows into what they freed
++        for (llama_context * f : phase_followers) {
++            f->switch_phase(true, n_tokens_next);
++        }
++    } else if (streams) {
++        // the pool shrinks before the prefill buffers come back (a follower grows its own on its next prefill)
++        if (!memory->resize_kv_stream(cparams.kv_resident_size, false)) {
++            // without a pool the graphs cannot be reserved: the batch that retries the pool reserves them
++            phase_decode       = decode;
++            sched_need_reserve = true;
++            return false;
++        }
++    }
++    phase_decode       = decode;
++    sched_need_reserve = true;
++    if (decode && !model.no_alloc()) {
++        // the compute buffers only grow (ggml_gallocr_reserve_n) and the scheduler is reused (sched_new), so the decode
++        // reserve alone keeps the prefill-sized buffers: release them so the decode reserve sizes them down and the
++        // pool grows into what they held
++        drop_compute_buffers();
++    }
++    sched_reserve(true);
++    if (decode && streams) {
++        return memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_next);
++    }
++    return true;
++}
++
++void llama_context::sched_reserve(bool quiet) {
+     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
+     sched_sync_family();
+ 
+     if (!sched_need_reserve) {
+         return;
+     }
++    const ggml_log_level log_level = quiet ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
+ 
+     // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
+     // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
+@@ -1917,7 +2023,7 @@ void llama_context::sched_reserve() {
+ 
+     sched_need_reserve = false;
+ 
+-    LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
++    llama_log_internal(log_level, "%s: reserving ...\n", __func__);
+ 
+     synchronize();
+ 
+@@ -2006,6 +2112,26 @@ void llama_context::sched_reserve() {
+     // only the recreate above uses the memory parameters
+     params_mem.mem_other = nullptr;
+ 
++    // between prefills (kv_resident_size_decode): buffers for decode batches only; decode() switches back to the
++    // prefill buffers before a larger batch
++    if (phase_decode) {
++        const uint32_t n_tokens_dec = std::min(n_tokens, cparams.n_tokens_decode);
++        if (!graph_reserve(n_tokens_dec, n_seqs, n_tokens_dec, mctx.get(), model.no_alloc())) {
++            throw std::runtime_error("failed to allocate compute decode buffers");
++        }
++        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++            if (!model.no_alloc()) {
++                backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
++            }
++            if (backend_buf_exp_size[i] > 1) {
++                llama_log_internal(log_level, "%s: %10s compute buffer size = %8.2f MiB (decode)\n", __func__,
++                        ggml_backend_buft_name(backend_buft[i]), backend_buf_exp_size[i] / 1024.0 / 1024.0);
++            }
++        }
++        llama_log_internal(log_level, "%s: reserve took %.2f ms\n", __func__, (ggml_time_us() - t_start_us_l)/1000.0);
++        return;
++    }
++
+     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
+     // only the main decoder uses the borrowed layers
+     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
+@@ -2132,7 +2258,7 @@ void llama_context::sched_reserve() {
+             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+         }
+         if (backend_buf_exp_size[i] > 1) {
+-            LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
++            llama_log_internal(log_level, "%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                     ggml_backend_buft_name(buft),
+                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
+         }
+@@ -2176,8 +2302,11 @@ void llama_context::sched_reserve() {
+         // anyway, at a wide ubatch.  `scripts/gate-two-lane-prefill.sh` pins the refusal (and its `--self-test`
+         // is this defect).
+         const bool is_host_expert = !model.moe_host_expert_bytes.empty() || cparams.moe_cache_size > 0;
++        // KV streaming places the pages of one ubatch at a time (prepare_stream, the copy engine's step tags), so two
++        // prefill ubatches in flight at once would attend pages placed for the other one: refused, single lane
++        const bool kv_stream_on = cparams.kv_resident_size > 0;
+         if (lanes_req && n_gpu >= 2 && !cparams.pipeline_parallel && !model.no_alloc() &&
+-                !is_draft_ctx && !is_host_expert) {
++                !is_draft_ctx && !is_host_expert && !kv_stream_on) {
+             cparams.prefill_lanes = 2;
+ 
+             gf_res_prev_lane.reset(new llm_graph_result(max_nodes));
+@@ -2213,10 +2342,10 @@ void llama_context::sched_reserve() {
+             // engine on device-resident experts -- the same shared per-device arena state, hence the same
+             // refusal (r502).
+             fprintf(stderr, "%s: warning: --two-lane-prefill (-tlp) ignored (n_gpu = %d, pipeline_parallel = %d, draft = %d, "
+-                    "host_experts = %d, moe_cache = %d, no_alloc = %d)\n",
++                    "host_experts = %d, moe_cache = %d, no_alloc = %d, kv_stream = %d)\n",
+                     __func__, n_gpu, cparams.pipeline_parallel, (int) is_draft_ctx,
+                     (int) !model.moe_host_expert_bytes.empty(), (int) (cparams.moe_cache_size > 0),
+-                    (int) model.no_alloc());
++                    (int) model.no_alloc(), (int) kv_stream_on);
+         }
+     }
+ 
+@@ -2249,7 +2378,7 @@ void llama_context::sched_reserve() {
+             return diff ? format("%d / %d", v_pp, v_tg) : format("%d", v_pp);
+         };
+ 
+-        LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
++        llama_log_internal(log_level, "%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
+                 __func__,
+                 diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
+                 val(n_nodes_pp, n_nodes_tg).c_str(),
+@@ -2260,7 +2389,7 @@ void llama_context::sched_reserve() {
+ 
+     const int64_t t_end_us = ggml_time_us();
+ 
+-    LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
++    llama_log_internal(log_level, "%s: reserve took %.2f ms, sched copies = %d\n",
+             __func__, (t_end_us - t_start_us_l)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+ }
+ 
+@@ -4175,6 +4304,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         LLAMA_LOG_INFO("%s: a batch of several sequences the derived kq mask cannot serve - re-reserving with the packed kq mask\n", __func__);
+     }
+ 
++    // kv_resident_size_decode: decode batches run with decode-sized compute buffers and a larger KV stream pool. The
++    // memory is traded in the order that never needs both: the pool shrinks before the prefill buffers come back, and
++    // grows after the compute buffers shrank.
++    // The first switch waits for a prefill (or a restored state): small batches before one (a warmup) may run before a
++    // draft context has allocated its buffers, which the decode pool would take.
++    if (cparams.kv_resident_size_decode > 0) {
++        const bool decode_batch = n_tokens_all <= cparams.n_tokens_decode;
++        phase_seen_prefill = phase_seen_prefill || !decode_batch;
++        const llama_kv_stream * kv_stream = memory->get_kv_stream();
++        bool has_pool = true;
++        if (decode_batch != phase_decode && phase_seen_prefill) {
++            has_pool = switch_phase(decode_batch, n_tokens_all);
++        } else if ((kv_stream && !kv_stream->has_pool()) || (phase_decode && memory->kv_stream_needs_resize(n_tokens_all))) {
++            // a pool that could not be allocated earlier, or a context that outgrew the decode slots (split the same
++            // budget again): allocate the phase's pool, and rebuild the graphs, whose views point into the old one
++            synchronize();
++            has_pool = phase_decode ? memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_all)
++                                    : memory->resize_kv_stream(cparams.kv_resident_size, false);
++            for (auto & res : gf_res_prev) {
++                if (res) {
++                    res->reset();
++                }
++            }
++            gf_res_prev_active = nullptr;
++        }
++        if (!has_pool) {
++            // the budget does not fit (logged): nothing of this batch ran, and the cache keeps its pages in host memory
++            return -2;
++        }
++    }
++
+     sched_reserve();
+ 
+     bool did_optimize = false;
+@@ -7765,6 +7925,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
+         memory->state_read(io);
+     }
+ 
++    // a restored context counts as a prefill for the phase switches (kv_resident_size_decode)
++    phase_seen_prefill = true;
++
+     return io.n_bytes();
+ }
+ 
+@@ -7781,6 +7944,10 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
+         memory->state_read(io, seq_id, flags);
+     }
+ 
++    if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
++        phase_seen_prefill = true;
++    }
++
+     return io.n_bytes();
+ }
+ 
+@@ -8198,6 +8365,9 @@ llama_context_params llama_context_default_params() {
+         /*.type_v                      =*/ GGML_TYPE_F16,
+         /*.moe_cache_size              =*/ 0,
+         /*.moe_cache_cpu_share         =*/ 0.0f,
++        /*.kv_resident_size            =*/ 0,
++        /*.kv_resident_size_decode     =*/ 0,
++        /*.n_tokens_decode             =*/ 0,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+         /*.embeddings                  =*/ false,
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 9231bda3f..c030c3f09 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -57,7 +57,7 @@ struct llama_context {
+     //   - changing samplers
+     //   - changing attention type
+     //   - etc.
+-    void sched_reserve();
++    void sched_reserve(bool quiet = false); // quiet: log at debug level (a phase switch, on every prompt)
+ 
+     // WIP r42 (TODO #42): free the scheduler's compute buffers so the next graph re-reserves them from
+     // that graph (the buffers are otherwise grow-only).  Used to release a wide-prefill layout before
+@@ -638,6 +638,20 @@ private:
+     // true until then, because the first output_reserve() runs before any graph is reserved
+     bool graph_has_logits = true;
+ 
++    // kv_resident_size_decode: the compute buffers are reserved for decode batches (n_tokens_decode) and the KV stream
++    // pool takes the decode budget; a larger batch switches back to the prefill buffers and pool first
++    bool phase_decode       = false;
++    bool phase_seen_prefill = false;
++
++    // a context created against another one (a draft context, params.ctx_other) follows its phases: the other context
++    // switches its followers to decode before it grows its pool into the memory their compute buffers free
++    llama_context *              phase_leader = nullptr;
++    std::vector<llama_context *> phase_followers;
++
++    // n_tokens_next: the batch about to run, which the decode slots must hold
++    // false: the phase's KV stream pool could not be allocated (logged); the cache has no pool until a batch retries
++    bool switch_phase(bool decode, uint32_t n_tokens_next);
++
+     // state of sched_copy_experts, reset before each graph compute
+     struct copy_experts_info {
+         const ggml_tensor *  ids = nullptr;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 423fa8417..d132afacc 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -88,6 +88,9 @@ struct llama_cparams {
+ 
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
++    size_t kv_resident_size; // KV streaming, 0 = disabled
++    size_t kv_resident_size_decode; // KV streaming: the pool between prefills, with decode-sized compute buffers; 0 = disabled
++    uint32_t n_tokens_decode;       // the largest batch that runs with the decode-sized compute buffers
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 10243de57..8ed6a190b 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -878,6 +878,19 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+     }
++
++    // unallocated when unused (gathers, nothing streams)
++    if (self_kv_pages && self_kv_pages->buffer) {
++        mctx->set_input_kv_pages(self_kv_pages);
++    }
++}
++
++// KV streaming: gathers are built for one page layout, and the attention waits only if pages stream
++static bool can_reuse_kv_stream(const llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx) {
++    const llama_kv_stream * stream = mctx->get_kv_stream();
++    return !stream || (inp->kv_synced == stream->synced() && inp->kv_split == stream->split_pages() &&
++            (inp->kv_layout == stream->layout() || inp->self_k_idxs->ne[0] <= llama_kv_stream::decode_max_tokens ||
++             stream->paged_prefill()));
+ }
+ 
+ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -892,6 +905,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+ 
+     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+ 
++    res &= can_reuse_kv_stream(this, mctx);
++
+     return res;
+ }
+ 
+@@ -1440,6 +1455,10 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+     // (set_input_attn_mask guards an unallocated mask internally)
+     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+ 
++    if (inp_attn->self_kv_pages && inp_attn->self_kv_pages->buffer) {
++        mctx->get_attn()->set_input_kv_pages(inp_attn->self_kv_pages);
++    }
++
+     inp_rs->set_extra_input(mctx->get_recr());
+ 
+     inp_rs->set_input_s_copy(mctx->get_recr());
+@@ -1459,6 +1478,8 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+ 
+     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+ 
++    res &= can_reuse_kv_stream(inp_attn.get(), mctx->get_attn());
++
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+ 
+     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+@@ -3452,6 +3473,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+ 
++            if (kv_stream_fa.attn) {
++                const llama_kv_stream_attn & ka = *kv_stream_fa.attn;
++                ggml_flash_attn_ext_set_kv_stream(cur, kv_stream_fa.input, ka.ring, ka.ring_v_offs, ka.table, ka.n_pages,
++                        llama_kv_stream::page_size, ka.fa, ka.flags);
++                kv_stream_fa = {};
++            }
++
+             if (kq_derived_cur.cell_pos) {
+                 ggml_flash_attn_ext_add_kq_derived(cur, kq_derived_cur.cell_pos, kq_derived_cur.tok_lo, kq_derived_cur.tok_hi);
+                 res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_DERIVED, cur, il});
+@@ -3677,6 +3705,13 @@ std::unique_ptr<llm_graph_input_attn_kv> llm_graph_context::build_attn_inp_kv_im
+     inp->self_k_rot = mctx_cur->get_k_rot();
+     inp->self_v_rot = mctx_cur->get_v_rot();
+ 
++    inp->self_kv_pages = mctx_cur->build_input_kv_pages(ctx0);
++    if (const llama_kv_stream * stream = mctx_cur->get_kv_stream()) {
++        inp->kv_layout = stream->layout();
++        inp->kv_synced = stream->synced();
++        inp->kv_split  = stream->split_pages();
++    }
++
+     return inp;
+ }
+ 
+@@ -3745,6 +3780,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     ggml_tensor * q = q_cur;
+     ggml_tensor * k;
+     ggml_tensor * v;
++    llama_kv_stream_attn kv_attn;
+ 
+     if (cparams.training) {
+         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
+@@ -3760,24 +3796,30 @@ ggml_tensor * llm_graph_context::build_attn(
+             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+         }
+ 
+-        k = mctx_cur->get_k(ctx0, il);
+-        v = mctx_cur->get_v(ctx0, il);
+-
+-        // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
+-        // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
+-        // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
+-        // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
+-        // cannot stage exports no proc address and the hook is null.
+-        if (mctx_cur->kv_stage_active()) {
+-            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
+-            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
+-            // through `view_src`), so the buffer comes from the root.
+-            const ggml_tensor * k_root = k;
+-            while (k_root->view_src != nullptr) {
+-                k_root = k_root->view_src;
+-            }
+-            if (declare != nullptr && k_root->buffer != nullptr) {
+-                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
++        if (inp->self_kv_pages) {
++            kv_attn = mctx_cur->get_kv_stream_attn(ctx0, gf, il, n_tokens);
++            k = kv_attn.k;
++            v = kv_attn.v;
++        } else {
++            k = mctx_cur->get_k(ctx0, il);
++            v = mctx_cur->get_v(ctx0, il);
++
++            // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
++            // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
++            // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
++            // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
++            // cannot stage exports no proc address and the hook is null.  (kv-stream refuses windowed caches.)
++            if (mctx_cur->kv_stage_active()) {
++                static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
++                // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
++                // through `view_src`), so the buffer comes from the root.
++                const ggml_tensor * k_root = k;
++                while (k_root->view_src != nullptr) {
++                    k_root = k_root->view_src;
++                }
++                if (declare != nullptr && k_root->buffer != nullptr) {
++                    declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
++                }
+             }
+         }
+     }
+@@ -3785,10 +3827,44 @@ ggml_tensor * llm_graph_context::build_attn(
+     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
+     const auto & kv_rows = inp->self_attn_mask.rows;
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
++    // split attention: the GPU attends the rows after the CPU's, so its mask covers at most those (the CPU's rows are
++    // older than every query token, so visible)
++    ggml_tensor * kq_mask_attn = kq_mask;
++    if (kv_attn.split) {
++        const int64_t n_gpu = (int64_t) mctx_cur->get_n_kv() - kv_attn.split_rows;
++        if (kq_mask->ne[0] > n_gpu) {
++            kq_mask_attn = ggml_view_4d(ctx0, kq_mask, n_gpu, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
++                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], (kq_mask->ne[0] - n_gpu)*ggml_element_size(kq_mask));
++        }
++    }
++
++    // KV streaming: the attention reads the pool through the layer's page table, and waits for the streamed pages
++    // (applied by build_attn_mha to the node it creates, before the derived mask)
++    if (inp->self_kv_pages && kv_attn.flags) {
++        kv_stream_fa = { inp->self_kv_pages, &kv_attn };
++    }
++    if (kv_attn.split) {
++        kv_attn.split->scale = kq_scale;
++    }
++
++    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_attn, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+     cb(cur, "kqv_out", il);
+ 
++    // note: build_attn_mha already expanded the node, so its kv-stream sources have to be added to the graph explicitly
++    if (inp->self_kv_pages) {
++        const auto & fa = res->get_fused_nodes().back();
++        GGML_ASSERT((fa.op == LLM_FUSED_OP_FLASH_ATTN || fa.op == LLM_FUSED_OP_FLASH_ATTN_DERIVED) && fa.il == il);
++        GGML_ASSERT(kv_stream_fa.attn == nullptr && "build_attn_mha did not take the kv-stream sources");
++        if (kv_attn.flags) {
++            GGML_ASSERT(fa.tensor->src[GGML_FA_EXT_SRC_KV_STREAM] == inp->self_kv_pages);
++            ggml_build_forward_expand(gf, inp->self_kv_pages);
++            if (kv_attn.ring) {
++                ggml_build_forward_expand(gf, kv_attn.ring);
++            }
++        }
++    }
++
+     if (inp->self_v_rot[il]) {
+         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+     }
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 6311c0e01..fabf09fac 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -19,6 +19,7 @@ struct ggml_tensor;
+ 
+ struct llama_cparams;
+ struct llama_layer;
++struct llama_kv_stream_attn;
+ struct llama_model;
+ struct llama_prec_policy;
+ struct llama_hadamard;
+@@ -467,6 +468,13 @@ public:
+     std::vector<ggml_tensor *> self_k_rot;
+     std::vector<ggml_tensor *> self_v_rot;
+ 
++    // KV streaming: page tables, I32 [n_kv/page_size, n_layer], the step tag, I32 [1], and what the graph was built for:
++    // the page layout (gathers) and whether the attention waits for streamed pages
++    ggml_tensor * self_kv_pages = nullptr;
++    uint64_t      kv_layout     = 0;
++    bool          kv_synced     = false;
++    uint32_t      kv_split      = 0; // pages the CPU attends (split attention), which shape the page table
++
+     // note: these have to be copies because in order to be able to reuse a graph, its inputs
+     //       need to carry these parameters with them. otherwise, they can point to freed
+     //       llm_graph_params from a previous batch, causing stack-use-after-return
+@@ -1279,6 +1287,15 @@ struct llm_graph_context {
+     // materialized by the allocator (it has a consumer, hence it is allocated and filled).
+     mutable std::map<const ggml_tensor *, llm_graph_kq_derived> kq_derived;
+ 
++    // KV streaming: what build_attn() hands to the next flash attention node build_attn_mha() creates, applied right
++    // after creating it (ggml_flash_attn_ext_set_kv_stream), so that the derived mask is attached to a paged node and
++    // checked against its logical columns, not the pool's rows
++    struct kv_stream_fa_pending {
++        ggml_tensor                * input = nullptr;
++        const llama_kv_stream_attn * attn  = nullptr;
++    };
++    mutable kv_stream_fa_pending kv_stream_fa;
++
+     ggml_context * ctx0 = nullptr;
+     ggml_cgraph  * gf   = nullptr;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 7b47ed743..82cd046bd 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -108,7 +108,9 @@ llama_kv_cache::llama_kv_cache(
+                      bool   v_enabled,
+                      bool   kv_pool_capable,
+                     int32_t kv_pool_cells,
+-                     bool   swa_ring) :
++                     bool   swa_ring,
++                   size_t   stream_resident_size,
++                   size_t   stream_resident_size_decode) :
+     model(model), hparams(hparams), v_trans(v_trans),
+     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max),
+     n_pad_prefill(kv_n_pad_prefill_default(model)), n_swa(n_swa), swa_ring(swa_ring), is_indexer(is_indexer),
+@@ -194,6 +196,50 @@ llama_kv_cache::llama_kv_cache(
+     // patch-restructure T5: the window / attendance-pool placement lives in llama-kv-region.cpp.
+     kv_window_setup(kv_size, type_k, type_v, no_alloc, offload, n_layer, filter, v_enabled,
+                     kv_pool_capable, kv_pool_cells);
++    // KV streaming and the window / attendance pool are alternatives (also refused at context creation; this catches
++    // the window's LLAMA_KV_RESIDENT_CELLS alias)
++    if (stream_resident_size > 0 && (kv_resident_cells != 0 || kv_pool_page != 0 || kv_region)) {
++        throw std::runtime_error("KV streaming cannot be combined with a KV window or attendance pool");
++    }
++    // KV streaming: the K/V tensors become a pool of n_slots resident pages
++    uint32_t n_rows         = kv_size;
++    uint32_t n_slots        = 0;
++    uint32_t n_slots_decode = 0; // the pages the decode budget holds
++    if (stream_resident_size > 0) {
++        if (n_stream != 1 || v_trans || other || reuse || share || swa_type != LLAMA_SWA_TYPE_NONE || is_mla) {
++            throw std::runtime_error("KV streaming requires Flash Attention, one sequence (or a unified cache) and a cache "
++                                     "with plain attention layers");
++        }
++        // the paged decode kernel (ggml-cuda/fattn-paged-decode) is the only fast path for paged K/V; its instances:
++        // q8_0 K with q4_0 or q8_0 V, q4_0 K with q4_0 V
++        const bool kv_types_ok = (type_k == GGML_TYPE_Q8_0 && (type_v == GGML_TYPE_Q4_0 || type_v == GGML_TYPE_Q8_0)) ||
++                                 (type_k == GGML_TYPE_Q4_0 && type_v == GGML_TYPE_Q4_0);
++        if (!kv_types_ok) {
++            throw std::runtime_error("KV streaming requires a q8_0 K cache with a q4_0 or q8_0 V cache, or a q4_0 K "
++                                     "cache with a q4_0 V cache");
++        }
++
++        size_t bytes_per_cell = 0;
++        for (uint32_t il = 0; il < n_layer; il++) {
++            if (hparams.has_kv(il) && (!filter || filter(il))) {
++                if (hparams.n_embd_head_k(il) != 256 || hparams.n_embd_head_v(il) != 256) {
++                    throw std::runtime_error("KV streaming requires a head size of 256");
++                }
++                bytes_per_cell += ggml_row_size(type_k, hparams.n_embd_k_gqa(il)) + ggml_row_size(type_v, hparams.n_embd_v_gqa(il));
++            }
++        }
++
++        const uint32_t n_pages = (kv_size + llama_kv_stream::page_size - 1)/llama_kv_stream::page_size;
++
++        // the pages a ubatch writes have to be resident (8 pages hold any ubatch up to 1536 tokens)
++        n_slots = std::min(n_pages, llama_kv_stream::slots_for(stream_resident_size, bytes_per_cell));
++        if (n_slots < std::min(n_pages, 8u)) {
++            throw std::runtime_error(format("KV streaming: the resident budget holds %u pages, at least 8 are needed", n_slots));
++        }
++        n_rows = n_slots*llama_kv_stream::page_size;
++        n_slots_decode = llama_kv_stream::slots_for(stream_resident_size_decode, bytes_per_cell);
++    }
++
+     for (uint32_t il = 0; il < n_layer; il++) {
+         if (!hparams.has_kv(il)) {
+             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
+@@ -269,8 +315,8 @@ llama_kv_cache::llama_kv_cache(
+         const bool has_k = true;
+         const bool has_v = !is_mla && v_enabled;
+ 
+-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx_kv, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx_kv, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
++        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx_kv, type_k, n_embd_k_gqa, n_rows, n_stream) : nullptr;
++        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx_kv, type_v, n_embd_v_gqa, n_rows, n_stream) : nullptr;
+ 
+         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+@@ -282,8 +328,8 @@ llama_kv_cache::llama_kv_cache(
+             // the views must live in the SAME context as their source (the mirror, in pool mode): a context's
+             // buffers are allocated one buft at a time, and a view of a tensor whose buffer is not allocated
+             // yet is refused by ggml_backend_view_init
+-            k_stream.push_back(has_k ? ggml_view_2d(ctx_kv, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+-            v_stream.push_back(has_v ? ggml_view_2d(ctx_kv, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
++            k_stream.push_back(has_k ? ggml_view_2d(ctx_kv, k, n_embd_k_gqa, n_rows, k->nb[1], s*k->nb[2]) : nullptr);
++            v_stream.push_back(has_v ? ggml_view_2d(ctx_kv, v, n_embd_v_gqa, n_rows, v->nb[1], s*v->nb[2]) : nullptr);
+         }
+ 
+         map_layer_ids[il] = layers.size();
+@@ -324,11 +370,20 @@ llama_kv_cache::llama_kv_cache(
+         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+ 
+         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
++        ctxs_bufts.push_back(buft);
+     }
+ 
+     // patch-restructure T5: the pool's table/counter initialisation and its census live in
+     // llama-kv-region.cpp
+     kv_pool_init_tables(no_alloc, __func__);
++    if (n_slots > 0) {
++        std::vector<llama_kv_stream::layer> sl;
++        for (const auto & layer : layers) {
++            sl.push_back({ layer.k, layer.v });
++        }
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layers[0].k->buffer));
++        stream = std::make_unique<llama_kv_stream>(sl, n_slots, n_slots_decode, kv_size, dev, no_alloc);
++    }
+ 
+     {
+         const size_t memory_size_k = size_k_bytes();
+@@ -478,10 +533,15 @@ void llama_kv_cache::clear(bool data) {
+     }
+ 
+     parked.clear();
++    if (stream) {
++        stream->clear();
++    }
+ 
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+-            ggml_backend_buffer_clear(buf.get(), 0);
++            if (buf) {
++                ggml_backend_buffer_clear(buf.get(), 0);
++            }
+         }
+         // wip/kv-residency (TODO #118) B-A: the buffer clear zeroes the page table, and 0 is a VALID slot --
+         // so a pooled cache has to put its "not resident" marker back (-1).
+@@ -1238,7 +1298,17 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+     }
+ }
+ 
++void llama_kv_cache::prepare_stream(const slot_info & sinfo, uint32_t n_kv) {
++    if (stream) {
++        stream->prepare(sinfo.idxs[0], n_kv);
++    }
++}
++
+ bool llama_kv_cache::get_can_shift() const {
++    // K-shift rewrites the cache in place, which the pages in host memory would miss
++    if (stream) {
++        return false;
++    }
+     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
+     if (model.arch == LLM_ARCH_STEP35) {
+         return false;
+@@ -1451,6 +1521,11 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
+ 
+     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+ 
++    // KV streaming: the whole pool, read through the page table
++    if (stream) {
++        n_kv = k->ne[1];
++    }
++
+     return ggml_view_4d(ctx, k,
+             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
+             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+@@ -1472,6 +1547,11 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
+ 
+     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+ 
++    // KV streaming: the whole pool, read through the page table
++    if (stream) {
++        n_kv = v->ne[1];
++    }
++
+     if (!v_trans) {
+         // note: v->nb[1] <= v->nb[2]
+         return ggml_view_4d(ctx, v,
+@@ -1665,6 +1745,233 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
+     return res;
+ }
+ 
++ggml_tensor * llama_kv_cache::build_input_kv_pages(ggml_context * ctx, uint32_t n_kv) const {
++    if (!stream) {
++        return nullptr;
++    }
++
++    // the step tags in row 0, then one page table per layer, without the pages the CPU attends (split attention); see
++    // llama_kv_stream::set_input
++    const int64_t n_pages = (int64_t) n_kv/llama_kv_stream::page_size - stream->split_pages();
++    ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_pages, 2), 1 + layers.size());
++    ggml_set_input(res);
++    ggml_set_name(res, "attn_inp_kv_stream");
++
++    return res;
++}
++
++// a decode resize sizes the slots for the pages in use plus this many, and resizes again when the context outgrows them
++static constexpr uint32_t kv_stream_headroom_pages = 16;
++
++static uint32_t kv_stream_pages(uint32_t n_cells) {
++    return (n_cells + llama_kv_stream::page_size - 1)/llama_kv_stream::page_size;
++}
++
++uint32_t llama_kv_cache::kv_stream_pages_next(uint32_t n_tokens) const {
++    // the batch goes after the used cells, or after the head if find_slot starts past them; get_n_kv pads the result
++    // (by 256, LLAMA_KV_N_PAD_MIN or, for prefill, n_pad_prefill: the largest bounds it)
++    static const uint32_t n_pad_min = [] { const char * e = getenv("LLAMA_KV_N_PAD_MIN"); return e ? (uint32_t) atoi(e) : 256u; }();
++    const uint32_t n_cells   = std::max(v_cells[0].used_max_p1(), v_heads[0]) + n_tokens;
++    const uint32_t n_pad_cur = std::max({ 256u, n_pad_min, n_pad_prefill });
++    return std::min(kv_stream_pages(get_size()), kv_stream_pages(GGML_PAD(n_cells, n_pad_cur)));
++}
++
++bool llama_kv_cache::resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) {
++    if (!stream) {
++        return false;
++    }
++
++    size_t bytes_per_cell = 0;
++    for (const auto & layer : layers) {
++        bytes_per_cell += ggml_row_size(layer.k->type, layer.k->ne[0]) + ggml_row_size(layer.v->type, layer.v->ne[0]);
++    }
++    const uint32_t n_pages = kv_stream_pages(get_size());
++
++    uint32_t n_slots = std::min(n_pages, llama_kv_stream::slots_for(resident_size, bytes_per_cell));
++    uint32_t n_ring  = 0; // the default: every page that is not resident
++    if (decode && stream->ring_packed()) {
++        // the budget holds the pool and the slots; the slots hold what streams for n_need attended pages: P pool pages
++        // and n_need - P ring pages take P*page_pool + (n_need - P)*page_ring bytes
++        const uint32_t n_need    = std::min(n_pages, kv_stream_pages_next(n_tokens) + kv_stream_headroom_pages);
++        const size_t   page_pool = bytes_per_cell*llama_kv_stream::page_size;
++        const size_t   page_ring = stream->ring_page_size();
++        // n_need - 1 pool pages and a ring of one hold them all; with less the ring takes at least 2
++        if (resident_size >= (size_t) (n_need - 1)*page_pool + page_ring) {
++            n_slots = std::min(n_pages, (uint32_t) ((resident_size - page_ring)/page_pool));
++            n_ring  = 1;
++        } else if (resident_size > (size_t) n_need*page_ring) {
++            n_slots = (uint32_t) ((resident_size - (size_t) n_need*page_ring)/(page_pool - page_ring));
++            n_ring  = n_need - n_slots;
++        } else {
++            n_slots = 0;
++        }
++    }
++    if (n_slots == stream->n_pool() && (n_ring == 0 ? stream->n_ring() + n_slots >= n_pages : stream->n_ring() == n_ring)) {
++        return true;
++    }
++    if (n_slots < std::min(n_pages, 8u)) {
++        LLAMA_LOG_ERROR("%s: %zu bytes hold %u pages, at least 8 are needed\n", __func__, resident_size, n_slots);
++        return false;
++    }
++
++    const int64_t t_start_us = ggml_time_us();
++
++    // write the resident pages back and free the pool and the slots before allocating the new ones, so that the old
++    // and new never coexist
++    stream->release_pool();
++
++    for (auto & [ctx, buf] : ctxs_bufs) {
++        buf.reset();
++    }
++
++    const int64_t n_rows = (int64_t) n_slots*llama_kv_stream::page_size;
++    const auto reshape = [&](int64_t rows) {
++        const auto set = [&](ggml_tensor * t) {
++            if (!t) {
++                return;
++            }
++            t->ne[1] = rows;
++            t->nb[2] = t->nb[1]*t->ne[1];
++            t->nb[3] = t->nb[2]*t->ne[2];
++            t->data   = nullptr;
++            t->buffer = nullptr;
++        };
++        for (auto & layer : layers) {
++            set(layer.k);
++            set(layer.v);
++            for (auto * t : layer.k_stream) {
++                set(t);
++            }
++            for (auto * t : layer.v_stream) {
++                set(t);
++            }
++        }
++    };
++    reshape(n_rows);
++
++    bool ok = true;
++    for (size_t i = 0; i < ctxs_bufs.bufs.size() && ok; ++i) {
++        auto & [ctx, buf] = ctxs_bufs.bufs[i];
++        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ctxs_bufts[i]));
++        if (buf) {
++            ggml_backend_buffer_clear(buf.get(), 0);
++        }
++        ok = buf != nullptr;
++    }
++    if (ok) {
++        try {
++            stream->set_pool(n_slots, n_ring);
++        } catch (const std::exception & e) {
++            LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
++            ok = false;
++        }
++    }
++
++    // the budget is the user's: when it does not fit, say so and leave the cache without a pool (every page is in the
++    // host store), for the caller to report and to try again before the next batch
++    if (!ok) {
++        for (auto & [ctx, buf] : ctxs_bufs) {
++            buf.reset();
++        }
++        reshape(n_rows);
++        stream->drop_pool();
++
++        size_t free = 0;
++        size_t total = 0;
++        ggml_backend_dev_memory(stream->device(), &free, &total);
++        const double MiB = 1024.0*1024.0;
++        const char * phase = decode ? "decode" : "prefill";
++        LLAMA_LOG_ERROR("%s: KV streaming: the %s pool of %u pages (%.0f MiB of the %.0f MiB %s KV budget) does not fit: "
++                "%s has %.0f MiB free of %.0f MiB. Lower the %s KV budget, or free VRAM that other processes hold. The KV "
++                "cache stays in host memory, and the next batch tries again.\n", __func__, phase, n_slots,
++                (double) n_slots*bytes_per_cell*llama_kv_stream::page_size/MiB, resident_size/MiB, phase,
++                ggml_backend_dev_name(stream->device()), free/MiB, total/MiB, phase);
++        return false;
++    }
++
++    LLAMA_LOG_DEBUG("%s: pool resized to %u pages, slots to %u pages, in %.1f ms\n", __func__, n_slots, stream->n_ring(),
++            (ggml_time_us() - t_start_us)/1000.0);
++    return true;
++}
++
++bool llama_kv_cache::kv_stream_needs_resize(uint32_t n_tokens) const {
++    if (!stream || !stream->ring_packed()) {
++        return false;
++    }
++    // at most every attended page that is not resident streams
++    return kv_stream_pages_next(n_tokens) > stream->n_pool() + stream->n_ring();
++}
++
++void llama_kv_cache::set_input_kv_pages(ggml_tensor * dst, uint32_t n_kv) const {
++    stream->set_input(dst, n_kv);
++}
++
++llama_kv_stream_attn llama_kv_cache::get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_kv,
++        uint32_t n_tokens, const slot_info & sinfo) const {
++    const int32_t ikv = map_layer_ids.at(il);
++
++    llama_kv_stream_attn res;
++
++    ggml_tensor * sk = stream->slot_k(ikv);
++    ggml_tensor * sv = stream->slot_v(ikv);
++
++    // pages that stream are copied into the layer's device slot, beside the graph
++    res.fa = stream->fa_kv_stream(ikv);
++    if (stream->synced()) {
++        res.flags |= GGML_FA_KV_STREAM_SYNC;
++    }
++
++    // the paged decode kernel takes up to decode_max_tokens query tokens (decode and speculative verification), and
++    // prefill if it can
++    if (n_tokens <= llama_kv_stream::decode_max_tokens || stream->paged_prefill()) {
++        res.k = get_k(ctx, il, n_kv, sinfo);
++        res.v = get_v(ctx, il, n_kv, sinfo);
++        // row 0 of the input holds the step tags
++        res.table   = 1 + ikv;
++        res.n_pages = (int32_t) (n_kv/llama_kv_stream::page_size - stream->split_pages());
++        res.flags  |= GGML_FA_KV_STREAM_PAGES;
++        if (n_tokens > llama_kv_stream::decode_max_tokens) {
++            res.flags |= GGML_FA_KV_STREAM_RUNS;
++        }
++        if (stream->split_pages() > 0) {
++            res.split      = stream->split(ikv);
++            res.split_rows = (int64_t) stream->split_pages()*llama_kv_stream::page_size;
++            res.flags     |= GGML_FA_KV_STREAM_SPLIT;
++        }
++        if (stream->synced()) {
++            // the ring (the slot) has the row layout of the pool views
++            GGML_ASSERT(sk->nb[1] == layers[ikv].k->nb[1] && sv->nb[1] == layers[ikv].v->nb[1]);
++            res.ring        = stream->slot_raw(ikv);
++            res.ring_v_offs = stream->slot_v_offs();
++        }
++        return res;
++    }
++
++    // a contiguous copy of the attended pages in the layer's device slot: the graph copies the resident pages, after
++    // this ubatch's K/V were stored
++    const auto & layer = layers[ikv];
++    for (const auto & r : stream->runs(n_kv)) {
++        const int64_t rows = (int64_t) r.n*llama_kv_stream::page_size;
++        const int64_t src0 = (int64_t) r.slot*llama_kv_stream::page_size;
++        const int64_t dst0 = (int64_t) r.page*llama_kv_stream::page_size;
++        ggml_build_forward_expand(gf, ggml_cpy(ctx,
++            ggml_view_2d(ctx, layer.k, layer.k->ne[0], rows, layer.k->nb[1], src0*layer.k->nb[1]),
++            ggml_view_2d(ctx, sk,      layer.k->ne[0], rows, sk->nb[1],      dst0*sk->nb[1])));
++        ggml_build_forward_expand(gf, ggml_cpy(ctx,
++            ggml_view_2d(ctx, layer.v, layer.v->ne[0], rows, layer.v->nb[1], src0*layer.v->nb[1]),
++            ggml_view_2d(ctx, sv,      layer.v->ne[0], rows, sv->nb[1],      dst0*sv->nb[1])));
++    }
++
++    res.k = ggml_view_4d(ctx, sk,
++            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, 1,
++            ggml_row_size(sk->type, hparams.n_embd_head_k(il)), sk->nb[1], ggml_nbytes(sk), 0);
++    res.v = ggml_view_4d(ctx, sv,
++            hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, 1,
++            ggml_row_size(sv->type, hparams.n_embd_head_v(il)), sv->nb[1], ggml_nbytes(sv), 0);
++
++    return res;
++}
++
+ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+     const uint32_t n_tokens = ubatch->n_tokens;
+     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
+@@ -1672,6 +1979,13 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+     int64_t * data = (int64_t *) dst->data;
+ 
++    if (stream) {
++        for (uint32_t i = 0; i < sinfo.size(); ++i) {
++            data[i] = stream->row(sinfo.idxs[0][i]);
++        }
++        return;
++    }
++
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const int64_t offs = sinfo.strm[s]*get_size();
+ 
+@@ -1688,7 +2002,11 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+     int64_t * data = (int64_t *) dst->data;
+ 
+-    if (!v_trans) {
++    if (stream) {
++        for (uint32_t i = 0; i < sinfo.size(); ++i) {
++            data[i] = stream->row(sinfo.idxs[0][i]);
++        }
++    } else if (!v_trans) {
+         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+             const int64_t offs = sinfo.strm[s]*get_size();
+ 
+@@ -2279,7 +2597,9 @@ size_t llama_kv_cache::total_size() const {
+     size_t size = 0;
+ 
+     for (const auto & [_, buf] : ctxs_bufs) {
+-        size += ggml_backend_buffer_get_size(buf.get());
++        if (buf) {
++            size += ggml_backend_buffer_get_size(buf.get());
++        }
+     }
+ 
+     return size;
+@@ -2430,6 +2750,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+         return;
+     }
+ 
++    // a cache without SWA can be rolled back to any position with seq_rm, so it holds no partial state: a partial save
++    // writes nothing (the SWA cache of llama_kv_cache_iswa still writes its cells)
+     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
+         return;
+     }
+@@ -2518,6 +2840,7 @@ const slot_info_vec_t *   sinfos_in) {
+         return;
+     }
+ 
++    // see state_write: no partial state without SWA
+     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
+         return;
+     }
+@@ -2646,7 +2969,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+         for (const auto & range : cr.data) {
+             const size_t range_size = range.second - range.first;
+             const size_t buf_size = range_size * k_size_row;
+-            io.write_tensor(k, range.first * k_size_row, buf_size);
++            if (stream) {
++                std::vector<uint8_t> buf(buf_size);
++                stream->get_rows(&layer - layers.data(), false, range.first, range.second, buf.data());
++                io.write(buf.data(), buf_size);
++            } else {
++                io.write_tensor(k, range.first * k_size_row, buf_size);
++            }
+         }
+     }
+ 
+@@ -2673,7 +3002,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+             for (const auto & range : cr.data) {
+                 const size_t range_size = range.second - range.first;
+                 const size_t buf_size = range_size * v_size_row;
+-                io.write_tensor(v, range.first * v_size_row, buf_size);
++                if (stream) {
++                    std::vector<uint8_t> buf(buf_size);
++                    stream->get_rows(&layer - layers.data(), true, range.first, range.second, buf.data());
++                    io.write(buf.data(), buf_size);
++                } else {
++                    io.write_tensor(v, range.first * v_size_row, buf_size);
++                }
+             }
+         }
+     } else {
+@@ -2976,7 +3311,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+         }
+ 
+         for (const auto & r : runs) {
+-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
++            if (stream) {
++                std::vector<uint8_t> buf((size_t) (r.to - r.from) * k_size_row);
++                io.read(buf.data(), buf.size());
++                stream->set_rows(&layer - layers.data(), false, r.from, r.to, buf.data());
++            } else {
++                io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
++            }
+         }
+     }
+ 
+@@ -3010,7 +3351,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+             }
+ 
+             for (const auto & r : runs) {
+-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
++                if (stream) {
++                    std::vector<uint8_t> buf((size_t) (r.to - r.from) * v_size_row);
++                    io.read(buf.data(), buf.size());
++                    stream->set_rows(&layer - layers.data(), true, r.from, r.to, buf.data());
++                } else {
++                    io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
++                }
+             }
+         }
+     } else {
+@@ -3108,10 +3455,38 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+         return;
+     }
+ 
+-    const auto & cells = v_cells[strm];
+-
+     const uint32_t cell_count = sinfo.size();
+ 
++    // KV streaming: k_stream/v_stream are the device pool (pool rows, not cells), so zero the cells where they live
++    // (host store or pool slot) through the stream instead
++    if (stream) {
++        for (const auto & layer : layers) {
++            const int32_t ikv = &layer - layers.data();
++            for (const bool is_v : { false, true }) {
++                const ggml_tensor * t = is_v ? layer.v_stream[strm] : layer.k_stream[strm];
++                if (!t) {
++                    continue;
++                }
++                const uint32_t n_embd = is_v ? hparams.n_embd_v_gqa(layer.il) : hparams.n_embd_k_gqa(layer.il);
++                const ggml_type type  = t->type;
++                std::vector<uint8_t> zeros;
++                for (uint32_t i = 0; i < cell_count; ) {
++                    const uint32_t c0 = sinfo.idxs[0][i];
++                    uint32_t n = 1;
++                    while (i + n < cell_count && sinfo.idxs[0][i + n] == c0 + n) {
++                        ++n;
++                    }
++                    zeros.assign((size_t) n*ggml_row_size(type, n_embd), 0);
++                    stream->set_rows(ikv, is_v, c0, c0 + n, zeros.data());
++                    i += n;
++                }
++            }
++        }
++        return;
++    }
++
++    const auto & cells = v_cells[strm];
++
+     const bool is_contiguous = sinfo.is_contiguous();
+ 
+     for (const auto & layer : layers) {
+@@ -3245,6 +3620,8 @@ bool llama_kv_cache_context::apply() {
+     // used cells instead would leave a kernel reading unmapped VA (a GPU fault, not an error).  The used
+     // extent goes along as the windowed KV's spill boundary (issue #314 F7).
+     kv->grow_regions(n_kv, kv->get_n_kv_used(sinfos[i_cur]));
++    // not in apply_ubatch: prepare() applies every ubatch of a batch to find their slots, then undoes them
++    kv->prepare_stream(sinfos[i_cur], n_kv);
+ 
+     return true;
+ }
+@@ -3279,6 +3656,22 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
+     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+ }
+ 
++const llama_kv_stream * llama_kv_cache_context::get_kv_stream() const {
++    return kv->get_kv_stream();
++}
++
++llama_kv_stream_attn llama_kv_cache_context::get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_tokens) const {
++    return kv->get_kv_stream_attn(ctx, gf, il, n_kv, n_tokens, sinfos[i_cur]);
++}
++
++ggml_tensor * llama_kv_cache_context::build_input_kv_pages(ggml_context * ctx) const {
++    return kv->build_input_kv_pages(ctx, n_kv);
++}
++
++void llama_kv_cache_context::set_input_kv_pages(ggml_tensor * dst) const {
++    kv->set_input_kv_pages(dst, n_kv);
++}
++
+ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
+     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+ }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index f6ffbd593..c25928c19 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -3,6 +3,7 @@
+ #include "llama-batch.h"
+ #include "llama-graph.h"
+ #include "llama-kv-cells.h"
++#include "llama-kv-stream.h"
+ #include "llama-memory.h"
+ 
+ #include <functional>
+@@ -135,7 +136,10 @@ public:
+         // by evicting the sequence's oldest cells when position-based reclaim cannot place the batch
+         // (issue #297).  false for every other cache, INCLUDING a model's own sliding-window attention,
+         // where a cell inside the window must never be reused.
+-                         bool   swa_ring = false);
++                         bool   swa_ring = false,
++        // KV streaming (llama-kv-stream.h): device bytes for resident pages, 0 = disabled
++                     size_t   stream_resident_size = 0,
++                     size_t   stream_resident_size_decode = 0);
+ 
+     ~llama_kv_cache();
+ 
+@@ -202,6 +206,13 @@ public:
+     // wip/kv-residency (TODO #118) B-A: the attendance pool's device VRAM and pinned host mirror bytes
+     void kv_pool_bytes(size_t & vram, size_t & ram) const override;
+ 
++    llama_kv_stream * get_kv_stream() override { return stream.get(); }
++    bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) override;
++    bool kv_stream_needs_resize(uint32_t n_tokens) const override;
++
++    // KV streaming: the pages attended once a batch of n_tokens is placed (at most)
++    uint32_t kv_stream_pages_next(uint32_t n_tokens) const;
++
+     // state write/load
+ 
+     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+@@ -303,6 +314,11 @@ public:
+     ggml_tensor * get_k_scale(int32_t il) const;
+     ggml_tensor * get_v_scale(int32_t il) const;
+ 
++    // KV streaming: what layer il attends (see llama_kv_stream)
++    // ubatches the paged decode kernel takes read the pool through a page table, larger ones a gather of the pages
++    llama_kv_stream_attn get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_kv, uint32_t n_tokens,
++            const slot_info & sinfo) const;
++
+     // store k_cur and v_cur in the cache based on the provided head location
+     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
+     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+@@ -331,6 +347,9 @@ public:
+     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+ 
++    // KV streaming: place the pages of an applied ubatch that is about to be computed
++    void prepare_stream(const slot_info & sinfo, uint32_t n_kv);
++
+     //
+     // input API
+     //
+@@ -343,6 +362,10 @@ public:
+ 
+     // llama_memory_i: the graph entries (nodes + leafs) the Hadamard rotation adds to every graph
+     uint32_t graph_extra_entries() const override;
++    // KV streaming: the kv-stream input (ggml_flash_attn_ext_set_kv_stream), the step tags and the page tables of all
++    // layers, I32 [max(n_pages, 2), 1 + n_layer] (llama_kv_stream::set_input); nullptr without streaming
++    ggml_tensor * build_input_kv_pages(ggml_context * ctx, uint32_t n_kv) const;
++    void          set_input_kv_pages(ggml_tensor * dst, uint32_t n_kv) const;
+ 
+     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+@@ -524,6 +547,8 @@ private:
+             uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
+             const char * name_tag);
+     void kv_pool_init_tables(bool no_alloc, const char * func);
++    // their buffer types: with KV streaming the buffers are null after a pool that could not be allocated
++    std::vector<ggml_backend_buffer_type_t> ctxs_bufts;
+ 
+     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
+     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
+@@ -570,6 +595,9 @@ private:
+     // model layer id -> KV cache layer id
+     std::unordered_map<int32_t, int32_t> map_layer_ids;
+ 
++    // KV streaming, null if disabled
++    std::unique_ptr<llama_kv_stream> stream;
++
+     size_t total_size() const;
+ 
+     size_t size_k_bytes() const;
+@@ -677,6 +705,9 @@ public:
+ 
+     ggml_tensor * get_k_scale(int32_t il) const;
+     ggml_tensor * get_v_scale(int32_t il) const;
++    // KV streaming (see llama_kv_cache::get_kv_stream_attn)
++    const llama_kv_stream * get_kv_stream() const;
++    llama_kv_stream_attn get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_tokens) const;
+ 
+     // store k_cur and v_cur in the cache based on the provided head location
+     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
+@@ -696,6 +727,9 @@ public:
+     std::vector<ggml_tensor *> get_k_rot() const;
+     std::vector<ggml_tensor *> get_v_rot() const;
+ 
++    ggml_tensor * build_input_kv_pages(ggml_context * ctx) const;
++    void          set_input_kv_pages(ggml_tensor * dst) const;
++
+     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+ 
+diff --git a/src/llama-kv-park.cpp b/src/llama-kv-park.cpp
+index 9b2b331c5..ee0e389cb 100644
+--- a/src/llama-kv-park.cpp
++++ b/src/llama-kv-park.cpp
+@@ -536,7 +536,8 @@ bool llama_kv_cache::seq_compact(llama_seq_id seq_id) {
+ bool llama_kv_cache::can_park() const {
+     // shared cells (another cache reads them), a transposed V, or a sliding-window cache, which reuses the cells that fall
+     // out of a sequence's window -- another sequence's included -- so it cannot keep cells off limits
+-    return n_stream == 1 && other == nullptr && v_cells_impl.use_count() == 1 && !v_trans && n_swa == 0;
++    // KV streaming: cells are rows of streamed pages, not where parking expects them
++    return n_stream == 1 && other == nullptr && v_cells_impl.use_count() == 1 && !v_trans && n_swa == 0 && !stream;
+ }
+ 
+ // seq_rm's scan for one sequence, bounded by the parked region (patch-restructure T5: moved out of `seq_rm`).
+diff --git a/src/llama-kv-region.cpp b/src/llama-kv-region.cpp
+index a35cdc444..e97f1c452 100644
+--- a/src/llama-kv-region.cpp
++++ b/src/llama-kv-region.cpp
+@@ -1262,6 +1262,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::kv_memory_breakdown
+     // (a pool mirror that is really host RAM, and a windowed buffer that only commits its resident share), so
+     // it walks the buffers itself instead of calling the helper.
+     for (const auto & [ctx, buf] : ctxs_bufs.bufs) {
++        if (!buf) {
++            // KV streaming: a pool resize that did not fit leaves the pool's buffers released
++            continue;
++        }
+         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+ 
+         // wip/kv-residency (TODO #118) B-A: in pool mode the CELL-INDEXED tensors are the pool's pinned host
+@@ -1297,6 +1301,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::kv_memory_breakdown
+         }
+     }
+ 
++    // kv-stream: the host store and the device slots are the stream's own buffers, outside ctxs_bufs
++    if (stream) {
++        for (const auto & [buft, size] : stream->memory_breakdown()) {
++            ret[buft] += size;
++        }
++    }
++
+     return ret;
+ }
+ 
+diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
+new file mode 100644
+index 000000000..96624892c
+--- /dev/null
++++ b/src/llama-kv-stream.cpp
+@@ -0,0 +1,1131 @@
++#include "llama-kv-stream.h"
++
++#include "llama-impl.h"
++
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++
++static inline void cpu_relax() {
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#else
++    std::this_thread::yield();
++#endif
++}
++
++llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_slots, uint32_t n_slots_decode, uint32_t kv_size,
++        ggml_backend_dev_t dev, bool no_alloc) :
++    layers(layers), n_slots(n_slots), kv_size(kv_size), n_pages((kv_size + page_size - 1)/page_size), dev(dev) {
++    GGML_ASSERT(!layers.empty());
++
++    for (const auto & l : layers) {
++        // the device slots share one row layout
++        if (l.k->ne[0] != layers[0].k->ne[0] || l.v->ne[0] != layers[0].v->ne[0]) {
++            throw std::runtime_error("KV streaming requires the same K/V width in every layer");
++        }
++    }
++
++    size_t size = 0;
++    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
++        host_offs.push_back(size);
++        size += (size_t) n_pages*page_size*(row_size(ikv, false) + row_size(ikv, true));
++    }
++
++    ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
++    if (!buft) {
++        buft = ggml_backend_cpu_buffer_type();
++    }
++    host_size = size;
++    host_buf.reset(ggml_backend_buft_alloc_buffer(buft, no_alloc ? 0 : size));
++    if (!host_buf) {
++        throw std::runtime_error("failed to allocate the KV stream host store");
++    }
++
++    // two device slots, each the size of a layer until set_backend knows whether prefill reads the pages in place
++    alloc_slots((int64_t) n_pages*page_size, no_alloc);
++
++    // pages stream when a phase's pool cannot hold the context: the prefill pool, or the decode budget, which holds the
++    // pool and the slots (at least one ring page)
++    const bool streams = n_slots < n_pages || (n_slots_decode > 0 && n_slots_decode <= n_pages);
++    if (streams) {
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++        auto get_iface = (ggml_backend_copy_engine_get_iface_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_copy_engine");
++        if (!get_iface) {
++            throw std::runtime_error(format("KV streaming: the resident budgets cannot hold all %u pages, and %s has no "
++                                            "copy engine to stream the rest", n_pages, ggml_backend_dev_name(dev)));
++        }
++        ce_iface = get_iface();
++        if (!no_alloc) {
++            ce    = ce_iface->init(dev, n_events);
++            flags = (uint32_t *) ce_iface->alloc_shared(ce, 2*layers.size()*sizeof(uint32_t));
++        }
++    }
++
++    page_slot.assign(n_pages, -1);
++    slot_page.assign(n_slots, -1);
++    page_ring.assign(n_pages, -1);
++    dirty.assign(n_pages, 0);
++    saved.assign(n_pages, 0);
++
++    const char * debug = getenv("LLAMA_KV_STREAM_DEBUG");
++    debug_rotate = debug && strcmp(debug, "rotate") == 0;
++
++    if (const char * timeout = getenv("LLAMA_KV_STREAM_TIMEOUT")) {
++        timeout_us = (int64_t) (atof(timeout)*1e6);
++    }
++    if (const char * frac = getenv("LLAMA_KV_SPLIT")) {
++        if (strcmp(frac, "auto") == 0) {
++            tuner.on   = true;
++            split_frac = split_step; // only to enable the split below; the tuner starts at 0
++        } else {
++            split_frac = std::clamp((float) atof(frac), 0.0f, 1.0f);
++        }
++    }
++    split_threads = std::max(1, (int) std::thread::hardware_concurrency()*2/3);
++    if (const char * threads = getenv("LLAMA_KV_SPLIT_THREADS")) {
++        split_threads = std::max(1, atoi(threads));
++    }
++    split_desc.resize(layers.size());
++    fa_desc.resize(layers.size());
++    if (debug_rotate && n_slots < n_pages) {
++        LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM_DEBUG=rotate needs a pool that holds the context, ignored\n", __func__);
++        debug_rotate = false;
++    }
++
++    LLAMA_LOG_INFO("%s: %u of %u pages resident (%u tokens), %10s host store = %8.2f MiB, slots = %8.2f MiB%s\n", __func__,
++            n_slots, n_pages, n_slots*page_size, ggml_backend_buffer_name(host_buf.get()), size/1024.0/1024.0,
++            ggml_backend_buffer_get_size(slots_buf.get())/1024.0/1024.0, debug_rotate ? " (debug: rotate)" : "");
++    if (n_slots_decode > 0) {
++        // the decode budget also holds the slots of the pages that stream, so its pool shrinks as more of them stream
++        LLAMA_LOG_INFO("%s: between prefills, the decode budget holds up to %u of %u pages (%u tokens)\n", __func__,
++                std::min(n_slots_decode, n_pages), n_pages, std::min(n_slots_decode, n_pages)*page_size);
++    }
++    if (streams) {
++        LLAMA_LOG_INFO("%s: the other pages stream from the host store into the ubatches that attend them\n", __func__);
++    }
++}
++
++llama_kv_stream::~llama_kv_stream() {
++    {
++        std::lock_guard<std::mutex> lock(mtx);
++        stop = true;
++    }
++    cv.notify_all();
++    split_cv.notify_all();
++    if (copier.joinable()) {
++        copier.join();
++    }
++    if (publisher.joinable()) {
++        publisher.join();
++    }
++    if (splitter.joinable()) {
++        splitter.join();
++    }
++    if (split_pool) {
++        ggml_threadpool_free(split_pool);
++    }
++    for (auto & j : jobs) {
++        if (j.wb) {
++            ggml_backend_event_free(j.wb);
++        }
++    }
++    if (wb_pending) {
++        ggml_backend_event_free(wb_pending);
++    }
++    if (ce) {
++        ce_iface->free(ce);
++    }
++}
++
++uint32_t llama_kv_stream::slots_for(size_t bytes, size_t bytes_per_cell) {
++    return (uint32_t) std::min<size_t>(bytes/(bytes_per_cell*page_size), UINT32_MAX);
++}
++
++void llama_kv_stream::alloc_slots(int64_t rows, bool no_alloc) {
++    slots_buf.reset();
++    ggml_init_params params = {
++        /*.mem_size   =*/ 6*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    slots_ctx.reset(ggml_init(params));
++
++    // A slot is one byte tensor (the ring source of ggml_flash_attn_ext_set_kv_stream: a graph copy to another backend
++    // carries it along) holding the K rows from byte 0 and the V rows from ring_v_offs; k and v are typed tensors placed
++    // inside it.
++    ggml_backend_buffer_type_t buft_dev = ggml_backend_buffer_get_type(layers[0].k->buffer);
++    const size_t align = ggml_backend_buft_get_alignment(buft_dev);
++    const size_t size_k = ggml_row_size(layers[0].k->type, layers[0].k->ne[0])*rows;
++    const size_t size_v = ggml_row_size(layers[0].v->type, layers[0].v->ne[0])*rows;
++    ring_v_offs = (int64_t) GGML_PAD(size_k, align);
++    for (int s = 0; s < 2; ++s) {
++        slots[s].raw = ggml_new_tensor_1d(slots_ctx.get(), GGML_TYPE_I8, ring_v_offs + (int64_t) size_v);
++        slots[s].k   = ggml_new_tensor_2d(slots_ctx.get(), layers[0].k->type, layers[0].k->ne[0], rows);
++        slots[s].v   = ggml_new_tensor_2d(slots_ctx.get(), layers[0].v->type, layers[0].v->ne[0], rows);
++        ggml_format_name(slots[s].raw, "kv_stream_slot%d", s);
++        ggml_format_name(slots[s].k,   "kv_stream_slot_k%d", s);
++        ggml_format_name(slots[s].v,   "kv_stream_slot_v%d", s);
++    }
++
++    if (no_alloc) {
++        // dummy buffer, so that the scheduler does not try to allocate the slots
++        slots_buf.reset(ggml_backend_buft_alloc_buffer(buft_dev, 0));
++        for (ggml_tensor * t = ggml_get_first_tensor(slots_ctx.get()); t; t = ggml_get_next_tensor(slots_ctx.get(), t)) {
++            t->buffer = slots_buf.get();
++        }
++    } else {
++        const size_t size_raw = GGML_PAD(ggml_nbytes(slots[0].raw), align);
++        slots_buf.reset(ggml_backend_buft_alloc_buffer(buft_dev, 2*size_raw));
++        if (slots_buf) {
++            char * base = (char *) ggml_backend_buffer_get_base(slots_buf.get());
++            for (int s = 0; s < 2; ++s) {
++                char * p = base + s*size_raw;
++                if (ggml_backend_tensor_alloc(slots_buf.get(), slots[s].raw, p) != GGML_STATUS_SUCCESS ||
++                    ggml_backend_tensor_alloc(slots_buf.get(), slots[s].k,   p) != GGML_STATUS_SUCCESS ||
++                    ggml_backend_tensor_alloc(slots_buf.get(), slots[s].v,   p + ring_v_offs) != GGML_STATUS_SUCCESS) {
++                    slots_buf.reset();
++                    break;
++                }
++            }
++        }
++    }
++    if (!slots_buf) {
++        throw std::runtime_error("failed to allocate the KV stream device slots");
++    }
++    ggml_backend_buffer_clear(slots_buf.get(), 0);
++}
++
++std::map<ggml_backend_buffer_type_t, size_t> llama_kv_stream::memory_breakdown() const {
++    std::map<ggml_backend_buffer_type_t, size_t> ret;
++    if (host_buf) {
++        ret[ggml_backend_buffer_get_type(host_buf.get())] += host_size;
++    }
++    if (slots_buf && slots[0].raw) {
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(slots_buf.get());
++        const size_t size = ggml_backend_buffer_get_size(slots_buf.get());
++        ret[buft] += size > 0 ? size : 2*GGML_PAD(ggml_nbytes(slots[0].raw), ggml_backend_buft_get_alignment(buft));
++    }
++    return ret;
++}
++
++void llama_kv_stream::set_backend(ggml_backend_t backend, int64_t n_head) {
++    this->backend = backend;
++
++    // does the backend's attention take paged K/V for a prefill ubatch too? then prefill needs no gathers
++    ggml_init_params params = {
++        /*.mem_size   =*/ 32*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++
++    const ggml_tensor * pk = layers[0].k;
++    const ggml_tensor * pv = layers[0].v;
++    const int64_t d    = 256;
++    const int64_t n_kv = pk->ne[0]/d;
++    const int64_t nb   = 512;
++
++    auto heads = [&](const ggml_tensor * pool) {
++        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), pool->type, pool->ne[0], pool->ne[1]);
++        return ggml_view_4d(ctx.get(), t, d, t->ne[1], n_kv, 1, t->nb[1], ggml_row_size(t->type, d), ggml_nbytes(t), 0);
++    };
++    ggml_tensor * q     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, nb, n_head, 1);
++    ggml_tensor * mask  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, page_size, nb, 1, 1);
++    // the kv-stream input: the step tags, then one page table of one page
++    ggml_tensor * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, 2);
++    ggml_tensor * fa    = ggml_flash_attn_ext(ctx.get(), q, heads(pk), heads(pv), mask, 1.0f, 0.0f, 0.0f);
++    ggml_fa_page_run  probe_run  = { 0, 0, 1, 1 };
++    ggml_fa_page_runs probe_runs = { 1, &probe_run };
++    ggml_fa_kv_stream probe_kvs  = {};
++    probe_kvs.runs = &probe_runs;
++    ggml_flash_attn_ext_set_kv_stream(fa, input, nullptr, 0, 1, 1, page_size, &probe_kvs,
++            GGML_FA_KV_STREAM_PAGES | GGML_FA_KV_STREAM_RUNS);
++    ggml_prec_set_acc(fa, GGML_PREC_F32);
++
++    prefill_paged = ggml_backend_supports_op(backend, fa);
++    LLAMA_LOG_INFO("%s: prefill attends %s\n", __func__, prefill_paged ? "the pages directly" : "gathers of the pages");
++
++    // decode always attends the pages directly. A backend that declines it would leave the op to the CPU, whose copy
++    // of the device ring is taken when the split starts, before the copy engine has filled it: wrong attention, so
++    // refuse here instead
++    {
++        ggml_tensor * qd = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, 1, n_head, 1);
++        ggml_tensor * md = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, page_size, 1, 1, 1);
++        ggml_tensor * fd = ggml_flash_attn_ext(ctx.get(), qd, heads(pk), heads(pv), md, 1.0f, 0.0f, 0.0f);
++        uint32_t probe_u = 0;
++        ggml_fa_kv_stream probe_kvsd = {};
++        probe_kvsd.ready    = &probe_u;
++        probe_kvsd.consumed = &probe_u;
++        ggml_flash_attn_ext_set_kv_stream(fd, input, nullptr, 0, 1, 1, page_size, &probe_kvsd,
++                GGML_FA_KV_STREAM_PAGES | GGML_FA_KV_STREAM_SYNC);
++        ggml_prec_set_acc(fd, GGML_PREC_F32);
++        if (!ggml_backend_supports_op(backend, fd)) {
++            throw std::runtime_error(std::string("KV streaming: ") + ggml_backend_name(backend) +
++                    " does not attend paged K/V for decode with this model's attention shape");
++        }
++    }
++
++    // split attention: does the backend's decode attention merge a part from the CPU?
++    if (split_frac > 0.0f && !split_q) {
++        bool ok = ce && prefill_paged && !debug_rotate;
++        if (ok) {
++            ggml_tensor * q1   = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, 1, n_head, 1);
++            ggml_tensor * m1   = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, page_size, 1, 1, 1);
++            ggml_tensor * fa1  = ggml_flash_attn_ext(ctx.get(), q1, heads(pk), heads(pv), m1, 1.0f, 0.0f, 0.0f);
++            float    probe_f = 0.0f;
++            uint32_t probe_u = 0;
++            ggml_fa_split probe_split = { &probe_f, &probe_u, &probe_f, &probe_f, &probe_u, 1.0f };
++            ggml_fa_kv_stream probe_kvs1 = {};
++            probe_kvs1.split = &probe_split;
++            ggml_flash_attn_ext_set_kv_stream(fa1, input, nullptr, 0, 1, 1, page_size, &probe_kvs1,
++                    GGML_FA_KV_STREAM_PAGES | GGML_FA_KV_STREAM_SPLIT);
++            ggml_prec_set_acc(fa1, GGML_PREC_F32);
++            ok = ggml_backend_supports_op(backend, fa1);
++        }
++        if (ok) {
++            const size_t n_layer = layers.size();
++            const size_t rows    = (size_t) decode_max_tokens*n_head; // (query token, head) rows per layer
++            split_n_head = n_head;
++            split_q     = (float *)    ce_iface->alloc_shared(ce, n_layer*rows*d*sizeof(float));
++            split_out   = (float *)    ce_iface->alloc_shared(ce, n_layer*rows*d*sizeof(float));
++            split_lse   = (float *)    ce_iface->alloc_shared(ce, n_layer*rows*sizeof(float));
++            split_flags = (uint32_t *) ce_iface->alloc_shared(ce, 2*n_layer*sizeof(uint32_t));
++            for (size_t ikv = 0; ikv < n_layer; ++ikv) {
++                split_desc[ikv] = { split_q + ikv*rows*d, split_flags + ikv, split_out + ikv*rows*d, split_lse + ikv*rows,
++                    split_flags + n_layer + ikv, split_desc[ikv].scale };
++            }
++            if (tuner.on) {
++                split_frac = 0.0f;
++                LLAMA_LOG_INFO("%s: split attention: the CPU (%d threads) attends a measured share of the pages that "
++                        "would stream (auto), shared buffers %.2f MiB\n", __func__, split_threads,
++                        n_layer*rows*(2*d + 1)*sizeof(float)/1024.0/1024.0);
++            } else {
++                LLAMA_LOG_INFO("%s: split attention: the CPU (%d threads) attends %.0f%% of the pages that would stream, "
++                        "shared buffers %.2f MiB\n", __func__, split_threads, 100.0*split_frac,
++                        n_layer*rows*(2*d + 1)*sizeof(float)/1024.0/1024.0);
++            }
++        } else {
++            LLAMA_LOG_WARN("%s: LLAMA_KV_SPLIT is set, but %s; split attention is off\n", __func__,
++                    !ce ? "no pages stream" : !prefill_paged ? "the backend does not attend pages directly" :
++                    debug_rotate ? "LLAMA_KV_STREAM_DEBUG=rotate is set" : "the backend's attention does not merge a CPU part");
++            split_frac = 0.0f;
++            tuner.on   = false;
++        }
++    }
++
++    // Without gathers, a slot only holds the pages that stream, packed: the attended pages that are not resident. The
++    // pool is full of attended pages whenever any page streams (free slots take attended pages first, and pages outside
++    // the attended range leave fewer to attend), so at most n_pages - n_slots stream per ubatch.
++    // With no_alloc (memory fitting) the slots are only resized, so memory_breakdown counts what a real context takes.
++    if (prefill_paged && !debug_rotate) {
++        const bool     no_alloc = ggml_backend_buffer_get_size(slots_buf.get()) == 0;
++        const uint32_t n_ring   = std::max<uint32_t>(1, n_pages > n_slots ? n_pages - n_slots : 1);
++        alloc_slots((int64_t) n_ring*page_size, no_alloc);
++        if (!no_alloc) {
++            LLAMA_LOG_INFO("%s: slots hold %u streamed pages, %8.2f MiB\n", __func__, n_ring,
++                    ggml_backend_buffer_get_size(slots_buf.get())/1024.0/1024.0);
++        }
++    }
++}
++
++size_t llama_kv_stream::row_size(int32_t ikv, bool is_v) const {
++    const ggml_tensor * t = is_v ? layers[ikv].v : layers[ikv].k;
++    return ggml_row_size(t->type, t->ne[0]);
++}
++
++char * llama_kv_stream::host(int32_t ikv, bool is_v, uint32_t page) const {
++    char * base = (char *) ggml_backend_buffer_get_base(host_buf.get()) + host_offs[ikv];
++    if (is_v) {
++        base += (size_t) n_pages*page_size*row_size(ikv, false);
++    }
++    return base + (size_t) page*page_size*row_size(ikv, is_v);
++}
++
++void llama_kv_stream::zero_host(uint32_t page) {
++    // rows nobody wrote are masked, but must not hold NaNs (0*NaN in P*V)
++    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
++        memset(host(ikv, false, page), 0, page_size*row_size(ikv, false));
++        memset(host(ikv, true,  page), 0, page_size*row_size(ikv, true));
++    }
++    saved[page] = 1;
++}
++
++void llama_kv_stream::assign(uint32_t page, uint32_t slot) {
++    GGML_ASSERT(page_slot[page] < 0 && slot_page[slot] < 0);
++
++    page_slot[page] = slot;
++    slot_page[slot] = page;
++    dirty[page] = 0;
++    layout_id++;
++
++    if (saved[page]) {
++        GGML_ASSERT(backend && "llama_kv_stream: no backend for page moves");
++        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
++            for (bool is_v : { false, true }) {
++                const size_t bytes = page_size*row_size(ikv, is_v);
++                ggml_backend_tensor_set_async(backend, is_v ? layers[ikv].v : layers[ikv].k, host(ikv, is_v, page), slot*bytes, bytes);
++            }
++        }
++    }
++}
++
++void llama_kv_stream::evict(uint32_t page) {
++    const int32_t slot = page_slot[page];
++    GGML_ASSERT(slot >= 0);
++
++    if (dirty[page]) {
++        GGML_ASSERT(backend && "llama_kv_stream: no backend for page moves");
++        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
++            for (bool is_v : { false, true }) {
++                const size_t bytes = page_size*row_size(ikv, is_v);
++                const ggml_tensor * t = is_v ? layers[ikv].v : layers[ikv].k;
++                // with the copy engine, a DMA write-back can deadlock with its copies (kvstream/design/copy-stall.md)
++                if (!ce || !ce_iface->copy_to_host(backend, host(ikv, is_v, page), (const char *) t->data + slot*bytes, bytes)) {
++                    ggml_backend_tensor_get_async(backend, t, host(ikv, is_v, page), slot*bytes, bytes);
++                }
++            }
++        }
++        saved[page] = 1;
++        dirty[page] = 0;
++
++        // the copies that stream this page must wait for the write-back
++        if (ce) {
++            if (!wb_pending) {
++                wb_pending = ggml_backend_event_new(dev);
++            }
++            ggml_backend_event_record(wb_pending, backend);
++        }
++    }
++
++    page_slot[page] = -1;
++    slot_page[slot] = -1;
++    layout_id++;
++}
++
++void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv) {
++    GGML_ASSERT(n_kv % page_size == 0);
++
++    n_prepared++;
++
++    const uint32_t n_att = std::min(n_kv/page_size, n_pages);
++
++    std::vector<uint8_t> written(n_pages, 0);
++    for (uint32_t c : cells) {
++        written[c/page_size] = 1;
++    }
++
++    if (debug_rotate) {
++        // every page moves: write back the resident ones, then bring the needed ones into rotated slots
++        rotation++;
++        for (uint32_t p = 0; p < n_pages; ++p) {
++            if (page_slot[p] >= 0) {
++                evict(p);
++            }
++        }
++        for (uint32_t p = 0; p < n_pages; ++p) {
++            if (p < n_att || written[p]) {
++                assign(p, (p + rotation) % n_slots);
++            }
++        }
++    } else {
++        uint32_t free_slot = 0;
++        auto next_free = [&]() {
++            while (free_slot < n_slots && slot_page[free_slot] >= 0) {
++                free_slot++;
++            }
++            return free_slot;
++        };
++
++        // the written pages are resident: evict the oldest other page if there is no free slot
++        for (uint32_t p = 0; p < n_pages; ++p) {
++            if (!written[p] || page_slot[p] >= 0) {
++                continue;
++            }
++            uint32_t slot = next_free();
++            if (slot == n_slots) {
++                uint32_t victim = 0;
++                while (victim < n_pages && (page_slot[victim] < 0 || written[victim])) {
++                    victim++;
++                }
++                GGML_ASSERT(victim < n_pages && "llama_kv_stream: the pool is smaller than a ubatch");
++                slot = page_slot[victim];
++                evict(victim);
++            }
++            assign(p, slot);
++        }
++
++        // free slots take the newest attended pages
++        for (uint32_t p = n_att; p-- > 0 && next_free() < n_slots; ) {
++            if (page_slot[p] < 0) {
++                assign(p, next_free());
++            }
++        }
++    }
++
++    for (uint32_t c : cells) {
++        dirty[c/page_size] = 1;
++    }
++
++    // the attended pages that are not resident stream: packed for the decode kernel, in place for a gather
++    const bool decode = cells.size() <= decode_max_tokens || prefill_paged;
++
++    std::fill(page_ring.begin(), page_ring.end(), -1);
++    n_streamed = 0;
++
++    // split attention: the CPU takes its share of the pages that would stream, the oldest ones, while they form one
++    // block from the first page (the oldest pages are the first to leave the pool, so they usually do)
++    n_split = 0;
++    if (split_q) {
++        const bool decode_ub = cells.size() <= decode_max_tokens;
++        uint32_t n_lead = 0;
++        while (n_lead < n_att && page_slot[n_lead] < 0) {
++            n_lead++;
++        }
++        uint32_t n_out = 0;
++        for (uint32_t p = 0; p < n_att; ++p) {
++            n_out += page_slot[p] < 0;
++        }
++        const float share = tuner.on ? split_tune(n_out, decode_ub, *std::min_element(cells.begin(), cells.end())) : split_frac;
++        if (decode_ub) {
++            n_split = std::min(n_lead, (uint32_t) (share*n_out));
++        }
++    }
++
++    std::vector<run> copies;
++    for (uint32_t p = 0; p < n_att; ++p) {
++        if (page_slot[p] >= 0) {
++            continue;
++        }
++        if (!saved[p]) {
++            zero_host(p);
++        }
++        if (p < n_split) {
++            continue; // the CPU reads it in the host store
++        }
++        page_ring[p] = n_streamed++;
++        const uint32_t dst = decode ? page_ring[p] : p;
++        if (!copies.empty() && copies.back().page + copies.back().n == p && copies.back().slot + copies.back().n == dst) {
++            copies.back().n++;
++        } else {
++            copies.push_back({ p, dst, 1 });
++        }
++    }
++
++    // packed, the streamed pages must fit the slots (sized in set_backend)
++    GGML_ASSERT(!decode || (int64_t) n_streamed*page_size <= slots[0].k->ne[1]);
++
++    run_list.clear();
++    for (uint32_t p = 0; p < n_att; ++p) {
++        const int32_t pool = page_slot[p] >= 0;
++        const int32_t pos  = pool ? page_slot[p] : page_ring[p];
++        if (!run_list.empty() && run_list.back().pool == pool && run_list.back().pos + run_list.back().n == pos) {
++            run_list.back().n++;
++        } else {
++            run_list.push_back({ (int32_t) p, pos, 1, pool });
++        }
++    }
++    runs_desc = { (int32_t) run_list.size(), run_list.data() };
++
++    if (n_split > 0) {
++        split_tag++;
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            split_jobs.push_back({ split_tag, n_split*page_size, (uint32_t) cells.size() });
++        }
++        split_cv.notify_all();
++        if (!splitter.joinable()) {
++            splitter = std::thread([this]() { splitter_main(); });
++        }
++    }
++
++    if (n_streamed == 0) {
++        return;
++    }
++
++    GGML_ASSERT(ce && "llama_kv_stream: no copy engine");
++
++    tag++;
++    {
++        std::lock_guard<std::mutex> lock(mtx);
++        jobs.push_back({ tag, std::move(copies), wb_pending, cells.size() <= decode_max_tokens, n_prepared });
++        n_jobs++;
++    }
++    wb_pending = nullptr;
++    cv.notify_all();
++
++    if (!copier.joinable()) {
++        copier    = std::thread([this]() { copier_main(); });
++        publisher = std::thread([this]() { publisher_main(); });
++    }
++}
++
++template <typename F>
++bool llama_kv_stream::wait_for(F cond, const char * what, int32_t ikv, uint32_t wait_tag) {
++    const int64_t t0 = ggml_time_us();
++    for (uint32_t i = 0; !cond(); ++i) {
++        if (stop) {
++            return false;
++        }
++        cpu_relax();
++        if (i % 1024 == 0 && ggml_time_us() - t0 > timeout_us) {
++            LLAMA_LOG_ERROR("%s: stalled for %.1f s waiting for %s (layer %d, tag %u)\n", __func__,
++                    (ggml_time_us() - t0)/1e6, what, ikv, wait_tag);
++            log_state();
++            GGML_ABORT("KV streaming stalled");
++        }
++    }
++    return true;
++}
++
++void llama_kv_stream::log_state() const {
++    LLAMA_LOG_ERROR("%s: tag %u, jobs %llu queued / %llu done, layer copies %llu queued / %llu published\n", __func__, tag,
++            (unsigned long long) n_jobs, (unsigned long long) n_jobs_done.load(),
++            (unsigned long long) n_enqueued.load(), (unsigned long long) n_published.load());
++    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
++        LLAMA_LOG_ERROR("%s:   layer %2zu: ready %u consumed %u\n", __func__, ikv,
++                __atomic_load_n(ready(ikv), __ATOMIC_ACQUIRE), __atomic_load_n(consumed(ikv), __ATOMIC_ACQUIRE));
++    }
++}
++
++void llama_kv_stream::copier_main() {
++    uint64_t g = 0;
++
++    // the last layer that read each device slot, and its tag
++    span reader[2] = { { -1, 0 }, { -1, 0 } };
++
++    prefetch pf;
++
++    // queue the copies of layer ikv into its slot once the slot's previous reader released it; false if stopping
++    auto queue_layer = [&](int32_t ikv, uint32_t t, const std::vector<run> & copies, bool is_prefetch) {
++        const int s = ikv % 2;
++
++        if (reader[s].ikv >= 0) {
++            const span r = reader[s];
++            if (!wait_for([&]() { return __atomic_load_n(consumed(r.ikv), __ATOMIC_ACQUIRE) >= r.tag; },
++                          "the attention to release a slot", r.ikv, r.tag)) {
++                return false;
++            }
++        }
++        if (!wait_for([&]() { return g - n_published.load(std::memory_order_acquire) < (uint64_t) n_events; },
++                      "a free copy event", ikv, t)) {
++            return false;
++        }
++
++        for (const auto & r : copies) {
++            for (bool is_v : { false, true }) {
++                ggml_tensor * dst = is_v ? slots[s].v : slots[s].k;
++                const size_t bytes = (size_t) page_size*row_size(ikv, is_v);
++                ce_iface->copy_to_device(ce, (char *) dst->data + r.slot*bytes, host(ikv, is_v, r.page), r.n*bytes);
++            }
++        }
++        ce_iface->record(ce, g % n_events);
++        spans[g % n_events] = { ikv, t, is_prefetch };
++        {
++            // under the lock, so that a publisher about to sleep cannot miss it
++            std::lock_guard<std::mutex> lock(mtx);
++            n_enqueued.store(++g, std::memory_order_release);
++        }
++        cv.notify_all();
++        // a prefetched slot has no reader until the next job claims it
++        if (!is_prefetch) {
++            reader[s] = { ikv, t };
++        }
++        return true;
++    };
++
++    auto same_copies = [](const std::vector<run> & a, const std::vector<run> & b) {
++        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const run & x, const run & y) {
++            return x.page == y.page && x.slot == y.slot && x.n == y.n;
++        });
++    };
++
++    const int32_t n_layer = (int32_t) layers.size();
++
++    while (true) {
++        job j;
++        {
++            std::unique_lock<std::mutex> lock(mtx);
++            cv.wait(lock, [&]() { return stop || !jobs.empty(); });
++            if (stop) {
++                return;
++            }
++            j = std::move(jobs.front());
++            jobs.pop_front();
++        }
++
++        if (j.wb) {
++            ggml_backend_event_synchronize(j.wb);
++            ggml_backend_event_free(j.wb);
++        }
++
++        // the prefetched layers hold this job's pages if it is the ubatch right after the prefetch's job and streams the
++        // same copies: publish them once they landed. A ubatch in between that streamed nothing does not advance the tag,
++        // and may have evicted pages that the prefetch copied before their write-back.
++        int32_t first = 0;
++        if (pf.valid && pf.ubatch == j.ubatch && pf.epoch == epoch.load(std::memory_order_acquire) &&
++            same_copies(pf.copies, j.copies)) {
++            if (!wait_for([&]() { return n_published.load(std::memory_order_acquire) >= pf.g_end; },
++                          "the prefetched copies to land", 0, j.tag)) {
++                return;
++            }
++            first = std::min(n_prefetch, n_layer);
++            for (int32_t ikv = 0; ikv < first; ++ikv) {
++                __atomic_store_n(flags + ikv, j.tag, __ATOMIC_RELEASE);
++                reader[ikv % 2] = { ikv, j.tag };
++            }
++        }
++        pf.valid = false;
++
++        for (int32_t ikv = first; ikv < n_layer; ++ikv) {
++            if (!queue_layer(ikv, j.tag, j.copies, false)) {
++                return;
++            }
++        }
++
++        // nothing queued behind a decode ubatch: copy the first layers of the next one while the host works
++        bool idle = false;
++        if (j.small) {
++            std::lock_guard<std::mutex> lock(mtx);
++            idle = jobs.empty() && !stop;
++        }
++        if (idle) {
++            pf.epoch = epoch.load(std::memory_order_acquire);
++            for (int32_t ikv = 0; ikv < std::min(n_prefetch, n_layer); ++ikv) {
++                if (!queue_layer(ikv, j.tag + 1, j.copies, true)) {
++                    return;
++                }
++            }
++            pf.valid  = true;
++            pf.ubatch = j.ubatch + 1;
++            pf.g_end  = g;
++            pf.copies = std::move(j.copies);
++        }
++
++        n_jobs_done.fetch_add(1, std::memory_order_release);
++    }
++}
++
++void llama_kv_stream::publisher_main() {
++    uint64_t g = 0;
++
++    while (true) {
++        // spin briefly for the next copy, then sleep until the copier queues one
++        for (int i = 0; i < 4096 && n_enqueued.load(std::memory_order_acquire) <= g; ++i) {
++            cpu_relax();
++        }
++        if (n_enqueued.load(std::memory_order_acquire) <= g) {
++            std::unique_lock<std::mutex> lock(mtx);
++            cv.wait(lock, [&]() { return stop || n_enqueued.load(std::memory_order_acquire) > g; });
++            if (stop) {
++                return;
++            }
++        }
++
++        const span sp = spans[g % n_events];
++        if (!wait_for([&]() { return ce_iface->done(ce, g % n_events); }, "copies to land", sp.ikv, sp.tag)) {
++            return;
++        }
++
++        if (!sp.prefetch) {
++            __atomic_store_n(flags + sp.ikv, sp.tag, __ATOMIC_RELEASE);
++        }
++        n_published.store(++g, std::memory_order_release);
++    }
++}
++
++// LLAMA_KV_SPLIT=auto: the share for the coming ubatch. The time between two consecutive decode prepares is the previous
++// ubatch's (with the host's sampling), and the distance between their first cells is the tokens it kept (the accepted
++// drafts plus one when verifying drafts: rejected cells are written again). Both count for the share that ubatch
++// used. Windows of split_window ubatches after the first two (graph rebuild); a window's time per token is its total
++// time over its total tokens, without ubatches slower than three times the median.
++float llama_kv_stream::split_tune(uint32_t n_out, bool decode, uint32_t cell0) {
++    auto & t = tuner;
++    const int64_t now = ggml_time_us();
++    const bool counted = decode && t.n_last + 1 == n_prepared && n_out > 0 &&
++        cell0 > t.c_last && cell0 - t.c_last <= decode_max_tokens;
++    if (counted) {
++        if (t.skip > 0) {
++            t.skip--;
++        } else {
++            t.samples.push_back({ now - t.t_last, cell0 - t.c_last });
++        }
++    }
++    if (decode) {
++        t.t_last = now;
++        t.n_last = n_prepared;
++        t.c_last = cell0;
++    }
++    if (n_out == 0) {
++        return 0.0f; // every attended page is resident: nothing to split
++    }
++
++    const float cur = t.phase == 1 ? t.probe : t.base;
++    if (t.phase == 2) {
++        // settled: look again after a while, or when the streamed part has changed by a quarter
++        if (counted && ++t.settled >= 512) {
++            t.phase = 0;
++        } else if (n_out > t.n_out + t.n_out/4 || n_out + n_out/4 < t.n_out) {
++            t.phase = 0;
++        }
++        if (t.phase == 0) {
++            t.samples.clear();
++            t.skip = 2;
++            t.turned = false;
++            t.leaped = false;
++        }
++        return t.base;
++    }
++    if ((int) t.samples.size() < split_window) {
++        return cur;
++    }
++
++    std::vector<int64_t> dts;
++    for (const auto & x : t.samples) {
++        dts.push_back(x.first);
++    }
++    std::nth_element(dts.begin(), dts.begin() + dts.size()/2, dts.end());
++    const int64_t median = dts[dts.size()/2];
++    int64_t  sum_us  = 0;
++    uint64_t sum_tok = 0;
++    for (const auto & x : t.samples) {
++        if (x.first <= 3*median) {
++            sum_us  += x.first;
++            sum_tok += x.second;
++        }
++    }
++    const double mean = (double) sum_us/std::max<uint64_t>(sum_tok, 1); // us per token
++    t.samples.clear();
++    t.skip = 2;
++
++    auto settle = [&]() {
++        t.phase   = 2;
++        t.settled = 0;
++        t.n_out   = n_out;
++        if (getenv("LLAMA_KV_SPLIT_DEBUG")) {
++            fprintf(stderr, "llama_kv_stream: split auto: settled at %.2f (%.1f ms per token, %u streamed pages)\n",
++                    t.base, t.t_base/1e3, n_out);
++        }
++        return t.base;
++    };
++    auto try_probe = [&]() {
++        const float p = std::clamp(t.base + t.dir*split_step, 0.0f, 0.9f);
++        if (fabsf(p - t.base) < 1e-3f) {
++            return false;
++        }
++        t.probe = p;
++        t.phase = 1;
++        return true;
++    };
++
++    if (getenv("LLAMA_KV_SPLIT_DEBUG")) {
++        fprintf(stderr, "llama_kv_stream: split auto: share %.2f: %.1f ms per token\n", cur, mean/1e3);
++    }
++    if (t.phase == 0) {
++        t.t_base = mean;
++        if (try_probe()) {
++            return t.probe;
++        }
++        t.dir = -t.dir;
++        return try_probe() ? t.probe : settle();
++    }
++    // a probe: keep it if it is at least 2% faster, then go on in the same direction
++    if (mean < 0.98*t.t_base) {
++        t.base   = t.probe;
++        t.t_base = mean;
++        t.turned = true; // having improved, do not turn back
++        return try_probe() ? t.probe : settle();
++    }
++    // the first step from no split may not cover the split's fixed cost while larger shares pay (found on the second
++    // machine: 0.1 under 2%, 0.2 to 0.5 about 4% each): from 0, try one step further once before settling
++    if (t.base == 0.0f && t.dir > 0.0f && !t.leaped && t.probe < 2*split_step - 1e-3f) {
++        t.leaped = true;
++        t.probe  = 2*split_step;
++        return t.probe;
++    }
++    if (!t.turned) {
++        t.turned = true;
++        t.dir = -t.dir;
++        if (try_probe()) {
++            return t.probe;
++        }
++    }
++    t.phase = 0;
++    return settle();
++}
++
++void llama_kv_stream::splitter_main() {
++    ggml_threadpool_params tpp = ggml_threadpool_params_default(split_threads);
++    split_pool = ggml_threadpool_new(&tpp);
++
++    // LLAMA_KV_SPLIT_DEBUG: per 32 ubatches, the time the worker waited for Q and the time it attended, per ubatch
++    const bool debug = getenv("LLAMA_KV_SPLIT_DEBUG") != nullptr;
++    // LLAMA_KV_SPLIT_NOOP, for measuring only: the CPU's part is skipped and empty, so the output is WRONG; the speed
++    // is the most the split could give at that share if the CPU part took no time
++    const bool noop = getenv("LLAMA_KV_SPLIT_NOOP") != nullptr;
++    if (noop) {
++        fprintf(stderr, "llama_kv_stream: LLAMA_KV_SPLIT_NOOP: the CPU's part is skipped, results are wrong (measuring only)\n");
++    }
++    int64_t t_wait = 0, t_attend = 0, n_done = 0;
++
++    const int32_t n_layer = (int32_t) layers.size();
++    for (;;) {
++        split_job job;
++        {
++            std::unique_lock<std::mutex> lock(mtx);
++            split_cv.wait(lock, [&]() { return stop || !split_jobs.empty(); });
++            if (stop) {
++                return;
++            }
++            job = split_jobs.front();
++            split_jobs.pop_front();
++        }
++        // the layers in graph order: each starts when the GPU has handed over its Q
++        for (int32_t ikv = 0; ikv < n_layer; ++ikv) {
++            const int64_t t0 = ggml_time_us();
++            if (!wait_for([&]() { return __atomic_load_n(split_flags + ikv, __ATOMIC_ACQUIRE) >= job.tag; },
++                    "Q for split attention", ikv, job.tag)) {
++                return;
++            }
++            const int64_t t1 = ggml_time_us();
++            if (noop) {
++                // the CPU's part as if it took no time: empty (LSE -inf), so the merge keeps the GPU's part only
++                float * lse = split_lse + (size_t) ikv*decode_max_tokens*split_n_head;
++                std::fill(lse, lse + (size_t) job.n_tok*split_n_head, -INFINITY);
++            } else {
++                split_layer(ikv, job.n_rows, job.n_tok);
++            }
++            __atomic_store_n(split_flags + n_layer + ikv, job.tag, __ATOMIC_RELEASE);
++            // the wait for layer 0 includes the time between ubatches
++            t_wait   += ikv > 0 ? t1 - t0 : 0;
++            t_attend += ggml_time_us() - t1;
++        }
++        if (debug && ++n_done % 32 == 0) {
++            fprintf(stderr, "llama_kv_stream: split: %u rows, %u tokens: waited %.1f ms for Q (layers 1+), attended "
++                    "%.1f ms (%.1f GB/s), per ubatch\n", job.n_rows, job.n_tok, t_wait/32e3, t_attend/32e3,
++                    (double) job.n_rows*n_layer*(row_size(0, false) + row_size(0, true))/(t_attend/32e6)/1e9);
++            t_wait = t_attend = 0;
++        }
++    }
++}
++
++// attention of Q over the layer's first n_rows K/V rows, in place in the host store, into the shared buffers
++void llama_kv_stream::split_layer(int32_t ikv, uint32_t n_rows, uint32_t n_tok) {
++    const int64_t d    = 256;
++    const size_t  rows = (size_t) decode_max_tokens*split_n_head;
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++
++    auto heads = [&](bool is_v) {
++        const ggml_tensor * pool = is_v ? layers[ikv].v : layers[ikv].k;
++        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), pool->type, pool->ne[0], n_rows);
++        t->data = host(ikv, is_v, 0);
++        return ggml_view_3d(ctx.get(), t, d, n_rows, pool->ne[0]/d, t->nb[1], ggml_row_size(t->type, d), 0);
++    };
++    ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, n_tok, split_n_head);
++    q->data = split_q + ikv*rows*d;
++
++    ggml_tensor * fa = ggml_flash_attn_ext(ctx.get(), q, heads(false), heads(true), nullptr, split_desc[ikv].scale, 0.0f, 0.0f);
++    fa->data = split_out + ikv*rows*d;
++    ggml_flash_attn_ext_set_lse(fa, split_lse + ikv*rows);
++
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 16, false);
++    ggml_build_forward_expand(gf, fa);
++
++    ggml_cplan plan = ggml_graph_plan(gf, split_threads, split_pool);
++    if (plan.work_size > split_work.size()) {
++        split_work.resize(plan.work_size);
++    }
++    plan.work_data = split_work.data();
++    ggml_graph_compute(gf, &plan);
++}
++
++void llama_kv_stream::drain() {
++    if (!copier.joinable()) {
++        return;
++    }
++    wait_for([&]() {
++        return n_jobs_done.load(std::memory_order_acquire) == n_jobs &&
++               n_published.load(std::memory_order_acquire) == n_enqueued.load(std::memory_order_acquire);
++    }, "the copy queue to drain", -1, tag);
++    // after the wait: a job still running could take the new epoch for its prefetch
++    epoch.fetch_add(1, std::memory_order_acq_rel);
++}
++
++int64_t llama_kv_stream::row(uint32_t cell) const {
++    const int32_t slot = page_slot[cell/page_size];
++    GGML_ASSERT(slot >= 0);
++    return (int64_t) slot*page_size + cell % page_size;
++}
++
++void llama_kv_stream::set_input(ggml_tensor * dst, uint32_t n_kv) const {
++    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
++    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[1] == 1 + (int64_t) layers.size());
++
++    int32_t * data = (int32_t *) dst->data;
++    const int64_t nc = dst->ne[0];
++    std::fill(data, data + nc, 0);
++    data[0] = (int32_t) tag;
++    data[1] = (int32_t) split_tag;
++
++    // the CPU's pages come first and are not in the table
++    const int64_t n_table = (int64_t) n_kv/page_size - n_split;
++    GGML_ASSERT(n_table <= nc);
++    int32_t * table = data + nc;
++    for (int64_t i = 0; i < nc; ++i) {
++        if (i >= n_table) {
++            table[i] = 0;
++            continue;
++        }
++        const int64_t p = i + n_split;
++        GGML_ASSERT(page_slot[p] >= 0 || page_ring[p] >= 0);
++        table[i] = page_slot[p] >= 0 ? page_slot[p] : -1 - page_ring[p];
++    }
++    for (int64_t l = 2; l < dst->ne[1]; ++l) {
++        std::copy(table, table + nc, data + l*nc);
++    }
++}
++
++const ggml_fa_kv_stream * llama_kv_stream::fa_kv_stream(int32_t ikv) const {
++    ggml_fa_kv_stream & d = fa_desc[ikv];
++    d.ready    = ready(ikv);
++    d.consumed = consumed(ikv);
++    d.runs     = page_runs();
++    d.split    = split(ikv);
++    return &d;
++}
++
++std::vector<llama_kv_stream::run> llama_kv_stream::runs(uint32_t n_kv) const {
++    std::vector<run> res;
++    for (uint32_t p = 0; p < std::min(n_kv/page_size, n_pages); ++p) {
++        const int32_t slot = page_slot[p];
++        if (slot < 0) {
++            continue; // streamed, or a graph reserved before anything is resident
++        }
++        if (!res.empty() && res.back().page + res.back().n == p && res.back().slot + res.back().n == (uint32_t) slot) {
++            res.back().n++;
++        } else {
++            res.push_back({ p, (uint32_t) slot, 1 });
++        }
++    }
++    return res;
++}
++
++void llama_kv_stream::clear() {
++    drain();
++
++    page_slot.assign(n_pages, -1);
++    slot_page.assign(n_slots, -1);
++    page_ring.assign(n_pages, -1);
++    dirty.assign(n_pages, 0);
++    saved.assign(n_pages, 0);
++    n_streamed = 0;
++    layout_id++;
++}
++
++void llama_kv_stream::release_pool() {
++    drain();
++    for (uint32_t p = 0; p < n_pages; ++p) {
++        if (page_slot[p] >= 0) {
++            evict(p);
++        }
++    }
++    if (backend) {
++        ggml_backend_synchronize(backend);
++    }
++    page_ring.assign(n_pages, -1);
++    n_streamed = 0;
++    slots_buf.reset();
++}
++
++void llama_kv_stream::set_pool(uint32_t n_slots, uint32_t n_ring) {
++    for (uint32_t p = 0; p < n_pages; ++p) {
++        GGML_ASSERT(page_slot[p] < 0 && "llama_kv_stream: set_pool without release_pool");
++    }
++    this->n_slots = n_slots;
++    slot_page.assign(n_slots, -1);
++    layout_id++;
++
++    // the slots hold the pages that stream, packed (see set_backend), or a whole layer for gathers
++    if (!ring_packed()) {
++        n_ring = n_pages;
++    } else if (n_ring == 0) {
++        n_ring = std::max<uint32_t>(1, n_pages > n_slots ? n_pages - n_slots : 1);
++    }
++    alloc_slots((int64_t) n_ring*page_size, false);
++
++    LLAMA_LOG_DEBUG("%s: %u of %u pages resident, slots = %8.2f MiB\n", __func__, n_slots, n_pages,
++            ggml_backend_buffer_get_size(slots_buf.get())/1024.0/1024.0);
++}
++
++void llama_kv_stream::drop_pool() {
++    for (uint32_t p = 0; p < n_pages; ++p) {
++        GGML_ASSERT(page_slot[p] < 0 && "llama_kv_stream: drop_pool without release_pool");
++    }
++    n_slots = 0;
++    slot_page.clear();
++    slots_buf.reset();
++    layout_id++;
++}
++
++void llama_kv_stream::get_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1, void * dst) {
++    drain();
++    if (backend) {
++        ggml_backend_synchronize(backend);
++    }
++
++    const size_t row = row_size(ikv, is_v);
++    ggml_tensor * pool = is_v ? layers[ikv].v : layers[ikv].k;
++
++    for (uint32_t c = c0; c < c1; ) {
++        const uint32_t page = c/page_size;
++        const uint32_t n    = std::min(c1, (page + 1)*page_size) - c;
++        char * out = (char *) dst + (size_t) (c - c0)*row;
++
++        if (page_slot[page] >= 0) {
++            ggml_backend_tensor_get(pool, out, (size_t) (page_slot[page]*page_size + c % page_size)*row, n*row);
++        } else if (saved[page]) {
++            memcpy(out, host(ikv, is_v, page) + (size_t) (c % page_size)*row, n*row);
++        } else {
++            memset(out, 0, n*row);
++        }
++        c += n;
++    }
++}
++
++void llama_kv_stream::set_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1, const void * src) {
++    drain();
++    if (backend) {
++        ggml_backend_synchronize(backend);
++    }
++
++    const size_t row = row_size(ikv, is_v);
++    ggml_tensor * pool = is_v ? layers[ikv].v : layers[ikv].k;
++
++    for (uint32_t c = c0; c < c1; ) {
++        const uint32_t page = c/page_size;
++        const uint32_t n    = std::min(c1, (page + 1)*page_size) - c;
++        const char * in = (const char *) src + (size_t) (c - c0)*row;
++
++        if (page_slot[page] >= 0) {
++            ggml_backend_tensor_set(pool, in, (size_t) (page_slot[page]*page_size + c % page_size)*row, n*row);
++            dirty[page] = 1;
++        } else {
++            if (!saved[page]) {
++                zero_host(page);
++            }
++            memcpy(host(ikv, is_v, page) + (size_t) (c % page_size)*row, in, n*row);
++        }
++        c += n;
++    }
++}
+diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
+new file mode 100644
+index 000000000..fd890fb99
+--- /dev/null
++++ b/src/llama-kv-stream.h
+@@ -0,0 +1,351 @@
++#pragma once
++
++#include "ggml-backend.h"
++#include "ggml-copy-engine.h"
++#include "ggml-cpp.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <map>
++#include <mutex>
++#include <thread>
++#include <utility>
++#include <vector>
++
++// KV streaming [EXPERIMENTAL]
++//
++// The attention layers of one sequence keep their K/V rows in pages of page_size cells. A device pool (the KV cache
++// tensors, shrunk to n_slots pages) holds the resident pages, and pinned host memory holds the pages that have left the
++// pool. Pages are assigned to pool slots on demand: the pages a ubatch writes are always resident, free slots are
++// filled, and the oldest page is evicted when a written page needs a slot. A page is written back to the host when it
++// is evicted, and read back if it gets a slot again. These page moves are asynchronous copies on the compute backend's
++// stream, so they are ordered with the graphs that read and write the pool.
++//
++// Attended pages that are not resident stream in every ubatch: a copy engine (ggml-copy-engine.h) copies them from the
++// host store into one of two device slots per layer (alternating by layer), beside the compute stream. A copier thread
++// queues each layer's copies once the slot's previous reader has released it, and a publisher thread sets the layer's
++// ready flag when they have landed; the attention waits for the flag and releases the slot (ggml_flash_attn_ext_set_kv_stream, SYNC).
++//
++// Decode ubatches (up to decode_max_tokens, the paged decode kernel) read resident pages from the pool and streamed pages from the
++// slot through a page table (ggml_flash_attn_ext_set_kv_stream, PAGES); streamed pages are packed at the start of the slot. So do
++// larger ubatches if the backend's attention takes paged K/V for them (paged_prefill()); otherwise they attend the slot
++// as a contiguous copy of the whole layer for the stock kernels: streamed pages are copied to their logical place by the
++// copy engine, resident pages by the graph.
++//
++// Between decode ubatches the host samples and drafts while the copy engine would idle, so after a decode ubatch the
++// copier prefetches the first two layers of the next one: the same streamed pages into the two slots, once their last
++// readers released them. They are published only when the next ubatch streams exactly the same copies (pages move
++// about once per page of tokens); otherwise they are copied again over the prefetched data.
++//
++// Debug: LLAMA_KV_STREAM_DEBUG=rotate (when the pool holds the whole context) moves every resident page through host
++// memory into a rotated slot before every ubatch.
++//
++// Split attention (LLAMA_KV_SPLIT=auto or a fixed fraction, off by default): in decode ubatches the CPU attends over the oldest pages
++// that are not resident, in place in the host store, instead of streaming them; they are the first n_split pages of the
++// layer, one contiguous block per layer. The page table then starts after them, and each layer's attention hands Q to
++// the CPU worker and merges its output and log-sum-exp (ggml_flash_attn_ext_set_kv_stream, SPLIT). The CPU's share is a fraction
++// of the pages that would stream: fixed, or with auto found by measuring: starting from 0 (no split), a larger share is
++// kept only while it makes decode ubatches faster, so a machine where the split does not pay stays at 0. Nothing
++// splits while every attended page is resident. LLAMA_KV_SPLIT_THREADS sets the CPU threads (default: two thirds of
++// the hardware threads).
++//
++// Stalls: every wait of the copy queue is bounded (LLAMA_KV_STREAM_TIMEOUT seconds, default 30) and aborts with the queue
++// state; the attention's waits trap after 60 s.
++// what one layer attends in a graph (llama_kv_cache::get_kv_stream_attn)
++struct llama_kv_stream_attn {
++    ggml_tensor * k = nullptr;
++    ggml_tensor * v = nullptr;
++
++    // ggml_flash_attn_ext_set_kv_stream: the input's page table row (the layer's table, -1 when attending a gather), the
++    // pages it holds, the layer's addresses and what the op uses of them (0: nothing, attend K/V as they are)
++    int32_t                    table   = -1;
++    int32_t                    n_pages = 0;
++    const ggml_fa_kv_stream *  fa      = nullptr;
++    uint32_t                   flags   = 0;
++
++    // when pages stream: the layer's device slot, which holds them (the ring)
++    ggml_tensor * ring        = nullptr;
++    int64_t       ring_v_offs = 0;
++
++    // split attention: the CPU attends the first split_rows K/V rows (the page table starts after them); the graph sets
++    // the attention scale
++    ggml_fa_split * split      = nullptr;
++    int64_t         split_rows = 0;
++};
++
++class llama_kv_stream {
++public:
++    static constexpr uint32_t page_size = 256;
++
++    // ubatches up to this size (decode and speculative verification, also n-gram drafts) take the backend's paged decode
++    // attention; larger ones also get the page runs, for the chunked paged prefill. On the RX 9070 XT the decode kernel's
++    // row tiles are the faster of the two up to 96 query tokens (at 64k: 2.3x at 17, 1.2x at 65, 1.1x at 96) and the
++    // slower from 128.
++    static constexpr uint32_t decode_max_tokens = 96;
++
++    // pool tensors of one layer: [n_embd_gqa, n_slots*page_size]
++    struct layer {
++        ggml_tensor * k;
++        ggml_tensor * v;
++    };
++
++    // a run of logical pages held by consecutive pool slots
++    struct run {
++        uint32_t page;
++        uint32_t slot;
++        uint32_t n;
++    };
++
++    // n_slots: the initial (prefill) pool; n_slots_decode: the pages the decode budget holds, 0 without one
++    // no_alloc: size the buffers only (memory fitting), as the cache does
++    llama_kv_stream(const std::vector<layer> & layers, uint32_t n_slots, uint32_t n_slots_decode, uint32_t kv_size,
++            ggml_backend_dev_t dev, bool no_alloc);
++    ~llama_kv_stream();
++
++    // pool pages that fit in `bytes` when each cell takes bytes_per_cell (K and V of every layer)
++    static uint32_t slots_for(size_t bytes, size_t bytes_per_cell);
++
++    ggml_backend_dev_t device() const { return dev; }
++
++    // the backend whose stream runs the graphs: page moves are queued on it
++    // n_head: query heads, to check whether the backend's attention takes paged K/V for prefill ubatches too
++    void set_backend(ggml_backend_t backend, int64_t n_head);
++
++
++    // prefill ubatches read the pages through the page table like decode, instead of attending a gather
++    bool paged_prefill() const { return prefill_paged; }
++
++    // the attended pages of the current ubatch as runs of consecutive pool or ring pages
++    const ggml_fa_page_runs * page_runs() const { return &runs_desc; }
++
++    // before a ubatch writes `cells`, with [0, n_kv) attended: place the pages, and queue the copies of the streamed ones
++    void prepare(const std::vector<uint32_t> & cells, uint32_t n_kv);
++
++    // pool row of a cell whose page is resident
++    int64_t row(uint32_t cell) const;
++
++    // the current ubatch attends pages that stream (its attention waits for the copy engine)
++    bool synced() const { return n_streamed > 0; }
++
++    // the kv-stream input (ggml_flash_attn_ext_set_kv_stream): I32 [max(n_pages, 2), 1 + n_layer]; row 0 the step tags
++    // (the copy tag, the split tag), row 1 + ikv layer ikv's page table: n_pages = n_kv/page_size - split_pages()
++    // entries from the first page after the CPU's, slots of resident pages, -1 - ring index of streamed ones
++    void set_input(ggml_tensor * dst, uint32_t n_kv) const;
++
++    // layer ikv's host-visible addresses for ggml_flash_attn_ext_set_kv_stream (its sync flags, the page runs, its split
++    // hand-over)
++    const ggml_fa_kv_stream * fa_kv_stream(int32_t ikv) const;
++
++    // runs of the resident attended pages, for gathers built into a graph
++    std::vector<run> runs(uint32_t n_kv) const;
++
++    // split attention: the first pages the CPU attends in the current ubatch (0: no split), and layer ikv's hand-over
++    uint32_t split_pages() const { return n_split; }
++    ggml_fa_split * split(int32_t ikv) const { return &split_desc[ikv]; }
++
++    // device slot of layer ikv: [n_embd_gqa, kv_size]
++    ggml_tensor * slot_k(int32_t ikv) const { return slots[ikv % 2].k; }
++    ggml_tensor * slot_v(int32_t ikv) const { return slots[ikv % 2].v; }
++
++    // the slot as one byte tensor, its K rows from byte 0 and its V rows from byte slot_v_offs() (the ring of
++    // ggml_flash_attn_ext_set_kv_stream)
++    ggml_tensor * slot_raw(int32_t ikv) const { return slots[ikv % 2].raw; }
++    int64_t       slot_v_offs() const { return ring_v_offs; }
++
++    // sync flags of layer ikv
++    const uint32_t * ready   (int32_t ikv) const { return flags + ikv; }
++    uint32_t       * consumed(int32_t ikv) const { return flags + layers.size() + ikv; }
++
++    // changes whenever a page moves, so graphs built around the layout (gathers) are not reused across moves
++    uint64_t layout() const { return layout_id; }
++
++    // forget every page (the cache was cleared)
++    void clear();
++
++    // pool pages
++    uint32_t n_pool() const { return n_slots; }
++
++    // pages each device slot holds
++    uint32_t n_ring() const { return slots[0].k ? (uint32_t) (slots[0].k->ne[1]/page_size) : 0; }
++
++    // the slots hold the streamed pages packed (paged prefill and decode), so they can be smaller than the context
++    bool ring_packed() const { return prefill_paged && !debug_rotate; }
++
++    // bytes of one page in both slots
++    size_t ring_page_size() const { return 2*page_size*(row_size(0, false) + row_size(0, true)); }
++
++    // resizing the pool (the cache reallocates the pool tensors in between): release_pool writes every resident page
++    // back to the host store if it was written since it was loaded, frees the slots, and leaves the pool empty and the
++    // backend idle; set_pool then takes the new pool size and allocates slots of n_ring pages (0: every page that is
++    // not resident), and the pages come back on demand
++    void release_pool();
++    void set_pool(uint32_t n_slots, uint32_t n_ring = 0);
++
++    // after release_pool, when the new pool could not be allocated: no pool, every page in the host store; nothing may
++    // reserve or run graphs on the cache until set_pool
++    void drop_pool();
++    bool has_pool() const { return n_slots > 0; }
++
++    // the memory the stream holds beside the cache's own tensors (the pool): the host store and the two device slots.
++    // Also when the stream was made with no_alloc (memory fitting), from the sizes it would allocate; the slots then
++    // count as a whole layer each, the most they take before set_backend
++    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
++
++    // rows [c0, c1) of layer ikv, wherever they live; for state save/restore, with the backend idle
++    void get_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1, void * dst);
++    void set_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1, const void * src);
++
++private:
++    void   alloc_slots(int64_t rows, bool no_alloc);
++    size_t row_size(int32_t ikv, bool is_v) const;
++    char * host(int32_t ikv, bool is_v, uint32_t page) const;
++
++    void assign(uint32_t page, uint32_t slot);
++    void evict(uint32_t page);
++    void zero_host(uint32_t page);
++
++    // copies of one ubatch: runs of host pages to slot pages, for every layer
++    struct job {
++        uint32_t tag;
++        std::vector<run> copies; // page: host page, slot: page index in the device slot
++        ggml_backend_event_t wb = nullptr; // write-backs the copies read, recorded on the compute stream
++        bool small = false;                // a decode ubatch (decode_max_tokens): prefetch the next one
++        uint64_t ubatch = 0;               // n_prepared when it was queued
++    };
++
++    // copier: the layers copied ahead for the next job
++    struct prefetch {
++        bool             valid  = false;
++        uint64_t         ubatch = 0; // the ubatch it was copied for: the one after its job's
++        uint64_t         epoch  = 0;
++        uint64_t         g_end  = 0; // copy events up to the prefetched layers
++        std::vector<run> copies;
++    };
++    static constexpr int32_t n_prefetch = 2; // one layer per device slot
++
++    void copier_main();
++    void publisher_main();
++    void splitter_main();
++    void split_layer(int32_t ikv, uint32_t n_rows, uint32_t n_tok);
++    void drain();
++
++    // spin until cond() holds; false if stopping. A wait longer than the timeout is a bug: log the queue state and abort
++    template <typename F>
++    bool wait_for(F cond, const char * what, int32_t ikv, uint32_t wait_tag);
++    void log_state() const;
++
++    const std::vector<layer> layers;
++    uint32_t       n_slots;
++    const uint32_t kv_size;
++    const uint32_t n_pages;
++
++    ggml_backend_dev_t dev;
++    ggml_backend_t     backend = nullptr;
++
++    // host store: per layer, K pages then V pages, in page order
++    ggml_backend_buffer_ptr host_buf;
++    size_t                  host_size = 0; // bytes of the host store, also with no_alloc
++    std::vector<size_t>     host_offs; // [n_layer] start of the layer's K pages
++
++    ggml_context_ptr        slots_ctx;
++    ggml_backend_buffer_ptr slots_buf;
++    struct slot {
++        ggml_tensor * raw = nullptr;
++        ggml_tensor * k   = nullptr;
++        ggml_tensor * v   = nullptr;
++    };
++    slot                    slots[2] = {};
++    int64_t                 ring_v_offs = 0;
++
++    std::vector<int32_t> page_slot; // [n_pages] pool slot, -1 if not resident
++    std::vector<int32_t> slot_page; // [n_slots] page, -1 if free
++    std::vector<int32_t> page_ring; // [n_pages] ring index of a streamed page in the current ubatch, -1 otherwise
++    std::vector<uint8_t> dirty;     // resident page written since it was loaded
++    std::vector<uint8_t> saved;     // the host store holds the page
++
++    std::vector<ggml_fa_page_run> run_list;
++    ggml_fa_page_runs             runs_desc = {};
++
++    uint64_t layout_id  = 0;
++    uint32_t n_streamed = 0; // pages streamed in the current ubatch
++    uint32_t tag        = 0; // tag of the current ubatch, counts the ubatches that streamed
++    uint64_t n_prepared = 0; // counts every ubatch, streamed or not: a prefetch only serves the ubatch right after its job
++
++    // write-backs since the last job, for the next one to wait for
++    ggml_backend_event_t wb_pending = nullptr;
++
++    // copy engine
++    const ggml_backend_copy_engine_i * ce_iface = nullptr;
++    ggml_backend_copy_engine_t         ce       = nullptr;
++    uint32_t *                         flags    = nullptr; // ready[n_layer], consumed[n_layer]
++
++    static constexpr int n_events = 64;
++
++    std::thread             copier;
++    std::thread             publisher;
++    std::mutex              mtx;
++    std::condition_variable cv;
++    std::deque<job>         jobs;            // queued by prepare, taken by the copier
++    struct span { int32_t ikv; uint32_t tag; bool prefetch = false; }; // a prefetch is published by the copier
++    span                    spans[n_events]; // by event: the layer copy it marks
++    std::atomic<uint64_t>   n_enqueued{0};   // layer copies queued on the copy engine
++    std::atomic<uint64_t>   n_published{0};  // layer copies published
++    uint64_t                n_jobs = 0;      // jobs queued (main thread)
++    std::atomic<uint64_t>   n_jobs_done{0};  // jobs fully queued on the copy engine
++    std::atomic<bool>       stop{false};
++    std::atomic<uint64_t>   epoch{0};        // bumped by drain: the host store or the slots may change, prefetches are stale
++
++    bool     prefill_paged = false;
++
++    // split attention
++    struct split_job {
++        uint32_t tag;
++        uint32_t n_rows; // K/V rows the CPU attends: the first n_split pages
++        uint32_t n_tok;  // query tokens
++    };
++    float                              split_frac    = 0.0f; // LLAMA_KV_SPLIT: the share in use
++    int                                split_threads = 8;    // LLAMA_KV_SPLIT_THREADS
++
++    // LLAMA_KV_SPLIT=auto: hill climbing on the time per token written, in windows of split_window decode ubatches
++    struct split_tuner {
++        bool                 on       = false;
++        int                  phase    = 0;     // 0: measure the base share, 1: measure a probe, 2: settled
++        float                base     = 0.0f;  // the share kept so far
++        float                probe    = 0.0f;
++        float                dir      = 1.0f;
++        bool                 turned   = false; // the other direction was tried
++        bool                 leaped   = false; // from no split, the step after a first step that did not pay was tried
++        double               t_base   = 0.0;   // us per token at the base share
++        int                  skip     = 0;     // ubatches not counted after a change (graph rebuild)
++        uint32_t             settled  = 0;     // ubatches since settling
++        uint32_t             n_out    = 0;     // streamed pages when settled
++        std::vector<std::pair<int64_t, uint32_t>> samples; // (us, tokens) of a ubatch
++        int64_t              t_last   = 0;     // time of the last decode prepare
++        uint64_t             n_last   = 0;     // its n_prepared
++        uint32_t             c_last   = 0;     // its first cell
++    } tuner;
++    static constexpr int   split_window = 16;
++    static constexpr float split_step   = 0.1f; // 0.05 got stuck at 0: a small share does not cover the split's fixed cost
++    float split_tune(uint32_t n_out, bool decode, uint32_t cell0);
++    int64_t                            split_n_head  = 0;    // query heads
++    uint32_t                           n_split       = 0;    // pages the CPU attends in the current ubatch
++    uint32_t                           split_tag     = 0;    // counts the ubatches that split
++    mutable std::vector<ggml_fa_split> split_desc;           // [n_layer]
++    mutable std::vector<ggml_fa_kv_stream> fa_desc;          // [n_layer], ggml_flash_attn_ext_set_kv_stream
++    float *                            split_q       = nullptr; // shared buffers, per layer
++    float *                            split_out     = nullptr;
++    float *                            split_lse     = nullptr;
++    uint32_t *                         split_flags   = nullptr; // q_ready[n_layer], out_ready[n_layer]
++    std::thread                        splitter;
++    std::condition_variable            split_cv;
++    std::deque<split_job>              split_jobs;
++    ggml_threadpool *                  split_pool    = nullptr;
++    std::vector<uint8_t>               split_work;
++
++    bool     debug_rotate = false;
++
++    int64_t  timeout_us = 30*1000*1000; // LLAMA_KV_STREAM_TIMEOUT, seconds
++    uint32_t rotation     = 0;
++};
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index 267030887..51749f3cc 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -32,7 +32,9 @@ llama_memory_hybrid::llama_memory_hybrid(
+     const layer_filter_cb & filter_attn,
+     const layer_filter_cb & filter_recr,
+                      bool   kv_pool,
+-                     int32_t kv_pool_cells) :
++                     int32_t kv_pool_cells,
++                   size_t   attn_stream_resident_size,
++                   size_t   attn_stream_resident_size_decode) :
+     hparams(model.hparams),
+     mem_attn(new llama_kv_cache(
+         model,
+@@ -57,7 +59,10 @@ llama_memory_hybrid::llama_memory_hybrid(
+         /* is_indexer */ false,
+         /* v_enabled  */ true,
+         /* kv_pool    */ kv_pool,
+-        /* kv_pool_cells */ kv_pool_cells
++        /* kv_pool_cells */ kv_pool_cells,
++        /* swa_ring   */ false,
++        /* stream_resident_size */ attn_stream_resident_size,
++        /* stream_resident_size_decode */ attn_stream_resident_size_decode
+     )),
+     mem_recr(new llama_memory_recurrent(
+         model,
+@@ -74,6 +79,18 @@ llama_memory_hybrid::llama_memory_hybrid(
+             : filter_recr
+     )) {}
+ 
++llama_kv_stream * llama_memory_hybrid::get_kv_stream() {
++    return mem_attn->get_kv_stream();
++}
++
++bool llama_memory_hybrid::resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) {
++    return mem_attn->resize_kv_stream(resident_size, decode, n_tokens);
++}
++
++bool llama_memory_hybrid::kv_stream_needs_resize(uint32_t n_tokens) const {
++    return mem_attn->kv_stream_needs_resize(n_tokens);
++}
++
+ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     do {
+         balloc.split_reset();
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4ec922f8..bb86f7c72 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -43,7 +43,10 @@ public:
+     const layer_filter_cb & filter_recr = nullptr,
+     // wip/kv-residency (TODO #118) B-A: the attention cache may take the attendance pool
+                      bool   kv_pool     = false,
+-                     int32_t kv_pool_cells = 0);
++                     int32_t kv_pool_cells = 0,
++                            /* KV streaming of the attention layers, see llama_kv_cache */
++                   size_t   attn_stream_resident_size = 0,
++                   size_t   attn_stream_resident_size_decode = 0);
+ 
+     ~llama_memory_hybrid() = default;
+ 
+@@ -80,6 +83,9 @@ public:
+ 
+     // llama_memory_i: the attention cache's Hadamard rotation entries
+     uint32_t graph_extra_entries() const override;
++    llama_kv_stream * get_kv_stream() override;
++    bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) override;
++    bool kv_stream_needs_resize(uint32_t n_tokens) const override;
+ 
+     // state write/load
+ 
+diff --git a/src/llama-memory.cpp b/src/llama-memory.cpp
+index d24bcb5cf..70bf33594 100644
+--- a/src/llama-memory.cpp
++++ b/src/llama-memory.cpp
+@@ -106,6 +106,9 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
+ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> ret;
+     for (const auto & [ctx, buf] : bufs) {
++        if (!buf) {
++            continue; // a KV stream pool that could not be allocated
++        }
+         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+ 
+         if (no_alloc) {
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 2aec838f8..4bc1a9cca 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -15,6 +15,8 @@ class llama_batch_allocr;
+ class llama_io_write_i;
+ class llama_io_read_i;
+ 
++class llama_kv_stream;
++
+ struct llama_memory_params {
+     // kv cache
+     ggml_type type_k;
+@@ -186,6 +188,18 @@ struct llama_memory_i {
+     // leafs per layer, ~560 entries of a 1944-entry budget).  Counted from the tensors the cache really
+     // created, so there is no second copy of the predicate to keep in sync.
+     virtual uint32_t graph_extra_entries() const { return 0; }
++    // KV streaming (llama-kv-stream.h), null if this memory does not stream
++    virtual llama_kv_stream * get_kv_stream() { return nullptr; }
++
++    // KV streaming: resize the pool of resident pages to the pages that fit in resident_size bytes (between batches);
++    // false if this memory does not stream. decode: resident_size also holds the device slots, sized to the pages that
++    // stream once a batch of n_tokens is placed, plus some headroom
++    virtual bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens = 0) {
++        (void) resident_size; (void) decode; (void) n_tokens; return false;
++    }
++
++    // KV streaming: after a decode resize, whether a batch of n_tokens more could stream more pages than the slots hold
++    virtual bool kv_stream_needs_resize(uint32_t n_tokens) const { (void) n_tokens; return false; }
+ 
+     //
+     // state write/read
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index f16be4193..188658e67 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3984,7 +3984,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+         /* filter_attn       */ std::move(layers.attn),
+         /* filter_recr       */ std::move(layers.recr),
+         /* kv_pool           */ params.kv_pool,
+-        /* kv_pool_cells     */ params.kv_pool_cells);
++        /* kv_pool_cells     */ params.kv_pool_cells,
++        /* attn_stream_size  */ params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : cparams.kv_resident_size,
++        /* attn_stream_size_decode */ params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : cparams.kv_resident_size_decode);
+ }
+ 
+ llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_params & /*params*/, const llama_cparams & /*cparams*/) const {
+diff --git a/tools/cli/README.md b/tools/cli/README.md
+index d249531da..b90c959a8 100644
+--- a/tools/cli/README.md
++++ b/tools/cli/README.md
+@@ -74,6 +74,9 @@
+ | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+ | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
++| `--kv-stream` | [EXPERIMENTAL] keep the KV cache in host memory and only --kv-resident-mib of it on the GPU (requires -fa on, and -ctk q8_0 with -ctv q4_0 or q8_0, or -ctk q4_0 with -ctv q4_0)<br/>(env: LLAMA_ARG_KV_STREAM) |
++| `--kv-resident-mib N` | with --kv-stream: GPU memory in MiB for the resident KV pages<br/>(env: LLAMA_ARG_KV_RESIDENT_MIB) |
++| `--kv-resident-mib-decode N` | with --kv-stream: GPU memory in MiB for the resident KV pages and the streaming slots between prefills, when the compute buffers shrink to decode size (default: --kv-resident-mib, and the compute buffers keep their prefill size)<br/>(env: LLAMA_ARG_KV_RESIDENT_MIB_DECODE) |
+ | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
+ | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
+ | `-sm, --split-mode {none,layer,row,tensor,relaxed-tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU<br/>  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU<br/>  on backends whose src1 rescale is non-linear; needed for the MoE amax arches (flint, mellum,<br/>  mistral4), which plain tensor split refuses<br/>(env: LLAMA_ARG_SPLIT_MODE) |
+diff --git a/tools/completion/README.md b/tools/completion/README.md
+index 7dd70f23a..90da47bd2 100644
+--- a/tools/completion/README.md
++++ b/tools/completion/README.md
+@@ -157,6 +157,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
+ | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+ | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
++| `--kv-stream` | [EXPERIMENTAL] keep the KV cache in host memory and only --kv-resident-mib of it on the GPU (requires -fa on, and -ctk q8_0 with -ctv q4_0 or q8_0, or -ctk q4_0 with -ctv q4_0)<br/>(env: LLAMA_ARG_KV_STREAM) |
++| `--kv-resident-mib N` | with --kv-stream: GPU memory in MiB for the resident KV pages<br/>(env: LLAMA_ARG_KV_RESIDENT_MIB) |
++| `--kv-resident-mib-decode N` | with --kv-stream: GPU memory in MiB for the resident KV pages and the streaming slots between prefills, when the compute buffers shrink to decode size (default: --kv-resident-mib, and the compute buffers keep their prefill size)<br/>(env: LLAMA_ARG_KV_RESIDENT_MIB_DECODE) |
+ | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
+ | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
+ | `-sm, --split-mode {none,layer,row,tensor,relaxed-tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU<br/>  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU<br/>  on backends whose src1 rescale is non-linear; needed for the MoE amax arches (flint, mellum,<br/>  mistral4), which plain tensor split refuses<br/>(env: LLAMA_ARG_SPLIT_MODE) |
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 055aa53c3..03f16384a 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -91,6 +91,9 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU, as a TOTAL across the devices that hold<br/>them (divided in proportion to the tensor split), or 0 to disable the cache (default: 0, disabled).<br/>This sizes THIS build's expert cache (per device: MOE_EXPERT_CACHE_MIB); upstream's llama_moe_cache is<br/>not used.  An explicit MOE_EXPERT_CACHE_MIB wins.  Refused below 2048 MiB/device<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
+ | `--moe-cache-cpu-share F` | accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides<br/>which routed work the CPU does by workload size (GGML_OP_OFFLOAD_MIN_BATCH, per device), not by expert,<br/>so a value above 0 warns and changes nothing (default: 0)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
+ | `--moe-cache-fit` | pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size<br/>(env: LLAMA_ARG_MOE_CACHE_FIT) |
++| `--kv-stream` | [EXPERIMENTAL] keep the KV cache in host memory and only --kv-resident-mib of it on the GPU (requires -fa on, and -ctk q8_0 with -ctv q4_0 or q8_0, or -ctk q4_0 with -ctv q4_0)<br/>(env: LLAMA_ARG_KV_STREAM) |
++| `--kv-resident-mib N` | with --kv-stream: GPU memory in MiB for the resident KV pages<br/>(env: LLAMA_ARG_KV_RESIDENT_MIB) |
++| `--kv-resident-mib-decode N` | with --kv-stream: GPU memory in MiB for the resident KV pages and the streaming slots between prefills, when the compute buffers shrink to decode size (default: --kv-resident-mib, and the compute buffers keep their prefill size)<br/>(env: LLAMA_ARG_KV_RESIDENT_MIB_DECODE) |
+ | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
+ | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
+ | `-sm, --split-mode {none,layer,row,tensor,relaxed-tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>- relaxed-tensor: tensor split that also admits a replicated tensor whose values differ per GPU<br/>  (a per-device scalar, undone per GPU before the reduction). Not bit-identical to a single GPU<br/>  on backends whose src1 rescale is non-linear; needed for the MoE amax arches (flint, mellum,<br/>  mistral4), which plain tensor split refuses<br/>(env: LLAMA_ARG_SPLIT_MODE) |
+-- 
+2.53.0
+
