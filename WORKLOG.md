@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.027 (wip) -- CPU-load root cause: input-embedding CPU split + OpenMP spin at `-ub 512`; host experts are on GPU
+
+**Corrects `WORKLOG.md` 261221.026 (itself a wrong correction of 261221.024).**  The 12-core CPU load in
+the Qwen3.6 server arms is real, but it is **not** host experts on CPU: `GGML_SCHED_DEBUG=2` shows every
+host-expert `MUL_MAT_ID` on `ROCm0` (weights in `ROCm_HostMap`/pinned host pool).  The CPU graph is only
+`token_embd.weight` (`CPU_Mapped`; `LLAMA_DEVICE_INPUT` defaults off): `GET_ROWS` x2 + `DUP` + `SET_ROWS`.
+At `-ub 512` those 4 MiB tensors exceed `ggml_backend_cpu_graph_n_threads()`'s 16 MiB tiny-graph bound, so
+the split runs on all 12 OpenMP threads; the next ubatch arrives inside OpenMP's 200 ms active wait, so the
+workers spin continuously through prefill.  Continuous `/proc` sampling shows 12 server threads at ~1 core
+each (~9-12 busy cores).  Controls (17k-token prompt): default `-t 12` 4667 t/s / ~9.3 busy cores;
+`LLAMA_DEVICE_INPUT=1` 4705 t/s / **~0.95 busy cores**; `-t 1` 3438 t/s / 0.77 core.  The maintainer's
+`Qwen3.6 .../runme` (`--ubatch-size 8192`) has the same mechanism but the longer ubatch interval sleeps the
+workers between regions, which is why its CPU load is mild.  The 261221.026 measurement missed the OpenMP
+workers because it sampled an end-point snapshot rather than sampling continuously.  Decode at verify widths
+runs the tiny CPU split on 1 thread; the 240K Qwen3.6 decode gap vs kv-stream therefore remains a separate
+GPU/transport problem.  Next A/B arms will pin `LLAMA_DEVICE_INPUT=1` (and/or use the runme's `-ub 8192`) to
+remove the CPU artifact from both arms; the delivery heuristic/OpenMP interaction is reported to the
+maintainer as a candidate fix (not silently changed here).
+
+**Records:** `wip/kv-window-parity/results/RESULTS.md` (CPU caveat rewritten); `wip/kv-window-parity/README.md`.
+
 ## 261221.026 (wip) -- correction: the Qwen3.6 arms do not hammer the CPU; the 12-core load was the reference build
 
 **Correction to `WORKLOG.md` 261221.024.**  The claim that the Qwen3.6 arms use 12 CPU threads for 22

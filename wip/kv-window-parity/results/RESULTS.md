@@ -31,18 +31,23 @@ reads ~62 t/s.  Window/stage text length and wait counts match resident exactly;
 differs (`text_len 560`, different acceptance) as documented.
 
 Caveats on this table:
-- **CPU use corrected (2026-12-21, 261221.026).**  `-ncmoe 22` keeps the 22 tail layers' experts in
-  host memory, but the **GPU** reads them: a `GGML_SCHED_DEBUG=2` dump shows every host-expert
-  `MUL_MAT_ID` node assigned to `ROCm0` (the weights are in the pinned `ROCm_HostMap`/host-pool
-  buffers), and the only CPU graph is the `GET_ROWS` embedding lookup on `token_embd.weight`
-  (`CPU_Mapped`, because `LLAMA_DEVICE_INPUT` defaults off) plus two tiny DUP/SET_ROWS nodes.  Measured
-  with `/proc/<pid>/task/*/stat`: idle affinity 0.0 cores, a 115k-token prefill + decode ~**0.99 cores
-  average** on both the r585 window build and the PR kv-stream reference build.  The 12-14 core full
-  load seen during this session was the **reference build** (`~/bin/build-llama-rocm` defaults
-  `JOBS=14`) in the scratch `~/llama-kvs` worktree, not inference.  One repeat at 98K read 104.48 t/s
-  for the staged arm vs 94.80 (and 112.46 for the no-stage/no-graph control vs 115.62), so this shape
-  still has ~10 % run-to-run spread; the 240K window-vs-kv-stream gap (+57 %) is far outside that, but
-  the small stage-on/off ordering at 98-160K is **not** yet trusted without interleaved rounds.
+- **CPU use (2026-12-21, 261221.027 correction — the earlier note was wrong).**  `-ncmoe 22`
+  keeps the 22 tail layers' experts in host memory, but the **GPU** reads them: a `GGML_SCHED_DEBUG=2`
+  dump shows every host-expert `MUL_MAT_ID` node assigned to `ROCm0` (weights in pinned
+  `ROCm_HostMap`/host-pool buffers).  The CPU load in our `-ub 512` server runs is the **input-embedding
+  CPU split**: `token_embd.weight` is `CPU_Mapped` (`LLAMA_DEVICE_INPUT` defaults off), and the scheduler
+  puts its 4-node split (`GET_ROWS` x2 + `DUP` + `SET_ROWS`, 4 MiB tensors at 512 tokens) on the CPU
+  backend.  `ggml_backend_cpu_graph_n_threads()` sees >16 MiB of node/src bytes (just over its threshold)
+  and runs it on all 12 OpenMP threads.  With `-ub 512` the next ubatch arrives inside OpenMP's 200 ms
+  active wait, so all 12 workers spin continuously through a long prefill (measured: 12 threads at ~1
+  core each, ~9-12 busy cores average).  This is **not** a host-expert CPU fallback and not
+  `--kv-window`-specific (it is present on `--kv-window 0` too).  Controls on the same 17k-token prompt:
+  default `-t 12` prefill 4667 t/s / ~9.3 busy cores; `LLAMA_DEVICE_INPUT=1` (GPU embedding, no CPU
+  split) 4705 t/s / **~0.95 busy cores**; `-t 1` 3438 t/s / 0.77 core.  The maintainer's
+  `Qwen3.6 .../runme` uses `--ubatch-size 8192` (ubatch interval > 200 ms), so the workers sleep between
+  ubatches and the CPU looks mild; it is the same mechanism, not a different expert path.  The earlier
+  `261221.026` "~1 core inference" claim came from end-point `/proc/pid/task` sampling that missed the
+  OpenMP workers while they spun during the request.
 - A `-ncmoe 0` window control at 240K read 60.16 t/s (not 62.02), so moving the MoE experts fully to
   GPU did not remove the deep-spill gap on this configuration; it is only a preliminary control (its
   resident baseline is not recorded yet).
