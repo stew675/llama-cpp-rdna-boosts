@@ -121,7 +121,10 @@ tables:
 * **N is the total managed host pool budget** for row slots plus index/scratch overhead (page-rounded), so
   memory accounting is unambiguous; the fit arithmetic charges `min(N, total marked-table bytes)` **once
   per model** in the shared `whole_gate()`/`resident_bytes()` predicate, not per tensor, and the same
-  reservation is visible to the expert-pool/GTT ceilings.
+  reservation is visible to the expert-pool/GTT ceilings.  N bounds the **managed row pool only** — it does
+  not bound the OS page cache and does not change the read transport.  Under a page-cache transport
+  (`mmap`/`buffered`/`none`/`auto`) rows may also sit in page cache and be reclaimed freely by the system;
+  a strict no-page-cache hard bound is `--lazy-size N --load-mode dio`.
 * **Pinning:** the bounded pool is a managed host arena; pinning (`mlock`/`VirtualLock`/equivalent) is
   attempted as a property of the bounded pool, not a separate policy axis.  If pinning fails, continue with
   a pageable pool and one WARN; if host headroom cannot support the reservation, decline the cap and fall
@@ -131,25 +134,29 @@ tables:
 * **Read-ahead** (below) is engaged in bounded mode; unbounded mode keeps the existing mapping/transport
   read path.
 
-### 2.4 Transport contract and real-bound rule
+### 2.4 Transport contract: `--load-mode` is the single read authority
 
-`--load-mode` is the single read authority for initial load, manager misses and read-ahead:
+`--load-mode` decides the read transport for initial load, manager misses and read-ahead, in **unbounded
+and bounded mode alike**.  `--lazy-size N` is a pool-capacity decision only; it never overrides the selected
+transport.
 
 | `--load-mode` | manager bypassed (`off`/auto-small) | manager unbounded | manager bounded `N > 0` |
 |---|---|---|---|
-| `mmap` | ordinary tensor in the model mapping | mapping fault + mapped-path `WILLNEED` hints | **dedicated uncached handle for the marked table(s)** while the rest stays mapped (mapped pages cannot be dropped: `POSIX_FADV_DONTNEED` skips mapped pages); warn/decline the cap if unavailable |
-| `buffered` | loader's normal buffered read | manager row reads via buffered `pread` | dedicated uncached handle or warn/decline (buffered misses leave an unbounded page-cache copy) |
-| `dio` | loader's `O_DIRECT` / Win32 DirectIO read | manager row reads via unbuffered transport | unbuffered reads — the clean true-cap arm |
-| `none` | plain non-mmap load | manager row reads via buffered `pread` | dedicated uncached handle or warn/decline |
-| `auto` | transport `auto` selects | adaptive map → buffered → dio per miss | manager asks for uncached handles; decline/fallback to unbounded if the selected transport cannot enforce the bound |
+| `mmap` | ordinary tensor in the model mapping | mapping fault + mapped-path `WILLNEED` hints | page-cache-backed row reads; rows may also remain in page cache and be reclaimed by the OS |
+| `buffered` | loader's normal buffered read | manager row reads via buffered `pread` | buffered/page-cache-backed row reads |
+| `dio` | loader's `O_DIRECT` / Win32 DirectIO read | manager row reads via unbuffered transport | unbuffered reads — the strict no-page-cache hard-bound arm |
+| `none` | plain non-mmap load | manager row reads via buffered `pread` | buffered/page-cache-backed row reads |
+| `auto` | transport `auto` selects | adaptive map → buffered → dio per miss | the same transport selection as unbounded; no cap-driven transport override |
 
-**Real-bound rule:** a fixed arena plus buffered reads leaves a second copy in the OS page cache, and
-`mmap` *is* page cache.  Linux `POSIX_FADV_DONTNEED` skips pages still mapped; Win32 `VirtualUnlock` demotes
-to the Standby List rather than dropping.  Therefore bounded misses must use unbuffered I/O
-(`O_DIRECT` / `FILE_FLAG_NO_BUFFERING`), either via `--load-mode dio` or a dedicated uncached handle for
-the marked tables while the rest of the model keeps its selected load-mode.  If direct I/O is unavailable
-or refused, WARN and decline the cap (fall back to unbounded `on`); never silently serve a cap that is not
-a bound.
+**Bounded capacity vs transport:** the bounded pool is a managed row cache of N MiB in front of whatever
+`--load-mode` chooses.  Under `mmap`/`buffered`/`none`/`auto` the OS page cache is permitted and expected:
+that is the "go fast when there is sufficient page cache, let the system evict under pressure" policy.
+`--lazy-size` does **not** force a dedicated uncached handle and never declines a cap merely because
+direct I/O is not selected or unavailable; only host-headroom / too-small-budget limits can decline the
+cap.  A hard host read bound (no page cache at all) is an explicit **`--load-mode dio`** choice.  If an
+explicit `dio` unbuffered open fails, the reader WARNs and falls back to buffered, matching the unbounded
+`dio` arm.  `POSIX_FADV_DONTNEED` / Win32 `VirtualUnlock` are not used to pretend a page-cache copy is
+bounded.
 
 `mlock` / `mmap+mlock` remain upstream-compatible **residency modifiers** inside `--load-mode`, not
 transports.  Windows DirectIO (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, IOCP queue, sector
@@ -160,19 +167,22 @@ and the manager rather than living inside one reader class.
 
 | before | in the unified design |
 |---|---|
-| managed `llama_lazy_reader` (`LLAMA_LAZY_BUF_MB`, `AUTO`-only, qwen4exp POSIX only, 4 KiB page arena) | retired; replaced by the row-granular PLE manager (bounded via `--lazy-size`, unbounded via `on`/auto-large); reuse the `archive/work/ple-residency/` row-store design (90 B row slots, open-addressed index, clock LRU, persistent I/O pool, async prefetch), not its hard-coded buffered `pread` |
-| `--lazy-mode mlock` / `mlockr` and `LLAMA_LAZY_MLOCK_RESERVE_MIB` | **deprecated and removed entirely**: remove CLI values, enum entries and pin machinery; reject old configs with a migration message naming `--lazy-mode off` / `on` and `--load-mode mlock`.  On r578 their pin path is inert (`lazy_read::add()` returns early on `whole_t::off_or_pin`) and neither is 1-to-1 with `off` or whole-model `--load-mode mlock` |
+| managed `llama_lazy_reader` (`LLAMA_LAZY_BUF_MB`, `AUTO`-only, qwen4exp POSIX only, 4 KiB page arena, private buffered `pread`) | **removed outright**; replaced by the row-granular PLE manager (bounded via `--lazy-size`, unbounded via `on`/auto-large), reusing the `archive/work/ple-residency/` row-store design (row slots, open-addressed index, clock LRU, persistent I/O pool, async prefetch).  No old reader code, env handling or shim is kept |
+| `--lazy-mode mlock` / `mlockr`, `LLAMA_LAZY_MLOCK_RESERVE_MIB` | **removed outright** from the CLI grammar, enum and model code; no migration message or tombstone is retained (`mlock`/`mlockr` are simply invalid values).  On r578 their pin path was inert (`lazy_read::add()` returned early on `whole_t::off_or_pin`) and neither mapped 1-to-1 to `off` or `--load-mode mlock` |
 | `--lazy-mode off` under `--load-mode mmap` (`add_resident()` mapping bypass) | removed as lazy policy: `off` is the ordinary tensor path under `--load-mode` |
-| `LLAMA_LAZY_BUF_MB` | retired with a migration message naming `--lazy-size` / `LLAMA_LAZY_SIZE_MIB` (today it is read only under `LAZY_MODE_AUTO` and consumed only by qwen4exp on POSIX).  One canonical capacity authority |
+| `LLAMA_LAZY_BUF_MB` | **removed outright** (not read, not warned).  `--lazy-size` / `LLAMA_LAZY_SIZE_MIB` is the one capacity authority |
 | `LLAMA_LAZY_IO_THREADS` / `LLAMA_LAZY_READER_STATS` | retained as diagnostics on the unified manager (persistent I/O pool / cache census) |
 | `--load-mode mlock` / `mmap+mlock` | retained as residency modifiers, not transports (values kept for C ABI stability) |
 | `--load-mode mmap` / `buffered` / `dio` / `none` / `auto` | same names, now the single transport definition for bulk load, manager misses and read-ahead |
 | PR #572 `LLAMA_LAZY_DIRECT_IO` + Windows 512 MiB default | dropped; the Win32 DirectIO engine becomes the `dio` backend, and the default policy is the same on every OS |
 
-Also removed with the private reader: `TENSOR_SKIP_MANAGED`, `add_range()`, `managed_budget`, the qwen4exp
-`lazy_reader` branch, `TENSOR_READ_LAZY`'s mmap-only assumption, the `AUTO`→`OFF` downgrade when
-`!use_mmap`, and the POSIX-only guards in `scripts/check-windows-portability.sh`; update the gates/records
-that pass `--lazy-mode mlock*` (`gate-mmb-hc16.sh`) and regenerate the CLI docs for the option changes.
+Also removed with the old private reader, with no compatibility tombstones: `TENSOR_SKIP_MANAGED`,
+`add_range()`, `managed_budget`, `add_resident()`, `mlock_ranges`, `llama-loader-mlock.cpp`, the old
+qwen4exp private `lazy_reader` branch, `TENSOR_READ_LAZY`'s mmap-only assumption, the `AUTO`→`OFF` downgrade
+when `!use_mmap`, and the POSIX-only guards in `scripts/check-windows-portability.sh`.  The loader's
+`TENSOR_READ_LAZY` path now owns the decision (`none` / `mapping` / `managed`) and the manager reader for
+the manager-capable arch.  Update the gates/records that pass `--lazy-mode mlock*` (`gate-mmb-hc16.sh`)
+and regenerate the CLI docs for the option changes.
 
 ### 2.6 Fit / residency arithmetic
 
@@ -201,8 +211,8 @@ design requirements, not optional notes:
 * **Deliver prefetch jobs in token order**, not sorted by row id (sorting scattered a ubatch through the
   list and drained the whole prefetch before the first gather; dropping the sort was the fix).
 * **Size from the predicted row count**, not a fixed MiB: 64 MiB thrashed at 190k tokens (129k fallbacks),
-  192 MiB held the corpus's 635k rows.  `--lazy-size N` is the hard cap; the manager declines/clamps a
-  prefetch that does not fit.
+  192 MiB held the corpus's 635k rows.  `--lazy-size N` is the hard cap on the managed row pool; the
+  manager declines/clamps a prefetch that does not fit.
 * **Lookahead runway:**
   * within one `decode()` call, other ubatches (`n_batch > n_ubatch`) are compute to hide behind;
   * for `batch == ubatch`, predict **chunk k+1** from its token ids before `decode()` chunk k and enqueue its
@@ -210,35 +220,37 @@ design requirements, not optional notes:
     is runway.  This is the `common/` or `tools/server` seam; it is required for the default delivered
     `runme` shape (`-b 6144 -ub 6144`).  A PLE gather is materialised in `llm_graph_input_ple::set_input()`
     before `ggml_backend_sched_graph_compute()`, so the *same* ubatch's splits cannot hide its own gather;
-  * decode's only predictable work is the MTP verify batch (known from the drafts a few ms ahead); a
-    single-token stream is ~90 % first touch and bounded by the drive's isolated cold-read latency (~4.7 ms
-    first read after idle) — accept that or prefetch the verify batch;
+  * a known decode token (sampled at the previous step) is prefetched with its real history through the
+    current-batch API in `common/`/`tools/server`; the only lookahead work known before sampling is the MTP
+    verify batch.  A single-token stream is still first-touch/latency bound beyond that;
   * keep the prototype's hazards visible via counters: a pass-2 fallback must not take a slot from an
     in-flight prefetch, and a thrashing store can drop an insert silently.
-* **Sub-page `O_DIRECT`** is a bounded-manager read-transport detail (~6× less traffic: 0.6 KiB vs 4.1 KiB
-  per cold read); the pool still caches whole rows even if a miss reads a sector/page.
+* **Sub-page `O_DIRECT`** is a `dio`-transport read detail (~6× less traffic: 0.6 KiB vs 4.1 KiB per cold
+  read); the pool still caches whole rows even if a miss reads a sector/page.  It is not required for the
+  page-cache transports (`mmap`/`buffered`/`none`/`auto`).
 * Measured payoff (r229 prototype, archived): row store + token-order prefetch, 192 MiB, `-b 24576 -ub 6144`
   = **1736.1 t/s vs 1691.9 delivered** (+2.6 %), fetch 1.7 us/row (4.9 s vs 8.6 s); on-demand row fetch
   without prefetch was a wash, as decode is drive-latency bound.
 
 ### 2.8 Files / seams
 
-* `src/llama-model-loader.cpp/.h` — `lazy_read::{whole_gate,resident_bytes,add,add_resident,mlock_ranges}`
-  (retire `mlock_ranges`), `use_mmap`/`use_direct_io`, `TENSOR_READ_LAZY`, `create_tensor`, `load_all_data`,
-  mapping setup.
+* `src/llama-model-loader.cpp/.h` — `lazy_read::{wants,add,reader}`: the loader owns the lazy policy, the
+  `TENSOR_READ_LAZY` result (`none` / `mapping` / `managed`) and reader creation for the manager-capable
+  arch; `use_mmap`/`use_direct_io`, `create_tensor`, `load_all_data`, mapping setup, `weights_resident_bytes`.
 * `src/llama.cpp` — params handoff (`ml.lazy.*`), `lazy_size_mib`/`lazy_threshold_mib`.
-* `src/llama-model.cpp` — lazy/`use_mmap` downgrade removal, buffer/context setup (`is_lazy_mapped`,
-  `is_resident`), `can_prefetch` / prefetch path.
-* `src/llama-lazy-reader.{h,cpp}` + `tests/test-lazy-reader.cpp` — rewritten as the row-granular PLE manager
-  and its transport read API (POSIX `pread`/`O_DIRECT` and Win32 DirectIO backends, one shared pool).
+* `src/llama-model.cpp` — lazy/`use_mmap` downgrade removal, buffer/context setup, `can_prefetch` /
+  prefetch path.
+* `src/llama-lazy-reader.{h,cpp}` + `tests/test-lazy-reader.cpp` — the row-granular PLE manager and its
+  transport read API (POSIX buffered `pread` / `O_DIRECT`, Win32 buffered / DirectIO, one shared row pool).
 * `src/models/qwen4exp.cpp`, `deepseek41.cpp`, `gemma4.cpp`, `hy-v4-flash.cpp` — PLE/Engram gather
-  contract; qwen4exp first, the other three explicit `on` fallback until ported.
+  contract; qwen4exp uses the unified manager, the other three keep the explicit `on` mapping fallback with
+  a warning until ported.
 * `src/llama-mmap.cpp` / `llama-mmap.h` — existing Win32 DirectIO (`init_direct_io`) and POSIX `O_DIRECT`
   file backends; extend/centralize for shared cached/uncached use.
 * `common/arg.cpp` + generated docs (`tools/cli`, `tools/completion`, `tools/server` via `llama-gen-docs`) —
   option grammar/help; last official block touching `common/arg.cpp` owes the regeneration.
-* `common/common.cpp` / `tools/server` prompt loop — one-chunk-ahead PLE row prediction/prefetch seam for
-  `batch == ubatch`; the row predictor itself lives in the model manager.
+* `common/common.cpp` / `tools/server` prompt loop — history-aware current-batch PLE prefetch and
+  one-chunk-ahead lookahead for `batch == ubatch`; the row predictor itself lives in the model manager.
 * `src/llama-expert-gtt.cpp` / host-pool transport wiring (`ggml_backend_dev_moe_cache_set_host_fill_mode`
   mapping of `--load-mode`) — align semantics of `none`/`buffered`/`dio`/`auto` with the unified transport.
 * `ENVIRONMENT.md` §4/§19, `DIAGNOSTIC.md` §4/§19, `INVARIANTS.md` r434, gates listed below.
@@ -248,10 +260,10 @@ design requirements, not optional notes:
 | # | item | oracle / gate |
 |---|---|---|
 | **W0** | Confirm the measurement baseline on the current r578 tree: `--lazy-mode off` vs `on`/`auto` (and record that `mlock`/`mlockr` are inert on r578), on qwen4exp and at least one non-qwen4exp `TENSOR_READ_LAZY` arch; Linux and Windows where available. Pin `--load-mode` arms. Record before changing semantics. | rate + RSS/page-cache census + same-seed text; fit arithmetic |
-| **W1** | Define the transport read API (cached and uncached reads) and route all consumers (bulk loader, host-expert pool, manager misses, read-ahead) through it; add/centralize POSIX `O_DIRECT` and Win32 DirectIO (salvaging PR #572's engine + mapping release); add dedicated uncached handles for bounded pools under mapped/buffered modes. | `gate-host-read-transport.sh`, `gate-host-pool.sh`, `gate-stage-keepup.sh`, `gate-prefill-logits.sh`, text identity across transports |
-| **W2** | Rework `--lazy-mode` policy: `off` = ordinary tensor (drop `add_resident` special case), `auto` threshold 4096 default with `--lazy-threshold`, `on` = manager regardless; `on` unbounded works under every transport and no longer forces mmap; remove `mlock`/`mlockr` with migration errors; keep fit predicate single. | lazy-mode text identity across `off`/`on`/`auto` × load modes; fit/over-commit tests; `check-offline-tests.sh` (`test-arg-parser`) |
+| **W1** | Define the transport read API (cached and uncached reads) and route all consumers (bulk loader, host-expert pool, manager misses, read-ahead) through it; add/centralize POSIX `O_DIRECT` and Win32 DirectIO (salvaging PR #572's engine + mapping release); bounded fills follow `--load-mode` without a cap-driven transport override. | `gate-host-read-transport.sh`, `gate-host-pool.sh`, `gate-stage-keepup.sh`, `gate-prefill-logits.sh`, text identity across transports |
+| **W2** | Rework `--lazy-mode` policy: `off` = ordinary tensor (drop `add_resident` special case), `auto` threshold 4096 default with `--lazy-threshold`, `on` = manager regardless; `on` unbounded works under every transport and no longer forces mmap; remove `mlock`/`mlockr` outright with no shim; keep fit predicate single. | lazy-mode text identity across `off`/`on`/`auto` × load modes; fit/over-commit tests; `check-offline-tests.sh` (`test-arg-parser`) |
 | **W3** | Add `--lazy-size N` capacity field/knob (and `--lazy-threshold` + env); implement the unified **row-granular PLE manager** for both unbounded (no arena) and bounded (open-addressed row index, clock LRU, persistent I/O pool, per-row readiness, multi-context safety, stats, N total pool bytes, best-effort pinning + pageable/decline fallback) with **predicted-row read-ahead** (token-order jobs; next-chunk lookahead for `batch == ubatch` via common/server, other ubatches, MTP verify; sizing from predicted rows); port the `archive/work/ple-residency/` design; qwen4exp first with explicit `on` fallback for `deepseek41`/`gemma4`/`hy-v4-flash`. | new/updated lazy-mode gate; same-seed text vs `on`/`off`; `-lv 4` cache census non-vacuous; `gate-ple-advise-once.sh` (host gather), `gate-prefill-logits.sh` |
-| **W4** | Retire `llama_lazy_reader` private glue and `LLAMA_LAZY_BUF_MB` special path; update `check-windows-portability.sh` rule for the removed POSIX macro; update `ENVIRONMENT.md`/`DIAGNOSTIC.md`/`INVARIANTS.md` and any gate using `--lazy-mode mlock*` (`gate-mmb-hc16.sh`). | `validate-set.sh`, `check-windows-portability.sh --diff-from`, `check-gen-docs.sh`, `check-credit.sh` |
+| **W4** | Retire the old private `llama_lazy_reader` glue, `LLAMA_LAZY_BUF_MB` / `LLAMA_LAZY_MLOCK_RESERVE_MIB` handling and all tombstones/migration shims; update `check-windows-portability.sh` rule for the removed POSIX macro; update `ENVIRONMENT.md`/`DIAGNOSTIC.md`/`INVARIANTS.md` and any gate using `--lazy-mode mlock*` (`gate-mmb-hc16.sh`). | `validate-set.sh`, `check-windows-portability.sh --diff-from`, `check-gen-docs.sh`, `check-credit.sh` |
 | **W5** | Cross-platform verification: Linux gfx1201/gfx1151/gfx1100 and Windows arms on the same mode matrix — contributor Windows 11 + 1x/2x R9700 `qwen4exp` (IQ3_S/Q4_K_M, ±MTP, Standby List, KLD, bit-exact) and Win32 `dio` unit tests; same-seed greedy text, prefill-logit KLD, memory/Standby / RSS census; check `check-shlib-symbols.sh` on both config shapes. | gates per changed file (`MANIFESTS.md` quick table), plus Windows evidence is the contributor's until validated here |
 | **W6** | Record and credit: `WORKLOG.md`, `patches/README.md` block notes, `INVARIANTS.md`, `CONTRIBUTORS.md` if PR #572 code is used; answer/close PR #572 per the final outcome. | record audit / `check-credit.sh` |
 
@@ -265,7 +277,8 @@ without the same approval.
   `--lazy-size`/`--lazy-threshold` axes are the v0.2 contract; any automatic sizing is a later measured
   refinement).
 * A persisted PLE heat map (the bounded pool uses predicted rows + LRU; cross-request heat is not required).
-* Decode read-ahead beyond the MTP verify batch (single-token decode is first-touch/drive-latency bound).
+* Decode read-ahead of an unsampled future token (a known token is prefetched via the current-batch API;
+  the MTP verify batch is the only pre-sampling lookahead batch).
 * Splitting residency out of `--load-mode` as a separate API axis (keep `mlock`/`mmap+mlock` values for C ABI
   and upstream compatibility; revisit only in a later API pass).
 
@@ -290,14 +303,16 @@ without the same approval.
 ## 6. Constraints / do-not list
 
 * Do not add another private transport or another Windows-only default-on path while this design is open.
-* Do not treat `POSIX_FADV_DONTNEED` or Win32 `VirtualUnlock` as enforcing a real `--lazy-size` bound over
-  an active mapping; only unbuffered I/O is a bound on both OSes.
+* Do not force unbuffered I/O or override `--load-mode` because `--lazy-size` is set: the cap limits the
+  managed row pool only.  `mmap`/`buffered`/`none`/`auto` accept the page cache and its eviction;
+  `--load-mode dio` is the strict no-page-cache hard-bound choice.
 * Do not resurrect a 4 KiB page arena for the bounded cache: the cache unit is one **row/entry** of the
   marked table, and its disk reads go through the `--load-mode` transport.
 * Do not leave a second PLE-management path outside the unified manager: `--lazy-mode off` bypasses it
   (ordinary tensor); every non-`off` manager mode is the manager's responsibility.
-* Do not silently change or map `--lazy-mode mlock`/`mlockr` or `LLAMA_LAZY_BUF_MB`: reject with migration
-  messages naming the replacements.
+* Do not keep migration shims, env notices or tombstones for the retired managed PLE reader,
+  `--lazy-mode mlock`/`mlockr`, `LLAMA_LAZY_BUF_MB` or `LLAMA_LAZY_MLOCK_RESERVE_MIB`: remove them outright
+  (old option values are ordinary invalid input).
 * The `--load-mode` transport table and the fit arithmetic must be updated together; a change to one without
   the other is the defect class r434 already recorded.
 * Text/hash purity is the first oracle; rate or memory claims need their own census and an idle box
@@ -320,10 +335,10 @@ Qwen3.8 Flash-Next IQ3_XXS shape is the next validation target.
 * **Axes / CLI / API:** `--lazy-mode` is `off` / `auto` / `on` only; `--lazy-size N` (MiB, default 0 = unbounded)
   and `--lazy-threshold N` (MiB, default 4096) are new options with env aliases `LLAMA_LAZY_SIZE_MIB` /
   `LLAMA_LAZY_THRESHOLD_MIB`; `llama_model_params` gained `lazy_size_mib` and `lazy_threshold_mib`;
-  `llama_lazy_mode` keeps `OFF=0/AUTO=1/ON=2` and removes `MLOCK`/`MLOCKR`; `--lazy-mode mlock`/`mlockr` is rejected
-  with a migration message naming `--lazy-mode off`/`on` and `--load-mode mlock`.  `LLAMA_LAZY_BUF_MB` and
-  `LLAMA_LAZY_MLOCK_RESERVE_MIB` log retirement notices naming `--lazy-size`/`LLAMA_LAZY_SIZE_MIB`.
-  Generated CLI docs were regenerated (`llama-gen-docs`).
+  `llama_lazy_mode` keeps `OFF=0/AUTO=1/ON=2` and removes `MLOCK`/`MLOCKR`; `--lazy-mode mlock`/`mlockr` are
+  gone (ordinary invalid values, no shim; cleanup completed in the final cleanup step below), and
+  `LLAMA_LAZY_BUF_MB` / `LLAMA_LAZY_MLOCK_RESERVE_MIB` are not read at all.  Generated CLI docs were
+  regenerated (`llama-gen-docs`).
 * **Policy:** `lazy_read::wants()` is the one predicate (off = never; auto = only above threshold; on = always).
   `off` and auto-below are ordinary tensors under `--load-mode` (`add_resident` and its mapping bypass are gone).
   The AUTO->OFF downgrade when `!use_mmap` and the `--lazy-mode mlock` pin machinery (`llama-loader-mlock.cpp`,
@@ -489,6 +504,22 @@ greedy sha `7925891e1d4f`):
   path versus direct mapped host gather (and cancels only when rows are served from the mapping
   without the arena copy).
 * `--lazy-mode on` (unbounded mapped) and `off` are unchanged.
+
+### Spec sync + legacy cleanup (2026-12-21)
+
+* Design §2.3/§2.4/§2.5/§2.7/§2.8/§3/§6 corrected to the maintainer ruling: `--load-mode` is the single
+  read authority in bounded and unbounded mode; `--lazy-size` caps the managed row pool only; page-cache
+  transports accept page cache and system eviction; `--load-mode dio` is the strict no-page-cache bound.
+  The old "real-bound rule" forcing unbuffered handles/dedicated handles/decline on bounded is removed
+  from the spec.
+* Retired the last remnants of the old private managed PLE reader with no tombstones: removed the
+  `LLAMA_LAZY_BUF_MB` / `LLAMA_LAZY_MLOCK_RESERVE_MIB` env notices (`src/llama.cpp`), the special
+  `mlock`/`mlockr` rejection messages and help note (`common/arg.cpp`, `tools/llama-bench/llama-bench.cpp`),
+  stale comments referencing removed `lazy_read::mlock_ranges` / `llama-loader-mlock.cpp` / old `mlock`/
+  `mlockr` modes, and regenerated CLI docs.  `--lazy-size` help now states that the cap covers the managed
+  row pool only and that `--load-mode` remains the transport.
+* Tests re-run after the cleanup: `test-lazy-reader` PASS, `test-arg-parser` PASS,
+  `test-llama-archs -a qwen4exp` PASS 6/6; generated docs regenerated via `llama-gen-docs`.
 
 ### Remaining after follow-up session
 
