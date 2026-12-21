@@ -175455,10 +175455,10 @@ index 000000000..9123086d7
 +extern bool g_kv_region_probe;
 diff --git a/src/llama-lazy-reader.cpp b/src/llama-lazy-reader.cpp
 new file mode 100644
-index 000000000..62f219f1d
+index 000000000..d1a630c28
 --- /dev/null
 +++ b/src/llama-lazy-reader.cpp
-@@ -0,0 +1,1469 @@
+@@ -0,0 +1,1507 @@
 +#include "llama-lazy-reader.h"
 +
 +#include "llama-impl.h"
@@ -175573,7 +175573,7 @@ index 000000000..62f219f1d
 +    if (wpath.empty()) {
 +        return INVALID_HANDLE_VALUE;
 +    }
-+    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
++    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
 +    if (direct) {
 +        flags |= FILE_FLAG_NO_BUFFERING;
 +    }
@@ -175600,47 +175600,57 @@ index 000000000..62f219f1d
 +}
 +
 +// Returns false only on a real I/O error; a short read at EOF sets n_read < len and returns true.
++// Every call carries its own manual-reset event: handles are opened FILE_FLAG_OVERLAPPED and may be
++// shared by more gather threads than there are worker handles, so an OVERLAPPED with hEvent == NULL
++// would let concurrent ReadFile/GetOverlappedResult calls wake on another thread's completion.
 +bool win_read_at(HANDLE h, uint64_t off, void * dst, size_t len, size_t & n_read) {
 +    n_read = 0;
 +    if (len == 0) {
 +        return true;
 +    }
++    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 +    size_t done = 0;
++    bool ok = true;
 +    while (done < len) {
 +        const size_t chunk = std::min<size_t>(len - done, 1ull << 30);
 +        OVERLAPPED cur{};
 +        cur.Offset     = (DWORD) ((off + done) & 0xffffffffull);
 +        cur.OffsetHigh = (DWORD) ((off + done) >> 32);
++        cur.hEvent     = ev;
++        if (ev != nullptr) {
++            ResetEvent(ev);
++        }
 +        DWORD got = 0;
-+        BOOL ok = ReadFile(h, (char *) dst + done, (DWORD) chunk, nullptr, &cur);
-+        if (!ok) {
++        BOOL rd = ReadFile(h, (char *) dst + done, (DWORD) chunk, nullptr, &cur);
++        if (!rd) {
 +            const DWORD err = GetLastError();
 +            if (err == ERROR_IO_PENDING) {
 +                if (!GetOverlappedResult(h, &cur, &got, TRUE)) {
 +                    const DWORD err2 = GetLastError();
-+                    n_read = done;
-+                    if (err2 == ERROR_HANDLE_EOF) {
-+                        return true;
++                    if (err2 != ERROR_HANDLE_EOF) {
++                        ok = false;
 +                    }
-+                    return false;
++                    break;
 +                }
 +            } else if (err == ERROR_HANDLE_EOF) {
-+                n_read = done;
-+                return true;
++                break;
 +            } else {
-+                n_read = done;
-+                return false;
++                ok = false;
++                break;
 +            }
 +        } else {
 +            got = cur.InternalHigh;
 +        }
 +        done += got;
-+        if (got == 0) {
-+            break;
++        if (got < chunk) {
++            break; // short read at EOF (sector-rounded read may cross the file end)
 +        }
 +    }
++    if (ev != nullptr) {
++        CloseHandle(ev);
++    }
 +    n_read = done;
-+    return true;
++    return ok;
 +}
 +#endif
 +
@@ -175947,6 +175957,7 @@ index 000000000..62f219f1d
 +            init_st = init_status::open_failed;
 +            return;
 +        }
++        fd_buf = cfg.fd; // owned fd, closed by close_fds() on shutdown (POSIX parity)
 +        for (int i = 0; i < n_threads; ++i) {
 +            win_handles[(size_t) i] = (void *) h;
 +        }
@@ -175999,7 +176010,28 @@ index 000000000..62f219f1d
 +        // does not double-pin this pool because the loader skips lazily served tensors.
 +        if (!arena.empty()) {
 +#if defined(_WIN32)
-+            if (VirtualLock(arena.data(), arena.size())) {
++            bool locked = false;
++            for (int tries = 1; ; tries++) {
++                if (VirtualLock(arena.data(), arena.size())) {
++                    locked = true;
++                    break;
++                }
++                if (tries >= 2) {
++                    break;
++                }
++                SIZE_T min_ws_size = 0;
++                SIZE_T max_ws_size = 0;
++                if (!GetProcessWorkingSetSize(GetCurrentProcess(), &min_ws_size, &max_ws_size)) {
++                    break;
++                }
++                const size_t increment = arena.size() + 1048576;
++                min_ws_size += increment;
++                max_ws_size += increment;
++                if (!SetProcessWorkingSetSize(GetCurrentProcess(), min_ws_size, max_ws_size)) {
++                    break;
++                }
++            }
++            if (locked) {
 +                pool_pinned = true;
 +            } else {
 +                LLAMA_LOG_WARN("%s: could not pin the %.2f MiB lazy pool arena; continuing pageable "
@@ -176083,6 +176115,11 @@ index 000000000..62f219f1d
 +    if (fd_dio != -1) {
 +        close(fd_dio);
 +        fd_dio = -1;
++    }
++#else
++    if (fd_buf != -1) {
++        _close(fd_buf);
++        fd_buf = -1;
 +    }
 +#endif
 +}
@@ -176290,7 +176327,8 @@ index 000000000..62f219f1d
 +        const size_t aligned_len = align_up(need, sec);
 +        size_t got = 0;
 +        while (got < aligned_len) {
-+            const ssize_t r = pread(fd, scratch + got, aligned_len - got, (off_t) (aligned_off + got));
++            const size_t req = aligned_len - got;
++            const ssize_t r = pread(fd, scratch + got, req, (off_t) (aligned_off + got));
 +            if (r < 0) {
 +                if (errno == EINTR) {
 +                    continue;
@@ -176298,12 +176336,12 @@ index 000000000..62f219f1d
 +                return false;
 +            }
 +            if (r == 0) {
-+                if (got >= need) {
-+                    break;
-+                }
-+                return false;
++                break;
 +            }
 +            got += (size_t) r;
++            if (got >= need || (size_t) r < req) {
++                break; // got what we need, or a short read at EOF
++            }
 +        }
 +        if (got < need) {
 +            return false;
@@ -189512,7 +189550,7 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 3c61e1c06..153ed300a 100644
+index 3c61e1c06..4d7327107 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -180,6 +180,13 @@ set(LLAMA_CONTEXT_TEST_SRC
@@ -189541,15 +189579,19 @@ index 3c61e1c06..153ed300a 100644
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
-@@ -230,6 +242,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -230,6 +242,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
  endif()
  
  llama_build(test-llama-archs.cpp)
-+llama_build_and_test(test-lazy-reader.cpp)
++if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
++    # internal-symbol test: test-lazy-reader uses llama_lazy_reader/llama_log_internal, which are not
++    # exported with LLAMA_API under a Windows shared build (same rule as the block above).
++    llama_build_and_test(test-lazy-reader.cpp)
++endif()
  if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
      llama_build(test-fp8.cpp)
      set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
-@@ -257,7 +270,7 @@ llama_test(
+@@ -257,7 +274,7 @@ llama_test(
      test-llama-archs
      NAME test-generate-models
      LABEL "main behavior backend"
@@ -189558,7 +189600,7 @@ index 3c61e1c06..153ed300a 100644
  )
  set_tests_properties(test-generate-models PROPERTIES
      FIXTURES_SETUP generate-models
-@@ -295,6 +308,27 @@ set_tests_properties(test-llama-context PROPERTIES
+@@ -295,6 +312,27 @@ set_tests_properties(test-llama-context PROPERTIES
      ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
  )
  
@@ -189586,7 +189628,7 @@ index 3c61e1c06..153ed300a 100644
  llama_build(test-fusion.cpp)
  
  llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
-@@ -315,6 +349,7 @@ llama_test_cmd(python3
+@@ -315,6 +353,7 @@ llama_test_cmd(python3
  llama_build_and_test(test-json-schema.cpp  LABEL behavior)
  llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
  llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -189594,7 +189636,7 @@ index 3c61e1c06..153ed300a 100644
  # debug tool for chat template differential analysis (not registered as a test, run it manually)
  llama_build(test-chat-analysis.cpp)
  llama_build_and_test(test-log.cpp  LABEL behavior)
-@@ -356,6 +391,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
+@@ -356,6 +395,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
  set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
  
  llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
@@ -189604,7 +189646,7 @@ index 3c61e1c06..153ed300a 100644
  llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
  llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
  # the test serves its repos from an httplib server, and the library links it privately
-@@ -459,6 +497,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+@@ -459,6 +501,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
      llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
      llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
      llama_build_and_test(test-backend-tensor.cpp LINK ggml)
@@ -193741,10 +193783,10 @@ index f55260cab..c2200cc4a 100644
              }
 diff --git a/tests/test-lazy-reader.cpp b/tests/test-lazy-reader.cpp
 new file mode 100644
-index 000000000..673d5f42a
+index 000000000..ee506e65d
 --- /dev/null
 +++ b/tests/test-lazy-reader.cpp
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,439 @@
 +#include "../src/llama-lazy-reader.h"
 +
 +#include "ggml.h"
@@ -194017,6 +194059,8 @@ index 000000000..673d5f42a
 +                test_check_gather(reader, data, rows, row_nelems);
 +                test_check_gather(reader, data, rows, row_nelems);
 +                test_assert(reader.hits() == rows.size(), "direct warm hits");
++                test_assert(reader.fallbacks() == 0, "direct gather must not fall back to buffered I/O");
++                test_assert(reader.unbuffered(), "direct transport stays unbuffered after a near-EOF row");
 +            } else {
 +                printf("test-lazy-reader: O_DIRECT unavailable on this filesystem; skipping direct case\n");
 +            }
