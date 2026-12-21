@@ -8,6 +8,29 @@ Reporter: @ozrix84 (R9700 / Win11, Muse-Glimmer 1.5 30B UD-Q4_K_XL +
 Local repro model files: `/llm/models/Glimmer-1.5/30B/Q4_K_XL/` (same three GGUFs);
 Lemonade SDK reference binary: `~/lemonade/llama-cli`.
 
+## Close-out (r584, 2026-12-21)
+
+**Resolution.**  All three delivery regressions were fixed and promoted in `v20-6a72ead81-r584`:
+`src/llama-graph.{cpp,h}` -> block `0012` (iSWA/hybrid/DSA-iSWA subcache resolution for derived kq-mask reuse),
+`ggml/src/ggml-cuda/{mmq-few.cu,quantize.cu,quantize.cuh}` -> block `0007` (upstream RDNA few-row WMMA restored for
+the 9..16-column class only; W=1..8 stays MMVQ), and `ggml/src/ggml-cuda/mmq.cu` -> block `0003` (dense pair fusion
+declines when either node is claimed by `ggml_cuda_should_use_mmq_few()`, closing the residual W=16 bypass).
+Release tree `c66b4121efffc0724ba2bbae68e40d321e570e42`, derived fork tip `e02fdd77c`.
+
+**Verified (gfx1201/ROCm 10.2).**  Glimmer Q4_K_XL width probe P=256 and Qwen3.8-27B Q4_K_M P=512 PASS worst maxdiff
+0 (flat+boundary, W=1..8); `MUL_MAT` q4_K/q5_K/q6_K/iq4_nl 484/484; same-seed greedy text identical to base on
+Glimmer plain and `draft-dflash2 n_max 15` (`sha256 14b7cfe8...`, 235 chars) and Qwen3.8-27B Q4_K_M (`59ae16a5...`);
+canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %; `gate-spec-purity.sh --no-probe --no-four-axis` PASS;
+`validate-set.sh` PASS; gfx1100 (`fingon`) and gfx1151 (`halo`) carrier builds rc 0 with width probe PASS,
+`MUL_MAT` 484/484 and coherent greedy text.  Target `llama-bench -p 16` 342.8 -> 362.1 t/s (base 368.3);
+reporter quick decode 41-52 -> ~68 t/s (base ~68.7).
+
+**Residual / follow-up.**  The target-only gap is ~1-2 % (pp16 362 vs 368; pp16@d4096 335 vs 344), and this dense
+model gets little from the delivery's MoE/GDN/QSA/MTP work.  Follow-up optimisation campaign:
+[`wip/glimmer-30b-rdna4-opt/`](../../../wip/glimmer-30b-rdna4-opt/README.md).
+Records: `WORKLOG.md` 261221.015/.016; `benchmarks/2026-12-21-issue-592-glimmer-dflash2.md`; `INVARIANTS.md` r584;
+`patches/README.md` 261221.015.
+
 ## Box / build state at handover
 
 - Delivery repo `~/llama-cpp-rdna-boosts/`: this directory is the only new state.
