@@ -362,6 +362,10 @@ Qwen3.8 Flash-Next IQ3_XXS shape is the next validation target.
   Bounded run census: `budget 67108862 bytes`, prefetch/hits/misses non-zero, 0 fallbacks/evictions on the
   short prompt.  `--lazy-size 200000` declined with a WARN (`MemAvailable` headroom) and fell back to unbounded
   mapped `on`.  Env aliases and CLI-over-env precedence verified (`LLAMA_LAZY_SIZE_MIB=64` + CLI 128 -> 127 MiB).
+* **Qwen3.8 Flash-Next IQ3_XXS sanity (the second PLE model):** `off` (14.50 s, rss 2.997 GiB),
+  `auto` (13.83 s, rss 2.996 GiB) and `on --lazy-size 64` (13.88 s, rss 3.056 GiB) all produced the same
+  58-char greedy text (`sha=7340ec1a5889`); bounded census read 920 hits / 144 misses / 108 000 bytes read /
+  1 056 prefetched / 0 fallbacks / budget 67 108 799 bytes.
 * **Tests:** `test-lazy-reader` PASS, `test-arg-parser` PASS, `test-llama-archs -a qwen4exp` PASS.
   (`test-llama-archs -a gemma4` aborts in `gemma4_prune::set_input` identically on the unmodified baseline tree —
   pre-existing, not from this change.)
