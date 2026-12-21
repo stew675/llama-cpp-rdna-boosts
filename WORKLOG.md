@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.024 (wip) -- `kv-window-parity` phase 1: real deep-spill gap at matched budget, Qwen3.8 q4_0 stage-dead, PR AVX-512 build break
+
+**Matched A/B on this R9700 32 GB box (gfx1201/ROCm 10.2).**  Built PR #598's six patches on r583 in scratch worktree
+`~/llama-kvs` (no delivery tree touched) and ran fresh-server depth arms sequentially.  Qwen3.6-35B-A3B UD-Q4_K_M +
+DFlash2 Q8_0, `-c 262144 -t 12 -ncmoe 22 -ctk/ctv q8_0`, DFlash n7, `MOE_EXPERT_HEATMAP=load`, `-b 2048 -ub 512`:
+with ~equal resident KV (window 90,112 cells ≈933 MiB vs kv-stream `--kv-resident-mib 1024`), at 240K kv-stream reads
+**97.3 t/s** (resident 98.3), while `--kv-window 90112` reads **62.0** with the stage and **61.7** with
+`LLAMA_KV_STAGE=0`; resident/window text lengths and DFlash acceptance match exactly, kv-stream's text differs as its
+kernel arithmetic does.  The PR's Qwen3.8 `--kv-window auto` comparison is memory-confounded (45,152 cells = 794 MiB
+vs 1,600 MiB decode budget), and on its q4_0 arm our KV stage never enters (`begin 0`, `RING 0 slots 0 MiB`) because
+the default delivery FA pair list has no `q4_0-q4_0` while the PR adds native q4_0 paged kernels and its kit pins
+`GGML_CUDA_FA_STAGE_MAX_MB=1`.  Stage census on Qwen3.6 confirms it really runs at 163840 (`staged 109/110`, 54 GB/s
+fill, 0.014 ms wait exposure, `bad 0`), so the 240K gap is not a wait-exposure failure; copy-engine/PCIe contention
+with the host-expert/CPU path (HIP `copy_stream()` vs PR's separate ROCr SDMA engine) is the leading hypothesis.
+The Qwen3.6 arms hammer the CPU (12 threads for 22 `-ncmoe` layers; load average 3-6 is the test itself), so the shape
+has ~10 % run-to-run spread and repeats must be interleaved; the preliminary unpinned runs (before the heatmap pin,
+which changed `.moe-heatmap`) are quarantined under `results/prelim-unpinned/`.  **PR defect found:** the six patches
+do not compile on this Zen5/AVX-512 box (`ggml-cpu/ops.cpp` `ggml_v_expf(__m256)` vs `vec.h` AVX-512-only overload);
+the scratch reference build uses a local CPU-path wrapper only.  Sent a follow-up comment on PR #598.  No delivery patch
+changed; no gates owed.
+
+**Records:** `wip/kv-window-parity/README.md`; `wip/kv-window-parity/results/RESULTS.md` (plus raw JSONL/logs and
+`tools/depth_bench.py`); `wip/CAMPAIGNS.md`; PR #598 follow-up comment.  Record rebased onto r586 (PR #573 Windows
+MoE heat-map persistence; no effect on these arms).
+
+## 261221.023 (wip) -- rejected PR #598 as a delivery change; opened `wip/kv-window-parity/` to close the `--kv-window` gap
+
+**Assessment of PR #598 (`wip/kv-stream`).**  The contributor resubmitted `--kv-stream` with a head-to-head against our
+`--kv-window`, but the submitted record does not support promotion: the `auto` comparison is not memory-matched (Qwen3.8
+`--kv-window auto` got 45,152 cells = 794.4 MiB resident and left 2,531 MiB free while kv-stream got 1,600 MiB resident
+and left 1,789 MiB; Qwen3.6 auto 23,844 cells = 247.6 MiB / 3,441 MiB free vs 1,024 MiB / 1,632 MiB), the eval kit pins
+non-default settings for every arm (`GGML_CUDA_FA_STAGE_MAX_MB=1`, `GGML_CUDA_MMB_CACHE=0`, `GGML_MOE_HOST_OFFLOAD=0`,
+`MOE_HOST_TIER=tensor`, `MOE_EXPERT_CACHE_MIB=0`, `LLAMA_RS_REPLAY=1`, `LLAMA_SPEC_NGRAM_MOD_BAND_CLAMP=0`, HSA/queue
+variables), speed was measured on r580 rather than the submitted r583/r585 tree, and kv-stream changes greedy text
+because its paged kernels' arithmetic differs (the PR's contiguous-cache paged-kernel control reproduces kv-stream's
+text), so its 188/192 and 190/192 agreement figures are not a purity/KLD result.  It is not precision reduction: both
+Qwen3.8 arms used q4_0 K/V and both Qwen3.6 arms q8_0 K/V.  Its own `--kv-window 90112` Qwen3.6 arm leaves the
+genuine signal: level at 16K, +3 % at 96K, +7 % at 160K, +50 % at 240K at near-equal spill.  Eligibility (head 256,
+-fa on, uniform K/V, one sequence/unified, q8_0/q4_0 pairs, refuses `--kv-window`/`--kv-attendance-pool`) is narrower
+than the window, and no multi-device or RDNA3/RDNA3.5 arms were run.  PR rejected as-is with a review comment naming
+the required corrections.
+
+**Campaign opened.**  [`wip/kv-window-parity/`](wip/kv-window-parity/README.md) uses PR #598 as an A/B reference to
+close our weak spots quality-first (lossless, byte-identical window).  Ranked leads: our stage declines the 9..33
+verify-width class the PR's ngram-mod arm runs; q4_0 kernel coverage plus `GGML_CUDA_FA_STAGE_MAX_MB=1` on the Qwen3.8
+arm; `--fit`'s ~1-1.7 GiB free-VRAM shortfall; and deep-spill transport overlap (copy stream vs dedicated SDMA, ring
+depth, graph-capture decline).  First actions: matched-memory A/B on r585, default vs PR env, stage census, `--fit`
+accounting check, then isolate the 240K residual on the local Qwen3.8-27B and Qwen3.6-35B-A3B models.
+
+**Records:** `wip/kv-window-parity/README.md`; `wip/CAMPAIGNS.md`; PR #598 review comment.
+
 ## 261221.022 -- PR #576 follow-up: gfx1100/gfx1151 failure root-caused to pre-existing FA head-256 WMMA non-causality on RDNA3/RDNA3.5
 
 **What changed.**  Re-investigated the gfx1100/gfx1151 `test-recurrent-state-depth` failure on `fingon` with the PR's no-rollback probe (`LLAMA_TEST_RS_PROBE=1`).  On gfx1100, Qwen3.8-27B GSQ-RCO IQ3_S (head 256, GQA 6, f16 KV), changing only the last token of an `n`-token batch changes a shared row at `n=10,12,14,16,20,22,24` (first differing row always `n-2`, max diff ~0.20, repeat 0).  `-fa off` and `GGML_CUDA_FA_WMMA_256=0` give 0 at every width (2..24): the pre-existing `BEST_FATTN_KERNEL_MMA_F16` head-256 WMMA path (`AMD_WMMA_256B_AVAILABLE`) is non-causal on RDNA3/RDNA3_5, and the `#589` same-width reference correctly exposes it.  The failure is **not** a rollback bug in `#576`/`#589`.
