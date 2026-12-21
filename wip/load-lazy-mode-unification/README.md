@@ -447,6 +447,49 @@ is accepted.  Corrected in the working chain:
   not the forced O_DIRECT 4K amplification.  Mapping-backed bounded fills and raising the default
   worker count remain follow-up optimizations.
 
+### Bounded/no-churn parity investigation (2026-12-21)
+
+The bounded 1024 MiB arm (`--lazy-mode on --lazy-size 1024`) was still slower than
+`--load-mode mmap --lazy-mode on` even though the census showed no churn (71,106 unique rows,
+0 evictions, 0 drops, 0 fallbacks; occupancy ~1% of the pool).  Census split showed the causes:
+
+* **Read-ahead was logically working** (prompt-only bounded: 0 misses, 55,385 prefetched, 95,955
+  hits; `LLAMA_PLE_NOPREFETCH=1` read 55,297 misses and 3513 vs 4498 t/s), but the row store still
+  ran every row through a job: hash insert + slot allocation + `pread` + copy into the arena, then
+  `gather()` lock/map/pin/dequant and a scratch->graph-input copy.  The unbounded mmap path reads
+  the mapped page directly and dequantizes straight into the graph input, with no per-row job,
+  syscall or arena copy.
+* **Lookahead FIFO inversion:** next-chunk advisory prefetch jobs were enqueued before the
+  current batch's jobs, so the current gather waited behind its successor's backlog.
+* **Decode prefetch used missing history:** the batch-prefetch path on a single-token decode
+  hashed an EOS-reset row (all predecessors absent from the batch), wasting ~6.8k cold reads per
+  2000 tokens while the true ~8.9k new rows still missed.  The server prompt path also had no
+  current-batch history-aware prefetch.
+* **Under-provisioned I/O workers:** bounded reader defaulted to 4 threads for row-granular
+  reads.  `LLAMA_LAZY_IO_THREADS=16` raised bounded prompt 4498 -> 5524 t/s (prefill only).
+
+Fixed in the working chain:
+
+* dual-priority job queue: advisory lookahead jobs are low priority, current-batch/gather jobs
+  overtake them;
+* gather completion waits on a pending-slot counter instead of driving a per-row `notify_all`
+  scan of the whole pinned list;
+* default I/O workers scaled to `min(16, max(4, hardware_concurrency))`;
+* history-aware current-batch prefetch (`llama_ple_prefetch` now carries `low_priority`), wired
+  into the server `pre_decode()` for both prompt chunks and the generated decode token, and into
+  `common_prompt_batch_decode`; qwen4exp's batch fallback prefetch skips tokens whose predecessor
+  history is not in the batch instead of guessing an EOS-reset row.
+
+Measured on the same Qwen4 8k-prompt + 2000-token arm (`--load-mode mmap -b 2048 -ub 2048`,
+greedy sha `7925891e1d4f`):
+
+* bounded 1024 MiB: **5967 t/s prompt / 95.4 t/s gen** (census full run: 111,395 hits, **0
+  misses**, 64,220 prefetched, 0 drops/evictions), against `off`/`on` ~5930 t/s prompt / 96-98 t/s
+  gen.  Prefill now matches; the remaining ~1-2 % decode gap is the row-store gather/dequant/copy
+  path versus direct mapped host gather (and cancels only when rows are served from the mapping
+  without the arena copy).
+* `--lazy-mode on` (unbounded mapped) and `off` are unchanged.
+
 ### Remaining after follow-up session
 
 1. **Delivery cut:** still blocked on the maintainer's block-shape decision; then update
