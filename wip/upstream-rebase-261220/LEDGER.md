@@ -21,8 +21,8 @@ stop) / `set==carry` / a defect reference. `gates` = the spine gates this hop ra
 | **HOP-7** | `3fc1b0741..e3f4539a8` | 7 | `7dc8e8b3` (`73de6c810`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…6 | **DONE** `set`=`9bde9cdfe` tree `7dc8e8b3` == carry | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; MUL_MAT `3116/3116` x3; MUL_MAT_ID `1764/1764` x3; `--check-groups` 39468 OK; `gate-tq` 18/18; `gate-meta-slot` PASS; graph-reuse census PASS; `validate-set` PASS; `check-offline-tests` PASS; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `7dc8e8b3` | **DONE** 2026-12-20 |
 | **HOP-8** | `e3f4539a8..58a8fd55d` | 15 | `27ad375e` (`f656d5b91`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…7 | – check re-cut not needed (carry-only) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; qwen4exp MTP `21760620d4ab`; `gate-kv-admit` + `--self-test` PASS; `gate-cache-ram`/`prefill-fairness`/`prefill-duty`/`server-text-reuse`/`prefill-progress` PASS; `test-server-component` 83/587; `gate-park-idle-slots` A–D + compaction PASS / E==E1 pre-existing (REPORTED); `gate-moe-cache-cli` A–E PASS/F SKIP; `check-gen-docs`/`test-arg-parser`/`test-chat`/`check-offline-tests` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `27ad375e` | **DONE** 2026-12-20 |
 | **HOP-9** | `58a8fd55d..b1c080690` | 15 | `d8ac284a` (`ccaa79acb`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…8 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; MUL_MAT `3123/3123` x3; width probe `RS=0` P=256/508 maxdiff 0; qwen4exp MTP `21760620d4ab`; `test-mtmd-model` 99 OK/0 FAIL/4 TODO; `test-mtmd-impl` 31/904; tokenizer/unicode/chat ctest 21/21; `test-chat` PASS; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `d8ac284a` | **DONE** 2026-12-20 |
-| **HOP-10** | `b1c080690..67c5ad3dd` | 15 | — | — | — | — | – | — | **PENDING** |
-| **HOP-11** | `67c5ad3dd..1e74fb875` | 15 | — | — | — | — | – | — | **PENDING** |
+| **HOP-10** | `b1c080690..67c5ad3dd` | 15 | `2c32f9ae` (`b03f62e14`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…9 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7992/7992` x3; `gate-kv-residency` PASS; `gate-ckpt-reuse` PASS; `gate-rs-empty-copy` PASS; `gate-kv-admit` + `--self-test` PASS; `gate-park-idle-slots` A–D + compaction PASS with `MOE_EXPERT_HEATMAP=load` (E==E1 pre-existing, REPORTED); `check-offline-tests` PASS; NemoChonk decode+MTP `48a3f7167b7e`; router `context_length` arm PASS; `test-recurrent-state-depth` REPORTED (documented n_rs_seq>=8 band); `test-server-component` 83/587; `test-mtmd-model` 99 OK; `test-mtmd-impl` 32/932; ctest tokenizer/unicode/chat 21/21; `test-llama-archs` 9/9; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `2c32f9ae` | **DONE** 2026-12-20 |
+| **HOP-11** | `67c5ad3dd..1e74fb875` | 15 | `11a7203e` (`6410c5db0`) | PASS | ok (`all`) | `1c5d32ac537d` == HOP-0…10 | – (no re-cut) | KLD `0.000000 / 100.000 %`; FA `7999/7999` x3 (+7 indexed-bias cases); MUL_MAT `3134/3134` x3; MUL_MAT q2_K 66/66, q3_K 64/64 x3; width probe RS=0 P=256/508 maxdiff 0; `gate-inkling-decode` PASS (5 text arms, censuses, op oracle DEPTH_MIX 44/44 LOOP_CTRL 13/13 PAD 39/39 FILL 11/11, RDNA3_0 inert); ctest tokenizer/unicode/chat 21/22 (git-lfs exempt `test-tokenizers-ggml-vocabs` REPORTED); `test-arg-parser` PASS; `test-llama-archs` inkling2 2/2; qwen4exp MTP `21760620d4ab`; `check-gen-docs` PASS; gfx1100 fingon PASS; gpu-faults clean; evidence recorded on `11a7203e` | **DONE** 2026-12-20 |
 | **HOP-12** | `1e74fb875..18e1bd7e5` | 15 | — | — | — | — | **REQUIRED (final)** | — | **PENDING** |
 
 ---
@@ -689,6 +689,151 @@ boundary P=508 worst maxdiff 0; qwen4exp MTP sidecar target text `21760620d4ab` 
 Evidence recorded on tree `d8ac284a5375f88b22a22c1f204be676ae65723c` for coherence, gate-prefill-logits,
 test-backend-ops, test-logits-width-probe, qwen4exp-mtp-arm, test-mtmd-model, test-mtmd-impl, test-chat,
 test-tokenizer, check-gen-docs, check-gpu-faults and cross-arch-fingon.
+
+## HOP-10 — NemoChonk recurrent rollback, KV re-create on FA-disabled, server n_ctx (#121–#135) — DONE 2026-12-20
+
+**Landed:** `b1c080690..67c5ad3dd` (15 commits, #121–#135) carried with `hop.sh` onto `ccaa79acb`; carry tip
+`b03f62e14a0aaa096dbd3beb64c135ac855323d5`, tree `2c32f9ae0525981bd416ace2397336098845575c`.  No re-cut.
+`origin/master` re-checked (T-42): still `18e1bd7e5`.  Commits: opencl group-norm fusion/partial groups, test
+MUL_MAT_EPILOGUE tolerances, vulkan FA scratch/narrow-N/Q2_K/im2col/scalar-FA/RDNA commits, mtmd Muse Glimmer
+video sampling + BF16 accumulation, `3e3b48794` server router `context_length` = allocated per-slot n_ctx,
+`8f3abefc7` llama re-create KV cache when flash attention resolves disabled, `075e6c75d` server drop u8path(),
+`67c5ad3dd` NemoChonk recurrent rollback + delta-net householder steps.
+
+**Conflicts/resolutions (union, delivery mechanism preserved):**
+- **`50e24fd01` vulkan scalar FA shader (`ggml-vulkan/vulkan-shaders/flash_attn.comp`):** kept the delivery's
+  `any_live`/`any_mask` masked-cell V-read skip invariant (gfx1151 WMMA +-0.0 leak) and moved upstream's
+  `V_PREFETCH` block AFTER the `!any_live` continue so a fully masked column never reads V; adopted upstream's
+  `USE_EXP2`/`LOG2E`/`load_v`/`fma` union in both the masked-row and full-row accumulation arms.  Vulkan-only.
+- **`67c5ad3dd` NemoChonk rollback (`src/llama-context.cpp`):** kept the delivery rollback narrative comment and
+  added upstream's `LLM_ARCH_NEMOCHONK` to the `cparams.rs_replay` architecture list (delta-net rollback
+  enabled); the other 6 files (`llama-arch.cpp`, `llama-graph.*`, `llama-memory-recurrent.cpp`,
+  `models/delta-net-base.cpp`, `test-llama-archs.cpp`) auto-merged (householder `n_steps`/`n_pend_gdn` union with
+  delivery `rs_replay` pending columns; verified by NemoChonk decode + MTP arm).
+- **`8f3abefc7` KV re-create (`llama-context.*`), `3e3b48794`/`075e6c75d` server:** auto-merged; read every hunk
+  (T-3): `params_mem` kept for the FA-disabled recreate via `model.create_memory` (delivery hooks preserved),
+  `mem_other` nulled after; router `resolve_slot_context_length` additive `/models` + `/v1/models` field.
+- **Audit (T-3/T-74):** multiset DIFFERS only on pre-existing residues + resolved `flash_attn.comp` (2 delivery
+  lines re-expressed with `fma`) and `llama-context.cpp` (2 pre-existing HOP-5 re-expressions); every other
+  shared file has 0 missing delivery `+` lines.  MoE cache separate/dormant (D402); qwen4exp graph untouched (D403).
+
+**Verification on tree `2c32f9ae`:**
+- `tools/preserve.py --before b1c080690 ccaa79acb --after 67c5ad3dd HEAD` **PASS** (0 LOST/0 RENAMED; 7733 FA
+  instances, 1195 files, 19 options, 204 defines, 619 env vars; 24 pre-existing dead tile instances).
+- `~/bin/build-llama-rocm` (`all`) **ok**.
+- coherence 4B Q8_0 3-GPU tensor seed42 `1c5d32ac537d` == HOP-0…9.
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` against the existing base (not re-recorded).
+- `test-backend-ops -o FLASH_ATTN_EXT` **7992/7992** x3 devices, 4/4 backends.
+- `gate-kv-residency.sh` **PASS** with `SELFTEST_HOLD_VACUOUS_ARCHS="gfx1151 gfx1201"` (window/pool/two-request/
+  multi-device arms).
+- `gate-kv-admit.sh` **PASS** (all arms) and `--self-test` **PASS** (23 failing checks).
+- `gate-park-idle-slots.sh` with `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`: 8 park/6 unpark moves,
+  A–D + post-concurrency compaction PASS, `E != E1` pre-existing failure (baseline/HOP-4/HOP-5 reproduces)
+  REPORTED.  Unpinned runs showed the known run-to-run C flip (documented HOP-5 sensitivity, heatmap residency).
+- `gate-ckpt-reuse.sh` **PASS** (keep 3 restored checkpoints, 5 vs 8 created, all 4 requests text-identical).
+- `gate-rs-empty-copy.sh` **PASS** (reserve -288 nodes, in-place decode -867 nodes, 5 arms text-identical).
+- `check-offline-tests.sh` **PASS** (4 environment-exempt tests; set at `e3f4539a8`).
+- `test-recurrent-state-depth` 1-GPU and 3-GPU `-sm tensor`: 64 failures = the documented pre-existing
+  `n_rs_seq >= 8` Phase-A numeric band (INVARIANTS r416/r417); Phase B/C pass — reported, not a regression.
+- NemoChonk Nano 95B Q8_K_XL 3-GPU `-sm layer`: `-n 16` decode `48a3f7167b7e` == HOP-5; MTP sidecar
+  `--spec-type draft-mtp` (`-c 4096`) target text `48a3f7167b7e` (exercises householder `n_steps = 3` rollback).
+- `test-server-component` **83 tests / 587 assertions / 0 failures**; router `/models` `context_length` manual
+  arm PASS (local 4B preset ctx 512 parallel 2: 256 unloaded == loaded `meta.n_ctx` == 256 after unload, not
+  `n_ctx_train` 262144; `pytest` absent on box, so upstream `test_router.py` not run — arm done with stdlib HTTP).
+- `test-arg-parser` OK; `test-chat` PASS; `test-mtmd-model` **99 OK / 0 FAIL / 4 TODO**; `test-mtmd-impl`
+  **32 tests / 932 assertions / 0 failures**; ctest tokenizer/unicode/chat **21/21 Passed**; `test-llama-archs`
+  `nemochonk|qwen4exp|qwen35moe` **9/9**; `check-gen-docs.sh` **PASS**.
+- **Cross-arch fingon (gfx1100, ROCm 10.2.0-gfx1100):** build ok at tree; 9B Q8_0 greedy `aa6691ba9089` ==
+  gfx1201; `FLASH_ATTN_EXT` **7936/7936**; `test-recurrent-state-depth` Phase B/C pass, Phase A documented 80-fail
+  band (pass band 1..7, failing from 8).
+- `check-gpu-faults.sh` clean (journal + all HOP-10 logs).
+- Evidence recorded on `2c32f9ae0525981bd416ace2397336098845575c`: preserve, build, coherence,
+  gate-prefill-logits, test-backend-ops, gate-kv-residency, check-offline-tests, gate-ckpt-reuse,
+  gate-rs-empty-copy, test-recurrent-state-depth (REPORTED), nemochonk-model, test-server-component,
+  test-arg-parser, test-chat, test-mtmd-model, test-mtmd-impl, test-tokenizer, test-llama-archs, check-gen-docs,
+  router-context-length, gate-kv-admit, gate-kv-admit-selftest, gate-park-idle-slots (REPORTED), check-gpu-faults,
+  cross-arch-fingon.
+
+No structural stop, no re-cut, no new decision.  D406 server union holds.  Owed at final re-cut: new files
+`src/llama-vocab-regex.{cpp,h}` and HOP-8 create_memory hooks/qwen4exp override (unchanged from HOP-9).
+
+---
+
+## HOP-11 — MMQ q2_k/Q3_K load re-quants, indexed-bias grouping, Inkling SWA cont, Vulkan BF16 (#136–#150) — DONE 2026-12-20
+
+**Landed:** `67c5ad3dd..1e74fb875` (15 commits, #136–#150) carried with `hop.sh` onto `b03f62e14`; carry tip
+`6410c5db0cff9267bb13559cb90868876454f3e5`, tree `11a7203eba7d8924f81f7ca0952326bebb9d21ec`.  No re-cut.
+Commits: `cf23f7b4b` inkling2 avoid redundant SWA cont copies, vulkan graph-fail-on-device-lost / command-buffer
+reuse / fused MoE / BF16 MUL_MAT+SET_ROWS / Adreno 8-bit pack, `f863e4313` CUDA MMQ q2_k->q8_0 re-quant on load,
+`a902b6a89` exact GELU 1+erf cancellation fix, `d2413cefa` CUDA grouped Q heads for indexed bias in MMA FA
+(Turing+/Volta, RDNA3 excluded), `03d923fdb` llama validate pooling_type from GGUF, `ca6e2e460` CUDA Q3_K upcast
+to q8_0 on load for MMQ MMA, `5ceda6dfc` metal BF16 ops, `517de4be6` vocab Unicode case splitting GPT4O/TEKKEN,
+`a5377922f`/`1e74fb875` OpenCL Adreno 850 coopmat GEMM/FA.
+
+**Conflicts/resolutions (union, delivery mechanism preserved; T-109/T-110):**
+- **`f863e4313` q2_k->q8_0 (`mmq.cuh`, `quantize.cu`, `quantize-types.cuh`, `mmq.cu`):** kept the delivery 4-arg
+  `ggml_cuda_mmq_util_funcs` (write_back + prec_src1) and put upstream's new
+  `ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<..., MMQ_Q8_1_DS_LAYOUT_D4>` vec_dot for Q2_K in it; extended the delivery
+  `mmq_get_q8_1_ds_layout(type_x, cc)` in `quantize-types.cuh` (common-arch include) with upstream's
+  Q2_K D4/D2S6 arch conditional and passed `cc` at all callers (`quantize.cu` + delivery glu/swiglu + `mmq.cu`
+  pair asserts; dropped the duplicate function the upstream commit would re-add in `quantize.cu`); config tables,
+  `mmq-load-tiles.cuh` (q2_K MMA tile load) and `mmq-vec-dot.cuh` (old q2_K MMA vecdot removed) auto-merged.
+- **`ca6e2e460` Q3_K upcast (`mmq.cuh`):** delivery 4-arg util funcs with upstream's split — `AMD_WMMA_AVAILABLE`
+  keeps `vec_dot_q8_0_16_q8_1_mma`, all other arches take `vec_dot_q8_0_q8_1_mma<..., D4>`; `mmq-load-tiles.cuh`
+  upcast path + `mmq.cu` `should_use_mmq` Q3_K addition auto-merged.  Upstream's removal of its own
+  `case GGML_TYPE_Q2_K: return ne11 <= 128` row in the RDNA3/RDNA4_M switch is upstream's own predicate
+  (`patches/0003` carried it as context, not delivery code); measured on gfx1100 (fingon) below.
+- **`d2413cefa` indexed-bias grouping (`fattn-common.cuh`, `fattn-mma-f16.cuh`, `fattn.cu`):** struct
+  `fattn_bias_indexed` gained `gqa_ratio` + `add_bin`; launch passes `init_fastdiv_values(gqa_ratio)` with the
+  delivery's `has_bias`/`bias_table` names; added upstream's `tile_bins`/`load_bias_bins` helpers, new
+  `flash_attn_ext_f16_add_bias<ncols1,ncols2,nbatch_fa,nstages,oob_check>` (jc column -> grouped Q head,
+  staged bins for nstages>1), `zt_gqa` threaded through iter/process_tile/kernel call sites, sinks wrap and
+  `head_bias` `for_head` grouping (band branch included), TLS/Turing 32/64-column guards, `nbytes_shared_mask`
+  bins sizing, bias variant instantiated for every ncols2 of DKQ 64/128.  `use_gqa_opt` keeps the delivery
+  `ggml_cuda_flash_attn_ext_has_mask` + `K->ne[1]` + mask-ne2 rule and allows grouped bias except RDNA3; the
+  best-kernel bias branch keeps the delivery's RDNA (`TILE`/NONE) fallback and applies upstream's
+  `Q->ne[1]*get_ncols2 >= 64` for Turing+/Volta.  Mixed K/V dispatch/instances unchanged (preserve 7733 FA
+  instances; no `gate-mixed-kv --build`).
+- **#136 inkling2, #147 metal BF16, #148 vocab Unicode, #149/#150 opencl, Vulkan commits:** auto-merged additive;
+  T-3/T-74 read: `inkling2.cpp` 9 added lines intact; `llama-vocab.cpp` 53 delivery lines intact (unicode regex
+  engine union); `ggml-vulkan.cpp`/opencl delivery lines intact.
+- **Audit (T-3/T-74):** multiset DIFFERS only on pre-existing residues plus resolved files; missing delivery `+`
+  lines accounted as re-expressions: `fattn-common.cuh` 1 (gqa_ratio initializer), `fattn.cu` 1 (merged comment),
+  `fattn-mma-f16.cuh` 37 (all `zt_gqa`/bias template/head_bias/sinks_f re-expressions + prior HOP-4/8 residues),
+  `mmq.cu` 2 (`cc` added), `mmq.cuh` 1 (Q2_K vecdot replaced by upstream's q8_0 one), `quantize.cu` 2 (`cc`
+  added), `quantize-types.cuh` 2 (cc signature + Q2_K arch conditional); 0 missing on all other shared files.
+  No delivery arm/knob/kernel/instance/block lost; D401/D402/D403 intact.
+
+**Verification on tree `11a7203e`:**
+- `tools/preserve.py --before 67c5ad3dd b03f62e14 --after 1e74fb875 HEAD` **PASS** (0 LOST/0 RENAMED; 7733 FA
+  instances, 1195 files, 19 options, 204 defines, 619 env vars; 24 pre-existing dead tile instances).
+- `~/bin/build-llama-rocm` (`all`) **ok**.
+- coherence 4B Q8_0 3-GPU tensor seed42 `1c5d32ac537d` == HOP-0…10.
+- `gate-prefill-logits.sh` **PASS** `0.000000 / 100.000 %` against the existing base (not re-recorded).
+- `test-backend-ops`: `FLASH_ATTN_EXT` **7999/7999** x3 devices (+7 indexed-bias cases), `MUL_MAT` **3134/3134**
+  x3 devices (4/4 backends), targeted `MUL_MAT type_a=q2_K` **66/66**, `type_a=q3_K` **64/64** x3 devices.
+- `test-logits-width-probe RS=0` 4B Q8_0 **PASS** P=256 and boundary P=508, worst maxdiff 0.
+- `gate-inkling-decode.sh` **PASS** (A: 5 text arms one hash; B: FUSE_TRACE/MMVQ_RDNA3_TWO_ROWS/wave-pad censuses
+  fire and each switch suppresses its own, non-Inkling control inert; C: DEPTH_MIX 44/44, LOOP_CTRL 13/13, PAD
+  39/39, FILL 11/11; D: RDNA3_0-only arms 0 lines on gfx1201).
+- ctest tokenizer/unicode/chat: **21/22 Passed**; `test-tokenizers-ggml-vocabs` fails on git-lfs pointer files
+  (documented environment-exempt; REPORTED); `test-chat*` all passed; `test-arg-parser` all tests OK.
+- `test-llama-archs -a inkling2` **2/2 passed**; `check-gen-docs.sh` **PASS**; qwen4exp MTP sidecar target text
+  `21760620d4ab` == HOP-9 (D403 delivery graph preserved).
+- **Cross-arch fingon (gfx1100, ROCm 10.2.0-gfx1100):** build ok at tree; 9B Q8_0 greedy `aa6691ba9089` ==
+  gfx1201; `FLASH_ATTN_EXT` **7943/7943**; `MUL_MAT` q2_K **66/66**, q3_K **64/64**, q8_0 **137/137**;
+  `test-logits-width-probe RS=0` 9B Q8_0 **PASS** P=256/508 maxdiff 0.
+- `check-gpu-faults.sh` clean (journal + all HOP-11 local logs).
+- Evidence recorded on `11a7203eba7d8924f81f7ca0952326bebb9d21ec`: preserve, build, coherence,
+  gate-prefill-logits, test-backend-ops, mul-mat-types, test-logits-width-probe, gate-inkling-decode,
+  test-tokenizer (REPORTED), test-chat, check-gen-docs, test-arg-parser, test-llama-archs, qwen4exp-mtp-arm,
+  check-gpu-faults, cross-arch-fingon.
+
+No structural stop, no re-cut, no new decision.  Next: HOP-12 (`1e74fb875..18e1bd7e5`, 15 commits, **REQUIRED
+FINAL RE-CUT**).  Note for HOP-12 re-cut: the upstream `d2413cefa` bias variant now instantiates for every
+ncols2 of DKQ 64/128 (upstream's own change; cold build time grows — observed on fingon).
+
+---
 
 ## HOP-4 … HOP-12 — carry notes
 

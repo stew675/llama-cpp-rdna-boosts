@@ -80,6 +80,13 @@ kept as the default per D403.  The op-level A/B measurement of that gate change 
 delivery arm/knob removed; no TODO filed without maintainer approval); qwen4exp MTP target text remains
 `21760620d4ab` on the target tree.  **Status:** CARRIED — delivery graph wins; measurement owed.
 
+**HOP-11 outcome (tree `11a7203e`, 2026-12-20).** `d2413cefa` (grouped Q heads for indexed bias in MMA FA) is
+carried in the shared `fattn-common.cuh`/`fattn-mma-f16.cuh`/`fattn.cu` union; the delivery keeps its RDNA
+bias best-kernel fallback (`TILE`/NONE) and `qwen4exp.cpp` is untouched.  `muse-glimmer`/vocab/inkling changes
+did not touch qwen4exp; qwen4exp MTP sidecar target text remains `21760620d4ab` (== HOP-9).  The op-level A/B
+measurement of the strided-gate addition on qwen4exp from HOP-9 is still owed.  **Status:** CARRIED — delivery
+graph wins; measurement owed.
+
 ---
 
 ## D404 — CARRIED (policy): `test-backend-ops` split — delivery tests are re-homed, none dropped
@@ -141,7 +148,14 @@ so the delivery kill-switch gate arms (`over0`, `full0`) still reproduce the pre
 delivery gate arm dropped.  Verification: `gate-kv-admit` PASS all arms + `--self-test` PASS (23 failing checks);
 `gate-cache-ram`, `gate-prefill-fairness`, `gate-prefill-duty`, `gate-server-text-reuse` 20/20,
 `gate-prefill-progress` PASS; `test-server-component` 83/587; `gate-park-idle-slots` A–D + compaction PASS with
-E==E1 pre-existing failure (REPORTED).  **Status:** CARRIED — union implemented and verified.
+E==E1 pre-existing failure (REPORTED).  
+**HOP-10 outcome (tree `2c32f9ae`, 2026-12-20).** `3e3b48794` reports the per-request usable slot context as
+`/models` (+ `/v1/models`) `context_length` (loaded: child `meta.n_ctx`; unloaded: `resolve_slot_context_length`
+from the resolved preset/CLI); `075e6c75d` drops `u8path` from the server.  Union additive; the manual router arm
+confirmed 256 unloaded == loaded `meta.n_ctx` == 256 after unload (ctx 512, parallel 2; `n_ctx_train` 262144)
+and `test-server-component` 83/587.  `8f3abefc7` (KV cache re-create when auto FA resolves disabled) is carried
+in `llama-context.*` with delivery `params_mem`/`create_memory` hooks intact; `gate-kv-residency` PASS.
+**Status:** CARRIED — union implemented and verified.
 
 ---
 
