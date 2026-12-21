@@ -16,6 +16,57 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.005 (r580) -- issue #583: DFlash aligns a non-M-RoPE image embedding batch; gate vision arms; release v20-6a72ead81-r580
+
+**What changed.** `common/speculative_impl_draft_dflash::process()` (`common/speculative.cpp`, block `0013`)
+skipped `spec_draft_align_cache()` for every embedding batch on the assumption that an embedding batch is
+always a pinned M-RoPE image.  Muse-Glimmer 1.5's image rows are not M-RoPE-pinned (they get consecutive
+positions), so when a reused prompt's first newly ingested draft batch was that image chunk the stale
+draft-cache prefix was never dropped/trimmed and the strict batch check rejected it (`inconsistent sequence
+positions`, `llama_process(ctx_dft) failed rc=-1` -> `failed to process mtmd chunk`, HTTP 500).  The fix
+computes the pinned predicate (`has_embeddings && n_rows > 1 && first_pos == last_pos`) once per sequence and
+shares it between the alignment loop and the ingestion loop: every batch that will be ingested is aligned,
+only a multi-row pinned M-RoPE image keeps its forward jump, and a single embedding row is aligned normally.
+No new knob, no default or arithmetic change; MTP path untouched.
+
+**Reproduced.** gfx1201/ROCm 10.2, 3 x R9700 `-sm tensor`, `Muse-Glimmer-1.5-30B-Q8_0.gguf` +
+`dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` + `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`, `-fa on -c 16384 -np 1
+-b 2048 -ub 2048 --ctx-checkpoints 0 --spec-type draft-dflash --spec-draft-n-max 5`.  Two slot-0 requests
+(`cache_prompt: true`): turn 1 a 3650-token text prefix; turn 2 the same prefix + `tools/mtmd/test-1.jpeg`
+(374 image tokens at prompt `[3642, 4016)`, straddling `prompt 5883 - window 2048 = 3835`) + ~1800-token text
+tail (`cache_n 3641`).  Pre-fix request 2 answered HTTP 500 `failed to process mtmd chunk` with `X = 3640`,
+`Y = 3835`; post-fix both turns answer with `spec_draft_align_cache: draft cache of sequence 0 dropped its
+stale prefix (pos_max = 3640, the batch starts at 3835) - ok`.
+
+**Gate.** `scripts/gate-spec-reuse-window.sh` gained two VISION arms (`vision`/`vision0`, tail on and
+`LLAMA_DFLASH_INGEST_TAIL=0`) using the same two-turn shape on Glimmer 1.5 + DFlash (`VISION_*` env,
+defaults on this box, `--no-vision` to skip).  HARD: both turns answer, no `inconsistent sequence positions` /
+`failed to process speculative batch` / `failed to process mtmd chunk` / abort, the image chunk really
+decoded, `cache_n > 0`, `img_idx <= boundary < img_idx + n_img` (or the arm is vacuous), and tail == no-tail
+text on both turns.  Full gate PASS: four token arms unchanged (strict/mrope × tail on/off, all turns
+tail==no-tail), vision arms `[3642, 4016)` straddles 3835, `cache_n 3641`, `vision` == `vision0` on T1/T2
+(92 chars each), GPU journal clean.
+
+**Final-tree verification (tree `04d551ac6e93d52387353c3383454b1747de5fc2`).** `validate-set.sh` PASS (strict
+21/21, tree match, credit 0, rung reconciliation 21->21 blocks / 0 unexplained, closure 0, hub churn 0);
+whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` ok; coherence 4B Q8_0
+`7e6229b260f6`; `gate-prefill-logits.sh` `0.000000 / 100.000 %`; `gate-spec-purity.sh --no-probe` PASS
+(plain == draft-mtp both caches + four axes, 3-device tensor); `gate-spec-draft-window.sh` all text/mtmd/
+auto-policy checks PASS with the known benign `failed to find a memory slot for batch of size 2048` warning
+(TODO #487, REPORTED); `gate-spec-reuse-window.sh` PASS; `check-gpu-faults.sh` kernel journal clean since
+2026-12-21 05:10:00.  Cross-arch: gfx1100 (`fingon`) and gfx1151 (`halo`) built tree `04d551ac` rc 0;
+halo 4B Q8_0 greedy `7e6229b260f6` == local, fingon 9B Q8_0 greedy `0fcee4c7c9cb` (116 chars).
+
+**Release.** Block `0013` amended (fixup + autosquash replay of `0014`-`0019`/`0300`; no block added,
+renumbered or removed).  Patches regenerated from canonical chain at `6a72ead81`; `release.json` derived
+tip `08a0c5e7e`, tree `04d551ac6e93d52387353c3383454b1747de5fc2`, release `v20-6a72ead81-r580`.
+Docs: `patches/README.md` block `0013`, `MANIFESTS.md` block-12 r580 row, `GREEDY-PURITY.md` §53,
+`scripts/README.md`, `CONTRIBUTORS.md` (@Radu0120 issue #583), `INVARIANTS.md` r580,
+`archive/work/issue-583-dflash-vision-ingest/README.md`.  Gate evidence recorded on tree `04d551ac`.
+
+**Records:** `WORKLOG.md` 261221.005; `INVARIANTS.md` r580; `patches/0013-*`; `release.json`;
+`archive/work/issue-583-dflash-vision-ingest/`; gate evidence `~/.cache/rdna-boosts/evidence/04d551ac*`.
+
 ## 261221.004 (r579 follow-up) -- filed the r579 reported gate exceptions into TODO
 
 **What changed.** Per the maintainer's instruction, the r579 REPORTED/known gate exceptions are now tracked in

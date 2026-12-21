@@ -1,4 +1,4 @@
-From 9972191c00cc339f117985052c6817ca5de87228 Mon Sep 17 00:00:00 2001
+From e560bd5a32cd93dd6bfcde951f89462c4dc48134 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:53 -0600
 Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
@@ -8,7 +8,7 @@ Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
  common/draft-reserve.cpp       |  283 +++++++++
  common/draft-reserve.h         |   54 ++
  common/speculative-adaptive.h  |  142 +++++
- common/speculative.cpp         | 1010 +++++++++++++++++++++++++++++---
+ common/speculative.cpp         | 1031 +++++++++++++++++++++++++++++---
  common/speculative.h           |   50 +-
  ggml/src/ggml-backend-meta.cpp |    2 +
  src/llama-context.h            |    7 +
@@ -17,7 +17,7 @@ Subject: [PATCH 13/20] rdna-boosts: block 0013: the MTP draft family: adaptive
  src/models/qwen4exp.cpp        |   17 +
  tests/CMakeLists.txt           |    5 +
  tests/test-mtp-draft-vocab.cpp |  305 ++++++++++
- 13 files changed, 1866 insertions(+), 112 deletions(-)
+ 13 files changed, 1879 insertions(+), 120 deletions(-)
  create mode 100644 common/draft-reserve.cpp
  create mode 100644 common/draft-reserve.h
  create mode 100644 common/speculative-adaptive.h
@@ -557,7 +557,7 @@ index 000000000..1f8e8a6b5
 +    }
 +};
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 1498e5e5f..6dec33824 100644
+index 1498e5e5f..3d598a32d 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -10,6 +10,9 @@
@@ -816,7 +816,7 @@ index 1498e5e5f..6dec33824 100644
      bool process(const common_batch & batch_in) override {
          if (batch_in.size() <= 0) {
              return true;
-@@ -1241,6 +1390,39 @@ public:
+@@ -1241,6 +1390,51 @@ public:
              }
          }
  
@@ -843,20 +843,52 @@ index 1498e5e5f..6dec33824 100644
 +            }
 +        }
 +
++        // an M-RoPE image pins all its rows to one position (n_rows > 1 with first == last), so a
++        // windowed draft cache cannot free cells for it - skip it, the draft can jump over the gap.
++        // A single embedding row is not a pinned image (first == last trivially), and a vision model
++        // whose image rows get consecutive positions (an ordinary non-M-RoPE model) is ingested normally.
++        std::vector<bool> skip_pinned(n_seq, false);
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (i_batch_beg[seq_id] < 0) {
++                continue;
++            }
++            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
++            const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
++            skip_pinned[seq_id] = has_embeddings && n_rows > 1 && pos_pinned;
++        }
++
 +        // The draft's cache must stay contiguous with the rows this call ingests: the batch check requires the first
 +        // injected position to be the cache's seq_pos_max + 1.  It does NOT stay contiguous on its own, because a
-+        // prompt is routinely only partially reused (see spec_draft_align_cache()).  Only the token path: an embedding
-+        // batch may legitimately pin all of its rows to one position (an M-RoPE image).
-+        if (has_tokens) {
-+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-+                if (i_batch_beg[seq_id] >= 0) {
-+                    spec_draft_align_cache(this->params.ctx_dft, seq_id,
-+                            batch_in.tokens[i_batch_beg[seq_id]].pos[0], strict_pos);
-+                }
++        // prompt is routinely only partially reused (see spec_draft_align_cache()).  Align every batch that will be
++        // ingested, including an embedding batch: only the pinned M-RoPE image above may legitimately jump.
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            if (i_batch_beg[seq_id] >= 0 && !skip_pinned[seq_id]) {
++                spec_draft_align_cache(this->params.ctx_dft, seq_id,
++                        batch_in.tokens[i_batch_beg[seq_id]].pos[0], strict_pos);
              }
          }
  
-@@ -1986,6 +2168,46 @@ public:
+@@ -1250,18 +1444,11 @@ public:
+         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-            if (i_batch_beg[seq_id] < 0) {
++            if (i_batch_beg[seq_id] < 0 || skip_pinned[seq_id]) {
+                 continue;
+             }
+             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+ 
+-            // an M-RoPE image pins all its rows to one position, so a windowed draft
+-            // cache cannot free cells for it - skip it, the draft can jump over the gap
+-            const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+-            if (has_embeddings && n_rows > 1 && pos_pinned) {
+-                continue;
+-            }
+-
+             int32_t start_offset = 0;
+             if (swa_bound > 0) {
+                 const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+@@ -1986,6 +2173,46 @@ public:
      }
  };
  
@@ -903,7 +935,7 @@ index 1498e5e5f..6dec33824 100644
  struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
  
-@@ -2007,6 +2229,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2007,6 +2234,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_mtp_layers  = 1;
      bool    is_mem_shared = false;   // gemma4
      bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
@@ -911,7 +943,7 @@ index 1498e5e5f..6dec33824 100644
  
      // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
      // The last h-row of one process() call needs the first token of the NEXT
-@@ -2030,10 +2253,69 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2030,10 +2258,69 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      bool    dev_rows    = false;
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
@@ -941,9 +973,7 @@ index 1498e5e5f..6dec33824 100644
 +    static bool voc_outside(const llama_context * ctx_dft, llama_token id) {
 +        return id >= 0 && !llama_mtp_draft_vocab_contains(ctx_dft, id);
 +    }
- 
--    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
--        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
++
 +    void voc_update(llama_seq_id seq_id, const llama_tokens * tokens, llama_token id_last) {
 +        if (!voc_has_subset || (size_t) seq_id >= voc_full.size() || voc_full[seq_id]) {
 +            return;
@@ -970,6 +1000,8 @@ index 1498e5e5f..6dec33824 100644
 +        }
 +    }
  
+-    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
 +    // issue #234: align the drafting sequences' caps so one verify ubatch covers them all, and the
 +    // MoE expert-cache verify band (`band`, 0 when no arena is active) that bounds how wide that ubatch
 +    // may get before the cache stops serving the routed experts from VRAM.  `band` is set by the
@@ -977,13 +1009,13 @@ index 1498e5e5f..6dec33824 100644
 +    bool    align = true;
 +    int32_t band  = 0;
 +    std::vector<int> n_hard;  // [n_seq] the hard cap of this call: --spec-draft-n-max and the caller's n_max
-+
+ 
 +    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool adaptive = false, bool align = true)
 +        : common_speculative_impl(adaptive ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE : COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
      {
          auto * ctx_tgt = this->params.ctx_tgt;
-@@ -2041,10 +2323,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2041,10 +2328,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
  
          n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
@@ -1016,7 +1048,7 @@ index 1498e5e5f..6dec33824 100644
  
          SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
          SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
-@@ -2083,12 +2387,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2083,12 +2392,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
  
@@ -1047,7 +1079,7 @@ index 1498e5e5f..6dec33824 100644
          if (chain_heads) {
              this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
  
-@@ -2099,6 +2420,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2099,6 +2425,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          this->n_max = this->params.n_max;
  
@@ -1081,7 +1113,7 @@ index 1498e5e5f..6dec33824 100644
  
          pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
  
-@@ -2113,7 +2461,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2113,7 +2466,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          verify_row0.assign(n_seq, -1);
  
          // shared memory and chained heads keep the host rows
@@ -1090,7 +1122,7 @@ index 1498e5e5f..6dec33824 100644
              dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
              if (!dev_rows) {
                  llama_set_ctx_state_src(ctx_dft, nullptr);
-@@ -2121,6 +2469,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2121,6 +2474,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
          SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
@@ -1098,7 +1130,7 @@ index 1498e5e5f..6dec33824 100644
      }
  
      ~common_speculative_impl_draft_mtp() override {
-@@ -2145,6 +2494,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2145,6 +2499,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
  
@@ -1123,7 +1155,7 @@ index 1498e5e5f..6dec33824 100644
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
              return;
-@@ -2162,6 +2529,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2162,6 +2534,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
      }
  
@@ -1172,7 +1204,7 @@ index 1498e5e5f..6dec33824 100644
      bool process(const common_batch & batch_in) override {
          if (batch_in.size() <= 0) {
              return true;
-@@ -2171,6 +2580,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2171,6 +2585,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              return true;
          }
  
@@ -1187,7 +1219,7 @@ index 1498e5e5f..6dec33824 100644
              return true;
          }
  
-@@ -2217,11 +2634,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2217,11 +2639,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
  
@@ -1212,7 +1244,7 @@ index 1498e5e5f..6dec33824 100644
  
                  // vision tokens carry an embedding instead of an id
                  const int32_t idx = t.id != LLAMA_TOKEN_NULL
-@@ -2242,34 +2672,76 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2242,34 +2677,76 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              auto * mem_dft = llama_get_memory(ctx_dft);
  
@@ -1305,7 +1337,7 @@ index 1498e5e5f..6dec33824 100644
              }
          }
  
-@@ -2278,25 +2750,57 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2278,25 +2755,57 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1374,7 +1406,7 @@ index 1498e5e5f..6dec33824 100644
                  continue;
              }
  
-@@ -2311,6 +2815,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2311,6 +2820,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
          }
  
@@ -1385,7 +1417,7 @@ index 1498e5e5f..6dec33824 100644
          }
  
          return true;
-@@ -2332,8 +2840,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2332,8 +2845,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1413,7 +1445,7 @@ index 1498e5e5f..6dec33824 100644
              // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
              if (!params.probabilistic) {
                  dp.result_q = nullptr;
-@@ -2349,6 +2876,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2349,6 +2881,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  common_sampler_reset(smpls[seq_id].get());
              }
  
@@ -1424,7 +1456,7 @@ index 1498e5e5f..6dec33824 100644
              const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
              batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
  
-@@ -2359,6 +2890,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2359,6 +2895,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
  
@@ -1443,7 +1475,7 @@ index 1498e5e5f..6dec33824 100644
          }
  
          int i = 0;
-@@ -2431,7 +2974,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2431,7 +2979,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -1452,7 +1484,7 @@ index 1498e5e5f..6dec33824 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2478,17 +3021,106 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2478,17 +3026,106 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1561,7 +1593,7 @@ index 1498e5e5f..6dec33824 100644
          }
  
          const int32_t n_rows = verify_h_rows[seq_id];
-@@ -2497,7 +3129,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2497,7 +3134,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
  
          const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
@@ -1570,7 +1602,7 @@ index 1498e5e5f..6dec33824 100644
              // process() already fetched the last row
              if (i_h != n_rows - 1) {
                  llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
-@@ -2530,6 +3162,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2530,6 +3167,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
      }
@@ -1587,7 +1619,7 @@ index 1498e5e5f..6dec33824 100644
      }
  };
  
-@@ -3013,20 +3655,21 @@ const char * common_speculative_all_types_str() {
+@@ -3013,20 +3660,21 @@ const char * common_speculative_all_types_str() {
  
  std::string common_speculative_type_to_str(common_speculative_type type) {
      switch (type) {
@@ -1623,7 +1655,7 @@ index 1498e5e5f..6dec33824 100644
      }
  }
  
-@@ -3108,6 +3751,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3108,6 +3756,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
              case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
@@ -1631,7 +1663,7 @@ index 1498e5e5f..6dec33824 100644
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
              case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-@@ -3233,6 +3877,15 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+@@ -3233,6 +3882,15 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
      return spec->synth_probs;
  }
  
@@ -1647,7 +1679,7 @@ index 1498e5e5f..6dec33824 100644
  common_params common_base_params_to_speculative(const common_params & params) {
      const bool has_draft = params.speculative.has_dft();
  
-@@ -3242,6 +3895,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3242,6 +3900,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
      result.embedding    = false;
      result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
  
@@ -1657,7 +1689,7 @@ index 1498e5e5f..6dec33824 100644
  
      if (has_draft) {
          // default to global devices value
-@@ -3266,8 +3922,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3266,8 +3927,16 @@ common_params common_base_params_to_speculative(const common_params & params) {
          }
      }
  
@@ -1676,7 +1708,7 @@ index 1498e5e5f..6dec33824 100644
      result.n_outputs_max = params.n_parallel;
      result.n_outputs_max_per_seq = 1;
  
-@@ -3279,6 +3943,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3279,6 +3948,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
      result.moe_cache_size = 0;
      result.moe_cache_fit  = false;
  
@@ -1687,7 +1719,7 @@ index 1498e5e5f..6dec33824 100644
  
      // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
      // TODO: refactor such properties to be announced by the speculative types
-@@ -3312,26 +3980,71 @@ struct common_speculative_init_result::impl {
+@@ -3312,26 +3985,71 @@ struct common_speculative_init_result::impl {
      llama_context_ptr context;
  };
  
@@ -1765,7 +1797,7 @@ index 1498e5e5f..6dec33824 100644
  
      // note: for small models maybe we can set this to the maximum possible draft from all speculative types
      //       the extra memory for small models is likely negligible?
-@@ -3341,9 +4054,22 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3341,9 +4059,22 @@ common_speculative_init_result::common_speculative_init_result(
      std::string model_path;
      if (has_draft) {
          model_path = params.speculative.draft.mparams.path;
@@ -1790,7 +1822,7 @@ index 1498e5e5f..6dec33824 100644
          if (model_dft == NULL) {
              LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
              return;
-@@ -3371,6 +4097,15 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3371,6 +4102,15 @@ common_speculative_init_result::common_speculative_init_result(
  
          pimpl->context.reset(ctx_dft);
      }
@@ -1806,7 +1838,7 @@ index 1498e5e5f..6dec33824 100644
  }
  
  common_speculative_init_result::~common_speculative_init_result() = default;
-@@ -3383,8 +4118,9 @@ llama_context * common_speculative_init_result::context() {
+@@ -3383,8 +4123,9 @@ llama_context * common_speculative_init_result::context() {
      return pimpl->context.get();
  }
  
@@ -1818,7 +1850,7 @@ index 1498e5e5f..6dec33824 100644
  }
  
  common_speculative_output_limits common_speculative_get_output_limits(
-@@ -3414,6 +4150,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3414,6 +4155,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              throw std::runtime_error("draft-dflash, draft-dflash2, draft-dspark and draft-lilicorr cannot be combined");
          }
  
@@ -1834,7 +1866,7 @@ index 1498e5e5f..6dec33824 100644
          auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
              if (available && (enabled_configs & (1u << type))) {
                  configs.emplace_back(type, params);
-@@ -3421,7 +4166,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3421,7 +4171,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -1843,7 +1875,7 @@ index 1498e5e5f..6dec33824 100644
  
          // this list here defines the priority of the speculators
          // the one with highest priority are listed first
-@@ -3432,16 +4177,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3432,16 +4182,19 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
  
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
@@ -1869,7 +1901,7 @@ index 1498e5e5f..6dec33824 100644
  
      for (const common_speculative_config & config : configs) {
          switch (config.type) {
-@@ -3456,7 +4204,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3456,7 +4209,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
@@ -1882,7 +1914,7 @@ index 1498e5e5f..6dec33824 100644
                  break;
              }
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
-@@ -3631,6 +4383,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+@@ -3631,6 +4388,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
      }
  }
  
@@ -1898,7 +1930,7 @@ index 1498e5e5f..6dec33824 100644
  bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
      bool result = true;
  
-@@ -3771,6 +4532,17 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3771,6 +4537,17 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
      }
  }
  
@@ -1916,7 +1948,7 @@ index 1498e5e5f..6dec33824 100644
  // TODO: support the case of more than one speculative implementations having a state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
-@@ -3841,3 +4613,77 @@ void common_speculative_print_stats(const common_speculative * spec) {
+@@ -3841,3 +4618,77 @@ void common_speculative_print_stats(const common_speculative * spec) {
                  str_perf.c_str());
      }
  }

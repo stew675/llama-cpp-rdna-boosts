@@ -4880,6 +4880,8 @@ Record: `DIAGNOSTIC.md` §59, `GREEDY-PURITY.md` §123, `benchmarks/2026-12-18-h
 
 ### `0013` — F5/F6 · the MTP draft family
 
+**r580 amendment (issue #583, @Radu0120) -- the DFlash/DSpark drafter aligns an embedding batch unless it is a pinned M-RoPE image.**  `common/speculative_impl_draft_dflash::process()` skipped `spec_draft_align_cache()` for every embedding batch, on the assumption that only an M-RoPE image reaches it and that such an image pins all of its rows to one position.  A non-M-RoPE vision model (Glimmer 1.5) gives its image rows consecutive positions, so when a reused prompt's first newly ingested batch was that image and the image straddled `n_prompt - n_swa` (or sat across the reuse gap), the stale draft-cache prefix was never dropped and the strict batch check rejected it (`inconsistent sequence positions` -> `failed to process mtmd chunk`, HTTP 500).  The skip predicate (`has_embeddings && n_rows > 1 && first_pos == last_pos`) is now computed once per sequence and used by both the alignment loop and the ingestion loop: every batch that will be ingested is aligned, and only a multi-row pinned M-RoPE image keeps its forward jump.  Gate: `scripts/gate-spec-reuse-window.sh` gained the two vision arms (`vision`/`vision0`).
+
 **r571 amendment (issue #571) -- `test-mtp-draft-vocab` uses the non-deprecated batch API.**  The test now builds with `llama_batch_ext_init` / `llama_batch_ext_set_embd_state` / `llama_process` / `llama_batch_ext_free`.
 *+2106 / −136 · 14 files · absorbed r382 02 (43 %), 13 (31 %)*
 

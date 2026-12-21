@@ -1407,7 +1407,16 @@ ingested row, exactly as it does for a first-ever prompt.  Anything else in the 
 AHEAD of the target after a checkpoint restore) is rejected by both rules, so that overlapping tail is trimmed
 unconditionally.  Gate: `scripts/gate-spec-reuse-window.sh`.
 
-*Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §53, `WORKLOG.md` 261105.004 (r218).
+**The alignment covers an embedding batch too, unless it is a pinned M-RoPE image (r580, issue #583).**  The
+same contiguity contract holds when the first newly ingested batch is a vision model's image embeddings: a
+non-M-RoPE model gives image rows consecutive positions, so the stale prefix must be dropped/trimmed there
+exactly as on the token path.  Only a multi-row batch whose first and last rows share one position (an M-RoPE
+image) is exempt from alignment and ingestion, because the batch check lets it jump forward.  Before r580 the
+drafter skipped alignment for every embedding batch, so a reused prompt whose image chunk sat across the reuse
+gap or `n_prompt - n_swa` boundary failed the strict batch check (`inconsistent sequence positions` ->
+`failed to process mtmd chunk`, HTTP 500).  Gate: the same script's `vision`/`vision0` arms.
+
+*Narrative:* `archive/docs/GREEDY-PURITY-FINDINGS.md` §53, `WORKLOG.md` 261105.004 (r218), `WORKLOG.md` 261221.006 (r580).
 
 
 ## 54. A fill of an input the graph may not consume is guarded on `buffer`, never on the pointer
