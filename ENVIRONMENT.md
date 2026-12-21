@@ -838,7 +838,10 @@ A 1-device `-sm tensor` is not a row split (no all-reduce) and keeps the stage.
 **A windowed run also implies `LLAMA_LOAD_ANON_MLOCK=1`** (the loader's own anon `mmap`+THP+`mlock` staging path):
 without it a non-mapped `--load-mode` (`dio`/`mlock`/`none`) destroys the stage's win — 9.4 t/s against 14.3 on
 the 3-device x8 box, the same 0.66 ratio the x16 box reads — because the loss was the loader's host staging, not
-the ring.  It is scoped to a windowed run and an explicit value always wins; see `DIAGNOSTIC.md` §17.0.
+the ring.  It is scoped to a windowed run and an explicit value always wins.  **The arm is Linux-only**: off Linux
+the implication is not set and a windowed run keeps the normal staging path; an explicit `LLAMA_LOAD_ANON_MLOCK=1`
+there, or an allocation failure on Linux, warns once and falls back to the normal staging buffer instead of
+aborting the load; see `DIAGNOSTIC.md` §17.0.
 
 | variable | default | class | what it does |
 |---|---|---|---|

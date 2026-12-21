@@ -1,4 +1,4 @@
-From c085aa8fb1b6975ecb0d5f6bd81915ef83f72524 Mon Sep 17 00:00:00 2001
+From 5f7b409edbc87d54ff0a3484c2fc220b06a6d21a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -51,7 +51,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): glue hun
 r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit MoE slab-headroom and Step 4 monotonicity.  margin() reserves the slab headroom floor on every non-refused discrete device when any host experts exist (arena bytes stay scoped to devices with host_bytes > 0); a MoE fit that overflows experts to host after a pinned-context over-budget Step 2 raises discrete margins to the slab headroom floor before sizing targets; and Step 4 acceptance (false-position plus the extra-layer probes) checks fits_up_to() over jd <= id so fitting a later device cannot push an earlier one past target.
 ---
  common/CMakeLists.txt                         |    2 +
- common/common.cpp                             |  527 ++-
+ common/common.cpp                             |  531 ++-
  common/common.h                               |  168 +-
  common/fit.cpp                                | 1180 ++++++-
  common/fit.h                                  |    7 +
@@ -84,7 +84,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 34 files changed, 6919 insertions(+), 86 deletions(-)
+ 34 files changed, 6923 insertions(+), 86 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index 592758d21..10624bf53 100644
@@ -100,7 +100,7 @@ index 592758d21..10624bf53 100644
      fit.h
      file-lock.cpp
 diff --git a/common/common.cpp b/common/common.cpp
-index 44f077945..5c7d57ec8 100644
+index 44f077945..7077afeeb 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -7,6 +7,7 @@
@@ -530,7 +530,7 @@ index 44f077945..5c7d57ec8 100644
  }
  
  llama_context * common_init_result::context() {
-@@ -1902,8 +2239,140 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1902,8 +2239,144 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -548,10 +548,14 @@ index 44f077945..5c7d57ec8 100644
 +    // SCOPED TO A WINDOWED RUN ON PURPOSE.  With no window requested this sets nothing, so a non-windowed run
 +    // loads through exactly the path that ships today and the wider host-allocation policy stays where it belongs
 +    // (wip/host-memory-unification/).  An explicit LLAMA_LOAD_ANON_MLOCK=0/1 always wins in both directions.
++    // The arm itself is Linux-only (anon mmap + mlock); off Linux a windowed run keeps the normal
++    // staging path (issue #591).
++#if defined(__linux__)
 +    if ((params.kv_resident_cells != 0 || !common_get_env("LLAMA_KV_RESIDENT_CELLS").empty()) &&
 +            common_get_env("LLAMA_LOAD_ANON_MLOCK").empty()) {
 +        common_set_env("LLAMA_LOAD_ANON_MLOCK", "1");
 +    }
++#endif
 +
 +    // --spec-draft-n-max is capped at 15 (a clamp, not an error).  There are two independent
 +    // bounds, and they have different severities:
@@ -673,7 +677,7 @@ index 44f077945..5c7d57ec8 100644
  
      llama_model * model = res->model();
      if (model == NULL) {
-@@ -2138,9 +2607,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
+@@ -2138,9 +2611,14 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
  }
  
  bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
@@ -688,7 +692,7 @@ index 44f077945..5c7d57ec8 100644
  bool common_memory::seq_compact(llama_seq_id seq_id) const {
      if (!ctx_tgt) {
          return false;
-@@ -2181,9 +2655,24 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
+@@ -2181,9 +2659,24 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
  // llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
  // registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
  // the bench tools load the model themselves and never call it.
@@ -713,7 +717,7 @@ index 44f077945..5c7d57ec8 100644
  
      if (!params.devices.empty()) {
          mparams.devices = params.devices.data();
-@@ -2196,6 +2685,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2196,6 +2689,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.lazy_mode = params.lazy_mode;
      mparams.lazy_size_mib      = params.lazy_size_mib;
      mparams.lazy_threshold_mib = params.lazy_threshold_mib;
@@ -733,7 +737,7 @@ index 44f077945..5c7d57ec8 100644
      mparams.tensor_split    = params.tensor_split;
      mparams.check_tensors   = params.check_tensors;
      mparams.use_extra_bufts = !params.no_extra_bufts;
-@@ -2219,6 +2721,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2219,6 +2725,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -741,7 +745,7 @@ index 44f077945..5c7d57ec8 100644
  
      return mparams;
  }
-@@ -2268,6 +2771,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2268,6 +2775,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
      cparams.kv_unified        = params.kv_unified;

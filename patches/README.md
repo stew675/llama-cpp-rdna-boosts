@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261221.011 amendment (r582, issue #591, @noctrex): the windowed-run `LLAMA_LOAD_ANON_MLOCK` implication is Linux-only and an unavailable anon staging arm falls back instead of aborting (`0000` + `0014`)
+
+**What it carries.**  `src/llama-model-loader.cpp` (`0000`) adds `llama_load_anon_supported()` (`__linux__`), decides the arm's availability once per `load_all_data()` before the async upload ring is declined, logs one WARN when a requested/explicit arm is unavailable off Linux, and makes a failed `llama_load_anon_alloc()` (mmap/`MAP_FAILED` or non-Linux `nullptr`) log one WARN and fall through to the normal `read_buf` staging buffer in the same tensor iteration instead of throwing `failed to allocate a N-byte anon staging buffer`.  `common/common.cpp` (`0014`) now sets the windowed-run `LLAMA_LOAD_ANON_MLOCK=1` implication only under `__linux__`; an explicit `LLAMA_LOAD_ANON_MLOCK=0/1` keeps its meaning, and off Linux an explicit `1` reaches the loader's warning/fallback.  The Linux windowed non-mapped path is unchanged (the arm runs, the ring is dropped, the same staging path serves).  Also corrects the r421 attribution drift: the loader arm is block `0000` (`src/llama-model-loader.cpp`) and the windowed-run implication is block `0014` (`common/common.cpp`), not block `0012`.
+
+**Why.**  GitHub issue #591 (Windows 11 HIP/ROCm source build, `--kv-window 16384` via `LLAMA_ARG_KV_WINDOW`): the window implication set `LLAMA_LOAD_ANON_MLOCK=1` regardless of host, the arm's allocator is `__linux__`-only and returned `nullptr` on Windows, the ring was declined because the env asked for the arm, and the staged non-mapped branch threw at load.  `LLAMA_LOAD_ANON_MLOCK=0` was the workaround.  Docs rows (`ENVIRONMENT.md` §17.0, `DIAGNOSTIC.md` §17.0) now state the Linux-only scope and the fallback.
+
+**Verified.**  Linux gfx1201/ROCm 10.2: the four windowed non-mapped/pre-fix-path shapes exercised with a temporary availability/alloc failure build (fallback WARN + normal staging + coherent text), then the shipped tree rebuilt; `validate-set.sh` PASS (strict 21/21, tree `9a48ab081d3190fce5a9f6051a01c158b4b87565`, rung 0 unexplained/new, closure within ratchet, hub churn 0); no kernel or arithmetic change, so coherence and prefill-logit unchanged.  Windows compile/run remains the reporter's arm (no Windows runner here); the change's Windows branch is a compile-time `false` availability plus the shared fallback.
+
+**Credit:** @noctrex (George, issue #591: the failure chain, the Linux-only allocator diagnosis and the fallback-to-`read_buf` fix suggestion).
+
 ### 261221.008 amendment (r581, load/lazy mode unification; PR #572 credit @zhq445078388): one transport axis (`--load-mode`), one lazy-policy axis (`--lazy-mode off|auto|on`), one capacity axis (`--lazy-size`), one row-granular PLE manager
 
 **What landed.** Replaces the old page-arena `llama_lazy_reader`, the `llama-loader-mlock.cpp` `mlock`/`mlockr` pin path, `LLAMA_LAZY_BUF_MB` and `LLAMA_LAZY_MLOCK_RESERVE_MIB` with one unified row-granular PLE manager (`src/llama-lazy-reader.{h,cpp}`): bounded page-rounded pool (`--lazy-size N` MiB / `LLAMA_LAZY_SIZE_MIB`, 0 = unbounded), `auto` cutoff `--lazy-threshold` (4096 MiB default / `LLAMA_LAZY_THRESHOLD_MIB`), clock-LRU slots + open-addressed index with tombstone reclamation/rehash, persistent I/O workers, dual-priority prefetch, one-chunk lookahead (`llama_model_prefetch_ple` / `llama_context_prefetch_ple`, `LLAMA_PLE_NOPREFETCH`), recoverable I/O/OOM returns instead of aborts, per-row pinning/gather thread ceiling, `--load-mode` as the sole transport authority (`dio` unbuffered; every other mode buffered page-cache reads; unbounded mapped uses the model mapping), fit/cap acceptance resolved once before the fit pass (`plan_budget` / `resolve_cap`), a hard single-marked-table guard with once-per-model accounting, `loader_use_mmap` synced on both mutation paths, Win32 DirectIO open/runtime fallback and short-EOF handling (PR #572 engine + mapping release), qwen4exp/common/server prefetch-history parity, and expanded portable `test-lazy-reader`/`test-llama-archs` coverage.  `--lazy-mode mlock`/`mlockr` are removed outright (invalid values, no shim).
@@ -4710,6 +4720,10 @@ through exactly the path that shipped before, and an explicit `0`/`1` wins.  Mea
 `--load-mode` reads 24.7 t/s on the staged 63 k arm with one text (`d9abefe5f103`, equal to the pre-arm tree) and
 the copy overlap returns to 86.5 % from 62.7 %.  The **wider** host-allocation policy (owning the pages *and*
 keeping the async upload ring) is `wip/host-memory-unification/` — opened, assessed, **not** activated here.
+The arm itself is block `0000`'s (`src/llama-model-loader.cpp`) and the windowed-run implication is block
+`0014`'s (`common/common.cpp`); this r421 note originally placed both under block `0012` (corrected at r582,
+issue #591).  Since r582 the arm is Linux-only and an unavailable/failed anon staging allocation falls back to
+the normal `read_buf` staging path with one WARN (`patches/README.md` 261221.011).
 
 **r423 — the host PLE gather hints each table page ONCE (contributor PR #427).**  The host-table gather (every arm
 whose 10-27 GiB `per_layer_token_embd` is served from the host mapping, which is the default for qwen4exp here — `-ot
@@ -5077,8 +5091,10 @@ indexer — its attention reaches at most `indexer_top_k` entries per step — b
 the attended subset it actually reads.  **Not shipped**, both measured and both rejected (maintainer, 2026-12-04):
 the tensor-split per-child fan-out (exact, and a loss everywhere an AR is active) and a two-span prefill convert
 that read the ring (−0.05 %/−0.1 %, a wash).  A windowed run also **implies `LLAMA_LOAD_ANON_MLOCK=1`** (block
-`0012`): without it a non-mapped `--load-mode` destroys the win (9.4 against 14.3 t/s on the x8 box, the same 0.66
-ratio the x16 box reads), because the loss was the loader's host staging and not the ring.
+`0014`; the loader arm is block `0000`): without it a non-mapped `--load-mode` destroys the win (9.4 against 14.3 t/s on the x8 box, the same 0.66
+ratio the x16 box reads), because the loss was the loader's host staging and not the ring.  The implication is
+Linux-only since r582, and the loader falls back to normal staging with one WARN if the arm is unavailable or its
+anon allocation fails (issue #591).
 
 **r422 (GitHub issue #426, [@GoldenLeafBird](https://github.com/GoldenLeafBird)): the mirror's `mlock` needs `#if defined(__linux__)` AROUND it, not on the `munmap`
 below.**  The pin block sat inside `if (!hostalloc)` with the guard only on the register's failure path, so
