@@ -426,6 +426,27 @@ record updated in this file only (not cut into `patches/`).
   13/13 on Qwen4 (`ref`/`off` 177 chars sha `929084967b01`, `dec`/`decoff` 156 chars
   sha `ecad54757071`, 1 reclaim reset, no GPU faults).
 
+### Transport-authority correction (maintainer ruling, 2026-12-21)
+
+The first cut's bounded path forced an unbuffered handle whenever `--lazy-size N` was set,
+including under `--load-mode mmap`/`buffered` (design §2.4's real-bound rule).  That silently
+overrode `--load-mode`, which is the user's transport choice: choosing `mmap` means the page cache
+is accepted.  Corrected in the working chain:
+
+* `--load-mode` is the read authority for **all** manager fills, bounded included.  Only
+  `--load-mode dio` uses `O_DIRECT`/unbuffered reads; `mmap`/`mmap+mlock`/`buffered`/`none`/`auto`
+  use the page-cache-backed read path.  A failed unbuffered open under `dio` falls back to buffered
+  with the reader's WARN, matching the unbounded `dio` arm.
+* `--lazy-size N` caps the managed row pool only, not the OS page cache; a hard read bound is
+  `--lazy-size N --load-mode dio`.  The headroom / too-small-budget cap decline still applies.
+* Measured on the same Qwen4 8k-prompt + 2000-token arm: bounded 1024 MiB with `--load-mode mmap`
+  now logs `transport buffered`, keeps the same text (`3292 chars sha=7925891e1d4f`) and census
+  (`0 misses`, `55385 prefetched`, `0 evictions`, `0 drops`), and reads 4534 t/s prompt / 92.7 t/s
+  gen — the remaining gap to the mmap gather path is the row-store copy/prefetch/worker overhead
+  (the manager still does row-granular preads/copies rather than reading the mapping directly),
+  not the forced O_DIRECT 4K amplification.  Mapping-backed bounded fills and raising the default
+  worker count remain follow-up optimizations.
+
 ### Remaining after follow-up session
 
 1. **Delivery cut:** still blocked on the maintainer's block-shape decision; then update
