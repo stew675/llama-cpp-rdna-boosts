@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.025 -- FA head-256 WMMA non-causality on RDNA3/RDNA3_5 root-caused; fix campaign opened
+
+**Finding.**  While taking up the FA fix from the PR #576 review, a fresh-context no-rollback probe on `fingon` (gfx1100, Qwen3.8-27B GSQ-RCO IQ3_S, head 256 GQA 6 f16 KV) showed the pre-existing `BEST_FATTN_KERNEL_MMA_F16` / `AMD_WMMA_256B_AVAILABLE` path makes an odd token `2k+1` leak into the previous even query row `2k` for every `n>=9` (e.g. n=10 tok3->row2, tok5->row4, tok9->row8; with only the last token changed, failures at n=10,12,14,16 and every even n=20..64, first differing row n-2).  `LLAMA_KQ_MASK_DERIVED=0` does not clear it; `GGML_CUDA_FA_WMMA_256=0` (tile kernel) reads 0 at every width 2..64.  Deterministic, not a race/near-tie.  It is not the #576/#589 rollback.
+
+**Implication.**  `#589`'s same-width reference is sound; it was exposing this delivery bug.  Fixing it is a real head-256 WMMA preservation win over standing the path down on RDNA3/RDNA3_5.  Swapping only `get_i`/`get_j` in the RDNA3 mask-add branch is wrong (breaks row 0).  The pairing points at the KQ_C/V/half2-probability key-pair layout or the RDNA3 mask path; a safe fallback is to stand down WMMA for heads >128 on RDNA3/RDNA3_5 (keeps <=128 WMMA, loses head-256 prefill win), pending maintainer call.
+
+**Recorded.**  `wip/fa-rdna3-head256-noncausal/README.md` (repro, controls, candidate look sites, ccache warning: use `CCACHE_DISABLE=1` for kernel A/B there); `wip/CAMPAIGNS.md` row.  Nothing in `patches/` changed; no release action.
+
 ## 261221.024 (wip) -- `kv-window-parity` phase 1: real deep-spill gap at matched budget, Qwen3.8 q4_0 stage-dead, PR AVX-512 build break
 
 **Matched A/B on this R9700 32 GB box (gfx1201/ROCm 10.2).**  Built PR #598's six patches on r583 in scratch worktree
