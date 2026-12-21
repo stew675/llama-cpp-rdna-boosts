@@ -1,9 +1,11 @@
 # load-mode / lazy-mode unification — one transport axis, one lazy-policy axis, and the row-granular PLE manager
 
-**Status: OPEN implementation in the working chain (v0.2 design 2026-12-19; first implementation cut
-2026-12-21 and follow-up lookahead/loader-polish cut 2026-12-21 on branch `load-lazy-mode-unification` in
-`~/llama.cpp`).  Nothing in `patches/` yet — the block shape is still a maintainer decision; no `TODO`
-handle yet.**
+**Status: OPEN implementation in the working chain — code-review fix pass and final Linux validation complete
+on branch `load-lazy-mode-unification` at `~/llama.cpp` HEAD `ee685a156` + uncommitted working-tree fixes
+(13 files; v0.2 design 2026-12-19; first implementation, follow-up lookahead/loader-polish, and review-fix
+cuts 2026-12-21).  `CODE-REVIEW.md` is the review record and the section below records every decision, fix,
+test/gate result and validation arm.  Nothing in `patches/` yet — the block shape is still a maintainer
+decision; no `TODO` handle yet.  Awaiting the maintainer's release-promotion decision.**
 This campaign is the design record for replacing the overlapping `--load-mode`, `--lazy-mode` and managed
 PLE-reader mechanisms with one transport authority and one row-granular PLE management system, and for
 folding the `ple-residency` campaign's row store and read-ahead lessons into it.
@@ -537,6 +539,12 @@ greedy sha `7925891e1d4f`):
 
 ### Still open / next session
 
+> **Superseded 2026-12-21 by the code-review fix pass below.**  The lookahead seam and loader-owned manager
+> listed here are already implemented, and the review-fix pass adds the loader-owned single-table guard,
+> Windows portability blocker fix, recoverable I/O, prefetch-history parity, hash reclamation, page-rounded
+> budgets, the `threads_batch` gather ceiling and tests.  Items 1-5 here are kept as historical notes; use the
+> **Remaining pre-release obligations** at the end of the review-fix section below.
+
 1. **Next-chunk lookahead for `batch == ubatch`:** the current prefetch covers one decode batch (multi-ubatch
    `n_batch > n_ubatch` and MTP verify) via `llama_context::decode()`; the `common/` and `tools/server` seam
    that predicts chunk k+1 before `decode()` chunk k (the delivered `-b 6144 -ub 6144` shape) is **not yet
@@ -556,3 +564,185 @@ greedy sha `7925891e1d4f`):
    block/`patches/README.md` notes, `CONTRIBUTORS.md` credit for PR #572's Win32 engine/mapping release, and
    `WORKLOG.md`; add/update the lazy-mode gate; re-cut into the maintainer-approved block (block shape decision
    still required before touching `patches/`).
+
+---
+
+## Code-review fix pass and final Linux validation — 2026-12-21 (second session)
+
+**Working chain state:** `~/llama.cpp`, branch `load-lazy-mode-unification`, HEAD `ee685a156` plus the
+working-tree changes below (13 modified files, **uncommitted** — the working-chain commit/cut is part of the
+release-promotion decision).  Delivery repo: `~/llama-cpp-rdna-boosts` `main`, with `CODE-REVIEW.md` and this
+record committed together.  No `patches/`, `TODO`, tags, releases, commits or pushes were made in the working
+chain by this session.
+
+### Review decisions (validated, rejected or narrowed before implementation)
+
+* **#1 Windows `close()` blocker — accepted and fixed.**  `close_fds()` is now a POSIX-only helper used by
+  both constructor failure and `shutdown()` (no-op on Windows).  In addition, the Windows `cfg.fd` path was
+  found to store the same borrowed `_get_osfhandle` handle in every worker slot and would have called
+  `CloseHandle()` on it repeatedly; it is now marked borrowed (`win_owns_handles=false`) and not closed by
+  the reader.  Path-opened handles remain owned and closed once.
+* **#2 per-model shared pool — implemented as a hard single-table guard + accounting, not a shared
+  multi-table manager.**  `qwen4exp` currently marks exactly one table (`per_layer_token_embd.weight`).  A
+  true multi-table pool needs a descriptor/row-namespace registry and multi-table eviction/index semantics
+  that do not exist yet; the guard refuses a second managed marked table in `add()` and
+  `weights_resident_bytes()`, and fit/load charge the accepted pool once per model.  The design's “shared
+  across all marked tables” sentence still needs maintainer sync or a future multi-table port.
+* **#3 stale `loader_use_mmap` — accepted and fixed, plus one extra mutation path.**  Synced after the
+  `AUTO`/`mmap_support` downgrade in `llama_model.cpp`, and also after `llama-expert-gtt.cpp` forces
+  `use_mmap=true` for the GTT arena arm (preserves r344's lazy PLE-on-mapping behavior).
+* **#4 cap acceptance / fit ordering — accepted and fixed.**  Added shared
+  `llama_lazy_reader::plan_budget()` and loader `lazy_read::resolve_cap()`, consumed by the fit `no_alloc`
+  pass, `weights_resident_bytes()` and real `add()`.  `size_bytes` is never mutated; the accepted pool bytes
+  are stored separately; headroom/too-small cap decline is warned distinctly from transport-open/allocation
+  failure; a bounded reader is created with the prechecked accepted budget; open/alloc failure falls back to
+  unbounded/mapped with a separate warning.
+* **#5 Windows DirectIO fallback / short EOF — accepted and fixed.**  Open fallback now sets
+  `direct=false`; runtime failure latches `direct_degraded` (one fallback event, later rows stay buffered;
+  POSIX now also has a runtime buffered fallback); `win_read_at()` returns an error status + byte count and
+  callers compare `got >= need` (old `need > want + head` was always false).
+* **#6 `--load-mode auto` adaptive ladder — narrowed, not wired.**  The existing adaptive
+  `map→buffered→dio` ladder lives in the CUDA host-pool module and cannot be shared through the llama/CUDA
+  ABI without a new interface and validation.  The manager's `auto` uses page-cache buffered reads
+  (unbounded+mapped uses the model mapping); `--load-mode dio` is the explicit unbuffered arm.  This is
+  stated in the reader/loader comments; the delivery spec/README wording still needs maintainer sync.
+* **#7 recoverable `GGML_ABORT`s — accepted and fixed.**  Constructor invalid config/declined cap returns
+  `init_status`; `read_row()`/`gather()` return failure; worker failures mark slots failed and are cleaned
+  up; scratch OOM returns `false`; qwen4exp throws a `runtime_error` on gather failure and
+  `prepare_ubatch()` catches `set_inputs()` exceptions as graph failure.  No `GGML_ABORT`/`GGML_ASSERT`
+  remains in `llama-lazy-reader.cpp`.
+* **#8 prefetch history parity — accepted and fixed conservatively.**  Request prefetch skips a token when a
+  required predecessor cannot be proven instead of guessing EOS; `LLAMA_TOKEN_NULL`/embedded rows map to
+  `ple_embd_token`; mixed/embd batches resolve by ubatch order with pseudo-positions.  `common` supplies
+  real positions and only uses the `all_tokens` tail as history when `p0 == offset` (no context-shift/session
+  gap); server counts embedded/media placeholders in `start`, preserves them in the run, and resets
+  next-chunk history across media.
+* **#9 hash tombstones — accepted and fixed.**  Explicit tombstones, erase-on-evict/failure, tombstone count
+  and in-place rehash at threshold.  Fixed a subtle ordering issue: clear slot row/state *before*
+  `erase_slot()` so a rehash triggered by erase cannot resurrect the evicted slot.
+* **#10 page-rounded budget / pinning — accepted and fixed.**  Pool budget is page-rounded up within the
+  requested cap (`67108864 B` for 64 MiB and `4194304 B` for 4 MiB, not 67,108,862 / 4,194,201).  Only the
+  row arena is pinned; index/scratch are documented/logged as pageable.
+* **#11 gather thread ceiling — accepted and fixed.**  `gather(..., max_threads)` clamps fan-out;
+  qwen4exp passes `cparams.n_threads_batch`, matching the mapped host gather's
+  `LLAMA_PLE_THREADS`/hardware/`--threads` rule for both bounded dequant and unbounded read/dequant.
+* **#12 tests — implemented as far as this Linux box allows.**  `test-lazy-reader` is now path-based and
+  portable (POSIX-only fd/rlimit cases guarded), with headroom decline, invalid config, too-small,
+  pageable fallback (`RLIMIT_MEMLOCK=0`), duplicate/in-flight prefetch suppression, drop cap, low-priority
+  prefetch, short EOF, threaded clamp, tombstone/eviction churn, concurrent prefetch-vs-pinned-gather and
+  page-rounded budget checks.  `test-llama-archs` exercises the qwen4exp prefetch API in its roundtrip.
+  Real Windows DirectIO compilation/run and the contributor's Windows 11 + R9700 arms remain owed.
+* **#13 stale comments / dead resident remnants — fixed in the working chain.**  Removed
+  `ctx_key.resident`/`is_resident` and dead resident-context comments; updated stale comments in
+  `llama-model-loader.{h,cpp}`, `llama-lazy-reader.h`, `llama-model.cpp`, `llama-expert-gtt.cpp`.  Delivery
+  docs/script comments outside the working chain (e.g. `check-windows-portability.sh`) remain for the cut.
+
+### Working-chain file changes (13 files, uncommitted)
+
+- `src/llama-lazy-reader.h` / `src/llama-lazy-reader.cpp` — shared plan/cap status, close/handle ownership,
+  recoverable I/O, hash tombstones/rehash, page-rounded budget, thread limit, census errors, Windows
+  DirectIO fallback/EOF, `auto` narrowing comment.
+- `src/llama-model-loader.h` / `.cpp` — single-table guard, shared cap resolution, fit/cap agreement,
+  warning distinction, removal of resident context remnants.
+- `src/llama-model.cpp`, `src/llama-expert-gtt.cpp` — `loader_use_mmap` sync on both mutation paths and
+  dead-comment cleanup.
+- `src/models/qwen4exp.cpp`, `src/models/models.h` — history-correct prefetch, mixed/embd mapping, gather
+  error/thread handling, census `errors`.
+- `src/llama-context.cpp` — recoverable `set_inputs()` exception handling in `prepare_ubatch()`.
+- `common/common.cpp`, `tools/server/server-context.cpp` — position/history-correct current/next-chunk
+  prefetch and server placeholder/start accounting.
+- `tests/test-lazy-reader.cpp`, `tests/test-llama-archs.cpp` — expanded portable tests + prefetch API test.
+
+### Tests, gates and delivery checks (final working tree)
+
+All passed:
+
+* `./build-rocm/bin/test-lazy-reader` — all tests passed
+* `./build-rocm/bin/test-arg-parser` — all tests OK
+* `./build-rocm/bin/test-llama-archs -a qwen4exp` — 6/6 passed
+* `scripts/check-windows-portability.sh --root ~/llama.cpp --diff-from 08a0c5e7e` — OK: 23 files scanned,
+  0 unguarded POSIX calls, 0 keyword-macro collisions, 0 POSIX-only types, no `<stdexcept>` gap
+* `scripts/check-gen-docs.sh ~/llama.cpp` — OK (generated CLI docs match)
+* CPU-only build `~/llama.cpp/build-cpu-tests` +
+  `scripts/check-offline-tests.sh --build-dir ~/llama.cpp/build-cpu-tests --jobs 16` —
+  `OFFLINE_TESTS=PASS (4 environment-exempt test(s))` (`test-conversion-fp8`, `test-jinja-py`,
+  `test-kv-cache-scales`, `test-tokenizers-ggml-vocabs`)
+* `scripts/gate-ple-advise-once.sh` — 13/13 checks passed (ref 177 chars `929084967b01`, dec 156 chars
+  `ecad54757071`, GPU journal clean)
+* `git diff --check` — clean
+
+### Final Linux performance / text / census validation
+
+Built with `~/bin/build-llama-rocm` (whole `all` profile).  No benchmarks run in parallel.  Text arms used no
+`-lv`; census arms used `-lv 4` and `-n 1` (separate runs).  Common shape:
+
+```bash
+env HIP_VISIBLE_DEVICES=0,1,2 ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load \
+/usr/bin/time -f 'TIME wall=%e rss_kb=%M' \
+  ~/llama.cpp/build-rocm/bin/llama-cli -m <model> -ngl 99 -sm layer -fa on -t 15 \
+  -c 8192 -b 6144 -ub 6144 --seed 42 --temp 0 -n <32|16|1> \
+  --no-display-prompt --single-turn -p "$(cat prompts/prose-rdna-boosts.txt)" <arm flags>
+```
+
+Prompts: `prompts/prose-rdna-boosts.txt` (sha256 `fabdec65…`, 5246 tokens); long-diverse arm used
+`prompts/kld-corpus-35b-in-domain.txt` (92,892 B) with `-c 32768 -b 6144 -ub 6144`.
+
+#### Qwen4 35B-A3B Q8_0 (`Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf`)
+
+All text arms produced **181 chars, sha `330a69ed41bd`**.
+
+| Arm | Prompt / Gen t/s | Wall s | RSS GiB | Manager census / notes |
+|---|---:|---:|---:|---|
+| `off` (`--load-mode mmap`) | 3931.3 / 56.9 | 12.83 | 3.57 | no manager/reader; an earlier repeat of the same arm read 4666/56.7 (single-run variance) |
+| `auto` (`--load-mode mmap`) | 4659.0 / 58.9 | 12.61 | 3.57 | active: unbounded, mapped transport (host mapping path) |
+| `auto --lazy-threshold 30000` | 4642.0 / 58.3 | 12.41 | 3.57 | bypass (below threshold) |
+| `on` (`--load-mode mmap`) | 4648.5 / 58.5 | 12.48 | 3.57 | active: unbounded, mapped transport |
+| `on --lazy-size 64` | 4108.7 / 56.7 | 12.62 | 3.33 | text: 55,777 hits, 0 misses, 7,578,056 B, 55,721 prefetched, 0 drops/evictions/fallbacks/errors, budget 67,108,864 B. `-lv4`: 55,281 hits, 0 misses, 7,514,952 B, 55,257 prefetched, 0 drops/evictions/fallbacks/errors, budget 67,108,864 B, **pinned**, transport **buffered** |
+| `on --load-mode buffered` | 3119.5 / 54.3 | 12.85 | 3.28 | text: 0 hits, 84,848 misses, 11,539,328 B, 0 prefetched, 0 drop/evict/fallback/errors, budget 0. `-lv4`: budget 0, **pageable**, **buffered**, 84,352 misses, 11,471,872 B |
+| `on --load-mode dio` | 2780.6 / 53.7 | 10.28 | 3.55 | text: 0 hits, 84,848 misses, 11,539,328 B, 0 prefetched, 0 drop/evict/fallback/errors, budget 0. `-lv4`: budget 0, **pageable**, **unbuffered**, 84,352 misses, 11,471,872 B |
+| `on --lazy-size 200000` (cap decline) | 4655.2 / 58.2 | 12.26 | 3.46 | `-lv4`: `--lazy-size 200000 MiB DECLINED ... exceeds 90% of available host memory; falling back to unbounded manager`; active unbounded mapped transport, same text |
+| Long `off` | 4508.5 / 51.5 | 16.63 | 4.20 | text **597 chars, sha `e64371bf5323`** |
+| Long `on --lazy-size 4` | 3470.1 / 52.7 | 18.51 | 3.40 | same text **`e64371bf5323`**; text: 35,105 hits, 224,914 misses, 48,575,800 B, 132,261 prefetched, **887,811 dropped**, **335,041 evictions**, 0 fallbacks/errors, budget 4,194,304 B. `-lv4`: 27,711 hits, 232,068 misses, 49,386,904 B, 131,071 prefetched, 888,883 dropped, 341,005 evictions, 0 fallbacks/errors, budget 4,194,304 B, **pinned**, **buffered** |
+
+#### Qwen3.8 Flash-Next IQ3_XXS (`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`)
+
+All short text arms produced **82 chars, sha `7a8734a9f1a6`**.
+
+| Arm | Prompt / Gen t/s | Wall s | RSS GiB | Manager census / notes |
+|---|---:|---:|---:|---|
+| `off` | 1706.9 / 42.9 | 16.73 | 4.09 | no reader; ordinary/mapped path |
+| `auto` | 1934.6 / 43.8 | 16.34 | 4.09 | active: unbounded, mapped transport |
+| `auto --lazy-threshold 30000` | 1935.7 / 44.1 | 16.34 | 4.09 | bypass |
+| `on` | 1928.3 / 44.2 | 16.35 | 4.09 | active: unbounded, mapped transport |
+| `on --lazy-size 64` | 1916.7 / 40.8 | 16.40 | 3.90 | text: 55,981 hits, 0 misses, 5,036,130 B, 55,957 prefetched, 0 drops/evictions/fallbacks/errors, budget 67,108,864 B. `-lv4`: 55,741 hits, 0 misses, 5,014,530 B, 55,717 prefetched, 0 drops/evictions/fallbacks/errors, budget 67,108,864 B, **pinned**, **buffered** |
+| `on --load-mode buffered` | 1543.6 / 39.9 | 17.05 | 3.84 | text: 0 hits, 85,072 misses, 7,656,480 B, 0 prefetched, 0 drop/evict/fallback/errors, budget 0. `-lv4`: budget 0, **pageable**, **buffered**, 84,832 misses, 7,634,880 B |
+| `on --load-mode dio` | 1427.6 / 39.7 | 13.33 | 3.87 | text: 0 hits, 85,072 misses, 7,656,480 B, 0 prefetched, 0 drop/evict/fallback/errors, budget 0. `-lv4`: budget 0, **pageable**, **unbuffered**, 84,832 misses, 7,634,880 B |
+| `on --lazy-size 200000` (cap decline) | 1709.8 / 41.6 | — | — | text same **82 chars, sha `7a8734a9f1a6`**; `-lv4`: declined for host headroom, fell back to unbounded mapped |
+| Long `off` | 2036.7 / 39.1 | 26.38 | 4.76 | text **601 chars, sha `e54b0fc74df2`** |
+| Long `on --lazy-size 4` | 1792.1 / 39.7 | 28.08 | 4.00 | same text **`e54b0fc74df2`**; text: 45,611 hits, 176,514 misses, 30,964,950 B, 167,541 prefetched, **678,983 dropped**, **313,944 evictions**, 0 fallbacks/errors, budget 4,194,304 B. `-lv4`: 52,992 hits, 168,893 misses, 30,885,750 B, 174,282 prefetched, 667,309 dropped, 313,064 evictions, 0 fallbacks/errors, budget 4,194,304 B, **pinned**, **buffered** |
+
+All arms had 0 fallbacks and 0 errors; `prefetched=0` on unbounded non-mapped arms is by design
+(no arena).  The 64 MiB bounded arms had 0 misses because current-batch/lookahead prefetch filled the rows
+before gather (`hits` includes prefetch-served rows; `bytes read` reflects prefetch I/O).
+
+### Remaining pre-release obligations (for the promotion session)
+
+1. **Block shape / delivery cut:** the maintainer must choose the block structure/cut (no block was created
+   or renumbered here).  Working-chain changes must be committed/cut into the approved delivery block(s)
+   before touching `patches/`.
+2. **Docs/records at cut:** update `ENVIRONMENT.md` §4/§19, `DIAGNOSTIC.md` §4/§19 (`LLAMA_PLE_NOPREFETCH`,
+   lazy vars), `INVARIANTS.md` r434 and active historical `mlock`/`mlockr` references, `MANIFESTS.md`
+   old lazy-mode references, `COMMUNITY-CONFIG.md`, `patches/README.md` block notes, `WORKLOG.md`, and add
+   `CONTRIBUTORS.md` PR #572 credit for `@zhq445078388` / `yikuaier <445078388@qq.com>` (Win32 DirectIO
+   engine and mapping release).
+3. **Spec sync for narrowed decisions:** §2.3 single-table guard vs shared multi-table wording; §2.4 `auto`
+   buffered/mapping narrowed wording (explicit `dio` for unbuffered).  Also clean the delivery-side stale
+   comments in `scripts/check-windows-portability.sh` (`LLAMA_LAZY_READER_POSIX`) and the stale sections in
+   this README (marked superseded above).
+4. **Gates still owed:** a repeatable lazy-mode gate script (full mode × transport matrix, eviction/drop,
+   headroom/cap decline, pageable fallback, fit arithmetic, env/CLI precedence, unported-arch fallback);
+   `gate-prefill-logits.sh` on manager paths and KLD; idle-box timing for the lookahead seam;
+   `check-shlib-symbols.sh` on both configuration shapes (`GGML_HIP_NO_VMM`, `GGML_HIP_RCCL=OFF`).
+5. **Windows validation:** real Win32 DirectIO compile/run (sector alignment, short EOF, buffered fallback)
+   and the contributor's Windows 11 + R9700 arms (PR #572) are still owned by the contributor/Windows
+   hardware; only the portability scan and portable path tests ran on Linux here.
