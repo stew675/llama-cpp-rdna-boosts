@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.034 (wip) -- FA head-256 WMMA non-causality root-caused: gfx11 signed-zero leak on partially masked key pairs; fix decision pending
+
+**Root cause.**  The RDNA3/RDNA3_5 FA WMMA non-causality is the pre-existing gfx11 f16-accumulator **signed-zero
+leak** on a **partially masked key pair**, not a WMMA fragment-layout/key-pair bug.  On `fingon` (gfx1100, 27B
+GSQ-RCO IQ3_S, head 256, GQA 6, f16 KV, `n=10`), the first full-attention layer's output rows `0..7` are
+bit-identical between the toks and alt runs; row `8` changes only in heads `6`/`23` and only 10 of 6144
+elements, by one f16 ULP (`0.000453`/`0.000983`), then grows over the 65 layers to the ~0.2 logit probe diff.
+Input isolation at that layer: changing only Q row 9 or K cell 9 changes nothing in row 8; changing only V cell
+9 reproduces it, and the result depends only on the **sign** of each V9 element, not its magnitude (`0/+1/+100`
+identical; `-0/-1/-100` identical and different).  The tile kernel (`GGML_CUDA_FA_WMMA_256=0`) makes rows 0..8
+independent of V9 sign.
+
+**Mechanism.**  The existing signed-zero workaround in `fattn-mma-f16.cuh` zeroes V rows masked (`-inf`) for
+every query column of the block (`dead`).  At a causal diagonal the key pair `(2m, 2m+1)` is not dead: key
+`2m+1` is masked for query `2m` but visible to query `2m+1` in the same tile.  Its P half2 for query `2m` is
+`(P[2m], +0.0)` and the V half2 is `(V[2m], V[2m+1])`; on gfx11 a negative masked V element produces `+0.0 * V
+= -0.0` and perturbs the f16 accumulator, while a positive one (`+0.0`) does not.  Both-halves-zero pairs (past
+the diagonal) and both-live pairs do not leak, which is why only the odd token leaks into the previous even row.
+`test-backend-ops` passes causal cases at NMSE ~8e-8 because the leak is a sub-ULP accumulator perturbation; a
+deep hybrid model amplifies it.  The fix cannot zero V per query inside one WMMA (the V fragment is shared by
+all 16 query columns); options are a scalar/ALU VKQ path for the partially masked (diagonal) KV iteration, or a
+measured temporary stand-down.
+
+**Recorded / state.**  `wip/fa-rdna3-head256-noncausal/README.md` updated with root cause and evidence;
+`wip/fa-rdna3-head256-noncausal/repro/` holds the standalone single-op reproducer (`fa_repro.cpp` plus the
+gzipped layer-0 Q/K/V dumps) that reproduces the exact row-8 ULP change on gfx1100; `wip/CAMPAIGNS.md` row
+updated.  Both remote trees restored clean.  Nothing in `patches/` changed; no release action.  **Decision needed
+from the maintainer:** implement the kernel diagonal-path fix now, or take the temporary RDNA3/RDNA3_5
+heads>128 WMMA stand-down for this pass (loses the head-256 prefill win; the same partial-mask signed-zero leak
+is latent for head<=128 WMMA too and the dead-row guard does not cover it).
 ## 261221.033 (r587) -- block 0014 amendment: the KV stage fill moves to a direct ROCr/HSA SDMA async copy (default on, `LLAMA_KV_STAGE_HSA=0` restores HIP); lossless, +33-37 % decode at depth
 
 Promoted the `wip/kv-window-parity` finding into **block `0014` only** (maintainer approval 2026-12-21; no new/renumbered block, no promotion/release of the campaign's kv-stream reference).
