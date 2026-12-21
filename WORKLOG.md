@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.009 (r581) -- release actions: tag/push, fork refresh, container publish verified
+
+**What was published.**  Delivery `main` release commit **`6454297d7e03283b10cfcabc4d867d07e61afaaf`** with annotated tag
+**`v20-6a72ead81-r581`** (tag object `1982149e497b5c8d28cc397c33b238308e0b4faa`; tag message `rdna-boosts v20-6a72ead81-r581`); `main` and the tag
+pushed to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  `release.json` records
+`release=v20-6a72ead81-r581`, base `6a72ead81`, base_tree `ad1374cb99ebff22069537737abc469c39f47fc1`, derived tip
+`8fbfd9baa`, tree `5ffb48c06defe9c53c1036c64e7fbb460ef2f992`, 20 official + 1 temporary = 21 default, 0 optional;
+`validate-set.sh` PASS on that tree.
+
+**Personal fork `rdna-boosts` refreshed and pushed.**  `scripts/fork-refresh.sh --build --gates --push --yes`:
+strict 21/21 apply at base `6a72ead81`, tree match `5ffb48c`, applied tip `8fbfd9baa` == `release.json.tip`,
+whole-set build rc 0, `check-shlib-symbols.sh` 16/16, coherence gate ran, canonical prefill-logit gate PASS
+`0.000000 / 100.000 %` (build `8fbfd9baa`), force-with-lease push to `git@github.com:stew675/llama.cpp.git`;
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`8fbfd9baaaae2461f36f7cfd7f5c9d454c668f5c` (the full `.tip` commit).  `~/llama.cpp` is left at base detached with the
+`rdna-boosts` branch at the fork tip; the working branch `load-lazy-mode-unification` remains at `164f0e86a`.
+
+**Containers.**  The `radiance` worker watcher was triggered for `v20-6a72ead81-r581` at 09:51:56 and finished at
+09:57:15 (`build-v20-6a72ead81-r581.log`, `last-built=v20-6a72ead81-r581`).  Local
+`scripts/build-containers.sh --verify-only` exited 0: all 6 tags resolve at `sha256:df02da51a919`
+(`full-rocm-10.2`, `full-rocm-10.2-6a72ead81`, `full-rocm-10.2-v20-6a72ead81-r581`, `rocm-10.2`,
+`rocm-10.2-v20-6a72ead81-r581`, `latest`) and the shipped collective module
+`f0c9ab4d9ed9d919bf8e0912d34f050d45c73ab79973f0cd1c6f7872b1a13791` covers every image architecture
+(`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).  Record:
+`~/.cache/rdna-boosts/evidence-logs/build-containers-verify-r581.log`; gate-evidence row `build-containers-verify`
+on tree `5ffb48c06defe9c53c1036c64e7fbb460ef2f992`.
+
+**Contributor/hardware obligations left open (not claimed as run).**  Real Windows DirectIO compile/run and the
+contributor's Windows 11 + R9700 arms (PR #572, `@zhq445078388` / `yikuaier <445078388@qq.com>`) remain theirs; the
+unported-arch gate arm in `scripts/gate-lazy-mode.sh` awaits a local gemma4/deepseek41/hy_v4_flash GGUF.
+
+**Records:** `WORKLOG.md` 261221.008/.009; `release.json` v20-6a72ead81-r581; `patches/`; `scripts/gate-lazy-mode.sh`;
+`archive/work/load-lazy-mode-unification/`; `CONTRIBUTORS.md`.
+
 ## 261221.008 (r581) -- unified load/lazy mode manager folded into the existing layer blocks (Option A), docs/credit, lazy-mode gate and release prep
 
 **Block shape and cut (maintainer-approved Option A: amend existing blocks, no new/renumbered block).**  The
