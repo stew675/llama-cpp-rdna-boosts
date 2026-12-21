@@ -1,0 +1,275 @@
+From 88947e3eecc54dd9a3d8f86193bf50297dc5ca39 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sat, 19 Dec 2026 17:25:33 +0800
+Subject: [PATCH 2/2] ggml-cuda: persist the MoE expert heat map on Windows
+ (default MOE_EXPERT_SEED=lazy on _WIN32)
+
+Enable MoE expert heat-map sidecar load/save on Windows (_WIN32) via a
+Win32 atomic write helper (CreateFileA -> WriteFile -> FlushFileBuffers
+-> MoveFileExA with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+and GetFileAttributesA read-only freeze detection.  POSIX/Linux code
+paths are untouched.  Set MOE_EXPERT_HEATMAP_WIN32=0 to disable Windows
+heat-map load/save.
+
+IMPORTANT WINDOWS DEFAULT CHANGE (MOE_EXPERT_SEED=eager -> lazy on _WIN32):
+This commit changes the default of MOE_EXPERT_SEED from `eager` to `lazy`
+on Windows (_WIN32 ONLY; Linux/POSIX default `eager` is 100% untouched).
+Reason (5-arm ablation on 1x R9700 IQ3_S, Adrenalin 26.12.1, frozen prior):
+  - Arm A (base, no prior):               MTP-PP 110.1 t/s, load 15.1s, arena_copies 135.8 GiB
+  - Arm B (eager seed, default prior):    MTP-PP  84.9 t/s, load 38.7s, arena_copies 186.4 GiB
+  - Arm D (eager seed, sink=0):           MTP-PP  80.1 t/s, load 36.7s, arena_copies 186.4 GiB
+  - Arm E (eager seed, 0001 off + prior): MTP-PP  84.8 t/s, load 31.1s, arena_copies 186.2 GiB
+  - Arm C (MOE_EXPERT_SEED=lazy):         MTP-PP 114.5 t/s, load 11.0s, arena_copies 139.6 GiB
+On Windows WDDM, eager startup heat-seeding and host-pool complement
+reranking inflate prefill arena_copies from 139.6 to 186.4 GiB (+46.8 GiB),
+clamp MTP-mode prefill from 114.5 to 84.9 t/s, and add ~28s to startup.
+Defaulting MOE_EXPERT_SEED=lazy on Windows recovers MTP-PP (+34.8% vs
+eager, +4.0% vs base), improves No-MTP PP (+7.9%, 98.8 -> 106.5 t/s),
+cuts startup load time from 38.7s to 11.0s, and keeps L1 sizing
+(applied=1) and decode outputs bit-exact.
+
+Explicit MOE_EXPERT_SEED=eager still restores eager seeding on Windows,
+and explicit MOE_EXPERT_SEED=auto / lazy / 0 / 1 behave identically.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 143 +++++++++++++++++++------
+ 1 file changed, 111 insertions(+), 32 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 204c670f0..25dc2b758 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -2225,23 +2225,46 @@ void parse_env() {
+     // every tier (the A/B and bisect arm); `lazy` = no front-loading anywhere, including a covering tier.
+     {
+         const char * sp = getenv("MOE_EXPERT_SEED");
+-        if (sp == nullptr || sp[0] == '\0' || strcmp(sp, "eager") == 0 || strcmp(sp, "1") == 0) {
++        if (sp == nullptr || sp[0] == '\0') {
++#if defined(_WIN32)
++            // On Windows WDDM, eager startup heat-seeding and host-pool complement reranking inflate
++            // prefill arena_copies by ~47 GiB (+34%) and clamp 1x R9700 MTP-mode prefill from ~114.5
++            // to ~84.9 t/s while adding ~28 s to startup; default to `lazy` on Windows (explicit
++            // MOE_EXPERT_SEED=eager restores eager seeding).  Linux/POSIX keeps `eager` untouched.
++            g_seed_policy = MOE_SEED_LAZY;
++#else
++            g_seed_policy = MOE_SEED_EAGER;
++#endif
++        } else if (strcmp(sp, "eager") == 0 || strcmp(sp, "1") == 0) {
+             g_seed_policy = MOE_SEED_EAGER;
+         } else if (strcmp(sp, "auto") == 0) {
+             g_seed_policy = MOE_SEED_AUTO;
+         } else if (strcmp(sp, "lazy") == 0 || strcmp(sp, "0") == 0) {
+             g_seed_policy = MOE_SEED_LAZY;
+         } else {
++#if defined(_WIN32)
++            env_logf(GGML_LOG_LEVEL_WARN, "%s: MOE_EXPERT_SEED=%s is not eager|auto|lazy; using lazy (Windows default)\n", __func__, sp);
++            g_seed_policy = MOE_SEED_LAZY;
++#else
+             env_logf(GGML_LOG_LEVEL_WARN, "%s: MOE_EXPERT_SEED=%s is not eager|auto|lazy; using eager\n", __func__, sp);
+             g_seed_policy = MOE_SEED_EAGER;
++#endif
+         }
+         if (g_seed_policy != MOE_SEED_EAGER) {
++#if defined(_WIN32)
++            env_logf(GGML_LOG_LEVEL_INFO, "%s: expert seed policy %s%s: a tier that holds a SUBSET fills on first "
++                      "miss and keeps the persisted prior for RANKING%s.\n",
++                      __func__, g_seed_policy == MOE_SEED_LAZY ? "lazy" : "auto (place what fits, defer a subset)",
++                      (sp == nullptr || sp[0] == '\0') ? " (Windows default; set MOE_EXPERT_SEED=eager to override)" : "",
++                      g_seed_policy == MOE_SEED_LAZY ? ", a covering tier too" : ", a covering tier is PLACED");
++#else
+             env_logf(GGML_LOG_LEVEL_INFO, "%s: expert seed policy %s: a tier that holds a SUBSET fills on first "
+                       "miss and keeps the persisted prior for RANKING%s.  This is a measured arm, not the "
+                       "default: the seed is the prefetch the demand path would otherwise pay inline (see the "
+                       "block-16 note).\n",
+                       __func__, g_seed_policy == MOE_SEED_LAZY ? "lazy" : "auto (place what fits, defer a subset)",
+                       g_seed_policy == MOE_SEED_LAZY ? ", a covering tier too" : ", a covering tier is PLACED");
++#endif
+         }
+     }
+     // wip/moe-heatmap-persistence -> V2.0 block 09 (r60): the long-horizon per-expert heat map.
+@@ -6561,7 +6584,6 @@ void apply_heat_seed_locked(table_t & t) {
+ // wip/moe-heatmap-persistence: the on-disk heat map (sidecar next to the model, geometry-keyed).
+ // Fixed-size records; a corrupt/truncated/mismatched file is ignored (a cold start), never fatal.
+ // ---------------------------------------------------------------------------------------------
+-#if !defined(_WIN32)
+ struct mht1_hdr_t {
+     char     magic[4];
+     uint32_t version;
+@@ -6577,7 +6599,6 @@ struct mht1_rec_t {
+     uint32_t n_experts;
+     uint64_t host_bytes;
+ };
+-#endif
+ 
+ // The part of a table's `heat` NOT yet folded into `g_heat_loaded`.  `heat_merged` starts as the loaded
+ // prior (empty for a cold table), so the delta is exactly this session's routing since the last merge.
+@@ -6648,17 +6669,80 @@ static void heat_merge_into_loaded_locked() {
+     }
+ }
+ 
++// Platform file helpers for the heat-map sidecar.  POSIX: exactly the pre-existing calls.  Windows
++// (MOE_EXPERT_HEATMAP_WIN32, default 1): the same staged write -- `<path>.tmp.<pid>` -> FlushFileBuffers ->
++// MoveFileExA(REPLACE_EXISTING | WRITE_THROUGH), which is the Win32 equivalent of `fsync` + an atomic `rename`
++// over an existing file (MSVCRT `rename` refuses to replace one).  A reader sees the old map or the new one.
++static bool heat_file_readonly(const std::string & path) {
++#if defined(_WIN32)
++    const DWORD a = GetFileAttributesA(path.c_str());
++    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY) != 0;
++#else
++    return access(path.c_str(), F_OK) == 0 && access(path.c_str(), W_OK) != 0;
++#endif
++}
++
++static bool heat_file_write_atomic(const std::string & path, const std::vector<uint8_t> & buf) {
++#if defined(_WIN32)
++    const std::string tmp = path + ".tmp." + std::to_string((unsigned long) GetCurrentProcessId());
++    HANDLE h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (h == INVALID_HANDLE_VALUE) {
++        return false;
++    }
++    bool ok = true;
++    size_t off = 0;
++    while (ok && off < buf.size()) {
++        const size_t left  = buf.size() - off;
++        const DWORD  chunk = (DWORD) (left > ((size_t) 1 << 30) ? ((size_t) 1 << 30) : left);   // no std::min (#217)
++        DWORD w = 0;
++        ok = WriteFile(h, buf.data() + off, chunk, &w, nullptr) != 0 && w > 0;
++        off += (size_t) w;
++    }
++    if (ok) {
++        ok = FlushFileBuffers(h) != 0;
++    }
++    CloseHandle(h);
++    if (ok) {
++        ok = MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
++    }
++    if (!ok) {
++        (void) DeleteFileA(tmp.c_str());
++    }
++    return ok;
++#else
++    const std::string tmp = path + ".tmp." + std::to_string((long) getpid());
++    bool ok = true;
++    int  fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
++    if (fd < 0) {
++        ok = false;
++    } else {
++        size_t off = 0;
++        while (off < buf.size()) {
++            const ssize_t w = write(fd, buf.data() + off, buf.size() - off);
++            if (w <= 0) { ok = false; break; }
++            off += (size_t) w;
++        }
++        if (ok) { ok = fsync(fd) == 0; }
++        close(fd);
++    }
++    if (ok) {
++        ok = rename(tmp.c_str(), path.c_str()) == 0;
++        if (!ok) { (void) unlink(tmp.c_str()); }
++    }
++    return ok;
++#endif
++}
++
+ // Atomic staged write: `<path>.tmp.<pid>` -> fsync -> rename over `<path>`.  Fail-soft; after
+ // `g_heat_max_fails` consecutive failures persistence is off for the session.  Caller holds `g_mutex`.
+ static void heat_map_save_locked() {
+-#if !defined(_WIN32)
+     if (!g_heat_on || g_heat_dead || !g_heat_path_set || g_heat_path.empty()) {
+         return;
+     }
+     // A frozen heat map is loaded and used to seed, but never overwritten.  The file is re-checked here
+     // too, so making it read-only while a server is running freezes it at the next flush boundary.
+     if (g_heat_frozen || !g_heat_write_ok ||
+-        (access(g_heat_path.c_str(), F_OK) == 0 && access(g_heat_path.c_str(), W_OK) != 0)) {
++        heat_file_readonly(g_heat_path)) {
+         g_heat_frozen = true;
+         static bool warned = false;
+         if (!warned) {
+@@ -6706,25 +6790,7 @@ static void heat_map_save_locked() {
+             buf.insert(buf.end(), (size_t) n_exp * sizeof(uint32_t), 0);
+         }
+     }
+-    const std::string tmp = g_heat_path + ".tmp." + std::to_string((long) getpid());
+-    bool ok = true;
+-    int  fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-    if (fd < 0) {
+-        ok = false;
+-    } else {
+-        size_t off = 0;
+-        while (off < buf.size()) {
+-            const ssize_t w = write(fd, buf.data() + off, buf.size() - off);
+-            if (w <= 0) { ok = false; break; }
+-            off += (size_t) w;
+-        }
+-        if (ok) { ok = fsync(fd) == 0; }
+-        close(fd);
+-    }
+-    if (ok) {
+-        ok = rename(tmp.c_str(), g_heat_path.c_str()) == 0;
+-        if (!ok) { (void) unlink(tmp.c_str()); }
+-    }
++    const bool ok = heat_file_write_atomic(g_heat_path, buf);
+     if (ok) {
+         g_heat_fails = 0;
+         g_heat_last_save = std::chrono::steady_clock::now();
+@@ -6739,11 +6805,9 @@ static void heat_map_save_locked() {
+                           __func__, g_heat_fails);
+         }
+     }
+-#endif
+ }
+ 
+ static void heat_map_load_locked(const std::string & path) {
+-#if !defined(_WIN32)
+     FILE * f = fopen(path.c_str(), "rb");
+     if (f == nullptr) {
+         return;   // cold start
+@@ -6816,9 +6880,6 @@ static void heat_map_load_locked(const std::string & path) {
+         }
+     }
+     GGML_LOG_INFO("%s: loaded %zu heat entries from %s\n", __func__, n, path.c_str());
+-#else
+-    GGML_UNUSED(path);
+-#endif
+ }
+ 
+ // V2.0 block 09: the shard-independent sidecar stem.  A sharded GGUF is handed to the loader as
+@@ -6902,7 +6963,11 @@ static void heat_map_open_locked(const char * model_path) {
+     g_heat_path_set  = true;
+     g_heat_last_save = std::chrono::steady_clock::now();
+     const std::string mp(model_path);
++#if defined(_WIN32)
++    const size_t slash = mp.find_last_of("/\\");
++#else
+     const size_t slash = mp.find_last_of('/');
++#endif
+     const std::string stem = slash == std::string::npos ? mp : mp.substr(slash + 1);
+     const std::string base_name = heat_map_base_name(stem);
+     const std::string dir  = slash == std::string::npos ? std::string() : mp.substr(0, slash + 1);
+@@ -6960,9 +7025,23 @@ static void heat_map_open_locked(const char * model_path) {
+         g_heat_write_ok = false;
+     }
+ #else
+-    g_heat_path = primary;
+-    g_heat_write_ok = false;
+-    GGML_UNUSED(env_dir);
++    // Windows: the same sidecar contract as POSIX (load + seed, debounced atomic save, read-only file or
++    // MOE_EXPERT_HEATMAP=load = frozen, MOE_EXPERT_HEATMAP_DIR = an explicit sidecar directory).
++    // MOE_EXPERT_HEATMAP_WIN32=0 restores the pre-change behaviour: no prior is ever loaded or written.
++    if (env_int("MOE_EXPERT_HEATMAP_WIN32", 1) == 0) {
++        g_heat_path     = primary;
++        g_heat_write_ok = false;
++        GGML_UNUSED(env_dir);
++        return;
++    }
++    g_heat_path = (env_dir != nullptr && env_dir[0] != '\0') ? std::string(env_dir) + "/" + base_name + ".moe-heatmap"
++                                                             : primary;
++    if (heat_file_readonly(g_heat_path)) {
++        g_heat_frozen = true;
++        GGML_LOG_INFO("%s: heat map %s is read-only; loading and seeding from it, not updating it\n",
++                      __func__, g_heat_path.c_str());
++    }
++    g_heat_write_ok = !g_heat_frozen;
+ #endif
+     heat_map_load_locked(g_heat_path);
+ }
