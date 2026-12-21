@@ -1,66 +1,59 @@
-# HANDOFF — campaign complete, release pending maintainer sign-off
+# HANDOFF — campaign `upstream-rebase-261220` RELEASED as `v20-6a72ead81-r579`
 
-**Rewritten at the end of the HOP-12/HOP-13/FINAL RE-CUT session, 2026-12-20.** If this file and `LEDGER.md`
+**Rewritten after the 2026-12-21 promotion session.** If this file and `LEDGER.md`
 disagree, the ledger wins.
 
 ## 0. The one-line state
 
-**Campaign `upstream-rebase-261220` is COMPLETE: HOP-0 … HOP-13 carried and green, the REQUIRED FINAL RE-CUT
-is DONE at snapshot `6a72ead81` (11 commits newer than the original `18e1bd7e5`, #166–#176).  No release, tag,
-`rdna-boosts` fork refresh or container publish was performed — those await the maintainer's explicit sign-off.**
+**RELEASED.**  Campaign `upstream-rebase-261220` was promoted: final snapshot `6a72ead81`, final delivery
+tree `075df07dfd9a080c06ada295992aed934ce84937` (canonical tip `f1b11d0194c16c72946da2136fa3dec71abfa7ec`),
+release `v20-6a72ead81-r579`, tag `v20-6a72ead81-r579` on delivery `main` commit
+`ffc09dd277a4f274efde5d034ffec34d00cc8051`; personal fork `rdna-boosts` refreshed to `f1b11d019`;
+off-host ROCm 10.2 container worker build triggered on `radiance` at 02:27.
 
 | | |
 |---|---|
-| delivery set | FINAL re-cut on base `6a72ead81`, base_tree `ad1374cb99ebff22069537737abc469c39f47fc1`, **canonical tip `3784507d3308564fb2ef34d84ec79963008a82ac`**, **tree `9e8d095f499694ab497652ed1d7ba0204e2bca35` == carry tree**, 21 default blocks (20 official `0000`–`0019` + temporary `0300`), 0 optional; release string inherited `v20-c4b6890f8-r578` (no tag cut) |
-| final upstream snapshot | `6a72ead81` (`origin/master`; `master` ff'd) — snapshot moved from `18e1bd7e5` to `6a72ead81` during the session (HOP-13) |
-| carry branch | `rebase-261220/carry` @ `436e087ab994ad67988afe938140c1fcf74840c2` (tree `9e8d095f499694ab497652ed1d7ba0204e2bca35`), clean, build matches |
-| set branch | `rebase-261220/set` @ `3784507d3308564fb2ef34d84ec79963008a82ac` (tree `9e8d095f…`, base `6a72ead81`) |
-| up branch | `rebase-261220/up` @ `6a72ead8115d17ffe8d37bd32d49cd1135548f96` |
-| carried | `c4b6890f8..6a72ead81`: 176 commits (HOP-1..HOP-13; `2d69dd657` #42 carried at HOP-1, skipped in HOP-3) |
-| branch layout in `~/llama.cpp` | `master` = `6a72ead81`; `rebase-261220/up` = `6a72ead81`; `rebase-261220/carry` = `436e087ab`; `rebase-261220/set` = `3784507d3`; `rdna-boosts` untouched = `fe15904dd`; working tree clean on carry |
-| delivery repo branch | `rebase-261220` (campaign records + final re-cut committed; `main` stable) |
-| evidence | **final tree `9e8d095f499694ab497652ed1d7ba0204e2bca35`** recorded: validate-set, preserve, build, coherence `1c5d32ac537d`, KLD `0.000000/100.000%`, FA 7999/7999, MUL_MAT 3136/3136, MUL_MAT_FUSION 2096/2096, MUL_MAT_ID 1793/1793, iq2_s 49/49, width probe, gate-tq 18/18, mtmd/chat/batch/arg-parser/server-component/llama-archs/check-groups/gen-docs/offline-tests/shlib 16/16/check-module/tokenizer (REPORTED), `cross-arch-fingon`, `cross-arch-halo`, plus the two in-flight fixes. Earlier trees `59750de94`…`db9ae7934` also have evidence. |
-| remotes | `fingon` (gfx1100) and `halo` (gfx1151) both at final carry `436e087ab` / tree `9e8d095f`, built and green (9B `aa6691ba9089`; FA 7943/7943; width probe PASS); personal fork backup branches `rebase-261220/carry` and `rebase-261220/up` pushed |
+| delivery set | base `6a72ead81`, base_tree `ad1374cb99ebff22069537737abc469c39f47fc1`, canonical tip `f1b11d0194c16c72946da2136fa3dec71abfa7ec`, tree `075df07dfd9a080c06ada295992aed934ce84937`, 21 default blocks (20 official `0000`-`0019` + temporary `0300`), 0 optional |
+| release | `v20-6a72ead81-r579` (latest previous numeric tag r578) |
+| carry branch | `rebase-261220/carry` @ `f99141965c9c3de3c7d06f1285c29b5582f5440a` (tree `075df07d`), clean; `rebase-261220/set` @ `f1b11d019` (tree `075df07d`) |
+| up / master | `rebase-261220/up` = `master` = `6a72ead8115d17ffe8d37bd32d49cd1135548f96`; `rdna-boosts` in `~/llama.cpp` = `f1b11d019` (checkout left on `rdna-boosts` by `fork-refresh.sh`) |
+| evidence | tree `075df07dfd9a080c06ada295992aed934ce84937` recorded with `gate-evidence.sh`: full final ladder PASS/REPORTED (see `WORKLOG.md` 261221.001); cross-arch fingon gfx1100 and halo gfx1151 synced/rebuilt/green on `075df07d` |
+| remotes | personal fork `rdna-boosts` = `f1b11d0194c16c72946da2136fa3dec71abfa7ec` (tree `075df07d`); fingon and halo at carry `f99141965` / tree `075df07d` |
 
-## 1. What was done this session
+## 1. What was done in the promotion session
 
-- **HOP-12 (`1e74fb875..18e1bd7e5`, 15 commits, #151–#165):** carried (`norm.cu` union `__launch_bounds__` +
-  delivery template params; `mmq.cuh` iq2_xs union delivery 4-arg util funcs + D4 q8_0 vec_dot); all other
-  commits auto-merged additive; guard PASS; build/ladder green (tree `98a0be0f`, carry `4ba3a272e`).
-- **HOP-13 (`18e1bd7e5..6a72ead81`, 11 commits, #166–#176) — new upstream snapshot:** carried; `mmvq.cu` union
-  kept all delivery MMVQ mechanisms and took upstream's shared `mmvq_has_fusion` + single inline launch;
-  `mmq.cuh` iq2_s union as iq2_xs; all others additive (GPT-NeoX, Quark, OpenCL/hexagon/convert).
-- **Two in-flight correctness fixes (HOP-13 tip commit in carry; block 0006 in set):**
-  1. `common-rdna-host.cuh` `ggml_cuda_mm_scale_foldable`: routed `MUL_MAT_ID` per-tensor (scalar) NVFP4
-     weight scales are declined (kernel indexes `x_scale[channel_x]` and asserts per-expert length); fixed the
-     pre-existing HOP-11 upstream #33745 `gate_up_only` abort in `MUL_MAT_FUSION` (now 2096/2096).
-  2. `mmvq-moe.cu`: added `GGML_CUDA_MMVQ_MOE_INSTANTIATE(GGML_TYPE_TQ1_0/TQ2_0)` — missing explicit
-     instantiations left undefined symbols in `libggml-hip.so` from HOP-7's TQ union (GNU ld.bfd consumer link
-     failure); `check-shlib-symbols` now 16/16 and `gate-tq` 18/18.
-- **FINAL RE-CUT at `6a72ead81`:** 21-block chain reconstructed from HOP-7 set ownership + `recut-chain.py`
-  (RECUT_DEFER_TSV 1 edge), tree byte-identical to carry `9e8d095f`; 3 HOP-13 attribution rows added to
-  `patches/BLOCK-CLOSURE-ALLOW.tsv` (HOP-7 rows kept); patches/`rdna-boosts-all.patch`/`release.json`
-  regenerated; `validate-set.sh` and all set checks PASS.
-- **Final ladder:** local gfx1201, fingon gfx1100, halo gfx1151 all green on final tree `9e8d095f`; all PASS
-  evidence recorded.  Full details and the HOP-12/13 conflict/fix record are in `LEDGER.md`.
+- **One in-flight correctness fix** found by `gate-lora-fusion.sh`: the multi-(ADD/MUL) fusion in
+  `ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu` lacked a memory-range alias check; with a LoRA adapter the adapter
+  operand could overlap the final residual output buffer, racing reads/writes across threads (nondeterministic
+  text across 12 runs).  Fixed by calling `ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_fuse, out_nodes, 1)`
+  before launching the fused chain; folded into block `0011`, carrying the set/release chain forward
+  (`6a72ead81` base, set tree == carry tree `075df07d`, tip `f1b11d019`).  Verified 3/3 gate + 12/12 stable
+  LoRA decode, no-LoRA unchanged.
+- **Final gate ladder on tree `075df07d`** (gfx1201 local): all MANIFESTS release/ladder gates run and recorded,
+  including MTP four-axis (`-n 3000` R/P/C/K plain == draft on all four, acceptance 0.52564/0.80888/0.87616/0.99200),
+  batched-bench, spec purity/width band, hc-fusions, ple-conv, qsa purity (Qwen4 + Flash-Next), gdn-epi, meta-slot,
+  all server gates, host-pool 61/61, kv-residency, gather-mask, inkling-decode, norm-rows-alias, grid-stall-pad,
+  glu-inplace, lora-fusion, fusion-alias-copy, embeddings, model-scan, fast-topk, loop-layer, ffn-even and the
+  cross-arch boxes.  REPORTED exceptions: `gate-park-idle-slots` E!=E1, `gate-moe-promise` fault-arm intermittent
+  HIP capture abort, `gate-moe-cache-cli` F SKIP, `gate-spec-draft-window` benign warning line, and stale
+  expectation/positive-control on `gate-loop-layer-split` / `gate-ffn-even-split` (see WORKLOG 261221.001).
+- **TODO follow-ups** extracted with maintainer pre-approval: `#483` (D403 qwen4exp strided-gate op-level A/B
+  owed) and `#484` (D407 sparse-tile FA on RDNA3/4/CDNA vs GCN-only invariant open); next free handle `#485`.
+  `DECISIONS.md` r579 outcomes appended (D403/D407 unchanged; D401 etc CARRIED).
+- **Release actions:** merged `rebase-261220` fast-forward into `main`, pushed `main` + `rebase-261220`, pushed
+  annotated tag `v20-6a72ead81-r579`, ran `scripts/fork-refresh.sh --push` (personal fork refresh to
+  `f1b11d019`), triggered off-host container watcher on `radiance`; `release.json.release` == tag; `validate-set.sh`
+  PASS on final tree.
 
-## 2. Open items / what the maintainer should know before sign-off
+## 2. Open items / notes
 
-- **Release is NOT cut:** no tag, no `rdna-boosts` fork refresh, no container publish; release string stays
-  `v20-c4b6890f8-r578` unless the maintainer directs a new one.  `release.json` is at base `6a72ead81`, tip
-  `3784507d3`, tree `9e8d095f`, 20 official + 1 temporary = 21 default, 0 optional.
-- **D401 TQ:** delivery block `0009` remains the active TQ path; upstream CUDA/metal TQ additions are additive
-  and inert on AMD; `gate-tq` 18/18 PASS.  No retirement.
-- **D403 qwen4exp:** delivery graph kept; the op-level measurement of upstream `79513e8fb` strided-gate hunk is
-  still owed (no TODO filed); qwen4exp MTP sidecar target text unchanged (`21760620d4ab` from HOP-9/11).
-- **D407 OPEN:** upstream RDNA/CDNA sparse-tile FA enablement stays GCN-only/inert on RDNA per r401/D109.
-- **Pre-existing known issues (not regressions):** `test-llama-archs gemma4` abort (INVARIANTS r486 item 4,
-  reproduces on HOP-11 `6410c5db0`); `ctest test-tokenizers-ggml-vocabs` git-lfs pointer-file failure
-  (environment-exempt, REPORTED); pytest absent (Python router tests not runnable; stdlib arm used).  Final
-  tree was not re-gated through every model-level MANIFESTS gate (e.g. MTP four-axis, gate-hc-fusions,
-  gate-ple-conv, gate-qsa, server gates); those were run at their HOPs on earlier trees and remain for the
-  maintainer's release sign-off if a full pre-tag re-run is wanted.
-- **Filesystem state:** `~/llama.cpp` clean on `rebase-261220/carry` @ `436e087ab`; `master` = `6a72ead81`;
-  `rdna-boosts` untouched @ `fe15904dd`; no MERGE_HEAD/CHERRY_PICK_HEAD.  Personal fork backup branches
-  `rebase-261220/carry`/`rebase-261220/up` pushed to `origin` (`stew675/llama.cpp`); delivery repo branch
-  `rebase-261220` pushed to `origin`.
+- **D403 (`TODO` #483):** qwen4exp delivery graph kept; op-level A/B of upstream `79513e8fb` strided
+  attention-output-gate hunk still owed.
+- **D407 (`TODO` #484):** delivery keeps GCN-only sparse-tile FA gates; upstream RDNA3/4/CDNA measurement /
+  decision still open.
+- **Known pre-existing issues (not regressions):** `test-llama-archs gemma4` abort (INVARIANTS r486 item 4);
+  `ctest test-tokenizers-ggml-vocabs` git-lfs pointer failure (REPORTED); pytest absent; `gate-park-idle-slots`
+  E!=E1; `gate-moe-promise` fault-arm capture abort; `gate-moe-cache-cli` F SKIP; `gate-spec-draft-window`
+  benign warning; stale anchors in `gate-loop-layer-split`/`gate-ffn-even-split` (new-base re-record owed).
+- **Container images:** ROCm 10.2 only, built/pushed off-host by the `radiance` worker watcher; confirm with
+  `scripts/build-containers.sh --verify-only` after the watcher reports push (record in WORKLOG 261221.002).

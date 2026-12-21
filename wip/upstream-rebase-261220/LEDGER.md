@@ -926,3 +926,51 @@ release pending maintainer sign-off.
 *(Appended per session. Record: range, carried commits/skips, per-file conflicts and resolution class, guard
 verdict, build result, coherence hash, gates and evidence records, re-cut set/carry tree and checksum checks,
 and any decision or owed measurement.)*
+
+---
+
+## PROMOTION r579 — final gate ladder + addmul fusion alias fix + re-cut at `6a72ead81` — RELEASED 2026-12-21
+
+**Final snapshot/base:** `6a72ead81`, base_tree `ad1374cb99ebff22069537737abc469c39f47fc1` (176 commits
+`c4b6890f8..6a72ead81`).  **Final carry/set:** carry tip `f99141965c9c3de3c7d06f1285c29b5582f5440a`, set tip
+`f1b11d0194c16c72946da2136fa3dec71abfa7ec`, tree `075df07dfd9a080c06ada295992aed934ce84937` (set tree == carry
+tree); 21 default blocks (20 official + temporary `0300`), 0 optional.
+
+**In-flight correctness fix (block `0011`).** `gate-lora-fusion.sh` on final tree `9e8d095f` failed B/E with a
+fresh-process spread (`75c2d6395ed3`/`e6545c583b85`/`f292ce14a938`/`d03477eae6a0`/`fe967e92321a`); bisected to
+`ggml_cuda_op_fused_add`/`_mul`: the multi-(ADD/MUL) fusion in `ggml-cuda-try-fuse.cu` did not check whether the
+final output buffer overlapped a source (with LoRA, the adapter operand landed inside the residual output range
+-> cross-thread read/write race).  Added `ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_fuse, out_nodes, 1)`
+before the fused launch; chain rebuilt at base `6a72ead81`, block `0011` amended via source tree + `git am`
+replay (never hand-edited patch), `make-patches.sh` + `make-release.sh` regenerated patches/`rdna-boosts-all.patch`/
+`release.json`.  `gate-lora-fusion` PASS 3/3 + 12/12 stable `fe967e92321a`; no-LoRA `faad90258a16` unchanged.
+
+**Final-tree evidence (tree `075df07d`, recorded):** `validate-set.sh` PASS (strict 21/21 fresh tarball, tree
+match, closure 0, credit 0, rung 0 unexplained); `~/bin/build-llama-rocm` all ok; coherence `1c5d32ac537d`;
+prefill KLD `0.000000 / 100.000 %` (existing base not re-recorded); FA 7999/7999, MUL_MAT 3136/3136,
+MUL_MAT_FUSION 2096/2096, MUL_MAT_ID 1793/1793, iq2_s 49/49 (x3); width probe PASS; `gate-tq` 18/18;
+MTP four-axis R/P/C/K at `-n 3000` plain==draft all four (`820e827811c2`/`c6585e386608`/`b9b213788728`/
+`a87c4318b649`), acceptance `0.52564/0.80888/0.87616/0.99200`; batched-bench `-npl 1,4,8` TG 28.37/97.99/153.82;
+`gate-mtp-dev-rows`/`gate-mtp-hnorm`/`gate-spec-purity`/`gate-spec-width-band`/`gate-ckpt-reuse`/
+`gate-rs-empty-copy`/`gate-state-pipe` PASS; qwen4exp MTP sidecar `21760620d4ab`, NemoChonk decode/MTP
+`48a3f7167b7e`; `gate-hc-fusions`/`gate-ple-conv`/`gate-qsa-multiseq-purity` (both models)/`gate-meta-slot`/
+`gate-gdn-epi` (`GPU_MERGED=0,1,2`)/`gate-qwen4exp-quant-coherence`/`test-fusion-gate-beta-multiseq` PASS;
+server gates `gate-kv-admit` + self-test, `gate-cache-ram`, `gate-prefill-fairness` + self-test,
+`gate-prefill-duty`, `gate-server-text-reuse`, `gate-prefill-progress` PASS; `gate-host-pool` 61/61,
+`gate-kv-residency` PASS, `gate-kv-window-split`, `gate-spec-reuse-window`, `gate-gather-mask` 10/10,
+`gate-inkling-decode`, `gate-norm-rows-alias`, `gate-grid-stall-pad`, `gate-glu-inplace`,
+`gate-fusion-alias-copy`, `gate-lora-fusion`, `gate-embeddings` 4/4, `gate-model-scan` 19/19,
+`gate-fast-topk-penalties`, `build-containers --check-module --force`, `check-shlib-symbols` 16/16,
+`check-offline-tests`, `test-mtmd-model` 99 OK, `test-mtmd-impl` 32/932, `test-chat`, `test-batch-alloc`,
+`test-arg-parser`, `test-server-component` 83/587, `test-llama-archs` qwen4exp/quark/gptneox/inkling2,
+ctest tokenizer/unicode/chat 21/22 (git-lfs exempt REPORTED).  `gate-moe-promise` (seq PASS, fault arm pre-existing
+capture abort), `gate-moe-cache-cli` (A-E PASS / F SKIP exit3), `gate-park-idle-slots` (A-D+compaction PASS /
+E!=E1 pre-existing), `gate-spec-draft-window` (text/mtmd/auto PASS, benign warning line), `gate-loop-layer-split`
+(A/C/D PASS, B stale positive control) and `gate-ffn-even-split` (mechanism PASS, stale anchors) recorded
+REPORTED as documented in WORKLOG 261221.001.  Cross-arch: fingon (gfx1100) and halo (gfx1151) synced to
+`f99141965` / tree `075df07d`, built ok, 9B Q8_0 `aa6691ba9089`, FA 7943/7943, MUL_MAT q8_0 137/137, width probe
+PASS.
+
+**Release:** `release.json.release` = `v20-6a72ead81-r579` (tag annotated on `main` commit `ffc09dd2`); personal
+fork `rdna-boosts` refreshed to `f1b11d019`; off-host ROCm 10.2 container build worker started; TODO `#483`/`#484`
+filed (D403/D407); next free `#485`.

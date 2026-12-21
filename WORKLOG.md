@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.002 (r579) -- release actions: release.json v20-6a72ead81-r579, main merge/push, tag, fork rdna-boosts refresh, container worker publish started
+
+**What was published.** Release commit `ffc09dd277a4f274efde5d034ffec34d00cc8051` on delivery `main`
+(fast-forward merge of `rebase-261220`), `release.json.release=v20-6a72ead81-r579`, base `6a72ead81`,
+base_tree `ad1374cb99ebff22069537737abc469c39f47fc1`, derived tip `f1b11d0194c16c72946da2136fa3dec71abfa7ec`,
+tree `075df07dfd9a080c06ada295992aed934ce84937`, 20 official blocks + 1 temporary (`0300`) = 21 default, 0
+optional.  Annotated tag **`v20-6a72ead81-r579`** (tag object `57cbd8cbe2f90c1eb248159309044ac022dab403`)
+was placed on `ffc09dd2` and pushed; `origin/main` and `origin/rebase-261220` both at `ffc09dd2`;
+`validate-set.sh` PASS on the final tree.  The personal fork's `rdna-boosts` branch was refreshed with
+`scripts/fork-refresh.sh --push` (checked out base `6a72ead81`, strict 21/21 apply, tree match `075df07d`, tip
+`f1b11d019`, force-with-lease pushed to `git@github.com:stew675/llama.cpp.git`); `gh api
+repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads `f1b11d0194c16c72946da2136fa3dec71abfa7ec`.
+`~/llama.cpp` was left clean on `rdna-boosts` @ `f1b11d019` (tree `075df07d`) by `fork-refresh.sh`; `master` =
+`rebase-261220/up` = `6a72ead81`; `rebase-261220/carry` = `f99141965` (tree `075df07d`).
+
+**Container images.** Per policy the ROCm 10.2-only images are built/pushed off-host by the `radiance` worker
+watcher; the installed watcher was refreshed from `main` and triggered at 02:27 (worker fetched the new tag and
+started `build-containers.sh --push --prune --force` from the tag); at 03:00 it was in progress (per-arch
+`libggml-hip-*.so` modules built for gfx1030/gfx1100/gfx1101; build log
+`~/.cache/rdna-containers/build-v20-6a72ead81-r579.log`).  `scripts/build-containers.sh --verify-only` must be
+run after the worker reports the push; do not quote a tag query alone.
+
+**Records.** `WORKLOG.md` 261221.001/.002; `wip/upstream-rebase-261220/{HANDOFF,LEDGER,DECISIONS}.md`;
+`wip/CAMPAIGNS.md`; `TODO.md` #483/#484; `INVARIANTS.md` r579; `release.json`; `patches/0011-*`.
+
 ## 261221.001 (r579) -- promotion gate ladder, in-flight addmul fusion alias fix + final re-cut, TODO follow-ups
 
 **What changed.** The r578->r579 rebase campaign (`wip/upstream-rebase-261220/`, final snapshot `6a72ead81`,
