@@ -16,6 +16,12 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.010 (PR #572 reply) -- r581 unified load/lazy manager reported to the contributor; Windows validation handed back for their PR follow-up
+
+Replied to PR #572 (`https://github.com/stew675/llama-cpp-rdna-boosts/pull/572#issuecomment-7919772503`) recording that the unified redesign shipped in `v20-6a72ead81-r581` with the PR's Win32 DirectIO engine and unused-mapping release kept and credited (`@zhq445078388` / `yikuaier <445078388@qq.com>`), the old private reader / `LLAMA_LAZY_DIRECT_IO` / `LLAMA_LAZY_BUF_MB` / `mlock`/`mlockr` retired, and the two narrowed decisions (single marked-table guard; `auto` narrowed to buffered/mapping with explicit `dio` unbuffered).  Windows DirectIO compile/run and Windows 11 + R9700 hardware validation remain with the contributor on that PR; the PR is kept open for those results.  No code or patch change.
+
+**Records:** `WORKLOG.md` 261221.010; PR #572 comment `https://github.com/stew675/llama-cpp-rdna-boosts/pull/572#issuecomment-7919772503`.
+
 ## 261221.009 (r581) -- release actions: tag/push, fork refresh, container publish verified
 
 **What was published.**  Delivery `main` release commit **`6454297d7e03283b10cfcabc4d867d07e61afaaf`** with annotated tag
