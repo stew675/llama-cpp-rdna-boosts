@@ -38706,7 +38706,7 @@ index e39c625e4..badbe4639 100644
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q8_0)
  EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index 2460f385d..c21ce2dc8 100644
+index 2460f385d..5ff2d160b 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -8,6 +8,33 @@
@@ -38873,7 +38873,7 @@ index 2460f385d..c21ce2dc8 100644
  
  bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
  #ifdef GGML_USE_MUSA
-@@ -519,6 +621,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
+@@ -519,6 +621,55 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
      ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
  }
  
@@ -38887,10 +38887,49 @@ index 2460f385d..c21ce2dc8 100644
 +// rule and its RDNA4 GQA-stock refinement (both carry their measurements at the rule).
 +// The RDNA band-WMMA cases are NOT a ncols2 value -- they choose a per-(head, geometry) instantiation
 +// -- so they stay in the dispatch below, ahead of this call.
++static int ggml_cuda_fa_rdna4_gqa16_wmma_policy() {
++    static const int policy = [] {
++        const char * e = std::getenv("GGML_HIP_FA_GQA16_WMMA");
++        if (e == nullptr) {
++            return -1; // auto
++        }
++        return std::atoi(e) != 0 ? 1 : 0;
++    }();
++    return policy;
++}
++
++static bool ggml_cuda_fa_rdna4_gqa16_wmma_enabled() {
++    return ggml_cuda_fa_rdna4_gqa16_wmma_policy() != 0;
++}
++
++static constexpr bool ggml_cuda_fa_rdna4_gqa16_wmma_kv_ok(const ggml_type type_K, const ggml_type type_V) {
++    return (type_K == GGML_TYPE_F16  && type_V == GGML_TYPE_F16)  ||
++           (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) ||
++           (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) ||
++           (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0);
++}
++
++// Auto (unset) takes the pair that measured a prefill win on gfx1201: q8_0-q8_0.  The f16-f16 and
++// q4_0-q4_0 prefill rows measured ~0.5-1 % slower at pp512/pp2048 on Muse Glimmer, so they remain
++// available behind GGML_HIP_FA_GQA16_WMMA=1 but are not the default; =0 disables the arm entirely.
++static bool ggml_cuda_fa_rdna4_gqa16_wmma_pair_selected(const ggml_type type_K, const ggml_type type_V) {
++    if (!ggml_cuda_fa_rdna4_gqa16_wmma_kv_ok(type_K, type_V)) {
++        return false;
++    }
++    const int p = ggml_cuda_fa_rdna4_gqa16_wmma_policy();
++    if (p == 0) {
++        return false;
++    }
++    if (p > 0) {
++        return true;
++    }
++    return type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0;
++}
++
  static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
      const ggml_tensor * KQV     = dst;
      const ggml_tensor * Q       = dst->src[0];
-@@ -536,7 +648,9 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+@@ -536,7 +687,9 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
      // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
      //     are put into the template specialization without GQA optimizations.
      // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
@@ -38901,13 +38940,22 @@ index 2460f385d..c21ce2dc8 100644
          !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
      for (const ggml_tensor * t : {Q, K, V, mask}) {
          if (t == nullptr || ggml_is_quantized(t->type)) {
-@@ -563,29 +677,110 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+@@ -561,31 +714,128 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
+     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+     const int gqa_ratio = Q->ne[2] / K->ne[2];
  
-     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
- 
--    // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
--    if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
--        int ncols2 = 1;
+-    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
++    // Head-128 GQA-16 prefill (Q > 8) on RDNA4: ncols2 = 16 folds the whole 16-head group in one
++    // KV pass.  Deliberately PREFILL-ONLY: the delivery's decode/verify band (n_q <= 8) has a
++    // width-purity contract (one kernel config and one KV split for every width, GREEDY-PURITY.md
++    // §36), and a per-width ncols1 (1/2/4) or a query-width-dependent stream-k tile count breaks it.
++    // The measured decode/verify arm was also slower than the existing tile/band path on gfx1201.
++    const bool gqa16_h128_prefill = ggml_cuda_fa_rdna4_gqa16_wmma_enabled() &&
++        GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) &&
++        Q->ne[0] == 128 && V->ne[0] == 128 && gqa_ratio % 16 == 0 && Q->ne[1] > 8 &&
++        ggml_cuda_fa_rdna4_gqa16_wmma_pair_selected(K->type, V->type);
++    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192 || gqa16_h128_prefill) ? 16 : 8);
++
 +    // 2026-09-14: split-aware RDNA ncols2.  Whole-card attention is compute-bound and prefers stock's
 +    // AMD rule (minimize wasted compute: ncols2 divides the GQA ratio); tensor-split attention is
 +    // per-GPU bandwidth-bound and prefers the wider generic ncols2 (fewer K/V re-reads).  The frontend
@@ -38949,7 +38997,10 @@ index 2460f385d..c21ce2dc8 100644
 +    // tests computed.  Both are capped by head size (upstream 786da8594).
 +    const bool divide_group = cc == GGML_CUDA_CC_VOLTA ||
 +        (amd_wmma_available(cc) && !tensor_parallel && gqa_ratio % 2 == 0);
-+
+ 
+-    // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
+-    if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
+-        int ncols2 = 1;
 +    int ncols2 = 1;
 +
 +    if (divide_group) {
@@ -39015,10 +39066,17 @@ index 2460f385d..c21ce2dc8 100644
  
 -    switch (ncols2) {
 +    switch (ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst)) {
++        case 16:
++            if constexpr (DKQ == 128 && DV == 128 && ggml_cuda_fa_rdna4_gqa16_wmma_kv_ok(type_K, type_V)) {
++                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16, type_K, type_V>(ctx, dst);
++                break;
++            } else {
++                GGML_ABORT("fatal error");
++            }
          case 8:
              ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
              break;
-@@ -650,7 +845,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+@@ -650,7 +900,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
              GGML_ASSERT(V->ne[0] == 128);
              float max_bias = 0.0f;
              memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
@@ -39027,7 +39085,7 @@ index 2460f385d..c21ce2dc8 100644
              GGML_ASSERT(use_gqa_opt);
              GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
              const int gqa_ratio = Q->ne[2] / K->ne[2];
-@@ -672,7 +867,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+@@ -672,7 +922,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
                  float max_bias = 0.0f;
                  memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
  
@@ -39036,7 +39094,7 @@ index 2460f385d..c21ce2dc8 100644
                  GGML_ASSERT(use_gqa_opt);
                  GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
                  const int gqa_ratio = Q->ne[2] / K->ne[2];
-@@ -691,7 +886,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+@@ -691,7 +941,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
              float max_bias = 0.0f;
              memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
  
@@ -39045,7 +39103,7 @@ index 2460f385d..c21ce2dc8 100644
              GGML_ASSERT(use_gqa_opt);
  
              GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
-@@ -748,14 +943,99 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+@@ -748,14 +998,99 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
      }
  }
  
@@ -39149,7 +39207,7 @@ index 2460f385d..c21ce2dc8 100644
          }
      }
  
-@@ -763,6 +1043,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
+@@ -763,6 +1098,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
      ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
  }
  
@@ -39159,7 +39217,7 @@ index 2460f385d..c21ce2dc8 100644
  #define FATTN_VEC_CASE(D, type_K_case, type_V_case)                                                                                \
      if constexpr (GGML_CUDA_FA_##type_K_case##_##type_V_case) {                                                                    \
          if (head_size == (D) && type_K == GGML_TYPE_##type_K_case && type_V == GGML_TYPE_##type_V_case) {                          \
-@@ -783,8 +1066,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+@@ -783,8 +1121,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
      const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
      FATTN_VEC_CASES_ALL_D(F16,  F16)
      FATTN_VEC_CASES_ALL_D(Q4_0, F16)
@@ -39168,7 +39226,7 @@ index 2460f385d..c21ce2dc8 100644
      FATTN_VEC_CASES_ALL_D(Q5_1, F16)
      FATTN_VEC_CASES_ALL_D(Q8_0, F16)
      FATTN_VEC_CASES_ALL_D(BF16, F16)
-@@ -792,35 +1073,15 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+@@ -792,35 +1128,15 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
  
      FATTN_VEC_CASES_ALL_D(F16,  Q4_0)
      FATTN_VEC_CASES_ALL_D(Q4_0, Q4_0)
@@ -39205,7 +39263,7 @@ index 2460f385d..c21ce2dc8 100644
      FATTN_VEC_CASES_ALL_D(Q5_1, Q5_1)
      FATTN_VEC_CASES_ALL_D(Q8_0, Q5_1)
      FATTN_VEC_CASES_ALL_D(BF16, Q5_1)
-@@ -828,8 +1089,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+@@ -828,8 +1144,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
  
      FATTN_VEC_CASES_ALL_D(F16,  Q8_0)
      FATTN_VEC_CASES_ALL_D(Q4_0, Q8_0)
@@ -39214,7 +39272,7 @@ index 2460f385d..c21ce2dc8 100644
      FATTN_VEC_CASES_ALL_D(Q5_1, Q8_0)
      FATTN_VEC_CASES_ALL_D(Q8_0, Q8_0)
      FATTN_VEC_CASES_ALL_D(BF16, Q8_0)
-@@ -837,8 +1096,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+@@ -837,8 +1151,6 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
  
      FATTN_VEC_CASES_ALL_D(F16,  BF16)
      FATTN_VEC_CASES_ALL_D(Q4_0, BF16)
@@ -39223,7 +39281,7 @@ index 2460f385d..c21ce2dc8 100644
      FATTN_VEC_CASES_ALL_D(Q5_1, BF16)
      FATTN_VEC_CASES_ALL_D(Q8_0, BF16)
      FATTN_VEC_CASES_ALL_D(BF16, BF16)
-@@ -846,13 +1103,25 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
+@@ -846,13 +1158,25 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
  
      FATTN_VEC_CASES_ALL_D(F16, F8_E4M3)
      FATTN_VEC_CASES_ALL_D(Q4_0, F8_E4M3)
@@ -39251,7 +39309,7 @@ index 2460f385d..c21ce2dc8 100644
      return nullptr;
  }
  
-@@ -865,9 +1134,16 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
+@@ -865,9 +1189,16 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
      if (vec_case == nullptr) {
          static bool warned = false;
          if (!warned) {
@@ -39271,7 +39329,7 @@ index 2460f385d..c21ce2dc8 100644
              warned = true;
          }
          vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], GGML_TYPE_F16, GGML_TYPE_F16);
-@@ -884,7 +1160,11 @@ enum best_fattn_kernel {
+@@ -884,7 +1215,11 @@ enum best_fattn_kernel {
      BEST_FATTN_KERNEL_MMA_F16 = 400,
  };
  
@@ -39284,7 +39342,7 @@ index 2460f385d..c21ce2dc8 100644
  static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
      switch (type) {
          case GGML_TYPE_F32:
-@@ -894,6 +1174,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
+@@ -894,6 +1229,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
          case GGML_TYPE_Q4_1:
          case GGML_TYPE_Q5_0:
          case GGML_TYPE_Q5_1:
@@ -39292,7 +39350,7 @@ index 2460f385d..c21ce2dc8 100644
          case GGML_TYPE_Q8_0:
          case GGML_TYPE_F8_E4M3:
              return true;
-@@ -915,6 +1196,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -915,6 +1251,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      const ggml_tensor * mask  = dst->src[3];
      const ggml_tensor * kv_rows = dst->src[5];
  
@@ -39302,7 +39360,7 @@ index 2460f385d..c21ce2dc8 100644
      const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
  
      if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
-@@ -930,10 +1214,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -930,10 +1269,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
      float max_bias = 0.0f;
      memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
  
@@ -39320,7 +39378,7 @@ index 2460f385d..c21ce2dc8 100644
      for (const ggml_tensor * t : {Q, K, V, mask}) {
          if (t == nullptr || ggml_is_quantized(t->type)) {
              continue;
-@@ -1001,8 +1289,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1001,8 +1344,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return BEST_FATTN_KERNEL_NONE;
      }
  
@@ -39341,7 +39399,7 @@ index 2460f385d..c21ce2dc8 100644
          float logit_softcap;
          memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
          if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
-@@ -1012,14 +1312,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1012,14 +1367,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                  ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
              return BEST_FATTN_KERNEL_VEC;
          }
@@ -39358,7 +39416,7 @@ index 2460f385d..c21ce2dc8 100644
      }
  
      if (mask && mask->ne[2] != 1) {
-@@ -1041,28 +1339,35 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1041,28 +1394,35 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
      }
  
@@ -39413,7 +39471,7 @@ index 2460f385d..c21ce2dc8 100644
      }
  
      // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
-@@ -1103,16 +1408,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1103,16 +1463,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
@@ -39444,7 +39502,7 @@ index 2460f385d..c21ce2dc8 100644
              return tile_kernel; // On Volta tensor cores are only faster for sufficiently large matrices.
          }
          return BEST_FATTN_KERNEL_MMA_F16;
-@@ -1123,7 +1439,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1123,7 +1494,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
@@ -39456,7 +39514,7 @@ index 2460f385d..c21ce2dc8 100644
      // the sparse tile kernel needs ncols2 > 1, it also handles quantized K/V by converting them to f16
      // the conversion of all of K/V is slower than the vector kernel at small batch sizes unless the GQA ratio is large,
      // K/V are contiguous (fast conversion) and, on RDNA, the context is long
-@@ -1135,50 +1454,113 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+@@ -1135,50 +1509,126 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
              ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
          return BEST_FATTN_KERNEL_TILE;
      }
@@ -39534,28 +39592,19 @@ index 2460f385d..c21ce2dc8 100644
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
-+    // Speculative verify batches (n_q = n_draft+1 <= 8) must stay on the tile
-+    // kernel: decode (n_q = 1) never uses WMMA, so a WMMA verify batch would
-+    // produce different logits than decode (GREEDY-PURITY band invariant).
-+    // Upstream's head>128 gqa-eff threshold (16) is kept on top.
-+    if ((amd_wmma_available(cc) && gqa_opt_applies && (Q->ne[0] <= wmma_max_head || rdna3_512)) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
-+            Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16) && Q->ne[1] > 8) {
-+        // The kernel instantiates logit_softcap only for heads 128/256/512.
-+        if (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) {
-+            return BEST_FATTN_KERNEL_MMA_F16;
-+        }
-+    }
-+
-     // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
+-    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
 -    // The WMMA kernel is still much faster than the tile kernel for this case:
 -    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
-+    // The WMMA kernel is still much faster than the tile kernel for this case (upstream #32930): the
-+    // wide (ncols1 = 64, ncols2 = 1) launch, which `get_ncols2` already picks here because a mask-less
-+    // op has no GQA optimisation (use_gqa_opt = false -> ncols2 = 1).
-+    // `wmma_256` keeps the delivery's documented escape hatch (`GGML_CUDA_FA_WMMA_256=0` disables every
-+    // WMMA dispatch); `n_q >= 128` keeps this out of the decode/verify band the rule above protects, so
-+    // the greedy-purity invariant is untouched.
-+    if (wmma_256 && amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
++    // RDNA4 dedicated head-128 GQA-16 prefill WMMA path: folds all 16 Q heads per KV head in a
++    // single KV pass (ncols2 = 16) for prefill-width batches (Q > 8).  Decode/verify (Q <= 8) keep
++    // the existing width-pure tile/band dispatch: that arm measured slower on gfx1201, and a
++    // width-dependent ncols1 / stream-k split would break the greedy-purity band invariant.
++    // Enabled by default on gfx120x for q8_0-q8_0 prefill; set GGML_HIP_FA_GQA16_WMMA=0 to disable,
++    // =1 to force it for f16-f16 / q4_0-q4_0 / q8_0-q4_0 as well (see the policy helper above).
++    if (ggml_cuda_fa_rdna4_gqa16_wmma_enabled() && GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) && gqa_opt_applies &&
++        Q->ne[0] == 128 && V->ne[0] == 128 && gqa_ratio % 16 == 0 && logit_softcap == 0.0f &&
++        Q->ne[1] > 8 &&
++        ggml_cuda_fa_rdna4_gqa16_wmma_pair_selected(K->type, V->type)) {
          return BEST_FATTN_KERNEL_MMA_F16;
      }
  
@@ -39571,8 +39620,29 @@ index 2460f385d..c21ce2dc8 100644
 -            if (Q->ne[1] <= 2) {
 -                return BEST_FATTN_KERNEL_VEC;
 -            }
--        }
--    }
++    // Speculative verify batches (n_q = n_draft+1 <= 8) must stay on the tile
++    // kernel: decode (n_q = 1) never uses WMMA, so a WMMA verify batch would
++    // produce different logits than decode (GREEDY-PURITY band invariant).
++    // Upstream's head>128 gqa-eff threshold (16) is kept on top.
++    if ((amd_wmma_available(cc) && gqa_opt_applies && (Q->ne[0] <= wmma_max_head || rdna3_512)) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
++            Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16) && Q->ne[1] > 8) {
++        // The kernel instantiates logit_softcap only for heads 128/256/512.
++        if (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) {
++            return BEST_FATTN_KERNEL_MMA_F16;
+         }
+     }
++
++    // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
++    // The WMMA kernel is still much faster than the tile kernel for this case (upstream #32930): the
++    // wide (ncols1 = 64, ncols2 = 1) launch, which `get_ncols2` already picks here because a mask-less
++    // op has no GQA optimisation (use_gqa_opt = false -> ncols2 = 1).
++    // `wmma_256` keeps the delivery's documented escape hatch (`GGML_CUDA_FA_WMMA_256=0` disables every
++    // WMMA dispatch); `n_q >= 128` keeps this out of the decode/verify band the rule above protects, so
++    // the greedy-purity invariant is untouched.
++    if (wmma_256 && amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
++        return BEST_FATTN_KERNEL_MMA_F16;
++    }
++
 +    // If there are no tensor cores available, the generic tile kernel is used.
 +    //
 +    // The former VEC fallback here (upstream: VEC for n_q == 1 with no GQA opt, and for
@@ -39593,7 +39663,7 @@ index 2460f385d..c21ce2dc8 100644
      return tile_kernel;
  }
  
-@@ -1198,14 +1580,49 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1198,14 +1648,49 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
      bool need_f16_V = false;
  
      switch (kernel) {
@@ -39651,7 +39721,7 @@ index 2460f385d..c21ce2dc8 100644
          case BEST_FATTN_KERNEL_VEC: {
              const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
              need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
-@@ -1215,15 +1632,68 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+@@ -1215,15 +1700,68 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
              break;
      }
  
@@ -39722,7 +39792,7 @@ index 2460f385d..c21ce2dc8 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
          case BEST_FATTN_KERNEL_TILE:
-@@ -1238,6 +1708,140 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+@@ -1238,6 +1776,140 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
      }
  }
  
@@ -107928,10 +107998,10 @@ index 9bb394b78..22c7fd908 100644
 +int64_t ggml_cuda_mmvf_block_size(int64_t ncols, int cc, int warp_size);
 diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 new file mode 100644
-index 000000000..9cb9f8b8c
+index 000000000..a8905ea35
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,452 @@
 +// The body of mul_mat_vec_q_ksplit (mmvq.cu), also the body of mul_mat_vec_q_ksplit_body for the mixed-type row
 +// concat.  It is included into both rather than having the kernel call the device function: inlined as a function,
 +// the body compiles differently in the multi-column kernels (gfx1201: fewer VGPRs, longer code), which cost 6-7 %
@@ -107952,6 +108022,16 @@ index 000000000..9cb9f8b8c
 +    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 +
 +    const     int tid = warp_size*threadIdx.y + threadIdx.x;
++#if defined(RDNA4)
++    __shared__ uint32_t iq3s_grid_sh[type == GGML_TYPE_IQ3_S ? 512 : 1];
++    if constexpr (type == GGML_TYPE_IQ3_S) {
++#pragma unroll
++        for (int g_idx = tid; g_idx < 512; g_idx += nwarps * warp_size) {
++            iq3s_grid_sh[g_idx] = iq3s_grid[g_idx];
++        }
++        __syncthreads();
++    }
++#endif
 +    // nrows_loop > 0 (row_loop types only): a smaller grid walks the rows, block b taking row group b, b + gridDim.x, ...
 +    // (groups of rows_per_cuda_block rows; see GGML_MMVQ_RDNA4_DECODE_GRID). Each row is still one warp's unchanged dot
 +    // product. For every other
@@ -108121,6 +108201,81 @@ index 000000000..9cb9f8b8c
 +        }
 +#endif
 +
++#if defined(RDNA4)
++        if constexpr (type == GGML_TYPE_IQ3_S) {
++#pragma unroll
++            for (int i = 0; i < rows_per_cuda_block; ++i) {
++                const block_iq3_s * bq3 = (const block_iq3_s *) vx + (kbx_offset + i*stride_row_x + kbx);
++                const int2      qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
++                const uint8_t * qs        = (const uint8_t *) &qs_packed;
++                const int       qh        = bq3->qh[kqs/2];
++                const int       signs_packed_32 = get_int_b2(bq3->signs, kqs/2);
++                const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
++
++                int w[8];
++#pragma unroll
++                for (int l0 = 0; l0 < 8; l0 += 2) {
++                    const uint32_t g0 = iq3s_grid_sh[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
++                    const uint32_t g1 = iq3s_grid_sh[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
++                    w[l0 + 0] = apply_ksigns(g0, signs_packed_8[l0/2], 0);
++                    w[l0 + 1] = apply_ksigns(g1, signs_packed_8[l0/2], 4);
++                }
++                const int   scale_i = 1 + 2*((bq3->scales[kqs/4] >> ((kqs << 1) & 0x04)) & 0x0F);
++                const float d_w     = __half2float(bq3->d);
++
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    const block_q8_1 * bq8 = &y[j*stride_col_y + kby + kqs/2];
++                    int sumi = 0;
++#pragma unroll
++                    for (int l0 = 0; l0 < 8; ++l0) {
++                        const int u = get_int_b4(bq8->qs, l0);
++                        sumi = ggml_cuda_dp4a(w[l0], u, sumi);
++                    }
++                    sumi = ggml_cuda_mul_small(sumi, scale_i);
++                    const float d = d_w * __low2float(bq8->ds);
++                    tmp[j][i] += d * sumi;
++                }
++
++                if constexpr (has_fusion) {
++                    if (use_gate) {
++                        const block_iq3_s * bg3 = (const block_iq3_s *) vgate + (kbx_offset + i*stride_row_x + kbx);
++                        const int2      gqs_packed = make_int2(get_int_b2(bg3->qs, kqs + 0), get_int_b2(bg3->qs, kqs + 1));
++                        const uint8_t * gqs        = (const uint8_t *) &gqs_packed;
++                        const int       gqh        = bg3->qh[kqs/2];
++                        const int       gsigns_32  = get_int_b2(bg3->signs, kqs/2);
++                        const uint8_t * gsigns_8   = (const uint8_t *) &gsigns_32;
++
++                        int wg[8];
++#pragma unroll
++                        for (int l0 = 0; l0 < 8; l0 += 2) {
++                            const uint32_t g0 = iq3s_grid_sh[gqs[l0 + 0] | ((gqh << (8 - l0)) & 0x100)];
++                            const uint32_t g1 = iq3s_grid_sh[gqs[l0 + 1] | ((gqh << (7 - l0)) & 0x100)];
++                            wg[l0 + 0] = apply_ksigns(g0, gsigns_8[l0/2], 0);
++                            wg[l0 + 1] = apply_ksigns(g1, gsigns_8[l0/2], 4);
++                        }
++                        const int   gscale_i = 1 + 2*((bg3->scales[kqs/4] >> ((kqs << 1) & 0x04)) & 0x0F);
++                        const float gd_w     = __half2float(bg3->d);
++
++#pragma unroll
++                        for (int j = 0; j < ncols_dst; ++j) {
++                            const block_q8_1 * bq8 = &y[j*stride_col_y + kby + kqs/2];
++                            int sumi = 0;
++#pragma unroll
++                            for (int l0 = 0; l0 < 8; ++l0) {
++                                const int u = get_int_b4(bq8->qs, l0);
++                                sumi = ggml_cuda_dp4a(wg[l0], u, sumi);
++                            }
++                            sumi = ggml_cuda_mul_small(sumi, gscale_i);
++                            const float d = gd_w * __low2float(bq8->ds);
++                            tmp_gate[j][i] += d * sumi;
++                        }
++                    }
++                }
++            }
++        } else
++#endif
++        {
 +#pragma unroll
 +        for (int j = 0; j < ncols_dst; ++j) {
 +#pragma unroll
@@ -108134,6 +108289,7 @@ index 000000000..9cb9f8b8c
 +                    }
 +                }
 +            }
++        }
 +        }
 +    }
 +
@@ -139389,6 +139545,39 @@ index 000000000..8717ff7db
 +DECL_FATTN_MMA_F16_CASE(192, 128, 8, 8, GGML_TYPE_F16, GGML_TYPE_BF16);
 +DECL_FATTN_MMA_F16_CASE(256, 256, 8, 8, GGML_TYPE_F16, GGML_TYPE_BF16);
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 8, GGML_TYPE_F16, GGML_TYPE_BF16);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_16.cu
+index fcf411414..46da68465 100644
+--- a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_16.cu
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_1-ncols2_16.cu
+@@ -2,5 +2,6 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(128, 128, 1, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(192, 128, 1, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_16.cu
+index 23f4a9a5b..a56989371 100644
+--- a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_16.cu
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_16.cu
+@@ -2,5 +2,6 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(192, 128, 2, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_16.cu
+index c7125f78a..19f8db5b2 100644
+--- a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_16.cu
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f16-ncols1_4-ncols2_16.cu
+@@ -2,5 +2,6 @@
+ 
+ #include "../fattn-mma-f16.cuh"
+ 
++DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(192, 128, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+ DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f8_e4m3-ncols1_1-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-f16-f8_e4m3-ncols1_1-ncols2_16.cu
 new file mode 100644
 index 000000000..ad28a1d0c
@@ -147855,14 +148044,15 @@ index 000000000..d006a7e4d
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 8, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_16.cu
 new file mode 100644
-index 000000000..4bb4462a8
+index 000000000..f238954e5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 1, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 1, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_32.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_1-ncols2_32.cu
@@ -147956,14 +148146,15 @@ index 000000000..6a433d2b1
 +DECL_FATTN_MMA_F16_CASE(576, 512, 16, 4, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_16.cu
 new file mode 100644
-index 000000000..8f19c4b6d
+index 000000000..9e9b1ad0f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 2, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_32.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_2-ncols2_32.cu
@@ -148057,14 +148248,15 @@ index 000000000..895c357c1
 +DECL_FATTN_MMA_F16_CASE(512, 512, 32, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_16.cu
 new file mode 100644
-index 000000000..152a79e06
+index 000000000..bb8e98e6b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 4, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_2.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols1_4-ncols2_2.cu
@@ -153007,14 +153199,15 @@ index 000000000..4cc928cbe
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_1-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_1-ncols2_16.cu
 new file mode 100644
-index 000000000..9d0553ba5
+index 000000000..2d0a3c6f5
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_1-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_1-ncols2_32.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_1-ncols2_32.cu
@@ -153108,14 +153301,15 @@ index 000000000..fd3a73d6a
 +DECL_FATTN_MMA_F16_CASE(576, 512, 16, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_2-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_2-ncols2_16.cu
 new file mode 100644
-index 000000000..fcb7d6bed
+index 000000000..2a204f46f
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_2-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_2-ncols2_32.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_2-ncols2_32.cu
@@ -153209,14 +153403,15 @@ index 000000000..9dd76229d
 +DECL_FATTN_MMA_F16_CASE(512, 512, 32, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_4-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_4-ncols2_16.cu
 new file mode 100644
-index 000000000..ff77fc104
+index 000000000..4b2bbb17b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_4-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_4-ncols2_2.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q4_0-ncols1_4-ncols2_2.cu
@@ -153743,14 +153938,15 @@ index 000000000..91aed1859
 +DECL_FATTN_MMA_F16_CASE(512, 512, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_16.cu
 new file mode 100644
-index 000000000..d339f4943
+index 000000000..8c4bd9d33
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 1, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_32.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_1-ncols2_32.cu
@@ -153844,14 +154040,15 @@ index 000000000..ee619fa39
 +DECL_FATTN_MMA_F16_CASE(576, 512, 16, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_16.cu
 new file mode 100644
-index 000000000..4a319439b
+index 000000000..895b8eebe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 2, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_32.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_2-ncols2_32.cu
@@ -153945,14 +154142,15 @@ index 000000000..909796094
 +DECL_FATTN_MMA_F16_CASE(512, 512, 32, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_16.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_16.cu
 new file mode 100644
-index 000000000..d0a92f6d3
+index 000000000..31c7cfc62
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_16.cu
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
 +// This file has been autogenerated by generate_cu_files.py, do not edit manually.
 +
 +#include "../fattn-mma-f16.cuh"
 +
++DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 +DECL_FATTN_MMA_F16_CASE(192, 128, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 +DECL_FATTN_MMA_F16_CASE(576, 512, 4, 16, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_2.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols1_4-ncols2_2.cu
@@ -155140,7 +155338,7 @@ index 6e170fe36..000000000
 -DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0);
 -DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0);
 diff --git a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
-index a2c1bafaa..020f8e1f6 100755
+index a2c1bafaa..ebd2fa63d 100755
 --- a/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 +++ b/ggml/src/ggml-cuda/template-instances/generate_cu_files.py
 @@ -8,12 +8,28 @@ HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
@@ -155209,7 +155407,7 @@ index a2c1bafaa..020f8e1f6 100755
  SOURCE_FATTN_VEC = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
  
  #include "../fattn-vec.cuh"
-@@ -39,6 +79,24 @@ SOURCE_FATTN_MMA_START = """// This file has been autogenerated by generate_cu_f
+@@ -39,6 +79,34 @@ SOURCE_FATTN_MMA_START = """// This file has been autogenerated by generate_cu_f
  
  SOURCE_FATTN_MMA_CASE = "DECL_FATTN_MMA_F16_CASE({head_size_kq}, {head_size_v}, {ncols1}, {ncols2}, {type_k}, {type_v});\n"
  
@@ -155231,10 +155429,20 @@ index a2c1bafaa..020f8e1f6 100755
 +#endif // defined(GGML_USE_HIP)
 +"""
 +
++# Head-128 GQA-16 prefill WMMA (ncols2 = 16): only the K/V pairs the dispatch's prefill pair
++# predicate in fattn.cu accepts.  Every ncols1 the switch_ncols1<...,16> function instantiates is
++# emitted (prefill uses 4; 1 and 2 are referenced by the runtime width branches).
++GQA16_WMMA_PAIRS = {
++    ("GGML_TYPE_F16",  "GGML_TYPE_F16"),
++    ("GGML_TYPE_Q4_0", "GGML_TYPE_Q4_0"),
++    ("GGML_TYPE_Q8_0", "GGML_TYPE_Q8_0"),
++    ("GGML_TYPE_Q8_0", "GGML_TYPE_Q4_0"),
++}
++
  TYPES_MMQ = [
      "GGML_TYPE_Q1_0",
      "GGML_TYPE_Q2_0",
-@@ -61,6 +119,11 @@ TYPES_MMQ_W4A4 = ["GGML_TYPE_MXFP4", "GGML_TYPE_NVFP4"]
+@@ -61,6 +129,11 @@ TYPES_MMQ_W4A4 = ["GGML_TYPE_MXFP4", "GGML_TYPE_NVFP4"]
  SOURCE_MMQ_W4A4 = """
  DECL_MMQ_CASE_W4A4({type});
  """
@@ -155246,7 +155454,7 @@ index a2c1bafaa..020f8e1f6 100755
  
  SOURCE_MMF = """// This file has been autogenerated by generate_cu_files.py, do not edit manually.
  
-@@ -77,30 +140,70 @@ def get_short_name(long_quant_name):
+@@ -77,30 +150,70 @@ def get_short_name(long_quant_name):
  for filename in glob("*.cu"):
      os.remove(filename)
  
@@ -155329,8 +155537,14 @@ index a2c1bafaa..020f8e1f6 100755
                      for head_size_kq in HEAD_SIZES_KQ:
                          # Skip compilation of unused ncols2 values for niche head sizes:
                          if head_size_kq == 192 and ncols2 not in (8, 16): # MiMo-V2.5
-@@ -114,9 +217,27 @@ for type_k in TYPES_KV_MMA:
-                         if head_size_kq not in (192, 320, 576) and ncols2 in (16, 32):
+@@ -111,12 +224,32 @@ for type_k in TYPES_KV_MMA:
+                             continue
+                         if head_size_kq == 576 and ncols2 not in (4, 16, 32): # Deepseek, GLM 4.7 Flash
+                             continue
+-                        if head_size_kq not in (192, 320, 576) and ncols2 in (16, 32):
++                        if head_size_kq == 128 and ncols2 == 16 and (type_k, type_v) in GQA16_WMMA_PAIRS:
++                            pass  # the RDNA4 head-128 GQA-16 prefill path
++                        elif head_size_kq not in (192, 320, 576) and ncols2 in (16, 32):
                              continue
                          head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
 -                        f.write(SOURCE_FATTN_MMA_CASE.format(
@@ -155360,7 +155574,7 @@ index a2c1bafaa..020f8e1f6 100755
  
  for type in TYPES_MMQ:
      with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
-@@ -124,6 +245,10 @@ for type in TYPES_MMQ:
+@@ -124,6 +257,10 @@ for type in TYPES_MMQ:
          if type in TYPES_MMQ_W4A4:
              f.write(SOURCE_MMQ_W4A4.format(type=type))
  
@@ -191165,7 +191379,7 @@ index 000000000..4c503f07e
 +    return n_ok == results.size() ? 0 : 1;
 +}
 diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
-index 8dac3f343..2ddcf32e1 100644
+index 8dac3f343..5b1f0b90c 100644
 --- a/tests/test-backend-ops/attention.cpp
 +++ b/tests/test-backend-ops/attention.cpp
 @@ -335,8 +335,12 @@ struct test_flash_attn_ext : public test_case {
@@ -191246,7 +191460,7 @@ index 8dac3f343..2ddcf32e1 100644
 +                        }
 +                        ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(ggml_fp16_t));
 +                    }
-                 }
++                }
 +            } else if (strcmp(t->name, "cell_pos") == 0) {
 +                // V3 derived kq mask: the cell's position, with every 16th cell "empty" (INT32_MIN).
 +                // derived_hole additionally makes cells [1024, 1280) a contiguous never-visible run,
@@ -191271,7 +191485,7 @@ index 8dac3f343..2ddcf32e1 100644
 +                for (int64_t i = 0; i < t->ne[0]; ++i) {
 +                    data[i] = derived_hole ? (int32_t) (is_lo ? 0 : kv - 1)
 +                                           : (int32_t) (is_lo ? (2*i*kv)/(2*nb) : ((i + 1)*kv)/nb);
-+                }
+                 }
 +                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
              } else {
                  init_tensor_uniform(t);
@@ -191472,7 +191686,7 @@ index 8dac3f343..2ddcf32e1 100644
                                                          // DeepSeek MLA: the V cache is a sub-view of the K cache
                                                          const bool v_is_view_of_k = hsk == 576;
                                                          test_cases.emplace_back(new test_flash_attn_ext(
-@@ -1614,6 +1829,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1614,6 +1829,32 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
@@ -191490,10 +191704,22 @@ index 8dac3f343..2ddcf32e1 100644
 +        }
 +    }
 +
++    // RDNA4 dedicated head-128 GQA-16 WMMA prefill path (ncols2 = 16, Q > 8): the whole 16-head
++    // group in one KV pass on f16/q8_0/q4_0, next to the decode/verify widths that stay on the
++    // width-pure tile path.
++    for (int nb : {1, 3, 8, 32}) {
++        for (int kv : {512, 2048}) {
++            for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
++                test_cases.emplace_back(new test_flash_attn_ext(
++                            128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
++            }
++        }
++    }
++
      // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
      for (int h : {8, 16}) {
          for (int nb : {1, 5}) {
-@@ -1663,6 +1892,47 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1663,6 +1904,47 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
@@ -191541,7 +191767,7 @@ index 8dac3f343..2ddcf32e1 100644
      test_cases.emplace_back(new test_flash_attn_ext( 96,  64, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(128,  96, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
-@@ -1848,6 +2118,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1848,6 +2130,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
      test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
  
@@ -191560,7 +191786,7 @@ index 8dac3f343..2ddcf32e1 100644
      // Sliding windows without the sparse hint: circular cache slots, empty splits, and partial blocks.
      for (int64_t gqa : {1, 6}) {
          for (int64_t nb : {1, 4}) {
-@@ -1867,6 +2149,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1867,6 +2161,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      // sparse mask with large batch size
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -191572,7 +191798,7 @@ index 8dac3f343..2ddcf32e1 100644
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
-@@ -1977,11 +2264,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -1977,11 +2276,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 80, {4, 1}, 512, 8, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // Folded CM2 rows: large GQA groups, padded masks, permuted Q, and padded head dimensions.
@@ -191592,7 +191818,7 @@ index 8dac3f343..2ddcf32e1 100644
      test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 3, 1},  512,  32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
  
      // GQA with more query tokens than tile rows still uses split_k; one KV head so devices with few cores split too
-@@ -2050,6 +2340,53 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2050,6 +2352,53 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(192, 128, 8, {8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
  
@@ -191646,7 +191872,7 @@ index 8dac3f343..2ddcf32e1 100644
      // FLASH_ATTN_EXT decode with more q heads per kv head than one workgroup's rows (MLA with 128 heads; large GQA)
      for (int kv : { 113, 512, 4096 }) {
          test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
-@@ -2098,6 +2435,109 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2098,6 +2447,109 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
@@ -191756,7 +191982,7 @@ index 8dac3f343..2ddcf32e1 100644
      // lightning_indexer
      for (int kv : { 256 }) {
          for (int bs : { 1, 512 }) {
-@@ -2117,6 +2557,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2117,6 +2569,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
          }
      }
  
@@ -191774,7 +192000,7 @@ index 8dac3f343..2ddcf32e1 100644
      // Token and key tails of the vector (batch < 8) and XMX indexer kernels; 129 tokens span two work-groups.
      for (int kv : { 255, 4097 }) {
          for (int bs : { 1, 7, 8, 33, 129 }) {
-@@ -2222,6 +2673,17 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2222,6 +2685,23 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -191789,10 +192015,16 @@ index 8dac3f343..2ddcf32e1 100644
 +        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {nr2, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 +    }
 +
++    // head 128 GQA 16 (Muse Glimmer): the dedicated ncols2 = 16 WMMA prefill path (Q > 8)
++    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, false));
++    }
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 32768, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
++
      // sparse decode at long context
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,    0));
      test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
-@@ -2297,10 +2759,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2297,10 +2777,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
  
      // Padded masks also exercise mask-opt with folded CM2 rows.
      for (int hs : {128, 256}) {
@@ -191807,7 +192039,7 @@ index 8dac3f343..2ddcf32e1 100644
      }
  
      // MLA decode (GLM-4.7-Flash / DeepSeek: 20 q heads on one latent kv head, head size 576/512)
-@@ -2392,4 +2854,25 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+@@ -2392,4 +2872,25 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
              test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
          }
      }
@@ -191961,7 +192193,7 @@ index 63d2ea9e4..a83c81f36 100644
  test_group test_op_group(ggml_op op);
  
 diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
-index 82736491a..1fccd3b44 100644
+index 82736491a..203b2c867 100644
 --- a/tests/test-backend-ops/fusion.cpp
 +++ b/tests/test-backend-ops/fusion.cpp
 @@ -1663,6 +1663,271 @@ struct test_dsv4_hc_chain : public test_case {
@@ -192443,7 +192675,7 @@ index 82736491a..1fccd3b44 100644
      test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 1}));
      test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {9, 9, 1280, 1}));
      test_cases.emplace_back(new test_group_norm_mul_add(GGML_TYPE_F32, {64, 64, 320, 2}));
-@@ -4759,12 +5108,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4759,12 +5108,29 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
              false, 16, 8, false, false, true, false, { 1, 1 }));
      }
  
@@ -192464,10 +192696,16 @@ index 82736491a..1fccd3b44 100644
 +    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_NL, GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
 +    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_0,   GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
 +    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S,  GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
++    // RDNA4 IQ3_S MMVQ fast path: both columns and the fused gate matrix over decode/verify widths.
++    for (int64_t tokens : {1, 2, 4, 8}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, tokens, 512, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, tokens, 512, 256, true, 16, 4, true, false, true, false, { 1, 1 }));
++    }
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, 4, 512, 256, false, 1, 1, false, true, true, false, { 1, 1 }));
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
      // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
-@@ -4858,6 +5218,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4858,6 +5224,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                      test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4.1
                      test_cases.emplace_back(new test_topk_moe({384,  8, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
@@ -192475,7 +192713,7 @@ index 82736491a..1fccd3b44 100644
                      // rows at and just past the limit where one block still covers all rows
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 4, with_norm, bias_probs, gate, scale_w));
                      test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
-@@ -4973,15 +5334,34 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -4973,15 +5340,34 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
      // BF16 q, k, v: the prologue is not fused, the stores are
      test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
  
@@ -192519,7 +192757,7 @@ index 82736491a..1fccd3b44 100644
  }
  #ifdef _MSC_VER
  #pragma optimize("", on)
-@@ -5002,16 +5382,16 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+@@ -5002,16 +5388,16 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
      test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
  
      // qwen3-30b-a3b

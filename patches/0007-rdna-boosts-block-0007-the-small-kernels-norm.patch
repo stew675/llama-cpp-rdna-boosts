@@ -1,4 +1,4 @@
-From 493e8b98c768aa12ef5de7421948368814158314 Mon Sep 17 00:00:00 2001
+From f05f36e17d51d178227d0eef7114a431bf6acd5d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -136,10 +136,11 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  src/llama-kv-mask.cpp                         |   6 +
  src/llama-kv-region.cpp                       |  28 +
  src/models/qwen4exp.cpp                       | 419 ++++++++-
+ tests/test-backend-ops/fusion.cpp             |   6 +
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 83 files changed, 5287 insertions(+), 753 deletions(-)
+ 84 files changed, 5293 insertions(+), 753 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -9599,6 +9600,23 @@ index 721cfb1c3..20658118f 100644
      }
  
      {
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 1fccd3b44..203b2c867 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -5125,6 +5125,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_NL, GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_0,   GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S,  GGML_GLU_OP_SWIGLU,       150,   320, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
++    // RDNA4 IQ3_S MMVQ fast path: both columns and the fused gate matrix over decode/verify widths.
++    for (int64_t tokens : {1, 2, 4, 8}) {
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, tokens, 512, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
++        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, tokens, 512, 256, true, 16, 4, true, false, true, false, { 1, 1 }));
++    }
++    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, 4, 512, 256, false, 1, 1, false, true, true, false, { 1, 1 }));
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  6912, 256, false, 1, 1, false, false, true, true,  { 2, 3 }));
+     // NVFP4 weight scale without gate/up: MMQ applies it in the write-back, the trailing bias add stays a separate node
+     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, false, 1, 1, false, false, false, true, { 1, 1 }));
 diff --git a/tests/test-fusion-gate-beta-multiseq.cpp b/tests/test-fusion-gate-beta-multiseq.cpp
 index cd0254e2e..f51cc5336 100644
 --- a/tests/test-fusion-gate-beta-multiseq.cpp
