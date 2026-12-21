@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.022 -- PR #576 follow-up: gfx1100/gfx1151 failure root-caused to pre-existing FA head-256 WMMA non-causality on RDNA3/RDNA3.5
+
+**What changed.**  Re-investigated the gfx1100/gfx1151 `test-recurrent-state-depth` failure on `fingon` with the PR's no-rollback probe (`LLAMA_TEST_RS_PROBE=1`).  On gfx1100, Qwen3.8-27B GSQ-RCO IQ3_S (head 256, GQA 6, f16 KV), changing only the last token of an `n`-token batch changes a shared row at `n=10,12,14,16,20,22,24` (first differing row always `n-2`, max diff ~0.20, repeat 0).  `-fa off` and `GGML_CUDA_FA_WMMA_256=0` give 0 at every width (2..24): the pre-existing `BEST_FATTN_KERNEL_MMA_F16` head-256 WMMA path (`AMD_WMMA_256B_AVAILABLE`) is non-causal on RDNA3/RDNA3_5, and the `#589` same-width reference correctly exposes it.  The failure is **not** a rollback bug in `#576`/`#589`.
+
+**Response correction.**  Posted follow-ups on PR #576 (`#issuecomment-7928929937`) and PR #589 (`#issuecomment-7928929972`), with the probe commands and the two control arms, stating that we will handle the RDNA3/RDNA3.5 FA bug on our hardware.  Retracted the WIP-packaging rejection point (WIP submission is the intended contributor-credit flow), and took ownership of the `ENVIRONMENT.md` stale `-30 %` row / arch-list fix in the fold.
+
+**Outstanding.**  Fix the FA head-256 WMMA non-causality on gfx1100/gfx1151 (kernel fix or a measured temporary stand-down), then re-run the `#589` test default + `all` on both boxes.  `archive/work/ngram-v2-replay-r579/RESOLUTION.md` updated; nothing in `patches/` changed.
+
 ## 261221.021 -- PR #576 revision re-reviewed on r586; still not accepted for release promotion (gfx1100/gfx1151 test failures)
 
 **What was assessed.**  PR #576 revision (`@katalystnord`, head `ba9b8d13e`, branch `wip/ngram-v2-replay-r579`, stacked on test-only PR #589) on the current release `v20-6a72ead81-r586` plus remote validation on gfx1100 (`fingon`) and gfx1151 (`halo`).  `#589` + `0001`-`0004` apply cleanly with `git am --whitespace=error` on r586 and build `all` rc 0.

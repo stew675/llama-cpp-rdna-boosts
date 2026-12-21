@@ -57,3 +57,23 @@ Fix the gfx1100/gfx1151 residual 40 (and make the default gate green on both arc
 re-measure text/speed on the current release, correct the `ENVIRONMENT.md` row and arch lists, fold
 into the target blocks with `CONTRIBUTORS.md`/MIT attribution/catalogue/generated docs and the
 maintainer's recorded default decision, and run the full gate set on gfx1201/gfx1100/gfx1151.
+
+## Follow-up 261221.022: gfx1100/gfx1151 failure is a pre-existing FA head-256 WMMA bug, not the PR
+
+Re-investigated on `fingon` (gfx1100) with the PR's no-rollback probe (`LLAMA_TEST_RS_PROBE=1`, fresh
+context, decode `n` tokens all-logits, change only the last token).  Qwen3.8-27B GSQ-RCO IQ3_S (head
+256, GQA 6, f16 KV) shows a shared row differing at `n=10,12,14,16,20,22,24` (first differing row
+always `n-2`, max diff ~0.20, repeat 0), while `-fa off` and `GGML_CUDA_FA_WMMA_256=0` give 0 at every
+width.  The delivery's `BEST_FATTN_KERNEL_MMA_F16` WMMA head-256 path (`AMD_WMMA_256B_AVAILABLE`) is
+non-causal on RDNA3/RDNA3.5 (gfx1100/gfx1151); the tile path is clean.  `test-recurrent-state-depth`
+with `EXACT_BAND=all` fails because its same-width reference changes tail tokens and relies on earlier
+rows being independent of later tokens, so the test correctly exposes this delivery bug; `#576`/`#589`
+rollback is not at fault.
+
+Repro (both remote trees, r584 carrier + `#589` + `0001`-`0004`):
+`LLAMA_TEST_RS_PROBE=1 test-recurrent-state-depth -m <27B head-256 GQA-6> -ngl 99 -c 512`, with
+`-fa off` and `GGML_CUDA_FA_WMMA_256=0` as controls.  Posted follow-ups on PR #576
+(`#issuecomment-7928929937`) and PR #589 (`#issuecomment-7928929972`); the earlier rejection's WIP-
+packaging point is retracted (WIP submission is the intended credit flow) and the `ENVIRONMENT.md` stale
+`-30 %` row / arch-list fix is ours to make in the fold.  The RDNA3/RDNA3.5 FA fix (kernel fix or
+temporary head-256 WMMA stand-down, measured) is owed at our end.
