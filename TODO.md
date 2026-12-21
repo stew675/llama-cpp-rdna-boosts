@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#483`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#485`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -40,6 +40,8 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **474** | correctness-divergence audit follow-up (campaign `archive/work/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A1 resolved at r564 (fused Q6_K hc mixer made bit-identical to the unfused chain and kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS; tg128 +44.8/+28.8/+5.8 % vs `=0`); A3 resolved at r566 (DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain via explicit RN mul/add and non-contracted collapses; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10- and 40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous; exactness cost within noise; opt-in HC16 producer arm remains separate); A4 resolved at r565 (exact INT8-WMMA k-quant routed-expert path default ON, Q4_K/Q5_K/Q6_K; default vs chain 0.000000 / 100.000 % on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in `GGML_CUDA_MOE_KQ_F16=1` at 0.007674 / 97.434 %; +5.3 %/+4.9 % pp512/pp2048 over r564 exact chain, -3.5 %/-3.8 % vs old f16 opt-in; the r555 opt-in revert is superseded); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A2 resolved at r567 (Q8_0-up fused hc mixer bit-identical to the chain default ON: Qwen4 UD-Q4_K_XL in-domain ub8 layer/tensor and STEW675 lowrank-320 -0.000000 / 100.000 %, remote gfx1100/gfx1151 0.000000 / 100.000 %, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS both splits with `mix_op` HARD and census `band320-rows-exact`, cost -1.0 % Qwen4 / +1.2 % STEW675 / -4.4 % gfx1151, BF16-vs-Q8_0 table reconciled; `RESOLUTION-A2.md`); A5 RESOLVED at r569 (exact F32 seqpar gather wire default ON, bit-identical to `LLAMA_SEQPAR=0` across the A5 matrix 0.000000 / 99.990-100.000 %; Qwen4 shared-expert F32 gate fixed with the `ggml_mul_mat_set_full_tokens` full-batch MMB dispatch hint; `LLAMA_SEQPAR_GATHER_BF16=1` kept as opt-in lossy A/B arm; gate-seqpar re-cut PASS, canonical 0.000017 / 99.922 %, validate-set PASS, released as `v20-c4b6890f8-r569` (tag on `f7469e21`, derived tip `617e05cec`, tree `416d7fdd…`, fork refreshed, issue #558 closed) — `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md` / `benchmarks/2026-12-19-seqpar-f32-exact.md`); A6 RESOLVED at r568 (exact-order GSU1 + GSU3 BF16 dense MMB kernels in block 0006 + block 0000 load-time stderr hint, pinned KLD 0.000000 / 99.992 % PASS with candidate .kld byte-identical to the pinned stock base, hipBLASLt-on 0.000000 / 100.000 %, legacy arm reproduces 0.011824 / 96.638 %, greedy all arms `638 chars sha=9bd5ee1fc23e`, width probe PASS maxdiff 0, canonical gate 0.000017 / 99.922 %, remotes A8 -0.000005 / 100.000 % and greedy unchanged, exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %) / old WMMA 3109.6 (-18.4 %); WMMA/dot2 near-exact arms FAIL ~0.013 and were removed; the hint fires by default in llama-cli/perplexity/server on the pinned Flash-Next point, is silent on every negative arm and gfx11, and changes no arithmetic (pinned 0.000000 / 99.992 %, canonical 0.000017 / 99.922 %); final tree 22c63e23 / tip 2601c33a0 / release.json v20-c4b6890f8-r568, validate-set PASS, tagged and pushed — see `RESOLUTION-A6.md` / `benchmarks/2026-12-19-mmb-bf16-exact-order.md`); r567 container verify at 03:52 FAILED 3/6 (r567 tags missing, worker inspection/retry needed); §6 recommendations outstanding — §474 |
+| **483** | D403 follow-up: op-level A/B measurement of upstream `79513e8fb` attention-output-gate strided-view hunk on qwen4exp (delivery graph kept) | measurement / correctness policy | **OPEN** — delivery graph (`ggml_cont_2d` gate + 2-D mul) remains the default per D403; the op-level A/B of the upstream hunk is still owed — §483 |
+| **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -292,6 +294,42 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 `benchmarks/2026-12-18-moe-kq-f16-default-revert.md`, `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
 `benchmarks/2026-12-18-dsv4-hc-pre-post-exact.md`,
 `benchmarks/2026-12-18-rdna3-mmb-bf16-dense-default-off.md`, `benchmarks/2026-12-18-rdna3-mmb-exact-dense.md`.
+
+### 483. D403 follow-up — op-level A/B of upstream `79513e8fb` attention-output-gate strided-view hunk on qwen4exp
+
+**What the row is.** D403 keeps the delivery's `qwen4exp.cpp` graph as the default: the upstream `79513e8fb` /
+`b1a7b2a9a` attention-output-gate change (apply `sigmoid(gate)` to the strided view, drop the `cont`) is carried
+for upstream-owned architectures but is **not** adopted in `qwen4exp.cpp`.  The op-level A/B measurement of that
+hunk on qwen4exp was owed at HOP-9 and remained owed through HOP-11/12/13 and the r579 release.
+
+**Evidence / status.** `wip/upstream-rebase-261220/DECISIONS.md` D403 (HOP-9, HOP-11, HOP-12/13 outcomes);
+`wip/upstream-rebase-261220/LEDGER.md` HOP-9 item #116.  qwen4exp MTP target text stays `21760620d4ab`; no
+delivery arm or knob was removed.
+
+**Next action.** Build an A/B that swaps only the qwen4exp attention-output-gate hunk (strided view, no `cont`)
+against the delivery graph and measure it op-level (`test-backend-ops` / kernel census) and with the prefill-logit
+KLD point, before deciding whether to adopt.  **Re-entry:** a qwen4exp graph change that touches the attention
+output gate, or the maintainer asking for the measurement.
+
+**Record.** `DECISIONS.md` D403; `TODO.md` #483; r579 worklog entry (261221.001).
+
+### 484. D407 — upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only invariant
+
+**What the row is.** Upstream `9eb67f8fe` (HOP-8, #101) optimises the sparse-tile masking kernel and adds a HIP
+sparse-tile dispatch heuristic for RDNA3/4 and CDNA1, including removing the GCN-only guard in the kernel body.
+The delivery invariant r401/D109 deliberately compiles the sparse-tile arm out of RDNA builds (GCN-only
+compile-time gates; no `..._tile_shall_use_sparse` symbol in RDNA `.so`).  HOP-8 wrapped upstream's new dispatch
+in the same `defined(GGML_USE_HIP) && defined(GCN)` guard and carried the shared mask-kernel/MMA improvements.
+
+**Evidence / status.** `INVARIANTS.md` r401/D109; `wip/upstream-rebase-261220/DECISIONS.md` D407 (still OPEN);
+HOP-8 outcome in `LEDGER.md`.  No maintainer decision or measurement has funded the RDNA/CDNA sparse-tile path.
+
+**Next action.** The maintainer decides whether to fund an op-level/FA-matrix measurement of upstream's
+RDNA3/4/CDNA sparse-tile path; if it wins, change the GCN-only invariant with the measurement recorded.  Until
+then the existing GCN-only invariant is the deliverable default.  **Re-entry:** a maintainer decision on D407, or
+an upstream change that alters the sparse-tile guards.
+
+**Record.** `DECISIONS.md` D407; `TODO.md` #484; r579 worklog entry (261221.001).
 
 ---
 

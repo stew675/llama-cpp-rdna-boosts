@@ -201,3 +201,18 @@ fix would touch, and the maintainer's answer once given.
   HOP-11 upstream #33745 `gate_up_only` abort in `MUL_MAT_FUSION`; plain `ggml_cuda_op_mul_mat_scale` applies
   it exactly); (2) `mmvq-moe.cu` TQ instantiations above.  Both folded into HOP-13 tip in carry and block
   ownership in the final re-cut; final tree byte-identical to carry.
+
+---
+
+## r579 promotion outcomes (2026-12-21, final tree `075df07d`, snapshot `6a72ead81`)
+
+- **D403 — CARRIED; measurement still owed, now tracked as `TODO` `#483`.** The r579 promotion kept the
+  qwen4exp delivery graph; the op-level A/B of upstream `79513e8fb`'s strided attention-output-gate hunk remains
+  owed.  The maintainer pre-approved extracting the follow-up into `TODO.md`; no delivery arm changed.
+- **D407 — OPEN; tracked as `TODO` `#484`.** The delivery keeps the GCN-only sparse-tile FA gates; the upstream
+  RDNA3/4/CDNA measurement and the maintainer's decision remain open.
+- **D401 / D402 / D404 / D405 / D406 — unchanged / CARRIED.** r579 added one in-flight correctness fix: the
+  multi-ADD/MUL dispatcher (`ggml-cuda-try-fuse.cu`) now calls `ggml_cuda_check_fusion_memory_ranges()` before
+  fusing a chain, because a source (e.g. a LoRA adapter operand) overlapping the final output buffer caused a
+  read/write race; this is a correctness fix for a fusion replacing node outputs, not a policy change.
+

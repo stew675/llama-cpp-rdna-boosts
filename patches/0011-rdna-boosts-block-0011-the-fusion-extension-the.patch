@@ -1,4 +1,4 @@
-From e1ccc1fedfa9239855a6dc33bebf9792db543125 Mon Sep 17 00:00:00 2001
+From 85d7528b2fd160e2852dc7ce1405e9e174f4ea99 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -35,7 +35,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/fusion.cuh             |   39 -
  ggml/src/ggml-cuda/gdn-conv-store.cu      |    1 +
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cu  |    3 +
- ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5163 +++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu  | 5171 +++++++++++++++++++++
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh |   28 +
  ggml/src/ggml-cuda/ggml-cuda.cu           |    8 +
  ggml/src/ggml-cuda/inkling2.cu            |  958 +---
@@ -49,7 +49,7 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 19 files changed, 6612 insertions(+), 823 deletions(-)
+ 19 files changed, 6620 insertions(+), 823 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -302,7 +302,7 @@ index 99f39aedc..9e96a4ef8 100644
          return 0;
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-index e11d3baf5..cb1cb5187 100644
+index e11d3baf5..b76a1974c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 @@ -1,51 +1,862 @@
@@ -1168,7 +1168,7 @@ index e11d3baf5..cb1cb5187 100644
      return true;
  }
  
-@@ -54,6 +865,4358 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
+@@ -54,6 +865,4366 @@ bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx,
  // plus op offload) is a leaf too, but it lives in the COMPUTE buffer, and the allocator's last-use rule is computed
  // on the UNFUSED graph: a fused window reads the copy before the later node that owns its output runs, so the
  // allocator may already have reused the copy's memory for that output (GitHub issue #287).
@@ -4664,18 +4664,26 @@ index e11d3baf5..cb1cb5187 100644
 +        n_fuse++;
 +
 +        if (n_fuse > 1) {
-+            ggml_tensor fused_node;
-+            memcpy(&fused_node, node, sizeof(ggml_tensor));
-+            for (int j = 0; j < n_fuse - 1; ++j) {
-+                fused_node.src[j + 2] = cgraph->nodes[i + j + 1]->src[1];
++            // The fused kernel reads every source of the elided chain into the last node's output in one launch.
++            // A source buffer that overlaps that output (partial alias: the allocator reuses a dead operand's range
++            // for the final ADD/MUL) is a read/write race between threads -- refuse such a chain.  A LoRA adapter
++            // appends an extra MUL_MAT and an ADD to a projection, turning (projection + adapter_add) + residual
++            // into a 2-node chain whose adapter operand can land inside the residual output buffer.
++            const int out_nodes[1] = { i + n_fuse - 1 };
++            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_fuse, out_nodes, 1)) {
++                ggml_tensor fused_node;
++                memcpy(&fused_node, node, sizeof(ggml_tensor));
++                for (int j = 0; j < n_fuse - 1; ++j) {
++                    fused_node.src[j + 2] = cgraph->nodes[i + j + 1]->src[1];
++                }
++                fused_node.data = cgraph->nodes[i + n_fuse - 1]->data;
++                if (node->op == GGML_OP_ADD) {
++                    ggml_cuda_op_fused_add(*cuda_ctx, &fused_node, n_fuse);
++                } else {
++                    ggml_cuda_op_fused_mul(*cuda_ctx, &fused_node, n_fuse);
++                }
++                return n_fuse - 1;
 +            }
-+            fused_node.data = cgraph->nodes[i + n_fuse - 1]->data;
-+            if (node->op == GGML_OP_ADD) {
-+                ggml_cuda_op_fused_add(*cuda_ctx, &fused_node, n_fuse);
-+            } else {
-+                ggml_cuda_op_fused_mul(*cuda_ctx, &fused_node, n_fuse);
-+            }
-+            return n_fuse - 1;
 +        }
 +    }
 +

@@ -53892,10 +53892,10 @@ index 000000000..ceaa074e6
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
 new file mode 100644
-index 000000000..417153b6e
+index 000000000..a7a326586
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
-@@ -0,0 +1,6281 @@
+@@ -0,0 +1,6289 @@
 +#include "common-context.cuh"
 +// CUDA graph fusion dispatcher: the delivery's matchers and the one-line-per-concern try-fuse
 +// arms.  Split out of ggml-cuda.cu so an upstream change to the shared graph/evaluate path
@@ -59246,18 +59246,26 @@ index 000000000..417153b6e
 +        n_fuse++;
 +
 +        if (n_fuse > 1) {
-+            ggml_tensor fused_node;
-+            memcpy(&fused_node, node, sizeof(ggml_tensor));
-+            for (int j = 0; j < n_fuse - 1; ++j) {
-+                fused_node.src[j + 2] = cgraph->nodes[i + j + 1]->src[1];
++            // The fused kernel reads every source of the elided chain into the last node's output in one launch.
++            // A source buffer that overlaps that output (partial alias: the allocator reuses a dead operand's range
++            // for the final ADD/MUL) is a read/write race between threads -- refuse such a chain.  A LoRA adapter
++            // appends an extra MUL_MAT and an ADD to a projection, turning (projection + adapter_add) + residual
++            // into a 2-node chain whose adapter operand can land inside the residual output buffer.
++            const int out_nodes[1] = { i + n_fuse - 1 };
++            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_fuse, out_nodes, 1)) {
++                ggml_tensor fused_node;
++                memcpy(&fused_node, node, sizeof(ggml_tensor));
++                for (int j = 0; j < n_fuse - 1; ++j) {
++                    fused_node.src[j + 2] = cgraph->nodes[i + j + 1]->src[1];
++                }
++                fused_node.data = cgraph->nodes[i + n_fuse - 1]->data;
++                if (node->op == GGML_OP_ADD) {
++                    ggml_cuda_op_fused_add(*cuda_ctx, &fused_node, n_fuse);
++                } else {
++                    ggml_cuda_op_fused_mul(*cuda_ctx, &fused_node, n_fuse);
++                }
++                return n_fuse - 1;
 +            }
-+            fused_node.data = cgraph->nodes[i + n_fuse - 1]->data;
-+            if (node->op == GGML_OP_ADD) {
-+                ggml_cuda_op_fused_add(*cuda_ctx, &fused_node, n_fuse);
-+            } else {
-+                ggml_cuda_op_fused_mul(*cuda_ctx, &fused_node, n_fuse);
-+            }
-+            return n_fuse - 1;
 +        }
 +    }
 +
