@@ -16,6 +16,16 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.021 -- PR #576 revision re-reviewed on r586; still not accepted for release promotion (gfx1100/gfx1151 test failures)
+
+**What was assessed.**  PR #576 revision (`@katalystnord`, head `ba9b8d13e`, branch `wip/ngram-v2-replay-r579`, stacked on test-only PR #589) on the current release `v20-6a72ead81-r586` plus remote validation on gfx1100 (`fingon`) and gfx1151 (`halo`).  `#589` + `0001`-`0004` apply cleanly with `git am --whitespace=error` on r586 and build `all` rc 0.
+
+**What reproduced on gfx1201.**  Verify-only keep fix holds: Qwen3.8-27B GSQ-RCO IQ3_S, `-b 120 -ub 120`, `--spec-type ngram-v2 --spec-ngram-v2-n-match 256` (zero drafts), `LLAMA_NGRAM_V2_REPLAY=1` reads 380 chars `sha=0f3b2dea126b` == plain.  `test-recurrent-state-depth` default and `LLAMA_TEST_RS_EXACT_BAND=all` PASS (0 failures).  On r586 the edit-script prompt still differs with ngram-v2 replay off: plain 1222 chars `33d1d0b2535b` vs replay-off 1258 `3fd33ae70177` (591/343 drafts), replay-on matches plain; ngram-mod replay 1265 `8053e8e34c5a`.
+
+**Why not accepted for promotion.**  (1) On gfx1100 (`fingon`, 27B GSQ-RCO IQ3_S) and gfx1151 (`halo`, 27B UD-Q4_K_XL), the `#589` test on their r584 carrier trees plus `#589` + `0001`-`0004` fails: gfx1100 default FAIL 40 and `EXACT_BAND=all` FAIL 40 (n_rs_seq 8..15, max diff 0.244505); gfx1151 default FAIL (also n_rs_seq 1..7) and `all` FAIL 40 (n_rs_seq 8..15, max diff 0.223519).  Residual 40 are rollbacks whose parity matches `n_rs_seq`.  This lands on the "still fails" side of the `#589` README's own `all` diagnostic, and `{8,32}` misses lower switch points on gfx1151.  (2) README claims are r578-era and untraced on r579/r586; ngram-v2 replay-off edit difference is still unexplained.  (3) `ENVIRONMENT.md` §3 keeps the retracted -30 % opt-in justification while the README retracts it, and its replay-arch list omits NEMOCHONK.  (4) Still WIP-only: no block fold, CONTRIBUTORS rows, patches/README, INVARIANTS, WORKLOG or release.json changes; multi-device/KDA/prefill-logit/MTP arms unrun.
+
+**Response and records.**  Replied on PR #576 ([`#issuecomment-7928424238`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/576#issuecomment-7928424238)) and on PR #589 ([`#issuecomment-7928425789`](https://github.com/stew675/llama-cpp-rdna-boosts/pull/589#issuecomment-7928425789)); PR left open.  `archive/work/ngram-v2-replay-r579/RESOLUTION.md`; `WORKLOG.md` 261221.021.  Nothing in `patches/` changed; no block, gate, knob or release moved.
+
 ## 261221.020 (r586) -- release actions: tag/push, fork refresh, container publish verified, PR #573 split reply
 
 **What was published.**  Delivery `main` release commit `da41c82816c0673f95bb89e970c13e341b84633e` with annotated tag `v20-6a72ead81-r586` (tag object `ca9f30d3aa62aa6d77bc9a9250d2fc49a41c3207`); `main` and the tag pushed to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  `release.json` records `v20-6a72ead81-r586`, base `6a72ead81`, derived tip `1a7ef939d`, tree `31de09c32e4d041e8395a8c5c64d2e4c9a50531d`, 20 official + 1 temporary = 21 default, 0 optional.
