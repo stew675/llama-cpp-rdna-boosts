@@ -746,3 +746,8 @@ before gather (`hits` includes prefetch-served rows; `bytes read` reflects prefe
 5. **Windows validation:** real Win32 DirectIO compile/run (sector alignment, short EOF, buffered fallback)
    and the contributor's Windows 11 + R9700 arms (PR #572) are still owned by the contributor/Windows
    hardware; only the portability scan and portable path tests ran on Linux here.
+
+
+### Promotion applied at r581 (2026-12-21)
+
+The campaign was promoted under the maintainer-approved Option A (no new or renumbered block): the working-chain diff was folded into the existing layer blocks by `scripts/recut-chain.py` and cut into `patches/`; the single-table guard and the narrowed `--load-mode auto` wording above are the shipped decisions.  The repeatable lazy-mode gate is `scripts/gate-lazy-mode.sh`; docs/records/credit are updated in `ENVIRONMENT.md` §4/§19, `DIAGNOSTIC.md` §4/§19, `INVARIANTS.md` r434/r581, `MANIFESTS.md`, `COMMUNITY-CONFIG.md`, `patches/README.md` and `CONTRIBUTORS.md` (PR #572, `@zhq445078388` / `yikuaier <445078388@qq.com>`, register).  `check-shlib-symbols.sh` ran on both configurations (`GGML_HIP_NO_VMM=ON`, `GGML_HIP_RCCL=OFF`), `gate-prefill-logits.sh` and the idle-box timing arms are recorded in `WORKLOG.md` 261221.008.  The Windows DirectIO compile/run and the contributor's Windows 11 + R9700 arms remain contributor/hardware-owned and are not claimed as run here.  The campaign record moved to `archive/work/load-lazy-mode-unification/`.

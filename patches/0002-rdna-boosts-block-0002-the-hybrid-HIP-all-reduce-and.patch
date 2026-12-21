@@ -1,4 +1,4 @@
-From 467ccdbe4586ec9098e0536b39eca29edbae837e Mon Sep 17 00:00:00 2001
+From 5ef2690878328a77e495b319638494a602cb494a Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -1881,7 +1881,7 @@ index 76205d323..ab1d8e688 100644
 +// Called by the CUDA backend during graph capture.  No-op when no hook is
 +// registered for `device` (the common case).
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 921853bda..aec41af8e 100644
+index d8985d747..e786cbc5e 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -29,7 +29,6 @@ static __global__ void mul_mat_vec_f(
@@ -1900,15 +1900,17 @@ index 921853bda..aec41af8e 100644
              // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
              use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
              use_bias      = use_bias && !use_bias_bf16;
-@@ -372,6 +370,7 @@ static __global__ void mul_mat_vec_f(
+@@ -372,6 +370,9 @@ static __global__ void mul_mat_vec_f(
      ggml_cuda_pdl_lc();
  #pragma unroll
      for (int j = 0; j < ncols_dst; ++j) {
 +        for (int j = 0; j < ncols_dst; ++j) {
-                 // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
++            // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
++            // capability, applied to the delivery's batched exchange), so one write per warp
  #pragma unroll
          sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
-@@ -479,6 +478,7 @@ static __global__ void mul_mat_vec_f(
+ 
+@@ -476,6 +477,7 @@ static __global__ void mul_mat_vec_f(
  // sum is the same butterfly, and the per-warp sums are combined by the same butterfly (0 past the virtual warps).
  // So every output is bit-identical to mul_mat_vec_f<T, float, ncols_dst, vblock> (no fusion, no ids).
  // Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
@@ -1916,7 +1918,7 @@ index 921853bda..aec41af8e 100644
          const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
  }
  
-@@ -560,6 +560,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+@@ -557,6 +559,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
  
  template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
      typename T_dst = float>
@@ -1924,7 +1926,7 @@ index 921853bda..aec41af8e 100644
          const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
          const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
  
-@@ -651,9 +652,14 @@ void launch_mul_mat_vec_f_cuda(
+@@ -646,9 +649,12 @@ void launch_mul_mat_vec_f_cuda(
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
  
@@ -1933,14 +1935,12 @@ index 921853bda..aec41af8e 100644
      const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
      const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
      const dim3 block_dims(block_size_best, 1, 1);
-+    if (fusion.sma_dst != nullptr) {
 +        // one block per block_size-wide slice of the gated rows, each computing the (single) gate row
-+    }
      switch (block_size_best) {
          case   32: {
              mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 32, is_multi_token_id>
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 6c558e781..178475704 100644
+index b6193dc6d..6b50fa038 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1477,7 +1477,9 @@ private:

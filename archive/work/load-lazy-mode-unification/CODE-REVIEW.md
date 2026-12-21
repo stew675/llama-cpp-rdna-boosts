@@ -5,7 +5,7 @@ Review target:
 * Delivery repo: `~/llama-cpp-rdna-boosts`, branch `main`, commit `875d7518`
 * Working chain: `~/llama.cpp`, branch `load-lazy-mode-unification`, commit `ee685a156`
   (diff `08a0c5e7e..ee685a156`, delivery baseline r578 / block `0300` tip)
-* Design spec: `~/llama-cpp-rdna-boosts/wip/load-lazy-mode-unification/README.md`
+* Design spec: `~/llama-cpp-rdna-boosts/archive/work/load-lazy-mode-unification/README.md`
 * Reviewed read-only: no source files were modified, no patches cut, no commits/pushes,
   no TODO items opened. Both checkouts were left clean.
 
@@ -391,7 +391,7 @@ maintainer's explicit block-shape decision):
      implementation also derives from PR #572), with the required credit form; answer/close PR
      #572 per final outcome.
    * `scripts/check-windows-portability.sh` comments referencing removed
-     `LLAMA_LAZY_READER_POSIX`; `wip/load-lazy-mode-unification/README.md` stale “Still open /
+     `LLAMA_LAZY_READER_POSIX`; `archive/work/load-lazy-mode-unification/README.md` stale “Still open /
      next session” section.
 4. **Gates still owed:**
    * `scripts/validate-set.sh` after the patch/block cut (plus `check-credit.sh`,
@@ -448,8 +448,8 @@ the delivery repo ~/llama-cpp-rdna-boosts (branch main, currently 875d7518). Fir
 - ~/llama-cpp-rdna-boosts/AGENTS.md (policy: apply-flow, no block/TODO/release decisions without
   explicit maintainer approval, report findings before shipping, credit rules, verify/gates),
 - ~/llama-cpp-rdna-boosts/INVARIANTS.md (r434 and the load/lazy/transport facts),
-- ~/llama-cpp-rdna-boosts/wip/load-lazy-mode-unification/README.md (the whole design spec),
-- ~/llama-cpp-rdna-boosts/wip/load-lazy-mode-unification/CODE-REVIEW.md (the review findings,
+- ~/llama-cpp-rdna-boosts/archive/work/load-lazy-mode-unification/README.md (the whole design spec),
+- ~/llama-cpp-rdna-boosts/archive/work/load-lazy-mode-unification/CODE-REVIEW.md (the review findings,
   verified requirements, and owed obligations — all findings and suggested fixes are there).
 
 Task:

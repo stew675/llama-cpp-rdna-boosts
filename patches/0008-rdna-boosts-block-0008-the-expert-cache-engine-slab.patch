@@ -1,4 +1,4 @@
-From 7fd71fcdf2a1e268803e22d2cbb4734b4efafb3c Mon Sep 17 00:00:00 2001
+From 9de158d85f4c00854c3084379087eb7fcee9acd5 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -44,9 +44,9 @@ Co-authored-by: yikuaier <445078388@qq.com>
  src/llama-expert-gtt.cpp                      |     1 +
  src/llama-expert-tier.cpp                     |     9 +
  src/llama-kv-region.cpp                       |    23 +
- src/llama-model-loader.h                      |    23 +
+ src/llama-model-loader.h                      |    17 +
  tools/llama-bench/llama-bench.cpp             |     1 +
- 25 files changed, 14667 insertions(+), 1 deletion(-)
+ 25 files changed, 14661 insertions(+), 1 deletion(-)
  create mode 100644 src/llama-expert-gtt.cpp
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
@@ -226,10 +226,10 @@ index f20caaaf4..44ffc887d 100644
  
          // block 0019 (two-lane-prefill): milliseconds between two event records (a first, b second),
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index c416900c8..eb4e5684f 100644
+index a9a633e78..a0e166aaa 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -366,8 +366,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+@@ -371,8 +371,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
      /* .event_new            = */ ggml_backend_meta_device_event_new,
      /* .event_free           = */ ggml_backend_meta_device_event_free,
      /* .event_synchronize    = */ ggml_backend_meta_device_event_synchronize,
@@ -240,7 +240,7 @@ index c416900c8..eb4e5684f 100644
      /* .slab_work_size       = */ nullptr,
      /* .slab_headroom_bytes  = */ nullptr,
      /* .slab_stage_set        = */ ggml_backend_meta_device_slab_stage_set,
-@@ -375,6 +377,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+@@ -380,6 +382,7 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
      /* .slab_reserve_wide    = */ nullptr,
      /* .slab_narrow2_floor   = */ ggml_backend_meta_device_slab_narrow2_floor,
      /* .slab_compute_narrow2 = */ ggml_backend_meta_device_slab_compute_narrow2,
@@ -248,7 +248,7 @@ index c416900c8..eb4e5684f 100644
      /* .moe_cache_set_host_source = */ nullptr,
      /* .slab_compute_plain   = */ ggml_backend_meta_device_slab_compute_plain,
      /* .slab_stage_region     = */ ggml_backend_meta_device_slab_stage_region,
-@@ -391,8 +394,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
+@@ -396,8 +399,10 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
      /* .moe_host_master_buft           = */ nullptr,
      /* .moe_cache_band                 = */ nullptr,
      /* .moe_cache_forget               = */ nullptr,
@@ -259,7 +259,7 @@ index c416900c8..eb4e5684f 100644
      /* .gtt_store_open                 = */ nullptr,
      /* .gtt_store_report               = */ nullptr,
      /* .gtt_store_lockable             = */ nullptr,
-@@ -1188,13 +1193,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -1193,13 +1198,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
          // consumed elementwise and carries its own value on the backend that produced it, so an elementwise
          // op simply follows the other operand's split.
          if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS &&
@@ -280,7 +280,7 @@ index c416900c8..eb4e5684f 100644
          if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_PER_DEVICE && tensor->src[0] != nullptr &&
                  ggml_can_repeat(tensor->src[1], tensor->src[0])) {
              return src_ss[0];
-@@ -4824,7 +4835,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
+@@ -4913,7 +4924,10 @@ static bool ggml_backend_meta_moe_cache_register(ggml_backend_t backend, const s
  static bool ggml_backend_meta_moe_cache_pending(ggml_backend_t backend) {
      const size_t n_backends = ggml_backend_meta_n_backends(backend);
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
@@ -291,7 +291,7 @@ index c416900c8..eb4e5684f 100644
      return false;
  }
  
-@@ -4849,6 +4863,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
+@@ -4938,6 +4952,10 @@ static bool ggml_backend_meta_moe_cache_take_over(ggml_backend_t backend, const
      bool all = true;
          ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
          ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
@@ -302,7 +302,7 @@ index c416900c8..eb4e5684f 100644
      return all;
  }
  
-@@ -4934,7 +4952,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
+@@ -5023,7 +5041,11 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
      if (gather_read != nullptr) { *gather_read = 0; }
      int64_t cov = 0, all = 0, rd = 0;
          ggml_backend_t simple = ggml_backend_meta_simple_backend(backend, j);
@@ -314,7 +314,7 @@ index c416900c8..eb4e5684f 100644
          cov += c;
          all += h;
          rd  += r;
-@@ -5071,11 +5093,13 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -5160,11 +5182,13 @@ static const ggml_backend_i ggml_backend_meta_i = {
      /* .stage_input             = */ ggml_backend_meta_stage_input,
      /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
      /* .moe_cache_update        = */ ggml_backend_meta_moe_cache_update,
@@ -328,7 +328,7 @@ index c416900c8..eb4e5684f 100644
      /* .moe_cache_register     = */ ggml_backend_meta_moe_cache_register,
      /* .moe_cache_in_place     = */ ggml_backend_meta_moe_cache_in_place,
      /* .moe_cache_prefill_stream = */ nullptr,
-@@ -5083,6 +5107,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
+@@ -5172,6 +5196,8 @@ static const ggml_backend_i ggml_backend_meta_i = {
      // stages per device through `stage_input`, so it has none (which is also why the pipeline declines on a Meta
      // split instead of calling it).
      /* .stage_release           = */ nullptr,
@@ -573,7 +573,7 @@ index eeaf5b3fe..f620bc6f1 100644
      ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_cuda_set_device(ctx->device);   // issue #294: the scheduler leaves another split's device current
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a6b8baf6c..5c72dfaaf 100644
+index ce859dca0..6629c7c4d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -45,6 +45,7 @@
@@ -592,7 +592,7 @@ index a6b8baf6c..5c72dfaaf 100644
  
  #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
  #include "ggml-backend-dl.h"
-@@ -401,6 +403,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -398,6 +400,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
      } else {
          err = cudaMalloc(ptr, size);
      }
@@ -600,7 +600,7 @@ index a6b8baf6c..5c72dfaaf 100644
          (void) cudaGetLastError();
          // OPEN 2 slab: with the movable-boundary slab the arena's physical is MAPPED INTO the slab, so
          // freeing a table returns its bytes to the slab's free list -- never to the driver -- and ROCm
-@@ -414,6 +417,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -411,6 +414,7 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
          // let a device whose slab failed to initialise enter that loop even though every table is
          // slab-backed.)
          if (ggml_cuda_slab_enabled()) {
@@ -608,7 +608,7 @@ index a6b8baf6c..5c72dfaaf 100644
              return err;
          }
          // WIP r42 (TODO #42) fail-soft policy at the ONE choke point every device allocation can share.
-@@ -425,8 +429,12 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+@@ -422,8 +426,12 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
          // losing game; the policy belongs here.  Every allocator that already has its own recovery (the
          // workspace pool flushes its cached blocks) keeps it -- this simply adds the arena to the pool of
          // things that can be given back.  Nothing changes when the cache is off.
@@ -621,7 +621,7 @@ index a6b8baf6c..5c72dfaaf 100644
          if (size >= ((size_t) 16 << 20)) {
                  ggml_cuda_free_min_sample(device, fb);
                  (void) cudaGetLastError();
-@@ -2579,17 +2587,39 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
+@@ -2576,17 +2584,39 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
  static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(ggml_backend_buffer_type_t buft, size_t size, enum ggml_backend_buffer_usage usage) {
      ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
  
@@ -661,7 +661,7 @@ index a6b8baf6c..5c72dfaaf 100644
                  static bool warned[GGML_CUDA_MAX_DEVICES] = {};
                  if (!warned[buft_ctx->device]) {
                      warned[buft_ctx->device] = true;
-@@ -2603,6 +2633,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
+@@ -2600,6 +2630,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
                                     "https://github.com/stew675/llama-cpp-rdna-boosts/issues\n",
                                     __func__, buft_ctx->device, why != nullptr ? why : "unknown reason");
                  }
@@ -674,7 +674,7 @@ index a6b8baf6c..5c72dfaaf 100644
  }
  
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-@@ -5206,6 +5242,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -5231,6 +5267,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -685,7 +685,7 @@ index a6b8baf6c..5c72dfaaf 100644
  static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .get_name                = */ ggml_backend_cuda_get_name,
      /* .free                    = */ ggml_backend_cuda_free,
-@@ -5222,7 +5262,27 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -5247,7 +5287,27 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -713,7 +713,7 @@ index a6b8baf6c..5c72dfaaf 100644
  struct ggml_backend_cuda_guid_holder {
      ggml_guid g = { 0x2c, 0xdd, 0xe8, 0x1c, 0x65, 0xb3, 0x65, 0x73, 0x6a, 0x12, 0x88, 0x61, 0x1c, 0xc9, 0xdc, 0x25 };
  
-@@ -6167,6 +6227,32 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
+@@ -6192,6 +6252,32 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
      // consumer can read the compact arena.  ONLY within the decode band: above it the cache is not
      // involved, and forcing offload there took the >8-token batched decode off its normal path
      // (measured: `llama-batched-bench -npl 16` 137 -> 52 t/s with the cache merely enabled).
@@ -746,7 +746,7 @@ index a6b8baf6c..5c72dfaaf 100644
      if (ggml_cuda_moe_host_offload() && op->op == GGML_OP_MUL_MAT_ID) {
          const ggml_tensor * w = op->src[0];
          if (w != nullptr && w->buffer != nullptr && ggml_backend_buft_is_cuda_host_expert(w->buffer->buft)) {
-@@ -6524,39 +6610,236 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
+@@ -6549,39 +6635,236 @@ void ggml_cuda_moe_transport_decide(int64_t arena_bytes, int64_t host_total_byte
  
  static bool ggml_backend_cuda_device_moe_cache_preflight(ggml_backend_dev_t dev, size_t host_expert_bytes, size_t aux_reserve_bytes, size_t max_host_table_bytes) {
      ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
@@ -983,7 +983,7 @@ index a6b8baf6c..5c72dfaaf 100644
  static size_t ggml_backend_cuda_device_slab_work_size(ggml_backend_dev_t dev) {
      // OPEN 2 (TODO #42): the movable-boundary slab WORK region's current size (the boundary), or 0 when this
      // device has no slab.  `llama_context` compares it against the narrow size it last settled on to decide
-@@ -6689,6 +6972,10 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -6714,6 +6997,10 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -994,7 +994,7 @@ index a6b8baf6c..5c72dfaaf 100644
      /* .slab_work_size          = */ ggml_backend_cuda_device_slab_work_size,
      /* .slab_headroom_bytes     = */ ggml_backend_cuda_device_slab_headroom_bytes,
      /* .slab_stage_set           = */ ggml_backend_cuda_device_slab_stage_set,
-@@ -6696,16 +6983,26 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -6721,16 +7008,26 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .slab_reserve_wide       = */ ggml_backend_cuda_device_slab_reserve_wide,
      /* .slab_narrow2_floor      = */ ggml_backend_cuda_device_slab_narrow2_floor,
      /* .slab_compute_narrow2    = */ ggml_backend_cuda_device_slab_compute_narrow2,
@@ -1021,7 +1021,7 @@ index a6b8baf6c..5c72dfaaf 100644
  };
  
  // backend reg
-@@ -6956,6 +7253,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -6981,6 +7278,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      }
  
      // wip/moe-expert-cache Phase 1a: parse the env, allocate/report the arena (no-op if disabled).
@@ -1034,7 +1034,7 @@ index a6b8baf6c..5c72dfaaf 100644
          static bool vmm_st_done = false;
          if (!vmm_st_done) {
              vmm_st_done = true;
-@@ -6965,6 +7268,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -6990,6 +7293,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
                  (void) ggml_cuda_vmm_region_selftest(device);
              }
          }
@@ -15557,7 +15557,7 @@ index 2d5f6c75a..8c5fcc644 100644
  
  typedef ggml_backend_buffer_type_t (*llama_kv_pool_mirror_buft_fn)(ggml_backend_dev_t dev);
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index f5d1db44a..d9685adff 100644
+index adc8158c0..6236ebf36 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
 @@ -72,6 +72,7 @@ struct llama_model_loader {
@@ -15568,15 +15568,10 @@ index f5d1db44a..d9685adff 100644
  
      int n_kv      = 0;
      int n_tensors = 0;
-@@ -82,7 +83,26 @@ struct llama_model_loader {
+@@ -82,6 +83,21 @@ struct llama_model_loader {
  
      bool use_mmap = false;
      bool use_direct_io = false;
-+    // Host-resident expert weights (`-ncmoe`/`-cmoe`) are always pinned (`ROCm_Host`) unless the caller
-+    // selected `--host-experts pool`: in that mode the backend may offer a pageable, file-mapping-backed
-+    // master buffer type and every GPU read is served through the bounded pinned host pool (TODO #55).
-+    // The pageable `--host-experts mmap` mode was removed (issue #116).
-     bool host_expert_master_mapped() const {
 +    void plan_host_expert_placement(int n_layer_trunk);
 +
 +    // wip/apu-expert-gtt P2: the UMA arm of the same budget.  On an integrated GPU there is no host-expert
@@ -15595,16 +15590,14 @@ index f5d1db44a..d9685adff 100644
      bool check_tensors;
      bool no_alloc;
      bool load_mtp;
-@@ -93,6 +113,9 @@ struct llama_model_loader {
-         // set by the caller before the create_tensor() calls
-         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
- 
-+        // managed buffer size in bytes for the managed LAZY_MODE_AUTO PLE reader
-+        // (qwen4exp per_layer_token_embd); 0 = no managed reader (fall back to the mmap
-+        // lazy path / full load).  Set by the caller before the create_tensor() calls.
+@@ -95,6 +111,7 @@ struct llama_model_loader {
          // decide whether this tensor is read lazily
          // pass w to also record it, or nullptr to only ask
          bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
++        // set by the loader constructor; used by add()'s non-mmap fallback and manager transport choice
+ 
+ 
+         bool any() const {
 diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
 index b47f07910..89212254c 100644
 --- a/tools/llama-bench/llama-bench.cpp

@@ -581,7 +581,7 @@ def walk_directives(code, on_define=None):
 
 
 def learn_macros(paths, macros):
-    """Fold in `#define NAME 0|1` that is provably reached on Windows (e.g. LLAMA_LAZY_READER_POSIX)."""
+    """Fold in `#define NAME 0|1` that is provably reached on Windows (a platform-capability macro)."""
     for p in paths:
         try:
             with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -608,7 +608,7 @@ def learn_macros(paths, macros):
 
 
 # --- collect the local headers a file includes (one level), so a platform predicate defined there
-#     (`#define LLAMA_LAZY_READER_POSIX 0` under `#if defined(_WIN32)`) is known when scanning the .cpp
+#     (a `#define NAME 0|1` under `#if defined(_WIN32)`) is known when scanning the .cpp
 def local_includes(rel):
     path = os.path.join(root, rel)
     try:

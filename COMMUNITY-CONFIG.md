@@ -31,7 +31,7 @@ file before you quote a `q4_0`/`q4_1`/`q5_0`/`iq4_nl` result.
 * **`--lazy-mode off` for qwen4exp.**  This loads the PLE into host RAM and removes the warm-up: prefill
   becomes **flat** (~2650 t/s at `-p8192 -ub2048` instead of a cold ~1600 climbing to ~1790).  Every
   qwen4exp prefill comparison must use it.  qwen35moe/Q4_K_M have no lazy tensor.
-  (`LLAMA_LAZY_BUF_MB` sizes a managed RAM buffer instead.)
+  (`--lazy-size N` bounds the unified PLE manager's managed row pool; `--load-mode dio` is the unbuffered read arm.)
 * **Assess at the real context.**  The target is **>= 131072 tokens with a q8_0 KV cache** (`-ctk q8_0
   -ctv q8_0`, which needs `-fa 1`).  `llama-bench` has no `-c`; it uses `-d <depth>`
   (`n_ctx = -p + -n + -d`), and `tg@depth` is the deep decode.  A shallow f16 run leaves far more VRAM

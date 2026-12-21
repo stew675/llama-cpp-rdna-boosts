@@ -54,6 +54,18 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261221.008 amendment (r581, load/lazy mode unification; PR #572 credit @zhq445078388): one transport axis (`--load-mode`), one lazy-policy axis (`--lazy-mode off|auto|on`), one capacity axis (`--lazy-size`), one row-granular PLE manager
+
+**What landed.** Replaces the old page-arena `llama_lazy_reader`, the `llama-loader-mlock.cpp` `mlock`/`mlockr` pin path, `LLAMA_LAZY_BUF_MB` and `LLAMA_LAZY_MLOCK_RESERVE_MIB` with one unified row-granular PLE manager (`src/llama-lazy-reader.{h,cpp}`): bounded page-rounded pool (`--lazy-size N` MiB / `LLAMA_LAZY_SIZE_MIB`, 0 = unbounded), `auto` cutoff `--lazy-threshold` (4096 MiB default / `LLAMA_LAZY_THRESHOLD_MIB`), clock-LRU slots + open-addressed index with tombstone reclamation/rehash, persistent I/O workers, dual-priority prefetch, one-chunk lookahead (`llama_model_prefetch_ple` / `llama_context_prefetch_ple`, `LLAMA_PLE_NOPREFETCH`), recoverable I/O/OOM returns instead of aborts, per-row pinning/gather thread ceiling, `--load-mode` as the sole transport authority (`dio` unbuffered; every other mode buffered page-cache reads; unbounded mapped uses the model mapping), fit/cap acceptance resolved once before the fit pass (`plan_budget` / `resolve_cap`), a hard single-marked-table guard with once-per-model accounting, `loader_use_mmap` synced on both mutation paths, Win32 DirectIO open/runtime fallback and short-EOF handling (PR #572 engine + mapping release), qwen4exp/common/server prefetch-history parity, and expanded portable `test-lazy-reader`/`test-llama-archs` coverage.  `--lazy-mode mlock`/`mlockr` are removed outright (invalid values, no shim).
+
+**Narrowed decisions (maintainer-approved).** The design's shared multi-table pool wording is narrowed to a hard single-marked-table guard + once-per-model accounting (qwen4exp marks one table today); `--load-mode auto` in the manager is narrowed to buffered page-cache reads / mapped unbounded (`dio` is the explicit unbuffered arm; the CUDA host-pool module's adaptive ladder is unchanged).
+
+**Block placement.** No new or renumbered block (maintainer-approved Option A): line ownership is re-derived by `scripts/recut-chain.py` into the existing layer blocks — `0012` carries the unified manager/loader/model/API/tests and the qwen4exp/common caller changes land in their owning layers; CLI options/docs in `0017` and the generated docs in `0019` per the last-`arg.cpp` rule; server prefetch in `0016`; GTT sync in `0015`; `FILE-SET-RETIREMENTS.tsv` records the retired `src/llama-loader-mlock.cpp`, `LLAMA_LAZY_MLOCK_RESERVE_MIB`, `LLAMA_LAZY_BUF_MB`, `LLAMA_LAZY_READER_POSIX` and the re-cut ownership rows.
+
+**Verified.** Linux gfx1201/ROCm 10.2 validation in `archive/work/load-lazy-mode-unification/README.md` (all `off`/`auto`/`auto-below`/`on`/bounded/dio/buffered arms on Qwen4 35B-A3B Q8_0 and Qwen3.8 Flash-Next IQ3_XXS, long eviction/prefetch-drop and cap-decline arms: one text hash per model, 0 fallbacks/errors), plus `validate-set.sh`, `check-gen-docs.sh`, `check-windows-portability.sh`, `check-offline-tests.sh`, `gate-ple-advise-once.sh`, the lazy-mode gate, `gate-prefill-logits.sh`, and `check-shlib-symbols.sh` on both configuration shapes.  Windows DirectIO compile/run and the contributor's Windows 11 + R9700 arms remain contributor/hardware-owned and are not claimed as run here.
+
+**Credit:** @zhq445078388 (`yikuaier <445078388@qq.com>`, PR #572) for the Win32 DirectIO engine and mapping release; register row in `CONTRIBUTORS.md`.
+
 ### 261219.028 amendment (r578, contributor PR #574, register @katalystnord): a shared compute pool's child re-reserves when another user shrinks the buffers (`0000`)
 
 **What it carries.**  `ggml/src/ggml-alloc.c`: `ggml_gallocr_needs_realloc()` now also checks that every buffer chunk is at least the allocator's recorded layout size (`ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) > ggml_vbuffer_chunk_size(galloc->buffers[i], c)` forces a re-reserve).  A child of a shared compute-buffer pool (`ggml_gallocr_new_child`) can otherwise keep a valid layout over non-NULL buffers whose chunk shrank when the parent ran the post-prefill `ggml_gallocr_drop_buffers()` and re-reserved a narrower layout for itself; the child then reused offsets past the chunk end and tripped `ggml_backend_tensor_alloc()`'s bounds assert.  No kernel, dispatch, option, environment variable or arithmetic change.
@@ -3119,7 +3131,7 @@ The 261209.009 amendment above has the mechanism and the Windows evidence.
 
 **Knobs** `GGML_CUDA_SLAB*` (arena, chunk, headroom, reserve, the transport fallback), `GGML_CUDA_GRAPH_*` (capture
 keys, the token cap, trace), `GGML_SCHED_STAGE_*`/`GGML_SCHED_PIPELINE_BUFS` (the staging transport's carve, probe,
-depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `LLAMA_LAZY_MLOCK_RESERVE_MIB`, and
+depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `LLAMA_LAZY_SIZE_MIB` / `LLAMA_LAZY_THRESHOLD_MIB` (the unified PLE manager, block 0012/0017), and
 the **build-time** options `ggml/src/ggml-hip/CMakeLists.txt` turns into definitions (`GGML_HIP_NO_VMM`,
 `GGML_HIP_GRAPHS`, and since r405 the two RDNA3_0 escapes `GGML_HIP_RDNA3_Q5K_DENSE_VDR2` /
 `GGML_HIP_FA_RDNA3_Q256_REG`, declared by `0000` and consumed by `0003`/`0004`).
@@ -4555,7 +4567,7 @@ still assumes it: that is upstream's declaration to fix, tracked as an `upstream
 | 527 | `src/llama-model-loader.cpp` | the loader hook: the host-expert placement, `mlock`, the lazy reader's registration |
 | 350 | `ggml/src/ggml-backend-meta.cpp` | the Meta backend's context-side seams |
 | 62 | `ggml/src/ggml-backend.cpp` | the scheduler's **staged-repoint restore** (r431): the pipeline points a split input's copy tensor into the ring for the pass that consumes it, and puts the pointer back once that compute is enqueued; and the **stage-slot free event's owner** (r442): a consuming split records ITS OWN backend's free event, never the buffer's last filler's |
-| 330+319 | `src/llama-lazy-reader.cpp`, `src/llama-state-pipe.cpp` | the managed lazy reader and the pipelined state save/restore |
+| 330+319 | `src/llama-lazy-reader.cpp`, `src/llama-state-pipe.cpp` | the unified row-granular PLE manager (r581) and the pipelined state save/restore |
 
 … plus 150 smaller edits: the BF16 KV cache type, `llama-cparams.h`, `llama-graph.h`, the `llama-ext` API, the
 `tests/` additions and the four delivery tests.
@@ -4759,7 +4771,7 @@ never mapped (declaration in `ggml-cuda-vmm.h`, block `0001`).  `INVARIANTS.md` 
 **r434 — the memory-fit arithmetic counts what a load makes RESIDENT (issue #435).**  `weights_resident_bytes()` is
 the number every fit check compares against a ceiling: a `TENSOR_READ_LAZY` table the lazy mode really reads row by
 row costs nothing (its pages are the model mapping's reclaimable page cache), the managed reader costs its
-`LLAMA_LAZY_BUF_MB` buffer, and `off`/`mlock`/`mlockr` cost the whole table because they make it resident; an
+`--lazy-size` bounded pool (r581; the old `LLAMA_LAZY_BUF_MB`/`mlock`/`mlockr` wording is historical) and `off` costs the whole table because it makes it resident; an
 in-file MTP/nextn head the load does not ask for is skipped, so it is not charged either.  The mode/size/platform
 gates are shared with `lazy_read::add()` (`whole_gate`), so the plan that decides what stays resident and the load
 that decides what to read row by row cannot drift.  The arch is asked, not the name: gemma3n stores a whole

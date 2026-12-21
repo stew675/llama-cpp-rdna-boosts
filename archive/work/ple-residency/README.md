@@ -1,6 +1,6 @@
 # PLE residency — how much of the 26.8 GiB per-layer-embedding table a conversation actually uses
 
-**Status: ABSORBED into [`wip/load-lazy-mode-unification/`](../../../wip/load-lazy-mode-unification/README.md)
+**Status: ABSORBED into [`archive/work/load-lazy-mode-unification/`](../../../archive/work/load-lazy-mode-unification/README.md)
 (2026-12-19) and moved to `archive/work/` — reference only, not a source; nothing here is applied or in
 `patches/`.**  The row-granular store, its measurements and its read-ahead lessons are now the foundational
 design of the unified PLE management system (`load-lazy-mode-unification` §2.5/W3).  The historical status

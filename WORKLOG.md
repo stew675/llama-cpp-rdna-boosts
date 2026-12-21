@@ -16,6 +16,56 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.008 (r581) -- unified load/lazy mode manager folded into the existing layer blocks (Option A), docs/credit, lazy-mode gate and release prep
+
+**Block shape and cut (maintainer-approved Option A: amend existing blocks, no new/renumbered block).**  The
+working-chain review fixes were committed on `load-lazy-mode-unification` (`164f0e86a`), the full
+`6a72ead81..164f0e86a` change was folded into the existing layer blocks by `scripts/recut-chain.py` (line
+ownership only; re-cut tip tree equals input tree `5ffb48c06defe9c53c1036c64e7fbb460ef2f992`), and `patches/` was
+regenerated with `scripts/make-patches.sh` (20 official `0000`-`0019` + temporary `0300` = 21 default; no optional).
+`release.json` now records `release=v20-6a72ead81-r581`, base `6a72ead81`, derived tip `8fbfd9baa`, tree
+`5ffb48c06defe9c53c1036c64e7fbb460ef2f992`.  The single-table guard and the narrowed `--load-mode auto`
+(buffered page-cache reads / mapped unbounded; explicit `dio` unbuffered) are the shipped decisions; no `TODO` item
+was opened or closed.  `patches/FILE-SET-RETIREMENTS.tsv` carries the decision rows for the retired
+`src/llama-loader-mlock.cpp`, `LLAMA_LAZY_MLOCK_RESERVE_MIB`, `LLAMA_LAZY_BUF_MB` and `LLAMA_LAZY_READER_POSIX`
+plus the re-cut ownership rows.
+
+**Docs, records, credit, stale comments.**  `ENVIRONMENT.md` §4/§19 (new `LLAMA_LAZY_SIZE_MIB` /
+`LLAMA_LAZY_THRESHOLD_MIB` / `LLAMA_LAZY_IO_THREADS`, removed the old buffer/reserve rows, manager transport
+narrowing); `DIAGNOSTIC.md` §4/§19 (`LLAMA_PLE_NOPREFETCH`, `LLAMA_LAZY_READER_STATS`, manager transport note);
+`INVARIANTS.md` r434 updated and new r581 appended; `MANIFESTS.md` old `mlock`/`mlockr` and `LLAMA_LAZY_BUF_MB`
+references updated/marked historical; `COMMUNITY-CONFIG.md`; `patches/README.md` new 261221.008 amendment and stale
+wording; `CONTRIBUTORS.md` PR #572 register row for `@zhq445078388` (`yikuaier <445078388@qq.com>`, Win32 DirectIO
+engine + mapping release); `scripts/check-windows-portability.sh` stale `LLAMA_LAZY_READER_POSIX` comments removed;
+the campaign moved to `archive/work/load-lazy-mode-unification/` (no `wip/` stub) with `wip/CAMPAIGNS.md` updated.
+
+**Gates and evidence (tree `5ffb48c06defe9c53c1036c64e7fbb460ef2f992`, gfx1201/ROCm 10.2, 3x R9700).**
+`scripts/validate-set.sh` PASS (strict 21/21 apply/tree, 0 optional, rung 0 unexplained after rows, closure 2/32,
+block syntax 74/76, hub churn OK, portability/macro/header/hygiene/credit OK).  `test-lazy-reader` all passed,
+`test-arg-parser` all OK, `test-llama-archs -a qwen4exp` 6/6.  `check-gen-docs.sh` OK; `check-windows-paths.sh`
+safe (6664 paths); `check-macro-brace-init.py` clean (23 added); `check-credit.sh` OK; `check-offline-tests.sh` PASS
+(4 environment-exempt) recorded on this tree in the campaign README; `gate-ple-advise-once.sh` 13/13 recorded on
+this tree.  `check-shlib-symbols.sh` PASS on the default build (16/16), `GGML_HIP_NO_VMM=ON` (10/10) and
+`GGML_HIP_RCCL=OFF` (10/10).  New `scripts/gate-lazy-mode.sh` PASS 55/55 on Qwen4-35B-A3B Q8_0 and Qwen3.8
+Flash-Next IQ3_XXS: all mode/transport/cap/decline/precedence/pageable arms text-identical (`6eb2f35ba14d` /
+`7a8734a9f1a6`), long eviction arms (`e64371bf5323` / `e54b0fc74df2`) with evictions/drops > 0 and 0
+fallbacks/errors, long budget 4194304 B, bounded budget 67108864 B; the unported-arch arm SKIPPED (no local
+gemma4/deepseek41/hy_v4_flash GGUF) and is not claimed.  `gate-prefill-logits.sh` on Qwen4 3-device layer, bounded
+manager vs `--lazy-mode off`: mean KLD `-0.000000` / same-top-p `100.000 %` PASS (base PPL 7.9928, base recorded
+from the off arm, pins `MOE_EXPERT_HEATMAP=load` + `ROCBLAS_USE_HIPBLASLT=0`).  Idle-box lookahead seam timing
+(Qwen4 35B-A3B Q8_0, `--lazy-mode on --lazy-size 64`, prompt 5246 tokens, 2 interleaved pairs): default
+4175.3 / 4179.1 t/s vs `LLAMA_PLE_NOPREFETCH=1` 3722.6 / 3710.5 t/s (lookahead active and faster).
+
+**Remaining, contributor/hardware-owned (not claimed here).**  Real Windows DirectIO compile/run and the
+contributor's Windows 11 + R9700 arms (PR #572) remain theirs; the unported-arch gate arm awaits a local
+gemma4/deepseek41/hy_v4_flash GGUF.  Release actions (tag/push, fork refresh, container worker verification) are
+recorded in `WORKLOG.md` 261221.009.
+
+**Records:** `patches/` (all 21 regenerated), `release.json`, `patches/FILE-SET-RETIREMENTS.tsv`,
+`patches/README.md` 261221.008, `ENVIRONMENT.md` §4/§19, `DIAGNOSTIC.md` §4/§19, `INVARIANTS.md` r434/r581,
+`MANIFESTS.md`, `COMMUNITY-CONFIG.md`, `CONTRIBUTORS.md`, `scripts/gate-lazy-mode.sh`, `scripts/README.md`,
+`archive/work/load-lazy-mode-unification/`, `wip/CAMPAIGNS.md`.
+
 ## 261221.007 (wip) -- opened `wip/nemochonk-tensor-split/`: detailed plan for true `-sm tensor` support
 
 **What was created.**  A new OPEN `wip/` campaign (`README.md`, `PLAN.md`, `TENSORS.md`) scoping true tensor-split

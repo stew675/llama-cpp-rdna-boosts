@@ -1,4 +1,4 @@
-From a1b96fef588aaf1bfed54f0e38cc72ec691c402c Mon Sep 17 00:00:00 2001
+From b7d2f7f80b399b8d21b8543ea05d0bec9e0f1586 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -223,7 +223,7 @@ hint for its token-count floors (`mmb_min_t` / `bf16_min_t` / the GSU3 admission
 seqpar token-local GEMM picks the same MMB family as the full-token OFF graph.  Fixes the Qwen4
 shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.000000 / 100.000 %).
 ---
- ggml/src/ggml-backend-meta.cpp                |   11 +
+ ggml/src/ggml-backend-meta.cpp                |   19 +-
  ggml/src/ggml-cuda/common-context.cuh         |    4 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
@@ -242,12 +242,12 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  430 +-
  ggml/src/ggml-cuda/moe-weighted-reduction.cuh |    3 +
  ggml/src/ggml-cuda/quantize-types.cuh         |    5 +
- ggml/src/ggml-cuda/topk-moe.cu                |  410 +-
+ ggml/src/ggml-cuda/topk-moe.cu                |  419 +-
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops/fusion.cpp             |    8 +
  tests/test-backend-ops/gemm.cpp               |   24 +
- 24 files changed, 15267 insertions(+), 79 deletions(-)
+ 24 files changed, 15283 insertions(+), 80 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -256,7 +256,7 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 4bbbb1484..26b366659 100644
+index 5a8f6146d..2eba743e4 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -4,6 +4,7 @@
@@ -267,17 +267,7 @@ index 4bbbb1484..26b366659 100644
  
  #include <algorithm>
  #include <cassert>
-@@ -162,7 +163,9 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
- // chunked async-upload pipeline (`upload_backend`) engages under `-sm tensor`.  Without this the loader
- // falls back to a pageable `read_buf` and issues a raw async H2D from anonymous memory, which the SDMA
- // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
-+struct ggml_backend_meta_event_context {
-     std::vector<ggml_backend_event_t> simple_events;
-+};
- 
-     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
-     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-@@ -170,7 +173,9 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
+@@ -173,7 +174,9 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
      for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
          ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
          if (simple_ev == nullptr) {
@@ -287,43 +277,52 @@ index 4bbbb1484..26b366659 100644
              delete ev_ctx;
              return nullptr;
          }
-@@ -244,6 +249,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -250,6 +253,8 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
      if (op->op != GGML_OP_MUL_MAT_ID) {
          return false;
      }
++    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
 +        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
+ }
  
  static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
-@@ -270,9 +276,12 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
- // the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
- // `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
- // gather or take the serial upload.
+@@ -271,8 +276,18 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
+     return true;
+ }
+ 
++// wip/flash-next-prefill: the transport region's hooks, forwarded to the simple devices for the same reason as
++// the narrow-2 ones below -- the meta device owns no slab of its own.  This is LOAD-BEARING, not tidiness: the
++// ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
++// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
++// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
++// gather or take the serial upload.
 +static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
      ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
 +    for (ggml_backend_dev_t d : ctx->simple_devs) {
          ggml_backend_dev_slab_stage_set(d, arm);
-     }
++    }
 +}
  
  static size_t ggml_backend_meta_device_slab_stage_region(ggml_backend_dev_t dev) {
      // the LARGEST child region: the context only asks "is anything carved?" (to decide a layout drop), and any
-@@ -414,6 +423,7 @@ size_t ggml_backend_meta_split_dev_bytes(const struct ggml_tensor * tensor,
-         const struct ggml_backend_meta_split_state * split_state, size_t n_devs, size_t dev) {
-     if (tensor == nullptr || split_state == nullptr || dev >= n_devs) {
-         return 0;
-+    }
-     if (split_state->axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-         return ggml_nbytes(tensor);
-     }
-@@ -547,6 +557,7 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
+@@ -396,7 +411,6 @@ size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
+     return meta_dev_ctx->simple_devs.size();
+ }
+ 
+-static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
+ ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
+     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
+     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
+@@ -550,6 +564,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
      return margin_pct == SIZE_MAX ? 0 : margin_pct;
  }
  
 +static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
-     // Same conservative aggregation as the margin above: the one meta allocation is split across the
-     // constituents, so use a chunk size only when every constituent agrees on one.
++    // Same conservative aggregation as the margin above: the one meta allocation is split across the
++    // constituents, so use a chunk size only when every constituent agrees on one.
      for (size_t i = 0; i < n_simple_bufts; i++) {
+         if (c == 0) {
+             return 0;
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
 index 2f9a60dde..465dc3939 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
@@ -347,7 +346,7 @@ index 2f9a60dde..465dc3939 100644
      std::vector<q8_1_cache_entry> q8_1_cache;
      size_t q8_1_arena_pos = 0;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 309dd0098..f99a816cc 100644
+index dc107bf29..69f7dc0fc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,5 +1,7 @@
@@ -366,7 +365,7 @@ index 309dd0098..f99a816cc 100644
  #include "ggml-cuda/cpy-batch.cuh"
  #include "ggml-cuda/mm.cuh"
  #include "ggml-cuda/mmvf.cuh"
-@@ -1538,9 +1541,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
+@@ -1535,9 +1538,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
  static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
  
  ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -380,7 +379,7 @@ index 309dd0098..f99a816cc 100644
      ggml_cuda_slab_log_stats(device, "context-exit");
  
      if (q8_1_arena != nullptr) {
-@@ -1582,6 +1589,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1579,6 +1586,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
          }
      }
          // the routed-expert k-quant GEMM census (GGML_CUDA_MOE_KQ_CENSUS=1): see moe_kq_census in common.cuh
@@ -391,7 +390,7 @@ index 309dd0098..f99a816cc 100644
      h2d_stage_free();
  
      for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
-@@ -1768,6 +1779,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
+@@ -1765,6 +1776,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
  static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
      ggml_cuda_async_input_drain(ctx->device);   // a queued upload into this buffer must not run after it is freed
@@ -15458,7 +15457,7 @@ index 2f11a10df..20c1de2ba 100644
          case GGML_TYPE_Q4_1:
              return MMQ_Q8_1_DS_LAYOUT_DS4;
 diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
-index f27e174fd..d0a1dfd39 100644
+index 5dc8a2086..d0a1dfd39 100644
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -1,24 +1,36 @@
@@ -15521,7 +15520,7 @@ index f27e174fd..d0a1dfd39 100644
  
  static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_size)
  {
-@@ -155,7 +169,92 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
+@@ -155,6 +169,92 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
      }
      return n_experts / warp_size + 1;
  }
@@ -15600,7 +15599,7 @@ index f27e174fd..d0a1dfd39 100644
 +            for (int i = 0; i < E; ++i) {
 +                const int l = i ^ j;
 +                if (l > i) {
-                     // descending within (i & k) == 0 blocks, ascending in the others: a descending sort overall
++                    // descending within (i & k) == 0 blocks, ascending in the others: a descending sort overall
 +                    const uint64_t a = key[i];
 +                    const uint64_t b = key[l];
 +                    const bool swap = (i & k) == 0 ? b > a : a > b;
@@ -15614,7 +15613,7 @@ index f27e174fd..d0a1dfd39 100644
  
  /*
      This kernel does the following:
-@@ -166,7 +265,10 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
+@@ -165,7 +265,10 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
  
      It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
  */
@@ -15626,7 +15625,7 @@ index f27e174fd..d0a1dfd39 100644
  __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
  __global__ void topk_moe_cuda(const float *         logits,
                                float *               weights,
-@@ -176,14 +278,63 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -175,14 +278,63 @@ __global__ void topk_moe_cuda(const float *         logits,
                                const int             n_expert_used,
                                const float           clamp_val,
                                const float           scale_val,
@@ -15692,7 +15691,7 @@ index f27e174fd..d0a1dfd39 100644
  #endif // defined(GGML_USE_MUSA)
      if (row >= n_rows) {
          return;
-@@ -207,7 +358,9 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -206,7 +358,9 @@ __global__ void topk_moe_cuda(const float *         logits,
  #pragma unroll
      for (int i = 0; i < n_experts; i += warp_size) {
          const int expert  = i + threadIdx.x;
@@ -15703,7 +15702,7 @@ index f27e174fd..d0a1dfd39 100644
      }
  
      // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
-@@ -278,7 +431,54 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -277,7 +431,54 @@ __global__ void topk_moe_cuda(const float *         logits,
      }
  
      ggml_cuda_pdl_lc();
@@ -15759,7 +15758,7 @@ index f27e174fd..d0a1dfd39 100644
          float max_val    = wt[0];
          int   max_expert = threadIdx.x;
  
-@@ -295,17 +495,12 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -294,17 +495,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                  }
              }
  
@@ -15783,7 +15782,7 @@ index f27e174fd..d0a1dfd39 100644
  
              if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                  selection_wt[max_expert / warp_size] = -INFINITY;
-@@ -320,15 +515,12 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -319,15 +515,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                  }
              }
  
@@ -15805,7 +15804,7 @@ index f27e174fd..d0a1dfd39 100644
  
              if ((max_expert & (warp_size - 1)) == threadIdx.x) {
                  wt[max_expert / warp_size] = -INFINITY;
-@@ -348,21 +540,29 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -347,13 +540,29 @@ __global__ void topk_moe_cuda(const float *         logits,
      }
  
      if (config.with_norm) {
@@ -15816,20 +15815,20 @@ index f27e174fd..d0a1dfd39 100644
 -        for (int i = 0; i < experts_per_thread; i++) {
 -            output_weights[i] *= inv_sum;
 +        if (n_expert_used <= TOPK_MOE_SUM_ROWS_SHORT_NCOLS) {
-             // The generic sum_rows takes reduce_rows_f32_short at this width: a SEQUENTIAL accumulation,
-             // `sum = 0; for i < ncols: sum += x[i]`.  A warp butterfly is a different association order and
-             // differs by ULPs -- and the top-k turns a ULP into a different expert at a near-tie, which is
-             // what made this fold change the model output (TODO #464).  Lane j holds the weight of selection j
-             // in output_weights[0] (every k < WARP_SIZE writes index 0), so reading the lanes in selection
-             // order reproduces the chain's accumulation order exactly.
++            // The generic sum_rows takes reduce_rows_f32_short at this width: a SEQUENTIAL accumulation,
++            // `sum = 0; for i < ncols: sum += x[i]`.  A warp butterfly is a different association order and
++            // differs by ULPs -- and the top-k turns a ULP into a different expert at a near-tie, which is
++            // what made this fold change the model output (TODO #464).  Lane j holds the weight of selection j
++            // in output_weights[0] (every k < WARP_SIZE writes index 0), so reading the lanes in selection
++            // order reproduces the chain's accumulation order exactly.
 +            float seq = 0.0f;
 +            for (int j = 0; j < n_expert_used; j++) {
 +                seq += ggml_cuda_shfl(output_weights[0], j, warp_size);
 +            }
 +            wt_sum = seq;
 +        } else if (n_expert_used <= WARP_SIZE) {
-             // reduce_rows_f32 (above the short width): one element per lane, then block_reduce<SUM> -- over
-             // this width that is warp_reduce_sum over lanes 0..n_expert_used-1 with zeros above these
++            // reduce_rows_f32 (above the short width): one element per lane, then block_reduce<SUM> -- over
++            // this width that is warp_reduce_sum over lanes 0..n_expert_used-1 with zeros above these
 +            wt_sum = warp_reduce_sum(threadIdx.x < n_expert_used ? output_weights[0] : 0.f);
 +        } else {
 +            wt_sum = warp_reduce_sum(wt_sum);
@@ -15841,7 +15840,7 @@ index f27e174fd..d0a1dfd39 100644
      }
  
      if (config.delayed_softmax) {
-@@ -373,7 +573,11 @@ __global__ void topk_moe_cuda(const float *         logits,
+@@ -364,7 +573,11 @@ __global__ void topk_moe_cuda(const float *         logits,
      for (int i = 0; i < experts_per_thread; i++) {
          const int idx = i * warp_size + threadIdx.x;
          if (idx < n_expert_used) {
@@ -15854,7 +15853,7 @@ index f27e174fd..d0a1dfd39 100644
          }
      }
  }
-@@ -473,7 +677,42 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
+@@ -464,7 +677,42 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
  // GGML_CUDA_FUSE_TRACE=1 (presence-only): one line per process per class when the fold LAUNCHES.  A gate has to be
  // able to tell "the fused router ran" from "the matcher stopped firing": both read the same logit number on a
  // comparison arm, which is how a change that silently disabled this fold was nearly shipped (WORKLOG.md 261211.015).
@@ -15897,7 +15896,7 @@ index f27e174fd..d0a1dfd39 100644
  }
  
  void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
-@@ -502,27 +741,9 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+@@ -493,27 +741,9 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
  
      const int n_expert_used = weights->ne[1];
  
@@ -15926,7 +15925,7 @@ index f27e174fd..d0a1dfd39 100644
      if (bias) {
          launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                               scale_val, config);
-@@ -582,9 +803,82 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+@@ -573,9 +803,82 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
  
      return true;
  }

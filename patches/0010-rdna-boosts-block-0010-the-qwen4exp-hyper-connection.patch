@@ -1,4 +1,4 @@
-From 7e6cfcdc3c1bd7567cfdb56511c85e13df007d95 Mon Sep 17 00:00:00 2001
+From bcaab67565b345b085c56acbbeb2fb77290188c7 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 10/20] rdna-boosts: block 0010: the qwen4exp hyper-connection
@@ -97,7 +97,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cpu/ops.cpp                     |  169 +
  ggml/src/ggml-cpu/ops.h                       |    1 +
  ggml/src/ggml-cuda/CMakeLists.txt             |    1 +
- ggml/src/ggml-cuda/dsv4-hc.cu                 |   80 +
+ ggml/src/ggml-cuda/dsv4-hc.cu                 |   79 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    3 +
  ggml/src/ggml-cuda/fattn.cu                   |   10 +
  ggml/src/ggml-cuda/gdn-conv.cu                |   51 +
@@ -117,8 +117,8 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-hip/CMakeLists.txt              |    1 +
  ggml/src/ggml.c                               |    1 +
  src/models/qwen4exp.cpp                       |  198 ++
- tools/llama-bench/llama-bench.cpp             |    1 +
- 27 files changed, 7252 insertions(+), 65 deletions(-)
+ tools/llama-bench/llama-bench.cpp             |    4 +
+ 27 files changed, 7254 insertions(+), 65 deletions(-)
 
 diff --git a/ggml/cmake/common.cmake b/ggml/cmake/common.cmake
 index 2b94d088f..90d681ece 100644
@@ -142,10 +142,10 @@ index 2b94d088f..90d681ece 100644
  
      set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index eb4e5684f..9882b80f4 100644
+index a0e166aaa..0b190187c 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -3138,6 +3138,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
+@@ -3143,6 +3143,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                      const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
                      ggml_backend_tensor_get(simple_tensor, data, offset, size);
                      break;
@@ -406,10 +406,10 @@ index 92ffd7bb3..c2f892018 100644
      # per-(type_K,type_V,ncols) typed TU, which ggml_cuda_fattn_instances() globs in.  Build order only; no
      # runtime behaviour was carried by it.  The tile/mma globs themselves moved into that function.
 diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
-index ea727ff20..b78f85650 100644
+index 30197b2e8..db90d263e 100644
 --- a/ggml/src/ggml-cuda/dsv4-hc.cu
 +++ b/ggml/src/ggml-cuda/dsv4-hc.cu
-@@ -3,7 +3,17 @@
+@@ -3,8 +3,17 @@
  #include "common-rdna-host.cuh"
  #include "convert.cuh"
  #include "dsv4-hc.cuh"
@@ -420,23 +420,23 @@ index ea727ff20..b78f85650 100644
 +    uint32_t u = __float_as_uint(f);
 +    u += 0x7fffu + ((u >> 16) & 1u);
 +    return (uint16_t)(u >> 16);
-+}
+ }
 +
 +// Explicitly rounded mul/add: the unfused chain runs every MUL and ADD as its own kernel, so each
 +// product is rounded before the add and the fused kernels must not contract them into FMAs.
- static __device__ __forceinline__ float dsv4_mul_rn(const float a, const float b) {
  }
  
-@@ -130,6 +140,8 @@ static __global__ void dsv4_hc_pre(
-         const float * w_scale_in,
+ 
+@@ -132,6 +141,8 @@ static __global__ void dsv4_hc_pre(
          const float * w_base,
          float w_scale_out,
+         float w_bias_out) {
 +        float w_bias_out,
 +        uint16_t * dst16 = nullptr,
          bool    store_f32 = true) {
      ggml_cuda_pdl_lc();
      const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-@@ -147,9 +159,30 @@ static __global__ void dsv4_hc_pre(
+@@ -149,9 +160,30 @@ static __global__ void dsv4_hc_pre(
      float sum = 0.0f;
      for (int64_t ih = 0; ih < hc; ++ih) {
          const float xv = ggml_cuda_cast<float>(x[i0*sx0 + ih*sx1 + it*sx2]);
@@ -467,7 +467,7 @@ index ea727ff20..b78f85650 100644
          } else if constexpr (affine) {
              const float v = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
              wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
-@@ -160,7 +193,14 @@ static __global__ void dsv4_hc_pre(
+@@ -162,7 +194,14 @@ static __global__ void dsv4_hc_pre(
      }
  
      dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
@@ -479,10 +479,10 @@ index ea727ff20..b78f85650 100644
 +
 +// Vectorized float4 fast path for contiguous inner dimension (sx0=sw0=sd0=1, n_embd%4==0, 16-byte aligned).
 +// Eliminates 64-bit integer div/mod per element and uses 128-bit coalesced loads/stores; mathematically bit-exact.
- static __global__ void dsv4_hc_pre_f32_vec4(
-         bool    store_f32) {
  }
-@@ -335,6 +375,17 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+ 
+ // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+@@ -335,6 +374,17 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
      const float scale = ggml_get_op_params_f32(dst, 0);
      const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
  
@@ -500,7 +500,7 @@ index ea727ff20..b78f85650 100644
      const int block_size = 256;
      const int64_t nr = n_embd * n_tokens;
      const dim3 block_dims(block_size, 1, 1);
-@@ -344,6 +395,35 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+@@ -344,6 +394,35 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
      GGML_ASSERT(!(gated && affine));
  
      auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
@@ -667,7 +667,7 @@ index 52dc8a66a..8e8db5d69 100644
  }
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7ef4d2183..a960f33f5 100644
+index a13c56c02..ef3a59885 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -36,7 +36,9 @@
@@ -689,7 +689,7 @@ index 7ef4d2183..a960f33f5 100644
  #include "ggml-cuda/set.cuh"
  #include "ggml-cuda/set-rows.cuh"
  #include "ggml-cuda/pad_reflect_1d.cuh"
-@@ -791,6 +795,9 @@ static ggml_cuda_device_info ggml_cuda_init() {
+@@ -788,6 +792,9 @@ static ggml_cuda_device_info ggml_cuda_init() {
  #else
          info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
          info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
@@ -699,7 +699,7 @@ index 7ef4d2183..a960f33f5 100644
          info.devices[id].nsm        = prop.multiProcessorCount;
          info.devices[id].smpb       = prop.sharedMemPerBlock;
          info.devices[id].warp_size  = prop.warpSize;
-@@ -4207,9 +4214,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -4213,9 +4220,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
              ggml_cuda_kv_pool(ctx, dst);
              break;
          case GGML_OP_INDEXER_TOPK:
@@ -715,7 +715,7 @@ index 7ef4d2183..a960f33f5 100644
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -4233,8 +4246,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -4239,8 +4252,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
              break;
          case GGML_OP_DSV4_HC_POST:
              ggml_cuda_op_dsv4_hc_post(ctx, dst);
@@ -728,7 +728,7 @@ index 7ef4d2183..a960f33f5 100644
              break;
          case GGML_OP_RWKV_WKV7:
              ggml_cuda_op_rwkv_wkv7(ctx, dst);
-@@ -4298,6 +4315,12 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+@@ -4304,6 +4321,12 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
      delete backend;
  }
  
@@ -741,7 +741,7 @@ index 7ef4d2183..a960f33f5 100644
  static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
-@@ -6122,10 +6145,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6147,10 +6170,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  // hc_dim % 512 == 0 (the chain's rms and down blocks); other shapes take the unfused chain
                  return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                      op->src[3]->type == GGML_TYPE_BF16 && op->src[0]->ne[1] == 4 &&
@@ -760,7 +760,7 @@ index 7ef4d2183..a960f33f5 100644
                  (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32 || op->src[4]->type == GGML_TYPE_Q8_0) &&
                  op->type == GGML_TYPE_F32;
          case GGML_OP_HC_COMBINE:
-@@ -6151,8 +6182,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6176,8 +6207,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  op->src[4] != nullptr && op->src[4]->type == op->src[6]->type &&
                  op->src[5] != nullptr && op->src[5]->type == op->src[7]->type;
          case GGML_OP_INDEXER_TOPK:
@@ -7809,7 +7809,7 @@ index 908e84121..7e319b822 100644
                                       (w_inject->type == GGML_TYPE_F32 || w_inject->type == GGML_TYPE_Q8_0)));
      GGML_ASSERT(hc > 0);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 293d1a091..44e9cff19 100644
+index 20658118f..4e8165e49 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -51,12 +51,81 @@ static constexpr int64_t QSA_DECODE_BAND = 8;
@@ -8018,7 +8018,7 @@ index 293d1a091..44e9cff19 100644
      ggml_free(ctx);
      return ok;
  }
-@@ -1539,7 +1667,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1540,7 +1668,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
  
          return env == nullptr || std::atoi(env) != 0;
          return env == nullptr || std::atoi(env) != 0;
@@ -8028,7 +8028,7 @@ index 293d1a091..44e9cff19 100644
          return env == nullptr || std::atoi(env) != 0;
      }();
      // The fused sparse kernel reads the K/V cache rows itself - F16/BF16 natively, and
-@@ -1555,6 +1685,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1556,6 +1686,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      // the meta split as well.  Any cache type it rejects takes the dense masked path instead
      // (the same path as LLAMA_QSA_SPARSE_FA=0): that path reads the kq mask, so the
      // derived-visibility/mask-elision arm is off with it in build_attn_qsa.
@@ -8043,7 +8043,7 @@ index 293d1a091..44e9cff19 100644
          if (env != nullptr && atoll(env) <= 0) {
              return false;
          }
-@@ -1573,7 +1711,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1574,7 +1712,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          return env == nullptr || std::atoi(env) != 0;
              n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
  static bool qwen4exp_qsa3_kv_type(ggml_type type) {
@@ -8063,7 +8063,7 @@ index 293d1a091..44e9cff19 100644
  }
  
  // qsa3 works on F16 packs.  F16, BF16 and Q8_0 are fused directly into the launcher's pack kernel
-@@ -1628,6 +1778,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -1629,6 +1779,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      }
  
      // Fused sparse FA (top-k cells only) vs dense masked FA: see qwen4exp_qsa_sparse().
@@ -8076,7 +8076,7 @@ index 293d1a091..44e9cff19 100644
      ggml_tensor * qsa_cell_vis = nullptr;
      ggml_tensor * qsa_q_vis    = nullptr;
              qsa_cell_vis = it_qsa->second->cell_vis;
-@@ -1768,6 +1924,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1769,6 +1925,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      // indexer reads the same block input as q/k/v; no context, no cache, or no ratio means dense.
      // LLAMA_QSA_OFF=1 forces the dense no-indexer regime everywhere (a plain-dense reference:
      // no indexer store, scoring or sparse selection at any layer) - a gate knob, default OFF.
@@ -8084,7 +8084,7 @@ index 293d1a091..44e9cff19 100644
      const bool qsa = !qsa_off && mctx_hyb != nullptr && mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
  
      ggml_tensor * sel_rows = nullptr;
-@@ -1820,12 +1977,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1821,12 +1978,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // effect.  Default the shortcut ON on every arch not measured to prefer always-QSA;
          // gfx1151 keeps the WIP's measured always-QSA.  Revisit per arch once qsa3 (the
          // packed-WMMA prefill) is ported - it is what made always-QSA viable on gfx1151.
@@ -8139,7 +8139,7 @@ index 293d1a091..44e9cff19 100644
          }();
          // the dense decode band and the verify width: a speculative verify batch must take the
 diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
-index 89212254c..b8f62c2ce 100644
+index 89212254c..45f15b18b 100644
 --- a/tools/llama-bench/llama-bench.cpp
 +++ b/tools/llama-bench/llama-bench.cpp
 @@ -266,6 +266,7 @@ static const char * split_mode_str(llama_split_mode mode) {
@@ -8150,6 +8150,23 @@ index 89212254c..b8f62c2ce 100644
          default:
              GGML_ABORT("invalid split mode");
      }
+@@ -282,6 +283,8 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
+         default:
+             GGML_ABORT("invalid lazy mode");
+     }
++}
++
+ static const char * host_experts_mode_str(llama_host_experts_mode mode) {
+     switch (mode) {
+     }
+@@ -810,6 +813,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
+                     break;
+                 }
+                 params.lazy_mode.insert(params.lazy_mode.end(), modes.begin(), modes.end());
++                if (++i >= argc) {
+             } else if (arg == "-mg" || arg == "--main-gpu") {
+                 if (++i >= argc) {
+                     invalid_param = true;
 -- 
 2.56.1
 

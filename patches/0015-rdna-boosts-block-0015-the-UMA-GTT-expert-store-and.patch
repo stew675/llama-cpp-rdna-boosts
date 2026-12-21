@@ -1,29 +1,31 @@
-From f4ca48662f622f85931ef0b2068ef31917ddfcfd Mon Sep 17 00:00:00 2001
+From 81cd0151b19a36014a7f9e03063a2fb7f92a4394 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 15/20] rdna-boosts: block 0015: the UMA GTT expert store and
 
 ---
- ggml/src/ggml-cuda/ggml-cuda.cu   |  21 +
- src/llama-expert-gtt.cpp          | 766 ++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  23 +
+ src/llama-expert-gtt.cpp          | 768 ++++++++++++++++++++++++++++++
  src/llama-expert-tier.cpp         | 168 +++++++
  tools/llama-bench/llama-bench.cpp |   5 +
- 4 files changed, 960 insertions(+)
+ 4 files changed, 964 insertions(+)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6d5442d7b..198314ca1 100644
+index 436466bcb..7feca61bf 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -203,6 +203,8 @@ int ggml_cuda_get_device() {
+@@ -202,6 +202,10 @@ int ggml_cuda_get_device() {
+     // `warp_size` of 0, i.e. a zero-width block dimension and `ROCm error: invalid configuration argument` on
      // the first kernel launch).
      static std::once_flag unresolved_warned;
-     std::call_once(unresolved_warned, [physical]() {
++    std::call_once(unresolved_warned, [physical]() {
 +        GGML_LOG_WARN("ggml_cuda_get_device: current " GGML_CUDA_NAME " device %d is not served by this "
 +                      "backend library; answering with device 0 of this library's table\n", physical);
-     });
++    });
      return 0;
  }
-@@ -6796,6 +6798,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+ 
+@@ -6793,6 +6797,8 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
  // IN: a foreign rank's producer is on a stream this library cannot enqueue to, so it is ordered through that rank's
  // public event -- recorded on ITS stream by its own backend, then waited here.  A rank we CAN enqueue to needs none
  // of this: our launch is simply later in its stream.
@@ -32,7 +34,7 @@ index 6d5442d7b..198314ca1 100644
      if (comm_ctx == nullptr || comm_ctx->mar == nullptr || comm_ctx->mar_failed) {
          return false;
      }
-@@ -6872,6 +6876,7 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -6869,6 +6875,7 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
          return false;
      }
      return true;
@@ -40,7 +42,7 @@ index 6d5442d7b..198314ca1 100644
  
  // The SEQUENCE-PARALLEL slice forms, served by the module (TODO #464).  Same rank streams, same event brackets as the
  // all-reduce above (`ggml_cuda_mar_launch`), because the ordering argument does not depend on which collective a rank
-@@ -10349,6 +10354,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
+@@ -10365,6 +10372,21 @@ static size_t ggml_backend_cuda_device_gtt_store_lockable(ggml_backend_dev_t dev
  // their own would drop the over-commit guard that stops a >RAM load (measured 2026-10-19: 121 GiB resident +
  // 13 GiB swap on a 123 GiB box), so an integrated device answers FALSE there -- byte for byte today's
  // arithmetic.
@@ -62,7 +64,7 @@ index 6d5442d7b..198314ca1 100644
  static void ggml_backend_cuda_device_gtt_store_report(ggml_backend_dev_t dev, size_t filled_bytes,
          int n_tables, int64_t n_slots) {
      const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
-@@ -10532,6 +10552,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -10548,6 +10570,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .gtt_store_arena           = */ ggml_backend_cuda_device_gtt_store_arena,
      /* .gtt_store_free_bytes      = */ ggml_backend_cuda_device_gtt_store_free_bytes,
      /* .gtt_store_arena_min       = */ ggml_backend_cuda_device_gtt_store_arena_min,
@@ -71,10 +73,10 @@ index 6d5442d7b..198314ca1 100644
  
  // backend reg
 diff --git a/src/llama-expert-gtt.cpp b/src/llama-expert-gtt.cpp
-index 33b43c259..66f90db42 100644
+index 33b43c259..bc21f654f 100644
 --- a/src/llama-expert-gtt.cpp
 +++ b/src/llama-expert-gtt.cpp
-@@ -50,6 +50,772 @@
+@@ -50,6 +50,774 @@
  // nowhere to stream from, because that is what stops an over-commit (measured 2026-10-19: 121 GiB resident +
  // 13 GiB swap on a 123 GiB box) -- and turning the store off is exactly the configuration in which a >RAM model
  // has nowhere to stream.  Read once per process, like every other load-time arm.
@@ -246,9 +248,9 @@ index 33b43c259..66f90db42 100644
 +    // really reads its rows on demand is served from the read-only model mapping, so its pages are
 +    // reclaimable page cache and it must not be charged against the ceiling.  The Qwen4 shard that carries
 +    // only `per_layer_token_embd.weight` (10.7 GiB of a 25.5 GiB model) made both refusals fire on a 30 GiB
-+    // APU: the model runs in 14.7 GiB, with under a GiB of that table ever resident.  `mlock`/`mlockr` and
-+    // `off` still count it in full, because those modes make it resident.  An MTP/nextn head the load does
-+    // not ask for is not counted either (it is skipped, not read).
++    // APU: the model runs in 14.7 GiB, with under a GiB of that table ever resident.  `off` still counts it
++    // in full, because that mode makes it resident.  An MTP/nextn head the load does not ask for is not
++    // counted either (it is skipped, not read).
 +    size_t weights_on_demand = 0;
 +    size_t weights_on_device = 0;
 +    const size_t weights_total = weights_resident_bytes(n_layer_trunk, &weights_on_demand, &weights_on_device);
@@ -583,6 +585,8 @@ index 33b43c259..66f90db42 100644
 +                // anonymous memory on 35B-A3B, a 46 800 MiB `ROCm_HostMap` copy on the reporter's Flash-Next).
 +                if (!use_mmap) {
 +                    use_mmap = true;
++                    // keep the lazy policy/transport view consistent with the forced mapping
++                    lazy.loader_use_mmap = true;
 +                    LLAMA_LOG_WARN("%s: the GTT arena tier needs the read-only MODEL MAPPING as its fill master, so "
 +                                   "this load is MAPPED (`--load-mode mmap`) whatever the AUTO resolution chose: an "
 +                                   "iGPU reports no `mmap_support`, and without the mapping the expert tensors would "
@@ -848,10 +852,10 @@ index 33b43c259..66f90db42 100644
 +    GGML_UNUSED(store_dev);
  }
 diff --git a/src/llama-expert-tier.cpp b/src/llama-expert-tier.cpp
-index 9ae5e4e2c..20a56d930 100644
+index 1c3957385..d6c14590f 100644
 --- a/src/llama-expert-tier.cpp
 +++ b/src/llama-expert-tier.cpp
-@@ -65,17 +65,185 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
+@@ -64,17 +64,185 @@ void llama_host_experts_mode_apply(llama_host_experts_mode host_experts_mode, co
  // becomes the pool budget rather than the whole set -- which is what lets a model whose expert set does
  // not fit in RAM run at all (the page cache is reclaimable; the pool is the only pinned tier).
  ggml_backend_buffer_type_t llama_model_loader::host_expert_buft(ggml_backend_dev_t dev, const std::string & name) const {
@@ -1038,11 +1042,11 @@ index 9ae5e4e2c..20a56d930 100644
      // record the tail bound before any early return: `get_tensor`'s `-ncmoe` rule reads it, and a
      // shared-pool device refuses the placement altogether (issue #420)
 diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
-index b8f62c2ce..bf65b4285 100644
+index 45f15b18b..29b379551 100644
 --- a/tools/llama-bench/llama-bench.cpp
 +++ b/tools/llama-bench/llama-bench.cpp
-@@ -285,6 +285,11 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
-     }
+@@ -287,6 +287,11 @@ static const char * lazy_mode_str(llama_lazy_mode mode) {
+ 
  static const char * host_experts_mode_str(llama_host_experts_mode mode) {
      switch (mode) {
 +        case LLAMA_HOST_EXPERTS_MODE_AUTO:   return "auto";
