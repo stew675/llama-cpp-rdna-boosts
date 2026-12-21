@@ -9,7 +9,7 @@ disagree, the ledger wins.
 tree `075df07dfd9a080c06ada295992aed934ce84937` (canonical tip `f1b11d0194c16c72946da2136fa3dec71abfa7ec`),
 release `v20-6a72ead81-r579`, tag `v20-6a72ead81-r579` on delivery `main` commit
 `ffc09dd277a4f274efde5d034ffec34d00cc8051`; personal fork `rdna-boosts` refreshed to `f1b11d019`;
-off-host ROCm 10.2 container worker build triggered on `radiance` at 02:27.
+off-host ROCm 10.2 container worker build pushed and verified (`--verify-only` exit 0, 6 tags resolve, full 11-arch module).
 
 | | |
 |---|---|
@@ -55,5 +55,5 @@ off-host ROCm 10.2 container worker build triggered on `radiance` at 02:27.
   `ctest test-tokenizers-ggml-vocabs` git-lfs pointer failure (REPORTED); pytest absent; `gate-park-idle-slots`
   E!=E1; `gate-moe-promise` fault-arm capture abort; `gate-moe-cache-cli` F SKIP; `gate-spec-draft-window`
   benign warning; stale anchors in `gate-loop-layer-split`/`gate-ffn-even-split` (new-base re-record owed).
-- **Container images:** ROCm 10.2 only, built/pushed off-host by the `radiance` worker watcher; confirm with
-  `scripts/build-containers.sh --verify-only` after the watcher reports push (record in WORKLOG 261221.002).
+- **Container images:** ROCm 10.2 only, built/pushed off-host by the `radiance` worker watcher; confirmed with
+  `scripts/build-containers.sh --verify-only` on `radiance` (exit 0, 6 tags resolve, full 11-arch module; record WORKLOG 261221.003).

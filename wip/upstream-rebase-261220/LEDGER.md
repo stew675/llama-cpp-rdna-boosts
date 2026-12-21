@@ -972,5 +972,5 @@ REPORTED as documented in WORKLOG 261221.001.  Cross-arch: fingon (gfx1100) and 
 PASS.
 
 **Release:** `release.json.release` = `v20-6a72ead81-r579` (tag annotated on `main` commit `ffc09dd2`); personal
-fork `rdna-boosts` refreshed to `f1b11d019`; off-host ROCm 10.2 container build worker started; TODO `#483`/`#484`
+fork `rdna-boosts` refreshed to `f1b11d019`; off-host ROCm 10.2 container build pushed and verified (6 tags, 11-arch module); TODO `#483`/`#484`
 filed (D403/D407); next free `#485`.

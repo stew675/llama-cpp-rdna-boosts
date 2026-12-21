@@ -16,6 +16,26 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.003 (r579) -- container publish verified on radiance; final state
+
+**Container verification.** The off-host `radiance` worker watcher (refreshed copy of `scripts/container-watch.sh`)
+fetched tag `v20-6a72ead81-r579`, built and pushed the ROCm 10.2 image (`build-v20-6a72ead81-r579.log`), and set
+`last-built=v20-6a72ead81-r579` at 04:01:45; `scripts/build-containers.sh --verify-only` on the worker returned
+exit 0: all 6 tags for the release resolve at `sha256:f7af95036c69` (`full-rocm-10.2`,
+`full-rocm-10.2-6a72ead81`, `full-rocm-10.2-v20-6a72ead81-r579`, `rocm-10.2`,
+`rocm-10.2-v20-6a72ead81-r579`, `latest`) and the shipped collective module
+`/app/libggml-multi-ar.so` covers every image architecture (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150
+gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).  Record: `~/.cache/rdna-boosts/r579-logs-new/container-verify.log`.
+
+**Final exit state.** Delivery repo `main` = `origin/main` (release commit `ffc09dd2` plus the trailing records
+commits), tag `v20-6a72ead81-r579` on `ffc09dd2`, `release.json.release` == tag, `validate-set.sh` PASS on final
+tree `075df07d`; `~/llama.cpp` clean on `rdna-boosts` @ `f1b11d019` (tree `075df07d`; `master` =
+`rebase-261220/up` = `6a72ead81`; `rebase-261220/carry` = `f99141965`, tree `075df07d`; no MERGE_HEAD or
+CHERRY_PICK_HEAD); personal fork `rdna-boosts` = `f1b11d019`; container tags resolve and carry the full 11-arch
+module.  TODO #483/#484 open; next free handle #485.
+
+**Records:** `WORKLOG.md` 261221.003; `wip/upstream-rebase-261220/{HANDOFF,LEDGER}.md`; `wip/CAMPAIGNS.md`.
+
 ## 261221.002 (r579) -- release actions: release.json v20-6a72ead81-r579, main merge/push, tag, fork rdna-boosts refresh, container worker publish started
 
 **What was published.** Release commit `ffc09dd277a4f274efde5d034ffec34d00cc8051` on delivery `main`
