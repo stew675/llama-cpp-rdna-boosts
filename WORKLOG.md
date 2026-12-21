@@ -16,6 +16,22 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.007 (wip) -- opened `wip/nemochonk-tensor-split/`: detailed plan for true `-sm tensor` support
+
+**What was created.**  A new OPEN `wip/` campaign (`README.md`, `PLAN.md`, `TENSORS.md`) scoping true tensor-split
+support for `LLM_ARCH_NEMOCHONK` (Nano/Flash plus the separate MTP draft), with no large-tensor mirroring
+shortcut and no `-sm relaxed-tensor` dependency.  Current state reproduced on the r580 tree: 3-device
+`-sm tensor` on `/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL` fails at model load with
+`LLAMA_SPLIT_MODE_TENSOR not implemented for architecture 'nemochonk'`; `-sm layer` remains the workaround
+(recorded 3-GPU decode/MTP anchor `48a3f7167b7e`).  The plan records the householder GDN layouts
+(`[r=3][heads][dim]` for `wk`/`wv`/`ssm_beta`, `ssm_conv1d` channels `16896`, head granularities 128/64),
+the missing `ssm_out.weight` fallbacks, the replay caches and replay `cache_r_l` repeated-segment-group
+decision, the Meta backend work (segmented split state through `MUL_MAT`, split-axis `CONCAT`, `RESHAPE`/
+`VIEW`/`TRANSPOSE`, `GATED_DELTA_NET`), the single-KV-head attention path, and the full validation/gate
+matrix.  Nothing in `patches/`, no block proposed, no TODO handle taken; promotion needs maintainer approval.
+
+**Records:** `WORKLOG.md` 261221.007; `wip/nemochonk-tensor-split/{README,PLAN,TENSORS}.md`; `wip/CAMPAIGNS.md`.
+
 ## 261221.006 (r580) -- release actions, fork refresh, container publish verified, issue #583 answered and closed
 
 **What was published.** Delivery `main` release commit `f283baeb0dc18df0879d391c1f36ebb998b333f6` with annotated
