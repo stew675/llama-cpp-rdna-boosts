@@ -142,7 +142,7 @@ start_server() { # tag, hc16 (0|1)
         --cpu-range 1-15 --threads-http 4 --load-mode mmap --cache-ram 8192 --ctx-size 262144 \
         --flash-attn auto --temperature 1.0 --batch-size 2048 --ubatch-size 2048 --n-gpu-layers all \
         --no-kv-unified --cache-type-k f16 --cache-type-v f16 --ctx-checkpoints 64 --cache-idle-slots \
-        --reasoning-preserve --checkpoint-min-step 4096 --reasoning-budget 32768 --lazy-mode mlock \
+        --reasoning-preserve --checkpoint-min-step 4096 --reasoning-budget 32768 --lazy-mode on \
         --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-mtp-vocab 65535 \
         > "$KEEPOUT/$tag.log" 2>&1 &
     spid=$!

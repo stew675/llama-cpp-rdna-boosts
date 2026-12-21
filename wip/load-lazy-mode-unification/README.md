@@ -1,7 +1,8 @@
 # load-mode / lazy-mode unification — one transport axis, one lazy-policy axis, and the row-granular PLE manager
 
-**Status: OPEN scoping / design note (v0.2, 2026-12-19; opened from the PR #572 review).  Nothing in
-`patches/`, no block proposed, no `TODO` handle yet (a `TODO` row needs the maintainer's approval first).**
+**Status: OPEN implementation in the working chain (v0.2 design 2026-12-19; first implementation cut
+2026-12-21 on branch `load-lazy-mode-unification` in `~/llama.cpp`).  Nothing in `patches/` yet — the block
+shape is still a maintainer decision; no `TODO` handle yet.**
 This campaign is the design record for replacing the overlapping `--load-mode`, `--lazy-mode` and managed
 PLE-reader mechanisms with one transport authority and one row-granular PLE management system, and for
 folding the `ple-residency` campaign's row store and read-ahead lessons into it.
@@ -306,3 +307,83 @@ without the same approval.
   to the current tree.
 * PR #572's Win32 DirectIO and mapping-release code is the contributor's work: if used, credit
   `zhq445078388` (`yikuaier <445078388@qq.com>`) in the shipping patch and `CONTRIBUTORS.md`.
+
+## 7. Implementation progress — 2026-12-21 session (branch `load-lazy-mode-unification` in `~/llama.cpp`)
+
+**Status: first implementation cut done in the working chain, not yet re-cut into `patches/` (the block shape is
+still the maintainer's decision).**  The focus model for this cut is `/llm/models/Qwen4/35B-A3B/Q8_0/`; the
+Qwen3.8 Flash-Next IQ3_XXS shape is the next validation target.
+
+### What landed in the working chain
+
+* **Axes / CLI / API:** `--lazy-mode` is `off` / `auto` / `on` only; `--lazy-size N` (MiB, default 0 = unbounded)
+  and `--lazy-threshold N` (MiB, default 4096) are new options with env aliases `LLAMA_LAZY_SIZE_MIB` /
+  `LLAMA_LAZY_THRESHOLD_MIB`; `llama_model_params` gained `lazy_size_mib` and `lazy_threshold_mib`;
+  `llama_lazy_mode` keeps `OFF=0/AUTO=1/ON=2` and removes `MLOCK`/`MLOCKR`; `--lazy-mode mlock`/`mlockr` is rejected
+  with a migration message naming `--lazy-mode off`/`on` and `--load-mode mlock`.  `LLAMA_LAZY_BUF_MB` and
+  `LLAMA_LAZY_MLOCK_RESERVE_MIB` log retirement notices naming `--lazy-size`/`LLAMA_LAZY_SIZE_MIB`.
+  Generated CLI docs were regenerated (`llama-gen-docs`).
+* **Policy:** `lazy_read::wants()` is the one predicate (off = never; auto = only above threshold; on = always).
+  `off` and auto-below are ordinary tensors under `--load-mode` (`add_resident` and its mapping bypass are gone).
+  The AUTO->OFF downgrade when `!use_mmap` and the `--lazy-mode mlock` pin machinery (`llama-loader-mlock.cpp`,
+  `lazy.pin`, `mlock_ranges`, `llama_mlock::release`) are removed.  `--lazy-mode on` unbounded no longer forces
+  mmap: qwen4exp uses the mapping path only for `mmap`/`mmap+mlock`/`auto`-resolved-mmap, and a read-through
+  manager for buffered/dio/none/non-mmap-auto.
+* **Unified manager (`src/llama-lazy-reader.{h,cpp}`):** row-granular store replacing the 4 KiB page arena:
+  open-addressed row index, clock-LRU row slots, persistent I/O workers, per-row readiness and gather pinning,
+  multi-context serialisation, best-effort pool pinning with pageable fallback, headroom refusal of an
+  impossible cap, bounded budget accounting for slots + index + worker scratch, cache/fallback/prefetch/eviction
+  census, and `prefetch()` (token order preserved).  Unbounded mode has no arena and reads rows through the
+  selected transport.  Transports: POSIX buffered `pread` and `O_DIRECT` (sector-aligned bounce, short-EOF
+  handling), Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` with sector alignment/EOF handling and
+  buffered fallback, plus the PR #572 Windows mapping release (`@zhq445078388` credit owed if this ships).
+* **Bounded transport rule:** bounded qwen4exp tables open a dedicated unbuffered handle (also under
+  `--load-mode mmap`/`buffered`/`none`); if unbuffered I/O is refused, or host headroom cannot support the
+  reservation, the cap is **declined with a WARN** and the manager falls back to unbounded `on`.  No abort/OOM.
+* **qwen4exp integration:** reader hooked into `load_arch_tensors`; `ple_prefetch(const llama_batch_ext &)` is a
+  new model virtual called once per `llama_context::decode()` batch, using a factored `qwen4exp_ple_rows()` hash
+  shared with `set_input()`.
+* **Fit/residency arithmetic:** `weights_resident_bytes()` charges `min(N, marked table bytes)` once per model
+  for the bounded pool, 0 for unbounded, and full bytes for `off`/auto-below; `memory_breakdown()` also reports
+  the bounded pool as host RAM.  The loader only builds a mapping for tensors that really use it (separate
+  `mapping_tensors` vs prefetch-excluded `ranges`).
+* **Tests/gates:** `tests/test-lazy-reader.cpp` rewritten for the row store (unbounded, bounded, eviction,
+  prefetch, O_DIRECT, declined-too-small budget, threaded gather); `test-llama-archs` fixture uses
+  `lazy_mode=ON` + `lazy_size_mib`; `scripts/gate-mmb-hc16.sh` uses `--lazy-mode on` instead of removed `mlock`.
+
+### Verification on Qwen4 35B-A3B Q8_0 (gfx1201 x3, `--load-mode mmap` unless noted)
+
+* **W0 baseline (pre-change r578):** `off` rss 23.8 GiB / 16.1 s; `auto`/`on` rss 2.59 GiB / 11.4 s; `mlock` and
+  `mlockr` measured identical to `on` (their pin path was inert).  PLE table = 20 752 MiB.
+* **Post-change text identity:** six arms — `off` (mmap), `auto` (mmap), `auto --lazy-threshold 30000` (bypass),
+  `on --lazy-size 64` (mmap, bounded O_DIRECT), `on --load-mode buffered` (unbounded buffered manager), and
+  `on --load-mode dio` (unbounded direct manager) — all produced **91 chars, sha `791f304ef947`**.
+  `off` rss fell to 2.59 GiB (ordinary mapped tensor, no resident copy); bounded 64 MiB rss ~2.64 GiB.
+  Bounded run census: `budget 67108862 bytes`, prefetch/hits/misses non-zero, 0 fallbacks/evictions on the
+  short prompt.  `--lazy-size 200000` declined with a WARN (`MemAvailable` headroom) and fell back to unbounded
+  mapped `on`.  Env aliases and CLI-over-env precedence verified (`LLAMA_LAZY_SIZE_MIB=64` + CLI 128 -> 127 MiB).
+* **Tests:** `test-lazy-reader` PASS, `test-arg-parser` PASS, `test-llama-archs -a qwen4exp` PASS.
+  (`test-llama-archs -a gemma4` aborts in `gemma4_prune::set_input` identically on the unmodified baseline tree —
+  pre-existing, not from this change.)
+
+### Still open / next session
+
+1. **Next-chunk lookahead for `batch == ubatch`:** the current prefetch covers one decode batch (multi-ubatch
+   `n_batch > n_ubatch` and MTP verify) via `llama_context::decode()`; the `common/` and `tools/server` seam
+   that predicts chunk k+1 before `decode()` chunk k (the delivered `-b 6144 -ub 6144` shape) is **not yet
+   wired**.  Needs a small public model prefetch API (tokens + positions) and calls from the server prompt
+   assembly / `common_prompt_batch_decode`.
+2. **Polish against the design text:** decide whether to retire `TENSOR_SKIP_MANAGED`/`add_range()` entirely by
+   moving qwen4exp's manager-owned table into the loader's `TENSOR_READ_LAZY` path (currently the manager owns
+   the reader and the metadata-only tensor still uses `TENSOR_SKIP_MANAGED`); port prefetch/read-ahead to the
+   other three `TENSOR_READ_LAZY` arches explicitly (today they log the fallback).
+3. **Unbounded manager prefill dequant:** `gather()` currently dequantizes on the calling thread; the mapped
+   host-gather path retains its thread fan-out.  Measure and parallelise if the bounded/unbounded non-mmap
+   prefill rate needs it.
+4. **Validation matrix:** Qwen3.8 Flash-Next IQ3_XXS (`/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/`), bounded
+   pool on long prompts with evictions/prefetch drops, KLD/prefill-logits, load-mode matrix, idle-box timing,
+   Windows `dio` unit tests + contributor R9700 validation (PR #572).
+5. **Delivery cut:** update `ENVIRONMENT.md` §4/§19, `DIAGNOSTIC.md` §4/§19, `INVARIANTS.md` r434, the
+   block/`patches/README.md` notes, `CONTRIBUTORS.md` credit for PR #572's Win32 engine/mapping release, and
+   `WORKLOG.md`; add/update the lazy-mode gate; re-cut into the maintainer-approved block (block shape decision
+   still required before touching `patches/`).
