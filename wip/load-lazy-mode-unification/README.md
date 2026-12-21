@@ -1,8 +1,9 @@
 # load-mode / lazy-mode unification — one transport axis, one lazy-policy axis, and the row-granular PLE manager
 
 **Status: OPEN implementation in the working chain (v0.2 design 2026-12-19; first implementation cut
-2026-12-21 on branch `load-lazy-mode-unification` in `~/llama.cpp`).  Nothing in `patches/` yet — the block
-shape is still a maintainer decision; no `TODO` handle yet.**
+2026-12-21 and follow-up lookahead/loader-polish cut 2026-12-21 on branch `load-lazy-mode-unification` in
+`~/llama.cpp`).  Nothing in `patches/` yet — the block shape is still a maintainer decision; no `TODO`
+handle yet.**
 This campaign is the design record for replacing the overlapping `--load-mode`, `--lazy-mode` and managed
 PLE-reader mechanisms with one transport authority and one row-granular PLE management system, and for
 folding the `ple-residency` campaign's row store and read-ahead lessons into it.
@@ -369,6 +370,75 @@ Qwen3.8 Flash-Next IQ3_XXS shape is the next validation target.
 * **Tests:** `test-lazy-reader` PASS, `test-arg-parser` PASS, `test-llama-archs -a qwen4exp` PASS.
   (`test-llama-archs -a gemma4` aborts in `gemma4_prune::set_input` identically on the unmodified baseline tree —
   pre-existing, not from this change.)
+
+
+### Follow-up session — 2026-12-21 (lookahead seam, loader-owned manager, parallel gather)
+
+**Working chain:** `~/llama.cpp` branch `load-lazy-mode-unification`, commit after `3022ae8d5`; delivery
+record updated in this file only (not cut into `patches/`).
+
+* **Next-chunk lookahead seam (W3):** added the public `llama_ple_prefetch` request and
+  `llama_model_prefetch_ple` / `llama_context_prefetch_ple` APIs (`include/llama.h`, `src/llama.cpp`),
+  with a model virtual implemented by qwen4exp (`src/models/qwen4exp.cpp`) that hashes the next chunk's
+  tokens with their positions and preceding-token history using the same `qwen4exp_ple_rows()` helper as
+  the gather.  Wired before the current decode in `common/common.cpp` (`common_prompt_batch_decode`,
+  called from `tools/completion/completion.cpp`) and at the end of the server's `pre_decode()` prompt
+  assembly (`tools/server/server-context.cpp`), per slot and stopping at media placeholders.  The
+  existing `llama_context::decode()` batch prefetch stays for multi-ubatch and MTP verify.
+* **Loader-owned unified manager (polishes §2.5):** `TENSOR_SKIP_MANAGED` and
+  `lazy_read::add_range()` are removed.  `lazy_read::add()` now owns the `TENSOR_READ_LAZY` decision and
+  reader creation for the manager-capable arch (qwen4exp): `none` (ordinary tensor), `mapping` (model
+  mapping path, including unbounded+mapped), or `managed` (metadata-only tensor, no data allocation; the
+  reader is exposed via `ml.lazy.reader`).  qwen4exp's load block is reduced to one `create_tensor(...,
+  TENSOR_READ_LAZY)` call plus `lazy_reader = ml.lazy.reader`.
+* **Unported `TENSOR_READ_LAZY` arches (`deepseek41`, `gemma4`, `hy-v4-flash`):** kept on the explicit
+  model-mapping fallback; the loader warns that the arch has no unified-manager integration yet and that
+  explicit `--lazy-mode on` is not honoured there.  Porting them is still follow-up work (they have no
+  local weights here).
+* **Parallel gather dequant:** `llama_lazy_reader::gather()` now fans out prompt-sized per-row
+  dequantization across threads (bounded path after all slots are ready; unbounded path also spreads the
+  transport reads with per-worker scratch) using the same `LLAMA_PLE_THREADS` ceiling / one-thread-per-
+  4096-rows rule as the mapped host gather; decode-sized gathers stay on the calling thread.
+
+### Verification (follow-up session, gfx1201 x3, `HIP_VISIBLE_DEVICES=0,1,2`, `ROCBLAS_USE_HIPBLASLT=0`)
+
+* **Qwen4 35B-A3B Q8_0** (`-c 8192 -b 6144 -ub 6144`, fixed prose prompt): `off`, `auto`,
+  `auto --lazy-threshold 30000` (bypass), `on --lazy-size 64`, `on --load-mode buffered`,
+  `on --load-mode dio` -> all **89 chars, sha `3b97c5f1e776`**.  Bounded 64 MiB census:
+  `1000 hits, 112 misses, 132736 bytes read, 864 prefetched`, budget 67108862 B, pinned.
+  `on --load-mode buffered` prompt ~3237 t/s vs ~3475 `off`; `dio` ~1482 t/s on that short prompt
+  (per-row unbuffered overhead; text identical).
+* **Bounded eviction/prefetch-drop on a long diverse prompt** (~18k tokens, `-c 32768 -b 6144 -ub 6144`,
+  `on --lazy-size 4`): text identical to `off` (`51 chars sha=b7ac86fae185`); census
+  `35414 hits, 252265 misses, 43496472 bytes read, 67562 prefetched, 510438 prefetch dropped,
+  297476 evictions, 0 fallbacks`, budget 4194201 B, pinned.
+* **Cap decline:** `on --lazy-size 200000` (195 GiB) on Qwen4 declined with the headroom WARN, fell back
+  to unbounded mapped `on`, text `3b97c5f1e776`.
+* **Qwen3.8 Flash-Next IQ3_XXS** (`-c 8192 -b 6144 -ub 6144`, `-n 16`): `off`, `auto`,
+  `auto --lazy-threshold 30000`, `on --lazy-size 64`, `on --load-mode buffered`, `on --load-mode dio`
+  -> all **101 chars, sha `a54ec7c7de1e`**.  Bounded 64 MiB census: `1176 hits, 112 misses, 126720 bytes
+  read, 1296 prefetched`, 0 drops/evictions, budget 67108799 B, pinned.
+* **Server prompt-assembly seam smoke:** `llama-server` Qwen4 `-c 32768 -b 6144 -ub 6144 --lazy-mode on
+  --lazy-size 64` on an 18 075-token prompt completed; census `282840 hits, 24 misses, 37599512 bytes
+  read, 276443 prefetched, 0 drops/evictions`.
+* **Tests/gates:** `test-lazy-reader` PASS, `test-arg-parser` PASS, `test-llama-archs -a qwen4exp` PASS
+  (6/6, `gemma4` remains the known pre-existing failure).  `scripts/gate-ple-advise-once.sh` PASS
+  13/13 on Qwen4 (`ref`/`off` 177 chars sha `929084967b01`, `dec`/`decoff` 156 chars
+  sha `ecad54757071`, 1 reclaim reset, no GPU faults).
+
+### Remaining after follow-up session
+
+1. **Delivery cut:** still blocked on the maintainer's block-shape decision; then update
+   `ENVIRONMENT.md` §4/§19, `DIAGNOSTIC.md` §4/§19, `INVARIANTS.md` r434, `patches/README.md` block notes,
+   `CONTRIBUTORS.md` (PR #572 `zhq445078388` / `yikuaier <445078388@qq.com>` credit), `WORKLOG.md`, and
+   cut/update the lazy-mode gate.
+2. **Other `TENSOR_READ_LAZY` arches:** port `deepseek41` / `gemma4` / `hy-v4-flash` gather+prefetch to
+   the unified manager (or keep the documented/warned mapping fallback); no local weights for them here.
+3. **Further validation:** prefill-logit KLD on the manager paths, idle-box timing comparison for the
+   lookahead seam, bounded long-prompt Flash-Next eviction/prefetch-drop, Windows `dio` unit tests and
+   the contributor's R9700 arms.
+4. The unbounded `--load-mode dio` prefill path is still per-row unbuffered reads (text-exact, slower on
+   small prompts); sub-page O_DIRECT coalescing from §2.7 remains follow-up if timing shows it matters.
 
 ### Still open / next session
 
