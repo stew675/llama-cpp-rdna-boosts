@@ -1,4 +1,4 @@
-From be6bf5de34380c0f7245d91398110d2784903b54 Mon Sep 17 00:00:00 2001
+From 320b827f4b08a5c68eb9b04b49306f35b4e38f06 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -223,7 +223,7 @@ hint for its token-count floors (`mmb_min_t` / `bf16_min_t` / the GSU3 admission
 seqpar token-local GEMM picks the same MMB family as the full-token OFF graph.  Fixes the Qwen4
 shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.000000 / 100.000 %).
 ---
- ggml/src/ggml-backend-meta.cpp                |   19 +-
+ ggml/src/ggml-backend-meta.cpp                |   13 +
  ggml/src/ggml-cuda/common-context.cuh         |    4 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   12 +
  ggml/src/ggml-cuda/hyperconn.cu               |    2 +
@@ -236,7 +236,7 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   38 +
  ggml/src/ggml-cuda/mmq.cu                     |   19 +
  ggml/src/ggml-cuda/mmq.cuh                    |   37 +-
- ggml/src/ggml-cuda/mmvf.cu                    |    5 +
+ ggml/src/ggml-cuda/mmvf.cu                    |    3 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |  537 ++
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   14 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  430 +-
@@ -247,7 +247,7 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops/fusion.cpp             |    8 +
  tests/test-backend-ops/gemm.cpp               |   24 +
- 24 files changed, 15283 insertions(+), 80 deletions(-)
+ 24 files changed, 15276 insertions(+), 79 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -256,7 +256,7 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 5a8f6146d..2eba743e4 100644
+index 8a08d32a4..c60e59374 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
 @@ -4,6 +4,7 @@
@@ -267,26 +267,19 @@ index 5a8f6146d..2eba743e4 100644
  
  #include <algorithm>
  #include <cassert>
-@@ -173,7 +174,9 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
+@@ -173,9 +174,11 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
      for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
          ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
          if (simple_ev == nullptr) {
 +            for (ggml_backend_event_t e : ev_ctx->simple_events) {
                  ggml_backend_event_free(e);
-+            }
              delete ev_ctx;
              return nullptr;
-         }
-@@ -250,6 +253,8 @@ static bool ggml_backend_meta_device_offload_op(ggml_backend_dev_t dev, const gg
-     if (op->op != GGML_OP_MUL_MAT_ID) {
-         return false;
++        }
+         ev_ctx->simple_events.push_back(simple_ev);
      }
-+    return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),
-+        [op](ggml_backend_dev_t simple_dev) { return ggml_backend_dev_offload_op(simple_dev, op); });
- }
- 
- static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-@@ -271,8 +276,18 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
+     return new ggml_backend_event{dev, ev_ctx};
+@@ -272,8 +275,15 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
      return true;
  }
  
@@ -296,24 +289,13 @@ index 5a8f6146d..2eba743e4 100644
 +// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
 +// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
 +// gather or take the serial upload.
-+static void ggml_backend_meta_device_slab_stage_set(ggml_backend_dev_t dev, bool arm) {
      ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
-+    for (ggml_backend_dev_t d : ctx->simple_devs) {
          ggml_backend_dev_slab_stage_set(d, arm);
-+    }
 +}
  
  static size_t ggml_backend_meta_device_slab_stage_region(ggml_backend_dev_t dev) {
      // the LARGEST child region: the context only asks "is anything carved?" (to decide a layout drop), and any
-@@ -396,7 +411,6 @@ size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
-     return meta_dev_ctx->simple_devs.size();
- }
- 
--static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
- ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index) {
-     GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
-     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
-@@ -550,6 +564,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
+@@ -551,6 +561,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
      return margin_pct == SIZE_MAX ? 0 : margin_pct;
  }
  
@@ -346,7 +328,7 @@ index 2f9a60dde..465dc3939 100644
      std::vector<q8_1_cache_entry> q8_1_cache;
      size_t q8_1_arena_pos = 0;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index dc107bf29..69f7dc0fc 100644
+index 5b6c4d3bf..5807bc427 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,5 +1,7 @@
@@ -365,7 +347,7 @@ index dc107bf29..69f7dc0fc 100644
  #include "ggml-cuda/cpy-batch.cuh"
  #include "ggml-cuda/mm.cuh"
  #include "ggml-cuda/mmvf.cuh"
-@@ -1535,9 +1538,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
+@@ -1532,9 +1535,13 @@ static std::atomic<int> ggml_cuda_lock_counter;
  static void ggml_cuda_async_input_flush_done(int device, cudaStream_t stream);   // GGML_CUDA_ASYNC_INPUT_LAZY_DONE, below
  
  ggml_backend_cuda_context::~ggml_backend_cuda_context() {
@@ -379,7 +361,7 @@ index dc107bf29..69f7dc0fc 100644
      ggml_cuda_slab_log_stats(device, "context-exit");
  
      if (q8_1_arena != nullptr) {
-@@ -1579,6 +1586,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1576,6 +1583,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
          }
      }
          // the routed-expert k-quant GEMM census (GGML_CUDA_MOE_KQ_CENSUS=1): see moe_kq_census in common.cuh
@@ -390,7 +372,7 @@ index dc107bf29..69f7dc0fc 100644
      h2d_stage_free();
  
      for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
-@@ -1765,6 +1776,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
+@@ -1762,6 +1773,7 @@ static void ggml_cuda_async_input_drain(int device);   // GGML_CUDA_ASYNC_INPUT_
  static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
      ggml_cuda_async_input_drain(ctx->device);   // a queued upload into this buffer must not run after it is freed
@@ -14198,21 +14180,22 @@ index 000000000..d0675208d
 +bool ggml_cuda_moe_kq_launch(const ggml_cuda_moe_kq_args & a, cudaStream_t stream);
 +void ggml_cuda_moe_kq_check(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_kq_args & a, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index 6ebc5e610..c1b71d09c 100644
+index 4cb69e5e0..7105ec455 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
-@@ -1,7 +1,10 @@
+@@ -1,8 +1,11 @@
  #include "common-arch.cuh"
  #include "common-context.cuh"
  #include "common-rdna-host.cuh"
 +#include "mmq.cuh"
  #include "mmq-config.cuh"
 +#include "mmq-moe-kq-f16.cuh"
+ #include "mmq-few.cuh"
 +#include "mmb.cuh"
  #include "mmvq.cuh"
  #include "quantize.cuh"
  #include "mmid.cuh"
-@@ -195,6 +198,8 @@ static int ggml_cuda_mmq_get_J_best(
+@@ -196,6 +199,8 @@ static int ggml_cuda_mmq_get_J_best(
          int * nthreads_best = nullptr) {
      int J_best        = 0;
      int nthreads_best_local = 0;
@@ -14221,7 +14204,7 @@ index 6ebc5e610..c1b71d09c 100644
      if (nthreads_best != nullptr) {
          *nthreads_best = nthreads_best_local;
      }
-@@ -899,6 +904,13 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+@@ -900,6 +905,13 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
      const bool both_muls = node->src[0] && node->src[1] && node_next && node_next->src[0] && node_next->src[1] &&
          node_next->op == node->op;
      const bool mmb_pair_taken = both_muls &&
@@ -14235,7 +14218,7 @@ index 6ebc5e610..c1b71d09c 100644
      if (pair_off || mmb_pair_taken ||
              !(node->op == GGML_OP_MUL_MAT_ID ? !disable_pair_routed : (node->op == GGML_OP_MUL_MAT && !disable_pair_dense)) ||
              i + 1 >= cgraph->n_nodes) {
-@@ -961,12 +973,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
+@@ -966,12 +978,16 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
      // an MMB reader, in which case folding this GLU into the mmq quantize would read a dead F32 row).
      const ggml_tensor * down = cgraph->nodes[i + 1];
      const bool mmb_glu_taken = down->op == GGML_OP_MUL_MAT_ID && down->src[0] && down->src[1] && down->src[2] &&
@@ -14252,7 +14235,7 @@ index 6ebc5e610..c1b71d09c 100644
      const bool has_ids = next->op == GGML_OP_MUL_MAT_ID;
      if (!(has_ids || next->op == GGML_OP_MUL_MAT)) {
          return 0;
-@@ -1030,6 +1046,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
+@@ -1035,6 +1051,9 @@ int ggml_cuda_mul_mat_q_swiglu_dense_try_fuse(ggml_backend_cuda_context & ctx, c
          return 0;
      }
      ggml_tensor * next = cgraph->nodes[i + 1];
@@ -14334,7 +14317,7 @@ index b3a8965c6..5451c324c 100644
      }
  
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 753ef096f..87ff14119 100644
+index bfea0af10..83cd5c91a 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -8,6 +8,8 @@
@@ -14346,23 +14329,7 @@ index 753ef096f..87ff14119 100644
  #include "convert.cuh"
  #include "fwht.cuh"
  
-@@ -705,6 +707,7 @@ static void mul_mat_vec_f_switch_fusion(
-     if (fusion.sma_dst != nullptr) {
-         if constexpr (!is_multi_token_id && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
-             ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, false, true, float>, launch_params,
-+                x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
-                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
-             return;
-@@ -715,6 +718,7 @@ static void mul_mat_vec_f_switch_fusion(
-     if (fusion.gb_x2 != nullptr) {
-         if constexpr (!is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
-             ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, true, false, float>, launch_params,
-+                x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
-                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
-             return;
-@@ -1708,6 +1712,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1712,6 +1714,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t nt    = y->ne[1];
      if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
@@ -16203,7 +16170,7 @@ index 000000000..688841d72
 +    return true;
 +}
 diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
-index 3f1862ec8..1fccd3b44 100644
+index f85a580d3..70c12f199 100644
 --- a/tests/test-backend-ops/fusion.cpp
 +++ b/tests/test-backend-ops/fusion.cpp
 @@ -5108,6 +5108,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)

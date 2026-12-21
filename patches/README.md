@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261221.015 amendment (r584, issue #592, @ozrix84): restore RDNA few-row WMMA for the 9..16-column class, fix iSWA derived-mask reuse and dense pair-fusion bypass (`0003` + `0007` + `0012`)
+
+**What it carries.**  (1) Block `0007` restores upstream's RDNA few-row WMMA device code, launchers and quantizer layout in `ggml/src/ggml-cuda/mmq-few.cu` and `quantize.cu`/`quantize.cuh`, with the selector window clamped to **9..16 columns** (`min_ncols = max(9, range.x)`): W=1..8 remains the single MMVQ family (`GREEDY-PURITY.md` invariant 1) and W=16 draft/verify takes `mul_mat_q_few_wmma`.  The retired `GGML_CUDA_MMQ_FEW_WMMA` stays unread.  (2) Block `0003` makes `ggml_cuda_mul_mat_q_pair_try_fuse()` decline when either dense node is claimed by `ggml_cuda_should_use_mmq_few()` (include from `mmq-few.cuh`), so the Q/K/V and ffn gate/up pair fusion no longer bypasses few-row WMMA and falls through to plain MMQ at W=16.  (3) Block `0012` fixes `llm_graph_input_kq_derived::can_reuse()` (`src/llama-graph.cpp/.h`) to resolve iSWA, hybrid-iSWA and DSA-iSWA wrappers through the recorded subcache (MAIN/BASE/SWA), restoring graph reuse on the reporter's iSWA target and DFlash draft (`graphs reused = 1` -> 8/8 short, 150/160 long) with identical greedy text.
+
+**Placement.**  No block added or renumbered.  The line ownership was re-derived on the amended chain with `scripts/recut-chain.py` (`--temp-owner` mapped `src/llama-graph.{cpp,h}` to `0012`, `mmq-few.cu`/`quantize.{cu,cuh}` to `0007`, `mmq.cu` to `0003`); the re-cut tip tree matches the working tree `c66b4121efffc0724ba2bbae68e40d321e570e42`.  Two ownership-reconciliation rows were appended to `FILE-SET-RETIREMENTS.tsv` for the r583 -> r584 transition (`GGML_CUDA_ALLREDUCE` base-unchanged line attribution, `topk-moe.cu` block 0004 shrinkage); final content is unchanged.
+
+**Verified.**  gfx1201/ROCm 10.2: `test-logits-width-probe` PASS worst maxdiff 0 on Glimmer Q4_K_XL P=256 and Qwen3.8-27B Q4_K_M P=512 (flat+boundary, W=1..8); `test-backend-ops test -o MUL_MAT` Q4_K/Q5_K/Q6_K/IQ4_NL 484/484; same-seed greedy text identical to base on Glimmer target plain and `draft-dflash2 n_max 15` (`sha256 14b7cfe8...`, 235 chars) and on Qwen3.8-27B Q4_K_M (`59ae16a5...`); canonical `gate-prefill-logits.sh` 0.000000 / 100.000 %; `gate-spec-purity.sh --no-probe --no-four-axis` PASS (q8_0 and bf16 3-device tensor); `validate-set.sh` PASS (strict 21/21, tree `c66b4121...`, closure within ratchet, hub churn 0); target `llama-bench -p 16` 342.8 -> 362.1 t/s (base 368.3); reporter quick decode 41-52 -> 68 t/s vs base 68.7.  gfx1100 (`fingon`) and gfx1151 (`halo`) remote builds + width-probe/coherence arms recorded in `WORKLOG.md` 261221.015/.016.
+
+**Credit:** @ozrix84 reported issue #592 with the model/drafter pair and `graphs reused = 1` signal; register row in `CONTRIBUTORS.md`.
+
 ### 261221.012 amendment (r583, issues #595 + #596, @PavelStoyan0v): RDNA4 head-128 GQA-16 prefill WMMA path and RDNA4 IQ3_S MMVQ LDS grid + dequantize-once (`0004` + `0007` + `0012` + `0014` + `0016`)
 
 **What it carries.**  Issue #595 adds an RDNA4 head-128 GQA-16 WMMA path with `ncols2 = 16` (folds the 16 query heads per KV head into one KV pass) for the four K/V pairs `f16-f16`, `q8_0-q8_0`, `q4_0-q4_0`, `q8_0-q4_0`.  **Fixed from the submission:** it is **prefill-only** (`Q > 8`): the submitted decode/verify arm measured slower than the existing tile/band dispatch on gfx1201 (e.g. q8_0 kv=2048/32768 nb=1: 33.0/100.2 us against 11.3/80.6 us) and its per-width `ncols1` (1/2/4) with query-width-dependent stream-k tile counts broke the `GREEDY-PURITY.md` §36 width-purity contract; decode/verify is therefore untouched.  `GGML_HIP_FA_GQA16_WMMA` is `auto` (default: `q8_0-q8_0` only, where pp512/pp2048 measured ~+0.3-0.4 %, kernel +0.3-0.9 %), `1` forces the other three pairs, `0` disables it.  The generator (`generate_cu_files.py`) now emits the 128/128 `ncols2=16` cases for those four pairs (all three `ncols1` the runtime branches reference), the 12 instance files carry the case, and `fattn.cu` gains the policy helpers, `ncols2_max` arm, `case 16:` dispatch and the prefill gate.  Issue #596 adds the RDNA4 IQ3_S MMVQ fast path in `mmvq-ksplit-body.inc`: cooperatively stage `iq3s_grid[512]` into 2 KiB LDS once per workgroup and hoist `block_iq3_s` unpacking (`qs`, `qh`, `signs`, `scales`, `d`, grid lookups) outside the `ncols_dst` column loop for both primary and fused `gate` matrices.  Arithmetic is unchanged and same-seed greedy text is identical (`163 chars sha=e3cacbbc5036` on Qwen3.8-27B UD-IQ3_S); measured gfx1201 Qwen3.8-27B UD-IQ3_S pp1 +12 %, pp8 +44 % (verify width), pp2048 flat, tg128 +0.7 %.
@@ -3996,7 +4006,8 @@ RDNA3_5-only default-on policy override; r531 reproduced the unpinned gfx1151 wi
 uniform W=1 extension costs ~25 % decode, and deleted the arm, its quantizer WMMA layouts/helpers and the
 `GGML_CUDA_MMQ_FEW_WMMA` variable (retirement row in `FILE-SET-RETIREMENTS.tsv`).  NVIDIA's non-WMMA few-row path is
 untouched.  Details and the all-arch gate table: 261215.007 amendment above; `DIAGNOSTIC.md` §34.2; `INVARIANTS.md`
-r531.
+r531.  **r584 restores the arm for the 9..16-column class only** (261221.015 amendment; `DIAGNOSTIC.md` §34.3):
+W=1..8 remains the single MMVQ family, the retired env stays unread.
 
 **r442 (contributor PR #438, @briansp2020): a pipeline fill waits on its OWN backend's slot, not on the
 buffer's previous filler.**  This block owns the scheduler's fill helper (`sched_pipe_issue`, where the ring slot
@@ -4492,6 +4503,10 @@ GDN launch produces (`ggml_cuda_gdn_ng_arm` / `_skip`) and accepts the merged qk
 `DIAGNOSTIC.md` §49.
 
 ### `0012` — F5 · the model/loader/graph/context seams
+
+**r584 amendment (issue #592):** `llm_graph_input_kq_derived::can_reuse()` resolves the recorded subcache
+(MAIN/BASE/SWA) through iSWA, hybrid-iSWA and DSA-iSWA wrappers, so a derived-mask graph on an iSWA model reuses
+instead of rebuilding; graph reuse/arithmetic only, text identical (261221.015).
 
 **r573 amendment (contributor PR #566, @zhq445078388).** The `stage_upload` / `stage_gather` interface carries `tail_zero` and documents the zeroing contract; `sched_stage_tensor_alloc_size()` sizes packed pipeline entries from the target device buffer type and `stage_upload` receives `tail_zero`; Meta `stage_input` reserves each slice's padded `alloc_bytes` and passes the tail; `stage_upload`'s plain fallback zeroes its tail.
 

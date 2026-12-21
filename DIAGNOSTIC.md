@@ -1338,17 +1338,23 @@ switch either (it is a config-table row, like the Strix Halo and head-512 rows).
 
 ---
 
-## 34. Upstream's RDNA few-row MMQ WMMA arm — REMOVED in r531 (was off inside the decode/verify band, block 07, r383)
+## 34. Upstream's RDNA few-row MMQ WMMA arm — RESTORED for the 9..16-column class in r584 (W=1..8 stays MMVQ; block 0007)
+
+**Current state (r584, GitHub issue #592).**  The RDNA3/RDNA4 few-row WMMA kernel is **restored for the
+9..16-column class only** (`min_ncols = max(9, mmq_few_wmma_ncols_range.x)`), so W=1..8 keeps the delivery's single
+MMVQ family (`GREEDY-PURITY.md` invariant 1 intact) and a W=16 draft/verify batch (`--spec-draft-n-max 15`) takes
+`mul_mat_q_few_wmma`.  It is default-on with no environment variable (the retired `GGML_CUDA_MMQ_FEW_WMMA` stays
+unread).  The dense pair-fusion matcher also stands down when either node is few-row-claimed (`mmq.cu`, block 0003),
+and the derived-kq-mask reuse resolves iSWA/hybrid wrappers (`llama-graph.cpp/.h`, block 0012), so Glimmer's
+verify/draft graphs reuse instead of rebuilding (`graphs reused = 1` -> ~150).  Measurements, the op oracle and the
+width-purity proof are in §34.3.  The history below (§34.1/§34.2) records the r531 removal that this supersedes.
 
 Upstream `8d19519d4` (`#32224`) ported the few-row MMQ kernel to RDNA3/RDNA4 with 16x16x16 int8 WMMA and made
 it **default-on** for a dense `MUL_MAT` from a per-type column window (`mmq_few_wmma_ncols_range`: Q4_K/Q5_K
-from 3 columns, Q6_K from 5, IQ4_NL from 6; up to 16).  Those widths are the delivery's **decode/verify
-band**, so upstream's arm is a *width-dependent kernel family inside the band*: a W=1 or W=2 decode keeps
-MMVQ and a W>=3 verify takes `mmq_few_wmma`.  `GREEDY-PURITY.md` invariant 1 forbids exactly that, and purity
-outranks throughput (invariant 5), so the arm was **off by default** in this delivery from r383 and **removed
-outright at r531** — the RDNA WMMA device code, its kernel/launchers, its column window and its diagnostic variable
-are deleted, with no tombstone (`§34.2`).  NVIDIA's own few-row MMQ path is untouched (`ampere_mma_available`, out
-of scope per `AGENTS.md` *Scope policy*).
+from 3 columns, Q6_K from 5, IQ4_NL from 6; up to 16).  Those widths included the delivery's **decode/verify
+band** (1..8 columns), so upstream's arm was a *width-dependent kernel family inside the band*: it was off by
+default from r383 and removed outright at r531, then restored in r584 for 9..16 only.  NVIDIA's own few-row MMQ
+path is untouched (`ampere_mma_available`, out of scope per `AGENTS.md` *Scope policy*).
 
 What it measured (gfx1201, `test-logits-width-probe`, 27B UD-Q4_K_M, `P=4096`, `ubatch=512`,
 `GGML_CUDA_MMB=0` so only the `MUL_MAT` band is under test — row 0 of a W-token batch must hash the same for
@@ -1389,7 +1395,7 @@ a purity violation.
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_CUDA_MMQ_FEW_WMMA` | **not read** | **retired (r531)** | No longer read: r531 deleted the RDNA WMMA arm and this override with it, so a leftover export is ignored.  The variable previously selected upstream's width-dependent few-row window on RDNA3/RDNA4 (a purity violation, §34.1); the arm is gone rather than left behind a default-off switch (§34.2). |
+| `GGML_CUDA_MMQ_FEW_WMMA` | **not read** | **retired (r531; not restored)** | A leftover export is ignored.  r531 deleted the variable with the width-dependent RDNA arm; r584 restores the device code for the 9..16-column class only, default-on, without recreating the override (§34.3). |
 
 **What an arm has to read.**  `KV`-independent and text-blind: the divergence is a width-dependent reduction
 order, so same-seed greedy text can agree on both arms while the logits move.  The instrument is
@@ -1399,10 +1405,10 @@ order, so same-seed greedy text can agree on both arms while the logits move.  T
 **not** the right instrument here (the gate's ubatch never selects the arm, so it would read 0.000000 on both
 arms, i.e. vacuously).
 
-*The arm is deleted as of r531: the uniform choice the old open question (`TODO` #398) asked about — selecting it
-from W=1 — was measured, makes the logits width-pure, and costs ~2x per dense decode matmul, so it does not repay
-the band's n=8 win (invariant 5).  The removal measurements on all three arches are in §34.2;
-`ENVIRONMENT.md` §34 is the pointer.*
+*The arm was deleted at r531 and restored at r584 for W=9..16 only (§34.3): the uniform W=1 choice the old
+open question (`TODO` #398) asked about was measured, makes the logits width-pure, and costs ~2x per dense decode
+matmul, so it does not repay the band's n=8 win (invariant 5).  The removal measurements on all three arches are
+in §34.2; `ENVIRONMENT.md` §34 is the pointer.*
 
 ## Maintaining this file
 
@@ -1496,6 +1502,29 @@ path was already off before r531, so their default behaviour did not change.  Fa
 r531, `WORKLOG.md` 261215.007, `benchmarks/2026-12-15-few-row-wmma-removed.md`.
 
 
+### 34.3 r584 (issue #592, @ozrix84): the 9..16-column class restored; pair fusion and iSWA mask reuse fixed
+
+**What changed.**  `mmq-few.cu` + `quantize.cu`/`quantize.cuh` (block 0007) restore the upstream RDNA WMMA device
+code, launchers and quantizer layout, with the selector window clamped to **9..16 columns** (`min_ncols =
+max(9, range.x)`) so W=1..8 remains one MMVQ arm.  `mmq.cu` (block 0003) makes `ggml_cuda_mul_mat_q_pair_try_fuse()`
+decline when either dense node is claimed by `ggml_cuda_should_use_mmq_few()` — before that, Q/K/V and ffn gate/up
+pairs bypassed the few-row arm at W=16 and ran plain MMQ.  `llama-graph.{cpp,h}` (block 0012) make
+`llm_graph_input_kq_derived::can_reuse()` resolve iSWA, hybrid-iSWA and DSA-iSWA wrappers through the recorded
+subcache (MAIN/BASE/SWA), so the reporter's graph reuse is restored.
+
+**Glimmer 1.5 30B + DFlash2 (gfx1201/ROCm 10.2, 1 GPU, q8_0 KV).**  `test-logits-width-probe` PASS worst maxdiff 0
+on `Qwen3.8-27B-UD-Q4_K_M` P=512 flat+boundary and on Glimmer Q4_K_XL P=256 flat+boundary (W=1..8); `MUL_MAT`
+Q4_K/Q5_K/Q6_K/IQ4_NL **484/484**; same-seed greedy text identical to base on Glimmer Q4_K_XL plain and with
+`draft-dflash2 n_max 15` (`sha256 14b7cfe8...`, 235 chars) and on Qwen3.8-27B Q4_K_M (`sha256 59ae16a5...`);
+canonical `gate-prefill-logits` **0.000000 / 100.000 %**.  Target `llama-bench -p 16`: base 368.3 t/s -> r583
+342.8 -> r584 362.1 t/s (`-p 16 -d 4096`: 344 vs 335); reporter decode arm 68.1-68.2 vs base 68.7 t/s (from 41-52
+before the fixes).  `fork-refresh --build --gates` build, coherence and shlib symbol check; gfx1100/gfx1151 remote
+builds and width-probe/coherence arms recorded in `WORKLOG.md` 261221.015/.016.
+
+**Gate note.**  A `MUL_MAT` family at W=9..16 is outside the canonical prefill-logit point's ubatch (512), so that
+gate reads 0.000000 by construction; the arm's oracles are the width probe for W=1..8, `test-backend-ops MUL_MAT`
+for correctness, and same-seed greedy text + acceptance for the W=16 verify arm (per the old §34 note).
+
 ## 35. The GDN rollback engine: upstream's **replay** only (r417, `TODO` #401), and the SSM form's moved-cell bound (`LLAMA_RS_MOVED_OUT_ROLLBACK`), blocks 0012/0016
 
 **What it is.**  A delta-net/KDA model that rolls back (any speculative decode: `--spec-type draft-mtp`,
@@ -1577,9 +1606,10 @@ validates none of those on this box — the arm is recorded here so a future mea
 
 ## 37. (pointer) `GGML_CUDA_MMQ_FEW_WMMA`
 
-`GGML_CUDA_MMQ_FEW_WMMA` was a diagnostic arm, retired in r531 with the RDNA WMMA arm deletion (`§34.2`); **§34**
-carries its history and `§34.1` where the re-base landed it.  This section exists only because the two catalogues
-share section numbers and the delivery numbers its sections densely; it carries no variable of its own.
+`GGML_CUDA_MMQ_FEW_WMMA` was a diagnostic arm, retired in r531 with the RDNA WMMA arm deletion (`§34.2`) and not
+recreated when r584 restored the 9..16-column class (`§34.3`); **§34** carries its history and `§34.1` where the
+re-base landed it.  This section exists only because the catalogues share section numbers and the delivery numbers
+its sections densely; it carries no variable of its own.
 
 ## 38. The used-expert bitmap's memory type (`MOE_GATHER_MASK_FINE`, issue #398, r407)
 

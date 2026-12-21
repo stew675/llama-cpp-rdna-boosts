@@ -1,4 +1,4 @@
-From f60a0bec01a88f3672a6aa0255a0b0d578d9b5dc Mon Sep 17 00:00:00 2001
+From 81f0ffa76f2a3abfb50b051921726b3cf47d09aa Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 02/20] rdna-boosts: block 0002: the hybrid HIP all-reduce and
@@ -62,9 +62,10 @@ points 0.000000 (2 GPUs) and 0.000040 (3 GPUs) and greedy hashes identical.
  ggml/src/ggml-cuda/allreduce-hip.cu | 1734 +++++++++++++++++++++++++++
  ggml/src/ggml-cuda/allreduce.cu     |   30 +-
  ggml/src/ggml-cuda/allreduce.cuh    |    4 +
- ggml/src/ggml-cuda/mmvf.cu          |   10 +-
+ ggml/src/ggml-cuda/mmvf.cu          |   66 +-
+ ggml/src/ggml-cuda/topk-moe.cu      |   32 +
  tools/server/server-context.cpp     |    2 +
- 5 files changed, 1772 insertions(+), 8 deletions(-)
+ 6 files changed, 1860 insertions(+), 8 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-hip.cu
 
 diff --git a/ggml/src/ggml-cuda/allreduce-hip.cu b/ggml/src/ggml-cuda/allreduce-hip.cu
@@ -1881,64 +1882,280 @@ index 76205d323..ab1d8e688 100644
 +// Called by the CUDA backend during graph capture.  No-op when no hook is
 +// registered for `device` (the common case).
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index d8985d747..e786cbc5e 100644
+index 7ebda9bdf..f3eb5da01 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -29,7 +29,6 @@ static __global__ void mul_mat_vec_f(
-         const int ids_stride, const int nrows) {
+@@ -30,7 +30,6 @@ static __global__ void mul_mat_vec_f(
      static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
          (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
--    static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
+     static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
+-        (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 dst needs BF16 or FP8 weights");
      using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
  
      const T       * GGML_CUDA_RESTRICT x   = x_ptr;
-@@ -90,7 +89,6 @@ static __global__ void mul_mat_vec_f(
-     if constexpr (has_fusion) {
-         use_gate = fusion.gate != nullptr;
-         use_bias = fusion.x_bias != nullptr;
--        if constexpr (!std::is_same_v<T_dst, float> && !is_multi_token_id) {
+@@ -94,7 +93,6 @@ static __global__ void mul_mat_vec_f(
              // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
              use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
              use_bias      = use_bias && !use_bias_bf16;
-@@ -372,6 +370,9 @@ static __global__ void mul_mat_vec_f(
+-        }
+         use_gate_bias = fusion.gate_bias != nullptr;
+         if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
+             use_scale = fusion.x_scale != nullptr;
+@@ -371,8 +369,16 @@ static __global__ void mul_mat_vec_f(
+     }
+ 
      ggml_cuda_pdl_lc();
++    if constexpr (batched_reduce) {
  #pragma unroll
      for (int j = 0; j < ncols_dst; ++j) {
-+        for (int j = 0; j < ncols_dst; ++j) {
 +            // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
 +            // capability, applied to the delivery's batched exchange), so one write per warp
++        if (tid < warp_size) {
++            for (int j = 0; j < ncols_dst; ++j) {
++            }
++        }
++    }
  #pragma unroll
          sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
  
-@@ -476,6 +477,7 @@ static __global__ void mul_mat_vec_f(
- // sum is the same butterfly, and the per-warp sums are combined by the same butterfly (0 past the virtual warps).
- // So every output is bit-identical to mul_mat_vec_f<T, float, ncols_dst, vblock> (no fusion, no ids).
+@@ -410,7 +416,13 @@ static __global__ void mul_mat_vec_f(
+         }
+     }
+ 
++    if constexpr (sig_mul_add) {
++        if (tid < ncols_dst) {
++        }
++        if (i < fusion.sma_ne0) {
+             for (int t = 0; t < ncols_dst; ++t) {
++        }
++    }
+     if (tid >= ncols_dst) {
+         return;
+     }
+@@ -480,8 +492,29 @@ static __global__ void mul_mat_vec_f(
  // Warp w of block b takes rows (b*rows_per_block + w) + k*gridDim.x*rows_per_block.
-+static __global__ void mul_mat_vec_f_vb(
+ static __global__ void mul_mat_vec_f_vb(
          const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
++    for (int row = blockIdx.x*rows_per_block + threadIdx.x/warp_size; row < nrows; row += gridDim.x*rows_per_block) {
++        for (int v = 0; v < nv; ++v) {
++            for (int j = 0; j < ncols_dst; ++j) {
++            }
++        }
++        for (int v = 0; v < nv; ++v) {
++            if constexpr (std::is_same_v<T, float>) {
++                for (int col2 = v*warp_size + lane; col2 < ncols2; col2 += vblock) {
++                    for (int j = 0; j < ncols_dst; ++j) {
++                    }
++                }
++            } else {
++                for (int col2 = v*warp_size + lane; col2 < ncols2; col2 += vblock) {
++                    for (int j = 0; j < ncols_dst; ++j) {
++                    }
++                }
++        }
++        for (int j = 0; j < ncols_dst; ++j) {
++            for (int v = 0; v < nv; ++v) {
+             }
+             if (lane == j) {
++        }
++    }
  }
  
-@@ -557,6 +559,7 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
- 
- template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
-     typename T_dst = float>
-+static void mul_mat_vec_f_switch_fusion(
-         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
+ #if !defined(GGML_USE_HIP)
+@@ -569,24 +602,40 @@ static void mul_mat_vec_f_switch_fusion(
+         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
          const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
++        const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const int nrows, const cudaStream_t stream) {
  
-@@ -646,9 +649,12 @@ void launch_mul_mat_vec_f_cuda(
+     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
+ 
+     if (fusion.sma_dst != nullptr) {
++        if constexpr (!is_multi_token_id && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
+             ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, false, false, true, float>, launch_params,
++                x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
++                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
++            return;
+         }
++        GGML_ABORT("fatal error");
+     }
++
+     if (fusion.gb_x2 != nullptr) {
++        if constexpr (!is_multi_token_id && (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, float>) && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
++                x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
++                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++            return;
++        }
++        GGML_ABORT("fatal error");
++    }
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+         fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+     if constexpr (ncols_dst == 1) {
+         if (has_fusion) {
+             ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y, T_dst>, launch_params,
++            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, false, false, T_y>, launch_params,
+                 x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
+             return;
+        }
+     }
+@@ -594,9 +643,11 @@ static void mul_mat_vec_f_switch_fusion(
+     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+ 
+     ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y, T_dst>, launch_params,
++    ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, false, false, T_y>, launch_params,
+         x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
+         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
++        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows);
+ 
+ }
+ 
+@@ -661,13 +712,24 @@ void launch_mul_mat_vec_f_cuda(
  
      const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
  
-+                    ggml_cuda_kernel_launch(mul_mat_vec_f_vb<T, ncols_dst, c_vb, vb_rpb>, vb_params,
-+                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
++    if constexpr (!is_multi_token_id && std::is_same_v<T_y, float> &&
++            (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) && std::is_same_v<type_acc, float>) {
++        if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 && ids == nullptr && !has_fusion &&
++            niter_best == 1 && nrows >= 3072 && (block_size_best/warp_size)*ncols_dst <= 36) {
++            const auto vb_launch = [&](auto vb_tag) {
++                if constexpr ((c_vb/32)*ncols_dst <= 36) {
+                     ggml_cuda_kernel_launch(mul_mat_vec_f_vb<T, ncols_dst, c_vb, vb_rpb>, vb_params,
+                         sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                 } else {
+                 }
++            };
++            switch (block_size_best) {
++            }
      const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
      const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
      const dim3 block_dims(block_size_best, 1, 1);
-+        // one block per block_size-wide slice of the gated rows, each computing the (single) gate row
++    if (fusion.sma_dst != nullptr) {
++    }
+     if (ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f")) {
      switch (block_size_best) {
          case   32: {
-             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 32, is_multi_token_id>
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index 6fe4f5c1b..478f344f4 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -29,7 +29,10 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
+     for (int i = 0; i < experts_per_thread; i++) {
+         const int  idx    = lane + i * warp_size;
+         const bool active = !use_limit || (idx < limit);
++        if (active) {
+             max_val = max(max_val, vals[i]);
++        }
++    }
+ 
+     max_val = warp_reduce_max<warp_size>(max_val);
+ 
+@@ -40,7 +43,9 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
+         const float sum     = warp_reduce_sum(vals[0]);
+         const float inv_sum = 1.0f / sum;
+ 
++        if (active) {
+             vals[0] *= inv_sum;
++        }
+         return;
+ 
+     // phase 1: per "virtual warp" (the generic kernel's consecutive 32-column group)
+@@ -67,6 +72,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
+             vals[i] *= inv_sum;
+         }
+     }
++}
+ 
+ template <int experts_per_thread, bool use_limit>
+ __device__ void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
+@@ -385,56 +391,82 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
+     switch (n_expert) {
+         case 1:
+             ggml_cuda_kernel_launch(topk_moe_cuda<1, has_bias>, launch_params,
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 2:
+             ggml_cuda_kernel_launch(topk_moe_cuda<2, has_bias>, launch_params,
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 4:
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+             break;
+         case 8:
+             ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 16:
+             ggml_cuda_kernel_launch(topk_moe_cuda<16, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 32:
+             ggml_cuda_kernel_launch(topk_moe_cuda<32, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 64:
+             ggml_cuda_kernel_launch(topk_moe_cuda<64, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 128:
+             ggml_cuda_kernel_launch(topk_moe_cuda<128, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 256:
+             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 288: // StepFun 3.7
+             ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 384: // DeepSeek V4.1
+             ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 512:
+             ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         case 576:
+             ggml_cuda_kernel_launch(topk_moe_cuda<576, has_bias>, launch_params,
+                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
++                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
++                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
+             break;
+         default:
+             GGML_ASSERT(false && "fatal error");
+     }
++}
+ static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom, float & clamp_val) {
+ }
+ 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index b6193dc6d..6b50fa038 100644
 --- a/tools/server/server-context.cpp

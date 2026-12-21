@@ -1,10 +1,11 @@
-From d09685d6f3888219d0d958de8489b3595d000a55 Mon Sep 17 00:00:00 2001
+From 0148ffd2e6edda8e275c5ac01ae4f97914eebe7d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 05/20] rdna-boosts: block 0005: the GDN family: chunked
 
 r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exact hi/lo bf16 chunked GDN prefill kernel (gated_delta_net_chunked_hilo.cu), opt-in GGML_CUDA_GDN_HILO=1 on RDNA4 for S_v=128 f32 q/k/v; every WMMA product splits each f32 operand into bf16 hi/lo parts and runs three passes into f32 accumulators (~1e-6 vs the f32 sequential kernel where the single-pass bf16 kernel is ~1e-3). The header declaration and dispatch hunk are an r553 glue hunk in block 0012.
 ---
+ ggml/src/ggml-backend-meta.cpp                |    2 +
  ggml/src/ggml-cuda/cpy-batch.cu               |    3 +
  ggml/src/ggml-cuda/gated_delta_net.cu         |  400 ++++++-
  ggml/src/ggml-cuda/gated_delta_net.cuh        |    7 +
@@ -24,7 +25,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exac
  ggml/src/ggml-cuda/quantize.cu                |    6 +-
  src/llama-context-seams.cpp                   |    8 +
  src/llama-context.h                           |    1 +
- 19 files changed, 4730 insertions(+), 2 deletions(-)
+ 20 files changed, 4732 insertions(+), 2 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cu
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
@@ -33,6 +34,26 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exac
  create mode 100644 ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh
  create mode 100644 src/llama-context-seams.cpp
 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 2d7d116dd..8a08d32a4 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -164,6 +164,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
+ // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
+ struct ggml_backend_meta_event_context {
+     std::vector<ggml_backend_event_t> simple_events;
++};
+ 
+ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
+     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+@@ -180,6 +181,7 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
+     return new ggml_backend_event{dev, ev_ctx};
+ }
+ 
++static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
+     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
+     for (ggml_backend_event_t e : ev_ctx->simple_events) {
+         ggml_backend_event_free(e);
 diff --git a/ggml/src/ggml-cuda/cpy-batch.cu b/ggml/src/ggml-cuda/cpy-batch.cu
 index a01fb8418..cebecf8ea 100644
 --- a/ggml/src/ggml-cuda/cpy-batch.cu
@@ -4959,7 +4980,7 @@ index 1a922e76d..becb43d05 100644
  
  // Per-graph READER COUNTS (TODO #379).  A fusion matcher that elides a node's output must know how many nodes
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 70b216be4..dc107bf29 100644
+index 0fbc62bcd..5b6c4d3bf 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -36,12 +36,15 @@

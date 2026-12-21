@@ -1,7 +1,6 @@
 # wip/issue-592 — Glimmer 1.5 30B + DFlash2: draft/verify slower than upstream (issue #592)
 
-**Status:** OPEN, handover 2026-12-21. Two root causes reproduced and fixed in the working fork branch;
-a third residual gap is measured but not yet attributed. Nothing promoted to `patches/` yet.
+**Status:** CLOSED in r584 (2026-12-21). The residual gap was attributed to the dense pair-fusion matcher bypassing the restored few-row WMMA arm at W=16; fixed and promoted in blocks `0003`/`0007`/`0012` (`release.json` `v20-6a72ead81-r584`). The original handover text follows as the campaign record.
 
 Issue: <https://github.com/stew675/llama-cpp-rdna-boosts/issues/592>
 Reporter: @ozrix84 (R9700 / Win11, Muse-Glimmer 1.5 30B UD-Q4_K_XL +

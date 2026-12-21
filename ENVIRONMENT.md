@@ -1345,13 +1345,13 @@ on a single device; gfx1100 head-256 prefill (the RDNA3_0 row) **+6.3 % at 32768
 
 ---
 
-## 34. Upstream's RDNA few-row MMQ WMMA — REMOVED in r531 (was off inside the decode/verify band, block 07, r383)
+## 34. Upstream's RDNA few-row MMQ WMMA — RESTORED for the 9..16-column class in r584 (block 0007)
 
-Nothing to opt in to or tune: the arm was a **width-dependent kernel family**, which a decode/verify band may
-not contain (`GREEDY-PURITY.md` invariant 1), so it was off by default and **removed outright in r531** — the RDNA
-WMMA code and its diagnostic variable `GGML_CUDA_MMQ_FEW_WMMA` are deleted (no tombstone; a leftover export is
-ignored).  The removal numbers on all three arches are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34.2; the delivery's own
-band — MMVQ/MMQ, plus the opt-in `--wmma-verify` family (`ENVIRONMENT.md` §17) — is unchanged.
+Nothing to opt in to or tune: since r584 the RDNA WMMA few-row kernel serves the **9..16-column class** on
+RDNA3/RDNA4 (default on; W=1..8 stays on the single MMVQ arm), and the retired diagnostic
+`GGML_CUDA_MMQ_FEW_WMMA` remains **not read**.  The change, measurements, gate note and the r531 removal history
+are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §34 (`§34.3` current state).  The delivery's own W=1..8 band — MMVQ/MMQ,
+plus the opt-in `--wmma-verify` family (`ENVIRONMENT.md` §17) — is unchanged.
 
 ---
 
@@ -1395,8 +1395,9 @@ the two catalogues share section numbers; it carries no end-user variable.
 ## 37. (pointer) `GGML_CUDA_MMQ_FEW_WMMA` — RETIRED diagnostic, not an end-user variable
 
 `GGML_CUDA_MMQ_FEW_WMMA` is **not read** since r531: the RDNA few-row MMQ WMMA arm it selected was deleted with the
-variable (`DIAGNOSTIC.md` §34.2, `INVARIANTS.md` r531), so a leftover export is ignored.  This section exists only
-because the two catalogues share section numbers; it carries no end-user variable.
+variable (`DIAGNOSTIC.md` §34.2, `INVARIANTS.md` r531), and the r584 restoration of the 9..16-column class is
+default-on without recreating it (`§34.3`), so a leftover export is ignored.  This section exists only because the
+two catalogues share section numbers; it carries no end-user variable.
 
 ## 38. (pointer) `MOE_GATHER_MASK_FINE` — a diagnostic arm, not an end-user variable
 
