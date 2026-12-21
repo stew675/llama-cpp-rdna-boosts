@@ -63,5 +63,7 @@ turns.  `--no-vision` skips them; missing vision files SKIP with a reason.  The 
   rc 0, coherence 4B `7e6229b260f6`, prefill-logit `0.000000 / 100.000 %`, `gate-spec-purity` PASS,
   `gate-spec-draft-window` REPORTED (known TODO #487 benign warning), cross-arch builds on gfx1100 (`fingon`)
   and gfx1151 (`halo`) rc 0.
+- Release containers: `scripts/build-containers.sh --verify-only` PASS for `v20-6a72ead81-r580` (all 6 tags
+  resolve at `sha256:a06fe42cbeaa`, module covers all 11 image arches).
 - Records: `WORKLOG.md` 261221.005/.006; `INVARIANTS.md` r580; `patches/README.md` block `0013`;
   `MANIFESTS.md` block-12 r580 row; `CONTRIBUTORS.md` (issue #583).

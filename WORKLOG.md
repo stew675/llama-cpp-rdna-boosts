@@ -16,6 +16,40 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.006 (r580) -- release actions, fork refresh, container publish verified, issue #583 answered and closed
+
+**What was published.** Delivery `main` release commit `f283baeb0dc18df0879d391c1f36ebb998b333f6` with annotated
+tag **`v20-6a72ead81-r580`** (tag object on `f283baeb`; tag message `rdna-boosts v20-6a72ead81-r580`); `main` and
+the tag pushed to `origin` (`github.com:stew675/llama-cpp-rdna-boosts`).  `release.json` records
+`release=v20-6a72ead81-r580`, base `6a72ead81`, base_tree `ad1374cb99ebff22069537737abc469c39f47fc1`, derived tip
+`08a0c5e7e`, tree `04d551ac6e93d52387353c3383454b1747de5fc2`, 20 official + 1 temporary = 21 default, 0 optional;
+`validate-set.sh` PASS on that tree.  Personal fork `rdna-boosts` refreshed with
+`scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree match `04d551ac`, applied tip
+`08a0c5e7e` == `release.json.tip`, force-with-lease pushed to `git@github.com:stew675/llama.cpp.git`;
+`gh api repos/stew675/llama.cpp/branches/rdna-boosts --jq .commit.sha` reads
+`08a0c5e7ec899dd11553f0d11edee6178a05bf07`.  `~/llama.cpp` is left clean on `rdna-boosts` @ `08a0c5e7e` (tree
+`04d551ac`).  Cross-arch workspaces `fingon` (gfx1100) and `halo` (gfx1151) carry carrier commits at tree
+`04d551ac` and built rc 0 (halo 4B coherent `7e6229b260f6`).
+
+**Containers.** The `radiance` worker watcher was triggered for `v20-6a72ead81-r580` at 05:34:19 and finished
+at 05:38:38 (`build-v20-6a72ead81-r580.log`, `last-built=v20-6a72ead81-r580`).  Local
+`scripts/build-containers.sh --verify-only` returned exit 0: all 6 tags for the release resolve at
+`sha256:a06fe42cbeaa` (`full-rocm-10.2`, `full-rocm-10.2-6a72ead81`, `full-rocm-10.2-v20-6a72ead81-r580`,
+`rocm-10.2`, `rocm-10.2-v20-6a72ead81-r580`, `latest`) and the shipped collective module covers every image
+architecture (`gfx1030 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153 gfx1200 gfx1201`).
+Record: `~/.cache/rdna-boosts/issue-583-repro/container-verify.log`; gate-evidence row
+`build-containers-verify` on tree `04d551ac`.
+
+**Issue.** Issue #583 (`@Radu0120`) answered with the root cause, the fix, the reproduction, the gate and the
+release/fork references (reply contains no emdash characters), and closed as fixed.
+
+**Final state.** Delivery `main` = `origin/main` at this follow-up commit (tag `v20-6a72ead81-r580` on
+`f283baeb`), `release.json` tree `04d551ac`, `~/llama.cpp` clean on `rdna-boosts` @ `08a0c5e7e`, fork
+`rdna-boosts` = `08a0c5e7e`, container tags resolve on `v20-6a72ead81-r580`, issue #583 closed.  `TODO.md`
+unchanged; next free handle remains `#491`.
+
+**Records:** `WORKLOG.md` 261221.006; `release.json`; `INVARIANTS.md` r580; gate evidence tree `04d551ac`.
+
 ## 261221.005 (r580) -- issue #583: DFlash aligns a non-M-RoPE image embedding batch; gate vision arms; release v20-6a72ead81-r580
 
 **What changed.** `common/speculative_impl_draft_dflash::process()` (`common/speculative.cpp`, block `0013`)
