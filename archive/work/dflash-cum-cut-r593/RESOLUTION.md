@@ -1,0 +1,8 @@
+# RESOLUTION — PR #590 promoted in r598
+
+Promoted as `v20-6a72ead81-r598` (tree `a84b920ef45063157dc4101fa6fb61a766ae144c`, derived tip `68863f0af`), folded into block `0013` (`common/speculative.cpp`), no block added, renumbered or retired.
+
+- **Delivery adaptation:** the contributor's default `0.3` is kept for single-device and `-sm layer` targets; the default is `0` (off) when the target is a Meta tensor split (`-sm tensor` / `-sm relaxed-tensor`), detected from the target model's meta device (`ggml_backend_dev_is_meta`). On a tensor split a variable draft length re-plans the target graph every step (`graph reallocs 48/32` vs `2/2`), costing -15..-50 % decode on 2/3 devices; an explicit env value in (0, 1] still overrides.
+- **Probability wording:** documented as a top-k-conditioned heuristic (plain DFlash: draft sampler top-k 10; DFlash2: selector argmax softmax over `selector_top_k` 16); DFlash2 probabilistic sampling skips the cut and logs once.
+- **Measured wins (gfx1201/10.2, 1 GPU, `n_max 7`):** Qwen3.8-27B + DFlash2 +5.2 % mean; Qwen3.6-35B-A3B + DFlash2 +2.2 %; Qwen3.6-35B-A3B + plain DFlash +10.6 % at `n_max 7` / +33 % at `n_max 15`; Glimmer 30B + DFlash2 `n_max 15` +3.9 %. gfx1100 Qwen3.8 DFlash2 +9.8..10.2 %, plain DFlash +6.9 %/+55 %; gfx1151 Glimmer DFlash2 n7 +3.0..3.4 %, plain DFlash +15.6 %/+37.7 %. Three-device `-sm layer` small positive; three-device `-sm tensor` default == cut off (text/rate).
+- **Records:** `WORKLOG.md` 261222.031, `patches/README.md` 261222.031, `INVARIANTS.md` r598, `benchmarks/2026-12-22-pr590-dflash-cum-cut.md`, `CONTRIBUTORS.md`, `DIAGNOSTIC.md` §3.

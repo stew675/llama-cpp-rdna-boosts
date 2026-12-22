@@ -1,0 +1,96 @@
+From 2fe3139f6ec5e8ec21efe64a964e7101a4f55a41 Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Sun, 20 Dec 2026 08:33:47 +0100
+Subject: [PATCH 3/3] speculative : the DFlash cuts default to 0.3 (0 turns
+ them off), and say which probability they read
+
+stew's review of #575:
+- default policy: a beneficial switch is on by default with a kill switch. LLAMA_DFLASH_P_CUM and
+  LLAMA_DFLASH2_P_CUM now default to 0.3; "0" turns the cut off (common_dflash_p_cum).
+- the probability: plain DFlash reads cur_p->data[0].p after the draft sampler's top-k (10), DFlash2 the
+  selector's softmax over its 16 candidates; both are renormalized over those candidates, so the product is a
+  top-k-conditioned estimate that overstates the chain's acceptance. The comments now say so.
+- DFlash2 with probabilistic drafting: the cut does not apply (the verifier reads q); a notice says so once.
+
+Assisted-by: Claude Opus 5.5
+---
+ common/speculative.cpp | 49 +++++++++++++++++++++++++++++++-----------
+ 1 file changed, 36 insertions(+), 13 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index af7ce61ba..d656b721f 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -26,6 +26,18 @@
+ #include <cstdlib>
+ #include <unordered_map>
+ 
++// The cumulative-probability cut of the DFlash and DFlash2 drafts (LLAMA_DFLASH_P_CUM / LLAMA_DFLASH2_P_CUM):
++// unset = the default 0.3, "0" turns the cut off, any other value in (0, 1] is the threshold.
++static float common_dflash_p_cum(const char * name) {
++    static constexpr float def = 0.3f;
++    const char * v = getenv(name);
++    if (v == nullptr || *v == '\0') {
++        return def;
++    }
++    const float p = (float) atof(v);
++    return p <= 0.0f ? 0.0f : std::min(p, 1.0f);
++}
++
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define SPC_INF(fmt, ...) LOG_INF("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -1578,13 +1590,14 @@ public:
+ 
+             auto & result = *dp.result;
+ 
+-            // LLAMA_DFLASH_P_CUM=<p> (default off): stop the draft where the product of the drafted tokens'
+-            // probabilities falls below p, so a long block (n_max 15) drafts deep only while the chain stays likely.
+-            // The probabilities are the draft sampler's, as p_min reads them.
+-            static const float p_cum = [] {
+-                const char * v = getenv("LLAMA_DFLASH_P_CUM");
+-                return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f;
+-            }();
++            // LLAMA_DFLASH_P_CUM=<p> (default 0.3, 0 turns it off): stop the draft where the running product of the
++            // drafted tokens' probabilities falls below p, so a long block (n_max 15) drafts deep only while the chain
++            // stays likely, and the verify batch skips rows the target would most likely reject.
++            // The probability is the draft sampler's, the same one p_min reads: cur_p->data[0].p after the draft
++            // sampler's top-k (10), so it is renormalized over those 10 candidates, not over the vocabulary. The
++            // product is therefore a top-k-conditioned estimate that overstates the chance the whole chain is
++            // accepted (it is a heuristic cut, tuned by measurement, not a probability the target guarantees).
++            static const float p_cum = common_dflash_p_cum("LLAMA_DFLASH_P_CUM");
+             float cum = 1.0f;
+ 
+             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
+@@ -1997,12 +2010,22 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
+-            // LLAMA_DFLASH2_P_CUM=<p> (greedy only, default off): stop the draft where the product of the argmax
+-            // probabilities along the chain falls below p, so the verify batch skips rows that are unlikely to be accepted
+-            static const float p_cum = [] {
+-                const char * v = getenv("LLAMA_DFLASH2_P_CUM");
+-                return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f;
+-            }();
++            // LLAMA_DFLASH2_P_CUM=<p> (default 0.3, 0 turns it off; greedy drafting only): stop the draft where the
++            // running product of the argmax probabilities along the chain falls below p, so the verify batch skips rows
++            // that are unlikely to be accepted.  Each factor is the selector's softmax at the argmax over its
++            // selector_top_k (16) candidates for that predecessor, 1 / sum_k exp(s_k - s_max): renormalized over those
++            // candidates, not over the vocabulary, so the product overstates the chain's acceptance (a heuristic cut,
++            // tuned by measurement).  With probabilistic drafting (sample) the cut does not apply: the draft is then
++            // sampled and the verifier's rejection sampling reads q, and a notice says so once.
++            static const float p_cum = common_dflash_p_cum("LLAMA_DFLASH2_P_CUM");
++            if (sample && p_cum > 0.0f) {
++                static bool noted = false;
++                if (!noted) {
++                    LOG_INF("%s: LLAMA_DFLASH2_P_CUM (%.2f) applies to greedy drafting only; this request samples its "
++                            "draft, so the draft is not cut\n", __func__, p_cum);
++                    noted = true;
++                }
++            }
+             float cum = 1.0f;
+ 
+             int32_t predecessor = 0;
+-- 
+2.53.0
+

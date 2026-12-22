@@ -212,6 +212,9 @@ only moves draft acceptance -- so its switch is the kill-switch `LLAMA_MTP_HNORM
 host h-rows path's ingest barrier (r476): it exists so the pre-r473 host arm is reproducible, it has no effect on the
 device path that ships by default, and its only switch is the kill-switch `LLAMA_MTP_INGEST_SYNC=0` -- also in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3.
+The DFlash/DFlash2 cumulative-probability draft cut (`LLAMA_DFLASH_P_CUM` / `LLAMA_DFLASH2_P_CUM`, default `0.3`
+on a single device and `-sm layer`, `0` under a Meta tensor split) is also default-on where beneficial; its
+rows and the tensor-split default live in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §3.
 
 | variable | default | class | what it does |
 |---|---|---|---|
