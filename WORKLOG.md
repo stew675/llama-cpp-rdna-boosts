@@ -17,6 +17,42 @@ A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is i
 otherwise look its day up in the index.
 
 
+
+## 261222.015 -- discussion #600: TODO #492 and #493 resolved (HIGH-SPEED mixed-arch/ubatch guidance; I8 small-ubatch root cause measured)
+
+**What changed (docs + benchmark record only; no delivery patch, block, tree or gate change).**
+`TODO.md` #492 (HIGH-SPEED mixed-architecture `q8ce` and caveat corrections) and #493 (HIGH-SPEED small-ubatch
+regressions) are resolved:
+
+* **`HIGH-SPEED.md`** — the copy-paste one-liner drops `GGML_CUDA_MMB_I8=1`; added the mixed-architecture
+  `-sm tensor` note (`GGML_CUDA_ALLREDUCE=q8ce` only applies to a homogeneous multi-GPU split; mixed splits run
+  `multi-ar`/`mixedce` and report the arm unavailable, per `ENVIRONMENT.md` §6 / `DIAGNOSTIC.md` §46); updated the
+  RDNA4 dense note with the measured I8 break-even and the `Q6_K`-at-`-ub 2048` optional use
+  (`GGML_CUDA_MMB_I8_MIN_T=1024`), the ubatch guidance, the `q8ce` table row and the accuracy-cost range
+  (0.92x-2.39x plain KLD, upper end RDNA4 single-card Q8_0).
+* **`ENVIRONMENT.md` §10.4** — `GGML_CUDA_MMB_I8_MIN_T` row records that the default 128 is below I8's measured
+  break-even at small ubatches and recommends `=1024` (or FP8) when using I8 there.
+* **`benchmarks/2026-12-22-high-speed-ubatch.md`** — the measurement behind #493 on one gfx1201 (R9700), tree
+  `7ff751287` / `95406a8c`, `llama-bench -p 2048 -n 0 -b 2048 -r 3 -t 8`:
+  * root cause: `GGML_CUDA_MMB_I8=1` loses at small ubatch and takes precedence over FP8.  Qwen3.8-27B `Q8_0`:
+    `pp2048 -ub 256` default 1566.67, FP8 1876.08 (+19.8 %), I8 1025.93 (-34.5 %), both 1017.04 (-35.1 %);
+    `-ub 512` FP8 2049.09 (+22.5 %), I8 1426.29 (-14.7 %); I8 turns positive at `-ub 1024` (+5.2 %).
+    `UD-Q4_K_XL`: `-ub 256` FP8 +29.4 %, I8 -23.1 %; `-ub 512` I8 neutral, FP8 +32.0 %.  `Q6_K`: `-ub 256`
+    FP8 +48.4 %, I8 -8.7 %; I8 wins at `-ub 2048` 1921.06 vs default 1425.93 (+34.7 %) and FP8 1775.84 (+8.2 %).
+  * full one-liner on `Q8_0 -ub 256`: old (with I8) 1013.27 (-35.3 % vs default), new (without I8) 1815.10
+    (+15.8 %); pinned `ROCBLAS_USE_HIPBLASLT=0` is unchanged (999.20 / 1812.10).
+  * FP8 is a win at every ubatch/weight type measured; I8 only earns its place from `-ub 1024`, with its big win
+    on `Q6_K` at `-ub 2048`.
+* **No delivery patch change:** the `GGML_CUDA_MMB_I8_MIN_T` default is still 128; raising it is a future
+  delivery-patch decision (the doc recommendation is `=1024` or omit I8).  No gate owed (docs/benchmark record
+  only); the existing FP8/I8 KLD cost records are unchanged and cited.
+
+**TODO state.**  #492 and #493 closed (rows and detail sections removed; handles stay permanent).  #494 (r512->r584
+prefill attribution) and #495 (mixed-arch lossy q8 wire decision) remain OPEN; next free handle #496.
+
+**Record.**  `TODO.md` #492/#493 closed; `HIGH-SPEED.md`; `ENVIRONMENT.md` §10.4;
+`benchmarks/2026-12-22-high-speed-ubatch.md`; `WORKLOG.md` 261222.015; discussion #600.
+
 ## 261222.014 -- discussion #600 triage: four TODO action items filed (HIGH-SPEED docs, small-ubatch tuning, exactness-cost attribution, mixed-arch q8 wire)
 
 **What changed (records only; no delivery patch, block, tree or gate change).**  Read and triaged the
