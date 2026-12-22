@@ -1,7 +1,6 @@
 # PR #601 review — NemoChonk `-sm tensor` + RDNA4 decode folds (2026-12-22)
 
-**Status: rejection RETRACTED (2026-12-22) — the series is being fixed at our end as a collaborative landing.
-The original review comment ([#issuecomment-7947894262](https://github.com/stew675/llama-cpp-rdna-boosts/pull/601#issuecomment-7947894262))
+**Status: PROMOTED at r591 (2026-12-22) — the review fixes and folded series ship in `v20-6a72ead81-r591` (tree `684c9009e93a15bfbb02af804057cadb9f427edb`; see `WORKLOG.md` 261222.007 and `benchmarks/2026-12-22-pr601-nemochonk.md`).  The original rejection was retracted; the original review comment ([#issuecomment-7947894262](https://github.com/stew675/llama-cpp-rdna-boosts/pull/601#issuecomment-7947894262))
 was superseded by the retraction/plan comment
 ([#issuecomment-7948068588](https://github.com/stew675/llama-cpp-rdna-boosts/pull/601#issuecomment-7948068588)).**
 Nothing in `patches/` or `release.json` has changed yet.

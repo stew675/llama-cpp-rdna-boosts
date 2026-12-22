@@ -1687,7 +1687,7 @@ block `0016` cached-token splice that keeps a warm re-sent turn reusable when it
 mechanism, scope and gate 71 (`scripts/gate-server-text-reuse.sh`) are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §63.
 
 
-## 64. NemoChonk tensor split and decode folds (blocks `0000`/`0001`/`0003`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, r591)
+## 64. NemoChonk tensor split and decode folds (blocks `0000`/`0003`/`0005`/`0006`/`0007`/`0010`/`0011`/`0012`/`0016`, r591)
 
 The NemoChonk `-sm tensor` split and its RDNA4 decode folds add one tuning value here; the kill-switches,
 A/B arms and diagnostic censuses are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §64.

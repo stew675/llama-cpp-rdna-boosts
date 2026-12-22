@@ -2880,7 +2880,7 @@ and an mmproj server still reuses text (the earlier `has_mtmd` early return disa
 real image request is served.
 
 
-## 64. NemoChonk tensor split and decode folds — blocks `0000`/`0001`/`0003`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, r591 (contributor PR #601, register @briansp2020)
+## 64. NemoChonk tensor split and decode folds — blocks `0000`/`0003`/`0005`/`0006`/`0007`/`0010`/`0011`/`0012`/`0016`, r591 (contributor PR #601, register @briansp2020)
 
 The NemoChonk `-sm tensor` implementation and its RDNA4 decode folds.  Every fold is bit-identical to the chain
 it replaces and checks RDNA4 (and HIP for the arch gate) before it fires; the rollback-window clamp and the draft

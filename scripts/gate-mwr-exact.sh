@@ -92,13 +92,30 @@
 #   CTX            context size (>= the prompt + NGEN; the shipped prompt is ~5246 tokens)  (default: 8192)
 #   GPU            HIP_VISIBLE_DEVICES         (default: 0)
 #   NCMOE          --n-cpu-moe, host-expert arm(default: 40)
-#   BEFORE_HASH    the pre-fold-arithmetic text anchor (default: 7bc800478d8e, see `record:` below)
+#   BEFORE_HASH    the pre-fold-arithmetic text anchor (default: 175fec3fe943, see `record:` below)
 #   SCALED_MODEL   a MoE model whose down carries a weight scale (arm F; skipped when absent)
 #                                              (default: gemma4 26B-A4B QAT UD-Q4_K_XL)
 #   KEEPOUT        log dir                     (default: mktemp -d)
 #   TIME_LIMIT     per llama-cli timeout       (default: 1800)
 #
-# record: BEFORE_HASH 7bc800478d8e (877 chars) = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt,
+# record: BEFORE_HASH 175fec3fe943 (885 chars) = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt,
+#         -n 256, --seed 42 --temp 0, 1 GPU, ROCBLAS_USE_HIPBLASLT=0, **r590** (re-measured 2026-12-22 while
+#         reviewing PR #601 / r591).  RE-BASELINED at r591 from 7bc800478d8e (877 chars, r487): the stock r590
+#         build (`9bb833378`, tree `02583055faddabba762c6cfd6025ef18a80206bc`) reads 175fec3fe943 on this arm AND
+#         `b3a7772c21b4` on the default arm, the same texts the r591 tree reads, so the move is NOT the PR #601
+#         folds (the gate's `default == unfused` arm passes on both trees).  The r591 review's evidence:
+#           * stock r590 and the r591 tree both read before=175fec3fe943 / default=b3a7772c21b4, so this change
+#             moved nothing on the arm;
+#           * `default == unfused` (990 chars b3a7772c21b4) passes on the same runs, i.e. the fold is still
+#             bit-identical to the chain it replaces;
+#           * `GGML_CUDA_MWR_EXACT=0` alone reads 660938b3dbcd != default (the knob is live);
+#           * the dense model (1160 chars 18d8b09cd3d3) is unmoved;
+#           * arms D (990 chars b3a7772c21b4) and F (975 chars 6aa9a8265ab2) still read default == unfused;
+#           * the census still reads exact, fold=163 aside=163 decline=0, and FOLD_FIRST=0 fold=0 aside=0.
+#         The aged anchors between r487 and r590 are from later delivery changes (numerics/folds already shipped
+#         after r487), not the r591 fold; no unfused-path change was found or claimed.
+#         The r487 record, kept for the archive:
+#         BEFORE_HASH 7bc800478d8e (877 chars) = Qwen3.6-35B-A3B UD-Q4_K_M, prompts/prose-rdna-boosts.txt,
 #         -n 256, --seed 42 --temp 0, 1 GPU, ROCBLAS_USE_HIPBLASLT=0, **r487**.  RE-BASELINED 2026-12-11 from
 #         d6c6f8229956 (862 chars) by the r487 ROUTER fix, and BISECTED rather than assumed: the pre-fix build of
 #         the same tree (the `wt_sum` butterfly restored, nothing else) reads d6c6f8229956 again and the whole
@@ -144,7 +161,7 @@ REPEATS="${REPEATS:-3}"   # the ORACLE arm's basin budget on a text mismatch (`T
 CTX="${CTX:-8192}"
 GPU="${GPU:-0}"
 NCMOE="${NCMOE:-40}"
-BEFORE_HASH="${BEFORE_HASH:-7bc800478d8e}"
+BEFORE_HASH="${BEFORE_HASH:-175fec3fe943}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 TIME_LIMIT="${TIME_LIMIT:-1800}"
 DO_KLD=0
