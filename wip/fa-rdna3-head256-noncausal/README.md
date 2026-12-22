@@ -1,9 +1,9 @@
 # fa-rdna3-head256-noncausal: FLASH_ATTN_EXT WMMA is non-causal on RDNA3/RDNA3_5
 
-**Status: FIXED and folded into block `0000` (r588-prep candidate on the r587 base, 2026-12-21); pending
-maintainer sign-off on `release.json`/tag.**  Found while assessing PR #576 / #589 on 2026-12-21 (`fingon`
-gfx1100, `halo` gfx1151).  The delivery patch set now carries the kernel fix and the permanent
-`tests/test-fa-causal.cpp` regression test; see "Implementation and validation" below.
+**Status: FIXED and released in r588 (2026-12-21, on the r587 base).**  Found while assessing PR #576 / #589 on
+2026-12-21 (`fingon` gfx1100, `halo` gfx1151).  The delivery patch set carries the kernel fix and the permanent
+`tests/test-fa-causal.cpp` regression test; see "Implementation and validation" below.  The gfx1151 default
+reference-band issue is filed as `TODO.md` #491.
 
 ## The defect
 
@@ -143,7 +143,7 @@ repeat bit-identical, plus the underflow path-flip case; skips when no GPU/IGPU 
   `LLAMA_TEST_RS_EXACT_BAND=all` read total failures **0**; gfx1151 `EXACT_BAND=all` reads **0**.  gfx1151
   **default** still reads **7 failures**, all `n_rs_seq=1..7, rollback=n_rs_seq`, max diff 0.148797..0.163889:
   these are unchanged pre/post this fix and are the #589 reference-band width1<->2 kernel switch on that
-  arch/model, **not** this FA bug; report before promoting #589.
+  arch/model, **not** this FA bug; filed as `TODO.md` #491 for resolution before promoting #589.
 - Head-256 WMMA prefill win preserved (`fingon` gfx1100, `llama-bench`, seed unset, f16 KV, `-fa on`, `-r 2`,
   `ROCBLAS_USE_HIPBLASLT=0`): pp512/pp2048/pp32768 pre-fix **1202.2 / 1198.4 / 1032.9 t/s**, fixed **1193.4 /
   1182.7 / 991.5 t/s**, tile control (`GGML_CUDA_FA_WMMA_256=0`) **1182.5 / 1160.2 / 862.2 t/s**.  The fixed
@@ -153,5 +153,5 @@ repeat bit-identical, plus the underflow path-flip case; skips when no GPU/IGPU 
   temporary manifest (r587 base, derived tip `a45d6d954`, tree
   `af68f2fc7ec2830421549b21eae6431437dbd6d5`), `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK,
   `check-offline-tests.sh` PASS, `check-windows-paths.sh` safe, rung/credit/windows-portability/macro-brace
-  checks PASS.  **`release.json` is not updated in the fold commit**: bumping it to r588 and tagging/pushing is
-  the maintainer's sign-off step.
+  checks PASS.  **Release:** `release.json` records `v20-6a72ead81-r588` (tree
+  `af68f2fc7ec2830421549b21eae6431437dbd6d5`, tip `a45d6d954`); release actions in `WORKLOG.md` 261221.036.
