@@ -1,0 +1,549 @@
+From 96463f1da9d2911e5b8187b65ccdf514e251e728 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 11:51:09 +0800
+Subject: [PATCH] common/speculative: add EMA hybrid arbiter for n-gram +
+ draft-mtp chains
+
+When an n-gram speculator (ngram-simple, ngram-map-k, ngram-map-k4v,
+ngram-mod, or ngram-cache) is chained with draft-mtp or
+draft-mtp-adaptive, evaluate candidate n-gram drafts against draft-mtp
+using per-position MTP acceptance EMAs and draft-length-bucketed n-gram
+acceptance EMAs instead of unconditionally preempting MTP.
+
+- Keeps n_rs_seq and verify-batch width untouched (<= 7 greedy-exact
+  band preserved, zero drift when no draft is generated or accepted).
+- Zero behavior change when only a single speculator family is active.
+- Updates only the winning speculator's EMA on accept/accept_partial
+  while keeping all speculators' internal states synchronized.
+- Includes a periodic exploration probe for phase transitions and a
+  retained n-gram fallback when MTP yields no draft.
+- Default-on with kill switch LLAMA_SPEC_HYBRID_ARBITER=0 and a 1-line
+  observability summary in common_speculative_print_stats.
+---
+ common/speculative.cpp | 389 ++++++++++++++++++++++++++++++++++++++++-
+ docs/speculative.md    |  10 ++
+ 2 files changed, 396 insertions(+), 3 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 3d598a32d..08cad6fdd 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -15,8 +15,10 @@
+ #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn_from (used by the MTP prompt-tail ingest)
+ 
+ #include <algorithm>
++#include <array>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -3603,6 +3605,275 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++static bool spec_type_is_ngram(common_speculative_type type) {
++    switch (type) {
++        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
++        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
++        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
++        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
++        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
++            return true;
++        default:
++            return false;
++    }
++}
++
++static bool spec_type_is_mtp(common_speculative_type type) {
++    return type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
++           type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
++}
++
++// Default-on when both an n-gram speculator and draft-mtp* are enabled together.
++// Set LLAMA_SPEC_HYBRID_ARBITER=0 to disable and restore legacy unconditional priority order.
++static bool spec_hybrid_arbiter_enabled() {
++    const char * env = std::getenv("LLAMA_SPEC_HYBRID_ARBITER");
++    if (env == nullptr || env[0] == '\0') {
++        return true;
++    }
++    return std::atoi(env) != 0;
++}
++
++// Cost-aware EMA arbiter for hybrid n-gram + draft-mtp* chains.
++// Compares expected accepted tokens from a candidate n-gram draft (bucketed by draft length,
++// with a small cost-advantage bonus for skipping the MTP draft pass) against draft-mtp's
++// per-position acceptance EMA. Only activates when both drafter families are present.
++struct common_speculative_hybrid_arbiter {
++    static constexpr int    MAX_POS           = 16;
++    static constexpr int    NUM_BUCKETS       = 4;
++    static constexpr int    PROBE_INTERVAL    = 16;
++    static constexpr double EMA_ALPHA         = 0.15;
++    static constexpr double MTP_PRIOR         = 0.82;
++    static constexpr double NGRAM_COST_BONUS  = 1.05;
++    static constexpr double EMA_MIN           = 0.05;
++    static constexpr double EMA_MAX           = 0.99;
++
++    enum source_kind {
++        SRC_NONE  = 0,
++        SRC_NGRAM = 1,
++        SRC_MTP   = 2,
++    };
++
++    struct seq_state {
++        std::array<double, MAX_POS>     mtp_pos_ema;
++        std::array<double, NUM_BUCKETS> ngram_bucket_ema;
++
++        int         mtp_eff_k      = 4;
++        int         skipped_streak = 0;
++        source_kind last_source    = SRC_NONE;
++        int         last_draft_len = 0;
++        int         last_bucket    = 0;
++
++        void reset(int mtp_k_init) {
++            mtp_pos_ema.fill(MTP_PRIOR);
++            ngram_bucket_ema = { 0.45, 0.62, 0.78, 0.88 };
++            mtp_eff_k        = std::clamp(mtp_k_init, 1, MAX_POS);
++            skipped_streak   = 0;
++            last_source      = SRC_NONE;
++            last_draft_len   = 0;
++            last_bucket      = 0;
++        }
++    };
++
++    struct decision {
++        bool use_ngram = true;
++        bool is_probe  = false;
++        int  bucket    = 0;
++    };
++
++    bool active      = false;
++    int  mtp_k_init  = 4;
++
++    std::vector<seq_state> seqs;
++
++    // cumulative counters across all sequences
++    size_t n_ngram_wins            = 0;
++    size_t n_mtp_wins              = 0;
++    size_t n_ngram_preempt_skipped = 0;
++    size_t n_ngram_probes          = 0;
++    size_t n_ngram_fallbacks       = 0;
++
++    static int bucket_for_len(int draft_len) {
++        if (draft_len <= 2) {
++            return 0;
++        }
++        if (draft_len <= 4) {
++            return 1;
++        }
++        if (draft_len <= 7) {
++            return 2;
++        }
++        return 3;
++    }
++
++    static double expected_tokens_uniform(double p, int k) {
++        const int n = std::clamp(k, 0, MAX_POS);
++        double total = 1.0;
++        double run   = 1.0;
++        for (int i = 0; i < n; ++i) {
++            run *= p;
++            total += run;
++        }
++        return total;
++    }
++
++    static double expected_tokens_mtp(const std::array<double, MAX_POS> & p, int k) {
++        const int n = std::clamp(k, 0, MAX_POS);
++        double total = 1.0;
++        double run   = 1.0;
++        for (int i = 0; i < n; ++i) {
++            run *= p[i];
++            total += run;
++        }
++        return total;
++    }
++
++    void init(uint32_t n_seq, int mtp_n_max) {
++        active     = true;
++        mtp_k_init = std::clamp(mtp_n_max > 0 ? mtp_n_max : 4, 1, MAX_POS);
++        seqs.resize(n_seq);
++        for (auto & s : seqs) {
++            s.reset(mtp_k_init);
++        }
++    }
++
++    void reset_seq(llama_seq_id seq_id) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        seqs[seq_id].reset(mtp_k_init);
++    }
++
++    decision evaluate_ngram(llama_seq_id seq_id, int ngram_len, int dp_n_max) const {
++        decision d;
++        d.bucket = bucket_for_len(ngram_len);
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            d.use_ngram = true;
++            return d;
++        }
++
++        const auto & s = seqs[seq_id];
++        const int k_ng = std::clamp(ngram_len, 1, MAX_POS);
++        int k_mtp = s.mtp_eff_k;
++        if (dp_n_max > 0) {
++            k_mtp = std::min(k_mtp, dp_n_max);
++        }
++        k_mtp = std::clamp(k_mtp, 1, MAX_POS);
++
++        const double e_ng  = expected_tokens_uniform(s.ngram_bucket_ema[d.bucket], k_ng);
++        const double e_mtp = expected_tokens_mtp(s.mtp_pos_ema, k_mtp);
++
++        if (e_ng * NGRAM_COST_BONUS >= e_mtp) {
++            d.use_ngram = true;
++            return d;
++        }
++
++        // Periodic exploration probe so a phase transition (e.g. reasoning -> code/quoting)
++        // can recover quickly without letting noisy n-gram hits preempt MTP every step.
++        if (s.skipped_streak + 1 >= PROBE_INTERVAL) {
++            d.use_ngram = true;
++            d.is_probe  = true;
++            return d;
++        }
++
++        d.use_ngram = false;
++        return d;
++    }
++
++    void record_ngram_win(llama_seq_id seq_id, int draft_len, int bucket, bool is_probe) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & s = seqs[seq_id];
++        s.last_source    = SRC_NGRAM;
++        s.last_draft_len = draft_len;
++        s.last_bucket    = bucket;
++        s.skipped_streak = 0;
++        n_ngram_wins++;
++        if (is_probe) {
++            n_ngram_probes++;
++        }
++    }
++
++    void record_ngram_skip(llama_seq_id seq_id) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        seqs[seq_id].skipped_streak++;
++        n_ngram_preempt_skipped++;
++    }
++
++    void record_ngram_fallback(llama_seq_id seq_id, int draft_len, int bucket) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & s = seqs[seq_id];
++        s.last_source    = SRC_NGRAM;
++        s.last_draft_len = draft_len;
++        s.last_bucket    = bucket;
++        s.skipped_streak = 0;
++        n_ngram_fallbacks++;
++    }
++
++    void record_mtp_win(llama_seq_id seq_id, int draft_len, int dp_n_max) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & s = seqs[seq_id];
++        s.last_source    = SRC_MTP;
++        s.last_draft_len = draft_len;
++        // When draft-mtp* hits an external dp.n_max cap (e.g. near context/n_predict limit),
++        // avoid lowering mtp_eff_k so a transient cap does not bias subsequent steps toward n-gram.
++        if (draft_len > 0) {
++            const int k = std::clamp(draft_len, 1, MAX_POS);
++            const bool cap_limited = (dp_n_max > 0 && draft_len >= dp_n_max);
++            if (!cap_limited || k > s.mtp_eff_k) {
++                s.mtp_eff_k = k;
++            }
++        }
++        n_mtp_wins++;
++    }
++
++    void clear_last(llama_seq_id seq_id) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        seqs[seq_id].last_source    = SRC_NONE;
++        seqs[seq_id].last_draft_len = 0;
++    }
++
++    void observe(llama_seq_id seq_id, uint16_t n_accepted) {
++        if (!active || seq_id < 0 || (size_t) seq_id >= seqs.size()) {
++            return;
++        }
++        auto & s = seqs[seq_id];
++        if (s.last_source == SRC_NONE || s.last_draft_len <= 0) {
++            return;
++        }
++
++        const int k   = std::clamp(s.last_draft_len, 1, MAX_POS);
++        const int acc = std::clamp<int>(n_accepted, 0, k);
++        const int seen = std::min(k, acc + 1);
++
++        if (s.last_source == SRC_MTP) {
++            for (int i = 0; i < seen; ++i) {
++                const double hit = i < acc ? 1.0 : 0.0;
++                s.mtp_pos_ema[i] = std::clamp(
++                    s.mtp_pos_ema[i] + EMA_ALPHA * (hit - s.mtp_pos_ema[i]),
++                    EMA_MIN, EMA_MAX);
++            }
++        } else if (s.last_source == SRC_NGRAM) {
++            double & q = s.ngram_bucket_ema[s.last_bucket];
++            for (int i = 0; i < seen; ++i) {
++                const double hit = i < acc ? 1.0 : 0.0;
++                q = std::clamp(q + EMA_ALPHA * (hit - q), EMA_MIN, EMA_MAX);
++            }
++        }
++
++        s.last_source    = SRC_NONE;
++        s.last_draft_len = 0;
++    }
++};
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
+@@ -3613,6 +3884,8 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    common_speculative_hybrid_arbiter arbiter;
+ };
+ 
+ static common_ngram_map get_common_ngram_map(
+@@ -4329,8 +4602,30 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         /* .impls       = */ std::move(impls),
+         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+         /* .synth_probs = */ {},
++        /* .arbiter     = */ {},
+     });
+ 
++    {
++        bool has_ngram = false;
++        const common_speculative_impl * mtp_impl = nullptr;
++        for (const auto & impl : result->impls) {
++            if (spec_type_is_ngram(impl->type)) {
++                has_ngram = true;
++            } else if (spec_type_is_mtp(impl->type)) {
++                mtp_impl = impl.get();
++            }
++        }
++        if (has_ngram && mtp_impl != nullptr) {
++            if (spec_hybrid_arbiter_enabled()) {
++                result->arbiter.init(n_seq, mtp_impl->n_max);
++                SPC_INF("hybrid_arbiter: enabled (ngram + %s, mtp_n_max=%d, LLAMA_SPEC_HYBRID_ARBITER=0 to disable)\n",
++                        common_speculative_type_to_str(mtp_impl->type).c_str(), mtp_impl->n_max);
++            } else {
++                SPC_INF("%s", "hybrid_arbiter: disabled via LLAMA_SPEC_HYBRID_ARBITER=0 (legacy priority order)\n");
++            }
++        }
++    }
++
+     const int32_t n_max_configured = common_speculative_n_max(&params);
+     const int32_t n_max_effective  = common_speculative_n_max(result.get());
+     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
+@@ -4381,6 +4676,8 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         return;
+     }
+ 
++    spec->arbiter.reset_seq(seq_id);
++
+     for (auto & impl : spec->impls) {
+         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
+         impl->begin(seq_id, prompt);
+@@ -4434,6 +4731,19 @@ void common_speculative_draft(common_speculative * spec) {
+         }
+     }
+ 
++    const bool use_arbiter = spec->arbiter.active;
++
++    // Deferred n-gram fallback candidates per sequence when the arbiter defers to draft-mtp*.
++    // Only allocated when the hybrid arbiter is active.
++    std::vector<llama_tokens>              fallback_drafts;
++    std::vector<common_speculative_impl *> fallback_impls;
++    std::vector<int>                       fallback_buckets;
++    if (use_arbiter) {
++        fallback_drafts.resize(dparams.size());
++        fallback_impls.assign(dparams.size(), nullptr);
++        fallback_buckets.assign(dparams.size(), 0);
++    }
++
+     for (auto & impl : spec->impls) {
+         {
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+@@ -4441,6 +4751,9 @@ void common_speculative_draft(common_speculative * spec) {
+             impl->n_call_draft++;
+         }
+ 
++        const bool is_ngram = use_arbiter && spec_type_is_ngram(impl->type);
++        const bool is_mtp   = use_arbiter && spec_type_is_mtp(impl->type);
++
+         int n_drafting = 0;
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+@@ -4454,8 +4767,6 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+             // a new draft has been sampled
+             if (dp.drafting && !result.empty()) {
+-                dp.drafting = false;
+-
+                 if (dp.n_max > 0) {
+                     if (!result.empty() && (int) result.size() > dp.n_max) {
+                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+@@ -4468,6 +4779,29 @@ void common_speculative_draft(common_speculative * spec) {
+                     }
+                 }
+ 
++                if (is_ngram && !result.empty()) {
++                    const auto dec = spec->arbiter.evaluate_ngram(seq_id, (int) result.size(), dp.n_max);
++                    if (!dec.use_ngram) {
++                        // Keep the best n-gram candidate as fallback in case draft-mtp* yields nothing.
++                        if (fallback_impls[seq_id] == nullptr || result.size() > fallback_drafts[seq_id].size()) {
++                            fallback_drafts[seq_id]  = std::move(result);
++                            fallback_impls[seq_id]   = impl.get();
++                            fallback_buckets[seq_id] = dec.bucket;
++                        }
++                        result.clear();
++                        if (dp.result_q) {
++                            dp.result_q->clear();
++                        }
++                        spec->arbiter.record_ngram_skip(seq_id);
++                        n_drafting++;
++                        continue;
++                    }
++
++                    spec->arbiter.record_ngram_win(seq_id, (int) result.size(), dec.bucket, dec.is_probe);
++                }
++
++                dp.drafting = false;
++
+                 if (!result.empty()) {
+                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                             common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+@@ -4478,6 +4812,12 @@ void common_speculative_draft(common_speculative * spec) {
+ 
+                     impl->n_gen_drafts++;
+                     impl->n_gen_tokens += result.size();
++
++                    if (is_mtp) {
++                        spec->arbiter.record_mtp_win(seq_id, (int) result.size(), dp.n_max);
++                        fallback_impls[seq_id] = nullptr;
++                        fallback_drafts[seq_id].clear();
++                    }
+                 }
+             }
+ 
+@@ -4491,11 +4831,22 @@ void common_speculative_draft(common_speculative * spec) {
+         }
+     }
+ 
+-    // these sequences failed to generate a draft
++    // Restore deferred n-gram fallback if draft-mtp* did not produce a draft;
++    // otherwise clear drafting flags for sequences that failed to generate a draft.
+     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+         auto & dp = dparams[seq_id];
+ 
+         if (dp.drafting) {
++            if (use_arbiter && fallback_impls[seq_id] != nullptr && !fallback_drafts[seq_id].empty()) {
++                *dp.result = std::move(fallback_drafts[seq_id]);
++                common_speculative_impl * fb = fallback_impls[seq_id];
++                spec->impl_last[seq_id] = fb;
++                fb->n_gen_drafts++;
++                fb->n_gen_tokens += dp.result->size();
++                spec->arbiter.record_ngram_fallback(seq_id, (int) dp.result->size(), fallback_buckets[seq_id]);
++            } else if (use_arbiter) {
++                spec->arbiter.clear_last(seq_id);
++            }
+             dp.drafting = false;
+         }
+     }
+@@ -4509,6 +4860,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+         return;
+     }
+ 
++    spec->arbiter.observe(seq_id, n_accepted);
++
+     {
+         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+ 
+@@ -4545,6 +4898,8 @@ void common_speculative_accept_partial(common_speculative * spec, llama_seq_id s
+         return;
+     }
+ 
++    spec->arbiter.observe(seq_id, n_accepted);
++
+     impl->accept_partial(seq_id, n_accepted);
+ }
+ 
+@@ -4617,6 +4972,34 @@ void common_speculative_print_stats(const common_speculative * spec) {
+                 str_stats.c_str(),
+                 str_perf.c_str());
+     }
++
++    if (spec->arbiter.active &&
++            (spec->arbiter.n_ngram_wins + spec->arbiter.n_mtp_wins + spec->arbiter.n_ngram_fallbacks) > 0) {
++        double ema_mtp_p0 = common_speculative_hybrid_arbiter::MTP_PRIOR;
++        std::array<double, common_speculative_hybrid_arbiter::NUM_BUCKETS> ema_ng = { 0.0, 0.0, 0.0, 0.0 };
++        if (!spec->arbiter.seqs.empty()) {
++            double sum_mtp = 0.0;
++            for (const auto & s : spec->arbiter.seqs) {
++                sum_mtp += s.mtp_pos_ema[0];
++                for (int b = 0; b < common_speculative_hybrid_arbiter::NUM_BUCKETS; ++b) {
++                    ema_ng[b] += s.ngram_bucket_ema[b];
++                }
++            }
++            const double inv_n = 1.0 / (double) spec->arbiter.seqs.size();
++            ema_mtp_p0 = sum_mtp * inv_n;
++            for (int b = 0; b < common_speculative_hybrid_arbiter::NUM_BUCKETS; ++b) {
++                ema_ng[b] *= inv_n;
++            }
++        }
++        SPC_INF("hybrid_arbiter: ngram_wins=%zu mtp_wins=%zu ngram_preempt_skipped=%zu ngram_probes=%zu ngram_fallbacks=%zu ema_mtp_p0=%.3f ema_ngram=(%.2f,%.2f,%.2f,%.2f)\n",
++                spec->arbiter.n_ngram_wins,
++                spec->arbiter.n_mtp_wins,
++                spec->arbiter.n_ngram_preempt_skipped,
++                spec->arbiter.n_ngram_probes,
++                spec->arbiter.n_ngram_fallbacks,
++                ema_mtp_p0,
++                ema_ng[0], ema_ng[1], ema_ng[2], ema_ng[3]);
++    }
+ }
+ 
+ int32_t common_speculative_ngram_n_max(const common_params_speculative * spec) {
+diff --git a/docs/speculative.md b/docs/speculative.md
+index 84ca366cf..33e3b7505 100644
+--- a/docs/speculative.md
++++ b/docs/speculative.md
+@@ -518,6 +518,16 @@ statistics ngram_map_k: #calls(b,g,a) = 6 1690 26, #gen drafts = 26, #acc drafts
+ - `#acc tokens`: number of tokens accepted by the main model
+ - `dur(b,g,a): durations of begin (new prompt), generation and accumulation (process acceptance).
+ 
++## Hybrid N-gram + MTP Arbiter
++
++When an n-gram speculator (`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`, or `ngram-cache`) is chained with `draft-mtp` or `draft-mtp-adaptive` (for example, `--spec-type ngram-simple,draft-mtp --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 6 --draft-max 4`), a lightweight EMA arbiter is enabled by default to avoid weak n-gram matches preempting a higher-acceptance MTP draft.
++
++- The arbiter tracks per-position acceptance EMAs for `draft-mtp*` and draft-length-bucketed acceptance EMAs for the n-gram candidate, updating only the estimator of whichever speculator proposed the verified batch.
++- When an n-gram candidate's expected accepted tokens (with a small bonus for skipping the MTP draft pass) beats `draft-mtp*`, the n-gram draft is used directly; otherwise `draft-mtp*` drafts (with the n-gram candidate retained as a fallback if MTP produces no draft).
++- A periodic exploration probe re-checks skipped n-gram hits so generation can adapt across phase transitions (such as reasoning into code or prompt quoting).
++- Keep n-gram draft lengths at or below 7 (`--spec-ngram-simple-size-m 6` or `--spec-ngram-mod-n-max 7`) to stay inside the 8-row greedy-exact verify band (`n_rs_seq <= 7`).
++- Set `LLAMA_SPEC_HYBRID_ARBITER=0` to disable the arbiter and fall back to the legacy unconditional priority order.
++
+ ## Benchmarking
+ 
+ To measure the end-to-end effect of speculative decoding (throughput, latency, and draft acceptance) across diverse prompts, see the SPEED-Bench client in [tools/server/bench/speed-bench](../tools/server/bench/speed-bench/README.md).
+-- 
+2.55.0.windows.5
+

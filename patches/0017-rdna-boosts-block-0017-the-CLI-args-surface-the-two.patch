@@ -1,4 +1,4 @@
-From 70aea4374bb275f0b9f6991c1633efdf0b3f11bb Mon Sep 17 00:00:00 2001
+From 0427167bee683de7290f0a1dd819bde40f73662d Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:56 -0600
 Subject: [PATCH 17/20] rdna-boosts: block 0017: the CLI/args surface, the two
@@ -29,7 +29,7 @@ CONTRIBUTORS.md.
  common/preset.h                      |   4 +
  docs/build.md                        |   2 +-
  docs/multi-gpu.md                    |   4 +-
- docs/speculative.md                  |  42 ++-
+ docs/speculative.md                  |  57 ++-
  tests/CMakeLists.txt                 |   1 +
  tests/test-preset.cpp                | 100 ++++++
  tools/cli/README.md                  |  26 +-
@@ -40,7 +40,7 @@ CONTRIBUTORS.md.
  tools/server/server-models-sched.cpp |   1 +
  tools/server/server-models.cpp       |  32 ++
  tools/server/server-models.h         |   3 +
- 17 files changed, 905 insertions(+), 52 deletions(-)
+ 17 files changed, 919 insertions(+), 53 deletions(-)
  create mode 100644 tests/test-preset.cpp
 
 diff --git a/common/arg.cpp b/common/arg.cpp
@@ -949,10 +949,10 @@ index 0d9eea7c2..25afa37b7 100644
  | GPU not used at all | `--n-gpu-layers` is `0` or too low - try explicitly setting `-ngl all`. Or you are accidentally hiding the GPUs via an environment variable like `CUDA_VISIBLE_DEVICES=-1`. Or your build doesn't include support for the relevant backend. |
  | Crashes or corrupted outputs after setting `GGML_CUDA_P2P=1` | Some motherboards and BIOS settings (e.g. with IOMMU enabled) don't support CUDA peer-to-peer reliably. Unset `GGML_CUDA_P2P`. |
 diff --git a/docs/speculative.md b/docs/speculative.md
-index 3cd77046d..02d8f5956 100644
+index 3cd77046d..d5a51d35a 100644
 --- a/docs/speculative.md
 +++ b/docs/speculative.md
-@@ -259,11 +259,44 @@ Example Video:
+@@ -259,15 +259,51 @@ Example Video:
  
  - See #19164
  
@@ -997,7 +997,15 @@ index 3cd77046d..02d8f5956 100644
  
  ## Command-Line Options
  
-@@ -287,7 +320,7 @@ Use exactly one of these options:
+-If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
++If a draft model is combined with a draftless decoding the draftless decoding has higher precedence
++except for an n-gram speculator chained with `draft-mtp`/`draft-mtp-adaptive`, where the
++[hybrid arbiter](#hybrid-n-gram--mtp-arbiter) chooses per step (`LLAMA_SPEC_HYBRID_ARBITER=0`
++restores the unconditional precedence).
+ 
+ ### Backend Sampling
+ 
+@@ -287,7 +323,7 @@ Use exactly one of these options:
  ### General Speculative Parameters
  
  ```
@@ -1006,7 +1014,7 @@ index 3cd77046d..02d8f5956 100644
                                          comma-separated list of types of speculative decoding to use
                                          (default: none)
                                          (env: LLAMA_ARG_SPEC_TYPE)
-@@ -313,6 +346,12 @@ Use exactly one of these options:
+@@ -313,6 +349,12 @@ Use exactly one of these options:
  --spec-draft-n-ubatch                   N
                                          physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                          (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
@@ -1019,7 +1027,7 @@ index 3cd77046d..02d8f5956 100644
  --spec-draft-p-split, --draft-p-split   P
                                          speculative decoding split probability (default: 0.10)
                                          (env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT)
-@@ -435,6 +474,7 @@ Specifies a comma-separated list of speculative decoding types to use.
+@@ -435,6 +477,7 @@ Specifies a comma-separated list of speculative decoding types to use.
  | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
  | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
  | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
@@ -1027,6 +1035,23 @@ index 3cd77046d..02d8f5956 100644
  | `ngram-cache` | Use n-gram cache lookup |
  | `ngram-simple` | Use simple n-gram pattern matching |
  | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
+@@ -511,6 +554,16 @@ statistics ngram_map_k: #calls(b,g,a) = 6 1690 26, #gen drafts = 26, #acc drafts
+ - `#acc tokens`: number of tokens accepted by the main model
+ - `dur(b,g,a): durations of begin (new prompt), generation and accumulation (process acceptance).
+ 
++## Hybrid N-gram + MTP Arbiter
++
++When an n-gram speculator (`ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-v2`, `ngram-mod`, or `ngram-cache`) is chained with `draft-mtp` or `draft-mtp-adaptive` (for example, `--spec-type ngram-simple,draft-mtp --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 6 --spec-draft-n-max 4`), a lightweight EMA arbiter is enabled by default to avoid weak n-gram matches preempting a higher-acceptance MTP draft.
++
++- The arbiter tracks per-position acceptance EMAs for `draft-mtp*` and draft-length-bucketed acceptance EMAs for the n-gram candidate, updating only the estimator of whichever speculator proposed the verified batch.
++- When an n-gram candidate's expected accepted tokens (with a small bonus for skipping the MTP draft pass) beats `draft-mtp*`, the n-gram draft is used directly; otherwise `draft-mtp*` drafts (with the n-gram candidate retained as a fallback if MTP produces no draft).
++- A periodic exploration probe re-checks skipped n-gram hits so generation can adapt across phase transitions (such as reasoning into code or prompt quoting).
++- Keep n-gram draft lengths at or below 7 (`--spec-ngram-simple-size-m 6` or `--spec-ngram-mod-n-max 7`) to stay inside the 8-row greedy-exact verify band (`n_rs_seq <= 7`).
++- Set `LLAMA_SPEC_HYBRID_ARBITER=0` to disable the arbiter and fall back to the legacy unconditional priority order.
++
+ ## Benchmarking
+ 
+ To measure the end-to-end effect of speculative decoding (throughput, latency, and draft acceptance) across diverse prompts, see the SPEED-Bench client in [tools/server/bench/speed-bench](../tools/server/bench/speed-bench/README.md).
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index 1379e61b0..24c6da8aa 100644
 --- a/tests/CMakeLists.txt
