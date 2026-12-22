@@ -1,0 +1,45 @@
+```bash
+#!/bin/bash
+# 2026-12-18: stew675 r555 (v20-c4b6890f8-r555, tree 8f841f7c33), which already holds our four pieces (accepted in r553).
+# Test base for the Paiton-inspired tests: DFlash2 drafter vs MTP, 4-bit rotated KV, GPU_MAX_HW_QUEUES.
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 <release_name>"
+    exit 1
+fi
+
+RELEASE_NAME="$1"
+# Derive branch name: assume format like "stew675-r555" -> branch is "stew675-r555"
+# Based on the original script, the branch name is constructed as "stew675-${RELEASE_NAME}"
+BRANCH_NAME="stew675-${RELEASE_NAME}"
+# Derive run folder: original was r555-2026-12-18, so we use r${RELEASE_NAME}-YYYY-MM-DD
+TODAY=$(date +%Y-%m-%d)
+RUN_FOLDER="r${RELEASE_NAME}-${TODAY}"
+
+W=$HOME/ml/runs/${RUN_FOLDER}
+REPO=$HOME/store/code/katalystnord/llama.cpp-kvstream
+
+# Check if the branch exists in the repository
+if ! git -C $REPO rev-parse --verify "$BRANCH_NAME" >/dev/null 2>&1; then
+    echo "Error: Branch '$BRANCH_NAME' does not exist in repository $REPO."
+    exit 1
+fi
+
+mkdir -p $W/src
+GIT_INDEX_FILE=$W/src.index git -C $REPO --work-tree=$W/src read-tree --reset -u $BRANCH_NAME
+git -C $REPO rev-parse $BRANCH_NAME > $W/refs.txt
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v $W/src:/src:ro -v $W:/w -w /w katalyst/rocm-build:10.2-gfx1201-vulkan bash -c '
+set -e
+R=/opt/rocm/core-10.2
+nice -n 15 cmake -S /src -B /w/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 -DAMDGPU_TARGETS=gfx1201 -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
+  -DGGML_HIP_NO_VMM=OFF -DGGML_VULKAN=OFF \
+  -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+  -DCMAKE_PREFIX_PATH=$R -DCMAKE_HIP_COMPILER=$R/llvm/bin/clang \
+  -DCMAKE_BUILD_RPATH="$R/lib" -DCMAKE_INSTALL_RPATH="$R/lib" -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
+nice -n 15 cmake --build /w/build -j6 --target llama-server llama-bench test-backend-ops llama-perplexity llama-quantize llama-cli
+'
+echo "== done $(date +%T)"
+```

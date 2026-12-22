@@ -1,4 +1,4 @@
-From 8a26939f81e0b5d7a1a753e74d762afa461ff043 Mon Sep 17 00:00:00 2001
+From c6962595a5eac877914aaa9545092aaa1b5c9cdb Mon Sep 17 00:00:00 2001
 From: Stew Forster <ci@rdna-boosts.invalid>
 Date: Sun, 6 Dec 2026 22:37:43 -0600
 Subject: [PATCH 12/20] rdna-boosts: block 0012: the model/loader/graph/context
@@ -382,14 +382,14 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the stag
  ggml/src/ggml-musa/CMakeLists.txt             |    2 +
  .../vulkan-shaders/flash_attn_cm1.comp        |    1 +
  ggml/src/ggml.c                               |   48 +
- include/llama.h                               |  187 +-
+ include/llama.h                               |  189 +-
  src/CMakeLists.txt                            |   32 +
  src/llama-arch.cpp                            |   29 +-
  src/llama-batch.cpp                           |   69 +-
  src/llama-batch.h                             |   11 +-
  src/llama-context-mask.cpp                    |    4 +
  src/llama-context-seams.cpp                   |   99 +
- src/llama-context.cpp                         |  116 +-
+ src/llama-context.cpp                         |  173 +-
  src/llama-context.h                           |  137 +-
  src/llama-cparams.h                           |   19 +
  src/llama-expert-gtt.cpp                      |    3 +
@@ -416,8 +416,8 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the stag
  src/llama-memory-hybrid-iswa.h                |    1 +
  src/llama-memory-hybrid.cpp                   |   24 +-
  src/llama-memory-hybrid.h                     |   15 +-
- src/llama-memory-recurrent.cpp                |  106 +-
- src/llama-memory-recurrent.h                  |    6 +-
+ src/llama-memory-recurrent.cpp                |  319 +-
+ src/llama-memory-recurrent.h                  |   54 +-
  src/llama-memory.cpp                          |   90 +
  src/llama-memory.h                            |   29 +
  src/llama-mmap.cpp                            |   96 +-
@@ -434,7 +434,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the stag
  src/llama.cpp                                 |  147 +
  src/models/clef.cpp                           |    8 +-
  src/models/clef2.cpp                          |   49 +-
- src/models/delta-net-base.cpp                 |  109 +-
+ src/models/delta-net-base.cpp                 |  132 +-
  src/models/dflash.cpp                         |  231 +
  src/models/dflash2.cpp                        |   20 +-
  src/models/gemma4-assistant.cpp               |   16 +-
@@ -453,7 +453,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the stag
  tests/test-recurrent-state-depth.cpp          |   13 +
  tools/cli/cli.cpp                             |    6 +
  tools/completion/completion.cpp               |    8 +-
- 153 files changed, 24112 insertions(+), 1482 deletions(-)
+ 153 files changed, 24402 insertions(+), 1535 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-conv-body.inc
  create mode 100644 src/llama-lazy-reader.cpp
  create mode 100644 src/llama-lazy-reader.h
@@ -6255,7 +6255,7 @@ index 14aad5cb4..a960c0b12 100644
  void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx) {
      auto & s = ctx.fattn_kq;
 diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
-index 885381727..7543485a6 100644
+index a4ddcba21..1e3eceb32 100644
 --- a/ggml/src/ggml-cuda/gated_delta_net.cu
 +++ b/ggml/src/ggml-cuda/gated_delta_net.cu
 @@ -6,6 +6,8 @@
@@ -6590,7 +6590,7 @@ index 885381727..7543485a6 100644
      // The replay form (upstream's `_ext`, op params 1 = n_pend and 2 = keep): the pending tokens of
      // the previous ubatch run before this batch's, so no snapshots are written and no snapshot is
      // restored.  Built here, above the chunked dispatch, because the chunked kernel neither replays
-@@ -753,6 +874,73 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -757,6 +878,73 @@ static void ggml_cuda_op_gated_delta_net_t(
                  // bug (llama-cpp-rdna-boosts#113), fixed in r30.  The fp32 chunked kernel is the
                  // opt-out and the non-RDNA fallback.  n_tokens_limit > 0 truncates to a single-seq
                  // prefix.
@@ -6664,7 +6664,7 @@ index 885381727..7543485a6 100644
                                  const float * q_t = q_d + n_head * sq2;
                                  const float * k_t = k_d + n_head * sq2;
                                  const float * v_t = v_d + n_head * sv2;
-@@ -771,6 +959,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -775,6 +963,7 @@ static void ggml_cuda_op_gated_delta_net_t(
                                          sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
                                          scale, slot_stride, K, beta_sigmoid, s_ids, s_row_stride, gdn_replay_args{}, stream);
                                  }
@@ -6672,7 +6672,7 @@ index 885381727..7543485a6 100644
                              static bool logged_free = false;
                              if (!logged_free) {
                                  GGML_LOG_INFO("%s: chunked GDN prefill n=%ld K=%d n_seqs=%ld%s (chunked %ld + "
-@@ -781,7 +970,16 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -785,7 +974,16 @@ static void ggml_cuda_op_gated_delta_net_t(
                                  logged_free = true;
                              }
                              return;
@@ -6689,7 +6689,7 @@ index 885381727..7543485a6 100644
                      float * const state_out = cache ? cache->data : dst_d + S_v * H * n_tokens * n_seqs;
                      if (n_tokens > GDN_CHUNKED_MIN_TOKENS) {
                          if (launch_chunked(state_out, 0)) {
-@@ -789,6 +987,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -793,6 +991,7 @@ static void ggml_cuda_op_gated_delta_net_t(
                          }
                          GGML_LOG_WARN("%s: chunked GDN launch rejected by the driver; falling back to the sequential kernel (GGML_CUDA_GDN_CHUNKED=0 equivalent)\n", __func__);
                      }
@@ -6697,7 +6697,7 @@ index 885381727..7543485a6 100644
              }
          }
  
-@@ -806,7 +1005,7 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -810,7 +1009,7 @@ static void ggml_cuda_op_gated_delta_net_t(
  #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
      launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
          S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
@@ -6706,7 +6706,7 @@ index 885381727..7543485a6 100644
  #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
  
      if (pro) {
-@@ -815,17 +1014,18 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -819,17 +1018,18 @@ static void ggml_cuda_op_gated_delta_net_t(
          rep.qk_scale = pro->qk_scale;
          rep.dt       = pro->dt;
          rep.a        = pro->a;
@@ -6727,7 +6727,7 @@ index 885381727..7543485a6 100644
          }
          return;
      }
-@@ -862,10 +1062,20 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -866,10 +1066,20 @@ static void ggml_cuda_op_gated_delta_net_t(
      } else {
          if (keep_rs) {
              GDN_LAUNCH(false, true, false);
@@ -6751,7 +6751,7 @@ index 885381727..7543485a6 100644
          }
      }
  
-@@ -875,13 +1085,13 @@ static void ggml_cuda_op_gated_delta_net_t(
+@@ -879,13 +1089,13 @@ static void ggml_cuda_op_gated_delta_net_t(
  
  static void ggml_cuda_op_gated_delta_net_impl(
          ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
@@ -6768,7 +6768,7 @@ index 885381727..7543485a6 100644
              break;
          default:
              GGML_ABORT("unsupported type %s", ggml_type_name(dst->src[0]->type));
-@@ -923,6 +1133,9 @@ int ggml_cuda_try_gdn_cache_fusion(
+@@ -927,6 +1137,9 @@ int ggml_cuda_try_gdn_cache_fusion(
      const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
  
      // snapshot tail starts right after the attention scores
@@ -25178,7 +25178,7 @@ index c510ee201..ad79fb44f 100644
      GGML_ASSERT(rng->ne[0] == 2 * k->ne[2]);      // [from_s..., lim_s...]
      GGML_ASSERT(pool->ne[0] == k->ne[0] && pool->ne[2] == k->ne[2]);
 diff --git a/include/llama.h b/include/llama.h
-index a3cb0a655..7acdcec59 100644
+index a3cb0a655..65c814d89 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -213,15 +213,33 @@ extern "C" {
@@ -25266,7 +25266,13 @@ index a3cb0a655..7acdcec59 100644
      };
  
      struct llama_sampler_seq_config {
-@@ -386,6 +435,7 @@ extern "C" {
+@@ -382,10 +431,13 @@ extern "C" {
+         uint32_t n_ubatch;              // physical maximum batch size
+         uint32_t n_seq_max;             // max number of sequences (i.e. distinct states for recurrent models)
+         uint32_t n_rs_seq;              // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
++        uint32_t n_rs_seq_replay;       // a deeper rollback asked for n-gram drafts: raises n_rs_seq to it only where the arch rolls
++                                        // back by replay, one sequence, no MTP draft context (0 = none) [EXPERIMENTAL]
+         uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
          uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
          int32_t  n_threads;             // number of threads to use for generation
          int32_t  n_threads_batch;       // number of threads to use for batch processing
@@ -25274,7 +25280,7 @@ index a3cb0a655..7acdcec59 100644
  
          enum llama_context_type      ctx_type;          // set the context type (e.g. MTP)
          enum llama_rope_scaling_type rope_scaling_type; // RoPE scaling type, from `enum llama_rope_scaling_type`
-@@ -428,6 +478,16 @@ extern "C" {
+@@ -428,6 +480,16 @@ extern "C" {
          bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                            // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                            // ref: https://github.com/ggml-org/llama.cpp/pull/14363
@@ -25291,7 +25297,7 @@ index a3cb0a655..7acdcec59 100644
  
          // [EXPERIMENTAL]
          // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
-@@ -438,6 +498,26 @@ extern "C" {
+@@ -438,6 +500,26 @@ extern "C" {
          // a source/target/parent context
          // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
          struct llama_context * ctx_other;
@@ -25318,7 +25324,7 @@ index a3cb0a655..7acdcec59 100644
      };
  
      struct llama_model_tensor_override {
-@@ -593,6 +673,10 @@ extern "C" {
+@@ -593,6 +675,10 @@ extern "C" {
      //       ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
      LLAMA_API uint32_t llama_n_ctx      (const struct llama_context * ctx);
      LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
@@ -25329,7 +25335,7 @@ index a3cb0a655..7acdcec59 100644
      LLAMA_API void llama_context_drop_compute_buffers(struct llama_context * ctx);
      LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
      LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
-@@ -605,6 +689,42 @@ extern "C" {
+@@ -605,6 +691,42 @@ extern "C" {
      LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
  
      LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
@@ -25372,7 +25378,7 @@ index a3cb0a655..7acdcec59 100644
      LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
  
      LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
-@@ -614,6 +734,12 @@ extern "C" {
+@@ -614,6 +736,12 @@ extern "C" {
      // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
      LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
@@ -25385,7 +25391,7 @@ index a3cb0a655..7acdcec59 100644
      LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
      LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
-@@ -1120,6 +1246,31 @@ extern "C" {
+@@ -1120,6 +1248,31 @@ extern "C" {
  
      // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
  
@@ -25417,7 +25423,7 @@ index a3cb0a655..7acdcec59 100644
      // Return values are the same as llama_decode()
      LLAMA_API int32_t llama_process(
                                  struct llama_context * ctx,
-@@ -1206,6 +1357,16 @@ extern "C" {
+@@ -1206,6 +1359,16 @@ extern "C" {
      // chain multiple trained NextN heads. Default 0 (first head).
      LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
  
@@ -25434,7 +25440,7 @@ index a3cb0a655..7acdcec59 100644
  
      // Get all nextn embeddings, mirroring llama_get_embeddings()
      LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
-@@ -1605,6 +1766,26 @@ extern "C" {
+@@ -1605,6 +1768,26 @@ extern "C" {
                                 float   penalty_freq,     // must be finite, 0.0 = disabled
                                 float   penalty_present); // must be finite, 0.0 = disabled
  
@@ -25924,18 +25930,84 @@ index dd2d25213..18e0c299b 100644
 +        return (uint32_t) band;
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index b2fc8e9d7..1e859ff2e 100644
+index b2fc8e9d7..453fa4d35 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -618,6 +618,25 @@ llama_context::llama_context(
+@@ -618,7 +618,6 @@ llama_context::llama_context(
                          __func__, cparams.n_rs_seq);
          cparams.n_rs_seq = 0;
      }
+-
+     // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
+     // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
+     // measured on the delivery's own shapes: 4.5x less recurrent state than the snapshot engine it
+@@ -627,13 +626,85 @@ llama_context::llama_context(
+     // architecture list is kept verbatim below: if it grows, this block is the one that decides.
+     // (upstream 67c5ad3dd: NEMOCHONK joins the delta-net rollback list; TODO: consider a dedicated
+     // llm_arch_supports_rs_replay helper for the delta-net architecture list)
+-    cparams.rs_replay = cparams.n_rs_seq > 0 && (
++    const bool arch_replays = hparams.causal_attn && (
+             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+             model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
+             // KDA
+             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
+ 
++    // A deeper rollback asked for long n-gram drafts (port of rdna-lab D169 v2.2, `n_rs_seq_replay`; common sets
++    // it behind LLAMA_NGRAM_V2_REPLAY=1).  Only where the arch rolls back by replay: replay keeps one state plus
++    // the inputs and conv columns of the pending tokens, so the depth costs memory linear in it (Qwen3.8 27B,
++    // 48 gated delta net layers: 72 KiB per layer per token of depth, the RS buffer of one sequence 163 MiB at
++    // depth 3 and 367 MiB at depth 63), while the K-snapshot form of the other archs would hold a full state
++    // (3 MiB per layer there) per token.  Refused, with the reason, where it cannot hold:
++    //   - an MTP draft context keeps no recurrent state of the target;
++    //   - a window that is a hard draft limit (n_rs_seq_draft_cap, if one was already applied);
++    //   - more than one sequence: llama_batch_allocr::split_equal() may split a long verify across ubatches
++    //     when another sequence shares the batch, and the rollback only reaches the last ubatch (D169 section 13);
++    //   - a ubatch that cannot hold the rollback tail: split_equal() asserts n_ubatch > n_rs_seq + 1, so the
++    //     depth is lowered to n_ubatch - 2 rather than aborting there.
++    // The NemoChonk tensor-split hard cap is applied AFTER this raise, so a replay request cannot lift the
++    // 16-segment split-state window either (the request is raised, then capped, and the server draft cap set).
++    if (params.n_rs_seq_replay > cparams.n_rs_seq && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
++        uint32_t n_ub = params.n_ubatch == 0 ? params.n_batch : std::min(params.n_batch, params.n_ubatch);
++        if (params.n_ctx > 0) {
++            n_ub = std::min(n_ub, params.n_ctx);
++        }
++        const uint32_t n_fit = n_ub >= 2 ? n_ub - 2 : 0;
++        const uint32_t n_want = std::min(params.n_rs_seq_replay, n_fit);
++        if (!arch_replays) {
++            LLAMA_LOG_INFO("%s: n_rs_seq_replay = %u ignored: %s does not roll back by replay (long drafts keep the "
++                    "host checkpoint)\n", __func__, params.n_rs_seq_replay, llm_arch_name(model.arch));
++        } else if (cparams.n_rs_seq_draft_cap) {
++            // The window above is a hard draft limit (NemoChonk under tensor split: a split state holds 16
++            // segments), so it may not be raised; the server caps the drafts at it instead.
++            LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u ignored: the recurrent rollback window %u is a hard draft cap "
++                    "here (llama_n_rs_seq_draft_cap); drafts are capped at it\n",
++                    __func__, params.n_rs_seq_replay, cparams.n_rs_seq);
++        } else if (cparams.n_seq_max > 1) {
++            LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u ignored: the replay rollback of long drafts needs one sequence "
++                    "(n_seq_max = %u; -np 1); long drafts keep the host checkpoint\n",
++                    __func__, params.n_rs_seq_replay, cparams.n_seq_max);
++        } else if (n_want <= cparams.n_rs_seq) {
++            LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u ignored: n_ubatch %u holds a rollback of at most %u tokens\n",
++                    __func__, params.n_rs_seq_replay, n_ub, n_fit);
++        } else {
++            if (n_want < params.n_rs_seq_replay) {
++                LLAMA_LOG_WARN("%s: n_rs_seq_replay = %u lowered to %u: n_ubatch %u must hold n_rs_seq + 2 tokens; "
++                        "drafts longer than %u keep the host checkpoint\n",
++                        __func__, params.n_rs_seq_replay, n_want, n_ub, n_want);
++            }
++            LLAMA_LOG_INFO("%s: n_rs_seq raised from %u to %u for long n-gram drafts (replay rollback)\n",
++                    __func__, cparams.n_rs_seq, n_want);
++            cparams.n_rs_seq = n_want;
++        }
++    }
++
 +    // NemoChonk on a Meta (tensor split) device: every column of the replay conv row is two split segments (its k and
 +    // v heads differ in width), and a split state holds 16, so the window is at most 16/2 - (d_conv - 1) - 1 drafts.
 +    // The window is then a hard draft limit: the server caps every draft at llama_n_rs_seq (llama_n_rs_seq_draft_cap),
 +    // since a longer draft (e.g. an ngram-mod draft longer than the MTP n-max the window was sized for) would take the
-+    // checkpoint path, which is not exact for NemoChonk.
++    // checkpoint path, which is not exact for NemoChonk.  Applied after the n-gram replay raise above so a replay
++    // request cannot lift the cap (including when n_rs_seq started at 0 with ngram-v2 alone).
 +    if (cparams.n_rs_seq > 0 && model.arch == LLM_ARCH_NEMOCHONK) {
 +        bool meta = false;
 +        for (const auto & dev : model.devices) {
@@ -25950,10 +26022,13 @@ index b2fc8e9d7..1e859ff2e 100644
 +            cparams.n_rs_seq_draft_cap = true;
 +        }
 +    }
- 
-     // Delta-net rollback keeps ONE state and the inputs of the last ubatch; the gdn op replays the kept
-     // tokens before the new ones.  That is the delivery's only rollback engine (campaign TODO #401,
-@@ -3287,7 +3306,6 @@ bool llama_context::set_adapter_cvec(
++
++    cparams.rs_replay = cparams.n_rs_seq > 0 && arch_replays;
++
+     cparams.n_threads               = params.n_threads;
+     cparams.n_threads_batch         = params.n_threads_batch;
+     cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
+@@ -3287,7 +3358,6 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -25961,7 +26036,7 @@ index b2fc8e9d7..1e859ff2e 100644
      // OPEN 2: how much wider than the last settled narrow layout the live work region must be before the
      // compute reserve is dropped and re-reserved.  A material difference only -- the narrow layout varies a
      // little between a 1-token decode and an `n_rs_seq + 1`-token verify pass, and dropping for that would
-@@ -3302,7 +3320,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3302,7 +3372,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -25969,7 +26044,7 @@ index b2fc8e9d7..1e859ff2e 100644
      // TODO #42 (OPEN 1): release the wide-prefill compute layout at the prefill -> decode transition so
      // the MoE expert-cache arena can be sized large.  ON by default for every tool now that the
      // movable-boundary slab can reclaim a wide layout later (the boundary move evicts only the arena
-@@ -3592,7 +3609,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3592,7 +3661,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
  
      // the new graph parameters
      // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -25977,7 +26052,7 @@ index b2fc8e9d7..1e859ff2e 100644
      const auto gparams = graph_params(res, ubatch, mctx, gtype, lane);
  
      // halo-hybrid: the graph-reuse state is tracked per lane (lane 0 in gf_res_prev_active, lane 1 in its own)
-@@ -3614,21 +3630,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3614,21 +3682,24 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          cparams.pipeline_parallel && ubatch.n_tokens > 65 && !pipeline_prefill_reuse;
  
      // the graph is no longer allocated if a context that shares the compute buffers reallocated them
@@ -26006,7 +26081,7 @@ index b2fc8e9d7..1e859ff2e 100644
          ggml_backend_sched_reset(lane_sched(lane));
          ggml_backend_sched_set_eval_callback(lane_sched(lane), cparams.cb_eval, cparams.cb_eval_user_data);
  
-@@ -3649,7 +3668,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3649,7 +3720,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -26014,7 +26089,7 @@ index b2fc8e9d7..1e859ff2e 100644
          // wip/moe-verify-fusions (narrow-2): route the MTP draft context's compute allocation to the
          // slab's pinned narrow-2 region (the reserve-time toggle in `graph_reserve` does not cover the
          // first `alloc_graph`).  A draft that shares its parent's compute buffers uses the shared pool
-@@ -3669,6 +3687,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3669,6 +3739,7 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
                  ggml_backend_dev_slab_compute_plain(d.dev, false);
              }
          }
@@ -26022,7 +26097,7 @@ index b2fc8e9d7..1e859ff2e 100644
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
              if (moe_cache) {
-@@ -3678,7 +3697,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3678,7 +3749,6 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -26030,7 +26105,7 @@ index b2fc8e9d7..1e859ff2e 100644
          act = res;
      }
  
-@@ -3698,7 +3716,13 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3698,7 +3768,13 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
          if (ubatch.has_embd() && cparams.embeddings_input_dev) {
              ggml_backend_sched_synchronize(sched.get());
          }
@@ -26045,7 +26120,7 @@ index b2fc8e9d7..1e859ff2e 100644
  
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
-@@ -3708,6 +3732,9 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
+@@ -3708,6 +3784,9 @@ llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, ll
      return res;
  }
  
@@ -26055,7 +26130,7 @@ index b2fc8e9d7..1e859ff2e 100644
      auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, 0);
      if (!res) {
          return nullptr;
-@@ -4198,6 +4225,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -4198,6 +4277,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
      // unified PLE manager read-ahead: predict this batch's rows and start fetching
      // them under the ubatches' compute (a no-op for models without a managed table).
@@ -26064,7 +26139,7 @@ index b2fc8e9d7..1e859ff2e 100644
      while (true) {
          mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
          if (!mctx) {
-@@ -5737,15 +5766,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -5737,15 +5818,35 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
      add(cparams.ctx_type);
      add(cparams.n_rs_seq);
      add(cparams.causal_attn);
@@ -26107,7 +26182,7 @@ index b2fc8e9d7..1e859ff2e 100644
          add(rp.n_rot);
          add(rp.n_offs);
          add(rp.type);
-@@ -5757,6 +5806,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+@@ -5757,6 +5858,22 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
          add(rp.beta_fast);
          add(rp.beta_slow);
          io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
@@ -26130,7 +26205,7 @@ index b2fc8e9d7..1e859ff2e 100644
      }
  
      if (const auto * memory = ctx->get_memory()) {
-@@ -5791,6 +5856,19 @@ private:
+@@ -5791,6 +5908,19 @@ private:
      size_t size_written = 0;
  };
  
@@ -26150,7 +26225,15 @@ index b2fc8e9d7..1e859ff2e 100644
  static size_t llama_state_async_max_bytes() {
      static const size_t max_bytes = [] {
          const char * e = getenv("LLAMA_STATE_ASYNC_MAX_MIB");
-@@ -8490,6 +8568,10 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
+@@ -8115,6 +8245,7 @@ llama_context_params llama_context_default_params() {
+         /*.n_ubatch                    =*/ 512,
+         /*.n_seq_max                   =*/ 1,
+         /*.n_rs_seq                    =*/ 0,
++        /*.n_rs_seq_replay             =*/ 0,
+         /*.n_outputs_max               =*/ 0,
+         /*.n_outputs_max_per_seq       =*/ 1,
+         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
+@@ -8490,6 +8621,10 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
      return ctx->uses_kv_rows();
  }
  
@@ -33586,7 +33669,7 @@ index b6106bd7f..7fa0c2cf5 100644
      // llama_memory_hybrid_context
      //
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 603b054f4..d0f094b6b 100644
+index 603b054f4..32c637433 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -8,6 +8,8 @@
@@ -33745,7 +33828,18 @@ index 603b054f4..d0f094b6b 100644
              // What should happen when the pos backtracks or skips a value?
              // Clearing the state mid-batch would require special-casing which isn't done.
              LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
-@@ -797,12 +869,12 @@ bool llama_memory_recurrent::is_empty() const {
+@@ -732,6 +804,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+         if (rs_replay) {
+             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
++            // (llama_rs_replay_keep: in the deep form a verify only, so a prefill chunk cannot be rolled back)
++            if (!llama_rs_replay_keep(n_rs_seq, ubatch)) {
++                cell.rs_max = 0;
++            }
+             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
+             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+         }
+@@ -797,12 +873,12 @@ bool llama_memory_recurrent::is_empty() const {
  }
  
  size_t llama_memory_recurrent::total_size() const {
@@ -33761,7 +33855,32 @@ index 603b054f4..d0f094b6b 100644
  }
  
  size_t llama_memory_recurrent::size_r_bytes() const {
-@@ -979,8 +1051,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+@@ -861,6 +937,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+ 
+     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
+     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
++    std::vector<uint32_t> rs_pend_data; // the pending tokens of every written cell, in data order
+     uint32_t cell_count = 0;
+ 
+     // Count the number of cells with the specified seq_id
+@@ -894,6 +971,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+             }
+ 
+             const uint32_t cell_id = rs_idx_cur * size + (cell.src >= 0 ? cell.src : (int32_t) i);
++            rs_pend_data.push_back(cell.rs_pend);
+             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
+                 cell_ranges_data.emplace_back(cell_id, cell_id + 1);
+             } else {
+@@ -934,7 +1012,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+     io.write(&cell_count, sizeof(cell_count));
+ 
+     state_write_meta(io, cell_ranges, seq_id);
+-    state_write_data(io, cell_ranges_data);
++    state_write_data(io, cell_ranges_data, rs_pend_data);
+ }
+ 
+ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+@@ -979,8 +1057,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
              io.write(&n_seq_id, sizeof(n_seq_id));
  
              if (n_seq_id) {
@@ -33772,7 +33891,269 @@ index 603b054f4..d0f094b6b 100644
                  }
              }
  
-@@ -1506,6 +1578,14 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
+@@ -991,13 +1069,112 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+     }
+ }
+ 
+-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
++// Marks a replay tensor written in its live ranges only, in place of its row size (which follows the marker).
++// A state of the whole-row form still reads; an older build rejects the new form at its row-size check.
++static constexpr uint64_t LLAMA_RS_REPLAY_LIVE = UINT64_MAX;
++
++bool llama_memory_recurrent::rs_live_only(const ggml_tensor * t) const {
++    if (!rs_replay || n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE || t == nullptr || ggml_is_quantized(t->type)) {
++        return false;
++    }
++    // a tensor split across devices (-sm tensor) keeps the whole-row windows its staging was written for
++    if (t->buffer != nullptr) {
++        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++        if (dev != nullptr && ggml_backend_dev_is_meta(dev)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// The replay rows (see build_conv_state_replay and build_recurrent_attn_replay): a conv history is
++// [channels, window + n_pend] channels first, one block per history in the row (KDA: q, k and v; the gated delta
++// net: one), committed window first; the pending inputs hold n_pend token slots (the gates then the betas in one
++// row).  Live are the window and the first n_kept pending columns or slots: after a prompt ubatch nothing is
++// pending, yet the whole rows of depth 63 made a Qwen4 prompt checkpoint 237 instead of 71 MiB (rdna-lab D169).
++// An empty `out` means: write the whole row (a layout this does not recognize is never cut).
++void llama_memory_recurrent::rs_live_ranges(const ggml_tensor * t, int kind, uint32_t n_kept, std::vector<std::pair<size_t, size_t>> & out) const {
++    out.clear();
++
++    const int64_t n_pend = (int64_t) n_rs_seq + 1;
++    const int64_t ne0    = t->ne[0];
++    const size_t  esz    = ggml_type_size(t->type);
++    const int64_t kept   = std::min<int64_t>(n_kept, n_pend);
++
++    const auto add = [&](int64_t off, int64_t n) {
++        if (n > 0) {
++            out.emplace_back((size_t) off*esz, (size_t) n*esz);
++        }
++    };
++
++    if (kind == 0 || kind == 1) {
++        const int64_t n_win  = kind == 0
++                ? (int64_t) (hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0)
++                : (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size;
++        const int64_t n_blk  = kind == 0 && hparams.n_embd_head_kda != 0 ? 3 : 1;
++        const int64_t n_hist = n_win + n_pend;
++        if (n_win <= 0 || ne0 % (n_blk*n_hist) != 0) {
++            return;
++        }
++        const int64_t ch = ne0/(n_blk*n_hist);
++        for (int64_t b = 0; b < n_blk; ++b) {
++            add(b*ch*n_hist, ch*(n_win + kept));
++        }
++        // a known layout always has its window live, so `out` is never empty here
++        return;
++    }
++
++    const int64_t n_grp = kind == 3 ? 2 : 1;
++    if (ne0 % (n_grp*n_pend) != 0) {
++        return;
++    }
++    const int64_t slot = ne0/(n_grp*n_pend);
++    for (int64_t g = 0; g < n_grp; ++g) {
++        add(g*n_pend*slot, slot*kept);
++    }
++    if (out.empty()) {
++        // nothing pending: an empty range list, written as such (not as the whole row)
++        out.emplace_back(0, 0);
++    }
++}
++
++void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
++        const std::vector<uint32_t> & rs_pend) const {
+     const uint32_t s_trans = 0;
+     const uint32_t n_layer = hparams.n_layer();
+ 
+     io.write(&s_trans, sizeof(s_trans));
+     io.write(&n_layer, sizeof(n_layer));
+ 
++    // the deep replay form: one row at a time, in its live ranges, after the marker and the full row size
++    std::vector<std::pair<size_t, size_t>> live;
++    const auto write_live = [&](ggml_tensor * t, int kind) -> bool {
++        if (!rs_live_only(t)) {
++            return false;
++        }
++        const uint64_t marker   = LLAMA_RS_REPLAY_LIVE;
++        const uint64_t size_row = t->nb[1];
++        io.write(&marker,   sizeof(marker));
++        io.write(&size_row, sizeof(size_row));
++        size_t k = 0;
++        for (const auto & range : cell_ranges) {
++            for (uint32_t row = range.first; row < range.second; ++row, ++k) {
++                GGML_ASSERT(k < rs_pend.size());
++                rs_live_ranges(t, kind, rs_pend[k], live);
++                if (live.empty()) {
++                    io.write_tensor(t, row*size_row, size_row);
++                    continue;
++                }
++                for (const auto & [off, n] : live) {
++                    if (n > 0) {
++                        io.write_tensor(t, row*size_row + off, n);
++                    }
++                }
++            }
++        }
++        return true;
++    };
++
+     // Iterate and write all the R tensors first, each row is a cell
+     // Get whole range at a time
+     for (uint32_t il = 0; il < n_layer; ++il) {
+@@ -1008,20 +1185,22 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+         const int32_t r_type_i = (int32_t)r_l[il]->type;
+         io.write(&r_type_i, sizeof(r_type_i));
+ 
+-        // Write row size of R tensor
+-        const uint64_t r_size_row = r_l[il]->nb[1];
+-        io.write(&r_size_row, sizeof(r_size_row));
++        if (!write_live(r_l[il], 0)) {
++            // Write row size of R tensor
++            const uint64_t r_size_row = r_l[il]->nb[1];
++            io.write(&r_size_row, sizeof(r_size_row));
+ 
+-        // Write each logical cell row range. With pending recurrent rollback,
+-        // the logical current state may live in a rollback snapshot plane.
+-        for (const auto & range : cell_ranges) {
+-            const size_t range_size = range.second - range.first;
+-            const size_t buf_size = range_size * r_size_row;
+-            io.write_tensor(r_l[il], range.first * r_size_row, buf_size);
++            // Write each logical cell row range. With pending recurrent rollback,
++            // the logical current state may live in a rollback snapshot plane.
++            for (const auto & range : cell_ranges) {
++                const size_t range_size = range.second - range.first;
++                const size_t buf_size = range_size * r_size_row;
++                io.write_tensor(r_l[il], range.first * r_size_row, buf_size);
++            }
+         }
+ 
+         // the PLE conv history is a second recurrent row, so it has to travel with the first
+-        if (p_l[il] != nullptr) {
++        if (p_l[il] != nullptr && !write_live(p_l[il], 1)) {
+             const uint64_t p_size_row = p_l[il]->nb[1];
+             io.write(&p_size_row, sizeof(p_size_row));
+ 
+@@ -1091,6 +1270,10 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                 if (t == nullptr) continue;
+ 
++                if (write_live(t, t == spgb_l[il] ? 3 : 2)) {
++                    continue;
++                }
++
+                 const uint64_t size_row = t->nb[1];
+                 io.write(&size_row, sizeof(size_row));
+ 
+@@ -1237,6 +1420,48 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+         return false;
+     }
+ 
++    // a row size, or the marker of the deep replay form followed by the row size: then every cell row comes in
++    // the live ranges of its pending tokens (cells[head + i].rs_pend, restored by state_read_meta)
++    std::vector<std::pair<size_t, size_t>> live;
++    const auto read_rows = [&](ggml_tensor * t, int kind, const char * what, uint32_t il) -> bool {
++        uint64_t size_row_ref;
++        io.read(&size_row_ref, sizeof(size_row_ref));
++        const bool is_live = size_row_ref == LLAMA_RS_REPLAY_LIVE;
++        if (is_live) {
++            io.read(&size_row_ref, sizeof(size_row_ref));
++        }
++        const size_t size_row = t->nb[1];
++        if (size_row != size_row_ref) {
++            LLAMA_LOG_ERROR("%s: mismatched %s row size (%zu != %zu, layer %u)\n", __func__, what, size_row, (size_t) size_row_ref, il);
++            return false;
++        }
++        if (!is_live) {
++            if (cell_count) {
++                io.read_tensor(t, head * size_row, cell_count * size_row);
++            }
++            return true;
++        }
++        if (!rs_live_only(t)) {
++            // the same row size means the same depth: a context that keeps whole rows here (-sm tensor) refuses
++            LLAMA_LOG_ERROR("%s: %s rows in the deep replay form, which this context does not read (layer %u)\n", __func__, what, il);
++            return false;
++        }
++        for (uint32_t i = 0; i < cell_count; ++i) {
++            const size_t row = head + i;
++            rs_live_ranges(t, kind, cells[row].rs_pend, live);
++            if (live.empty()) {
++                io.read_tensor(t, row * size_row, size_row);
++                continue;
++            }
++            for (const auto & [off, n] : live) {
++                if (n > 0) {
++                    io.read_tensor(t, row * size_row + off, n);
++                }
++            }
++        }
++        return true;
++    };
++
+     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
+     for (uint32_t il = 0; il < n_layer; ++il) {
+         // skip null layers
+@@ -1251,32 +1476,13 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+             return false;
+         }
+ 
+-        // Read row size of key
+-        uint64_t r_size_row_ref;
+-        io.read(&r_size_row_ref, sizeof(r_size_row_ref));
+-        const size_t r_size_row = r_l[il]->nb[1];
+-        if (r_size_row != r_size_row_ref) {
+-            LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
++        // Read row size of key, and the keys for the whole cell range (or their live ranges)
++        if (!read_rows(r_l[il], 0, "r", il)) {
+             return false;
+         }
+ 
+-        if (cell_count) {
+-            // Read and set the keys for the whole cell range
+-            io.read_tensor(r_l[il], head * r_size_row, cell_count * r_size_row);
+-        }
+-
+-        if (p_l[il] != nullptr) {
+-            uint64_t p_size_row_ref;
+-            io.read(&p_size_row_ref, sizeof(p_size_row_ref));
+-            const size_t p_size_row = p_l[il]->nb[1];
+-            if (p_size_row != p_size_row_ref) {
+-                LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_row, (size_t) p_size_row_ref, il);
+-                return false;
+-            }
+-
+-            if (cell_count) {
+-                io.read_tensor(p_l[il], head * p_size_row, cell_count * p_size_row);
+-            }
++        if (p_l[il] != nullptr && !read_rows(p_l[il], 1, "ple", il)) {
++            return false;
+         }
+     }
+ 
+@@ -1358,16 +1564,9 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                 if (t == nullptr) continue;
+ 
+-                uint64_t size_row_ref;
+-                io.read(&size_row_ref, sizeof(size_row_ref));
+-                if (size_row_ref != t->nb[1]) {
+-                    LLAMA_LOG_ERROR("%s: mismatched pending row size (%zu != %zu, layer %d)\n", __func__, t->nb[1], (size_t) size_row_ref, il);
++                if (!read_rows(t, t == spgb_l[il] ? 3 : 2, "pending", il)) {
+                     return false;
+                 }
+-
+-                if (cell_count) {
+-                    io.read_tensor(t, head * t->nb[1], cell_count * t->nb[1]);
+-                }
+             }
+         }
+     }
+@@ -1506,6 +1705,14 @@ ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
      return mem->p_l[il];
  }
  
@@ -33788,10 +34169,55 @@ index 603b054f4..d0f094b6b 100644
      return mem->spk_l[il];
  }
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index f444b9b8e..6aa71ff8b 100644
+index f444b9b8e..8152855cd 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
-@@ -25,7 +25,7 @@ public:
+@@ -12,6 +12,44 @@
+ // llama_memory_recurrent
+ //
+ 
++// The deep replay form (port of rdna-lab D169 v2.2): a replay rollback deeper than this is only reachable through
++// the long n-gram draft request (`llama_context_params::n_rs_seq_replay`, LLAMA_NGRAM_V2_REPLAY=1 in common) or the
++// test/diagnostic knobs, since common clamps every model drafter to 15.  Above it, and only there, so that the
++// MTP / DFlash depths keep their exact graphs and state bytes:
++//   - a ubatch that keeps nothing pending reads the pending gdn inputs from the cache instead of gathering a copy
++//     of all n_rs_seq + 1 slots (llm_build_delta_net_base::build_recurrent_attn_replay);
++//   - a saved state carries only the live part of a replay row: the conv window plus the columns of the rs_pend
++//     pending tokens, and the same slots of the pending inputs (state_write_data / state_read_data).
++static constexpr uint32_t LLAMA_RS_REPLAY_DEEP_ABOVE = 15;
++
++// [TAG_RECURRENT_REPLAY] Which ubatch stays pending so that seq_rm can roll it back (a "keep" ubatch: its inputs are
++// stored, and the gdn op runs it on the sequential kernel). One rule for llama_memory_recurrent::find_slot and the
++// graph (llm_build_delta_net_base), which must agree.
++//   - up to the model drafters' depth (n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE): every ubatch of 2..n_rs_seq + 1
++//     tokens per sequence, as before;
++//   - the deep form (long n-gram drafts): only a ubatch whose every token wants its logits, i.e. a verify. A prefill
++//     chunk of 2..n_rs_seq + 1 tokens (the server's prompt tail, a 42-token first chunk) is not a draft and is never
++//     rolled back by seq_rm, so it keeps the plain kernels: chunked with the sequential tail above 16 rows, the same
++//     arithmetic as with replay off. Arming the deep depth therefore changes nothing until a draft is verified.
++static inline bool llama_rs_replay_keep(uint32_t n_rs_seq, const llama_ubatch & ubatch) {
++    const uint32_t n = ubatch.n_seq_tokens;
++    if (n < 2 || n > n_rs_seq + 1) {
++        return false;
++    }
++    if (n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE) {
++        return true;
++    }
++    if (ubatch.output == nullptr) {
++        return false;
++    }
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        if (!ubatch.output[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
+ //       see the implementation of llama_kv_cache_context_i for an example how to do it
+ class llama_memory_recurrent : public llama_memory_i {
+@@ -25,7 +63,7 @@ public:
                       uint32_t   mem_size,
                       uint32_t   n_seq_max,
                       uint32_t   n_rs_seq,
@@ -33800,7 +34226,29 @@ index f444b9b8e..6aa71ff8b 100644
          const layer_filter_cb & filter);
  
      ~llama_memory_recurrent() = default;
-@@ -203,6 +203,10 @@ public:
+@@ -150,12 +188,20 @@ private:
+     size_t size_p_bytes() const;
+ 
+     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
+-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
++    // rs_pend: the pending tokens of every written cell in data order (the live ranges of the deep replay form)
++    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
++            const std::vector<uint32_t> & rs_pend = {}) const;
+ 
+     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
+     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+ 
+     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
++
++    // the deep replay form (LLAMA_RS_REPLAY_DEEP_ABOVE): states carry the live ranges of the replay rows only
++    bool rs_live_only(const ggml_tensor * t) const;
++    // the live byte ranges {offset in the row, size} of one row of a replay tensor with n_kept pending tokens:
++    // kind 0 = the conv history r, 1 = the PLE history p, 2 = pending k or v, 3 = pending gates then betas
++    void rs_live_ranges(const ggml_tensor * t, int kind, uint32_t n_kept, std::vector<std::pair<size_t, size_t>> & out) const;
+ };
+ 
+ class llama_memory_recurrent_context : public llama_memory_context_i {
+@@ -203,6 +249,10 @@ public:
  
      int32_t s_copy(int i) const;
  
@@ -36904,7 +37352,7 @@ index 296458377..a51bc5a32 100644
  
      // the head is always evaluated, so that the graph has the same nodes for every batch
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index e022f786e..7d24991e0 100644
+index e022f786e..189a7696c 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -1,4 +1,5 @@
@@ -36934,6 +37382,22 @@ index e022f786e..7d24991e0 100644
      if (cparams.rs_replay) {
          return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
      }
+@@ -126,12 +130,12 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
+ 
+ // [TAG_RECURRENT_REPLAY]
+ // rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
+-// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
++// back (2 <= n_seq_tokens <= n_rs_seq + 1; in the deep form a verify only, see llama_rs_replay_keep). The next ubatch first replays the pending tokens that seq_rm kept, commits
+ // the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
+ // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
+ // stays valid and the scheduler never re-plans.
+-static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
+-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
++static bool rs_replay_keep(const llama_cparams & cparams, const llama_ubatch & ubatch) {
++    return llama_rs_replay_keep(cparams.n_rs_seq, ubatch);
+ }
+ 
+ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 @@ -158,8 +162,18 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
      GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
      GGML_ASSERT(n_conv <= inp->n_conv);
@@ -36995,7 +37459,7 @@ index e022f786e..7d24991e0 100644
 +    // The committed columns are the last n_dst of [window | x], taken straight from their sources (a prefill
 +    // commits n_conv columns, i.e. the last n_conv tokens, so the batch is never concatenated only to be
 +    // thrown away).
-+    const int64_t n_dst     = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
++    const int64_t n_dst     = rs_replay_keep(cparams, ubatch) ? n_conv + n_seq_tokens : n_conv;
 +    const int64_t n_from_x  = std::min<int64_t>(n_seq_tokens, n_dst);
 +    const int64_t n_from_w  = n_dst - n_from_x;
 +
@@ -37018,14 +37482,45 @@ index e022f786e..7d24991e0 100644
      ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs, hist_all->nb[1], hist_all->nb[2],
              kv_head*hist_all->nb[2] + blk*n_hist*hist_all->nb[1]);
      ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
-@@ -284,7 +328,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+@@ -239,17 +283,26 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
+     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+ 
++    const bool keep = rs_replay_keep(cparams, ubatch);
++
++    // The gdn op can store the new inputs into these rows while it replays them (keep), so it reads a copy.
++    // The deep replay form (n_rs_seq above LLAMA_RS_REPLAY_DEEP_ABOVE, long n-gram drafts) reads the cache rows
++    // when nothing is stored: a copy of all n_rs_seq + 1 slots per layer for every decode token was the decode
++    // cost rdna-lab D169 v2.2 measured (+1% per step on Qwen4 at depth 63; Qwen3.8 27B: 2.1 MiB of pending
++    // inputs per layer per token).  Nothing writes the pending rows in such a ubatch (store_inputs below runs
++    // only when keep), so the view is the same data.  rdna-lab switches those ubatches to the plain gdn graph
++    // instead; here the graph shape still depends only on the ubatch size, as before.
++    const bool from_cache = !keep && cparams.n_rs_seq > LLAMA_RS_REPLAY_DEEP_ABOVE;
++
+     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+-        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
+-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
++        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, /*gathered=*/!from_cache),
++                c->ne[0], c->ne[1], c->ne[2], n_seqs);
+     };
+ 
+     ggml_tensor * pk  = gather(spk,  ck);
+     ggml_tensor * pv  = gather(spv,  cv);
+     ggml_tensor * pgb = gather(spgb, cgb);
+ 
+-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+-
+     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
+ 
+     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+@@ -284,7 +337,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
              ggml_row_size(result->type, S_v*H_v*n_tokens*n_seqs));
      ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
  
 -    store_inputs();
 +    // Only a batch that can be rolled back into needs its inputs kept: find_slot() sets
-+    // rs_pend = (n_seq_tokens <= n_rs_seq + 1 && n_seq_tokens >= 2) ? n_seq_tokens : 0 -- the same
-+    // rule as rs_replay_keep() -- so a 1-token decode or a prefill wider than n_pend would store four
++    // rs_pend = llama_rs_replay_keep(n_rs_seq, ubatch) ? n_seq_tokens : 0 -- the same rule as
++    // rs_replay_keep() -- so a 1-token decode or a prefill wider than n_pend would store four
 +    // rows per layer that nothing ever replays, and that nothing may replay (a rollback of such a
 +    // batch restores nothing, the token count is the state).  Measured on gfx1201, 27B qwen35 Q8_0
 +    // (-sm tensor -ts 2,2,2, draft-mtp): the store is one cpy per tensor per layer per ubatch.
@@ -37035,7 +37530,7 @@ index e022f786e..7d24991e0 100644
  
      return output;
  }
-@@ -303,22 +355,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+@@ -303,22 +364,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
          return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
      }
  
@@ -41549,7 +42044,7 @@ index b2692d6a7..87d2b6ee7 100644
  
          layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head_l}, TENSOR_NOT_REQUIRED);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 191624e3f..760971cb3 100644
+index ad9e9efa8..572a077e6 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -182,6 +182,9 @@ set(LLAMA_CONTEXT_TEST_SRC

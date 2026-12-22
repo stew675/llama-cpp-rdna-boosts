@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-22, r597): `ngram-v2-replay-r593/` and `rs-depth-reference-r593/`** --
+> contributor PRs #576 (`@MrLordCat` design/code, `@katalystnord` port) and #589 (`@katalystnord` test reference) were
+> folded by line ownership into existing blocks `0000` + `0005` + `0012` + `0014` + `0016` + `0017` + `0019` in
+> `v20-6a72ead81-r597` (tree `eb8ae20d9c8f22cca5c2b41c119cdf35f778a198`, derived tip `05281540c`): the exact suffix
+> `ngram-v2` drafter with re-anchoring, `LLAMA_NGRAM_V2_REPLAY=1` deep replay rollback (opt-in default off, maintainer
+> decision), the verify-only keep rule, the `LLAMA_TEST_RS_*` deep sweep and same-width reference (default `all`), and
+> the NemoChonk tensor-split hard-cap ordering fix.  Neither directory was ever a `wip/` entry on `main` (they lived on
+> the PR branches); the archive records are under
+> [`../archive/work/ngram-v2-replay-r593/`](../archive/work/ngram-v2-replay-r593/README.md) and
+> [`../archive/work/rs-depth-reference-r593/`](../archive/work/rs-depth-reference-r593/README.md), no stub was created
+> or removed.  Record: `WORKLOG.md` 261222.028, `INVARIANTS.md` r597, `patches/README.md` 261222.028.
+
 > **ARCHIVED (2026-12-22, r596): `moe-submirror-devremap-fastpath-r576/` and `moe-submirror-decode-dedup-synergy-r578/`** --
 > contributor PRs #579 + #584 (`@zhq445078388`, `register`) folded by line ownership into existing blocks `0008` + `0012`
 > in `v20-6a72ead81-r596` (tree `8bc179090863b24c9587c5b43caec30d347f0ad6`, derived tip `582a894aa`):
