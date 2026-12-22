@@ -1,6 +1,6 @@
 # wip/moe-l1-marginal-sizing-and-decode-dedup-r589
 
-> **Status: OPEN -- WIP campaign merged 2026-12-22 for collaborative adaptation and validation; NOT in `patches/` and NOT a delivery feature.**
+> **Status: PROMOTED (r595, 2026-12-22) -- folded into existing blocks `0008` + `0012`; `MOE_EXPERT_CACHE_SIZING` default ON (kill switch `=0`), `MOE_EXPERT_CACHE_DEDUP` opt-in default `0`; archived record only, NOT WIP.**
 > **Base**: `v20-6a72ead81-r594` (`origin/main` `1914bf59`; llama.cpp base `6a72ead81`, release tree `214c8860def24c9cecad7f71194b4ddc725faa3b`). The campaign path keeps its original `-r589` name; the patch is re-cut against the r594 tree.
 > **Patch**: single `0001-ggml-cuda-moe-l1-marginal-sizing-and-decode-dedup-r589.patch` (SHA-256 `93a17adcab43cee3d9293e73b14642eb15cb28280d9afa9ac1e06c49c9b1236a`; two switches, tests included; no patch 0002 and no `MOE_EXPERT_SEED` change).
 > **Defaults**: both `MOE_EXPERT_CACHE_SIZING` and `MOE_EXPERT_CACHE_DEDUP` default to `0` (opt-in) on every platform on purpose -- see "Performance scope and defaults" below.
