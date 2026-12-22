@@ -16,6 +16,15 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.006 (wip) -- PR #601 fold validation on UD-Q4_K_XL + `gate-nemochonk-tensor-split.sh` PASS
+
+**Model received.**  `UD-Q4_K_XL` (the quantized NemoChonk the folds need; main model 53.2 GB split, Q8_0 MTP head) downloaded to `/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/`.
+
+**Validation on `~/llama.cpp` `pr601-fix` (r590 + 11 PR patches + `15d84bb16` fixes), gfx1201 / ROCm 10.2.**
+- 3-device UD-Q8_K_XL `-sm tensor`: plain == MTP-3 text `7237543b6dda` (`ROCBLAS_USE_HIPBLASLT=0 MOE_EXPERT_HEATMAP=load`), `--spec-draft-n-max 6 -lv 4` logs `recurrent rollback window 6 -> 4`; `test-llama-archs -a nemochonk` 5/5, `test-backend-meta-plan` 32/32.
+- 2-device UD-Q4_K_XL: `GGML_CUDA_GDN_EPI_LOG=1` census fires **all** folds (`gdn_epi: decode q8_0`, `row_concat_cat: 1536 4608 2304`, `nc_gdn_front`, `nc_gdn_tail`, `ffn_act_q8_1` MUL_MAT + MUL_MAT_ID, `hc_read_norm_q8_1`, `hc_write_read_norm_q8_1`, `ggml_cuda_tiny_k`, `ggml_cuda_hc_write`).  Default == all-switches-off text `7237543b6dda` (and all 13 individual switch-off runs matched); MTP-3 default == all-off text `7c30b7613866`; `GGML_CUDA_NC_GDN_VERIFY=0` drops the 2-token front/tail lines; default stderr has no exit census lines.
+- New gate `scripts/gate-nemochonk-tensor-split.sh` (gate **74**) PASS 16/16 (`--no-faults`; fault scan not run here).  `MASKS`/scripts README updated.  Nothing in `patches/` yet; the next unit is folding the series into the existing blocks (`0000/0001/0003/0005/0006/0007/0010/0012/0016`), then the release ladder (`validate-set.sh`, existing gates, `all` build, fork refresh, tag).
+
 ## 261222.005 (wip) -- PR #601 rejection retracted; collaborative fixes applied; awaiting UD-Q4_K_XL quant for fold gates
 
 **Decision.**  Maintainer retracted the r261222.004 rejection and asked for the NemoChonk `-sm tensor` + RDNA4 decode fold series (PR #601, `@briansp2020`) to be landed collaboratively.  Posted the retraction/plan comment on PR #601 (`#issuecomment-7948068588`): we take the review fixes at our end, register the contribution in `CONTRIBUTORS.md`/block notes, and push the cleaned series for review before promotion.  Nothing in `patches/` or `release.json` changed yet.

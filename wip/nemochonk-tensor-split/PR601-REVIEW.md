@@ -97,10 +97,16 @@ The fixed tree is `~/llama.cpp` branch `pr601-fix` (`f050543b8` + fix commit `15
 * `GGML_CUDA_MMVF_STALL_PAD=0` now disables the site (`8` default, `1` old pad); `ENVIRONMENT.md`/`DIAGNOSTIC.md`
   §64 added for all 14 new variables.
 
-Still owed before promotion: run the fold gates/census on the UD-Q4_K_XL quant being downloaded
-(`/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/`, which has the quantized weights the folds need),
-finish the NemoChonk tensor-split/Meta-plan gates and `gate-grid-stall-pad.sh`/`gate-mwr-exact.sh` evidence,
-then fold into the existing delivery blocks, run the release gate ladder, and release.
+**Validation complete on the downloaded UD-Q4_K_XL (2026-12-22).**  2 x gfx1201: every fold census fires
+(`gdn_epi: decode q8_0`, `row_concat_cat: 1536 4608 2304`, `nc_gdn_front`, `nc_gdn_tail`, `ffn_act_q8_1`
+MUL_MAT + MUL_MAT_ID, `hc_read_norm_q8_1`, `hc_write_read_norm_q8_1`, `ggml_cuda_tiny_k`,
+`ggml_cuda_hc_write`); default == all-switches-off == each individual switch-off text (plain
+`7237543b6dda`, MTP-3 `7c30b7613866`); `GGML_CUDA_NC_GDN_VERIFY=0` drops the verify-width lines; default stderr
+is clean.  3-device UD-Q8_K_XL plain == MTP-3 `7237543b6dda`, `n-max 6` clamp warning present,
+`test-llama-archs` 5/5, `test-backend-meta-plan` 32/32.  New gate
+[`scripts/gate-nemochonk-tensor-split.sh`](../../scripts/gate-nemochonk-tensor-split.sh) (gate 74) **PASS**
+16/16.  Still owed before promotion: `gate-grid-stall-pad.sh` / `gate-mwr-exact.sh` evidence, fold into the existing
+delivery blocks (`0000/0001/0003/0005/0006/0007/0010/0012/0016`), the release gate ladder, credit register and release.
 
 ## Records
 
