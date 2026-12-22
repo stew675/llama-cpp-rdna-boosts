@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.003 (r590) -- release actions: tag/push, GitHub Release assets, fork refresh, build/gates; container build owed on radiance
+
+**Release.**  `release.json` records `v20-6a72ead81-r590` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `02583055faddabba762c6cfd6025ef18a80206bc`, derived tip `9bb833378`; same patch tree as r589).
+Release commit `5c062bb6` (gate fix + closeout records + release.json) tagged annotated `v20-6a72ead81-r590` (tag
+object `ab9eb3d7d0eb39cea03a2916c76e69430ca1fb89`) and pushed to `origin main` + tag; the tag-triggered GitHub
+Release published with `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json`, `SHA256SUMS`.
+
+**Validation.**  `scripts/make-release.sh --release v20-6a72ead81-r590` derived tip `9bb833378` / tree
+`02583055faddabba762c6cfd6025ef18a80206bc` from base `6a72ead81`; `scripts/validate-set.sh` PASS (strict 21/21,
+tree match, 0 unexplained rung changes, closure 3 within ratchet 32, hub churn 0, credit 0 debt, Windows
+portability/paths/macro-brace/tree hygiene clean).  `scripts/fork-refresh.sh --build --gates --push --yes`:
+strict 21/21 apply at base `6a72ead81`, tree match, applied tip `9bb833378` == `release.json.tip`, whole-set build
+rc 0, `check-shlib-symbols.sh` 16/16, coherence gate ran, prefill-logit gate PASS **0.000000 / 100.000 %**
+(build `9bb833378`), GPU journal clean; force-with-lease push of `rdna-boosts` to
+`git@github.com:stew675/llama.cpp.git` at `9bb833378b6e1228736170d5eff3e3ef7dcdb597` (tree
+`02583055faddabba762c6cfd6025ef18a80206bc`), `gh api` reads the same; `~/llama.cpp` left clean on `rdna-boosts`
+@ `9bb833378`.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` right after the tag read **3 missing, 0
+stale, 0 module-coverage, 0 unverifiable, 3/6 present** (the two r590 tags absent and the moving tags still
+carrying the r589 digest).  **Owed:** once the `radiance` worker picks up `v20-6a72ead81-r590`, run
+`scripts/build-containers.sh --verify-only` and confirm all 6 tags resolve and the module covers the 11 arches
+(the worker's exit/push is not proof).
+
 ## 261222.002 (r590) -- promote the r587 validation closeout / `gate-kv-residency.sh` fix as r590 (gate + records only; patch tree unchanged from r589)
 
 **Release.**  `release.json` records `v20-6a72ead81-r590` (base `6a72ead81`, 20 official + 1 temporary = 21 default
