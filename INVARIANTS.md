@@ -8011,3 +8011,30 @@ Record: `WORKLOG.md` 261222.028; `patches/README.md` 261222.028; `benchmarks/202
 4. **Fold/validation boundary.**  No block added/renumbered/retired: arbiter core in block `0013`, the `ngram-v2` case in block `0014` (closure: the enum is introduced there), the `docs/speculative.md` section + precedence fix in block `0017`; new gate `scripts/gate-spec-hybrid-arbiter.sh` (gate 75).  Tree `810f2dcd5f968bc055c5447e36d9aee657daf44a` (derived tip `add64ceb4`): `validate-set.sh` PASS (strict 21/21, rung 0 unexplained / 1 new env `LLAMA_SPEC_HYBRID_ARBITER`, closure 4 within ratchet 32, block syntax 63, hub churn 0, credit 0 debt); whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-offline-tests.sh` PASS (4 environment-exempt); canonical `gate-prefill-logits.sh` **0.000000 / 100.000 %**; `gate-spec-purity.sh --no-probe --no-four-axis` PASS (q8_0 `7faa30b876f7` + bf16 `9fde951db8b9`, 3-device tensor); `gate-spec-hybrid-arbiter.sh` **PASS 12/12**; coherence 4B `7e6229b260f6` 1 GPU / 3-GPU tensor; MTP four-axis `none == draft-mtp` all axes; `llama-batched-bench -npl 1,4,8` rc 0; cross-arch gfx1100 (`fingon`) / gfx1151 (`halo`) builds + coherence; GPU journal clean.  The contributor's Windows 11 / ROCm 10.0 arms remain theirs.
 
 Record: `WORKLOG.md` 261222.035; `patches/README.md` 261222.035; `benchmarks/2026-12-22-pr586-hybrid-arbiter.md`; `archive/work/pr-586-spec-hybrid-arbiter-r600/`; blocks `0013` + `0014` + `0017`; release `v20-6a72ead81-r600`.
+
+## no release (2026-12-22, issue #606, @Radu0120) -- gfx11 Q4_K dense: the BF16 tile's KLD vs MMQ is the size of MMQ's own accumulation-order sensitivity; the arm stays opt-in
+
+1. **Reporter data (gfx1100 RX 7900 XTX, Windows, TheRock ROCm 10.3.0, r595; two models).**  With
+   `GGML_CUDA_MMB_DENSE_TYPES=q4_k` vs stock MMQ on Muse Glimmer 1.5 30B (all Q4_K) and Qwen3-4B-Instruct-2507
+   Q4_K_M (Q4_K 71 % of weight bytes, Q6_K on MMQ), mean KLD vs MMQ read 0.000472 / 0.000429 (model A
+   wiki / in-domain) and 0.00177 / 0.00163 (model B); MMQ against itself with `-ub 256` changed read
+   0.000482 / 0.000515 on A.  Against a reporter fp64 reference that keeps MMQ's Q8_1 activations, MMQ read
+   0.000517 / 0.000487 and the BF16 tile 0.000433 / 0.000411 on A (model B 0.00371* / 0.00156 and
+   0.00396* / 0.00165, `*` one chunk with a ~21 KLD token for both paths).  Speed: +27 / +38 / +37 % pp512 /
+   pp2048 / pp4096 on A and +15 / +20 / +19 % on B, decode unchanged (+128 MiB peak VRAM on A at `-ub 2048`).
+   Same-top-p was not reported.  These are reporter measurements, not reproduced in this repo.
+2. **What it does and does not change.**  r556/A8 is unchanged: the generic BF16 dense path stays opt-in on every
+   arch because the old default failed on Q5_0 (0.015982 / 96.848 %) and the mixed file's Q6_K residual
+   (0.002015 / 97.923 %); Q4_K was not the failing type.  The prefill-logit gate compares to the base build and
+   requires mean KLD <= 0.005 **and** same-top-p >= 98.0 %; the reporter's fp64 reference holds MMQ's Q8_1
+   activations fixed, so it measures cancellation rounding, not distance to an unquantized model.  Q4_K dense
+   BF16 remains a logit-moving opt-in on gfx11 (default is stock MMQ; there is no exact dense Q4_K INT8-WMMA
+   path, and the reporter found a bit-exact MMQ-matching INT8 kernel only +1-3 % and a folded-m f16 WMMA +16 %
+   with the same ~0.0005 KLD band and slower than the tile).
+3. **Docs correction and rule.**  `HIGH-SPEED.md` now documents `GGML_CUDA_MMB_DENSE_TYPES=q4_k` as the gfx11
+   Q4_K dense high-speed opt-in; the blanket "generic tile is slower than the exact defaults on RDNA3/RDNA3.5"
+   claim applies only to weight types that have an exact per-32 INT8-WMMA dense path (`Q5_0`/`Q8_0`/`IQ4_NL`/
+   `IQ3_S`), not dense `Q4_K`/`Q5_K`/`Q6_K` where the default is stock MMQ.  No env var, default, patch, block
+   or release changed; docs-only, no gate owed.
+
+Record: `WORKLOG.md` 261222.037; `HIGH-SPEED.md`; `CONTRIBUTORS.md` issue #606.

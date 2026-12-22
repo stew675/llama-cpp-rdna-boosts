@@ -21,6 +21,14 @@ otherwise look its day up in the index.
 
 
 
+## 261222.037 (no release, issue #606, @Radu0120) -- docs correction: gfx11 Q4_K dense BF16 is a real speed opt-in; issue #606 KLD data recorded
+
+**Analysis.**  Issue #606 is a data-only report (no change requested) on `GGML_CUDA_MMB_DENSE_TYPES=q4_k` on gfx1100.  The arm is already the supported opt-in and the delivery default is unchanged (r556/A8 stays in force: the failing measurements were Q5_0 and Q6_K, not Q4_K).  The report shows the BF16 dense tile's mean KLD vs MMQ on Q4_K (0.00043-0.00177 across two models) is in the same band as MMQ's own `-ub 256` reordering sensitivity (0.00048-0.00052) and as both paths against a reporter fp64 reference, but it gives no same-top-p and the fp64 reference keeps MMQ's Q8_1 activations fixed.  It does not justify a default flip or an exact Q4_K kernel (bit-exact matching was +1-3 %; folded-m WMMA +16 % but same KLD band and slower than the tile).
+
+**Docs correction (docs-only, no patch/default/block/release change).**  `HIGH-SPEED.md`: the "Other lossy switches" section no longer blanket-claims the generic BF16 dense tile is slower than exact defaults on gfx11; it now distinguishes the types with exact paths from Q4_K dense, adds `GGML_CUDA_MMB_DENSE_TYPES=q4_k` as a model-gated gfx11 high-speed opt-in with the issue #606 speed/KLD numbers (attributed as reporter data, not reproduced here) and the logit-moving caveat.  `INVARIANTS.md`: appended a no-release issue #606 entry recording the data, the A8 boundary and the rule.  `CONTRIBUTORS.md`: register row for @Radu0120 (issue #606, `register`).  No TODO item, env var, patch or tag changed.  `scripts/check-credit.sh` PASS.
+
+**Records.**  `HIGH-SPEED.md`; `INVARIANTS.md` (no-release issue #606 entry); `CONTRIBUTORS.md`; `WORKLOG.md` 261222.037.
+
 ## 261222.036 (r600) -- release actions: tag/push, GitHub Release assets, fork refresh, container images on radiance; PR #586 commented and closed
 
 **Release.**  `release.json` records `v20-6a72ead81-r600` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `810f2dcd5f968bc055c5447e36d9aee657daf44a`, derived tip `add64ceb4`).  Release commit `d7992117` on `main` tagged annotated `v20-6a72ead81-r600` (tag object `496a563c4601074aa9ae950b3fddddf64e57fef6`) and pushed to `origin main` + tag.  The tag-triggered `Validate delivery set` (`51199788351`), `Release patch set` (`51199788262`) and the `main` push validate (`51199782866`) all succeeded.  GitHub Release `v20-6a72ead81-r600` published `patches.tar.gz` (sha256 `c567c14e89b5c3fa61cfb38ccc5ce0ff35cc2721dd35211373eebec538195fe1`), `rdna-boosts-all.patch` (`86a9927d47597068438410d7daab61c70b17742f45634bdb28714b3d49f315ca`), `release.json` (`550a09a675533ce199fe4690bb36c785ecfb5bcc0bcfc32266ae94a95dc61af8`) and `SHA256SUMS` (`ac72170d170314a7cfaed6f2959c9b800109588d579a1f5bf995a4a85f3236f7`).

@@ -67,11 +67,22 @@ run with the dense lossy arms active (minicpm-2b in discussion #600), so judge c
 
 ## Other lossy switches that are NOT in the one-liner
 
-These exist and are lossy, but are omitted because on the current tree they are slower than the exact default or
-are A/B/diagnostic arms rather than speed options:
+These exist and are lossy, but are omitted because on the current tree they are slower than the exact default,
+only help a specific weight type or architecture, or are A/B/diagnostic arms rather than general speed options:
 
-* `GGML_CUDA_MMB_DENSE=1` — the legacy generic BF16 dense tile; it is slower than the current exact per-32
-  INT8-WMMA defaults on RDNA3/RDNA3.5, and on RDNA4 its dense set and exact paths are unaffected.
+* `GGML_CUDA_MMB_DENSE=1` — the legacy generic BF16 dense tile turned on for every quantized type.  On
+  RDNA3/RDNA3.5 it is slower than the current exact per-32 INT8-WMMA defaults for the types that have an exact
+  path (`Q5_0`/`Q8_0`/`IQ4_NL`/`IQ3_S`), and on RDNA4 its dense set and exact paths are unaffected.  For a gfx11
+  `Q4_K` dense model use the per-type arm below instead.
+* `GGML_CUDA_MMB_DENSE_TYPES=q4_k` (gfx11 `Q4_K` dense models) — the same legacy BF16 dense tile limited to
+  `Q4_K` weights.  On RDNA3/RDNA3.5 dense `Q4_K` has no exact per-32 INT8-WMMA MMB path and otherwise runs stock
+  MMQ, so this is a real prefill opt-in: issue #606 measured **+27 % / +38 % / +37 %** at pp512/pp2048/pp4096 on
+  an all-Q4_K 30B dense model and **+15 % / +20 % / +19 %** on a Q4_K_M 4B model, decode unchanged, with mean KLD
+  vs MMQ 0.00043 to 0.00177 (same-top-p not reported).  The reporter's fp64 reference and MMQ's own `-ub 256`
+  reordering control put that inside the same accumulation-order band, but it still moves logits relative to
+  MMQ, so greedy text is not guaranteed bit-identical and the arm stays opt-in.  Unset
+  `GGML_CUDA_MMB_DENSE_TYPES` to return to the exact default.  The performance and KLD numbers are the reporter's
+  gfx1100 (RX 7900 XTX, Windows, TheRock ROCm 10.3, r595) measurements, not reproduced in this repo.
 * `GGML_CUDA_MMB_ROUTED=1` — the legacy BF16 routed path (RDNA4's opt-in row); not a measured win over the
   default on RDNA4, and RDNA3/RDNA3.5 already default to the exact routed path.
 * `LLAMA_HC_GATEMIX=2` — a numeric opt-in arm (BF16 hyper-connection gate mix on RDNA4), not a general speed
