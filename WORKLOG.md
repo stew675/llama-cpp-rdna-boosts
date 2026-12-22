@@ -16,6 +16,32 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.028 (wip) -- kv-window-parity: configuration/protocol audit; runme `-ncmoe 48` and `--kv-window 9112`; stage probe distorts rate; freeze heat-map sidecar
+
+Continued the `kv-window-parity` investigation after the 261221.027 CPU-load root cause.  Three result-changing
+findings:
+
+1. **The Q4_K_M `runme` was misconfigured for the discrete box**: it has `--kv-window 9112` (9,112 cells ~95 MiB,
+   almost certainly a missing zero for 90,112 ~935 MiB) and `-ncmoe 48 -lme mirror` (48 > 40 trunk layers, so all
+   18,662 MiB of Q4 experts are host-resident across 120 tensors, contradicting the file's own "NO -ncmoe" comment).
+   Exact runme flags + `--kv-window 90112` at 240K read pp 1759.2 / tg **48.24**; replacing `-ncmoe 48 -lme mirror`
+   with `-ncmoe 0` read pp 1772.5 / tg **55.13** (+14.3 % decode, same draft counts 136/81 and text length 563).
+2. **The heat-map sidecar is a shared mutable input**: the maintainer's runme rewrite at 17:40 changed
+   `Qwen3.6-35B-A3B-UD-Q4_K_M.moe-heatmap`; `MOE_EXPERT_HEATMAP=load` only prevents the current process writing,
+   not another process.  On the current sidecar (sha256 `6a24b9ae...`) a fresh 96K arm reads tg 110.50 (clean
+   default) vs 94.8 in the old phase-1 depth-grown run (~17 %).  Freeze a copy/read-only sidecar for every A/B.
+3. **`GGML_CUDA_FA_STAGE_PROBE=1` is not rate-safe**: on the same fresh 96K arm, clean default = 110.50 t/s,
+   debug+probe = 87.63 t/s; the probe also caused the step-9 pause/slowdown first misread as a graph/load-mode
+   interaction.  Its 160K rate rows are mechanism-only.  Probe-free 160K graph-off read 73.06; probe-free 240K
+   clean default 58.34, graphs-off 58.38, dio 58.92; `LLAMA_KV_STAGE_ALIAS=1` 100.41 vs clean 110.50;
+   `-ncmoe 0` 90.96 vs clean 110.50 at 96K (all-GPU is slower, so host experts are not the copy-contention
+   cause); `LLAMA_KV_STAGE=0` 115.22 at 96K (stage costs ~4 % at shallow spill through declined graph capture).
+   No config flag tested closes the deep-spill residual; the window-vs-kv-stream 240K pair must be remeasured on
+   a frozen sidecar with no probe.  No delivery patch changed.
+
+**Records:** `wip/kv-window-parity/results/RESULTS.md` (configuration audit section + raw JSONL copied in),
+`wip/kv-window-parity/README.md` (audit note); raw JSONL `results/q36-fresh-*.jsonl`, `results/q36-userrunme*.jsonl`.
+
 ## 261221.027 (wip) -- CPU-load root cause: input-embedding CPU split + OpenMP spin at `-ub 512`; host experts are on GPU
 
 **Corrects `WORKLOG.md` 261221.026 (itself a wrong correction of 261221.024).**  The 12-core CPU load in

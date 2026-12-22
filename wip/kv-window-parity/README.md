@@ -75,6 +75,18 @@ campaign below uses its patches as an experimental arm.
    arithmetic speed from placement/transport.  Do not adopt a non-bit-exact kernel to win a rate; if the kernel
    is faster, find the exact equivalent (ordering/prefetch/row blocking) or record the trade.
 
+## Configuration / protocol audit (2026-12-21 late, 261221.028)
+
+Before trusting a window-vs-kv-stream rate, freeze the environment: **copy the `.moe-heatmap` sidecar to a
+read-only file** (a concurrent `runme` rewrote it mid-investigation and moved the same 96K window arm ~17 %);
+never use `GGML_CUDA_FA_STAGE_PROBE=1` or `-lv` on a rate arm (its per-launch events dropped the same arm
+110.5 -> 87.6 t/s); and keep the speculator identical across the pair (Q4_K_M embedded MTP n3 read 39.6 t/s
+against DFlash2 n7 58.3 at 240K under the same window).  On the maintainer's Q4_K_M `runme`, two concrete
+config issues were found: `--kv-window 9112` (likely a missing zero for `90112`) and `-ncmoe 48 -lme mirror`,
+which hosts all 40 layers' experts (18.7 GiB Q4) despite the file's own "NO -ncmoe" comment; `-ncmoe 0` on the
+same runme raises 240K decode 48.2 -> 55.1 t/s.  `--load-mode dio` and graph capture were checked and do not
+close the deep-spill gap; details in `results/RESULTS.md`.
+
 ## Initial A/B results (phase 1, 2026-12-21)
 
 See [`results/RESULTS.md`](results/RESULTS.md) for the tables, raw JSONL and caveats.  Headlines:

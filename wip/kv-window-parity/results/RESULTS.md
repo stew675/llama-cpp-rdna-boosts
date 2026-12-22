@@ -109,3 +109,60 @@ overload wrapper in `ops.cpp` (never copied into `patches/`).
 - `q38.jsonl`, `q38-census.jsonl` — Qwen3.8 runs above.
 - `prelim-unpinned/` — Qwen3.6 runs made before the heatmap pin; not valid A/B evidence.
 - `logs/` — server logs for every arm, including the `--fit`/window lines and stage censuses.
+
+## Qwen3.6 Q4_K_M configuration audit on the CURRENT heat-map sidecar (2026-12-21 late; 261221.028)
+
+The maintainer's Q4_K_M `runme` rewrote the model's `.moe-heatmap` at 17:40 while this investigation ran.
+`MOE_EXPERT_HEATMAP=load` prevents a run from writing the sidecar, but it does not freeze the file against
+another process; the phase-1 table above was measured on the earlier sidecar state, so it is **not** directly
+comparable to the fresh runs below.  Current sidecar sha256
+`6a24b9ae3b3a6d59098cf0dd1559ce6e4cb1a3c96fe7e08e1fdb57c83d74962f`.  All fresh rows below are a single
+240K/160K/96K request (fresh server, `MOE_EXPERT_HEATMAP=load`) on that sidecar, 128 generated tokens, Q4_K_M
+UD-Q4_K_M, q8_0 K/V, `-c 262144 -t 12 -ncmoe 22 -b 2048 -ub 512 --fit off --kv-window 90112`, DFlash2 Q8_0
+`n_max 7`, unless noted.  **Rate arms carry no `-lv`, `LLAMA_KV_STAGE_DEBUG` or `GGML_CUDA_FA_STAGE_PROBE`.**
+
+| arm (fresh 96K unless noted) | prefill t/s | tg t/s | notes |
+|---|---:|---:|---|
+| clean default (auto/mmap) | 2772.2 | **110.50** | no debug/probe; mean len 2.74 |
+| `GGML_CUDA_DISABLE_GRAPHS=1` | 2781.3 | **113.14** | debug env (`LLAMA_KV_STAGE_DEBUG=1`, `-lv 4`) present |
+| `--load-mode dio` | 2785.3 | **113.12** | debug env present; windowed dio implies `LLAMA_LOAD_ANON_MLOCK=1` on Linux |
+| `LLAMA_KV_STAGE_ALIAS=1` | 2780.9 | 100.41 | device-alias fill source is slower than the host-pointer default |
+| `-ncmoe 0` (all experts GPU) | 2651.4 | 90.96 | all-GPU is slower than the host-expert path here; host experts are not the copy-contention cause |
+| `LLAMA_KV_STAGE=0` | 2787.6 | **115.22** | stage-off is faster at shallow spill (graph capture is kept) |
+| `LLAMA_KV_STAGE_DEBUG=1` + `GGML_CUDA_FA_STAGE_PROBE=1` | 2780.2 | **87.63** | **diagnostic-only**; the probe's per-launch events distort rate substantially.  Its step-time jump/pause is a probe artifact, not a production config behaviour |
+| fresh 160K, `GGML_CUDA_DISABLE_GRAPHS=1` | 2061.2 | 73.06 | probe-free; current sidecar |
+| fresh 160K, debug+probe (mechanism arm) | 2060.4 | 64.68 | diagnostic-only; do not quote as a rate |
+| fresh 240K, clean default (auto/mmap) | 1472.6 | **58.34** | probe-free; current sidecar |
+| fresh 240K, `GGML_CUDA_DISABLE_GRAPHS=1` | 1548.9 | **58.38** | graphs are not the deep-spill limiter |
+| fresh 240K, `--load-mode dio` | 1549.4 | **58.92** | load-mode is not the deep-spill limiter |
+
+So `--load-mode`, graph capture and the `LLAMA_KV_STAGE_ALIAS` choice do **not** close the deep-spill gap;
+at shallow 96K the stage costs ~4 % against `LLAMA_KV_STAGE=0` because the stage declines graph capture while
+the fill is tiny.  The 240K residual against kv-stream must be re-measured on one **frozen** sidecar.
+
+### The maintainer's Q4_K_M `runme` — configuration findings (261221.028)
+
+1. **`--kv-window 9112`** is in the updated file (modified 17:38); 9,112 cells is ~95 MiB resident, not the
+   intended 90,112 cells (~935 MiB).  The tests below pass `--kv-window 90112` explicitly; change the file if
+   `90112` was intended (likely a missing zero).
+2. **`-ncmoe 48 -lme mirror`** hosts **all** expert layers (48 > 40 trunk layers): Q4_K_M reports 18,662 MiB of
+   host experts over 120 tensors (Q8_0's runme likewise hosts ~35 GiB).  The file's own comment says "NO
+   -ncmoe: host DRAM == GPU DRAM on this device, so offloading experts only adds copies", so the active line
+   contradicts the intent on the discrete 32 GB R9700.  Exact runme flags + `--kv-window 90112` at 240K:
+   - as written (`-ncmoe 48 -lme mirror`): pp **1759.2**, tg **48.24**, `text_len` 563, free 63 MiB after request
+   - `-ncmoe 0` (no `-lme`; all experts on GPU, free after load 9,650 MiB): pp **1772.5**, tg **55.13**,
+     same draft counts 136/81 and `text_len` 563 (+14.3 % decode)
+3. **`--load-mode dio`** is fine: a windowed run sets `LLAMA_LOAD_ANON_MLOCK=1` on Linux; at matched 240K the
+   clean DFlash arm read 58.34 (auto/mmap) vs 58.92 (dio).
+4. **MTP vs DFlash is a separate arm**: with the same Q4_K_M `-ub 512 -ncmoe 22 --kv-window 90112` arm, embedded
+   MTP (`--spec-type draft-mtp`, n3) read **39.63 t/s** at 240K vs DFlash2 n7 **58.34 t/s** (the MTP draft context
+   also receives the window: 299 MiB base KV, 178.5 MiB spill at full context; and acceptance/mean-len differs).
+   Compare a window/kv-stream pair with the same speculator, never across them.
+5. **Leak in test protocol:** freeze the sidecar for an A/B (copy it and make it read-only, or run all arms
+   pinned to one sidecar path); `MOE_EXPERT_HEATMAP=load` only stops *this* process writing.  At 96K the same
+   window arm moved 94.8 (old sidecar, depth-grown phase-1 run) -> 110.5 (current sidecar, fresh clean), ~17 %.
+6. **`GGML_CUDA_FA_STAGE_PROBE=1`** must not be set on a rate arm (87.6 vs 110.5 at 96K, and it produced the
+   step-9 pause/slowdown that initially looked like a graph/load-mode interaction).  Its 160K/debug rate rows are
+   mechanism evidence only.
+
+**Files:** raw JSONL `results/q36-fresh-*.jsonl`, `q36-userrunme*.jsonl`; logs under `results/logs/`.
