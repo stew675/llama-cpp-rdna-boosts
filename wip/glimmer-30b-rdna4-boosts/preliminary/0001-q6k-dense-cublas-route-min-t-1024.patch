@@ -1,0 +1,19 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 6f655a8e4..f1c81a022 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1075,8 +1075,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+         // MMQ is faster at small/medium batches and always for Q8_0 (native INT8 WMMA, minimal unpack), so the
+         // route is dense Q4_K/Q6_K only and only above the width its dequant amortizes over; see
+         // `ggml_cuda_rdna4_kquant_cublas()` for the measurements and for what it must not touch.
++        // Q6_K breaks even at half the ubatch Q4_K does on gfx1201: Qwen3.8-27B Q6_K pp1024
++        // 1246.8 -> 1322.2 t/s (+6.0 %) and Muse-Glimmer-1.5-30B UD-Q5_K_XL pp1024
++        // 1367.2 -> 1473.5 t/s (+7.8 %), while Qwen3.8-27B UD-Q4_K_XL pp1024 LOSES
++        // 1547.8 -> 1503.0 t/s (-2.9 %), so Q4_K keeps the 1536 floor.
++        const int64_t rdna4_kquant_min_t = type == GGML_TYPE_Q6_K ? 1024 : 1536;
+         if (GGML_CUDA_CC_IS_RDNA4(cc) && n_experts == 0 && ggml_cuda_rdna4_kquant_cublas() &&
+-                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne11 >= 1536) {
++                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && ne11 >= rdna4_kquant_min_t) {
+             return false;
+         }
+ 
