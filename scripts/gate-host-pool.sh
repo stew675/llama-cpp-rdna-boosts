@@ -362,13 +362,15 @@ kld_mean() { sed -n 's/^Mean[[:space:]]*KLD:[[:space:]]*\([-0-9.][0-9.]*\).*/\1/
 kld_topp() { sed -n 's/^Same top p:[[:space:]]*\([0-9.][0-9.]*\).*/\1/p' "$KEEPOUT/kld-$1.log" | head -1; }
 kld_ok()   { awk -v m="${1:-1e9}" -v t="${2:--1}" -v mm="$KLD_MEAN_MAX" -v tt="$KLD_TOPP_MIN" \
                  'BEGIN{exit !(m + 0 <= mm + 0 && t + 0 >= tt + 0)}'; }
-# The perplexity run must itself be a MIXTURE: a fill rolled back, a pre-latch pool still serving, the latch.
+# The perplexity run must itself be a MIXTURE: the latch fired and a pre-latch pool still serves.  A
+# rolled-back fill (`FAILED fills`) is the per-table-ring shape; with the default shared per-device bounce
+# ring its pre-latch entries serve every table after the latch, so zero failed fills is legitimate as long
+# as the latch line is present and the pre-latch pool serves fills (the latch itself is the non-vacuity).
 kld_mixture() {
-    local f p
-    f="$(grep -o 'FAILED fills: [0-9][0-9]*' "$KEEPOUT/kld-compare.log" | tail -1 | sed 's/.*: //')"
+    local p
     p="$(grep -o '[0-9][0-9]* expert fills were served from a host pool' "$KEEPOUT/kld-compare.log" | tail -1 | sed 's/ .*//')"
-    gt0 "$f" && gt0 "$p" && \
-        [ -n "$(grep -o 'MOE_HOST_POOL_PIN_FAULT: refusing the pinned' "$KEEPOUT/kld-compare.log" | tail -1)" ]
+    gt0 "$p" && \
+        [ -n "$(grep -oE 'MOE_HOST_POOL_PIN_FAULT: refusing the (shared )?pinned bounce grow' "$KEEPOUT/kld-compare.log" | tail -1)" ]
 }
 
 # ---- the arms ---------------------------------------------------------------------------------------
@@ -646,7 +648,7 @@ fi
 # latch BEFORE looking for an existing pool, so one refusal made every pool the run had already built
 # unreachable and every copy after it pageable -- the pin budget was spent and could not be used.
 hard
-if grep -q 'MOE_HOST_POOL_PIN_FAULT: refusing the pinned bounce grow' "$KEEPOUT/pinlate/err.txt"; then
+if grep -qE 'MOE_HOST_POOL_PIN_FAULT: refusing the (shared )?pinned bounce grow' "$KEEPOUT/pinlate/err.txt"; then
     ok "pinlate: the pinned tier latched off as forced (the arm is live)"
 else
     fail "pinlate: no latch line -- MOE_HOST_POOL_PIN_FAULT=late did not reach a bounce grow (vacuous)"
@@ -669,8 +671,14 @@ hard
 ff="$(failed_fills pinlate)"
 if gt0 "$ff"; then
     ok "pinlate: $ff fills failed after the latch and were rolled back (reported in the census)"
+elif grep -qE 'pinned bounce ring \(shared per device.* [1-9][0-9]* reuses' "$KEEPOUT/pinlate/err.txt"; then
+    # Default shared per-device bounce ring (`MOE_HOST_POOL_SHARED_BOUNCE=1`): the entries pinned BEFORE the
+    # latch are reusable by every table on the device, so the latch refuses growth without failing a fill.
+    # That is the intended `table_has_fill_source_locked` behaviour (a latched tier keeps what it owns); the
+    # latch line above and the pre-latch pool fills below are the non-vacuity checks.
+    ok "pinlate: 0 FAILED fills after the latch -- the shared bounce ring's pre-latch entries served the rest"
 else
-    fail "pinlate: no FAILED fills in the census: the latch never refused a fill (vacuous)"
+    fail "pinlate: no FAILED fills in the census and no shared bounce-ring reuse after the latch (vacuous)"
 fi
 
 # ---- HARD: MOE_HOST_POOL_PIN=0 closes the pinned tier (r233, issue #278) ----------------------

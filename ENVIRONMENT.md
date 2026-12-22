@@ -112,6 +112,7 @@ when it fits, `pinned` is faster and cheaper on every axis.  Gate `scripts/gate-
 | `MOE_HOST_POOL_SINK_SPARE_PCT` | `4` | tuning | The derived headroom as a % of a table's slots (floor `_SPARE_MIN`, cap slots/8), additionally capped by the table's **coverage gap** — a reserve larger than the gap starves the complement it protects. |
 | `MOE_HOST_POOL_SINK_SPARE_MIN` | `2` | tuning | Floor for the derived headroom, in slots. |
 | `MOE_HOST_POOL_STAGE_SPAN_EXPERTS` | `16` | tuning | Experts per coalesced read; clamped 1–64.  The shortest run worth a span (2) is a code constant, not a knob. |
+| `MOE_HOST_POOL_BOUNCE_SLOTS` | **`32`** | tuning | Maximum entries per device in the shared pinned bounce ring (`1`–`4096`; read only when `MOE_HOST_POOL_SHARED_BOUNCE=1`, `DIAGNOSTIC.md` §1.2.1).  Entries are sized to the largest pageable expert stride on the device.  On Linux gfx1201 the default measured a peak of 9 entries (35B-A3B, 7.4 MiB) and 10 entries (122B, 22.1 MiB) with zero waits; lowering it trades pinned RAM for waits on the bounce path (`=1` is the stress arm). |
 
 **Prefill expert transports.**  Three exist — the **device gather** (`GGML_SCHED_DEVGATHER`, §2), per-expert
 copy-engine staging (`MOE_HOST_POOL_STAGE_BATCH=0`), and the one-launch staging kernel (the pinned tier's

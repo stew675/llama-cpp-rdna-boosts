@@ -219,7 +219,7 @@ done
 # bounded pool that respects `-lme`.
 for a in refc filec dioc autowc; do
     check_has "$a: a bounded pool exists (--load-mode no longer forbids it)" "host pool \(L2\): .*pinned" "$DIR/$a.log"
-    check_has "$a: the -lme budget is honoured" "pinned tier: [0-9.]+ MiB allocated in total" "$DIR/$a.log"
+    check_has "$a: the -lme budget is honoured" "pinned tier: [0-9.]+ MiB held" "$DIR/$a.log"
 done
 check_has "dioc: the master is the model MAPPING, not a pinned copy" "ROCm_HostMap model buffer" "$DIR/dioc.log"
 # HARD: the adaptive arm must be as FAST as the best pinned arm, end to end.  Grading it on one path's read

@@ -1,0 +1,822 @@
+diff --git a/DIAGNOSTIC.md b/DIAGNOSTIC.md
+index befcf6b04..0dc69786a 100644
+--- a/DIAGNOSTIC.md
++++ b/DIAGNOSTIC.md
+@@ -89,6 +89,9 @@ kernel.  **Do not re-add any of it** (§13, `benchmarks/2026-11-01-host-expert-d
+ | `MOE_HOST_POOL_STAGE_BATCH` | `1` | kill-switch | `1` = a pool-backed prefill staging fills every expert-resident tier with one kernel launch; `0` = one `cudaMemcpyAsync` per expert (the A/B arm).  With the pool alias readable in place there is no host bounce left to amortise, so `0` is now equal or faster — see the transport note below, not the old figure. |
+ | `MOE_HOST_POOL_SINK` | **`1`** | kill-switch | The **eviction demote**: an admitted miss copies its arena victim into a free pool slot before the incoming fill overwrites it.  One extra D2H per admission against a disk read.  It **declines** (never lies) when there is no slot, when the geometry cannot express the copy, or when the copy fails.  The demote must be **expressible** (decided once at pool build): a `-sm tensor` split gives each device a slice of every expert, so it declines there.  **Disengaged on a near-mirror pool** (coverage gap < 4 %), and a prefill fill never honours the headroom.  `0` = no write-back. |
+ | `MOE_HOST_POOL_STAGE_SPAN` | **`1`** | kill-switch | `1` = the prefill read of a run of ≥ 2 consecutive experts in neither tier is ONE aligned read per chunk into a pinned span buffer (a ~0.65 MiB read is latency-bound at depth 1).  `0` = one read per expert (A/B and bisect only).  The coalesced read runs in **both** fill modes — it reads the file either way — and a per-expert **buffered** read without it is a measured −41 % pair, so `0` also refuses the `buffered` transport (§19). |
++| `MOE_HOST_POOL_SHARED_BOUNCE` | **`1`** | kill-switch | `1` = one bounded per-device pinned bounce ring (`MOE_HOST_POOL_BOUNCE_SLOTS`, default `32`) shared across all tables on the device instead of one unbounded per-table ring; `0` restores per-table bounce rings. |
++| `MOE_HOST_POOL_BOUNCE_SLOTS` | `32` | tuning (value) | Maximum entries per device in the shared pinned bounce ring (`>= 1`; only read when `MOE_HOST_POOL_SHARED_BOUNCE=1`). |
++| `MOE_HOST_POOL_SHARED_SPAN_RING` | **`1`** | kill-switch | `1` = one portable cross-device coalesced span ring (`cudaHostAllocPortable`) pre-sized to the largest eligible table (eliminating mid-run regrowth churn and fixing `g_pinned_tier_bytes` subtraction on regrowth); `0` restores per-device span rings. |
+ | `MOE_HOST_POOL_FILL_ORDER` | **`offset`** | kill-switch | Order of the pool's bulk fills (band re-layout, and the load-time prewarm): `offset` = ascending expert id, i.e. ascending file offset; `rank` = the heat order, a random walk over the file.  The fill *set* is identical either way. |
+ 
+ *The opt-in and tuning rows for this section are in [`ENVIRONMENT.md`](ENVIRONMENT.md) §1.2.1.*
+diff --git a/wip/moe-host-pool-shared-bounce-and-span-ring-r578/0001-ggml-cuda-shared-bounce-and-portable-span-ring.patch b/wip/moe-host-pool-shared-bounce-and-span-ring-r578/0001-ggml-cuda-shared-bounce-and-portable-span-ring.patch
+new file mode 100644
+index 000000000..cfd4e241e
+--- /dev/null
++++ b/wip/moe-host-pool-shared-bounce-and-span-ring-r578/0001-ggml-cuda-shared-bounce-and-portable-span-ring.patch
+@@ -0,0 +1,749 @@
++From 9d50a477abad25c747441bd4a27d82071f527f6d Mon Sep 17 00:00:00 2001
++From: yikuaier <445078388@qq.com>
++Date: Sun, 20 Dec 2026 22:48:33 +0800
++Subject: [PATCH] ggml-cuda: shared per-device bounce ring and portable span
++ ring
++
++Trim the redundant pinned host RAM held by the MoE expert cache's two
++staging rings. Both changes copy identical bytes (bit-exact) and are
++default-on with an env switch that restores the previous layout.
++
++* MOE_HOST_POOL_SHARED_BOUNCE (default 1): one bounded bounce ring per
++  device (MOE_HOST_POOL_BOUNCE_SLOTS entries, default 32) shared by every
++  table on it, instead of one unbounded grow-only ring per table.
++  table_t::bounce becomes a small ring reference that bounce_acquire binds
++  to the device ring, so every existing call site (acquire, copy, record
++  ev, set busy under one g_mutex hold) keeps working unchanged. Entries are
++  sized to the device's largest pageable host stride (falling back to the
++  table's own stride under the WDDM ceiling); a drained entry is reused, a
++  too-small idle entry is regrown, and a full ring waits on its oldest
++  fitting entry. Same pinned-fault / WDDM-ceiling / latch behaviour. Freed
++  per device in moe_cache_forget_all after the device sync.
++
++* MOE_HOST_POOL_SHARED_SPAN_RING (default 1): the coalesced prefill span
++  ring is one portable ring for all devices instead of one per device.
++  Each entry keeps a lazily created event per device; before an entry is
++  handed to another device the previous device's event is synchronized on
++  that device, then the borrower's event is bound.
++
++* Span ring entries are sized once for the largest chunk the ring can be
++  asked for (MOE_HOST_POOL_STAGE_SPAN_EXPERTS x the largest unsplit
++  pageable expert; falls back to the request under the WDDM ceiling), so
++  the ring no longer frees and re-pins every entry as larger tables come
++  by (225 -> 306 -> 450 MiB on 1x IQ3_S, 450 -> 550 -> 850 MiB on 2x
++  Q4_K_M), churn whose freed buffers stayed resident in the Windows HIP
++  host allocator.
++
++* Fix the pinned tier census: span_buf_ensure never subtracted the buffer
++  it freed on a regrow, which inflated g_pinned_tier_bytes by ~521 MiB
++  (1x IQ3_S) and ~1.59 GiB (2x Q4_K_M). Every bounce/span cudaFreeHost now
++  releases its bytes (clamped at 0); the host pool, freed only at model
++  teardown, is unchanged.
++
++* Always-on exit census lines for the bounce ring (shared/per-table
++  entries, live MiB, reuses, waits, regrows) and the span ring (entries,
++  pinned MiB, cross-device hand-overs), so the footprint is visible even
++  when the scheduler pageable fallback never ran.
++---
++ ggml/src/ggml-cuda/moe-expert-cache.cu | 542 ++++++++++++++++++++++++-
++ 1 file changed, 522 insertions(+), 20 deletions(-)
++
++diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
++index 2a482bd46..7b3586ad5 100644
++--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
+++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
++@@ -172,6 +172,27 @@ struct bounce_t {
++     cudaEvent_t ev   = nullptr;
++     bool        busy = false;
++     uint64_t    seq  = 0;   // acquisition order (the bounded ring waits on the oldest entry)
+++    size_t      cap  = 0;   // shared per-device ring only: bytes at `host` (a per-table entry is `host_bytes`)
+++};
+++
+++// The bounce ring a table draws from: its own entries, or -- `MOE_HOST_POOL_SHARED_BOUNCE`, bound by
+++// `bounce_acquire` -- its device's shared ring.  It indexes like the vector it used to be, so every call site
+++// that takes an index from `bounce_acquire` reads, records and marks the entry it was actually handed.
+++struct bounce_ring_t {
+++    std::vector<bounce_t>   own;
+++    std::vector<bounce_t> * shared = nullptr;
+++    std::vector<bounce_t> &       v()       { return shared != nullptr ? *shared : own; }
+++    const std::vector<bounce_t> & v() const { return shared != nullptr ? *shared : own; }
+++    bounce_t &       operator[](size_t i)       { return v()[i]; }
+++    const bounce_t & operator[](size_t i) const { return v()[i]; }
+++    size_t size()  const { return v().size(); }
+++    bool   empty() const { return v().empty(); }
+++    void   push_back(const bounce_t & b) { v().push_back(b); }
+++    void   clear() { v().clear(); }
+++    std::vector<bounce_t>::iterator       begin()       { return v().begin(); }
+++    std::vector<bounce_t>::iterator       end()         { return v().end(); }
+++    std::vector<bounce_t>::const_iterator begin() const { return v().begin(); }
+++    std::vector<bounce_t>::const_iterator end()   const { return v().end(); }
++ };
++ 
++ struct table_t {
++@@ -215,7 +236,7 @@ struct table_t {
++     bool        host_pinned = false;    // `host` is pinned (cudaHostGetDevicePointer succeeded): the in-place reads need it
++     // wip/host-expert-master-drop (TODO #55): pinned per-table bounce ring for a PAGEABLE master, grown on
++     // demand (see `expert_host_src`).  Empty for a pinned master.
++-    std::vector<bounce_t> bounce;
+++    bounce_ring_t bounce;
++     int         device      = -1;       // CUDA ordinal that owns (allocates and reads) this table's arena
++ 
++     int         slots       = 0;        // 0 => disabled (no budget / alloc failed)
++@@ -1075,9 +1096,14 @@ static const char *                 g_pinned_off_why   = nullptr;
++ static cudaError_t                  g_pinned_alloc_err = cudaSuccess;
++ // How much pinned memory the pool/ring/span tiers had obtained when a refusal happened: the number that
++ // names the platform's real ceiling (on the reporter's box it stops at ~9.3 GiB of shared usage whether the
++-// machine has 47 or 64 GiB of RAM, which is why MemAvailable is not consulted for it).  Monotone: a freed
++-// ring entry is not subtracted, because the question is "how big did the tier get", not "what is live now".
+++// machine has 47 or 64 GiB of RAM, which is why MemAvailable is not consulted for it).  The bounce and span
+++// rings subtract what they free (`pinned_tier_release`): a regrown span entry used to stay counted after its
+++// `cudaFreeHost`, which inflated this census by ~521 MiB on 1x IQ3_S and ~1.59 GiB on 2x Q4_K_M.  The host
+++// pool is only freed at model teardown and is not subtracted.
++ static int64_t                      g_pinned_tier_bytes = 0;
+++static void pinned_tier_release(size_t bytes) {
+++    g_pinned_tier_bytes = g_pinned_tier_bytes > (int64_t) bytes ? g_pinned_tier_bytes - (int64_t) bytes : 0;
+++}
++ // issue #278: expert fills served from a host pool that was built BEFORE the pinned tier latched off.  This
++ // is the number that says the latch stops the tier GROWING rather than discarding what it already owns: a row
++ // of zeros after a `the pinned host tier is OFF` line means every pool that existed was abandoned and every
++@@ -5198,6 +5224,298 @@ static void pool_rank_from_prefill_locked() {
++     }
++ }
++ 
+++// Pinned RAM trim (`MOE_HOST_POOL_SHARED_BOUNCE`, default on): ONE bounce ring per DEVICE, shared by every table
+++// on it, instead of one grow-only ring per table.  The per-table rings were never shared, so a run kept every
+++// table's high-water mark pinned at once (measured 865 MiB on 1x IQ3_S and 2.0-2.1 GiB on 2x Q4_K_M) although
+++// the coalesced span read now serves the prefill misses and a decode step only has a handful of experts in
+++// flight.  The ring is bounded (`MOE_HOST_POOL_BOUNCE_SLOTS`, default 32 entries per device): a drained entry is
+++// reused, an entry too small for a table is regrown, and a full ring waits on its OLDEST fitting entry (the same
+++// `cudaEventSynchronize` drain the per-table ring takes under the WDDM ceiling).  An entry's event is created on
+++// the ring's device, where every copy out of it runs.  `bounce_acquire` binds the table's `bounce` to the ring,
+++// so the callers keep the per-table ring's contract unchanged: acquire, copy, record `ev` and set `busy`, all
+++// under one hold of `g_mutex`, so no other caller can be handed the entry in between.  The bytes copied are
+++// identical, so the output is bit-exact; `MOE_HOST_POOL_SHARED_BOUNCE=0` restores the per-table rings.
+++static std::vector<bounce_t> g_dev_bounce[GGML_CUDA_MAX_DEVICES];
+++static int64_t g_dev_bounce_live    = 0;   // live bytes of the shared rings (`g_bounce_bytes` is monotone)
+++static int64_t g_dev_bounce_reuses  = 0;   // acquisitions served by an existing entry
+++static int64_t g_dev_bounce_waits   = 0;   // acquisitions that had to wait for an in-flight entry
+++static int64_t g_dev_bounce_wait_us = 0;
+++static int64_t g_dev_bounce_regrows = 0;   // entries freed and re-allocated larger
+++static int     g_dev_bounce_peak    = 0;   // most entries one device's ring held
+++
+++static bool bounce_shared_on() {
+++    static const bool on = [] {
+++        const char * e = getenv("MOE_HOST_POOL_SHARED_BOUNCE");
+++        return e == nullptr || atoi(e) != 0;
+++    }();
+++    return on;
+++}
+++
+++static int bounce_shared_slots() {
+++    static const int n = [] {
+++        const char * e = getenv("MOE_HOST_POOL_BOUNCE_SLOTS");
+++        const int    v = e != nullptr ? atoi(e) : 32;
+++        return v < 1 ? 1 : (v > 4096 ? 4096 : v);
+++    }();
+++    return n;
+++}
+++
+++static bool table_bounce_shared(const table_t & t) {
+++    return bounce_shared_on() && t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES;
+++}
+++
+++// Does `t`'s shared ring already hold an entry it can use (the per-table ring's `!t.bounce.empty()`)?
+++static bool bounce_shared_can_serve_locked(const table_t & t) {
+++    if (!table_bounce_shared(t)) {
+++        return false;
+++    }
+++    for (const bounce_t & e : g_dev_bounce[t.device]) {
+++        if (e.host != nullptr && e.cap >= t.host_bytes) {
+++            return true;
+++        }
+++    }
+++    return false;
+++}
+++
+++// Allocate a shared entry for `t` (`replace < 0`: append one) or regrow the idle/drained entry `replace`.  The
+++// size is the largest `host_bytes` of this device's pageable tables, so the ring converges after the first
+++// regrow instead of chasing each table's stride.  Returns the index, -1 when the pinned tier refused (latched
+++// off, as the per-table ring does), or -2 when the Windows WDDM ceiling paused growth and the ring already has
+++// entries to drain.  Caller holds `g_mutex` and a `device_guard` for `t.device`.
+++static int bounce_shared_grow_locked(table_t & t, int replace) {
+++    const int               dev  = t.device;
+++    std::vector<bounce_t> & ring = g_dev_bounce[dev];
+++    size_t                  want = t.host_bytes;
+++    for (const table_t & o : g_tables) {
+++        if (o.device == dev && !o.host_pinned && o.host_bytes > want) {
+++            want = o.host_bytes;
+++        }
+++    }
+++    if (pinned_alloc_fault(/*grow*/ true)) {
+++        g_pinned_off       = true;
+++        g_pinned_alloc_err = cudaErrorMemoryAllocation;
+++        GGML_LOG_WARN("%s: MOE_HOST_POOL_PIN_FAULT: refusing the shared pinned bounce grow (%.1f MiB on device %d) "
+++                      "to emulate the platform's latched refusal (issue #278).  The pinned host tier is now OFF "
+++                      "for the rest of this run; %.1f MiB of the pinned tier was allocated before this refusal.\n",
+++                      __func__, (double) want / (1024.0 * 1024.0), dev,
+++                      (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
+++        return -1;
+++    }
+++#if defined(_WIN32) && defined(GGML_USE_HIP)
+++    {
+++        int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
+++        const size_t old_cap = replace >= 0 ? ring[(size_t) replace].cap : 0;   // freed before the regrow
+++        size_t       net     = want > old_cap ? want - old_cap : 1;
+++        bool         ok      = win32_wddm_pin_headroom_ok(net, &wddm_ceil_mib, &wddm_hard_ceil_mib, &wddm_res_mib);
+++        if (!ok && want > t.host_bytes) {
+++            // The device-wide size does not fit under the ceiling: fall back to this table's own stride.
+++            want = t.host_bytes;
+++            net  = want > old_cap ? want - old_cap : 1;
+++            ok   = win32_wddm_pin_headroom_ok(net, &wddm_ceil_mib, &wddm_hard_ceil_mib, &wddm_res_mib);
+++        }
+++        if (!ok) {
+++            if (!ring.empty()) {
+++                static bool warned_pause = false;
+++                if (!warned_pause) {
+++                    warned_pause = true;
+++                    GGML_LOG_WARN("%s: pausing shared pinned bounce ring growth (%.1f MiB on device %d) at the "
+++                                  "Windows WDDM safety ceiling (resident %lld MiB, hard ceiling %lld of %lld MiB); "
+++                                  "draining and reusing existing ring entries instead (MOE_HOST_POOL_WIN32_SHM_PCT=0 "
+++                                  "disables)\n", __func__, (double) net / (1024.0 * 1024.0), dev,
+++                                  (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+++                }
+++                return -2;
+++            }
+++            g_pinned_off       = true;
+++            g_pinned_alloc_err = cudaErrorMemoryAllocation;
+++            g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
+++            GGML_LOG_WARN("%s: refusing shared pinned bounce ring growth (%.1f MiB on device %d) to stay below the "
+++                          "Windows WDDM TDR cliff (resident %lld MiB, hard ceiling %lld of %lld MiB); the pinned host "
+++                          "tier is now OFF for this run and fills fall back to the model mapping / pageable path "
+++                          "(MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n", __func__, (double) net / (1024.0 * 1024.0),
+++                          dev, (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+++            return -1;
+++        }
+++    }
+++#endif
+++    if (replace >= 0) {
+++        // The entry is idle (its event has signalled), so its old buffer can go before the larger one is pinned.
+++        bounce_t & e = ring[(size_t) replace];
+++        if (e.host != nullptr) {
+++            (void) cudaFreeHost(e.host);
+++            (void) cudaGetLastError();
+++            g_dev_bounce_live -= (int64_t) e.cap;
+++            pinned_tier_release(e.cap);
+++        }
+++        e.host = nullptr;
+++        e.cap  = 0;
+++        e.busy = false;
+++    }
+++    void *      mem = nullptr;
+++    cudaEvent_t ev  = replace >= 0 ? ring[(size_t) replace].ev : nullptr;
+++    const cudaError_t alloc_err = cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped);
+++    if (alloc_err != cudaSuccess || mem == nullptr ||
+++        (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)) {
+++        (void) cudaGetLastError();
+++        if (mem != nullptr) {
+++            (void) cudaFreeHost(mem);
+++        }
+++        if (replace < 0 && ev != nullptr) {
+++            (void) cudaEventDestroy(ev);
+++        }
+++        g_pinned_off       = true;
+++        g_pinned_alloc_err = alloc_err != cudaSuccess ? alloc_err : cudaErrorMemoryAllocation;
+++        GGML_LOG_WARN("%s: the shared pinned bounce ring could not grow (%.1f MiB on device %d): %s.  The pinned "
+++                      "host tier is now OFF for the rest of this run -- every fill that needs it is served from "
+++                      "the model mapping/pageable path, or the op is declined (correct, slower).  %.1f MiB of the "
+++                      "pinned tier was allocated before this refusal.\n", __func__, (double) want / (1024.0 * 1024.0),
+++                      dev, cudaGetErrorString(g_pinned_alloc_err), (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
+++        return -1;
+++    }
+++    int idx = replace;
+++    if (idx < 0) {
+++        ring.emplace_back();
+++        idx = (int) ring.size() - 1;
+++    } else {
+++        g_dev_bounce_regrows++;
+++    }
+++    bounce_t & e = ring[(size_t) idx];
+++    e.host = (char *) mem;
+++    e.cap  = want;
+++    e.ev   = ev;
+++    e.busy = false;
+++    e.seq  = ++g_bounce_seq;
+++    g_bounce_bytes      += (int64_t) want;
+++    g_pinned_tier_bytes += (int64_t) want;   // released again on regrow / teardown
+++    g_dev_bounce_live   += (int64_t) want;
+++    g_dev_bounce_peak    = std::max(g_dev_bounce_peak, (int) ring.size());
+++    return idx;
+++}
+++
+++// `bounce_acquire` for a table on the shared per-device ring.  Caller holds `g_mutex`.
+++static int bounce_acquire_shared_locked(table_t & t) {
+++    std::vector<bounce_t> & ring = g_dev_bounce[t.device];
+++    const size_t need = t.host_bytes;
+++    device_guard dg(t.device);
+++    // 1. An entry whose copy has drained and that is large enough.  As in the per-table ring (issue #294), only
+++    //    `NotReady` means "still copying".
+++    int small_idle = -1;
+++    for (int i = 0; i < (int) ring.size(); i++) {
+++        bounce_t & e = ring[(size_t) i];
+++        if (e.busy) {
+++#if defined(GGML_USE_HIP)
+++            const hipError_t qe    = hipEventQuery((hipEvent_t) e.ev);
+++            const bool       ready = qe != hipErrorNotReady;
+++            if (ready && qe != hipSuccess) {
+++                static bool warned_q = false;
+++                if (!warned_q) {
+++                    warned_q = true;
+++                    fprintf(stderr, "%s: reusing a shared bounce entry whose drain event cannot be queried (device=%d "
+++                                    "entry=%d: %s); an in-flight H2D may tear this fill.  Report this with the run's "
+++                                    "start-up log (issue #294).\n", __func__, t.device, i, cudaGetErrorString(qe));
+++                }
+++            }
+++#else
+++            const bool ready = cudaEventQuery(e.ev) != cudaErrorNotReady;
+++#endif
+++            (void) cudaGetLastError();
+++            if (!ready) {
+++                continue;
+++            }
+++            e.busy = false;
+++        }
+++        if (e.host != nullptr && e.cap >= need) {
+++            e.seq = ++g_bounce_seq;
+++            g_dev_bounce_reuses++;
+++            return i;
+++        }
+++        if (small_idle < 0) {
+++            small_idle = i;
+++        }
+++    }
+++    // 2. Growth: regrow an idle entry that is too small, else append one while the ring is below its cap.
+++    if (!g_pinned_off && (small_idle >= 0 || (int) ring.size() < bounce_shared_slots())) {
+++        const int r = bounce_shared_grow_locked(t, small_idle);
+++        if (r != -2) {
+++            return r;   // -2 = paused at the WDDM ceiling: drain an existing entry below
+++        }
+++    }
+++    // 3. Full (or growth paused / closed): wait for the OLDEST in-flight entry that fits.
+++    int best = -1;
+++    for (int i = 0; i < (int) ring.size(); i++) {
+++        const bounce_t & e = ring[(size_t) i];
+++        if (e.host != nullptr && e.cap >= need && (best < 0 || e.seq < ring[(size_t) best].seq)) {
+++            best = i;
+++        }
+++    }
+++    const bool regrow = best < 0;
+++    if (regrow) {
+++        // Nothing in the ring is large enough for this table: drain the oldest entry and regrow it (still
+++        // bounded by the slot cap), unless the tier is closed.
+++        if (g_pinned_off || ring.empty()) {
+++            return -1;
+++        }
+++        for (int i = 0; i < (int) ring.size(); i++) {
+++            if (best < 0 || ring[(size_t) i].seq < ring[(size_t) best].seq) {
+++                best = i;
+++            }
+++        }
+++    }
+++    bounce_t & e = ring[(size_t) best];
+++    if (e.busy) {
+++        const int64_t tw = ggml_time_us();
+++        if (e.ev != nullptr) {
+++            (void) cudaEventSynchronize(e.ev);
+++            (void) cudaGetLastError();
+++        }
+++        g_dev_bounce_waits++;
+++        g_dev_bounce_wait_us += ggml_time_us() - tw;
+++        e.busy = false;
+++    }
+++    if (regrow) {
+++        const int r = bounce_shared_grow_locked(t, best);
+++        if (r == -2) {
+++            // The Windows WDDM ceiling refuses the regrow AND no entry is large enough for this table, so there is
+++            // nothing to drain: the shared-ring equivalent of the per-table ring's empty-ring refusal, which closes
+++            // the tier and names the ceiling (not a failed `cudaHostAlloc`) as the reason.
+++            g_pinned_off       = true;
+++            g_pinned_alloc_err = cudaErrorMemoryAllocation;
+++            g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
+++            GGML_LOG_WARN("%s: refusing to regrow the shared pinned bounce ring for layer=%d role=%s (%.1f MiB; no "
+++                          "entry is large enough) to stay below the Windows WDDM TDR cliff; the pinned host tier is "
+++                          "now OFF for this run and fills fall back to the model mapping / pageable path "
+++                          "(MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n", __func__, t.layer, t.role.c_str(),
+++                          (double) t.host_bytes / (1024.0 * 1024.0));
+++            return -1;
+++        }
+++        return r >= 0 ? best : -1;
+++    }
+++    e.seq = ++g_bounce_seq;
+++    g_dev_bounce_reuses++;
+++    return best;
+++}
+++
+++// Free one device's shared bounce ring.  Caller holds `g_mutex` and has synchronized the device (no copy out
+++// of the ring can still be in flight).
+++static void bounce_shared_free_locked(int device) {
+++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || g_dev_bounce[device].empty()) {
+++        return;
+++    }
+++    device_guard dg(device);
+++    for (bounce_t & e : g_dev_bounce[device]) {
+++        if (e.ev != nullptr) {
+++            (void) cudaEventDestroy(e.ev);
+++        }
+++        if (e.host != nullptr) {
+++            (void) cudaFreeHost(e.host);
+++            g_dev_bounce_live -= (int64_t) e.cap;
+++            pinned_tier_release(e.cap);
+++        }
+++    }
+++    (void) cudaGetLastError();
+++    g_dev_bounce[device].clear();
+++}
+++
++ // TODO #87: reserve a pinned per-table bounce entry (reusing one whose copy has drained, else growing the
++ // ring).  Two users: the pageable-master source in `expert_host_src`, and the arena->pool hand-over in
++ // `access_locked`, which stages the victim through a bounce entry because its source slot is the arena slot
++@@ -5222,6 +5540,11 @@ static int bounce_drain_oldest_locked(table_t & t) {
++ }
++ 
++ static int bounce_acquire(table_t & t) {
+++    if (table_bounce_shared(t)) {
+++        // `MOE_HOST_POOL_SHARED_BOUNCE`: the index returned is into the device ring, which `t.bounce` now names
+++        t.bounce.shared = &g_dev_bounce[t.device];
+++        return bounce_acquire_shared_locked(t);
+++    }
++     for (int i = 0; i < (int) t.bounce.size(); i++) {
++         if (t.bounce[(size_t) i].busy) {
++             // issue #294: only `NotReady` means "still copying".  A query that FAILS (a handle from another
++@@ -5519,18 +5842,20 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
++     // used to record the slot as resident anyway (`access_locked`).
++     const int idx = bounce_acquire(t);
++     if (idx < 0) {
+++        // Name the real cause: a closed tier can be a run-time decision (the WDDM ceiling, `MOE_HOST_POOL_PIN=0`)
+++        // with `g_pinned_off_why` set, not only a refused `cudaHostAlloc`.
+++        const char * cause = g_pinned_off ? (g_pinned_off_why != nullptr
+++                                                 ? g_pinned_off_why
+++                                                 : "the pinned host tier is off (the first cudaHostAlloc was refused; see the WARN above)")
+++                                          : "the pinned bounce ring could not allocate an entry (cudaHostAlloc failed)";
++         static bool warned_ring = false;
++         if (!warned_ring) {
++             warned_ring = true;
++-            GGML_LOG_WARN("%s: no pinned bounce entry for layer=%d role=%s (cudaHostAlloc failed); the host "
++-                          "pool and the bounce ring are both unavailable for this table\n", __func__, t.layer,
++-                          t.role.c_str());
+++            GGML_LOG_WARN("%s: no pinned bounce entry for layer=%d role=%s (%s); the host pool and the bounce ring "
+++                          "are both unavailable for this table\n", __func__, t.layer, t.role.c_str(), cause);
++         }
++         if (why != nullptr) {
++-            *why = g_pinned_off ? (g_pinned_off_why != nullptr
++-                                       ? g_pinned_off_why
++-                                       : "the pinned host tier is off (the first cudaHostAlloc was refused; see the WARN above)")
++-                                : "the pinned bounce ring could not allocate an entry (cudaHostAlloc failed)";
+++            *why = cause;
++         }
++         return false;
++     }
++@@ -9401,6 +9726,7 @@ void moe_cache_forget_all(int device) {
++             dead_hosts.insert(t.host);
++         }
++         free_table_buffers_locked(t);   // arena slot range, remap/prs staging, heat mirror, g_arena_bytes
+++        t.bounce.shared = nullptr;      // a shared ring is freed per device below, never through one of its tables
++         if (!t.bounce.empty()) {
++             device_guard dg(t.device >= 0 ? t.device : 0);
++             for (bounce_t & b : t.bounce) {
++@@ -9409,6 +9735,7 @@ void moe_cache_forget_all(int device) {
++                 }
++                 if (b.host != nullptr) {
++                     (void) cudaFreeHost(b.host);
+++                    pinned_tier_release(t.host_bytes);   // a per-table entry is `host_bytes` long
++                 }
++             }
++             (void) cudaGetLastError();
++@@ -9419,6 +9746,13 @@ void moe_cache_forget_all(int device) {
++             t.src_fd = -1;
++         }
++     }
+++    // The shared per-device bounce rings serve only this device's tables, which are all dropped here, and the
+++    // device sync above has drained every copy out of them.
+++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+++        if (device < 0 || d == device) {
+++            bounce_shared_free_locked(d);
+++        }
+++    }
++     // The host pool is keyed by the master and holds PINNED memory: it must not outlive the model either.
++     for (const void * h : dead_hosts) {
++         const auto it = g_host_pools.find(h);
++@@ -9553,8 +9887,10 @@ static bool table_has_fill_source_locked(const table_t & t) {
++     if (it != g_host_pools.end() && !it->second.failed) {
++         return true;   // the pool owns pinned slots already: a hit or an empty slot asks for nothing new
++     }
++-    if (!g_pinned_off || !t.bounce.empty()) {
++-        return true;   // the ring may still grow, or it already holds an entry that is reused
+++    // The ring may still grow, or it already holds an entry that is reused.  A shared device ring only counts when
+++    // one of its entries is large enough for THIS table: its other tables may have left it non-empty.
+++    if (!g_pinned_off || (table_bounce_shared(t) ? bounce_shared_can_serve_locked(t) : !t.bounce.empty())) {
+++        return true;
++     }
++     return false;
++ }
++@@ -11146,6 +11482,10 @@ struct span_buf_t {
++     cudaEvent_t ev        = nullptr;
++     bool        busy      = false;     // a device copy (or pending host read) still uses `host`
++     bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
+++    // MOE_HOST_POOL_SHARED_SPAN_RING: the device (runtime ordinal) `ev` belongs to, and one lazily created
+++    // event per device so a hand-over between devices never creates or destroys an event (`span_buf_bind_ev`).
+++    int         ev_device = -1;
+++    cudaEvent_t ev_dev[GGML_CUDA_MAX_DEVICES] = {};
++ };
++ // The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` entries per device) instead of being fixed, for the
++ // same measured reason the bounce ring is: the H2D copies are queued on the compute stream, so they only run
++@@ -11159,6 +11499,81 @@ static int        g_span_next[GGML_CUDA_MAX_DEVICES] = {};   // round-robin curs
++ // A refused pinned allocation latches the coalesced path OFF for the run (the per-expert path is correct on
++ // its own, so there is nothing to report but the fallback itself).
++ static bool       g_span_off = false;
+++// Pinned RAM trim (`MOE_HOST_POOL_SHARED_SPAN_RING`, default on): ONE portable ring (row 0 of `g_span_buf`)
+++// serves every device instead of one ring per device.  The buffers are `cudaHostAllocPortable`, so any device
+++// can DMA out of them, and both prefill paths hold `g_mutex` for the whole call, so two devices never borrow
+++// concurrently (`-sm tensor` included).  On 2x Q4_K_M that caps the ring at 32 entries instead of 64 (the
+++// per-device rings measured ~850 MiB each); a single device keeps all 32.  `=0` restores the per-device rings.
+++static int64_t    g_span_rebinds      = 0;   // entries handed from one device to another
+++static int64_t    g_span_xdev_wait_us = 0;   // time spent draining the previous device's copies at a hand-over
+++
+++static bool span_ring_shared() {
+++    static const bool on = [] {
+++        const char * e = getenv("MOE_HOST_POOL_SHARED_SPAN_RING");
+++        return e == nullptr || atoi(e) != 0;
+++    }();
+++    return on;
+++}
+++
+++// Point `b.ev` at the CURRENT device's event before `b` is handed out.  An event belongs to the device it was
+++// created on, so when `b` last served another device, that device's event is first synchronized ON that device
+++// (its H2D out of `host` must be complete before the new borrower rewrites the buffer -- normally already
+++// drained by `span_buf_acquire`, so this is a no-op wait).  Caller holds `g_mutex` and has made the borrowing
+++// device current; returns false (the caller latches `g_span_off`) if the hand-over cannot be made safe.
+++static bool span_buf_bind_ev(span_buf_t & b) {
+++    int cur = -1;
+++    if (cudaGetDevice(&cur) != cudaSuccess || cur < 0 || cur >= GGML_CUDA_MAX_DEVICES) {
+++        (void) cudaGetLastError();
+++        return false;
+++    }
+++    if (b.ev_device == cur && b.ev != nullptr) {
+++        return true;
+++    }
+++    if (b.ev != nullptr && b.ev_device >= 0) {
+++        const int64_t tw = ggml_time_us();
+++        const bool    ok = cudaSetDevice(b.ev_device) == cudaSuccess && cudaEventSynchronize(b.ev) == cudaSuccess;
+++        (void) cudaGetLastError();
+++        const bool back = cudaSetDevice(cur) == cudaSuccess;
+++        g_span_xdev_wait_us += ggml_time_us() - tw;
+++        g_span_rebinds++;
+++        if (!ok || !back) {
+++            (void) cudaGetLastError();
+++            return false;
+++        }
+++    }
+++    if (b.ev_dev[cur] == nullptr && cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
+++        (void) cudaGetLastError();
+++        b.ev_dev[cur] = nullptr;
+++        return false;
+++    }
+++    b.ev        = b.ev_dev[cur];
+++    b.ev_device = cur;
+++    return true;
+++}
+++
+++// The largest span a ring entry can be asked for: `MOE_HOST_POOL_STAGE_SPAN_EXPERTS` experts of the largest
+++// table the coalesced read can serve (unsplit, pageable master) on the current device -- on every device when
+++// the ring is shared.  0 while no such table is registered.  Caller holds `g_mutex` and has made the borrowing
+++// device current.
+++static size_t span_buf_presize_locked() {
+++    int cur = -1;
+++    if (!span_ring_shared() && cudaGetDevice(&cur) != cudaSuccess) {
+++        (void) cudaGetLastError();
+++        return 0;
+++    }
+++    size_t max_eb = 0;
+++    for (const table_t & t : g_tables) {
+++        if (t.host_pinned || t.n_slices != 0 || t.host_pitch != 0 || t.src_off != 0 ||
+++            t.host_bytes != t.expert_bytes || t.device < 0) {
+++            continue;
+++        }
+++        if (!span_ring_shared() && ggml_cuda_get_physical_device(t.device) != cur) {
+++            continue;
+++        }
+++        max_eb = std::max(max_eb, t.expert_bytes);
+++    }
+++    return max_eb * (size_t) g_pool_stage_span_n;
+++}
++ 
++ // (Re)allocate `b` so it holds `need` span bytes cut to `align`.  Caller has established that no copy or host
++ // read is in flight on `b`, holds `g_mutex`, and is inside a `device_guard`.
++@@ -11170,21 +11585,42 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
++         g_span_off = true;   // MOE_HOST_POOL_PIN=0: do not ask the driver for a pinned ring either
++         return nullptr;
++     }
+++    if (span_ring_shared() && !span_buf_bind_ev(b)) {
+++        g_span_off = true;   // the per-expert path serves it, as for any other refusal of this ring
+++        return nullptr;
+++    }
++     // One partial block ahead of the span (`skip` at the call site) plus the chunk itself; `skip` can be a
++     // whole block, hence two.  `cap` is what the caller must not overrun.
++-    const size_t want = need + 2 * align;
++     if (b.host != nullptr && b.align == align && b.cap >= need + align) {
++         return &b;
++     }
+++    // Size a new or regrown entry for the LARGEST chunk this ring can be asked for (`span_buf_presize_locked`),
+++    // not for this request: growing entry by entry as larger tables come by (225 -> 306 -> 450 MiB of ring on
+++    // 1x IQ3_S, 450 -> 550 -> 850 on 2x Q4_K_M) freed and re-pinned every entry, and the freed host buffers
+++    // stayed resident in the Windows HIP host allocator.  Falls back to `need` if the larger size does not fit
+++    // under the WDDM ceiling.
+++    // `+ 2 * align`: an O_DIRECT window rounds its read out to `align` at both ends (`blen` up to the span plus
+++    // two blocks), and the host pointer is cut to `align` inside the allocation, so the pre-sized entry must still
+++    // pass the `cap >= need + align` fit test for the largest window.
+++    const size_t pre      = span_buf_presize_locked();
+++    const size_t pre_need = pre > 0 ? pre + 2 * align : 0;
+++    size_t       want     = (pre_need > need ? pre_need : need) + 2 * align;
++ #if defined(_WIN32) && defined(GGML_USE_HIP)
++     {
++         // Even an align-change realloc (`want <= b.raw_bytes`, `net_need == 0`) still calls `cudaHostAlloc`
++         // after `cudaFreeHost`; passing `std::max<size_t>(net_need, 1)` refuses any new `cudaHostAlloc` once
++         // resident shared memory is already at or past the WDDM safety ceiling.
++-        const size_t net_need   = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
++-        const size_t check_need = net_need > 0 ? net_need : 1;
+++        size_t net_need = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
++         int64_t wddm_ceil_mib = 0, wddm_hard_ceil_mib = 0, wddm_res_mib = 0;
++-        if (!win32_wddm_pin_headroom_ok(check_need, &wddm_ceil_mib, &wddm_hard_ceil_mib, &wddm_res_mib)) {
+++        bool ok = win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1, &wddm_ceil_mib, &wddm_hard_ceil_mib,
+++                                             &wddm_res_mib);
+++        if (!ok && want > need + 2 * align) {
+++            want     = need + 2 * align;
+++            net_need = want > b.raw_bytes ? (want - b.raw_bytes) : 0;
+++            ok       = win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1, &wddm_ceil_mib, &wddm_hard_ceil_mib,
+++                                                  &wddm_res_mib);
+++        }
+++        if (!ok) {
++             g_span_off = true;
++             GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run to stay below the Windows WDDM TDR "
++                           "cliff (need %.1f MiB more, resident %lld MiB, hard ceiling %lld of %lld MiB); the "
++@@ -11197,7 +11633,8 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
++ #endif
++     if (b.raw != nullptr) {
++         (void) cudaFreeHost(b.raw);
++-        if (b.ev != nullptr) {
+++        pinned_tier_release(b.raw_bytes);   // was left counted: the census then held every freed regrowth
+++        if (b.ev != nullptr && !span_ring_shared()) {   // a shared entry's event lives on in `ev_dev`
++             (void) cudaEventDestroy(b.ev);
++             b.ev = nullptr;
++         }
++@@ -11216,7 +11653,7 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
++                       (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
++         return nullptr;
++     }
++-    if (cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) != cudaSuccess) {
+++    if (b.ev == nullptr && cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) != cudaSuccess) {
++         (void) cudaGetLastError();
++         (void) cudaFreeHost(mem);
++         b.ev = nullptr;
++@@ -11228,7 +11665,7 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
++     b.host      = (char *) (((uintptr_t) mem + align - 1) & ~((uintptr_t) align - 1));
++     b.cap       = want - (size_t) (b.host - (char *) mem);
++     b.align     = align;
++-    g_pinned_tier_bytes += (int64_t) want;   // census only: how far the pinned tier grew (see `g_pinned_off`)
+++    g_pinned_tier_bytes += (int64_t) want;   // census (see `g_pinned_off`); released again on a regrow
++     return &b;
++ }
++ 
++@@ -11241,6 +11678,30 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
++     if (g_span_off || device < 0 || device >= GGML_CUDA_MAX_DEVICES || need == 0) {
++         return nullptr;
++     }
+++    if (span_ring_shared()) {
+++        device = 0;   // every device borrows from the one portable ring
+++        // Hand every entry last used by ANOTHER device over to this one before anything below queries or waits
+++        // on its event: `span_buf_bind_ev` synchronizes the old event on its own device (raw `cudaSetDevice`,
+++        // `ev_device` is already a runtime ordinal) and binds this device's event.  So the readiness checks and
+++        // the drain below only ever see same-device events, whatever the HIP cross-device event semantics are.
+++        // An entry with a host read in flight (`reading`) belongs to the current call and is left alone.
+++        int cur = -1;
+++        if (cudaGetDevice(&cur) != cudaSuccess) {
+++            (void) cudaGetLastError();
+++            return nullptr;
+++        }
+++        for (int i = 0; i < g_span_used[0]; i++) {
+++            span_buf_t & c = g_span_buf[0][i];
+++            if (c.reading || c.ev_device < 0 || c.ev_device == cur) {
+++                continue;
+++            }
+++            if (!span_buf_bind_ev(c)) {
+++                g_span_off = true;   // the per-expert path serves it, as for any other refusal of this ring
+++                return nullptr;
+++            }
+++            c.busy = false;          // its copies on the previous device have drained
+++        }
+++    }
++     const size_t eff_align = (align == 0 || (align & (align - 1)) != 0) ? 4096 : align;
++     const int used = g_span_used[device];
++     int first_idle = -1;
++@@ -15365,6 +15826,47 @@ static void report_locked() {
++                       __func__, (long long) g_uploadp_calls, (double) g_uploadp_bytes / (1024 * 1024),
++                       (double) g_bounce_bytes / (1024 * 1024));
++     }
+++    if (g_bounce_bytes > 0) {
+++        // Always on, whichever path grew the ring (the line above only prints when the scheduler fallback ran,
+++        // which hid a 0.9-2.1 GiB pinned footprint from every run that never took it).
+++        int n_table_entries = 0, n_tables_with_ring = 0, n_shared_entries = 0;
+++        for (const table_t & t : g_tables) {
+++            n_table_entries    += (int) t.bounce.own.size();
+++            n_tables_with_ring += t.bounce.own.empty() ? 0 : 1;
+++        }
+++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+++            n_shared_entries += (int) g_dev_bounce[d].size();
+++        }
+++        GGML_LOG_INFO("%s: pinned bounce ring (%s): %.1f MiB allocated in total; shared: %d entries, %.1f MiB live "
+++                      "(cap %d per device, peak %d), %lld reuses, %lld waits %.1f ms, %lld regrows; per-table: %d "
+++                      "entries in %d tables\n", __func__,
+++                      bounce_shared_on() ? "shared per device, MOE_HOST_POOL_SHARED_BOUNCE=0 restores per-table"
+++                                         : "per table, MOE_HOST_POOL_SHARED_BOUNCE=0",
+++                      (double) g_bounce_bytes / (1024 * 1024), n_shared_entries,
+++                      (double) g_dev_bounce_live / (1024 * 1024), bounce_shared_slots(), g_dev_bounce_peak,
+++                      (long long) g_dev_bounce_reuses, (long long) g_dev_bounce_waits, g_dev_bounce_wait_us / 1000.0,
+++                      (long long) g_dev_bounce_regrows, n_table_entries, n_tables_with_ring);
+++    }
+++    {
+++        int     n_span = 0, n_rows = 0;
+++        int64_t span_b = 0;
+++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+++            n_rows += g_span_used[d] > 0 ? 1 : 0;
+++            for (int i = 0; i < g_span_used[d]; i++) {
+++                n_span += g_span_buf[d][i].raw != nullptr ? 1 : 0;
+++                span_b += (int64_t) g_span_buf[d][i].raw_bytes;
+++            }
+++        }
+++        if (n_span > 0) {
+++            GGML_LOG_INFO("%s: coalesced span ring (%s): %d entries in %d ring(s), %.1f MiB pinned, %lld cross-device "
+++                          "hand-overs (%.1f ms draining)\n", __func__,
+++                          span_ring_shared() ? "one portable ring for all devices, MOE_HOST_POOL_SHARED_SPAN_RING=0 "
+++                                               "restores per-device"
+++                                             : "per device, MOE_HOST_POOL_SHARED_SPAN_RING=0",
+++                          n_span, n_rows, (double) span_b / (1024 * 1024), (long long) g_span_rebinds,
+++                          g_span_xdev_wait_us / 1000.0);
+++        }
+++    }
++     if (g_gather_calls > 0) {
++         GGML_LOG_INFO("%s: device gather: %lld calls (%lld pool-backed, %lld by the used-expert bitmap), %lld "
++                       "routed experts copied into the destination from the bounce/pool-fill path (neither tier)\n",
++@@ -15714,7 +16216,7 @@ static void report_locked() {
++         // How far the pinned tier got, whether or not it was refused: on Windows this is the number that names
++         // the platform ceiling (the reporter's stops at ~9.3 GiB of adapter shared usage on both a 47 and a
++         // 64 GiB box), and on POSIX it is how much of RAM the pool/ring/span tiers took.
++-        GGML_LOG_INFO("%s: pinned tier: %.1f MiB allocated in total (host pool + bounce rings + coalesced span "
+++        GGML_LOG_INFO("%s: pinned tier: %.1f MiB held (host pool + bounce rings + coalesced span "
++                       "ring)%s\n", __func__, (double) g_pinned_tier_bytes / (1024.0 * 1024.0),
++                       g_pinned_off ? (g_pinned_off_why != nullptr ? " -- the tier is closed, see the line below"
++                                                                  : " -- the tier was refused after this, see the line below")
++-- 
++2.55.0.windows.5
++
+diff --git a/wip/moe-host-pool-shared-bounce-and-span-ring-r578/README.md b/wip/moe-host-pool-shared-bounce-and-span-ring-r578/README.md
+new file mode 100644
+index 000000000..df9485a82
+--- /dev/null
++++ b/wip/moe-host-pool-shared-bounce-and-span-ring-r578/README.md
+@@ -0,0 +1,47 @@
++# wip/moe-host-pool-shared-bounce-and-span-ring-r578
++
++> **Rebased onto `v20-6a72ead81-r583` (`origin/main` `57e87b2e`; delivery tip `a6cfdf590`, tree `e8b1862381ebce8365e5ed7c783f55545df4c259`).**  Standalone (fold block `0008`, `ggml/src/ggml-cuda/moe-expert-cache.cu` `+522 / -20`): the patch bytes are unchanged and apply on clean `r583` with `git apply --check --whitespace=error`, 0 offsets / 0 fuzz.  It also applies on top of the full open-PR stack (`#573/#579/#580/#584/#585/#587`).
++>
++> **Still needed on `r583`**: stock `r583` reproduces the WDDM `Non Local` overshoot this PR trims.  `pool_ram_cap_locked` targets `13,076-13,749 MiB`, yet 1x `IQ3_S` reaches `16,288-16,571 MiB` (`+2.5` to `+3.4 GiB` over cap) and GPU1 of 2x `Q4_K_M` + MTP reaches `18,493 MiB` (`+5.4 GiB` over its `13,076 MiB` cap).  The silicon numbers below were measured on `r578` and were not re-run on `r583`.
++>
++> Build and GPU verification ran on Windows 11 WDDM (AMD Adrenalin 26.12.1, ROCm 10.0, 1x & 2x Radeon AI PRO R9700 `gfx1201`).
++> Linux ROCm 10.2 delivery gates: **not run (no Linux host)**.
++
++Trims redundant pinned host RAM held by the MoE expert cache's two staging rings and fixes a pre-existing `g_pinned_tier_bytes` census leak on span regrowth.  Copies identical bytes; default-on with kill switches restoring previous layouts.
++
++## Mechanisms
++
++1. **Shared per-device bounce ring (`MOE_HOST_POOL_SHARED_BOUNCE=1`, `=0` restores per-table; cap `MOE_HOST_POOL_BOUNCE_SLOTS=32`)**:
++   - Replaces one unbounded grow-only bounce ring per table (up to 144-288 tables) with one bounded ring per device shared across all tables on that device.
++   - `table_t::bounce` becomes a lightweight reference bound in `bounce_acquire`, keeping call sites unchanged while draining in-flight entries safely with HIP-safe `cudaErrorNotReady` handling on `cudaEventQuery`.
++2. **Cross-device portable span ring (`MOE_HOST_POOL_SHARED_SPAN_RING=1`, `=0` restores per-device)**:
++   - Allocates one `cudaHostAllocPortable` coalesced span ring shared across all devices instead of duplicating a 32-entry ring per GPU, ordering cross-device hand-overs by waiting on the owning device's event on the owning device (`cudaSetDevice`) before rebinding.
++   - Pre-sizes the span ring (`span_buf_presize_locked`, `+ 2 * align` headroom) to the largest eligible table on first use, eliminating mid-run `225 -> 306 -> 450` / `450 -> 550 -> 850` regrowth slabs retained by AMD HIP's host sub-allocator.
++3. **`g_pinned_tier_bytes` census fix (`pinned_tier_release`)**:
++   - Properly subtracts `b.raw_bytes` when `span_buf_ensure` frees an undersized span buffer on regrowth (previously leaked `+521` to `+1,587 MiB` of phantom pinned-tier accounting).
++
++## Direct ON vs OFF Real-Silicon Memory Proof (`-ub 2048`, Windows 11 WDDM, Same Binary)
++
++Kill-switch baseline (`PT-OFF`): `MOE_HOST_POOL_SHARED_BOUNCE=0 MOE_HOST_POOL_SHARED_SPAN_RING=0`.
++
++| Metric | 1x `IQ3_S` PT-OFF | 1x `IQ3_S` ON | 1x Delta | 2x `Q4_K_M` (`-sm layer`) PT-OFF | 2x `Q4_K_M` (`-sm layer`) ON | 2x Delta |
++|---|---:|---:|---:|---:|---:|---:|
++| Pinned bounce ring | `339.8 MiB` | **`7.0 MiB`** (`3,591` reuses, `0` waits/regrows) | **`-97.9%`** | `445.0 MiB` | **`13.3 MiB`** (`4,811` reuses, `0` waits/regrows) | **`-97.0%`** |
++| Coalesced span ring | `450.5 MiB` | `450.5 MiB` | `0` (1 GPU) | `1,701.0 MiB` (2 rings) | **`850.5 MiB`** (1 portable ring, `736` hand-overs in `0.3 ms`) | **`-50.0%`** |
++| `pinned tier held` | `14,467.1 MiB` | **`14,134.3 MiB`** | **`-332.8 MiB`** | `15,796.0 MiB` | **`14,363.8 MiB`** | **`-1.40 GiB`** |
++| **Real WDDM `Non Local Usage`** | `17,038.8 MiB` | **`16,526.8 MiB`** | **`-512.0 MiB`** | `33,107.2 MiB` | **`30,082.2 MiB`** | **`-3,025.0 MiB` (`-2.95 GiB`)** |
++| Peak Working Set | `18,492.6 MiB` | **`18,228.0 MiB`** | **`-264.6 MiB`** | `20,208.6 MiB` | **`18,572.9 MiB`** | **`-1.60 GiB`** |
++| Final PrivateBytes | `19,356.7 MiB` | `19,092.1 MiB` | `-264.6 MiB` | `20,724.0 MiB` | **`19,643.0 MiB`** | **`-1.05 GiB`** |
++
++## Build, Unit & 8/8 Stress-Smoke Verification
++
++- **Build & hygiene**: 0 CR / 0 BOM / pure ASCII, `git apply --check --whitespace=error` PASS across clean `r578` and full stack; `gfx1201` Release 0 errors / 0 new warnings; 3-arch HIP compile (`gfx1100;gfx1151;gfx1201`) **3/3 PASS**; `MUL_MAT_ID` **1617/1617 PASS**; `MOE_EXPERT_CACHE_SELFTEST=1` **B1/B2/B3 + 180/180 PASS**.
++- **Bit-exactness**:
++  - 1x `IQ3_S` (`-ub 2048`): `ON` (`4a07c0a1`, `9ec344ec`) matched `PT-OFF` (`4a07c0a1`) and stock `r578` **100% bit-exact**.
++  - 2x `Q4_K_M` (`-sm layer`, `-ub 2048`): `ON` matched stock `r578`'s primary trajectory 2/2 (`7f3b1aca`, `0469c613`); the single `PT-OFF` rep landed on `78d495d1` (`224` vs `226` tokens, the pre-existing multi-GPU `Q4_K_M` residency-as-input / tie-break effect documented in `GREEDY-PURITY.md` section 89 and `#573`), so single-pair identity is not claimed on multi-GPU `Q4_K_M`.
++- **8/8 Stress Smokes** (both 11-tok decode-band and ~80-tok prefill-band, 180s watchdog, `0` HIP/CUDA errors, `0` `"drain event cannot be queried"`, `clean_teardown=True`):
++  - `MOE_HOST_POOL_BOUNCE_SLOTS=1`: `0.9 MiB` (1 entry), `969` reuses, `777` waits (`159.3 ms`), `0` regrows, **bit-exact** (`a2a8db1f` / `5331ecf8`).
++  - `MOE_HOST_POOL_STAGE_SPAN=0`: `3.5 MiB` (4 entries), `7,155` reuses, `0` waits, `0` regrows, **bit-exact** (`a2a8db1f` / `5331ecf8`).
++  - `MOE_HOST_POOL_PIN_FAULT=late`: clean refusal (`bounce_shared_grow_locked: MOE_HOST_POOL_PIN_FAULT`) and graceful fallback, **bit-exact** (`a2a8db1f` / `5331ecf8`).
++  - `2x Q4_K_M -sm tensor`: `19.9 MiB` (12 entries), `134,418` reuses, `0` waits, `0` regrows, `0` errors.
++- Linux ROCm 10.2 delivery gates: **not run (no Linux host)**.
