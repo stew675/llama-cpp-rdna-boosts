@@ -21,6 +21,14 @@ otherwise look its day up in the index.
 
 
 
+## 261222.023 -- PR #602 promotion handover recorded (fresh session)
+
+Wrote `wip/moe-l1-marginal-sizing-and-decode-dedup-r589/HANDOVER.md` with the current WIP state (patch SHA
+`93a17adc...`, re-arm shortfall fix `736a326f`), validation already completed, the remaining promotion steps
+(block fold likely `0012`, default decisions for SIZING/DEDUP, delivery docs/credit/records, full release gate
+ladder, release/fork/container steps), and quick-resume state. No delivery patch, block, release.json or tag
+changed; repo clean on `main` @ `736a326f`; `~/llama.cpp` restored clean on `rdna-boosts` @ `50d9d8055`.
+
 ## 261222.022 -- PR #602 follow-up: cold-read regression root-caused to re-arm starvation and fixed in the WIP patch
 
 **Root cause (gfx1201 / ROCm 10.2, 1x R9700, Flash-Next GSQ-RCO-IQ3_S, `-cmoe -lme auto -c 8192 -b/-ub 1024`, `draft-mtp n4`, `MOE_EXPERT_HEATMAP=load`).** The prefill -> decode drop hands the slab arena back smaller than the sizing budget (`~92-93%` of the requested bytes). `moe_cache_rearm()` re-armed stood-down layers one at a time in layer order, so the last layer absorbed the whole deficit: uniform sizing collapsed layer 47 from `235` to `74` slots, and `MOE_EXPERT_CACHE_SIZING=1` (which gives earlier layers more slots) collapsed it from `192` to `4` slots. Layer 47's 98% collapse raised `colds` 3427 -> 5503 and `cold-reads` 2372 -> 4538 MiB, which was the measured `-1.3%` TG regression (ablation: with `GGML_MOE_DEVREMAP=0` it is the same; not a devremap or DEDUP artifact).
