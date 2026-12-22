@@ -166,3 +166,65 @@ the fill is tiny.  The 240K residual against kv-stream must be re-measured on on
    mechanism evidence only.
 
 **Files:** raw JSONL `results/q36-fresh-*.jsonl`, `q36-userrunme*.jsonl`; logs under `results/logs/`.
+
+## Matched 240K A/B on the FROZEN sidecar — transfer volume vs overlap (2026-12-21, 261221.029)
+
+Frozen sidecar: `/home/stew675/.cache/kv-parity-heatmap/Qwen3.6-35B-A3B-UD-Q4_K_M.moe-heatmap`
+(sha256 `6a24b9ae3b3a6d59098cf0dd1559ce6e4cb1a3c96fe7e08e1fdb57c83d74962f`, chmod 0444, loaded via
+`MOE_EXPERT_HEATMAP_DIR` + `MOE_EXPERT_HEATMAP=load` so no concurrent write can move it).  One fresh single
+request per arm, depth 245760, Q4_K_M UD-Q4_K_M, q8_0 K/V, `-c 262144 -t 12 -ncmoe 22 -b 2048 -ub 512
+--fit off`, DFlash2 Q8_0 `n_max 7`, 128 generated tokens, no `-lv`/probe.  Delivery arm is r585/r586;
+kv-stream arm is the PR #598 scratch build (`~/llama-kvs/build-rocm-kvs`, r583 plus its six patches and
+the scratch-only CPU wrapper).  No debug env except the one noted.
+
+| 240K arm | prefill t/s | decode t/s | step ms* | transfer per step | acceptance |
+|---|---:|---:|---:|---|---|
+| **resident** (`--kv-window 0`) | 1542.6 | **103.90** | 27.6 | none | 83/297, mean 2.89 |
+| **window 90112** (stage on) | 1472.6 | **58.34** | 49.1 | **1.484 GiB** (10 x 152 MiB fill) | 83/297, mean 2.89 |
+| **kv-stream 1024 MiB** | 1167.5 | **90.13** | 33.2 | **1.406 GiB** (66.42 GB / 44 decode ub) | 85/290, mean 3.02 |
+
+`*` target-step estimates use the server's `mean len` (128 / mean = steps; eval_ms / steps).
+
+**The answer to "is kv-stream just transferring less?" is no.**  It moves 1.51 GB/step against the window's
+1.59 GB/step (5.3 % less), and that difference is fully explained by its slightly larger resident budget:
+1024 MiB = 385 pages = 98,560 tokens vs the window's 90,112 cells = 935 MiB (spill 138,586 vs 147,034
+cells).  At a matched 935 MiB budget kv-stream would stream ~1.48 GiB/step, the same bytes.  Yet kv-stream
+decodes 90.1 t/s against 58.3 t/s (+55 %).
+
+**Where the time goes (window stage does not hide the fill):**
+- Window stage fill census (240K, `LLAMA_KV_STAGE_DEBUG=1`, no probe): 146,492 rows = **152.00 MiB per
+  layer**, 10 layers = 1.484 GiB/step; **FILL RATE under load 54.2 GB/s** => ~**29.4 ms of copy per step**.
+- Resident compute step is **27.6 ms**; window step is **49.1 ms**.  If the copy were hidden behind compute,
+  the step would be ~max(27.6, 29.4) = ~29 ms.  Only ~7-8 ms of the 29.4 ms copy is hidden (~27 %); ~21 ms
+  is exposed.  (The fill is asynchronous and the compute wait exposure is ~0 in the census, so this is not
+  a `cudaStreamWaitEvent` stall at the consumer; the copy engine is not doing its work during compute.)
+- kv-stream step is **33.2 ms** with 1.406 GiB/step; a copy of that size at 54 GB/s is 27.9 ms, so its step is
+  ~max(compute, copy) — the copy is essentially fully overlapped (its own step is +5.6 ms over resident,
+  consistent with its paged-kernel compute cost below).
+- **kv-stream's compute kernel is not faster.**  At 160K frozen sidecar, delivery resident (`--kv-window 0`)
+  reads **106.83 t/s** (25.3 ms/step); kv-stream with all pages resident (`--kv-resident-mib 2800`, 0 streamed
+  ubatches, same 160K prompt) reads **83.90 t/s** (31.9 ms/step) — its paged decode kernel plus context is
+  ~26 % slower than stock at this shape (also changes greedy text).  Its win over our window is hiding the
+  transfer, not a faster kernel and not fewer bytes.
+- On this box `hsa_amd_memory_copy_engine_status` exposes only **SDMA engine 0x1** (the same engine HIP uses):
+  forcing kv-stream to `GGML_CUDA_COPY_ENGINE_SDMA=1` gives the same 90.24 t/s and the same 1.51 GB/step
+  (its copy-engine init logs the single-engine warning).  So kv-stream's advantage is **not** a second physical
+  SDMA engine here; it is its direct HSA async-copy submission + host-polled ready/consumed flags + copier/
+  publisher threads (no HIP stream/event ordering), versus our stage's HIP `copy_stream()` + cross-stream events.
+  Raw H2D from the same `thp`/registered backing does overlap a burn kernel in isolation (copykindprobe:
+  thp-reg H2D 55.9 GB/s, wall 4.83 vs burn 4.76 ms; `stagewait_probe`: 256 MiB thp H2D with a compute-event
+  stream-wait wall 4.84 ms vs burn 4.71), so the loss is specific to the in-graph stage pipeline, not the
+  backing or the raw DMA.  Candidate contributors to isolate next: other HIP `copy_stream()` users in the same
+  graph (the host-expert staging paths in `ggml-cuda-moe-cache-hooks.cu` / `moe_cache_stage_table` also issue
+  on `cuda_ctx->copy_stream()`), and the real graph's event chain; test with a scratch copy-engine fill or a
+  copy-stream census.
+- `LLAMA_KV_STAGE_SLOTS=4 LLAMA_KV_STAGE_AHEAD=1`: 160K 79.65 t/s, 240K **57.98 t/s** (no deep gain).
+- kv-stream scratch build carried a scratch-only `LLAMA_KV_STREAM_STATS=1` counter around `prepare()` to
+  count `n_streamed` pages/bytes; never in the delivery.  It reported `decode_ub=44 decode_bytes=66,417,786,880`
+  (1.51 GB/ub); `kvstream` all-resident reported 0 bytes.
+
+**Matched 160K frozen-sidecar controls:** delivery resident `--kv-window 0` 106.83 t/s / 25.3 ms step;
+kv-stream all-resident 83.90 t/s / 31.9 ms step; window stage slots-4 79.65 t/s; window default slots-2 nograph
+73.06 (probe-free; default with graphs was not clean-measured at 160K).
+
+**Files:** `results/q36-{resident-frozen,kvs-frozen,kvs-frozen-sdma1,fresh-240-debug,fresh-160-slots4,fresh-240-slots4,resident-frozen-160,kvs-allres}.jsonl`; logs under `results/logs/`.

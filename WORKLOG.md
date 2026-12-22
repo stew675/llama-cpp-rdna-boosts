@@ -16,6 +16,41 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.029 (wip) -- kv-window-parity: matched frozen-sidecar 240K A/B — kv-stream does NOT transfer less; it hides the copy, our stage exposes ~73 % of it; its kernel is slower than stock
+
+Matched frozen-sidecar run at 240K (sha256 `6a24b9ae...`, read-only via `MOE_EXPERT_HEATMAP_DIR`, fresh single
+request, Q4_K_M, q8_0 KV, `-ncmoe 22 -b 2048 -ub 512 --fit off --kv-window 90112` vs `--kv-stream --kv-resident-mib 1024`,
+DFlash2 n7, 128 tokens, no probe/-lv):
+
+| arm | prefill | decode | step | transfer/step | acceptance |
+|---|---:|---:|---:|---|---|
+| resident `--kv-window 0` | 1542.6 t/s | **103.90 t/s** | 27.6 ms | 0 | 83/297 mean 2.89 |
+| window 90112 stage on | 1472.6 | **58.34** | 49.1 ms | **1.484 GiB** | 83/297 mean 2.89 |
+| kv-stream 1024 MiB | 1167.5 | **90.13** | 33.2 ms | **1.406 GiB** (66,417,786,880 B / 44 decode ub) | 85/290 mean 3.02 |
+
+- **Not transferring less**: 1.406 GiB vs 1.484 GiB is only 5.3% and is fully explained by kv-stream's larger
+  resident set (1024 MiB / 98,560 tokens vs 935 MiB / 90,112 cells; spill 138,586 vs 147,034 cells).  At matched
+  budget the volumes are equal.
+- **Our staging does not hide the I/O**: debug-no-probe census at 240K shows 146,492 rows = 152.00 MiB/layer,
+  1.484 GiB/step, fill rate **54.2 GB/s** under load => 29.4 ms copy/step; resident compute 27.6 ms; window step
+  49.1 ms (full overlap would be ~29 ms).  Only ~7-8 ms of 29.4 ms is hidden (~27%), ~21 ms exposed; compute
+  wait exposure is ~0 so it is not the consumer wait — the copy engine is not working during compute.
+- **kv-stream is not computing faster**: at 160K frozen sidecar, delivery resident `--kv-window 0` 106.83 t/s
+  (25.3 ms/step) vs kv-stream all-resident (`--kv-resident-mib 2800`, 0 streamed bytes) 83.90 t/s (31.9 ms/step)
+  — its paged decode path is ~26% slower than stock (and changes greedy text).  Its streaming step 33.2 ms with
+  27.9 ms of copy at 54 GB/s is essentially max(compute, copy): fully overlapped.
+- **Not a second SDMA engine on this box**: only engine 0x1 is available; forcing kv-stream to
+  `GGML_CUDA_COPY_ENGINE_SDMA=1` reads 90.24 t/s and identical bytes (its init warns HIP also uses 0x1).  Its
+  advantage is the direct HSA async-copy submission + host-polled ready/consumed flags + copier/publisher threads
+  (no HIP stream/event ordering), vs our stage's HIP `copy_stream()` + cross-stream events.  Raw `thp` H2D
+  overlaps a burn kernel in isolation (copykindprobe 55.9 GB/s, wall 4.83 vs burn 4.76 ms; stagewait_probe 256 MiB
+  H2D with compute-event wait wall 4.84 vs burn 4.71 ms), so the backing/raw DMA is not the defect.  Next:
+  isolate other HIP `copy_stream()` users in-graph (host-expert staging in `ggml-cuda-moe-cache-hooks.cu` /
+  `moe_cache_stage_table` also submits there) and/or prototype a direct HSA/ROCr fill for the stage.
+- `LLAMA_KV_STAGE_SLOTS=4 LLAMA_KV_STAGE_AHEAD=1`: 160K 79.65 t/s, 240K 57.98 t/s — no deep gain.
+- Scratch-only instrumentation (`LLAMA_KV_STREAM_STATS`) added to `~/llama-kvs/src/llama-kv-stream.cpp` to count
+  streamed bytes; never in the delivery.  Raw JSONL/logs in `wip/kv-window-parity/results/`.
+
 ## 261221.028 (wip) -- kv-window-parity: configuration/protocol audit; runme `-ncmoe 48` and `--kv-window 9112`; stage probe distorts rate; freeze heat-map sidecar
 
 Continued the `kv-window-parity` investigation after the 261221.027 CPU-load root cause.  Three result-changing
