@@ -16,6 +16,36 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.012 (r593) -- issue #604: check 13 covers the r589 high-fan-out headers; host-vs-device placement boundary recorded
+
+**What changed (scripts + records only; no delivery patch, block, tree or gate change).**
+`scripts/check-hub-header-churn.py` (validate-set check 13) `HUB_HEADERS` extended with the nine headers the
+reporter's r589 consumer build exposed, with the measured fan-out from that build: `fattn-mma-f16.cuh` (136
+objects: 126 MMA instances + `fattn.cu` + band TUs), `quantize.cuh` (6), `common/common.h` (86),
+`src/llama-graph.h` (39), `src/llama-model.h` (38), `src/llama-mmap.h` (27), `src/llama-model-loader.h` (20),
+`src/llama-lazy-reader.h` (15), `src/models/models.h` (14).  A comment/whitespace-only edit to any of them is now
+a COSMETIC FAIL in check 13 instead of silently buying the rebuild.  The script also prints the predicted
+dirty-object sum for the changed headers (sum of the changed headers' individual cone counts, an upper bound
+because cones overlap; `--old v580` prints 11 changed headers, 438 numeric plus wide `llama.h`) and names
+`LLAMA_FORK=../llama.cpp-rdna` in its usage and missing-checkout message; `--self-test` covers the count parser
+and the new header keys.
+
+**Reproduction.**  Current script vs `--old v580` previously reported only `mm.cuh` and `llama.h`; after the fix it
+reports all 11 changed headers with the predicted sum.  On a temp worktree with a one-comment change to the
+block-0000 `fattn-mma-f16.cuh` patch, the pre-fix script read 0 changed / OK and the fixed script FAILS COSMETIC
+(136 objects).  `--self-test` OK; working set vs r592 reads 0 changed (tree unchanged from r592).
+
+**Docs (Ask 2).**  Appended `INVARIANTS.md` r593 recording the device-vs-host placement boundary: r508/r509's
+header-declaration + `.cu`-body split is for host functions only; `flash_attn_ext_f16_vkq_scalar_h2/_f` (r588) and
+`vkq_partial` are device template code and this build is non-relocatable (`-x hip --offload-arch=gfx1100 -c`, direct
+clang++ link, no `-fgpu-rdc`/device link), so a device helper stays in its caller's TU; splitting
+`fattn-mma-f16.cuh` into sub-headers does not shrink the 126-instance ccache manifest dependency; the
+`__host__ __device__ constexpr` config tables are kernel shape and cannot move; an edit to `fattn-mma-f16.cuh` is
+inherently a 136-object rebuild (`-ftime-report` 52.6 s instance ~85 % LLVM/AMDGPU codegen, ~11 % front end).
+Updated `MANIFESTS.md` check 13, `scripts/README.md`, `scripts/validate-set.sh` comment/message, `AGENTS.md` gate
+row, `CONTRIBUTORS.md` issue #604 register row.  No TODO filed.  Docs/scripts only -- no GPU gate or
+`validate-set.sh` owed by this commit; the release will run `validate-set.sh` as usual.
+
 ## 261222.011 -- archive two completed campaigns: `upstream-rebase-261220/` and `kv-window-parity/`
 
 **What changed (records only; no patch/delivery change).**  Both campaigns left `wip/` for `archive/work/` with no
