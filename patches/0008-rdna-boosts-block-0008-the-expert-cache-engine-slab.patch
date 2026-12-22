@@ -1,4 +1,4 @@
-From 9908fd57471f4936735980042b78b094cc993560 Mon Sep 17 00:00:00 2001
+From ba928f946f86abfb6324df1eecbaaac5c524956c Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:49 -0600
 Subject: [PATCH 08/20] rdna-boosts: block 0008: the expert-cache engine: slab
@@ -36,8 +36,8 @@ Co-authored-by: yikuaier <445078388@qq.com>
  ggml/src/ggml-cuda/mmq.cu                     |     9 +
  ggml/src/ggml-cuda/mmq.cuh                    |     1 +
  ggml/src/ggml-cuda/mmvq-moe.cu                |     3 +
- ggml/src/ggml-cuda/moe-expert-cache-plan.h    |   709 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        | 13499 ++++++++++++++++
+ ggml/src/ggml-cuda/moe-expert-cache-plan.h    |   720 +
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 13600 ++++++++++++++++
  ggml/src/ggml-cuda/moe-expert-cache.h         |   322 +
  ggml/src/ggml-cuda/topk-moe.cu                |     1 +
  ggml/src/ggml-hip/CMakeLists.txt              |     1 +
@@ -49,7 +49,7 @@ Co-authored-by: yikuaier <445078388@qq.com>
  tests/CMakeLists.txt                          |     1 +
  tests/test-moe-cache-plan.cpp                 |  1109 ++
  tools/llama-bench/llama-bench.cpp             |     1 +
- 28 files changed, 16808 insertions(+), 1 deletion(-)
+ 28 files changed, 16920 insertions(+), 1 deletion(-)
  create mode 100644 ggml/src/ggml-cuda/moe-expert-cache-plan.h
  create mode 100644 src/llama-expert-gtt.cpp
  create mode 100644 tests/test-moe-cache-plan.cpp
@@ -1780,10 +1780,10 @@ index 485c2dbd9..1b7e348eb 100644
      const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache-plan.h b/ggml/src/ggml-cuda/moe-expert-cache-plan.h
 new file mode 100644
-index 000000000..df8918659
+index 000000000..b1775bc61
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache-plan.h
-@@ -0,0 +1,709 @@
+@@ -0,0 +1,720 @@
 +#pragma once
 +
 +// Pure-C++ deterministic helpers for the MoE L1 expert-cache layer slot planner
@@ -2151,13 +2151,14 @@ index 000000000..df8918659
 +// First-appearance order-preserving deduplication of routed expert IDs across a decode/MTP batch.
 +// Uses a generation-stamped array (`seen`, `gen`) to avoid per-call heap allocations or O(E) clears.
 +static inline void moe_cache_dedup_ids(
-+        const std::vector<int32_t> & raw,
-+        int                          n_experts,
-+        std::vector<uint32_t> &      seen,
-+        uint32_t &                   gen,
-+        std::vector<int32_t> &       out) {
++        const int32_t *         raw,
++        int64_t                 n_raw,
++        int                     n_experts,
++        std::vector<uint32_t> & seen,
++        uint32_t &              gen,
++        std::vector<int32_t> &  out) {
 +    out.clear();
-+    if (raw.empty() || n_experts <= 0) {
++    if (raw == nullptr || n_raw <= 0 || n_experts <= 0) {
 +        return;
 +    }
 +    if ((int) seen.size() != n_experts) {
@@ -2168,13 +2169,23 @@ index 000000000..df8918659
 +        std::fill(seen.begin(), seen.end(), 0u);
 +        gen = 1;
 +    }
-+    out.reserve(raw.size());
-+    for (int32_t e : raw) {
++    out.reserve((size_t) n_raw);
++    for (int64_t i = 0; i < n_raw; ++i) {
++        const int32_t e = raw[i];
 +        if (e >= 0 && e < n_experts && seen[(size_t) e] != gen) {
 +            seen[(size_t) e] = gen;
 +            out.push_back(e);
 +        }
 +    }
++}
++
++static inline void moe_cache_dedup_ids(
++        const std::vector<int32_t> & raw,
++        int                          n_experts,
++        std::vector<uint32_t> &      seen,
++        uint32_t &                   gen,
++        std::vector<int32_t> &       out) {
++    moe_cache_dedup_ids(raw.data(), (int64_t) raw.size(), n_experts, seen, gen, out);
 +}
 +
 +// Legacy `settle_slots_locked` proportional scaling formula, factored into a pure helper so both
@@ -2494,10 +2505,10 @@ index 000000000..df8918659
 +    return res;
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index de9a3f300..27ab520cb 100644
+index de9a3f300..7edc3c5c0 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -1,50 +1,9232 @@
+@@ -1,50 +1,9237 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -2605,6 +2616,7 @@ index de9a3f300..27ab520cb 100644
 +// The loaded HIP runtime module (`amdhip64_7.dll`) and whether it is the Windows driver's System32 copy
 +// rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
  bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
++void    ggml_cuda_win32_flush_active_comm(int kind);
 +#endif
 +
 +namespace {
@@ -2797,6 +2809,8 @@ index de9a3f300..27ab520cb 100644
 +    // it is a per-shape constant for a graph capture, and (see `pool_rerank_from_heat_locked`) a covering
 +    // pool's layout is write-once, so a cold id stays valid for the life of the run.
 +    bool        dr_pool_ok  = false;
++    const void * dr_pool_ptr = nullptr;      // sub-mirror L2 pool pointer + generation reflected in dr_map_dev
++    uint64_t     dr_pool_gen = 0;
 +    void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
 +
 +    // Prefill residency snapshot (PRS): a small device copy of
@@ -2963,6 +2977,7 @@ index de9a3f300..27ab520cb 100644
 +    // in-flight copy drains).  There is no reserved/background state: the demand path fills and hands over
 +    // inline, never off the critical path.
 +    std::vector<uint8_t>                 slot_state;
++    uint64_t                             gen = 1;       // bumped on every slot_expert / slot_state mutation
 +    // wip/host-expert-split W2: 1 = this slot's content was DEMOTED from the arena (not a promotion or a
 +    // bulk-layout placement), so a run can answer the question that decides whether the demote pays: how
 +    // often is a demoted victim used again?  `copies` alone cannot -- a demote never read back is pure waste.
@@ -3944,6 +3959,7 @@ index de9a3f300..27ab520cb 100644
 +    t.dr_map_ev = t.dr_lag_ev = nullptr;
 +    ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
 +    t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_map_ok = false;
++    t.dr_pool_ptr = nullptr; t.dr_pool_gen = 0;
 +}
 +
 +// Resolve the pinned host master's device-accessible alias once.  `t.src_off` is folded in by
@@ -11730,7 +11746,7 @@ index de9a3f300..27ab520cb 100644
  void moe_cache_set_host_pool(bool on) {
      // Enable the bounded host pool for the table's host experts that stay in the read-only model mapping
      // (the not-fitting band of `-lme auto`, i.e. the historical `--host-experts pool`).  The loader calls
-@@ -56,13 +9238,4330 @@ void moe_cache_set_host_pool(bool on) {
+@@ -56,13 +9243,4426 @@ void moe_cache_set_host_pool(bool on) {
      // already resolved the pool from the environment, so re-resolve it here.  Without this the pool stayed
      // off (parse_env had run with no request) and every hole fell back to the per-table bounce ring --
      // measured 37.4 t/s decode at 2 devices against the pool's 51.5.
@@ -14632,32 +14648,58 @@ index de9a3f300..27ab520cb 100644
 +// read from are the same (arena slot or the pinned master), so the output does not change.  Pinned masters only
 +// (`table_cold_ok`), single slice, no identity table.  GGML_MOE_DEVREMAP=0: off (the eager path).
 +#define MOE_DEVREMAP_MAX_JOBS 4
++#define MOE_DEVREMAP_SEQ_MASK 0x1fffffff
++#define MOE_DEVREMAP_MISS_BIT 0x20000000
++#define MOE_DEVREMAP_BAD_BIT  0x40000000
 +struct moe_devremap_jobs {
 +    const int32_t * map[MOE_DEVREMAP_MAX_JOBS];
 +    int32_t *       remap[MOE_DEVREMAP_MAX_JOBS];
 +    int32_t *       lag[MOE_DEVREMAP_MAX_JOBS];
 +    int32_t *       seq[MOE_DEVREMAP_MAX_JOBS];      // the lag completion flag (nullptr: the host uses the event)
 +    int32_t         seq_val[MOE_DEVREMAP_MAX_JOBS];
++    uint8_t         check_miss[MOE_DEVREMAP_MAX_JOBS]; // non-zero on sub-mirror tables: encode miss/bad bits into seq flag
 +};
 +
 +static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, int64_t ids_s1, int n_used, int n_tok,
 +                                              int n_experts, const moe_devremap_jobs jobs) {
++    __shared__ int s_flags;
++    const bool chk = jobs.check_miss[blockIdx.y] != 0;
++    if (chk && threadIdx.x == 0) {
++        s_flags = 0;
++    }
++    if (chk) {
++        __syncthreads();
++    }
 +    const int i = blockIdx.x * blockDim.x + threadIdx.x;
 +    if (i < n_used * n_tok) {
-+        int32_t e = ids[(int64_t) (i / n_used) * ids_s1 + i % n_used];
-+        e = e >= 0 && e < n_experts ? e : 0;   // router ids are always in range; never index outside the map
-+        jobs.remap[blockIdx.y][i] = jobs.map[blockIdx.y][e];
-+        jobs.lag[blockIdx.y][i]   = e;
++        const int32_t raw_e = ids[(int64_t) (i / n_used) * ids_s1 + i % n_used];
++        if (raw_e >= 0 && raw_e < n_experts) {
++            const int32_t slot = jobs.map[blockIdx.y][raw_e];
++            if (chk && slot < 0) {
++                atomicOr(&s_flags, MOE_DEVREMAP_MISS_BIT);
++            }
++            jobs.remap[blockIdx.y][i] = slot;
++            jobs.lag[blockIdx.y][i]   = raw_e;
++        } else {
++            // Router id negative (e.g. skipped multi-GPU arm) or out of range:
++            // on sub-mirror, flag BAD_BIT so the eager host path handles it safely.
++            if (chk) {
++                atomicOr(&s_flags, MOE_DEVREMAP_BAD_BIT);
++            }
++            jobs.remap[blockIdx.y][i] = jobs.map[blockIdx.y][0];
++            jobs.lag[blockIdx.y][i]   = 0;
++        }
 +    }
 +    // single-block jobs only (the host sets seq only then): every lag write of the job is in this block
 +    if (jobs.seq[blockIdx.y] != nullptr) {
 +        __syncthreads();
 +        if (threadIdx.x == 0) {
++            const int32_t val = jobs.seq_val[blockIdx.y] | (chk ? s_flags : 0);
 +            __threadfence_system();
 +#if defined(GGML_USE_HIP)
-+            __hip_atomic_store(jobs.seq[blockIdx.y], jobs.seq_val[blockIdx.y], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++            __hip_atomic_store(jobs.seq[blockIdx.y], val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 +#else
-+            atomicExch(jobs.seq[blockIdx.y], jobs.seq_val[blockIdx.y]);
++            atomicExch(jobs.seq[blockIdx.y], val);
 +#endif
 +        }
 +    }
@@ -14671,21 +14713,68 @@ index de9a3f300..27ab520cb 100644
 +    const char * e = getenv("GGML_MOE_DEVREMAP_BATCH");
 +    return e == nullptr || atoi(e) != 0;
 +}();
++// Sub-mirror hit fast path (GGML_MOE_DEVREMAP_SUBMIRROR): 1 (default) enables GPU remap with miss sentinel
++// and inline miss repair on sub-mirror tables; 0 restores exact r574 eager behavior.
++static bool g_devremap_submirror = [] {
++    const char * e = getenv("GGML_MOE_DEVREMAP_SUBMIRROR");
++    return e == nullptr || atoi(e) != 0;
++}();
 +static int64_t g_devremap_calls = 0;
 +static int64_t g_devremap_offers = 0;   // hosted-expert inputs offered to the remap, and how many it declined
 +static int64_t g_devremap_declined = 0;
++static int64_t g_devremap_submirror_hits = 0;
++static int64_t g_devremap_submirror_repairs = 0;
++static int64_t g_devremap_submirror_fallbacks = 0;
++static int64_t g_devremap_submirror_timeouts = 0;
 +
 +struct devremap_batch_t {
 +    const void *     ids    = nullptr;
 +    int64_t          s1     = 0;
 +    int64_t          n_used = 0;
 +    int64_t          n_tok  = 0;
-+    std::vector<int> pending;   // table ids already served by this layer's first call
++    std::vector<int> pending;   // table ids already served (hit) by this layer's first call
++    std::vector<int> repair;    // sub-mirror sibling ids with miss ready for inline repair from dr_lag_host
++    std::vector<int> missed;    // sub-mirror sibling ids needing full eager fallback (bad id / timeout)
 +};
 +static std::map<int, devremap_batch_t> g_dr_batch;
 +
 +static void devremap_batch_clear_locked() {
 +    g_dr_batch.clear();
++}
++
++static inline void devremap_cpu_pause() {
++#if defined(_WIN32)
++    YieldProcessor();
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__) || defined(__arm__)
++    __asm__ __volatile__("yield");
++#else
++    std::this_thread::yield();
++#endif
++}
++
++static inline void devremap_stream_flush(cudaStream_t s) {
++#if defined(GGML_USE_HIP)
++    const hipError_t qerr = hipStreamQuery(s);
++    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++        (void) hipGetLastError();
++    }
++#else
++    const cudaError_t qerr = cudaStreamQuery(s);
++    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
++        (void) cudaGetLastError();
++    }
++#endif
++}
++
++static inline int32_t devremap_next_seq(table_t & t) {
++    int32_t next = (t.dr_lag_seq & MOE_DEVREMAP_SEQ_MASK) + 1;
++    if (next <= 0 || next > MOE_DEVREMAP_SEQ_MASK) {
++        next = 1;
++    }
++    t.dr_lag_seq = next;
++    return next;
 +}
 +
 +
@@ -14707,6 +14796,8 @@ index de9a3f300..27ab520cb 100644
 +        return false;
 +    }
 +    t.dr_map_ok  = false;
++    t.dr_pool_ptr = nullptr;
++    t.dr_pool_gen = 0;
 +    t.dr_lag_n   = 0;
 +    t.dr_lag_nused = 0;
 +    t.dr_lag_host[t.dr_cap] = 0;
@@ -14724,9 +14815,19 @@ index de9a3f300..27ab520cb 100644
 +    return table_cold_ok(t) || t.dr_pool_ok;
 +}
 +
++// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists, still allow
++// single-block GPU remap (<= 256 routed pairs) using L1 (+ L2 pool slots when geometry matches) and a
++// -1 miss sentinel.  On miss the host falls back to the eager path before any GEMM executes.
++static bool devremap_submirror_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok) {
++    return g_devremap_submirror && !devremap_cold_ok_locked(t) &&
++           n_used * n_tok <= 256 && t.slots >= (int) (n_used * n_tok);
++}
++
 +// Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
 +static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
-+    return g_sized && !t.dr_failed && !t.fill_failed && devremap_cold_ok_locked(t) && t.n_slices == 0 && !t.identity &&
++    return g_sized && !t.dr_failed && !t.fill_failed &&
++           (devremap_cold_ok_locked(t) || devremap_submirror_ok_locked(t, n_used, n_tok)) &&
++           t.n_slices == 0 && !t.identity &&
 +           !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
 +           t.arena != nullptr && t.slots > 0 && t.device == device && t.n_experts > 0 &&
 +           n_used < t.n_experts && t.remap_dev != nullptr && n_used * n_tok <= t.remap_cap &&
@@ -14741,8 +14842,9 @@ index de9a3f300..27ab520cb 100644
 +    const cudaStream_t s = (cudaStream_t) stream;
 +    // 1. The residency policy on the previous call's routing (never block: not back yet = skip this call's policy).
 +    if (t.dr_lag_n > 0) {
-+        const bool lag_ready = t.dr_lag_flag ? __atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) == t.dr_lag_seq
-+                                             : cudaEventQuery(t.dr_lag_ev) == cudaSuccess;
++        const bool lag_ready = t.dr_lag_flag
++            ? (__atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) & MOE_DEVREMAP_SEQ_MASK) == t.dr_lag_seq
++            : cudaEventQuery(t.dr_lag_ev) == cudaSuccess;
 +        if (!lag_ready) {
 +            (void) cudaGetLastError();
 +            t.dr_lag_n = 0;
@@ -15565,6 +15667,16 @@ index de9a3f300..27ab520cb 100644
 +    if (g_devremap_offers > 0 || g_devremap_calls > 0) {
 +        GGML_LOG_INFO("%s: device remap: %lld tables served, %lld of %lld offers declined\n", __func__,
 +                      (long long) g_devremap_calls, (long long) g_devremap_declined, (long long) g_devremap_offers);
++    }
++    if (g_devremap_submirror_hits > 0 || g_devremap_submirror_repairs > 0 || g_devremap_submirror_fallbacks > 0) {
++        const int64_t sm_total = g_devremap_submirror_hits + g_devremap_submirror_repairs + g_devremap_submirror_fallbacks;
++        GGML_LOG_INFO("%s: device remap sub-mirror: submirror_hits=%lld submirror_repairs=%lld submirror_fallbacks=%lld "
++                      "(hit=%.2f%%, sync_free=%.2f%%, timeouts=%lld, enabled=%d)\n", __func__,
++                      (long long) g_devremap_submirror_hits, (long long) g_devremap_submirror_repairs,
++                      (long long) g_devremap_submirror_fallbacks,
++                      sm_total > 0 ? 100.0 * (double) g_devremap_submirror_hits / (double) sm_total : 0.0,
++                      sm_total > 0 ? 100.0 * (double) (g_devremap_submirror_hits + g_devremap_submirror_repairs) / (double) sm_total : 0.0,
++                      (long long) g_devremap_submirror_timeouts, g_devremap_submirror ? 1 : 0);
 +    }
 +    // wip/apu-expert-gtt P4: the transport line is the TIER's too.  The gate used to be "the pool did fills",
 +    // which an APU never satisfies (no pool: pinning is refused on an integrated device), so the arm the tier

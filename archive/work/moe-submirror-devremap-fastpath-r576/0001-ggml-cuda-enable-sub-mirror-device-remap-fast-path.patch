@@ -1,0 +1,737 @@
+++ b/wip/moe-submirror-devremap-fastpath-r576/0001-ggml-cuda-enable-sub-mirror-device-remap-fast-path.patch
+From f276c7fc0b3a405584aa6f8bc265d5ee206b1ad3 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 05:54:13 +0800
+Subject: [PATCH] ggml-cuda: enable sub-mirror device remap fast path
+
+Enable moe_cache_remap_dev on sub-mirror MoE tables (where neither a
+pinned master nor a covering host pool exists, such as Windows WDDM
+pinned-cap host pools where t.dr_pool_ok == false), guarded by the
+GGML_MOE_DEVREMAP_SUBMIRROR kill switch (default 1; 0 restores exact
+pre-change eager behavior).  Mirror tables (table_cold_ok || dr_pool_ok)
+take the exact unchanged asynchronous path.
+
+Key design details (fold block 0008, moe-expert-cache.cu only):
+- Track host_pool_t::gen on every slot_expert/slot_state mutation so
+  sub-mirror device maps (L1 slot sl, L2 pool slot t.slots + ps when
+  pool_cold_geometry_ok, or -1 miss sentinel) never hold stale L2 slots.
+- Encode single-block miss/bad-id status bits in the existing mapped-host
+  system-scope atomic completion word (MOE_DEVREMAP_MISS_BIT / BAD_BIT)
+  for sub-mirror jobs (n_used * n_tok <= 256 && t.slots >= n_used * n_tok).
+- On Windows WDDM, flush active comm domains and kick the compute stream
+  (hipStreamQuery) before user-space spin-polling the mapped-host word,
+  with periodic re-kick, yield, and a 5 s fallback timeout.
+- On hit (miss == 0): execute GEMM directly with remap_dev (zero D2H ids
+  copy, zero H2D remap upload, zero hipStreamSynchronize); lagged LRU and
+  heat accounting run on the next call overlapping GPU execution.
+- On miss (miss == 1, valid router ids): repair residency and overwrite
+  remap_dev inline from the already-fenced dr_lag_host routing buffer
+  before any GEMM executes (zero D2H ids copy, zero hipStreamSynchronize);
+  bad/negative router ids, fill failures, or timeouts fall back cleanly
+  to the existing eager host path.
+- Add non-vacuous report_locked telemetry (submirror_hits,
+  submirror_repairs, submirror_fallbacks, hit%, sync_free%, timeouts).
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 466 +++++++++++++++++++++----
+ 1 file changed, 401 insertions(+), 65 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 7b8bd3942..98c1616cf 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -114,6 +114,7 @@ bool    ggml_hip_win_shared_mem_budget(int64_t * budget_mib, int64_t * avail_res
+ // The loaded HIP runtime module (`amdhip64_7.dll`) and whether it is the Windows driver's System32 copy
+ // rather than the ROCm/TheRock runtime shipped beside the binary (issue #278, r233).
+ bool    ggml_hip_runtime_module_info(char * path_out, size_t path_cap, bool * system_dir_out, int * version_out);
++void    ggml_cuda_win32_flush_active_comm(int kind);
+ #endif
+ 
+ namespace {
+@@ -350,6 +351,8 @@ struct table_t {
+     // it is a per-shape constant for a graph capture, and (see `pool_rerank_from_heat_locked`) a covering
+     // pool's layout is write-once, so a cold id stays valid for the life of the run.
+     bool        dr_pool_ok  = false;
++    const void * dr_pool_ptr = nullptr;      // sub-mirror L2 pool pointer + generation reflected in dr_map_dev
++    uint64_t     dr_pool_gen = 0;
+     const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
+     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
+ 
+@@ -531,6 +534,7 @@ struct host_pool_t {
+     // in-flight copy drains).  There is no reserved/background state: the demand path fills and hands over
+     // inline, never off the critical path.
+     std::vector<uint8_t>                 slot_state;
++    uint64_t                             gen = 1;       // bumped on every slot_expert / slot_state mutation
+     // wip/host-expert-split W2: 1 = this slot's content was DEMOTED from the arena (not a promotion or a
+     // bulk-layout placement), so a run can answer the question that decides whether the demote pays: how
+     // often is a demoted victim used again?  `copies` alone cannot -- a demote never read back is pure waste.
+@@ -1604,6 +1608,7 @@ static void devremap_free_locked(table_t & t) {
+     t.dr_map_ev = t.dr_lag_ev = nullptr;
+     ggml_cuda_graph_mem_freed(t.dr_device);   // the map / lag buffers are kernel arguments of captured graphs
+     t.dr_cap = 0; t.dr_device = -1; t.dr_lag_n = 0; t.dr_lag_nused = 0; t.dr_map_ok = false;
++    t.dr_pool_ptr = nullptr; t.dr_pool_gen = 0;
+ }
+ 
+ // Resolve the pinned host master's device-accessible alias once.  `t.src_off` is folded in by
+@@ -4335,6 +4340,7 @@ static void pool_reap_locked(host_pool_t & p) {
+         }
+         p.slot_expert[(size_t) s] = -1;
+         p.slot_state[(size_t) s]  = 0;
++        p.gen++;
+     }
+ }
+ 
+@@ -4653,6 +4659,7 @@ static void pool_slot_assign_locked(host_pool_t & p, int slot, int32_t expert) {
+     p.slot_expert[(size_t) slot] = expert;
+     p.expert_slot[expert]        = slot;
+     p.slot_state[(size_t) slot]  = 1;
++    p.gen++;
+     if ((int) p.slot_demoted.size() == p.slots) {
+         p.slot_demoted[(size_t) slot] = 0;   // the demote path re-marks it straight after
+     }
+@@ -4853,6 +4860,7 @@ static bool pool_mirror_bulk_fill_locked(host_pool_t & p, const table_t & t) {
+         p.last[(size_t) e]        = ++p.clock;
+         p.fills++;
+     }
++    p.gen++;
+     GGML_LOG_INFO("%s: host pool mirror layer=%d role=%s: %d experts, %.1f MiB sequential in %.0f ms "
+                   "(%.0f MiB/s, %s)\n", __func__, t.layer, t.role.c_str(), p.n_experts,
+                   (double) total / (1024.0 * 1024.0), us / 1000.0,
+@@ -5134,6 +5142,7 @@ static void pool_rerank_from_heat_locked(table_t & t) {
+         pool->expert_slot.erase(e);
+         pool->slot_expert[(size_t) sl] = -1;
+         pool->slot_state[(size_t) sl]  = 0;
++        pool->gen++;
+         freed++;
+     }
+     // 2. Fill the wanted experts that are not resident (the pool was already prewarmed from the same
+@@ -5971,6 +5980,7 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+         }
+         if (retire && src.pool_slot < (int) pool->slot_state.size()) {
+             pool->slot_state[(size_t) src.pool_slot] = 2;
++            pool->gen++;
+         }
+     } else if (src.bounce >= 0 && src.bounce < (int) t.bounce.size()) {
+         (void) cudaEventRecord(t.bounce[(size_t) src.bounce].ev, st);
+@@ -13225,6 +13235,7 @@ static int pool_fill_batch_locked(host_pool_t & p, const int32_t * want, int n)
+         }
+         p.slot_expert[(size_t) slot] = e;
+         p.slot_state[(size_t) slot]  = 0;
++        p.gen++;
+         pool_read_job j;
+         j.len = p.host_bytes;
+         j.dst = p.base + (size_t) slot * p.host_bytes;
+@@ -14575,32 +14586,58 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+ // read from are the same (arena slot or the pinned master), so the output does not change.  Pinned masters only
+ // (`table_cold_ok`), single slice, no identity table.  GGML_MOE_DEVREMAP=0: off (the eager path).
+ #define MOE_DEVREMAP_MAX_JOBS 4
++#define MOE_DEVREMAP_SEQ_MASK 0x1fffffff
++#define MOE_DEVREMAP_MISS_BIT 0x20000000
++#define MOE_DEVREMAP_BAD_BIT  0x40000000
+ struct moe_devremap_jobs {
+     const int32_t * map[MOE_DEVREMAP_MAX_JOBS];
+     int32_t *       remap[MOE_DEVREMAP_MAX_JOBS];
+     int32_t *       lag[MOE_DEVREMAP_MAX_JOBS];
+     int32_t *       seq[MOE_DEVREMAP_MAX_JOBS];      // the lag completion flag (nullptr: the host uses the event)
+     int32_t         seq_val[MOE_DEVREMAP_MAX_JOBS];
++    uint8_t         check_miss[MOE_DEVREMAP_MAX_JOBS]; // non-zero on sub-mirror tables: encode miss/bad bits into seq flag
+ };
+ 
+ static __global__ void moe_cache_remap_kernel(const int32_t * __restrict__ ids, int64_t ids_s1, int n_used, int n_tok,
+                                               int n_experts, const moe_devremap_jobs jobs) {
++    __shared__ int s_flags;
++    const bool chk = jobs.check_miss[blockIdx.y] != 0;
++    if (chk && threadIdx.x == 0) {
++        s_flags = 0;
++    }
++    if (chk) {
++        __syncthreads();
++    }
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n_used * n_tok) {
+-        int32_t e = ids[(int64_t) (i / n_used) * ids_s1 + i % n_used];
+-        e = e >= 0 && e < n_experts ? e : 0;   // router ids are always in range; never index outside the map
+-        jobs.remap[blockIdx.y][i] = jobs.map[blockIdx.y][e];
+-        jobs.lag[blockIdx.y][i]   = e;
++        const int32_t raw_e = ids[(int64_t) (i / n_used) * ids_s1 + i % n_used];
++        if (raw_e >= 0 && raw_e < n_experts) {
++            const int32_t slot = jobs.map[blockIdx.y][raw_e];
++            if (chk && slot < 0) {
++                atomicOr(&s_flags, MOE_DEVREMAP_MISS_BIT);
++            }
++            jobs.remap[blockIdx.y][i] = slot;
++            jobs.lag[blockIdx.y][i]   = raw_e;
++        } else {
++            // Router id negative (e.g. skipped multi-GPU arm) or out of range:
++            // on sub-mirror, flag BAD_BIT so the eager host path handles it safely.
++            if (chk) {
++                atomicOr(&s_flags, MOE_DEVREMAP_BAD_BIT);
++            }
++            jobs.remap[blockIdx.y][i] = jobs.map[blockIdx.y][0];
++            jobs.lag[blockIdx.y][i]   = 0;
++        }
+     }
+     // single-block jobs only (the host sets seq only then): every lag write of the job is in this block
+     if (jobs.seq[blockIdx.y] != nullptr) {
+         __syncthreads();
+         if (threadIdx.x == 0) {
++            const int32_t val = jobs.seq_val[blockIdx.y] | (chk ? s_flags : 0);
+             __threadfence_system();
+ #if defined(GGML_USE_HIP)
+-            __hip_atomic_store(jobs.seq[blockIdx.y], jobs.seq_val[blockIdx.y], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++            __hip_atomic_store(jobs.seq[blockIdx.y], val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+ #else
+-            atomicExch(jobs.seq[blockIdx.y], jobs.seq_val[blockIdx.y]);
++            atomicExch(jobs.seq[blockIdx.y], val);
+ #endif
+         }
+     }
+@@ -14614,16 +14651,28 @@ static bool g_devremap_batch = [] {
+     const char * e = getenv("GGML_MOE_DEVREMAP_BATCH");
+     return e == nullptr || atoi(e) != 0;
+ }();
++// Sub-mirror hit fast path (GGML_MOE_DEVREMAP_SUBMIRROR): 1 (default) enables GPU remap with miss sentinel
++// and inline miss repair on sub-mirror tables; 0 restores exact r574 eager behavior.
++static bool g_devremap_submirror = [] {
++    const char * e = getenv("GGML_MOE_DEVREMAP_SUBMIRROR");
++    return e == nullptr || atoi(e) != 0;
++}();
+ static int64_t g_devremap_calls = 0;
+ static int64_t g_devremap_offers = 0;   // hosted-expert inputs offered to the remap, and how many it declined
+ static int64_t g_devremap_declined = 0;
++static int64_t g_devremap_submirror_hits = 0;
++static int64_t g_devremap_submirror_repairs = 0;
++static int64_t g_devremap_submirror_fallbacks = 0;
++static int64_t g_devremap_submirror_timeouts = 0;
+ 
+ struct devremap_batch_t {
+     const void *     ids    = nullptr;
+     int64_t          s1     = 0;
+     int64_t          n_used = 0;
+     int64_t          n_tok  = 0;
+-    std::vector<int> pending;   // table ids already served by this layer's first call
++    std::vector<int> pending;   // table ids already served (hit) by this layer's first call
++    std::vector<int> repair;    // sub-mirror sibling ids with miss ready for inline repair from dr_lag_host
++    std::vector<int> missed;    // sub-mirror sibling ids needing full eager fallback (bad id / timeout)
+ };
+ static std::map<int, devremap_batch_t> g_dr_batch;
+ 
+@@ -14631,6 +14680,41 @@ static void devremap_batch_clear_locked() {
+     g_dr_batch.clear();
+ }
+ 
++static inline void devremap_cpu_pause() {
++#if defined(_WIN32)
++    YieldProcessor();
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__) || defined(__arm__)
++    __asm__ __volatile__("yield");
++#else
++    std::this_thread::yield();
++#endif
++}
++
++static inline void devremap_stream_flush(cudaStream_t s) {
++#if defined(GGML_USE_HIP)
++    const hipError_t qerr = hipStreamQuery(s);
++    if (qerr != hipSuccess && qerr != hipErrorNotReady) {
++        (void) hipGetLastError();
++    }
++#else
++    const cudaError_t qerr = cudaStreamQuery(s);
++    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
++        (void) cudaGetLastError();
++    }
++#endif
++}
++
++static inline int32_t devremap_next_seq(table_t & t) {
++    int32_t next = (t.dr_lag_seq & MOE_DEVREMAP_SEQ_MASK) + 1;
++    if (next <= 0 || next > MOE_DEVREMAP_SEQ_MASK) {
++        next = 1;
++    }
++    t.dr_lag_seq = next;
++    return next;
++}
++
+ 
+ static bool devremap_alloc_locked(table_t & t) {
+     device_guard dg(t.device);
+@@ -14652,6 +14736,8 @@ static bool devremap_alloc_locked(table_t & t) {
+         return false;
+     }
+     t.dr_map_ok  = false;
++    t.dr_pool_ptr = nullptr;
++    t.dr_pool_gen = 0;
+     t.dr_lag_n   = 0;
+     t.dr_lag_nused = 0;
+     t.dr_lag_host[t.dr_cap] = 0;
+@@ -14669,9 +14755,19 @@ static bool devremap_cold_ok_locked(const table_t & t) {
+     return table_cold_ok(t) || t.dr_pool_ok;
+ }
+ 
++// Sub-mirror hit fast path: when neither a pinned master nor a covering host pool exists, still allow
++// single-block GPU remap (<= 256 routed pairs) using L1 (+ L2 pool slots when geometry matches) and a
++// -1 miss sentinel.  On miss the host falls back to the eager path before any GEMM executes.
++static bool devremap_submirror_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok) {
++    return g_devremap_submirror && !devremap_cold_ok_locked(t) &&
++           n_used * n_tok <= 256 && t.slots >= (int) (n_used * n_tok);
++}
++
+ // Constant for a table and shape once the cache is sized (a graph replay needs a constant take-over decision).
+ static bool devremap_ok_locked(const table_t & t, int64_t n_used, int64_t n_tok, int device) {
+-    return g_sized && !t.dr_failed && !t.fill_failed && devremap_cold_ok_locked(t) && t.n_slices == 0 && !t.identity &&
++    return g_sized && !t.dr_failed && !t.fill_failed &&
++           (devremap_cold_ok_locked(t) || devremap_submirror_ok_locked(t, n_used, n_tok)) &&
++           t.n_slices == 0 && !t.identity &&
+            !t.need_full &&   // issue #471: the map it builds encodes cold ids this table's type cannot resolve
+            t.arena != nullptr && t.slots > 0 && t.device == device && t.n_experts > 0 &&
+            n_used < t.n_experts && t.remap_dev != nullptr && n_used * n_tok <= t.remap_cap &&
+@@ -14686,8 +14782,9 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+     const cudaStream_t s = (cudaStream_t) stream;
+     // 1. The residency policy on the previous call's routing (never block: not back yet = skip this call's policy).
+     if (t.dr_lag_n > 0) {
+-        const bool lag_ready = t.dr_lag_flag ? __atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) == t.dr_lag_seq
+-                                             : cudaEventQuery(t.dr_lag_ev) == cudaSuccess;
++        const bool lag_ready = t.dr_lag_flag
++            ? (__atomic_load_n(&t.dr_lag_host[t.dr_cap], __ATOMIC_ACQUIRE) & MOE_DEVREMAP_SEQ_MASK) == t.dr_lag_seq
++            : cudaEventQuery(t.dr_lag_ev) == cudaSuccess;
+         if (!lag_ready) {
+             (void) cudaGetLastError();
+             t.dr_lag_n = 0;
+@@ -14715,60 +14812,93 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+             bool cold = false;
+             (void) access_locked(t, t.dr_lag_host[i], stream, t.dr_lag_host, n, &cold);
+         }
+-        if (t.arena == nullptr || t.slots <= 0) {
++        if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
+             return false;
+         }
+     }
+     // 2. The device map, re-uploaded only after a residency change.
+-    if (t.slot_dirty || !t.dr_map_ok) {
++    const bool submirror = !devremap_cold_ok_locked(t);
++    host_pool_t * sm_pool = nullptr;
++    const void * cur_pool_ptr = nullptr;
++    uint64_t     cur_pool_gen = 0;
++    if (submirror) {
++        host_pool_t * cand = table_pool_peek_locked(t);
++        if (cand != nullptr && pool_cold_geometry_ok(t, cand)) {
++            sm_pool      = cand;
++            cur_pool_ptr = (const void *) cand;
++            cur_pool_gen = cand->gen;
++        }
++    }
++    const bool pool_dirty = submirror && (t.dr_pool_ptr != cur_pool_ptr || t.dr_pool_gen != cur_pool_gen);
++    if (t.slot_dirty || !t.dr_map_ok || pool_dirty) {
+         if (cudaEventQuery(t.dr_map_ev) != cudaSuccess) {   // the previous upload still reads the staging: decline
+             (void) cudaGetLastError();
+             return false;
+         }
+-        const bool pinned = table_cold_ok(t);
+-        host_pool_t * pool = nullptr;
+-        if (!pinned) {
+-            // A covering host pool: the cold id is this expert's POOL slot, which is a host-side fact (the
+-            // policy runs here, on the host, one call late) while the arena slot would be per device.  Every
+-            // expert must have a live slot -- `t.dr_pool_ok` decided that at sizing, and a pool that has
+-            // since lost one (impossible for a covering pool after sizing) declines rather than emit an id
+-            // the kernel would resolve against the wrong bytes.
+-            pool = table_pool_peek_locked(t);
+-            if (pool == nullptr || !pool_cold_geometry_ok(t, pool) || pool->slots < t.n_experts) {
+-                t.dr_map_ok = false;
+-                return false;
++        if (submirror) {
++            for (int e = 0; e < t.n_experts; e++) {
++                t.dr_map_host[e] = -1;
+             }
+-        }
+-        for (int e = 0; e < t.n_experts; e++) {
+-            t.dr_map_host[e] = t.slots + e;
+-        }
+-        if (pool != nullptr) {
+-            int n_cold = 0;
+-            for (int ps = 0; ps < pool->slots && ps < (int) pool->slot_expert.size(); ps++) {
+-                const int32_t e = pool->slot_expert[(size_t) ps];
+-                if (e >= 0 && e < t.n_experts && pool->slot_state[(size_t) ps] == 1) {
+-                    t.dr_map_host[e] = t.slots + ps;
+-                    n_cold++;
++            if (sm_pool != nullptr) {
++                for (int ps = 0; ps < sm_pool->slots && ps < (int) sm_pool->slot_expert.size(); ps++) {
++                    const int32_t e = sm_pool->slot_expert[(size_t) ps];
++                    if (e >= 0 && e < t.n_experts && sm_pool->slot_state[(size_t) ps] == 1) {
++                        t.dr_map_host[e] = t.slots + ps;
++                    }
+                 }
+             }
+-            if (n_cold < t.n_experts) {
+-                // Not every expert is pool-resident after all: the map would have a hole and the kernel
+-                // would read the pool at `expert * stride`.  Decline (the eager path serves the input).
+-                static bool warned = false;
+-                if (!warned) {
+-                    warned = true;
+-                    GGML_LOG_WARN("%s: layer=%d role=%s: the host pool no longer covers the table (%d of %d "
+-                                  "experts resident); the device remap stands down for it\n",
+-                                  __func__, t.layer, t.role.c_str(), n_cold, t.n_experts);
++            for (int sl = 0; sl < t.slots && sl < (int) t.slot_expert.size(); sl++) {
++                const int32_t e = t.slot_expert[sl];
++                if (e >= 0 && e < t.n_experts) {
++                    t.dr_map_host[e] = sl;
+                 }
+-                t.dr_map_ok = false;
+-                return false;
+             }
+-        }
+-        for (int sl = 0; sl < t.slots && sl < (int) t.slot_expert.size(); sl++) {
+-            const int32_t e = t.slot_expert[sl];
+-            if (e >= 0 && e < t.n_experts) {
+-                t.dr_map_host[e] = sl;
++        } else {
++            const bool pinned = table_cold_ok(t);
++            host_pool_t * pool = nullptr;
++            if (!pinned) {
++                // A covering host pool: the cold id is this expert's POOL slot, which is a host-side fact (the
++                // policy runs here, on the host, one call late) while the arena slot would be per device.  Every
++                // expert must have a live slot -- `t.dr_pool_ok` decided that at sizing, and a pool that has
++                // since lost one (impossible for a covering pool after sizing) declines rather than emit an id
++                // the kernel would resolve against the wrong bytes.
++                pool = table_pool_peek_locked(t);
++                if (pool == nullptr || !pool_cold_geometry_ok(t, pool) || pool->slots < t.n_experts) {
++                    t.dr_map_ok = false;
++                    return false;
++                }
++            }
++            for (int e = 0; e < t.n_experts; e++) {
++                t.dr_map_host[e] = t.slots + e;
++            }
++            if (pool != nullptr) {
++                int n_cold = 0;
++                for (int ps = 0; ps < pool->slots && ps < (int) pool->slot_expert.size(); ps++) {
++                    const int32_t e = pool->slot_expert[(size_t) ps];
++                    if (e >= 0 && e < t.n_experts && pool->slot_state[(size_t) ps] == 1) {
++                        t.dr_map_host[e] = t.slots + ps;
++                        n_cold++;
++                    }
++                }
++                if (n_cold < t.n_experts) {
++                    // Not every expert is pool-resident after all: the map would have a hole and the kernel
++                    // would read the pool at `expert * stride`.  Decline (the eager path serves the input).
++                    static bool warned = false;
++                    if (!warned) {
++                        warned = true;
++                        GGML_LOG_WARN("%s: layer=%d role=%s: the host pool no longer covers the table (%d of %d "
++                                      "experts resident); the device remap stands down for it\n",
++                                      __func__, t.layer, t.role.c_str(), n_cold, t.n_experts);
++                    }
++                    t.dr_map_ok = false;
++                    return false;
++                }
++            }
++            for (int sl = 0; sl < t.slots && sl < (int) t.slot_expert.size(); sl++) {
++                const int32_t e = t.slot_expert[sl];
++                if (e >= 0 && e < t.n_experts) {
++                    t.dr_map_host[e] = sl;
++                }
+             }
+         }
+         if (cudaMemcpyAsync(t.dr_map_dev, t.dr_map_host, (size_t) t.n_experts * sizeof(int32_t),
+@@ -14778,9 +14908,79 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+             return false;
+         }
+         (void) cudaEventRecord(t.dr_map_ev, s);
+-        t.slot_dirty = false;
+-        t.dr_map_ok  = true;
++        t.slot_dirty  = false;
++        t.dr_map_ok   = true;
++        t.dr_pool_ptr = cur_pool_ptr;
++        t.dr_pool_gen = cur_pool_gen;
++    }
++    return true;
++}
++
++// Inline sub-mirror miss repair: when moe_cache_remap_kernel signals MOE_DEVREMAP_MISS_BIT (without BAD_BIT),
++// t.dr_lag_host[0..n-1] already holds the exact routing in host RAM (fenced by __threadfence_system + release).
++// Repair residency and overwrite t.remap_dev on `stream` directly, avoiding the scheduler's extra D2H ids copy
++// and hipStreamSynchronize.  Returns false on any error or incomplete remap (cleanly falling back to eager host).
++static bool devremap_submirror_miss_repair_locked(table_t & t, const ggml_tensor * weight_cpy, int id,
++                                                  int64_t n_used, int64_t n_tok, void * stream) {
++    const int64_t n = n_used * n_tok;
++    if (t.arena == nullptr || t.slots <= 0 || t.remap_dev == nullptr || n > t.remap_cap || n > t.dr_cap ||
++        t.dr_lag_host == nullptr || (!table_cold_ok(t) && !pool_covers_table(t) && t.slots < (int) n)) {
++        return false;
++    }
++    const int32_t * lag = t.dr_lag_host;
++    for (int64_t i = 0; i < n; i++) {
++        if (lag[i] < 0 || lag[i] >= t.n_experts) {
++            return false;
++        }
+     }
++    if (g_heat_on && n_tok <= MOE_EXPERT_CACHE_MAX_TOK && t.n_experts > 0) {
++        if ((int) t.heat.size() != t.n_experts)     { t.heat.assign((size_t) t.n_experts, 0); }
++        if ((int) t.heat_dec.size() != t.n_experts) { t.heat_dec.assign((size_t) t.n_experts, 0); }
++        for (int64_t i = 0; i < n; i++) {
++            const int32_t e = lag[i];
++            if (t.heat[(size_t) e] != 0xffffffffu)     { t.heat[(size_t) e]++;     g_heat_dirty = true; }
++            if (t.heat_dec[(size_t) e] != 0xffffffffu) { t.heat_dec[(size_t) e]++; g_heat_dirty = true; }
++        }
++    }
++    decay_call_locked(t, n_used);
++    for (int64_t i = 0; i < n; i++) {
++        bool cold = false;
++        (void) access_locked(t, lag[i], stream, lag, (int) n, &cold);
++    }
++    if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
++        return false;
++    }
++    std::vector<int32_t> & remap = t.remap_host;
++    if (remap.size() < (size_t) n) {
++        remap.resize((size_t) n);
++    }
++    const int n_res_slots = t.slots;
++    for (int64_t i = 0; i < n; i++) {
++        const int32_t e = lag[i];
++        const auto it = t.expert_slot.find(e);
++        if (it != t.expert_slot.end()) {
++            remap[(size_t) i] = it->second;
++        } else if (const int ps = pool_cold_slot_locked(t, e); ps >= 0) {
++            remap[(size_t) i] = n_res_slots + ps;
++            g_cold_reaches++;
++        } else {
++            return false;
++        }
++    }
++    if (cudaMemcpyAsync(t.remap_dev, remap.data(), (size_t) n * sizeof(int32_t),
++                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    t.dr_lag_n      = 0;   // policy already ran synchronously for this call
++    t.dr_lag_nused  = 0;
++    t.remap_n_used  = n_used;
++    t.remap_n_tok   = n_tok;
++    t.remap_prefill = false;
++    g_alias_to_id[weight_cpy] = id;
++    g_takeover++;
++    set_taken_cpy_locked(t, weight_cpy);
++    g_devremap_calls++;
+     return true;
+ }
+ 
+@@ -14821,6 +15021,7 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     };
+     const int64_t n  = n_used * n_tok;
+     const int64_t s1 = (int64_t) (ids->nb[1] / sizeof(int32_t));
++    const bool submirror = !devremap_cold_ok_locked(t);
+     const auto publish = [&]() {
+         t.dr_lag_n     = n;
+         t.dr_lag_nused = n_used;
+@@ -14836,20 +15037,46 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     };
+     // A sibling of this layer's first call with the same routing: its remap was already written in that launch.
+     devremap_batch_t & b = g_dr_batch[device];
+-    const auto pit    = std::find(b.pending.begin(), b.pending.end(), id);
+-    const bool served = pit != b.pending.end() && b.ids == ids->data && b.s1 == s1 && b.n_used == n_used &&
+-                        b.n_tok == n_tok;
++    const bool batch_match = b.ids == ids->data && b.s1 == s1 && b.n_used == n_used && b.n_tok == n_tok;
++    const auto pit = std::find(b.pending.begin(), b.pending.end(), id);
++    const auto rit = std::find(b.repair.begin(),  b.repair.end(),  id);
++    const auto mit = std::find(b.missed.begin(),  b.missed.end(),  id);
++    const bool served     = batch_match && pit != b.pending.end();
++    const bool repair_hit = batch_match && rit != b.repair.end();
++    const bool missed_hit = batch_match && mit != b.missed.end();
+     if (served) {
+         b.pending.erase(pit);
++    } else if (repair_hit) {
++        b.repair.erase(rit);
++    } else if (missed_hit) {
++        b.missed.erase(mit);
+     } else {
+         b.pending.clear();
++        b.repair.clear();
++        b.missed.clear();
+     }
+     if (!ok) {
+         return decline();
+     }
+     if (served) {
++        if (submirror) {
++            g_devremap_submirror_hits++;
++        }
+         return publish();
+     }
++    if (repair_hit) {
++        device_guard dg_rep(t.device);
++        if (devremap_submirror_miss_repair_locked(t, weight_cpy, id, n_used, n_tok, stream)) {
++            g_devremap_submirror_repairs++;
++            return true;
++        }
++        g_devremap_submirror_fallbacks++;
++        return decline();
++    }
++    if (missed_hit) {
++        g_devremap_submirror_fallbacks++;
++        return decline();
++    }
+     device_guard       dg(t.device);
+     const cudaStream_t s = (cudaStream_t) stream;
+     if (!devremap_prep_locked(t, stream)) {
+@@ -14869,8 +15096,9 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     if (g_devremap_batch && t.layer >= 0) {
+         for (int k = 0; k < (int) g_tables.size() && n_jobs < MOE_DEVREMAP_MAX_JOBS; k++) {
+             table_t & u = g_tables[k];
++            const bool u_sub = !devremap_cold_ok_locked(u);
+             if (k == id || u.layer != t.layer || u.device != device || u.n_experts != t.n_experts ||
+-                u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
++                u_sub != submirror || u.dr_last_ids != ids->data || u.dr_last_stream != stream ||
+                 !devremap_ok_locked(u, n_used, n_tok, device)) {
+                 continue;
+             }
+@@ -14889,26 +15117,124 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     const bool use_flag = n <= 256;
+     for (int j = 0; j < n_jobs; j++) {
+         table_t & u = g_tables[job_id[j]];
+-        u.dr_lag_flag   = use_flag;
+-        jobs.seq[j]     = use_flag ? u.dr_lag_dev + u.dr_cap : nullptr;
+-        jobs.seq_val[j] = use_flag ? ++u.dr_lag_seq : 0;
++        u.dr_lag_flag      = use_flag;
++        jobs.seq[j]        = use_flag ? u.dr_lag_dev + u.dr_cap : nullptr;
++        jobs.seq_val[j]    = use_flag ? devremap_next_seq(u) : 0;
++        jobs.check_miss[j] = submirror ? 1 : 0;
+     }
+     moe_cache_remap_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_jobs), 256, 0, s>>>(
+             (const int32_t *) ids->data, s1, (int) n_used, (int) n_tok, t.n_experts, jobs);
+     if (cudaGetLastError() != cudaSuccess) {
+         return decline();
+     }
+-    if (!use_flag) {
+-        for (int j = 0; j < n_jobs; j++) {
+-            (void) cudaEventRecord(g_tables[job_id[j]].dr_lag_ev, s);
++    if (!submirror) {
++        if (!use_flag) {
++            for (int j = 0; j < n_jobs; j++) {
++                (void) cudaEventRecord(g_tables[job_id[j]].dr_lag_ev, s);
++            }
++        }
++        b.ids    = ids->data;
++        b.s1     = s1;
++        b.n_used = n_used;
++        b.n_tok  = n_tok;
++        b.pending.assign(job_id + 1, job_id + n_jobs);
++        b.repair.clear();
++        b.missed.clear();
++        return publish();
++    }
++
++    // Sub-mirror hit fast path: kick the WDDM queue on Windows and spin-wait on the mapped-host completion
++    // word(s) so hits execute with zero sync/upload, and misses repair inline from dr_lag_host without an
++    // extra D2H ids copy or hipStreamSynchronize (bad/OOB ids or timeouts fall back to the eager host path).
++    for (int j = 0; j < n_jobs; j++) {
++        table_t & u = g_tables[job_id[j]];
++        u.dr_last_ids    = ids->data;
++        u.dr_last_stream = stream;
++    }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++    ggml_cuda_win32_flush_active_comm(/*sync=*/1);
++#endif
++#if defined(_WIN32)
++    devremap_stream_flush(s);
++#endif
++    bool job_miss[MOE_DEVREMAP_MAX_JOBS] = {};
++    bool job_bad[MOE_DEVREMAP_MAX_JOBS]  = {};
++    bool timed_out = false;
++    const auto t_wait0 = std::chrono::steady_clock::now();
++    int64_t last_flush_ms = 0;
++    for (int j = 0; j < n_jobs; j++) {
++        table_t & u = g_tables[job_id[j]];
++        const int32_t want = jobs.seq_val[j];
++        int32_t word = __atomic_load_n(&u.dr_lag_host[u.dr_cap], __ATOMIC_ACQUIRE);
++        uint32_t spins = 0;
++        while ((word & MOE_DEVREMAP_SEQ_MASK) != want) {
++            devremap_cpu_pause();
++            if ((++spins & 4095u) == 0u) {
++                const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::steady_clock::now() - t_wait0).count();
++#if defined(_WIN32)
++                if (elapsed_ms > last_flush_ms) {
++                    last_flush_ms = elapsed_ms;
++                    devremap_stream_flush(s);
++                }
++#else
++                (void) last_flush_ms;
++#endif
++                if (elapsed_ms >= 5000) {
++                    timed_out = true;
++                    static bool warned_timeout = false;
++                    if (!warned_timeout) {
++                        warned_timeout = true;
++                        GGML_LOG_WARN("%s: sub-mirror remap poll timed out after %lld ms on layer=%d role=%s; "
++                                      "falling back to eager host path\n",
++                                      __func__, (long long) elapsed_ms, u.layer, u.role.c_str());
++                    }
++                    break;
++                }
++                if (elapsed_ms >= 5) {
++                    std::this_thread::yield();
++                }
++            }
++            word = __atomic_load_n(&u.dr_lag_host[u.dr_cap], __ATOMIC_ACQUIRE);
+         }
++        job_bad[j]  = timed_out || ((word & MOE_DEVREMAP_BAD_BIT) != 0);
++        job_miss[j] = job_bad[j] || ((word & MOE_DEVREMAP_MISS_BIT) != 0);
+     }
++
+     b.ids    = ids->data;
+     b.s1     = s1;
+     b.n_used = n_used;
+     b.n_tok  = n_tok;
+-    b.pending.assign(job_id + 1, job_id + n_jobs);
+-    return publish();
++    b.pending.clear();
++    b.repair.clear();
++    b.missed.clear();
++    for (int j = 1; j < n_jobs; j++) {
++        if (!job_miss[j]) {
++            b.pending.push_back(job_id[j]);
++        } else if (!job_bad[j]) {
++            b.repair.push_back(job_id[j]);
++        } else {
++            table_t & u = g_tables[job_id[j]];
++            u.remap_n_used  = 0;
++            u.remap_prefill = false;
++            u.dr_lag_n      = 0;
++            u.dr_lag_nused  = 0;
++            b.missed.push_back(job_id[j]);
++        }
++    }
++    if (!job_miss[0]) {
++        g_devremap_submirror_hits++;
++        return publish();
++    }
++    if (!job_bad[0] && devremap_submirror_miss_repair_locked(t, weight_cpy, id, n_used, n_tok, stream)) {
++        g_devremap_submirror_repairs++;
++        return true;
++    }
++    g_devremap_submirror_fallbacks++;
++    if (timed_out) {
++        g_devremap_submirror_timeouts++;
++    }
++    return decline();
+ }
+ 
+ bool moe_cache_get_cold(const void * arena, void ** cold_base, int64_t * n_res,
+@@ -15850,6 +16176,16 @@ static void report_locked() {
+         GGML_LOG_INFO("%s: device remap: %lld tables served, %lld of %lld offers declined\n", __func__,
+                       (long long) g_devremap_calls, (long long) g_devremap_declined, (long long) g_devremap_offers);
+     }
++    if (g_devremap_submirror_hits > 0 || g_devremap_submirror_repairs > 0 || g_devremap_submirror_fallbacks > 0) {
++        const int64_t sm_total = g_devremap_submirror_hits + g_devremap_submirror_repairs + g_devremap_submirror_fallbacks;
++        GGML_LOG_INFO("%s: device remap sub-mirror: submirror_hits=%lld submirror_repairs=%lld submirror_fallbacks=%lld "
++                      "(hit=%.2f%%, sync_free=%.2f%%, timeouts=%lld, enabled=%d)\n", __func__,
++                      (long long) g_devremap_submirror_hits, (long long) g_devremap_submirror_repairs,
++                      (long long) g_devremap_submirror_fallbacks,
++                      sm_total > 0 ? 100.0 * (double) g_devremap_submirror_hits / (double) sm_total : 0.0,
++                      sm_total > 0 ? 100.0 * (double) (g_devremap_submirror_hits + g_devremap_submirror_repairs) / (double) sm_total : 0.0,
++                      (long long) g_devremap_submirror_timeouts, g_devremap_submirror ? 1 : 0);
++    }
+     // wip/apu-expert-gtt P4: the transport line is the TIER's too.  The gate used to be "the pool did fills",
+     // which an APU never satisfies (no pool: pinning is refused on an integrated device), so the arm the tier
+     // read through was invisible in the census.  Print it whenever a mode was set and the run read anything.

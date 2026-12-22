@@ -1,0 +1,93 @@
+++ b/wip/moe-submirror-decode-dedup-synergy-r578/0001-ggml-cuda-dedup-devremap-prep-lag-replay.patch
+From 7b71248fd48865cb5252a4159621435621cba86c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 12:07:46 +0800
+Subject: [PATCH] ggml-cuda: dedup devremap_prep_locked lag replay and add ptr
+ overload
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache-plan.h | 27 +++++++++++++++-------
+ ggml/src/ggml-cuda/moe-expert-cache.cu     | 13 +++++++++--
+ 2 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache-plan.h b/ggml/src/ggml-cuda/moe-expert-cache-plan.h
+index 3d8419918..f8b034c92 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache-plan.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache-plan.h
+@@ -237,13 +237,14 @@ static inline moe_cache_layer_plan_result moe_cache_plan_marginal_slots(
+ // First-appearance order-preserving deduplication of routed expert IDs across a decode/MTP batch.
+ // Uses a generation-stamped array (`seen`, `gen`) to avoid per-call heap allocations or O(E) clears.
+ static inline void moe_cache_dedup_ids(
+-        const std::vector<int32_t> & raw,
+-        int                          n_experts,
+-        std::vector<uint32_t> &      seen,
+-        uint32_t &                   gen,
+-        std::vector<int32_t> &       out) {
++        const int32_t *         raw,
++        int64_t                 n_raw,
++        int                     n_experts,
++        std::vector<uint32_t> & seen,
++        uint32_t &              gen,
++        std::vector<int32_t> &  out) {
+     out.clear();
+-    if (raw.empty() || n_experts <= 0) {
++    if (raw == nullptr || n_raw <= 0 || n_experts <= 0) {
+         return;
+     }
+     if ((int) seen.size() != n_experts) {
+@@ -254,8 +255,9 @@ static inline void moe_cache_dedup_ids(
+         std::fill(seen.begin(), seen.end(), 0u);
+         gen = 1;
+     }
+-    out.reserve(raw.size());
+-    for (int32_t e : raw) {
++    out.reserve((size_t) n_raw);
++    for (int64_t i = 0; i < n_raw; ++i) {
++        const int32_t e = raw[i];
+         if (e >= 0 && e < n_experts && seen[(size_t) e] != gen) {
+             seen[(size_t) e] = gen;
+             out.push_back(e);
+@@ -263,6 +265,15 @@ static inline void moe_cache_dedup_ids(
+     }
+ }
+ 
++static inline void moe_cache_dedup_ids(
++        const std::vector<int32_t> & raw,
++        int                          n_experts,
++        std::vector<uint32_t> &      seen,
++        uint32_t &                   gen,
++        std::vector<int32_t> &       out) {
++    moe_cache_dedup_ids(raw.data(), (int64_t) raw.size(), n_experts, seen, gen, out);
++}
++
+ // Legacy `settle_slots_locked` proportional scaling formula, factored into a pure helper so both
+ // the shadow SIZING=0 state machine and fallback re-arm execute the exact same arithmetic.
+ static inline int moe_cache_shadow_settle_slots(
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index b00921212..854161279 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -15249,9 +15249,18 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+             }
+         }
+         decay_call_locked(t, lag_nused);
+-        for (int i = 0; i < n; i++) {
++        const int32_t * acc_data = t.dr_lag_host;
++        int             acc_n    = n;
++        if (g_decode_dedup) {
++            moe_cache_dedup_ids(t.dr_lag_host, n, t.n_experts, t.dedup_seen, t.dedup_gen, t.dedup_used);
++            g_dedup_raw  += (int64_t) n;
++            g_dedup_uniq += (int64_t) t.dedup_used.size();
++            acc_data = t.dedup_used.data();
++            acc_n    = (int) t.dedup_used.size();
++        }
++        for (int i = 0; i < acc_n; i++) {
+             bool cold = false;
+-            (void) access_locked(t, t.dr_lag_host[i], stream, t.dr_lag_host, n, &cold);
++            (void) access_locked(t, acc_data[i], stream, acc_data, acc_n, &cold);
+         }
+         if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
+             return false;
+-- 
+2.55.0.windows.5
+

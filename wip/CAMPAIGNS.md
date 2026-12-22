@@ -1,3 +1,16 @@
+> **ARCHIVED (2026-12-22, r596): `moe-submirror-devremap-fastpath-r576/` and `moe-submirror-decode-dedup-synergy-r578/`** --
+> contributor PRs #579 + #584 (`@zhq445078388`, `register`) folded by line ownership into existing blocks `0008` + `0012`
+> in `v20-6a72ead81-r596` (tree `8bc179090863b24c9587c5b43caec30d347f0ad6`, derived tip `582a894aa`):
+> `GGML_MOE_DEVREMAP_SUBMIRROR` default ON with `=0` kill switch (reachable on Linux sub-mirror / partial host-pool
+> tables too, not only WDDM) and `MOE_EXPERT_CACHE_DEDUP` wired into `devremap_prep_locked` lag replay and
+> `devremap_submirror_miss_repair_locked` (still opt-in default `0`, no new env).  Neither directory was ever a `wip/`
+> entry on `main` (they lived on the PR branches); the archive records are under
+> [`../archive/work/moe-submirror-devremap-fastpath-r576/`](../archive/work/moe-submirror-devremap-fastpath-r576/README.md)
+> and [`../archive/work/moe-submirror-decode-dedup-synergy-r578/`](../archive/work/moe-submirror-decode-dedup-synergy-r578/README.md),
+> no stub was created or removed.  Record: `WORKLOG.md` 261222.026/.027, `INVARIANTS.md` r596,
+> `patches/README.md` 261222.026; Linux gates `gate-host-pool` 61/61, `gate-moe-residency-repro` PASS,
+> `gate-gather-mask` 10/10, `gate-fusion-alias-copy` PASS, prefill-logit 0.000000 / 100.000 %.
+
 > **ARCHIVED (2026-12-22): `upstream-rebase-261220/` left `wip/` for
 > [`../archive/work/upstream-rebase-261220/`](../archive/work/upstream-rebase-261220/README.md)** --
 > the r578 re-base was released as `v20-6a72ead81-r579` on 2026-12-21 (HOP-0…HOP-13, final tree
