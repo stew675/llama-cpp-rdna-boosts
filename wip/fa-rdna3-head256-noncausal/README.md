@@ -73,8 +73,8 @@ per query row inside one WMMA.  The options are:
    than a full correctness fix.
 3. Broader: stand down RDNA3/RDNA3_5 WMMA entirely until option 1 is implemented.
 
-**Question for the maintainer:** implement option 1 now, or take the measured option 2 stand-down for
-this pass?  Do not choose option 2 silently.
+**Decision (maintainer, 2026-12-21):** implement option 1 (the kernel fix preserving the head-256 WMMA
+prefill win); do not take the option 2 stand-down.  Work continues in a fresh session.
 
 ## Reproduce
 

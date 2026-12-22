@@ -42,10 +42,10 @@ measured temporary stand-down.
 **Recorded / state.**  `wip/fa-rdna3-head256-noncausal/README.md` updated with root cause and evidence;
 `wip/fa-rdna3-head256-noncausal/repro/` holds the standalone single-op reproducer (`fa_repro.cpp` plus the
 gzipped layer-0 Q/K/V dumps) that reproduces the exact row-8 ULP change on gfx1100; `wip/CAMPAIGNS.md` row
-updated.  Both remote trees restored clean.  Nothing in `patches/` changed; no release action.  **Decision needed
-from the maintainer:** implement the kernel diagonal-path fix now, or take the temporary RDNA3/RDNA3_5
-heads>128 WMMA stand-down for this pass (loses the head-256 prefill win; the same partial-mask signed-zero leak
-is latent for head<=128 WMMA too and the dead-row guard does not cover it).
+updated.  Both remote trees restored clean.  Nothing in `patches/` changed; no release action.  **Decision (maintainer, 2026-12-21):** implement option 1 (the kernel diagonal-path fix) rather than the
+temporary RDNA3/RDNA3_5 heads>128 WMMA stand-down; the same partial-mask signed-zero leak is latent for
+head<=128 WMMA too and the dead-row guard does not cover it.  The kernel work starts in a fresh session from
+this checkpoint.
 ## 261221.033 (r587) -- block 0014 amendment: the KV stage fill moves to a direct ROCr/HSA SDMA async copy (default on, `LLAMA_KV_STAGE_HSA=0` restores HIP); lossless, +33-37 % decode at depth
 
 Promoted the `wip/kv-window-parity` finding into **block `0014` only** (maintainer approval 2026-12-21; no new/renumbered block, no promotion/release of the campaign's kv-stream reference).
