@@ -1,0 +1,341 @@
+From 20ed7eeabd0195f74d658cf67dcb0b59049a48a7 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 16:48:33 +0800
+Subject: [PATCH] ggml-cuda: whole-table used-expert prefill staging
+ (MOE_PREFILL_STAGE_USED)
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 294 +++++++++++++++++++++++++
+ 1 file changed, 294 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 63499b00f..97b5188b9 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -1094,6 +1094,16 @@ bool                                g_cold_uva        = false;  // MOE_EXPERT_CA
+ // `GGML_MOE_CACHE_STAGE=0`): the staged bytes are unchanged, so the output is bit-identical and `0`
+ // restores the plain whole-table upload.
+ bool                                g_stage_cache     = true;
++// Whole-table used-expert prefill staging on the compute stream (`MOE_PREFILL_STAGE_USED=1`, default on;
++// `=0` restores the legacy fragmented `copy_experts` loop verbatim).
++bool                                g_prefill_stage_used     = true;
++int64_t                             g_stage_used_calls       = 0;
++int64_t                             g_stage_used_experts     = 0;
++int64_t                             g_stage_used_arena       = 0;
++int64_t                             g_stage_used_l2          = 0;
++int64_t                             g_stage_used_disk        = 0;
++int64_t                             g_stage_used_unused_tail_runs = 0;
++int64_t                             g_stage_used_us          = 0;
+ // Prefill staging accounting (per call = per table per ubatch).
+ int64_t                             g_stage_ok        = 0;
+ // wip/flash-next-prefill: of `g_stage_ok`, the calls served by ONE copy-engine DMA out of the pool's covering
+@@ -2214,6 +2224,7 @@ void parse_env() {
+     g_pool_cold = env_int("MOE_HOST_POOL_COLD", 1) != 0;
+     g_pool_cold_multidev = env_int("MOE_HOST_POOL_COLD_MULTIDEV", 1) != 0;
+     g_stage_cache = env_int("GGML_MOE_CACHE_STAGE", 1) != 0;
++    g_prefill_stage_used = env_int("MOE_PREFILL_STAGE_USED", 1) != 0;
+     // Admission: `touch` (measured best at every arena size): a first-touch expert is served cold and
+     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
+     // well as cutting transferred bytes.
+@@ -14442,8 +14453,283 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+ // together with the coalesced read engine.)
+ // ---------------------------------------------------------------------------------------------------------
+ 
++// ---------------------------------------------------------------------------------------------------------
++// Whole-table used-expert prefill staging on the compute stream (`MOE_PREFILL_STAGE_USED=1`, default on).
++//
++// When pipeline `stage_buffer` returns NULL (tight VRAM / WDDM floor) and the scheduler falls back to the
++// serial host-upload path before `copy_experts`, staging the entire table's `used_ids` bitset in one pass
++// eliminates the ~45-60x range fragmentation that otherwise shatters coalesced span reads, repeats full
++// residency scans, launches ~60 staging kernels, and bounces 512 B MMQ tail pads through host memory.
++// Runs directly on `compute_stream` (zero cross-stream waits, zero extra VRAM staging buffer) and reuses
++// `stage_span_fill` (automatically inheriting `#580` `stage_span_fill_parallel` qd=8 when stacked).
++// ---------------------------------------------------------------------------------------------------------
++static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
++                                       const void * used_bits, int64_t n_expert, int64_t n_tok,
++                                       void * stream, int device) {
++    if (!g_prefill_stage_used || !g_enabled || g_gtt_arena || weight == nullptr || weight_cpy == nullptr ||
++        used_bits == nullptr || weight_cpy->data == nullptr || n_expert <= 0 || n_tok <= 0) {
++        return false;
++    }
++    if (n_tok <= (int64_t) moe_cache_max_tok_dev(device)) {
++        return false;
++    }
++    if (weight->ne[2] < 1 || name_layer(weight) < 0) {
++        return false;
++    }
++
++    const int64_t t_call = ggml_time_us();
++    std::lock_guard<std::mutex> lock(g_mutex);
++
++    table_t * tp = nullptr;
++    const auto kit = g_key_to_id.find({ (const void *) weight, device });
++    if (kit != g_key_to_id.end() && kit->second >= 0 && kit->second < (int) g_tables.size()) {
++        tp = &g_tables[(size_t) kit->second];
++    } else if (weight->data != nullptr) {
++        const size_t eb = weight_cpy->nb[2] > 0 ? (size_t) weight_cpy->nb[2] : 0;
++        for (table_t & cand : g_tables) {
++            if (cand.host == weight->data && cand.device == device && cand.n_experts == (int) n_expert &&
++                cand.expert_bytes == eb && cand.host_bytes == eb &&
++                cand.n_slices == 0 && cand.host_pitch == 0 && cand.src_off == 0) {
++                tp = &cand;
++                break;
++            }
++        }
++    }
++    if (tp == nullptr) {
++        return false;
++    }
++    table_t & t = *tp;
++    const size_t expert_bytes = weight_cpy->nb[2] > 0 ? (size_t) weight_cpy->nb[2] : 0;
++    if (t.device != device || t.n_experts <= 0 || (int64_t) t.n_experts != weight_cpy->ne[2] ||
++        (int64_t) t.n_experts != n_expert || t.expert_bytes == 0 || t.host == nullptr ||
++        expert_bytes != t.expert_bytes || t.n_slices != 0 || t.host_pitch != 0 || t.src_off != 0 ||
++        t.host_bytes != t.expert_bytes || !table_master_pageable(t)) {
++        return false;
++    }
++
++    const int n_experts = t.n_experts;
++    std::vector<uint8_t> used((size_t) n_experts, 0);
++    int64_t n_used_experts = 0;
++    for (int e = 0; e < n_experts && e < (int) n_expert; e++) {
++        if (ggml_bitset_get((const ggml_bitset_t *) used_bits, (size_t) e)) {
++            used[(size_t) e] = 1;
++            n_used_experts++;
++        }
++    }
++    if (n_used_experts == 0) {
++        return false;
++    }
++
++    int64_t n_unused_tail_runs = 0;
++    for (int e = 0; e < n_experts; ) {
++        if (used[(size_t) e] == 0) {
++            e++;
++            continue;
++        }
++        int run_end = e + 1;
++        while (run_end < n_experts && used[(size_t) run_end] != 0) {
++            run_end++;
++        }
++        if (run_end < n_experts) {
++            n_unused_tail_runs++;
++        }
++        e = run_end;
++    }
++
++    const bool    arena_ok    = t.arena != nullptr && t.slots > 0 && !t.fill_failed;
++    host_pool_t * pool        = table_pool_locked(t);
++    const bool    pool_ok     = pool != nullptr && pool->base != nullptr && !pool->failed &&
++                                pool->host_bytes == t.expert_bytes;
++    const bool    pool_dev_ok = pool_ok && pool->base_dev != nullptr;
++
++    if ((int) t.gprs_host.size() != n_experts) {
++        t.gprs_host.assign((size_t) n_experts, -1);
++    } else {
++        std::fill(t.gprs_host.begin(), t.gprs_host.end(), -1);
++    }
++
++    int64_t n_arena = 0;
++    if (arena_ok) {
++        for (const auto & kv : t.expert_slot) {
++            const int e = kv.first;
++            if (e >= 0 && e < n_experts && used[(size_t) e] != 0 &&
++                kv.second >= 0 && kv.second < t.slots) {
++                t.gprs_host[(size_t) e] = kv.second;
++                n_arena++;
++            }
++        }
++    }
++    int64_t n_l2 = 0;
++    if (pool_dev_ok) {
++        for (const auto & kv : pool->expert_slot) {
++            const int e  = kv.first;
++            const int ps = kv.second;
++            if (e < 0 || e >= n_experts || used[(size_t) e] == 0 ||
++                ps < 0 || ps >= pool->slots ||
++                (size_t) ps >= pool->slot_state.size() || pool->slot_state[(size_t) ps] != 1) {
++                continue;
++            }
++            if (t.gprs_host[(size_t) e] < 0) {
++                t.gprs_host[(size_t) e] = -(ps + 2);
++                n_l2++;
++            }
++        }
++    }
++
++    // `span_map[e] == -1` ONLY for experts that are BOTH used by this ubatch AND missing from L1+L2.
++    // Unused and resident experts carry `0` (!= -1), so `stage_span_fill` (and `#580` parallel spans)
++    // never read unused experts from disk and coalesce maximal missing runs across the whole table.
++    std::vector<int32_t> span_map((size_t) n_experts, 0);
++    int64_t n_missing = 0;
++    for (int e = 0; e < n_experts; e++) {
++        if (used[(size_t) e] != 0 && t.gprs_host[(size_t) e] == -1) {
++            span_map[(size_t) e] = -1;
++            n_missing++;
++        }
++    }
++
++    device_guard dg(device);
++    char * dst = (char *) weight_cpy->data;
++    const cudaStream_t st = stream != nullptr ? (cudaStream_t) stream : (cudaStream_t) 0;
++
++    // GPU-side MMQ 512-byte finite-head guard: zero the first `min(expert_bytes, 512)` bytes of every
++    // expert slot on the compute stream BEFORE fills overwrite used slots.  Preserves the exact MMQ
++    // NaN-guard invariant across every unused boundary with zero host bounces.
++    const int64_t head_pad = t.expert_bytes < 512 ? (int64_t) t.expert_bytes : 512;
++    if (head_pad > 0) {
++        moe_cache_gather_zero_heads_kernel<<<n_experts, 64, 0, st>>>(
++            dst, (int64_t) t.expert_bytes, n_experts, head_pad);
++        if (cudaGetLastError() != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++    }
++
++    cudaError_t err = cudaSuccess;
++    std::vector<uint8_t> span_done;
++    const bool span_geom = n_missing > 0 && g_pool_stage_span && pool_file_io_available() &&
++                           t.src_known && !t.src_path.empty();
++    if (span_geom) {
++        err = stage_span_fill(t, pool_ok ? pool : nullptr, span_map.data(), device, dst, stream, span_done);
++    }
++
++    // Per-expert fallback for any missing used expert not served by a coalesced span (e.g. short runs
++    // below SPAN_MIN on clean r578, or when `g_span_off` is latched).
++    for (int e = 0; e < n_experts && err == cudaSuccess; e++) {
++        if (span_map[(size_t) e] != -1) {
++            continue;
++        }
++        if (!span_done.empty() && span_done[(size_t) e] != 0) {
++            continue;
++        }
++        char * d = dst + (size_t) e * t.expert_bytes;
++        expert_src_t hsrc;
++        if (!expert_host_src(t, e, pool_ok ? pool : nullptr, /*allow_empty_fill*/ true, &hsrc, nullptr,
++                             /*prefill*/ true)) {
++            err = k_no_host_source;
++            break;
++        }
++        err = cudaMemcpyAsync(d, hsrc.base + t.src_off, t.expert_bytes, hsrc.kind, st);
++        if (err == cudaSuccess) {
++            expert_src_done(t, pool_ok ? pool : nullptr, hsrc, stream, /*retire*/ false);
++        }
++    }
++
++    // Serve all L1 + L2 used experts in ONE single `moe_cache_stage_kernel` launch.
++    if (err == cudaSuccess && (n_arena > 0 || n_l2 > 0)) {
++        if (g_pool_stage_batch) {
++            if (t.gprs_dev == nullptr || t.gprs_n != (int64_t) n_experts) {
++                if (t.gprs_dev != nullptr) {
++                    (void) cudaFree(t.gprs_dev);
++                    t.gprs_dev = nullptr;
++                }
++                if (cudaMalloc((void **) &t.gprs_dev, (size_t) n_experts * sizeof(int32_t)) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    t.gprs_dev = nullptr;
++                    t.gprs_n   = 0;
++                    return false;
++                }
++                t.gprs_n     = n_experts;
++                t.gprs_arena = nullptr;
++                t.gprs_slots = 0;
++                t.gprs_last.clear();
++            }
++            if (t.gprs_arena != (void *) t.arena || t.gprs_slots != t.slots ||
++                t.gprs_last.size() != t.gprs_host.size() ||
++                !std::equal(t.gprs_last.begin(), t.gprs_last.end(), t.gprs_host.begin())) {
++                err = cudaMemcpyAsync(t.gprs_dev, t.gprs_host.data(), (size_t) n_experts * sizeof(int32_t),
++                                      cudaMemcpyHostToDevice, st);
++                if (err == cudaSuccess) {
++                    t.gprs_last  = t.gprs_host;
++                    t.gprs_arena = (void *) t.arena;
++                    t.gprs_slots = t.slots;
++                }
++            }
++            if (err == cudaSuccess) {
++                moe_cache_stage_kernel<<<n_experts, 256, 0, st>>>(
++                    dst, arena_ok ? (const char *) t.arena : nullptr, nullptr, t.gprs_dev,
++                    arena_ok ? t.slots : 0, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
++                    0, 0, 0, 0,
++                    pool_dev_ok ? (const char *) pool->base_dev : nullptr,
++                    pool_dev_ok ? (int64_t) pool->host_bytes : 0, /*skip_miss*/ 1);
++                err = cudaGetLastError();
++            }
++            if (err == cudaSuccess && pool_dev_ok && n_l2 > 0) {
++                const int dev = t.device >= 0 ? t.device : 0;
++                for (int e = 0; e < n_experts; e++) {
++                    const int32_t v = t.gprs_host[(size_t) e];
++                    if (v <= -2) {
++                        const int ps = -v - 2;
++                        cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
++                        if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
++                            (void) cudaGetLastError();
++                        }
++                    }
++                }
++            }
++        } else {
++            const int dev = t.device >= 0 ? t.device : 0;
++            for (int e = 0; e < n_experts && err == cudaSuccess; e++) {
++                const int32_t v = t.gprs_host[(size_t) e];
++                char * d = dst + (size_t) e * t.expert_bytes;
++                if (v >= 0 && arena_ok && v < t.slots) {
++                    err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) v * t.expert_bytes,
++                                          t.expert_bytes, cudaMemcpyDeviceToDevice, st);
++                } else if (v <= -2 && pool_dev_ok) {
++                    const int ps = -v - 2;
++                    err = cudaMemcpyAsync(d, (const char *) pool->base_dev + (size_t) ps * pool->host_bytes,
++                                          t.expert_bytes, cudaMemcpyDeviceToDevice, st);
++                    if (err == cudaSuccess) {
++                        cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
++                        if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
++                            (void) cudaGetLastError();
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    if (err != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++
++    g_stage_used_calls++;
++    g_stage_used_experts     += n_used_experts;
++    g_stage_used_arena       += n_arena;
++    g_stage_used_l2          += n_l2;
++    g_stage_used_disk        += n_missing;
++    g_stage_used_unused_tail_runs += n_unused_tail_runs;
++    g_stage_used_us          += ggml_time_us() - t_call;
++    return true;
++}
++
+ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
+                               const void * used_bits, int64_t n_expert, int64_t n_tok, void * stream, int device) {
++    if (!g_gtt_arena) {
++        return moe_cache_stage_used_table(weight, weight_cpy, used_bits, n_expert, n_tok, stream, device);
++    }
+     if (!g_enabled || !g_gtt_arena || !g_gtt_prefill || weight == nullptr || weight_cpy == nullptr ||
+         used_bits == nullptr || weight_cpy->data == nullptr || n_expert <= 0 || n_tok <= 0) {
+         return false;
+@@ -17521,6 +17807,14 @@ static void report_locked() {
+                       (long long) g_stage_bulk_runs_total, (long long) g_stage_overfetch_experts,
+                       (long long) g_prs_rebuilds);
+     }
++    if (g_stage_used_calls > 0) {
++        GGML_LOG_INFO("%s: prefill_stage_used: calls=%lld used_experts=%lld arena=%lld l2=%lld disk=%lld "
++                      "unused_tail_runs=%lld time=%.1f ms\n",
++                      __func__, (long long) g_stage_used_calls, (long long) g_stage_used_experts,
++                      (long long) g_stage_used_arena, (long long) g_stage_used_l2,
++                      (long long) g_stage_used_disk, (long long) g_stage_used_unused_tail_runs,
++                      (double) g_stage_used_us / 1000.0);
++    }
+     if (g_stage_span_reads + g_stage_span_fallback > 0) {
+         // W4: the coalesced prefill read.  `MiB/read` is the chunk the run structure actually allowed -- if
+         // it sits near 0.7 MiB the missing experts are too fragmented for a span to help (the pool covers
+-- 
+2.56.1
+

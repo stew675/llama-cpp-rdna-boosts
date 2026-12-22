@@ -56,14 +56,14 @@ host-expert shape's *text* on their own — `ROCBLAS_USE_HIPBLASLT` (a per-start
 and `MOE_EXPERT_HEATMAP` (the residency prior, `GREEDY-PURITY.md` §89) — so a base recorded with one state and
 compared under another is comparing states, not builds.  `--pin "K=V,..."` applies a `K=V` list to **both**
 arms, folds it into the base file name and records it in the meta as `pins=`, and a compare whose pins differ is
-refused.  Example, the **host-expert point** (`TODO` #344, retired r310; base PPL 2.8553, self-KLD `0.000000` on
+refused.  Example, the **host-expert point** (`TODO` #344, retired r310; base PPL 2.8522 with the current `--lazy-mode on` value (`mlockr` was retired at r581), self-KLD `0.000000` on
 40 x 512 wikitext chunks, ~35 s per pass, peak RSS ~71 GiB — one GPU, nothing else running):
 
 ```bash
 MOE_EXPERT_HEATMAP=load ROCBLAS_USE_HIPBLASLT=0 ./scripts/gate-prefill-logits.sh \
   --model /llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --device 0 --pin "MOE_EXPERT_HEATMAP=load,ROCBLAS_USE_HIPBLASLT=0" \
-  --extra "-ncmoe 47 --load-mode dio --lazy-mode mlockr -ot per_layer_token_embd.*=CPU"
+  --extra "-ncmoe 47 --load-mode dio --lazy-mode on -ot per_layer_token_embd.*=CPU"
 ```
 
 It is the only point that reaches the **streamed host-expert prefill tier** (the 27B reference is dense), so a

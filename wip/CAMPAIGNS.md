@@ -1,3 +1,15 @@
+> **ARCHIVED (2026-12-22, r599): PR #580/#585/#587 MoE prefill stack under `archive/work/`** --
+> contributor PRs #580 (parallel prefill span reads/upload), #585 (whole-table used-expert prefill staging +
+> zero-copy L1 hot experts) and #587 (conditional prefill pool-gather delegation), all `@zhq445078388` `register`,
+> were folded by line ownership into existing blocks `0006` + `0012` in `v20-6a72ead81-r599` (tree
+> `26c88d9fccdab307fad642c1ef60daaa14900bac`, derived tip `69cb5b593`).  `wip/pr-580-585-587-stack/` moved whole
+> to [`../archive/work/pr-580-585-587-stack-review-r599/`](../archive/work/pr-580-585-587-stack-review-r599/README.md)
+> (no stub); the three PR records with `RESOLUTION.md` are under
+> [`../archive/work/pr-580-moe-prefill-span-parallel-r599/`](../archive/work/pr-580-moe-prefill-span-parallel-r599/README.md),
+> [`../archive/work/pr-585-moe-prefill-stage-used-zero-copy-l1-r599/`](../archive/work/pr-585-moe-prefill-stage-used-zero-copy-l1-r599/README.md)
+> and [`../archive/work/pr-587-moe-prefill-gather-delegate-r599/`](../archive/work/pr-587-moe-prefill-gather-delegate-r599/README.md).
+> Record: `WORKLOG.md` 261222.033, `INVARIANTS.md` r599, `patches/README.md` 261222.033.
+
 > **ARCHIVED (2026-12-22, r597): `ngram-v2-replay-r593/` and `rs-depth-reference-r593/`** --
 > contributor PRs #576 (`@MrLordCat` design/code, `@katalystnord` port) and #589 (`@katalystnord` test reference) were
 > folded by line ownership into existing blocks `0000` + `0005` + `0012` + `0014` + `0016` + `0017` + `0019` in

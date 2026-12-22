@@ -46,6 +46,12 @@
 #     * no arm aborts
 #   INFO  the bitmap's word count, the gather census and the throughput per arm
 #
+#   Since r599 `MOE_PREFILL_GATHER_STAGE_USED` (default 1) delegates eligible pageable pool-backed prefill
+#   gathers to `moe_cache_stage_used_table`, bypassing `moe_cache_gather_host` and its used-expert bitmap
+#   entirely (the r599 run read `delegated_from_gather=282` and zero `device gather:` lines).  A gate that
+#   left the default on would pass its text checks while proving nothing about the bitmap, so every arm pins
+#   `MOE_PREFILL_GATHER_STAGE_USED=0` to exercise the legacy gather path this gate grades.
+#
 # Usage:
 #   ./gate-gather-mask.sh [--keep] [--no-faults]
 #
@@ -112,7 +118,7 @@ run_arm() {
     mkdir -p "$dir"
     echo "==> arm $arm${*:+ ($*)}"
     env "$@" HIP_VISIBLE_DEVICES="$GPU" ROCBLAS_USE_HIPBLASLT=0 MOE_HOST_LIMIT_FRAC="$LIMIT_FRAC" \
-        MOE_EXPERT_HEATMAP="${HEATMAP:-load}" \
+        MOE_EXPERT_HEATMAP="${HEATMAP:-load}" MOE_PREFILL_GATHER_STAGE_USED=0 \
         timeout 3600 "$LLAMA_CLI" -v -m "$MODEL" --fit off -ngl all --n-cpu-moe "$NCMOE" \
         --load-mode mmap --lazy-mode on -c "$CTX" -np 1 -fa on -ctk q8_0 -ctv q8_0 \
         -b "$BATCH" -ub "$UB" -t 8 --jinja --spec-type none \
@@ -126,7 +132,7 @@ run_arm() {
     fi
     # the same arm again at -lv 4, for the census only; its text is discarded by construction.
     env "$@" HIP_VISIBLE_DEVICES="$GPU" ROCBLAS_USE_HIPBLASLT=0 MOE_HOST_LIMIT_FRAC="$LIMIT_FRAC" \
-        MOE_EXPERT_HEATMAP="${HEATMAP:-load}" \
+        MOE_EXPERT_HEATMAP="${HEATMAP:-load}" MOE_PREFILL_GATHER_STAGE_USED=0 \
         timeout 3600 "$LLAMA_CLI" -v -m "$MODEL" --fit off -ngl all --n-cpu-moe "$NCMOE" \
         --load-mode mmap --lazy-mode on -c "$CTX" -np 1 -fa on -ctk q8_0 -ctv q8_0 \
         -b "$BATCH" -ub "$UB" -t 8 --jinja --spec-type none -lv 4 \

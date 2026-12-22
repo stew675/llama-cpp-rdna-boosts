@@ -41,7 +41,37 @@ bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
 void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);
 '''
 assert anchor in s, 'anchor not found'
+assert 'struct moe_cache_l1_src' not in s, 'already inserted'
 s=s.replace(anchor, anchor+add,1)
+open(p,'w').write(s)
+PY
+  fi
+  if [ "$block" = "0012" ]; then
+    python3 - <<'PY'
+p='ggml/src/ggml-cuda/moe-expert-cache.h'
+s=open(p).read()
+old='''                                                  struct ggml_tensor * ids_cpy,
+                                                  struct ggml_tensor * gate_cpy);
+
+enum moe_cache_serve_status moe_cache_fusion_launched'''
+new='''                                                  struct ggml_tensor * ids_cpy,
+                                                  struct ggml_tensor * gate_cpy,
+                                                  bool keep_prefill_l1 = false);
+
+enum moe_cache_serve_status moe_cache_fusion_launched'''
+assert old in s, 'fusion_serve anchor not found'
+s=s.replace(old,new,1)
+# Move the l1 declarations inserted at 0006 to below stage_table (final header order).
+l1_start = '// Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1=1`, default on, 0 disables).'
+l1_end = 'void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);\n'
+i = s.index(l1_start); j = s.index(l1_end, i) + len(l1_end)
+l1 = s[i:j]
+s = s[:i] + s[j:]
+while l1.startswith('\n'): l1 = l1[1:]
+s = s.replace('void * stream, int device);\n\n\n// Fill a whole-table', 'void * stream, int device);\n\n// Fill a whole-table', 1)
+anchor2 = '                           void * order_event);\n'
+k = s.index(anchor2) + len(anchor2)
+s = s[:k] + '\n' + l1 + s[k:]
 open(p,'w').write(s)
 PY
   fi
@@ -56,6 +86,7 @@ PY
       fi
     fi
   done
+  git add -A
   GIT_COMMITTER_NAME="$(git show -s --format='%an' $sha)" \
   GIT_COMMITTER_EMAIL="$(git show -s --format='%ae' $sha)" \
   GIT_COMMITTER_DATE="$(git show -s --format='%ad' --date=raw $sha)" \

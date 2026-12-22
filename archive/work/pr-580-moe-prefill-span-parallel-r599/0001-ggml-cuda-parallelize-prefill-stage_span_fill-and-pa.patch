@@ -1,0 +1,565 @@
+From e234951b01de304caf367d57f8959d9ba95243bb Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 08:22:10 +0800
+Subject: [PATCH] ggml-cuda: parallelize prefill stage_span_fill and pageable
+ span uploads
+
+Accelerate discrete-GPU out-of-VRAM prefill in ggml/src/ggml-cuda/moe-expert-cache.cu
+(fold block 0008), guarded by MOE_HOST_POOL_STAGE_SPAN_PARALLEL (default 1; 0 restores
+exact pre-change serial behavior):
+
+- Parallel span reads: reuse the existing persistent pf_read_pool worker pool and
+  span_buf_t::reading flag to submit missing expert runs concurrently (up to
+  pool_fill_qd()) with 2-deep batch pipelining and fail-soft per-expert fallback.
+- Contiguous per-span H2D: replace per-expert cudaMemcpyAsync loops with a single
+  contiguous cudaMemcpyAsync per span whenever source and destination expert layouts
+  are contiguous (host_bytes == expert_bytes, src_off == 0, n_slices == 0).
+- SPAN_MIN = 1: include isolated missing experts in parallel span reads so they no
+  longer fall into the slow synchronous per-expert bounce path.
+- Non-blocking ring reuse: reclaim already-drained span buffers via cudaEventQuery
+  in span_buf_acquire before growing the ring or blocking on cudaEventSynchronize.
+- Pageable upload fallback: when pipeline staging declines (e.g. WDDM free-VRAM
+  floor), serve expert-aligned unsplit ranges in moe_cache_upload_pageable from
+  L1 arena + L2 host pool (via moe_cache_stage_kernel on the owning compute stream,
+  recording pool_slot_event on every L2 slot read to preserve the PR #577 drain
+  contract) and stage_span_fill_parallel instead of single-threaded pageable bounce.
+- Telemetry: extend coalesced prefill read reporting with parallel=on/off, qd,
+  ring depth, bounce_ms, and ring_wait_ms.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 441 ++++++++++++++++++++++++-
+ 1 file changed, 432 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index f60625de3..63499b00f 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -379,6 +379,7 @@ struct table_t {
+     int64_t              gprs_n    = 0;
+     void *               gprs_arena = nullptr;
+     int                  gprs_slots = 0;
++    void *               last_compute_stream = nullptr; // stream that owns `arena` / `gprs_*` writes
+     std::vector<int32_t> gprs_host;
+     std::vector<int32_t> gprs_last;
+ 
+@@ -709,6 +710,7 @@ bool    g_pool_stage_batch = true;   // MOE_HOST_POOL_STAGE_BATCH=0: one cudaMem
+ // ceiling.  `MOE_HOST_POOL_STAGE_SPAN=0` is the kill switch (the pre-W4 per-expert arm) and
+ // `MOE_HOST_POOL_STAGE_SPAN_EXPERTS` is the chunk size (16 experts ~= 10.9 MiB on the field config).
+ bool    g_pool_stage_span  = true;   // MOE_HOST_POOL_STAGE_SPAN=0: kill switch for the coalesced read
++bool    g_pool_stage_span_parallel = true;   // MOE_HOST_POOL_STAGE_SPAN_PARALLEL=0: restore serial span reads
+ int     g_pool_stage_span_n = 16;    // MOE_HOST_POOL_STAGE_SPAN_EXPERTS: experts per coalesced read
+ // The shortest run worth a span read is a CODE CONSTANT, not a knob: it is a property of the read-latency /
+ // copy-ordering geometry, it is load-bearing (measured at -lme 36: 1 -> 362 t/s, 2 -> 379, 4 -> 331), and a
+@@ -2155,6 +2157,7 @@ void parse_env() {
+     }
+     g_pool_stage_batch = env_int("MOE_HOST_POOL_STAGE_BATCH", 1) != 0;
+     g_pool_stage_span  = env_int("MOE_HOST_POOL_STAGE_SPAN", 1) != 0;
++    g_pool_stage_span_parallel = env_int("MOE_HOST_POOL_STAGE_SPAN_PARALLEL", 1) != 0;
+     g_pool_stage_span_n = env_int("MOE_HOST_POOL_STAGE_SPAN_EXPERTS", 16);
+     if (g_pool_stage_span_n < 1) {
+         g_pool_stage_span_n = 1;
+@@ -6271,6 +6274,9 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                               const int32_t * protect = nullptr, int n_protect = 0,
+                               bool * out_cold = nullptr) {
++    if (stream != nullptr) {
++        t.last_compute_stream = stream;
++    }
+     // The cold read indexes the host master with the table's own host geometry (`moe_cache_get_cold`
+     // returns the per-expert and per-row strides), so a Phase 3 slice is servable in place too.
+     const bool cold_ok = table_cold_ok(t) || pool_cold_slot_locked(t, expert) >= 0;
+@@ -12012,6 +12018,10 @@ static bool moe_cache_slices_addr_ok(size_t host_bytes, size_t expert_bytes,
+ // copied into the per-table pinned bounce first and the transfer is a pinned H2D.  Returns false when
+ // `src_host` does not belong to a registered pool-backed master (the caller keeps its normal path).
+ //
++static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, const int32_t * map, int device,
++                                            char * dst_base, void * stream, std::vector<uint8_t> & served,
++                                            int e_first = 0, int e_end = -1);
++
+ // Only the 1:1 geometry is served (an unsplit table: the same byte offset in the master and in `dst`).  A
+ // split/meta table's copies are issued by the meta backend per device, where `set_tensor_2d_async` already
+ // snapshots a pageable source through its pinned ring.
+@@ -12041,6 +12051,163 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+         const size_t n_total = std::min(size, span - off);
+         g_uploadp_calls++;
+         g_uploadp_bytes += (int64_t) n_total;
++
++        // When pipeline staging declines (e.g. WDDM optional-allocation floor) and the scheduler falls back
++        // to `set_tensor_async` per expert run, serve expert-aligned unsplit ranges from L1 arena + L2 host
++        // pool (via `moe_cache_stage_kernel`, only when `stream` matches the table's compute stream) and
++        // parallel coalesced file spans (`stage_span_fill_parallel`) instead of single-threaded pageable
++        // `memcpy` through the per-table bounce ring.  `MOE_HOST_POOL_STAGE_SPAN_PARALLEL=0` restores the
++        // pre-change bounce loop verbatim.
++        const bool fast_geom = g_pool_stage_span && g_pool_stage_span_parallel && pool_file_io_available() &&
++                               t.src_known && !t.src_path.empty() && t.n_slices == 0 &&
++                               !(t.split_axis == 0 && t.host_pitch != 0) && t.src_off == 0 &&
++                               t.host_bytes == t.expert_bytes && t.expert_bytes > 0 &&
++                               (off % t.host_bytes) == 0 && n_total >= t.host_bytes;
++        if (fast_geom) {
++            const int e_first = (int) (off / t.host_bytes);
++            const int n_exp   = (int) (n_total / t.host_bytes);
++            const int e_end   = e_first + n_exp;
++            if (n_exp >= 1 && e_first >= 0 && e_end <= t.n_experts) {
++                device_guard dg(device);
++                const bool same_stream = (stream != nullptr && stream == t.last_compute_stream);
++                host_pool_t * pool     = same_stream ? table_pool_locked(t) : nullptr;
++                const bool pool_dev_ok = pool != nullptr && pool->base_dev != nullptr && !pool->failed &&
++                                         pool->host_bytes == t.expert_bytes;
++                const bool arena_ok    = same_stream && t.arena != nullptr && t.slots > 0;
++                bool use_tiers = (arena_ok || pool_dev_ok);
++                if (use_tiers && (t.gprs_dev == nullptr || t.gprs_n != (int64_t) t.n_experts)) {
++                    if (t.gprs_dev != nullptr) {
++                        (void) cudaFree(t.gprs_dev);
++                        t.gprs_dev = nullptr;
++                    }
++                    if (cudaMalloc((void **) &t.gprs_dev, (size_t) t.n_experts * sizeof(int32_t)) != cudaSuccess) {
++                        (void) cudaGetLastError();
++                        t.gprs_dev = nullptr;
++                        t.gprs_n   = 0;
++                        use_tiers  = false;
++                    } else {
++                        t.gprs_n     = t.n_experts;
++                        t.gprs_arena = nullptr;
++                        t.gprs_slots = 0;
++                        t.gprs_last.clear();
++                    }
++                }
++                int n_kernel = 0;
++                std::vector<int32_t> miss_map;
++                const int32_t * map_ptr = nullptr;
++                if (use_tiers) {
++                    if ((int) t.gprs_host.size() != t.n_experts) {
++                        t.gprs_host.assign((size_t) t.n_experts, -1);
++                    } else {
++                        std::fill(t.gprs_host.begin() + e_first, t.gprs_host.begin() + e_end, -1);
++                    }
++                    if (arena_ok) {
++                        for (const auto & kv : t.expert_slot) {
++                            const int e = kv.first;
++                            if (e >= e_first && e < e_end && kv.second >= 0 && kv.second < t.slots) {
++                                t.gprs_host[(size_t) e] = kv.second;
++                                n_kernel++;
++                            }
++                        }
++                    }
++                    if (pool_dev_ok) {
++                        for (const auto & kv : pool->expert_slot) {
++                            const int e = kv.first;
++                            const int ps = kv.second;
++                            if (e < e_first || e >= e_end || ps < 0 || ps >= pool->slots ||
++                                (size_t) ps >= pool->slot_state.size() || pool->slot_state[(size_t) ps] != 1) {
++                                continue;
++                            }
++                            if (t.gprs_host[(size_t) e] < 0) {
++                                t.gprs_host[(size_t) e] = -(ps + 2);
++                                n_kernel++;
++                            }
++                        }
++                    }
++                    map_ptr = t.gprs_host.data();
++                } else {
++                    miss_map.assign((size_t) t.n_experts, -1);
++                    map_ptr = miss_map.data();
++                }
++                std::vector<uint8_t> span_done;
++                span_done.assign((size_t) t.n_experts, 0);
++                cudaError_t err = stage_span_fill_parallel(
++                    t, pool_dev_ok ? pool : nullptr, map_ptr, device, (char *) dst, stream, span_done,
++                    e_first, e_end);
++                for (int e = e_first; e < e_end && err == cudaSuccess; e++) {
++                    if (map_ptr[e] != -1) {
++                        continue;   // served by moe_cache_stage_kernel below
++                    }
++                    if (span_done[(size_t) e] != 0) {
++                        continue;   // served by stage_span_fill_parallel above
++                    }
++                    const int idx = bounce_acquire(t);
++                    if (idx < 0) {
++                        return false;
++                    }
++                    char * buf = t.bounce[(size_t) idx].host;
++                    const size_t rel = (size_t) (e - e_first) * t.host_bytes;
++                    memcpy(buf, s + rel, t.host_bytes);
++                    err = cudaMemcpyAsync((char *) dst + rel, buf, t.host_bytes, cudaMemcpyHostToDevice,
++                                          (cudaStream_t) stream);
++                    if (err == cudaSuccess) {
++                        (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
++                        t.bounce[(size_t) idx].busy = true;
++                    }
++                }
++                if (err == cudaSuccess && n_kernel > 0) {
++                    t.gprs_last.clear();
++                    err = cudaMemcpyAsync(t.gprs_dev + e_first, t.gprs_host.data() + e_first,
++                                          (size_t) n_exp * sizeof(int32_t), cudaMemcpyHostToDevice,
++                                          (cudaStream_t) stream);
++                    if (err == cudaSuccess) {
++                        moe_cache_stage_kernel<<<n_exp, 256, 0, (cudaStream_t) stream>>>(
++                            (char *) dst, (const char *) t.arena, nullptr, t.gprs_dev + e_first, t.slots,
++                            (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
++                            0, 0, 0, 0,
++                            pool_dev_ok ? (const char *) pool->base_dev : nullptr,
++                            pool_dev_ok ? (int64_t) pool->host_bytes : 0, /*skip_miss*/ 1);
++                        err = cudaGetLastError();
++                        if (err == cudaSuccess && pool_dev_ok && pool != nullptr) {
++                            const int dev = t.device >= 0 ? t.device : 0;
++                            for (int e = e_first; e < e_end; e++) {
++                                const int32_t v = t.gprs_host[(size_t) e];
++                                if (v <= -2) {
++                                    const int ps = -v - 2;
++                                    cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
++                                    if (ev != nullptr &&
++                                        cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
++                                        (void) cudaGetLastError();
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++                const size_t tail_off = (size_t) n_exp * t.host_bytes;
++                if (err == cudaSuccess && tail_off < n_total) {
++                    const size_t rem = n_total - tail_off;
++                    const int idx = bounce_acquire(t);
++                    if (idx < 0) {
++                        return false;
++                    }
++                    char * buf = t.bounce[(size_t) idx].host;
++                    memcpy(buf, s + tail_off, rem);
++                    err = cudaMemcpyAsync((char *) dst + tail_off, buf, rem, cudaMemcpyHostToDevice,
++                                          (cudaStream_t) stream);
++                    if (err == cudaSuccess) {
++                        (void) cudaEventRecord(t.bounce[(size_t) idx].ev, (cudaStream_t) stream);
++                        t.bounce[(size_t) idx].busy = true;
++                    }
++                }
++                if (err != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    return false;
++                }
++                return true;
++            }
++        }
++
+         size_t done = 0;
+         while (done < n_total) {
+             const size_t n = std::min(n_total - done, t.host_bytes);
+@@ -12333,10 +12500,20 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+     int first_idle = -1;
+     for (int i = 0; i < used; i++) {
+         const int idx = (g_span_next[device] + i) % used;
+-        const span_buf_t & c = g_span_buf[device][idx];
+-        if (c.busy || c.reading) {
++        span_buf_t & c = g_span_buf[device][idx];
++        if (c.reading) {
+             continue;
+         }
++        if (c.busy) {
++            if (g_pool_stage_span_parallel && c.ev != nullptr && cudaEventQuery(c.ev) == cudaSuccess) {
++                c.busy = false;
++            } else {
++                if (g_pool_stage_span_parallel) {
++                    (void) cudaGetLastError();
++                }
++                continue;
++            }
++        }
+         if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
+             g_span_next[device] = (idx + 1) % used;
+             return span_buf_ensure(g_span_buf[device][idx], need, align);
+@@ -12458,6 +12635,9 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+     if (t.src_fd < 0) {
+         return cudaSuccess;   // nothing served: the caller's per-expert path runs exactly as before
+     }
++    if (g_pool_stage_span_parallel) {
++        return stage_span_fill_parallel(t, pool, map, device, dst_base, stream, served);
++    }
+     const cudaStream_t st    = (cudaStream_t) stream;
+     const size_t       chunk = (size_t) g_pool_stage_span_n;
+     const int          SPAN_MIN = MOE_STAGE_SPAN_MIN < g_pool_stage_span_n ? MOE_STAGE_SPAN_MIN : g_pool_stage_span_n;
+@@ -12724,6 +12904,9 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             return false;
+         }
+         table_t & t = *tp;
++        if (stream != nullptr) {
++            t.last_compute_stream = stream;
++        }
+         if (t.gprs_dev == nullptr || t.gprs_n != (int64_t) n_experts) {
+             if (t.gprs_dev != nullptr) {
+                 (void) cudaFree(t.gprs_dev);
+@@ -13666,6 +13849,231 @@ static void pf_read_wait(std::atomic<int> & pending) {
+     }
+ }
+ 
++// Parallel discrete-GPU prefill span fill (`MOE_HOST_POOL_STAGE_SPAN_PARALLEL=1`, default on).
++// Reuses the persistent `pf_read_pool` workers and `span_buf_t::reading` to submit missing expert runs
++// concurrently (up to `pool_fill_qd()`), issues one contiguous `cudaMemcpyAsync` per span whenever the
++// source and destination expert layouts are contiguous, and lowers the minimum span length to 1 so isolated
++// missing experts no longer fall into the slow synchronous per-expert bounce path.
++// Any span that cannot acquire a ring slot or comes up short is left with `served[ee] == 0` so the caller's
++// existing per-expert path serves it identically (fail-soft).  Caller holds `g_mutex` and a `device_guard`.
++static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, const int32_t * map, int device,
++                                            char * dst_base, void * stream, std::vector<uint8_t> & served,
++                                            int e_first, int e_end) {
++    if (e_end < 0 || e_end > t.n_experts) {
++        e_end = t.n_experts;
++    }
++    if (e_first < 0) {
++        e_first = 0;
++    }
++    if (e_first >= e_end) {
++        return cudaSuccess;
++    }
++    if (t.src_fd < 0) {
++        t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
++        if (t.src_fd >= 0) {
++            pool_fd_align(t.src_fd, &t.src_align);
++        }
++    }
++    if (t.src_fd < 0) {
++        return cudaSuccess;
++    }
++    const cudaStream_t st    = (cudaStream_t) stream;
++    const size_t       chunk = (size_t) g_pool_stage_span_n;
++    const size_t       align = t.src_align != 0 && (t.src_align & (t.src_align - 1)) == 0 ? t.src_align : 4096;
++    const bool         dio   = g_pool_dio;
++    const bool         span_contiguous = (t.host_bytes == t.expert_bytes && t.src_off == 0 && t.n_slices == 0);
++
++    struct stage_span_win_t {
++        int    e;
++        size_t n;
++    };
++    std::vector<stage_span_win_t> wins;
++    wins.reserve(64);
++    for (int e = e_first; e < e_end; ) {
++        if (map[e] != -1) {
++            e++;
++            continue;
++        }
++        int run_end = e + 1;
++        while (run_end < e_end && map[run_end] == -1) {
++            run_end++;
++        }
++        while (e < run_end) {
++            const size_t n = std::min(chunk, (size_t) (run_end - e));
++            wins.push_back({ e, n });
++            e += (int) n;
++        }
++    }
++    if (wins.empty()) {
++        return cudaSuccess;
++    }
++
++    const int readers = std::min(std::max(1, pool_fill_qd()), (int) wins.size());
++    if (readers > 1) {
++        pf_read_pool(readers - 1);
++    }
++
++    struct stage_span_batch_t {
++        std::vector<pf_job_t>     jobs;
++        std::vector<size_t>       win;
++        std::vector<size_t>       skip;
++        std::vector<span_buf_t *> bufs;
++        std::atomic<int>          pending{0};
++    };
++    std::deque<stage_span_batch_t> inflight;
++    size_t wi = 0;
++
++    auto make_batch = [&](stage_span_batch_t & b) {
++        for (int i = 0; i < readers && wi < wins.size(); i++) {
++            const stage_span_win_t & w = wins[wi];
++            const size_t off  = t.src_offs + (size_t) w.e * t.host_bytes;
++            const size_t len  = w.n * t.expert_bytes;
++            const size_t aoff = dio ? (off & ~(align - 1)) : off;
++            const size_t skip = off - aoff;
++            const size_t blen = dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
++            span_buf_t * sb   = span_buf_acquire(device, dio ? blen : len, align);
++            if (sb == nullptr) {
++                if (!g_span_off && (!b.jobs.empty() || inflight.size() > 1)) {
++                    break;   // all ring slots held by in-flight host reads; drain front batch and retry `wi`
++                }
++                g_stage_span_fallback++;
++                wi++;
++                continue;
++            }
++            if (blen > sb->cap) {
++                g_stage_span_fallback++;
++                wi++;
++                continue;
++            }
++            sb->busy    = true;
++            sb->reading = true;
++            pf_job_t j;
++            j.fd   = t.src_fd;
++            j.off  = aoff;
++            j.len  = blen;
++            j.dst  = sb->host;
++            j.left = &b.pending;
++            b.jobs.push_back(j);
++            b.win.push_back(wi);
++            b.skip.push_back(skip);
++            b.bufs.push_back(sb);
++            wi++;
++        }
++    };
++
++    auto submit_next = [&]() {
++        if (wi >= wins.size()) {
++            return;
++        }
++        inflight.emplace_back();
++        make_batch(inflight.back());
++        if (inflight.back().jobs.empty()) {
++            inflight.pop_back();
++            return;
++        }
++        pf_read_submit(inflight.back().jobs, inflight.back().pending);
++    };
++
++    auto issue = [&](stage_span_batch_t & b) -> cudaError_t {
++        cudaError_t err = cudaSuccess;
++        for (size_t i = 0; i < b.jobs.size(); i++) {
++            span_buf_t * sb = b.bufs[i];
++            sb->reading = false;
++            if (!b.jobs[i].ok) {
++                g_stage_span_fallback++;
++                sb->busy = false;
++                continue;
++            }
++            if (err != cudaSuccess) {
++                sb->busy = false;
++                continue;
++            }
++            const stage_span_win_t & w = wins[b.win[i]];
++            const size_t len   = w.n * t.expert_bytes;
++            const char * base  = sb->host + b.skip[i];
++            if (span_contiguous) {
++                err = cudaMemcpyAsync(dst_base + (size_t) (w.e - e_first) * t.expert_bytes, base, len,
++                                      cudaMemcpyHostToDevice, st);
++                if (err == cudaSuccess) {
++                    for (size_t k = 0; k < w.n; k++) {
++                        served[(size_t) (w.e + (int) k)] = 1;
++                    }
++                }
++            } else {
++                for (size_t k = 0; k < w.n && err == cudaSuccess; k++) {
++                    const int ee = w.e + (int) k;
++                    err = cudaMemcpyAsync(dst_base + (size_t) (ee - e_first) * t.expert_bytes, base + k * t.expert_bytes,
++                                          t.expert_bytes, cudaMemcpyHostToDevice, st);
++                    if (err == cudaSuccess) {
++                        served[(size_t) ee] = 1;
++                    }
++                }
++            }
++            if (err == cudaSuccess) {
++                if (pool != nullptr && !pool->failed) {
++                    for (size_t k = 0; k < w.n; k++) {
++                        const int ee = w.e + (int) k;
++                        if (pool->expert_slot.find(ee) == pool->expert_slot.end()) {
++                            const int slot = pool_free_slot_locked(*pool, 0);
++                            if (slot >= 0 && pool_sink_active(pool)) {
++                                g_sink_prefill_fills++;
++                            }
++                            if (slot >= 0) {
++                                memcpy(pool->base + (size_t) slot * pool->host_bytes,
++                                       base + k * t.expert_bytes, t.expert_bytes);
++                                pool_slot_assign_locked(*pool, slot, ee);
++                            }
++                        }
++                    }
++                }
++                g_stage_span_reads++;
++                g_stage_span_bytes   += (int64_t) len;
++                g_stage_span_experts += (int64_t) w.n;
++                if (cudaEventRecord(sb->ev, st) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    sb->busy = false;
++                }
++            } else {
++                if (!span_contiguous && cudaEventRecord(sb->ev, st) == cudaSuccess) {
++                    // Partial per-expert H2Ds already queued on `st`; keep `busy` until drained.
++                } else {
++                    (void) cudaGetLastError();
++                    sb->busy = false;
++                }
++            }
++        }
++        return err;
++    };
++
++    cudaError_t err = cudaSuccess;
++    submit_next();
++    while (!inflight.empty() && err == cudaSuccess) {
++        if (readers > 1) {
++            submit_next();
++        }
++        stage_span_batch_t & cur = inflight.front();
++        const int64_t tr = ggml_time_us();
++        pf_read_wait(cur.pending);
++        std::atomic_thread_fence(std::memory_order_acquire);
++        g_stage_span_read_us += ggml_time_us() - tr;
++        err = issue(cur);
++        inflight.pop_front();
++        if (inflight.empty() && err == cudaSuccess && wi < wins.size()) {
++            submit_next();
++        }
++    }
++    while (!inflight.empty()) {
++        stage_span_batch_t & rem = inflight.front();
++        pf_read_wait(rem.pending);
++        for (span_buf_t * sb : rem.bufs) {
++            sb->reading = false;
++            sb->busy    = false;
++        }
++        inflight.pop_front();
++    }
++    return err;
++}
++
+ // ---------------------------------------------------------------------------------------------------------
+ // The placement read queue's two halves (declared beside `pool_dio_read`; defined here because the workers are
+ // the GTT prefill stream's own pool).  Caller holds `g_mutex` for both.
+@@ -17117,20 +17525,35 @@ static void report_locked() {
+         // W4: the coalesced prefill read.  `MiB/read` is the chunk the run structure actually allowed -- if
+         // it sits near 0.7 MiB the missing experts are too fragmented for a span to help (the pool covers
+         // most of the table) and this is the per-expert shape with extra overhead.  `read` is the time inside
+-        // the pread, `wait` the time the two-deep ring had to wait for a previous chunk's copies to drain.
+-        GGML_LOG_INFO("%s: coalesced prefill reads (%s): %lld reads, %.1f MiB (%.2f MiB/read), %lld experts, "
+-                      "%lld us waiting for a ring buffer, fallbacks=%lld\n",
++        // the pread, `wait` the time the ring had to wait for a previous chunk's copies to drain.
++        int span_ring_max_used = 0;
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            if (g_span_used[d] > span_ring_max_used) {
++                span_ring_max_used = g_span_used[d];
++            }
++        }
++        GGML_LOG_INFO("%s: coalesced prefill reads (%s, parallel=%s qd=%d ring=%d): %lld reads, %.1f MiB "
++                      "(%.2f MiB/read), %lld experts, %.1f ms waiting for a ring buffer (%lld us), fallbacks=%lld\n",
+                       __func__, g_pool_dio ? "O_DIRECT" : "buffered pread",
++                      g_pool_stage_span_parallel ? "on" : "off",
++                      g_pool_stage_span_parallel ? pool_fill_qd() : 1,
++                      span_ring_max_used,
+                       (long long) g_stage_span_reads,
+                       (double) g_stage_span_bytes / (1024 * 1024),
+                       g_stage_span_reads > 0
+                           ? (double) g_stage_span_bytes / 1048576.0 / (double) g_stage_span_reads : 0.0,
+-                      (long long) g_stage_span_experts, (long long) g_stage_span_wait_us,
++                      (long long) g_stage_span_experts,
++                      (double) g_stage_span_wait_us / 1000.0, (long long) g_stage_span_wait_us,
+                       (long long) g_stage_span_fallback);
+         if (g_stage_span_bytes > 0) {
+-            GGML_LOG_INFO("%s: coalesced read rate: %.1f MiB/s over %.0f ms of actual reads\n", __func__,
+-                          (double) g_stage_span_bytes / 1048576.0 / ((double) g_stage_span_read_us / 1e6),
+-                          (double) g_stage_span_read_us / 1000.0);
++            GGML_LOG_INFO("%s: coalesced read rate: %.1f MiB/s over %.0f ms of actual reads (bounce %.0f ms, "
++                          "ring_wait %.1f ms, parallel=%s)\n", __func__,
++                          g_stage_span_read_us > 0
++                              ? (double) g_stage_span_bytes / 1048576.0 / ((double) g_stage_span_read_us / 1e6) : 0.0,
++                          (double) g_stage_span_read_us / 1000.0,
++                          (double) g_bounce_read_us / 1000.0,
++                          (double) g_stage_span_wait_us / 1000.0,
++                          g_pool_stage_span_parallel ? "on" : "off");
+         }
+     }
+     if (g_fill_direct_capture > 0) {
+-- 
+2.56.1
+

@@ -1,0 +1,108 @@
+From 162b9ab787e2f1a23d1c507db483947ad2e17688 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 23:07:43 +0800
+Subject: [PATCH] ggml-cuda: delegate prefill pool gather to
+ moe_cache_stage_used_table
+
+When a pageable pool-backed MoE expert table has disk-backed experts
+(neither L1 arena nor L2 pinned host pool), moe_cache_gather_host does
+not inspect routing ids on the host and blindly reads all
+(n_experts - L1 - L2) non-resident experts from disk -- even on
+sub-staging-gate prefill chunks (e.g. 185-189 tokens) and priming chunks
+that only route a fraction of the table.
+
+Add MOE_PREFILL_GATHER_STAGE_USED (default 1, 0 = legacy gather): after
+idempotent moe_cache_table registration, delegate eligible unsplit
+pageable pool-backed prefill gather calls (split_axis < 0,
+gpool->host_bytes == t.expert_bytes, at least one disk-backed expert) to
+moe_cache_stage_used_table via the scheduler's moe_cache_prefill_stream
+fallback so only actually routed missing experts are read from storage.
+
+Pinned-master gather, -sm tensor sliced gather, decode-band ops, and
+100% L1+L2 resident tables keep the legacy gather path unchanged.
+Zero extra VRAM, zero extra pinned RAM, zero extra streams/events.
+Logs delegated_from_gather in report_locked.
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 45 ++++++++++++++++++++++++--
+ 1 file changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 50d41a0c7..b177fab9c 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -1117,6 +1117,8 @@ bool                                g_stage_cache     = true;
+ // Whole-table used-expert prefill staging on the compute stream (`MOE_PREFILL_STAGE_USED=1`, default on;
+ // `=0` restores the legacy fragmented `copy_experts` loop verbatim).
+ bool                                g_prefill_stage_used     = true;
++bool                                g_prefill_gather_stage_used = true; // MOE_PREFILL_GATHER_STAGE_USED=0: legacy gather
++int64_t                             g_gather_delegated_stage_used = 0;
+ int64_t                             g_stage_used_calls       = 0;
+ int64_t                             g_stage_used_experts     = 0;
+ int64_t                             g_stage_used_arena       = 0;
+@@ -2267,6 +2269,7 @@ void parse_env() {
+     g_pool_cold_multidev = env_int("MOE_HOST_POOL_COLD_MULTIDEV", 1) != 0;
+     g_stage_cache = env_int("GGML_MOE_CACHE_STAGE", 1) != 0;
+     g_prefill_stage_used = env_int("MOE_PREFILL_STAGE_USED", 1) != 0;
++    g_prefill_gather_stage_used = env_int("MOE_PREFILL_GATHER_STAGE_USED", 1) != 0;
+     g_prefill_zero_copy_l1 = env_int("MOE_PREFILL_ZERO_COPY_L1", 1) != 0;
+     // Admission: `touch` (measured best at every arena size): a first-touch expert is served cold and
+     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
+@@ -13177,6 +13180,41 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+                         gpool = p;
+                     }
+                 }
++                if (!master_readable && gpool != nullptr && g_enabled && g_prefill_stage_used &&
++                    g_prefill_gather_stage_used && !g_gtt_arena && split_axis < 0 &&
++                    device >= 0 && device < GGML_CUDA_MAX_DEVICES &&
++                    n_tok > (int64_t) moe_cache_max_tok_dev(device) &&
++                    weight_cpy->data != nullptr && (int64_t) t.n_experts == weight_cpy->ne[2] &&
++                    weight_cpy->nb[2] > 0 && (size_t) weight_cpy->nb[2] == t.expert_bytes &&
++                    t.device == device && t.n_experts == n_experts &&
++                    t.expert_bytes == expert_bytes && t.host_bytes == expert_bytes &&
++                    gpool->host_bytes == t.expert_bytes &&
++                    t.n_slices == 0 && t.host_pitch == 0 && t.src_off == 0 &&
++                    t.host != nullptr && table_master_pageable(t)) {
++                    // Delegate prefill pool-backed gather to `moe_cache_stage_used_table` when any
++                    // expert is disk-backed (neither L1 nor L2).  Otherwise `moe_cache_gather_host`
++                    // blindly reads all `n_experts - L1 - L2` non-resident experts from disk even on
++                    // sub-staging-gate chunks (e.g. 185-189 tok) that only route a fraction of them.
++                    const bool arena_ok = t.arena != nullptr && t.slots > 0 && !t.fill_failed;
++                    bool has_disk_expert = false;
++                    for (int e = 0; e < n_experts; e++) {
++                        if (arena_ok && t.expert_slot.find(e) != t.expert_slot.end()) {
++                            continue;
++                        }
++                        const auto pit = gpool->expert_slot.find(e);
++                        if (pit != gpool->expert_slot.end() && pit->second >= 0 && pit->second < gpool->slots &&
++                            (size_t) pit->second < gpool->slot_state.size() &&
++                            gpool->slot_state[(size_t) pit->second] == 1) {
++                            continue;
++                        }
++                        has_disk_expert = true;
++                        break;
++                    }
++                    if (has_disk_expert) {
++                        g_gather_delegated_stage_used++;
++                        return false;
++                    }
++                }
+             }
+             if (!master_readable && gpool == nullptr) {
+                 return false;
+@@ -18378,9 +18416,10 @@ static void report_locked() {
+                       (long long) g_prs_rebuilds);
+     }
+     if (g_stage_used_calls > 0) {
+-        GGML_LOG_INFO("%s: prefill_stage_used: calls=%lld used_experts=%lld arena=%lld l2=%lld disk=%lld "
+-                      "unused_tail_runs=%lld time=%.1f ms\n",
+-                      __func__, (long long) g_stage_used_calls, (long long) g_stage_used_experts,
++        GGML_LOG_INFO("%s: prefill_stage_used: calls=%lld (delegated_from_gather=%lld) used_experts=%lld "
++                      "arena=%lld l2=%lld disk=%lld unused_tail_runs=%lld time=%.1f ms\n",
++                      __func__, (long long) g_stage_used_calls, (long long) g_gather_delegated_stage_used,
++                      (long long) g_stage_used_experts,
+                       (long long) g_stage_used_arena, (long long) g_stage_used_l2,
+                       (long long) g_stage_used_disk, (long long) g_stage_used_unused_tail_runs,
+                       (double) g_stage_used_us / 1000.0);
+-- 
+2.56.1
+

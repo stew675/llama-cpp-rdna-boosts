@@ -1,0 +1,3010 @@
+From cd59ad9de526bb49c99ffe3fa635b1417e0d89b9 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sun, 20 Dec 2026 17:10:42 +0800
+Subject: [PATCH] ggml-cuda: prefill zero-copy L1 hot experts in MMQ and MMB
+ (MOE_PREFILL_ZERO_COPY_L1)
+
+---
+ .../ggml-cuda/ggml-cuda-moe-cache-hooks.cu    |   3 +
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu      |  29 +-
+ ggml/src/ggml-cuda/mm.cu                      |  30 +-
+ ggml/src/ggml-cuda/mmb.cu                     | 293 +++++---
+ ggml/src/ggml-cuda/mmb.cuh                    |  12 +-
+ ggml/src/ggml-cuda/mmq-config.cuh             |   7 +
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu          | 224 ++++--
+ ggml/src/ggml-cuda/mmq-moe-kq.cu              |  14 +-
+ ggml/src/ggml-cuda/mmq-moe-kq.cuh             |   2 +
+ ggml/src/ggml-cuda/mmq.cu                     |  36 +-
+ ggml/src/ggml-cuda/mmq.cuh                    | 107 ++-
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 686 ++++++++++++++++--
+ ggml/src/ggml-cuda/moe-expert-cache.h         |  26 +-
+ 13 files changed, 1212 insertions(+), 257 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+index 05c421b28..c9dede3a5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-moe-cache-hooks.cu
+@@ -227,6 +227,9 @@ void ggml_backend_cuda_stage_wait(ggml_backend_t backend, ggml_backend_event_t e
+ void ggml_backend_cuda_stage_d2d(ggml_backend_t backend, void * dst, const void * src, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_cuda_set_device(cuda_ctx->device);
++    if (moe_cache_has_prefill_l1_staged()) {
++        moe_cache_materialize_prefill_l1(src, cuda_ctx->device, cuda_ctx->stream());
++    }
+     CUDA_CHECK(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index bf06e845c..91f203349 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5093,16 +5093,31 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                 ggml_tensor src0_c, ids_c, gate_c;
+                 const moe_cache_serve_status serve = moe_cache_fusion_serve(
+                     glu, up->src[0], gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
+-                    &src0_c, &ids_c, &gate_c);
++                    &src0_c, &ids_c, &gate_c, /*keep_prefill_l1=*/true);
+                 if (serve == MOE_CACHE_SERVE_MIXED) {
+                     moe_cache_fusion_launched(serve, 0);
+                     return 0;
+                 }
+-                if (serve == MOE_CACHE_SERVE_IN_PLACE) {
+-                    ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, &gate_c, &src0_c, src1, &ids_c, glu);
+-                } else {
+-                    ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, gate->src[0], up->src[0], src1, ids, glu);
++                const ggml_tensor * gw_use  = (serve == MOE_CACHE_SERVE_IN_PLACE) ? &gate_c : gate->src[0];
++                const ggml_tensor * uw_use  = (serve == MOE_CACHE_SERVE_IN_PLACE) ? &src0_c : up->src[0];
++                const ggml_tensor * ids_use = (serve == MOE_CACHE_SERVE_IN_PLACE) ? &ids_c  : ids;
++                const void *    l1_arena_g = nullptr;
++                const int32_t * l1_prs_g   = nullptr;
++                int             l1_slots_g = 0;
++                const void *    l1_arena_u = nullptr;
++                const int32_t * l1_prs_u   = nullptr;
++                int             l1_slots_u = 0;
++                if (moe_cache_has_prefill_l1_staged()) {
++                    if (!moe_cache_get_prefill_l1(gw_use, cuda_ctx->device, &l1_arena_g, &l1_prs_g, &l1_slots_g, nullptr)) {
++                        moe_cache_materialize_prefill_l1(gw_use->data, cuda_ctx->device, cuda_ctx->stream());
++                    }
++                    if (!moe_cache_get_prefill_l1(uw_use, cuda_ctx->device, &l1_arena_u, &l1_prs_u, &l1_slots_u, nullptr)) {
++                        moe_cache_materialize_prefill_l1(uw_use->data, cuda_ctx->device, cuda_ctx->stream());
++                    }
+                 }
++                ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, gw_use, uw_use, src1, ids_use, glu,
++                                             l1_arena_g, l1_prs_g, l1_slots_g,
++                                             l1_arena_u, l1_prs_u, l1_slots_u);
+                 moe_cache_fusion_launched(serve, 0);
+                 return 2;   // the GLU at i + 2 is the last node the launch writes
+             }
+@@ -5176,7 +5191,7 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                 ggml_tensor src0_c, ids_c, gate_c;
+                 const moe_cache_serve_status serve = ids == nullptr ? MOE_CACHE_SERVE_NONE : moe_cache_fusion_serve(
+                     glu, src0, gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
+-                    &src0_c, &ids_c, &gate_c);
++                    &src0_c, &ids_c, &gate_c, /*keep_prefill_l1=*/true);
+                 if (serve == MOE_CACHE_SERVE_MIXED) {
+                     moe_cache_fusion_launched(serve, 1);
+                     return 0;
+@@ -5222,7 +5237,7 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+                 ggml_tensor src0_c, ids_c, gate_c;
+                 const moe_cache_serve_status serve = moe_cache_fusion_serve(
+                     glu, src0, gate->src[0], ids, cuda_ctx->device, cuda_ctx->stream(),
+-                    &src0_c, &ids_c, &gate_c);
++                    &src0_c, &ids_c, &gate_c, /*keep_prefill_l1=*/true);
+                 if (serve == MOE_CACHE_SERVE_MIXED) {
+                     moe_cache_fusion_launched(serve, 1);
+                     return 0;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 3bf5e2f43..287434fed 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1371,6 +1371,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         if (ggml_is_quantized(src0->type)) {
+             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
+             if (ne2 <= mmvq_mmid_max) {
++                if (moe_cache_has_prefill_l1_staged()) {
++                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++                }
+                 // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
+                 const bool fold = scale_fold && ctx.mwr_fold_experts != dst && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
+                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+@@ -1378,11 +1381,17 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             }
+         } else if (src0->type == GGML_TYPE_F8_E4M3 &&
+                 ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
++            if (moe_cache_has_prefill_l1_staged()) {
++                moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++            }
+             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+             return false;
+         } else if (ne2 <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1)) {
+             // MMVF reads src0 in pairs of values, so it needs an even number of columns
+             if (GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0) {
++                if (moe_cache_has_prefill_l1_staged()) {
++                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++                }
+                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+                 return false;
+             }
+@@ -1391,12 +1400,23 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+         // upstream's few-row MMQ (#32065) is NVIDIA-only (mmq-few.cu is compiled out under HIP), and MMB is
+         // RDNA-only, so the two predicates are disjoint by backend; upstream's keeps its precedence.
+         if (use_mmq_few) {
++            if (moe_cache_has_prefill_l1_staged()) {
++                moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++            }
+             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+             return false;
+         }
+ 
+         if (ggml_cuda_mmb_supported_mmid(src0, src1, ids, dst)) {
+-            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst);
++            const void *    l1_arena = nullptr;
++            const int32_t * l1_prs   = nullptr;
++            int             l1_slots = 0;
++            if (moe_cache_has_prefill_l1_staged()) {
++                if (!moe_cache_get_prefill_l1(src0, ctx.device, &l1_arena, &l1_prs, &l1_slots, nullptr)) {
++                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++                }
++            }
++            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst, l1_arena, l1_prs, l1_slots);
+             return false;
+         }
+ 
+@@ -1405,12 +1425,20 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             return scale_fold;
+         }
+ 
++        if (moe_cache_has_prefill_l1_staged()) {
++            moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++        }
++
+         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
+             return false;
+         }
+     }
+ 
++    if (moe_cache_has_prefill_l1_staged()) {
++        moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
++    }
++
+     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+     cudaStream_t stream = ctx.stream();
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 9fefc3835..7f9e07df3 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -3,6 +3,7 @@
+ #include "common.cuh"
+ #include "common-rdna-host.cuh"
+ #include "mmb.cuh"
++#include "moe-expert-cache.h"
+ #include "unary.cuh"
+ #include <unordered_map>
+ #include <map>
+@@ -1380,7 +1381,8 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+ mmb_routed_kernel(const uint8_t * __restrict__ W, const size_t expert_bytes, const uint16_t * __restrict__ Xh, float * __restrict__ D,
+         uint16_t * __restrict__ Dh, const bool store_f32,
+         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ bounds,
+-        const uint32_t * __restrict__ desc, const int M, const int K) {
++        const uint32_t * __restrict__ desc, const int M, const int K,
++        const uint8_t * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0) {
+     __shared__ __align__(16) uint16_t As[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
+     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
+     const uint32_t dsc = desc[blockIdx.y];
+@@ -1389,7 +1391,11 @@ mmb_routed_kernel(const uint8_t * __restrict__ W, const size_t expert_bytes, con
+     const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
+     const int m0 = blockIdx.x * BM;
+     const size_t wrow_bytes = WTYPE == 3 ? (size_t)(K / 256) * 144 : WTYPE == 4 ? (size_t)(K / 32) * 24 : WTYPE == 5 ? (size_t)(K / 256) * 110 : WTYPE == 6 ? (size_t)(K / 256) * 176 : WTYPE == 7 ? (size_t)(K / 256) * 210 : WTYPE == 8 ? (size_t)(K / 256) * 136 : WTYPE == 9 ? (size_t)(K / 256) * 110 : WTYPE == 10 ? (size_t)(K / 256) * 98 : WTYPE == 11 ? (size_t)(K / 32) * 18 : WTYPE == 12 ? (size_t)(K / 32) * 20 : WTYPE == 13 ? (size_t)(K / 32) * 22 : (WTYPE == 14 || WTYPE == 20) ? (size_t)(K / 32) * 17 : (WTYPE == 15 || WTYPE == 19) ? (size_t)(K / 64) * 36 : WTYPE == 16 ? (size_t)(K / 256) * 82 : WTYPE == 17 ? (size_t)(K / 256) * 74 : WTYPE == 18 ? (size_t)(K / 256) * 66 : WTYPE == 1 ? (size_t)(K / 32) * 34 : (size_t)(K / 32) * 18;
+-    mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>(W + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
++    const int slot = (prs != nullptr && W_arena != nullptr) ? prs[e] : -1;
++    const uint8_t * W_e = (slot >= 0 && slot < prs_slots)
++        ? (W_arena + (size_t) slot * expert_bytes)
++        : (W + (size_t) e * expert_bytes);
++    mmb_tile_gemm<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>(W_e + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
+         [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, As, Bs);
+ }
+ 
+@@ -1596,7 +1602,9 @@ __global__ void __launch_bounds__(MMB_NT, 2)
+ mmb_routed_glu_kernel(const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu, const size_t expert_bytes, const uint16_t * __restrict__ Xh,
+         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
+         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ bounds,
+-        const uint32_t * __restrict__ desc, const int M, const int K) {
++        const uint32_t * __restrict__ desc, const int M, const int K,
++        const uint8_t * __restrict__ Wg_arena = nullptr, const int32_t * __restrict__ prs_g = nullptr, const int prs_slots_g = 0,
++        const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0) {
+     __shared__ __align__(16) uint16_t Ag[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
+     __shared__ __align__(16) uint16_t Au[(DBUF ? 2 : 1) * BM * MMB_LDS_STRIDE];
+     __shared__ __align__(16) uint16_t Bs[(DBUF2 ? 2 : 1) * BN * MMB_LDS_STRIDE];
+@@ -1606,7 +1614,15 @@ mmb_routed_glu_kernel(const uint8_t * __restrict__ Wg, const uint8_t * __restric
+     const int r0 = bounds[e] + jt * BN, cnt = bounds[e + 1] - r0;
+     const int m0 = blockIdx.x * BM;
+     const size_t wrow_bytes = WTYPE == 3 ? (size_t)(K / 256) * 144 : WTYPE == 4 ? (size_t)(K / 32) * 24 : WTYPE == 5 ? (size_t)(K / 256) * 110 : WTYPE == 6 ? (size_t)(K / 256) * 176 : WTYPE == 7 ? (size_t)(K / 256) * 210 : WTYPE == 8 ? (size_t)(K / 256) * 136 : WTYPE == 9 ? (size_t)(K / 256) * 110 : WTYPE == 10 ? (size_t)(K / 256) * 98 : WTYPE == 11 ? (size_t)(K / 32) * 18 : WTYPE == 12 ? (size_t)(K / 32) * 20 : WTYPE == 13 ? (size_t)(K / 32) * 22 : (WTYPE == 14 || WTYPE == 20) ? (size_t)(K / 32) * 17 : (WTYPE == 15 || WTYPE == 19) ? (size_t)(K / 64) * 36 : WTYPE == 16 ? (size_t)(K / 256) * 82 : WTYPE == 17 ? (size_t)(K / 256) * 74 : WTYPE == 18 ? (size_t)(K / 256) * 66 : WTYPE == 1 ? (size_t)(K / 32) * 34 : (size_t)(K / 32) * 18;
+-    mmb_tile_gemm_glu<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>(Wg + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, Wu + (size_t)e * expert_bytes + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
++    const int sg = (prs_g != nullptr && Wg_arena != nullptr) ? prs_g[e] : -1;
++    const int su = (prs_u != nullptr && Wu_arena != nullptr) ? prs_u[e] : -1;
++    const uint8_t * Wg_e = (sg >= 0 && sg < prs_slots_g)
++        ? (Wg_arena + (size_t) sg * expert_bytes)
++        : (Wg + (size_t) e * expert_bytes);
++    const uint8_t * Wu_e = (su >= 0 && su < prs_slots_u)
++        ? (Wu_arena + (size_t) su * expert_bytes)
++        : (Wu + (size_t) e * expert_bytes);
++    mmb_tile_gemm_glu<BM, BN, WTM, WTN, WTYPE, true, DBUF, DBUF2>(Wg_e + (size_t)m0 * wrow_bytes, Wu_e + (size_t)m0 * wrow_bytes, wrow_bytes, M - m0, Xh, K,
+         [&](int i) { return (i < cnt) ? ids_src[r0 + i] : -1; }, D, Dh, store_f32, M, [&](int i) { return (i < cnt) ? ids_dst[r0 + i] : -1; }, m0, cnt, Ag, Au, Bs);
+ }
+ 
+@@ -6244,7 +6260,8 @@ __global__ void mmb_routed_exact_gemm_kernel(
+         const int32_t  * __restrict__ ids_src, const int32_t * __restrict__ ids_dst,
+         const int32_t  * __restrict__ bounds, const uint32_t * __restrict__ desc,
+         float * __restrict__ D, uint16_t * __restrict__ Dh, const bool store_f32,
+-        const int M, const int K, const int nrows_x) {
++        const int M, const int K, const int nrows_x,
++        const uint8_t  * __restrict__ W_arena = nullptr, const int32_t * __restrict__ prs = nullptr, const int prs_slots = 0) {
+ #if defined(RDNA4) || defined(RDNA3)
+     static_assert((BM == 128 && BN == 128) || (BM == 64 && BN == 64) || (BM == 64 && BN == 32), "supported routed exact tile geometries");
+     constexpr int BK = 64, LD = BK + 8;
+@@ -6276,7 +6293,11 @@ __global__ void mmb_routed_exact_gemm_kernel(
+     const bool valid_x = !is_w && (r < BN) && (r < cnt);
+     const int nb64 = K >> 6;
+     const size_t w_row_bytes = WTYPE == 0 ? (size_t)(K / 32) * 18u : (size_t)(K / 256) * 136u;
+-    const uint8_t * w_row_ptr = W + (size_t)e * expert_bytes + (size_t)row_m * w_row_bytes;
++    const int slot = (prs != nullptr && W_arena != nullptr) ? prs[e] : -1;
++    const uint8_t * W_e = (slot >= 0 && slot < prs_slots)
++        ? (W_arena + (size_t) slot * expert_bytes)
++        : (W + (size_t) e * expert_bytes);
++    const uint8_t * w_row_ptr = W_e + (size_t)row_m * w_row_bytes;
+     const int src_row = valid_x ? ids_src[r0 + r] : 0;
+ 
+     v8f acc[2][TN];
+@@ -6453,6 +6474,7 @@ __global__ void mmb_routed_exact_gemm_kernel(
+     GGML_UNUSED(W); GGML_UNUSED(expert_bytes); GGML_UNUSED(X); GGML_UNUSED(Sx);
+     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(desc);
+     GGML_UNUSED(D); GGML_UNUSED(Dh); GGML_UNUSED(store_f32); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(nrows_x);
++    GGML_UNUSED(W_arena); GGML_UNUSED(prs); GGML_UNUSED(prs_slots);
+ #endif
+ }
+ 
+@@ -6464,7 +6486,9 @@ __global__ void mmb_routed_exact_glu_kernel(
+         const int32_t * __restrict__ ids_src, const int32_t * __restrict__ ids_dst,
+         const int32_t * __restrict__ bounds, const uint32_t * __restrict__ desc,
+         float * __restrict__ D_glu, uint16_t * __restrict__ Dh, const bool store_f32,
+-        const int M, const int K, const int nrows_x) {
++        const int M, const int K, const int nrows_x,
++        const uint8_t * __restrict__ Wg_arena = nullptr, const int32_t * __restrict__ prs_g = nullptr, const int prs_slots_g = 0,
++        const uint8_t * __restrict__ Wu_arena = nullptr, const int32_t * __restrict__ prs_u = nullptr, const int prs_slots_u = 0) {
+ #if defined(RDNA4) || defined(RDNA3)
+     static_assert(BN == 128 || BN == 64 || BN == 32, "supported routed exact GLU tile widths");
+     constexpr int BM = 64, BK = 64, LD = BK + 8;
+@@ -6498,7 +6522,15 @@ __global__ void mmb_routed_exact_glu_kernel(
+     const bool valid_x = is_x && r_t < BN && r_t < cnt;
+     const int nb64 = K >> 6;
+     const size_t w_row_bytes = WTYPE == 0 ? (size_t)(K / 32) * 18u : (size_t)(K / 256) * 136u;
+-    const uint8_t * w_row_ptr = (is_up ? Wu : Wg) + (size_t)e * expert_bytes + (size_t)row_m * w_row_bytes;
++    const int sg = (prs_g != nullptr && Wg_arena != nullptr) ? prs_g[e] : -1;
++    const int su = (prs_u != nullptr && Wu_arena != nullptr) ? prs_u[e] : -1;
++    const uint8_t * Wg_e = (sg >= 0 && sg < prs_slots_g)
++        ? (Wg_arena + (size_t) sg * expert_bytes)
++        : (Wg + (size_t) e * expert_bytes);
++    const uint8_t * Wu_e = (su >= 0 && su < prs_slots_u)
++        ? (Wu_arena + (size_t) su * expert_bytes)
++        : (Wu + (size_t) e * expert_bytes);
++    const uint8_t * w_row_ptr = (is_up ? Wu_e : Wg_e) + (size_t)row_m * w_row_bytes;
+     const int src_row = valid_x ? ids_src[r0 + r_t] : 0;
+ 
+     v8f acc_g[TN], acc_u[TN];
+@@ -6688,6 +6720,8 @@ __global__ void mmb_routed_exact_glu_kernel(
+     GGML_UNUSED(Wg); GGML_UNUSED(Wu); GGML_UNUSED(expert_bytes); GGML_UNUSED(X); GGML_UNUSED(Sx);
+     GGML_UNUSED(ids_src); GGML_UNUSED(ids_dst); GGML_UNUSED(bounds); GGML_UNUSED(desc);
+     GGML_UNUSED(D_glu); GGML_UNUSED(Dh); GGML_UNUSED(store_f32); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(nrows_x);
++    GGML_UNUSED(Wg_arena); GGML_UNUSED(prs_g); GGML_UNUSED(prs_slots_g);
++    GGML_UNUSED(Wu_arena); GGML_UNUSED(prs_u); GGML_UNUSED(prs_slots_u);
+ #endif
+ }
+ 
+@@ -6695,22 +6729,23 @@ static void mmb_routed_exact_gemm_launch(const ggml_tensor * w, cudaStream_t str
+         const uint8_t * W, const size_t eb, const uint8_t * X, const float2 * Sx,
+         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+         const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
+-        const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev) {
++        const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev,
++        const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0) {
+     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 63) / 64, nsmall_max);
+     if (w->type == GGML_TYPE_IQ4_NL) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4nl_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4nl_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 0><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 0><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x);
++        mmb_routed_exact_gemm_kernel<128, 128, 0><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel< 64,  32, 0><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_gemm_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4xs_gemm_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_gemm_kernel<128, 128, 1><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x);
+-        mmb_routed_exact_gemm_kernel< 64,  32, 1><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x);
++        mmb_routed_exact_gemm_kernel<128, 128, 1><<<gbig,   256, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
++        mmb_routed_exact_gemm_kernel< 64,  32, 1><<<gsmall, 128, 0, stream>>>(W, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, W_arena, prs, prs_slots);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+@@ -6719,22 +6754,24 @@ static void mmb_routed_exact_glu_launch(const ggml_tensor * gw, cudaStream_t str
+         const uint8_t * Wg, const uint8_t * Wu, const size_t eb, const uint8_t * X, const float2 * Sx,
+         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+         const uint32_t * desc_big, const uint32_t * desc_small, float * D, uint16_t * Dh, const bool store_f32,
+-        const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev) {
++        const int M, const int K, const int nrows_x, const int nbig_max, const int nsmall_max, const int dev,
++        const uint8_t * Wg_arena = nullptr, const int32_t * prs_g = nullptr, const int prs_slots_g = 0,
++        const uint8_t * Wu_arena = nullptr, const int32_t * prs_u = nullptr, const int prs_slots_u = 0) {
+     dim3 gbig((M + 63) / 64, nbig_max), gsmall((M + 63) / 64, nsmall_max);
+     if (gw->type == GGML_TYPE_IQ4_NL) {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4nl_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4nl_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 0><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x);
+-        mmb_routed_exact_glu_kernel< 32, 0><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x);
++        mmb_routed_exact_glu_kernel<128, 0><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel< 32, 0><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else {
+         if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+             g_mmb_routed_exact_census[dev].iq4xs_glu_big.fetch_add(1, std::memory_order_relaxed);
+             g_mmb_routed_exact_census[dev].iq4xs_glu_small.fetch_add(1, std::memory_order_relaxed);
+         }
+-        mmb_routed_exact_glu_kernel<128, 1><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x);
+-        mmb_routed_exact_glu_kernel< 32, 1><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x);
++        mmb_routed_exact_glu_kernel<128, 1><<<gbig,   256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_big,   D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_exact_glu_kernel< 32, 1><<<gsmall, 256, 0, stream>>>(Wg, Wu, eb, X, Sx, ids_src, ids_dst, bounds, desc_small, D, Dh, store_f32, M, K, nrows_x, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+@@ -7678,6 +7715,36 @@ bool ggml_cuda_mmb_reads_bf16_act(const ggml_tensor * src0, const ggml_tensor *
+     return mmb_tiny_m_f32_ok(src0->ne[0], src0->ne[1]);
+ }
+ 
++bool ggml_cuda_mmb_routed_weight_ok(int device, ggml_type wtype, int64_t K, int64_t E,
++                                    const void * arena_ptr, size_t expert_stride) {
++    if (!mmb_enabled() || !mmb_routed_flag() || !mmb_wtype_ok(wtype)) {
++        return false;
++    }
++    const int dev = device >= 0 ? device : ggml_cuda_get_device();
++    const int cc  = (dev >= 0 && dev < ggml_cuda_info().device_count) ? ggml_cuda_info().devices[dev].cc : 0;
++    if (GGML_CUDA_CC_IS_RDNA3(cc)) {
++        if (wtype != GGML_TYPE_IQ4_NL && wtype != GGML_TYPE_IQ4_XS) {
++            return false;
++        }
++        const uintptr_t amask = wtype == GGML_TYPE_IQ4_XS ? 7u : 3u;
++        if (arena_ptr != nullptr && ((uintptr_t) arena_ptr & amask) != 0u) {
++            return false;
++        }
++        if (wtype == GGML_TYPE_IQ4_XS && (expert_stride & 7u) != 0u) {
++            return false;
++        }
++    }
++    if (K <= 0 || K % 64 != 0 || E < 1 || E > 1024) {
++        return false;
++    }
++    if ((wtype == GGML_TYPE_Q4_K || wtype == GGML_TYPE_Q5_K || wtype == GGML_TYPE_Q6_K || wtype == GGML_TYPE_Q3_K ||
++         wtype == GGML_TYPE_IQ4_XS || wtype == GGML_TYPE_IQ3_S || wtype == GGML_TYPE_IQ3_XXS ||
++         wtype == GGML_TYPE_IQ2_S || wtype == GGML_TYPE_IQ2_XS || wtype == GGML_TYPE_IQ2_XXS) && K % 256 != 0) {
++        return false;
++    }
++    return true;
++}
++
+ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
+     if (!mmb_enabled() || !mmb_routed_flag() || !src0 || !src1 || !ids || !dst) return false;
+     const bool wtype = mmb_wtype_ok(src0->type);
+@@ -8139,65 +8206,67 @@ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ static void mmb_routed_kernel_dispatch(const ggml_tensor * w, dim3 gbig, dim3 gsmall, cudaStream_t stream,
+         const uint8_t * W, const size_t eb, const uint16_t * xhp, float * D, uint16_t * Dh, const bool store_f32,
+         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+-        const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
++        const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int,
++        const uint8_t * W_arena = nullptr, const int32_t * prs = nullptr, const int prs_slots = 0) {
+     if (w->type == GGML_TYPE_Q4_K) {
+-        mmb_routed_kernel<128, 128, 32, 64, 3><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 3><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q5_1) {
+-        mmb_routed_kernel<128, 128, 32, 64, 4><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 4><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 4><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 4><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_IQ3_S) {
+-        mmb_routed_kernel<128, 128, 32, 64, 5><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 5><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 5><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 5><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q8_0) {
+-        mmb_routed_kernel<128, 128, 32, 64, 1><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 1><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 1><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 1><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q5_K) {
+-        mmb_routed_kernel<128, 128, 32, 64, 6><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 6><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 6><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 6><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q6_K) {
+-        mmb_routed_kernel<128, 128, 32, 64, 7><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 7><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 7><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 7><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_IQ4_XS) {
+-        mmb_routed_kernel<128, 128, 32, 64, 8><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 8><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 8><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 8><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q3_K) {
+-        mmb_routed_kernel<128, 128, 32, 64, 9><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 9><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 9><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 9><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_IQ3_XXS) {
+-        mmb_routed_kernel<128, 128, 32, 64, 10><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 10><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 10><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 10><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q4_0) {
+-        mmb_routed_kernel<128, 128, 32, 64, 11><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 11><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 11><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 11><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q4_1) {
+-        mmb_routed_kernel<128, 128, 32, 64, 12><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 12><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 12><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 12><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_Q5_0) {
+-        mmb_routed_kernel<128, 128, 32, 64, 13><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 13><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 13><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 13><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_MXFP4) {
+-        { if (mmb_fp4_perm()) mmb_routed_kernel<128, 128, 32, 64, 14><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_kernel<128, 128, 32, 64, 20><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
+-        { if (mmb_fp4_perm()) mmb_routed_kernel<128,  32, 32, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_kernel<128,  32, 32, 16, 20><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
++        { if (mmb_fp4_perm()) mmb_routed_kernel<128, 128, 32, 64, 14><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots); else mmb_routed_kernel<128, 128, 32, 64, 20><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots); }
++        { if (mmb_fp4_perm()) mmb_routed_kernel<128,  32, 32, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots); else mmb_routed_kernel<128,  32, 32, 16, 20><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots); }
+     } else if (w->type == GGML_TYPE_NVFP4) {
+-        { if (mmb_fp4_perm()) mmb_routed_kernel<128, 128, 32, 64, 15><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_kernel<128, 128, 32, 64, 19><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
+-        { if (mmb_fp4_perm()) mmb_routed_kernel<128,  32, 32, 16, 15><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_kernel<128,  32, 32, 16, 19><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
++        { if (mmb_fp4_perm()) mmb_routed_kernel<128, 128, 32, 64, 15><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots); else mmb_routed_kernel<128, 128, 32, 64, 19><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots); }
++        { if (mmb_fp4_perm()) mmb_routed_kernel<128,  32, 32, 16, 15><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots); else mmb_routed_kernel<128,  32, 32, 16, 19><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots); }
+     } else if (w->type == GGML_TYPE_IQ2_S) {
+-        mmb_routed_kernel<128, 128, 32, 64, 16><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 16><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 16><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 16><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_IQ2_XS) {
+-        mmb_routed_kernel<128, 128, 32, 64, 17><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 17><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 17><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 17><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else if (w->type == GGML_TYPE_IQ2_XXS) {
+-        mmb_routed_kernel<128, 128, 32, 64, 18><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 18><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 18><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 18><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     } else {
+-        mmb_routed_kernel<128, 128, 32, 64, 0><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_kernel<128,  32, 32, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_kernel<128, 128, 32, 64, 0><<<gbig,   MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, W_arena, prs, prs_slots);
++        mmb_routed_kernel<128,  32, 32, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(W, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, W_arena, prs, prs_slots);
+     }
+ }
+ 
+-void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
++        const void * l1_arena, const int32_t * l1_prs, int l1_slots) {
+     mmb_fp8_invalidate_tensor(ctx, dst);
+     cudaStream_t stream = ctx.stream();
+     const int K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
+@@ -8241,13 +8310,21 @@ void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor
+ #if defined(GGML_USE_HIP)
+     if (exact_gfx11) {
+         const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
++        if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, nullptr, /*count_hit=*/false)) {
++            l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0;
++        }
+         mmb_routed_exact_gemm_launch(src0, stream, W, eb, act.first, act.second, ids_src1.get(), ids_dst.get(), bounds.get(),
+-            desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev);
++            desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
++            (const uint8_t *) l1_arena, l1_prs, l1_slots);
+         return;
+     }
+ #endif
++    if (l1_prs != nullptr && !moe_cache_get_prefill_l1(src0, dev, &l1_arena, &l1_prs, &l1_slots, nullptr, /*count_hit=*/false)) {
++        l1_arena = nullptr; l1_prs = nullptr; l1_slots = 0;
++    }
+     dim3 gbig((M + 127) / 128, nbig_max), gsmall((M + 127) / 128, nsmall_max);
+-    mmb_routed_kernel_dispatch(src0, gbig, gsmall, stream, W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), desc_small.get(), M, K, BN, BN_SMALL);
++    mmb_routed_kernel_dispatch(src0, gbig, gsmall, stream, W, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), desc_small.get(), M, K, BN, BN_SMALL,
++        (const uint8_t *) l1_arena, l1_prs, l1_slots);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+@@ -8268,65 +8345,69 @@ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw,
+ static void mmb_routed_glu_kernel_dispatch(const ggml_tensor * gw, dim3 gbig, dim3 gsmall, cudaStream_t stream,
+         const uint8_t * Wg, const uint8_t * Wu, const size_t eb, const uint16_t * xhp, float * D, uint16_t * Dh, const bool store_f32,
+         const int32_t * ids_src, const int32_t * ids_dst, const int32_t * bounds,
+-        const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int) {
++        const uint32_t * desc_big, const uint32_t * desc_small, const int M, const int K, const int, const int,
++        const uint8_t * Wg_arena = nullptr, const int32_t * prs_g = nullptr, const int prs_slots_g = 0,
++        const uint8_t * Wu_arena = nullptr, const int32_t * prs_u = nullptr, const int prs_slots_u = 0) {
+     if (gw->type == GGML_TYPE_Q4_K) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 3><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 3><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 3><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q5_1) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 4><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 4><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 4><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 4><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_IQ3_S) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 5><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 5><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 5><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 5><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q8_0) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 1><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 1><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 1><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 1><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q5_K) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 6><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 6><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 6><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 6><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q6_K) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 7><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 7><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 7><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 7><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_IQ4_XS) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 8><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 8><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 8><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 8><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q3_K) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 9><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 9><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 9><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 9><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_IQ3_XXS) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 10><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 10><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 10><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 10><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q4_0) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 11><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 11><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 11><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 11><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q4_1) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 12><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 12><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 12><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 12><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_Q5_0) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 13><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 13><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 13><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 13><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_MXFP4) {
+-        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64, 128, 32, 32, 14><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_glu_kernel<64, 128, 32, 32, 20><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
+-        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64,  32, 16, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_glu_kernel<64,  32, 16, 16, 20><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
++        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64, 128, 32, 32, 14><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); else mmb_routed_glu_kernel<64, 128, 32, 32, 20><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); }
++        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64,  32, 16, 16, 14><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); else mmb_routed_glu_kernel<64,  32, 16, 16, 20><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); }
+     } else if (gw->type == GGML_TYPE_NVFP4) {
+-        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64, 128, 32, 32, 15><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); else mmb_routed_glu_kernel<64, 128, 32, 32, 19><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K); }
+-        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64,  32, 16, 16, 15><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); else mmb_routed_glu_kernel<64,  32, 16, 16, 19><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K); }
++        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64, 128, 32, 32, 15><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); else mmb_routed_glu_kernel<64, 128, 32, 32, 19><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); }
++        { if (mmb_fp4_perm()) mmb_routed_glu_kernel<64,  32, 16, 16, 15><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); else mmb_routed_glu_kernel<64,  32, 16, 16, 19><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u); }
+     } else if (gw->type == GGML_TYPE_IQ2_S) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 16><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 16><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 16><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 16><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_IQ2_XS) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 17><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 17><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 17><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 17><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else if (gw->type == GGML_TYPE_IQ2_XXS) {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 18><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 18><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 18><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 18><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     } else {
+-        mmb_routed_glu_kernel<64, 128, 32, 32, 0><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K);
+-        mmb_routed_glu_kernel<64,  32, 16, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K);
++        mmb_routed_glu_kernel<64, 128, 32, 32, 0><<<gbig,   MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_big,   M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
++        mmb_routed_glu_kernel<64,  32, 16, 16, 0><<<gsmall, MMB_NT, 0, stream>>>(Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src, ids_dst, bounds, desc_small, M, K, Wg_arena, prs_g, prs_slots_g, Wu_arena, prs_u, prs_slots_u);
+     }
+ }
+ 
+-void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu) {
++void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu,
++        const void * l1_arena_g, const int32_t * l1_prs_g, int l1_slots_g,
++        const void * l1_arena_u, const int32_t * l1_prs_u, int l1_slots_u) {
+     mmb_fp8_invalidate_tensor(ctx, glu);
+     cudaStream_t stream = ctx.stream();
+     const int K = (int) gw->ne[0], M = (int) gw->ne[1], E = (int) gw->ne[2];
+@@ -8373,13 +8454,29 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
+ #if defined(GGML_USE_HIP)
+     if (exact_gfx11) {
+         const auto act = mmb_q80_i8_activation(ctx, src1, K, n_rows_x, stream);
++        if (l1_prs_g != nullptr && !moe_cache_get_prefill_l1(gw, dev, &l1_arena_g, &l1_prs_g, &l1_slots_g, nullptr, /*count_hit=*/false)) {
++            l1_arena_g = nullptr; l1_prs_g = nullptr; l1_slots_g = 0;
++        }
++        if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, nullptr, /*count_hit=*/false)) {
++            l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0;
++        }
+         mmb_routed_exact_glu_launch(gw, stream, Wg, Wu, eb, act.first, act.second, ids_src1.get(), ids_dst.get(), bounds.get(),
+-            desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev);
++            desc_big.get(), desc_small.get(), D, Dh, store_f32, M, K, n_rows_x, nbig_max, nsmall_max, dev,
++            (const uint8_t *) l1_arena_g, l1_prs_g, l1_slots_g,
++            (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u);
+         return;
+     }
+ #endif
++    if (l1_prs_g != nullptr && !moe_cache_get_prefill_l1(gw, dev, &l1_arena_g, &l1_prs_g, &l1_slots_g, nullptr, /*count_hit=*/false)) {
++        l1_arena_g = nullptr; l1_prs_g = nullptr; l1_slots_g = 0;
++    }
++    if (l1_prs_u != nullptr && !moe_cache_get_prefill_l1(uw, dev, &l1_arena_u, &l1_prs_u, &l1_slots_u, nullptr, /*count_hit=*/false)) {
++        l1_arena_u = nullptr; l1_prs_u = nullptr; l1_slots_u = 0;
++    }
+     dim3 gbig((M + 63) / 64, nbig_max), gsmall((M + 63) / 64, nsmall_max);
+-    mmb_routed_glu_kernel_dispatch(gw, gbig, gsmall, stream, Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), desc_small.get(), M, K, BN, BN_SMALL);
++    mmb_routed_glu_kernel_dispatch(gw, gbig, gsmall, stream, Wg, Wu, eb, xhp, D, Dh, store_f32, ids_src1.get(), ids_dst.get(), bounds.get(), desc_big.get(), desc_small.get(), M, K, BN, BN_SMALL,
++        (const uint8_t *) l1_arena_g, l1_prs_g, l1_slots_g,
++        (const uint8_t *) l1_arena_u, l1_prs_u, l1_slots_u);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmb.cuh b/ggml/src/ggml-cuda/mmb.cuh
+index cb0961b89..a577017b7 100644
+--- a/ggml/src/ggml-cuda/mmb.cuh
++++ b/ggml/src/ggml-cuda/mmb.cuh
+@@ -4,11 +4,17 @@
+ // MMB: dequant-to-BF16 WMMA GEMM path for IQ4_NL weights on gfx1151 (RDNA3.5). Env-gated: LLAMA_MMB=1, LLAMA_MMB_MIN_T (default 512).
+ bool ggml_cuda_mmb_supported_mm  (const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int device = -1, bool capturing = false);
+ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst);
++// Weight/arch/shape subset of ggml_cuda_mmb_supported_mmid used by the MoE expert cache before
++// skipping L1 arena D2D copies during prefill staging (guarantees gfx1100/gfx1151 non-exact quant
++// types and disabled-MMB configs always receive full staged copies).
++bool ggml_cuda_mmb_routed_weight_ok(int device, ggml_type wtype, int64_t K, int64_t E,
++                                    const void * arena_ptr = nullptr, size_t expert_stride = 0);
+ // MMB takes this dense GEMM and reads its activation via the bf16 activation cache (so the
+ // activation's F32 output is optional).
+ bool ggml_cuda_mmb_reads_bf16_act(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+ void ggml_cuda_mul_mat_mmb   (ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+-void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
++void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
++                              const void * l1_arena = nullptr, const int32_t * l1_prs = nullptr, int l1_slots = 0);
+ void ggml_cuda_mmb_begin_graph();
+ // wip/slab-transient-absorption (step 2b-2): release THIS context's activation cache and producer-slot
+ // buffers at the END of a compute.  They are per-graph anyway (`ggml_cuda_mmb_begin_graph` frees the cache
+@@ -53,7 +59,9 @@ bool ggml_cuda_mmb_res16();
+ bool ggml_cuda_mmb_blk16();
+ bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * lo, const ggml_tensor * xn, ggml_tensor * dst, int hc, float scale, float bias, bool use_fma = false);
+ bool ggml_cuda_mmb_supported_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * glu);
+-void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu);
++void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu,
++                                  const void * l1_arena_g = nullptr, const int32_t * l1_prs_g = nullptr, int l1_slots_g = 0,
++                                  const void * l1_arena_u = nullptr, const int32_t * l1_prs_u = nullptr, int l1_slots_u = 0);
+ bool ggml_cuda_mmb_supported_dense_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * glu, int device = -1, bool capturing = false);
+ void ggml_cuda_mul_mat_mmb_dense_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, ggml_tensor * glu);
+ void ggml_cuda_mmb_fp8_invalidate_buffer(ggml_backend_buffer_t buffer, int device, const void * base, size_t size);
+diff --git a/ggml/src/ggml-cuda/mmq-config.cuh b/ggml/src/ggml-cuda/mmq-config.cuh
+index 911f397c2..4a2df78a9 100644
+--- a/ggml/src/ggml-cuda/mmq-config.cuh
++++ b/ggml/src/ggml-cuda/mmq-config.cuh
+@@ -4,6 +4,7 @@
+ #include "common-context.cuh"
+ #include "mm.cuh"
+ #include "mmid.cuh"
++#include "moe-expert-cache.h"
+ #include "quantize-types.cuh"
+ 
+ #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
+@@ -357,6 +358,12 @@ struct mmq_args {
+     const char * x_gate = nullptr;
+     ggml_glu_op glu_op = GGML_GLU_OP_COUNT;
+     float glu_limit = 0.0f;
++    // Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1`): optional direct L1 arena
++    // resolution for `x` (and `x_gate` / `fusion.gate`) using 64-bit `size_t` offsets.
++    moe_cache_l1_src l1 = {};
++    moe_cache_l1_src l1_gate = {};
++    const ggml_tensor * l1_src0 = nullptr;
++    const ggml_tensor * l1_gate_src0 = nullptr;
+ };
+ 
+ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
+diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+index f4ed13f3f..7c8ecce76 100644
+--- a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
++++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+@@ -28,6 +28,7 @@
+ #if defined(GGML_USE_HIP)
+ 
+ #include "mmq.cuh"
++#include "moe-expert-cache.h"
+ 
+ // OFF by default: this f16 kernel changes values (weights and activations are rounded to f16 instead of MMQ's
+ // exact per-32 int8 arithmetic) and its exact-fallback A/B exceeds the delivery's prefill-logit limits at the confident
+@@ -215,6 +216,17 @@ static __device__ __forceinline__ mkqf_h2 mkqf_byte_pair_h2(const unsigned int w
+ 
+ // QT 0 Q4_K, 1 Q5_K, 2 Q6_K.  ASRC 1: f16 rows yh[row*K], row = ids_dst[column] / ydiv; 2: f32 rows of src1 read directly and
+ // rounded to f16 when staged (row (token, slot) of ids_dst: token = e / ydiv, slot = (e % ydiv) % yne11).
++static __device__ __forceinline__ const char * mkq_l1_expert_base(
++        const char * x, const moe_cache_l1_src & l1, const int zt, const int64_t stride_channel_bytes) {
++    if (l1.prs != nullptr) {
++        const int32_t slot = l1.prs[zt];
++        if (slot >= 0 && slot < l1.slots) {
++            return l1.arena + (size_t) slot * l1.stride;
++        }
++    }
++    return x + (size_t) zt * (size_t) stride_channel_bytes;
++}
++
+ template <int NW, int NT, int QT, int ASRC>
+ __launch_bounds__(NW*32, 2)
+ static __global__ void mkqf_moe_kernel(
+@@ -222,7 +234,7 @@ static __global__ void mkqf_moe_kernel(
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
+-        const int yne11) {
++        const int yne11, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int I   = NW*NT*16;
+     constexpr int J   = 32;
+@@ -262,11 +274,12 @@ static __global__ void mkqf_moe_kernel(
+         }
+ 
+         const int row0 = it*I + wave*NT*16;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
+         const char * xrow[NT];
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            xrow[n] = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++            xrow[n] = x_exp + int64_t(row)*stride_row_x*BS;
+         }
+ 
+         mkqf_v4i yv[UPT][2];                // ASRC 1: 16 halves of one column
+@@ -522,7 +535,7 @@ static __global__ void mkqf_moe_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x, stride_row_x, stride_channel_x,
+-                     stride_col_dst, nkb, yh, ydiv, yf32, ys11, ys12, yne11);
++                     stride_col_dst, nkb, yh, ydiv, yf32, ys11, ys12, yne11, l1);
+     NO_DEVICE_CODE;
+ #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+ }
+@@ -536,7 +549,8 @@ static __global__ void mkqf_moe_glu_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
+         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
+-        const int nkb, const _Float16 * __restrict__ yh, const int ydiv) {
++        const int nkb, const _Float16 * __restrict__ yh, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int I   = NW*NT*16;
+     constexpr int J   = 32;
+@@ -576,12 +590,14 @@ static __global__ void mkqf_moe_glu_kernel(
+         const int row0 = it*I + wave*NT*16;
+         const char * xrow_g[NT];
+         const char * xrow_u[NT];
++        const char * x_exp_g = mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * x_exp_u = mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS);
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            const int64_t off = (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
+-            xrow_g[n] = x_gate + off;
+-            xrow_u[n] = x_up   + off;
++            const int64_t off = int64_t(row)*stride_row_x*BS;
++            xrow_g[n] = x_exp_g + off;
++            xrow_u[n] = x_exp_u + off;
+         }
+ 
+         mkqf_v4i yv[UPT][2];
+@@ -842,7 +858,7 @@ static __global__ void mkqf_moe_glu_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst_glu,
+-                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb, yh, ydiv);
++                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb, yh, ydiv, l1_gate, l1_up);
+     NO_DEVICE_CODE;
+ #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+ }
+@@ -1061,7 +1077,7 @@ static __global__ void mkqf_iq256_kernel(
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
+-        const int yne11) {
++        const int yne11, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int I   = NW*NT*16;
+     constexpr int J   = 32;
+@@ -1132,11 +1148,12 @@ static __global__ void mkqf_iq256_kernel(
+         }
+ 
+         const int row0 = it*I + wave*NT*16;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
+         const char * xrow[NT];
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            xrow[n] = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++            xrow[n] = x_exp + int64_t(row)*stride_row_x*BS;
+         }
+ 
+         mkqf_v4i yv[UPT][2];
+@@ -1282,7 +1299,7 @@ static __global__ void mkqf_iq256_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x, stride_row_x, stride_channel_x,
+-                     stride_col_dst, nkb, yh, ydiv, yf32, ys11, ys12, yne11);
++                     stride_col_dst, nkb, yh, ydiv, yf32, ys11, ys12, yne11, l1);
+     NO_DEVICE_CODE;
+ #endif
+ }
+@@ -1294,7 +1311,8 @@ static __global__ void mkqf_iq256_glu_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
+         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
+-        const int nkb, const _Float16 * __restrict__ yh, const int ydiv) {
++        const int nkb, const _Float16 * __restrict__ yh, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int I   = NW*NT*16;
+     constexpr int J   = 32;
+@@ -1366,12 +1384,14 @@ static __global__ void mkqf_iq256_glu_kernel(
+         const int row0 = it*I + wave*NT*16;
+         const char * xrow_g[NT];
+         const char * xrow_u[NT];
++        const char * x_exp_g = mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * x_exp_u = mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS);
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            const int64_t off = (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
+-            xrow_g[n] = x_gate + off;
+-            xrow_u[n] = x_up   + off;
++            const int64_t off = int64_t(row)*stride_row_x*BS;
++            xrow_g[n] = x_exp_g + off;
++            xrow_u[n] = x_exp_u + off;
+         }
+ 
+         mkqf_v4i yv[UPT][2];
+@@ -1521,7 +1541,7 @@ static __global__ void mkqf_iq256_glu_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst_glu,
+-                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb, yh, ydiv);
++                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb, yh, ydiv, l1_gate, l1_up);
+     NO_DEVICE_CODE;
+ #endif
+ }
+@@ -1533,7 +1553,7 @@ static __global__ void mkqf_iq128_kernel(
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb128,
+         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
+-        const int yne11) {
++        const int yne11, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int I   = NW*NT*16;
+     constexpr int J   = 32;
+@@ -1574,11 +1594,12 @@ static __global__ void mkqf_iq128_kernel(
+         }
+ 
+         const int row0 = it*I + wave*NT*16;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
+         const char * xrow[NT];
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            xrow[n] = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++            xrow[n] = x_exp + int64_t(row)*stride_row_x*BS;
+         }
+ 
+         mkqf_v4i yv[2];
+@@ -1705,7 +1726,7 @@ static __global__ void mkqf_iq128_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x, stride_row_x, stride_channel_x,
+-                     stride_col_dst, nkb128, yh, ydiv, yf32, ys11, ys12, yne11);
++                     stride_col_dst, nkb128, yh, ydiv, yf32, ys11, ys12, yne11, l1);
+     NO_DEVICE_CODE;
+ #endif
+ }
+@@ -1717,7 +1738,8 @@ static __global__ void mkqf_iq128_glu_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
+         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
+-        const int nkb128, const _Float16 * __restrict__ yh, const int ydiv) {
++        const int nkb128, const _Float16 * __restrict__ yh, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int I   = NW*NT*16;
+     constexpr int J   = 32;
+@@ -1760,12 +1782,14 @@ static __global__ void mkqf_iq128_glu_kernel(
+         const int row0 = it*I + wave*NT*16;
+         const char * xrow_g[NT];
+         const char * xrow_u[NT];
++        const char * x_exp_g = mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * x_exp_u = mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS);
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            const int64_t off = (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
+-            xrow_g[n] = x_gate + off;
+-            xrow_u[n] = x_up   + off;
++            const int64_t off = int64_t(row)*stride_row_x*BS;
++            xrow_g[n] = x_exp_g + off;
++            xrow_u[n] = x_exp_u + off;
+         }
+ 
+         mkqf_v4i yv[2];
+@@ -1892,7 +1916,7 @@ static __global__ void mkqf_iq128_glu_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst_glu,
+-                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb128, yh, ydiv);
++                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb128, yh, ydiv, l1_gate, l1_up);
+     NO_DEVICE_CODE;
+ #endif
+ }
+@@ -1904,7 +1928,8 @@ static __global__ void mkqf_iq256_glu_j64_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst_glu,
+         const int nrows_x, const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst,
+-        const int nkb, const _Float16 * __restrict__ yh, const int ydiv) {
++        const int nkb, const _Float16 * __restrict__ yh, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     if (int(blockIdx.y) >= max_descriptors || descriptors[blockIdx.y] == UINT32_MAX) {
+         return;
+@@ -1984,7 +2009,10 @@ static __global__ void mkqf_iq256_glu_j64_kernel(
+ 
+         const int row0 = it*N_TILE + nslice*16;
+         const int row  = min(row0 + lane % 16, nrows_x - 1);
+-        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = is_up
++            ? mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS)
++            : mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[4];
+ #pragma unroll
+@@ -2130,7 +2158,7 @@ static __global__ void mkqf_iq256_glu_j64_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst_glu,
+-                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb, yh, ydiv);
++                     nrows_x, stride_row_x, stride_channel_x, stride_col_dst, nkb, yh, ydiv, l1_gate, l1_up);
+     NO_DEVICE_CODE;
+ #endif
+ }
+@@ -2142,7 +2170,7 @@ static __global__ void mkqf_iq128_j64_kernel(
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb128,
+         const _Float16 * __restrict__ yh, const int ydiv, const float * __restrict__ yf32, const int64_t ys11, const int64_t ys12,
+-        const int yne11) {
++        const int yne11, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     if (int(blockIdx.y) >= max_descriptors || descriptors[blockIdx.y] == UINT32_MAX) {
+         return;
+@@ -2194,11 +2222,12 @@ static __global__ void mkqf_iq128_j64_kernel(
+         }
+ 
+         const int row0 = it*I + wave*NT*16;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
+         const char * xrow[NT];
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row = min(row0 + n*16 + lane % 16, nrows_x - 1);
+-            xrow[n] = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++            xrow[n] = x_exp + int64_t(row)*stride_row_x*BS;
+         }
+ 
+         mkqf_v4i yv[2][2];
+@@ -2365,7 +2394,7 @@ static __global__ void mkqf_iq128_j64_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x, stride_row_x, stride_channel_x,
+-                     stride_col_dst, nkb128, yh, ydiv, yf32, ys11, ys12, yne11);
++                     stride_col_dst, nkb128, yh, ydiv, yf32, ys11, ys12, yne11, l1);
+     NO_DEVICE_CODE;
+ #endif
+ }
+@@ -2390,6 +2419,8 @@ struct mkqf_args {
+     const float    * yf32;
+     int64_t          ys11, ys12;         // src1 slot / token strides in floats
+     int              yne11;              // src1->ne[1]
++    moe_cache_l1_src l1;
++    moe_cache_l1_src l1_up;
+ };
+ 
+ template <int QT>
+@@ -2402,7 +2433,7 @@ static void mkqf_moe_launch(const mkqf_args & a, cudaStream_t stream) {
+         const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
+         mkqf_moe_glu_kernel<NW, NT, QT><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+             a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yh, a.ydiv);
++            a.nkb, a.yh, a.ydiv, a.l1, a.l1_up);
+         return;
+     }
+     constexpr int NT = 2;
+@@ -2411,11 +2442,11 @@ static void mkqf_moe_launch(const mkqf_args & a, cudaStream_t stream) {
+     if (a.yh != nullptr) {
+         mkqf_moe_kernel<NW, NT, QT, 1><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-            a.yh, a.ydiv, nullptr, 0, 0, 1);
++            a.yh, a.ydiv, nullptr, 0, 0, 1, a.l1);
+     } else {
+         mkqf_moe_kernel<NW, NT, QT, 2><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11);
++            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11, a.l1);
+     }
+ }
+ 
+@@ -2442,7 +2473,7 @@ static void mkqf_moe_launch_iq256(const mkqf_args & a, const bool use_j64, cudaS
+             const dim3 grid((a.nrows_x + N_TILE - 1) / N_TILE, a.descriptor_blocks, 1);
+             mkqf_iq256_glu_j64_kernel<QT><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-                a.nkb, a.yh, a.ydiv);
++                a.nkb, a.yh, a.ydiv, a.l1, a.l1_up);
+             return;
+         }
+         constexpr int NT = 1;
+@@ -2450,7 +2481,7 @@ static void mkqf_moe_launch_iq256(const mkqf_args & a, const bool use_j64, cudaS
+         const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
+         mkqf_iq256_glu_kernel<NW, NT, QT><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+             a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yh, a.ydiv);
++            a.nkb, a.yh, a.ydiv, a.l1, a.l1_up);
+         return;
+     }
+     constexpr int NT = 2;
+@@ -2459,11 +2490,11 @@ static void mkqf_moe_launch_iq256(const mkqf_args & a, const bool use_j64, cudaS
+     if (a.yh != nullptr) {
+         mkqf_iq256_kernel<NW, NT, QT, 1><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-            a.yh, a.ydiv, nullptr, 0, 0, 1);
++            a.yh, a.ydiv, nullptr, 0, 0, 1, a.l1);
+     } else {
+         mkqf_iq256_kernel<NW, NT, QT, 2><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11);
++            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11, a.l1);
+     }
+ }
+ 
+@@ -2477,7 +2508,7 @@ static void mkqf_moe_launch_iq128(const mkqf_args & a, const bool use_j64, cudaS
+         const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
+         mkqf_iq128_glu_kernel<NW, NT, QT><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+             a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yh, a.ydiv);
++            a.nkb, a.yh, a.ydiv, a.l1, a.l1_up);
+         return;
+     }
+     if (use_j64) {
+@@ -2486,13 +2517,13 @@ static void mkqf_moe_launch_iq128(const mkqf_args & a, const bool use_j64, cudaS
+             const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
+             mkqf_iq128_j64_kernel<QT, 2, 1><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+                 a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-                a.yh, a.ydiv, nullptr, 0, 0, 1);
++                a.yh, a.ydiv, nullptr, 0, 0, 1, a.l1);
+         } else {
+             constexpr int I = NW*16;
+             const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
+             mkqf_iq128_j64_kernel<QT, 1, 2><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+                 a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-                nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11);
++                nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11, a.l1);
+         }
+         return;
+     }
+@@ -2502,11 +2533,11 @@ static void mkqf_moe_launch_iq128(const mkqf_args & a, const bool use_j64, cudaS
+     if (a.yh != nullptr) {
+         mkqf_iq128_kernel<NW, NT, QT, 1><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-            a.yh, a.ydiv, nullptr, 0, 0, 1);
++            a.yh, a.ydiv, nullptr, 0, 0, 1, a.l1);
+     } else {
+         mkqf_iq128_kernel<NW, NT, QT, 2><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst, a.nkb,
+-            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11);
++            nullptr, a.ydiv, a.yf32, a.ys11, a.ys12, a.yne11, a.l1);
+     }
+ }
+ 
+@@ -2747,6 +2778,8 @@ struct mkqi_args {
+     int ydiv;
+     const int8_t * yq;
+     const float * yd;
++    moe_cache_l1_src l1;
++    moe_cache_l1_src l1_up;
+ };
+ 
+ // Exact-integer IQ256 (IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) non-GLU routed-expert INT8-WMMA kernel.
+@@ -2757,7 +2790,7 @@ static __global__ void mkqi_iq256_kernel(
+         const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+-        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int NW    = 8;
+     constexpr int I     = NW*16; // 128 rows/WG
+@@ -2842,7 +2875,8 @@ static __global__ void mkqi_iq256_kernel(
+         __syncthreads();
+ 
+         const int row  = min(it*I + wave*16 + l16, nrows_x - 1);
+-        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[NTJ];
+ #pragma unroll
+@@ -2975,7 +3009,7 @@ static __global__ void mkqi_iq256_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
+-        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv, l1);
+ #endif
+ }
+ 
+@@ -2987,7 +3021,8 @@ static __global__ void mkqi_iq256_glu_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+-        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int NW     = 8;
+     constexpr int N_TILE = 64;
+@@ -3078,7 +3113,10 @@ static __global__ void mkqi_iq256_glu_kernel(
+ 
+         const int row0 = it*N_TILE + nslice*16;
+         const int row  = min(row0 + l16, nrows_x - 1);
+-        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = is_up
++            ? mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS)
++            : mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[NTJ];
+ #pragma unroll
+@@ -3226,7 +3264,7 @@ static __global__ void mkqi_iq256_glu_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
+-        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv, l1_gate, l1_up);
+ #endif
+ }
+ 
+@@ -3238,7 +3276,7 @@ static __global__ void mkqi_iq128_kernel(
+         const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+-        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int NW    = 8;
+     constexpr int I     = NW*16; // 128 rows/WG
+@@ -3297,7 +3335,8 @@ static __global__ void mkqi_iq128_kernel(
+         __syncthreads();
+ 
+         const int row = min(it*I + wave*16 + l16, nrows_x - 1);
+-        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[NTJ];
+ #pragma unroll
+@@ -3399,7 +3438,7 @@ static __global__ void mkqi_iq128_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
+-        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv, l1);
+ #endif
+ }
+ 
+@@ -3411,7 +3450,8 @@ static __global__ void mkqi_iq128_glu_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+-        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv) {
++        const int8_t * __restrict__ yq, const float * __restrict__ yd, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int NW     = 8;
+     constexpr int N_TILE = 64;
+@@ -3476,7 +3516,10 @@ static __global__ void mkqi_iq128_glu_kernel(
+ 
+         const int row0 = it*N_TILE + nslice*16;
+         const int row  = min(row0 + l16, nrows_x - 1);
+-        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = is_up
++            ? mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS)
++            : mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[NTJ];
+ #pragma unroll
+@@ -3593,7 +3636,7 @@ static __global__ void mkqi_iq128_glu_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
+-        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv);
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, yd, ydiv, l1_gate, l1_up);
+ #endif
+ }
+ 
+@@ -3605,11 +3648,11 @@ static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStrea
+         if (use_j64) {
+             mkqi_iq256_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
+         } else {
+             mkqi_iq256_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
+         }
+         return;
+     }
+@@ -3617,11 +3660,11 @@ static void mkqi_launch_iq256(const mkqi_args & a, const bool use_j64, cudaStrea
+     if (use_j64) {
+         mkqi_iq256_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
++            a.nkb, a.yq, a.yd, a.ydiv, a.l1);
+     } else {
+         mkqi_iq256_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
++            a.nkb, a.yq, a.yd, a.ydiv, a.l1);
+     }
+ }
+ 
+@@ -3633,11 +3676,11 @@ static void mkqi_launch_iq128(const mkqi_args & a, const bool use_j64, cudaStrea
+         if (use_j64) {
+             mkqi_iq128_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
+         } else {
+             mkqi_iq128_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+                 a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv);
++                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
+         }
+         return;
+     }
+@@ -3645,11 +3688,11 @@ static void mkqi_launch_iq128(const mkqi_args & a, const bool use_j64, cudaStrea
+     if (use_j64) {
+         mkqi_iq128_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
++            a.nkb, a.yq, a.yd, a.ydiv, a.l1);
+     } else {
+         mkqi_iq128_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.yd, a.ydiv);
++            a.nkb, a.yq, a.yd, a.ydiv, a.l1);
+     }
+ }
+ 
+@@ -3665,6 +3708,29 @@ static void mkqi_dispatch_launch(const ggml_type type, const mkqi_args & a, cons
+     }
+ }
+ 
++static size_t mkqf_walign(const ggml_type t);
++
++static moe_cache_l1_src mkqf_resolve_prefill_l1(const ggml_tensor * w, int device, cudaStream_t stream) {
++    moe_cache_l1_src res = {};
++    if (w == nullptr || !moe_cache_has_prefill_l1_staged()) {
++        return res;
++    }
++    const void * arena_v = nullptr;
++    if (!moe_cache_get_prefill_l1(w, device, &arena_v, &res.prs, &res.slots, &res.stride)) {
++        moe_cache_materialize_prefill_l1(w->data, device, stream);
++        return moe_cache_l1_src{};
++    }
++    res.arena = (const char *) arena_v;
++    const size_t wa = mkqf_walign(w->type);
++    if (res.arena == nullptr || res.slots <= 0 ||
++            ((uintptr_t) res.arena & (wa - 1u)) != 0u ||
++            (res.stride & (wa - 1u)) != 0u) {
++        moe_cache_materialize_prefill_l1(w->data, device, stream);
++        return moe_cache_l1_src{};
++    }
++    return res;
++}
++
+ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n,
+         const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, cudaStream_t stream,
+         ggml_tensor * glu_dst, const bool fused_glu) {
+@@ -3726,6 +3792,8 @@ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ydiv = int(n_expert_used);
+         a.yq = yq.get();
+         a.yd = yd.get();
++        a.l1    = mkqf_resolve_prefill_l1(wg, ctx.device, stream);
++        a.l1_up = mkqf_resolve_prefill_l1(wu, ctx.device, stream);
+         mkqi_dispatch_launch(wg->type, a, use_j64, stream);
+         return true;
+     }
+@@ -3751,6 +3819,7 @@ static bool mkqi_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ydiv = per_token ? int(n_expert_used) : 1;
+         a.yq = yq.get();
+         a.yd = yd.get();
++        a.l1 = mkqf_resolve_prefill_l1(w, ctx.device, stream);
+         mkqi_dispatch_launch(w->type, a, use_j64, stream);
+     }
+     return true;
+@@ -3955,6 +4024,8 @@ struct mkqk_args {
+     int ydiv;
+     const int8_t * yq;
+     const void * ysc;
++    moe_cache_l1_src l1;
++    moe_cache_l1_src l1_up;
+ };
+ 
+ template <int QT, int J>
+@@ -3963,7 +4034,7 @@ static __global__ void mkqk_kernel(
+         const char * __restrict__ x, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+-        const int8_t * __restrict__ yq, const void * __restrict__ ysc, const int ydiv) {
++        const int8_t * __restrict__ yq, const void * __restrict__ ysc, const int ydiv, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int NW    = 8;
+     constexpr int I     = NW*16;
+@@ -4017,7 +4088,8 @@ static __global__ void mkqk_kernel(
+         __syncthreads();
+ 
+         const int row = min(it*I + wave*16 + l16, nrows_x - 1);
+-        const char * xrow = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = mkq_l1_expert_base(x, l1, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[NTJ];
+ #pragma unroll
+@@ -4184,7 +4256,7 @@ static __global__ void mkqk_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
+-        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, ysc, ydiv);
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, ysc, ydiv, l1);
+ #endif
+ }
+ 
+@@ -4195,7 +4267,8 @@ static __global__ void mkqk_glu_kernel(
+         const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+         const uint32_t * __restrict__ descriptors, const int max_descriptors, float * __restrict__ dst, const int nrows_x,
+         const int stride_row_x, const int64_t stride_channel_x, const int stride_col_dst, const int nkb,
+-        const int8_t * __restrict__ yq, const void * __restrict__ ysc, const int ydiv) {
++        const int8_t * __restrict__ yq, const void * __restrict__ ysc, const int ydiv,
++        const moe_cache_l1_src l1_gate, const moe_cache_l1_src l1_up) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int NW     = 16;
+     constexpr int N_TILE = 128;
+@@ -4255,7 +4328,10 @@ static __global__ void mkqk_glu_kernel(
+ 
+         const int row0 = it*N_TILE + nslice*16;
+         const int row  = min(row0 + l16, nrows_x - 1);
+-        const char * xrow = (is_up ? x_up : x_gate) + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
++        const char * x_exp = is_up
++            ? mkq_l1_expert_base(x_up, l1_up, zt, stride_channel_x*BS)
++            : mkq_l1_expert_base(x_gate, l1_gate, zt, stride_channel_x*BS);
++        const char * xrow = x_exp + int64_t(row)*stride_row_x*BS;
+ 
+         mkqf_f8 acc[NTJ];
+ #pragma unroll
+@@ -4437,7 +4513,7 @@ static __global__ void mkqk_glu_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x_gate, x_up, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x,
+-        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, ysc, ydiv);
++        stride_row_x, stride_channel_x, stride_col_dst, nkb, yq, ysc, ydiv, l1_gate, l1_up);
+ #endif
+ }
+ 
+@@ -4448,7 +4524,7 @@ static void mkqk_launch(const mkqk_args & a, const bool use_j64, cudaStream_t st
+         const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
+         mkqk_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+             a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-            a.stride_col_dst, a.nkb, a.yq, a.ysc, a.ydiv);
++            a.stride_col_dst, a.nkb, a.yq, a.ysc, a.ydiv, a.l1, a.l1_up);
+         return;
+     }
+     const dim3 block(32, 8, 1);
+@@ -4456,11 +4532,11 @@ static void mkqk_launch(const mkqk_args & a, const bool use_j64, cudaStream_t st
+     if (use_j64) {
+         mkqk_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.ysc, a.ydiv);
++            a.nkb, a.yq, a.ysc, a.ydiv, a.l1);
+     } else {
+         mkqk_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.ids_dst, a.expert_bounds, a.descriptors,
+             a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.stride_col_dst,
+-            a.nkb, a.yq, a.ysc, a.ydiv);
++            a.nkb, a.yq, a.ysc, a.ydiv, a.l1);
+     }
+ }
+ 
+@@ -4547,6 +4623,8 @@ static bool mkqk_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ydiv = int(n_expert_used);
+         a.yq = yq.get();
+         a.ysc = ysc;
++        a.l1    = mkqf_resolve_prefill_l1(wg, ctx.device, stream);
++        a.l1_up = mkqf_resolve_prefill_l1(wu, ctx.device, stream);
+         mkqk_dispatch_launch(wg->type, a, use_j64, stream);
+         return true;
+     }
+@@ -4571,6 +4649,7 @@ static bool mkqk_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.ydiv = per_token ? int(n_expert_used) : 1;
+         a.yq = yq.get();
+         a.ysc = ysc;
++        a.l1 = mkqf_resolve_prefill_l1(w, ctx.device, stream);
+         mkqk_dispatch_launch(w->type, a, use_j64, stream);
+     }
+     return true;
+@@ -4787,6 +4866,8 @@ static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+         a.nkb = int(ne10 / k_step);
+         a.ydiv = int(n_expert_used);
+         a.yh = yh.get();
++        a.l1    = mkqf_resolve_prefill_l1(wg, ctx.device, stream);
++        a.l1_up = mkqf_resolve_prefill_l1(wu, ctx.device, stream);
+         mkqf_dispatch_launch(wg->type, a, use_j64, stream);
+         return true;
+     }
+@@ -4818,6 +4899,7 @@ static bool mkqf_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
+             a.ys12 = int64_t(src1->nb[2] / sizeof(float));
+             a.yne11 = int(ne11);
+         }
++        a.l1 = mkqf_resolve_prefill_l1(w, ctx.device, stream);
+         mkqf_dispatch_launch(w->type, a, use_j64, stream);
+     }
+     return true;
+diff --git a/ggml/src/ggml-cuda/mmq-moe-kq.cu b/ggml/src/ggml-cuda/mmq-moe-kq.cu
+index 0bda55fa0..a0dbf8317 100644
+--- a/ggml/src/ggml-cuda/mmq-moe-kq.cu
++++ b/ggml/src/ggml-cuda/mmq-moe-kq.cu
+@@ -78,7 +78,7 @@ static __global__ void mkq_moe_q45k_kernel(
+         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+         const int32_t * __restrict__ expert_bounds, const uint32_t * __restrict__ descriptors, const int max_descriptors,
+         float * __restrict__ dst, const int nrows_x, const int stride_row_x, const int64_t stride_channel_x,
+-        const int ncols_y, const int stride_col_dst, const int nkb) {
++        const int ncols_y, const int stride_col_dst, const int nkb, const moe_cache_l1_src l1) {
+ #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+     constexpr int J  = 32;
+     constexpr int I  = NW*NT*16;
+@@ -126,14 +126,18 @@ static __global__ void mkq_moe_q45k_kernel(
+ 
+         const int * yb = y + (col_low + jt*J)*SZ;
+         const int row0 = it*I + wave*NT*16;
++        const int32_t l1_slot = l1.prs != nullptr ? l1.prs[zt] : -1;
++        const char * x_exp = (l1_slot >= 0 && l1_slot < l1.slots)
++            ? (l1.arena + (size_t) l1_slot * l1.stride)
++            : (x + (size_t) zt * (size_t) stride_channel_x * (size_t) BS);
+         const char * xrow[NT];   // qs (and qh): row lane % 16
+         const char * srow[NT];   // scales: row 8*(lane/16) + lane % 8
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             const int row  = min(row0 + n*16 + lane % 16, nrows_x - 1);
+             const int rows = min(row0 + n*16 + 8*(lane / 16) + lane % 8, nrows_x - 1);
+-            xrow[n] = x + (zt*stride_channel_x + int64_t(row)*stride_row_x)*BS;
+-            srow[n] = x + (zt*stride_channel_x + int64_t(rows)*stride_row_x)*BS;
++            xrow[n] = x_exp + int64_t(row)*stride_row_x*BS;
++            srow[n] = x_exp + int64_t(rows)*stride_row_x*BS;
+         }
+         const int ksc = (lane % 16) / 8;
+ 
+@@ -284,7 +288,7 @@ static __global__ void mkq_moe_q45k_kernel(
+     }
+ #else
+     GGML_UNUSED_VARS(x, y, ids_dst, expert_bounds, descriptors, max_descriptors, dst, nrows_x, stride_row_x, stride_channel_x,
+-                     ncols_y, stride_col_dst, nkb);
++                     ncols_y, stride_col_dst, nkb, l1);
+     NO_DEVICE_CODE;
+ #endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+ }
+@@ -296,7 +300,7 @@ static void mkq_moe_q45k_launch(const ggml_cuda_moe_kq_args & a, cudaStream_t st
+     const dim3 grid((a.nrows_x + I - 1) / I, a.descriptor_blocks, 1);
+     const dim3 block(32, NW, 1);
+     mkq_moe_q45k_kernel<NW, NT, QT><<<grid, block, 0, stream>>>(a.x, a.y, a.ids_dst, a.expert_bounds, a.descriptors, a.max_descriptors,
+-        a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.ncols_y, a.stride_col_dst, a.nkb);
++        a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x, a.ncols_y, a.stride_col_dst, a.nkb, a.l1);
+ }
+ 
+ // Q6_K is NOT handled here: a Q6_K variant of this kernel (16 waves x 16 rows, and 8 x 2 as well) measured 2.27-2.37x SLOWER
+diff --git a/ggml/src/ggml-cuda/mmq-moe-kq.cuh b/ggml/src/ggml-cuda/mmq-moe-kq.cuh
+index d0675208d..dc1d034e4 100644
+--- a/ggml/src/ggml-cuda/mmq-moe-kq.cuh
++++ b/ggml/src/ggml-cuda/mmq-moe-kq.cuh
+@@ -10,6 +10,7 @@
+ // GGML_CUDA_MOE_KQ_F16=1, in its opt-in f16 path); this kernel remains the fallback for the shapes that path declines.
+ 
+ #include "common.cuh"
++#include "moe-expert-cache.h"
+ 
+ int ggml_cuda_moe_kq_mode();
+ 
+@@ -31,6 +32,7 @@ struct ggml_cuda_moe_kq_args {
+     int64_t          n_dst;          // dst elements (for the check)
+     int              qtype;          // 0 Q4_K, 1 Q5_K, 2 Q6_K
+     int              n_experts;      // entries of expert_bounds minus one (for the check)
++    moe_cache_l1_src l1;             // optional prefill zero-copy L1 arena source
+ };
+ 
+ // false: type not handled (the caller keeps the MMQ kernel)
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 6f655a8e4..32695edb2 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -295,6 +295,26 @@ static void ggml_cuda_mmq_select_J(const ggml_type type, const bool fallback, co
+     }
+ }
+ 
++static moe_cache_l1_src mmq_resolve_prefill_l1(const ggml_tensor * weight, int device, cudaStream_t stream) {
++    moe_cache_l1_src l1 = {};
++    if (weight == nullptr || !moe_cache_has_prefill_l1_staged()) {
++        return l1;
++    }
++    const void *    arena  = nullptr;
++    const int32_t * prs    = nullptr;
++    int             slots  = 0;
++    size_t          stride = 0;
++    if (moe_cache_get_prefill_l1(weight, device, &arena, &prs, &slots, &stride)) {
++        l1.arena  = (const char *) arena;
++        l1.prs    = prs;
++        l1.slots  = slots;
++        l1.stride = stride;
++    } else {
++        moe_cache_materialize_prefill_l1(weight->data, device, stream);
++    }
++    return l1;
++}
++
+ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1,
+                               const ggml_tensor * src0_0, const ggml_tensor * src0_1,
+                               const ggml_tensor * ids_o, ggml_tensor * glu_dst) {
+@@ -536,13 +556,15 @@ static bool ggml_cuda_mul_mat_q_pair_impl(ggml_backend_cuda_context & ctx, ggml_
+             // each expert only sees ne12*n_expert_used/ne02 tokens on average
+             ncols_opt = (ne12*dst_i->ne[1] + src0_i->ne[2] - 1) / src0_i->ne[2];
+         }
+-        const mmq_args args = {
++        mmq_args args = {
+             (const char *) src0_i->data, src0_i->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec_i[i], (float *) dst_i->data,
+             nullptr, expert_bounds.get(),
+             src0_i->ne[0], src0_i->ne[1], ne_get_rows, s01, ne_get_rows, s1,
+             src0_i->ne[2], 1, s02, s12_q, s2,
+             src0_i->ne[3], ne13, s03, s13_q, s3,
+             ntj_i[i], J_best_i[i]};
++        args.l1      = mmq_resolve_prefill_l1(src0_i, id, stream);
++        args.l1_src0 = src0_i;
+         const ggml_prec prec_i = ggml_cuda_mmq_get_prec_src1(src0_i->type, ggml_prec_get_src(dst_i, 1), cc);
+         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_i);
+     }
+@@ -818,7 +840,7 @@ void ggml_cuda_mul_mat_q(
+         const ggml_tensor * w0[1] = { src0 };
+         ggml_tensor * d0[1] = { dst };
+         if (ggml_cuda_moe_kq_f16_mul_mat_id(ctx, w0, d0, 1, src1, n_expert_used, ids_dst.get(), expert_bounds.get(),
+-                !swiglu && !use_native_fp4 && !fusion && GGML_CUDA_CC_IS_RDNA4(cc), stream)) {
++                !swiglu && !use_native_fp4 && !fusion && GGML_CUDA_CC_IS_RDNA4(cc), stream, nullptr)) {
+             return;
+         }
+     }
+@@ -871,13 +893,17 @@ void ggml_cuda_mul_mat_q(
+     const int64_t s13 = ne12*s12;
+ 
+     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+-    const mmq_args args = {
++    mmq_args args = {
+         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
+         src1_scale.ptr, expert_bounds.get(),
+         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
+         ne02,    1, s02, s12, s2,
+         ne03, ne13, s03, s13, s3,
+         ntj, J_best, fusion_device};
++    args.l1           = mmq_resolve_prefill_l1(src0, id, stream);
++    args.l1_gate      = (fusion && fusion->gate) ? mmq_resolve_prefill_l1(fusion->gate, id, stream) : moe_cache_l1_src{};
++    args.l1_src0      = src0;
++    args.l1_gate_src0 = (fusion && fusion->gate) ? fusion->gate : nullptr;
+ 
+     if (fusion && fusion->gate) {
+         // fused gate+up: the gate weights share the up weights' shape, strides
+@@ -1237,7 +1263,7 @@ int ggml_cuda_mul_mat_q_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+         // semantic lookup and costs the in-place serve.  Passing the gate node keeps the pre-r486 identity.
+         const moe_cache_serve_status serve = moe_cache_fusion_serve(gate_node, gate_w, up_w, gate_node->src[2],
+                                                                     ctx.device, ctx.stream(),
+-                                                                    &src0_c0, &ids_c, &src0_c1);
++                                                                    &src0_c0, &ids_c, &src0_c1, /*keep_prefill_l1=*/true);
+         if (serve == MOE_CACHE_SERVE_MIXED) {
+             moe_cache_fusion_launched(serve, 2);
+             return 0;   // one lane would read a table the scheduler never copied: let the per-op chain resolve it
+@@ -1314,7 +1340,7 @@ int ggml_cuda_mul_mat_q_swiglu_try_fuse(ggml_backend_cuda_context & ctx, const g
+         // here.  MIXED means one lane flipped unserveable mid-call: stand the fold down for the per-op chain.
+         ggml_tensor src0_c, ids_c;
+         const moe_cache_serve_status serve = moe_cache_fusion_serve(
+-            next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr);
++            next, weights, nullptr, ids, ctx.device, ctx.stream(), &src0_c, &ids_c, nullptr, /*keep_prefill_l1=*/true);
+         if (serve == MOE_CACHE_SERVE_MIXED) {
+             moe_cache_fusion_launched(serve, 3);
+             return 0;
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index c818a63f8..c207a9b14 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -722,7 +722,7 @@ static __global__ void mul_mat_q(
+         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
+         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+-        const uint3 ntj, const uint3 ntizw) {
++        const uint3 ntj, const uint3 ntizw, const moe_cache_l1_src l1, const moe_cache_l1_src l1_gate) {
+ 
+ #ifdef TURING_MMA_AVAILABLE
+     constexpr bool fusion_available = true;
+@@ -833,7 +833,30 @@ static __global__ void mul_mat_q(
+ 
+         const int tile_x_i_max = nrows_x - it*I_dst - 1;
+ 
+-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
++        const char * x_use      = x;
++        const char * x_gate_use = x_gate;
++        int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
++        if (ids_dst && (l1.prs != nullptr || l1_gate.prs != nullptr)) {
++            const size_t expert_stride = l1.prs != nullptr ? l1.stride : l1_gate.stride;
++            const size_t z_off = (size_t) zt * expert_stride;
++            if (l1.prs != nullptr) {
++                const int32_t s = l1.prs[zt];
++                x_use = (s >= 0 && s < l1.slots) ? (l1.arena + (size_t) s * l1.stride) : (x + z_off);
++            } else {
++                x_use = x + z_off;
++            }
++            if constexpr (has_fusion || has_gate) {
++                if (l1_gate.prs != nullptr) {
++                    const int32_t sg = l1_gate.prs[zt];
++                    x_gate_use = (sg >= 0 && sg < l1_gate.slots)
++                        ? (l1_gate.arena + (size_t) sg * l1_gate.stride)
++                        : (x_gate + z_off);
++                } else {
++                    x_gate_use = x_gate + z_off;
++                }
++            }
++            offset_x = it*I_dst*stride_row_x;
++        }
+ 
+         // With ids the NVFP4 weight scales are per expert.
+         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
+@@ -841,12 +864,14 @@ static __global__ void mul_mat_q(
+ 
+         constexpr bool fixup = false;
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion, has_gate>
+-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
++            (x_use, x_gate_use, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
+              tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
+         return;
+     }
+ 
++    GGML_UNUSED(l1_gate);
++
+     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
+     constexpr int blocks_per_iter = ITER_K / qk;
+ 
+@@ -913,13 +938,19 @@ static __global__ void mul_mat_q(
+ 
+         const int tile_x_i_max = nrows_x - it*I - 1;
+ 
+-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
++        const char * x_use = x;
++        int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
++        if (ids_dst && l1.prs != nullptr) {
++            const int32_t s = l1.prs[zt];
++            x_use = (s >= 0 && s < l1.slots) ? (l1.arena + (size_t) s * l1.stride) : (x + (size_t) zt * l1.stride);
++            offset_x = it*I*stride_row_x;
++        }
+ 
+         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
+ 
+         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
++            (x_use, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+              tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+ 
+@@ -980,13 +1011,19 @@ static __global__ void mul_mat_q(
+ 
+     const int tile_x_i_max = nrows_x - it*I - 1;
+ 
+-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
++    const char * x_use = x;
++    int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
++    if (ids_dst && l1.prs != nullptr) {
++        const int32_t s = l1.prs[zt];
++        x_use = (s >= 0 && s < l1.slots) ? (l1.arena + (size_t) s * l1.stride) : (x + (size_t) zt * l1.stride);
++        offset_x = it*I*stride_row_x;
++    }
+ 
+     const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
+ 
+     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
+     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
+-        (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
++        (x_use, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
+          tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
+ }
+@@ -1299,6 +1336,7 @@ struct mmq_routed_src {
+     int             on;
+     const char *    tail;        // the last expert's zero-padded copy, read when it is cold (nullptr: none needed)
+     int             last;        // n_experts - 1
++    const int32_t * l1_prs;      // prefill zero-copy L1 slot map (>= 0 arena slot, < 0 staged x)
+ };
+ 
+ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+@@ -1353,7 +1391,13 @@ static __global__ void mul_mat_q_routed_compact(
+         int stride_row_use = stride_row_x;
+         int offset_x = fastdiv(wt, sample_ratio) * stride_sample_x +
+             fastdiv(zt, channel_ratio) * stride_channel_x + it * I * stride_row_x;
+-        if (src.on) {
++        if (src.l1_prs != nullptr) {
++            const int32_t slot = src.l1_prs[zt];
++            x_use = (slot >= 0 && slot < src.slots)
++                ? (src.arena + (size_t) slot * (size_t) src.arena_bytes)
++                : (x + (size_t) zt * (size_t) src.arena_bytes);
++            offset_x = it * I * stride_row_use;
++        } else if (src.on) {
+             const int slot = src.identity ? zt : -1;
+             if (slot >= 0 && slot < src.slots) {
+                 x_use = src.arena + (int64_t) slot * src.arena_bytes;
+@@ -1445,12 +1489,29 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+         mmq_rdna3_5_id_n_experts_ok(n_experts_ids) && mmq_routed_compact_arch_ok(cc) &&
+         !has_gate && !ggml_cuda_mmq_get_stream_k(type, J, fallback, cc, prec_src1) && mmq_rdna3_5_id_use_compact(type, J, GGML_CUDA_CC_IS_RDNA4(cc)) &&
+         !routed_disabled;
+-    mmq_routed_src routed_src = {};
+     if (use_compact_routed) {
+         const int max_descriptors = (args.ncols_dst + J - 1) / J + n_experts_ids;
+         ggml_cuda_pool_alloc<uint32_t> descriptors(ctx.pool(id), max_descriptors);
+         build_mmq_routed_descriptors<J><<<1, MMQ_ROUTED_MAX_EXPERTS, 0, stream>>>
+             (args.expert_bounds, descriptors.get(), n_experts_ids, max_descriptors);
++        // Re-verify L1 snapshot AFTER descriptors pool_alloc so a slab eviction during
++        // pool growth (which materializes dst and removes the L1 entry) cannot leave a stale arena ptr.
++        moe_cache_l1_src l1_live = args.l1;
++        if (l1_live.prs != nullptr && args.l1_src0 != nullptr) {
++            const void * arena_v = nullptr;
++            if (moe_cache_get_prefill_l1(args.l1_src0, id, &arena_v, &l1_live.prs, &l1_live.slots, &l1_live.stride, /*count_hit=*/false)) {
++                l1_live.arena = (const char *) arena_v;
++            } else {
++                l1_live = {};
++            }
++        }
++        mmq_routed_src routed_src = {};
++        if (l1_live.prs != nullptr && l1_live.arena != nullptr && l1_live.slots > 0) {
++            routed_src.arena       = l1_live.arena;
++            routed_src.arena_bytes = (int64_t) l1_live.stride;
++            routed_src.slots       = l1_live.slots;
++            routed_src.l1_prs      = l1_live.prs;
++        }
+ 
+         const int descriptor_blocks = (args.ncols_dst + J - 1) / J;
+         const dim3 block_nums_compact(nti, descriptor_blocks, args.nsamples_y);
+@@ -1469,7 +1530,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+                         args.dst, int(args.nrows_x), int(args.stride_row_x), int64_t(args.stride_channel_x), int(args.ncols_y),
+                         int(args.nrows_dst), int(args.ncols_x / ggml_cuda_type_traits<type>::qk),
+                         int64_t(args.ncols_dst) * int64_t(args.nrows_dst), type == GGML_TYPE_Q5_K ? 1 : 0,
+-                        int(n_experts_ids) };
++                        int(n_experts_ids), l1_live };
+             }
+             if (mkq_mode == 1 && ggml_cuda_moe_kq_launch(mkq_args, stream)) {
+                 ctx.moe_kq_census[0]++;
+@@ -1507,7 +1568,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-             ntj_fd, make_uint3(0, 0, 0));
++             ntj_fd, make_uint3(0, 0, 0), args.l1, args.l1_gate);
+         return;
+     }
+ 
+@@ -1543,7 +1604,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-             ntj_fd, make_uint3(0, 0, 0));
++             ntj_fd, make_uint3(0, 0, 0), args.l1, args.l1_gate);
+         return;
+     }
+ #endif // GGML_USE_HIP
+@@ -1594,13 +1655,33 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
+         }
+     }
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    // Re-verify L1 snapshots AFTER tmp_fixup.alloc() so a slab eviction during
++    // pool growth (which materializes dst and removes the L1 entry) cannot leave a stale arena ptr.
++    moe_cache_l1_src l1_sk = args.l1;
++    if (l1_sk.prs != nullptr && args.l1_src0 != nullptr) {
++        const void * arena_v = nullptr;
++        if (moe_cache_get_prefill_l1(args.l1_src0, id, &arena_v, &l1_sk.prs, &l1_sk.slots, &l1_sk.stride, /*count_hit=*/false)) {
++            l1_sk.arena = (const char *) arena_v;
++        } else {
++            l1_sk = {};
++        }
++    }
++    moe_cache_l1_src l1_gate_sk = args.l1_gate;
++    if (l1_gate_sk.prs != nullptr && args.l1_gate_src0 != nullptr) {
++        const void * arena_v = nullptr;
++        if (moe_cache_get_prefill_l1(args.l1_gate_src0, id, &arena_v, &l1_gate_sk.prs, &l1_gate_sk.slots, &l1_gate_sk.stride, /*count_hit=*/false)) {
++            l1_gate_sk.arena = (const char *) arena_v;
++        } else {
++            l1_gate_sk = {};
++        }
++    }
+     kernel<<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
+         (args.x, x_gate_arg, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+          args.y_scale, glu_op_arg, glu_limit_arg, x_scale_arg, gate_scale_arg,
+          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+-         ntj_fd, ntizw_fd);
++         ntj_fd, ntizw_fd, l1_sk, l1_gate_sk);
+ 
+     if (!fixup_needed) {
+         return;
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 97b5188b9..50d41a0c7 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -9,6 +9,7 @@
+ 
+ #include "common.cuh"
+ #include "common-rdna-host.cuh"
++#include "mmb.cuh"
+ #include "mmvq.cuh"
+ 
+ #include <algorithm>
+@@ -201,6 +202,8 @@ struct table_t {
+     int         layer       = -1;
+     std::string role;
+     int         n_experts   = 0;
++    ggml_type   wtype       = GGML_TYPE_COUNT; // host weight type (for zero-copy L1 gate)
++    int64_t     ne0         = 0;               // weight K dimension (for zero-copy L1 gate)
+     size_t      expert_bytes= 0;    // THIS device's per-expert slice bytes (the arena stride)
+     size_t      host_bytes  = 0;    // full per-expert stride in the host master (== expert_bytes when unsplit)
+     size_t      src_off     = 0;    // byte offset of this device's slice within a host expert
+@@ -369,6 +372,23 @@ struct table_t {
+     int         prs_slots   = 0;        // slot count the snapshot was built against
+     std::vector<int32_t> prs_host;      // persistent staging (the async H2D must not race its source)
+ 
++    // Immutable L1-only prefill residency snapshots (`MOE_PREFILL_ZERO_COPY_L1`):
++    // Encode ONLY L1 arena slots (>= 0 = arena slot, -1 = not in L1).  Deliberately split into
++    // two stream-private buffers mirroring `prs_*` vs `gprs_*`: `l1_prs_copy` is written/read
++    // exclusively on `copy_stream` (`moe_cache_stage_table`), while `l1_prs_compute` is
++    // written/read exclusively on `compute_stream` (`moe_cache_stage_used_table` /
++    // `moe_cache_gather_host`), preventing any cross-stream write/read race.
++    struct l1_prs_buf_t {
++        int32_t *            dev   = nullptr;
++        int64_t              n     = 0;
++        uint64_t             gen   = 0;
++        void *               arena = nullptr;
++        int                  slots = 0;
++        std::vector<int32_t> host;
++    };
++    l1_prs_buf_t         l1_prs_copy;
++    l1_prs_buf_t         l1_prs_compute;
++
+     // Gather residency snapshot (wip/host-pool-speed, mechanism (b)): the same two-tier encoding as `prs`
+     // (`>= 0` arena slot, `<= -2` pool slot `-v-2`, `-1` neither), but refreshed on the COMPUTE stream so
+     // the device gather can resolve an expert from the arena or the pool instead of only a device-readable
+@@ -1104,6 +1124,28 @@ int64_t                             g_stage_used_l2          = 0;
+ int64_t                             g_stage_used_disk        = 0;
+ int64_t                             g_stage_used_unused_tail_runs = 0;
+ int64_t                             g_stage_used_us          = 0;
++bool                                g_prefill_zero_copy_l1   = true; // MOE_PREFILL_ZERO_COPY_L1=0 disables
++
++// Active staged buffers whose L1-resident experts were skipped during prefill staging and are served
++// directly from `arena` via `prs_dev` by MMQ and MMB routed kernels.
++struct prefill_l1_entry_t {
++    int       device       = -1;
++    void *    dst          = nullptr;
++    size_t    bytes        = 0;
++    void *    arena        = nullptr;
++    int32_t * prs_dev      = nullptr;
++    int       slots        = 0;
++    int       n_experts    = 0;
++    size_t    expert_bytes = 0;
++};
++std::vector<prefill_l1_entry_t>     g_prefill_l1_staged;
++std::atomic<int>                    g_prefill_l1_active{0};
++int64_t                             g_stage_arena_skipped_calls = 0;
++int64_t                             g_stage_arena_skipped_bytes = 0;
++int64_t                             g_stage_l1_zc_hits          = 0;
++int64_t                             g_stage_l1_materialized     = 0;
++
++static void prefill_l1_materialize_arena_locked(int device, void * arena, void * stream, bool sync_after);
+ // Prefill staging accounting (per call = per table per ubatch).
+ int64_t                             g_stage_ok        = 0;
+ // wip/flash-next-prefill: of `g_stage_ok`, the calls served by ONE copy-engine DMA out of the pool's covering
+@@ -2225,6 +2267,7 @@ void parse_env() {
+     g_pool_cold_multidev = env_int("MOE_HOST_POOL_COLD_MULTIDEV", 1) != 0;
+     g_stage_cache = env_int("GGML_MOE_CACHE_STAGE", 1) != 0;
+     g_prefill_stage_used = env_int("MOE_PREFILL_STAGE_USED", 1) != 0;
++    g_prefill_zero_copy_l1 = env_int("MOE_PREFILL_ZERO_COPY_L1", 1) != 0;
+     // Admission: `touch` (measured best at every arena size): a first-touch expert is served cold and
+     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
+     // well as cutting transferred bytes.
+@@ -6207,6 +6250,9 @@ static bool fill_slots_read_locked(table_t & t, const int32_t * experts, int k,
+         }
+         pool_fd_align(t.src_fd, &t.src_align);
+     }
++    if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0 && t.arena != nullptr) {
++        prefill_l1_materialize_arena_locked(t.device, t.arena, nullptr, /*sync_after=*/true);
++    }
+     std::vector<pool_read_job> jobs((size_t) k);
+     for (int i = 0; i < k; i++) {
+         jobs[(size_t) i].off = t.src_offs + (size_t) experts[i] * t.host_bytes + t.src_off;
+@@ -6235,6 +6281,9 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+     if (t.host == nullptr || t.host_bytes == 0 || t.expert_bytes == 0) {
+         return k_no_host_source;
+     }
++    if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0 && t.arena != nullptr) {
++        prefill_l1_materialize_arena_locked(t.device, t.arena, (void *) stream, /*sync_after=*/false);
++    }
+     // wip/apu-expert-gtt P4b: the same direct read serves the SIZING fills (heat seed, identity, the prefill
+     // seed).  They pass stream 0 and run before any graph exists, so `fill_slot_direct_locked` skips the drain
+     // -- which is what makes it a pure win there: measured 6 720 seed fills taking 2 730 ms through the bounce
+@@ -6420,6 +6469,9 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+     t.fills++;
+ 
+     if (g_fill && t.host != nullptr) {
++        if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0 && t.arena != nullptr) {
++            prefill_l1_materialize_arena_locked(t.device, t.arena, stream, /*sync_after=*/false);
++        }
+         g_acc_fills++;
+         g_fill_bytes += (int64_t) t.expert_bytes;
+         char * dst = (char *) t.arena + (size_t) slot * t.expert_bytes;
+@@ -7449,7 +7501,9 @@ static __global__ void moe_cache_stage_kernel(char * __restrict__ dst, const cha
+     char *    d   = dst + (int64_t) e * expert_bytes;
+     const int s   = prs != nullptr ? prs[e] : -1;
+     if (s >= 0 && s < slots) {
+-        moe_cache_policy_copy(d, arena + (int64_t) s * expert_bytes, (size_t) expert_bytes, tid, nt);
++        if (arena != nullptr) {
++            moe_cache_policy_copy(d, arena + (int64_t) s * expert_bytes, (size_t) expert_bytes, tid, nt);
++        }
+         return;
+     }
+     const char * src = host_dev + (int64_t) e * host_bytes + src_off;
+@@ -7471,6 +7525,246 @@ static __global__ void moe_cache_stage_kernel(char * __restrict__ dst, const cha
+     }
+ }
+ 
++// Zero the first `nbytes` bytes of every L1-skipped expert slot in `dst` so any adjacent non-L1
++// expert read by MMQ from `dst` sees finite 512 B tail padding instead of stale buffer contents.
++static __global__ void moe_cache_zero_l1_heads_kernel(char * __restrict__ dst, const int32_t * __restrict__ l1_prs,
++                                                      int slots, int n_experts, int64_t expert_bytes,
++                                                      int64_t nbytes) {
++    const int e = blockIdx.x;
++    if (e >= n_experts || l1_prs == nullptr) {
++        return;
++    }
++    const int32_t s = l1_prs[e];
++    if (s < 0 || s >= slots) {
++        return;
++    }
++    char * p = dst + (int64_t) e * expert_bytes;
++    for (int64_t i = threadIdx.x; i < nbytes; i += blockDim.x) {
++        p[i] = 0;
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Prefill zero-copy L1 helpers (`MOE_PREFILL_ZERO_COPY_L1`)
++// ---------------------------------------------------------------------------------------------
++
++static inline void prefill_l1_sync_active_locked() {
++    g_prefill_l1_active.store((int) g_prefill_l1_staged.size(), std::memory_order_release);
++}
++
++static bool prefill_l1_weight_ok(int device, const table_t & t) {
++    if (t.wtype == GGML_TYPE_COUNT || t.arena == nullptr || t.slots <= 0 ||
++        t.n_experts <= 0 || t.expert_bytes == 0) {
++        return false;
++    }
++    if (ggml_cuda_mmb_routed_weight_ok(device, t.wtype, t.ne0, t.n_experts, t.arena, t.expert_bytes)) {
++        return true;
++    }
++    return ggml_is_quantized(t.wtype) && t.wtype != GGML_TYPE_TQ1_0 && t.wtype != GGML_TYPE_TQ2_0;
++}
++
++static void prefill_l1_invalidate_range_locked(int device, const void * dst, size_t bytes) {
++    if (g_prefill_l1_staged.empty() || dst == nullptr) {
++        return;
++    }
++    const uintptr_t lo = (uintptr_t) dst;
++    const uintptr_t hi = bytes > 0 ? (lo + bytes) : (lo + 1u);
++    size_t w = 0;
++    for (size_t i = 0; i < g_prefill_l1_staged.size(); i++) {
++        const prefill_l1_entry_t & e = g_prefill_l1_staged[i];
++        const uintptr_t elo = (uintptr_t) e.dst;
++        const uintptr_t ehi = elo + (e.bytes > 0 ? e.bytes : 1u);
++        const bool overlaps = (e.device == device) && (elo < hi) && (lo < ehi);
++        if (!overlaps) {
++            if (w != i) {
++                g_prefill_l1_staged[w] = e;
++            }
++            w++;
++        }
++    }
++    if (w != g_prefill_l1_staged.size()) {
++        g_prefill_l1_staged.resize(w);
++        prefill_l1_sync_active_locked();
++    }
++}
++
++static void prefill_l1_clear_device_locked(int device) {
++    if (g_prefill_l1_staged.empty()) {
++        return;
++    }
++    if (device < 0) {
++        g_prefill_l1_staged.clear();
++        prefill_l1_sync_active_locked();
++        return;
++    }
++    size_t w = 0;
++    for (size_t i = 0; i < g_prefill_l1_staged.size(); i++) {
++        if (g_prefill_l1_staged[i].device != device) {
++            if (w != i) {
++                g_prefill_l1_staged[w] = g_prefill_l1_staged[i];
++            }
++            w++;
++        }
++    }
++    if (w != g_prefill_l1_staged.size()) {
++        g_prefill_l1_staged.resize(w);
++        prefill_l1_sync_active_locked();
++    }
++}
++
++static void prefill_l1_materialize_entry_locked(const prefill_l1_entry_t & e, void * stream) {
++    if (e.dst == nullptr || e.arena == nullptr || e.prs_dev == nullptr ||
++        e.slots <= 0 || e.n_experts <= 0 || e.expert_bytes == 0) {
++        return;
++    }
++    device_guard dg(e.device);
++    moe_cache_stage_kernel<<<e.n_experts, 256, 0, (cudaStream_t) stream>>>(
++        (char *) e.dst, (const char *) e.arena, nullptr, e.prs_dev,
++        e.slots, (int64_t) e.expert_bytes, (int64_t) e.expert_bytes,
++        0, 0, 0, 0, 0, nullptr, 0, /*skip_miss*/ 1);
++    (void) cudaGetLastError();
++    g_stage_l1_materialized++;
++}
++
++static void prefill_l1_materialize_dst_locked(const void * weight_data, int device, void * stream) {
++    if (g_prefill_l1_staged.empty() || weight_data == nullptr) {
++        return;
++    }
++    for (size_t i = 0; i < g_prefill_l1_staged.size(); i++) {
++        if (g_prefill_l1_staged[i].device == device && g_prefill_l1_staged[i].dst == weight_data) {
++            const prefill_l1_entry_t e = g_prefill_l1_staged[i];
++            g_prefill_l1_staged.erase(g_prefill_l1_staged.begin() + (ptrdiff_t) i);
++            prefill_l1_sync_active_locked();
++            prefill_l1_materialize_entry_locked(e, stream);
++            return;
++        }
++    }
++}
++
++// Materialize and remove all active staged-L1 entries that reference `(device, arena)` (or ALL entries
++// when `arena == nullptr`).  Called before freeing, evicting, standing down, or mutating an L1 arena so
++// no staged `dst` buffer can ever lose its backing L1 weights.  Caller holds `g_mutex`.
++static void prefill_l1_materialize_arena_locked(int device, void * arena, void * stream, bool sync_after) {
++    if (g_prefill_l1_staged.empty()) {
++        return;
++    }
++    std::vector<prefill_l1_entry_t> to_mat;
++    size_t w = 0;
++    for (size_t i = 0; i < g_prefill_l1_staged.size(); i++) {
++        const prefill_l1_entry_t & e = g_prefill_l1_staged[i];
++        const bool match = (arena == nullptr)
++            ? (device < 0 || e.device == device)
++            : (e.device == device && e.arena == arena);
++        if (match) {
++            to_mat.push_back(e);
++        } else {
++            if (w != i) {
++                g_prefill_l1_staged[w] = e;
++            }
++            w++;
++        }
++    }
++    if (to_mat.empty()) {
++        return;
++    }
++    g_prefill_l1_staged.resize(w);
++    prefill_l1_sync_active_locked();
++    for (const prefill_l1_entry_t & e : to_mat) {
++        if (sync_after) {
++            device_guard dg(e.device);
++            (void) cudaDeviceSynchronize();
++        }
++        prefill_l1_materialize_entry_locked(e, stream);
++        if (sync_after) {
++            device_guard dg(e.device);
++            (void) cudaDeviceSynchronize();
++        }
++    }
++}
++
++static void free_l1_prs_buf_locked(table_t::l1_prs_buf_t & b) {
++    if (b.dev != nullptr) {
++        (void) cudaFree(b.dev);
++        b.dev = nullptr;
++    }
++    b.n = 0; b.gen = 0; b.arena = nullptr; b.slots = 0;
++    b.host.clear();
++}
++
++static void prefill_l1_record_locked(const table_t & t, int32_t * prs_dev, void * dst, size_t bytes) {
++    prefill_l1_invalidate_range_locked(t.device, dst, bytes);
++    prefill_l1_entry_t e;
++    e.device       = t.device;
++    e.dst          = dst;
++    e.bytes        = bytes;
++    e.arena        = t.arena;
++    e.prs_dev      = prs_dev;
++    e.slots        = t.slots;
++    e.n_experts    = t.n_experts;
++    e.expert_bytes = t.expert_bytes;
++    g_prefill_l1_staged.push_back(e);
++    prefill_l1_sync_active_locked();
++}
++
++template <typename EnsureOrderedFn>
++static bool prefill_l1_prepare_snapshot_locked(table_t & t, table_t::l1_prs_buf_t & buf, int device, void * stream, EnsureOrderedFn && ensure_ordered) {
++    if (!g_prefill_zero_copy_l1 || t.arena == nullptr || t.slots <= 0 || t.expert_slot.empty() ||
++        t.n_experts <= 0 || t.expert_bytes == 0) {
++        return false;
++    }
++    if (!prefill_l1_weight_ok(device, t)) {
++        return false;
++    }
++    if (buf.dev == nullptr || buf.n != t.n_experts) {
++        if (buf.dev != nullptr) {
++            if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++                prefill_l1_materialize_arena_locked(device, t.arena, nullptr, /*sync_after=*/true);
++            }
++            (void) cudaFree(buf.dev);
++            buf.dev = nullptr;
++        }
++        if (cudaMalloc((void **) &buf.dev, (size_t) t.n_experts * sizeof(int32_t)) != cudaSuccess) {
++            (void) cudaGetLastError();
++            buf.dev = nullptr;
++            buf.n   = 0;
++            return false;
++        }
++        buf.n   = t.n_experts;
++        buf.gen = 0;
++    }
++    const uint64_t seq = g_write_seq.load();
++    if (buf.gen != seq || buf.arena != (void *) t.arena || buf.slots != t.slots) {
++        std::vector<int32_t> next_l1((size_t) t.n_experts, -1);
++        for (const auto & kv : t.expert_slot) {
++            const int e = kv.first;
++            if (e >= 0 && e < t.n_experts && kv.second >= 0 && kv.second < t.slots) {
++                next_l1[(size_t) e] = kv.second;
++            }
++        }
++        const bool unchanged = (buf.gen != 0) &&
++            (buf.arena == (void *) t.arena) &&
++            (buf.slots == t.slots) &&
++            (buf.host == next_l1);
++        if (!unchanged) {
++            if (!ensure_ordered(/*force=*/true)) {
++                return false;
++            }
++            buf.host.swap(next_l1);
++            if (cudaMemcpyAsync(buf.dev, buf.host.data(), (size_t) t.n_experts * sizeof(int32_t),
++                                cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
++                (void) cudaGetLastError();
++                buf.gen = 0;
++                buf.host.clear();
++                return false;
++            }
++            buf.arena = (void *) t.arena;
++            buf.slots = t.slots;
++        }
++        buf.gen = seq;
++    }
++    return true;
++}
++
+ 
+ // Host-weight expert gather (B2, session 15): for an offloaded `MUL_MAT_ID` expert upload, copy only the
+ // experts the routing selects, straight from the host master into the scheduler's device `input_cpy`,
+@@ -7533,7 +7827,7 @@ static __global__ void moe_cache_gather_kernel(
+         int n_used, int n_tok, int n_experts, int n_split,
+         int64_t expert_bytes, int64_t host_bytes, int64_t src_off, int64_t host_pitch, int split_axis,
+         const char * __restrict__ arena, const int32_t * __restrict__ prs, int slots,
+-        const char * __restrict__ pool_dev, int64_t pool_stride, int skip_miss,
++        const char * __restrict__ pool_dev, int64_t pool_stride, int skip_miss, int skip_arena,
+         const uint32_t * __restrict__ used_mask, unsigned long long * __restrict__ read_bytes) {
+     const int e = blockIdx.x % n_experts;
+     const int s = blockIdx.x / n_experts;
+@@ -7569,6 +7863,9 @@ static __global__ void moe_cache_gather_kernel(
+     if (prs != nullptr) {
+         const int r = prs[e];
+         if (r >= 0 && r < slots && arena != nullptr) {
++            if (skip_arena) {
++                return;   // MMQ/MMB reads this L1-resident expert directly from `arena`
++            }
+             src  = arena + (int64_t) r * expert_bytes;
+             flat = true;
+             src_is_host = false;   // device-to-device: no link traffic
+@@ -7617,6 +7914,9 @@ static void free_arena_backing(int device, void * arena, size_t reserved, int ol
+     if (arena == nullptr) {
+         return;
+     }
++    if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++        prefill_l1_materialize_arena_locked(device, arena, nullptr, /*sync_after=*/true);
++    }
+     if (t.arena_in_gtt) {
+         // The GTT store's allocator owns it: hand the exact range back (a first-fit free list, coalesced), so a
+         // table that stands down returns its bytes to the tier rather than to the process.
+@@ -7759,6 +8059,7 @@ static void free_table_buffers_locked(table_t & t) {
+     // buffer this function frees can be replayed against.
+     ggml_cuda_graph_mem_freed(t.device >= 0 ? t.device : 0);
+     if (t.arena != nullptr) {
++        prefill_l1_materialize_arena_locked(t.device, t.arena, nullptr, /*sync_after=*/true);
+         free_arena_backing(t.device, t.arena, t.arena_reserved, t.slots, t);
+         t.arena_reserved = 0;
+         t.arena = nullptr;
+@@ -7767,6 +8068,8 @@ static void free_table_buffers_locked(table_t & t) {
+     devremap_free_locked(t);
+     if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
+     t.prs_n = 0; t.prs_gen = 0; t.prs_arena = nullptr; t.prs_slots = 0;
++    free_l1_prs_buf_locked(t.l1_prs_copy);
++    free_l1_prs_buf_locked(t.l1_prs_compute);
+     if (t.gprs_dev != nullptr) { (void) cudaFree(t.gprs_dev); t.gprs_dev = nullptr; }
+     t.gprs_n = 0; t.gprs_arena = nullptr; t.gprs_slots = 0;
+     std::fill(t.gprs_last.begin(), t.gprs_last.end(), -1);
+@@ -9007,10 +9310,54 @@ static void residency_host_refresh_locked(int device) {
+ // definition inside would have internal linkage, shadow the header's declaration and be dropped as unused,
+ // leaving the backend's call unresolved.
+ int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph) {
+-    if (!moe_cache_has_pending_promises()) {
++    const bool has_promises = moe_cache_has_pending_promises();
++    const bool has_l1       = moe_cache_has_prefill_l1_staged();
++    if (!has_promises && !has_l1) {
+         return 0;
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
++    if (has_l1 && !g_prefill_l1_staged.empty()) {
++        if (cgraph == nullptr) {
++            prefill_l1_clear_device_locked(device);
++        } else {
++            // Retire staged-L1 entries consumed by THIS completed split so decode never sees stale
++            // prefill entries (zero `g_mutex` traffic during decode and zero dead materializations).
++            // Pipeline lookahead entries for the next split live in a distinct ring slot and stay live.
++            std::unordered_set<const void *> used_data;
++            for (int n = 0; n < cgraph->n_nodes; n++) {
++                const ggml_tensor * node = cgraph->nodes[n];
++                if (node == nullptr) {
++                    continue;
++                }
++                for (int k = 0; k < GGML_MAX_SRC; k++) {
++                    const ggml_tensor * s = node->src[k];
++                    if (s != nullptr && s->data != nullptr) {
++                        used_data.insert(s->data);
++                    }
++                }
++            }
++            if (!used_data.empty()) {
++                size_t w = 0;
++                for (size_t i = 0; i < g_prefill_l1_staged.size(); i++) {
++                    const prefill_l1_entry_t & e = g_prefill_l1_staged[i];
++                    if (e.device == device && used_data.count(e.dst) != 0) {
++                        continue;
++                    }
++                    if (w != i) {
++                        g_prefill_l1_staged[w] = e;
++                    }
++                    w++;
++                }
++                if (w != g_prefill_l1_staged.size()) {
++                    g_prefill_l1_staged.resize(w);
++                    prefill_l1_sync_active_locked();
++                }
++            }
++        }
++    }
++    if (!has_promises) {
++        return 0;
++    }
+     int64_t cleared = 0;
+     if (cgraph == nullptr) {
+         for (table_t & t : g_tables) {
+@@ -9662,6 +10009,9 @@ static void stand_down_table_locked(table_t & t, int idx) {
+     arena_bytes_delta(old_device, (int64_t) old_slots, (int64_t) t.expert_bytes, -1);
+     if (old_device >= 0) {
+         moe_cache_sync_devices_locked();   // no kernel that reads this arena may still be in flight
++        if (old_arena != nullptr) {
++            prefill_l1_materialize_arena_locked(old_device, old_arena, nullptr, /*sync_after=*/true);
++        }
+         device_guard dg(old_device);
+         // The arena bumps for itself, the remap staging is a raw launch parameter: bump once for the
+         // stand-down so neither can be replayed against a captured graph.
+@@ -9831,6 +10181,7 @@ bool moe_cache_release_arena() {
+     // Same hazard as the partial stand-down: the fused MoE kernels hold the arena address in their
+     // launch parameters, so nothing may be freed while one is still in flight.
+     moe_cache_sync_devices_locked();
++    prefill_l1_materialize_arena_locked(-1, nullptr, nullptr, /*sync_after=*/true);
+     for (table_t & t : g_tables) {
+         if (t.arena != nullptr && t.device >= 0) {
+             device_guard dg(t.device);
+@@ -9983,6 +10334,7 @@ void moe_cache_forget_all(int device) {
+     // Same hazard as the arena release: the fused MoE kernels carry the arena address in their launch
+     // parameters, so nothing may be freed while one is still in flight.
+     moe_cache_sync_devices_locked();
++    prefill_l1_clear_device_locked(device);
+ 
+     int64_t freed_b = 0;
+     std::set<const void *> dead_hosts;
+@@ -11014,6 +11366,7 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+         // Give the whole allocation back to the slab FIRST, then clear the table.  The small per-table
+         // device buffers are separate cudaMalloc allocations and are kept, so a
+         // later re-size/re-arm can reuse them.
++        prefill_l1_materialize_arena_locked(device, t.arena, nullptr, /*sync_after=*/true);
+         ggml_cuda_slab_arena_free(device, t.arena, bytes);
+         arena_bytes_delta(device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
+         freed += bytes;
+@@ -12052,6 +12405,9 @@ bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, v
+             continue;
+         }
+         const size_t off = (size_t) (s - base);
++        if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++            prefill_l1_invalidate_range_locked(device, dst, std::min(size, span - off));
++        }
+         // A byte range of the master, chunked through the per-table pinned bounce.  Deliberately NOT
+         // indexed by expert: this must serve EVERY geometry a table can have (a fused `-sm tensor` slot, a
+         // strided axis-0 slice, and the uneven-split "degenerate" slice the meta splitter can hand a device,
+@@ -12896,6 +13252,8 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     const char *   gpool_dev   = nullptr;
+     int64_t        gpool_stride = 0;
+     int            skip_miss   = 0;
++    int            skip_arena  = 0;
++    const size_t   dst_bytes   = (size_t) n_experts * expert_bytes;
+     if (gpool != nullptr) {
+         std::lock_guard<std::mutex> lock(g_mutex);
+         // The table is identified by its MASTER POINTER (which is also the pool's key), not by geometry:
+@@ -13032,15 +13390,48 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         }
+         if (err != cudaSuccess) {
+             (void) cudaGetLastError();
++            if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++                prefill_l1_invalidate_range_locked(device, weight_cpy->data, dst_bytes);
++            }
+             return false;
+         }
+         g_gather_pool++;
++        if (t.wtype == GGML_TYPE_COUNT) {
++            t.wtype = weight->type;
++            t.ne0   = weight->ne[0];
++        }
++        int64_t n_arena = 0;
++        const bool zc_geom = g_prefill_zero_copy_l1 && n_tok > MOE_EXPERT_CACHE_MAX_TOK &&
++                             t.arena != nullptr && t.slots > 0 &&
++                             !t.expert_slot.empty() && t.n_slices == 0 &&
++                             !(t.split_axis == 0 && t.host_pitch != 0) && t.src_off == 0 &&
++                             (size_t) t.expert_bytes == expert_bytes &&
++                             prefill_l1_weight_ok(device, t);
++        if (zc_geom) {
++            for (int e = 0; e < n_experts; e++) {
++                if (t.gprs_host[(size_t) e] >= 0) {
++                    n_arena++;
++                }
++            }
++        }
++        if (zc_geom && n_arena > 0 &&
++            prefill_l1_prepare_snapshot_locked(t, t.l1_prs_compute, device, stream, [](bool) { return true; })) {
++            prefill_l1_record_locked(t, t.l1_prs_compute.dev, weight_cpy->data, dst_bytes);
++            skip_arena = 1;
++            g_stage_arena_skipped_calls++;
++            g_stage_arena_skipped_bytes += n_arena * (int64_t) t.expert_bytes;
++        } else if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++            prefill_l1_invalidate_range_locked(device, weight_cpy->data, dst_bytes);
++        }
+         gprs_dev     = t.gprs_dev;
+         gprs_slots   = t.slots;
+         garena       = (const char *) t.arena;
+         gpool_dev    = (const char *) gpool->base_dev;
+         gpool_stride = (int64_t) gpool->host_bytes;
+         skip_miss    = 1;
++    } else if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        prefill_l1_invalidate_range_locked(device, weight_cpy->data, dst_bytes);
+     }
+     // r345 (issue #350): one used-expert bitmap instead of a routing scan per (expert, chunk) block,
+     // when the scan volume it replaces is big enough to pay for the pass (see
+@@ -13070,10 +13461,14 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         (char *) weight_cpy->data, (const char *) weight->data,
+         (const int32_t *) ids->data, ids->nb[0], ids->nb[1], (int) n_used, (int) n_tok, n_experts, n_split,
+         (int64_t) expert_bytes, (int64_t) host_bytes, (int64_t) slice_off, (int64_t) host_pitch, split_axis,
+-        garena, gprs_dev, gprs_slots, gpool_dev, gpool_stride, skip_miss, used_mask,
++        garena, gprs_dev, gprs_slots, gpool_dev, gpool_stride, skip_miss, skip_arena, used_mask,
+         (unsigned long long *) ctr);
+     if (cudaGetLastError() != cudaSuccess) {
+         (void) cudaGetLastError();
++        if (skip_arena != 0) {
++            std::lock_guard<std::mutex> lock(g_mutex);
++            prefill_l1_invalidate_range_locked(device, weight_cpy->data, dst_bytes);
++        }
+         return false;
+     }
+     gather_read_mirror_async(device, stream);
+@@ -13161,6 +13556,10 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                            size_t n_copies, void * dst, void * compute_stream, void * copy_stream,
+                            void * order_event) {
+     g_routed_op_seen = true;
++    if (dst != nullptr && g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        prefill_l1_invalidate_range_locked(device, dst, width * n_copies);
++    }
+     if (!g_stage_cache || !g_enabled || host_src == nullptr || dst == nullptr || width == 0 || n_copies == 0) {
+         return false;
+     }
+@@ -13232,14 +13631,14 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+         device_guard dg(device);
+ 
+         const uint64_t seq = g_write_seq.load();
+-        auto ensure_ordered = [&]() -> bool {
++        auto ensure_ordered = [&](bool force = false) -> bool {
+             if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+                 return false;
+             }
+             if (compute_stream == nullptr || compute_stream == copy_stream) {
+                 return true;
+             }
+-            if (ordered_valid[device] && ordered_seq[device] == seq) {
++            if (!force && ordered_valid[device] && ordered_seq[device] == seq) {
+                 return true;
+             }
+             if (order_event == nullptr ||
+@@ -13253,6 +13652,24 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+             return true;
+         };
+ 
++        const size_t dst_bytes = (size_t) t.n_experts * t.expert_bytes;
++        const int64_t l1_head_pad = t.expert_bytes < 512 ? (int64_t) t.expert_bytes : 512;
++        auto try_arm_zc_l1 = [&]() -> bool {
++            return prefill_l1_prepare_snapshot_locked(t, t.l1_prs_copy, device, copy_stream, ensure_ordered);
++        };
++        auto guard_zc_l1_heads = [&]() -> bool {
++            if (l1_head_pad <= 0) {
++                return true;
++            }
++            moe_cache_zero_l1_heads_kernel<<<t.n_experts, 64, 0, (cudaStream_t) copy_stream>>>(
++                (char *) dst, t.l1_prs_copy.dev, t.slots, t.n_experts, (int64_t) t.expert_bytes, l1_head_pad);
++            if (cudaGetLastError() != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
++            return true;
++        };
++
+         // wip/host-expert-master-drop (TODO #55): a POOL-BACKED (pageable) master is not readable by the
+         // staging kernel, so the bytes come from the two pinned tiers instead: the arena (a D2D copy) and
+         // the pinned pool (a device-readable mapped alias).  Only the source of the bytes changes; the
+@@ -13427,38 +13844,45 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                         // double count is a measurement defect even though the text is unaffected).
+                         int64_t n_arena = 0;
+                         for (int e = 0; e < ne; e++) { if (prs_new[(size_t) e] >= 0) { n_arena++; } }
+-                        g_stage_arena_bytes += n_arena * (int64_t) t.expert_bytes;
+-                        // (b) the arena side: ONE launch, no PCIe.  Every non-arena entry is `-1`, which
+-                        // `skip_miss` makes a no-op -- the host runs above already wrote those.
++                        // (b) the arena side: skip D2D copies when zero-copy L1 is armed (and zero the
++                        // first 512 B of L1-skipped slots in `dst` so adjacent non-L1 MMQ reads see finite
++                        // tail padding); otherwise ONE launch, no PCIe.
+                         if (n_arena > 0) {
+-                            if (t.prs_dev == nullptr || t.prs_n != ne) {
+-                                if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
+-                                if (cudaMalloc((void **) &t.prs_dev, (size_t) ne * sizeof(int32_t)) != cudaSuccess) {
++                            if (try_arm_zc_l1() && guard_zc_l1_heads()) {
++                                g_stage_arena_skipped_calls++;
++                                g_stage_arena_skipped_bytes += n_arena * (int64_t) t.expert_bytes;
++                                prefill_l1_record_locked(t, t.l1_prs_copy.dev, dst, dst_bytes);
++                            } else {
++                                g_stage_arena_bytes += n_arena * (int64_t) t.expert_bytes;
++                                if (t.prs_dev == nullptr || t.prs_n != ne) {
++                                    if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
++                                    if (cudaMalloc((void **) &t.prs_dev, (size_t) ne * sizeof(int32_t)) != cudaSuccess) {
++                                        (void) cudaGetLastError();
++                                        t.prs_dev = nullptr;
++                                        return false;   // let the caller fall back to the plain upload
++                                    }
++                                    t.prs_n = ne;
++                                }
++                                t.prs_host.assign(prs_new.begin(), prs_new.end());
++                                if (cudaMemcpyAsync(t.prs_dev, t.prs_host.data(), (size_t) ne * sizeof(int32_t),
++                                                    cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
+                                     (void) cudaGetLastError();
+-                                    t.prs_dev = nullptr;
+-                                    return false;   // let the caller fall back to the plain upload
++                                    return false;
++                                }
++                                t.prs_gen   = seq;
++                                t.prs_arena = (void *) t.arena;
++                                t.prs_slots = t.slots;
++                                if (!ensure_ordered()) {
++                                    return false;
++                                }
++                                moe_cache_stage_kernel<<<ne, 256, 0, (cudaStream_t) copy_stream>>>(
++                                    (char *) dst, (const char *) t.arena, (const char *) t.host_dev, t.prs_dev,
++                                    t.slots, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
++                                    0, 0, 0, 0, nullptr, 0, /*skip_miss*/ 1);
++                                if (cudaGetLastError() != cudaSuccess) {
++                                    (void) cudaGetLastError();
++                                    return false;
+                                 }
+-                                t.prs_n = ne;
+-                            }
+-                            t.prs_host.assign(prs_new.begin(), prs_new.end());
+-                            if (cudaMemcpyAsync(t.prs_dev, t.prs_host.data(), (size_t) ne * sizeof(int32_t),
+-                                                cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) != cudaSuccess) {
+-                                (void) cudaGetLastError();
+-                                return false;
+-                            }
+-                            t.prs_gen   = seq;
+-                            t.prs_arena = (void *) t.arena;
+-                            t.prs_slots = t.slots;
+-                            if (!ensure_ordered()) {
+-                                return false;
+-                            }
+-                            moe_cache_stage_kernel<<<ne, 256, 0, (cudaStream_t) copy_stream>>>(
+-                                (char *) dst, (const char *) t.arena, (const char *) t.host_dev, t.prs_dev,
+-                                t.slots, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
+-                                0, 0, 0, 0, nullptr, 0, /*skip_miss*/ 1);
+-                            if (cudaGetLastError() != cudaSuccess) {
+-                                (void) cudaGetLastError();
+-                                return false;
+                             }
+                         }
+                         g_stage_ok++;
+@@ -13468,10 +13892,13 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                     }
+                 }
+             }
++            const bool    zc_l1    = try_arm_zc_l1();
++            const int64_t resident = (int64_t) t.expert_slot.size();
+             {
+-                const int64_t resident = (int64_t) t.expert_slot.size();
+                 g_stage_ok++;
+-                g_stage_arena_bytes += resident * (int64_t) t.expert_bytes;
++                if (!zc_l1) {
++                    g_stage_arena_bytes += resident * (int64_t) t.expert_bytes;
++                }
+                 g_stage_host_bytes  += ((int64_t) t.n_experts - resident) * (int64_t) t.expert_bytes;
+             }
+             // The two-tier snapshot is rebuilt on EVERY pool-backed staging call: unlike the arena map it
+@@ -13507,6 +13934,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+             // Kill switch (`MOE_HOST_POOL_STAGE_BATCH=0`) for the single-launch arm: the pre-r114 behaviour
+             // is one `cudaMemcpyAsync` per tier-resident expert, which is what the A/B is measured against.
+             const bool batch = g_pool_stage_batch && pool_dev_ok;
++            int n_pool_slots = 0;
+             if (batch) {
+                 for (const auto & kv : pool->expert_slot) {
+                     const int e = kv.first;
+@@ -13517,6 +13945,7 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                     }
+                     if (t.prs_host[(size_t) e] < 0) {
+                         t.prs_host[(size_t) e] = -(s + 2);
++                        n_pool_slots++;
+                     }
+                 }
+             }
+@@ -13560,9 +13989,11 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                 if (!batch) {
+                     const auto hit = t.expert_slot.find(e);
+                     if (hit != t.expert_slot.end() && hit->second >= 0 && hit->second < t.slots) {
+-                        err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) hit->second * t.expert_bytes,
+-                                              t.expert_bytes, cudaMemcpyDeviceToDevice,
+-                                              (cudaStream_t) copy_stream);
++                        if (!zc_l1) {
++                            err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) hit->second * t.expert_bytes,
++                                                  t.expert_bytes, cudaMemcpyDeviceToDevice,
++                                                  (cudaStream_t) copy_stream);
++                        }
+                         continue;
+                     }
+                 }
+@@ -13595,9 +14026,9 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                 return false;
+             }
+             // The copies above are on `copy_stream`, so this kernel is ordered after every miss fill.
+-            if (batch && t.n_experts > 0) {
++            if (batch && t.n_experts > 0 && (!zc_l1 || n_pool_slots > 0)) {
+                 moe_cache_stage_kernel<<<t.n_experts, 256, 0, (cudaStream_t) copy_stream>>>(
+-                    (char *) dst, (const char *) t.arena, (const char *) t.host_dev, t.prs_dev, t.slots,
++                    (char *) dst, (const char *) (zc_l1 ? nullptr : t.arena), (const char *) t.host_dev, t.prs_dev, t.slots,
+                     (int64_t) t.expert_bytes, (int64_t) t.host_bytes, (int64_t) t.src_off,
+                     rows, row_bytes, (int64_t) t.host_pitch, do2d ? 1 : 0,
+                     pool_dev_ok && pool != nullptr ? (const char *) pool->base_dev : nullptr,
+@@ -13607,6 +14038,14 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                     return false;
+                 }
+             }
++            if (zc_l1) {
++                if (!guard_zc_l1_heads()) {
++                    return false;
++                }
++                g_stage_arena_skipped_calls++;
++                g_stage_arena_skipped_bytes += resident * (int64_t) t.expert_bytes;
++                prefill_l1_record_locked(t, t.l1_prs_copy.dev, dst, dst_bytes);
++            }
+             return true;
+         }
+ 
+@@ -13660,17 +14099,32 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+             return false;
+         }
+ 
++        const bool    zc_l1    = try_arm_zc_l1();
++        const int64_t resident = (int64_t) t.expert_slot.size();
+         {
+-            const int64_t resident = (int64_t) t.expert_slot.size();
+             g_stage_ok++;
+-            g_stage_arena_bytes += resident * (int64_t) t.expert_bytes;
++            if (!zc_l1) {
++                g_stage_arena_bytes += resident * (int64_t) t.expert_bytes;
++            }
+             g_stage_host_bytes  += ((int64_t) t.n_experts - resident) * (int64_t) t.expert_bytes;
+         }
+-        moe_cache_stage_kernel<<<t.n_experts, 256, 0, (cudaStream_t) copy_stream>>>(
+-            (char *) dst, (const char *) t.arena, (const char *) t.host_dev, t.prs_dev, t.slots,
+-            (int64_t) t.expert_bytes, (int64_t) t.host_bytes, (int64_t) t.src_off,
+-            rows, row_bytes, (int64_t) t.host_pitch, do2d ? 1 : 0, nullptr, 0, /*skip_miss*/ 0);
+-        return cudaGetLastError() == cudaSuccess;
++        bool launch_ok = true;
++        if (!zc_l1 || resident < (int64_t) t.n_experts) {
++            moe_cache_stage_kernel<<<t.n_experts, 256, 0, (cudaStream_t) copy_stream>>>(
++                (char *) dst, (const char *) (zc_l1 ? nullptr : t.arena), (const char *) t.host_dev, t.prs_dev, t.slots,
++                (int64_t) t.expert_bytes, (int64_t) t.host_bytes, (int64_t) t.src_off,
++                rows, row_bytes, (int64_t) t.host_pitch, do2d ? 1 : 0, nullptr, 0, /*skip_miss*/ 0);
++            launch_ok = cudaGetLastError() == cudaSuccess;
++        }
++        if (launch_ok && zc_l1) {
++            if (!guard_zc_l1_heads()) {
++                return false;
++            }
++            g_stage_arena_skipped_calls++;
++            g_stage_arena_skipped_bytes += resident * (int64_t) t.expert_bytes;
++            prefill_l1_record_locked(t, t.l1_prs_copy.dev, dst, dst_bytes);
++        }
++        return launch_ok;
+     }
+     g_stage_decline_nomatch++;
+     if (getenv("GGML_MOE_STAGE_DEBUG") != nullptr) {
+@@ -14453,6 +14907,51 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+ // together with the coalesced read engine.)
+ // ---------------------------------------------------------------------------------------------------------
+ 
++bool moe_cache_has_prefill_l1_staged() {
++    return g_prefill_l1_active.load(std::memory_order_acquire) > 0;
++}
++
++bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
++                              const void ** arena_out, const int32_t ** prs_dev_out,
++                              int * prs_slots_out, size_t * expert_stride_out,
++                              bool count_hit) {
++    if (arena_out != nullptr)         { *arena_out         = nullptr; }
++    if (prs_dev_out != nullptr)       { *prs_dev_out       = nullptr; }
++    if (prs_slots_out != nullptr)     { *prs_slots_out     = 0; }
++    if (expert_stride_out != nullptr) { *expert_stride_out = 0; }
++    if (weight_cpy == nullptr || weight_cpy->data == nullptr || !moe_cache_has_prefill_l1_staged()) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    for (const prefill_l1_entry_t & e : g_prefill_l1_staged) {
++        if (e.device != device || e.dst != weight_cpy->data) {
++            continue;
++        }
++        if (e.arena == nullptr || e.prs_dev == nullptr || e.slots <= 0 ||
++            e.n_experts != (int) weight_cpy->ne[2] ||
++            e.expert_bytes != (size_t) weight_cpy->nb[2]) {
++            return false;
++        }
++        if (arena_out != nullptr)         { *arena_out         = e.arena; }
++        if (prs_dev_out != nullptr)       { *prs_dev_out       = e.prs_dev; }
++        if (prs_slots_out != nullptr)     { *prs_slots_out     = e.slots; }
++        if (expert_stride_out != nullptr) { *expert_stride_out = e.expert_bytes; }
++        if (count_hit) {
++            g_stage_l1_zc_hits++;
++        }
++        return true;
++    }
++    return false;
++}
++
++void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream) {
++    if (weight_data == nullptr || !moe_cache_has_prefill_l1_staged()) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    prefill_l1_materialize_dst_locked(weight_data, device, stream);
++}
++
+ // ---------------------------------------------------------------------------------------------------------
+ // Whole-table used-expert prefill staging on the compute stream (`MOE_PREFILL_STAGE_USED=1`, default on).
+ //
+@@ -14588,10 +15087,23 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+         }
+     }
+ 
++    if (t.wtype == GGML_TYPE_COUNT) {
++        t.wtype = weight->type;
++        t.ne0   = weight->ne[0];
++    }
++
+     device_guard dg(device);
+     char * dst = (char *) weight_cpy->data;
++    const size_t dst_bytes = (size_t) n_experts * t.expert_bytes;
+     const cudaStream_t st = stream != nullptr ? (cudaStream_t) stream : (cudaStream_t) 0;
+ 
++    if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++        prefill_l1_invalidate_range_locked(device, dst, dst_bytes);
++    }
++
++    const bool zc_l1 = arena_ok && n_arena > 0 &&
++                       prefill_l1_prepare_snapshot_locked(t, t.l1_prs_compute, device, stream, [](bool) { return true; });
++
+     // GPU-side MMQ 512-byte finite-head guard: zero the first `min(expert_bytes, 512)` bytes of every
+     // expert slot on the compute stream BEFORE fills overwrite used slots.  Preserves the exact MMQ
+     // NaN-guard invariant across every unused boundary with zero host bounces.
+@@ -14636,7 +15148,10 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+     }
+ 
+     // Serve all L1 + L2 used experts in ONE single `moe_cache_stage_kernel` launch.
+-    if (err == cudaSuccess && (n_arena > 0 || n_l2 > 0)) {
++    // When Zero-Copy L1 is armed (`zc_l1`), skip ALL L1 D2D copies completely (if `n_l2 == 0`, skip the
++    // kernel launch and `gprs_dev` upload entirely!).
++    const bool need_stage_kernel = (!zc_l1 && n_arena > 0) || (n_l2 > 0);
++    if (err == cudaSuccess && need_stage_kernel) {
+         if (g_pool_stage_batch) {
+             if (t.gprs_dev == nullptr || t.gprs_n != (int64_t) n_experts) {
+                 if (t.gprs_dev != nullptr) {
+@@ -14667,7 +15182,7 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+             }
+             if (err == cudaSuccess) {
+                 moe_cache_stage_kernel<<<n_experts, 256, 0, st>>>(
+-                    dst, arena_ok ? (const char *) t.arena : nullptr, nullptr, t.gprs_dev,
++                    dst, (arena_ok && !zc_l1) ? (const char *) t.arena : nullptr, nullptr, t.gprs_dev,
+                     arena_ok ? t.slots : 0, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
+                     0, 0, 0, 0,
+                     pool_dev_ok ? (const char *) pool->base_dev : nullptr,
+@@ -14693,8 +15208,10 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+                 const int32_t v = t.gprs_host[(size_t) e];
+                 char * d = dst + (size_t) e * t.expert_bytes;
+                 if (v >= 0 && arena_ok && v < t.slots) {
+-                    err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) v * t.expert_bytes,
+-                                          t.expert_bytes, cudaMemcpyDeviceToDevice, st);
++                    if (!zc_l1) {
++                        err = cudaMemcpyAsync(d, (const char *) t.arena + (size_t) v * t.expert_bytes,
++                                              t.expert_bytes, cudaMemcpyDeviceToDevice, st);
++                    }
+                 } else if (v <= -2 && pool_dev_ok) {
+                     const int ps = -v - 2;
+                     err = cudaMemcpyAsync(d, (const char *) pool->base_dev + (size_t) ps * pool->host_bytes,
+@@ -14715,6 +15232,12 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+         return false;
+     }
+ 
++    if (zc_l1) {
++        g_stage_arena_skipped_calls++;
++        g_stage_arena_skipped_bytes += n_arena * (int64_t) t.expert_bytes;
++        prefill_l1_record_locked(t, t.l1_prs_compute.dev, dst, dst_bytes);
++    }
++
+     g_stage_used_calls++;
+     g_stage_used_experts     += n_used_experts;
+     g_stage_used_arena       += n_arena;
+@@ -14727,6 +15250,14 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+ 
+ bool moe_cache_prefill_stream(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
+                               const void * used_bits, int64_t n_expert, int64_t n_tok, void * stream, int device) {
++    if (weight_cpy != nullptr && weight_cpy->data != nullptr &&
++        g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++        const size_t nbytes = ggml_nbytes(weight_cpy);
++        if (nbytes > 0) {
++            std::lock_guard<std::mutex> lock(g_mutex);
++            prefill_l1_invalidate_range_locked(device, weight_cpy->data, nbytes);
++        }
++    }
+     if (!g_gtt_arena) {
+         return moe_cache_stage_used_table(weight, weight_cpy, used_bits, n_expert, n_tok, stream, device);
+     }
+@@ -15161,6 +15692,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+ 
+         // One coalesced read per run that is contiguous in the FILE and in the ARENA.  The slots are handed out
+         // in ascending expert order, so a missing run normally lands in a run too and the window is a span.
++        if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0 && t.arena != nullptr) {
++            prefill_l1_materialize_arena_locked(t.device, t.arena, stream, /*sync_after=*/true);
++        }
+         std::vector<pf_win_t> wins;
+         for (size_t i = 0; i < adm.size(); ) {
+             int n = 1;
+@@ -15265,6 +15799,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+     // queued AFTER the fills above, so a slot this pass filled is never zeroed.
+     const int64_t head_pad = t.expert_bytes < 512 ? (int64_t) t.expert_bytes : 512;
+     if (head_pad > 0) {
++        if (g_prefill_l1_active.load(std::memory_order_relaxed) > 0 && t.arena != nullptr) {
++            prefill_l1_materialize_arena_locked(t.device, t.arena, (void *) st, /*sync_after=*/false);
++        }
+         for (int e = 0; e < n_experts; e++) {
+             if (used[(size_t) e] == 0) {
+                 continue;
+@@ -15381,6 +15918,13 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
+     if (table < 0) {
+         return -1;
+     }
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        if (table >= 0 && table < (int) g_tables.size()) {
++            g_tables[(size_t) table].wtype = weight->type;
++            g_tables[(size_t) table].ne0   = weight->ne[0];
++        }
++    }
+     // issue #471: a table whose type the routed-expert MMVQ kernel does not serve is pinned at its FULL slot
+     // count (identity) or run uncached -- never at a partial count (see `moe_cache_type_remap_servable`).
+     if (!moe_cache_type_remap_servable(weight->type)) {
+@@ -15593,6 +16137,8 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             if (old_remap != nullptr) { (void) cudaFree(old_remap); }
+             if (t.prs_dev != nullptr) { (void) cudaFree(t.prs_dev); t.prs_dev = nullptr; }
+             t.prs_n = 0; t.prs_gen = 0; t.prs_arena = nullptr; t.prs_slots = 0;
++            free_l1_prs_buf_locked(t.l1_prs_copy);
++            free_l1_prs_buf_locked(t.l1_prs_compute);
+             (void) cudaGetLastError();   // fail soft: a bad free must not abort a run
+         }
+         t.device = device;
+@@ -16602,6 +17148,9 @@ int moe_cache_pass_view(const struct ggml_tensor * weight, const struct ggml_ten
+         const auto it = g_pass_view_cpy.find((const void *) weight_cpy);
+         if (it != g_pass_view_cpy.end()) {
+             table_t & tv = g_tables[it->second];
++            if (tv.pass_view != nullptr && g_prefill_l1_active.load(std::memory_order_relaxed) > 0) {
++                prefill_l1_invalidate_range_locked(device, tv.pass_view, tv.pass_view_bytes);
++            }
+             tv.pass_view       = nullptr;
+             tv.pass_view_bytes = 0;
+             g_pass_view_cpy.erase(it);
+@@ -16911,7 +17460,8 @@ size_t moe_cache_repair_copy(const ggml_tensor * weight_cpy, int device, void *
+ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml_tensor * src0,
+                                              const ggml_tensor * gate, const ggml_tensor * ids,
+                                              int device, void * stream,
+-                                             ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy) {
++                                             ggml_tensor * src0_cpy, ggml_tensor * ids_cpy, ggml_tensor * gate_cpy,
++                                             bool keep_prefill_l1) {
+     if (src0 == nullptr || ids == nullptr) {
+         return MOE_CACHE_SERVE_NONE;
+     }
+@@ -16922,6 +17472,12 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+                 moe_cache_repair_copy(gate, device, stream);
+             }
+         }
++        if (!keep_prefill_l1 && moe_cache_has_prefill_l1_staged()) {
++            moe_cache_materialize_prefill_l1(src0->data, device, stream);
++            if (gate != nullptr) {
++                moe_cache_materialize_prefill_l1(gate->data, device, stream);
++            }
++        }
+         return MOE_CACHE_SERVE_NONE;
+     }
+     // Probe each lane without consuming its `taken_cpy` promise: if lanes disagree (MIXED), the fusion
+@@ -16958,6 +17514,12 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+         if (gate != nullptr) {
+             moe_cache_repair_copy(gate, device, stream);
+         }
++        if (!keep_prefill_l1 && moe_cache_has_prefill_l1_staged()) {
++            moe_cache_materialize_prefill_l1(src0->data, device, stream);
++            if (gate != nullptr) {
++                moe_cache_materialize_prefill_l1(gate->data, device, stream);
++            }
++        }
+         return MOE_CACHE_SERVE_NONE;   // staged: the scheduler's copies are what every fused lane reads
+     }
+     if (!up_ok || !gate_ok) {
+@@ -16968,6 +17530,14 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+     if (!moe_cache_redirect_fused(op, src0, gate, ids, device, stream, src0_cpy, ids_cpy, gate_cpy)) {
+         return MOE_CACHE_SERVE_MIXED;
+     }
++    if (!keep_prefill_l1 && moe_cache_has_prefill_l1_staged()) {
++        if (src0_cpy != nullptr) {
++            moe_cache_materialize_prefill_l1(src0_cpy->data, device, stream);
++        }
++        if (gate != nullptr && gate_cpy != nullptr) {
++            moe_cache_materialize_prefill_l1(gate_cpy->data, device, stream);
++        }
++    }
+     return MOE_CACHE_SERVE_IN_PLACE;
+ }
+ 
+@@ -17815,6 +18385,14 @@ static void report_locked() {
+                       (long long) g_stage_used_disk, (long long) g_stage_used_unused_tail_runs,
+                       (double) g_stage_used_us / 1000.0);
+     }
++    if (g_stage_ok + g_stage_used_calls + g_gather_calls + g_stage_arena_skipped_calls + g_stage_l1_zc_hits + g_stage_l1_materialized > 0) {
++        GGML_LOG_INFO("%s: prefill_zero_copy_l1=%s: arena_copies_skipped=%lld, arena_copy_bytes_saved=%.1f MiB, "
++                      "zc_hits=%lld, materialized=%lld\n",
++                      __func__, g_prefill_zero_copy_l1 ? "on" : "off",
++                      (long long) g_stage_arena_skipped_calls,
++                      (double) g_stage_arena_skipped_bytes / (1024.0 * 1024.0),
++                      (long long) g_stage_l1_zc_hits, (long long) g_stage_l1_materialized);
++    }
+     if (g_stage_span_reads + g_stage_span_fallback > 0) {
+         // W4: the coalesced prefill read.  `MiB/read` is the chunk the run structure actually allowed -- if
+         // it sits near 0.7 MiB the missing experts are too fragmented for a span to help (the pool covers
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index b9460c1db..7b7b84cc2 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -397,6 +397,29 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                            size_t n_copies, void * dst, void * compute_stream, void * copy_stream,
+                            void * order_event);
+ 
++// Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1=1`, default on, 0 disables).
++// When prefill staging (`moe_cache_stage_used_table`, `moe_cache_stage_table`, or `moe_cache_gather_host`)
++// stages an eligible table whose L1 arena holds hot experts, it skips the VRAM-to-VRAM D2D copies of those
++// L1-resident experts into `dst` and registers `(device, dst)` with the immutable L1 arena + per-expert slot
++// map (`prs_dev`: >= 0 arena slot, < 0 read from staged `dst`).
++// `moe_cache_has_prefill_l1_staged()` is a lock-free atomic fast-path check (zero mutex overhead when
++// inactive).  `moe_cache_get_prefill_l1()` resolves `(arena, prs_dev, prs_slots, expert_stride)` for
++// MMQ and MMB routed GEMM / GLU consumers.  `moe_cache_materialize_prefill_l1()` fills any skipped L1 slots
++// into `dst` on `stream` before an unsupported consumer or D2D drain reads `dst`, guaranteeing 0 possibility
++// of uninitialized reads on fallback paths or other architectures.
++struct moe_cache_l1_src {
++    const char *    arena;
++    const int32_t * prs;
++    int             slots;
++    size_t          stride;
++};
++bool moe_cache_has_prefill_l1_staged();
++bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
++                              const void ** arena_out, const int32_t ** prs_dev_out,
++                              int * prs_slots_out, size_t * expert_stride_out,
++                              bool count_hit = true);
++void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);
++
+ // wip/apu-expert-gtt P5 -- PREFILL STREAMING.  Fill the scheduler's split-input copy (`weight_cpy->data`) for a
+ // prefill-band routed op from the GTT arena (a D2D for every used expert that is RESIDENT) plus a COALESCED
+ // storage read of only the used experts that are not (`stage_span_fill`'s span shape, the tier's buffered read
+@@ -543,7 +566,8 @@ enum moe_cache_serve_status moe_cache_fusion_serve(const struct ggml_tensor * op
+                                                   void * stream,
+                                                   struct ggml_tensor * src0_cpy,
+                                                   struct ggml_tensor * ids_cpy,
+-                                                  struct ggml_tensor * gate_cpy);
++                                                  struct ggml_tensor * gate_cpy,
++                                                  bool keep_prefill_l1 = false);
+ 
+ enum moe_cache_serve_status moe_cache_fusion_launched(enum moe_cache_serve_status status, int kind);
+ 
+-- 
+2.56.1
+
