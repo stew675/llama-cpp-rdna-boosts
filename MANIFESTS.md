@@ -688,7 +688,7 @@ in CI.  The model-level gates are manual:
    wrote compares cache states, not placements (`GREEDY-PURITY.md` §89).  Window
    arms (4B, `-c 16384` f16, 5 246-token prompt): `wref` (no knob), `wres` (`W=8192`, above the run depth:
    **must** never flip a mapping nor map a host byte) and `wspill` (`W=2048`: **must** do both, `FLIP device 0`
-   > 0 and `of which host` > 0), text byte-identical on all three.  **r587: stage arms** (Qwen3.6-35B-A3B UD-Q4_K_M, q8_0 KV, `--kv-window 4096`, the 70K prompt so decode reaches the native/stage kernel; `MODEL_STAGE`/`PROMPT_STAGE` override): `sref` (`LLAMA_KV_STAGE=0`) == `shsa` (default, direct HSA/SDMA fill) == `ship` (`LLAMA_KV_STAGE_HSA=0`, HIP copy-stream fill), both stage arms must show `staged N>0` and `faults 0`, the default must log the HSA engine line and the kill switch must not.  Pool arms (Flash-Next GSQ-IQ3_XXS + its MTP
+   > 0 and `of which host` > 0), text byte-identical on all three.  **r587: stage arms** (Qwen3.6-35B-A3B UD-Q4_K_M, q8_0 KV, `--kv-window 4096`, the 70K prompt so decode reaches the native/stage kernel; `MODEL_STAGE`/`PROMPT_STAGE` override): `sref` (`LLAMA_KV_STAGE=0`) == `shsa` (default, direct HSA/SDMA fill) == `ship` (`LLAMA_KV_STAGE_HSA=0`, HIP copy-stream fill), both stage arms must show `staged N>0` and `faults 0`, the default must log the HSA engine line and the kill switch must not.  On RDNA3_0 (`gfx1100-1103`) the stage is unreachable under the default env (decode is TILE and ignores the overlapped stage; prefill MMA stages F16, so `use_native=false`), so the three stage arms pin the existing `GGML_CUDA_FA_STAGE_MAX_MB=1` cap on those arches only, keeping prefill on the native MMA read (measured fingon 2026-12-21: all three arms `865b41ce941e`, engine `0x2`/`0x3`, `staged 919/920`, faults 0).  Pool arms (Flash-Next GSQ-IQ3_XXS + its MTP
    sidecar, 1 GPU, `-ncmoe 48`, q8_0, `-c 32768`, 25 763-token prefix, MTP depth 4): `pref` (no pool, the
    SPARSE arm the pool replaces), `pres` (`--kv-attendance-pool on`, **system-sized**: one decode band =
    4 104 pages against a 6 441-page working set) and `plegacy` (`--kv-region-pool 32768`, the r246 spelling:
@@ -737,7 +737,9 @@ in CI.  The model-level gates are manual:
    for any change to the window/region provider, the pool, `is_streaming()`, the sparse decode arm, block 14's
    `--fit` interaction, `memory_breakdown()`'s KV accounting or anything that makes a buffer type per device;
    every release that touches block 14.  **r222 adds the provider's own SELFTEST as a gated arm pair**
-   (`wselftest` must PASS and `wselftest0`, with `LLAMA_KV_REGION_QUARANTINE=0`, must FAIL), so the primitive's
+   (`wselftest` must PASS and `wselftest0`, with `LLAMA_KV_REGION_QUARANTINE=0`, must FAIL unless the arch is in
+   `SELFTEST_HOLD_VACUOUS_ARCHS` -- default `gfx1151 gfx1100 gfx1201`, all measured hold-off-vacuous on ROCm 10.2),
+   so the primitive's
    oracle is proven sensitive on every run instead of on trust -- it was a documented-but-ungated diagnostic
    whose verdict was an INFO line, i.e. invisible at every default until r222.  ~15 s (`--window-only`),
    ~5 min (`--pool-only`), ~4 min (`--multi-only`), ~10 min (all).
