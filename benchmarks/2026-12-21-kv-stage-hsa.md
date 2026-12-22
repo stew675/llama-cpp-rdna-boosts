@@ -7,8 +7,8 @@
 **Heat map:** frozen read-only sidecar `Qwen3.6-35B-A3B-UD-Q4_K_M.moe-heatmap`
 (`sha256 6a24b9ae3b3a6d59098cf0dd1559ce6e4cb1a3c96fe7e08e1fdb57c83d74962f`) loaded with
 `MOE_EXPERT_HEATMAP=load MOE_EXPERT_HEATMAP_DIR=/home/stew675/.cache/kv-parity-heatmap`.
-**Harness:** `wip/kv-window-parity/tools/depth_bench.py`, one fresh server per arm, frozen prompt `/tmp/kv-longtext.txt`,
-depth-growing request.  Raw JSONL/logs under `wip/kv-window-parity/results/` (`diag-dflash*-hsa*`, `diag-*-shipped*`).
+**Harness:** `archive/work/kv-window-parity/tools/depth_bench.py`, one fresh server per arm, frozen prompt `/tmp/kv-longtext.txt`,
+depth-growing request.  Raw JSONL/logs under `archive/work/kv-window-parity/results/` (`diag-dflash*-hsa*`, `diag-*-shipped*`).
 
 ## Why: the stage's copy was exposed, and graph capture could not hide it
 

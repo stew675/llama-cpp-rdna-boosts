@@ -3,9 +3,9 @@
 **Read this before the first carry.** Two sources:
 
 * **§A — carried forward.** The authoritative trap list is
-  [`archive/work/upstream-rebase-261206/TRAPS.md`](../../archive/work/upstream-rebase-261206/TRAPS.md) (T-1…T-78,
+  [`archive/work/upstream-rebase-261206/TRAPS.md`](../upstream-rebase-261206/TRAPS.md) (T-1…T-78,
   itself carrying `archive/work/upstream-rebase-261130/TRAPS.md`), and the immediately preceding climb's
-  [`archive/work/upstream-rebase-261216/TRAPS.md`](../../archive/work/upstream-rebase-261216/TRAPS.md) (which added
+  [`archive/work/upstream-rebase-261216/TRAPS.md`](../upstream-rebase-261216/TRAPS.md) (which added
   T-80…T-88 for the `common.cuh` split, BF16, TQ, qwen4exp, MoE cache, server disk cache, draft buffer sharing,
   mixed K/V and Inkling). Everything there is binding; this section maps the ones this delta will meet.
 * **§B — new, specific to the `c4b6890f8 → 18e1bd7e5` delta.** Measured 2026-12-20.

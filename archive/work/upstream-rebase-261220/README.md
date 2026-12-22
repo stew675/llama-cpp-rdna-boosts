@@ -1,7 +1,7 @@
 # CAMPAIGN — re-base the `v20-c4b6890f8-r578` delivery set onto the 2026-12-20 upstream snapshot (`18e1bd7e5`), by ping-pong ladder
 
-**Status:** OPEN, opened 2026-12-20 (`WORKLOG.md` 261220.001). Owner: the maintainer.
-**Branch:** delivery repo work is on `rebase-261220` (keep `main` stable; merge back at the very end).
+**Status: RELEASED and ARCHIVED 2026-12-22.**  Opened 2026-12-20 (`WORKLOG.md` 261220.001) and promoted as **`v20-6a72ead81-r579`** (2026-12-21): HOP-0…HOP-13 on snapshot `6a72ead81`, final tree `075df07dfd9a080c06ada295992aed934ce84937`, tag and fork refresh done, container publish verified (`WORKLOG.md` 261221.001–.003).  Two follow-ups were extracted into `TODO.md` with the maintainer's approval: `#483` (D403) and `#484` (D407); everything else in the campaign is closed.  The record below is the historical campaign log.
+**Branch:** delivery repo work was on `rebase-261220` (merged into `main` at release).
 **Supersedes — as a PROCEDURE — `archive/work/upstream-rebase-261216/`.** That campaign produced the r546
 re-cut at `c4b6890f8` and was released as `v20-c4b6890f8-r546`; the delivery then shipped r547–r578 on that
 base. Its `TRAPS.md`, `PROCEDURE.md`, `DECISIONS.md`, `HOP-PLAN.md` and `LEDGER.md` remain the record of *that*

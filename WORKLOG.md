@@ -16,6 +16,25 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.011 -- archive two completed campaigns: `upstream-rebase-261220/` and `kv-window-parity/`
+
+**What changed (records only; no patch/delivery change).**  Both campaigns left `wip/` for `archive/work/` with no
+stub, and the index in `wip/CAMPAIGNS.md` was updated:
+
+- **`archive/work/upstream-rebase-261220/`** — closed at r579 (`v20-6a72ead81-r579`, 2026-12-21): HOP-0…HOP-13,
+  final tree `075df07dfd9a080c06ada295992aed934ce84937`, tag/fork/container publish verified.  No outstanding
+  campaign work; the two follow-ups are tracked separately as `TODO` `#483` (D403) and `#484` (D407).
+- **`archive/work/kv-window-parity/`** — closed at r587/r590/r592: the main finding shipped as block `0014`
+  (direct ROCr/HSA SDMA stage fills, default on, `LLAMA_KV_STAGE_HSA=0`, lossless, +33–37 % decode at 96K–240K),
+  the r590 closeout validated it on gfx1201/gfx1100/gfx1151 and 2/3-device `-sm layer`, and r592 fixed issue #603
+  (first fill in graph capture, block `0016`).  PR #598 was rejected and `--kv-stream` was not adopted; residual
+  leads (Qwen3.8 q4_0 stage-dead, `--fit` shortfall, prefill path, remaining deep-spill gap to kv-stream) remain
+  recorded in the campaign's `results/RESULTS.md`, no `TODO` handle taken.
+
+**Path fixes.**  Live references updated: `TODO.md` `#483`/`#484`, `INVARIANTS.md` r579 record,
+`benchmarks/2026-12-21-kv-stage-hsa.md`; archived worklog paths are historical locations and left as written.
+Docs/records only — no gate or `validate-set.sh` owed.
+
 ## 261222.010 (r592) -- release actions: tag/push, GitHub Release assets, fork refresh, gates; containers owed on radiance
 
 **Release.**  `release.json` records `v20-6a72ead81-r592` (base `6a72ead81`, 20 official + 1 temporary = 21 default

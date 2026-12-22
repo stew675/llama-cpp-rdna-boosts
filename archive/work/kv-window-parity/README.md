@@ -1,8 +1,7 @@
 # wip/kv-window-parity — close the `--kv-window` vs `--kv-stream` gap, quality first
 
-**Status:** OPEN, seeded 2026-12-21 after r585 (record landed on r586; the first runs were on the r585 binary and r583 reference base, before r586's Windows MoE heat-map persistence).  Nothing here is in `patches/`, nothing is applied to the fork or
-the delivery, no block is proposed, and no `TODO` handle is taken.  Reference implementation: **contributor PR
-#598** (`katalystnord:wip/kv-stream-r583`, head `84232f54`), which is **not merged as-is**; this campaign uses its
+**Status: CLOSED and ARCHIVED 2026-12-22.**  Seeded 2026-12-21 after r585 (record landed on r586; the first runs were on the r585 binary and r583 reference base, before r586's Windows MoE heat-map persistence).  The campaign's main finding shipped in **r587** as a block `0014` amendment — direct ROCr/HSA SDMA async-copy KV stage fills, default on, `LLAMA_KV_STAGE_HSA=0` kill switch, bit-identical to the resident cache, +33–37 % decode at, across 96K–240K (`WORKLOG.md` 261221.033).  r590 carried the multi-host r587 validation closeout (gfx1201/gfx1100/gfx1151, 2/3-device `-sm layer`, row-split decline; `WORKLOG.md` 261222.001/.002), and r592 fixed the related issue #603 first-fill-in-capture bug in block `0016` (`WORKLOG.md` 261222.009).  PR #598 was rejected as a delivery change and `--kv-stream` was not adopted.  Residual leads not pursued here — Qwen3.8 q4_0 stage-dead / missing native pair, the `--fit` shortfall attribution, the prefill path and the remaining exact gap to `--kv-stream` at deep spill — remain recorded in `results/RESULTS.md`; no `TODO` handle was taken.  The record below is the historical campaign log.  Reference implementation: **contributor PR
+#598** (`katalystnord:wip/kv-stream-r583`, head `84232f54`), which is **not merged as-is**; this campaign used its
 patches only as a measurement/analysis reference.
 
 ## Goal

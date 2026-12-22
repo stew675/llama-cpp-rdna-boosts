@@ -1,7 +1,7 @@
 # DECISIONS — the open questions this climb must carry, and the ones it inherits
 
 The previous campaign's register is
-[`archive/work/upstream-rebase-261216/DECISIONS.md`](../../archive/work/upstream-rebase-261216/DECISIONS.md)
+[`archive/work/upstream-rebase-261216/DECISIONS.md`](../upstream-rebase-261216/DECISIONS.md)
 (D201/D203 `0301` retired, D302 MoE cache separate, D303 qwen4exp delivery wins, plus the HOP-1…HOP-12
 carry notes). Its rulings carry forward unless this delta changes the facts.
 

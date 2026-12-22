@@ -309,8 +309,8 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 for upstream-owned architectures but is **not** adopted in `qwen4exp.cpp`.  The op-level A/B measurement of that
 hunk on qwen4exp was owed at HOP-9 and remained owed through HOP-11/12/13 and the r579 release.
 
-**Evidence / status.** `wip/upstream-rebase-261220/DECISIONS.md` D403 (HOP-9, HOP-11, HOP-12/13 outcomes);
-`wip/upstream-rebase-261220/LEDGER.md` HOP-9 item #116.  qwen4exp MTP target text stays `21760620d4ab`; no
+**Evidence / status.** `archive/work/upstream-rebase-261220/DECISIONS.md` D403 (HOP-9, HOP-11, HOP-12/13 outcomes);
+`archive/work/upstream-rebase-261220/LEDGER.md` HOP-9 item #116.  qwen4exp MTP target text stays `21760620d4ab`; no
 delivery arm or knob was removed.
 
 **Next action.** Build an A/B that swaps only the qwen4exp attention-output-gate hunk (strided view, no `cont`)
@@ -328,7 +328,7 @@ The delivery invariant r401/D109 deliberately compiles the sparse-tile arm out o
 compile-time gates; no `..._tile_shall_use_sparse` symbol in RDNA `.so`).  HOP-8 wrapped upstream's new dispatch
 in the same `defined(GGML_USE_HIP) && defined(GCN)` guard and carried the shared mask-kernel/MMA improvements.
 
-**Evidence / status.** `INVARIANTS.md` r401/D109; `wip/upstream-rebase-261220/DECISIONS.md` D407 (still OPEN);
+**Evidence / status.** `INVARIANTS.md` r401/D109; `archive/work/upstream-rebase-261220/DECISIONS.md` D407 (still OPEN);
 HOP-8 outcome in `LEDGER.md`.  No maintainer decision or measurement has funded the RDNA/CDNA sparse-tile path.
 
 **Next action.** The maintainer decides whether to fund an op-level/FA-matrix measurement of upstream's
@@ -408,7 +408,7 @@ and traces post-concurrency solo compaction, but fails the `E != E1` check (comp
 continuation).  The same failure reproduces on the r578 baseline `fe15904dd` and HOP-4 with the same pin, so it
 is pre-existing on this box and not a r579 regression.  The r579 release recorded it as REPORTED.
 
-**Evidence.** `WORKLOG.md` 261221.001; `wip/upstream-rebase-261220/LEDGER.md` HOP-5/HOP-10 notes; `INVARIANTS.md`
+**Evidence.** `WORKLOG.md` 261221.001; `archive/work/upstream-rebase-261220/LEDGER.md` HOP-5/HOP-10 notes; `INVARIANTS.md`
 r427/park notes; `MANIFESTS.md` gate 8/57.
 
 **Next action.** Decide whether this is an accepted limitation for this box or an oracle defect: reproduce with
