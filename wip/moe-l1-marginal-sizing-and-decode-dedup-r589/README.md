@@ -1,14 +1,15 @@
 # wip/moe-l1-marginal-sizing-and-decode-dedup-r589
 
-> **Status: DRAFT -- local branch prepared from verified r589 baseline; NOT pushed or submitted.**
-> **Base**: `v20-6a72ead81-r589` (`rdna-pr-repo` `origin/main` `a683a26d`; llama.cpp base `6a72ead81`, release tree `02583055faddabba762c6cfd6025ef18a80206bc`).
-> **Patch**: single `0001-ggml-cuda-moe-l1-marginal-sizing-and-decode-dedup-r589.patch` (SHA-256 `eca439e020f4b606c7e492cc28a0cc765a8596f23dd8e1edbfe8d4fc99a4b1ac`; two switches, tests included; no patch 0002 and no `MOE_EXPERT_SEED` change).
+> **Status: OPEN -- WIP campaign merged 2026-12-22 for collaborative adaptation and validation; NOT in `patches/` and NOT a delivery feature.**
+> **Base**: `v20-6a72ead81-r594` (`origin/main` `1914bf59`; llama.cpp base `6a72ead81`, release tree `214c8860def24c9cecad7f71194b4ddc725faa3b`). The campaign path keeps its original `-r589` name; the patch is re-cut against the r594 tree.
+> **Patch**: single `0001-ggml-cuda-moe-l1-marginal-sizing-and-decode-dedup-r589.patch` (SHA-256 `a5307f8c881adcfa554deeb09bd5d99a5b398a69f94efd8c3e0bb0f7deaed93c`; two switches, tests included; no patch 0002 and no `MOE_EXPERT_SEED` change).
 > **Defaults**: both `MOE_EXPERT_CACHE_SIZING` and `MOE_EXPERT_CACHE_DEDUP` default to `0` (opt-in) on every platform on purpose -- see "Performance scope and defaults" below.
-> **Linux gate**: not run on a Linux host in this round; Linux validation is explicitly pending (this patch does not change Linux's default path).
+> **Documentation**: the switch rows live in this WIP README only; the delivery `DIAGNOSTIC.md` / `ENVIRONMENT.md` are not edited until promotion (the variables do not exist in a delivery build).
+> **Linux gate**: initial maintainer validation is recorded under "Maintainer Linux validation" below; the full promotion gate ladder is still pending.
 
-This branch carries the revised `#573-0001` patch after the cross-family review fixes, plus the matching
-`DIAGNOSTIC.md` / `ENVIRONMENT.md` documentation rows. Patch `0002` (Windows heat-map persistence and the
-former Windows-only `MOE_EXPERT_SEED=lazy` default) landed separately in r586 and is not part of this branch.
+This branch carries the revised `#573-0001` patch after the cross-family review fixes. Patch `0002`
+(Windows heat-map persistence and the former Windows-only `MOE_EXPERT_SEED=lazy` default) landed separately in
+r586; its Windows functionality is preserved unchanged and is not part of this patch.
 
 ## What this changes
 
@@ -42,15 +43,18 @@ former Windows-only `MOE_EXPERT_SEED=lazy` default) landed separately in r586 an
   - re-arm shortfall shadow (including the observed `want=387 -> got=95` case and untouched-layer preservation);
   - per-`(device, expert_bytes)` stood-down byte matching (no cross-size credit; insufficient remainder
     discarded);
-  - initial-allocation shortfall shadow sync.
+  - initial-allocation shortfall shadow sync;
+  - no-op plan reporting (`applied=false` when the greedy pass cannot move a slot).
+- The checks use a Release-active `CHECK()` macro (it prints the failing condition and aborts), not `assert()`,
+  so the suite is non-vacuous with `-DNDEBUG`; verified with `g++ -O2 -DNDEBUG -Wall -Wextra` (19 `[PASS]`
+  lines, 0 warnings) and through the CMake target.
 - CPU-only build/run (no HIP/CUDA):
   ```
   cmake -S . -B <build> -DLLAMA_BUILD_TESTS=ON -DGGML_HIP=OFF -DGGML_CUDA=OFF
   cmake --build <build> --target test-moe-cache-plan -j 4
   ctest --test-dir <build> -R '^test-moe-cache-plan$' --output-on-failure
   ```
-  Result: target built, ctest `1/1 Passed`, executable returned rc=0 with 18 `[PASS]` lines (including 2,400
-  randomized transitions).
+  Result: target built, ctest `1/1 Passed`; the check harness is now active in Release builds.
 
 ## Windows 11 real-silicon verification (r589 baseline + this patch)
 
@@ -64,7 +68,7 @@ build with TheRock runtime DLLs copied from the existing r589 build: `BUILD_SHAR
 
 | Check | Result |
 |---|---|
-| `test-moe-cache-plan.exe` | **18/18 [PASS]** (incl. 2,400 randomized transitions), rc=0 |
+| `test-moe-cache-plan.exe` | contributor run: **18/18 [PASS]** on the original assert harness; the merged harness is `CHECK()`-based and was re-verified on Linux Release (19/19) |
 | `test-arg-parser.exe` | **all tests OK**, rc=0 |
 | `test-llama-archs.exe -a qwen4exp` | **all 5 test(s) passed**, rc=0 |
 | `test-backend-ops.exe test -o MUL_MAT_ID -b ROCm0` | **1793/1793 tests passed**, rc=0 |
@@ -161,6 +165,22 @@ while layer 47 fell from the sizing target of 197 to 34 slots via the allocator 
 failures=1 (fail-soft)` is the diagnostic event being probed, not a process crash. This is the same mechanism as
 the Linux `layer 0 re-armed uniformly at 95 slots (the sizing pass had 387)`, with different Windows slab geometry.
 
+## Maintainer Linux validation (gfx1201 / ROCm 10.2, r594 tree)
+
+Initial checks by the maintainer on 2026-12-22 (campaign merged for collaboration):
+
+- Patch applies cleanly to the r594 tree with `git apply --check --whitespace=error`; whole-set incremental
+  build of the affected TU (`libggml-hip`) succeeds; `test-moe-cache-plan` passes 19/19 with `-DNDEBUG` active.
+- Default-off Linux coherence run (Qwen3.5-4B Q8_0, 1 GPU, seed 42) is unchanged.
+- Flash-Next GSQ-RCO-IQ3_S, 1x R9700, `-cmoe -lme auto -c 8192 -b/-ub 1024`, `draft-mtp n4`,
+  `reasoning.txt`, `n=128`, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`, ABBA order `00,10,11,11,10,00`:
+  - PP: `0/0` 298.5 t/s, `1/0` 300.0, `1/1` 300.0 (+0.5%);
+  - TG: `0/0` 51.05 t/s, `1/0` 50.36 (-1.4%), `1/1` 49.41 (noisy; -3.2% mean);
+  - greedy text and draft acceptance (`0.58278`) identical in every arm;
+  - `device remap: 2739 tables served`; `DEDUP` skipped only 9.7% of eager IDs in this shape.
+- Conclusion: no validated Linux win yet. The full release gate ladder and a shape matrix (1-GPU no-MTP,
+  2/3-device splits, slab/re-arm stress) remain to be run before any promotion decision.
+
 ## Performance scope and defaults (read this before enabling)
 
 This PR deliberately does **not** claim cross-platform speedups; both switches stay opt-in (`0`) until a Linux
@@ -194,7 +214,7 @@ gate and shape-specific A/B confirm a win:
 - Keeps `moe_cache_dedup_ids(const std::vector<int32_t> & ...)`, `g_decode_dedup`, and
   `t.dedup_seen / dedup_gen / dedup_used` for the follow-up synergy PR. `#584` carries the devremap wiring on top
   of this patch and `#579`; its dependency numbering should point at this new PR when submitted.
-- Patch applies to clean r589 tree with `git apply --check --whitespace=error` (LF, no trailing whitespace).
+- Patch applies to the clean r594 tree with `git apply --check --whitespace=error` (LF, no trailing whitespace).
 
 ## Files
 
@@ -202,5 +222,5 @@ gate and shape-specific A/B confirm a win:
 - `ggml/src/ggml-cuda/moe-expert-cache.cu`
 - `tests/test-moe-cache-plan.cpp` (new)
 - `tests/CMakeLists.txt`
-- `DIAGNOSTIC.md` (registers both opt-in switches, accurate scope)
-- `ENVIRONMENT.md` (`MOE_EXPERT_CACHE_SLOTS` note only; no `MOE_EXPERT_SEED` edit)
+- This WIP README registers the two opt-in switches and their scope; no delivery `DIAGNOSTIC.md` /
+  `ENVIRONMENT.md` edit is carried by the WIP merge.
