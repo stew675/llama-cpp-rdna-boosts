@@ -5,7 +5,7 @@
 > **Patch**: single `0001-ggml-cuda-moe-l1-marginal-sizing-and-decode-dedup-r589.patch` (SHA-256 `a5307f8c881adcfa554deeb09bd5d99a5b398a69f94efd8c3e0bb0f7deaed93c`; two switches, tests included; no patch 0002 and no `MOE_EXPERT_SEED` change).
 > **Defaults**: both `MOE_EXPERT_CACHE_SIZING` and `MOE_EXPERT_CACHE_DEDUP` default to `0` (opt-in) on every platform on purpose -- see "Performance scope and defaults" below.
 > **Documentation**: the switch rows live in this WIP README only; the delivery `DIAGNOSTIC.md` / `ENVIRONMENT.md` are not edited until promotion (the variables do not exist in a delivery build).
-> **Linux gate**: initial maintainer validation is recorded under "Maintainer Linux validation" below; the full promotion gate ladder is still pending.
+> **Linux gate**: first maintainer validation pass recorded under "Maintainer Linux validation" below; not promoted (MTP shape small TG loss, no-MTP small win).
 
 This branch carries the revised `#573-0001` patch after the cross-family review fixes. Patch `0002`
 (Windows heat-map persistence and the former Windows-only `MOE_EXPERT_SEED=lazy` default) landed separately in
@@ -167,19 +167,34 @@ the Linux `layer 0 re-armed uniformly at 95 slots (the sizing pass had 387)`, wi
 
 ## Maintainer Linux validation (gfx1201 / ROCm 10.2, r594 tree)
 
-Initial checks by the maintainer on 2026-12-22 (campaign merged for collaboration):
+Validation run by the maintainer on 2026-12-22 after the campaign merge:
 
-- Patch applies cleanly to the r594 tree with `git apply --check --whitespace=error`; whole-set incremental
-  build of the affected TU (`libggml-hip`) succeeds; `test-moe-cache-plan` passes 19/19 with `-DNDEBUG` active.
-- Default-off Linux coherence run (Qwen3.5-4B Q8_0, 1 GPU, seed 42) is unchanged.
-- Flash-Next GSQ-RCO-IQ3_S, 1x R9700, `-cmoe -lme auto -c 8192 -b/-ub 1024`, `draft-mtp n4`,
-  `reasoning.txt`, `n=128`, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`, ABBA order `00,10,11,11,10,00`:
-  - PP: `0/0` 298.5 t/s, `1/0` 300.0, `1/1` 300.0 (+0.5%);
-  - TG: `0/0` 51.05 t/s, `1/0` 50.36 (-1.4%), `1/1` 49.41 (noisy; -3.2% mean);
-  - greedy text and draft acceptance (`0.58278`) identical in every arm;
-  - `device remap: 2739 tables served`; `DEDUP` skipped only 9.7% of eager IDs in this shape.
-- Conclusion: no validated Linux win yet. The full release gate ladder and a shape matrix (1-GPU no-MTP,
-  2/3-device splits, slab/re-arm stress) remain to be run before any promotion decision.
+- **Build and unit checks.** Patch applies cleanly to the r594 tree (`git apply --check --whitespace=error`);
+  incremental whole-set build of the affected TU and clients succeeds; `test-moe-cache-plan` passes 19/19 with
+  `-DNDEBUG` active (19 `[PASS]` lines, no compiler warnings); `check-windows-portability`,
+  `check-macro-brace-init` and `check-system-headers` are clean on the added lines (Windows functionality of
+  the r586 heat-map persistence is untouched).
+- **Default path (opt-in off).** Same-seed coherence on Qwen3.5-4B Q8_0 (1 GPU) unchanged; MoE host-expert
+  coherence on Qwen3.6-35B-A3B Q8_0 (1 GPU `-sm layer` and 3 GPU `-sm tensor`, `-ncmoe 24 -lme 8`) gives one
+  text (`d0b51bbdaadb`, 1010 chars) with the switches off and on; canonical `gate-prefill-logits.sh` PASS
+  `0.000000 / 100.000 %`; `gate-host-pool.sh --no-faults` PASS 57/57; `gate-moe-residency-repro.sh --quick
+  --no-faults` PASS 4/4 claim `86b796d314e3` plus rows-host/pressure/trigger controls.
+- **Performance shape matrix (1x R9700, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`).**
+  - Flash-Next GSQ-RCO-IQ3_S MTP shape: `-cmoe -lme auto -c 8192 -b/-ub 1024`, `draft-mtp n4`, `reasoning.txt`,
+    `n=128`, 2 reps per arm in `00,10,11,01,01,11,10,00` order. PP: `0/0` 296.76 t/s, `1/0` 298.77 (+0.7%),
+    `1/1` 299.44 (+0.9%), `0/1` 297.65 (+0.3%). TG: `0/0` 51.09 t/s, `1/0` 50.68 (-0.8%), `1/1` 50.52
+    (-1.1%), `0/1` 51.09 (0%). Greedy text and acceptance (`0.58278`) identical in every arm. The marginal plan
+    lowers fills but raises cold reads on this shape (`cold-reads` 2375 -> 4538 MiB), so it is not a win there.
+  - Flash-Next GSQ-RCO-IQ3_S no-MTP shape: `-cmoe -lme auto -c 32768 -b/-ub 2048`, `n=64`, mirrored order
+    `00,10,11,11,10,00`. PP: `0/0` 332.30 -> `1/0` 333.62 (+0.4%) / `1/1` 332.93 (+0.2%). TG: `0/0` 32.83 ->
+    `1/0` 33.09 (+0.8%) / `1/1` 33.25 (+1.3%). Greedy text identical; cold-reads fall 1193 -> 587 MiB.
+  - Qwen3.6-35B-A3B Q8_0 host-expert shape (1 GPU `-ncmoe 24 -lme 8`): the planner applied with only +0.06 pp
+    prior coverage, so this shape cannot judge the feature.
+- **Conclusion.** The Linux gate ladder is clean on the default path, and `SIZING` is a small positive on the
+  no-MTP shape but a small negative on the MTP shape; `DEDUP` is neutral on Linux (it skips ~9% in the eager
+  hook because the default `devremap` path serves most tables). Both switches stay opt-in `0` in WIP; promotion
+  still needs a decision on platform/shape defaults or a fix for the MTP cold-read regression, plus the MTP
+  four-axis / `llama-batched-bench` and 2/3-device shape matrix.
 
 ## Performance scope and defaults (read this before enabling)
 
