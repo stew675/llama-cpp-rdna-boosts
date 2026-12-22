@@ -16,6 +16,27 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.002 (r590) -- promote the r587 validation closeout / `gate-kv-residency.sh` fix as r590 (gate + records only; patch tree unchanged from r589)
+
+**Release.**  `release.json` records `v20-6a72ead81-r590` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `02583055faddabba762c6cfd6025ef18a80206bc`, derived tip `9bb833378` -- the same patch tree as r589;
+no patch, block, env or option changed since r589).  The revision carries the `scripts/gate-kv-residency.sh` fix
+(on RDNA3_0 the stage arms pin `GGML_CUDA_FA_STAGE_MAX_MB=1` so prefill stays on the native MMA read and reaches
+the stage; measured `SELFTEST_HOLD_VACUOUS_ARCHS` default `gfx1151 gfx1100 gfx1201`) and the r587 multi-host
+validation records from 261222.001.
+
+**Verification.**  `scripts/make-release.sh --release v20-6a72ead81-r590` derived tip `9bb833378` / tree
+`02583055faddabba762c6cfd6025ef18a80206bc` from base `6a72ead81`; `scripts/validate-set.sh` PASS (strict 21/21,
+tree match, 0 unexplained rung changes, closure 3 within ratchet 32, hub churn 0, credit 0 debt, Windows
+portability/paths/macro-brace/hygiene clean).  Gate fix verified on the r587 boxes: full `gate-kv-residency.sh`
+PASS on soar, `--window-only` PASS on halo and fingon (fresh forced-reach run after the pin: hash `865b41ce941e`,
+engine `0x2`/`0x3`, staged `919/920`, faults 0).  Tree `02583055faddabba762c6cfd6025ef18a80206bc` is unchanged
+from r589, so the r589 whole-set build and gate evidence carry forward.
+
+**Records.**  `release.json`; `WORKLOG.md` 261222.002; gate fix + closeout records in 261222.001
+(`scripts/gate-kv-residency.sh`, `MANIFESTS.md` gate 19, `benchmarks/2026-12-21-kv-stage-hsa.md`,
+`patches/README.md` block `0014`, `INVARIANTS.md` r587, `scripts/README.md`).
+
 ## 261222.001 -- r587 validation closeout on soar/halo/fingon; `gate-kv-residency.sh` RDNA3_0 stage reachability pin + measured vacuous-hold arch list (no release)
 
 **What changed (gate script + records only; rebased onto origin/main `a683a26d` r589).**  `scripts/gate-kv-residency.sh`:
