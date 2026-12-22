@@ -1,0 +1,50 @@
+From 4700db0d70533098d6510b78b2a8e7a14305ca5c Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 21 Dec 2026 19:38:37 +0000
+Subject: [PATCH 10/11] RDNA4: MoE down + weighted-reduction fold at 4 rows per
+ block when 8 leaves the GPU short of blocks
+
+The MoE down projection with the weighted-reduction fold runs 8 rows per block to quarter its per-block counter atomics.
+For a small down (NemoChonk-Nano's MXFP4 down under -sm tensor: 768 rows x 10 experts, 64 K-blocks) that is 960 blocks,
+fewer than 32 per multiprocessor on an R9700 (HIP counts WGPs, 32).  On RDNA4 the rule now takes 4 rows per block when
+8 would leave fewer than 32 blocks per multiprocessor (1920 blocks here); larger downs (Flash-Next, 1280 rows x 10)
+keep 8.  Bit-identical under the rule's existing condition (K-blocks a multiple of the lane groups, or n_groups <= 2):
+every row keeps its K-blocks in the same lanes and order, and the reduction and counter epilogue do not depend on rows
+per block.  GGML_CUDA_MOE_RED_RPB=2/4/8 forces a value, 0 restores the previous rule.
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700: -sm tensor decode 101.9-102.2 -> 102.8-102.9 t/s (2 rows per block measured the
+same as 4), -sm layer 75.1 -> 76.4.  Output unchanged: greedy, prefill, MTP, -ts 5,6, rollback-window texts and the
+top-20 log-probabilities of every decoded position (256 tokens, two prompts, tensor and layer) identical.
+---
+ ggml/src/ggml-cuda/mmvq-moe.cu | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
+index 798d6c878e..801d5d9e96 100644
+--- a/ggml/src/ggml-cuda/mmvq-moe.cu
++++ b/ggml/src/ggml-cuda/mmvq-moe.cu
+@@ -478,8 +478,19 @@ void mul_mat_vec_q_moe_launch(
+     }
+     // The down + weighted reduction fold costs one counter atomic per block: 8 rows per block quarters them.  Bit-identical
+     // under the same rule as above, or when n_groups <= 2 (even rows per block keep each row's group assignment).
++    // RDNA4: 4 rows per block where 8 would leave fewer than 32 blocks per multiprocessor (HIP counts WGPs, 32 on an R9700):
++    // NemoChonk-Nano's MXFP4 down (768 rows x 10 experts, 64 K-blocks) goes from 960 to 1920 blocks.
++    // GGML_CUDA_MOE_RED_RPB=2/4/8 forces a value (0: the rule without the RDNA4 step).
+     if (fusion.red_dst != nullptr && rpb == 2 && n_groups > 0 && (blocks_per_row_x % n_groups == 0 || n_groups <= 2)) {
+-        rpb = 8;
++        static const int red_rpb = [] { const char * e = getenv("GGML_CUDA_MOE_RED_RPB"); return e ? atoi(e) : -1; }();
++        if (red_rpb == 2 || red_rpb == 4 || red_rpb == 8) {
++            rpb = red_rpb;
++        } else if (red_rpb != 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc) &&
++                ((int64_t) nrows_x + 7) / 8 * nch < 32 * (int64_t) ggml_cuda_info().devices[dev].nsm) {
++            rpb = 4;
++        } else {
++            rpb = 8;
++        }
+     }
+     const int64_t nblocks_rows = (nrows_x + rpb - 1) / rpb;
+     // Upstream's fused shared-expert lane is the last blockIdx.y column.
+-- 
+2.53.0
+

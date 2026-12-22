@@ -1,0 +1,40 @@
+From 5e26652382302ef2e4aaf0a5763b88f02b8da292 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 21 Dec 2026 16:34:55 +0000
+Subject: [PATCH 08/11] RDNA4: mul_mat_vec_f grid-stall pad of 8 block rows
+
+The gfx1201 dispatch stall pad (ggml_cuda_grid_stall_pad) added one block row to a mul_mat_vec_f grid at a multiple
+of 256 blocks.  At 513 blocks of 256 threads (a 512-row F32 GEMV: NemoChonk's 512-expert router) about half of the
+launches still stall, 10 vs 21 us in a standalone repro; +1 and +2 are shape-dependent there, +8 is clean.  The helper
+now gets the real number of added blocks (pad x grid.y x grid.z).  Padding blocks return before any memory access,
+so outputs are unchanged.  GGML_CUDA_MMVF_STALL_PAD=n: n block rows (1 = the old pad).
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700, -sm tensor decode: pad 1 97.4-98.3, pad 2 98.1-99.0, pad 8 100.7-101.5 (with the
+hyper-connection read fold; pad 2 there 99.6-100.5) t/s; text identical.
+---
+ ggml/src/ggml-cuda/mmvf.cu | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 50bc99d603..499427799d 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -881,8 +881,12 @@ void launch_mul_mat_vec_f_cuda(
+         fusion_launch.sma_nblk = (int) ((fusion.sma_ne0 + block_size_best - 1) / block_size_best);
+         block_nums.x = fusion_launch.sma_nblk;
+     }
+-    if (ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f")) {
+-        block_nums.x++;   // the kernel returns for row >= nrows (sma_nblk)
++    // 8 padding block rows, not one: a 512-row F32 GEMV (the 512-expert router) at 513 blocks of 256 still stalls on
++    // about half the launches on gfx1201 (10 vs 21 us in a standalone repro; a pad sweep: +1 and +2 are
++    // shape-dependent, +8 clean).  GGML_CUDA_MMVF_STALL_PAD=1: the one-block pad.
++    static const int mmvf_pad = [] { const char * e = getenv("GGML_CUDA_MMVF_STALL_PAD"); return e == nullptr ? 8 : (atoi(e) < 1 ? 1 : atoi(e)); }();
++    if (ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f", (int64_t) mmvf_pad * block_nums.y * block_nums.z)) {
++        block_nums.x += mmvf_pad;   // the kernel returns for row >= nrows (sma_nblk)
+     }
+     switch (block_size_best) {
+         case   32: {
+-- 
+2.53.0
+

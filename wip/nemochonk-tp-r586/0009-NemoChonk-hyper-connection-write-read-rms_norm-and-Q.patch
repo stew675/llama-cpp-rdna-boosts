@@ -1,0 +1,375 @@
+From 420fb14e48cf78bd9e3e6f5d1126fe00b41e69ed Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 21 Dec 2026 18:23:33 +0000
+Subject: [PATCH 09/11] NemoChonk: hyper-connection write, read, rms_norm and
+ Q8_1 in one kernel
+
+A NemoChonk hyper-connection write (new streams = w x u + mix x old streams) is followed by the read of those streams and
+its RMS norm, norm weight and Q8_1 quantize.  About half of the writes took the read in their own kernel; the rest
+declined on allocation and the read went to the hc_read_rms_norm_q8_1 kernel, a second launch per write (~70 per token).
+
+- norm.cu: hc_write_read_rms_norm_q8_1_f32 runs hc_write_f32<3>'s per-column body (fmaf chains, the ADD's operand
+  order), keeps the new streams in registers for the read (the same fmaf chain), and is hc_read_rms_norm_q8_1_f32 line
+  for line after that.  ggml_cuda_hc_read_norm_q8_1_try_fuse takes an optional write descriptor: with it, C must be a
+  COMPUTE node, the read's streams are the write's ADD (3 floats per column, ncols x rows columns), and the new streams,
+  the read and the MUL output must be strictly disjoint from every input of the write, the read weights and the norm
+  weight, and the new streams from the read and the MUL output.
+- ggml-cuda-try-fuse.cu: the write's checks move into hc_write_match (plus COMPUTE flags on B, A and the ADD), shared by
+  the write fusion and the new ggml_cuda_hc_write_read_norm_try_fuse, which runs first and falls through to them when
+  it declines.  GGML_CUDA_HC_WRITE_READ_NORM=0: off (also off with GGML_CUDA_HC_WRITE_FUSE=0 or GGML_CUDA_HC_READ_NORM=0).
+- ggml-cuda.cu graph optimize: on RDNA4, with the fold on, the write's inputs stay allocated until the MUL as well.
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700: -sm tensor decode 101.6 -> 102.1-102.2 t/s, -sm layer 73.8 -> 75.0, MTP 137.3 ->
+138.6.  Output unchanged: greedy, prefill, MTP, -ts 5,6, rollback-window texts and the top-20 log-probabilities of every
+decoded position (256 tokens, two prompts, tensor and layer) identical.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  75 ++++++++++---
+ ggml/src/ggml-cuda/ggml-cuda.cu          |  25 +++++
+ ggml/src/ggml-cuda/norm.cu               | 132 ++++++++++++++++++++++-
+ ggml/src/ggml-cuda/norm.cuh              |  10 +-
+ 4 files changed, 227 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index c0812ddc0d..3b89b9b179 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5225,40 +5225,88 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+ // ADD) it is computed in the same kernel.  Values: those of the tiny-K kernel (verified against cuBLAS with
+ // GGML_CUDA_TINY_K_MM=2) and of k_bin_bcast, so it runs only where the tiny-K kernel is on (mode 1).
+ // GGML_CUDA_HC_WRITE_FUSE=0: off.
+-static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++static bool hc_write_fuse_on() {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_WRITE_FUSE"); return e == nullptr || atoi(e) != 0; }();
+-    if (!on || ggml_cuda_tiny_k_mode() != 1 || i + 2 >= cgraph->n_nodes) {
+-        return 0;
++    return on;
++}
++
++// the write's nodes i, i+1, i+2 (no launch, no cache): shapes, uses, flags and input/output overlaps
++static bool hc_write_match(const ggml_cgraph * cgraph, int i, const ggml_tensor *& B, const ggml_tensor *& A,
++                           ggml_tensor *& add) {
++    if (i + 2 >= cgraph->n_nodes) {
++        return false;
+     }
+-    const ggml_tensor * B   = cgraph->nodes[i];
+-    const ggml_tensor * A   = cgraph->nodes[i + 1];
+-    ggml_tensor *       add = cgraph->nodes[i + 2];
++    B   = cgraph->nodes[i];
++    A   = cgraph->nodes[i + 1];
++    add = cgraph->nodes[i + 2];
+     if (B->op != GGML_OP_MUL_MAT || A->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
+-        return 0;
++        return false;
++    }
++    if (!(B->flags & GGML_TENSOR_FLAG_COMPUTE) || !(A->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++            !(add->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        return false;
+     }
+     if (!((add->src[0] == B && add->src[1] == A) || (add->src[0] == A && add->src[1] == B))) {
+-        return 0;
++        return false;
+     }
+     if (!ggml_cuda_mul_mat_tiny_k_ok(B->src[0], B->src[1], B) || !ggml_cuda_mul_mat_tiny_k_ok(A->src[0], A->src[1], A)) {
+-        return 0;
++        return false;
+     }
+     const int64_t M = A->ne[0];
+     if (B->src[0]->ne[0] != 1 || B->ne[0] != M || A->src[0]->ne[0] != M || A->ne[1] != B->ne[1] ||
+         add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, A) || !ggml_is_contiguous(add) ||
+         !ggml_is_contiguous(A) || !ggml_is_contiguous(B)) {
+-        return 0;
++        return false;
+     }
+     // B and A are not written: nothing else may read them
+     if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1 ||
+         (B->flags & GGML_TENSOR_FLAG_OUTPUT) || (A->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+-        return 0;
++        return false;
+     }
+     // the new streams may share memory with B or A (never read) but with no input
+     for (const ggml_tensor * t : { B->src[0], B->src[1], A->src[0], A->src[1] }) {
+         if (ggml_cuda_tensors_overlap(t, add)) {
+-            return 0;
++            return false;
+         }
+     }
++    return true;
++}
++
++// NemoChonk hyper-connection write (nodes i..i+2, hc_write_match) + the read of its new streams (i+3) + RESHAPE, RMS_NORM,
++// MUL (i+4..i+6): one kernel (hc_write_read_rms_norm_q8_1_f32, norm.cu) when ggml_cuda_hc_read_norm_q8_1_try_fuse takes
++// the read with the write in front (M = 3, RDNA4, its range checks).  Otherwise the write and the read fuse as before.
++// GGML_CUDA_HC_WRITE_READ_NORM=0: off (also off with GGML_CUDA_HC_WRITE_FUSE=0 or GGML_CUDA_HC_READ_NORM=0).
++static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_WRITE_READ_NORM"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || !hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1 || i + 6 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * B = nullptr;
++    const ggml_tensor * A = nullptr;
++    ggml_tensor *       add = nullptr;
++    if (!hc_write_match(cgraph, i, B, A, add) || A->ne[0] != 3) {
++        return 0;
++    }
++    const ggml_tensor * C = cgraph->nodes[i + 3];
++    if (C->op != GGML_OP_MUL_MAT || C->src[1] != add || !(C->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        return 0;
++    }
++    const ggml_cuda_hc_write_args wr = { B, A, add };
++    const int n = ggml_cuda_hc_read_norm_q8_1_try_fuse(*cuda_ctx, cgraph, i + 3, &wr);
++    return n ? n + 3 : 0;
++}
++
++static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (!hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1) {
++        return 0;
++    }
++    const ggml_tensor * B   = nullptr;
++    const ggml_tensor * A   = nullptr;
++    ggml_tensor *       add = nullptr;
++    if (!hc_write_match(cgraph, i, B, A, add)) {
++        return 0;
++    }
++    const int64_t M = A->ne[0];
+     // the read: written in the same kernel; it may sit exactly on u (each thread reads u[n] before it writes c[n])
+     const ggml_tensor * c = nullptr;
+     if (i + 3 < cgraph->n_nodes) {
+@@ -5392,6 +5440,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
++    if (const int n_hc_wrn = ggml_cuda_hc_write_read_norm_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_hc_wrn;
++    }
+     if (const int n_hc_write = ggml_cuda_hc_write_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_hc_write;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 800abe74c4..313ad6dae6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13533,6 +13533,31 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                             rd->src[0]->ne[0] == 3 && rd->src[0]->ne[1] == 1) {
+                         params->add_alloc_dep(params->user_data, root_of(rd->src[1]), mul);
+                         params->add_alloc_dep(params->user_data, root_of(rd->src[0]), mul);
++                        // the hc write in front of it (ggml_cuda_hc_write_read_norm_try_fuse): its inputs too, RDNA4 only
++                        // (the fold's arch; elsewhere the allocation stays as it was)
++                        static const bool hc_wrn = [] {
++                            const char * e = getenv("GGML_CUDA_HC_WRITE_READ_NORM");
++                            const char * f = getenv("GGML_CUDA_HC_WRITE_FUSE");
++                            return (e == nullptr || atoi(e) != 0) && (f == nullptr || atoi(f) != 0);
++                        }();
++                        const ggml_tensor * add = rd->src[1];
++                        if (hc_wrn && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
++                                add->op == GGML_OP_ADD && add->src[0] != nullptr && add->src[1] != nullptr &&
++                                add->ne[0] == 3) {
++                            const ggml_tensor * B = add->src[0];
++                            const ggml_tensor * A = add->src[1];
++                            if (B->op == GGML_OP_MUL_MAT && A->op == GGML_OP_MUL_MAT && A->src[0] != nullptr &&
++                                    A->src[0]->ne[0] == 1) {
++                                std::swap(A, B);
++                            }
++                            if (B->op == GGML_OP_MUL_MAT && A->op == GGML_OP_MUL_MAT && B->src[0] != nullptr &&
++                                    B->src[1] != nullptr && A->src[0] != nullptr && A->src[1] != nullptr &&
++                                    B->src[0]->ne[0] == 1 && A->src[0]->ne[0] == 3 && A->src[0]->ne[1] == 3) {
++                                for (const ggml_tensor * t : { B->src[0], B->src[1], A->src[0], A->src[1] }) {
++                                    params->add_alloc_dep(params->user_data, root_of(t), mul);
++                                }
++                            }
++                        }
+                     }
+                 }
+             }
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index b6d2fe0331..0a5c2b8d58 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1423,6 +1423,80 @@ static __global__ void hc_read_rms_norm_q8_1_f32(
+     }
+ }
+ 
++// The hyper-connection write (hc_write_f32<3>, mm.cu) in front of the read, in the same kernel: per column the new streams
++// out[n, m] = B[m] + A[m] (the write's expression and ADD operand order) are written and kept in registers, the read is the
++// same fmaf chain over them as above, and the rest is hc_read_rms_norm_q8_1_f32 line for line.  Every input is disjoint from
++// every output (checked by the caller), so a column's values never depend on another thread or block.
++template <int block_size>
++static __global__ void hc_write_read_rms_norm_q8_1_f32(
++        const float * __restrict__ ww, const int64_t sw, const float * __restrict__ u, const int64_t su,
++        const float * __restrict__ mix, const int64_t smix, const float * __restrict__ so_old, const int64_t ss,
++        float * __restrict__ out, const bool b_first,
++        const float * __restrict__ w, float * c,
++        float * dst, block_q8_1 * y, const float * mul,
++        const int ncols, const int ncols_padded, const float eps) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    const int64_t n0 = (int64_t) row*ncols;
++    c   += n0;
++    dst += n0;
++    y   += (int64_t) row*(ncols_padded/QK8_1);
++
++    float tmp = 0.0f;
++    for (int col = tid; col < ncols; col += block_size) {
++        const int64_t n = n0 + col;
++        float sk[3];
++#pragma unroll
++        for (int k = 0; k < 3; ++k) {
++            sk[k] = so_old[n*ss + k];
++        }
++        const float un = u[n*su];
++        float o[3];
++#pragma unroll
++        for (int m = 0; m < 3; ++m) {
++            const float b = fmaf(ww[m*sw], un, 0.0f);
++            float a = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 3; ++k) {
++                a = fmaf(mix[m*smix + k], sk[k], a);
++            }
++            o[m] = b_first ? __fadd_rn(b, a) : __fadd_rn(a, b);
++            out[n*3 + m] = o[m];
++        }
++        float acc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 3; ++k) {
++            acc = fmaf(w[k], o[k], acc);
++        }
++        c[col] = acc;
++        const float xi = acc;
++        tmp += xi * xi;
++    }
++
++    extern __shared__ float s_sum[];
++    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
++
++    const float mean = tmp / ncols;
++    const float scale = rsqrtf(mean + eps);
++
++    for (int col = tid; col < ncols; col += block_size) {
++        const float xi = scale * c[col] * mul[col];
++        dst[col] = xi;
++        const int ib = col / QK8_1;
++        const int lane = col % QK8_1;
++        float amax = fabsf(xi);
++        amax = warp_reduce_max(amax);
++        const float d = amax / 127.0f;
++        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++        const int sum = warp_reduce_sum<32, true>((int) q);
++        y[ib].qs[lane] = q;
++        if (lane == 0) {
++            y[ib].ds = make_half2(d, d * sum);
++        }
++    }
++}
++
+ static void rms_norm_q8_1_cuda(
+         const float * x, float * dst, block_q8_1 * y, const float * mul,
+         const int ncols, const int nrows, const int nchannels, const int nsamples,
+@@ -2004,7 +2078,12 @@ int ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
+ // (norm_q8_1_match and its range checks).  One kernel (hc_read_rms_norm_q8_1_f32) computes the read as the tiny-K
+ // kernel does, writes it, and runs rms_norm_q8_1_f32's arithmetic on it.  Declines when the Q8_1 entry already exists
+ // (that arm would then run the plain norm kernel).  GGML_CUDA_HC_READ_NORM=0: off.  Returns the extra nodes consumed.
+-int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++// With wr (the write at i - 3, matched by ggml_cuda_hc_write_read_norm_try_fuse) the write runs in the same kernel
++// (hc_write_read_rms_norm_q8_1_f32); then every output is strictly disjoint from every input and from each other output
++// except the pairs the read fold alone allows, and the read's streams are the write's ADD (3 floats per column).  These writes do not go through
++// ggml_cuda_hc_write, so its launch counters and exit report count only the writes fused on their own.
++int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                         const ggml_cuda_hc_write_args * wr) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_READ_NORM"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * C = cgraph->nodes[i];
+     // RDNA4 only (the arch its exactness was measured on: the kernel's contraction is decided per kernel and device pass)
+@@ -2042,6 +2121,35 @@ int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const
+             !norm_q8_1_ranges_ok(C, s) || !norm_q8_1_ranges_ok(C, w) || !norm_q8_1_ranges_ok(C, weight)) {
+         return 0;
+     }
++    if (wr != nullptr) {
++        const ggml_tensor * add = wr->add;
++        if (!(C->flags & GGML_TENSOR_FLAG_COMPUTE) || s != add || add->ne[0] != 3 || add->nb[1] != 3*sizeof(float) ||
++                !ggml_is_contiguous(add) || add->ne[1] != ncols*nrows || ggml_nelements(add) != 3*ncols*nrows) {
++            return 0;
++        }
++        const auto disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
++            if (a->data == nullptr || b->data == nullptr || a->buffer == nullptr || b->buffer == nullptr) {
++                return false;
++            }
++            const char * a0 = (const char *) a->data;
++            const char * b0 = (const char *) b->data;
++            const char * a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
++            const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
++            return !(a0 < b1 && b0 < a1);
++        };
++        const ggml_tensor * ins[]  = { wr->B->src[0], wr->B->src[1], wr->A->src[0], wr->A->src[1], w, weight };
++        const ggml_tensor * outs[] = { add, C, mul };
++        for (const ggml_tensor * o : outs) {
++            for (const ggml_tensor * t : ins) {
++                if (!disjoint(o, t)) {
++                    return 0;
++                }
++            }
++        }
++        if (!disjoint(add, C) || !disjoint(add, mul)) {
++            return 0;
++        }
++    }
+     float eps;
+     memcpy(&eps, norm->op_params, sizeof(float));
+     GGML_ASSERT(eps >= 0.0f);
+@@ -2059,11 +2167,31 @@ int ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const
+     }
+     static std::atomic<long long> n_launch{0};
+     static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+-    if (log && n_launch.fetch_add(1) == 0) {
++    if (log && wr == nullptr && n_launch.fetch_add(1) == 0) {
+         fprintf(stderr, "hc_read_norm_q8_1: rows %lld x %lld\n", (long long) nrows, (long long) ncols);
+     }
+     const int64_t s11 = s->nb[1] / sizeof(float);
+     const dim3 blocks_num((unsigned) nrows, 1, 1);
++    if (wr != nullptr) {
++        static std::atomic<long long> n_wlaunch{0};
++        if (log && n_wlaunch.fetch_add(1) == 0) {
++            fprintf(stderr, "hc_write_read_norm_q8_1: rows %lld x %lld\n", (long long) nrows, (long long) ncols);
++        }
++        const ggml_tensor * B = wr->B;
++        const ggml_tensor * A = wr->A;
++        const bool b_first = wr->add->src[0] == B;
++        const dim3 block_dims(1024, 1, 1);
++        const ggml_cuda_kernel_launch_params lp = {blocks_num, block_dims, 32 * sizeof(float), ctx.stream()};
++        ggml_cuda_kernel_launch(hc_write_read_rms_norm_q8_1_f32<1024>, lp,
++            (const float *) B->src[0]->data, (int64_t) (B->src[0]->nb[1] / sizeof(float)),
++            (const float *) B->src[1]->data, (int64_t) (B->src[1]->nb[1] / sizeof(float)),
++            (const float *) A->src[0]->data, (int64_t) (A->src[0]->nb[1] / sizeof(float)),
++            (const float *) A->src[1]->data, (int64_t) (A->src[1]->nb[1] / sizeof(float)),
++            (float *) wr->add->data, b_first,
++            (const float *) w->data, (float *) C->data, (float *) mul->data, (block_q8_1 *) q8_1,
++            (const float *) weight->data, (int) ncols, (int) ne10_padded, eps);
++        return 3;
++    }
+     const auto launch = [&](auto bs_c) {
+         constexpr int BS = decltype(bs_c)::value;
+         const dim3 block_dims(BS, 1, 1);
+diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
+index 97a9c60a46..ff1fe53e64 100644
+--- a/ggml/src/ggml-cuda/norm.cuh
++++ b/ggml/src/ggml-cuda/norm.cuh
+@@ -48,7 +48,15 @@ bool ggml_cuda_op_add_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor
+ int  ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ int  ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ // NemoChonk hc read (tiny-K MUL_MAT) + RESHAPE + the norm_q8_1 pair as one kernel; returns the extra nodes consumed
+-int  ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
++// the NemoChonk hyper-connection write in front of the read (ggml_cuda_hc_write_read_norm_try_fuse, ggml-cuda-try-fuse.cu):
++// B = w x u, A = mix x s_old, add = B + A (or A + B), already matched there
++struct ggml_cuda_hc_write_args {
++    const ggml_tensor * B;
++    const ggml_tensor * A;
++    ggml_tensor *       add;
++};
++int  ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
++                                          const ggml_cuda_hc_write_args * wr = nullptr);
+ 
+ int  ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
+-- 
+2.53.0
+

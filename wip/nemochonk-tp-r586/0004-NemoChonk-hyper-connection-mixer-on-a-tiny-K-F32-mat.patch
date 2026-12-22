@@ -1,0 +1,416 @@
+From d86b208d2f10ee6442d09d76b87a31ac57eaa4e3 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 21 Dec 2026 04:51:15 +0000
+Subject: [PATCH 04/11] NemoChonk: hyper-connection mixer on a tiny-K F32
+ matmul kernel, write and read fused
+
+NemoChonk's hyper-connection stream mixes are F32 matmuls with K = n_stream = 3 (or 1 for the write's outer
+product) over N = n_embd * n_tokens columns.  They fell through to the cuBLAS F32 GEMM: 245 Tensile launches per
+decode token (~3 us each), and slow ones at prefill size.
+
+- ggml-cuda mm.cu: a tiny-K kernel in front of the cuBLAS fallback for F32 2-D matmuls with K, M in {1, 3} and
+  N >= 64, not scaled, not FWHT-hinted: one thread per column, an FMA chain from +0 over ascending k -- the bits
+  hipBLASLt produces (GGML_CUDA_TINY_K_MM=2 runs both and compares; 0 of 474,075 calls differ in decode and 2K
+  prefill, tensor and layer split).  With ROCBLAS_USE_HIPBLASLT=0, rocBLAS leaves the columns from 2^22 on
+  unwritten for these shapes (2K-token prefill); the kernel computes them.  GGML_CUDA_TINY_K_MM=0: cuBLAS.
+- nemochonk.cpp: the write builds the update product first and makes it the ADD's first operand, so the update
+  product, the stream mix and their sum sit back to back in the graph (the sum is the same).
+- ggml-cuda: the update product, the stream mix, their sum and the read that follows (when adjacent) in one
+  kernel (ggml_cuda_hc_write_try_fuse; the tiny-K kernel's and k_bin_bcast's arithmetic, fmaf / __fadd_rn).
+  GGML_CUDA_HC_WRITE_FUSE=0: off.
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700: -sm tensor decode 76.5-76.9 -> 83.1-83.9 t/s, 2.1K prefill 2490 -> 3535;
+-sm layer decode 60.2 -> 63.7-64.5, prefill 2036 -> 2645; tensor + MTP 120-123 -> 131-133.  Output unchanged
+(greedy, prefill and MTP texts, full-logit KLD statistics identical).  Other models: only F32 matmuls of these
+shapes take the kernel.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  64 +++++++
+ ggml/src/ggml-cuda/mm.cu                 | 233 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/mm.cuh                |   6 +
+ src/models/nemochonk.cpp                 |   5 +-
+ 4 files changed, 307 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 6433ce0915..ba01c3ca3a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -50,6 +50,7 @@
+ #include "ggml-cuda/cpy-batch.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmvf.cuh"
++#include "ggml-cuda/mm.cuh"
+ #include "ggml-cuda/mmvq.cuh"
+ #include "ggml-cuda/ggml-cuda-gdn-arms.cuh"   // the GDN family's SSM fusion arms (patch-restructure T4: H-1)
+ #include "ggml-cuda/moe-weighted-reduction.cuh"
+@@ -4968,6 +4969,66 @@ static int ggml_cuda_gate_up_pair_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     return 0;
+ }
+ 
++// NemoChonk hyper-connection write: nodes i, i+1, i+2 = B (MUL_MAT, the K = 1 update product w x u), A (MUL_MAT, the
++// K = n_stream mix of the old streams), ADD (B + A, the new streams), each used once by the next, back to back (the
++// model builds B first for this); and when node i+3 is the read of the new streams (a tiny-K MUL_MAT whose src1 is the
++// ADD) it is computed in the same kernel.  Values: those of the tiny-K kernel (verified against cuBLAS with
++// GGML_CUDA_TINY_K_MM=2) and of k_bin_bcast, so it runs only where the tiny-K kernel is on (mode 1).
++// GGML_CUDA_HC_WRITE_FUSE=0: off.
++static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_WRITE_FUSE"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || ggml_cuda_tiny_k_mode() != 1 || i + 2 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * B   = cgraph->nodes[i];
++    const ggml_tensor * A   = cgraph->nodes[i + 1];
++    ggml_tensor *       add = cgraph->nodes[i + 2];
++    if (B->op != GGML_OP_MUL_MAT || A->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
++        return 0;
++    }
++    if (!((add->src[0] == B && add->src[1] == A) || (add->src[0] == A && add->src[1] == B))) {
++        return 0;
++    }
++    if (!ggml_cuda_mul_mat_tiny_k_ok(B->src[0], B->src[1], B) || !ggml_cuda_mul_mat_tiny_k_ok(A->src[0], A->src[1], A)) {
++        return 0;
++    }
++    const int64_t M = A->ne[0];
++    if (B->src[0]->ne[0] != 1 || B->ne[0] != M || A->src[0]->ne[0] != M || A->ne[1] != B->ne[1] ||
++        add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, A) || !ggml_is_contiguous(add) ||
++        !ggml_is_contiguous(A) || !ggml_is_contiguous(B)) {
++        return 0;
++    }
++    // B and A are not written: nothing else may read them
++    if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1 ||
++        (B->flags & GGML_TENSOR_FLAG_OUTPUT) || (A->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++        return 0;
++    }
++    // the new streams may share memory with B or A (never read) but with no input
++    for (const ggml_tensor * t : { B->src[0], B->src[1], A->src[0], A->src[1] }) {
++        if (ggml_cuda_tensors_overlap(t, add)) {
++            return 0;
++        }
++    }
++    // the read: written in the same kernel; it may sit exactly on u (each thread reads u[n] before it writes c[n])
++    const ggml_tensor * c = nullptr;
++    if (i + 3 < cgraph->n_nodes) {
++        const ggml_tensor * C = cgraph->nodes[i + 3];
++        const ggml_tensor * u = B->src[1];
++        if (C->op == GGML_OP_MUL_MAT && (C->flags & GGML_TENSOR_FLAG_COMPUTE) && C->src[1] == add &&
++            ggml_cuda_mul_mat_tiny_k_ok(C->src[0], C->src[1], C) &&
++            C->src[0]->ne[0] == M && C->src[0]->ne[1] == 1 && ggml_is_contiguous(C->src[0]) &&
++            !ggml_cuda_tensors_overlap(C->src[0], add) &&
++            !ggml_cuda_tensors_overlap(C, add) && !ggml_cuda_tensors_overlap(C, A->src[1]) &&
++            !ggml_cuda_tensors_overlap(C, A->src[0]) && !ggml_cuda_tensors_overlap(C, B->src[0]) &&
++            !ggml_cuda_tensors_overlap(C, C->src[0]) &&
++            (!ggml_cuda_tensors_overlap(C, u) || (C->data == u->data && C->nb[1] == u->nb[1]))) {
++            c = C;
++        }
++    }
++    ggml_cuda_hc_write(*cuda_ctx, B, A, add, c);
++    return c ? 3 : 2;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ 
+     // a GET_ROWS batch left to a conv launch (ctx.gdn_grb_rec): at its CONT the conv fold copies it or launches it ahead of
+@@ -5081,6 +5142,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
++    if (const int n_hc_write = ggml_cuda_hc_write_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_hc_write;
++    }
+     if (const int n_cont_gate = ggml_cuda_cont_gate_q8_1_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_cont_gate;
+     }
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 0f5abf649d..8b46d25dbd 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -22,6 +22,8 @@
+ #include "moe-weighted-reduction.cuh"
+ 
+ #include <cctype>
++#include <vector>
++#include <atomic>
+ #include <cstring>
+ 
+ static __global__ void k_compute_batched_ptrs(
+@@ -830,6 +832,234 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+ 
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+ // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
++// Tiny-K F32 matmul: dst[m, n] = sum_k src0[k, m] * src1[k, n] for K = src0->ne[0] and M = src0->ne[1] in {1, 3}, 2-D.
++// NemoChonk's hyper-connection stream mixes are such matmuls (K = n_stream = 3, or 1 for the write outer product,
++// N = n_embd*n_tokens columns); they fell through to the cuBLAS F32 GEMM (cublasSgemm, OP_T/OP_N), a ~3 us Tensile
++// launch for a few microseconds of memory traffic.  One thread per column n; per output an FMA chain from +0 over
++// ascending k.  GGML_CUDA_TINY_K_MM=0: off (cuBLAS); =2: verify -- run cuBLAS into dst and this kernel into a scratch
++// buffer, compare the bits on the host (synchronous: run with GGML_CUDA_DISABLE_GRAPHS=1; calls made while
++// capturing are not compared) and report the mismatch count at exit.  The first hit per device logs one line.
++template <int K>
++static __global__ void mul_mat_tiny_k_f32(const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
++        const int M, const int64_t N, const int64_t s01, const int64_t s11, const int64_t ldc) {
++    const int64_t n = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (n >= N) {
++        return;
++    }
++    float yk[K];
++#pragma unroll
++    for (int k = 0; k < K; ++k) {
++        yk[k] = y[n*s11 + k];
++    }
++    for (int m = 0; m < M; ++m) {
++        float acc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            acc = fmaf(x[m*s01 + k], yk[k], acc);
++        }
++        dst[n*ldc + m] = acc;
++    }
++}
++
++int ggml_cuda_tiny_k_mode() {
++    static const int mode = [] {
++        const char * e = getenv("GGML_CUDA_TINY_K_MM");
++        return e == nullptr ? 1 : atoi(e);
++    }();
++    return mode;
++}
++
++static std::atomic<long long> g_tiny_k_hits[GGML_CUDA_MAX_DEVICES];
++static std::atomic<long long> g_tiny_k_checked{0}, g_tiny_k_bad_calls{0}, g_tiny_k_bad_values{0};
++
++static void ggml_cuda_tiny_k_report() {
++    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
++        fprintf(stderr, "ggml_cuda_tiny_k: device %d: %lld tiny-K matmul launches\n", d, (long long) g_tiny_k_hits[d].load());
++    }
++    if (ggml_cuda_tiny_k_mode() == 2) {
++        fprintf(stderr, "ggml_cuda_tiny_k: verify: %lld calls compared, %lld differ, %lld values differ\n",
++                (long long) g_tiny_k_checked.load(), (long long) g_tiny_k_bad_calls.load(), (long long) g_tiny_k_bad_values.load());
++    }
++}
++
++// The shapes verified against cuBLAS (GGML_CUDA_TINY_K_MM=2, hipBLASLt and rocBLAS, decode to 2K-token prefill): K and M
++// in {1, 3}, N >= 64 (below that, or with an even K, other arms of ggml_cuda_mul_mat may take the matmul first).  A
++// scaled or FWHT-hinted matmul is never taken.  Shared by the dispatch and the hc write fusion, so both take exactly the
++// matmuls this kernel was checked on.
++bool ggml_cuda_mul_mat_tiny_k_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
++    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++           (src0->ne[0] == 1 || src0->ne[0] == 3) && (src0->ne[1] == 1 || src0->ne[1] == 3) && src1->ne[1] >= 64 &&
++           !ggml_cuda_mm_scaled(dst) && !ggml_cuda_op_mul_mat_use_fwht(dst) &&
++           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++           src1->ne[0] == src0->ne[0] && dst->ne[0] == src0->ne[1] && dst->ne[1] == src1->ne[1] &&
++           src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++           src0->nb[1] % sizeof(float) == 0 && src1->nb[1] % sizeof(float) == 0 && dst->nb[1] % sizeof(float) == 0;
++}
++
++static void ggml_cuda_mul_mat_tiny_k_launch(cudaStream_t stream, const ggml_tensor * src0, const ggml_tensor * src1,
++        float * dst_d, const int64_t ldc) {
++    const int     K   = (int) src0->ne[0];
++    const int     M   = (int) src0->ne[1];
++    const int64_t N   = src1->ne[1];
++    const int64_t s01 = src0->nb[1] / sizeof(float);
++    const int64_t s11 = src1->nb[1] / sizeof(float);
++    const float * x   = (const float *) src0->data;
++    const float * y   = (const float *) src1->data;
++    const dim3 block(256);
++    const dim3 grid((unsigned) ((N + 255) / 256));
++    switch (K) {
++        case 1: mul_mat_tiny_k_f32<1><<<grid, block, 0, stream>>>(x, y, dst_d, M, N, s01, s11, ldc); break;
++        default: mul_mat_tiny_k_f32<3><<<grid, block, 0, stream>>>(x, y, dst_d, M, N, s01, s11, ldc); break;
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// true when the tiny-K path computed dst (verify mode: cuBLAS computed it and the kernel was compared)
++static bool ggml_cuda_mul_mat_tiny_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const int mode = ggml_cuda_tiny_k_mode();
++    if (mode == 0 || !ggml_cuda_mul_mat_tiny_k_ok(src0, src1, dst)) {
++        return false;
++    }
++    static const bool armed = [] { atexit(ggml_cuda_tiny_k_report); return true; }();
++    (void) armed;
++    if (g_tiny_k_hits[ctx.device]++ == 0) {
++        GGML_LOG_INFO("%s: device %d: first tiny-K F32 matmul (M %lld, K %lld, N %lld)%s\n", __func__, ctx.device,
++                (long long) src0->ne[1], (long long) src0->ne[0], (long long) src1->ne[1], mode == 2 ? ", verify mode" : "");
++    }
++    const int64_t ldc = dst->nb[1] / sizeof(float);
++    if (mode != 2) {
++        ggml_cuda_mul_mat_tiny_k_launch(ctx.stream(), src0, src1, (float *) dst->data, ldc);
++        return true;
++    }
++    ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
++    if (ctx.capturing) {
++        return true;
++    }
++    const int64_t M = src0->ne[1], N = src1->ne[1];
++    const int64_t n_el = (N - 1)*ldc + M;
++    ggml_cuda_pool_alloc<float> tmp(ctx.pool(), n_el);
++    ggml_cuda_mul_mat_tiny_k_launch(ctx.stream(), src0, src1, tmp.get(), ldc);
++    std::vector<uint32_t> a(n_el), b(n_el);
++    CUDA_CHECK(cudaMemcpyAsync(a.data(), dst->data, n_el*sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
++    CUDA_CHECK(cudaMemcpyAsync(b.data(), tmp.get(), n_el*sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
++    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++    long long bad = 0;
++    for (int64_t n = 0; n < N; ++n) {
++        for (int64_t m = 0; m < M; ++m) {
++            bad += a[n*ldc + m] != b[n*ldc + m];
++        }
++    }
++    g_tiny_k_checked++;
++    if (bad) {
++        if (g_tiny_k_bad_calls++ < 8) {
++            for (int64_t n = 0, shown = 0; n < N && shown < 4; ++n) {
++                for (int64_t m = 0; m < M && shown < 4; ++m) {
++                    const uint32_t ua = a[n*ldc + m], ub = b[n*ldc + m];
++                    if (ua != ub) {
++                        float fa, fb;
++                        memcpy(&fa, &ua, 4); memcpy(&fb, &ub, 4);
++                        GGML_LOG_WARN("%s: verify: M %lld K %lld N %lld [%lld,%lld] cublas %.9g (%08x) tiny %.9g (%08x)\n", __func__,
++                                (long long) M, (long long) src0->ne[0], (long long) N, (long long) m, (long long) n, fa, ua, fb, ub);
++                        shown++;
++                    }
++                }
++            }
++        }
++        g_tiny_k_bad_values += bad;
++    }
++    return true;
++}
++
++// NemoChonk hyper-connection write and the read after it (ggml_cuda_hc_write_try_fuse, ggml-cuda-try-fuse.cu), per
++// column n of the n_stream = M streams:
++//   B[m] = w[m]*u[n] (the K = 1 update product), A[m] = sum_k mix[k, m]*s[k, n] (the K = M stream mix),
++//   out[m, n] = B[m] + A[m] in the ADD's operand order, and, with a read, c[n] = sum_k r[k]*out[k, n].
++// Every product and sum is the tiny-K kernel's (mul_mat_tiny_k_f32: an FMA chain from +0 over ascending k) and
++// k_bin_bcast's (one rounded add), written with fmaf / __fadd_rn so nothing is contracted across them.
++template <int M>
++static __global__ void hc_write_f32(
++        const float * __restrict__ w, const int64_t sw, const float * u, const int64_t su,
++        const float * __restrict__ mix, const int64_t smix, const float * __restrict__ s, const int64_t ss,
++        float * __restrict__ out, const int64_t so, const bool b_first,
++        const float * __restrict__ r, float * c, const int64_t sc, const int64_t N) {   // c may be u (same layout)
++    const int64_t n = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (n >= N) {
++        return;
++    }
++    float sk[M];
++#pragma unroll
++    for (int k = 0; k < M; ++k) {
++        sk[k] = s[n*ss + k];
++    }
++    const float un = u[n*su];
++    float o[M];
++#pragma unroll
++    for (int m = 0; m < M; ++m) {
++        const float b = fmaf(w[m*sw], un, 0.0f);
++        float a = 0.0f;
++#pragma unroll
++        for (int k = 0; k < M; ++k) {
++            a = fmaf(mix[m*smix + k], sk[k], a);
++        }
++        o[m] = b_first ? __fadd_rn(b, a) : __fadd_rn(a, b);
++        out[n*so + m] = o[m];
++    }
++    if (c != nullptr) {
++        float acc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < M; ++k) {
++            acc = fmaf(r[k], o[k], acc);
++        }
++        c[n*sc] = acc;
++    }
++}
++
++static std::atomic<long long> g_hc_write_launches[GGML_CUDA_MAX_DEVICES], g_hc_write_reads[GGML_CUDA_MAX_DEVICES];
++
++static void ggml_cuda_hc_write_report() {
++    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
++        fprintf(stderr, "ggml_cuda_hc_write: device %d: %lld fused writes, %lld with the read\n", d,
++                (long long) g_hc_write_launches[d].load(), (long long) g_hc_write_reads[d].load());
++    }
++}
++
++// B = w x u (MUL_MAT, src0 [1, M]), A = mix x s (MUL_MAT, src0 [M, M]), add = B + A or A + B, c = r x add or nullptr;
++// the caller (ggml_cuda_hc_write_try_fuse) checked shapes, strides, uses and overlaps.
++void ggml_cuda_hc_write(ggml_backend_cuda_context & ctx, const ggml_tensor * B, const ggml_tensor * A, ggml_tensor * add,
++        const ggml_tensor * c) {
++    static const bool armed = [] { atexit(ggml_cuda_hc_write_report); return true; }();
++    (void) armed;
++    const int     M  = (int) A->ne[0];
++    const int64_t N  = A->ne[1];
++    const bool    bf = add->src[0] == B;
++    if (g_hc_write_launches[ctx.device]++ == 0) {
++        GGML_LOG_INFO("%s: device %d: first fused hyper-connection write (M %d, N %lld%s)\n", __func__, ctx.device, M,
++                (long long) N, c ? ", with the read" : "");
++    }
++    if (c) {
++        g_hc_write_reads[ctx.device]++;
++    }
++    const float * w   = (const float *) B->src[0]->data;
++    const float * u   = (const float *) B->src[1]->data;
++    const float * mix = (const float *) A->src[0]->data;
++    const float * s   = (const float *) A->src[1]->data;
++    const int64_t sw = B->src[0]->nb[1] / sizeof(float), su = B->src[1]->nb[1] / sizeof(float);
++    const int64_t smix = A->src[0]->nb[1] / sizeof(float), ss = A->src[1]->nb[1] / sizeof(float);
++    const int64_t so = add->nb[1] / sizeof(float);
++    const float * r  = c ? (const float *) c->src[0]->data : nullptr;
++    float *       cd = c ? (float *) c->data : nullptr;
++    const int64_t sc = c ? c->nb[1] / sizeof(float) : 0;
++    const dim3 block(256);
++    const dim3 grid((unsigned) ((N + 255) / 256));
++    cudaStream_t st = ctx.stream();
++    float * o = (float *) add->data;
++    switch (M) {
++        case 1: hc_write_f32<1><<<grid, block, 0, st>>>(w, sw, u, su, mix, smix, s, ss, o, so, bf, r, cd, sc, N); break;
++        default: hc_write_f32<3><<<grid, block, 0, st>>>(w, sw, u, su, mix, smix, s, ss, o, so, bf, r, cd, sc, N); break;
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     // BF16 results run through the established F32 kernels and convert once at the end (univariate
+     // per-kernel BF16 stores are NVIDIA-only upstream; on HIP this keeps every delivery kernel intact
+@@ -954,6 +1184,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+             return weight_scale != nullptr;
+         }
+     }
++    if (ggml_cuda_mul_mat_tiny_k(ctx, src0, src1, dst)) {
++        return false;
++    }
+     MMB_T(ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst), 6);
+     return false;
+ }
+diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
+index 892abe76d2..7113b4c099 100644
+--- a/ggml/src/ggml-cuda/mm.cuh
++++ b/ggml/src/ggml-cuda/mm.cuh
+@@ -126,6 +126,12 @@ struct ggml_cuda_mm_fusion_args_device {
+ 
+ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
++// tiny-K F32 matmul (mm.cu): the matmuls its kernel takes, and GGML_CUDA_TINY_K_MM (0 off, 1 on, 2 verify)
++bool ggml_cuda_mul_mat_tiny_k_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
++int ggml_cuda_tiny_k_mode();
++// NemoChonk hyper-connection write (+ the read after it) in one kernel (mm.cu; matcher in ggml-cuda-try-fuse.cu)
++void ggml_cuda_hc_write(ggml_backend_cuda_context & ctx, const ggml_tensor * B, const ggml_tensor * A, ggml_tensor * add,
++        const ggml_tensor * c);
+ 
+ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+ 
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index bfe00d2dbe..f6555557d5 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -246,7 +246,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
++        // the update first: the graph then holds the update product, the stream mix and their sum back to back
++        // (one fused kernel on CUDA); the sum is the same either way
++        auto * upd = build_lora_mm(w, u);
++        streams = ggml_add(ctx0, upd, build_lora_mm(mix, streams));
+     };
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-- 
+2.53.0
+

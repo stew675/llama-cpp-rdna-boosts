@@ -1,0 +1,656 @@
+From a0a147eeecf788b124057c6c3447a37616a01a0e Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 21 Dec 2026 08:02:26 +0000
+Subject: [PATCH 05/11] NemoChonk: GDN decode folds -- projection groups, gate
+ / beta epilogue, q|k|v into the concat, tail and front kernels
+
+At one token a NemoChonk GDN layer ran ~30 launches, about half of them 1-2 us helpers (concats, l2 norms, pads, the
+gate / beta unaries, the output gate, norm, norm weight and quantize).  All of the following are one-token only and
+bit-identical; together they remove ~15 launches per GDN layer (1582 -> 1105 kernels per token under -sm tensor).
+
+- nemochonk.cpp: the projections of x are expanded in launch-group order -- wg, ssm_alpha, ssm_beta with the gate and
+  beta chains right after them, then wq, wk, wv right before their concats -- so the backend's row concat runs
+  {wg, alpha, beta} and {q, k, v} as one launch each.  Only the node order changes.  LLAMA_NC_GDN_ORDER=0: build order.
+- mmvq.cu: the GDN gate / beta epilogue also takes the direct form (the chains read the matmul itself, no RESHAPE;
+  beta may have more rows than alpha) and Q8_0 for it (mmvq_gdn_epi_direct_type; one column only).  The RESHAPE form
+  and the verify band are unchanged.  GGML_CUDA_GDN_EPI_DIRECT=0: off.
+- mmvq.cu: a one-token row concat of three followed by CONCAT(a, b) and CONCAT(ab, c) (views in between) writes its
+  rows straight into the second concat's buffer; the concats do not run (overlap checked against the activation's
+  Q8_1 rows and, when Q8_1 itself, the activation).  GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off.
+- ggml-cuda: the tail CONT(last-step view) -> SILU(z) -> MUL -> RMS_NORM -> MUL(ssm_norm) -> wo as one kernel writing
+  the F32 output and wo's Q8_1 input (padding blocks zeroed at the padded pitch); the norm is rms_norm_f32's 256-thread
+  scalar form expression for expression, the gate unary_gated's, the quantize quantize_q8_1's.
+  GGML_CUDA_NC_GDN_TAIL=0: off.
+- ggml-cuda: the front l2(q) -> its step pad, l2(k), the value pad and the gate pad as one kernel (the rms_norm +
+  scale fusion's scale_out * (scale * x), pad_f32's layout).  GGML_CUDA_NC_GDN_FRONT=0: off.
+Both kernels decline the vec and RDNA2-narrow norm forms and concurrent branch streams.
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700: -sm tensor decode 83.1-83.7 -> 95.0-95.8 t/s, -sm layer 63.7-64.2 -> 69.7-70.7.
+Output unchanged: greedy, prefill, MTP, -ts 5,6, rollback-window texts, and the top-20 log-probabilities of every
+decoded position (256 tokens, two prompts, tensor and layer) identical.  MTP verify widths and prefill keep their
+paths.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 185 +++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmvq.cu               | 101 ++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cuh              |   4 +
+ ggml/src/ggml-cuda/unary.cu              | 137 +++++++++++++++++
+ ggml/src/ggml-cuda/unary.cuh             |  11 ++
+ src/models/nemochonk.cpp                 |  41 +++--
+ 6 files changed, 464 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index ba01c3ca3a..4ad4390f11 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2212,6 +2212,185 @@ static void ggml_cuda_count_uses3(const ggml_cgraph * cgraph, const ggml_tensor
+     uses[2] = ggml_cuda_use_count(cgraph, t[2], uc);
+ }
+ 
++// NemoChonk GDN front at one token: RMS_NORM(q view) -> SCALE -> PAD(steps before), RMS_NORM(k view) -> SCALE,
++// PAD(value view, columns after), PAD(gate, steps after) -- views / no-ops only in between -- as one launch
++// (unary.cu nc_gdn_front_kernel).  The norms take the dispatch's 256-thread scalar form (vec / RDNA2 narrow decline), the
++// SCALE is the rms_norm + scale fusion's scale_out * (scale * x).  Writes the four outputs at the first node: nothing
++// between runs, so only the inputs (the views' source rows, the gate) must not overlap them.
++// GGML_CUDA_NC_GDN_FRONT=0: off.  Returns the extra nodes consumed.
++static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_NC_GDN_FRONT"); return e == nullptr || atoi(e) != 0; }();
++    // the chains can sit on different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join
++    if (!fuse || cgraph->nodes[i]->op != GGML_OP_RMS_NORM || !cuda_ctx->stream_context().concurrent_events.empty() ||
++            ggml_cuda_rms_norm_vec() ||
++            GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++        return 0;
++    }
++    const ggml_op want[7] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_PAD };
++    int idx[7];
++    int n = 0;
++    for (int j = i; j < std::min(cgraph->n_nodes, i + 24) && n < 7; ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        if (ggml_cuda_is_view_or_noop(t)) {
++            continue;
++        }
++        if (t->op != want[n]) {
++            return 0;
++        }
++        idx[n++] = j;
++    }
++    if (n < 7) {
++        return 0;
++    }
++    const ggml_tensor * rq = cgraph->nodes[idx[0]];
++    const ggml_tensor * sq = cgraph->nodes[idx[1]];
++    ggml_tensor *       pq = cgraph->nodes[idx[2]];
++    const ggml_tensor * rk = cgraph->nodes[idx[3]];
++    ggml_tensor *       sk = cgraph->nodes[idx[4]];
++    ggml_tensor *       pv = cgraph->nodes[idx[5]];
++    ggml_tensor *       pg = cgraph->nodes[idx[6]];
++    const ggml_tensor * q = rq->src[0];
++    const ggml_tensor * k = rk->src[0];
++    const ggml_tensor * v = pv->src[0];
++    const ggml_tensor * g = pg->src[0];
++    const auto f32 = [](const ggml_tensor * t) { return t != nullptr && t->type == GGML_TYPE_F32; };
++    const auto f32c = [&](const ggml_tensor * t) { return f32(t) && ggml_is_contiguous(t); };
++    const auto pads = [](const ggml_tensor * p, int lp0, int rp0, int lp1, int rp1, int lp2, int rp2) {
++        const int32_t * o = (const int32_t *) p->op_params;
++        return o[0] == lp0 && o[1] == rp0 && o[2] == lp1 && o[3] == rp1 && o[4] == lp2 && o[5] == rp2 && o[6] == 0 && o[7] == 0 && o[8] == 0;
++    };
++    const int64_t d  = q->ne[0];
++    const int64_t nh = q->ne[1];
++    const int64_t r  = k->ne[2];
++    if (!f32(q) || !f32(k) || !f32(v) || !f32c(g) || q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
++            d != 128 || q->ne[2] != 1 || q->ne[3] != 1 || k->ne[0] != d || k->ne[1] != nh || k->ne[3] != 1 || r < 1 ||
++            v->ne[0] > d || v->ne[1] != nh || v->ne[2] != r || v->ne[3] != 1 || g->ne[0] != nh || ggml_nelements(g) != nh ||
++            q->nb[1] % sizeof(float) || k->nb[1] % sizeof(float) || k->nb[2] % sizeof(float) || v->nb[1] % sizeof(float) ||
++            v->nb[2] % sizeof(float) || nh + nh*r > 65535 || nh*r > 256 ||
++            sq->src[0] != rq || sk->src[0] != rk || pq->src[0] != sq || !f32c(pq) || !f32c(sk) || !f32c(pv) || !f32c(pg) ||
++            !f32c(rq) || !f32c(rk) || !f32c(sq) ||
++            pq->ne[0] != d || pq->ne[1] != nh || pq->ne[2] != r || pq->ne[3] != 1 || !pads(pq, 0, 0, 0, 0, (int) r - 1, 0) ||
++            sk->ne[0] != d || sk->ne[1] != nh || sk->ne[2] != r || sk->ne[3] != 1 ||
++            pv->ne[0] != d || pv->ne[1] != nh || pv->ne[2] != r || pv->ne[3] != 1 || !pads(pv, 0, (int) (d - v->ne[0]), 0, 0, 0, 0) ||
++            pg->ne[0] != nh || pg->ne[1] != r || ggml_nelements(pg) != nh*r || g->ne[1] != 1 || !pads(pg, 0, 0, 0, (int) r - 1, 0, 0) ||
++            ggml_get_op_params_f32(sq, 1) != 0.0f || ggml_get_op_params_f32(sk, 1) != 0.0f) {
++        return 0;
++    }
++    const int outs[4] = { idx[2], idx[4], idx[5], idx[6] };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 7, want, outs, 4)) {
++        return 0;
++    }
++    // the inputs read after the early writes
++    const auto span = [](const ggml_tensor * t, uintptr_t & a0, uintptr_t & a1) {
++        a0 = (uintptr_t) t->data;
++        a1 = a0 + (t->ne[0] - 1)*t->nb[0] + (t->ne[1] - 1)*t->nb[1] + (t->ne[2] - 1)*t->nb[2] + (t->ne[3] - 1)*t->nb[3] + t->nb[0];
++    };
++    for (const ggml_tensor * o : { (const ggml_tensor *) pq, (const ggml_tensor *) sk, (const ggml_tensor *) pv, (const ggml_tensor *) pg }) {
++        uintptr_t o0, o1;
++        span(o, o0, o1);
++        for (const ggml_tensor * in : { q, k, v, g }) {
++            uintptr_t a0, a1;
++            span(in, a0, a1);
++            if (a0 < o1 && o0 < a1) {
++                return 0;
++            }
++        }
++    }
++    float eps_q, eps_k;
++    memcpy(&eps_q, rq->op_params, sizeof(float));
++    memcpy(&eps_k, rk->op_params, sizeof(float));
++    ggml_cuda_nc_gdn_front(*cuda_ctx, q, k, v, g, eps_q, ggml_get_op_params_f32(sq, 0), eps_k, ggml_get_op_params_f32(sk, 0),
++                           pq, sk, pv, pg);
++    return idx[6] - i;
++}
++
++// NemoChonk GDN tail at one token: CONT(the last-step view of the GDN output) -> SILU(z) -> MUL -> RESHAPE -> RMS_NORM
++// -> RESHAPE -> MUL(norm weight) -> decode matmul (wo) as one kernel (unary.cu nc_gdn_tail_q8_1_kernel) that reads the
++// view, writes the MUL's F32 output and wo's Q8_1 input; the norm takes the dispatch's 256-thread scalar form, so the
++// vec / RDNA2 narrow forms decline.  The kernel runs at the CONT and writes the last MUL early: nothing between them
++// runs, so only the inputs it still reads (the view, z, the weight) must not overlap that output.
++// GGML_CUDA_NC_GDN_TAIL=0: off.  Returns the extra nodes consumed.
++static int ggml_cuda_nc_gdn_tail_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_NC_GDN_TAIL"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * c = cgraph->nodes[i];
++    if (!fuse || c->op != GGML_OP_CONT || !cuda_ctx->stream_context().concurrent_events.empty() ||
++            c->type != GGML_TYPE_F32 || c->ne[1] != 1 || c->ne[2] != 1 || c->ne[3] != 1 ||
++            !ggml_is_contiguous(c) || ggml_cuda_rms_norm_vec() ||
++            GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++        return 0;
++    }
++    const ggml_tensor * o = c->src[0];
++    if (o == nullptr || o->type != GGML_TYPE_F32 || o->nb[0] != sizeof(float) || o->ne[2] != 1 || o->ne[3] != 1 ||
++            o->ne[0] % QK8_1 != 0 || o->ne[0] > 256 || o->nb[1] % sizeof(float) != 0 ||
++            ggml_nelements(o) != ggml_nelements(c)) {
++        return 0;
++    }
++    // the next nodes: UNARY, MUL, RESHAPE, RMS_NORM, RESHAPE, MUL
++    const ggml_op want[6] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL };
++    int idx[7] = { i, -1, -1, -1, -1, -1, -1 };
++    if (i + 6 >= cgraph->n_nodes) {
++        return 0;
++    }
++    for (int k = 0; k < 6; ++k) {
++        if (cgraph->nodes[i + 1 + k]->op != want[k]) {
++            return 0;
++        }
++        idx[k + 1] = i + 1 + k;
++    }
++    const ggml_tensor * un  = cgraph->nodes[idx[1]];
++    const ggml_tensor * mul = cgraph->nodes[idx[2]];
++    const ggml_tensor * r1  = cgraph->nodes[idx[3]];
++    const ggml_tensor * rn  = cgraph->nodes[idx[4]];
++    const ggml_tensor * r2  = cgraph->nodes[idx[5]];
++    ggml_tensor *       m2  = cgraph->nodes[idx[6]];
++    const ggml_tensor * z   = un->src[0];
++    const ggml_tensor * w   = m2->src[0] == r2 ? m2->src[1] : m2->src[0];
++    const int64_t n = ggml_nelements(c);
++    const auto f32c = [](const ggml_tensor * t) { return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
++    // z must not be the CONT (or a view of it): the CONT is never written
++    if (ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || !f32c(z) || ggml_nelements(z) != n || z == c || z->view_src == c ||
++            !((mul->src[0] == c && mul->src[1] == un) || (mul->src[0] == un && mul->src[1] == c)) || !f32c(mul) ||
++            r1->src[0] != mul || rn->src[0] != r1 || rn->ne[0] != o->ne[0] || ggml_nelements(rn) != n || !f32c(rn) ||
++            r2->src[0] != rn || !(m2->src[0] == r2 || m2->src[1] == r2) || !f32c(w) || ggml_nelements(w) != n ||
++            !f32c(m2) || ggml_nelements(m2) != n || w->buffer == nullptr ||
++            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++        return 0;
++    }
++    const int outs[1] = { idx[6] };
++    const ggml_op ops[7] = { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 7, ops, outs, 1)) {
++        return 0;
++    }
++    const ggml_tensor * mm = ggml_cuda_find_mul_q8_1_matmul(cgraph, idx[6], m2, -1,
++            (const ggml_cuda_use_counts *) cuda_ctx->use_counts_cur);
++    if (mm == nullptr || mm->src[1]->ne[0] != n) {
++        return 0;
++    }
++    const int64_t row_len = n;
++    const int npad = (int) (GGML_PAD(row_len, MATRIX_ROW_PADDING) / QK8_1 - row_len / QK8_1);
++    if (npad > o->ne[1]*((256 - o->ne[0]) / 32)) {
++        return 0;
++    }
++    // the inputs read after the early write
++    const auto range = [](const ggml_tensor * t, uintptr_t & a0, uintptr_t & a1) {
++        a0 = (uintptr_t) t->data;
++        a1 = a0 + (t->ne[1] - 1)*t->nb[1] + t->ne[0]*t->nb[0];
++    };
++    uintptr_t d0, d1;
++    range(m2, d0, d1);
++    for (const ggml_tensor * t : { o, z, w }) {
++        uintptr_t a0, a1;
++        range(t, a0, a1);
++        if (a0 < d1 && d0 < a1) {
++            return 0;
++        }
++    }
++    float eps;
++    memcpy(&eps, rn->op_params, sizeof(float));
++    ggml_cuda_nc_gdn_tail_q8_1(*cuda_ctx, o, z, w, eps, m2, mm);
++    return idx[6] - i;
++}
++
+ // CONT(view) -> UNARY -> MUL -> decode matmul (the qwen4exp attention output gate: the gate half of each Q head):
+ // the gate -> Q8_1 kernel reads the row-strided view itself, so the CONT launches nothing.  The CONT is an exact
+ // copy, so the result is bit-identical.  GGML_CUDA_FUSE_CONT_GATE_Q8_1=0: off.  Returns the extra nodes consumed.
+@@ -5145,6 +5324,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (const int n_hc_write = ggml_cuda_hc_write_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_hc_write;
+     }
++    if (const int n_nc_front = ggml_cuda_nc_gdn_front_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_nc_front;
++    }
++    if (const int n_nc_tail = ggml_cuda_nc_gdn_tail_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_nc_tail;
++    }
+     if (const int n_cont_gate = ggml_cuda_cont_gate_q8_1_try_fuse(cuda_ctx, cgraph, i)) {
+         return n_cont_gate;
+     }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index d71b33b774..0a5e63a3dd 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1349,7 +1349,8 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+     const bool has_fusion = mmvq_has_fusion(fusion);
+     if (fusion.gdn_gate_seg >= 0) {
+         // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z) and the verify band (alpha and beta)
+-        if constexpr (mmvq_gdn_epi_type(type) && !small_k && !halve_iters && c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
++        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1) && !small_k && !halve_iters &&
++                      c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0 && fusion.cat_dst[0] != nullptr);
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+             ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m, true, true>, launch_params,
+@@ -3138,6 +3139,10 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+ // as the nodes directly after node `last` (any interleaving, nothing else in between) run as the epilogue of their
+ // launch, which writes the MUL and SIGMOID outputs.  Returns the index of the last chain node, 0 when there is no match.
+ // The ADD / MUL operand order does not matter (one IEEE add / multiply).  GGML_CUDA_FUSE_GDN_EPI=0: off.
++// Direct form (NemoChonk, one token; it also takes Q8_0, mmvq_gdn_epi_direct_type -- the Q8_0 pair of the RESHAPE form
++// stays with the prescan kernels): both chains read their matmul itself (no RESHAPE) and beta may have more rows
++// than alpha (r steps per head); the epilogue indexes dt / a by the row within the alpha segment only, so nothing else
++// changes.  Both chains take the same form.  GGML_CUDA_GDN_EPI_DIRECT=0: off.
+ 
+ 
+ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
+@@ -3150,11 +3155,15 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+     const ggml_tensor * add = nullptr;
+     const ggml_tensor * sp  = nullptr;
+     int add_idx = -1, sp_idx = -1, gate_idx = -1, beta_idx = -1;
++    static const bool direct_on = [] { const char * e = getenv("GGML_CUDA_GDN_EPI_DIRECT"); return e == nullptr || atoi(e) != 0; }();
+     const auto view_of = [&](const ggml_tensor * t) {
+         for (int k = 0; k < n_mm; ++k) {
+             if (view[k] != nullptr && t == view[k]) {
+                 return k;
+             }
++            if (direct_on && view[k] == nullptr && t == mm[k]) {
++                return k;
++            }
+         }
+         return -1;
+     };
+@@ -3206,19 +3215,27 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+     const ggml_tensor * x_b = mm[m.ib];
+     const int64_t nvh = x_a->ne[0];
+     const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+-    if (x_a->src[0]->type != x_b->src[0]->type || !mmvq_gdn_epi_type(x_a->src[0]->type) || x_b->ne[0] != nvh ||
+-            !ggml_are_same_shape(x_a, x_b) || !f32c(x_a) || !f32c(x_b) || !f32c(add) || !f32c(sp) || !f32c(m.gate) || !f32c(m.beta) ||
++    const bool direct = view_idx[m.ia] < 0 && view_idx[m.ib] < 0;
++    if (direct && !(direct_on && x_a->ne[1] == 1 && x_b->ne[1] == 1 && x_a->ne[2] == 1 && x_b->ne[2] == 1 &&
++                    x_a->ne[3] == 1 && x_b->ne[3] == 1 && (add->src[0] == x_a || add->src[1] == x_a) && m.beta->src[0] == x_b)) {
++        return 0;
++    }
++    if (x_a->src[0]->type != x_b->src[0]->type ||
++            !(direct ? mmvq_gdn_epi_direct_type(x_a->src[0]->type) : mmvq_gdn_epi_type(x_a->src[0]->type)) ||
++            (!direct && (x_b->ne[0] != nvh || !ggml_are_same_shape(x_a, x_b))) || !f32c(x_a) || !f32c(x_b) || !f32c(add) || !f32c(sp) || !f32c(m.gate) || !f32c(m.beta) ||
+             !f32c(m.dt) || !f32c(m.a) || m.dt->ne[0] != nvh || ggml_nelements(m.dt) != nvh || m.a->ne[0] != nvh || ggml_nelements(m.a) != nvh ||
+             ggml_nelements(add) != ggml_nelements(x_a) || ggml_nelements(m.gate) != ggml_nelements(x_a) ||
+-            ggml_nelements(m.beta) != ggml_nelements(x_b) || view_idx[m.ia] < 0 || view_idx[m.ib] < 0) {
++            ggml_nelements(m.beta) != ggml_nelements(x_b) || (!direct && (view_idx[m.ia] < 0 || view_idx[m.ib] < 0))) {
+         return 0;
+     }
+     // the intermediates have no consumer outside the chain
+     const int idxs[8] = { mm_idx[m.ia], mm_idx[m.ib], view_idx[m.ia], add_idx, sp_idx, gate_idx, view_idx[m.ib], beta_idx };
+     const ggml_op ops[8] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
+                              GGML_OP_RESHAPE, GGML_OP_UNARY };
++    const int idxs_d[6] = { mm_idx[m.ia], mm_idx[m.ib], add_idx, sp_idx, gate_idx, beta_idx };
++    const ggml_op ops_d[6] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY };
+     const int outs[2] = { gate_idx, beta_idx };
+-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops, outs, 2)) {
++    if (direct ? !ggml_can_fuse_subgraph_ext(cgraph, idxs_d, 6, ops_d, outs, 2) : !ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops, outs, 2)) {
+         return 0;
+     }
+     // Memory: the launch reads only the weights, the activation's Q8_1 copy (quantized by an earlier launch), dt and ssm_a,
+@@ -3438,8 +3455,80 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     if (gdn_end > 0) {
+         mmvq_gdn_epi_log("decode", mm[gm.ia], 1);
+     }
++    // Concat elision (one token; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
++    // CONCAT(mm0, mm1, dim 0) and CONCAT(that, mm2, dim 0), with nothing else reading the matmuls or the first concat
++    // (NemoChonk's GDN q | k | v), writes its rows straight into the second concat's buffer at their offsets; the two
++    // concats do not run.  Only the nodes of the group and views / no-ops lie between the launch and the second concat, so
++    // the allocator cannot have given that buffer to anything written or read in between except the group's own
++    // (unwritten) outputs -- and the activation the launch reads: its Q8_1 copy (a compute-buffer scratch when the producer
++    // wrote it, [TAG_CONVERT_SCRATCH]) or, when the activation is Q8_1 already, the activation itself.  Both are checked.
++    static const bool cat_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_CAT"); return e == nullptr || atoi(e) != 0; }();
++    ggml_tensor out_cat[3];
++    int cat_end = 0;
++    int ci[2] = { -1, -1 };
++    if (cat_on && gdn_end == 0 && same_type && n_mm == 3 && mm_idx[2] == last) {
++        for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
++            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++                ci[c++] = j;
++                if (cgraph->nodes[j]->op != GGML_OP_CONCAT) {
++                    break;
++                }
++            }
++        }
++    }
++    if (ci[1] >= 0) {
++        const ggml_tensor * c1 = cgraph->nodes[ci[0]];
++        const ggml_tensor * c2 = cgraph->nodes[ci[1]];
++        const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
++        const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
++            const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a), b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
++            return a0 < b1 && b0 < a1;
++        };
++        if (c1->op == GGML_OP_CONCAT && c2->op == GGML_OP_CONCAT && ggml_get_op_params_i32(c1, 0) == 0 &&
++                ggml_get_op_params_i32(c2, 0) == 0 && c1->src[0] == mm[0] && c1->src[1] == mm[1] && c2->src[0] == c1 &&
++                c2->src[1] == mm[2] && f32c(mm[0]) && f32c(mm[1]) && f32c(mm[2]) && f32c(c1) && f32c(c2) &&
++                c2->ne[1] == 1 && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
++                c2->ne[0] == mm[0]->ne[0] + mm[1]->ne[0] + mm[2]->ne[0] &&
++                (mm[0]->src[1]->type != GGML_TYPE_Q8_1 || !overlap(c2, mm[0]->src[1])) && [&] {
++                    // the producer-written Q8_1 rows of the activation (same size formula as the launcher's)
++                    const void * q = ggml_cuda_convert_lookup(ctx, mm[main_k]->src[1], GGML_TYPE_Q8_1);
++                    if (q == nullptr) {
++                        return true;
++                    }
++                    const ggml_tensor * a = mm[main_k]->src[1];
++                    const uintptr_t q0 = (uintptr_t) q;
++                    const uintptr_t q1 = q0 + a->ne[3]*a->ne[2]*a->ne[1]*GGML_PAD(a->ne[0], MATRIX_ROW_PADDING)*sizeof(block_q8_1)/QK8_1;
++                    const uintptr_t c0 = (uintptr_t) c2->data, c1e = c0 + ggml_nbytes(c2);
++                    return !(c0 < q1 && q0 < c1e);
++                }()) {
++            const int idxs[5] = { mm_idx[0], mm_idx[1], mm_idx[2], ci[0], ci[1] };
++            const ggml_op ops[5] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT, GGML_OP_CONCAT };
++            const int outs[1] = { ci[1] };
++            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops, outs, 1)) {
++                int64_t off = 0;
++                for (int k = 0; k < 3; ++k) {
++                    out_cat[k] = *mm[k];
++                    out_cat[k].data = (char *) c2->data + off*sizeof(float);
++                    off += mm[k]->ne[0];
++                    out[k] = &out_cat[k];
++                }
++                for (int k = 0, c = 0; k < n_mm; ++k) {
++                    if (k != main_k) {
++                        fusion_data.cat_dst[c++] = out[k];
++                    }
++                }
++                cat_end = ci[1];
++                static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++                static bool seen = false;
++                if (log && !seen) {
++                    seen = true;
++                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0], (int) mm[2]->ne[0]);
++                }
++            }
++        }
++    }
+     ggml_cuda_mul_mat_vec_q(ctx, mm[main_k]->src[0], mm[main_k]->src[1], nullptr, out[main_k], &fusion_data);
+-    return (gdn_end > 0 ? gdn_end : last) - i;
++    return (gdn_end > 0 ? gdn_end : cat_end > 0 ? cat_end : last) - i;
+ }
+ 
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index ab81ca3753..971e76f7e9 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -199,6 +199,10 @@ static constexpr __host__ __device__ bool mmvq_gdn_epi_type(ggml_type type) {
+     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS ||
+            type == GGML_TYPE_MXFP4;
+ }
++// the direct form of mmvq_gdn_epi_find (chains that read the matmul itself, NemoChonk) also takes Q8_0
++static constexpr __host__ __device__ bool mmvq_gdn_epi_direct_type(ggml_type type) {
++    return mmvq_gdn_epi_type(type) || type == GGML_TYPE_Q8_0;
++}
+ 
+ struct mmvq_gdn_epi_m {
+     int ia = -1;                    // alpha / beta: indices into mm
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 0ad91a6264..caf783f5d1 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -1,5 +1,6 @@
+ #include "common-reduce.cuh"
+ #include <vector>
++#include <atomic>
+ #include "common-context.cuh"
+ #include "common-launch.cuh"
+ #include "unary.cuh"
+@@ -1334,3 +1335,139 @@ int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
+     }
+     return 0;
+ }
++
++// NemoChonk GDN tail at one token (ggml_cuda_nc_gdn_tail_try_fuse): block h = head row h (ncols <= 256 columns, a
++// multiple of 32) of the last-step view o.  g = op_silu(z) * o as unary_gated_op_kernel computes it; RMS_NORM(g) as
++// rms_norm_f32<256, 1, false> (the has_dst16 instance off RDNA2, same arithmetic) runs it at these widths (0 + g*g on threads 0..ncols-1, gdn_ng_sq's shape, 0 on the
++// rest, block_reduce, tmp / ncols, rsqrtf(mean + eps), scale * g); times the norm weight as the MUL launch does; stored
++// F32 and quantized to Q8_1 as quantize_q8_1 does (one warp = one 32-block).  Warps past ncols write the matmul row's
++// zero padding blocks (quantize_q8_1 quantizes those from 0).  y == nullptr: the Q8_1 copy was already written.
++static __global__ void nc_gdn_tail_q8_1_kernel(const float * o, const int64_t o_s1, const float * z, const float * w,
++        const float eps, const int ncols, float * dst, block_q8_1 * y, const int nblk_data, const int npad) {
++    ggml_cuda_pdl_lc();
++    const int h   = blockIdx.x;
++    const int tid = threadIdx.x;
++    extern __shared__ float s_sum[];
++    ggml_cuda_pdl_sync();
++    const int64_t e = (int64_t) h*ncols + tid;
++    float g = 0.0f;
++    if (tid < ncols) {
++        g = op_silu(z[e]) * o[h*o_s1 + tid];
++    }
++    float tmp = tid < ncols ? gdn_ng_sq(g) : 0.0f;
++    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
++    const float mean  = tmp / ncols;
++    const float scale = rsqrtf(mean + eps);
++    const int lane = tid % 32;
++    float v = 0.0f;
++    int64_t ib = -1;
++    if (tid < ncols) {
++        const float r = scale * g;
++        v = r * w[e];
++        dst[e] = v;
++        ib = e / QK8_1;
++    } else {
++        const int p = h*((256 - ncols) / 32) + (tid - ncols) / 32;
++        if (p < npad) {
++            ib = nblk_data + p;
++        }
++    }
++    if (y == nullptr || ib < 0) {
++        return; // whole warps: ncols % 32 == 0
++    }
++    float amax = fabsf(v);
++    amax = warp_reduce_max<QK8_1>(amax);
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
++    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
++    y[ib].qs[lane] = q;
++    if (lane == 0) {
++        y[ib].ds = make_half2(d, d * sum);
++    }
++}
++
++void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
++        const ggml_tensor * w, const float eps, ggml_tensor * dst, const ggml_tensor * mm) {
++    bool cached = false;
++    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
++    const int ncols = (int) o->ne[0];
++    const int nh    = (int) o->ne[1];
++    const int64_t row_len = mm->src[1]->ne[0];
++    const int nblk_data = (int) (row_len / QK8_1);
++    const int npad = (int) (GGML_PAD(row_len, MATRIX_ROW_PADDING) / QK8_1) - nblk_data;
++    GGML_ASSERT(row_len == (int64_t) ncols*nh && ncols % QK8_1 == 0 && ncols <= 256 && npad <= nh*((256 - ncols) / 32));
++    static std::atomic<long long> n_launch{0};
++    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++    if (log && n_launch.fetch_add(1) == 0) {
++        fprintf(stderr, "nc_gdn_tail: %d heads x %d, row %lld, %d pad blocks\n", nh, ncols, (long long) row_len, npad);
++    }
++    const ggml_cuda_kernel_launch_params lp((dim3) nh, (dim3) 256, 32*sizeof(float), ctx.stream());
++    ggml_cuda_kernel_launch(nc_gdn_tail_q8_1_kernel, lp, (const float *) o->data, (int64_t) (o->nb[1] / sizeof(float)),
++        (const float *) z->data, (const float *) w->data, eps, ncols, (float *) dst->data, cached ? nullptr : y, nblk_data, npad);
++}
++
++// NemoChonk GDN front at one token (ggml_cuda_nc_gdn_front_try_fuse): blocks 0..nh-1 = the q head rows, nh..nh+nk-1 = the
++// k rows (k row j: head j % nh, step j / nh).  Each row's l2 norm is rms_norm_f32<256, 1, false, do_scale> at 128 columns
++// (0 + x*x on threads 0..127, gdn_ng_sq's shape, 0 on the rest, block_reduce, tmp / ncols, rsqrtf(mean + eps),
++// scale_out * (scale * x)).  q goes to the last of its r steps (pad_ext before: steps 0..r-2 are 0); a k block also copies
++// the value row of the same head and step into its 128-wide padded row (columns past nv are 0); block 0 writes the gate
++// padded to r steps (step 0 the gate, the rest 0).  The pads are copies of zeros and values, as pad_f32 writes them.
++static __global__ void nc_gdn_front_kernel(
++        const float * q, const int64_t q_s1,
++        const float * k, const int64_t k_s1, const int64_t k_s2,
++        const float * v, const int64_t v_s1, const int64_t v_s2, const int nv,
++        const float * g, const int nh, const int r, const int ncols,
++        const float eps_q, const float sq, const float eps_k, const float sk,
++        float * q_out, float * k_out, float * v_out, float * g_out) {
++    ggml_cuda_pdl_lc();
++    const int b   = blockIdx.x;
++    const int tid = threadIdx.x;
++    extern __shared__ float s_sum[];
++    ggml_cuda_pdl_sync();
++    const bool is_q = b < nh;
++    const int  j    = is_q ? b : b - nh;
++    const int  h    = j % nh;
++    const int  s    = j / nh;
++    const float * x = is_q ? q + h*q_s1 : k + h*k_s1 + s*k_s2;
++    const float xi  = tid < ncols ? x[tid] : 0.0f;
++    float tmp = tid < ncols ? gdn_ng_sq(xi) : 0.0f;
++    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
++    const float mean  = tmp / ncols;
++    const float scale = rsqrtf(mean + (is_q ? eps_q : eps_k));
++    if (tid < ncols) {
++        if (is_q) {
++            const float o = sq * (scale * xi);
++            for (int st = 0; st < r; ++st) {
++                q_out[((int64_t) st*nh + h)*ncols + tid] = st == r - 1 ? o : 0.0f;
++            }
++        } else {
++            k_out[((int64_t) s*nh + h)*ncols + tid] = sk * (scale * xi);
++            v_out[((int64_t) s*nh + h)*ncols + tid] = tid < nv ? v[h*v_s1 + s*v_s2 + tid] : 0.0f;
++        }
++    }
++    if (b == 0 && tid < nh*r) {
++        const int gh = tid % nh;
++        const int gs = tid / nh;
++        g_out[tid] = gs == 0 ? g[gh] : 0.0f;
++    }
++}
++
++void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
++        const ggml_tensor * v, const ggml_tensor * g, const float eps_q, const float sq, const float eps_k, const float sk,
++        ggml_tensor * q_out, ggml_tensor * k_out, ggml_tensor * v_out, ggml_tensor * g_out) {
++    const int ncols = (int) q->ne[0];
++    const int nh    = (int) q->ne[1];
++    const int r     = (int) k->ne[2];
++    static std::atomic<long long> n_launch{0};
++    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++    if (log && n_launch.fetch_add(1) == 0) {
++        fprintf(stderr, "nc_gdn_front: %d heads x %d, %d steps, value %d\n", nh, ncols, r, (int) v->ne[0]);
++    }
++    const ggml_cuda_kernel_launch_params lp((dim3) (nh + nh*r), (dim3) 256, 32*sizeof(float), ctx.stream());
++    ggml_cuda_kernel_launch(nc_gdn_front_kernel, lp,
++        (const float *) q->data, (int64_t) (q->nb[1] / sizeof(float)),
++        (const float *) k->data, (int64_t) (k->nb[1] / sizeof(float)), (int64_t) (k->nb[2] / sizeof(float)),
++        (const float *) v->data, (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)), (int) v->ne[0],
++        (const float *) g->data, nh, r, ncols, eps_q, sq, eps_k, sk,
++        (float *) q_out->data, (float *) k_out->data, (float *) v_out->data, (float *) g_out->data);
++}
+diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
+index e3a8d589f9..9686104910 100644
+--- a/ggml/src/ggml-cuda/unary.cuh
++++ b/ggml/src/ggml-cuda/unary.cuh
+@@ -101,6 +101,17 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
+ // the quantize-cache entry of mm's activation (src1); cached: already written
+ void * ggml_cuda_mm_q8_1_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, bool & cached);
+ 
++// NemoChonk GDN front at one token: q / k (strided views [128, heads(, steps)]), the value view and the gate; writes the
++// padded q, k's l2 norm, the padded value and the padded gate (ggml_cuda_nc_gdn_front_try_fuse)
++void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
++        const ggml_tensor * v, const ggml_tensor * g, float eps_q, float sq, float eps_k, float sk,
++        ggml_tensor * q_out, ggml_tensor * k_out, ggml_tensor * v_out, ggml_tensor * g_out);
++
++// NemoChonk GDN tail at one token: o = the last-step view [ncols, heads], z = the gate operand, w = the norm weight;
++// writes dst (the norm weight MUL's F32 output) and mm's Q8_1 input (ggml_cuda_nc_gdn_tail_try_fuse)
++void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
++        const ggml_tensor * w, float eps, ggml_tensor * dst, const ggml_tensor * mm);
++
+ void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx,
+                                  ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                  const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index f6555557d5..c5228a6793 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -388,8 +388,37 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     const int64_t channels = h*(d + r*(d + v));
+     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
+ 
+-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
+-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
++    // Launch grouping (LLAMA_NC_GDN_ORDER=0: the plain build order): the output gate and the alpha / beta projections
++    // first with their chains right after them, then q, k, v right before their concats.  The backend's row concat then
++    // runs {wg, alpha, beta} (with the gate / beta epilogue) and {q, k, v} as one launch each.  Only the node order
++    // changes, every value is the same.
++    static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
++    auto * z     = build_lora_mm(l.wg, x);
++    auto * alpha = build_lora_mm(l.ssm_alpha, x);
++    auto * bmm   = build_lora_mm(l.ssm_beta, x);
++    if (order) {
++        ggml_build_forward_expand(gf, z);
++        ggml_build_forward_expand(gf, alpha);
++        ggml_build_forward_expand(gf, bmm);
++    }
++    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha, l.ssm_dt_b));
++    g = ggml_mul(ctx0, g, l.ssm_a);
++    if (hparams.ssm_decay_min < 0.0f) {
++        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
++    }
++    auto * beta = ggml_sigmoid(ctx0, bmm);
++    auto * pq = build_lora_mm(l.wq, x);
++    auto * pk = build_lora_mm(l.wk, x);
++    auto * pv = build_lora_mm(l.wv, x);
++    if (order) {
++        ggml_build_forward_expand(gf, g);
++        ggml_build_forward_expand(gf, beta);
++        ggml_build_forward_expand(gf, pq);
++        ggml_build_forward_expand(gf, pk);
++        ggml_build_forward_expand(gf, pv);
++    }
++    auto * qkv = ggml_concat(ctx0, pq, pk, 0);
++    qkv = ggml_concat(ctx0, qkv, pv, 0);
+     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
+     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+@@ -404,12 +433,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
+     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
+     auto * value = part(h*d*(1 + r), v, r);
+-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
+-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+-    g = ggml_mul(ctx0, g, l.ssm_a);
+-    if (hparams.ssm_decay_min < 0.0f) {
+-        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
+-    }
+ 
+     // decay on the first update, read on the last one
+     q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
+@@ -430,7 +453,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+     ggml_set_split_hint(out, 1);
+     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
++    out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
+     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
+     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
+     return build_lora_mm(l.wo, out);
+-- 
+2.53.0
+

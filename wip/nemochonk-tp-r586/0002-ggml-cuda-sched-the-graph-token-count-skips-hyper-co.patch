@@ -1,0 +1,246 @@
+From 3c1f8c1ca5a851402e7016f0d9b50f69aad2a6a1 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 20 Dec 2026 15:45:01 +0000
+Subject: [PATCH 02/11] ggml-cuda / sched: the graph token count skips
+ hyper-connection stream mixes
+
+ggml_cuda_graph_n_tokens read the token count from the first matmul with
+a constant 2-D weight.  On Mistral NemoChonk that is the hyper-connection
+read, hc weights {n_stream} times streams [n_stream, n_embd*n_tokens], so
+a one-token decode counted as n_embd tokens (6144): every decode graph
+took the direct path and no HIP graph was ever captured.
+
+A constant 2-D weight with K <= 16 is not a layer projection: such a
+matmul is skipped and its width F remembered.  After a skip a count is
+taken only where it is proven (a MUL_MAT_ID whose ne[2] divides F, or a
+matmul whose activation holds F elements: an [n_embd, n_tokens] input);
+with no proof the answer stays F, the old over-report, so a graph never
+gets a smaller count than before.  A graph without such a matmul takes
+the old path.
+
+The scheduler's staging width (in-place consume above
+SCHED_STAGE_CAPTURE_SAFE_TOKENS) must agree with the capture width, so a
+split that holds such a matmul takes its count from a copy of the same
+rule over the split's graph, after the backend's optimize pass reorders
+it.  GGML_CUDA_GRAPH_TRACE=1 reports how many token counts (per device)
+and splits met one.
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL decode, 2 x R9700 -sm layer: 57.5 -> 60.2 t/s
+(+4.7 %), same 256-token text, graphs captured at 1 and 2 tokens only.
+---
+ ggml/src/ggml-backend.cpp       | 97 +++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu | 38 ++++++++++++-
+ 2 files changed, 133 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 39218c2173..c587bc8a5c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1613,8 +1613,17 @@ struct ggml_backend_sched_split {
+     // Meta backend under `-sm tensor`, which has `stage_input` and no backend slots) this is the ONLY way its
+     // staged path is reached; the pipeline does not run there.
+     bool stage_ok;
++    // the token count of a split that holds a tiny-K (hyper-connection) matmul, from sched_graph_n_tokens; -1: none
++    // (sched_stage_batch_tokens keeps its first-node read)
++    int64_t n_tokens_hc;
+ };
+ 
++// the graph token-count rule shared with ggml_cuda_graph_n_tokens (defined with sched_stage_batch_tokens); its K bound
++static const int64_t SCHED_GRAPH_TINY_K = 16;
++static bool    sched_graph_has_tiny_k(const struct ggml_cgraph * cgraph);
++static int64_t sched_graph_n_tokens(const struct ggml_cgraph * cgraph);
++static void    sched_tiny_k_seen(void);
++
+ // The staging transport's buffer count is at most GGML_SCHED_PIPE_MAX_BUFS (the scheduler's per-buffer arrays are
+ // indexed by it), and the pipeline occupies backend stage slots 0..n-1 of the backend's stage array.
+ #define GGML_SCHED_PIPE_MAX_BUFS 4
+@@ -2478,6 +2487,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         }
+         split->i_start = 0;
+         split->n_inputs = 0;
++        split->n_tokens_hc = -1;
+         int cur_backend_id = split->backend_id;
+         // wip/moe-expert-cache: the layer of the routed expert weights the current split already owns.
+         // Used to keep the gate/up/down (and the GLU between them) of ONE layer in one split - see the
+@@ -2607,6 +2617,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                 split->backend_id = node_backend_id;
+                 split->i_start = i;
+                 split->n_inputs = 0;
++                split->n_tokens_hc = -1;
+                 cur_backend_id = node_backend_id;
+                 cur_moe_layer = next_moe_layer;   // -1 unless this split starts at a routed op
+             }
+@@ -2817,6 +2828,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
+ 
+         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
++        // after the optimize pass, which reorders the split's nodes in place: the count reads the order the backend computes
++        split->n_tokens_hc = sched_graph_has_tiny_k(&split->graph) ? sched_graph_n_tokens(&split->graph) : -1;
++        if (split->n_tokens_hc >= 0) {
++            sched_tiny_k_seen();
++        }
+     }
+ 
+     const auto & alloc_deps = opt_state.alloc_deps;
+@@ -3869,10 +3885,91 @@ static int64_t sched_stage_min_tokens(ggml_backend_sched_t sched) {
+     return calibrated;
+ }
+ 
++// A constant 2-D "weight" whose K is at most 16 is not a layer projection: it is a hyper-connection stream mix
++// (NemoChonk: hc weights {n_stream} / [n_stream, n_stream] times streams [n_stream, n_embd*n_tokens]), whose
++// src1->ne[1] is n_embd*n_tokens.  Read first, it made every NemoChonk decode a 6144-token graph.  Such a matmul is
++// skipped and its width F remembered; after a skip a count is taken only where it is proven -- a MUL_MAT_ID whose
++// ne[2] divides F, or a qualifying MUL_MAT whose activation holds F elements per column row (src1->ne[0]*ne[1] == F,
++// an [n_embd, n_tokens] input) -- and with no proof the answer stays F (the old over-report: never a smaller count
++// than before for a graph that holds such a matmul).  A graph without one takes exactly the old path.
++//
++// THE SAME RULE as ggml_cuda_graph_n_tokens (ggml-cuda.cu), the CUDA graph-capture width: a split that holds such a
++// matmul (sched_graph_has_tiny_k) takes its count from this function over the split's graph -- the object the backend computes -- so the
++// staging width (in-place consume above SCHED_STAGE_CAPTURE_SAFE_TOKENS) and the capture width are one number for one
++// graph.  Change one, change the other.  (The callback_eval path computes graph views, not split->graph; it is a
++// debug / imatrix path.)
++static int64_t g_sched_n_tiny_k = 0;
++
++static void sched_tiny_k_report(void) {
++    fprintf(stderr, "sched_graph_n_tokens: splits that hold a tiny-K (hyper-connection) matmul: %lld\n", (long long) g_sched_n_tiny_k);
++}
++
++// a split build met a tiny-K matmul: count it (reported at exit under GGML_CUDA_GRAPH_TRACE)
++static void sched_tiny_k_seen(void) {
++    static const bool trace = [] {
++        const char * e = getenv("GGML_CUDA_GRAPH_TRACE");
++        if (e != nullptr && e[0] != '\0') {
++            atexit(sched_tiny_k_report);
++            return true;
++        }
++        return false;
++    }();
++    (void) trace;
++    g_sched_n_tiny_k++;
++}
++
++static int64_t sched_graph_n_tokens(const struct ggml_cgraph * cgraph) {
++    const int64_t tiny_k = SCHED_GRAPH_TINY_K;
++    int64_t f = -1;   // src1->ne[1] of the first skipped tiny-K matmul
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        const struct ggml_tensor * node = cgraph->nodes[i];
++
++        if (node->op == GGML_OP_MUL_MAT_ID) {
++            if (f < 0 || (node->ne[2] > 0 && f % node->ne[2] == 0)) {
++                return node->ne[2];
++            }
++            continue;
++        }
++        if (node->op == GGML_OP_MUL_MAT && node->src[0] != NULL && node->src[1] != NULL &&
++            node->src[0]->op == GGML_OP_NONE && node->src[0]->ne[2] == 1) {
++            if (node->src[0]->ne[0] <= tiny_k) {
++                if (f < 0) {
++                    f = node->src[1]->ne[1];
++                }
++                continue;
++            }
++            if (f < 0 || node->src[1]->ne[0]*node->src[1]->ne[1] == f) {
++                return node->src[1]->ne[1];
++            }
++        }
++    }
++    if (f >= 0) {
++        return f;
++    }
++
++    // No weight matmul found in this split: fall back to the first node's second dim.
++    return cgraph->n_nodes > 0 ? cgraph->nodes[0]->ne[1] : 0;
++}
++
++// whether the graph holds a tiny-K matmul (the qualifier of the rule above), anywhere
++static bool sched_graph_has_tiny_k(const struct ggml_cgraph * cgraph) {
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        const struct ggml_tensor * node = cgraph->nodes[i];
++        if (node->op == GGML_OP_MUL_MAT && node->src[0] != NULL && node->src[1] != NULL &&
++            node->src[0]->op == GGML_OP_NONE && node->src[0]->ne[2] == 1 && node->src[0]->ne[0] <= SCHED_GRAPH_TINY_K) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static int64_t sched_stage_batch_tokens(const struct ggml_backend_sched_split * split) {
+     if (split->graph.n_nodes == 0) {
+         return 0;
+     }
++    if (split->n_tokens_hc >= 0) {
++        return split->n_tokens_hc;
++    }
+     const struct ggml_tensor * node = split->graph.nodes[0];
+     if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != NULL) {
+         // MUL_MAT_ID: src[2] is the router's expert ids, ne[1] is the token count
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 862416d19e..a006b5565e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -11936,18 +11936,48 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+ //   - MUL_MAT     -> result is [src0->ne[1], src1->ne[1], ...], so src1->ne[1] is n_tokens
+ // The MUL_MAT arm requires a constant, unbatched weight (src0 is op NONE and 2-D) so the
+ // probe reads a layer's activation batch; attention score matmuls are skipped.
++// A constant 2-D "weight" whose K is at most 16 is not a layer projection: it is a hyper-connection stream mix
++// (NemoChonk: hc weights {n_stream} / [n_stream, n_stream] times streams [n_stream, n_embd*n_tokens]), whose
++// src1->ne[1] is n_embd*n_tokens.  Read first, it made every NemoChonk decode a 6144-token graph.  Such a matmul is
++// skipped and its width F remembered; after a skip a count is taken only where it is proven -- a MUL_MAT_ID whose
++// ne[2] divides F, or a qualifying MUL_MAT whose activation holds F elements per column row (src1->ne[0]*ne[1] == F,
++// an [n_embd, n_tokens] input) -- and with no proof the answer stays F (the old over-report: never a smaller count
++// than before for a graph that holds such a matmul).  A graph without one takes exactly the old path.
++//
++// THE SAME RULE as sched_graph_n_tokens (ggml-backend.cpp), which the scheduler uses for every split that holds such
++// a matmul, so that its staging width (in-place consume above SCHED_STAGE_CAPTURE_SAFE_TOKENS) and this capture
++// width are one number for one graph: change one, change the other.
++static int64_t g_gc_n_tiny_k[GGML_CUDA_MAX_DEVICES] = {};
++
+ static int64_t ggml_cuda_graph_n_tokens(const ggml_cgraph * cgraph) {
++    constexpr int64_t tiny_k = 16;
++    int64_t f = -1;   // src1->ne[1] of the first skipped tiny-K matmul
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         const ggml_tensor * node = cgraph->nodes[i];
+ 
+         if (node->op == GGML_OP_MUL_MAT_ID) {
+-            return node->ne[2];
++            if (f < 0 || (node->ne[2] > 0 && f % node->ne[2] == 0)) {
++                return node->ne[2];
++            }
++            continue;
+         }
+         if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[1] != nullptr &&
+             node->src[0]->op == GGML_OP_NONE && node->src[0]->ne[2] == 1) {
+-            return node->src[1]->ne[1];
++            if (node->src[0]->ne[0] <= tiny_k) {
++                if (f < 0) {
++                    f = node->src[1]->ne[1];
++                    g_gc_n_tiny_k[ggml_cuda_get_device()]++;
++                }
++                continue;
++            }
++            if (f < 0 || node->src[1]->ne[0]*node->src[1]->ne[1] == f) {
++                return node->src[1]->ne[1];
++            }
+         }
+     }
++    if (f >= 0) {
++        return f;
++    }
+ 
+     // No weight matmul found in this split: fall back to the first node's second dim.
+     return cgraph->n_nodes > 0 ? cgraph->nodes[0]->ne[1] : 0;
+@@ -12135,6 +12165,10 @@ static void ggml_cuda_graph_stats_report() {
+     fprintf(stderr, "%s: graph_compute calls: direct=%lld replay=%lld capture=%lld properties_changed=%lld\n",
+             __func__, (long long) g_gc_n_direct, (long long) g_gc_n_replay, (long long) g_gc_n_capture,
+             (long long) g_gc_n_propchg);
++    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
++        fprintf(stderr, "%s: device %d: token counts that met a tiny-K (hyper-connection) matmul: %lld\n",
++                __func__, d, (long long) g_gc_n_tiny_k[d]);
++    }
+ }
+ 
+ static void ggml_cuda_graph_stats_arm() {
+-- 
+2.53.0
+

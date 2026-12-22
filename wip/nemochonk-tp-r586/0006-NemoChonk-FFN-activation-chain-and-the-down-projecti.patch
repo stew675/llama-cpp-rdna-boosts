@@ -1,0 +1,241 @@
+From e4c229aba1e9d5b9cd9560f0614fb04456dae53b Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Mon, 21 Dec 2026 14:25:56 +0000
+Subject: [PATCH 06/11] NemoChonk: FFN activation chain and the down
+ projection's Q8_1 input in one kernel
+
+NemoChonk's routed and shared experts use build_relu_clamp + squared ReLU: SCALE(1/16) -> TANH -> SCALE(16) -> RELU ->
+SQR, then the down projection.  At decode that was three launches per site (the softcap fusion, the relu_sqr fusion,
+the down matmul's quantize_q8_1), two sites per MoE layer.
+
+- ggml-cuda: SCALE -> TANH -> SCALE -> RELU -> SQR feeding an MMVQ matmul (MUL_MAT, RESHAPE + MUL_MAT, or MUL_MAT_ID
+  when the MoE MMVQ path takes it: ggml_cuda_glu_q8_1_mmid_ok, added here) runs as one kernel that writes the SQR's F32 output and the
+  matmul's Q8_1 input into its quantize-cache entry, with softcap_f32's and op_relu_sqr's expressions and
+  quantize_q8_1's block quantize.  The activation must be contiguous, start at the SQR and have a row length that is a
+  multiple of 512 (no padding blocks); both SCALE biases 0; x either the SQR's own buffer or disjoint from it.
+  RDNA4, wave32 only.  GGML_CUDA_FFN_ACT_Q8_1=0: off.
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700: -sm tensor decode 94.7-95.6 -> 97.5-98.3 t/s, -sm layer 69.8-70.7 -> 71.2-72.2,
+tensor + MTP 131-134 -> 133-136.  Output unchanged: greedy, prefill, MTP, -ts 5,6, rollback-window texts, and the
+top-20 log-probabilities of every decoded position (256 tokens, two prompts, tensor and layer) identical.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu | 75 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmvq.cu               |  9 +++
+ ggml/src/ggml-cuda/mmvq.cuh              |  2 +
+ ggml/src/ggml-cuda/unary.cu              | 56 ++++++++++++++++++
+ ggml/src/ggml-cuda/unary.cuh             |  5 ++
+ 5 files changed, 147 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 4ad4390f11..b86a124d5f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2304,6 +2304,77 @@ static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     return idx[6] - i;
+ }
+ 
++// FFN activation build_relu_clamp + LLM_FFN_RELU_SQR (NemoChonk routed and shared experts): SCALE -> UNARY(TANH) ->
++// SCALE -> UNARY(RELU) -> SQR, strictly adjacent, feeding the next node's decode matmul (MUL_MAT, RESHAPE + MUL_MAT, or
++// MUL_MAT_ID) as one kernel (unary.cu ffn_act_q8_1_kernel) that writes the SQR's F32 output and the matmul's Q8_1 input,
++// with the arithmetic of the softcap and relu_sqr launches and the launcher's quantize_q8_1.  The matmul must take the
++// MMVQ path (the reader of the Q8_1 cache) with a contiguous activation starting at the SQR; the F32 output keeps every
++// other reader right.  RDNA4 only (the arch it is measured on).  GGML_CUDA_FFN_ACT_Q8_1=0: off.  Returns the extra nodes
++// consumed.
++static int ggml_cuda_ffn_act_q8_1_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
++    const ggml_tensor * s1 = cgraph->nodes[i];
++    if (!fuse || s1->op != GGML_OP_SCALE || i + 5 >= cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty() ||
++            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc) ||
++            ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32) {
++        return 0;
++    }
++    const ggml_tensor * th = cgraph->nodes[i + 1];
++    const ggml_tensor * s2 = cgraph->nodes[i + 2];
++    const ggml_tensor * re = cgraph->nodes[i + 3];
++    ggml_tensor *       sq = cgraph->nodes[i + 4];
++    const ggml_tensor * x  = s1->src[0];
++    if (th->op != GGML_OP_UNARY || ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || th->src[0] != s1 ||
++            s2->op != GGML_OP_SCALE || s2->src[0] != th ||
++            re->op != GGML_OP_UNARY || ggml_get_unary_op(re) != GGML_UNARY_OP_RELU || re->src[0] != s2 ||
++            sq->op != GGML_OP_SQR || sq->src[0] != re || x == nullptr) {
++        return 0;
++    }
++    const int64_t k = ggml_nelements(sq);
++    const auto f32c = [k](const ggml_tensor * t) {
++        return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == k;
++    };
++    if (!f32c(x) || !f32c(s1) || !f32c(th) || !f32c(s2) || !f32c(re) || !f32c(sq) ||
++            ggml_get_op_params_f32(s1, 1) != 0.0f || ggml_get_op_params_f32(s2, 1) != 0.0f) {
++        return 0;
++    }
++    // the kernel runs at the first SCALE and writes the SQR early: elementwise in place (same address) is fine,
++    // any other overlap with x is not
++    {
++        const uintptr_t x0 = (uintptr_t) x->data, d0 = (uintptr_t) sq->data, nb = (uintptr_t) k*sizeof(float);
++        if (x0 != d0 && x0 < d0 + nb && d0 < x0 + nb) {
++            return 0;
++        }
++    }
++    const ggml_tensor * mm = nullptr;
++    const ggml_tensor * n5 = cgraph->nodes[i + 5];
++    if (n5->op == GGML_OP_MUL_MAT || (n5->op == GGML_OP_MUL_MAT_ID && n5->src[0]->buffer != nullptr)) {
++        mm = n5;
++    } else if (n5->op == GGML_OP_RESHAPE && i + 6 < cgraph->n_nodes && cgraph->nodes[i + 6]->op == GGML_OP_MUL_MAT) {
++        mm = cgraph->nodes[i + 6];
++    } else {
++        return 0;
++    }
++    const ggml_tensor * a = mm->src[1];
++    const ggml_tensor * a_root = a;
++    while (a_root->view_src != nullptr) {
++        a_root = a_root->view_src;
++    }
++    if (a_root != sq || a->data != sq->data || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) ||
++            ggml_nelements(a) != k || a->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_is_quantized(mm->src[0]->type) ||
++            !(mm->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_glu_q8_1_mmid_ok(mm) : ggml_cuda_should_fuse_mul_mat_vec_q(mm, true))) {
++        return 0;
++    }
++    const int idx[5] = { i, i + 1, i + 2, i + 3, i + 4 };
++    const ggml_op ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
++    const int outs[1] = { i + 4 };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 5, ops, outs, 1)) {
++        return 0;
++    }
++    ggml_cuda_ffn_act_q8_1(*cuda_ctx, x, ggml_get_op_params_f32(s1, 0), ggml_get_op_params_f32(s2, 0), sq, mm);
++    return 4;
++}
++
+ // NemoChonk GDN tail at one token: CONT(the last-step view of the GDN output) -> SILU(z) -> MUL -> RESHAPE -> RMS_NORM
+ // -> RESHAPE -> MUL(norm weight) -> decode matmul (wo) as one kernel (unary.cu nc_gdn_tail_q8_1_kernel) that reads the
+ // view, writes the MUL's F32 output and wo's Q8_1 input; the norm takes the dispatch's 256-thread scalar form, so the
+@@ -6400,6 +6471,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return 2;
+     }
+ 
++    if (const int n_ffn_act = ggml_cuda_ffn_act_q8_1_try_fuse(cuda_ctx, cgraph, i)) {
++        return n_ffn_act;
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
+         return 2;
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 0a5e63a3dd..56cdfdeedb 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -4058,6 +4058,15 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
+     return 5;
+ }
+ 
++// a MUL_MAT_ID consumer of an RDNA4 Q8_1 producer: the conditions under which ggml_cuda_mul_mat_id hands it to the MoE MMVQ
++// path (which quantizes src1 through the Q8_1 cache).  src1->ne[1] is the expert count here, not the batch, so the dense
++// MMVQ band check does not apply.
++bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm) {
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA4(cc) && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
++           mm->ne[2] <= get_mmvq_mmid_max_batch(mm->src[0]->type, cc);
++}
++
+ // GLU -> Q8_1: mark an F32 GLU whose consumer is a verify-band mmvq matmul so the GLU launcher also
+ // writes the matmul's Q8_1 blocks into the quantize cache.  GGML_CUDA_FUSE_GLU_Q8_1=0 turns it off.
+ // Always runs (it clears the marking on the context).
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 971e76f7e9..c8275d0cc8 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -102,6 +102,8 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
+ 
+ // scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself
+ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false, const bool scale_arm = false);
++// a MUL_MAT_ID whose src1 the MoE MMVQ path quantizes through the Q8_1 cache (src1->ne[1] = the expert count)
++bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm);
+ 
+ int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index caf783f5d1..b5dce805b8 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -1386,6 +1386,62 @@ static __global__ void nc_gdn_tail_q8_1_kernel(const float * o, const int64_t o_
+     }
+ }
+ 
++// FFN activation build_relu_clamp + LLM_FFN_RELU_SQR (SCALE -> TANH -> SCALE -> RELU -> SQR) feeding a decode matmul
++// (ggml_cuda_ffn_act_q8_1_try_fuse): softcap_f32's expression, then op_relu_sqr's, stored F32 and quantized to Q8_1 as
++// quantize_q8_1 does (one warp = one 32-block; k is a multiple of 512, so whole blocks and no row padding).
++// y == nullptr: the Q8_1 copy was already written.
++static __global__ void ffn_act_q8_1_kernel(const float * x, const float scale, const float softcap, float * dst,
++        block_q8_1 * y, const int64_t k) {
++    ggml_cuda_pdl_lc();
++    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
++    if (i >= k) {
++        return;
++    }
++    ggml_cuda_pdl_sync();
++    const float v = tanhf(scale * x[i]) * softcap;
++    const float r = fmaxf(v, 0.0f);
++    float xi = r * r;
++    // quantize_q8_1 reads the value back from memory: keep it out of any later contraction
++    asm volatile("" : "+v"(xi));
++    dst[i] = xi;
++    if (y == nullptr) {
++        return;
++    }
++    float amax = fabsf(xi);
++    amax = warp_reduce_max<QK8_1>(amax);
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
++    const int64_t ib  = i / QK8_1;
++    const int     iqs = (int) (i % QK8_1);
++    y[ib].qs[iqs] = q;
++    if (iqs > 0) {
++        return;
++    }
++    y[ib].ds = make_half2(d, d * sum);
++}
++
++void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale, const float softcap,
++        ggml_tensor * dst, const ggml_tensor * mm) {
++    bool cached = false;
++    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
++    const int64_t k = ggml_nelements(dst);
++    GGML_ASSERT(k % MATRIX_ROW_PADDING == 0 && mm->src[1]->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nelements(mm->src[1]) == k);
++    // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a reallocated compute buffer.
++    if (!ctx.q8_1_src_range_ok(x, x->data)) {
++        GGML_ABORT("fatal error");
++    }
++    static std::atomic<long long> n_mm{0}, n_mmid{0};
++    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++    if (log && (mm->op == GGML_OP_MUL_MAT_ID ? n_mmid : n_mm).fetch_add(1) == 0) {
++        fprintf(stderr, "ffn_act_q8_1: %s rows %lld x %lld\n", mm->op == GGML_OP_MUL_MAT_ID ? "MUL_MAT_ID" : "MUL_MAT",
++                (long long) (k / mm->src[1]->ne[0]), (long long) mm->src[1]->ne[0]);
++    }
++    const ggml_cuda_kernel_launch_params lp((dim3) (k / 256), (dim3) 256, 0, ctx.stream());
++    ggml_cuda_kernel_launch(ffn_act_q8_1_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data,
++        cached ? nullptr : y, k);
++}
++
+ void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
+         const ggml_tensor * w, const float eps, ggml_tensor * dst, const ggml_tensor * mm) {
+     bool cached = false;
+diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
+index 9686104910..f0a3d8eb38 100644
+--- a/ggml/src/ggml-cuda/unary.cuh
++++ b/ggml/src/ggml-cuda/unary.cuh
+@@ -112,6 +112,11 @@ void ggml_cuda_nc_gdn_front(ggml_backend_cuda_context & ctx, const ggml_tensor *
+ void ggml_cuda_nc_gdn_tail_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * o, const ggml_tensor * z,
+         const ggml_tensor * w, float eps, ggml_tensor * dst, const ggml_tensor * mm);
+ 
++// SCALE -> TANH -> SCALE -> RELU -> SQR (x -> dst) as one kernel that also writes mm's Q8_1 input
++// (ggml_cuda_ffn_act_q8_1_try_fuse)
++void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, float scale, float softcap,
++        ggml_tensor * dst, const ggml_tensor * mm);
++
+ void ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx,
+                                  ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                  const ggml_tensor * mm, const ggml_tensor * unary_view = nullptr,
+-- 
+2.53.0
+

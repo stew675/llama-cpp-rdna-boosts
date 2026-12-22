@@ -1,0 +1,107 @@
+From 0e0b64c0c00a027f9e14b0d6c7303b6497a857f7 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 20 Dec 2026 13:17:29 +0000
+Subject: [PATCH 01/11] ggml-cuda: the GDN conv claim follows the one-token
+ fold rule
+
+At one token the delivery's direct conv fold needs the q / k l2 norm pair
+right after the conv (gdn_conv_decode_ok), but the claim that stands
+upstream's conv-state and prologue node gathers down used the structural
+pattern alone.  On a graph whose pair does not match (NemoChonk: its k
+view is [d, h, r, T]) the chain was claimed, the fold declined at every
+compute and the plain CONCAT / SSM_CONV / CPY chain ran.
+
+ggml_cuda_gdn_conv_claims_at_concat adds the structural part of the
+decode rule (gdn_conv_norm_pair, the decode switch) to the claim.  The
+overlap checks stay compute-time only: where only they decline, the
+claim stays.  The alloc deps keep using the pattern (a superset).
+
+Measured on our fork (r578 + our other patches); the series on stock r586 is measured in the README.
+NemoChonk-Nano UD-Q4_K_XL decode, 2 x R9700 -sm layer: 56.7 -> 57.5 t/s
+(+1.4 %), same 256-token text.  Qwen-family graphs have the pair, so
+their claim does not change.
+---
+ ggml/src/ggml-cuda/gdn-conv.cu           | 26 ++++++++++++++++++++++--
+ ggml/src/ggml-cuda/gdn-conv.cuh          |  2 ++
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  2 +-
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cu b/ggml/src/ggml-cuda/gdn-conv.cu
+index 617542d21a..d532a1a735 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cu
++++ b/ggml/src/ggml-cuda/gdn-conv.cu
+@@ -878,6 +878,11 @@ ggml_tensor * ggml_cuda_gdn_conv_gate_beta_hold_until(const ggml_cgraph * cgraph
+     return k >= 0 ? cgraph->nodes[k + 7] : nullptr;
+ }
+ 
++static bool gdn_conv_decode_on() {
++    static const bool decode = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_DECODE"); return e == nullptr || atoi(e) != 0; }();
++    return decode;
++}
++
+ // One token (decode; GGML_CUDA_FUSE_GDN_CONV_DECODE=0: off): the direct conv only where it also takes the q / k l2 norm pair (otherwise the ssm_conv_in epilogue,
+ // which writes the CONCAT inside the in-proj GEMV, is cheaper) and only where the decode-only ssm_prescan fusion would not
+ // take the conv.  Uses data pointers: compute time only.  Every compute-time caller (CONCAT, SSM_CONV, the ssm_conv_in
+@@ -886,14 +891,31 @@ static bool gdn_conv_decode_ok(const ggml_cgraph * cgraph, const ggml_cuda_gdn_c
+     if (m.T > 1) {
+         return true;
+     }
+-    static const bool decode = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV_DECODE"); return e == nullptr || atoi(e) != 0; }();
+-    if (!decode) {
++    if (!gdn_conv_decode_on()) {
+         return false;
+     }
+     gdn_conv_norm_args na;
+     return gdn_conv_norm_match(cgraph, m, na) > 0 && !ggml_cuda_ssm_prescan_match_at(cgraph, m.conv_idx);
+ }
+ 
++// Before allocation: the structural match plus the structural part of gdn_conv_decode_ok.  At one token the fold needs
++// the q / k l2 norm pair; where the graph has none that matches (NemoChonk: its k view is [d, h, r, T]) the fold declines
++// at every compute, and a claim built on the pattern alone only stood upstream's conv-state fusion and its node gathers
++// down (the plain CONCAT / SSM_CONV / CPY chain ran).  The overlap checks need the allocated graph: where only they decline,
++// the claim stays.  So GGML_CUDA_FUSE_GDN_CONV_DECODE=0 / GGML_CUDA_FUSE_GDN_CONV_NORM=0 also release the one-token claim
++// (upstream's gathers and conv-state fusion run), as GGML_CUDA_DISABLE_CONV_FUSION already did.
++bool ggml_cuda_gdn_conv_claims_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m) {
++    if (!gdn_conv_check(cgraph, i, m, false)) {
++        return false;
++    }
++    if (m.T > 1) {
++        return true;
++    }
++    int j, j2, nk;
++    float eps, scale;
++    return gdn_conv_decode_on() && gdn_conv_norm_pair(cgraph, m, j, j2, nk, eps, scale) >= 0;
++}
++
+ // The merged gate / beta chain right after the conv fold's last node (no-op nodes between): its MUL_MAT index, or -1.
+ // Structure only (also used before allocation, to hold the conv's inputs and outputs until that chain's last node).
+ int ggml_cuda_gdn_conv_gate_beta_next(const ggml_cgraph * cgraph, int last) {
+diff --git a/ggml/src/ggml-cuda/gdn-conv.cuh b/ggml/src/ggml-cuda/gdn-conv.cuh
+index 998b904210..eec94f18a2 100644
+--- a/ggml/src/ggml-cuda/gdn-conv.cuh
++++ b/ggml/src/ggml-cuda/gdn-conv.cuh
+@@ -39,6 +39,8 @@ struct ggml_cuda_gdn_conv_match {
+ };
+ bool ggml_cuda_gdn_conv_match_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_pattern_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
++// the pattern, and at one token also the q / k norm pair the decode fold needs (structure only): the delivery owns the chain
++bool ggml_cuda_gdn_conv_claims_at_concat(const ggml_cgraph * cgraph, int i, ggml_cuda_gdn_conv_match & m);
+ ggml_tensor * ggml_cuda_gdn_conv_norm_hold_until(const ggml_cgraph * cgraph, const ggml_cuda_gdn_conv_match & m);
+ bool ggml_cuda_gdn_conv_match_at_conv(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_conv_match & m);
+ void ggml_cuda_gdn_conv_write_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_conv_match & m);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index a7a3265861..6433ce0915 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -3706,7 +3706,7 @@ static bool ggml_cuda_gdn_conv_claimed_at_cat(const ggml_cgraph * cgraph, const
+         return true;
+     }
+     ggml_cuda_gdn_conv_match gm;
+-    if (ggml_cuda_gdn_conv_pattern_at_concat(cgraph, cat_idx, gm)) {
++    if (ggml_cuda_gdn_conv_claims_at_concat(cgraph, cat_idx, gm)) {
+         return true;
+     }
+     return false;
+-- 
+2.53.0
+
