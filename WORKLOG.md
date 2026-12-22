@@ -16,6 +16,49 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.009 (r592) -- issue #603: the KV stage's first fill can no longer run inside a graph capture (block 0016)
+
+**What changed (block 0016, the rung that owns the graph-capture compatibility code; rebased onto r591's tree; no block
+added or renumbered, no new env knob).**  `ggml_cuda_kv_stage_graphs_declined()` flipped only at the END of the first
+fill and `graph_reused` short-circuited `ggml_cuda_graph_check_compability()`, so a graph shape first seen while the spill
+boundary was still 0 and captured after the slide created the ring ran its first fill inside the capture: `ring_resize()`
+does `cudaDeviceSynchronize()`, a device allocation and `cudaFree()`, and a dirty mirror refresh synchronises and copies
+synchronously.  On the reporter's RX 9070 the allocation failed inside the capture (`the KV stage ring cannot allocate
+16.00 MiB`), the capture was invalidated and the next launch aborted with `operation failed due to a previous error
+during capture`.  The fix adds `ggml_cuda_kv_stage_graph_would_stage()` (backed by
+`ggml_cuda_flash_attn_ext_stage_eligible()` in `fattn.cu`: MMA family, native-read width band, native-capable K/V and a
+compiled pair, matching the launcher) to decline capture BEFORE the first fill, re-asks the decline on the reused-graph
+path through `ggml_cuda_graph_kv_stage_declines()`, and makes `ggml_cuda_kv_stage_begin()` /`ggml_cuda_kv_stage_fill()`
+refuse a capture and latch `g_kv_stage_capture_hit` so the next `graph_compute` runs direct.  The question is skipped when
+`g_kv_stage_any` is false (no windowed KV) or after a fill, so the common paths pay nothing.
+
+**Reproduction (R9700 gfx1201, ROCm 10.2, Qwen3.8-27B GSQ-RCO-IQ3_S-mtp, `--kv-window 12288`, q8_0 K/V, MTP n-max 4,
+reporter's server command, `ROCBLAS_USE_HIPBLASLT=0`).**  A 16 139-token prompt ends at 16 135 cells, below the spill
+threshold `12288 + 4 MiB/1088 B = 16 143`, so the first decode graph is captured before the ring exists and the next
+batch creates it.  The pre-fix r590 binary did not abort on this R9700 (ROCm relaxed capture tolerated the sync+alloc),
+but its log showed the illegal fill inside the capture (`capturing graph (n_tokens=5)` then `stage fill` lines) and its
+greedy text differed from the stage-off reference (`437db28b47e597a3` vs `471e297ac15797a9`, 349 chars).  On r592 the
+stage-on text is the stage-off text (`471e297ac15797a9`), the stage fills are direct HSA (`faults 0`, one pre-ring
+capture and 174 direct computes).  Rates: 16 139-token arm pre-fix 72.95 -> r592 **75.99** t/s (stage off 77.07); deep
+41 222-token arm 71.95 (r590) -> 71.55 t/s on r592 (stage off 56.17, +27 %); no-spill 13 562-token arm 100.81 t/s with
+identical text and graph census (`direct=68 replay=75 capture=4 properties_changed=2`).  The 16 GB card was also emulated
+with `gpu-ballast --leave-free 16`; the pre-fix binary still completed there on this driver.
+
+**Gates on tree `95406a8cf31e0ece3912127f07a806b54a41866f` (derived tip `7ff751287`).**
+`scripts/gate-kv-residency.sh --window-only --no-faults` PASS (stage `sref == shsa == ship 865b41ce941e`, staged N>0,
+faults 0, HSA engine 0x2 available 0x3; window `be904e86f248`, 16 flips, 64 MiB host; `wselftest` PASS);
+`scripts/gate-graph-replay-width.sh` PASS (w16 1200 tokens 669.4 t/s aggregate, 14 captures 9..16; w8 0; default
+`d16 == d8` `483 chars sha=30cf5875d710`; pre-fill captures 21 / 0; faults clean); `scripts/validate-set.sh` PASS (strict
+21/21, applied tree match, rung 0 unexplained / 0 new vs v20-6a72ead81-r591, closure 3/32, syntax 63, hub churn 0, credit
+OK); `scripts/check-shlib-symbols.sh` 16/16; `scripts/check-gen-docs.sh` OK; whole-set `all` build rc 0.  Not measured
+here: the reporter's own RX 9070 abort and the gfx1100/gfx1151 arms; the fix is architecture-independent and uses the
+launcher's own predicates.
+
+**Credit and records.**  @katalystnord (issue #603: the diagnosis, the capture/fill-guard proposal and the RX 9070
+evidence) register row in `CONTRIBUTORS.md`; block 0016 commit message r592 paragraph; `patches/README.md` 261222.009;
+`benchmarks/2026-12-22-kv-stage-capture-graphs.md`; `INVARIANTS.md` r592.  Release `v20-6a72ead81-r592` prepared in
+`release.json` (tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`).
+
 ## 261222.008 (r591) -- release actions: tag/push, GitHub Release assets, fork refresh, gates; container build owed on radiance
 
 **Release.**  `release.json` records `v20-6a72ead81-r591` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `684c9009e93a15bfbb02af804057cadb9f427edb`, derived tip `f1df7059f`).  Release commit `b5fd6483` on `main` tagged annotated `v20-6a72ead81-r591` (tag object `e4bd7e824b0952fa6476a2ce45fa52701b1204bf`) and pushed to `origin main`, the tag, and `wip/nemochonk-tp-r591`; the tag-triggered GitHub Release published `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json` and `SHA256SUMS` (12:16:42Z).

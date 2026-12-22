@@ -54,6 +54,44 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261222.009 amendment (r592, GitHub issue #603, @katalystnord): the KV stage's first fill can no longer run inside a graph capture (`0016`)
+
+**What it carries.**  `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/fattn.cu` and `ggml/src/ggml-cuda/fattn.cuh`
+(block `0016`, the rung owning the graph-capture compatibility code; rebased onto r591's tree).
+`ggml_cuda_kv_stage_graphs_declined()` used to flip only at the end of the first fill, and `graph_reused` skipped
+`ggml_cuda_graph_check_compability()`, so a decode/verify graph first seen while the spill boundary was still 0 and
+captured after the slide created the ring ran its first fill inside the capture.  `ggml_cuda_kv_stage_ring_resize()` does
+`cudaDeviceSynchronize()`, `ggml_cuda_device_malloc()` and `cudaFree()`, and a dirty mirror refresh synchronises and
+copies synchronously: illegal in a capture, which failed the allocation (`the KV stage ring cannot allocate 16.00 MiB`)
+and invalidated the capture on the reporter's RX 9070 (`operation failed due to a previous error during capture`).  The
+fix: (1) `ggml_cuda_kv_stage_graph_would_stage()` declines capture ahead of the first fill for a graph whose
+`FLASH_ATTN_EXT` node would enter the stage on a live ring, using `ggml_cuda_flash_attn_ext_stage_eligible()` (`fattn.cu`)
+to mirror the launcher's MMA family, native-width band, native-capable K/V and compiled-pair predicates; (2)
+`ggml_cuda_graph_kv_stage_declines()` is evaluated on the `graph_reused` path too; (3) `ggml_cuda_kv_stage_begin()` /
+`ggml_cuda_kv_stage_fill()` refuse a capture and latch `g_kv_stage_capture_hit`, so the next `graph_compute` runs direct.
+The check is skipped when `g_kv_stage_any` is false or a fill has completed, so non-windowed and post-first-fill paths
+pay nothing; a no-spill windowed run keeps its capture/replay census unchanged.
+
+**Placement.**  Block `0016` only; no block added, renumbered or retired; no new env knob.  Closure 3 within ratchet 32,
+block syntax 63, rung reconciliation 0 unexplained / 0 new vs v20-6a72ead81-r591, hub-header churn 0 (the declaration
+lives in `fattn.cuh`, not a hub header).
+
+**Verified (Linux gfx1201 / ROCm 10.2, tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`).**
+Whole-set `all` build rc 0; `validate-set.sh` PASS; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK.  Reporter
+shape (Qwen3.8-27B GSQ-RCO-IQ3_S-mtp, `--kv-window 12288`, q8_0 K/V, MTP n-max 4, 64 greedy tokens,
+`ROCBLAS_USE_HIPBLASLT=0`): 16 139-token arm pre-fix r590 72.95 t/s and wrong text (`437db28b47e597a3`) vs r592 75.99 t/s
+and the stage-off text (`471e297ac15797a9`, stage off 77.07 t/s); deep 41 222-token arm 71.55 t/s (stage off 56.17,
++27 %); no-spill 13 562-token arm 100.81 t/s, text `5567f64e08e1d8d7` and graph census `direct=68 replay=75 capture=4
+properties_changed=2`.  `gate-kv-residency.sh --window-only` PASS (stage `sref == shsa == ship 865b41ce941e`, staged N>0,
+faults 0, HSA engine 0x2; window `be904e86f248`); `gate-graph-replay-width.sh` PASS (w16 1200 tokens 669.4 t/s
+aggregate, w8 0 captures 9..16, `d16 == d8` `30cf5875d710`, pre-fill 21/0).  **Owed / not measured here:** the reporter's
+own RX 9070 abort (the pre-fix binary still completed under `gpu-ballast --leave-free 16` on this driver) and the
+gfx1100/gfx1151 arms; the fix uses the launcher's own predicates and is architecture-independent.
+
+**Credit and records.**  @katalystnord (issue #603) register row in `CONTRIBUTORS.md`; block 0016 commit message r592
+paragraph; `benchmarks/2026-12-22-kv-stage-capture-graphs.md`; `INVARIANTS.md` r592; `WORKLOG.md` 261222.009.  Release
+`v20-6a72ead81-r592` (tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`).
+
 ### 261222.007 amendment (r591, contributor PR #601, register @briansp2020): NemoChonk `-sm tensor` + RDNA4 decode folds (`0000` + `0003` + `0005` + `0006` + `0007` + `0010` + `0011` + `0012` + `0016`)
 
 **What it carries.**  The net of the 11-patch PR #601 series + the collaborative review fix batch (26 files, +1789/-37), folded into the existing layers with no block added, renumbered or retired: `0000` (`ggml-ext.h` split-hint declarations, `ggml.c` hint implementation, `ggml-backend-meta.cpp` split-axis CONCAT + split hints, `ggml-backend.cpp` scheduler tiny-K token count); `0003` (`mm.cu`/`mm.cuh` tiny-K F32 matmul dispatch/verify kernel and `mmvf.cu` RDNA4 8-block dispatch pad); `0005` (`unary.cu` GDN tail/front kernels, `mmvq.cu`/`.cuh` GDN direct epi type/row-concat cat); `0006` (`unary.cu`/`.cuh` FFN activation kernel, `mmvq.cu`/`.cuh` `glu_q8_1_mmid_ok`, `mmvq-moe.cu` RDNA4 reduction rows-per-block); `0007` (`unary.cu`/`.cuh` GDN kernel TU and declarations, where `gdn_ng_sq` lives); `0010` (`mm.cu`/`mm.cuh` HC write kernel, `nemochonk.cpp` HC write operand order); `0011` (`norm.cu`/`.cuh` HC read/write-read RMS norm + Q8_1 kernel, `mmvq.cu` conflict-free row-concat elision); `0012` (`gdn-conv.cu`/`.cuh` GDN claim fix, `llama-arch.cpp` HIP sm-tensor gate, `llama-context.cpp` rollback clamp/draft-cap definition, `llama-cparams.h`, `llama-ext.h`, `llama-model.cpp` NemoChonk split policy, `delta-net-base.cpp`/`nemochonk.cpp` split hints); `0016` (`ggml-cuda-try-fuse.cu` all NemoChonk/HC/FFN matchers and dispatcher hooks, `ggml-cuda.cu` graph token count + graph-optimize alloc deps, `server-context.cpp` draft cap).  **Placement was adjusted from the review's suggested mapping only where line ownership and `check-block-closure.py` required it**: the try-fuse TU's last official toucher is `0016`; `gdn-conv.cu` needs `gdn_conv_norm_pair` (`0012`); the row-concat elision uses `ggml_cuda_convert_lookup` (`0011`); `unary.cu` GDN kernels need `gdn_ng_sq` (`0007`); the HC norm matcher needs `norm_q8_1_match`/`norm_q8_1_ranges_ok` (`0011`); `ggml_cuda_graph_n_tokens`/graph-optimize lines are `0016` lines.  Block boundaries unchanged; closure stays 3 within ratchet (no new inversion), block syntax 63, rung reconciliation 0 unexplained / 22 new, hub churn 0 (`mm.cuh` code only; `ggml.h`/`llama.h` unchanged).
