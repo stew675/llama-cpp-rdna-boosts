@@ -19,6 +19,37 @@ otherwise look its day up in the index.
 
 
 
+
+## 261222.017 -- discussion #600 correctness follow-up in TODO #474; TODO #495 mixed-arch wire assessment (no mixed pair here)
+
+**What changed (records + benchmark assessment only; no delivery patch, block, tree or gate change).**
+
+* **TODO #474 updated with the report's correctness table.**  Added a reviewed-discussion bullet to the #474
+  detail (and a short status-row note): the r512->r584 KLD table in discussion #600 is against upstream and
+  improved on every r512 row (qwen3.8-27b tensor 0.000922 -> 0.000451, Glimmer 0.001468 -> 0.000473); the
+  Qwen4-35B ~0.0147 / 94 % top-p and Qwen27B-layer 0.0030 / 97.45 % rows are upstream-relative family/ordering
+  differences (present at r512 too), not the delivery's recorded-base prefill-logit gate (canonical 0.000017 /
+  99.922 % at r593).  No new Tier A item or code change; record the upstream-relative comparison rule under
+  #474's default-on numeric policy / record-reconciliation work.
+* **TODO #495 assessed (still OPEN for the maintainer's accepted-limitation decision).**  Wrote
+  `benchmarks/2026-12-22-mixed-ar-wire-assessment.md`.  Fresh homogeneous diagnostic measurement on 2x gfx1201
+  (`Qwen3.8-27B Q8_0`, `-sm tensor`, `GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MODULE=0`, pp2048/tg64):
+  default 2749.12 / 36.17, mixedce bf16 2721.96 / 29.33, mixedce fp32 2367.14 / 29.32 t/s (bf16 wire +15.0 %
+  prefill over fp32, decode-neutral; mixedce's decode gap is structural).  Code-path finding: the mixedce
+  fallback stages/adds foreign ranks through public backend ops (`ggml_cpy` f32<->bf16, `ggml_add` bf16); generic
+  ggml has no q8_0 add/Hadamard op for every backend, so mixedce cannot host q8 without new cross-backend ops.
+  A q8 mixed wire is module-only (`multi-ar`): it requires porting/moving the q8ce kernels out of
+  `ggml-cuda.cu` into the module source, extending/wire-selecting the module ABI (ABI 2 has no wire parameter),
+  covering all three collective forms + q8 fallback rules, a cost-record gate, and real mixed-pair validation.
+  This box has no usable mixed pair in the current build (gfx1201-only build; gfx1036 iGPU unserved), and
+  mixedce bf16 already matches the homogeneous bf16 rounding class.  Recommendation recorded: keep the mixed
+  path exact-wire (bf16 default/fp32 control), record q8 mixed wire as an accepted limitation/deferred feature;
+  awaiting maintainer confirmation before moving #495 to accepted limitations.  No TODO added; no gate owed
+  (records/benchmark assessment only).
+
+**Record.**  `TODO.md` #474 updated and #495 assessment; `benchmarks/2026-12-22-mixed-ar-wire-assessment.md`;
+`WORKLOG.md` 261222.017; discussion #600.
+
 ## 261222.016 -- discussion #600: TODO #494 resolved (r512->r584 prefill attribution; no deliverable regression reproduced)
 
 **What changed (records + benchmark record only; no delivery patch, block, tree or gate change).**  Reproduced
