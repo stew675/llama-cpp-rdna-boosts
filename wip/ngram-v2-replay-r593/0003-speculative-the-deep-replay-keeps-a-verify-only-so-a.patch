@@ -1,0 +1,263 @@
+From c699ab3504ec33228dc701e65be82b5c0dde96e8 Mon Sep 17 00:00:00 2001
+From: David <david@katalystnord.com>
+Date: Sun, 20 Dec 2026 08:31:02 +0100
+Subject: [PATCH 3/4] speculative : the deep replay keeps a verify only, so a
+ prefill chunk keeps the plain kernels
+
+stew's review of #576 (r578, Qwen3.8 27B, reasoning prompt): LLAMA_NGRAM_V2_REPLAY=1 changed the greedy
+text with zero drafts. The keep rule was size alone (2..n_rs_seq + 1 tokens), so at depth 63 the server's
+42-token first prompt chunk was kept pending and left the chunked GDN kernel for the sequential one.
+
+llama_rs_replay_keep() is now the one rule for find_slot and the graph. Up to depth 15 (the model drafters)
+it is unchanged. In the deep form a ubatch is kept only when every token wants its logits, i.e. a verify;
+a prefill chunk is not kept (rs_max 0, a rollback into it is refused like any batch wider than the depth)
+and takes the plain kernels, chunked with the sequential tail above 16 rows. Graph reuse already compares
+n_outputs, so a kept and a plain ubatch of one size never share a graph.
+
+test-recurrent-state-depth: the rolled-back batch and both references (narrow and same-width) are verify
+batches (all logits), as the server's verify is; a last-logit-only prefix of 17+ rows would take the chunked
+kernel and differ from the kept batch by that alone. Phase E (listed depths above 15) checks that a prefill-shaped batch is not kept.
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-cuda/gated_delta_net.cu |  3 +-
+ src/llama-memory-recurrent.cpp        |  4 ++
+ src/llama-memory-recurrent.h          | 28 ++++++++++++++
+ src/models/delta-net-base.cpp         | 14 +++----
+ tests/test-recurrent-state-depth.cpp  | 53 ++++++++++++++++++++++-----
+ 5 files changed, 85 insertions(+), 17 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 1871a62df..1e3eceb32 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -860,7 +860,8 @@ static void ggml_cuda_op_gated_delta_net_t(
+             // kernel's pending loop only, so both stay on the sequential kernel.  A keep ubatch has 2..n_pend
+             // tokens: at or below the chunk threshold for the model drafters (n_pend <= 16, the depth clamp in
+             // common), and up to 64-65 rows for the deep n-gram replay depth (LLAMA_NGRAM_V2_REPLAY=1), which
+-            // then runs those verify rows on the sequential kernel too.  That is correct at any n_pend (the
++            // then runs those verify rows on the sequential kernel too.  In that deep form only a verify keeps
++            // (llama_rs_replay_keep: every token wants logits), so a prefill chunk of the same size stays chunked.  That is correct at any n_pend (the
+             // pending and new-token loops have no bound); it only skips the chunked arithmetic for them.
+             const bool replay_chunk = src_pend != nullptr && !rep.keep && rep.st[0] == nullptr;
+             if (chunked_on && (src_pend == nullptr || replay_chunk)) {
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 89b9d8543..a2a77cd77 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -806,6 +806,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
+         if (rs_replay) {
+             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
++            // (llama_rs_replay_keep: in the deep form a verify only, so a prefill chunk cannot be rolled back)
++            if (!llama_rs_replay_keep(n_rs_seq, ubatch)) {
++                cell.rs_max = 0;
++            }
+             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
+             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+         }
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index b717ea536..8152855cd 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -22,6 +22,34 @@
+ //     pending tokens, and the same slots of the pending inputs (state_write_data / state_read_data).
+ static constexpr uint32_t LLAMA_RS_REPLAY_DEEP_ABOVE = 15;
+ 
++// [TAG_RECURRENT_REPLAY] Which ubatch stays pending so that seq_rm can roll it back (a "keep" ubatch: its inputs are
++// stored, and the gdn op runs it on the sequential kernel). One rule for llama_memory_recurrent::find_slot and the
++// graph (llm_build_delta_net_base), which must agree.
++//   - up to the model drafters' depth (n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE): every ubatch of 2..n_rs_seq + 1
++//     tokens per sequence, as before;
++//   - the deep form (long n-gram drafts): only a ubatch whose every token wants its logits, i.e. a verify. A prefill
++//     chunk of 2..n_rs_seq + 1 tokens (the server's prompt tail, a 42-token first chunk) is not a draft and is never
++//     rolled back by seq_rm, so it keeps the plain kernels: chunked with the sequential tail above 16 rows, the same
++//     arithmetic as with replay off. Arming the deep depth therefore changes nothing until a draft is verified.
++static inline bool llama_rs_replay_keep(uint32_t n_rs_seq, const llama_ubatch & ubatch) {
++    const uint32_t n = ubatch.n_seq_tokens;
++    if (n < 2 || n > n_rs_seq + 1) {
++        return false;
++    }
++    if (n_rs_seq <= LLAMA_RS_REPLAY_DEEP_ABOVE) {
++        return true;
++    }
++    if (ubatch.output == nullptr) {
++        return false;
++    }
++    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++        if (!ubatch.output[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
+ //       see the implementation of llama_kv_cache_context_i for an example how to do it
+ class llama_memory_recurrent : public llama_memory_i {
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index f0c34dea9..189a7696c 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -130,12 +130,12 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
+ 
+ // [TAG_RECURRENT_REPLAY]
+ // rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
+-// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
++// back (2 <= n_seq_tokens <= n_rs_seq + 1; in the deep form a verify only, see llama_rs_replay_keep). The next ubatch first replays the pending tokens that seq_rm kept, commits
+ // the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
+ // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
+ // stays valid and the scheduler never re-plans.
+-static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
+-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
++static bool rs_replay_keep(const llama_cparams & cparams, const llama_ubatch & ubatch) {
++    return llama_rs_replay_keep(cparams.n_rs_seq, ubatch);
+ }
+ 
+ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+@@ -214,7 +214,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
+     // The committed columns are the last n_dst of [window | x], taken straight from their sources (a prefill
+     // commits n_conv columns, i.e. the last n_conv tokens, so the batch is never concatenated only to be
+     // thrown away).
+-    const int64_t n_dst     = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
++    const int64_t n_dst     = rs_replay_keep(cparams, ubatch) ? n_conv + n_seq_tokens : n_conv;
+     const int64_t n_from_x  = std::min<int64_t>(n_seq_tokens, n_dst);
+     const int64_t n_from_w  = n_dst - n_from_x;
+ 
+@@ -283,7 +283,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
+     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+ 
+-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
++    const bool keep = rs_replay_keep(cparams, ubatch);
+ 
+     // The gdn op can store the new inputs into these rows while it replays them (keep), so it reads a copy.
+     // The deep replay form (n_rs_seq above LLAMA_RS_REPLAY_DEEP_ABOVE, long n-gram drafts) reads the cache rows
+@@ -338,8 +338,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+ 
+     // Only a batch that can be rolled back into needs its inputs kept: find_slot() sets
+-    // rs_pend = (n_seq_tokens <= n_rs_seq + 1 && n_seq_tokens >= 2) ? n_seq_tokens : 0 -- the same
+-    // rule as rs_replay_keep() -- so a 1-token decode or a prefill wider than n_pend would store four
++    // rs_pend = llama_rs_replay_keep(n_rs_seq, ubatch) ? n_seq_tokens : 0 -- the same rule as
++    // rs_replay_keep() -- so a 1-token decode or a prefill wider than n_pend would store four
+     // rows per layer that nothing ever replays, and that nothing may replay (a rollback of such a
+     // batch restores nothing, the token count is the state).  Measured on gfx1201, 27B qwen35 Q8_0
+     // (-sm tensor -ts 2,2,2, draft-mtp): the store is one cpy per tensor per layer per ubatch.
+diff --git a/tests/test-recurrent-state-depth.cpp b/tests/test-recurrent-state-depth.cpp
+index e72e3e3cc..6fed678e0 100644
+--- a/tests/test-recurrent-state-depth.cpp
++++ b/tests/test-recurrent-state-depth.cpp
+@@ -12,8 +12,8 @@
+ // The deep replay depth of the n-gram drafters (LLAMA_NGRAM_V2_REPLAY=1, up to 63-64) is swept on request,
+ // so the default run stays the 1..15 gate:
+ //   LLAMA_TEST_RS_DEPTHS=63           Phase A at these depths instead of 1..15 (a list: "16,31,63" or
+-//                                     ranges "16-63"), Phase B at the listed depths above 15 as well, and
+-//                                     Phase D (below) at every listed depth
++//                                     ranges "16-63"), Phase B and Phase E at the listed depths above 15
++//                                     as well, and Phase D (below) at every listed depth
+ //   LLAMA_TEST_RS_ROLLBACKS=1,2,62,63 only these rollbacks (default: every one, 1..n_rs_seq; one case is
+ //                                     two contexts, so a full depth-63 sweep is 126 of them)
+ // Phase D: a saved and restored sequence state with pending tokens (the server's checkpoint and slot
+@@ -159,11 +159,13 @@ static llama_context * make_ctx(
+     return llama_init_from_model(model, cparams);
+ }
+ 
++// all_logits: the batch is a verify (every token wants its logits), the only kind of batch the deep replay form
++// (n_rs_seq > LLAMA_RS_REPLAY_DEEP_ABOVE) keeps for a rollback; below that depth it changes nothing but the outputs
+ static bool decode_batch(llama_context * ctx, const std::vector<llama_token> & toks,
+-                         llama_pos pos0, uint32_t n, llama_seq_id seq, bool last_logits) {
++                         llama_pos pos0, uint32_t n, llama_seq_id seq, bool last_logits, bool all_logits = false) {
+     common_batch batch(ctx);
+     for (uint32_t i = 0; i < n; ++i) {
+-        batch.add(toks[pos0 + i], pos0 + i, seq, last_logits && i + 1 == n);
++        batch.add(toks[pos0 + i], pos0 + i, seq, all_logits || (last_logits && i + 1 == n));
+     }
+     return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+ }
+@@ -179,13 +181,16 @@ static bool decode_one(llama_context * ctx, llama_token tok, llama_pos pos, llam
+ static bool decode_reference(llama_context * ctx, const std::vector<llama_token> & toks, uint32_t p0,
+                              uint32_t n_tokens, int n_vocab, bool same_width) {
+     if (!same_width) {
+-        return decode_batch(ctx, toks, 0, p0, 0, true);
++        // a verify-shaped batch (all logits), as the rolled-back one: in the deep replay form only a verify is kept,
++        // and a kept batch runs on the sequential GDN kernel, a prefill-shaped one of 17+ rows on the chunked one,
++        // so a last-logit-only prefix would differ from the rollback by that alone (rollbacks 1..31 at depth 63)
++        return decode_batch(ctx, toks, 0, p0, 0, true, /*all_logits=*/true);
+     }
+     std::vector<llama_token> alt(toks.begin(), toks.begin() + n_tokens);
+     for (uint32_t i = p0; i < n_tokens; ++i) {
+         alt[i] = (llama_token) ((toks[i] + 1 + (llama_token) (i % 3)) % n_vocab);
+     }
+-    if (!decode_batch(ctx, alt, 0, n_tokens, 0, true)) {
++    if (!decode_batch(ctx, alt, 0, n_tokens, 0, true, /*all_logits=*/true)) {
+         return false;
+     }
+     if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, (llama_pos) p0, -1)) {
+@@ -219,7 +224,7 @@ static double run_case(
+         const common_params & params, llama_model * model, llama_context * ctx_tok,
+         const llama_vocab * vocab,
+         uint32_t n_rs_seq, uint32_t n_ubatch,
+-        uint32_t n_tokens, uint32_t n_rollback, bool verbose, bool * refused_out = nullptr) {
++        uint32_t n_tokens, uint32_t n_rollback, bool verbose, bool * refused_out = nullptr, bool verify = true) {
+     const int n_vocab = llama_vocab_n_tokens(vocab);
+ 
+     std::vector<llama_token> toks = make_tokens(ctx_tok, vocab, n_tokens, (uint32_t) n_vocab);
+@@ -238,7 +243,7 @@ static double run_case(
+     const uint32_t p0 = n_tokens - n_rollback;
+ 
+     bool ok = true;
+-    ok = ok && decode_batch(ctx_roll, toks, 0, n_tokens, 0, true);
++    ok = ok && decode_batch(ctx_roll, toks, 0, n_tokens, 0, true, /*all_logits=*/verify);
+     ok = ok && decode_reference(ctx_ref, toks, p0, n_tokens, n_vocab, same_width_ref(n_rs_seq, p0, n_tokens));
+     if (!ok) {
+         fprintf(stderr, "  [prefill] decode failed\n");
+@@ -320,7 +325,7 @@ static double run_restore_case(
+         return done(-1);
+     }
+ 
+-    if (!decode_batch(ctx_roll, toks, 0, n_tokens, 0, true) ||
++    if (!decode_batch(ctx_roll, toks, 0, n_tokens, 0, true, /*all_logits=*/true) ||
+         !decode_reference(ctx_ref, toks, p0, n_tokens, n_vocab, same_width_ref(n_rs_seq, p0, n_tokens))) {
+         fprintf(stderr, "  [restore] decode failed\n");
+         return done(-1);
+@@ -566,6 +571,36 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
++    // Phase E: in the deep form (n_rs_seq > LLAMA_RS_REPLAY_DEEP_ABOVE) only a verify batch (every token wants its
++    // logits) stays pending: a prefill-shaped batch of the same 2..n_rs_seq + 1 tokens (logits on the last token
++    // only, the server's prompt chunks) keeps the plain kernels, so arming the deep depth moves no arithmetic until
++    // a draft is verified, and a rollback into such a batch is refused like Phase B's.  Listed depths above 15 only.
++    {
++        bool header = false;
++        for (const uint32_t n_rs_seq : depths_env) {
++            if (n_rs_seq <= 15) {
++                continue;
++            }
++            if (!header) {
++                fprintf(stderr, "=== Phase E: deep form, a prefill-shaped batch (last logits only) is not kept ===\n");
++                header = true;
++            }
++            int fail_e = 0;
++            for (const uint32_t n_tokens : { 2u, (n_rs_seq + 1)/2, n_rs_seq + 1 }) {
++                bool refused = false;
++                const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32,
++                                          n_tokens, 1, false, &refused, /*verify=*/false);
++                if (d >= 0 || !refused) {
++                    fprintf(stderr, "FAIL E: n_rs_seq=%u n_tokens=%u: a prefill-shaped batch was kept (d=%g)\n",
++                            n_rs_seq, n_tokens, d);
++                    ++fail_e;
++                }
++            }
++            n_fail += fail_e;
++            fprintf(stderr, "  n_rs_seq=%2u prefill-shaped: %s\n", n_rs_seq, fail_e ? "FAIL" : "PASS");
++        }
++    }
++
+     // Phase C: a find_slot-moved cell keeps its pending columns.  The two arms
+     // differ only in whether seq 1's cell is relocated between its verify batch and
+     // the rollback (one batch of [seq 0, seq 2] vs the same two tokens decoded one
+-- 
+2.53.0
+

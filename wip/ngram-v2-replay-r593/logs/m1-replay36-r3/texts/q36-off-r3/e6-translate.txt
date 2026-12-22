@@ -1,0 +1,89 @@
+```python
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import logging
+import argparse
+import os
+import sys
+from tqdm import tqdm
+from pathlib import Path
+
+import numpy as np
+
+# Nödvändigt för att ladda det lokala gguf-paketet
+if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent.parent / 'gguf-py').exists():
+    sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+import gguf
+
+logger = logging.getLogger("gguf-convert-endian")
+
+
+byteswap_tensors = gguf.quants.BYTESWAP_FIELDS
+
+
+def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None:
+    file_endian = reader.endianess.name
+    if reader.byte_order == 'S':
+        host_endian = 'BIG' if file_endian == 'LITTLE' else 'LITTLE'
+    else:
+        host_endian = file_endian
+    order = host_endian if args.order == "native" else args.order.upper()
+    logger.info(f"* Värddatorn är {host_endian} endian, GGUF-filen verkar vara {file_endian} endian")
+    if file_endian == order:
+        logger.info(f"* Filen är redan {order} endian. Inget att göra.")
+        sys.exit(0)
+    logger.info("* Kontrollerar tensorer för konverteringskompatibilitet")
+    for tensor in reader.tensors:
+        if tensor.tensor_type not in byteswap_tensors and \
+           tensor.tensor_type not in (
+                gguf.GGMLQuantizationType.F32,
+                gguf.GGMLQuantizationType.F16,
+                gguf.GGMLQuantizationType.F64,
+                gguf.GGMLQuantizationType.I16,
+                gguf.GGMLQuantizationType.I32,
+                gguf.GGMLQuantizationType.I64,
+           ):
+            raise ValueError(f"Kan inte hantera typen {tensor.tensor_type.name} för tensorn {repr(tensor.name)}")
+    logger.info(f"* Förbereder konvertering från {file_endian} till {order}")
+    if args.dry_run:
+        return
+    logger.warning("*** Varning *** Varning *** Varning **")
+    logger.warning("* Denna konverteringsprocess kan skada filen. Se till att du har en säkerhetskopia.")
+    if order != host_endian:
+        logger.warning("* Begärd endian skiljer sig från värddatorn, du kommer inte att kunna ladda modellen på denna maskin.")
+    logger.warning("* Filen kommer att modifieras omedelbart, så om konverteringen misslyckas eller avbryts")
+    logger.warning("* kommer filen att bli korrupt. Ange exakt YES om du är säker på att du vill fortsätta:")
+    response = input("YES, I am sure> ")
+    if response != "YES":
+        logger.warning("Du angav inte YES. Okej då, hejdå!")
+        sys.exit(0)
+    logger.info(f"* Konverterar fält ({len(reader.fields)})")
+    for idx, field in enumerate(reader.fields.values()):
+        logger.info(f"- {idx:4}: Konverterar fält {repr(field.name)}, antal delar: {len(field.parts)}")
+        for part in field.parts:
+            part.byteswap(inplace=True)
+    logger.info(f"* Konverterar tensorer ({len(reader.tensors)})")
+
+    for idx, tensor in enumerate(pbar := tqdm(reader.tensors, desc="Konverterar tensor")):
+        log_message = (
+            f"Konverterar tensor {repr(tensor.name)}, "
+            f"type={tensor.tensor_type.name}, "
+            f"element={tensor.n_elements} "
+        )
+
+        # Byte-swap varje del av tensorns fält
+        for part in tensor.field.parts:
+            part.byteswap(inplace=True)
+
+        # Byte-swap tensor-data om nödvändigt
+        if tensor.tensor_type in byteswap_tensors:
+            # en rad per block, byt sedan byteordning för varje fält i alla block på en gång
+            type_size = gguf.constants.GGML_QUANT_SIZES[tensor.tensor_type][1]
+            blocks = tensor.data.reshape(-1, type_size, copy=False)
+            for offs, dtype in byteswap_tensors[tensor.tensor_type]:
+                size = np.dtype(dtype).itemsize
+                blocks[:, offs:offs + size].view(dtype=dtype)[:, 0].byteswap(inplace=True)
+        else:
+            # Hantera

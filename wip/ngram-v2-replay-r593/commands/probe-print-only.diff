@@ -1,0 +1,82 @@
+--- a/tests/test-recurrent-state-depth.cpp	2026-12-20 09:01:05.395508921 +0100
++++ a/tests/test-recurrent-state-depth.cpp	2026-12-20 15:24:38.463561799 +0100
+@@ -478,6 +478,52 @@
+     return last;
+ }
+ 
++
++// DIAGNOSTIC ONLY (not for the PR): LLAMA_TEST_RS_PROBE=1 - does a row's output depend on the OTHER rows of its
++// batch?  No rollback: for each width n, decode toks[0,n) and a batch with the same first n-1 tokens and another last
++// token, all logits, in fresh contexts; print the max diff over the shared rows, and a repeat of the first batch.
++static bool probe_logits(const common_params & params, llama_model * model, const std::vector<llama_token> & toks,
++                         uint32_t n, std::vector<float> & out, int n_vocab) {
++    llama_context * ctx = make_ctx(params, model, 0, std::max<uint32_t>(n, 32), 1, 512);
++    if (!ctx) return false;
++    common_batch batch(ctx);
++    for (uint32_t i = 0; i < n; ++i) batch.add(toks[i], i, 0, true);
++    const bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
++    if (ok) {
++        out.resize((size_t) n * n_vocab);
++        for (uint32_t i = 0; i < n; ++i) {
++            const float * l = llama_get_logits_ith(ctx, (int32_t) i);
++            std::copy(l, l + n_vocab, out.begin() + (size_t) i * n_vocab);
++        }
++    }
++    llama_free(ctx);
++    return ok;
++}
++static void run_probe(const common_params & params, llama_model * model, llama_context * ctx_tok, const llama_vocab * vocab) {
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    for (uint32_t n = 2; n <= 24; ++n) {
++        std::vector<llama_token> toks = make_tokens(ctx_tok, vocab, n, (uint32_t) n_vocab);
++        std::vector<llama_token> alt = toks;
++        alt[n - 1] = (llama_token) ((toks[n - 1] + 1) % n_vocab);
++        std::vector<float> a, a2, b;
++        if (!probe_logits(params, model, toks, n, a, n_vocab) || !probe_logits(params, model, toks, n, a2, n_vocab) ||
++            !probe_logits(params, model, alt, n, b, n_vocab)) { fprintf(stderr, "PROBE n=%u decode failed\n", n); continue; }
++        double d_alt = 0, d_rep = 0; int first_row = -1;
++        for (uint32_t i = 0; i + 1 < n; ++i) {
++            double di = 0;
++            for (int t = 0; t < n_vocab; ++t) {
++                const size_t k = (size_t) i * n_vocab + t;
++                di = std::max(di, (double) std::fabs(a[k] - b[k]));
++                d_rep = std::max(d_rep, (double) std::fabs(a[k] - a2[k]));
++            }
++            if (di > 0 && first_row < 0) first_row = (int) i;
++            d_alt = std::max(d_alt, di);
++        }
++        fprintf(stderr, "PROBE n=%2u shared_rows=%2u other_last_token: max diff %.9g (first differing row %d)  repeat: %.9g\n",
++                n, n - 1, d_alt, first_row, d_rep);
++    }
++}
++
+ int main(int argc, char ** argv) {
+     std::setlocale(LC_NUMERIC, "C");
+ 
+@@ -503,6 +549,7 @@
+     }
+ 
+     const llama_vocab * vocab = llama_model_get_vocab(model);
++    if (getenv("LLAMA_TEST_RS_PROBE")) { run_probe(params, model, llama_init->context(), vocab); return 0; }
+ 
+     constexpr double eps = 1e-5;
+     int n_fail = 0;
+@@ -526,6 +573,10 @@
+         int fail_a = 0;
+         for (const uint32_t r : rollbacks_of(n_rs_seq)) {
+             const double d = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32, n_tokens, r, false);
++            if (getenv("LLAMA_TEST_RS_PRINT")) {  // DIAGNOSTIC ONLY (not for the PR): every case's diff, and a second run of the same case
++                const double d2 = run_case(params, model, llama_init->context(), vocab, n_rs_seq, 32, n_tokens, r, false);
++                fprintf(stderr, "DIFF A n_rs_seq=%u rollback=%u d=%.9g again=%.9g\n", n_rs_seq, r, d, d2);
++            }
+             if (d < 0 || d > eps) {
+                 fprintf(stderr, "FAIL A: n_rs_seq=%u rollback=%u max diff=%g\n", n_rs_seq, r, d);
+                 ++fail_a;
+@@ -608,6 +659,7 @@
+             for (const uint32_t r : rollbacks_of(n_rs_seq)) {
+                 size_t n_state = 0;
+                 const double d = run_restore_case(params, model, llama_init->context(), vocab, n_rs_seq, r, &n_state);
++                if (getenv("LLAMA_TEST_RS_PRINT")) fprintf(stderr, "DIFF D n_rs_seq=%u rollback=%u d=%.9g\n", n_rs_seq, r, d);
+                 if (d < 0 || d > eps) {
+                     fprintf(stderr, "FAIL D: n_rs_seq=%u rollback=%u max diff=%g\n", n_rs_seq, r, d);
+                     ++fail_d;
