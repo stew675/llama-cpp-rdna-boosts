@@ -10,7 +10,7 @@ The client mirrors the PR #598 eval-kit's client_depth.py: one growing prefix pe
 same slot, cache_prompt=True, greedy.  A fresh server is started per invocation; never run two
 arms at once.
 """
-import argparse, json, os, signal, subprocess, sys, time, urllib.request
+import argparse, hashlib, json, os, signal, subprocess, sys, time, urllib.request
 
 def get_vram():
     for card in ("card0", "card1"):
@@ -135,6 +135,7 @@ def main():
                        "tg_tps": round(t.get("predicted_per_second", 0), 2),
                        "draft_n": t.get("draft_n"), "draft_acc": t.get("draft_n_accepted"),
                        "text_len": len(r["choices"][0]["message"].get("content") or ""),
+                       "text_sha256": hashlib.sha256((r["choices"][0]["message"].get("content") or "").encode()).hexdigest()[:16],
                        "finish_reason": r["choices"][0].get("finish_reason"),
                        "vram_free_mib": free2}
                 fo.write(json.dumps(rec) + "\n"); fo.flush()

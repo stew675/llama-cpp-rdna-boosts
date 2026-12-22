@@ -228,3 +228,47 @@ kv-stream all-resident 83.90 t/s / 31.9 ms step; window stage slots-4 79.65 t/s;
 73.06 (probe-free; default with graphs was not clean-measured at 160K).
 
 **Files:** `results/q36-{resident-frozen,kvs-frozen,kvs-frozen-sdma1,fresh-240-debug,fresh-160-slots4,fresh-240-slots4,resident-frozen-160,kvs-allres}.jsonl`; logs under `results/logs/`.
+
+## Why the stage does not hide the I/O — graph capture is declined, and the captured path is fast but currently not lossless (2026-12-21, 261221.030)
+
+**Trace of the shipped staged path** (scratch `rocprofv3 --kernel-trace --memory-copy-trace`, server with DFlash at
+depth 68,492 tokens, window 4096 — the smallest context where the decode takes the native/stage-capable kernel;
+generation window 316.56 ms for 16 tokens, 45.63 t/s):
+
+- kernels busy **192.74 ms** (61 %), H2D copies busy **95.67 ms**, overlap **49.19 ms** = **51.4 % of copy time
+  hidden**; 46.5 ms exposed.  Copies start immediately after an attention kernel completes, but ~half of each
+  0.60 ms K/V fill runs in a kernel-idle gap.
+- The stage deliberately **declines CUDA graph capture** as soon as the first fill happens
+  (`ggml_cuda_kv_stage_graphs_declined()`; its comment records a 27B dense measurement where captured replay was
+  slower because of in-graph cross-stream event nodes).  On this 41-block hybrid MoE model the target graph is
+  therefore launched node-by-node every step: `graphs reused` is 6 with stage vs 39-40 for resident/kv-stream.
+- Direct dispatch alone is not the whole gap (resident `GGML_CUDA_DISABLE_GRAPHS=1` at 160K reads 96.93 vs
+  106.83 t/s, -9 %), but the combination of direct dispatch and the HIP stream-event fill protocol is what leaves
+  the copy exposed (kernel busy only 61 % with many tiny launch gaps; copies run in those gaps).
+
+**Diagnostic: allow capture with the stage** (temporary scratch-only fork edit gated by `LLAMA_KV_STAGE_GRAPH`,
+reverted immediately; not in delivery; raw JSONL in `results/`):
+
+| arm (frozen sidecar, fresh) | default/declined | `LLAMA_KV_STAGE_GRAPH=1` | resident |
+|---|---:|---:|---:|
+| 96K, 128 tok | 89.91 t/s (earlier clean run 110.50; spread) | **120.94 t/s** | ~119 (old sidecar) / resident current not rerun |
+| 160K, 128 tok | ~73-80 (nograph 73.06, slots4 79.65) | **103.17 t/s** | **106.83** |
+| 240K, 128 tok | **58.34** | **94.21 t/s** | **103.90** |
+
+With the graph captured, the stage finally hides the copy: at 240K it beats the `--kv-stream` arm (94.2 vs
+90.1 t/s) and approaches resident; the 95.67/29.4 ms fill is essentially hidden.  **However it is NOT lossless
+today**: greedy text hashes differ from the shipped path/resident at 96K (`b8f6b90a9b72fff4` default vs
+`4dad5b9415a82525` captured) and at 160K (stagegraph `5358c6163c565a32` vs resident nograph `292bd77eaf8117c1`;
+text_len/acceptance also differ).  So the captured-graph KV-stage path has a correctness bug/race on this
+config (could be in the captured copy/event/slot state or in DFlash target-feature interaction) and cannot be
+shipped until it reproduces the shipped output byte for byte.
+
+**Conclusion:** the overlap requirement is implementable in the stage and works when the graph is captured;
+the shipped path loses it because it turns capture off and then runs the HIP copy-stream/event fills through
+direct dispatch.  The fix path is to make the captured-graph stage lossless (then gate it) — and/or fix the
+direct-dispatch event/copy overlap.  The transfer volume is already nearly optimal; once overlap works the
+240K window should land near ~90-97 t/s (copy-bandwidth ceiling), matching or slightly ahead of kv-stream.
+
+**Files:** `results/q36-fresh-96-hash.jsonl` (contains both 96K hash arms), `q36-fresh-160-stagegraph.jsonl`,
+`q36-fresh-240-stagegraph.jsonl`, `q36-resident-160-nograph.jsonl`, `q36-fresh-240-debug.jsonl`; logs under
+`results/logs/`.

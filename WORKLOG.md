@@ -16,6 +16,34 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.030 (wip) -- kv-window-parity: stage overlap is lost because it declines CUDA graph capture; captured path reaches 94 t/s at 240K but changes greedy text (not shippable yet)
+
+Followed up why the stage hides only ~27% of its 29.4 ms/step fill at 240K.
+
+- `rocprofv3` trace of the staged decode (server+DFlash, depth 68,492, window 4096: smallest context where decode
+  reaches the native/stage-capable kernel; 16 tokens in 316.6 ms = 45.63 t/s): kernel busy 192.7 ms (61 %),
+  H2D busy 95.7 ms, overlap **49.2 ms = 51.4 % of copy hidden**, 46.5 ms exposed.  Fills start right after an
+  attention kernel completes but ~half of each 0.60 ms K/V fill runs in a kernel-idle gap.
+- Root cause of the gap: after the first fill the stage **declines CUDA graph capture**
+  (`ggml_cuda_kv_stage_graphs_declined()`; a 27B-dense measurement made that look free on that shape).  Here the
+  target graph then runs direct every step: `graphs reused` 6 (stage) vs 39-40 (resident/kv-stream).  Resident
+  `GGML_CUDA_DISABLE_GRAPHS=1` at 160K reads 96.93 vs 106.83 t/s (-9 %), so direct dispatch alone is not all of
+  it, but direct dispatch + HIP stream-event fill scheduling leaves the copy exposed.
+- Diagnostic scratch-only edit (temporary env `LLAMA_KV_STAGE_GRAPH=1`, reverted immediately; NOT delivery):
+  allowing the target graph to capture changes 96K 89.91 -> **120.94 t/s**, 160K ~73-80 -> **103.17** (resident
+  106.83), 240K **58.34 -> 94.21** (resident 103.90, kv-stream 90.13).  Captured stage hides the I/O and beats
+  kv-stream at 240K.
+- **Quality blocker:** captured stage changes greedy text on this config: 96K hash `b8f6b90a9b72fff4` (default)
+  vs `4dad5b9415a82525` (captured); 160K captured `5358c6163c565a32` vs resident nograph `292bd77eaf8117c1`
+  (text_len/acceptance differ too).  So the captured copy/event/slot path (or DFlash target-feature interaction)
+  has a correctness bug/race and cannot ship until it is byte-identical to resident.  Next: isolate the mismatch
+  (no-spec/MTP vs DFlash; disable DFlash draft capture while keeping target capture; verify slot/copy event
+  ordering in captured replay), then fix the capture path (or the direct-dispatch overlap) and run the full
+  text/KLD/gate ladder.  No delivery patch changed; fork working tree restored.
+
+**Records:** `wip/kv-window-parity/results/RESULTS.md` (graph-capture section; raw JSONL copied), logs under
+`results/logs/`; trace CSV not committed.
+
 ## 261221.029 (wip) -- kv-window-parity: matched frozen-sidecar 240K A/B — kv-stream does NOT transfer less; it hides the copy, our stage exposes ~73 % of it; its kernel is slower than stock
 
 Matched frozen-sidecar run at 240K (sha256 `6a24b9ae...`, read-only via `MOE_EXPERT_HEATMAP_DIR`, fresh single
