@@ -54,6 +54,41 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261222.019 amendment (r594, GitHub issue #605, upstream PR #35314, registers @KI3P and @DanoPTT): the small-K mul_mat path covers NemoChonk's remaining hyper-connection products (`0003`)
+
+**What it carries.**  `ggml/src/ggml-cuda/mm-small-k.cu` and `mm-small-k.cuh` (block `0003`, the rung that owns
+`mm.cu`'s dispatch and the r591 tiny-K F32 arm): the upstream small-K `MUL_MAT` kernel for 2-D products with a tiny
+inner dimension (`K <= 8`, at most 16 rows in `src0`, F32/F16/BF16 weights, F32 activations and output, contiguous K,
+strided rows/columns allowed), one thread per output column.  `mm.cu` includes the header and calls the small-K path
+after `ggml_cuda_mul_mat_tiny_k()` and before `ggml_cuda_mul_mat_cublas()`, under `GGML_CUDA_TINY_K_MM == 1` (mode
+`0` restores cuBLAS for both paths, mode `2` stays the tiny-K bit-verify instrument).  `tests/test-backend-ops/gemm.cpp`
+gains the upstream eval matrix (K in {1,2,3,5,8}, M in {1,3,16}, F32/F16/BF16, limits, strided view, weight scales),
+the issue #605 wide-N read/mix/write cases at N = 6291456 and the NemoChonk perf shapes.
+
+**Why.**  ROCm's rocBLAS leaves part of the output unwritten (and still returns success) when a gfx12 GEMM exceeds
+65536 workgroups (`ROCm/rocm-libraries#14983`).  At 2048 tokens NemoChonk's `hc_*` products have N = 3072*2048 =
+6291456.  The r591 tiny-K F32 arm already covered the F32 read and write shapes, but the BF16 mix shape (some quants
+carry BF16 `hc_*` weights) fell through to `cublasSgemm` and with `ROCBLAS_USE_HIPBLASLT=0` failed the op matrix
+(NMSE 2.0007 against the 5e-4 limit on the 2048-token shape).  The small-K path takes F32/F16/BF16 weights with
+K <= 8 and M <= 16 before cuBLAS/rocBLAS, so the shape class no longer depends on the hipBLASLt workaround.
+
+**Placement.**  Block `0003` only; no block added, renumbered or retired; no new env knob.  The two new files and the
+`mm.cu` dispatch hook plus `tests/test-backend-ops/gemm.cpp` cases are all block `0003` lines.  Closure 3 within
+ratchet 32, block syntax 63, rung reconciliation 0 unexplained / 2 new (the two new files), hub-header churn 0.
+
+**Verified (Linux gfx1201 / ROCm 10.2, tree `214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).**
+Whole-set `all` build rc 0; `validate-set.sh` PASS; `check-shlib-symbols.sh` 16/16.  Reporter shape
+(`ROCBLAS_USE_HIPBLASLT=0`): pre-fix mix BF16 `MUL_MAT` failed NMSE 2.0007; post-fix the issue read/mix/write test
+file at N = 6291456 passes 3/3 under `=0`, and `test-backend-ops test -o MUL_MAT -b ROCm0` reads 3267/3268 under
+`=0` (the one failure is the pre-existing wide f16 K=32, n=2105344 case, outside small-K and passing with `=1` as
+issue #605 notes).  Coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh`
+0.000017 / 99.922 %; GPU journal clean.
+
+**Credit and records.**  @KI3P (upstream PR #35314, commit co-author Aman Gupta) and @DanoPTT (issue #605 report)
+rows in `CONTRIBUTORS.md`; block `0003` commit message r594 paragraph; `benchmarks/2026-12-22-issue-605-small-k.md`;
+`INVARIANTS.md` r594; `WORKLOG.md` 261222.019.  Release `v20-6a72ead81-r594` (tree
+`214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).
+
 ### 261222.009 amendment (r592, GitHub issue #603, @katalystnord): the KV stage's first fill can no longer run inside a graph capture (`0016`)
 
 **What it carries.**  `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/fattn.cu` and `ggml/src/ggml-cuda/fattn.cuh`

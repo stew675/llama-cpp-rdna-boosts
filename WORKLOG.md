@@ -21,6 +21,42 @@ otherwise look its day up in the index.
 
 
 
+## 261222.019 (r594) -- issue #605: upstream small-K mul_mat path ported into block 0003, covering NemoChonk's BF16 mix at large ubatch with hipBLASLt off
+
+**What changed (delivery patch: block `0003` amended; no new block, no renumbering; records/docs).**  Ported
+upstream PR #35314 (`223a76a1`, `mm-small-k.cu`/`mm-small-k.cuh`) into the existing dispatch layer block `0003`,
+beside the r591 tiny-K F32 arm: the new kernel takes 2-D `MUL_MAT` products with F32/F16/BF16 weights, K <= 8, at
+most 16 rows in `src0`, F32 activations/output and contiguous K (strided rows/columns allowed), one thread per output
+column.  `mm.cu` includes `mm-small-k.cuh` and calls the path after `ggml_cuda_mul_mat_tiny_k()` and before
+`ggml_cuda_mul_mat_cublas()`, under `GGML_CUDA_TINY_K_MM == 1` (`=0` restores cuBLAS for both paths; `=2` remains
+the tiny-K F32 bit-verify arm).  `tests/test-backend-ops/gemm.cpp` gains the upstream eval matrix (K in {1,2,3,5,8},
+M in {1,3,16}, F32/F16/BF16, limits, strided view, weight scales), the issue #605 read/mix/write regression cases at
+N = 6291456 and the NemoChonk perf shapes.
+
+**Reproduction (issue #605, gfx1201 / ROCm 10.2).**  The report's exact 2048-token `hc_read` op (`F32 K=3 M=1
+N=6291456`) already passed on r593 through the r591 tiny-K F32 arm, but the BF16 mix shape
+(`hc_mix`, `BF16 K=3 M=3 N=6291456`, the weight type used in some quants) fell through to `cublasSgemm`: with
+`ROCBLAS_USE_HIPBLASLT=0` it failed `test-backend-ops --test-file` at **NMSE 2.00068 > 0.0005** (the same shape
+passed with `ROCBLAS_USE_HIPBLASLT=1`).  That is ROCm/rocm-libraries#14983 (wide gfx12 GEMMs past 65536 workgroups
+leave output unwritten and still return success); at 2048 tokens N = 3072*2048 = 6291456.
+
+**Verified (tree `214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).**  With
+`HIP_VISIBLE_DEVICES=0 ROCBLAS_USE_HIPBLASLT=0 LLAMA_TEST_SEED=12345` the issue read/mix/write test file passes
+**3/3 OK** (the pre-fix mix case fails as above); `test-backend-ops test -o MUL_MAT -b ROCm0` reads **3267/3268**
+(the one failure is the pre-existing wide f16 `m=16 n=2105344 k=32` case, outside small-K and passing with
+`ROCBLAS_USE_HIPBLASLT=1`); whole-set `all` build rc 0; `validate-set.sh` PASS (strict 21/21, tree match, rung
+reconciliation 0 unexplained / 2 new = the two new files, closure 3 within ratchet 32, block syntax 63, hub-header
+churn 0, credit OK); `check-shlib-symbols.sh` 16/16; coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6`;
+canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**; GPU journal clean.
+
+**Placement and records.**  Block `0003` only (`mm.cu`, new `mm-small-k.{cu,cuh}`, `tests/test-backend-ops/gemm.cpp`);
+no block added or renumbered; no new env knob (`GGML_CUDA_TINY_K_MM` now covers both paths, `DIAGNOSTIC.md` §64
+updated).  `patches/README.md` 261222.019; `CONTRIBUTORS.md` rows for upstream @KI3P (Aman Gupta co-author) and issue
+#605 reporter @DanoPTT; `INVARIANTS.md` r594; `benchmarks/2026-12-22-issue-605-small-k.md`; block `0003` commit
+message r594 paragraph.  `release.json` records `v20-6a72ead81-r594` (base `6a72ead81`, 20 official + 1 temporary =
+21 default blocks, tree `214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).  Release actions in
+`WORKLOG.md` 261222.020.
+
 ## 261222.018 -- discussion #600 update posted on mixed-arch q8 wire (#495 deferred on mixed-pair hardware)
 
 **What changed (records only; no delivery patch, block, tree or gate change).**  Posted the discussion #600 update
