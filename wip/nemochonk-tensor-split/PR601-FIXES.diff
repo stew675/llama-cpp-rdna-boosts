@@ -1,0 +1,281 @@
+diff --git a/ggml/include/ggml-ext.h b/ggml/include/ggml-ext.h
+index f673fa104..de9455c5a 100644
+--- a/ggml/include/ggml-ext.h
++++ b/ggml/include/ggml-ext.h
+@@ -38,6 +38,12 @@ extern "C" {
+     // the graph's leaf count: the scheduler's per-tensor tables are indexed for nodes AND leafs
+     GGML_API int                   ggml_graph_n_leafs(struct ggml_cgraph * cgraph);
+ 
++    // Tensor-split (meta backend) hint for a VIEW or RESHAPE whose split dim cannot be read from its strides, e.g. a
++    // head axis with an outer repeat axis between it and the token axis: the result is split along `dim`.  Stored in
++    // an op_params slot the op does not use; inert for every other backend.  ggml_get_split_hint returns -1 if unset.
++    GGML_API void ggml_set_split_hint(struct ggml_tensor * tensor, int dim);
++    GGML_API int  ggml_get_split_hint(const struct ggml_tensor * tensor);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 5ffedfe9e..576a2608a 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1607,12 +1607,6 @@ extern "C" {
+             size_t                nb3,
+             size_t                offset);
+ 
+-    // Tensor-split (meta backend) hint for a VIEW or RESHAPE whose split dim cannot be read from its strides, e.g. a
+-    // head axis with an outer repeat axis between it and the token axis: the result is split along `dim`.  Stored in
+-    // an op_params slot the op does not use; inert for every other backend.  ggml_get_split_hint returns -1 if unset.
+-    GGML_API void ggml_set_split_hint(struct ggml_tensor * tensor, int dim);
+-    GGML_API int  ggml_get_split_hint(const struct ggml_tensor * tensor);
+-
+     GGML_API struct ggml_tensor * ggml_permute(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * a,
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index aa775ca7a..82031c6b0 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1,4 +1,5 @@
+ #include "ggml.h"
++#include "ggml-ext.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 548661f3d..bf06e845c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2237,7 +2237,7 @@ static int ggml_cuda_nc_gdn_front_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     // the chains can sit on different concurrent branch streams (GGML_CUDA_GRAPH_OPT=1): decline until they join
+     if (!fuse || cgraph->nodes[i]->op != GGML_OP_RMS_NORM || !cuda_ctx->stream_context().concurrent_events.empty() ||
+             ggml_cuda_rms_norm_vec() ||
+-            GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+         return 0;
+     }
+     const ggml_op want[7] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_PAD };
+@@ -2406,7 +2406,7 @@ static int ggml_cuda_nc_gdn_tail_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     if (!fuse || c->op != GGML_OP_CONT || !cuda_ctx->stream_context().concurrent_events.empty() ||
+             c->type != GGML_TYPE_F32 || !nc_gdn_verify_ok(cuda_ctx, c->ne[1]) || c->ne[2] != 1 || c->ne[3] != 1 ||
+             !ggml_is_contiguous(c) || ggml_cuda_rms_norm_vec() ||
+-            GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+         return 0;
+     }
+     const int64_t nt = c->ne[1];
+@@ -5301,7 +5301,8 @@ static bool hc_write_match(const ggml_cgraph * cgraph, int i, const ggml_tensor
+ // GGML_CUDA_HC_WRITE_READ_NORM=0: off (also off with GGML_CUDA_HC_WRITE_FUSE=0 or GGML_CUDA_HC_READ_NORM=0).
+ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_WRITE_READ_NORM"); return e == nullptr || atoi(e) != 0; }();
+-    if (!on || !hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1 || i + 6 >= cgraph->n_nodes) {
++    if (!on || !hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1 || i + 6 >= cgraph->n_nodes ||
++            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+         return 0;
+     }
+     const ggml_tensor * B = nullptr;
+@@ -5320,7 +5321,8 @@ static int ggml_cuda_hc_write_read_norm_try_fuse(ggml_backend_cuda_context * cud
+ }
+ 
+ static int ggml_cuda_hc_write_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+-    if (!hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1) {
++    if (!hc_write_fuse_on() || ggml_cuda_tiny_k_mode() != 1 ||
++            !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+         return 0;
+     }
+     const ggml_tensor * B   = nullptr;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 8b46d25db..5265a5630 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -873,6 +873,11 @@ static std::atomic<long long> g_tiny_k_hits[GGML_CUDA_MAX_DEVICES];
+ static std::atomic<long long> g_tiny_k_checked{0}, g_tiny_k_bad_calls{0}, g_tiny_k_bad_values{0};
+ 
+ static void ggml_cuda_tiny_k_report() {
++    // verify mode always reports its comparison; the launch census is a diagnostic (GGML_CUDA_GDN_EPI_LOG), so a
++    // default run does not print anything on stderr (a log-based text hash must not move with a switch counter)
++    if (ggml_cuda_tiny_k_mode() != 2 && getenv("GGML_CUDA_GDN_EPI_LOG") == nullptr) {
++        return;
++    }
+     for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
+         fprintf(stderr, "ggml_cuda_tiny_k: device %d: %lld tiny-K matmul launches\n", d, (long long) g_tiny_k_hits[d].load());
+     }
+@@ -917,7 +922,8 @@ static void ggml_cuda_mul_mat_tiny_k_launch(cudaStream_t stream, const ggml_tens
+ // true when the tiny-K path computed dst (verify mode: cuBLAS computed it and the kernel was compared)
+ static bool ggml_cuda_mul_mat_tiny_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     const int mode = ggml_cuda_tiny_k_mode();
+-    if (mode == 0 || !ggml_cuda_mul_mat_tiny_k_ok(src0, src1, dst)) {
++    if (mode == 0 || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
++            !ggml_cuda_mul_mat_tiny_k_ok(src0, src1, dst)) {
+         return false;
+     }
+     static const bool armed = [] { atexit(ggml_cuda_tiny_k_report); return true; }();
+@@ -1017,6 +1023,9 @@ static __global__ void hc_write_f32(
+ static std::atomic<long long> g_hc_write_launches[GGML_CUDA_MAX_DEVICES], g_hc_write_reads[GGML_CUDA_MAX_DEVICES];
+ 
+ static void ggml_cuda_hc_write_report() {
++    if (getenv("GGML_CUDA_GDN_EPI_LOG") == nullptr) {
++        return;
++    }
+     for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
+         fprintf(stderr, "ggml_cuda_hc_write: device %d: %lld fused writes, %lld with the read\n", d,
+                 (long long) g_hc_write_launches[d].load(), (long long) g_hc_write_reads[d].load());
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 499427799..9bad0bf81 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -883,9 +883,9 @@ void launch_mul_mat_vec_f_cuda(
+     }
+     // 8 padding block rows, not one: a 512-row F32 GEMV (the 512-expert router) at 513 blocks of 256 still stalls on
+     // about half the launches on gfx1201 (10 vs 21 us in a standalone repro; a pad sweep: +1 and +2 are
+-    // shape-dependent, +8 clean).  GGML_CUDA_MMVF_STALL_PAD=1: the one-block pad.
+-    static const int mmvf_pad = [] { const char * e = getenv("GGML_CUDA_MMVF_STALL_PAD"); return e == nullptr ? 8 : (atoi(e) < 1 ? 1 : atoi(e)); }();
+-    if (ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f", (int64_t) mmvf_pad * block_nums.y * block_nums.z)) {
++    // shape-dependent, +8 clean).  GGML_CUDA_MMVF_STALL_PAD=1: the one-block pad; =0: no pad at this site.
++    static const int mmvf_pad = [] { const char * e = getenv("GGML_CUDA_MMVF_STALL_PAD"); return e == nullptr ? 8 : (atoi(e) < 0 ? 0 : atoi(e)); }();
++    if (mmvf_pad > 0 && ggml_cuda_grid_stall_pad(block_nums, block_dims, "mul_mat_vec_f", (int64_t) mmvf_pad * block_nums.y * block_nums.z)) {
+         block_nums.x += mmvf_pad;   // the kernel returns for row >= nrows (sma_nblk)
+     }
+     switch (block_size_best) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 56cdfdeed..c8fa10a5d 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3155,7 +3155,9 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+     const ggml_tensor * add = nullptr;
+     const ggml_tensor * sp  = nullptr;
+     int add_idx = -1, sp_idx = -1, gate_idx = -1, beta_idx = -1;
+-    static const bool direct_on = [] { const char * e = getenv("GGML_CUDA_GDN_EPI_DIRECT"); return e == nullptr || atoi(e) != 0; }();
++    static const bool direct_env = [] { const char * e = getenv("GGML_CUDA_GDN_EPI_DIRECT"); return e == nullptr || atoi(e) != 0; }();
++    // the direct form (NemoChonk, one token) is RDNA4 only; the RESHAPE form keeps its existing table policy
++    const bool direct_on = direct_env && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+     const auto view_of = [&](const ggml_tensor * t) {
+         for (int k = 0; k < n_mm; ++k) {
+             if (view[k] != nullptr && t == view[k]) {
+@@ -3466,7 +3468,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     ggml_tensor out_cat[3];
+     int cat_end = 0;
+     int ci[2] = { -1, -1 };
+-    if (cat_on && gdn_end == 0 && same_type && n_mm == 3 && mm_idx[2] == last) {
++    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && n_mm == 3 && mm_idx[2] == last) {
+         for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
+             if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                 ci[c++] = j;
+diff --git a/include/llama.h b/include/llama.h
+index 4cbc3192f..197cbff86 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -699,10 +699,6 @@ extern "C" {
+     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+-    // true if the context itself lowered n_rs_seq below the requested window (today only NemoChonk under tensor split):
+-    // drafts longer than llama_n_rs_seq() would take the checkpoint path, so a caller should cap its drafts at the
+-    // window.  A window lowered before the context was created (common's pre-init cap) does not set it.
+-    LLAMA_API bool     llama_n_rs_seq_lowered(const struct llama_context * ctx);
+     // halo-hybrid: number of prefill lanes the context resolved (1, or 2 with --two-lane-prefill / -tlp on an eligible layout)
+     LLAMA_API uint32_t llama_n_prefill_lanes(const struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 78b160e53..3c96162be 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -620,9 +620,9 @@ llama_context::llama_context(
+     }
+     // NemoChonk on a Meta (tensor split) device: every column of the replay conv row is two split segments (its k and
+     // v heads differ in width), and a split state holds 16, so the window is at most 16/2 - (d_conv - 1) - 1 drafts.
+-    // The window is then a hard draft limit: the server caps every draft at it (llama_n_rs_seq_lowered), since a longer
+-    // draft (e.g. an ngram-mod draft longer than the MTP n-max the window was sized for) would take the checkpoint path,
+-    // which is not exact for NemoChonk.
++    // The window is then a hard draft limit: the server caps every draft at llama_n_rs_seq (llama_n_rs_seq_draft_cap),
++    // since a longer draft (e.g. an ngram-mod draft longer than the MTP n-max the window was sized for) would take the
++    // checkpoint path, which is not exact for NemoChonk.
+     if (cparams.n_rs_seq > 0 && model.arch == LLM_ARCH_NEMOCHONK) {
+         bool meta = false;
+         for (const auto & dev : model.devices) {
+@@ -634,7 +634,7 @@ llama_context::llama_context(
+                 LLAMA_LOG_WARN("%s: NemoChonk under tensor split: recurrent rollback window %u -> %u (the server caps its drafts at it)\n", __func__, cparams.n_rs_seq, (uint32_t) n_max);
+                 cparams.n_rs_seq = (uint32_t) n_max;
+             }
+-            cparams.n_rs_seq_lowered = true;
++            cparams.n_rs_seq_draft_cap = true;
+         }
+     }
+ 
+@@ -8569,8 +8569,8 @@ bool llama_uses_kv_rows(const llama_context * ctx) {
+     return ctx->uses_kv_rows();
+ }
+ 
+-bool llama_n_rs_seq_lowered(const llama_context * ctx) {
+-    return ctx->get_cparams().n_rs_seq_lowered;
++bool llama_n_rs_seq_draft_cap(const llama_context * ctx) {
++    return ctx->get_cparams().n_rs_seq_draft_cap;
+ }
+ 
+ const llama_model * llama_get_model(const llama_context * ctx) {
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 52c555fda..9742e0808 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -14,7 +14,7 @@ struct llama_cparams {
+     uint32_t n_ubatch;
+     uint32_t n_seq_max;
+     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
+-    bool     n_rs_seq_lowered = false; // the context lowered n_rs_seq below the requested window (llama_n_rs_seq_lowered)
++    bool     n_rs_seq_draft_cap = false; // the rollback window is a hard draft cap (NemoChonk under tensor split: llama_n_rs_seq_draft_cap)
+     bool     rs_replay;       // rollback replays the kept pending tokens (one state plane; n_rs_seq + 1 per seq)
+                               // (off by default in this delivery: D102 option 1 keeps the snapshot engine live,
+                               //  the replay engine is reachable through LLAMA_RS_REPLAY=1, TODO #401)
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index a9dd99e95..4ebb3ed61 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -49,6 +49,11 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+ 
+ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
+ 
++// true when the context's rollback window is also a hard draft cap (today only NemoChonk under tensor split):
++// drafts longer than llama_n_rs_seq() would take the checkpoint path, which is not exact for NemoChonk, so the
++// server caps every draft (including ngram-mod) at llama_n_rs_seq() when this is true.
++LLAMA_API bool llama_n_rs_seq_draft_cap(const struct llama_context * ctx);
++
+ // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+ // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 09abb6245..7d24991e0 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "ggml-ext.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-memory-recurrent.h"
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index c5228a679..edc9ec37c 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "ggml-ext.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a5f4d8b55..91bb45498 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5189,10 +5189,10 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
+-        // the target lowered its rollback window below what the drafts were sized for (NemoChonk under tensor split):
++        // the target's rollback window is a hard draft cap (NemoChonk under tensor split, lowered or requested):
+         // cap the drafts at it, so none takes the checkpoint path
+         int spec_cap = INT_MAX;
+-        if (spec && ctx_tgt != nullptr && llama_n_rs_seq_lowered(ctx_tgt)) {
++        if (spec && ctx_tgt != nullptr && llama_n_rs_seq_draft_cap(ctx_tgt)) {
+             spec_cap = (int) llama_n_rs_seq(ctx_tgt);
+         }
+ 

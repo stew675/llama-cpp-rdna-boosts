@@ -2879,3 +2879,28 @@ not for a pin to another slot; concurrent two-slot and 4-slot `--kv-unified` req
 and an mmproj server still reuses text (the earlier `has_mtmd` early return disabled it for every prompt) while a
 real image request is served.
 
+
+## 64. NemoChonk tensor split and decode folds — blocks `0000`/`0001`/`0003`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, r591 (contributor PR #601, register @briansp2020)
+
+The NemoChonk `-sm tensor` implementation and its RDNA4 decode folds.  Every fold is bit-identical to the chain
+it replaces and checks RDNA4 (and HIP for the arch gate) before it fires; the rollback-window clamp and the draft
+cap are the one behavioural change (NemoChonk under a tensor split).  The tuning value is in
+[`ENVIRONMENT.md`](ENVIRONMENT.md) §64.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `LLAMA_NC_TP_SHEXP` | unset / `1` = on | **kill-switch** | NemoChonk tensor split: split `ffn_up_shexp`/`ffn_down_shexp` across devices; `0` keeps the shared expert mirrored.  HIP tensor split only (`llm_arch_supports_sm_tensor`). |
+| `LLAMA_NC_GDN_ORDER` | unset / `1` = on | **kill-switch** | NemoChonk GDN graph build order: projects `wg`/`ssm_alpha`/`ssm_beta` with their chains first, then `wq`/`wk`/`wv` before the concats, so the row-concat fusions see the groups; `0` restores the plain build order. |
+| `GGML_CUDA_TINY_K_MM` | unset / `1` = on | **A/B / test** | RDNA4 F32 tiny-K matmul kernel (`K`,`M` in `{1,3}`, `N >= 64`, unscaled, not FWHT): `0` restores cuBLAS; `2` runs both and compares bits on the host, reporting the mismatch count at exit (synchronous; graphs captured in mode 2 use cuBLAS and are not compared). |
+| `GGML_CUDA_HC_WRITE_FUSE` | unset / `1` = on | **kill-switch** | RDNA4 hyper-connection write (`B + A`) and optional following read in one kernel; `0` off.  Requires `GGML_CUDA_TINY_K_MM=1`. |
+| `GGML_CUDA_GDN_EPI_DIRECT` | unset / `1` = on | **kill-switch** | RDNA4 one-token GDN alpha/beta epilogue in the direct form (no RESHAPE; beta may have more rows than alpha; includes `Q8_0`); `0` off. |
+| `GGML_CUDA_MMVQ_ROW_CONCAT_CAT` | unset / `1` = on | **kill-switch** | RDNA4 one-token q\|k\|v row-concat writes directly into the second CONCAT buffer (the two CONCAT launches are elided); `0` off. |
+| `GGML_CUDA_NC_GDN_FRONT` | unset / `1` = on | **kill-switch** | RDNA4 NemoChonk GDN front one-kernel fold (q/k l2 norms, scale, pads, gate pad); `0` off. |
+| `GGML_CUDA_NC_GDN_TAIL` | unset / `1` = on | **kill-switch** | RDNA4 NemoChonk GDN tail one-kernel fold (gated SILU, RMS norm, norm weight, Q8_1); `0` off. |
+| `GGML_CUDA_NC_GDN_VERIFY` | unset / `1` = on | **kill-switch** | RDNA4 GDN front/tail folds at the MTP verify width (2..4 tokens, also 2..4 concurrent one-token sequences); `0` keeps them one-token only. |
+| `GGML_CUDA_FFN_ACT_Q8_1` | unset / `1` = on | **kill-switch** | RDNA4 FFN activation chain (SCALE→TANH→SCALE→RELU→SQR) and the down projection's Q8_1 input in one kernel; `0` off. |
+| `GGML_CUDA_HC_READ_NORM` | unset / `1` = on | **kill-switch** | RDNA4 hyper-connection read folded into the following RMS norm + Q8_1 kernel; `0` off. |
+| `GGML_CUDA_HC_WRITE_READ_NORM` | unset / `1` = on | **kill-switch** | RDNA4 hyper-connection write + read + RMS norm + Q8_1 in one kernel; `0` off (also needs `GGML_CUDA_HC_WRITE_FUSE=1` and `GGML_CUDA_HC_READ_NORM=1`). |
+| `GGML_CUDA_MOE_RED_RPB` | unset = auto | **A/B / test** | RDNA4 MoE down + weighted-reduction rows per block: auto takes 4 rows/block when 8 leaves fewer than 32 blocks per multiprocessor, else 8; `2`/`4`/`8` force a value; `0` restores the pre-rule 8. |
+| `GGML_CUDA_GDN_EPI_LOG` | unset | **census** | (pre-existing, extended) also enables the NemoChonk fold/launch census lines (`nc_gdn_front:`, `nc_gdn_tail:`, `ffn_act_q8_1:`, `row_concat_cat:`, `hc_read_norm_q8_1:`, `hc_write_read_norm_q8_1:`) and the `ggml_cuda_tiny_k` / `ggml_cuda_hc_write` exit counters; default runs print neither line. |
+| `GGML_CUDA_MMVF_STALL_PAD` | `8` | tuning (value) | In [`ENVIRONMENT.md`](ENVIRONMENT.md) §64 (padding block rows for `mul_mat_vec_f`; `8` default, `1` old pad, `0` off at this site). |

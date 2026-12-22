@@ -1686,3 +1686,12 @@ end-user tuning.  They are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §62; gate 70 is
 block `0016` cached-token splice that keeps a warm re-sent turn reusable when it is re-tokenized differently.  The
 mechanism, scope and gate 71 (`scripts/gate-server-text-reuse.sh`) are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §63.
 
+
+## 64. NemoChonk tensor split and decode folds (blocks `0000`/`0001`/`0003`/`0005`/`0006`/`0007`/`0010`/`0012`/`0016`, r591)
+
+The NemoChonk `-sm tensor` split and its RDNA4 decode folds add one tuning value here; the kill-switches,
+A/B arms and diagnostic censuses are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §64.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMVF_STALL_PAD` | `8` | tuning (value) | Padding block rows added to a `mul_mat_vec_f` launch on RDNA4 when `ggml_cuda_grid_stall_pad()` fires (the gfx1201 dispatch-stall workaround, §7.4).  `8` is the measured clean pad for a 513-block 512-row F32 router GEMV; `1` restores the old one-block pad; `0` disables this site (no pad at `mul_mat_vec_f`; `GGML_CUDA_GRID_STALL_PAD=0` still disables every site).  Inert off RDNA4 unless `GGML_CUDA_GRID_STALL_PAD=1` forces the helper on. |

@@ -16,6 +16,14 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.005 (wip) -- PR #601 rejection retracted; collaborative fixes applied; awaiting UD-Q4_K_XL quant for fold gates
+
+**Decision.**  Maintainer retracted the r261222.004 rejection and asked for the NemoChonk `-sm tensor` + RDNA4 decode fold series (PR #601, `@briansp2020`) to be landed collaboratively.  Posted the retraction/plan comment on PR #601 (`#issuecomment-7948068588`): we take the review fixes at our end, register the contribution in `CONTRIBUTORS.md`/block notes, and push the cleaned series for review before promotion.  Nothing in `patches/` or `release.json` changed yet.
+
+**Fixes applied on `~/llama.cpp` branch `pr601-fix` (`f050543b8` + `15d84bb16`, exported as `wip/nemochonk-tensor-split/PR601-FIXES.diff`, 14 files +46/-29).**  (1) Explicit RDNA4 guards on the new GDN front/tail, GDN epi direct, row-concat-cat, tiny-K, HC write and HC write-read-norm paths; (2) `ggml_cuda_tiny_k_report` / `ggml_cuda_hc_write_report` gated behind `GGML_CUDA_GDN_EPI_LOG` (verify mode 2 still reports), so default stderr is clean and switch A/B text hashes are stable (UD-Q8_K_XL 3-GPU default == `GGML_CUDA_TINY_K_MM=0` == all-off: `7237543b6dda`); (3) `ggml_set_split_hint`/`ggml_get_split_hint` moved to `ggml-ext.h` and `llama_n_rs_seq_lowered` renamed `llama_n_rs_seq_draft_cap` in `src/llama-ext.h` with its contract fixed to the hard draft cap it implements; (4) `GGML_CUDA_MMVF_STALL_PAD=0` disables the site (`8` default, `1` old) and `ENVIRONMENT.md`/`DIAGNOSTIC.md` §64 documents all 14 new env vars.  Whole-set build `all` rc 0 on gfx1201/ROCm 10.2.
+
+**Next action (blocked on model download).**  The maintainer is downloading `/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/` (the quantized model the MMVQ/Q8_1 folds need; the local UD-Q8_K_XL is BF16 non-expert and cannot fire them).  Once complete: run the fold census/text/KLD arms on UD-Q4_K_XL, add `scripts/gate-nemochonk-tensor-split.sh` + fold arms + `test-backend-meta-plan` NemoChonk fixtures, run `gate-grid-stall-pad.sh` / `gate-mwr-exact.sh` + 3-GPU tensor-split evidence, fold the series into the existing delivery blocks, run `validate-set.sh` + release ladder, register credit and release.
+
 ## 261222.004 -- PR #601 review: NemoChonk `-sm tensor` + RDNA4 decode folds; not accepted as-is, corrections requested
 
 **What was assessed.**  PR #601 (`@briansp2020`, branch `wip/nemochonk-tp-r586`, 11 patches + README/logs cut on stock r586) applied with plain `git am` onto the current r590 tree (`9bb833378`), built `all` rc 0 on gfx1201 / ROCm 10.2.  Assessed on 3 × R9700 with the local NemoChonk UD-Q8_K_XL + separate MTP Q8_0 head (the model the PR could not test on 3 devices), plus Qwen4-35B-A3B Q4_K_M `-sm tensor` against stock r590.

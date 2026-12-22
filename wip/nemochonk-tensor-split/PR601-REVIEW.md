@@ -1,8 +1,10 @@
 # PR #601 review — NemoChonk `-sm tensor` + RDNA4 decode folds (2026-12-22)
 
-**Verdict: not accepted for promotion as-is; PR left open with a review comment
-([#issuecomment-7947894262](https://github.com/stew675/llama-cpp-rdna-boosts/pull/601#issuecomment-7947894262)).
-Nothing in `patches/` or `release.json` changed.**
+**Status: rejection RETRACTED (2026-12-22) — the series is being fixed at our end as a collaborative landing.
+The original review comment ([#issuecomment-7947894262](https://github.com/stew675/llama-cpp-rdna-boosts/pull/601#issuecomment-7947894262))
+was superseded by the retraction/plan comment
+([#issuecomment-7948068588](https://github.com/stew675/llama-cpp-rdna-boosts/pull/601#issuecomment-7948068588)).**
+Nothing in `patches/` or `release.json` has changed yet.
 
 PR: <https://github.com/stew675/llama-cpp-rdna-boosts/pull/601> (`@briansp2020`, branch
 `wip/nemochonk-tp-r586`, 11 patches on `wip/nemochonk-tp-r586/`, cut on stock r586).  Assessment on the
@@ -79,7 +81,29 @@ All arms on 3 × R9700 (gfx1201, ROCm 10.2), `HIP_VISIBLE_DEVICES=0,1,2`,
    `GGML_CUDA_FUSE_GDN_CONV_DECODE` (the logs' off arm sets it to 0); only 0002 has no switch.  And
    "everything after 0003 is a fold" understates 0008/0010, which change global RDNA4 defaults.
 
+## Fixes applied at our end (branch `wip/nemochonk-tp-r591`)
+
+The fixed tree is `~/llama.cpp` branch `pr601-fix` (`f050543b8` + fix commit `15d84bb16`), exported as
+[`PR601-FIXES.diff`](PR601-FIXES.diff) (14 files, +46/-29) on top of the 11 PR patches.  Applied so far:
+
+* explicit RDNA4 guards on the new GDN front/tail, GDN epi direct, row-concat cat, tiny-K, HC write and
+  HC write-read-norm paths (the old RESHAPE-form GDN epi and RDNA3_0 row concat keep their existing policy);
+* `ggml_cuda_tiny_k_report` / `ggml_cuda_hc_write_report` gated behind `GGML_CUDA_GDN_EPI_LOG` (verify mode 2
+  still reports, as its own test result); default runs now have clean stderr and the text hash is identical
+  across switches (checked on UD-Q8_K_XL 3-GPU: default == `GGML_CUDA_TINY_K_MM=0` == all-off, `7237543b6dda`);
+* `ggml_set_split_hint` / `ggml_get_split_hint` moved to `ggml-ext.h` and `llama_n_rs_seq_lowered` renamed
+  `llama_n_rs_seq_draft_cap` and moved to `src/llama-ext.h` (the flag's contract is now documented as a hard
+  draft cap, which is what the NemoChonk Meta clamp actually implements);
+* `GGML_CUDA_MMVF_STALL_PAD=0` now disables the site (`8` default, `1` old pad); `ENVIRONMENT.md`/`DIAGNOSTIC.md`
+  §64 added for all 14 new variables.
+
+Still owed before promotion: run the fold gates/census on the UD-Q4_K_XL quant being downloaded
+(`/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/`, which has the quantized weights the folds need),
+finish the NemoChonk tensor-split/Meta-plan gates and `gate-grid-stall-pad.sh`/`gate-mwr-exact.sh` evidence,
+then fold into the existing delivery blocks, run the release gate ladder, and release.
+
 ## Records
 
-PR comment: `#issuecomment-7947894262`.  `WORKLOG.md` 261222.004.  No delivery patch, `release.json`,
-block, gate, knob or release moved.
+Original review comment: `#issuecomment-7947894262`; retraction/plan: `#issuecomment-7948068588`;
+`WORKLOG.md` 261222.004 (rejection) and 261222.005 (retraction + fixes applied).  No delivery patch,
+`release.json`, block, gate, knob or release moved yet.
