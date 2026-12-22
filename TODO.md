@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#492`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#496`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -49,6 +49,10 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
 | **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
 | **491** | gfx1151 default `test-recurrent-state-depth` (with the #589 + #576 test tree) has 7 failures from the reference-band width1↔2 kernel switch: `n_rs_seq=1..7`, `rollback=n_rs_seq`, max diff ~0.149–0.164 | test reference-band / gate policy | **OPEN** — `LLAMA_TEST_RS_EXACT_BAND=all` PASS (0 failures) on gfx1151 and default PASS (0) on gfx1100; gfx1151 default `n_rs_seq=1..7 rollback=n_rs_seq` failures are unchanged pre/post the FA block `0000` diagonal-path fix and are not the FA bug; decide whether to extend the #589 reference-band width table per arch/model (or use `all` on gfx1151) before promoting #589 — §491 |
+| **492** | discussion #600: HIGH-SPEED.md overstates the one-liner on mixed-architecture `-sm tensor` splits (`GGML_CUDA_ALLREDUCE=q8ce` is unavailable there) and omits the small-ubatch/accuracy caveats | docs / HIGH-SPEED contract | **OPEN** — the mixed path serves `multi-ar`/`mixedce`, not `q8ce`; the reporter's RDNA3+RDNA4 `-sm tensor` runs therefore had no q8ce; also document that the one-liner can regress at `-ub 256` and that lossy cost reaches 2.39x plain KLD on RDNA4 single-card — §492 |
+| **493** | HIGH-SPEED one-liner small-ubatch regressions on RDNA4 dense lossy arms (`-ub 256`, especially Q8_0 single-card `-24.9 %`; I8-over-FP8 precedence and the 128-token admission floor) | performance / opt-in tuning | **OPEN** — large-ubatch recovery is confirmed (Qwen4 tensor ub2048 +12.4 %, Glimmer layer ub2048 +9.4 %), but at ub256 HIGH-SPEED is median -2.9 % (min -14.4 %) and -24.9 % on single-card gfx1201 Q8_0; investigate arm admission/precedence/tuning or document `-ub >= 512` as the intended regime — §493 |
+| **494** | discussion #600: attribute and close the r512→r584 default prefill regression (Glimmer layer ub2048 -17.15 %, Qwen4-35B -12.5 % while upstream +9.9 %) | performance / exactness cost / report response | **OPEN** — likely the r555–r569 exactness replacements (A4 exact routed -3.5/-3.8 %, A6 exact BF16 dense -18.4 % pinned, A5 exact F32 seqpar wire ~4-7 % below lossy BF16) plus upstream rebase (-6.3 % on the Glimmer point); reproduce on the maintained tree, confirm the attribution, check for any remaining exact-path recovery beyond `wip/seqpar-gather-overlap/`, and answer discussion #600 — §494 |
+| **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; measure a q8 wire with a cost-record gate or decide not to, and keep ENVIRONMENT/DIAGNOSTIC/HIGH-SPEED consistent — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -484,6 +488,103 @@ MMVF/MMVQ width floors on gfx1151, or promotion of PR #589.
 
 **Record.** `TODO.md` #491 (filed 2026-12-21 with maintainer approval); `WORKLOG.md` 261221.035/.036;
 `wip/fa-rdna3-head256-noncausal/README.md`.
+
+
+### 492. discussion #600: HIGH-SPEED.md mixed-architecture `q8ce` and caveat corrections
+
+**What the row is.**  The r512→r584 multi-arch report (`discussions/600`, @kapitalmouse) found that the
+`HIGH-SPEED.md` copy-paste one-liner is not fully effective on a mixed-architecture `-sm tensor` split and that
+its trade-offs need to be stated more precisely.  The mixed-arch path in `patches/0016` (r454/r461) serves the
+`multi-ar` module or `mixedce`, because `ce`/`q8ce`/`internal` launch kernels that do not exist for a foreign
+architecture; a non-`auto` `GGML_CUDA_ALLREDUCE` value logs
+`GGML_CUDA_ALLREDUCE=<arm> is not available for a split across backend libraries` and the mixed arm runs
+instead.  `ENVIRONMENT.md` §6 and `DIAGNOSTIC.md` §46 already document the unavailability, but `HIGH-SPEED.md`
+currently says only that the same line is "safe on every supported box" and that the multi-GPU arm is inert on a
+single device; it does not say that `q8ce` is unavailable on a mixed-arch tensor split.
+
+**Evidence (report, r584 / r512→r584).**  The reporter's mixed RDNA4 (RX 9070 XT, gfx1201) + RDNA3 (RX 7900 XTX,
+gfx1100) runs used `-sm tensor`, so `q8ce` was a no-op there; the same report measured HIGH-SPEED correctness
+cost at `0.92x–2.39x` plain KLD (the 2.39x is minicpm-2b on single-card gfx1201: 0.000954 → 0.002278, same-top-p
+98.24 → 96.67 %), and its prefill table shows the one-liner is not uniformly positive at `-ub 256`.
+
+**Next action (docs).**  Update `HIGH-SPEED.md` to state the mixed-architecture `-sm tensor` constraint (where
+`GGML_CUDA_ALLREDUCE=q8ce` is unavailable and the mixed transport is `multi-ar`/`mixedce` with its own wire),
+add the measured accuracy ratio/range and the ubatch caveat, and point to `ENVIRONMENT.md` §6 /
+`DIAGNOSTIC.md` §46 for the mixed-arch arm table.  No delivery patch change is implied by this row.
+
+**Record.**  `TODO.md` #492 (filed 2026-12-22 with maintainer approval); discussion #600; `WORKLOG.md`
+261222.014; `patches/0016` (mixed-architecture comm domain); `ENVIRONMENT.md` §6; `DIAGNOSTIC.md` §46.
+
+### 493. HIGH-SPEED one-liner small-ubatch regressions on RDNA4 dense lossy arms
+
+**What the row is.**  In the report's prefill grid the HIGH-SPEED one-liner is a win at `-ub 512`/`2048` on most
+model/split combinations, but at `-ub 256` it is negative overall (median `-2.92 %`, range `-14.44 %..+0.82 %`)
+and worst on single-card gfx1201 Q8_0 (`minicpm-2b ROCm0 -ub 256`: 10981 → 8242 t/s, `-24.9 %`; `-ub 512` also
+`-6.7 %`, while `-ub 2048` is `+14.5 %`).  Multi-GPU minicpm layer Q8_0 at ub256 is `-11.6 %`/`-14.4 %`.  The
+`HIGH-SPEED.md` one-liner enables both `GGML_CUDA_MMB_FP8=1` and `GGML_CUDA_MMB_I8=1`; the document itself records
+that I8 takes precedence over FP8 when both are set, and that FP8 is faster on Q8_0 / `UD-Q4_K_M`.  Both arms
+admit from `T >= 128` (`GGML_CUDA_MMB_FP8_MIN_T` / `GGML_CUDA_MMB_I8_MIN_T`), so `-ub 256` launches them, and the
+legacy BF16 dense arm (`GGML_CUDA_MMB_BF16_LEGACY=1`, RDNA4 + pinned `ROCBLAS_USE_HIPBLASLT=0`) is also in the
+one-liner.  This row separates the tuning decision from the documentation correction in #492.
+
+**Evidence.**  Discussion #600 appendix (r584 vs r584-hs grid, 104 rows: `-ub 256` highs and lows as above);
+`ENVIRONMENT.md` §§10.2–10.4 (`MIN_T=128`, I8-over-FP8 precedence); `HIGH-SPEED.md` "RDNA4 dense note";
+`benchmarks/2026-12-12-pr488-mmb-fp8.md` and `benchmarks/2026-12-13-pr497-mmb-i8.md` (large-ubatch cost/record
+points; no `-ub 256` cost record yet).
+
+**Next action.**  Reproduce on gfx1201 at `-ub 128/256/512/2048` with the one-liner parsed arm-by-arm (FP8 only,
+I8 only, both, BF16 legacy, and the `q8_0` model shape) to identify which arm causes the small-ubatch loss, then
+either adjust admission/precedence or tuning (with its cost-record gate) or document the intended `-ub >= 512`
+regime and the arm-precedence workaround in `HIGH-SPEED.md`.  **Re-entry:** any change to `MMB_FP8`/`MMB_I8`
+admission or precedence, or to the HIGH-SPEED guidance.
+
+**Record.**  `TODO.md` #493 (filed 2026-12-22 with maintainer approval); discussion #600; `HIGH-SPEED.md`;
+`ENVIRONMENT.md` §§10.2–10.4; `WORKLOG.md` 261222.014.
+
+### 494. discussion #600: attribute and close the r512→r584 default prefill regression
+
+**What the row is.**  The report measures two large fork-vs-fork prefill drops from r512 to r584:
+Glimmer `pp2048 -ub 2048 -sm layer`: 1662.49 → 1377.36 t/s (`-17.15 %`; upstream itself 1327.53 → 1306.72,
+`-6.3 %`; HIGH-SPEED reaches 1607, `+12.3 %` over r584); Qwen4-35B: 3723.94 → 3258.43 (`-12.5 %`) while upstream
+improved 2990 → 3288 (`+9.9 %`); HIGH-SPEED recovers Qwen4 tensor ub2048 `+12.4 %` (3582 → 4025, within 1.5 % of
+r512).  r512→r584 spans the r555–r569 correctness-audit resolutions that made the default exact paths bit-identical
+and moved the old lossy arms to opt-in: A4 exact routed-expert 3.5–3.8 % below the old f16 arm; A6 exact-order
+BF16 dense 18.4 % below the legacy WMMA arm (pinned mode); A5 exact F32 seqpar gather wire ~4.1–7.3 % below the
+BF16 wire on the recorded points; plus the upstream rebase's own movement.  Glimmer/Qwen4 dense layers also recover
+under the HIGH-SPEED lossy arms.
+
+**Next action.**  Reproduce the two points on the maintained tree (or the reporter's models where available),
+record the arm-by-arm A/B (default vs each opt-in lossy arm vs the recorded r512 build where practical), confirm
+that the regression is the documented exactness cost plus upstream rebase and not an unintended kernel regression,
+and state the attribution in the discussion response.  Check whether any exact-path recovery remains beyond the
+open `wip/seqpar-gather-overlap/` (A6's scalar FMA ceiling and A4's exact-cost record are already measured);
+record anything new in `benchmarks/`.  **Re-entry:** any change to A4/A5/A6 default arithmetic, `gate-prefill-logits`,
+or a new measurement of the r512→r584 points.
+
+**Record.**  `TODO.md` #494 (filed 2026-12-22 with maintainer approval); discussion #600; `RESOLUTION-A4-EXACT.md`,
+`RESOLUTION-A5.md`, `RESOLUTION-A6.md`; `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
+`benchmarks/2026-12-19-seqpar-f32-exact.md`, `benchmarks/2026-12-19-mmb-bf16-exact-order.md`; `WORKLOG.md`
+261222.014.
+
+### 495. evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`mixedce`/`multi-ar`)
+
+**What the row is.**  The reporter noted that `q8ce` is a no-op on their mixed-architecture `-sm tensor` build and
+suggested either updating `HIGH-SPEED.md` or enabling q8ce for multi-architecture all-reduce.  Today the mixed-arch
+comm domain (`patches/0016`, r454/r461) runs the `multi-ar` module when available, else `mixedce` over a peer DMA
+with a bf16 wire (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32` selects FP32); `ce`/`q8ce`/`internal` are refused on a mixed
+set because their kernels do not exist for a foreign architecture.  A mixed-arch lossy 8-bit wire would need its
+own implementation (the `q8ce` Hadamard/`q8_0` wire lives in the hosting library's copy-engine path) and a
+cost-record gate, or an explicit decision to keep the mixed path exact-only.
+
+**Next action.**  Decide whether to prototype/measure a q8 wire for `mixedce` (and/or the `multi-ar` module) against
+the mixed FP32/bf16 arms with a cost-record gate (KLD + pp2048 on a homogeneous oracle, since mixed greedy text is
+not reproducible), or record the mixed-arch exact-only wire as an accepted limitation.  Until a decision, keep
+`HIGH-SPEED.md` explicit that `GGML_CUDA_ALLREDUCE=q8ce` does not cover mixed-architecture splits (see #492).
+**Re-entry:** any change to the mixed comm transport or its wire, or a reporter request for a lossy mixed-arch
+arm.
+
+**Record.**  `TODO.md` #495 (filed 2026-12-22 with maintainer approval); discussion #600; `patches/0016`
+(mixed-architecture comm domain); `ENVIRONMENT.md` §6 / §46; `DIAGNOSTIC.md` §46; `WORKLOG.md` 261222.014.
 
 ---
 

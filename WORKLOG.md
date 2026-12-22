@@ -16,6 +16,45 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+
+## 261222.014 -- discussion #600 triage: four TODO action items filed (HIGH-SPEED docs, small-ubatch tuning, exactness-cost attribution, mixed-arch q8 wire)
+
+**What changed (records only; no delivery patch, block, tree or gate change).**  Read and triaged the
+`r512=>r584 Multi-Arch Correctness & Speed Pass` report in
+[discussion #600](https://github.com/stew675/llama-cpp-rdna-boosts/discussions/600) (@kapitalmouse), and filed
+four `TODO.md` rows with the maintainer's approval (`#492`-`#495`, next free handle `#496`):
+
+* **#492** — `HIGH-SPEED.md` corrections: `GGML_CUDA_ALLREDUCE=q8ce` is unavailable on a mixed-architecture
+  `-sm tensor` split (the mixed path runs the `multi-ar` module or `mixedce`, per r454/r461 and `patches/0016`;
+  `ENVIRONMENT.md` §6 / `DIAGNOSTIC.md` §46 already say so, HIGH-SPEED.md does not), plus the ubatch and
+  accuracy caveats.
+* **#493** — HIGH-SPEED one-liner small-ubatch regressions: at `-ub 256` the report reads median `-2.92 %`
+  (range `-14.44..+0.82 %`), worst on single-card gfx1201 Q8_0 (`minicpm-2b` `-24.9 %`); the one-liner sets
+  both `GGML_CUDA_MMB_I8=1` and `GGML_CUDA_MMB_FP8=1` (I8 precedence, 128-token floors) and `MMB_BF16_LEGACY`;
+  reproduce arm-by-arm and tune/admit or document `-ub >= 512`.
+* **#494** — r512→r584 default prefill regression attribution (Glimmer layer ub2048 `-17.15 %` with upstream
+  itself `-6.3 %`; Qwen4-35B `-12.5 %` while upstream `+9.9 %`): likely the documented r555-r569 exactness costs
+  (A4 `-3.5/-3.8 %`, A6 `-18.4 %` pinned, A5 `-4.1/-7.3 %` vs BF16) plus upstream rebase; HIGH-SPEED recovers
+  Qwen4 tensor ub2048 `+12.4 %` and Glimmer layer ub2048 `+12.3 %`; confirm on the maintained tree and reply.
+* **#495** — evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for
+  `mixedce`/`multi-ar`) or record it as an accepted limitation.
+
+**Same-change fix.**  `ENVIRONMENT.md` §6's summary line still said only the RCCL ring can run on a mixed
+`-sm tensor` split; r461 retired the mixed RCCL path and `mixedce`/`multi-ar` replaced it (`DIAGNOSTIC.md` §46
+was already correct).  Corrected the line to name `multi-ar`/`mixedce` and keep the `ce`/`q8ce`/`internal`
+unavailability warning.
+
+**Report read.**  The r584 KLD table is against upstream (r584 improved vs r512 across the models, e.g.
+qwen3.8-27b tensor 0.000922 → 0.000451, Glimmer 0.001468 → 0.000473); the delivery's own prefill-logit contract
+is against a recorded base (canonical gate 0.000017 / 99.922 %), and Qwen4-35B's ~0.014 vs upstream is the
+pre-existing family/rounding-order difference, not an r584 regression.  The report confirms mixed-arch `-sm
+tensor` is still the standout delivery win (35-60 % decode on Qwen27B) and that HIGH-SPEED buys back the
+lossy prefill paths at larger ubatch.
+
+**No gate owed.**  Docs/records only (`TODO.md`, `WORKLOG.md`); no patch artifact, build, or GPU arm changed.
+
+**Record.**  `TODO.md` #492-#495; `WORKLOG.md` 261222.014; discussion #600.
+
 ## 261222.013 (r593) -- release actions: tag/push, GitHub Release assets, fork refresh; containers owed on radiance
 
 **Release.**  `release.json` records `v20-6a72ead81-r593` (base `6a72ead81`, 20 official + 1 temporary = 21 default
