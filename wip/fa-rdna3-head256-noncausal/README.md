@@ -1,7 +1,9 @@
 # fa-rdna3-head256-noncausal: FLASH_ATTN_EXT WMMA is non-causal on RDNA3/RDNA3_5
 
-**Status: OPEN, ROOT-CAUSED, fix decision pending (2026-12-21).**  Found while assessing PR #576 / #589 on
-2026-12-21 (`fingon` gfx1100, `halo` gfx1151).  Not part of the delivery yet; no delivery patch has changed.
+**Status: FIXED and folded into block `0000` (r588-prep candidate on the r587 base, 2026-12-21); pending
+maintainer sign-off on `release.json`/tag.**  Found while assessing PR #576 / #589 on 2026-12-21 (`fingon`
+gfx1100, `halo` gfx1151).  The delivery patch set now carries the kernel fix and the permanent
+`tests/test-fa-causal.cpp` regression test; see "Implementation and validation" below.
 
 ## The defect
 
@@ -74,7 +76,7 @@ per query row inside one WMMA.  The options are:
 3. Broader: stand down RDNA3/RDNA3_5 WMMA entirely until option 1 is implemented.
 
 **Decision (maintainer, 2026-12-21):** implement option 1 (the kernel fix preserving the head-256 WMMA
-prefill win); do not take the option 2 stand-down.  Work continues in a fresh session.
+prefill win); do not take the option 2 stand-down.  Implemented and folded into block `0000` — see below.
 
 ## Reproduce
 
@@ -95,3 +97,61 @@ The standalone single-op reproducer is in [`repro/`](repro/README.md).
 
 `#589` test logic is sound; both PRs remain blocked only on this delivery bug (or on the fallback),
 not on contributor work.  `#576` packaging as WIP for credit is accepted.
+
+
+## Implementation and validation (2026-12-21, r587 base)
+
+**Fix (block `0000`, `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `#if defined(RDNA3)` only).**  Each warp's key
+partition checks the staged mask tile: if any key pair is **half-visible** (exactly one of the two keys is
+masked, `<= -1e30`) for any query column of that warp's tile, that warp's VKQ for the whole KV iteration
+takes an out-of-line scalar path (`flash_attn_ext_f16_vkq_scalar_h2` / `_f`, updating `VKQ_C` in place with
+`__hfma2` / `fmaf`); full-live and fully-dead iterations keep the existing WMMA path, and the existing
+dead-row V-zeroing stays.  The probabilities are staged as a half tile in shared memory after `tile_mask`
+(`nbytes_shared_prob` added to `nbytes_shared_total` for RDNA3 when `!swz && nstages <= 1`).  The helpers are
+`__noinline__` on purpose: the inlined first version grew `libggml-hip` by ~285 MB; the out-of-line form adds
+~68 MB.  Arithmetic on the partially masked diagonal iteration differs from the old f16 WMMA path (scalar
+half2/fp32 accumulation); full-live blocks are unchanged.  No new env knob.
+
+**Second defect found and fixed while validating: the path test must read the mask, never the probabilities.**
+The first implementation selected the scalar path when a B probability tile had a mixed zero/non-zero half2.
+That made the whole 8-token warp tile's arithmetic depend on another query column: at widths `>= 32` on
+gfx1100/gfx1151 the model probe changed rows from `8*floor((n-1)/8)` (e.g. n=32 row 24 on, max diff 0.119)
+when only the last token changed, because an underflowed half probability in the last token's column flipped
+the warp-wide choice.  Forcing scalar everywhere, or reading the mask instead of the probabilities, made the
+probe clean.  The shipped test is mask-only and data-independent, so earlier query rows cannot switch paths
+because of a later row's weights.  A model-free underflow sub-case in `test-fa-causal.cpp` reproduces the
+path flip (the old probability-based build fails head-256 rows 24..30; the mask-only build passes).
+
+**Permanent regression test.**  `tests/test-fa-causal.cpp` (in block `0000`, registered in
+`tests/CMakeLists.txt`) is a model-free single-op `FLASH_ATTN_EXT` test: head 256 and 128, GQA 6, widths
+10/16/32, same prefix repeated and with only the last token changed, requiring earlier rows bit-identical and
+repeat bit-identical, plus the underflow path-flip case; skips when no GPU/IGPU backend exists.
+
+**Validation (fixed unless noted).**
+- Extended model probe `LLAMA_TEST_RS_PROBE=1` (probe loop widened to 2..64): **63/63 widths clean** (max
+  diff 0, repeat 0) on `fingon` gfx1100 (Qwen3.8-27B GSQ-RCO IQ3_S) and `halo` gfx1151 (Qwen3.8-27B
+  UD-Q4_K_XL); local gfx1201 clean 2..64; tile control was clean too.  Pre-fix fails at the original partial
+  mask rows; the old probability-based build fails widths `>= 32` as described above.
+- Standalone single-op reproducer (`repro/`): rows 0..8 bit-identical on gfx1100 and gfx1151.
+- `test-fa-causal`: PASS on gfx1100, gfx1151 and local gfx1201; the pre-fix lib fails head-256 nt 10/16/32 and
+  head-128 nt 10/16; the old probability-based lib fails the underflow head-256 case at rows 24..30.
+- `test-backend-ops test -o FLASH_ATTN_EXT`: **7967/7967** on gfx1100 and gfx1151.
+- Prefill-logit KLD fixed vs pre-fix (gate script, `--chunks 40`, pin `ROCBLAS_USE_HIPBLASLT=0`, bases recorded
+  from the pre-fix lib): gfx1100 mean KLD **0.000544 / same-top-p 99.049 %** PASS; gfx1151 **0.000581 /
+  98.922 %** PASS (limits 0.005 / 98 %).
+- `test-recurrent-state-depth` (with the combined #589+#576 test tree): gfx1100 default and
+  `LLAMA_TEST_RS_EXACT_BAND=all` read total failures **0**; gfx1151 `EXACT_BAND=all` reads **0**.  gfx1151
+  **default** still reads **7 failures**, all `n_rs_seq=1..7, rollback=n_rs_seq`, max diff 0.148797..0.163889:
+  these are unchanged pre/post this fix and are the #589 reference-band width1<->2 kernel switch on that
+  arch/model, **not** this FA bug; report before promoting #589.
+- Head-256 WMMA prefill win preserved (`fingon` gfx1100, `llama-bench`, seed unset, f16 KV, `-fa on`, `-r 2`,
+  `ROCBLAS_USE_HIPBLASLT=0`): pp512/pp2048/pp32768 pre-fix **1202.2 / 1198.4 / 1032.9 t/s**, fixed **1193.4 /
+  1182.7 / 991.5 t/s**, tile control (`GGML_CUDA_FA_WMMA_256=0`) **1182.5 / 1160.2 / 862.2 t/s**.  The fixed
+  WMMA path still beats tile by **+15.0 %** at pp32768; the scalar diagonal iteration costs ~4 % at deep
+  context and 0.7-1.3 % at short context vs pre-fix.
+- Delivery fold: block `0000` only (no block added/renumbered, no new env var); `validate-set.sh` PASS on a
+  temporary manifest (r587 base, derived tip `a45d6d954`, tree
+  `af68f2fc7ec2830421549b21eae6431437dbd6d5`), `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK,
+  `check-offline-tests.sh` PASS, `check-windows-paths.sh` safe, rung/credit/windows-portability/macro-brace
+  checks PASS.  **`release.json` is not updated in the fold commit**: bumping it to r588 and tagging/pushing is
+  the maintainer's sign-off step.
