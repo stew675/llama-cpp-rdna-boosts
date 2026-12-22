@@ -44,6 +44,14 @@
 #                   engine line and `staged N of M` with N > 0, and the text must equal sref
 #     ship          `LLAMA_KV_STAGE_HSA=0`: restores the HIP `copy_stream()` fill path; no HSA line, the
 #                   stage still stages N > 0, and the text must equal sref (the kill switch is real)
+#   On RDNA3_0 (gfx1100-1103) the stage is unreachable with the default env: decode uses the TILE kernel
+#   (which ignores the overlapped stage) and prefill uses MMA_F16 with an F16 arena copy (`use_native=false`,
+#   `prefill_stages = !RDNA3_5`).  The three stage arms therefore pin the existing cap
+#   `GGML_CUDA_FA_STAGE_MAX_MB=1` on gfx1100-1103 only: it stops the F16 arena staging so prefill stays on the
+#   native MMA read and `ggml_cuda_kv_stage_begin` runs.  Measured 2026-12-21 on fingon (gfx1100): all three
+#   arms one text `865b41ce941e`, default logs HSA engine `0x2` (available `0x3`) and `staged 919 of 920`, kill
+#   switch has no HSA line, faults 0.  RDNA3_5 (native prefill) and RDNA4 (WMMA decode band) reach the stage
+#   without the pin.
 #   Pool (Flash-Next GSQ-IQ3_XXS + its MTP sidecar, 1 GPU, `-ncmoe 48`, q8_0 KV, `-c 32768`, a 25 763-token
 #   prompt = 6 441 pages of the 4-cell indexer block, MTP depth 4):
 #     pref          no pool + the SPARSE decode arm (`LLAMA_QSA_DENSE_DECODE_UNTIL=0`) -- the arm the pool
@@ -167,8 +175,10 @@
 #   SELFTEST_STRICT        1 = the quarantine control must FAIL on every arch (default 0: an arch in
 #                          SELFTEST_HOLD_VACUOUS_ARCHS may report the driver does not exhibit the hazard)
 #   SELFTEST_HOLD_VACUOUS_ARCHS  arches where the host-mapping hazard has been MEASURED not to reproduce,
-#                          space-separated (default `gfx1151`, measured 2026-11-08).  Add an arch only with a
-#                          measurement; the right answer for an unlisted arch is to investigate, not to list it
+#                          space-separated (default `gfx1151 gfx1100 gfx1201`: gfx1151 measured 2026-11-08,
+#                          gfx1100 and gfx1201 measured 2026-12-21 on ROCm 10.2 -- hold-off PASSes on each).
+#                          Add an arch only with a measurement; the right answer for an unlisted arch is
+#                          to investigate, not to list it
 #   KEEPOUT      log dir (default: mktemp -d)
 #   REUSE        1 = do not run anything; RE-GRADE the logs already in KEEPOUT (the pool arms cost ~5 min, so
 #                a threshold or message change should not need a re-run).  The arms must all be present.
@@ -534,9 +544,9 @@ if [ "$(count wselftest0 'selftest: device 0: FAIL')" -ge 1 ]; then
 elif [ "${SELFTEST_STRICT:-0}" = 1 ]; then
     fail "wselftest0 PASSED with LLAMA_KV_REGION_QUARANTINE=0 on $ST_ARCH and SELFTEST_STRICT=1 is set (the hazard case is vacuous on this driver)"
 else
-    case " ${SELFTEST_HOLD_VACUOUS_ARCHS:-gfx1151} " in
+    case " ${SELFTEST_HOLD_VACUOUS_ARCHS:-gfx1151 gfx1100 gfx1201} " in
         *" $ST_ARCH "*)
-            pass "wselftest0 PASSED with the quarantine hold off on $ST_ARCH -- the hazard does not reproduce on this driver (measured 2026-11-08: halo, gfx1151, the whole flip sequence verifies without the hold).  The primitive is unaffected; the hold is inert here"
+            pass "wselftest0 PASSED with the quarantine hold off on $ST_ARCH -- the hazard does not reproduce on this driver (measured 2026-11-08: halo, gfx1151; 2026-12-21: fingon/gfx1100 and soar/gfx1201 on ROCm 10.2 -- the whole flip sequence verifies without the hold).  The primitive is unaffected; the hold is inert here"
             ;;
         *)
             fail "wselftest0 PASSED with LLAMA_KV_REGION_QUARANTINE=0 on $ST_ARCH: the hazard case no longer distinguishes the hold, so it is not testing anything.  Either the driver changed (verify by hand) or the case needs attention -- re-run with SELFTEST_STRICT=1 to fail this arm unconditionally, and add an arch to SELFTEST_HOLD_VACUOUS_ARCHS only with a measurement"
@@ -606,11 +616,24 @@ fi
 # ===== the stage (block 0014: the window's spilled-prefix fill) ===========================================
 if [ "$DO_WINDOW" = 1 ]; then
     echo "-- stage arms (Qwen3.6-35B-A3B Q4_K_M, q8_0 KV, -ncmoe 22, --kv-window 4096, 70k prompt)"
-    run_arm sref "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE=0 -- \
+    # RDNA3_0 reachability pin (see the header): only gfx1100-1103 need the cap; the other arches are
+    # left on their default env so the gate grades the shipped path there.
+    STAGE_ARCH="$(HIP_VISIBLE_DEVICES=0 "$LLAMA_CLI" --list-devices 2>/dev/null | grep -m1 -oE 'gfx[0-9a-f]+' || true)"
+    STAGE_FORCE_ENV=()
+    case "${STAGE_ARCH:-unknown}" in
+        gfx1100|gfx1101|gfx1102|gfx1103)
+            STAGE_FORCE_ENV=(GGML_CUDA_FA_STAGE_MAX_MB=1)
+            info "stage arch    : $STAGE_ARCH (RDNA3_0: pinning GGML_CUDA_FA_STAGE_MAX_MB=1 so prefill stays on the native MMA read and reaches the stage)"
+            ;;
+        *)
+            info "stage arch    : ${STAGE_ARCH:-unknown}"
+            ;;
+    esac
+    run_arm sref "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE=0 "${STAGE_FORCE_ENV[@]}" -- \
         -fa on -b 2048 -ub 512 -c 131072 -ctk q8_0 -ctv q8_0 -ncmoe 22 --kv-window 4096 || exit 1
-    run_arm shsa "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE_DEBUG=1 -- \
+    run_arm shsa "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE_DEBUG=1 "${STAGE_FORCE_ENV[@]}" -- \
         -fa on -b 2048 -ub 512 -c 131072 -ctk q8_0 -ctv q8_0 -ncmoe 22 --kv-window 4096 || exit 1
-    run_arm ship "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE_HSA=0 LLAMA_KV_STAGE_DEBUG=1 -- \
+    run_arm ship "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE_HSA=0 LLAMA_KV_STAGE_DEBUG=1 "${STAGE_FORCE_ENV[@]}" -- \
         -fa on -b 2048 -ub 512 -c 131072 -ctk q8_0 -ctv q8_0 -ncmoe 22 --kv-window 4096 || exit 1
 
     SREF=$(hash_of sref); SHSA=$(hash_of shsa); SHIP=$(hash_of ship)

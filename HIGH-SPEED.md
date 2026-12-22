@@ -16,7 +16,7 @@ using them in production.
 ## Copy-paste one-liner
 
 ```bash
-export GGML_CUDA_ALLREDUCE=q8ce LLAMA_SEQPAR_GATHER_BF16=1 GGML_CUDA_MMB_BF16_LEGACY=1 GGML_CUDA_MMB_FP8=1 GGML_CUDA_MMB_I8=1 GGML_CUDA_MOE_KQ_F16=1 GGML_CUDA_MOE_KQ_F16_IQ=1 GGML_CUDA_MMB_HC16=1
+export GGML_CUDA_ALLREDUCE=q8ce LLAMA_SEQPAR_GATHER_BF16=1 GGML_CUDA_MMB_BF16_LEGACY=1 GGML_CUDA_MMB_FP8=1 GGML_CUDA_MOE_KQ_F16=1 GGML_CUDA_MOE_KQ_F16_IQ=1 GGML_CUDA_MMB_HC16=1
 ```
 
 Every variable is architecture- and model-gated, so the same line is safe on every supported box: the RDNA4-only
@@ -25,26 +25,45 @@ device.  `GGML_CUDA_MMB_BF16_LEGACY=1` only takes effect on RDNA4 while `ROCBLAS
 Windows, sequence parallelism is off by default, so also set `LLAMA_SEQPAR=1` if you want its qwen4exp prefill
 split (and its bf16 gather wire) there.
 
-**RDNA4 dense note:** `GGML_CUDA_MMB_I8=1` takes precedence over `GGML_CUDA_MMB_FP8=1` when both are set.  I8 is
-faster on `Q6_K` and has better accuracy; drop `GGML_CUDA_MMB_I8=1` to let the FP8 arm run instead (FP8 is faster
-on `Q8_0` and `UD-Q4_K_M`).  They serve the same quantized dense layers.
+**Mixed-architecture `-sm tensor` note:** `GGML_CUDA_ALLREDUCE=q8ce` only applies to a **homogeneous** multi-GPU
+tensor split.  On a split across two per-architecture backend libraries `ce`/`q8ce`/`internal` are unavailable
+(their kernels do not exist for the foreign architecture); the mixed domain runs the `multi-ar` module when
+present, else `mixedce`, and logs the requested arm as unavailable.  See `ENVIRONMENT.md` §6 and `DIAGNOSTIC.md`
+§46.  The single-device and layer-split arms are unaffected.
+
+**RDNA4 dense note (ubatch choice):** `GGML_CUDA_MMB_I8=1` is deliberately **omitted** from the one-liner.  Its
+default admission floor is 128 tokens, but on a single gfx1201 its FWHT quantisation overhead makes it a large
+loss at small ubatches (`pp2048 -ub 256/512`: `-34.5 %` / `-14.7 %` on `Q8_0` vs the exact default) and it only
+beats the exact default from about `-ub 1024`; FP8 is faster than I8 at `-ub <= 1024` on every weight type
+measured and stays a win at every ubatch.  Add I8 explicitly only for a `Q6_K` model at `-ub 2048` (where it wins
+by ~8 % over FP8), e.g. `GGML_CUDA_MMB_I8=1 GGML_CUDA_MMB_I8_MIN_T=1024 GGML_CUDA_MMB_FP8=0`; remember I8 takes
+precedence over `GGML_CUDA_MMB_FP8=1` whenever both are set, so clear FP8 if you want I8.  FP8 is the
+recommended dense arm for `Q8_0`, `Q4_K` and `Q6_K` at `-ub 256` through `-ub 2048`.  Measurements:
+`benchmarks/2026-12-22-high-speed-ubatch.md`.
+
+**Ubatch note:** the one-liner is tuned for `-ub 512` and above (with the current FP8 arm rather than I8 it is
+also a win at `-ub 256` on the measured dense models: `+19.8 %` `Q8_0`, `+29.4 %` `UD-Q4_K_XL`, `+48.4 %`
+`Q6_K` vs the exact default); the dense lossy arms' gain grows with ubatch, and I8 must not be enabled below
+`-ub 1024`.
 
 ## What each option does
 
 | Option | What it does |
 |---|---|
-| `GGML_CUDA_ALLREDUCE=q8ce` | Lossy 8-bit wire for multi-GPU large all-reduce: faster tensor-split prefill, decode unchanged. |
+| `GGML_CUDA_ALLREDUCE=q8ce` | Lossy 8-bit wire for multi-GPU large all-reduce: faster tensor-split prefill, decode unchanged. Homogeneous multi-GPU only; unavailable on a mixed-architecture split. |
 | `LLAMA_SEQPAR_GATHER_BF16=1` | Lossy bf16 wire for sequence-parallel gathers: about 4% faster qwen4exp prefill on non-Windows. |
 | `GGML_CUDA_MMB_BF16_LEGACY=1` | Legacy WMMA BF16 dense path: faster on RDNA4 with `ROCBLAS_USE_HIPBLASLT=0`, lossy. |
 | `GGML_CUDA_MMB_FP8=1` | RDNA4 FP8 E4M3 dense prefill GEMMs: large prefill speedup, lossy; faster on Q8_0/Q4_K_M. |
-| `GGML_CUDA_MMB_I8=1` | RDNA4 FWHT int8 dense prefill GEMMs: large speedup, lossy, better accuracy; faster on Q6_K. |
+| `GGML_CUDA_MMB_I8=1` | RDNA4 FWHT int8 dense prefill GEMMs: large speedup, lossy, better accuracy; faster on Q6_K at `-ub 2048`. Not in the one-liner: loses at small ubatches below `-ub 1024` (see the RDNA4 dense note). |
 | `GGML_CUDA_MOE_KQ_F16=1` | Legacy f16 WMMA for routed Q4_K/Q5_K/Q6_K experts: faster prefill, lossy. |
 | `GGML_CUDA_MOE_KQ_F16_IQ=1` | Legacy f16 WMMA for routed IQ experts: much faster prefill, lossy. |
 | `GGML_CUDA_MMB_HC16=1` | RDNA3_5 hyper-connection BF16 side copies: faster long-prompt prefill, lossy, inert elsewhere. |
 
 The lossy switches above mainly buy **prefill** speed; the delivery's default-on decode paths are already at full
 speed (the routed-expert f16 kernels also serve decode where their shapes match).  Decode is not traded by the
-dense MMB arms, which only activate above their token-count floors (128 or 512 tokens).
+dense MMB arms, which only activate above their token-count floors (128 or 512 tokens).  Typical accuracy cost of
+the one-liner versus the exact default is `0.92x-2.39x` plain KLD; the upper end is a single-card RDNA4 `Q8_0`
+run with the dense lossy arms active (minicpm-2b in discussion #600), so judge correctness on the model you use.
 
 ## Other lossy switches that are NOT in the one-liner
 

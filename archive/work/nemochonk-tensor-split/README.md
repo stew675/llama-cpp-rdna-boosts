@@ -1,13 +1,11 @@
 # nemochonk-tensor-split -- true `-sm tensor` support for NemoChonk (Nano/Flash + MTP draft)
 
-**Status: OPEN -- scoping/implementation plan only (2026-12-21).**  Nothing here is in `patches/`, nothing is
-applied to any checkout, and no block is proposed.  Promotion is a maintainer decision.  This campaign is the
-technical plan for removing the architecture refusal and implementing **true head/column tensor parallelism**
-for `LLM_ARCH_NEMOCHONK`; it explicitly **does not** take the "mirror the expensive tensors" bring-up shortcut.
-No `TODO.md` handle has been taken (a handle needs the maintainer's confirmation first).
+**Status: PROMOTED at r591 (2026-12-22) and ARCHIVED — the NemoChonk `-sm tensor` support, RDNA4 decode folds and the collaborative PR #601 fixes ship in `v20-6a72ead81-r591` (tree `684c9009e93a15bfbb02af804057cadb9f427edb`), folded into existing blocks `0000`/`0003`/`0005`/`0006`/`0007`/`0010`/`0011`/`0012`/`0016` with no new block.  The record below is the historical campaign plan/review; the live record is `WORKLOG.md` 261222.007, `patches/README.md` 261222.007, `INVARIANTS.md` r591 and `benchmarks/2026-12-22-pr601-nemochonk.md`.  This campaign did not take the "mirror the expensive tensors" bring-up shortcut and took no `TODO.md` handle.**
+
 
 Plan: [`PLAN.md`](PLAN.md) (phases, files, oracles, exit criteria, gates).
 Tensor/layout inventory: [`TENSORS.md`](TENSORS.md).
+PR #601 review (not accepted as-is, 2026-12-22): [`PR601-REVIEW.md`](PR601-REVIEW.md).
 
 ## 1. Problem statement and current behaviour
 

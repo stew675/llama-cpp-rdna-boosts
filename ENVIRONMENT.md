@@ -34,7 +34,7 @@ configuration.  The ones worth knowing by heart:
 | `MOE_EXPERT_CACHE_MIB_TOTAL` | unset | the same arena as a **total** over the devices (`--moe-cache-mib` sets it); divided by the split — §1.2 |
 | `GGML_CUDA_SLAB_HEADROOM_MIB` | `1408 + 128 x n_gpu` | VRAM kept outside the slab; raise it at a deep-context `hipBLASLt out of memory` — §1.3 |
 | `LLAMA_DROP_COMPUTE_BUFFERS` | **on** | the wide-prefill compute layout at the prefill→decode transition — §4 |
-| `GGML_CUDA_ALLREDUCE` | `auto` on Linux/HIP | force a multi-GPU arm for a comparison — §6. On a MIXED-ARCHITECTURE `-sm tensor` split only the RCCL ring can run (the other arms launch the hosting library's kernels, which do not exist for a foreign architecture), so `ce`/`q8ce`/`internal` are reported as unavailable there — see `DIAGNOSTIC.md` §46 |
+| `GGML_CUDA_ALLREDUCE` | `auto` on Linux/HIP | force a multi-GPU arm for a comparison — §6. On a MIXED-ARCHITECTURE `-sm tensor` split the per-library arms launch the hosting library's kernels, which do not exist for a foreign architecture, so `ce`/`q8ce`/`internal` are reported as unavailable there; the mixed domain runs the `multi-ar` module when present, else `mixedce` (see `DIAGNOSTIC.md` §46) |
 | `--kv-window`, `--kv-attendance-pool` | **off** | the two placements that make a KV that does not fit fit — §17 |
 | `MOE_HOST_POOL_FRAC` | `80` | pinned host pool as a % of the model's host expert set — §1.2.1 |
 | `LLAMA_SERVER_PREFILL_SKEW`, `-ib` | `1`, `-1` | server prompt admission: the short-prompt preference and the contended cap — §22 |
@@ -539,7 +539,7 @@ to a build without the arm (same logit file sha256, `mean KLD -0.000000`).
 |---|---|---|---|
 | `GGML_CUDA_MMB_I8` | **`0` (off)** | **opt-in (lossy)** | `=1` enables the FWHT-256 / `1x256` signed-int8 WMMA dense prefill path and its fused dense `gate+up+SwiGLU` lane for the six quantized dense layouts.  Unset/`0` leaves the default path, the census, every fusion decision and the greedy text bit-identical.  The gain is a property of the FILE as well as the kernel, and this arm's coverage is wider than §10.3's, so on a dynamic quant it routes layers §10.3 declines: the `MMB_I8_CENSUS` line's per-type counts are what say so. |
 | `GGML_CUDA_MMB_I8_GLU` | **`1` (on when `MMB_I8=1`)** | tuning / kill-switch | The fused dense `gate+up+SwiGLU` int8 WMMA tile, chain-equivalent to the unfused pair (measured `mean KLD 0.000000` / `same top p 100.000 %`).  `=0` keeps the standalone dense int8 GEMMs and disables only the fused lane (the census then reads `glu=0 glu_pairs=0` with `dense` doubled). |
-| `GGML_CUDA_MMB_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the arm.  Below it the prompt stays completely inert (no launch, no census line), which keeps the whole decode/verify band on the pre-existing kernels. |
+| `GGML_CUDA_MMB_I8_MIN_T` | **`128`** | tuning | Minimum token rows `T` admitted to the arm.  Below it the prompt stays completely inert (no launch, no census line), which keeps the whole decode/verify band on the pre-existing kernels.  **Tuning note (r593, discussion #600):** the default 128 is below the measured break-even at small ubatches: on one gfx1201 (`pp2048`) I8 reads `-34.5 %` (`Q8_0`, `-ub 256`), `-14.7 %` (`Q8_0`, `-ub 512`) and `-23.1 %` (`UD-Q4_K_XL`, `-ub 256`) against the exact default, and only becomes a win from `-ub 1024`; prefer `GGML_CUDA_MMB_I8_MIN_T=1024` (or FP8) when using I8 at small ubatches.  See `benchmarks/2026-12-22-high-speed-ubatch.md`. |
 
 *The kill-switch order, the `GGML_CUDA_MMB_LOG=1` census, and the cost-record gate (`scripts/gate-mmb-i8.sh`)
 are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.5.*
@@ -1686,3 +1686,12 @@ end-user tuning.  They are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §62; gate 70 is
 block `0016` cached-token splice that keeps a warm re-sent turn reusable when it is re-tokenized differently.  The
 mechanism, scope and gate 71 (`scripts/gate-server-text-reuse.sh`) are [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §63.
 
+
+## 64. NemoChonk tensor split and decode folds (blocks `0000`/`0003`/`0005`/`0006`/`0007`/`0010`/`0011`/`0012`/`0016`, r591)
+
+The NemoChonk `-sm tensor` split and its RDNA4 decode folds add one tuning value here; the kill-switches,
+A/B arms and diagnostic censuses are in [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §64.
+
+| variable | default | class | what it does |
+|---|---|---|---|
+| `GGML_CUDA_MMVF_STALL_PAD` | `8` | tuning (value) | Padding block rows added to a `mul_mat_vec_f` launch on RDNA4 when `ggml_cuda_grid_stall_pad()` fires (the gfx1201 dispatch-stall workaround, §7.4).  `8` is the measured clean pad for a 513-block 512-row F32 router GEMV; `1` restores the old one-block pad; `0` disables this site (no pad at `mul_mat_vec_f`; `GGML_CUDA_GRID_STALL_PAD=0` still disables every site).  Inert off RDNA4 unless `GGML_CUDA_GRID_STALL_PAD=1` forces the helper on. |

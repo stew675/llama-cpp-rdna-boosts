@@ -31,7 +31,7 @@ still means the same subject after that item is closed and removed from this fil
 
 ## The open list
 
-**Next free handle: `#492`** — take this number for a new row and increment this line.  It is a bookmark, not an
+**Next free handle: `#496`** — take this number for a new row and increment this line.  It is a bookmark, not an
 item: it has no row and no detail section, and the number is a real handle the moment a row takes it.
 
 | # | subject | kind | status |
@@ -39,7 +39,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **474** | correctness-divergence audit follow-up (campaign `archive/work/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A1 resolved at r564 (fused Q6_K hc mixer made bit-identical to the unfused chain and kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS; tg128 +44.8/+28.8/+5.8 % vs `=0`); A3 resolved at r566 (DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain via explicit RN mul/add and non-contracted collapses; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10- and 40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous; exactness cost within noise; opt-in HC16 producer arm remains separate); A4 resolved at r565 (exact INT8-WMMA k-quant routed-expert path default ON, Q4_K/Q5_K/Q6_K; default vs chain 0.000000 / 100.000 % on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in `GGML_CUDA_MOE_KQ_F16=1` at 0.007674 / 97.434 %; +5.3 %/+4.9 % pp512/pp2048 over r564 exact chain, -3.5 %/-3.8 % vs old f16 opt-in; the r555 opt-in revert is superseded); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A2 resolved at r567 (Q8_0-up fused hc mixer bit-identical to the chain default ON: Qwen4 UD-Q4_K_XL in-domain ub8 layer/tensor and STEW675 lowrank-320 -0.000000 / 100.000 %, remote gfx1100/gfx1151 0.000000 / 100.000 %, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS both splits with `mix_op` HARD and census `band320-rows-exact`, cost -1.0 % Qwen4 / +1.2 % STEW675 / -4.4 % gfx1151, BF16-vs-Q8_0 table reconciled; `RESOLUTION-A2.md`); A5 RESOLVED at r569 (exact F32 seqpar gather wire default ON, bit-identical to `LLAMA_SEQPAR=0` across the A5 matrix 0.000000 / 99.990-100.000 %; Qwen4 shared-expert F32 gate fixed with the `ggml_mul_mat_set_full_tokens` full-batch MMB dispatch hint; `LLAMA_SEQPAR_GATHER_BF16=1` kept as opt-in lossy A/B arm; gate-seqpar re-cut PASS, canonical 0.000017 / 99.922 %, validate-set PASS, released as `v20-c4b6890f8-r569` (tag on `f7469e21`, derived tip `617e05cec`, tree `416d7fdd…`, fork refreshed, issue #558 closed) — `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md` / `benchmarks/2026-12-19-seqpar-f32-exact.md`); A6 RESOLVED at r568 (exact-order GSU1 + GSU3 BF16 dense MMB kernels in block 0006 + block 0000 load-time stderr hint, pinned KLD 0.000000 / 99.992 % PASS with candidate .kld byte-identical to the pinned stock base, hipBLASLt-on 0.000000 / 100.000 %, legacy arm reproduces 0.011824 / 96.638 %, greedy all arms `638 chars sha=9bd5ee1fc23e`, width probe PASS maxdiff 0, canonical gate 0.000017 / 99.922 %, remotes A8 -0.000005 / 100.000 % and greedy unchanged, exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %) / old WMMA 3109.6 (-18.4 %); WMMA/dot2 near-exact arms FAIL ~0.013 and were removed; the hint fires by default in llama-cli/perplexity/server on the pinned Flash-Next point, is silent on every negative arm and gfx11, and changes no arithmetic (pinned 0.000000 / 99.992 %, canonical 0.000017 / 99.922 %); final tree 22c63e23 / tip 2601c33a0 / release.json v20-c4b6890f8-r568, validate-set PASS, tagged and pushed — see `RESOLUTION-A6.md` / `benchmarks/2026-12-19-mmb-bf16-exact-order.md`); r567 container verify at 03:52 FAILED 3/6 (r567 tags missing, worker inspection/retry needed); §6 recommendations outstanding — §474 |
+| **474** | correctness-divergence audit follow-up (campaign `archive/work/correctness-audit-2026-12-15/`): triage the Tier A items, fix or decide A8 (non-RDNA4 generic BF16 MMB dense), reconcile the record contradictions and set the default-on numeric policy | correctness audit / policy | **OPEN** — A1 resolved at r564 (fused Q6_K hc mixer made bit-identical to the unfused chain and kept default ON; default vs chain and `LLAMA_HC_MIX_Q6K=0` vs chain both 0.000000 / 100.000 % on gfx1201/gfx1100/gfx1151, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS; tg128 +44.8/+28.8/+5.8 % vs `=0`); A3 resolved at r566 (DSV4_HC_PRE/_POST and the post+rms kernel made bit-identical to the chain via explicit RN mul/add and non-contracted collapses; Qwen4 UD-Q4_K_XL/UD-IQ4_XS layer+tensor default/pre/post/rms0 all 0.000000 / 100.000 % PASS, Flash-Next IQ4_NL PROJFIX 10- and 40-chunk and BF16-hc GSQ-IQ3_XXS 10-chunk 0.000000 / 100.000 %, `dsv4_pre_op`/`dsv4_post_op` HARD in `gate-hc-fusions.sh` PASS both splits, post+rms census non-vacuous; exactness cost within noise; opt-in HC16 producer arm remains separate); A4 resolved at r565 (exact INT8-WMMA k-quant routed-expert path default ON, Q4_K/Q5_K/Q6_K; default vs chain 0.000000 / 100.000 % on Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6; old divergent f16 arm still opt-in `GGML_CUDA_MOE_KQ_F16=1` at 0.007674 / 97.434 %; +5.3 %/+4.9 % pp512/pp2048 over r564 exact chain, -3.5 %/-3.8 % vs old f16 opt-in; the r555 opt-in revert is superseded); A8 resolved at r556 and its Option B exact gfx11 dense path landed default-on at r557 (default PASS -0.000005 / 100.000 % on gfx1100/gfx1151); A7 resolved at r558 and default extended to RDNA3_0 at r559 (exact gfx11 routed MMB IQ4_NL/IQ4_XS path default on gfx1100/gfx1151, other routed types stand down to stock MMQ; default PASS -0.000004 / 100.000 % on both, 1617/1617 `MUL_MAT_ID`; `MMB_ROUTED=0` is the exact fallback); A2 resolved at r567 (Q8_0-up fused hc mixer bit-identical to the chain default ON: Qwen4 UD-Q4_K_XL in-domain ub8 layer/tensor and STEW675 lowrank-320 -0.000000 / 100.000 %, remote gfx1100/gfx1151 0.000000 / 100.000 %, greedy text identical, width probe maxdiff 0, `gate-hc-fusions.sh` PASS both splits with `mix_op` HARD and census `band320-rows-exact`, cost -1.0 % Qwen4 / +1.2 % STEW675 / -4.4 % gfx1151, BF16-vs-Q8_0 table reconciled; `RESOLUTION-A2.md`); A5 RESOLVED at r569 (exact F32 seqpar gather wire default ON, bit-identical to `LLAMA_SEQPAR=0` across the A5 matrix 0.000000 / 99.990-100.000 %; Qwen4 shared-expert F32 gate fixed with the `ggml_mul_mat_set_full_tokens` full-batch MMB dispatch hint; `LLAMA_SEQPAR_GATHER_BF16=1` kept as opt-in lossy A/B arm; gate-seqpar re-cut PASS, canonical 0.000017 / 99.922 %, validate-set PASS, released as `v20-c4b6890f8-r569` (tag on `f7469e21`, derived tip `617e05cec`, tree `416d7fdd…`, fork refreshed, issue #558 closed) — `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md` / `benchmarks/2026-12-19-seqpar-f32-exact.md`); A6 RESOLVED at r568 (exact-order GSU1 + GSU3 BF16 dense MMB kernels in block 0006 + block 0000 load-time stderr hint, pinned KLD 0.000000 / 99.992 % PASS with candidate .kld byte-identical to the pinned stock base, hipBLASLt-on 0.000000 / 100.000 %, legacy arm reproduces 0.011824 / 96.638 %, greedy all arms `638 chars sha=9bd5ee1fc23e`, width probe PASS maxdiff 0, canonical gate 0.000017 / 99.922 %, remotes A8 -0.000005 / 100.000 % and greedy unchanged, exact prefill 2537.4 t/s vs stock 2145.1 (+18.3 %) / old WMMA 3109.6 (-18.4 %); WMMA/dot2 near-exact arms FAIL ~0.013 and were removed; the hint fires by default in llama-cli/perplexity/server on the pinned Flash-Next point, is silent on every negative arm and gfx11, and changes no arithmetic (pinned 0.000000 / 99.992 %, canonical 0.000017 / 99.922 %); final tree 22c63e23 / tip 2601c33a0 / release.json v20-c4b6890f8-r568, validate-set PASS, tagged and pushed — see `RESOLUTION-A6.md` / `benchmarks/2026-12-19-mmb-bf16-exact-order.md`); r567 container verify at 03:52 FAILED 3/6 (r567 tags missing, worker inspection/retry needed); §6 recommendations outstanding; discussion #600 upstream-relative correctness table reviewed 2026-12-22, no r584 regression/new Tier A — §474 |
 | **483** | D403 follow-up: op-level A/B measurement of upstream `79513e8fb` attention-output-gate strided-view hunk on qwen4exp (delivery graph kept) | measurement / correctness policy | **OPEN** — delivery graph (`ggml_cont_2d` gate + 2-D mul) remains the default per D403; the op-level A/B of the upstream hunk is still owed — §483 |
 | **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
 | **485** | `gate-ffn-even-split` 2-device Flash-Next reference anchors went stale on the `6a72ead81` base (`bb750d655dde`/`f9165b1a6bb7` vs recorded `26b5705fa653`/`499b43e3d185`) | gate policy / anchors | **OPEN** — mechanism, four spellings, inertness and refusal/discovery PASS; the two text anchors need a documented re-record (or confirmation that the move is the expected rebase re-baseline, not an arithmetic regression) — §485 |
@@ -49,6 +49,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
 | **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
 | **491** | gfx1151 default `test-recurrent-state-depth` (with the #589 + #576 test tree) has 7 failures from the reference-band width1↔2 kernel switch: `n_rs_seq=1..7`, `rollback=n_rs_seq`, max diff ~0.149–0.164 | test reference-band / gate policy | **OPEN** — `LLAMA_TEST_RS_EXACT_BAND=all` PASS (0 failures) on gfx1151 and default PASS (0) on gfx1100; gfx1151 default `n_rs_seq=1..7 rollback=n_rs_seq` failures are unchanged pre/post the FA block `0000` diagonal-path fix and are not the FA bug; decide whether to extend the #589 reference-band width table per arch/model (or use `all` on gfx1151) before promoting #589 — §491 |
+| **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -277,6 +278,14 @@ left the original Tier A items and every policy recommendation open, and added o
   in its table row.  (The `MOE_KQ_F16` hunk-purity-vs-flip contradiction is resolved by r555.)
 * **§6 recommendations not implemented** — no explicit default-on numeric policy, no Tier A triage for the
   remaining items, no gate instrumentation requiring a default-on over-limit mechanism to name its exception.
+* **Discussion #600 correctness table reviewed (2026-12-22) — no new Tier A item.**  @kapitalmouse's
+  r512→r584 report compared default KLD against upstream (r584 improved on every r512 row, e.g. qwen3.8-27b
+  tensor 0.000922 → 0.000451, Glimmer 0.001468 → 0.000473).  The Qwen4-35B ~0.0147 / 94 % top-p and
+  Qwen27B-layer 0.0030 / 97.45 % rows are upstream-relative family/rounding-order differences (they existed at
+  r512 too), not the delivery's recorded-base prefill-logit gate (canonical 0.000017 / 99.922 % at r593); no code
+  change was made (WORKLOG.md 261222.016, `benchmarks/2026-12-22-discussion600-prefill-attribution.md`).  Record
+  the upstream-relative comparison rule under the default-on numeric policy / record-reconciliation items below;
+  reopen only for a calibrated upstream-relative gate or a recorded-base regression.
 
 **Next actions.**  (1) A6 is signed off and released as `v20-c4b6890f8-r568` (exact-order GSU1+GSU3 plus the
 block-`0000` load-time hint; `RESOLUTION-A6.md`); **A5 is resolved at r569 (local tree ready for maintainer
@@ -309,8 +318,8 @@ reconciled in one table per item; and the policy plus instrumentation exist and 
 for upstream-owned architectures but is **not** adopted in `qwen4exp.cpp`.  The op-level A/B measurement of that
 hunk on qwen4exp was owed at HOP-9 and remained owed through HOP-11/12/13 and the r579 release.
 
-**Evidence / status.** `wip/upstream-rebase-261220/DECISIONS.md` D403 (HOP-9, HOP-11, HOP-12/13 outcomes);
-`wip/upstream-rebase-261220/LEDGER.md` HOP-9 item #116.  qwen4exp MTP target text stays `21760620d4ab`; no
+**Evidence / status.** `archive/work/upstream-rebase-261220/DECISIONS.md` D403 (HOP-9, HOP-11, HOP-12/13 outcomes);
+`archive/work/upstream-rebase-261220/LEDGER.md` HOP-9 item #116.  qwen4exp MTP target text stays `21760620d4ab`; no
 delivery arm or knob was removed.
 
 **Next action.** Build an A/B that swaps only the qwen4exp attention-output-gate hunk (strided view, no `cont`)
@@ -328,7 +337,7 @@ The delivery invariant r401/D109 deliberately compiles the sparse-tile arm out o
 compile-time gates; no `..._tile_shall_use_sparse` symbol in RDNA `.so`).  HOP-8 wrapped upstream's new dispatch
 in the same `defined(GGML_USE_HIP) && defined(GCN)` guard and carried the shared mask-kernel/MMA improvements.
 
-**Evidence / status.** `INVARIANTS.md` r401/D109; `wip/upstream-rebase-261220/DECISIONS.md` D407 (still OPEN);
+**Evidence / status.** `INVARIANTS.md` r401/D109; `archive/work/upstream-rebase-261220/DECISIONS.md` D407 (still OPEN);
 HOP-8 outcome in `LEDGER.md`.  No maintainer decision or measurement has funded the RDNA/CDNA sparse-tile path.
 
 **Next action.** The maintainer decides whether to fund an op-level/FA-matrix measurement of upstream's
@@ -408,7 +417,7 @@ and traces post-concurrency solo compaction, but fails the `E != E1` check (comp
 continuation).  The same failure reproduces on the r578 baseline `fe15904dd` and HOP-4 with the same pin, so it
 is pre-existing on this box and not a r579 regression.  The r579 release recorded it as REPORTED.
 
-**Evidence.** `WORKLOG.md` 261221.001; `wip/upstream-rebase-261220/LEDGER.md` HOP-5/HOP-10 notes; `INVARIANTS.md`
+**Evidence.** `WORKLOG.md` 261221.001; `archive/work/upstream-rebase-261220/LEDGER.md` HOP-5/HOP-10 notes; `INVARIANTS.md`
 r427/park notes; `MANIFESTS.md` gate 8/57.
 
 **Next action.** Decide whether this is an accepted limitation for this box or an oracle defect: reproduce with
@@ -484,6 +493,57 @@ MMVF/MMVQ width floors on gfx1151, or promotion of PR #589.
 
 **Record.** `TODO.md` #491 (filed 2026-12-21 with maintainer approval); `WORKLOG.md` 261221.035/.036;
 `wip/fa-rdna3-head256-noncausal/README.md`.
+
+
+### 495. evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`mixedce`/`multi-ar`)
+
+**What the row is.**  The reporter noted that `q8ce` is a no-op on their mixed-architecture `-sm tensor` build and
+suggested either updating `HIGH-SPEED.md` or enabling q8ce for multi-architecture all-reduce.  Today the mixed-arch
+comm domain (`patches/0016`, r454/r461) runs the `multi-ar` module when available, else `mixedce` over a peer DMA
+with a bf16 wire (`GGML_CUDA_AR_MIXED_CE_WIRE=fp32` selects FP32); `ce`/`q8ce`/`internal` are refused on a mixed
+set because their kernels do not exist for a foreign architecture.  A mixed-arch lossy 8-bit wire would need its
+own implementation (the `q8ce` Hadamard/`q8_0` wire lives in the hosting library's copy-engine path) and a
+cost-record gate, or an explicit decision to keep the mixed path exact-only.
+
+**Next action.**  Decide whether to prototype/measure a q8 wire for `mixedce` (and/or the `multi-ar` module) against
+the mixed FP32/bf16 arms with a cost-record gate (KLD + pp2048 on a homogeneous oracle, since mixed greedy text is
+not reproducible), or record the mixed-arch exact-only wire as an accepted limitation.  Until a decision, keep
+`HIGH-SPEED.md` explicit that `GGML_CUDA_ALLREDUCE=q8ce` does not cover mixed-architecture splits
+(documented there in the #492 correction).
+**Assessment (2026-12-22, no mixed-architecture pair in the current build; WORKLOG.md 261222.017,
+`benchmarks/2026-12-22-mixed-ar-wire-assessment.md`).**
+
+* Fresh r593 sanity on 2x gfx1201 (`Qwen3.8-27B Q8_0`, `-sm tensor`, pp2048/tg64) with the documented
+  homogeneous diagnostic `GGML_CUDA_AR_COMM_STREAM=1 GGML_CUDA_AR_MODULE=0`: mixedce bf16 2721.96 / 29.33 t/s
+  and mixedce fp32 2367.14 / 29.32 t/s vs default chain 2749.12 / 36.17 t/s.  The bf16 wire is worth ~13 %
+  prefill over fp32 and is decode-neutral; mixedce's decode gap is structural (per-rank public-API dispatches),
+  not wire bytes.
+* The `mixedce` fallback stages and sums each foreign rank through the public backend API: `ggml_cpy`
+  f32↔bf16 and `ggml_add` bf16.  There is no generic q8_0/Hadamard add op shared by every backend, so a q8 wire
+  cannot be implemented in `mixedce` itself without new cross-backend ops (out of the AMD-only scope).
+* A q8 mixed wire is therefore module-only (`libggml-multi-ar.so`).  The q8ce kernels live in `ggml-cuda.cu`
+  static device functions, while the module compiles `ggml/src/ggml-hip/multi-ar.cu` + `allreduce-hip.cu`; adding
+  q8 requires moving/porting the kernels into the module source, extending/wire-selecting the module ABI
+  (currently ABI 2 has no wire parameter), covering all three collective forms and q8's `ne % 32`/rank/size
+  fallbacks, a cost-record gate, and mixed-pair validation.  None of that can be validated here now: the current
+  build is gfx1201-only and the box has no usable mixed pair (the gfx1036 iGPU is not served by this build).
+* q8 is lossy and opt-in even on homogeneous sets (`q8ce`); mixedce's shipped bf16 wire is already the same
+  rounding class as the homogeneous bf16 wire (`0.000460` KLD vs fp32, comparable to `0.000474` for ce-bf16 vs
+  fp32).  A mixed q8 wire would be an opt-in high-speed arm, not a default.
+* Recommendation: keep the mixed-architecture path exact-wire (bf16 default, fp32 control) and record this as
+  an accepted limitation rather than porting q8 kernels without mixed hardware to validate/cost-record them.
+  **Future plan (maintainer, 2026-12-22):** at a later date the 7900 XTX (gfx1100) card will be moved back into
+  the single-R9700 box, giving a real gfx1201 + gfx1100 mixed pair; the module-side q8 wire can then be developed
+  and validated there (not now).  Re-entry: that mixed pair becomes available, a per-arch gfx1036/gfx1100/gfx1201
+  pair plus module is built, or a validated contributor patch arrives with a cost record and gate.
+
+**Re-entry:** any change to the mixed comm transport or its wire, or a reporter request for a lossy mixed-arch
+arm.
+
+**Record.**  `TODO.md` #495 (filed 2026-12-22 with maintainer approval; assessed and deferred 2026-12-22);
+discussion #600 (#discussioncomment-20628333); `benchmarks/2026-12-22-mixed-ar-wire-assessment.md`;
+`patches/0016` (mixed-architecture comm domain); `ENVIRONMENT.md` §6 / §46; `DIAGNOSTIC.md` §46; `WORKLOG.md`
+261222.014 / 261222.017 / 261222.018.
 
 ---
 

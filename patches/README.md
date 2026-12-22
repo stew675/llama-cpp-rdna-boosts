@@ -54,6 +54,89 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261222.019 amendment (r594, GitHub issue #605, upstream PR #35314, registers @KI3P and @DanoPTT): the small-K mul_mat path covers NemoChonk's remaining hyper-connection products (`0003`)
+
+**What it carries.**  `ggml/src/ggml-cuda/mm-small-k.cu` and `mm-small-k.cuh` (block `0003`, the rung that owns
+`mm.cu`'s dispatch and the r591 tiny-K F32 arm): the upstream small-K `MUL_MAT` kernel for 2-D products with a tiny
+inner dimension (`K <= 8`, at most 16 rows in `src0`, F32/F16/BF16 weights, F32 activations and output, contiguous K,
+strided rows/columns allowed), one thread per output column.  `mm.cu` includes the header and calls the small-K path
+after `ggml_cuda_mul_mat_tiny_k()` and before `ggml_cuda_mul_mat_cublas()`, under `GGML_CUDA_TINY_K_MM == 1` (mode
+`0` restores cuBLAS for both paths, mode `2` stays the tiny-K bit-verify instrument).  `tests/test-backend-ops/gemm.cpp`
+gains the upstream eval matrix (K in {1,2,3,5,8}, M in {1,3,16}, F32/F16/BF16, limits, strided view, weight scales),
+the issue #605 wide-N read/mix/write cases at N = 6291456 and the NemoChonk perf shapes.
+
+**Why.**  ROCm's rocBLAS leaves part of the output unwritten (and still returns success) when a gfx12 GEMM exceeds
+65536 workgroups (`ROCm/rocm-libraries#14983`).  At 2048 tokens NemoChonk's `hc_*` products have N = 3072*2048 =
+6291456.  The r591 tiny-K F32 arm already covered the F32 read and write shapes, but the BF16 mix shape (some quants
+carry BF16 `hc_*` weights) fell through to `cublasSgemm` and with `ROCBLAS_USE_HIPBLASLT=0` failed the op matrix
+(NMSE 2.0007 against the 5e-4 limit on the 2048-token shape).  The small-K path takes F32/F16/BF16 weights with
+K <= 8 and M <= 16 before cuBLAS/rocBLAS, so the shape class no longer depends on the hipBLASLt workaround.
+
+**Placement.**  Block `0003` only; no block added, renumbered or retired; no new env knob.  The two new files and the
+`mm.cu` dispatch hook plus `tests/test-backend-ops/gemm.cpp` cases are all block `0003` lines.  Closure 3 within
+ratchet 32, block syntax 63, rung reconciliation 0 unexplained / 2 new (the two new files), hub-header churn 0.
+
+**Verified (Linux gfx1201 / ROCm 10.2, tree `214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).**
+Whole-set `all` build rc 0; `validate-set.sh` PASS; `check-shlib-symbols.sh` 16/16.  Reporter shape
+(`ROCBLAS_USE_HIPBLASLT=0`): pre-fix mix BF16 `MUL_MAT` failed NMSE 2.0007; post-fix the issue read/mix/write test
+file at N = 6291456 passes 3/3 under `=0`, and `test-backend-ops test -o MUL_MAT -b ROCm0` reads 3267/3268 under
+`=0` (the one failure is the pre-existing wide f16 K=32, n=2105344 case, outside small-K and passing with `=1` as
+issue #605 notes).  Coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh`
+0.000017 / 99.922 %; GPU journal clean.
+
+**Credit and records.**  @KI3P (upstream PR #35314, commit co-author Aman Gupta) and @DanoPTT (issue #605 report)
+rows in `CONTRIBUTORS.md`; block `0003` commit message r594 paragraph; `benchmarks/2026-12-22-issue-605-small-k.md`;
+`INVARIANTS.md` r594; `WORKLOG.md` 261222.019.  Release `v20-6a72ead81-r594` (tree
+`214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).
+
+### 261222.009 amendment (r592, GitHub issue #603, @katalystnord): the KV stage's first fill can no longer run inside a graph capture (`0016`)
+
+**What it carries.**  `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/fattn.cu` and `ggml/src/ggml-cuda/fattn.cuh`
+(block `0016`, the rung owning the graph-capture compatibility code; rebased onto r591's tree).
+`ggml_cuda_kv_stage_graphs_declined()` used to flip only at the end of the first fill, and `graph_reused` skipped
+`ggml_cuda_graph_check_compability()`, so a decode/verify graph first seen while the spill boundary was still 0 and
+captured after the slide created the ring ran its first fill inside the capture.  `ggml_cuda_kv_stage_ring_resize()` does
+`cudaDeviceSynchronize()`, `ggml_cuda_device_malloc()` and `cudaFree()`, and a dirty mirror refresh synchronises and
+copies synchronously: illegal in a capture, which failed the allocation (`the KV stage ring cannot allocate 16.00 MiB`)
+and invalidated the capture on the reporter's RX 9070 (`operation failed due to a previous error during capture`).  The
+fix: (1) `ggml_cuda_kv_stage_graph_would_stage()` declines capture ahead of the first fill for a graph whose
+`FLASH_ATTN_EXT` node would enter the stage on a live ring, using `ggml_cuda_flash_attn_ext_stage_eligible()` (`fattn.cu`)
+to mirror the launcher's MMA family, native-width band, native-capable K/V and compiled-pair predicates; (2)
+`ggml_cuda_graph_kv_stage_declines()` is evaluated on the `graph_reused` path too; (3) `ggml_cuda_kv_stage_begin()` /
+`ggml_cuda_kv_stage_fill()` refuse a capture and latch `g_kv_stage_capture_hit`, so the next `graph_compute` runs direct.
+The check is skipped when `g_kv_stage_any` is false or a fill has completed, so non-windowed and post-first-fill paths
+pay nothing; a no-spill windowed run keeps its capture/replay census unchanged.
+
+**Placement.**  Block `0016` only; no block added, renumbered or retired; no new env knob.  Closure 3 within ratchet 32,
+block syntax 63, rung reconciliation 0 unexplained / 0 new vs v20-6a72ead81-r591, hub-header churn 0 (the declaration
+lives in `fattn.cuh`, not a hub header).
+
+**Verified (Linux gfx1201 / ROCm 10.2, tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`).**
+Whole-set `all` build rc 0; `validate-set.sh` PASS; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK.  Reporter
+shape (Qwen3.8-27B GSQ-RCO-IQ3_S-mtp, `--kv-window 12288`, q8_0 K/V, MTP n-max 4, 64 greedy tokens,
+`ROCBLAS_USE_HIPBLASLT=0`): 16 139-token arm pre-fix r590 72.95 t/s and wrong text (`437db28b47e597a3`) vs r592 75.99 t/s
+and the stage-off text (`471e297ac15797a9`, stage off 77.07 t/s); deep 41 222-token arm 71.55 t/s (stage off 56.17,
++27 %); no-spill 13 562-token arm 100.81 t/s, text `5567f64e08e1d8d7` and graph census `direct=68 replay=75 capture=4
+properties_changed=2`.  `gate-kv-residency.sh --window-only` PASS (stage `sref == shsa == ship 865b41ce941e`, staged N>0,
+faults 0, HSA engine 0x2; window `be904e86f248`); `gate-graph-replay-width.sh` PASS (w16 1200 tokens 669.4 t/s
+aggregate, w8 0 captures 9..16, `d16 == d8` `30cf5875d710`, pre-fill 21/0).  **Owed / not measured here:** the reporter's
+own RX 9070 abort (the pre-fix binary still completed under `gpu-ballast --leave-free 16` on this driver) and the
+gfx1100/gfx1151 arms; the fix uses the launcher's own predicates and is architecture-independent.
+
+**Credit and records.**  @katalystnord (issue #603) register row in `CONTRIBUTORS.md`; block 0016 commit message r592
+paragraph; `benchmarks/2026-12-22-kv-stage-capture-graphs.md`; `INVARIANTS.md` r592; `WORKLOG.md` 261222.009.  Release
+`v20-6a72ead81-r592` (tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`).
+
+### 261222.007 amendment (r591, contributor PR #601, register @briansp2020): NemoChonk `-sm tensor` + RDNA4 decode folds (`0000` + `0003` + `0005` + `0006` + `0007` + `0010` + `0011` + `0012` + `0016`)
+
+**What it carries.**  The net of the 11-patch PR #601 series + the collaborative review fix batch (26 files, +1789/-37), folded into the existing layers with no block added, renumbered or retired: `0000` (`ggml-ext.h` split-hint declarations, `ggml.c` hint implementation, `ggml-backend-meta.cpp` split-axis CONCAT + split hints, `ggml-backend.cpp` scheduler tiny-K token count); `0003` (`mm.cu`/`mm.cuh` tiny-K F32 matmul dispatch/verify kernel and `mmvf.cu` RDNA4 8-block dispatch pad); `0005` (`unary.cu` GDN tail/front kernels, `mmvq.cu`/`.cuh` GDN direct epi type/row-concat cat); `0006` (`unary.cu`/`.cuh` FFN activation kernel, `mmvq.cu`/`.cuh` `glu_q8_1_mmid_ok`, `mmvq-moe.cu` RDNA4 reduction rows-per-block); `0007` (`unary.cu`/`.cuh` GDN kernel TU and declarations, where `gdn_ng_sq` lives); `0010` (`mm.cu`/`mm.cuh` HC write kernel, `nemochonk.cpp` HC write operand order); `0011` (`norm.cu`/`.cuh` HC read/write-read RMS norm + Q8_1 kernel, `mmvq.cu` conflict-free row-concat elision); `0012` (`gdn-conv.cu`/`.cuh` GDN claim fix, `llama-arch.cpp` HIP sm-tensor gate, `llama-context.cpp` rollback clamp/draft-cap definition, `llama-cparams.h`, `llama-ext.h`, `llama-model.cpp` NemoChonk split policy, `delta-net-base.cpp`/`nemochonk.cpp` split hints); `0016` (`ggml-cuda-try-fuse.cu` all NemoChonk/HC/FFN matchers and dispatcher hooks, `ggml-cuda.cu` graph token count + graph-optimize alloc deps, `server-context.cpp` draft cap).  **Placement was adjusted from the review's suggested mapping only where line ownership and `check-block-closure.py` required it**: the try-fuse TU's last official toucher is `0016`; `gdn-conv.cu` needs `gdn_conv_norm_pair` (`0012`); the row-concat elision uses `ggml_cuda_convert_lookup` (`0011`); `unary.cu` GDN kernels need `gdn_ng_sq` (`0007`); the HC norm matcher needs `norm_q8_1_match`/`norm_q8_1_ranges_ok` (`0011`); `ggml_cuda_graph_n_tokens`/graph-optimize lines are `0016` lines.  Block boundaries unchanged; closure stays 3 within ratchet (no new inversion), block syntax 63, rung reconciliation 0 unexplained / 22 new, hub churn 0 (`mm.cuh` code only; `ggml.h`/`llama.h` unchanged).
+
+**Knobs and docs.**  Fourteen new variables are catalogued in `ENVIRONMENT.md` §64 / `DIAGNOSTIC.md` §64; default-on folds are RDNA4/HIP gated with per-site kill switches, exit censuses are gated behind `GGML_CUDA_GDN_EPI_LOG` (verify mode 2 still reports), and `ggml_set_split_hint`/`ggml_get_split_hint` plus `llama_n_rs_seq_draft_cap` live in the narrow headers.
+
+**Verified (final tree `684c9009e93a15bfbb02af804057cadb9f427edb`, gfx1201 / ROCm 10.2).**  `scripts/gate-nemochonk-tensor-split.sh` (gate 74) **PASS 16/16** with GPU-journal clean: 3-device UD-Q8_K_XL `-sm tensor` plain == MTP-3 text `7237543b6dda`, n-max 6 clamps `6 -> 4`, `test-llama-archs -a nemochonk` 5/5, `test-backend-meta-plan` 32/32; 2-device UD-Q4_K_XL all nine fold censuses fire, default == all-off text `7237543b6dda`, MTP-3 default/all-off `7c30b7613866`, `GGML_CUDA_NC_GDN_VERIFY=0` drops the verify-width lines, default stderr clean.  `gate-grid-stall-pad.sh` PASS (pad-on/off texts `b065f37593b3` / `4ac3a523160f`), `gate-mwr-exact.sh` PASS (census 163/163/0, default==unfused `b3a7772c21b4`; its stale `BEFORE_HASH` `7bc800478d8e` re-baselined to `175fec3fe943` with stock r590 reading the same text on both arms), `gate-prefill-logits.sh` 0.000000 / 100.000 %, coherence Qwen3.5-4B Q8_0 `7e6229b260f6` (1 and 3 GPU), whole-set `all` build rc 0, `check-shlib-symbols.sh` 16/16, `check-gen-docs.sh` OK, `check-offline-tests.sh` PASS, `validate-set.sh` PASS (strict 21/21, tree match), `build-containers.sh --check-module --force` covers all 11 arches.
+
+**Credit.**  @briansp2020 row in `CONTRIBUTORS.md` (`register`); `WORKLOG.md` 261222.007; `INVARIANTS.md` r591; `benchmarks/2026-12-22-pr601-nemochonk.md`; campaign archived at `archive/work/nemochonk-tensor-split/`.
+
 ### 261221.037 amendment (r589, contributor PR #588, register @zhq445078388): shared per-device bounce ring, portable cross-device span ring and live pinned-tier census (`0012`)
 
 **What it carries.**  `ggml/src/ggml-cuda/moe-expert-cache.cu` (block `0012`, last toucher of the host-pool ring lines).  (1) `MOE_HOST_POOL_SHARED_BOUNCE` (default `1`, `=0` restores the per-table rings) replaces the one grow-only pinned bounce ring per table with ONE bounded ring per device shared across every table on it: `bounce_ring_t` is bound in `bounce_acquire`; entries are sized to the device's largest pageable stride; a drained entry is reused, a too-small idle entry is regrown, and a full ring waits on its oldest fitting entry; `MOE_HOST_POOL_BOUNCE_SLOTS` (tuning, default 32, `ENVIRONMENT.md` §1.2.1) caps the ring.  (2) `MOE_HOST_POOL_SHARED_SPAN_RING` (default `1`, `=0` restores per-device rings) makes the coalesced span ring ONE `cudaHostAllocPortable` ring for all devices, with a lazily created event per device (`span_buf_bind_ev`) and a hand-over drain on the previous owner device, pre-sized in `span_buf_ensure` to the largest eligible table chunk (`+ 2 * align`) so a rising table size does not re-pin the ring mid-run.  (3) `g_pinned_tier_bytes` is now **live held** bytes: `pinned_tier_release()` subtracts a freed bounce/span entry on a regrow and at teardown (the host pool is still freed only at model teardown), and the report reads `pinned tier: X MiB held`; always-on exit census lines print the bounce ring (`shared/per-table entries, live MiB, reuses, waits, regrows`) and the span ring (`entries, pinned MiB, cross-device hand-overs`).  The PR's "subtraction leak" wording is corrected: the old monotone cumulative counter was deliberate, not a leak; the live figure is now accurate.
@@ -5095,7 +5178,7 @@ Matched frozen-sidecar Qwen3.6 Q4_K_M + DFlash2 n7, q8_0 KV, `-ncmoe 22`, 128 to
 | 160K / 90112 | 73.06 | **97.76** | 106.83 | `292bd77eaf8117c1` |
 | 240K / 90112 | 61.94 (earlier 58.34) | **84.82** | 103.90 | `742b396ae616f9dd` |
 
-The HSA default selected engine `0x2` (`hsa_amd_memory_copy_engine_status` available mask `0x3`) on gfx1201/ROCm 10.2.  Verified: `scripts/gate-kv-residency.sh` (its new **stage arms**: `sref` vs `shsa` default vs `ship` kill switch must read one text, both stage arms must show `staged N>0`/`faults 0`, default must log the HSA engine and the kill switch must not); window/pool arms pass on this one-R9700 box (the multi-device pool arms fail only because the box has one guardable GPU; the `wselftest0` hold-off arm PASSes on gfx1201's driver and needs `SELFTEST_HOLD_VACUOUS_ARCHS=gfx1201`); `scripts/gate-prefill-logits.sh` **0.000017 / 99.922 %** (unchanged); `scripts/gate-state-pipe.sh` PASS; `validate-set.sh`, `check-shlib-symbols.sh`, `check-gen-docs.sh`, `check-windows-portability.sh` PASS; 70K/`--kv-window 4096` llama-cli arms (`LLAMA_KV_STAGE=0`, default, `LLAMA_KV_STAGE_HSA=0`) read one text `96 chars sha=21855420f42b`; `WORKLOG.md` 261221.033, `INVARIANTS.md` r587, `benchmarks/2026-12-21-kv-stage-hsa.md`.  **Owed:** gfx1100/gfx1151 arms and a real ≥2-GPU `-sm layer` arm (this box has one R9700; the per-device HSA state table is keyed per device and the stage's layer-split support is unchanged, but it is unvalidated here).
+The HSA default selected engine `0x2` (`hsa_amd_memory_copy_engine_status` available mask `0x3`) on gfx1201/ROCm 10.2.  Verified: `scripts/gate-kv-residency.sh` (its **stage arms**: `sref` vs `shsa` default vs `ship` kill switch must read one text, both stage arms must show `staged N>0`/`faults 0`, default must log the HSA engine and the kill switch must not); window/pool arms pass; `scripts/gate-prefill-logits.sh` **0.000017 / 99.922 %** (unchanged); `scripts/gate-state-pipe.sh` PASS; `validate-set.sh`, `check-shlib-symbols.sh`, `check-gen-docs.sh`, `check-windows-portability.sh` PASS; 70K/`--kv-window 4096` llama-cli arms (`LLAMA_KV_STAGE=0`, default, `LLAMA_KV_STAGE_HSA=0`) read one text `96 chars sha=21855420f42b`; `WORKLOG.md` 261221.033, `INVARIANTS.md` r587, `benchmarks/2026-12-21-kv-stage-hsa.md`.  **Multi-host closeout (2026-12-22, tree `ec4b49712c861298375e5a5d4556868c08fc94c1` / tip `e1c8ee3d4`, ROCm 10.2, all build rc 0; no patch change):** `soar` 3×gfx1201 full `gate-kv-residency.sh` PASS including window/stage/pool/pstale/multi-device pool (stage hash `865b41ce941e`, engine `0x2`/`0x3`, staged `639/640`), 3-device and 2-device `-sm layer` stage arms `040c67f10773`/`865b41ce941e` with engines `0x2`/`0x3` on every device and staged `191/192`, `255/256`, `191/192` / `319/320`, 3-device tensor at `-ncmoe 0` (`-ncmoe 22` refused at load by the degenerate host-expert split) and 2-device tensor at `-ncmoe 22` both decline the row split and read resident==spill (`040c67f10773`/`865b41ce941e`), `gate-kv-window-split.sh` PASS, prefill-logit `0.000000 / 100.000 %`, `gate-state-pipe.sh` PASS, shlib 16/16; `halo` gfx1151 `gate-kv-residency.sh --window-only` PASS (stage `865b41ce941e`, engine `0x1`/`0x1`, staged `919/920`, window `be904e86f248`; prefill-logit `0.000571 / 98.892 %`; forced HSA-unavailable fallback logs one WARN and takes the HIP path with same hash/staged/faults 0; shlib 16/16); `fingon` gfx1100 PASS after the gate fix (RDNA3_0 stage unreachable under defaults -- TILE decode ignores the stage, prefill MMA stages F16 -- so `scripts/gate-kv-residency.sh` pins `GGML_CUDA_FA_STAGE_MAX_MB=1` on gfx1100-1103 only, and the measured hold-off-vacuous default list is `gfx1151 gfx1100 gfx1201`; stage `865b41ce941e`, engine `0x2`/`0x3`, staged `919/920`, faults 0; window `2eef5f75fb9d` with `MODEL_WIN` substituted Qwen3.8-27B-UD-Q4_K_M; prefill-logit not runnable -- no recorded base; shlib 16/16).  All GPU journals clean.  The per-device HSA state and the stage's layer-split support are now validated on 2 and 3 devices; no multi-host HSA arm remains owed.
 
 **r571 amendment (issue #571) -- unused GiB/MiB/kiB constants removed and KV warning format fixed.**  `llama-expert-gtt.cpp` / `llama-expert-tier.cpp` drop unused constants; `llama-kv-region.cpp` prints `cost.text` through its own `%s` so the format string consumes every argument.
 *+7124 / −125 · 34 files · absorbed r382 14 (39 %), 12 (22 %)*

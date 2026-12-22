@@ -1,4 +1,4 @@
-From 09ef29d83268d562b46ce9fee7818a08d342b38d Mon Sep 17 00:00:00 2001
+From 1c09a30ab5603f0e6be91c0839d120a4e4603030 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 06/20] rdna-boosts: block 0006: the MoE family: MMB quantized
@@ -237,17 +237,20 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  ggml/src/ggml-cuda/mmq.cu                     |   19 +
  ggml/src/ggml-cuda/mmq.cuh                    |   37 +-
  ggml/src/ggml-cuda/mmvf.cu                    |    3 +
- ggml/src/ggml-cuda/mmvq-moe.cu                |  537 ++
+ ggml/src/ggml-cuda/mmvq-moe.cu                |  548 ++
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   14 +
+ ggml/src/ggml-cuda/mmvq.cu                    |    9 +
+ ggml/src/ggml-cuda/mmvq.cuh                   |    2 +
  ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  430 +-
  ggml/src/ggml-cuda/moe-weighted-reduction.cuh |    3 +
  ggml/src/ggml-cuda/quantize-types.cuh         |    5 +
  ggml/src/ggml-cuda/topk-moe.cu                |  419 +-
  ggml/src/ggml-cuda/topk-moe.cuh               |   14 +
+ ggml/src/ggml-cuda/unary.cu                   |   56 +
  ggml/src/ggml-moe-weighted-reduction.h        |  158 +
  tests/test-backend-ops/fusion.cpp             |    8 +
  tests/test-backend-ops/gemm.cpp               |   24 +
- 24 files changed, 15276 insertions(+), 79 deletions(-)
+ 27 files changed, 15354 insertions(+), 79 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq-f16.cuh
  create mode 100644 ggml/src/ggml-cuda/mmq-moe-kq.cu
@@ -256,10 +259,10 @@ shared-expert gate divergence at the MMB floor crossing (0.020393 KLD -> 0.00000
  create mode 100644 ggml/src/ggml-moe-weighted-reduction.h
 
 diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
-index 8a08d32a4..c60e59374 100644
+index a36a8a416..05ca2e4c3 100644
 --- a/ggml/src/ggml-backend-meta.cpp
 +++ b/ggml/src/ggml-backend-meta.cpp
-@@ -4,6 +4,7 @@
+@@ -5,6 +5,7 @@
  #include "ggml-backend-impl.h"
  #include "ggml-alloc.h"
  #include "ggml-cpp.h"
@@ -267,7 +270,7 @@ index 8a08d32a4..c60e59374 100644
  
  #include <algorithm>
  #include <cassert>
-@@ -173,9 +174,11 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
+@@ -174,9 +175,11 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
      for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
          ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
          if (simple_ev == nullptr) {
@@ -279,7 +282,7 @@ index 8a08d32a4..c60e59374 100644
          ev_ctx->simple_events.push_back(simple_ev);
      }
      return new ggml_backend_event{dev, ev_ctx};
-@@ -272,8 +275,15 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -273,8 +276,15 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
      return true;
  }
  
@@ -295,7 +298,7 @@ index 8a08d32a4..c60e59374 100644
  
  static size_t ggml_backend_meta_device_slab_stage_region(ggml_backend_dev_t dev) {
      // the LARGEST child region: the context only asks "is anything carved?" (to decide a layout drop), and any
-@@ -551,6 +561,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
+@@ -552,6 +562,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
      return margin_pct == SIZE_MAX ? 0 : margin_pct;
  }
  
@@ -394,7 +397,7 @@ index 958ba7936..29d7a7ef8 100644
  }
  bool ggml_cuda_hc_combine_norm_identify(const ggml_cgraph * cgraph, const int i, ggml_cuda_hc_combine_norm_args & args) {
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index c1d0704ae..ebb1dbc26 100644
+index 7cc002e7c..6363b4668 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
 @@ -79,6 +79,10 @@ struct ggml_cuda_mm_fusion_args_device {
@@ -14317,7 +14320,7 @@ index b3a8965c6..5451c324c 100644
      }
  
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index bfea0af10..83cd5c91a 100644
+index ee54c0ac5..2eb4699f0 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
 @@ -8,6 +8,8 @@
@@ -14329,7 +14332,7 @@ index bfea0af10..83cd5c91a 100644
  #include "convert.cuh"
  #include "fwht.cuh"
  
-@@ -1712,6 +1714,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
+@@ -1716,6 +1718,7 @@ int ggml_cuda_shexp_gate_sigmoid_try_fuse(ggml_backend_cuda_context & ctx, const
      const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
      const int64_t nt    = y->ne[1];
      if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !ggml_is_contiguous(w) ||
@@ -14338,10 +14341,10 @@ index bfea0af10..83cd5c91a 100644
              gate->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || gate->ne[0] != 1 || gate->ne[1] != nt ||
              mul->ne[1] != nt || add->ne[0] > INT_MAX ||
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
-index 18a8df381..ae22640b9 100644
+index 18a8df381..35b664ba9 100644
 --- a/ggml/src/ggml-cuda/mmvq-moe.cu
 +++ b/ggml/src/ggml-cuda/mmvq-moe.cu
-@@ -1 +1,538 @@
+@@ -1 +1,549 @@
 +#include "common-context.cuh"
 +#include "common-fastdiv.cuh"
 +#include "common-launch.cuh"
@@ -14802,8 +14805,19 @@ index 18a8df381..ae22640b9 100644
 +    }
 +    // The down + weighted reduction fold costs one counter atomic per block: 8 rows per block quarters them.  Bit-identical
 +    // under the same rule as above, or when n_groups <= 2 (even rows per block keep each row's group assignment).
++    // RDNA4: 4 rows per block where 8 would leave fewer than 32 blocks per multiprocessor (HIP counts WGPs, 32 on an R9700):
++    // NemoChonk-Nano's MXFP4 down (768 rows x 10 experts, 64 K-blocks) goes from 960 to 1920 blocks.
++    // GGML_CUDA_MOE_RED_RPB=2/4/8 forces a value (0: the rule without the RDNA4 step).
 +    if (fusion.red_dst != nullptr && rpb == 2 && n_groups > 0 && (blocks_per_row_x % n_groups == 0 || n_groups <= 2)) {
-+        rpb = 8;
++        static const int red_rpb = [] { const char * e = getenv("GGML_CUDA_MOE_RED_RPB"); return e ? atoi(e) : -1; }();
++        if (red_rpb == 2 || red_rpb == 4 || red_rpb == 8) {
++            rpb = red_rpb;
++        } else if (red_rpb != 0 && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[dev].cc) &&
++                ((int64_t) nrows_x + 7) / 8 * nch < 32 * (int64_t) ggml_cuda_info().devices[dev].nsm) {
++            rpb = 4;
++        } else {
++            rpb = 8;
++        }
 +    }
 +    const int64_t nblocks_rows = (nrows_x + rpb - 1) / rpb;
 +    // Upstream's fused shared-expert lane is the last blockIdx.y column.
@@ -14900,6 +14914,39 @@ index 000000000..b0ecf24c7
 +        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
 +        const uint32_t ncols_dst, const uint32_t ids_stride,
 +        const int warp_size, const int nchannels_dst, cudaStream_t stream);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 1b03c0a82..2f5c690a2 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3988,6 +3988,15 @@ int ggml_cuda_match_shared_expert_try_fuse(ggml_backend_cuda_context & ctx, cons
+     return 5;
+ }
+ 
++// a MUL_MAT_ID consumer of an RDNA4 Q8_1 producer: the conditions under which ggml_cuda_mul_mat_id hands it to the MoE MMVQ
++// path (which quantizes src1 through the Q8_1 cache).  src1->ne[1] is the expert count here, not the batch, so the dense
++// MMVQ band check does not apply.
++bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm) {
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    return GGML_CUDA_CC_IS_RDNA4(cc) && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
++           mm->ne[2] <= get_mmvq_mmid_max_batch(mm->src[0]->type, cc);
++}
++
+ // GLU -> Q8_1: mark an F32 GLU whose consumer is a verify-band mmvq matmul so the GLU launcher also
+ // writes the matmul's Q8_1 blocks into the quantize cache.  GGML_CUDA_FUSE_GLU_Q8_1=0 turns it off.
+ // Always runs (it clears the marking on the context).
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index f1de78d8b..86aaf614d 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -59,6 +59,8 @@ void ggml_cuda_mul_mat_id_weighted_rdna3_5(
+ 
+ // scale_arm: the caller's only fusion is the weight-scale fold (fusion.x_scale), which the MMVQ epilogue applies itself
+ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const bool verify_band = false, const bool scale_arm = false);
++// a MUL_MAT_ID whose src1 the MoE MMVQ path quantizes through the Q8_1 cache (src1->ne[1] = the expert count)
++bool ggml_cuda_glu_q8_1_mmid_ok(const ggml_tensor * mm);
+ 
+ int ggml_cuda_mul_mat_id_weighted_down_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+ 
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 index 1826f02bb..093c1d5c6 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
@@ -16005,6 +16052,70 @@ index d5acbd2a2..48d1b082b 100644
                                    const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
 +                                  const ggml_tensor *             scale,
 +                                  const ggml_cuda_topk_moe_args & args);
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 170d5c88e..1da7dfba1 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -1335,3 +1335,59 @@ int ggml_cuda_scale_unary_try_fuse(ggml_backend_cuda_context & ctx, const ggml_c
+     }
+     return 0;
+ }
++// FFN activation build_relu_clamp + LLM_FFN_RELU_SQR (SCALE -> TANH -> SCALE -> RELU -> SQR) feeding a decode matmul
++// (ggml_cuda_ffn_act_q8_1_try_fuse): softcap_f32's expression, then op_relu_sqr's, stored F32 and quantized to Q8_1 as
++// quantize_q8_1 does (one warp = one 32-block; k is a multiple of 512, so whole blocks and no row padding).
++// y == nullptr: the Q8_1 copy was already written.
++static __global__ void ffn_act_q8_1_kernel(const float * x, const float scale, const float softcap, float * dst,
++        block_q8_1 * y, const int64_t k) {
++    ggml_cuda_pdl_lc();
++    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
++    if (i >= k) {
++        return;
++    }
++    ggml_cuda_pdl_sync();
++    const float v = tanhf(scale * x[i]) * softcap;
++    const float r = fmaxf(v, 0.0f);
++    float xi = r * r;
++    // quantize_q8_1 reads the value back from memory: keep it out of any later contraction
++    asm volatile("" : "+v"(xi));
++    dst[i] = xi;
++    if (y == nullptr) {
++        return;
++    }
++    float amax = fabsf(xi);
++    amax = warp_reduce_max<QK8_1>(amax);
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
++    const int64_t ib  = i / QK8_1;
++    const int     iqs = (int) (i % QK8_1);
++    y[ib].qs[iqs] = q;
++    if (iqs > 0) {
++        return;
++    }
++    y[ib].ds = make_half2(d, d * sum);
++}
++
++void ggml_cuda_ffn_act_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale, const float softcap,
++        ggml_tensor * dst, const ggml_tensor * mm) {
++    bool cached = false;
++    block_q8_1 * y = (block_q8_1 *) ggml_cuda_mm_q8_1_entry(ctx, mm, cached);
++    const int64_t k = ggml_nelements(dst);
++    GGML_ASSERT(k % MATRIX_ROW_PADDING == 0 && mm->src[1]->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_nelements(mm->src[1]) == k);
++    // Stale-source guard (see q8_1_src_range_ok): abort loudly instead of faulting on a reallocated compute buffer.
++    if (!ctx.q8_1_src_range_ok(x, x->data)) {
++        GGML_ABORT("fatal error");
++    }
++    static std::atomic<long long> n_mm{0}, n_mmid{0};
++    static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++    if (log && (mm->op == GGML_OP_MUL_MAT_ID ? n_mmid : n_mm).fetch_add(1) == 0) {
++        fprintf(stderr, "ffn_act_q8_1: %s rows %lld x %lld\n", mm->op == GGML_OP_MUL_MAT_ID ? "MUL_MAT_ID" : "MUL_MAT",
++                (long long) (k / mm->src[1]->ne[0]), (long long) mm->src[1]->ne[0]);
++    }
++    const ggml_cuda_kernel_launch_params lp((dim3) (k / 256), (dim3) 256, 0, ctx.stream());
++    ggml_cuda_kernel_launch(ffn_act_q8_1_kernel, lp, (const float *) x->data, scale, softcap, (float *) dst->data,
++        cached ? nullptr : y, k);
++}
++
 diff --git a/ggml/src/ggml-moe-weighted-reduction.h b/ggml/src/ggml-moe-weighted-reduction.h
 new file mode 100644
 index 000000000..688841d72
@@ -16189,10 +16300,10 @@ index f85a580d3..70c12f199 100644
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17, 81920, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
      test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_K,   GGML_GLU_OP_GEGLU,        150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
 diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
-index 095e9d34e..073481a22 100644
+index a950f54ac..e8323ad3d 100644
 --- a/tests/test-backend-ops/gemm.cpp
 +++ b/tests/test-backend-ops/gemm.cpp
-@@ -1261,18 +1261,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1292,18 +1292,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 1024, 1024, 64, {1, 1}, {1, 1}));
      // The larger grid also reaches the 128x128 tile on gfx1100 (nsm*2 = 96), so both gfx11
      // geometries are exercised at the default min_t on every validated arch.
@@ -16224,7 +16335,7 @@ index 095e9d34e..073481a22 100644
  
      // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
      for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
-@@ -1422,6 +1435,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1453,6 +1466,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      }
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 8, 2, false, 72, 16, 2304));
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 4, 4, false, 72, 16, 2304, 80, false, false, 2));
@@ -16233,7 +16344,7 @@ index 095e9d34e..073481a22 100644
      for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
          test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false,  512, 512, 2048));
          test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, true,   512, 512, 2048));
-@@ -1951,6 +1966,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+@@ -1982,6 +1997,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
      // r558 (A7): routed exact INT8-WMMA IQ4_NL / IQ4_XS -- prefill widths that reach the MMB routed
      // predicate (T >= min_t), skipped slots, both descriptor tile classes (big: 16 experts/4 used ->
      // ~128 rows per expert; small: 512 experts/10 used -> ~10 rows), and the fused gate+up+SwiGLU lane.

@@ -8,7 +8,8 @@ WHY THIS EXISTS
     to one of them invalidates every dependent object just as a code edit does.  Issue #571 measured
     a full-tree rebuild from a recut whose only ggml.h changes were a removed declaration and
     comment/doc edits; INVARIANTS.md r508/r509 fixed the same class inside the CUDA headers by
-    placement.
+    placement.  Issue #604 extended the list to the high-fan-out headers the r589 consumer build
+    exposed (fattn-mma-f16.cuh, common/common.h and the llama model/graph headers).
 
 WHAT IT CHECKS
     The hub header's final content is reconstructed from the previous release tag's patch set and
@@ -18,6 +19,8 @@ WHAT IT CHECKS
         COSMETIC -> FAIL: it buys no behaviour and costs a rebuild.
       * otherwise it is a CODE change -> reported (lines added/removed, and the header's last
         known object fan-out) and allowed, because enum/struct/API changes are sometimes unavoidable.
+    A predicted dirty-object sum (the sum of the individual cone counts for the changed headers,
+    an upper bound because cones overlap) is printed for the re-cut review.
     The check is cheap: only the hub header files are materialised, and patches are filtered with
     `git apply --include=<path>`.
 
@@ -27,6 +30,9 @@ USAGE
     scripts/check-hub-header-churn.py --strict           # fail on ANY hub-header change
     scripts/check-hub-header-churn.py --allow-skip       # exit 0 when no previous tag resolves
     scripts/check-hub-header-churn.py --self-test        # classifier unit test
+
+    The base headers are read from the llama.cpp checkout at ../llama.cpp (release.json.base).
+    A checkout with another name needs LLAMA_FORK=../llama.cpp-rdna (or an absolute path).
 
 EXIT
     0 = no cosmetic churn (or --allow-skip with no previous release), 1 = cosmetic churn (or
@@ -44,8 +50,9 @@ import sys
 import tempfile
 
 # Hub headers: the include-cone roots measured by archive/work/fa-tu-decoupling/tools/rebuild-matrix.sh.
-# The object counts are for ggml-hip on the r569 gfx1201 tree (the matrix is a live measurement; these
-# are informative only and do not gate).
+# The original counts are for ggml-hip on the r569 gfx1201 tree; the issue #604 additions are the
+# fan-out measured by the reporter's r589 consumer build (Windows, gfx1100, 485 compiled objects).
+# The matrix is a live measurement; these are informative only and do not gate.
 HUB_HEADERS = {
     "ggml/include/ggml.h":             "259 objects (100 FA instances)",
     "ggml/include/ggml-backend.h":     "257 objects (100 FA instances)",
@@ -57,7 +64,22 @@ HUB_HEADERS = {
     "ggml/src/ggml-cuda/vecdotq.cuh":        "207 objects",
     "ggml/src/ggml-cuda/mm.cuh":             "57 objects",
     "ggml/src/ggml-cuda/mmq-vec-dot.cuh":    "28 objects",
+    "ggml/src/ggml-cuda/fattn-mma-f16.cuh":  "136 objects (126 mma instances + fattn.cu + band TUs)",
+    "ggml/src/ggml-cuda/quantize.cuh":       "6 objects",
+    "common/common.h":                       "86 objects",
+    "src/llama-graph.h":                     "39 objects",
+    "src/llama-model.h":                     "38 objects",
+    "src/llama-mmap.h":                      "27 objects",
+    "src/llama-model-loader.h":              "20 objects",
+    "src/llama-lazy-reader.h":               "15 objects",
+    "src/models/models.h":                   "14 objects",
 }
+
+
+def object_count(desc: str) -> int | None:
+    """Leading object count in a HUB_HEADERS description, or None for a wide/unmeasured header."""
+    m = re.match(r'\s*(\d+)\s+objects?\b', desc)
+    return int(m.group(1)) if m else None
 
 
 def die(msg: str) -> None:
@@ -215,7 +237,8 @@ def base_hub_files(repo: str, base_rev: str) -> dict[str, str | None]:
     base_sha = base_rev or manifest['base']
     fork = os.environ.get('LLAMA_FORK', os.path.join(os.path.dirname(os.path.abspath(repo)), 'llama.cpp'))
     if not os.path.isdir(os.path.join(fork, '.git')):
-        die(f"no llama.cpp checkout at {fork} to read base {base_sha} (set LLAMA_FORK)")
+        die(f"no llama.cpp checkout at {fork} to read base {base_sha} "
+            f"(set LLAMA_FORK, e.g. LLAMA_FORK=../llama.cpp-rdna)")
     files: dict[str, str | None] = {}
     for rel in HUB_HEADERS:
         p = subprocess.run(['git', '-C', fork, 'show', f'{base_sha}:{rel}'],
@@ -266,12 +289,27 @@ def self_test() -> int:
     if diff_counts(a, c) == (0, 0):
         print("self-test FAIL: token diff counted zero", file=sys.stderr)
         return 1
+    if object_count("136 objects (126 mma instances + fattn.cu + band TUs)") != 136:
+        print("self-test FAIL: object_count did not parse a leading count", file=sys.stderr)
+        return 1
+    if object_count("wide (all llama/src + tools)") is not None:
+        print("self-test FAIL: object_count parsed a wide description", file=sys.stderr)
+        return 1
+    for rel in ("ggml/src/ggml-cuda/fattn-mma-f16.cuh", "common/common.h",
+                "src/llama-graph.h", "src/llama-model.h", "src/llama-mmap.h",
+                "src/llama-model-loader.h", "src/llama-lazy-reader.h",
+                "src/models/models.h", "ggml/src/ggml-cuda/quantize.cuh"):
+        if rel not in HUB_HEADERS:
+            print(f"self-test FAIL: issue #604 hub header missing: {rel}", file=sys.stderr)
+            return 1
     print("self-test OK")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        epilog="Base headers come from ../llama.cpp; for a checkout with another name set "
+               "LLAMA_FORK=../llama.cpp-rdna (or an absolute path).")
     ap.add_argument('--repo', default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument('--old', default=None, help='previous release tag/ref')
     ap.add_argument('--base-rev', default=None, help='sha whose hub headers are the common base (default release.json.base)')
@@ -312,19 +350,31 @@ def main() -> int:
 
     bad = 0
     changed = 0
+    dirty_objects = 0
+    wide_changed = 0
     for rel in sorted(HUB_HEADERS):
         o, n = old_files[rel], new_files[rel]
         if o == n:
             continue
         changed += 1
+        n_obj = object_count(HUB_HEADERS[rel])
+        if n_obj is None:
+            wide_changed += 1
+        else:
+            dirty_objects += n_obj
         if strip_comments_and_space(o) == strip_comments_and_space(n):
             add, dele = diff_counts(o, n)
             print(f"  COSMETIC {rel}: {add} token(s) added, {dele} removed -- only comments/whitespace "
-                  f"changed ({HUB_HEADERS[rel]}).  Restore the header bytes (issue #571).")
+                  f"changed ({HUB_HEADERS[rel]}).  Restore the header bytes (issue #571/#604).")
             bad += 1
         else:
             add, dele = diff_counts(o, n)
             print(f"  code     {rel}: {add} token(s) added, {dele} removed ({HUB_HEADERS[rel]})")
+
+    if changed:
+        note = f" (plus {wide_changed} wide header(s) with no numeric count)" if wide_changed else ""
+        print(f"  predicted dirty-object sum: {dirty_objects}{note} -- sum of the changed headers' "
+              f"individual cones, an upper bound because cones overlap")
 
     if bad:
         print(f"HUB_HEADER_CHURN: FAIL -- {bad} hub header(s) changed cosmetically vs {old}")
