@@ -21,6 +21,44 @@ otherwise look its day up in the index.
 
 
 
+## 261222.020 (r594) -- release actions: tag/push, GitHub Release assets, fork refresh; containers owed on radiance
+
+**Release.**  `release.json` records `v20-6a72ead81-r594` (base `6a72ead81`, 20 official + 1 temporary = 21
+default blocks, tree `214c8860def24c9cecad7f71194b4ddc725faa3b`, derived tip `50d9d8055`).  Release commit
+`561bbae0` on `main` tagged annotated `v20-6a72ead81-r594` and pushed to `origin main` and the tag; the tag-triggered
+GitHub Release published `patches.tar.gz` (sha256 `174c171db6b2abe301ea1ea5e29c77b3af9dab339e97ab2f67d7f4c2ccfd002b`),
+`rdna-boosts-all.patch` (`5527e80df7827836e57df66582d1c4f998c46d65b1afbf3822e586b9e9e028a1`), `release.json`
+(`12df134afbb6820780351322827ca2efaa833d826056f2ed1989935063f1a9bb`) and `SHA256SUMS`
+(`4dd6a3fa12fdc23e1535777186f2f81e71caa4bacc2391a31b5ef9e7942ec1da`).  The `Release patch set` workflow succeeded
+(`51082523139`); the two `Validate delivery set` pushes (`51082519695`, `51082523317`) were in progress at record
+time.
+
+**Validation.**  `scripts/validate-set.sh` PASS on the release tree: strict 21/21 apply, applied tree
+`214c8860def24c9cecad7f71194b4ddc725faa3b` match, 0 unexplained rung changes / 2 new files (`mm-small-k.cu`,
+`mm-small-k.cuh`), closure 3 within ratchet 32, block syntax 63, hub header churn 0, credit 0 debt, Windows
+portability/paths/macro-brace/tree hygiene clean.  Whole-set `all` build rc 0; `check-shlib-symbols.sh` 16/16;
+coherence Qwen3.5-4B Q8_0 `111 chars sha=7e6229b260f6`; canonical `gate-prefill-logits.sh` **0.000017 / 99.922 %**,
+GPU journal clean.  Issue #605 read/mix/write test file at N = 6291456 under `ROCBLAS_USE_HIPBLASLT=0`: 3/3 OK
+(pre-fix BF16 mix case failed NMSE 2.00068); `test-backend-ops test -o MUL_MAT -b ROCm0` under the same pin
+3267/3268 (the one failure is the pre-existing wide f16 K=32 case outside small-K, passing with `=1`).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at base `6a72ead81`,
+tree `214c8860def24c9cecad7f71194b4ddc725faa3b` match, applied tip `50d9d8055` == `release.json.tip`, whole-set
+build rc 0, shared-library symbol check 16/16, coherence gate ran, prefill-logit gate PASS `0.000017 / 99.922 %`
+(build `50d9d8055`) with GPU journal clean; force-with-lease push to `git@github.com:stew675/llama.cpp.git` at
+`50d9d805577cc2fd16c0350180be8a84ddf65769` (`gh api` reads the same); `~/llama.cpp` left clean on `rdna-boosts` @
+`50d9d8055`.
+
+**Containers (owed on radiance).**  `scripts/build-containers.sh --verify-only` after the tag read **3 missing, 0
+stale, 0 module-coverage, 0 unverifiable, 3/6 present**: the two r594 tags are absent and the three moving tags still
+carry digest `1948dea7a214`.  The radiance worker watcher was mid-build of r593 (started 07:30 CST) with r594 queued;
+per the maintainer's instruction this release does not wait for it.  Re-run `--verify-only` once radiance catches up
+and confirm all 6 tags resolve and the module covers the 11 arches.  No full container build was run on the primary
+box.
+
+**Final state.**  Delivery tree clean after this record commit on `main` (tag remains on `561bbae0`); `~/llama.cpp`
+on `rdna-boosts` @ `50d9d8055` (tree `214c8860def24c9cecad7f71194b4ddc725faa3b`).
+
 ## 261222.019 (r594) -- issue #605: upstream small-K mul_mat path ported into block 0003, covering NemoChonk's BF16 mix at large ubatch with hipBLASLt off
 
 **What changed (delivery patch: block `0003` amended; no new block, no renumbering; records/docs).**  Ported
