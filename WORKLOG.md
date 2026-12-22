@@ -18,6 +18,47 @@ otherwise look its day up in the index.
 
 
 
+
+## 261222.016 -- discussion #600: TODO #494 resolved (r512->r584 prefill attribution; no deliverable regression reproduced)
+
+**What changed (records + benchmark record only; no delivery patch, block, tree or gate change).**  Reproduced
+and attributed the two prefill points from discussion #600 (@kapitalmouse) on exact release trees: upstream
+8e821c729, r512 (`bc285e2d`, tip `0a1b92307`), r584 (`c66b4121`, tip `e02fdd77c`), r593 (`95406a8c`, tip
+`7ff751287`), and upstream 6a72ead81 (`llama-bench` builds on ROCm 10.2.0, 2x gfx1201, `-ctk/ctv q8_0 -p 2048
+-b 2048 -ub 2048 -r 3`, Glimmer `-sm layer -ts 16/24`, Qwen4 `-sm tensor -ts 16/24`).  Record:
+`benchmarks/2026-12-22-discussion600-prefill-attribution.md`; `TODO.md` #494 closed.
+
+* **Glimmer 30B UD-Q4_K_XL**: r512 1476.62 -> r584 1471.79 (-0.3 %) -> r593 1470.10 t/s; upstream 8e8 1344.47
+  -> 6a7 1315.97 (-2.1 %).  HIGH-SPEED arms locally: FP8 2181.39 (+48.4 %), I8 2001.89 (+36.2 %), old
+  one-liner 2007.30 (+36.5 %).  No r512->r584 default regression reproduced.
+* **Qwen4-35B-A3B UD-Q4_K_XL**: r512 5805.97 -> r584 5836.13 (+0.5 %) -> r593 5857.87 t/s; upstream 8e8
+  4078.05 -> 6a7 4202.84 (+3.1 %).  HIGH-SPEED old one-liner 6481.90 (+10.7 % over default).  Arm-by-arm on
+  r593: old f16 routed (`MOE_KQ_F16=1`) +5.8 %, BF16 seqpar wire +4.4 %, FP8 dense +3.5 %, `q8ce` -2.0 % (not a
+  win on this homogeneous pair).  No r512->r584 default regression reproduced.
+* **Qwen3.6-35B-A3B UD-Q6_K all-Q6_K proxy**: r512 10355.58 -> r584 10166.79 (-1.8 %) -> r593 10191.37 t/s;
+  `MOE_KQ_F16=1` 10522.85 (+3.2 %), HIGH-SPEED 11693.00 (+12.9 % over r593 default).  Not the reported -12.5 %.
+* **Cross-arch spot check** on remote gfx1100 (`fingon`), Qwen4 Q4_K_S single-card pp2048 ub2048: r513 4414.21
+  vs r593 4361.16 (-1.2 %), no RDNA3 single-arch regression.
+
+**Attribution.**  The reported default regression does not reproduce on the maintained homogeneous gfx1201 box
+(desktop session noted; repeat noise up to ~5-8 % on Qwen4).  The gap between default and HIGH-SPEED is the
+documented opt-in exactness set: A4 exact routed k-quant (old f16 arm), A5 exact F32 seqpar wire (old BF16
+wire), A6 exact BF16 dense pinned arm, and the RDNA4 FP8/I8 dense arms on Glimmer; locally all layers are
+gfx1201, while on the reporter's mixed RDNA3+RDNA4 layer split only the gfx1201 layers can use RDNA4-only FP8/I8
+(consistent with their +9.4 % Glimmer recovery vs +36-48 % here).  The reporter's note that `q8ce` became a no-op
+with their multi-arch build by r584 also suggests their r512/r584 comparison may span a build-shape change (fat
+multi-arch vs per-arch + multi-ar), which changes the mixed tensor all-reduce path; this is not a delivery code
+regression observable here.  Exact-path recovery status: the only open recovery campaign remains
+`wip/seqpar-gather-overlap/` (~4 % A5 F32 link gap); A4 residual 3.5-3.8 % is recorded exactness cost and the
+exact path is +9.6-10.6 % over stock; A6 -18.4 % is at the measured scalar FMA ceiling with no exact WMMA
+alternative; no other lead found.
+
+**TODO state.**  #494 closed (row and detail removed; handle permanent).  #495 (mixed-arch lossy q8 wire decision)
+remains OPEN; no new TODO filed.  No gate owed (records/benchmark only).
+
+**Record.**  `TODO.md` #494 closed; `benchmarks/2026-12-22-discussion600-prefill-attribution.md`; `WORKLOG.md`
+261222.016; discussion #600.
+
 ## 261222.015 -- discussion #600: TODO #492 and #493 resolved (HIGH-SPEED mixed-arch/ubatch guidance; I8 small-ubatch root cause measured)
 
 **What changed (docs + benchmark record only; no delivery patch, block, tree or gate change).**

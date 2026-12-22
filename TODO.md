@@ -49,7 +49,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
 | **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
 | **491** | gfx1151 default `test-recurrent-state-depth` (with the #589 + #576 test tree) has 7 failures from the reference-band width1↔2 kernel switch: `n_rs_seq=1..7`, `rollback=n_rs_seq`, max diff ~0.149–0.164 | test reference-band / gate policy | **OPEN** — `LLAMA_TEST_RS_EXACT_BAND=all` PASS (0 failures) on gfx1151 and default PASS (0) on gfx1100; gfx1151 default `n_rs_seq=1..7 rollback=n_rs_seq` failures are unchanged pre/post the FA block `0000` diagonal-path fix and are not the FA bug; decide whether to extend the #589 reference-band width table per arch/model (or use `all` on gfx1151) before promoting #589 — §491 |
-| **494** | discussion #600: attribute and close the r512→r584 default prefill regression (Glimmer layer ub2048 -17.15 %, Qwen4-35B -12.5 % while upstream +9.9 %) | performance / exactness cost / report response | **OPEN** — likely the r555–r569 exactness replacements (A4 exact routed -3.5/-3.8 %, A6 exact BF16 dense -18.4 % pinned, A5 exact F32 seqpar wire ~4-7 % below lossy BF16) plus upstream rebase (-6.3 % on the Glimmer point); reproduce on the maintained tree, confirm the attribution, check for any remaining exact-path recovery beyond `wip/seqpar-gather-overlap/`, and answer discussion #600 — §494 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; measure a q8 wire with a cost-record gate or decide not to, and keep ENVIRONMENT/DIAGNOSTIC/HIGH-SPEED consistent — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
@@ -487,31 +486,6 @@ MMVF/MMVQ width floors on gfx1151, or promotion of PR #589.
 **Record.** `TODO.md` #491 (filed 2026-12-21 with maintainer approval); `WORKLOG.md` 261221.035/.036;
 `wip/fa-rdna3-head256-noncausal/README.md`.
 
-
-### 494. discussion #600: attribute and close the r512→r584 default prefill regression
-
-**What the row is.**  The report measures two large fork-vs-fork prefill drops from r512 to r584:
-Glimmer `pp2048 -ub 2048 -sm layer`: 1662.49 → 1377.36 t/s (`-17.15 %`; upstream itself 1327.53 → 1306.72,
-`-6.3 %`; HIGH-SPEED reaches 1607, `+12.3 %` over r584); Qwen4-35B: 3723.94 → 3258.43 (`-12.5 %`) while upstream
-improved 2990 → 3288 (`+9.9 %`); HIGH-SPEED recovers Qwen4 tensor ub2048 `+12.4 %` (3582 → 4025, within 1.5 % of
-r512).  r512→r584 spans the r555–r569 correctness-audit resolutions that made the default exact paths bit-identical
-and moved the old lossy arms to opt-in: A4 exact routed-expert 3.5–3.8 % below the old f16 arm; A6 exact-order
-BF16 dense 18.4 % below the legacy WMMA arm (pinned mode); A5 exact F32 seqpar gather wire ~4.1–7.3 % below the
-BF16 wire on the recorded points; plus the upstream rebase's own movement.  Glimmer/Qwen4 dense layers also recover
-under the HIGH-SPEED lossy arms.
-
-**Next action.**  Reproduce the two points on the maintained tree (or the reporter's models where available),
-record the arm-by-arm A/B (default vs each opt-in lossy arm vs the recorded r512 build where practical), confirm
-that the regression is the documented exactness cost plus upstream rebase and not an unintended kernel regression,
-and state the attribution in the discussion response.  Check whether any exact-path recovery remains beyond the
-open `wip/seqpar-gather-overlap/` (A6's scalar FMA ceiling and A4's exact-cost record are already measured);
-record anything new in `benchmarks/`.  **Re-entry:** any change to A4/A5/A6 default arithmetic, `gate-prefill-logits`,
-or a new measurement of the r512→r584 points.
-
-**Record.**  `TODO.md` #494 (filed 2026-12-22 with maintainer approval); discussion #600; `RESOLUTION-A4-EXACT.md`,
-`RESOLUTION-A5.md`, `RESOLUTION-A6.md`; `benchmarks/2026-12-18-moe-kq-f16-exact-default.md`,
-`benchmarks/2026-12-19-seqpar-f32-exact.md`, `benchmarks/2026-12-19-mmb-bf16-exact-order.md`; `WORKLOG.md`
-261222.014.
 
 ### 495. evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`mixedce`/`multi-ar`)
 
