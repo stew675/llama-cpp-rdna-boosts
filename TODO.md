@@ -48,7 +48,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
 | **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
 | **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
-| **491** | gfx1151 default `test-recurrent-state-depth` (with the #589 + #576 test tree) has 7 failures from the reference-band width1↔2 kernel switch: `n_rs_seq=1..7`, `rollback=n_rs_seq`, max diff ~0.149–0.164 | test reference-band / gate policy | **OPEN** — `LLAMA_TEST_RS_EXACT_BAND=all` PASS (0 failures) on gfx1151 and default PASS (0) on gfx1100; gfx1151 default `n_rs_seq=1..7 rollback=n_rs_seq` failures are unchanged pre/post the FA block `0000` diagonal-path fix and are not the FA bug; decide whether to extend the #589 reference-band width table per arch/model (or use `all` on gfx1151) before promoting #589 — §491 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
@@ -467,32 +466,6 @@ record the missing control as an accepted environment limitation with its re-ent
 change to the MoE-cache CLI translation, or availability of a pre-r507 binary.
 
 **Record.** `TODO.md` #490; r579 gate evidence (REPORTED).
-
-
-### 491. gfx1151 default `test-recurrent-state-depth` has 7 pre-existing reference-band failures (`n_rs_seq=1..7, rollback=n_rs_seq`)
-
-**What the row is.**  With the combined PR #589 + #576 `test-recurrent-state-depth.cpp` test tree on gfx1151
-(`halo`, Qwen3.8-27B UD-Q4_K_XL), the default reference-band setting (`LLAMA_TEST_RS_EXACT_BAND` unset = `8,32`)
-fails 7 cases: `n_rs_seq=1..7` with `rollback=n_rs_seq`, max diff `0.148797..0.163889` (the verify-shape cases).
-`LLAMA_TEST_RS_EXACT_BAND=all` reads 0 failures on gfx1151, and gfx1100 (`fingon`, 27B GSQ-RCO IQ3_S) default
-reads 0.  These failures existed before the FA head-256 WMMA non-causality fix (unchanged pre/post it) and are
-attributed to the #589 test's narrow-prefix reference crossing the width1↔2 kernel switch on that arch/model,
-not to the FA block `0000` diagonal-path fix.
-
-**Evidence.**  `WORKLOG.md` 261221.035; `wip/fa-rdna3-head256-noncausal/README.md`; `INVARIANTS.md` r588 item 3;
-gfx1151 runs on `halo` (default 7 failures, `EXACT_BAND=all` 0) and gfx1100 runs on `fingon` (default 0).
-`tests/test-recurrent-state-depth.cpp` top comment documents that the kernel-switch width table is per arch and
-per weight type and that `all` is the arch-neutral same-width check.  PR #589 is still a WIP contribution, not
-folded into `patches/`.
-
-**Next action.**  Before promoting PR #589, decide whether to extend the per-arch/per-weight-type reference-band
-table for gfx1151's Qwen3.8 27B shape (or have gfx1151 use `LLAMA_TEST_RS_EXACT_BAND=all` / record the switch
-point) and document the arm; alternatively record the gfx1151 default as an accepted test-reference-band
-limitation with its re-entry condition.  **Re-entry:** any change to the #589 same-width reference logic, the
-MMVF/MMVQ width floors on gfx1151, or promotion of PR #589.
-
-**Record.** `TODO.md` #491 (filed 2026-12-21 with maintainer approval); `WORKLOG.md` 261221.035/.036;
-`wip/fa-rdna3-head256-noncausal/README.md`.
 
 
 ### 495. evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`mixedce`/`multi-ar`)

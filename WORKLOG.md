@@ -21,6 +21,10 @@ otherwise look its day up in the index.
 
 
 
+## 261222.030 -- TODO #491 closed (maintainer confirmation): PR #589's `LLAMA_TEST_RS_EXACT_BAND=all` default answers the gfx1151 reference-band question
+
+The maintainer confirmed closing `TODO.md` #491.  PR #589 shipped in `v20-6a72ead81-r597` with the same-width reference default `all` (no per-arch/per-weight-type band table), and the final tree's `test-recurrent-state-depth` reads PASS 0 on gfx1151 (`halo`, Qwen3.8-27B Q5_0), gfx1100 (`fingon`) and gfx1201 (default and deep `16,31,63`), so the gfx1151 `n_rs_seq=1..7, rollback=n_rs_seq` reference-band failures no longer exist.  The index row and detail section were removed from `TODO.md` (a closed item is this WORKLOG entry), and the current-state references in `INVARIANTS.md` r597 / `patches/README.md` 261222.028 / `archive/work/rs-depth-reference-r593/RESOLUTION.md` now record the closure.  Docs-only change; no delivery patch, `release.json` or tag changed.
+
 ## 261222.029 (r597) -- release actions: tag/push, GitHub Release assets, fork refresh, container images on radiance; PRs #589 + #576 commented and closed
 
 **Release.**  `release.json` records `v20-6a72ead81-r597` (base `6a72ead81`, 20 official + 1 temporary = 21 default blocks, tree `eb8ae20d9c8f22cca5c2b41c119cdf35f778a198`, derived tip `05281540c`).  Release commit `07d0d1e5` on `main` tagged annotated `v20-6a72ead81-r597` (tag object `c263076e9d8d31f384ee592a4e646c36ebebc011`) and pushed to `origin main` + tag.  The tag-triggered `Validate delivery set` (`51143344514`) and `Release patch set` (`51143344140`) workflows, and the `main` push validate (`51143336410`), all succeeded.  GitHub Release `v20-6a72ead81-r597` published `patches.tar.gz` (sha256 `9064de78de3fa54413458a8a2094d645fe1e1654a255a627758248ebfdf728fe`), `rdna-boosts-all.patch` (`1985cdcb744ff7af8e2bcc1c787b72d8bf244c7c2b444b4e261ae72a1143d934`), `release.json` (`ea8dbd5b74d566cf8db573c2366dc6b6dfd5c2abffdb6d8282e6dfff05f075e4`) and `SHA256SUMS` (`9b2bc9647c6c3d39d81a8e5c2dbd6b85aa7601add0377d48868287cb4a4082b2`).
