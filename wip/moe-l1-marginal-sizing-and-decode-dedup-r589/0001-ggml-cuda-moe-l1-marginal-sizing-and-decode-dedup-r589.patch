@@ -1,0 +1,2470 @@
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache-plan.h b/ggml/src/ggml-cuda/moe-expert-cache-plan.h
+new file mode 100644
+index 000000000..3e106e1de
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-expert-cache-plan.h
+@@ -0,0 +1,708 @@
++#pragma once
++
++// Pure-C++ deterministic helpers for the MoE L1 expert-cache layer slot planner
++// (MOE_EXPERT_CACHE_SIZING) and decode/MTP cross-token routing deduplication
++// (MOE_EXPERT_CACHE_DEDUP).  Kept free of CUDA/HIP headers so CPU unit tests
++// can exercise the exact production algorithms without initializing a GPU.
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <queue>
++#include <utility>
++#include <vector>
++
++static inline int64_t moe_cache_plan_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }
++static inline int64_t moe_cache_plan_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
++
++// Both switches are opt-in (default off) until platform/shape-specific gates exist.
++static constexpr bool moe_cache_sizing_default = false;
++static constexpr bool moe_cache_dedup_default  = false;
++
++struct moe_cache_layer_plan_input {
++    int                   layer     = -1;
++    int                   n_experts = 0;
++    int                   uniform_s = 0;  // legacy uniform slot count for this layer
++    int                   min_s     = 0;  // floor slots guaranteed to this layer (<= cap_s)
++    int                   max_s     = 0;  // optional upper cap (0 => default identity-preserving cap)
++    std::vector<int64_t>  dev_bytes;      // [n_dev] per-slot byte cost on each device owning this layer
++    std::vector<uint64_t> heat;           // [n_experts] decode prior counts for this layer
++};
++
++struct moe_cache_layer_plan_result {
++    bool             applied          = false;
++    std::vector<int> slots;                // [layers.size()] planned slots per layer
++    int              min_slots        = 0;
++    int              med_slots        = 0;
++    int              max_slots        = 0;
++    int              n_identity       = 0; // layers at full residency (slots == n_experts)
++    double           uniform_mass_pct = 0.0;
++    double           planned_mass_pct = 0.0;
++};
++
++// Greedy marginal-mass-per-byte per-layer slot allocation.
++//
++// Each layer's routing frequencies sorted descending are non-increasing, so greedily awarding
++// the next slot to the layer with maximum marginal hit probability per byte
++// (P_L[rank] / sum_d dev_bytes[L][d]) is optimal for the relaxed single-budget fractional
++// problem and a deterministic heuristic once integer slots, floors/caps, heterogeneous
++// `dev_bytes` and multi-device `-sm tensor` budgets are combined (a multi-dimensional
++// knapsack; under `-sm layer` each device has its own independent 1-D budget).  Subject to:
++//   - per-device byte budgets `dev_budget[d]`,
++//   - per-layer floor `min_s <= slots[L] <= cap_s` (decode/verify floor and sticky floors),
++//   - identity-state tracking: a layer that legacy uniform sizing leaves partial
++//     (`uniform_s < n_experts`) is capped at `n_experts - 1` and a layer legacy places at
++//     full residency (`uniform_s >= n_experts`) stays at `n_experts`, so this planner does
++//     not itself flip `t.identity` / shared-expert dispatch relative to `SIZING=0`,
++//   - cross-role / cross-device uniformity within each layer.
++//
++// Returns `applied = false` (leaving legacy uniform sizing untouched) if fewer than 2 layers
++// are eligible, all layers already fit at full residency, no layer has non-zero prior mass,
++// or the floors exceed any device budget.
++static inline moe_cache_layer_plan_result moe_cache_plan_marginal_slots(
++        const std::vector<moe_cache_layer_plan_input> & layers,
++        const std::vector<int64_t> &                    dev_budget) {
++    moe_cache_layer_plan_result res;
++    const size_t n_layers = layers.size();
++    const size_t n_dev    = dev_budget.size();
++    if (n_layers < 2 || n_dev == 0) {
++        return res;
++    }
++
++    bool any_short = false;
++    bool any_heat  = false;
++    std::vector<int>                  cur_slots(n_layers, 0);
++    std::vector<int>                  layer_cap(n_layers, 0);
++    std::vector<int64_t>              remain(dev_budget.begin(), dev_budget.end());
++    std::vector<int64_t>              total_slot_bytes(n_layers, 0);
++    std::vector<std::vector<double>>  sorted_prob(n_layers);
++    std::vector<bool>                 has_heat(n_layers, false);
++
++    for (size_t i = 0; i < n_layers; ++i) {
++        const auto & L = layers[i];
++        if (L.n_experts <= 0 || L.uniform_s <= 0 || L.dev_bytes.size() != n_dev) {
++            return res;
++        }
++        int64_t sb = 0;
++        for (size_t d = 0; d < n_dev; ++d) {
++            if (L.dev_bytes[d] < 0) {
++                return res;
++            }
++            sb += L.dev_bytes[d];
++        }
++        if (sb <= 0) {
++            return res;
++        }
++        total_slot_bytes[i] = sb;
++
++        const bool legacy_identity = L.uniform_s >= L.n_experts;
++        int cap_s   = L.n_experts;
++        int floor_s = L.n_experts;
++        if (!legacy_identity) {
++            any_short = true;
++            const int id_cap = L.n_experts > 1 ? (L.n_experts - 1) : L.n_experts;
++            cap_s = L.max_s > 0
++                  ? (int) moe_cache_plan_min_i64((int64_t) L.max_s, (int64_t) id_cap)
++                  : id_cap;
++            if (cap_s < 1) {
++                cap_s = 1;
++            }
++            floor_s = (int) moe_cache_plan_max_i64(
++                    1, moe_cache_plan_min_i64((int64_t) L.min_s, (int64_t) cap_s));
++        }
++        layer_cap[i] = cap_s;
++        cur_slots[i] = floor_s;
++        for (size_t d = 0; d < n_dev; ++d) {
++            const int64_t need = (int64_t) floor_s * L.dev_bytes[d];
++            if (need > remain[d]) {
++                return res;  // floor infeasible against budget; fail soft to uniform
++            }
++            remain[d] -= need;
++        }
++
++        uint64_t htot = 0;
++        if ((int) L.heat.size() == L.n_experts) {
++            for (uint64_t v : L.heat) {
++                htot += v;
++            }
++        }
++        sorted_prob[i].resize((size_t) L.n_experts, 0.0);
++        if (htot > 0) {
++            any_heat    = true;
++            has_heat[i] = true;
++            std::vector<uint64_t> sh(L.heat.begin(), L.heat.end());
++            std::sort(sh.begin(), sh.end(), std::greater<uint64_t>());
++            const double inv = 1.0 / (double) htot;
++            for (int r = 0; r < L.n_experts; ++r) {
++                sorted_prob[i][(size_t) r] = (double) sh[(size_t) r] * inv;
++            }
++        } else {
++            const double uni_p = 1.0 / (double) L.n_experts;
++            for (int r = 0; r < L.n_experts; ++r) {
++                sorted_prob[i][(size_t) r] = uni_p;
++            }
++        }
++    }
++
++    if (!any_short || !any_heat) {
++        return res;
++    }
++
++    auto can_fit_one = [&](size_t i) -> bool {
++        if (cur_slots[i] >= layer_cap[i]) {
++            return false;
++        }
++        for (size_t d = 0; d < n_dev; ++d) {
++            if (layers[i].dev_bytes[d] > remain[d]) {
++                return false;
++            }
++        }
++        return true;
++    };
++
++    struct heap_item {
++        double gain;
++        int    cur_s;
++        int    layer_id;
++        size_t idx;
++    };
++    struct heap_cmp {
++        bool operator()(const heap_item & a, const heap_item & b) const {
++            if (a.gain != b.gain) {
++                return a.gain < b.gain;  // max-heap by marginal hit prob per byte
++            }
++            if (a.cur_s != b.cur_s) {
++                return a.cur_s > b.cur_s;  // tie-break: spread tied/zero-tail slots evenly across layers
++            }
++            return a.layer_id > b.layer_id;  // deterministic tie-break: lower layer ID first
++        }
++    };
++
++    std::priority_queue<heap_item, std::vector<heap_item>, heap_cmp> pq;
++    for (size_t i = 0; i < n_layers; ++i) {
++        if (can_fit_one(i)) {
++            const double gain = sorted_prob[i][(size_t) cur_slots[i]] / (double) total_slot_bytes[i];
++            pq.push({ gain, cur_slots[i], layers[i].layer, i });
++        }
++    }
++
++    while (!pq.empty()) {
++        const heap_item top = pq.top();
++        pq.pop();
++        const size_t i = top.idx;
++        if (!can_fit_one(i)) {
++            continue;
++        }
++        for (size_t d = 0; d < n_dev; ++d) {
++            remain[d] -= layers[i].dev_bytes[d];
++        }
++        cur_slots[i]++;
++        if (can_fit_one(i)) {
++            const double gain = sorted_prob[i][(size_t) cur_slots[i]] / (double) total_slot_bytes[i];
++            pq.push({ gain, cur_slots[i], layers[i].layer, i });
++        }
++    }
++
++    // Compute summary statistics and expected decode-band mass coverage on the prior.
++    std::vector<int> sorted_s(cur_slots.begin(), cur_slots.end());
++    std::sort(sorted_s.begin(), sorted_s.end());
++
++    int    n_ident     = 0;
++    int    n_heat_lay  = 0;
++    double uni_mass    = 0.0;
++    double plan_mass   = 0.0;
++    for (size_t i = 0; i < n_layers; ++i) {
++        if (cur_slots[i] >= layers[i].n_experts) {
++            n_ident++;
++        }
++        if (has_heat[i]) {
++            n_heat_lay++;
++            const int u_lim = (int) moe_cache_plan_min_i64((int64_t) layers[i].uniform_s, (int64_t) layers[i].n_experts);
++            const int p_lim = (int) moe_cache_plan_min_i64((int64_t) cur_slots[i],        (int64_t) layers[i].n_experts);
++            for (int r = 0; r < u_lim; ++r) {
++                uni_mass += sorted_prob[i][(size_t) r];
++            }
++            for (int r = 0; r < p_lim; ++r) {
++                plan_mass += sorted_prob[i][(size_t) r];
++            }
++        }
++    }
++
++    bool any_changed = false;
++    for (size_t i = 0; i < n_layers; ++i) {
++        const int uniform_eff = (int) moe_cache_plan_min_i64(
++                (int64_t) layers[i].uniform_s, (int64_t) layers[i].n_experts);
++        if (cur_slots[i] != uniform_eff) {
++            any_changed = true;
++            break;
++        }
++    }
++    if (!any_changed) {
++        return res;   // planner ran but did not redistribute: keep the uniform path/label
++    }
++
++    res.applied          = true;
++    res.slots            = std::move(cur_slots);
++    res.min_slots        = sorted_s.front();
++    res.med_slots        = sorted_s[sorted_s.size() / 2];
++    res.max_slots        = sorted_s.back();
++    res.n_identity       = n_ident;
++    res.uniform_mass_pct = n_heat_lay > 0 ? 100.0 * uni_mass  / (double) n_heat_lay : 0.0;
++    res.planned_mass_pct = n_heat_lay > 0 ? 100.0 * plan_mass / (double) n_heat_lay : 0.0;
++    return res;
++}
++
++
++// ---- Shadow SIZING=0 accounting helpers (used by settle_decide_locked, alloc_all_locked, moe_cache_rearm) ----
++
++struct moe_cache_shadow_evict_entry {
++    int  device           = -1;
++    int  expert_bytes     = 0;
++    int  prev_slots       = 0;  // SIZING=1 slots before stand-down
++    int  shadow_cur_slots = 0;  // shadow SIZING=0 slots (0 => not tracked)
++    bool stood_down       = false;
++};
++
++// Shadow SIZING=0 effective slot count per table for the `settle_decide_locked` demand gate.
++// Stood-down tables contribute byte credit to their own (device, expert_bytes) class; a
++// stood-down table is marked shadow-evicted (0) only when that class's credit covers its full
++// shadow byte cost.  Credits never cross expert_bytes classes, and an insufficient remainder is
++// discarded rather than partially crediting the table.
++static inline std::vector<int> moe_cache_shadow_eff_slots(
++        const std::vector<moe_cache_shadow_evict_entry> & entries) {
++    std::map<std::pair<int, int64_t>, int64_t> credit;
++    for (const auto & e : entries) {
++        if (e.stood_down && e.prev_slots > 0 && e.expert_bytes > 0) {
++            credit[std::make_pair(e.device, (int64_t) e.expert_bytes)] +=
++                    (int64_t) e.prev_slots * (int64_t) e.expert_bytes;
++        }
++    }
++    std::vector<int> eff(entries.size(), 0);
++    for (size_t i = 0; i < entries.size(); ++i) {
++        const auto & e = entries[i];
++        if (!e.stood_down) {
++            eff[i] = e.shadow_cur_slots;
++            continue;
++        }
++        if (e.shadow_cur_slots <= 0 || e.expert_bytes <= 0) {
++            eff[i] = 0;
++            continue;
++        }
++        const auto    key  = std::make_pair(e.device, (int64_t) e.expert_bytes);
++        auto          it   = credit.find(key);
++        const int64_t sh_b = (int64_t) e.shadow_cur_slots * (int64_t) e.expert_bytes;
++        if (it != credit.end() && it->second >= sh_b) {
++            it->second -= sh_b;
++            eff[i] = 0;
++        } else {
++            eff[i] = e.shadow_cur_slots;
++            if (it != credit.end()) {
++                it->second = 0;  // discard insufficient remainder; never cross-credit another table
++            }
++        }
++    }
++    return eff;
++}
++
++// Clamp the shadow SIZING=0 slot/settle targets after a re-arm allocation shortfall
++// (`0 <= got < want`).  Only a shadow-touched layer is clamped; an untouched shadow state is
++// preserved.  This is a conservative approximation on shortfall paths (the legacy target can
++// differ from the SIZING=1 target), not a proof of exact equality.
++static inline bool moe_cache_shadow_apply_rearm_shortfall(
++        bool   shadow_touched,
++        int    want,
++        int    got,
++        int &  shadow_cur_slots,
++        int &  shadow_settle_slots) {
++    if (!shadow_touched || want <= 0) {
++        return false;
++    }
++    if (got < 0) {
++        got = 0;
++    }
++    if (got >= want) {
++        return false;
++    }
++    if (shadow_cur_slots > got) {
++        shadow_cur_slots = got;
++    }
++    if (shadow_settle_slots > got) {
++        shadow_settle_slots = got;
++    }
++    return true;
++}
++
++// Conservative shadow SIZING=0 slot estimate after `alloc_all_locked`'s initial allocation.
++// - Without marginal planning the shadow is exactly the achieved uniform allocation (including
++//   any uniform shortfall).
++// - With marginal planning, keep the pre-plan uniform estimate unless THIS layer's allocation
++//   fell short of its plan request; then clamp to the achieved count (never above it).
++static inline int moe_cache_shadow_alloc_slots(
++        int  shadow_uniform,
++        int  achieved_slots,
++        int  plan_requested,
++        bool plan_applied) {
++    if (achieved_slots < 0) {
++        achieved_slots = 0;
++    }
++    if (!plan_applied) {
++        return achieved_slots;
++    }
++    if (plan_requested > 0 && achieved_slots < plan_requested) {
++        return shadow_uniform < achieved_slots ? shadow_uniform : achieved_slots;
++    }
++    return shadow_uniform;
++}
++
++// Teardown census label: never report `marginal` when the planner did not apply.
++static inline const char * moe_cache_sizing_label(bool sizing_applied) {
++    return sizing_applied ? "marginal" : "uniform";
++}
++
++
++// First-appearance order-preserving deduplication of routed expert IDs across a decode/MTP batch.
++// Uses a generation-stamped array (`seen`, `gen`) to avoid per-call heap allocations or O(E) clears.
++static inline void moe_cache_dedup_ids(
++        const std::vector<int32_t> & raw,
++        int                          n_experts,
++        std::vector<uint32_t> &      seen,
++        uint32_t &                   gen,
++        std::vector<int32_t> &       out) {
++    out.clear();
++    if (raw.empty() || n_experts <= 0) {
++        return;
++    }
++    if ((int) seen.size() != n_experts) {
++        seen.assign((size_t) n_experts, 0);
++        gen = 0;
++    }
++    if (++gen == 0) {
++        std::fill(seen.begin(), seen.end(), 0u);
++        gen = 1;
++    }
++    out.reserve(raw.size());
++    for (int32_t e : raw) {
++        if (e >= 0 && e < n_experts && seen[(size_t) e] != gen) {
++            seen[(size_t) e] = gen;
++            out.push_back(e);
++        }
++    }
++}
++
++// Legacy `settle_slots_locked` proportional scaling formula, factored into a pure helper so both
++// the shadow SIZING=0 state machine and fallback re-arm execute the exact same arithmetic.
++static inline int moe_cache_shadow_settle_slots(
++        int    base,
++        int    max_exp,
++        size_t avail_now,
++        size_t ref_avail,
++        bool   asked_less,
++        bool   settle_allow) {
++    if (!settle_allow || base <= 0 || max_exp <= 0 || ref_avail == 0 || avail_now <= ref_avail || asked_less) {
++        return base;
++    }
++    const double ratio = (double) avail_now / (double) ref_avail;
++    int want = (int) ((double) base * ratio);
++    if (want > max_exp) {
++        want = max_exp;
++    }
++    return want > base ? want : base;
++}
++
++// Pure `settle_decide_locked` coverage-gain demand gate helper.  Used by CPU property tests to
++// mirror `settle_decide_locked` exactly against shadow legacy slot counts.
++static inline bool moe_cache_shadow_settle_decide_gain(
++        const std::vector<std::vector<uint64_t>> & layer_heats,
++        const std::vector<int> &                   layer_n_experts,
++        const std::vector<int> &                   layer_eff_slots,
++        double                                     ratio,
++        double                                     min_gain_pp,
++        double *                                   out_gain_pp = nullptr) {
++    if (out_gain_pp != nullptr) {
++        *out_gain_pp = 0.0;
++    }
++    if (ratio <= 1.0 || layer_heats.size() != layer_n_experts.size() ||
++        layer_heats.size() != layer_eff_slots.size()) {
++        return false;
++    }
++    std::vector<uint64_t> mass;
++    uint64_t total    = 0;
++    int64_t  k_sized  = 0;
++    int64_t  k_target = 0;
++    for (size_t i = 0; i < layer_heats.size(); ++i) {
++        const int ne = layer_n_experts[i];
++        if (ne <= 0 || (int) layer_heats[i].size() != ne) {
++            continue;
++        }
++        for (uint64_t v : layer_heats[i]) {
++            mass.push_back(v);
++            total += v;
++        }
++        const int s = layer_eff_slots[i] > 0 ? layer_eff_slots[i] : 0;
++        k_sized += s;
++        int want = (int) ((double) s * ratio);
++        if (want > ne) {
++            want = ne;
++        }
++        k_target += want;
++    }
++    if (total == 0 || mass.empty() || k_target <= k_sized) {
++        return false;
++    }
++    std::sort(mass.begin(), mass.end(), std::greater<uint64_t>());
++    auto coverage = [&](int64_t k) -> double {
++        if (k > (int64_t) mass.size()) {
++            k = (int64_t) mass.size();
++        }
++        uint64_t got = 0;
++        for (int64_t j = 0; j < k; ++j) {
++            got += mass[(size_t) j];
++        }
++        return 100.0 * (double) got / (double) total;
++    };
++    const double gain = coverage(k_target) - coverage(k_sized);
++    if (out_gain_pp != nullptr) {
++        *out_gain_pp = gain;
++    }
++    return gain >= min_gain_pp;
++}
++
++struct moe_cache_rearm_layer_input {
++    int                   layer               = -1;
++    int                   n_experts           = 0;
++    bool                  stood_down          = false; // any table in layer currently has slots == 0
++    int                   cur_slots           = 0;     // min live t.slots across layer (0 if stood_down)
++    int                   sizing_slots        = 0;     // g_rearm_slots[layer] (initial achieved)
++    int                   settle_slots        = -1;    // g_settle_slots[layer] (sticky PR-1 floor, -1 if unset)
++    size_t                settle_avail        = 0;     // g_settle_avail[layer] (capacity PR-1 last settled at)
++    // Shadow SIZING=0 state for this layer:
++    int                   shadow_rearm_slots  = 0;     // legacy uniform g_rearm_slots[layer]
++    int                   shadow_settle_slots = -1;    // legacy g_settle_slots[layer]
++    int                   shadow_cur_slots    = 0;     // legacy live t.slots (for intact tables)
++    size_t                shadow_settle_avail = 0;     // legacy g_settle_avail[layer]
++    // Live post-drop capacity info for this layer's devices:
++    size_t                avail_now           = 0;     // min_d(avail_now_raw[d])
++    size_t                ref_sizing          = 0;     // min_d(g_size_avail[d])
++    bool                  asked_less          = false; // any owning device has g_size_request < g_size_avail
++    bool                  all_slab            = false; // every owning device has slab sizing state
++    std::vector<int64_t>  dev_bytes;                   // [n_dev] per-slot byte cost per device
++    std::vector<uint64_t> heat;                        // [n_experts] live decode prior
++};
++
++struct moe_cache_rearm_layer_decision {
++    int    layer              = -1;
++    bool   touch              = false; // layer must be re-armed in this drop
++    bool   shadow_touch       = false; // shadow SIZING=0 state also re-arms this layer
++    int    want_slots         = 0;     // target slots (matches the shadow identity partition when in sync)
++    bool   shadow_is_identity = false; // true iff SIZING=0 leaves this layer at slots == n_experts
++    int    next_shadow_cur    = 0;     // updated shadow cur_slots after this drop
++    int    next_shadow_settle = -1;    // updated shadow settle_slots after this drop
++    size_t next_shadow_avail  = 0;     // updated shadow settle_avail after this drop
++};
++
++struct moe_cache_rearm_plan_result {
++    bool                                        marginal_applied = false;
++    bool                                        all_shadow_full  = false;
++    moe_cache_layer_plan_result                 plan_stats;
++    std::vector<moe_cache_rearm_layer_decision> layers;
++};
++
++// Re-arm planner driven by the shadow SIZING=0 state.
++//
++// Pass 1 advances the shadow SIZING=0 state machine (same formulas as legacy `moe_cache_rearm` /
++// `settle_slots_locked`) for every eligible layer to derive
++// `shadow_is_identity[i] = (shadow_target[i] >= n_experts)`.
++// Pass 2 partitions eligible layers by `shadow_is_identity[i]`:
++//   - `shadow_is_identity == true`  -> assigned `want_slots = n_experts` (touched if `cur_slots < n_experts`
++//     or `stood_down`), matching Mode A when the shadow state tracks legacy.
++//   - `shadow_is_identity == false` -> redistributed via `moe_cache_plan_marginal_slots` with `cap_s = n_experts - 1`
++//     (and if marginal planning fails soft for any reason, fallback `moe_cache_shadow_settle_slots` is also
++//     clamped to `<= n_experts - 1`), matching Mode B when the shadow state tracks legacy.
++//
++// Parity with SIZING=0 is conditional: it assumes the allocation fits without shortfall and the
++// shadow model tracks the actual stood-down set and capacity trajectory.  Shortfall paths clamp
++// the shadow targets conservatively (see `moe_cache_shadow_apply_rearm_shortfall`).
++static inline moe_cache_rearm_plan_result moe_cache_plan_rearm_step(
++        const std::vector<moe_cache_rearm_layer_input> & layers,
++        const std::vector<int64_t> &                     dev_budget,
++        bool                                             steady_rearm,
++        bool                                             settle_allow,
++        bool                                             arena_sizing,
++        bool                                             heat_on) {
++    moe_cache_rearm_plan_result res;
++    const size_t n = layers.size();
++    const size_t n_dev = dev_budget.size();
++    res.layers.resize(n);
++    if (n == 0) {
++        return res;
++    }
++
++    // Pass 1: mirror the shadow SIZING=0 formulas of legacy `moe_cache_rearm`.
++    std::vector<int> shadow_target(n, 0);
++    for (size_t i = 0; i < n; ++i) {
++        const auto & L = layers[i];
++        auto & D = res.layers[i];
++        D.layer = L.layer;
++
++        const int sh_cur_eff = L.stood_down ? 0 : L.shadow_cur_slots;
++        const int sh_base = L.shadow_settle_slots > 0
++                          ? L.shadow_settle_slots
++                          : (L.stood_down
++                                 ? L.shadow_rearm_slots
++                                 : (L.shadow_rearm_slots > sh_cur_eff ? L.shadow_rearm_slots : sh_cur_eff));
++        const size_t sh_ref = L.shadow_settle_avail > 0 ? L.shadow_settle_avail : L.ref_sizing;
++        const int sh_want = (steady_rearm && L.all_slab)
++                          ? moe_cache_shadow_settle_slots(
++                                sh_base, L.n_experts, L.avail_now, sh_ref, L.asked_less, settle_allow)
++                          : sh_base;
++        const bool sh_touch = L.stood_down ||
++                              (steady_rearm && sh_cur_eff > 0 && sh_cur_eff < L.n_experts && sh_want > sh_base);
++        D.shadow_touch = sh_touch;
++        if (sh_touch) {
++            shadow_target[i]     = sh_want;
++            D.next_shadow_cur    = sh_want;
++            D.next_shadow_settle = sh_want;
++            // Mirror legacy `settle_slots_locked` (`moe-expert-cache.cu:9742-9744, 9776`):
++            // when `!steady_rearm || !settle_allow` (or non-slab), `g_settle_probe_avail` is
++            // NOT updated to `avail_now`, so `g_settle_avail[L]` keeps its previous value.
++            D.next_shadow_avail  = (steady_rearm && L.all_slab && settle_allow) ? L.avail_now : L.shadow_settle_avail;
++        } else {
++            shadow_target[i]     = sh_cur_eff;
++            D.next_shadow_cur    = sh_cur_eff;
++            D.next_shadow_settle = L.shadow_settle_slots;
++            D.next_shadow_avail  = L.shadow_settle_avail;
++        }
++        D.shadow_is_identity = (L.n_experts > 0 && shadow_target[i] >= L.n_experts);
++
++        if (!arena_sizing) {
++            D.touch      = sh_touch;
++            D.want_slots = sh_touch ? sh_want : sh_cur_eff;
++        }
++    }
++    if (!arena_sizing) {
++        return res;
++    }
++
++    // Pass 2: partition strictly by `shadow_is_identity`.
++    std::vector<int64_t> remain_budget(dev_budget.begin(), dev_budget.end());
++    std::vector<size_t>  non_ident_idx;
++    bool                 any_non_ident_growth = false;
++
++    for (size_t i = 0; i < n; ++i) {
++        const auto & L = layers[i];
++        auto & D = res.layers[i];
++        if (D.shadow_is_identity) {
++            D.want_slots = L.n_experts;
++            D.touch      = L.stood_down || (L.cur_slots < L.n_experts);
++            if (L.dev_bytes.size() == n_dev) {
++                for (size_t d = 0; d < n_dev; ++d) {
++                    const int64_t need = (int64_t) L.n_experts * L.dev_bytes[d];
++                    remain_budget[d] = remain_budget[d] > need ? remain_budget[d] - need : 0;
++                }
++            }
++        } else {
++            non_ident_idx.push_back(i);
++            const size_t ref = L.settle_avail > 0 ? L.settle_avail : L.ref_sizing;
++            if (steady_rearm && L.all_slab && !L.asked_less && ref > 0 && L.avail_now > ref) {
++                any_non_ident_growth = true;
++            }
++        }
++    }
++
++    if (non_ident_idx.empty()) {
++        res.all_shadow_full = true;
++        return res;
++    }
++
++    // Try marginal-mass redistribution strictly among non-identity layers (all capped <= n_experts - 1).
++    if (steady_rearm && settle_allow && heat_on && any_non_ident_growth && non_ident_idx.size() >= 2 && n_dev > 0) {
++        std::vector<moe_cache_layer_plan_input> plan_in;
++        std::vector<int>                        sticky_floors;
++        plan_in.reserve(non_ident_idx.size());
++        sticky_floors.reserve(non_ident_idx.size());
++        bool inputs_ok = true;
++        for (size_t idx : non_ident_idx) {
++            const auto & L = layers[idx];
++            if (!L.all_slab || L.n_experts <= 0 || L.dev_bytes.size() != n_dev) {
++                inputs_ok = false;
++                break;
++            }
++            const int cap_id = L.n_experts > 1 ? (L.n_experts - 1) : L.n_experts;
++            const int cur_eff = L.stood_down ? 0 : L.cur_slots;
++            int sticky = L.settle_slots > 0
++                       ? L.settle_slots
++                       : (cur_eff > L.sizing_slots ? cur_eff : L.sizing_slots);
++            if (sticky > cap_id) {
++                sticky = cap_id;
++            }
++            if (sticky < 1) {
++                sticky = 1;
++            }
++            int sh_u = shadow_target[idx];
++            if (sh_u > cap_id) {
++                sh_u = cap_id;
++            }
++            if (sh_u < 1) {
++                sh_u = 1;
++            }
++            moe_cache_layer_plan_input inp;
++            inp.layer     = L.layer;
++            inp.n_experts = L.n_experts;
++            inp.uniform_s = sh_u;   // strictly < n_experts (when n_experts > 1)
++            inp.min_s     = sticky; // sticky floor (never ratchets down)
++            inp.max_s     = cap_id;
++            inp.dev_bytes = L.dev_bytes;
++            inp.heat      = L.heat;
++            plan_in.push_back(std::move(inp));
++            sticky_floors.push_back(sticky);
++        }
++        if (inputs_ok) {
++            const moe_cache_layer_plan_result pr = moe_cache_plan_marginal_slots(plan_in, remain_budget);
++            if (pr.applied) {
++                res.marginal_applied = true;
++                res.plan_stats       = pr;
++                for (size_t k = 0; k < non_ident_idx.size(); ++k) {
++                    const size_t idx = non_ident_idx[k];
++                    const auto & L   = layers[idx];
++                    auto & D         = res.layers[idx];
++                    const int cap_id = L.n_experts > 1 ? (L.n_experts - 1) : L.n_experts;
++                    int want = pr.slots[k] > sticky_floors[k] ? pr.slots[k] : sticky_floors[k];
++                    if (want > cap_id) {
++                        want = cap_id;
++                    }
++                    const int cur_eff = L.stood_down ? 0 : L.cur_slots;
++                    D.want_slots = want;
++                    D.touch      = L.stood_down || (want > cur_eff);
++                }
++                return res;
++            }
++        }
++    }
++
++    // Fallback for non-identity layers when marginal planning did not apply (no growth, !settle_allow,
++    // infeasible single-device shrink floor, < 2 non-identity layers, or no prior): keep sticky counts /
++    // legacy proportional growth, UNCONDITIONALLY clamped to <= n_experts - 1.
++    for (size_t idx : non_ident_idx) {
++        const auto & L   = layers[idx];
++        auto & D         = res.layers[idx];
++        const int cap_id = L.n_experts > 1 ? (L.n_experts - 1) : L.n_experts;
++        const int cur_eff = L.stood_down ? 0 : L.cur_slots;
++        int base = L.settle_slots > 0
++                 ? L.settle_slots
++                 : (L.stood_down ? L.sizing_slots : (L.sizing_slots > cur_eff ? L.sizing_slots : cur_eff));
++        if (base > cap_id) {
++            base = cap_id;
++        }
++        const size_t ref = L.settle_avail > 0 ? L.settle_avail : L.ref_sizing;
++        int want = (steady_rearm && L.all_slab)
++                 ? moe_cache_shadow_settle_slots(base, L.n_experts, L.avail_now, ref, L.asked_less, settle_allow)
++                 : base;
++        if (want > cap_id) {
++            want = cap_id;
++        }
++        D.want_slots = want;
++        D.touch      = L.stood_down || (want > base && want > cur_eff);
++    }
++    return res;
++}
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 7b8bd3942..6a5f7cd24 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -2,6 +2,7 @@
+ // wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
+ 
+ #include "moe-expert-cache.h"
++#include "moe-expert-cache-plan.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
+ #include "gtt-expert-store.cuh"
+ #include "ggml-cuda-vmm.h"
+@@ -397,6 +398,12 @@ struct table_t {
+     bool        remap_prefill = false;
+     bool        pfip_served   = false;  // census: this table has been served in place at prefill width
+ 
++    // Cross-token decode/MTP deduplication scratch (MOE_EXPERT_CACHE_DEDUP): generation-stamped
++    // table avoids per-call heap allocations and O(n_experts) clears.
++    std::vector<uint32_t> dedup_seen;
++    uint32_t              dedup_gen = 0;
++    std::vector<int32_t>  dedup_used;
++
+     // Prefill seed (MOE_EXPERT_CACHE_PREFILL_SEED=1): per-expert tally of the experts the prefill
+     // routing touched, accumulated in `moe_cache_update_host`'s prefill branch and bulk-admitted at
+     // arena sizing by `apply_prefill_seed_locked`.  The decode band never uses it.
+@@ -722,6 +729,36 @@ std::map<const void *, int> g_pool_cov_slots;   // host tensor -> pool slots (th
+ // using the uniform FRAC total instead would scale a ceiling-fitted cov plan a second time.
+ int64_t g_pool_cov_bytes = 0;
+ 
++// L1 VRAM arena per-layer marginal-mass-per-byte slot sizing (MOE_EXPERT_CACHE_SIZING=1, 0 = uniform)
++// and eager decode/MTP cross-token routing dedup (MOE_EXPERT_CACHE_DEDUP=1, 0 = raw per-entry loop).
++bool    g_arena_sizing      = moe_cache_sizing_default;
++bool    g_decode_dedup      = moe_cache_dedup_default;
++bool    g_sizing_applied    = false;
++bool    g_sizing_identity_mode = false;
++int     g_sizing_min_s      = 0;
++int     g_sizing_med_s      = 0;
++int     g_sizing_max_s      = 0;
++int     g_sizing_n_ident    = 0;
++int     g_sizing_n_layers   = 0;
++double  g_sizing_uni_pct    = 0.0;
++double  g_sizing_plan_pct   = 0.0;
++int64_t g_dedup_raw         = 0;
++int64_t g_dedup_uniq        = 0;
++int     g_shadow_rearm_slots[512]  = {};
++int     g_shadow_settle_slots[512] = {};
++int     g_shadow_cur_slots[512]    = {};
++size_t  g_shadow_settle_avail[512] = {};
++bool    g_rearm_need_full[512]     = {};
++static std::atomic<int> g_observed_n_used{0};
++
++static inline void moe_cache_note_n_used(int n_used) {
++    if (n_used <= 0) {
++        return;
++    }
++    int prev = g_observed_n_used.load(std::memory_order_relaxed);
++    while (n_used > prev && !g_observed_n_used.compare_exchange_weak(prev, n_used, std::memory_order_relaxed)) {}
++}
++
+ // An alias is keyed by a scheduler tensor address, and the graph allocator reuses those addresses across graphs - with
+ // several devices, for a split input on ANOTHER device.  A lookup that is not preceded by a registration in the same
+ // graph can therefore hit a stale alias: another layer's table, another device's (its arena/counters are then read
+@@ -2156,6 +2193,8 @@ void parse_env() {
+         }
+     }
+     g_slots_hint  = env_int("MOE_EXPERT_CACHE_SLOTS",   0);
++    g_arena_sizing = env_int("MOE_EXPERT_CACHE_SIZING", moe_cache_sizing_default ? 1 : 0) != 0;
++    g_decode_dedup = env_int("MOE_EXPERT_CACHE_DEDUP",  moe_cache_dedup_default  ? 1 : 0) != 0;
+     g_period      = env_int("MOE_EXPERT_CACHE_PERIOD",  32);
+     g_decay_per_call = env_int("MOE_EXPERT_CACHE_DECAY_PER_CALL", 1) != 0;
+     g_fill        = env_int("MOE_EXPERT_CACHE_FILL",     1) != 0;
+@@ -8516,6 +8555,139 @@ void alloc_all_locked() {
+             }
+         }
+     }
++    // Marginal-mass-per-byte per-layer slot allocation (MOE_EXPERT_CACHE_SIZING=1; 0 restores uniform).
++    // When identity_mode did not already put >= 2/3 of layers at full residency and a decode heat prior is
++    // present, redistribute the per-device budgets `budget_d[0..max_dev]` across layers so each layer's
++    // gate/up/down tables share a per-layer uniform slot count (preserving cross-role and cross-device
++    // uniformity under both `-sm layer` and `-sm tensor`, conditional identity-state tracking against
++    // `SIZING=0`, and a decode/verify floor per layer so no non-cold-backed table declines under
++    // line 13852).  Falls back to uniform cleanly when no prior mass exists.
++    g_sizing_identity_mode = identity_mode;
++    for (int i = 0; i < 512; ++i) {
++        g_shadow_rearm_slots[i]  = layer_slots[i];
++        g_shadow_settle_slots[i] = -1;
++        g_shadow_cur_slots[i]    = layer_slots[i];
++        g_shadow_settle_avail[i] = 0;
++        g_rearm_need_full[i]     = layer_need_full[i];
++    }
++    g_sizing_applied  = false;
++    g_sizing_n_layers = 0;
++    if (!identity_mode && g_arena_sizing && g_slots_hint <= 0 && g_heat_on && max_dev >= 0) {
++        const int n_dev_plan = max_dev + 1;
++        std::vector<int64_t> dev_budget_plan((size_t) n_dev_plan, 0);
++        for (int d = 0; d < n_dev_plan; ++d) {
++            const size_t b = budget_d[d] > (size_t) INT64_MAX ? (size_t) INT64_MAX : budget_d[d];
++            dev_budget_plan[(size_t) d] = (int64_t) b;
++        }
++        // Mixed-`need_full` layers (e.g. BF16 down + quantized gate/up): `dev_full_bytes` only deducted
++        // `t.need_full` tables, whereas `layer_slots[layer] = n_experts` forces non-`need_full` siblings
++        // to allocate `n_experts` slots as well.  Deduct those sibling bytes before planning so the
++        // remaining layers never over-commit `dev_budget_plan[d]`.
++        for (const table_t & t : g_tables) {
++            if (t.allocated || t.layer < 0 || t.layer >= 512 || t.device < 0 || t.device >= n_dev_plan) {
++                continue;
++            }
++            if (layer_need_full[t.layer] && !t.need_full && !table_pinned_head(t) && layer_slots[t.layer] > 0) {
++                const int64_t sib = (int64_t) layer_slots[t.layer] * (int64_t) t.expert_bytes;
++                dev_budget_plan[(size_t) t.device] =
++                    dev_budget_plan[(size_t) t.device] > sib ? dev_budget_plan[(size_t) t.device] - sib : 0;
++            }
++        }
++        const int obs_k = g_observed_n_used.load(std::memory_order_relaxed);
++        const int max_k = obs_k > 0 ? obs_k : 12;
++        std::vector<moe_cache_layer_plan_input> plan_in;
++        for (int layer = 0; layer < 512; ++layer) {
++            if (layer_slots[layer] <= 0 || layer_need_full[layer] || layer_pinned_head(layer)) {
++                continue;
++            }
++            int  n_exp           = -1;
++            int  max_band_tok    = MMVQ_MAX_BATCH_SIZE;
++            bool needs_rep_guard = false;
++            std::vector<int64_t> dbytes((size_t) n_dev_plan, 0);
++            for (table_t & t : g_tables) {
++                if (t.allocated || t.layer != layer || t.device < 0 || t.device >= n_dev_plan) {
++                    continue;
++                }
++                if (table_pinned_head(t) || t.need_full) {
++                    continue;
++                }
++                if (n_exp < 0 || t.n_experts < n_exp) {
++                    n_exp = t.n_experts;
++                }
++                dbytes[(size_t) t.device] += (int64_t) t.expert_bytes;
++                const int dev_tok = moe_cache_max_tok_dev(t.device);
++                if (dev_tok > max_band_tok) {
++                    max_band_tok = dev_tok;
++                }
++                if (!table_cold_ok(t) && !pool_covers_table_peek_locked(t)) {
++                    needs_rep_guard = true;
++                }
++            }
++            if (n_exp <= 0) {
++                continue;
++            }
++            std::vector<uint64_t> lheat((size_t) n_exp, 0);
++            for (const table_t & t : g_tables) {
++                if (t.allocated || t.layer != layer || t.device < 0 || t.device >= n_dev_plan) {
++                    continue;
++                }
++                const auto & hv = heat_rank_vec(t);
++                if ((int) hv.size() >= n_exp) {
++                    for (int e = 0; e < n_exp; ++e) {
++                        lheat[(size_t) e] += (uint64_t) hv[(size_t) e];
++                    }
++                }
++            }
++            const int uni_s = layer_slots[layer];
++            int min_s = uni_s;
++            if (needs_rep_guard) {
++                // Non-cold-backed table: never drop below the full device decode/verify band (`max_band_tok * max_k`),
++                // and never halve below `uni_s` when `uni_s` is already tighter than the band, so `decline_all`
++                // stays 0 whenever legacy uniform had `decline_all == 0`.
++                const int band_floor = max_band_tok * max_k;
++                min_s = (int) moe_cache_min_i64((int64_t) uni_s, (int64_t) band_floor);
++            } else {
++                // Cold-backed / covering-pool layer: line-13852 representability decline is bypassed.
++                min_s = (int) moe_cache_min_i64(
++                        (int64_t) uni_s,
++                        moe_cache_max_i64(16, moe_cache_min_i64(80, (int64_t) uni_s / 2)));
++            }
++            moe_cache_layer_plan_input inp;
++            inp.layer     = layer;
++            inp.n_experts = n_exp;
++            inp.uniform_s = uni_s;
++            inp.min_s     = min_s;
++            inp.max_s     = 0;   // planner enforces identity-preserving cap (< n_exp whenever uni_s < n_exp)
++            inp.dev_bytes = std::move(dbytes);
++            inp.heat      = std::move(lheat);
++            plan_in.push_back(std::move(inp));
++        }
++        const moe_cache_layer_plan_result pr = moe_cache_plan_marginal_slots(plan_in, dev_budget_plan);
++        if (pr.applied) {
++            for (size_t i = 0; i < plan_in.size(); ++i) {
++                layer_slots[plan_in[i].layer] = pr.slots[i];
++            }
++            g_sizing_applied  = true;
++            g_sizing_min_s    = pr.min_slots;
++            g_sizing_med_s    = pr.med_slots;
++            g_sizing_max_s    = pr.max_slots;
++            g_sizing_n_ident  = pr.n_identity;
++            g_sizing_n_layers = (int) plan_in.size();
++            g_sizing_uni_pct  = pr.uniform_mass_pct;
++            g_sizing_plan_pct = pr.planned_mass_pct;
++            GGML_LOG_INFO("%s: L1 marginal-mass sizing (MOE_EXPERT_CACHE_SIZING=1): %d layers, slots min/med/max=%d/%d/%d, "
++                          "identity=%d, prior coverage %.2f%% -> %.2f%% (+%.2f pp); MOE_EXPERT_CACHE_SIZING=0 restores uniform\n",
++                          __func__, g_sizing_n_layers, g_sizing_min_s, g_sizing_med_s, g_sizing_max_s,
++                          g_sizing_n_ident, g_sizing_uni_pct, g_sizing_plan_pct, g_sizing_plan_pct - g_sizing_uni_pct);
++        }
++    }
++    // Snapshot the slot target each layer actually asked for (the marginal plan when it applied,
++    // otherwise the legacy uniform count), so the initial-allocation shortfall below can clamp the
++    // shadow `SIZING=0` estimate to what really fit.
++    int layer_plan_req[512];
++    for (int i = 0; i < 512; ++i) {
++        layer_plan_req[i] = layer_slots[i];
++    }
+     // WIP item 1 (TODO #42): allocate each LAYER as a unit.  gate/up/down of a layer MUST expose the
+     // same slot count (an expert resident for gate must be resident for up and down, or the shared
+     // remap points a role at the wrong expert).  `alloc_table_locked` keeps the largest count that
+@@ -8704,6 +8876,15 @@ void alloc_all_locked() {
+             g_rearm_slots[t.layer] = t.slots;
+         }
+     }
++    // The shadow `SIZING=0` state must record what the uniform placement actually achieved, not the
++    // pre-allocation estimate: a uniform (or marginal) shortfall can lower a layer's real count.
++    for (int i = 0; i < 512; ++i) {
++        const int achieved = g_rearm_slots[i] > 0 ? g_rearm_slots[i] : 0;
++        const int shadow_s = moe_cache_shadow_alloc_slots(
++                g_shadow_rearm_slots[i], achieved, layer_plan_req[i], g_sizing_applied);
++        g_shadow_rearm_slots[i] = shadow_s;
++        g_shadow_cur_slots[i]   = shadow_s;
++    }
+     for (int i = 0; i < 512; i++) {
+         g_settle_slots[i] = -1;
+         g_settle_avail[i] = 0;
+@@ -9873,7 +10054,26 @@ void moe_cache_forget_all(int device) {
+     g_preflight_done = false;
+     g_preflight_aux  = 0;
+     // The arena was sized for the model that just went away; un-size it so the next model sizes again.
+-    g_sized = false;
++    g_sized                = false;
++    g_sizing_applied       = false;
++    g_sizing_identity_mode = false;
++    g_sizing_min_s         = 0;
++    g_sizing_med_s         = 0;
++    g_sizing_max_s         = 0;
++    g_sizing_n_ident       = 0;
++    g_sizing_n_layers      = 0;
++    g_sizing_uni_pct       = 0.0;
++    g_sizing_plan_pct      = 0.0;
++    g_dedup_raw            = 0;
++    g_dedup_uniq           = 0;
++    g_observed_n_used.store(0, std::memory_order_relaxed);
++    for (int i = 0; i < 512; ++i) {
++        g_shadow_rearm_slots[i]  = -1;
++        g_shadow_settle_slots[i] = -1;
++        g_shadow_cur_slots[i]    = 0;
++        g_shadow_settle_avail[i] = 0;
++        g_rearm_need_full[i]     = false;
++    }
+ 
+     GGML_LOG_WARN("%s: model teardown: dropped %zu expert-cache table(s) (%.1f MiB of arena) on device %d "
+                   "and un-sized the cache, so the next model sizes on its own first band pass\n",
+@@ -10099,10 +10299,36 @@ static bool settle_decide_locked() {
+     }
+     g_steady_decided = true;
+     decided_at = cap_now;
++    // Under MOE_EXPERT_CACHE_SIZING=1, cold low-VA layers hold fewer slots than under SIZING=0,
++    // so the same work-pool eviction height stands down more cold tables.  Approximate the
++    // legacy stood-down set per (device, expert_bytes) class against `g_shadow_cur_slots` so
++    // `k_sized` / `k_target` track the shadow-intact slot total (never crediting one table size
++    // with another's bytes).
++    const bool use_shadow_gate = g_arena_sizing && !g_sizing_identity_mode && g_slots_hint <= 0;
++    std::vector<int> shadow_eff;
++    if (use_shadow_gate) {
++        std::vector<moe_cache_shadow_evict_entry> entries;
++        entries.reserve(g_tables.size());
++        for (const table_t & t : g_tables) {
++            moe_cache_shadow_evict_entry e;
++            const bool valid_layer  = t.layer >= 0 && t.layer < 512;
++            const bool valid_device = t.device >= 0 && t.device < GGML_CUDA_MAX_DEVICES;
++            const bool tracked      = valid_layer && valid_device && g_shadow_cur_slots[t.layer] > 0;
++            e.device           = t.device;
++            e.expert_bytes     = (int) t.expert_bytes;
++            e.prev_slots       = (valid_layer && t.allocated)
++                               ? (g_settle_slots[t.layer] > 0 ? g_settle_slots[t.layer] : g_rearm_slots[t.layer]) : 0;
++            e.shadow_cur_slots = tracked ? g_shadow_cur_slots[t.layer] : 0;
++            e.stood_down       = tracked && t.slots == 0;
++            entries.push_back(e);
++        }
++        shadow_eff = moe_cache_shadow_eff_slots(entries);
++    }
+     std::vector<uint64_t> mass;
+     uint64_t total   = 0;
+     int64_t  k_sized = 0, k_target = 0;
+-    for (const table_t & t : g_tables) {
++    for (size_t ti = 0; ti < g_tables.size(); ++ti) {
++        const table_t & t = g_tables[ti];
+         const auto & hv = heat_rank_vec(t);
+         if ((int) hv.size() != t.n_experts || t.n_experts <= 0) {
+             continue;
+@@ -10111,8 +10337,16 @@ static bool settle_decide_locked() {
+             mass.push_back(v);
+             total += v;
+         }
+-        k_sized += t.slots;
+-        int want = (int) ((double) t.slots * ratio);
++        // Under MOE_EXPERT_CACHE_SIZING=1, judge the steady-sizing demand gate from the shadow
++        // legacy SIZING=0 slot count (per-table-size byte matching for stood-down tables) so
++        // `g_steady_allow` tracks the SIZING=0 decision under the shadow model.
++        int eff_slots = t.slots;
++        if (use_shadow_gate && ti < shadow_eff.size() && t.layer >= 0 && t.layer < 512 &&
++            g_shadow_cur_slots[t.layer] > 0) {
++            eff_slots = shadow_eff[ti];
++        }
++        k_sized += eff_slots;
++        int want = (int) ((double) eff_slots * ratio);
+         if (want > t.n_experts) {
+             want = t.n_experts;
+         }
+@@ -10252,7 +10486,203 @@ bool moe_cache_rearm() {
+     // can still be under-sized -- the sizing ran while the wide prefill view held the band.  Grow it too when
+     // the first-drop demand gate says the band pays; the new slots cost one move plus the heat-ranked refill
+     // of that layer.  A table already at its full expert count cannot grow, so the pinned MTP head drops out.
+-    if (g_steady_rearm) {
++    bool shadow_rearm_active = false;
++    bool shadow_settle_allow = false;
++    std::map<int, moe_cache_rearm_layer_decision> rearm_decisions;
++    std::map<int, size_t>                         rearm_layer_avail;
++    std::map<int, int>                            rearm_layer_n_exp;
++    if (g_arena_sizing && !g_sizing_identity_mode && g_slots_hint <= 0) {
++        const bool settle_allow = g_steady_rearm ? settle_decide_locked() : false;
++        shadow_settle_allow = settle_allow;
++        int max_dev = -1;
++        std::map<int, std::vector<int>> all_layers;
++        for (int i = 0; i < (int) g_tables.size(); ++i) {
++            const table_t & t = g_tables[i];
++            if (!t.allocated || t.device < 0 || t.device >= GGML_CUDA_MAX_DEVICES || t.layer < 0 || t.layer >= 512) {
++                continue;
++            }
++            if (t.device > max_dev) {
++                max_dev = t.device;
++            }
++            all_layers[t.layer].push_back(i);
++        }
++        if (max_dev >= 0) {
++            const int n_dev_plan = max_dev + 1;
++            std::vector<size_t>  avail_now_raw((size_t) n_dev_plan, 0);
++            std::vector<int64_t> dev_budget_plan((size_t) n_dev_plan, 0);
++            for (int d = 0; d < n_dev_plan; ++d) {
++                if (ggml_cuda_slab_enabled() && g_size_avail[d] > 0 && g_size_request[d] > 0) {
++                    const size_t cap = ggml_cuda_slab_arena_total(d);
++                    const size_t raw_a = cap > g_size_hold[d] ? cap - g_size_hold[d] : 0;
++                    avail_now_raw[(size_t) d] = raw_a;
++                    size_t eff_a = raw_a;
++                    if (g_size_request[d] < g_size_avail[d]) {
++                        eff_a = g_size_request[d];
++                    } else if (g_size_request[d] < eff_a) {
++                        eff_a = g_size_request[d];
++                    }
++                    const size_t clamped = eff_a > (size_t) INT64_MAX ? (size_t) INT64_MAX : eff_a;
++                    dev_budget_plan[(size_t) d] = (int64_t) clamped;
++                }
++            }
++            // Deduct fixed bytes for tables excluded from marginal planning (pinned heads, need_full layers
++            // including non-need_full siblings, and layers uncacheable at sizing) so post-drop budgets are exact.
++            for (const table_t & t : g_tables) {
++                if (!t.allocated || t.device < 0 || t.device >= n_dev_plan || t.layer < 0 || t.layer >= 512) {
++                    continue;
++                }
++                const bool excluded = table_pinned_head(t) || layer_pinned_head(t.layer) ||
++                                      t.need_full || g_rearm_need_full[t.layer] || g_rearm_slots[t.layer] <= 0;
++                if (excluded) {
++                    int reserve_s = t.slots;
++                    if (reserve_s <= 0 && g_rearm_need_full[t.layer] && g_rearm_slots[t.layer] > 0) {
++                        reserve_s = g_rearm_slots[t.layer];
++                    }
++                    if (reserve_s > 0) {
++                        const int64_t fixed_b = (int64_t) reserve_s * (int64_t) t.expert_bytes;
++                        dev_budget_plan[(size_t) t.device] =
++                            dev_budget_plan[(size_t) t.device] > fixed_b
++                                ? dev_budget_plan[(size_t) t.device] - fixed_b : 0;
++                    }
++                }
++            }
++
++            std::vector<moe_cache_rearm_layer_input> rearm_in;
++            for (const auto & kv : all_layers) {
++                const int layer = kv.first;
++                const std::vector<int> & ids = kv.second;
++                if (g_rearm_slots[layer] <= 0 || layer_pinned_head(layer) || g_rearm_need_full[layer]) {
++                    continue;
++                }
++                int    n_exp      = -1;
++                int    cur_slots  = -1;
++                size_t avail_lay  = (size_t) -1;
++                size_t ref_sizing = (size_t) -1;
++                bool   all_slab   = ggml_cuda_slab_enabled();
++                bool   asked_less = false;
++                std::vector<int64_t> dbytes((size_t) n_dev_plan, 0);
++                for (int idx : ids) {
++                    const table_t & t = g_tables[idx];
++                    if (table_pinned_head(t) || t.need_full) {
++                        continue;
++                    }
++                    if (n_exp < 0 || t.n_experts < n_exp) {
++                        n_exp = t.n_experts;
++                    }
++                    if (cur_slots < 0 || t.slots < cur_slots) {
++                        cur_slots = t.slots;
++                    }
++                    dbytes[(size_t) t.device] += (int64_t) t.expert_bytes;
++                    if (g_size_avail[t.device] == 0 || g_size_request[t.device] == 0) {
++                        all_slab = false;
++                    } else {
++                        const size_t a_d = avail_now_raw[(size_t) t.device];
++                        if (a_d < avail_lay) {
++                            avail_lay = a_d;
++                        }
++                        if (g_size_avail[t.device] < ref_sizing) {
++                            ref_sizing = g_size_avail[t.device];
++                        }
++                        if (g_size_request[t.device] < g_size_avail[t.device]) {
++                            asked_less = true;
++                        }
++                    }
++                }
++                if (n_exp <= 0) {
++                    continue;
++                }
++                if (!all_slab || avail_lay == (size_t) -1 || ref_sizing == (size_t) -1) {
++                    all_slab   = false;
++                    avail_lay  = 0;
++                    ref_sizing = 0;
++                }
++                std::vector<uint64_t> lheat((size_t) n_exp, 0);
++                for (int idx : ids) {
++                    const auto & hv = heat_rank_vec(g_tables[idx]);
++                    if ((int) hv.size() >= n_exp) {
++                        for (int e = 0; e < n_exp; ++e) {
++                            lheat[(size_t) e] += (uint64_t) hv[(size_t) e];
++                        }
++                    }
++                }
++                moe_cache_rearm_layer_input inp;
++                inp.layer               = layer;
++                inp.n_experts           = n_exp;
++                inp.stood_down          = (by_layer.find(layer) != by_layer.end());
++                inp.cur_slots           = cur_slots < 0 ? 0 : cur_slots;
++                inp.sizing_slots        = g_rearm_slots[layer];
++                inp.settle_slots        = g_settle_slots[layer];
++                inp.settle_avail        = g_settle_avail[layer];
++                inp.shadow_rearm_slots  = g_shadow_rearm_slots[layer] > 0 ? g_shadow_rearm_slots[layer] : g_rearm_slots[layer];
++                inp.shadow_settle_slots = g_shadow_settle_slots[layer];
++                inp.shadow_cur_slots    = g_shadow_cur_slots[layer] > 0 ? g_shadow_cur_slots[layer] : inp.shadow_rearm_slots;
++                inp.shadow_settle_avail = g_shadow_settle_avail[layer];
++                inp.avail_now           = avail_lay;
++                inp.ref_sizing          = ref_sizing;
++                inp.asked_less          = asked_less;
++                inp.all_slab            = all_slab;
++                inp.dev_bytes           = std::move(dbytes);
++                inp.heat                = std::move(lheat);
++                rearm_layer_avail[layer] = avail_lay;
++                rearm_layer_n_exp[layer] = n_exp;
++                rearm_in.push_back(std::move(inp));
++            }
++            if (!rearm_in.empty()) {
++                const moe_cache_rearm_plan_result rr = moe_cache_plan_rearm_step(
++                        rearm_in, dev_budget_plan, g_steady_rearm, settle_allow, /*arena_sizing=*/true, g_heat_on);
++                shadow_rearm_active = true;
++                for (size_t i = 0; i < rearm_in.size(); ++i) {
++                    const int layer = rearm_in[i].layer;
++                    const auto & D  = rr.layers[i];
++                    rearm_decisions[layer] = D;
++                    if (D.touch) {
++                        if (by_layer.find(layer) == by_layer.end()) {
++                            by_layer[layer] = all_layers[layer];
++                        }
++                    } else {
++                        // Layer stayed intact: still advance shadow state.  When the marginal plan ran,
++                        // record its achieved sticky floor and the capacity it was evaluated at so the
++                        // next drop only re-plans on real growth (an untouched layer keeps its slots).
++                        g_shadow_cur_slots[layer]    = D.next_shadow_cur;
++                        g_shadow_settle_slots[layer] = D.next_shadow_settle;
++                        g_shadow_settle_avail[layer] = D.next_shadow_avail;
++                        if (rr.marginal_applied && rearm_in[i].cur_slots > 0 && rearm_layer_avail[layer] > 0) {
++                            if (g_settle_slots[layer] <= 0) {
++                                g_settle_slots[layer] = rearm_in[i].cur_slots;
++                            }
++                            g_settle_avail[layer] = rearm_layer_avail[layer];
++                        }
++                    }
++                }
++                if (rr.marginal_applied) {
++                    int total_ident = 0;
++                    for (const auto & D : rr.layers) {
++                        if (D.shadow_is_identity) {
++                            total_ident++;
++                        }
++                    }
++                    g_sizing_applied  = true;
++                    g_sizing_min_s    = rr.plan_stats.min_slots;
++                    g_sizing_med_s    = rr.plan_stats.med_slots;
++                    g_sizing_max_s    = rr.plan_stats.max_slots;
++                    g_sizing_n_ident  = total_ident;
++                    g_sizing_n_layers = (int) rearm_in.size();
++                    g_sizing_uni_pct  = rr.plan_stats.uniform_mass_pct;
++                    g_sizing_plan_pct = rr.plan_stats.planned_mass_pct;
++                    GGML_LOG_INFO("%s: L1 marginal-mass re-arm (MOE_EXPERT_CACHE_SIZING=1): %d layers, "
++                                  "slots min/med/max=%d/%d/%d, identity=%d, prior coverage %.2f%% -> %.2f%% (+%.2f pp)\n",
++                                  __func__, g_sizing_n_layers, g_sizing_min_s, g_sizing_med_s, g_sizing_max_s,
++                                  g_sizing_n_ident, g_sizing_uni_pct, g_sizing_plan_pct,
++                                  g_sizing_plan_pct - g_sizing_uni_pct);
++                } else if (rr.all_shadow_full) {
++                    g_sizing_n_ident = (int) rearm_in.size();
++                    GGML_LOG_INFO("%s: L1 shadow-identity re-arm (MOE_EXPERT_CACHE_SIZING=1): all %d eligible "
++                                  "layers reached legacy full residency (promoting to full identity to match SIZING=0)\n",
++                                  __func__, (int) rearm_in.size());
++                }
++            }
++        }
++    } else if (g_steady_rearm) {
+         std::map<int, std::vector<int>> intact;
+         for (int i = 0; i < (int) g_tables.size(); ++i) {
+             const table_t & t = g_tables[i];
+@@ -10297,7 +10727,24 @@ bool moe_cache_rearm() {
+         // The settled count is sticky: it is the floor for this drop, so a smaller live arena (a second
+         // sequence's verify band) re-arms at it and cannot ratchet the layer DOWN and start an oscillation.
+         int base = (layer >= 0 && layer < 512 && g_settle_slots[layer] > 0) ? g_settle_slots[layer] : sized;
+-        const int want = settle_slots_locked(layer, ids, base);
++        int want = base;
++        const bool has_shadow_dec = shadow_rearm_active && rearm_decisions.count(layer) > 0;
++        if (has_shadow_dec) {
++            const auto & D = rearm_decisions[layer];
++            want = D.want_slots;
++            g_settle_probe_avail = (g_steady_rearm && shadow_settle_allow)
++                                 ? rearm_layer_avail[layer]
++                                 : ((layer >= 0 && layer < 512) ? g_settle_avail[layer] : 0);
++            // Single-exit identity guard (matches the shadow partition while the shadow is in sync):
++            const int n_exp = rearm_layer_n_exp[layer];
++            if (D.shadow_is_identity) {
++                want = n_exp;
++            } else if (n_exp > 1 && want >= n_exp) {
++                want = n_exp - 1;
++            }
++        } else {
++            want = settle_slots_locked(layer, ids, base);
++        }
+         // issue #278: never arm a layer that cannot fill.  The test is LAYER-level, not per table, because the
+         // arm is layer-uniform: a skipped table sandwiched between armed ones is exactly the mixed-slot layer
+         // that makes the fused gate+up kernel read the wrong expert.  So a layer with no fill source is stood
+@@ -10321,6 +10768,11 @@ bool moe_cache_rearm() {
+             // so this layer can never be armed again: remember that, which also keeps the caller's second
+             // re-arm pass (one per device loop) from repeating the line for a layer this pass already took down.
+             g_rearm_slots[layer] = 0;
++            if (layer >= 0 && layer < 512) {
++                g_shadow_rearm_slots[layer]  = 0;
++                g_shadow_settle_slots[layer] = 0;
++                g_shadow_cur_slots[layer]    = 0;
++            }
+             n_nosrc += (int) ids.size();
+             n_nosrc_layers++;
+             continue;
+@@ -10336,6 +10788,21 @@ bool moe_cache_rearm() {
+             // capacity that GROWS past that reference re-attempts.  Sticky so the count cannot oscillate.
+             g_settle_slots[layer] = got > 0 ? got : 0;
+             g_settle_avail[layer] = g_settle_probe_avail;
++            if (has_shadow_dec) {
++                const auto & D = rearm_decisions[layer];
++                int shadow_cur    = got > 0 ? D.next_shadow_cur    : 0;
++                int shadow_settle = got > 0 ? D.next_shadow_settle : 0;
++                if (got > 0 && got < want) {
++                    // Shortfall: clamp the shadow legacy targets to the achieved count too.  This is a
++                    // conservative approximation, not a proof of equality with a standalone SIZING=0 run,
++                    // because the SIZING=1 target (want) can differ from the legacy target.
++                    (void) moe_cache_shadow_apply_rearm_shortfall(
++                            D.shadow_touch, want, got, shadow_cur, shadow_settle);
++                }
++                g_shadow_cur_slots[layer]    = shadow_cur;
++                g_shadow_settle_slots[layer] = shadow_settle;
++                g_shadow_settle_avail[layer] = D.next_shadow_avail;
++            }
+         }
+         if (got > 0) {
+             n_rearmed += (int) ids.size();
+@@ -11164,6 +11631,7 @@ void moe_cache_heat_observe(const ggml_tensor * op, const ggml_tensor * src0, co
+     }
+     const int    n_used = (int) ids->ne[0];
+     const int    n_tok  = (int) ids->ne[1];
++    moe_cache_note_n_used(n_used);
+     const bool   prefill_band = n_tok > MOE_EXPERT_CACHE_MAX_TOK;
+ 
+     // The one place every routed MoE op passes through, whatever path it then takes (identity, eager
+@@ -14190,6 +14658,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     if (table < 0) {
+         return false;
+     }
++    moe_cache_note_n_used((int) n_used);
+     std::lock_guard<std::mutex> lock(g_mutex);
+     table_t & t = g_tables[table];
+     // issue #471: this table's type is not served by the routed-expert MMVQ kernel, so a cold id in its remap
+@@ -14498,9 +14967,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     // (true whenever `slots >= used.size()`), which is what a CUDA graph replay needs - a decision that
+     // flips per token cannot be baked into one captured graph.
+     decay_call_locked(t, n_used);
+-    for (int32_t e : used) {
++    const std::vector<int32_t> * acc_ids = &used;
++    if (g_decode_dedup) {
++        moe_cache_dedup_ids(used, t.n_experts, t.dedup_seen, t.dedup_gen, t.dedup_used);
++        g_dedup_raw  += (int64_t) used.size();
++        g_dedup_uniq += (int64_t) t.dedup_used.size();
++        acc_ids = &t.dedup_used;
++    }
++    for (int32_t e : *acc_ids) {
+         bool cold = false;
+-        (void) access_locked(t, e, stream, used.data(), (int) used.size(), &cold);
++        (void) access_locked(t, e, stream, acc_ids->data(), (int) acc_ids->size(), &cold);
+     }
+ 
+     // issue #274 follow-up (@briansp2020): a fill can fail DURING the pass above, and that is the moment the
+@@ -16019,6 +16495,16 @@ static void report_locked() {
+         GGML_LOG_INFO("%s: cold admission=%s, admission-rejected (served cold)=%lld\n",
+                       __func__, admit_names[g_admit < 0 || g_admit > 2 ? 0 : g_admit], (long long) g_cold_admits);
+     }
++    GGML_LOG_INFO("%s: L1 sizing=%s (applied=%d layers=%d min/med/max=%d/%d/%d identity=%d prior=%.2f%%->%.2f%%) "
++                  "decode_dedup=%s (raw=%lld uniq=%lld skipped=%.1f%%)\n",
++                  __func__,
++                  moe_cache_sizing_label(g_sizing_applied),
++                  g_sizing_applied ? 1 : 0, g_sizing_n_layers,
++                  g_sizing_min_s, g_sizing_med_s, g_sizing_max_s, g_sizing_n_ident,
++                  g_sizing_uni_pct, g_sizing_plan_pct,
++                  g_decode_dedup ? "on" : "off",
++                  (long long) g_dedup_raw, (long long) g_dedup_uniq,
++                  g_dedup_raw > 0 ? 100.0 * (double) (g_dedup_raw - g_dedup_uniq) / (double) g_dedup_raw : 0.0);
+     for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+         if (dev_tables[d] > 0) {
+             GGML_LOG_INFO("%s: device %d: tables=%d slots/table(sum)=%lld arena=%.1f MiB (budget %s MiB/device)\n",
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 24cbc0908..59f5b9279 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -188,6 +188,7 @@ llama_build(test-qsa-multiseq-purity.cpp)
+ # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
+ llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
+ llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
++llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+diff --git a/tests/test-moe-cache-plan.cpp b/tests/test-moe-cache-plan.cpp
+new file mode 100644
+index 000000000..69d822129
+--- /dev/null
++++ b/tests/test-moe-cache-plan.cpp
+@@ -0,0 +1,1109 @@
++// Deterministic CPU-only unit & randomized property test suite for
++// ggml/src/ggml-cuda/moe-expert-cache-plan.h.
++// Exercises initial marginal planning, cross-token dedup, the shadow-legacy
++// re-arm/settle state machine (against a STANDALONE legacy SIZING=0 reference
++// simulator, never reusing Pass 1 of moe_cache_plan_rearm_step), and the
++// shadow shortfall / per-table settle accounting paths, with zero GPU calls.
++
++#include "../ggml/src/ggml-cuda/moe-expert-cache-plan.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <limits>
++#include <random>
++#include <string>
++#include <vector>
++
++// Release-active check: CHECK() compiles out under -DNDEBUG, so this test must never rely on it.
++#define CHECK(cond)                                                              \
++    do {                                                                         \
++        if (!(cond)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++            std::abort();                                                        \
++        }                                                                        \
++    } while (0)
++
++static std::vector<uint64_t> make_zipf_heat(int n_experts, double alpha, uint64_t scale) {
++    std::vector<uint64_t> h((size_t) n_experts, 0);
++    for (int i = 0; i < n_experts; ++i) {
++        const double w = 1.0 / std::pow((double) (i + 1), alpha);
++        uint64_t v = (uint64_t) std::llround(w * (double) scale);
++        if (v == 0) {
++            v = 1;
++        }
++        h[(size_t) i] = v;
++    }
++    return h;
++}
++
++static void check_invariants(
++        const std::vector<moe_cache_layer_plan_input> & layers,
++        const std::vector<int64_t> &                    budget,
++        const moe_cache_layer_plan_result &             res,
++        bool                                            check_mass_vs_uniform = true) {
++    CHECK(res.applied);
++    CHECK(res.slots.size() == layers.size());
++    std::vector<int64_t> used(budget.size(), 0);
++    int n_ident = 0;
++    for (size_t i = 0; i < layers.size(); ++i) {
++        const auto & L = layers[i];
++        const int    s = res.slots[i];
++        if (L.uniform_s >= L.n_experts) {
++            CHECK(s == L.n_experts);
++        } else if (L.n_experts > 1) {
++            CHECK(s <= L.n_experts - 1);
++            CHECK(s >= L.min_s);
++        }
++        CHECK(s >= 1 && s <= L.n_experts);
++        if (s == L.n_experts) {
++            n_ident++;
++        }
++        for (size_t d = 0; d < budget.size(); ++d) {
++            used[d] += (int64_t) s * L.dev_bytes[d];
++        }
++    }
++    for (size_t d = 0; d < budget.size(); ++d) {
++        CHECK(used[d] <= budget[d]);
++    }
++    CHECK(n_ident == res.n_identity);
++    if (check_mass_vs_uniform) {
++        CHECK(res.planned_mass_pct + 1e-9 >= res.uniform_mass_pct);
++    }
++}
++
++// Standalone legacy SIZING=0 step directly mirroring moe-expert-cache.cu:9738-9791 (`settle_slots_locked`)
++// and 9817-10105 (`moe_cache_rearm`).  Intentionally independent of `moe_cache_plan_rearm_step` Pass 1
++// so any shadow-state drift is caught automatically.
++struct legacy_rearm_state {
++    std::vector<int>    rearm_slots;   // g_rearm_slots[L]
++    std::vector<int>    cur_slots;     // live t.slots[L]
++    std::vector<int>    settle_slots;  // g_settle_slots[L]
++    std::vector<size_t> settle_avail;  // g_settle_avail[L]
++};
++
++static void run_standalone_legacy_rearm_step(
++        legacy_rearm_state &       st,
++        int                        n_exp,
++        const std::vector<bool> &  stood,
++        const std::vector<size_t> &lay_avail_now,
++        const std::vector<size_t> &lay_ref_sizing,
++        const std::vector<bool> &  lay_asked_less,
++        bool                       steady_rearm,
++        bool                       settle_allow) {
++    const size_t n_layers = st.cur_slots.size();
++    // Mirror `settle_slots_locked`: when `!steady_rearm || !settle_allow`, returns `base` EARLY
++    // BEFORE updating `probe_avail`, so `g_settle_avail[L]` is NOT overwritten by `avail_now`!
++    auto legacy_settle_slots = [&](size_t l, int base, size_t & probe_avail_out) -> int {
++        if (!steady_rearm || base <= 0 || !settle_allow) {
++            return base;  // early return: probe_avail_out unchanged!
++        }
++        const size_t avail_now = lay_avail_now[l];
++        const size_t ref       = st.settle_avail[l] > 0 ? st.settle_avail[l] : lay_ref_sizing[l];
++        probe_avail_out        = avail_now;
++        if (ref == 0 || avail_now <= ref || lay_asked_less[l]) {
++            return base;
++        }
++        int want = (int) ((double) base * ((double) avail_now / (double) ref));
++        if (want > n_exp) {
++            want = n_exp;
++        }
++        return want > base ? want : base;
++    };
++
++    for (size_t l = 0; l < n_layers; ++l) {
++        const int cur_eff = stood[l] ? 0 : st.cur_slots[l];
++        bool in_by_layer  = stood[l];
++        if (!in_by_layer && steady_rearm && cur_eff > 0 && cur_eff < n_exp && st.rearm_slots[l] > 0) {
++            const int base = st.settle_slots[l] > 0 ? st.settle_slots[l] : std::max(st.rearm_slots[l], cur_eff);
++            size_t dummy = st.settle_avail[l];
++            if (legacy_settle_slots(l, base, dummy) > base) {
++                in_by_layer = true;
++            }
++        }
++        if (in_by_layer && st.rearm_slots[l] > 0) {
++            const int base = st.settle_slots[l] > 0 ? st.settle_slots[l] : st.rearm_slots[l];
++            size_t probe_avail = st.settle_avail[l];
++            const int want = legacy_settle_slots(l, base, probe_avail);
++            st.cur_slots[l]    = want;
++            st.settle_slots[l] = want;
++            st.settle_avail[l] = probe_avail;
++        } else {
++            st.cur_slots[l] = cur_eff;
++        }
++    }
++}
++
++static void test_cold_start() {
++    std::vector<moe_cache_layer_plan_input> layers(4);
++    for (int i = 0; i < 4; ++i) {
++        layers[i].layer     = i;
++        layers[i].n_experts = 64;
++        layers[i].uniform_s = 32;
++        layers[i].min_s     = 16;
++        layers[i].dev_bytes = { 1024 };
++        layers[i].heat.assign(64, 0);
++    }
++    const auto res = moe_cache_plan_marginal_slots(layers, { 4 * 32 * 1024 });
++    CHECK(!res.applied);
++    std::printf("[PASS] test_cold_start\n");
++}
++
++static void test_single_gpu_48_layers_skewed_and_determinism() {
++    const int n_layers  = 48;
++    const int n_experts = 512;
++    const int uni_s     = 240;
++    const int min_s     = 80;
++    const int64_t eb    = 1500 * 1024;
++
++    std::vector<moe_cache_layer_plan_input> layers((size_t) n_layers);
++    for (int l = 0; l < n_layers; ++l) {
++        layers[l].layer     = l;
++        layers[l].n_experts = n_experts;
++        layers[l].uniform_s = uni_s;
++        layers[l].min_s     = min_s;
++        layers[l].dev_bytes = { eb };
++        const double alpha = (l % 3 == 0) ? 1.8 : ((l % 3 == 1) ? 1.0 : 0.3);
++        layers[l].heat = make_zipf_heat(n_experts, alpha, 100000);
++    }
++    const std::vector<int64_t> budget = { (int64_t) n_layers * uni_s * eb };
++    const auto res = moe_cache_plan_marginal_slots(layers, budget);
++    check_invariants(layers, budget, res);
++    CHECK(res.planned_mass_pct > res.uniform_mass_pct + 0.5);
++    CHECK(res.min_slots >= min_s);
++    CHECK(res.max_slots > uni_s && res.max_slots <= n_experts - 1);
++    CHECK(res.n_identity == 0);
++
++    std::vector<moe_cache_layer_plan_input> rev(layers.rbegin(), layers.rend());
++    const auto res_rev = moe_cache_plan_marginal_slots(rev, budget);
++    check_invariants(rev, budget, res_rev);
++    for (int l = 0; l < n_layers; ++l) {
++        CHECK(res.slots[(size_t) l] == res_rev.slots[(size_t) (n_layers - 1 - l)]);
++    }
++    std::printf("[PASS] test_single_gpu_48_layers: min/med/max=%d/%d/%d identity=%d prior %.2f%% -> %.2f%% (+%.2f pp)\n",
++                res.min_slots, res.med_slots, res.max_slots, res.n_identity,
++                res.uniform_mass_pct, res.planned_mass_pct, res.planned_mass_pct - res.uniform_mass_pct);
++}
++
++static void test_p0_identity_state_preservation() {
++    {
++        std::vector<moe_cache_layer_plan_input> layers(4);
++        for (int l = 0; l < 4; ++l) {
++            layers[l].layer     = l;
++            layers[l].n_experts = 64;
++            layers[l].uniform_s = 44;
++            layers[l].min_s     = 16;
++            layers[l].dev_bytes = { 4096 };
++            layers[l].heat.assign(64, 0);
++            if (l < 2) {
++                for (int e = 0; e < 64; ++e) layers[l].heat[e] = 1000;
++            } else {
++                for (int e = 0; e < 16; ++e) layers[l].heat[e] = 100000;
++                for (int e = 16; e < 64; ++e) layers[l].heat[e] = 1;
++            }
++        }
++        const std::vector<int64_t> budget = { 4 * 44 * 4096 };
++        const auto res = moe_cache_plan_marginal_slots(layers, budget);
++        check_invariants(layers, budget, res);
++        CHECK(res.slots[0] == 63 && res.slots[1] == 63);
++        CHECK(res.n_identity == 0);
++        CHECK(res.slots[2] == 25 && res.slots[3] == 25);
++        std::printf("[PASS] test_p0_no_promotion: slots=[%d,%d,%d,%d] identity=%d\n",
++                    res.slots[0], res.slots[1], res.slots[2], res.slots[3], res.n_identity);
++    }
++
++    {
++        std::vector<moe_cache_layer_plan_input> layers(4);
++        for (int l = 0; l < 4; ++l) {
++            layers[l].layer     = l;
++            layers[l].n_experts = 64;
++            layers[l].uniform_s = (l < 2) ? 64 : 44;
++            layers[l].min_s     = 16;
++            layers[l].dev_bytes = (l < 2) ? std::vector<int64_t>{ 4096, 0 } : std::vector<int64_t>{ 0, 4096 };
++            layers[l].heat.assign(64, 0);
++            if (l == 0 || l == 3) {
++                for (int e = 0; e < 16; ++e) layers[l].heat[e] = 100000;
++                for (int e = 16; e < 64; ++e) layers[l].heat[e] = 1;
++            } else {
++                for (int e = 0; e < 64; ++e) layers[l].heat[e] = 1000;
++            }
++        }
++        const std::vector<int64_t> budget = { 2 * 64 * 4096, 2 * 44 * 4096 };
++        const auto res = moe_cache_plan_marginal_slots(layers, budget);
++        check_invariants(layers, budget, res);
++        CHECK(res.slots[0] == 64 && res.slots[1] == 64);
++        CHECK(res.slots[2] == 63 && res.slots[3] == 25);
++        CHECK(res.n_identity == 2);
++        std::printf("[PASS] test_p0_no_demotion_mixed_dev: slots=[%d,%d,%d,%d] identity=%d\n",
++                    res.slots[0], res.slots[1], res.slots[2], res.slots[3], res.n_identity);
++    }
++}
++
++static void test_heterogeneous_dev_bytes_kills_mutation_c() {
++    std::vector<moe_cache_layer_plan_input> layers(2);
++    for (int l = 0; l < 2; ++l) {
++        layers[l].layer     = l;
++        layers[l].n_experts = 64;
++        layers[l].uniform_s = 32;
++        layers[l].min_s     = 16;
++        layers[l].dev_bytes = { (l == 0) ? 1024 : 4096 };
++        layers[l].heat      = make_zipf_heat(64, 0.5, 10000);
++    }
++    const std::vector<int64_t> budget = { 32 * 1024 + 32 * 4096 };
++    const auto res = moe_cache_plan_marginal_slots(layers, budget);
++    check_invariants(layers, budget, res);
++    CHECK(res.slots[0] > res.slots[1]);
++    CHECK(res.slots[0] > 32 && res.slots[1] < 32);
++    std::printf("[PASS] test_heterogeneous_dev_bytes: slots=[%d,%d]\n", res.slots[0], res.slots[1]);
++}
++
++static void test_indivisible_remainder_determinism_kills_mutation_d() {
++    std::vector<moe_cache_layer_plan_input> fwd(4);
++    for (int l = 0; l < 4; ++l) {
++        fwd[l].layer     = l;
++        fwd[l].n_experts = 64;
++        fwd[l].uniform_s = 32;
++        fwd[l].min_s     = 16;
++        fwd[l].dev_bytes = { 1024 };
++        fwd[l].heat      = make_zipf_heat(64, 1.0, 10000);
++    }
++    std::vector<moe_cache_layer_plan_input> rev(fwd.rbegin(), fwd.rend());
++    const std::vector<int64_t> budget = { (4 * 32 + 1) * 1024 };
++
++    const auto res_fwd = moe_cache_plan_marginal_slots(fwd, budget);
++    const auto res_rev = moe_cache_plan_marginal_slots(rev, budget);
++    check_invariants(fwd, budget, res_fwd);
++    check_invariants(rev, budget, res_rev);
++
++    CHECK(res_fwd.slots[0] == 33 && res_fwd.slots[1] == 32 && res_fwd.slots[2] == 32 && res_fwd.slots[3] == 32);
++    CHECK(res_rev.slots[3] == 33 && res_rev.slots[2] == 32 && res_rev.slots[1] == 32 && res_rev.slots[0] == 32);
++    std::printf("[PASS] test_indivisible_remainder_determinism\n");
++}
++
++static void test_mixed_heated_and_unheated_partial_prior() {
++    std::vector<moe_cache_layer_plan_input> layers(4);
++    for (int l = 0; l < 4; ++l) {
++        layers[l].layer     = l;
++        layers[l].n_experts = 64;
++        layers[l].uniform_s = 32;
++        layers[l].min_s     = 16;
++        layers[l].dev_bytes = { 1024 };
++        if (l < 2) {
++            layers[l].heat = make_zipf_heat(64, 1.8, 100000);
++        } else {
++            layers[l].heat.assign(64, 0);
++        }
++    }
++    const std::vector<int64_t> budget = { 4 * 32 * 1024 };
++    const auto res = moe_cache_plan_marginal_slots(layers, budget);
++    check_invariants(layers, budget, res, false);
++    int total = 0;
++    for (int s : res.slots) total += s;
++    CHECK(total == 128);
++    CHECK(res.slots[2] <= 63 && res.slots[3] <= 63 && res.n_identity == 0);
++    std::printf("[PASS] test_mixed_heated_and_unheated\n");
++}
++
++static void test_edge_cases_fallback() {
++    {
++        std::vector<moe_cache_layer_plan_input> one(1);
++        one[0].layer = 0; one[0].n_experts = 64; one[0].uniform_s = 32; one[0].min_s = 16;
++        one[0].dev_bytes = { 1024 }; one[0].heat = make_zipf_heat(64, 1.0, 1000);
++        CHECK(!moe_cache_plan_marginal_slots(one, { 32 * 1024 }).applied);
++    }
++    {
++        std::vector<moe_cache_layer_plan_input> full(2);
++        for (int l = 0; l < 2; ++l) {
++            full[l].layer = l; full[l].n_experts = 64; full[l].uniform_s = 64; full[l].min_s = 16;
++            full[l].dev_bytes = { 1024 }; full[l].heat = make_zipf_heat(64, 1.0, 1000);
++        }
++        CHECK(!moe_cache_plan_marginal_slots(full, { 2 * 64 * 1024 }).applied);
++    }
++    {
++        std::vector<moe_cache_layer_plan_input> layers(2);
++        for (int l = 0; l < 2; ++l) {
++            layers[l].layer = l; layers[l].n_experts = 64; layers[l].uniform_s = 32; layers[l].min_s = 40;
++            layers[l].dev_bytes = { 1024 }; layers[l].heat = make_zipf_heat(64, 1.0, 1000);
++        }
++        CHECK(!moe_cache_plan_marginal_slots(layers, { 2 * 32 * 1024 }).applied);
++    }
++    std::printf("[PASS] test_edge_cases_fallback\n");
++}
++
++static void test_steady_rearm_sticky_floor_and_p0_cap() {
++    std::vector<moe_cache_layer_plan_input> init_in(4);
++    for (int l = 0; l < 4; ++l) {
++        init_in[l].layer     = l;
++        init_in[l].n_experts = 64;
++        init_in[l].uniform_s = 40;
++        init_in[l].min_s     = 16;
++        init_in[l].dev_bytes = { 4096 };
++        init_in[l].heat      = make_zipf_heat(64, (l == 0) ? 0.2 : ((l == 1) ? 0.5 : ((l == 2) ? 1.0 : 2.0)), 100000);
++    }
++    const std::vector<int64_t> init_budget = { 4 * 40 * 4096 };
++    const auto r1 = moe_cache_plan_marginal_slots(init_in, init_budget);
++    check_invariants(init_in, init_budget, r1);
++
++    std::vector<moe_cache_layer_plan_input> rearm_in = init_in;
++    for (int l = 0; l < 4; ++l) {
++        rearm_in[l].uniform_s = 52;
++        rearm_in[l].min_s     = r1.slots[(size_t) l];
++    }
++    const std::vector<int64_t> rearm_budget = { 4 * 52 * 4096 };
++    const auto r2 = moe_cache_plan_marginal_slots(rearm_in, rearm_budget);
++    check_invariants(rearm_in, rearm_budget, r2, false);
++    int sum2 = 0;
++    for (int l = 0; l < 4; ++l) {
++        CHECK(r2.slots[(size_t) l] >= r1.slots[(size_t) l]);
++        CHECK(r2.slots[(size_t) l] <= 63);
++        sum2 += r2.slots[(size_t) l];
++    }
++    CHECK(sum2 == 208 && r2.n_identity == 0);
++    std::printf("[PASS] test_steady_rearm_sticky_floor\n");
++}
++
++static void test_multi_gpu_layer_and_tensor_splits() {
++    {
++        std::vector<moe_cache_layer_plan_input> layers(8);
++        for (int l = 0; l < 8; ++l) {
++            layers[l].layer     = l;
++            layers[l].n_experts = 128;
++            layers[l].uniform_s = (l < 4) ? 40 : 96;
++            layers[l].min_s     = 16;
++            layers[l].dev_bytes = (l < 4) ? std::vector<int64_t>{ 1024, 0 } : std::vector<int64_t>{ 0, 1024 };
++            layers[l].heat      = make_zipf_heat(128, (l % 2 == 0) ? 1.6 : 0.4, 50000);
++        }
++        const std::vector<int64_t> budget = { 4 * 40 * 1024, 4 * 96 * 1024 };
++        const auto res = moe_cache_plan_marginal_slots(layers, budget);
++        check_invariants(layers, budget, res);
++        int sum0 = res.slots[0] + res.slots[1] + res.slots[2] + res.slots[3];
++        int sum1 = res.slots[4] + res.slots[5] + res.slots[6] + res.slots[7];
++        CHECK(sum0 == 160 && sum1 == 384 && res.n_identity == 0);
++    }
++    {
++        std::vector<moe_cache_layer_plan_input> layers(6);
++        for (int l = 0; l < 6; ++l) {
++            layers[l].layer     = l;
++            layers[l].n_experts = 128;
++            layers[l].uniform_s = 60;
++            layers[l].min_s     = 20;
++            layers[l].dev_bytes = { 512, 512 };
++            layers[l].heat      = make_zipf_heat(128, (l < 3) ? 1.7 : 0.35, 50000);
++        }
++        const std::vector<int64_t> budget = { 6 * 60 * 512, 6 * 90 * 512 };
++        const auto res = moe_cache_plan_marginal_slots(layers, budget);
++        check_invariants(layers, budget, res);
++        int total_s = 0;
++        for (int s : res.slots) total_s += s;
++        CHECK(total_s == 360 && res.n_identity == 0);
++    }
++    std::printf("[PASS] test_multi_gpu_layer_and_tensor_splits\n");
++}
++
++static void test_infeasible_floor_fails_soft() {
++    std::vector<moe_cache_layer_plan_input> layers(2);
++    for (int l = 0; l < 2; ++l) {
++        layers[l].layer     = l;
++        layers[l].n_experts = 64;
++        layers[l].uniform_s = 32;
++        layers[l].min_s     = 16;
++        layers[l].dev_bytes = { 1000 };
++        layers[l].heat      = make_zipf_heat(64, 1.0, 1000);
++    }
++    CHECK(!moe_cache_plan_marginal_slots(layers, { 10 * 1000 }).applied);
++    std::printf("[PASS] test_infeasible_floor_fails_soft\n");
++}
++
++static void test_dedup_ids_and_wraparound() {
++    std::vector<uint32_t> seen;
++    uint32_t              gen = 0;
++    std::vector<int32_t>  out;
++
++    const std::vector<int32_t> raw = { 5, 12, 3, 5, 12, 99, -1, 512, 3, 7, 99, 0 };
++    moe_cache_dedup_ids(raw, 512, seen, gen, out);
++    CHECK((out == std::vector<int32_t>{ 5, 12, 3, 99, 7, 0 }));
++
++    gen = std::numeric_limits<uint32_t>::max() - 1;
++    moe_cache_dedup_ids({ 5, 5, 1 }, 512, seen, gen, out);
++    CHECK(gen == std::numeric_limits<uint32_t>::max() && (out == std::vector<int32_t>{ 5, 1 }));
++
++    moe_cache_dedup_ids({ 5, 1, 5, 2 }, 512, seen, gen, out);
++    CHECK(gen == 1 && (out == std::vector<int32_t>{ 5, 1, 2 }));
++
++    moe_cache_dedup_ids({ 2, 2, 0 }, 512, seen, gen, out);
++    CHECK(gen == 2 && (out == std::vector<int32_t>{ 2, 0 }));
++
++    std::printf("[PASS] test_dedup_ids_and_wraparound\n");
++}
++
++// Targeted Cycle-2 P0 (Modes A, B, C) + Cycle-3 P1-1 (!settle_allow stood-down -> re-opened full drop) tests.
++static void test_rearm_modes_a_b_c_and_stood_down_drift() {
++    // Mode A: post-drop ratio=1.40 brings legacy_uni=512 on ALL layers -> PR-1 MUST promote all 4/4 to 512!
++    {
++        const int64_t eb = 4096;
++        const size_t  a0 = (size_t) (4 * 380 * eb);
++        const size_t  a1 = (size_t) (4 * 532 * eb);
++        std::vector<moe_cache_rearm_layer_input> in(4);
++        for (int l = 0; l < 4; ++l) {
++            in[l].layer              = l;
++            in[l].n_experts          = 512;
++            in[l].cur_slots          = (l < 2) ? 511 : 249;
++            in[l].sizing_slots       = in[l].cur_slots;
++            in[l].shadow_rearm_slots = 380;
++            in[l].shadow_cur_slots   = 380;
++            in[l].avail_now          = a1;
++            in[l].ref_sizing         = a0;
++            in[l].all_slab           = true;
++            in[l].dev_bytes          = { eb };
++            in[l].heat               = make_zipf_heat(512, (l < 2) ? 0.2 : 1.8, 100000);
++        }
++        const auto rr1 = moe_cache_plan_rearm_step(in, { (int64_t) a1 }, true, true, true, true);
++        CHECK(rr1.all_shadow_full);
++        for (int l = 0; l < 4; ++l) {
++            CHECK(rr1.layers[(size_t) l].want_slots == 512);
++            CHECK(rr1.layers[(size_t) l].touch);
++            CHECK(rr1.layers[(size_t) l].shadow_is_identity);
++        }
++    }
++
++    // Mode B: 2-GPU -sm layer; dev0 grows +10% (380->418), dev1 shrinks -5% -> fallback MUST clamp 511 -> 511!
++    {
++        const int64_t eb = 4096;
++        const size_t  a0_d0 = (size_t) (2 * 380 * eb);
++        const size_t  a1_d0 = (size_t) (2 * 418 * eb);
++        const size_t  a0_d1 = (size_t) (2 * 380 * eb);
++        const size_t  a1_d1 = (size_t) (2 * 360 * eb);
++        std::vector<moe_cache_rearm_layer_input> in(4);
++        for (int l = 0; l < 4; ++l) {
++            const bool d0 = (l < 2);
++            in[l].layer              = l;
++            in[l].n_experts          = 512;
++            in[l].cur_slots          = (l % 2 == 0) ? 511 : 249;
++            in[l].sizing_slots       = in[l].cur_slots;
++            in[l].shadow_rearm_slots = 380;
++            in[l].shadow_cur_slots   = 380;
++            in[l].avail_now          = d0 ? a1_d0 : a1_d1;
++            in[l].ref_sizing         = d0 ? a0_d0 : a0_d1;
++            in[l].all_slab           = true;
++            in[l].dev_bytes          = d0 ? std::vector<int64_t>{ eb, 0 } : std::vector<int64_t>{ 0, eb };
++            in[l].heat               = make_zipf_heat(512, (l % 2 == 0) ? 0.2 : 1.8, 100000);
++        }
++        const auto rr1 = moe_cache_plan_rearm_step(in, { (int64_t) a1_d0, (int64_t) a1_d1 }, true, true, true, true);
++        CHECK(!rr1.marginal_applied);
++        for (int l = 0; l < 4; ++l) {
++            const int s1 = rr1.layers[(size_t) l].touch ? rr1.layers[(size_t) l].want_slots : in[(size_t) l].cur_slots;
++            CHECK(!rr1.layers[(size_t) l].shadow_is_identity && s1 <= 511);
++        }
++    }
++
++    // Mode C: shadow-driven settle_decide agrees with SIZING=0 where skewed live slots would disagree.
++    {
++        std::vector<std::vector<uint64_t>> heats(4, std::vector<uint64_t>(512, 100));
++        std::vector<int> ne(4, 512);
++        std::vector<int> s_legacy = { 380, 380, 380, 380 };
++        std::vector<int> s_skewed = { 511, 511, 249, 249 };
++        double g_leg = 0.0, g_skew = 0.0;
++        const bool a_leg  = moe_cache_shadow_settle_decide_gain(heats, ne, s_legacy, 1.40, 20.0, &g_leg);
++        const bool a_skew = moe_cache_shadow_settle_decide_gain(heats, ne, s_skewed, 1.40, 20.0, &g_skew);
++        CHECK(a_leg && !a_skew && g_leg > 20.0 && g_skew < 20.0);
++    }
++
++    // Cycle-3 P1-1 regression: 2-drop sequence with stood-down layer under `!settle_allow` on Drop 1,
++    // followed by re-opened `settle_allow == true` at 1.40x capacity on Drop 2.
++    // Real legacy SIZING=0 keeps `g_settle_avail = 0` on Drop 1 -> Drop 2 computes 380 * 1.40 = 512 (identity!).
++    // Old buggy shadow code set `next_shadow_avail = 1.05 * a0` on Drop 1 -> Drop 2 computed 380 * (1.40/1.05) = 506 < 512!
++    {
++        const int64_t eb = 4096;
++        const size_t  a0 = (size_t) (4 * 380 * eb);
++        const size_t  a1 = (size_t) ((double) a0 * 1.05);  // Drop 1: small growth, settle_allow == false
++        const size_t  a2 = (size_t) ((double) a0 * 1.40);  // Drop 2: re-opened growth, settle_allow == true
++
++        legacy_rearm_state leg;
++        leg.rearm_slots  = { 380, 380, 380, 380 };
++        leg.cur_slots    = { 380, 380, 380, 380 };
++        leg.settle_slots = { -1, -1, -1, -1 };
++        leg.settle_avail = { 0, 0, 0, 0 };
++
++        std::vector<moe_cache_rearm_layer_input> d1_in(4);
++        for (int l = 0; l < 4; ++l) {
++            d1_in[l].layer              = l;
++            d1_in[l].n_experts          = 512;
++            d1_in[l].stood_down         = (l == 3);  // layer 3 stood down during prefill!
++            d1_in[l].cur_slots          = (l == 3) ? 0 : ((l < 2) ? 511 : 249);
++            d1_in[l].sizing_slots       = (l < 2) ? 511 : 249;
++            d1_in[l].shadow_rearm_slots = 380;
++            d1_in[l].shadow_cur_slots   = 380;
++            d1_in[l].avail_now          = a1;
++            d1_in[l].ref_sizing         = a0;
++            d1_in[l].all_slab           = true;
++            d1_in[l].dev_bytes          = { eb };
++            d1_in[l].heat               = make_zipf_heat(512, (l < 2) ? 0.2 : 1.8, 100000);
++        }
++
++        // Drop 1: settle_allow = false
++        run_standalone_legacy_rearm_step(
++                leg, 512, { false, false, false, true },
++                { a1, a1, a1, a1 }, { a0, a0, a0, a0 }, { false, false, false, false },
++                /*steady_rearm=*/true, /*settle_allow=*/false);
++        const auto rr1 = moe_cache_plan_rearm_step(d1_in, { (int64_t) a1 }, true, false, true, true);
++        CHECK(leg.settle_avail[3] == 0);
++        CHECK(rr1.layers[3].next_shadow_avail == 0);  // FAILS on old code (was a1)!
++
++        // Drop 2: settle_allow = true at 1.40x capacity
++        run_standalone_legacy_rearm_step(
++                leg, 512, { false, false, false, false },
++                { a2, a2, a2, a2 }, { a0, a0, a0, a0 }, { false, false, false, false },
++                /*steady_rearm=*/true, /*settle_allow=*/true);
++
++        std::vector<moe_cache_rearm_layer_input> d2_in = d1_in;
++        for (int l = 0; l < 4; ++l) {
++            d2_in[l].stood_down          = false;
++            d2_in[l].cur_slots           = rr1.layers[(size_t) l].touch ? rr1.layers[(size_t) l].want_slots : d1_in[(size_t) l].cur_slots;
++            d2_in[l].settle_slots        = rr1.layers[(size_t) l].touch ? rr1.layers[(size_t) l].want_slots : -1;
++            d2_in[l].settle_avail        = 0;
++            d2_in[l].shadow_cur_slots    = rr1.layers[(size_t) l].next_shadow_cur;
++            d2_in[l].shadow_settle_slots = rr1.layers[(size_t) l].next_shadow_settle;
++            d2_in[l].shadow_settle_avail = rr1.layers[(size_t) l].next_shadow_avail;
++            d2_in[l].avail_now           = a2;
++        }
++        const auto rr2 = moe_cache_plan_rearm_step(d2_in, { (int64_t) a2 }, true, true, true, true);
++        for (int l = 0; l < 4; ++l) {
++            CHECK(leg.cur_slots[(size_t) l] == 512);
++            CHECK(rr2.layers[(size_t) l].shadow_is_identity);
++            CHECK(rr2.layers[(size_t) l].want_slots == 512);  // layer 3 FAILS on old code (was 506 -> capped <= 511)!
++        }
++    }
++
++    std::printf("[PASS] test_rearm_modes_a_b_c_and_stood_down_drift\n");
++}
++
++// Randomized multi-step CPU property test using a STANDALONE legacy SIZING=0 reference simulator
++// (never reusing Pass 1 of `moe_cache_plan_rearm_step`), covering 300 random multi-device topologies
++// x 8 random drop/growth/shrink/stand-down steps (including stood-down layers when !settle_allow).
++static void test_randomized_shadow_identity_property() {
++    std::mt19937_64 rng(0xC0FFEE559ULL);
++    auto rand_int = [&](int lo, int hi) -> int {
++        return std::uniform_int_distribution<int>(lo, hi)(rng);
++    };
++    auto rand_dbl = [&](double lo, double hi) -> double {
++        return std::uniform_real_distribution<double>(lo, hi)(rng);
++    };
++
++    const int n_scenarios = 300;
++    const int n_steps     = 8;
++    int total_steps       = 0;
++    int mode_a_hits       = 0;
++    int mode_b_hits       = 0;
++    int marginal_hits     = 0;
++    int stood_disallow    = 0;
++
++    for (int sc = 0; sc < n_scenarios; ++sc) {
++        const int  n_dev    = rand_int(1, 4);
++        const bool is_tens  = (n_dev > 1) && (rand_int(0, 1) == 1);
++        const int  n_layers = rand_int(2, 24);
++        const int  ne_choices[4] = { 32, 64, 128, 512 };
++        const int  n_exp    = ne_choices[rand_int(0, 3)];
++        const bool steady_on = (rand_int(0, 9) != 0);
++        const bool heat_on   = (rand_int(0, 9) != 0);
++        const double min_gain_pp = rand_dbl(0.5, 12.0);  // wider range exercises !settle_allow frequently
++
++        std::vector<std::vector<int64_t>> dev_bytes((size_t) n_layers, std::vector<int64_t>((size_t) n_dev, 0));
++        std::vector<std::vector<uint64_t>> heats((size_t) n_layers);
++        std::vector<int> layer_ne((size_t) n_layers, n_exp);
++        std::vector<int64_t> dev_one_bytes((size_t) n_dev, 0);
++
++        for (int l = 0; l < n_layers; ++l) {
++            const int64_t base_eb = 1024 * (int64_t) rand_int(1, 4);
++            if (is_tens) {
++                for (int d = 0; d < n_dev; ++d) {
++                    dev_bytes[(size_t) l][(size_t) d] = base_eb;
++                    dev_one_bytes[(size_t) d] += base_eb;
++                }
++            } else {
++                const int d = l % n_dev;
++                dev_bytes[(size_t) l][(size_t) d] = base_eb;
++                dev_one_bytes[(size_t) d] += base_eb;
++            }
++            const int hkind = rand_int(0, 4);
++            if (!heat_on || hkind == 0) {
++                heats[(size_t) l].assign((size_t) n_exp, 0);
++            } else if (hkind == 1) {
++                heats[(size_t) l].assign((size_t) n_exp, 1000);
++            } else {
++                heats[(size_t) l] = make_zipf_heat(n_exp, rand_dbl(0.2, 2.2), 100000);
++            }
++        }
++
++        std::vector<size_t> init_avail((size_t) n_dev, 0);
++        std::vector<bool>   asked_less_d((size_t) n_dev, false);
++        std::vector<int>    slots_d((size_t) n_dev, 0);
++        std::vector<int64_t> init_budget((size_t) n_dev, 0);
++        for (int d = 0; d < n_dev; ++d) {
++            if (dev_one_bytes[(size_t) d] == 0) {
++                continue;
++            }
++            const double frac = (rand_int(0, 4) == 0) ? rand_dbl(1.0, 1.15) : rand_dbl(0.25, 0.95);
++            int s = (int) std::floor((double) n_exp * frac);
++            if (s < 4) s = 4;
++            if (s > n_exp) s = n_exp;
++            slots_d[(size_t) d] = s;
++            init_avail[(size_t) d] = (size_t) ((int64_t) s * dev_one_bytes[(size_t) d]);
++            init_budget[(size_t) d] = (int64_t) init_avail[(size_t) d];
++            asked_less_d[(size_t) d] = (rand_int(0, 7) == 0);
++        }
++
++        std::vector<int> leg_init((size_t) n_layers, n_exp);
++        for (int l = 0; l < n_layers; ++l) {
++            int mn = n_exp;
++            for (int d = 0; d < n_dev; ++d) {
++                if (dev_bytes[(size_t) l][(size_t) d] > 0 && slots_d[(size_t) d] < mn) {
++                    mn = slots_d[(size_t) d];
++                }
++            }
++            leg_init[(size_t) l] = mn;
++        }
++
++        // Independent legacy SIZING=0 state
++        legacy_rearm_state leg;
++        leg.rearm_slots  = leg_init;
++        leg.cur_slots    = leg_init;
++        leg.settle_slots.assign((size_t) n_layers, -1);
++        leg.settle_avail.assign((size_t) n_layers, 0);
++
++        // PR-1 SIZING=1 + shadow state
++        std::vector<int> pr1_rearm = leg_init;
++        if (heat_on) {
++            std::vector<moe_cache_layer_plan_input> p0((size_t) n_layers);
++            for (int l = 0; l < n_layers; ++l) {
++                p0[(size_t) l].layer     = l;
++                p0[(size_t) l].n_experts = n_exp;
++                p0[(size_t) l].uniform_s = leg_init[(size_t) l];
++                p0[(size_t) l].min_s     = std::max(1, leg_init[(size_t) l] / 3);
++                p0[(size_t) l].dev_bytes = dev_bytes[(size_t) l];
++                p0[(size_t) l].heat      = heats[(size_t) l];
++            }
++            const auto r0 = moe_cache_plan_marginal_slots(p0, init_budget);
++            if (r0.applied) {
++                pr1_rearm = r0.slots;
++            }
++        }
++        std::vector<int>    pr1_cur    = pr1_rearm;
++        std::vector<int>    pr1_settle((size_t) n_layers, -1);
++        std::vector<size_t> pr1_avail((size_t) n_layers, 0);
++        std::vector<int>    sh_rearm   = leg_init;
++        std::vector<int>    sh_cur     = leg_init;
++        std::vector<int>    sh_settle((size_t) n_layers, -1);
++        std::vector<size_t> sh_avail((size_t) n_layers, 0);
++
++        for (int l = 0; l < n_layers; ++l) {
++            CHECK((pr1_cur[(size_t) l] >= n_exp) == (leg.cur_slots[(size_t) l] >= n_exp));
++        }
++
++        bool   ref_decided = false, ref_allow = false;
++        size_t ref_decided_at = 0;
++        bool   pr1_decided = false, pr1_allow = false;
++        size_t pr1_decided_at = 0;
++
++        auto eval_decide = [&](const std::vector<size_t> & live_avail,
++                               const std::vector<int> &    eff_slots,
++                               bool &                      decided,
++                               bool &                      allow,
++                               size_t &                    decided_at) -> bool {
++            size_t cap_now = 0;
++            bool   any_d   = false;
++            double ratio   = 1e9;
++            for (int d = 0; d < n_dev; ++d) {
++                if (init_avail[(size_t) d] == 0) continue;
++                const size_t a = live_avail[(size_t) d];
++                if (!any_d || a < cap_now) { cap_now = a; any_d = true; }
++                double r = asked_less_d[(size_t) d] ? 1.0 : ((double) a / (double) init_avail[(size_t) d]);
++                if (r < ratio) ratio = r;
++            }
++            if (!any_d || ratio >= 1e9) { decided = true; allow = false; return false; }
++            if (decided) {
++                const size_t grew = cap_now > decided_at ? cap_now - decided_at : 0;
++                if (decided_at > 0 && grew >= decided_at / 20) {
++                    decided = false;
++                } else {
++                    return allow;
++                }
++            }
++            if (ratio <= 1.0) { return false; }
++            decided    = true;
++            decided_at = cap_now;
++            allow = moe_cache_shadow_settle_decide_gain(heats, layer_ne, eff_slots, ratio, min_gain_pp);
++            return allow;
++        };
++
++        for (int st = 0; st < n_steps; ++st) {
++            total_steps++;
++            std::vector<size_t>  live_avail((size_t) n_dev, 0);
++            std::vector<int64_t> live_budget((size_t) n_dev, 0);
++            const int ev = rand_int(0, 5);
++            for (int d = 0; d < n_dev; ++d) {
++                if (init_avail[(size_t) d] == 0) continue;
++                double mult = 1.0;
++                if (ev == 0)      mult = rand_dbl(1.02, 1.15);  // small growth (often !settle_allow)
++                else if (ev == 1) mult = rand_dbl(1.35, 3.00);  // big growth (Mode A + re-open)
++                else if (ev == 2) mult = (d % 2 == 0) ? rand_dbl(1.05, 1.50) : rand_dbl(0.80, 0.98);  // Mode B
++                else if (ev == 3) mult = rand_dbl(0.85, 1.00);  // shrink / no-op
++                else if (ev == 4) mult = 1.005;                 // tiny +0.5% growth
++                else              mult = rand_dbl(0.95, 2.20);
++                live_avail[(size_t) d] = (size_t) std::max<double>(1.0, (double) init_avail[(size_t) d] * mult);
++                const size_t eff_a = asked_less_d[(size_t) d] ? init_avail[(size_t) d] : live_avail[(size_t) d];
++                live_budget[(size_t) d] = (int64_t) eff_a;
++            }
++
++            std::vector<bool> stood((size_t) n_layers, false);
++            bool any_stood = false;
++            for (int l = 0; l < n_layers; ++l) {
++                stood[(size_t) l] = (rand_int(0, 3) == 0);
++                if (stood[(size_t) l]) any_stood = true;
++            }
++
++            std::vector<int> ref_eff((size_t) n_layers, 0);
++            std::vector<int> pr1_eff((size_t) n_layers, 0);
++            for (int l = 0; l < n_layers; ++l) {
++                ref_eff[(size_t) l] = stood[(size_t) l] ? 0 : leg.cur_slots[(size_t) l];
++                pr1_eff[(size_t) l] = stood[(size_t) l] ? 0 : sh_cur[(size_t) l];
++            }
++            const bool a0 = steady_on ? eval_decide(live_avail, ref_eff, ref_decided, ref_allow, ref_decided_at) : false;
++            const bool a1 = steady_on ? eval_decide(live_avail, pr1_eff, pr1_decided, pr1_allow, pr1_decided_at) : false;
++            CHECK(a0 == a1);
++            if (any_stood && !a0) stood_disallow++;
++
++            std::vector<size_t> lay_avail((size_t) n_layers, 0);
++            std::vector<size_t> lay_ref((size_t) n_layers, 0);
++            std::vector<bool>   lay_ask((size_t) n_layers, false);
++            std::vector<moe_cache_rearm_layer_input> in1((size_t) n_layers);
++            for (int l = 0; l < n_layers; ++l) {
++                size_t av_l = (size_t) -1, ref_l = (size_t) -1;
++                bool ask_l = false;
++                for (int d = 0; d < n_dev; ++d) {
++                    if (dev_bytes[(size_t) l][(size_t) d] > 0) {
++                        if (live_avail[(size_t) d] < av_l) av_l = live_avail[(size_t) d];
++                        if (init_avail[(size_t) d] < ref_l) ref_l = init_avail[(size_t) d];
++                        if (asked_less_d[(size_t) d]) ask_l = true;
++                    }
++                }
++                lay_avail[(size_t) l] = av_l;
++                lay_ref[(size_t) l]   = ref_l;
++                lay_ask[(size_t) l]   = ask_l;
++
++                in1[(size_t) l].layer               = l;
++                in1[(size_t) l].n_experts           = n_exp;
++                in1[(size_t) l].stood_down          = stood[(size_t) l];
++                in1[(size_t) l].cur_slots           = stood[(size_t) l] ? 0 : pr1_cur[(size_t) l];
++                in1[(size_t) l].sizing_slots        = pr1_rearm[(size_t) l];
++                in1[(size_t) l].settle_slots        = pr1_settle[(size_t) l];
++                in1[(size_t) l].settle_avail        = pr1_avail[(size_t) l];
++                in1[(size_t) l].shadow_rearm_slots  = sh_rearm[(size_t) l];
++                in1[(size_t) l].shadow_settle_slots = sh_settle[(size_t) l];
++                in1[(size_t) l].shadow_cur_slots    = sh_cur[(size_t) l];
++                in1[(size_t) l].shadow_settle_avail = sh_avail[(size_t) l];
++                in1[(size_t) l].avail_now           = av_l;
++                in1[(size_t) l].ref_sizing          = ref_l;
++                in1[(size_t) l].asked_less          = ask_l;
++                in1[(size_t) l].all_slab            = true;
++                in1[(size_t) l].dev_bytes           = dev_bytes[(size_t) l];
++                in1[(size_t) l].heat                = heats[(size_t) l];
++            }
++
++            // Advance INDEPENDENT legacy SIZING=0 simulator and PR-1 production re-arm step
++            run_standalone_legacy_rearm_step(leg, n_exp, stood, lay_avail, lay_ref, lay_ask, steady_on, a0);
++            const auto rr1 = moe_cache_plan_rearm_step(in1, live_budget, steady_on, a1, true, heat_on);
++
++            if (rr1.all_shadow_full) mode_a_hits++;
++            if (rr1.marginal_applied) marginal_hits++;
++            if (!rr1.marginal_applied && !rr1.all_shadow_full && a1) mode_b_hits++;
++
++            std::vector<int64_t> used_bytes((size_t) n_dev, 0);
++            for (int l = 0; l < n_layers; ++l) {
++                const auto & d1 = rr1.layers[(size_t) l];
++                const int prev_pr1 = stood[(size_t) l] ? 0 : pr1_cur[(size_t) l];
++
++                if (d1.touch) {
++                    pr1_cur[(size_t) l]    = d1.want_slots;
++                    pr1_settle[(size_t) l] = d1.want_slots;
++                    if (steady_on && a1) {
++                        pr1_avail[(size_t) l] = lay_avail[(size_t) l];
++                    }
++                } else if (rr1.marginal_applied) {
++                    if (pr1_settle[(size_t) l] <= 0) pr1_settle[(size_t) l] = prev_pr1;
++                    pr1_avail[(size_t) l] = lay_avail[(size_t) l];
++                }
++                sh_cur[(size_t) l]    = d1.next_shadow_cur;
++                sh_settle[(size_t) l] = d1.next_shadow_settle;
++                sh_avail[(size_t) l]  = d1.next_shadow_avail;
++
++                // Assert exact shadow-state & identity-bitmap equality against STANDALONE legacy SIZING=0!
++                CHECK(sh_cur[(size_t) l]    == leg.cur_slots[(size_t) l]);
++                CHECK(sh_settle[(size_t) l] == leg.settle_slots[(size_t) l]);
++                CHECK(sh_avail[(size_t) l]  == leg.settle_avail[(size_t) l]);
++
++                const bool id0 = (leg.cur_slots[(size_t) l] >= n_exp);
++                const bool id1 = (pr1_cur[(size_t) l] >= n_exp);
++                CHECK(id0 == id1);
++                CHECK(id1 == d1.shadow_is_identity);
++                if (!stood[(size_t) l]) {
++                    CHECK(pr1_cur[(size_t) l] >= prev_pr1);
++                }
++                for (int d = 0; d < n_dev; ++d) {
++                    used_bytes[(size_t) d] += (int64_t) pr1_cur[(size_t) l] * dev_bytes[(size_t) l][(size_t) d];
++                }
++            }
++            if (rr1.marginal_applied) {
++                for (int d = 0; d < n_dev; ++d) {
++                    CHECK(used_bytes[(size_t) d] <= live_budget[(size_t) d]);
++                }
++            }
++        }
++    }
++    std::printf("[PASS] test_randomized_shadow_identity_property: %d scenarios x %d steps (%d transitions; "
++                "marginal=%d modeA_full=%d modeB_fallback=%d stood_disallow=%d), 100%% shadow+identity parity\n",
++                n_scenarios, n_steps, total_steps, marginal_hits, mode_a_hits, mode_b_hits, stood_disallow);
++}
++
++static void test_baseline_switches_and_labels() {
++    CHECK(moe_cache_sizing_default == false);
++    CHECK(moe_cache_dedup_default == false);
++    CHECK(std::string(moe_cache_sizing_label(false)) == "uniform");
++    CHECK(std::string(moe_cache_sizing_label(true)) == "marginal");
++
++    // DEDUP=0 baseline: the legacy access loop walks the raw used vector (duplicates included,
++    // first-appearance order preserved); the opt-in helper collapses it to unique ids.
++    const std::vector<int32_t> raw = { 4, 9, 4, 1, 9, 9, 7 };
++    const std::vector<int32_t> legacy_access_seq = raw;
++    CHECK((legacy_access_seq == std::vector<int32_t>{ 4, 9, 4, 1, 9, 9, 7 }));
++    std::vector<uint32_t> seen;
++    uint32_t              gen = 0;
++    std::vector<int32_t>  uniq;
++    moe_cache_dedup_ids(raw, 16, seen, gen, uniq);
++    CHECK((uniq == std::vector<int32_t>{ 4, 9, 1, 7 }));
++
++    // SIZING=0 baseline: the arena_sizing=false path must execute the legacy re-arm arithmetic
++    // (and preserve identity promotion) with no marginal partitioning.
++    const int64_t eb = 4096;
++    const size_t  a0 = (size_t) (4 * 380 * eb);
++    const size_t  a1 = (size_t) (4 * 532 * eb);
++    std::vector<moe_cache_rearm_layer_input> in(4);
++    for (int l = 0; l < 4; ++l) {
++        in[l].layer              = l;
++        in[l].n_experts          = 512;
++        in[l].cur_slots          = 380;
++        in[l].sizing_slots       = 380;
++        in[l].shadow_rearm_slots = 380;
++        in[l].shadow_cur_slots   = 380;
++        in[l].avail_now          = a1;
++        in[l].ref_sizing         = a0;
++        in[l].all_slab           = true;
++        in[l].dev_bytes          = { eb };
++        in[l].heat               = make_zipf_heat(512, (l < 2) ? 0.2 : 1.8, 100000);
++    }
++
++    legacy_rearm_state leg;
++    leg.rearm_slots  = { 380, 380, 380, 380 };
++    leg.cur_slots    = { 380, 380, 380, 380 };
++    leg.settle_slots = { -1, -1, -1, -1 };
++    leg.settle_avail = { 0, 0, 0, 0 };
++    run_standalone_legacy_rearm_step(leg, 512, { false, false, false, false },
++            { a1, a1, a1, a1 }, { a0, a0, a0, a0 }, { false, false, false, false },
++            /*steady_rearm=*/true, /*settle_allow=*/true);
++    const auto rr = moe_cache_plan_rearm_step(in, { (int64_t) a1 }, true, true, /*arena_sizing=*/false, true);
++    CHECK(!rr.marginal_applied);
++    for (int l = 0; l < 4; ++l) {
++        CHECK(rr.layers[(size_t) l].touch == true);
++        CHECK(rr.layers[(size_t) l].want_slots == leg.cur_slots[(size_t) l]);
++        CHECK(rr.layers[(size_t) l].next_shadow_cur == leg.cur_slots[(size_t) l]);
++        CHECK(rr.layers[(size_t) l].next_shadow_settle == leg.settle_slots[(size_t) l]);
++        CHECK(rr.layers[(size_t) l].next_shadow_avail == leg.settle_avail[(size_t) l]);
++        CHECK(rr.layers[(size_t) l].shadow_is_identity == (leg.cur_slots[(size_t) l] >= 512));
++    }
++    std::printf("[PASS] test_baseline_switches_and_labels\n");
++}
++
++static void test_rearm_shortfall_shadow() {
++    // Unit cases for the shortfall clamp helper.
++    int sh_cur = 257;
++    int sh_settle = 257;
++    CHECK(moe_cache_shadow_apply_rearm_shortfall(true, 387, 95, sh_cur, sh_settle));
++    CHECK(sh_cur == 95 && sh_settle == 95);
++
++    // A shadow target already below the achieved count stays untouched (min(target, got)).
++    sh_cur = 60;
++    sh_settle = 60;
++    CHECK(moe_cache_shadow_apply_rearm_shortfall(true, 387, 95, sh_cur, sh_settle));
++    CHECK(sh_cur == 60 && sh_settle == 60);
++
++    // An untouched shadow state must not be rewritten by a PR-1-only shortfall.
++    sh_cur = 257;
++    sh_settle = 257;
++    CHECK(!moe_cache_shadow_apply_rearm_shortfall(false, 387, 95, sh_cur, sh_settle));
++    CHECK(sh_cur == 257 && sh_settle == 257);
++
++    // got == 0 collapses the shadow; got == want / want <= 0 are no-ops.
++    sh_cur = 257;
++    sh_settle = 257;
++    CHECK(moe_cache_shadow_apply_rearm_shortfall(true, 387, 0, sh_cur, sh_settle));
++    CHECK(sh_cur == 0 && sh_settle == 0);
++    sh_cur = 257;
++    sh_settle = 257;
++    CHECK(!moe_cache_shadow_apply_rearm_shortfall(true, 387, 387, sh_cur, sh_settle));
++    CHECK(sh_cur == 257 && sh_settle == 257);
++    CHECK(!moe_cache_shadow_apply_rearm_shortfall(true, 0, 0, sh_cur, sh_settle));
++    CHECK(sh_cur == 257 && sh_settle == 257);
++
++    // End-to-end planner case: a stood-down layer (sizing 387, shadow 257) asks for 387 in the
++    // no-growth fallback; an allocation returning 95 must land the shadow at 95, not 257.
++    const int64_t eb = 4096;
++    const size_t  a  = (size_t) (2 * 257 * eb);
++    std::vector<moe_cache_rearm_layer_input> in(2);
++    in[0].layer              = 0;
++    in[0].n_experts          = 512;
++    in[0].stood_down         = true;
++    in[0].cur_slots          = 0;
++    in[0].sizing_slots       = 387;
++    in[0].settle_slots       = -1;
++    in[0].settle_avail       = 0;
++    in[0].shadow_rearm_slots = 257;
++    in[0].shadow_cur_slots   = 257;
++    in[0].shadow_settle_slots = -1;
++    in[0].shadow_settle_avail = 0;
++    in[0].avail_now          = a;
++    in[0].ref_sizing         = a;
++    in[0].all_slab           = true;
++    in[0].dev_bytes          = { eb };
++    in[0].heat               = make_zipf_heat(512, 1.0, 100000);
++    in[1] = in[0];
++    in[1].layer              = 1;
++    in[1].stood_down         = false;
++    in[1].cur_slots          = 257;
++    in[1].sizing_slots       = 257;
++    in[1].shadow_rearm_slots = 257;
++    in[1].shadow_cur_slots   = 257;
++
++    const auto rr = moe_cache_plan_rearm_step(in, { (int64_t) a }, true, /*settle_allow=*/false,
++                                              /*arena_sizing=*/true, true);
++    CHECK(!rr.marginal_applied);
++    CHECK(rr.layers[0].touch && rr.layers[0].shadow_touch);
++    CHECK(rr.layers[0].want_slots == 387);
++    CHECK(rr.layers[0].next_shadow_cur == 257 && rr.layers[0].next_shadow_settle == 257);
++    CHECK(!rr.layers[1].touch && !rr.layers[1].shadow_touch);
++    CHECK(rr.layers[1].next_shadow_cur == 257);
++
++    int shadow_cur    = rr.layers[0].next_shadow_cur;
++    int shadow_settle = rr.layers[0].next_shadow_settle;
++    CHECK(moe_cache_shadow_apply_rearm_shortfall(rr.layers[0].shadow_touch,
++                                                  rr.layers[0].want_slots, 95, shadow_cur, shadow_settle));
++    CHECK(shadow_cur == 95 && shadow_settle == 95);
++    std::printf("[PASS] test_rearm_shortfall_shadow (387 -> 95 clamp; untouched layer preserved)\n");
++}
++
++static void test_alloc_initial_shortfall_shadow_sync() {
++    // No marginal plan: shadow is the achieved uniform count (shortfall included).
++    CHECK(moe_cache_shadow_alloc_slots(256, 200, 256, false) == 200);
++    CHECK(moe_cache_shadow_alloc_slots(256, 256, 256, false) == 256);
++    // Marginal plan applied and the layer met its plan request: keep the pre-plan uniform shadow
++    // (even when the plan deliberately gives this layer fewer or more slots than uniform).
++    CHECK(moe_cache_shadow_alloc_slots(257, 385, 385, true) == 257);
++    CHECK(moe_cache_shadow_alloc_slots(257, 184, 184, true) == 257);
++    // Marginal plan request fell short: clamp the shadow to the achieved count.
++    CHECK(moe_cache_shadow_alloc_slots(257, 95, 387, true) == 95);
++    CHECK(moe_cache_shadow_alloc_slots(257, 200, 387, true) == 200);
++    CHECK(moe_cache_shadow_alloc_slots(257, 0, 387, true) == 0);
++    CHECK(moe_cache_shadow_alloc_slots(100, 90, 95, true) == 90);
++    CHECK(moe_cache_shadow_alloc_slots(100, 120, 95, true) == 100);
++    CHECK(moe_cache_shadow_alloc_slots(257, -1, 387, true) == 0);
++    std::printf("[PASS] test_alloc_initial_shortfall_shadow_sync\n");
++}
++
++static void test_shadow_settle_evict_per_table_and_bytes() {
++    // Heterogeneous expert_bytes: a large-table surplus must not evict a small-table row, and
++    // devices keep independent byte credits.
++    {
++        std::vector<moe_cache_shadow_evict_entry> e(4);
++        e[0] = { 0, 921600, 400, 300, true };   // covered by its own class (400 >= 300)
++        e[1] = { 0, 524800, 100, 300, true };   // 100 < 300 in its own class -> stays resident
++        e[2] = { 0, 921600, 400, 300, false };  // intact -> shadow_cur regardless of credit
++        e[3] = { 1, 524800, 300, 300, true };   // device 1 credit covers it
++        const auto eff = moe_cache_shadow_eff_slots(e);
++        CHECK(eff[0] == 0);
++        CHECK(eff[1] == 300);
++        CHECK(eff[2] == 300);
++        CHECK(eff[3] == 0);
++    }
++    // Insufficient remainder is discarded rather than partially credited or carried forward.
++    {
++        // total credit = (150 + 150 + 150 + 10) * 1000 = 460 slots of bytes
++        std::vector<moe_cache_shadow_evict_entry> e(4);
++        e[0] = { 0, 1000, 150, 200, true };
++        e[1] = { 0, 1000, 150, 200, true };
++        e[2] = { 0, 1000, 150, 200, true };
++        e[3] = { 0, 1000, 10,  40,  true };
++        const auto eff = moe_cache_shadow_eff_slots(e);
++        CHECK(eff[0] == 0 && eff[1] == 0);  // 460 -> 260 -> 60
++        CHECK(eff[2] == 200);               // 60 < 200: keep, discard the 60 remainder
++        CHECK(eff[3] == 40);                // must not consume the discarded 60
++    }
++    // Same-size tables share their class credit in order; the old device-wide pool would have
++    // mis-matched the mixed sizes above and over-evicted the small table.
++    {
++        std::vector<moe_cache_shadow_evict_entry> e(2);
++        e[0] = { 0, 921600, 300, 250, true };
++        e[1] = { 0, 524800, 300, 250, true };
++        const auto eff = moe_cache_shadow_eff_slots(e);
++        CHECK(eff[0] == 0 && eff[1] == 0);
++    }
++    // Untracked / zero-shadow entries.
++    {
++        std::vector<moe_cache_shadow_evict_entry> e(2);
++        e[0] = { 0, 1000, 300, 0, true };
++        e[1] = { 0, 1000, 300, 100, false };
++        const auto eff = moe_cache_shadow_eff_slots(e);
++        CHECK(eff[0] == 0 && eff[1] == 100);
++    }
++    std::printf("[PASS] test_shadow_settle_evict_per_table_and_bytes\n");
++}
++
++
++static void test_noop_plan_not_applied() {
++    // Floors already consume the whole budget, so the greedy pass cannot move a slot: the planner
++    // must return applied=false instead of labelling an unchanged uniform placement as marginal.
++    std::vector<moe_cache_layer_plan_input> layers(2);
++    for (int l = 0; l < 2; ++l) {
++        layers[l].layer     = l;
++        layers[l].n_experts = 64;
++        layers[l].uniform_s = 32;
++        layers[l].min_s     = 32;
++        layers[l].dev_bytes = { 1024 };
++        layers[l].heat      = make_zipf_heat(64, 1.0, 10000);
++    }
++    const auto res = moe_cache_plan_marginal_slots(layers, { 2 * 32 * 1024 });
++    CHECK(!res.applied);
++    std::printf("[PASS] test_noop_plan_not_applied\n");
++}
++
++int main() {
++    test_cold_start();
++    test_single_gpu_48_layers_skewed_and_determinism();
++    test_p0_identity_state_preservation();
++    test_heterogeneous_dev_bytes_kills_mutation_c();
++    test_indivisible_remainder_determinism_kills_mutation_d();
++    test_mixed_heated_and_unheated_partial_prior();
++    test_edge_cases_fallback();
++    test_steady_rearm_sticky_floor_and_p0_cap();
++    test_multi_gpu_layer_and_tensor_splits();
++    test_infeasible_floor_fails_soft();
++    test_dedup_ids_and_wraparound();
++    test_rearm_modes_a_b_c_and_stood_down_drift();
++    test_randomized_shadow_identity_property();
++    test_baseline_switches_and_labels();
++    test_rearm_shortfall_shadow();
++    test_alloc_initial_shortfall_shadow_sync();
++    test_shadow_settle_evict_per_table_and_bytes();
++    test_noop_plan_not_applied();
++    std::printf("ALL CPU UNIT + STANDALONE-LEGACY RANDOMIZED PROPERTY TESTS PASSED\n");
++    return 0;
++}
