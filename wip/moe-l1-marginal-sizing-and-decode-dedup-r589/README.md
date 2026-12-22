@@ -2,10 +2,10 @@
 
 > **Status: OPEN -- WIP campaign merged 2026-12-22 for collaborative adaptation and validation; NOT in `patches/` and NOT a delivery feature.**
 > **Base**: `v20-6a72ead81-r594` (`origin/main` `1914bf59`; llama.cpp base `6a72ead81`, release tree `214c8860def24c9cecad7f71194b4ddc725faa3b`). The campaign path keeps its original `-r589` name; the patch is re-cut against the r594 tree.
-> **Patch**: single `0001-ggml-cuda-moe-l1-marginal-sizing-and-decode-dedup-r589.patch` (SHA-256 `a5307f8c881adcfa554deeb09bd5d99a5b398a69f94efd8c3e0bb0f7deaed93c`; two switches, tests included; no patch 0002 and no `MOE_EXPERT_SEED` change).
+> **Patch**: single `0001-ggml-cuda-moe-l1-marginal-sizing-and-decode-dedup-r589.patch` (SHA-256 `93a17adcab43cee3d9293e73b14642eb15cb28280d9afa9ac1e06c49c9b1236a`; two switches, tests included; no patch 0002 and no `MOE_EXPERT_SEED` change).
 > **Defaults**: both `MOE_EXPERT_CACHE_SIZING` and `MOE_EXPERT_CACHE_DEDUP` default to `0` (opt-in) on every platform on purpose -- see "Performance scope and defaults" below.
 > **Documentation**: the switch rows live in this WIP README only; the delivery `DIAGNOSTIC.md` / `ENVIRONMENT.md` are not edited until promotion (the variables do not exist in a delivery build).
-> **Linux gate**: first maintainer validation pass recorded under "Maintainer Linux validation" below; not promoted (MTP shape small TG loss, no-MTP small win).
+> **Linux gate**: maintainer validation pass + re-arm shortfall fix recorded under "Maintainer Linux validation" below; SIZING now wins on both tested Linux shapes; still opt-in `0` in WIP pending promotion decision.
 
 This branch carries the revised `#573-0001` patch after the cross-family review fixes. Patch `0002`
 (Windows heat-map persistence and the former Windows-only `MOE_EXPERT_SEED=lazy` default) landed separately in
@@ -179,22 +179,23 @@ Validation run by the maintainer on 2026-12-22 after the campaign merge:
   text (`d0b51bbdaadb`, 1010 chars) with the switches off and on; canonical `gate-prefill-logits.sh` PASS
   `0.000000 / 100.000 %`; `gate-host-pool.sh --no-faults` PASS 57/57; `gate-moe-residency-repro.sh --quick
   --no-faults` PASS 4/4 claim `86b796d314e3` plus rows-host/pressure/trigger controls.
-- **Performance shape matrix (1x R9700, `ROCBLAS_USE_HIPBLASLT=0`, `MOE_EXPERT_HEATMAP=load`).**
-  - Flash-Next GSQ-RCO-IQ3_S MTP shape: `-cmoe -lme auto -c 8192 -b/-ub 1024`, `draft-mtp n4`, `reasoning.txt`,
-    `n=128`, 2 reps per arm in `00,10,11,01,01,11,10,00` order. PP: `0/0` 296.76 t/s, `1/0` 298.77 (+0.7%),
-    `1/1` 299.44 (+0.9%), `0/1` 297.65 (+0.3%). TG: `0/0` 51.09 t/s, `1/0` 50.68 (-0.8%), `1/1` 50.52
-    (-1.1%), `0/1` 51.09 (0%). Greedy text and acceptance (`0.58278`) identical in every arm. The marginal plan
-    lowers fills but raises cold reads on this shape (`cold-reads` 2375 -> 4538 MiB), so it is not a win there.
-  - Flash-Next GSQ-RCO-IQ3_S no-MTP shape: `-cmoe -lme auto -c 32768 -b/-ub 2048`, `n=64`, mirrored order
-    `00,10,11,11,10,00`. PP: `0/0` 332.30 -> `1/0` 333.62 (+0.4%) / `1/1` 332.93 (+0.2%). TG: `0/0` 32.83 ->
-    `1/0` 33.09 (+0.8%) / `1/1` 33.25 (+1.3%). Greedy text identical; cold-reads fall 1193 -> 587 MiB.
-  - Qwen3.6-35B-A3B Q8_0 host-expert shape (1 GPU `-ncmoe 24 -lme 8`): the planner applied with only +0.06 pp
-    prior coverage, so this shape cannot judge the feature.
-- **Conclusion.** The Linux gate ladder is clean on the default path, and `SIZING` is a small positive on the
-  no-MTP shape but a small negative on the MTP shape; `DEDUP` is neutral on Linux (it skips ~9% in the eager
-  hook because the default `devremap` path serves most tables). Both switches stay opt-in `0` in WIP; promotion
-  still needs a decision on platform/shape defaults or a fix for the MTP cold-read regression, plus the MTP
-  four-axis / `llama-batched-bench` and 2/3-device shape matrix.
+- **Regression source found and fixed (re-arm shortfall).** On the 1x R9700 Flash-Next MTP shape the
+  prefill->decode drop left the slab arena with ~92-93% of the sizing bytes.  `moe_cache_rearm()` re-armed
+  stood-down layers one at a time in layer order, so the highest-numbered layers absorbed the whole deficit:
+  uniform sizing made layer 47 go `235 -> 74` slots; `SIZING=1` gave earlier layers more slots and made layer
+  47 go `192 -> 4` slots (a 98% collapse), which caused the cold-read regression (colds 3427 -> 5503,
+  cold-reads 2372 -> 4538 MiB, TG -1.3%).  The fix computes the actual post-drop budget per device (`cap -
+  g_size_hold - intact resident bytes`) and scales every stood-down layer's re-arm target by the shortfall
+  before allocation, so the deficit is shared instead of starving the last layers.  It is guarded by
+  `ggml_cuda_slab_enabled()` (Windows slab-off default behavior unchanged).  After the fix there are no
+  `re-armed uniformly` / alloc shortfalls, text is unchanged (`508 chars sha=eb2d066d918d` across all arms),
+  and the MTP ABBA gives `0/0` TG 51.18, `1/0` 52.12 (+1.8%), `1/1` 51.52 (one noisy run), `0/1` 51.10; PP
+  +0.2..0.4%.  No-MTP mirrored gives `0/0` TG 32.90, `1/0` 33.29 (+1.2%), `1/1` 33.36 (+1.4%); PP ~flat.
+- **DEDUP** remains neutral on Linux: `device remap` serves most tables and only ~9-10% of eager IDs are
+  skipped; wiring it into the devremap lag path is the separate #584 follow-up.
+- **Conclusion.** The cold-read regression was the re-arm starvation bug, and the fix turns `SIZING` into a
+  consistent small Linux win on both tested shapes (plus a better baseline: uniform-sizing layer 47 also
+  improves, colds 3699 -> 2700).  Both switches stay opt-in `0` in WIP pending the promotion decision.
 
 ## Performance scope and defaults (read this before enabling)
 

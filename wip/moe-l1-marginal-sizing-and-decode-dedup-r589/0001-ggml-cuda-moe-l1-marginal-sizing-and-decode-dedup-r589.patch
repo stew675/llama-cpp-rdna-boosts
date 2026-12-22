@@ -713,7 +713,7 @@ index 000000000..3e106e1de
 +    return res;
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index 7b8bd3942..6a5f7cd24 100644
+index 7b8bd3942..6bbc64fbf 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
 @@ -2,6 +2,7 @@
@@ -1229,7 +1229,93 @@ index 7b8bd3942..6a5f7cd24 100644
          std::map<int, std::vector<int>> intact;
          for (int i = 0; i < (int) g_tables.size(); ++i) {
              const table_t & t = g_tables[i];
-@@ -10297,7 +10727,24 @@ bool moe_cache_rearm() {
+@@ -10282,6 +10712,85 @@ bool moe_cache_rearm() {
+         return false;
+     }
+ 
++    // A re-arm after a prefill->decode drop rebuilds stood-down layers into whatever the slab arena
++    // can hold NOW, and that capacity can be a little smaller than the sizing capacity (the wide work
++    // layout / aux reserve does not give every byte back).  Re-arming layers one at a time in layer
++    // order let the last layers absorb the whole shortfall: on the 1-GPU Flash-Next shape layer 47
++    // asked for 235 slots and got 74, and with MOE_EXPERT_CACHE_SIZING=1 (which gives earlier layers
++    // more slots) it got only 4 -- a 98% collapse that turned into cold reads and a decode regression.
++    // Scale every re-arm target by the shortfall BEFORE allocating, so the deficit is shared instead
++    // of dumped on the highest-numbered layers.  Only applies when the slab is in use and the sizing
++    // bookkeeping exists; non-slab / un-sized paths keep the old behavior.
++    double rearm_scale = 1.0;
++    if (ggml_cuda_slab_enabled()) {
++        int max_dev_rearm = -1;
++        for (const auto & kv : by_layer) {
++            for (int i : kv.second) {
++                if (g_tables[i].device > max_dev_rearm) {
++                    max_dev_rearm = g_tables[i].device;
++                }
++            }
++        }
++        if (max_dev_rearm >= 0) {
++            std::vector<double> avail((size_t) max_dev_rearm + 1, -1.0);
++            std::vector<double> req((size_t) max_dev_rearm + 1, 0.0);
++            for (int d = 0; d <= max_dev_rearm; ++d) {
++                if (g_size_avail[d] == 0 || g_size_hold[d] == 0) {
++                    continue;
++                }
++                const size_t cap = ggml_cuda_slab_arena_total(d);
++                const size_t budget_now = cap > g_size_hold[d] ? cap - g_size_hold[d] : 0;
++                double intact = 0.0;
++                for (const table_t & t : g_tables) {
++                    if (t.device != d || !t.allocated || t.slots <= 0) {
++                        continue;
++                    }
++                    if (t.layer >= 0 && by_layer.find(t.layer) != by_layer.end()) {
++                        continue;   // this layer is rebuilt below
++                    }
++                    intact += (double) t.slots * (double) t.expert_bytes;
++                }
++                avail[(size_t) d] = budget_now > intact ? (double) budget_now - intact : 0.0;
++            }
++            for (const auto & kv : by_layer) {
++                const int layer = kv.first;
++                int target = -1;
++                if (shadow_rearm_active && rearm_decisions.count(layer) > 0) {
++                    target = rearm_decisions[layer].want_slots;
++                } else if (layer >= 0 && layer < 512) {
++                    target = g_settle_slots[layer] > 0 ? g_settle_slots[layer] : g_rearm_slots[layer];
++                }
++                if (target <= 0) {
++                    continue;
++                }
++                for (int i : kv.second) {
++                    const int d = g_tables[i].device;
++                    if (d >= 0 && d <= max_dev_rearm) {
++                        req[(size_t) d] += (double) target * (double) g_tables[i].expert_bytes;
++                    }
++                }
++            }
++            for (int d = 0; d <= max_dev_rearm; ++d) {
++                if (avail[(size_t) d] < 0.0 || req[(size_t) d] <= 0.0) {
++                    continue;
++                }
++                if (req[(size_t) d] > avail[(size_t) d] && avail[(size_t) d] > 0.0) {
++                    const double s_d = avail[(size_t) d] / req[(size_t) d];
++                    if (s_d < rearm_scale) {
++                        rearm_scale = s_d;
++                    }
++                } else if (avail[(size_t) d] <= 0.0) {
++                    rearm_scale = 0.0;
++                }
++            }
++            if (rearm_scale < 0.999) {
++                GGML_LOG_WARN("%s: re-arm capacity is short of the sizing targets (%.1f%% of the requested "
++                              "bytes available): scaling every stood-down layer's target so the deficit is "
++                              "shared instead of starving the last layers\n", __func__, 100.0 * rearm_scale);
++            }
++        }
++    }
++
+     int n_rearmed   = 0;
+     int n_grown     = 0;   // wip/arena-steady-sizing: layers that actually grew at this drop
+     int n_stooddown = 0;
+@@ -10297,7 +10806,33 @@ bool moe_cache_rearm() {
          // The settled count is sticky: it is the floor for this drop, so a smaller live arena (a second
          // sequence's verify band) re-arms at it and cannot ratchet the layer DOWN and start an oscillation.
          int base = (layer >= 0 && layer < 512 && g_settle_slots[layer] > 0) ? g_settle_slots[layer] : sized;
@@ -1252,10 +1338,19 @@ index 7b8bd3942..6a5f7cd24 100644
 +        } else {
 +            want = settle_slots_locked(layer, ids, base);
 +        }
++        if (rearm_scale < 0.999 && want > 0) {
++            int scaled = (int) ((double) want * rearm_scale);
++            if (scaled < 1) {
++                scaled = 1;
++            }
++            if (scaled < want) {
++                want = scaled;
++            }
++        }
          // issue #278: never arm a layer that cannot fill.  The test is LAYER-level, not per table, because the
          // arm is layer-uniform: a skipped table sandwiched between armed ones is exactly the mixed-slot layer
          // that makes the fused gate+up kernel read the wrong expert.  So a layer with no fill source is stood
-@@ -10321,6 +10768,11 @@ bool moe_cache_rearm() {
+@@ -10321,6 +10856,11 @@ bool moe_cache_rearm() {
              // so this layer can never be armed again: remember that, which also keeps the caller's second
              // re-arm pass (one per device loop) from repeating the line for a layer this pass already took down.
              g_rearm_slots[layer] = 0;
@@ -1267,7 +1362,7 @@ index 7b8bd3942..6a5f7cd24 100644
              n_nosrc += (int) ids.size();
              n_nosrc_layers++;
              continue;
-@@ -10336,6 +10788,21 @@ bool moe_cache_rearm() {
+@@ -10336,6 +10876,21 @@ bool moe_cache_rearm() {
              // capacity that GROWS past that reference re-attempts.  Sticky so the count cannot oscillate.
              g_settle_slots[layer] = got > 0 ? got : 0;
              g_settle_avail[layer] = g_settle_probe_avail;
@@ -1289,7 +1384,7 @@ index 7b8bd3942..6a5f7cd24 100644
          }
          if (got > 0) {
              n_rearmed += (int) ids.size();
-@@ -11164,6 +11631,7 @@ void moe_cache_heat_observe(const ggml_tensor * op, const ggml_tensor * src0, co
+@@ -11164,6 +11719,7 @@ void moe_cache_heat_observe(const ggml_tensor * op, const ggml_tensor * src0, co
      }
      const int    n_used = (int) ids->ne[0];
      const int    n_tok  = (int) ids->ne[1];
@@ -1297,7 +1392,7 @@ index 7b8bd3942..6a5f7cd24 100644
      const bool   prefill_band = n_tok > MOE_EXPERT_CACHE_MAX_TOK;
  
      // The one place every routed MoE op passes through, whatever path it then takes (identity, eager
-@@ -14190,6 +14658,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -14190,6 +14746,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      if (table < 0) {
          return false;
      }
@@ -1305,7 +1400,7 @@ index 7b8bd3942..6a5f7cd24 100644
      std::lock_guard<std::mutex> lock(g_mutex);
      table_t & t = g_tables[table];
      // issue #471: this table's type is not served by the routed-expert MMVQ kernel, so a cold id in its remap
-@@ -14498,9 +14967,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -14498,9 +15055,16 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // (true whenever `slots >= used.size()`), which is what a CUDA graph replay needs - a decision that
      // flips per token cannot be baked into one captured graph.
      decay_call_locked(t, n_used);
@@ -1324,7 +1419,7 @@ index 7b8bd3942..6a5f7cd24 100644
      }
  
      // issue #274 follow-up (@briansp2020): a fill can fail DURING the pass above, and that is the moment the
-@@ -16019,6 +16495,16 @@ static void report_locked() {
+@@ -16019,6 +16583,16 @@ static void report_locked() {
          GGML_LOG_INFO("%s: cold admission=%s, admission-rejected (served cold)=%lld\n",
                        __func__, admit_names[g_admit < 0 || g_admit > 2 ? 0 : g_admit], (long long) g_cold_admits);
      }
