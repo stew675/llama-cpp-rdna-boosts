@@ -75,5 +75,12 @@ limitation / deferred feature until a mixed-architecture validation pair is avai
 patch supplies the module-side wire plus its cost record and gate.  No delivery patch is changed by this
 assessment.
 
-Record: `TODO.md` #495 (assessment; open for the maintainer's accept-limitation/deferred decision);
-`DIAGNOSTIC.md` §46; `ENVIRONMENT.md` §6; `patches/0016`; `WORKLOG.md` 261222.017.
+## Future work
+
+**Maintainer plan (2026-12-22):** at a later date the 7900 XTX (gfx1100) card will be moved back into the
+single-R9700 box, giving a real gfx1201 + gfx1100 mixed pair.  The module-side q8 wire can then be developed and
+validated there (verify hook, rank-identical checks, KLD cost record, prefill rate), not before.  Not now.
+
+Record: `TODO.md` #495 (assessment; deferred on mixed-pair hardware); `DIAGNOSTIC.md` §46; `ENVIRONMENT.md` §6;
+`patches/0016`; `WORKLOG.md` 261222.017 / 261222.018; discussion #600
+(#discussioncomment-20628333).

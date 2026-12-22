@@ -49,7 +49,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
 | **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
 | **491** | gfx1151 default `test-recurrent-state-depth` (with the #589 + #576 test tree) has 7 failures from the reference-band width1↔2 kernel switch: `n_rs_seq=1..7`, `rollback=n_rs_seq`, max diff ~0.149–0.164 | test reference-band / gate policy | **OPEN** — `LLAMA_TEST_RS_EXACT_BAND=all` PASS (0 failures) on gfx1151 and default PASS (0) on gfx1100; gfx1151 default `n_rs_seq=1..7 rollback=n_rs_seq` failures are unchanged pre/post the FA block `0000` diagonal-path fix and are not the FA bug; decide whether to extend the #589 reference-band width table per arch/model (or use `all` on gfx1151) before promoting #589 — §491 |
-| **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation (none available here), recommendation is to keep exact-wire and record accepted limitation; awaiting maintainer decision — §495 |
+| **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
 records** (the commit messages that cite them are immutable).  The r187-r189 sessions allocated `#190`-`#196` (and
@@ -532,14 +532,18 @@ not reproducible), or record the mixed-arch exact-only wire as an accepted limit
   fp32).  A mixed q8 wire would be an opt-in high-speed arm, not a default.
 * Recommendation: keep the mixed-architecture path exact-wire (bf16 default, fp32 control) and record this as
   an accepted limitation rather than porting q8 kernels without mixed hardware to validate/cost-record them.
-  Re-entry: a mixed-architecture validation pair becomes available (per-arch gfx1036/gfx1100/gfx1201 libraries
-  plus the module, or a reporter's pair), or a validated contributor patch arrives with a cost record and gate.
+  **Future plan (maintainer, 2026-12-22):** at a later date the 7900 XTX (gfx1100) card will be moved back into
+  the single-R9700 box, giving a real gfx1201 + gfx1100 mixed pair; the module-side q8 wire can then be developed
+  and validated there (not now).  Re-entry: that mixed pair becomes available, a per-arch gfx1036/gfx1100/gfx1201
+  pair plus module is built, or a validated contributor patch arrives with a cost record and gate.
 
 **Re-entry:** any change to the mixed comm transport or its wire, or a reporter request for a lossy mixed-arch
 arm.
 
-**Record.**  `TODO.md` #495 (filed 2026-12-22 with maintainer approval); discussion #600; `patches/0016`
-(mixed-architecture comm domain); `ENVIRONMENT.md` §6 / §46; `DIAGNOSTIC.md` §46; `WORKLOG.md` 261222.014.
+**Record.**  `TODO.md` #495 (filed 2026-12-22 with maintainer approval; assessed and deferred 2026-12-22);
+discussion #600 (#discussioncomment-20628333); `benchmarks/2026-12-22-mixed-ar-wire-assessment.md`;
+`patches/0016` (mixed-architecture comm domain); `ENVIRONMENT.md` §6 / §46; `DIAGNOSTIC.md` §46; `WORKLOG.md`
+261222.014 / 261222.017 / 261222.018.
 
 ---
 

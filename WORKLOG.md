@@ -20,6 +20,19 @@ otherwise look its day up in the index.
 
 
 
+
+## 261222.018 -- discussion #600 update posted on mixed-arch q8 wire (#495 deferred on mixed-pair hardware)
+
+**What changed (records only; no delivery patch, block, tree or gate change).**  Posted the discussion #600 update
+on the mixed-architecture wire question (#discussioncomment-20628333): restated the assessment, the fresh forced
+mixedce bf16/fp32 measurement, the decision to keep the mixed path exact-wire for now, and the future plan to
+develop/validate the module-side q8 wire once the 7900 XTX (gfx1100) is moved back into the single-R9700 box for a
+real gfx1201 + gfx1100 mixed pair (not now).  Updated `TODO.md` #495 (status OPEN, deferred on mixed-pair
+hardware; future-plan re-entry) and `benchmarks/2026-12-22-mixed-ar-wire-assessment.md` (Future work section).
+
+**Record.**  `TODO.md` #495; `benchmarks/2026-12-22-mixed-ar-wire-assessment.md`; `WORKLOG.md` 261222.018;
+discussion #600.
+
 ## 261222.017 -- discussion #600 correctness follow-up in TODO #474; TODO #495 mixed-arch wire assessment (no mixed pair here)
 
 **What changed (records + benchmark assessment only; no delivery patch, block, tree or gate change).**
