@@ -37,6 +37,13 @@
 #     wspill        W=2048, FAR BELOW the depth: the boundary must slide (FLIP > 0) and host-backed mappings
 #                   must appear, and the text must still be byte-identical to wref (a spill is numerically
 #                   transparent, `patches/README.md` block 15)
+#   Stage (r587, block 0014; Qwen3.6-35B-A3B UD-Q4_K_M, q8_0 KV, `--kv-window 4096`, the 70k prompt so
+#   the decode reaches the native/stage-capable kernel; MODEL_STAGE / PROMPT_STAGE override):
+#     sref          `LLAMA_KV_STAGE=0`: the in-place spill reference
+#     shsa          default (direct HSA/SDMA async copies, Linux HIP); debug census must show the HSA
+#                   engine line and `staged N of M` with N > 0, and the text must equal sref
+#     ship          `LLAMA_KV_STAGE_HSA=0`: restores the HIP `copy_stream()` fill path; no HSA line, the
+#                   stage still stages N > 0, and the text must equal sref (the kill switch is real)
 #   Pool (Flash-Next GSQ-IQ3_XXS + its MTP sidecar, 1 GPU, `-ncmoe 48`, q8_0 KV, `-c 32768`, a 25 763-token
 #   prompt = 6 441 pages of the 4-cell indexer block, MTP depth 4):
 #     pref          no pool + the SPARSE decode arm (`LLAMA_QSA_DENSE_DECODE_UNTIL=0`) -- the arm the pool
@@ -130,6 +137,8 @@
 #   LLAMA_CLI    binary (default: ~/llama.cpp/build-rocm/bin/llama-cli)
 #   LLAMA_FIT    binary for the placement-hint arms (default: llama-fit-params beside LLAMA_CLI)
 #   MODEL_WIN    default: /llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf
+#   MODEL_STAGE  default: /llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf (the stage arms)
+#   PROMPT_STAGE default: prompts/long-context-70k.txt (the stage arms need a depth past the 4 MiB map unit)
 #   MODEL_POOL   default: /llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 #   DRAFT_POOL   default: its mtp-...-shared-Q8_0.gguf sidecar (the same directory)
 #   PROMPT_WIN   default: prompts/prose-rdna-boosts.txt   (5 246 tokens: must stay BELOW W=8192)
@@ -188,9 +197,11 @@ LLAMA_CLI="${LLAMA_CLI:-$HOME/llama.cpp/build-rocm/bin/llama-cli}"
 LLAMA_SERVER="${LLAMA_SERVER:-$(dirname "$LLAMA_CLI")/llama-server}"
 LLAMA_FIT="${LLAMA_FIT:-$(dirname "$LLAMA_CLI")/llama-fit-params}"
 MODEL_WIN="${MODEL_WIN:-/llm/models/Qwen3.5/4B/Q8_0/Qwen3.5-4B-Q8_0.gguf}"
+MODEL_STAGE="${MODEL_STAGE:-/llm/models/Qwen3.6/35B-A3B/Q4_K_M/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf}"
 MODEL_POOL="${MODEL_POOL:-/llm/models/Qwen3.8/Flash-Next/GSQ-IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 DRAFT_POOL="${DRAFT_POOL:-$(dirname "$MODEL_POOL")/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf}"
 PROMPT_WIN="${PROMPT_WIN:-$REPO_DIR/prompts/prose-rdna-boosts.txt}"
+PROMPT_STAGE="${PROMPT_STAGE:-$REPO_DIR/prompts/long-context-70k.txt}"
 PROMPT_POOL="${PROMPT_POOL:-$REPO_DIR/prompts/kld-corpus-35b-in-domain.txt}"
 NGEN="${NGEN:-64}"
 CTX_WIN="${CTX_WIN:-16384}"
@@ -226,6 +237,10 @@ GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
 [ -x "$LLAMA_SERVER" ]   || { echo "error: no llama-server at $LLAMA_SERVER (the two-request arms need it)" >&2; exit 2; }
 [ -f "$MODEL_WIN" ]      || { echo "error: no model at $MODEL_WIN" >&2; exit 2; }
 [ -f "$PROMPT_WIN" ]     || { echo "error: no prompt at $PROMPT_WIN" >&2; exit 2; }
+if [ "$DO_WINDOW" = 1 ]; then
+    [ -f "$MODEL_STAGE" ]  || { echo "error: no stage model at $MODEL_STAGE (set MODEL_STAGE)" >&2; exit 2; }
+    [ -f "$PROMPT_STAGE" ] || { echo "error: no stage prompt at $PROMPT_STAGE (set PROMPT_STAGE)" >&2; exit 2; }
+fi
 if [ "$DO_POOL" = 1 ] || [ "$DO_MULTI" = 1 ]; then
     [ -f "$MODEL_POOL" ]  || { echo "error: no model at $MODEL_POOL" >&2; exit 2; }
     [ -f "$DRAFT_POOL" ]  || { echo "error: no draft at $DRAFT_POOL" >&2; exit 2; }
@@ -586,6 +601,47 @@ if [ "$DO_WINDOW" = 1 ]; then
     # prompt rate is reported for the record and never gated.  The assertion in the pool section is the one that
     # has no such excuse (r217).
     info "window prompt rate (info, not asserted): wref $(prompt_ts wref) / wres $(prompt_ts wres) / wspill $(prompt_ts wspill) t/s"
+fi
+
+# ===== the stage (block 0014: the window's spilled-prefix fill) ===========================================
+if [ "$DO_WINDOW" = 1 ]; then
+    echo "-- stage arms (Qwen3.6-35B-A3B Q4_K_M, q8_0 KV, -ncmoe 22, --kv-window 4096, 70k prompt)"
+    run_arm sref "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE=0 -- \
+        -fa on -b 2048 -ub 512 -c 131072 -ctk q8_0 -ctv q8_0 -ncmoe 22 --kv-window 4096 || exit 1
+    run_arm shsa "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE_DEBUG=1 -- \
+        -fa on -b 2048 -ub 512 -c 131072 -ctk q8_0 -ctv q8_0 -ncmoe 22 --kv-window 4096 || exit 1
+    run_arm ship "$MODEL_STAGE" "$PROMPT_STAGE" LLAMA_KV_STAGE_HSA=0 LLAMA_KV_STAGE_DEBUG=1 -- \
+        -fa on -b 2048 -ub 512 -c 131072 -ctk q8_0 -ctv q8_0 -ncmoe 22 --kv-window 4096 || exit 1
+
+    SREF=$(hash_of sref); SHSA=$(hash_of shsa); SHIP=$(hash_of ship)
+    info "sref text: $SREF    shsa: $SHSA    ship: $SHIP"
+    [ -n "$SREF" ] && [ "$SREF" = "$SHSA" ] \
+        && pass "shsa == sref (the HSA stage fill is byte-identical to the in-place spill)" \
+        || fail "shsa != sref (HSA stage changed the text: '$SREF' vs '$SHSA')"
+    [ -n "$SREF" ] && [ "$SREF" = "$SHIP" ] \
+        && pass "ship == sref (LLAMA_KV_STAGE_HSA=0 restores the in-place spill text)" \
+        || fail "ship != sref (HSA kill switch changed the text: '$SREF' vs '$SHIP')"
+    if grep -qE 'KV stage RING:.*staged [1-9][0-9]* of' "$KEEPOUT/shsa.err"; then
+        pass "shsa engaged the stage (staged N>0 in the debug census)"
+    else
+        fail "shsa never staged a slot (the stage arms are vacuous; see $KEEPOUT/shsa.err)"
+    fi
+    if grep -qE 'KV stage RING:.*staged [1-9][0-9]* of' "$KEEPOUT/ship.err"; then
+        pass "ship engaged the stage (staged N>0 in the debug census)"
+    else
+        fail "ship never staged a slot (the kill-switch arm is vacuous; see $KEEPOUT/ship.err)"
+    fi
+    if grep -qE 'KV stage RING:.*faults 0' "$KEEPOUT/shsa.err" && grep -qE 'KV stage RING:.*faults 0' "$KEEPOUT/ship.err"; then
+        pass "shsa and ship reported 0 stage faults"
+    else
+        fail "an HSA stage arm reported a stage fault"
+    fi
+    [ "$(count shsa 'KV stage copies on HSA SDMA engine')" -ge 1 ] \
+        && pass "shsa used the direct HSA SDMA copy engine" \
+        || fail "shsa never initialised the HSA copy engine (the default arm did not take the new path)"
+    [ "$(count ship 'KV stage copies on HSA SDMA engine')" = 0 ] \
+        && pass "ship (LLAMA_KV_STAGE_HSA=0) did not use the HSA copy engine" \
+        || fail "ship initialised the HSA copy engine despite LLAMA_KV_STAGE_HSA=0"
 fi
 
 # ===== the pool ==========================================================================================

@@ -1249,7 +1249,7 @@ Sizes are `git diff` line counts against the block's parent (what that one commi
 | `0011` | F4 | the fusion extension: the ordering TU, the dispatcher matchers, the gate+up pair folds (the one arm family that threads a matmul's weight scale), the upstream anchors | +6019 / −2685 | 23 | old 10 20 %, 12 8 % |
 | `0012` | F5 | the model/loader/graph/context seams: BF16 KV cache type, cparams, the graph builder, the loader hook, `llama-ext`, the scheduler's staged-repoint restore, **the embeddings row width (r486, `TODO` #394)**, **the tensor split's in-place staged consume and the Meta drain's launch-site scope (r501, `TODO` #388)** | +20239 / −1700 | 156 | old 09 13 %, 12 30 %, 00 24 % |
 | `0013` | F5/F6 | the MTP draft family: adaptive draft depth, the draft vocabulary subset, the draft reserve | +2106 / −136 | 14 | old 02 43 %, 13 31 % |
-| `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7072 / −88 | 35 | old 14 39 %, 12 22 % |
+| `0014` | F6 | the streamed KV: the growable region, the fixed-VRAM window, the attendance pool, the MTP draft ring, the overlapped stage | +7124 / −125 | 34 | old 14 39 %, 12 22 % |
 | `0015` | F6 | the UMA GTT expert store and the `-lme` host-expert budget | +962 | 4 | old 15 13 %, 09 5 % |
 | `0016` | F6 | the server: prompt admission, the KV full stop, fair share/duty, idle-slot parking, the Meta backend's per-context view slot, and **`/embedding` sizing its row by the filled width (r486, `TODO` #394)** | +12815 / −837 | 56 | old 16 91 %, 00 2 % |
 | `0017` | F6/F7 | the CLI/args surface (the preset-only `env` included), the two catalogues and the three generated docs | +795 / −51 | 16 | old 12 6 %, 03 8 % |
@@ -5066,8 +5066,21 @@ block both adds and removes the same four `add_alloc_dep` lines; `DIAGNOSTIC.md`
 
 ### `0014` — F6 · the streamed KV
 
+**r587 amendment -- the stage fill moves off the HIP copy stream to a direct ROCr/HSA SDMA async copy (default on, `LLAMA_KV_STAGE_HSA=0` restores the HIP path).**  The overlapped KV stage (r421) issued its K/V fills with `cudaMemcpyAsync` on `cuda_ctx.copy_stream()` and ordered them with cross-stream HIP events.  On the 35B-A3B hybrid + DFlash2 shape that left the fill exposed: at 240K/`--kv-window 90112` the shipped stage read 58-62 t/s against 103.9 resident, with the copy census exposing ~73 % of the 29.4 ms/step fill.  Allowing CUDA graph capture did not help — once capture is made lossless (the first fill of a capture/chunk skipped its consumed wait; a capture-start fork event fixes it), `rocprofv3` shows HIP graph capture lowers each `cudaMemcpyAsync(H2D)` fill to a GPU `__amd_rocclr_copyBuffer` kernel on the compute streams (120 on stream 2 + 56 on stream 3 per generation at 70K/4K; a manual `hipGraphAddMemcpyNode1D` does the same), so the captured path serialises the copy on the GPU instead of overlapping it on SDMA.  On Linux HIP the fill now goes through `hsa_amd_memory_async_copy_on_engine` (K+V batched on one `hsa_signal_t` per slot, the previous reader ordered by host `cudaEventSynchronize` of its existing consumed event and the consumer host-waiting the signal before the FA launch; the GPU keeps executing already-queued compute).  The stage still declines graph capture, and on non-HIP/non-Linux builds or when the HSA agents/engine cannot be resolved the code logs one WARN and falls back to the pre-r587 HIP path.  `LLAMA_KV_STAGE_HSA=0` is the kill switch/A-B arm (`DIAGNOSTIC.md` §17.0).
+
+Matched frozen-sidecar Qwen3.6 Q4_K_M + DFlash2 n7, q8_0 KV, `-ncmoe 22`, 128 tok (text byte-identical across all arms):
+
+| depth / window | shipped stage | HSA stage (default) | resident `--kv-window 0` | text hash |
+|---|---:|---:|---:|---|
+| 96K / 90112 | 110.5 clean | **113.26** | 119.22 | `b8f6b90a9b72fff4` |
+| 96K / 16384 | 80.26 | **107.06** (kill switch 79.14) | 119.22 | `b8f6b90a9b72fff4` |
+| 160K / 90112 | 73.06 | **97.76** | 106.83 | `292bd77eaf8117c1` |
+| 240K / 90112 | 61.94 (earlier 58.34) | **84.82** | 103.90 | `742b396ae616f9dd` |
+
+The HSA default selected engine `0x2` (`hsa_amd_memory_copy_engine_status` available mask `0x3`) on gfx1201/ROCm 10.2.  Verified: `scripts/gate-kv-residency.sh` (its new **stage arms**: `sref` vs `shsa` default vs `ship` kill switch must read one text, both stage arms must show `staged N>0`/`faults 0`, default must log the HSA engine and the kill switch must not); window/pool arms pass on this one-R9700 box (the multi-device pool arms fail only because the box has one guardable GPU; the `wselftest0` hold-off arm PASSes on gfx1201's driver and needs `SELFTEST_HOLD_VACUOUS_ARCHS=gfx1201`); `scripts/gate-prefill-logits.sh` **0.000017 / 99.922 %** (unchanged); `scripts/gate-state-pipe.sh` PASS; `validate-set.sh`, `check-shlib-symbols.sh`, `check-gen-docs.sh`, `check-windows-portability.sh` PASS; 70K/`--kv-window 4096` llama-cli arms (`LLAMA_KV_STAGE=0`, default, `LLAMA_KV_STAGE_HSA=0`) read one text `96 chars sha=21855420f42b`; `WORKLOG.md` 261221.033, `INVARIANTS.md` r587, `benchmarks/2026-12-21-kv-stage-hsa.md`.  **Owed:** gfx1100/gfx1151 arms and a real ≥2-GPU `-sm layer` arm (this box has one R9700; the per-device HSA state table is keyed per device and the stage's layer-split support is unchanged, but it is unvalidated here).
+
 **r571 amendment (issue #571) -- unused GiB/MiB/kiB constants removed and KV warning format fixed.**  `llama-expert-gtt.cpp` / `llama-expert-tier.cpp` drop unused constants; `llama-kv-region.cpp` prints `cost.text` through its own `%s` so the format string consumes every argument.
-*+6906 / −82 · 42 files · absorbed r382 14 (39 %), 12 (22 %)*
+*+7124 / −125 · 34 files · absorbed r382 14 (39 %), 12 (22 %)*
 
 | lines | file | what it is |
 |---:|---|---|

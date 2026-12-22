@@ -688,7 +688,7 @@ in CI.  The model-level gates are manual:
    wrote compares cache states, not placements (`GREEDY-PURITY.md` §89).  Window
    arms (4B, `-c 16384` f16, 5 246-token prompt): `wref` (no knob), `wres` (`W=8192`, above the run depth:
    **must** never flip a mapping nor map a host byte) and `wspill` (`W=2048`: **must** do both, `FLIP device 0`
-   > 0 and `of which host` > 0), text byte-identical on all three.  Pool arms (Flash-Next GSQ-IQ3_XXS + its MTP
+   > 0 and `of which host` > 0), text byte-identical on all three.  **r587: stage arms** (Qwen3.6-35B-A3B UD-Q4_K_M, q8_0 KV, `--kv-window 4096`, the 70K prompt so decode reaches the native/stage kernel; `MODEL_STAGE`/`PROMPT_STAGE` override): `sref` (`LLAMA_KV_STAGE=0`) == `shsa` (default, direct HSA/SDMA fill) == `ship` (`LLAMA_KV_STAGE_HSA=0`, HIP copy-stream fill), both stage arms must show `staged N>0` and `faults 0`, the default must log the HSA engine line and the kill switch must not.  Pool arms (Flash-Next GSQ-IQ3_XXS + its MTP
    sidecar, 1 GPU, `-ncmoe 48`, q8_0, `-c 32768`, 25 763-token prefix, MTP depth 4): `pref` (no pool, the
    SPARSE arm the pool replaces), `pres` (`--kv-attendance-pool on`, **system-sized**: one decode band =
    4 104 pages against a 6 441-page working set) and `plegacy` (`--kv-region-pool 32768`, the r246 spelling:

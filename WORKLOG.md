@@ -16,6 +16,44 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261221.033 (r587) -- block 0014 amendment: the KV stage fill moves to a direct ROCr/HSA SDMA async copy (default on, `LLAMA_KV_STAGE_HSA=0` restores HIP); lossless, +33-37 % decode at depth
+
+Promoted the `wip/kv-window-parity` finding into **block `0014` only** (maintainer approval 2026-12-21; no new/renumbered block, no promotion/release of the campaign's kv-stream reference).
+
+- **Why:** the shipped stage's HIP `copy_stream()` fill was exposed (240K/90112: shipped 58-62 t/s vs 103.9 resident; 29.4 ms copy/step, only ~27 % hidden).  Allowing graph capture was not a fix: the fast captured rates in `261221.030` were **lossy** (the first fill of each capture/chunk skipped its consumed wait).  A capture-start fork event makes capture byte-identical to resident (`b8f6…`/`292b…`/`742b…`) but slower — `rocprofv3` shows HIP graph capture lowers each H2D `cudaMemcpyAsync` to a GPU `__amd_rocclr_copyBuffer` kernel on the compute streams (120 stream 2 + 56 stream 3 per generation), so the capture path cannot overlap the copy on SDMA.
+- **Fix (Linux HIP only, block `0014`, `ggml-cuda.cu`):** the fill issues K+V as one `hsa_signal_t` batch through `hsa_amd_memory_async_copy_on_engine` (on this box mask `0x3`, selected engine `0x2`); the slot's previous reader is ordered by host `cudaEventSynchronize` of its existing consumed event and the consumer host-waits the HSA signal before the FA launch (GPU keeps executing queued compute).  Falls back with one WARN to the HIP path if agents/engine are unavailable; `LLAMA_KV_STAGE_HSA=0` is the kill switch/A-B arm; non-Linux/non-HIP builds keep the old path.
+- **Matched frozen-sidecar Qwen3.6 Q4_K_M + DFlash2 n7, q8_0 KV, `-ncmoe 22`, 128 tok (all hashes equal resident/shipped):** 96K/90112 110.5 -> **113.26** (resident 119.22); 96K/16384 80.26 -> **107.06** (kill switch 79.14, resident 119.22); 160K/90112 73.06 -> **97.76** (resident 106.83); 240K/90112 61.94 (earlier 58.34) -> **84.82** (resident 103.90).  Hashes: `b8f6b90a9b72fff4`, `292bd77eaf8117c1`, `742b396ae616f9dd`.
+- **Gate:** `scripts/gate-kv-residency.sh` gained **stage arms** (`sref` `LLAMA_KV_STAGE=0` == `shsa` default == `ship` `LLAMA_KV_STAGE_HSA=0` on Qwen3.6 Q4_K_M 70K/`--kv-window 4096`; `staged N>0`/`faults 0` in both stage arms, HSA engine line only on default) — window+stage PASS (with `SELFTEST_HOLD_VACUOUS_ARCHS=gfx1201` for the pre-existing driver hold-off PASS); multi-device pool arms fail only because this box has one guardable GPU (iGPU filtered), so a real >=2-GPU `-sm layer` arm is owed.  `gate-prefill-logits.sh` **0.000017 / 99.922 %** (unchanged); `gate-state-pipe.sh` PASS; manual 70K/`--kv-window 4096` text arms all `96 chars sha=21855420f42b`; `validate-set.sh` strict 21/21 tree `ec4b49712c861298375e5a5d4556868c08fc94c1`; `check-shlib-symbols.sh` 16/16; `check-gen-docs.sh` OK; `check-windows-portability.sh` OK.
+- **Docs/records:** `patches/README.md` block `0014` r587 note + stats, `INVARIANTS.md` r587, `DIAGNOSTIC.md` §17.0 (`LLAMA_KV_STAGE_HSA`), `ENVIRONMENT.md` §17.0 prose, `benchmarks/2026-12-21-kv-stage-hsa.md`; patches `0014`/`0015`/`0016`/`0019` and `rdna-boosts-all.patch` regenerated, `release.json` updated (tree `ec4b49712c86…`, tip `e1c8ee3d4`).  Fork working tree restored clean; the scratch prototype patch stays in `wip/kv-window-parity/hsa-stage-scratch.patch` (never applied to `patches/`).
+
+## 261221.032 (wip) -- kv-window-parity: direct HSA/SDMA async-copy stage fills close most of the overlap gap, bit-identical at 96K/160K/240K
+
+Acted on 261221.031's finding by replacing the direct-dispatch KV stage fills' HIP `copy_stream()` `cudaMemcpyAsync` with direct ROCr/HSA SDMA async copies in scratch (`LLAMA_KV_STAGE_HSA=1`, `hsa_amd_memory_async_copy_on_engine` on engine 0x1, K+V batched on one `hsa_signal_t`).  Fill waits for the slot's previous reader via its existing HIP `ev_consumed[slot]` event (host `cudaEventSynchronize`), and the consumer host-waits on the HSA signal before the FA launch (the GPU keeps executing already-queued compute).  Captured graphs stay disabled for the stage as shipped; no delivery patch changed; prototype saved as `wip/kv-window-parity/hsa-stage-scratch.patch` and the fork tree restored clean.
+
+Matched frozen-sidecar Qwen3.6 Q4_K_M + DFlash2 n7, q8_0 KV, `-ncmoe 22`, 128 tok (all hashes equal resident):
+
+| depth / window | shipped direct | direct HSA | resident | hash |
+|---|---:|---:|---:|---|
+| 96K / 90112 | 110.5 clean | **113.26** | 119.22 | `b8f6…` |
+| 96K / 16384 | **80.26** | **107.31** | **119.22** | `b8f6b90a9b72fff4` |
+| 160K / 90112 | **73.06** | **97.76** | **106.83** | `292bd77eaf8117c1` |
+| 240K / 90112 | **61.94** (earlier 58.34) | **84.82** | **103.90** | `742b396ae616f9dd` |
+
+So the direct HSA copy path is lossless and recovers ~34-37 % decode over shipped direct (still below resident/kv-stream at deep spill and requiring validation on multi-device/gfx1100/gfx1151 + full gate ladder before any promotion).  Report to maintainer before any delivery change; limits: single-device prototype, debug census not adapted, env-gated scratch only.
+
+**Records:** `wip/kv-window-parity/results/RESULTS.md` (261221.032 section), `wip/kv-window-parity/hsa-stage-scratch.patch`, `results/diag-dflash*-hsa.jsonl`, logs under `results/logs/`.
+
+## 261221.031 (wip) -- kv-window-parity: captured-graph KV stage made lossless (cap-start fork), but HIP graph capture turns H2D fills into GPU copy kernels; capture is not the overlap fix, direct HSA async copy is
+
+Continuing 261221.030: the fast captured rates there were from the **lossy** path (hashes differed) and are not a valid performance baseline.
+
+- **Correctness bug found and fixed in scratch:** the first `ggml_cuda_kv_stage_fill` of every capture/chunk skips its consumed-slot wait (`consumed_in_cap` is false), so the copy stream is not forked into the capture and that fill runs outside the graph.  Recording a scratch `ev_cap_start` event on the compute stream after each `cudaStreamBeginCapture` and making that first fill wait on it forks the copy stream correctly.  With the fix, captured output is byte-identical to shipped/resident: 96K DFlash `b8f6b90a9b72fff4`/683, 160K `292bd77eaf8117c1`/599, 240K text_len 590 draft 83/297 (no-spec 96K `c55486ec2e85ac8c`).  No-serve and sync-mode controls also match; per-layer events, chunks, slots, alias/hostalloc do not change the hash.
+- **Why the lossless capture is not faster:** `rocprofv3 --kernel-trace` shows HIP graph capture lowers every `cudaMemcpyAsync` H2D KV fill into a GPU **copy kernel** (`__amd_rocclr_copyBuffer`, 120 on stream 2 + 56 on stream 3, 0.604 ms each at 70k/window 4096), whereas direct execution uses real H2D MEMORY_COPY on the copy stream.  A `hipGraphAddMemcpyNode1D` probe lowers the same way.  So the captured stage serializes copies onto the GPU compute path instead of overlapping them on SDMA.
+- **Matched `--kv-window 16384` at 96K DFlash (frozen sidecar, 128 tok):** resident 119.22 t/s; shipped direct 80.26; lossless captured 74.77 (1-chunk 75.34, slots4 74.29, hostalloc 74.76, alias 75.30); per-layer direct 80.87.  `-ncmoe 0`: shipped 70.67, captured 76.19 (capture helps only once host-expert traffic is gone).  At 160K/90112 lossless capture 73.61 vs direct nograph 73.06 vs resident 106.83; at 240K/90112 lossless capture 48.06 vs shipped direct 58.34.
+- **Next:** drop captured graphs as the overlap route and fix **direct-dispatch** overlap: the stage's HIP `copy_stream()` + cross-stream events expose the fill; kv-stream's direct ROCr/HSA async copies + host-polled ready/consumed flags + copier/publisher threads are the mechanism to port.  Scratch fork edits reverted; no delivery patch changed.
+
+**Records:** `wip/kv-window-parity/results/RESULTS.md` (261221.031 section), `results/diag-*.jsonl`, logs under `results/logs/`; traces not committed.
+
 ## 261221.030 (wip) -- kv-window-parity: stage overlap is lost because it declines CUDA graph capture; captured path reaches 94 t/s at 240K but changes greedy text (not shippable yet)
 
 Followed up why the stage hides only ~27% of its 29.4 ms/step fill at 240K.

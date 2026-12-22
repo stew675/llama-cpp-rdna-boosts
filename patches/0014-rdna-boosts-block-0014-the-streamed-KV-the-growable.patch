@@ -1,4 +1,4 @@
-From e1edeaf032382022ec2b3aed63c7e89dd02ad41d Mon Sep 17 00:00:00 2001
+From 28e57971b7bb974434886e01d21c8543daf99a39 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -62,7 +62,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    3 +
  ggml/src/ggml-cuda/fattn-vec.cuh              |    2 +
  ggml/src/ggml-cuda/fattn.cu                   |   52 +-
- ggml/src/ggml-cuda/ggml-cuda.cu               | 2945 ++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 3138 ++++++++++++++++-
  ggml/src/ggml-cuda/kv-pool.cu                 |    5 +
  .../template-instances/generate_cu_files.py   |   50 +-
  ggml/src/ggml.c                               |    2 +
@@ -84,7 +84,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 34 files changed, 6931 insertions(+), 125 deletions(-)
+ 34 files changed, 7124 insertions(+), 125 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index 592758d21..10624bf53 100644
@@ -3161,10 +3161,22 @@ index a960c0b12..191ab7e57 100644
      return K->type != V->type && !ggml_cuda_fattn_tile_kv_mixed_ok(K, V);
  }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2d8dc46b5..11688269c 100644
+index 2d8dc46b5..7aea612a1 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -305,6 +305,8 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
+@@ -4,6 +4,11 @@
+ #include "ggml-moe-weighted-reduction.h"
+ #include "ggml-backend-impl.h"
+ 
++#if defined(GGML_USE_HIP) && defined(__linux__)
++#include <hsa/hsa.h>
++#include <hsa/hsa_ext_amd.h>
++#endif
++
+ #include "ggml-cuda/allreduce.cuh"
+ #include "ggml-cuda/common-arch.cuh"
+ #include "ggml-cuda/common-context.cuh"
+@@ -305,6 +310,8 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
  // Skipped while the movable-boundary slab is armed: the slab parks nearly all of the device's free VRAM
  // by design, so a floor read from `cudaMemGetInfo` would refuse every legitimate outside-the-slab
  // allocation on an MoE config.
@@ -3173,7 +3185,7 @@ index 2d8dc46b5..11688269c 100644
      static const long long floor_mib = [] {
          const char * env = getenv("GGML_CUDA_MIN_FREE_MIB");
          return env != nullptr ? atoll(env) : 0;
-@@ -324,6 +326,20 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
+@@ -324,6 +331,20 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device);
      }
      static bool warned = false;
          warned = true;
@@ -3194,7 +3206,7 @@ index 2d8dc46b5..11688269c 100644
  static void ggml_cuda_low_free_warn(int device, size_t size, size_t free_b, size_t total_b) {
      static const long long low_mib = [] {
          const char * env = getenv("GGML_CUDA_LOW_FREE_MIB");
-@@ -1882,9 +1898,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1882,9 +1903,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
  
  // wip/adaptive-kv-stream-comparison: the stage's pinned transport mirror and its device ring (defined with the
  // KV region, below).
@@ -3212,7 +3224,7 @@ index 2d8dc46b5..11688269c 100644
      bool slab_view = false;
      // The size this view REQUESTED (what bounds its tensor layout) and its base offset in the slab work
      // region; together they form the boundary contribution `ggml_cuda_slab_work_release` removes.
-@@ -1923,6 +1947,10 @@ struct ggml_backend_cuda_buffer_context {
+@@ -1923,6 +1952,10 @@ struct ggml_backend_cuda_buffer_context {
      // wip/adaptive-kv-stream-comparison (DESIGN §2.1/§2.4): the stage's pinned transport mirror -- one
      // `thp`-shaped segment per region tensor, refreshed when the window slides.  Allocated lazily on the
      // first slide, so a non-windowed region pays nothing.  nullptr until then.
@@ -3223,7 +3235,7 @@ index 2d8dc46b5..11688269c 100644
      std::string name;
  
  #ifdef GGML_USE_HIP
-@@ -2014,6 +2042,12 @@ struct ggml_backend_cuda_buffer_context {
+@@ -2014,6 +2047,12 @@ struct ggml_backend_cuda_buffer_context {
          }
  #endif // GGML_USE_HIP
          if (vmm_region != nullptr) {
@@ -3236,7 +3248,7 @@ index 2d8dc46b5..11688269c 100644
              ggml_cuda_vmm_region_free(vmm_region);   // unmaps its units and releases the VA
              vmm_region = nullptr;
              return;
-@@ -3028,6 +3062,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
+@@ -3028,6 +3067,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer_usage(gg
          }
      }
  
@@ -3244,7 +3256,7 @@ index 2d8dc46b5..11688269c 100644
  }
  
  static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-@@ -3055,8 +3090,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
+@@ -3055,8 +3095,8 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
      return size;
  }
  
@@ -3255,7 +3267,7 @@ index 2d8dc46b5..11688269c 100644
      /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
      /* .alloc_buffer_n      = */ NULL,
      /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
-@@ -3064,6 +3099,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
+@@ -3064,6 +3104,9 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface
      /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
      /* .get_alloc_size_n    = */ NULL,
      /* .is_host             = */ NULL,
@@ -3265,7 +3277,7 @@ index 2d8dc46b5..11688269c 100644
  };
  
  ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
-@@ -3080,10 +3118,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -3080,10 +3123,28 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
  
      if (!ggml_backend_cuda_buffer_type_initialized) {
          for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
@@ -3296,7 +3308,7 @@ index 2d8dc46b5..11688269c 100644
              };
          }
          ggml_backend_cuda_buffer_type_initialized = true;
-@@ -3092,64 +3148,2367 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -3092,64 +3153,2555 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
      return &ggml_backend_cuda_buffer_types[device];
  }
  
@@ -4060,6 +4072,11 @@ index 2d8dc46b5..11688269c 100644
 +    // ordering is established by the drain in `capture_begin` instead.
 +    bool        ready_in_cap   [GGML_KV_STAGE_MAX_SLOTS] = {};
 +    bool        consumed_in_cap[GGML_KV_STAGE_MAX_SLOTS] = {};
++#if defined(GGML_USE_HIP) && defined(__linux__)
++    hsa_signal_t hsa_sig       [GGML_KV_STAGE_MAX_SLOTS] = {};
++    bool         hsa_sig_init  [GGML_KV_STAGE_MAX_SLOTS] = {};
++    bool         hsa_valid     [GGML_KV_STAGE_MAX_SLOTS] = {};
++#endif
 +
 +    bool   disabled = false;   // a latched refusal: no VRAM, the env switch, a failed allocation
 +    // census
@@ -4183,6 +4200,134 @@ index 2d8dc46b5..11688269c 100644
 +    return n;
 +}
 +
++#if defined(GGML_USE_HIP) && defined(__linux__)
++// Default-on: direct ROCr/HSA SDMA async copies keep the fill off the HIP copy_stream/event queue, where the
++// stream-ordered event waits and the graph-capture lowering to GPU copy kernels exposed it.  `=0` restores the
++// HIP path byte-for-byte (the A/B arm).
++static bool ggml_cuda_kv_stage_hsa_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_HSA");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
++struct ggml_cuda_kv_stage_hsa_state {
++    bool                     attempted = false;
++    bool                     ready     = false;
++    hsa_agent_t              gpu       = {};
++    hsa_agent_t              cpu       = {};
++    hsa_amd_sdma_engine_id_t engine    = {};
++};
++
++static ggml_cuda_kv_stage_hsa_state g_kv_stage_hsa[GGML_CUDA_MAX_DEVICES];
++
++static ggml_cuda_kv_stage_hsa_state * ggml_cuda_kv_stage_hsa_get(const int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return nullptr;
++    }
++    auto & h = g_kv_stage_hsa[device];
++    if (h.attempted) {
++        return h.ready ? &h : nullptr;
++    }
++    h.attempted = true;
++    ggml_cuda_set_device(device);
++    void * probe = nullptr;
++    if (cudaMalloc(&probe, 256) != cudaSuccess) {
++        (void) cudaGetLastError();
++        GGML_LOG_WARN("%s: device %d: the KV stage HSA copy engine is unavailable (probe allocation failed); "
++                      "falling back to the HIP copy stream\n", __func__, device);
++        return nullptr;
++    }
++    hsa_amd_pointer_info_t info = {};
++    info.size = sizeof(info);
++    if (hsa_amd_pointer_info(probe, &info, nullptr, nullptr, nullptr) != HSA_STATUS_SUCCESS) {
++        (void) cudaFree(probe);
++        GGML_LOG_WARN("%s: device %d: the KV stage HSA copy engine is unavailable (pointer info failed); "
++                      "falling back to the HIP copy stream\n", __func__, device);
++        return nullptr;
++    }
++    h.gpu = info.agentOwner;
++    (void) cudaFree(probe);
++    if (hsa_iterate_agents([](hsa_agent_t a, void * data) {
++            hsa_device_type_t t = {};
++            if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) {
++                return HSA_STATUS_SUCCESS;
++            }
++            auto * cpu = (hsa_agent_t *) data;
++            if (t == HSA_DEVICE_TYPE_CPU && !cpu->handle) {
++                *cpu = a;
++            }
++            return HSA_STATUS_SUCCESS;
++        }, &h.cpu) != HSA_STATUS_SUCCESS) {
++        GGML_LOG_WARN("%s: device %d: the KV stage HSA copy engine is unavailable (CPU agent lookup failed); "
++                      "falling back to the HIP copy stream\n", __func__, device);
++        return nullptr;
++    }
++    uint32_t mask = 0;
++    if (hsa_amd_memory_copy_engine_status(h.gpu, h.cpu, &mask) != HSA_STATUS_SUCCESS || mask == 0) {
++        GGML_LOG_WARN("%s: device %d: the KV stage HSA copy engine is unavailable (no SDMA engine for H2D); "
++                      "falling back to the HIP copy stream\n", __func__, device);
++        return nullptr;
++    }
++    const uint32_t engine = 1u << (31 - __builtin_clz(mask));
++    h.engine = (hsa_amd_sdma_engine_id_t) engine;
++    h.ready = true;
++    GGML_LOG_INFO("%s: device %d: KV stage copies on HSA SDMA engine 0x%x (available 0x%x)\n",
++                  __func__, device, engine, mask);
++    return &h;
++}
++
++static bool ggml_cuda_kv_stage_hsa_issue(ggml_cuda_kv_stage_ring * r, const int slot, const int device,
++        void * dst, const void * src_k, const size_t sz_k, const void * src_v, const size_t sz_v) {
++    ggml_cuda_kv_stage_hsa_state * h = ggml_cuda_kv_stage_hsa_get(device);
++    if (h == nullptr) {
++        return false;
++    }
++    hsa_signal_t sig = r->hsa_sig[slot];
++    if (r->hsa_sig_init[slot]) {
++        (void) hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++    } else {
++        if (hsa_signal_create(1, 0, nullptr, &sig) != HSA_STATUS_SUCCESS) {
++            GGML_LOG_WARN("%s: device %d: the KV stage HSA copy engine could not create a signal for slot %d; "
++                          "falling back to the HIP copy stream\n", __func__, device, slot);
++            return false;
++        }
++        r->hsa_sig[slot] = sig;
++        r->hsa_sig_init[slot] = true;
++    }
++    hsa_signal_store_relaxed(sig, 1);   // guard, dropped after both copies are queued
++    hsa_signal_add_relaxed(sig, 1);
++    hsa_status_t st = hsa_amd_memory_async_copy_on_engine(dst, h->gpu, src_k, h->cpu, sz_k, 0, nullptr,
++                                                          sig, h->engine, true);
++    if (st != HSA_STATUS_SUCCESS) {
++        (void) hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 2, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++        hsa_signal_store_relaxed(sig, 0);
++        const char * m = nullptr;
++        hsa_status_string(st, &m);
++        GGML_LOG_WARN("%s: device %d: KV stage HSA K copy failed: %s; falling back to the HIP copy stream\n",
++                      __func__, device, m ? m : "unknown error");
++        return false;
++    }
++    hsa_signal_add_relaxed(sig, 1);
++    st = hsa_amd_memory_async_copy_on_engine((char *) dst + sz_k, h->gpu, src_v, h->cpu, sz_v, 0, nullptr,
++                                             sig, h->engine, true);
++    if (st != HSA_STATUS_SUCCESS) {
++        // the K copy is already in flight on the engine: wait for it (the guard plus its count leaves 2) before
++        // the caller overwrites both ranges through the fallback path
++        (void) hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 2, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++        hsa_signal_store_relaxed(sig, 0);
++        const char * m = nullptr;
++        hsa_status_string(st, &m);
++        GGML_LOG_WARN("%s: device %d: KV stage HSA V copy failed: %s; falling back to the HIP copy stream\n",
++                      __func__, device, m ? m : "unknown error");
++        return false;
++    }
++    hsa_signal_subtract_screlease(sig, 1);   // drop the guard: the two copies take the signal to 0
++    return true;
++}
++#endif
++
 +static void ggml_cuda_kv_stage_ring_free(ggml_cuda_kv_stage_ring * r) {
 +    if (r == nullptr) {
 +        return;
@@ -4191,6 +4336,15 @@ index 2d8dc46b5..11688269c 100644
 +        if (r->ev_ready[s]    != nullptr) { (void) cudaEventDestroy(r->ev_ready[s]); }
 +        if (r->ev_consumed[s] != nullptr) { (void) cudaEventDestroy(r->ev_consumed[s]); }
 +    }
++#if defined(GGML_USE_HIP) && defined(__linux__)
++    for (int s = 0; s < GGML_KV_STAGE_MAX_SLOTS; ++s) {
++        if (r->hsa_sig_init[s]) {
++            (void) hsa_signal_wait_scacquire(r->hsa_sig[s], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX,
++                                             HSA_WAIT_STATE_BLOCKED);
++            (void) hsa_signal_destroy(r->hsa_sig[s]);
++        }
++    }
++#endif
 +    if (r->ev_join != nullptr) { (void) cudaEventDestroy(r->ev_join); }
 +    if (r->ev_t0 != nullptr) { (void) cudaEventDestroy(r->ev_t0); }
 +    if (r->ev_t1 != nullptr) { (void) cudaEventDestroy(r->ev_t1); }
@@ -4360,13 +4514,50 @@ index 2d8dc46b5..11688269c 100644
 +        return;
 +    }
 +
-+    cudaStream_t s = cuda_ctx.copy_stream();
++    char * dst = r->dev + (size_t) slot*r->slot_bytes;
++    // The HOST pointer, not the registered device alias: `hipHostRegister`'s alias is a device address that the
++    // runtime routes as an aperture read, and the pinned-host fast path is the one §1.2 measured at 55.8 GB/s.
++    static const bool use_alias = getenv("LLAMA_KV_STAGE_ALIAS") != nullptr;
++    const char * src_k = use_alias ? m->seg[it_k].base_dev : m->seg[it_k].base;
++    const char * src_v = use_alias ? m->seg[it_v].base_dev : m->seg[it_v].base;
 +
++#if defined(GGML_USE_HIP) && defined(__linux__)
++    bool hsa_mode = ggml_cuda_kv_stage_hsa_enabled() && !cuda_ctx.capturing;
++#else
++    const bool hsa_mode = false;
++#endif
++    bool hsa_ok = false;
++    if (hsa_mode) {
++#if defined(GGML_USE_HIP) && defined(__linux__)
++        hsa_ok = ggml_cuda_kv_stage_hsa_get(bctx->device) != nullptr;
++#endif
++    }
 +    // 1. the slot's previous READER must be done before it is overwritten.  Inside a capture that is only
 +    //    expressible for a reader the capture itself recorded (`capture_begin` has already drained the rest).
-+    if (r->consumed_used[slot] && (!cuda_ctx.capturing || r->consumed_in_cap[slot])) {
-+        CUDA_CHECK(cudaStreamWaitEvent(s, r->ev_consumed[slot], 0));
-+        r->waits++;
++    //    On the HSA path we are outside a capture, so a host wait on the reader's event is safe and lets the
++    //    compute stream stay busy with the already-queued layers.
++    bool reader_done = false;
++    if (hsa_ok) {
++        if (r->consumed_used[slot]) {
++            CUDA_CHECK(cudaEventSynchronize(r->ev_consumed[slot]));
++            r->waits++;
++        }
++        reader_done = true;
++#if defined(GGML_USE_HIP) && defined(__linux__)
++        if (ggml_cuda_kv_stage_hsa_issue(r, slot, bctx->device, dst, src_k, rows*tk.nb1, src_v, rows*tv.nb1)) {
++            r->hsa_valid[slot] = true;
++            r->ready_in_cap[slot] = false;
++        } else {
++            hsa_ok = false;
++        }
++#endif
++    }
++    cudaStream_t s = cuda_ctx.copy_stream();
++    if (!hsa_ok) {
++        if (!reader_done && r->consumed_used[slot] && (!cuda_ctx.capturing || r->consumed_in_cap[slot])) {
++            CUDA_CHECK(cudaStreamWaitEvent(s, r->ev_consumed[slot], 0));
++            r->waits++;
++        }
 +    }
 +    if (ggml_cuda_kv_stage_debug() && r->ev_t0 == nullptr) {
 +        if (hipEventCreate(&r->ev_t0) != cudaSuccess || hipEventCreate(&r->ev_t1) != cudaSuccess) {
@@ -4377,7 +4568,7 @@ index 2d8dc46b5..11688269c 100644
 +    const int dev = bctx->device;
 +    static bool ring_ok[GGML_CUDA_MAX_DEVICES] = {};
 +    static bool ring_tried[GGML_CUDA_MAX_DEVICES] = {};
-+    const bool want_samp = ggml_cuda_kv_stage_debug() && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
++    const bool want_samp = ggml_cuda_kv_stage_debug() && !hsa_ok && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES;
 +    if (want_samp && !ring_tried[dev]) {
 +        ring_tried[dev] = true;
 +        ggml_cuda_set_device(dev);   // the events must belong to the device whose copy stream records them
@@ -4395,32 +4586,32 @@ index 2d8dc46b5..11688269c 100644
 +    if (samp >= 0) {
 +        CUDA_CHECK(cudaEventRecord(g_kv_stage_fill_t0[dev][samp], s));
 +    }
-+    if (r->ev_t0 != nullptr) {
++    if (!hsa_ok && r->ev_t0 != nullptr) {
 +        CUDA_CHECK(cudaEventRecord(r->ev_t0, s));
 +    }
 +    // 2. the fill itself, straight from the pinned `thp` mirror -- never from the region's host mapping, which
 +    //    runs at 30 GB/s while compute runs (DESIGN D2 / §1.2)
-+    char * dst = r->dev + (size_t) slot*r->slot_bytes;
-+    // The HOST pointer, not the registered device alias: `hipHostRegister`'s alias is a device address that the
-+    // runtime routes as an aperture read, and the pinned-host fast path is the one §1.2 measured at 55.8 GB/s.
-+    static const bool use_alias = getenv("LLAMA_KV_STAGE_ALIAS") != nullptr;
-+    const char * src_k = use_alias ? m->seg[it_k].base_dev : m->seg[it_k].base;
-+    const char * src_v = use_alias ? m->seg[it_v].base_dev : m->seg[it_v].base;
-+    CUDA_CHECK(cudaMemcpyAsync(dst, src_k, rows*tk.nb1, cudaMemcpyHostToDevice, s));
-+    CUDA_CHECK(cudaMemcpyAsync(dst + rows*tk.nb1, src_v, rows*tv.nb1, cudaMemcpyHostToDevice, s));
-+    // 3. publish it
-+    // TEST HOOK (never default): destroy the slot's bytes after the fill.  If a run's output text does NOT change,
-+    // the kernel is reading the REGION and the stage is decorative -- the only honest way to prove the stage is
-+    // actually consumed, because a byte copy makes a wrong address indistinguishable by correctness.
-+    if ([] { const char * e = getenv("LLAMA_KV_STAGE_POISON"); return e != nullptr && atoi(e) != 0; }()) {
-+        CUDA_CHECK(cudaMemsetAsync(dst, 0xFF, rows*(tk.nb1 + tv.nb1), s));
++    if (!hsa_ok) {
++#if defined(GGML_USE_HIP) && defined(__linux__)
++        r->hsa_valid[slot] = false;
++#endif
++        CUDA_CHECK(cudaMemcpyAsync(dst, src_k, rows*tk.nb1, cudaMemcpyHostToDevice, s));
++        CUDA_CHECK(cudaMemcpyAsync(dst + rows*tk.nb1, src_v, rows*tv.nb1, cudaMemcpyHostToDevice, s));
++        // 3. publish it
++        // TEST HOOK (never default): destroy the slot's bytes after the fill.  If a run's output text does NOT change,
++        // the kernel is reading the REGION and the stage is decorative -- the only honest way to prove the stage is
++        // actually consumed, because a byte copy makes a wrong address indistinguishable by correctness.
++        if ([] { const char * e = getenv("LLAMA_KV_STAGE_POISON"); return e != nullptr && atoi(e) != 0; }()) {
++            CUDA_CHECK(cudaMemsetAsync(dst, 0xFF, rows*(tk.nb1 + tv.nb1), s));
++        }
++        CUDA_CHECK(cudaEventRecord(r->ev_ready[slot], s));
++        r->ready_in_cap[slot] = cuda_ctx.capturing;
 +    }
-+    CUDA_CHECK(cudaEventRecord(r->ev_ready[slot], s));
 +    if (samp >= 0) {
 +        CUDA_CHECK(cudaEventRecord(g_kv_stage_fill_t1[dev][samp], s));
 +        g_kv_stage_fill_sz[dev][samp] = rows*(tk.nb1 + tv.nb1);
 +    }
-+    if (r->ev_t1 != nullptr) {
++    if (!hsa_ok && r->ev_t1 != nullptr) {
 +        CUDA_CHECK(cudaEventRecord(r->ev_t1, s));
 +        r->last_fill_bytes = rows*(tk.nb1 + tv.nb1);
 +    }
@@ -4428,7 +4619,6 @@ index 2d8dc46b5..11688269c 100644
 +    r->ready_layer[slot] = layer;
 +    r->ready_rows [slot] = rows;
 +    r->ready_gen  [slot] = m->gen;
-+    r->ready_in_cap[slot] = cuda_ctx.capturing;
 +    r->filled_bytes += rows*(tk.nb1 + tv.nb1);
 +    g_kv_stage_staged.store(true, std::memory_order_relaxed);
 +    if (ggml_cuda_kv_stage_debug()) {
@@ -4723,7 +4913,17 @@ index 2d8dc46b5..11688269c 100644
 +        r->declines++;
 +        return true;
 +    }
-+    if (!cuda_ctx.capturing || r->ready_in_cap[slot]) {
++    bool hsa_waited = false;
++#if defined(GGML_USE_HIP) && defined(__linux__)
++    if (ggml_cuda_kv_stage_hsa_enabled() && !cuda_ctx.capturing && r->hsa_valid[slot]) {
++        (void) hsa_signal_wait_scacquire(r->hsa_sig[slot], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX,
++                                         HSA_WAIT_STATE_BLOCKED);
++        r->hsa_valid[slot] = false;
++        r->waits++;
++        hsa_waited = true;
++    }
++#endif
++    if (!hsa_waited && (!cuda_ctx.capturing || r->ready_in_cap[slot])) {
 +        // S3 diagnostic: how long the compute stream actually STALLS on this slot's fill.  Events around the wait,
 +        // on the compute stream, so the number is the exposure itself and not a proxy.  Never on a hot path that
 +        // is being timed for a rate claim unless GGML_CUDA_FA_STAGE_PROBE is set.
@@ -5704,7 +5904,7 @@ index 2d8dc46b5..11688269c 100644
      ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
      const size_t span = n_copies > 0 ? (n_copies - 1) * stride_tensor + size : 0;
      if (!ggml_cuda_kv_region_range_ok(ctx, tensor, offset, span)) {
-@@ -3170,27 +5529,211 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
+@@ -3170,27 +5722,211 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
          }
      }
      ggml_backend_cuda_kv_region_rows_to_host(ctx, buffer, tensor, offset, (const char *) tensor->data + offset, data, size, n_copies, stride_tensor, stride_data);
@@ -5916,7 +6116,7 @@ index 2d8dc46b5..11688269c 100644
  struct ggml_backend_cuda_comm_context {
      using try_allreduce_fn = bool(*)(ggml_backend_cuda_comm_context *, struct ggml_tensor **);
  
-@@ -3217,16 +5760,72 @@ struct ggml_backend_cuda_comm_context {
+@@ -3217,16 +5953,72 @@ struct ggml_backend_cuda_comm_context {
      size_t n_ranks() const {
          return world_size > 0 ? (size_t) world_size : backends.size();
      }
@@ -5989,7 +6189,7 @@ index 2d8dc46b5..11688269c 100644
          }
  #endif // GGML_USE_NCCL
          ggml_cuda_ar_pipeline_free(ar_pipeline);
-@@ -4191,7 +6790,179 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
+@@ -4191,7 +6983,179 @@ static bool ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context *
  // IN: a foreign rank's producer is on a stream this library cannot enqueue to, so it is ordered through that rank's
  // public event -- recorded on ITS stream by its own backend, then waited here.  A rank we CAN enqueue to needs none
  // of this: our launch is simply later in its stream.
@@ -6169,7 +6369,7 @@ index 2d8dc46b5..11688269c 100644
  
  static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_backends) {
      for (size_t i = 0; i < n_backends; i++) {
-@@ -6795,6 +9566,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
+@@ -6795,6 +9759,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
          // this device's split and `MUL_MAT_ID` reads it in place.  Not a host buft on purpose: a host buft would
          // make the table a scheduler INPUT and re-upload the expert bank on every ubatch.
          (ggml_backend_buft_is_cuda_gtt_store(buft) && buft->device == dev) ||
@@ -6177,7 +6377,7 @@ index 2d8dc46b5..11688269c 100644
  }
  
  static int64_t get_op_batch_size(const ggml_tensor * op) {
-@@ -6812,6 +9584,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
+@@ -6812,6 +9777,15 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
      }
  }
  
@@ -6193,7 +6393,7 @@ index 2d8dc46b5..11688269c 100644
  static bool ggml_backend_buft_is_cuda_host_expert(ggml_backend_buffer_type_t buft) {
      // r307: the pageable model mapping behind the pool (`ROCm_HostMap`) is the second half of the tier.  It is
      // recognised by its name because `ggml_backend_buft_is_cuda_host()` above is the PINNED type's identity, and
-@@ -7833,8 +10614,84 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -7833,8 +10807,84 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  

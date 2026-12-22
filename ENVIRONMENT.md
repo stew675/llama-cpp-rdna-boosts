@@ -830,6 +830,7 @@ a single GPU or a `-sm layer` split.  On a **row (`-sm tensor`) split** the KV i
 reads its own slice of the spill **in place, in parallel, already overlapping the kernel**; the stage is a
 measured loss there (−15 % at 63 k, −24 % at a wide window) and declines with one INFO line naming the reason.
 A 1-device `-sm tensor` is not a row split (no all-reduce) and keeps the stage.
+On Linux HIP the fill is copied by a direct ROCr/HSA SDMA async engine by default (one batched signal per slot's K+V, the consumer host-waits it), instead of the HIP copy stream; `LLAMA_KV_STAGE_HSA=0` restores the HIP copy-stream fill (`DIAGNOSTIC.md` §17.0).
 
 | variable | default | class | what it does |
 |---|---|---|---|
