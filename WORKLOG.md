@@ -16,6 +16,42 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.013 (r593) -- release actions: tag/push, GitHub Release assets, fork refresh; containers owed on radiance
+
+**Release.**  `release.json` records `v20-6a72ead81-r593` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`; no patch/block/tree change from
+r592).  Release commit `a559a4a7` on `main` tagged annotated `v20-6a72ead81-r593` (tag object
+`f16c7265ecfa1fdf1640140b202dc37ad6f04a1f`) and pushed to `origin main` and the tag; the tag-triggered GitHub
+Release published `patches.tar.gz` (sha256 `707f5413f710a3774e7bce3ed04b7db6d894785db8263fe193002483d7f5bb92`),
+`rdna-boosts-all.patch` (`204cd4f54da5df2385f7bd11d9740f05274060515c8a1af49b0ae65f838c6a82`), `release.json`
+(`2204c142fc6c0f760728a362bf2947591a0bf0eee6bea6844ae05409d5803564`) and `SHA256SUMS`
+(`277bbf932ba43acc5bd869a3c696a31067f59262c9ab741c2d880a20bc6f5a3d`) at 12:55:59Z.  The `Release patch set`
+workflow succeeded (`51062894780`); the two `Validate delivery set` pushes (`51062891058`, `51062895188`) were
+still in progress when this record was committed.
+
+**Validation.**  `scripts/validate-set.sh` PASS on the working tree: strict 21/21 apply, applied tree
+`95406a8cf31e0ece3912127f07a806b54a41866f` match, 0 unexplained rung changes, closure 3 within ratchet 32, hub
+churn 0 (issues #571/#604 check), credit 0 debt, Windows portability/paths/macro-brace/tree hygiene clean.  The
+patch tree is unchanged from r592, so r592's whole-set build and gate evidence on tree `95406a8c...` (WORKLOG
+261222.010) carries forward; no new GPU gate was owed.  `check-hub-header-churn.py --self-test` OK, and the
+issue #604 reproduction (comment-only `fattn-mma-f16.cuh` edit on a temp worktree) reads COSMETIC FAIL 136 objects
+post-fix vs OK/0 changed pre-fix.
+
+**Fork refresh.**  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree
+`95406a8cf31e0ece3912127f07a806b54a41866f` match, applied tip `7ff751287` == `release.json.tip`, force-with-lease
+push to `git@github.com:stew675/llama.cpp.git` at `7ff7512876dd09ab26eda22c6415701aef77c8e0` (already up to date,
+`gh api` reads the same); `~/llama.cpp` left clean on `rdna-boosts` @ `7ff751287`.  No rebuild was needed because
+the tree is unchanged from r592.
+
+**Containers (owed on radiance).**  `scripts/build-containers.sh --verify-only` after the tag read **3 missing, 0
+stale, 0 module-coverage, 0 unverifiable, 3/6 present**: the two r593 tags are absent and the moving tags still carry
+the r590 digest `01412ee6b798`.  The radiance worker is still catching up (r591/r592/r593 builds owed); per the
+maintainer's instruction this release does not wait for it.  Re-run `--verify-only` once radiance catches up and
+confirm all 6 tags resolve and the module covers the 11 arches.  No full container build was run on the primary box.
+
+**Final state.**  Delivery tree clean after this record commit on `main` (tag remains on `a559a4a7`); `~/llama.cpp`
+on `rdna-boosts` @ `7ff751287` (tree `95406a8cf31e0ece3912127f07a806b54a41866f`).
+
 ## 261222.012 (r593) -- issue #604: check 13 covers the r589 high-fan-out headers; host-vs-device placement boundary recorded
 
 **What changed (scripts + records only; no delivery patch, block, tree or gate change).**
