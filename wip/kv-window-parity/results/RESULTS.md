@@ -305,3 +305,24 @@ Matched frozen-sidecar runs with a larger spill at the same 96K prompt (`--kv-wi
 At depth 160K/`--kv-window 90112`, fixed captured read **73.61** t/s (same as direct `GGML_CUDA_DISABLE_GRAPHS=1` 73.06, resident 106.83), and at 240K fixed captured read **48.06** vs shipped direct 58.34 (copy is larger than compute there; graph copy kernels make it worse).  So capturing graphs is not the route to the overlap win on this ROCm line.
 
 **Conclusion / next:** the captured-graph correctness bug is fixed in scratch (cap-start fork) and the lossless proof is complete, but captured graphs cannot hide the copy on HIP 10.2 because H2D fills become GPU copy kernels.  The remaining path is the campaign's original fallback: fix **direct-dispatch** overlap (our stage uses HIP `copy_stream()` + cross-stream events; kv-stream uses direct ROCr/HSA async copies with host-polled ready/consumed flags + copier/publisher threads).  Scratch fork edits are reverted; no delivery patch changed.  Raw JSONL/logs: `results/diag-*.jsonl`, `results/logs/diag-*`; traces kept out of the repo.
+
+## Direct-dispatch overlap fixed in scratch with direct HSA/SDMA async copies (2026-12-21, 261221.032)
+
+With captured graphs ruled out for overlapping H2D on this ROCm line (261221.031), the direct path was changed in scratch to issue the KV stage fills through direct ROCr/HSA SDMA async copies (`hsa_amd_memory_async_copy_on_engine`, engine 0x1) instead of `cudaMemcpyAsync` on the HIP `copy_stream()`:
+
+- scratch env switch `LLAMA_KV_STAGE_HSA=1`; direct path only (capture still disabled for the stage as shipped);
+- fill waits for the target slot's previous reader by host-synchronising its existing `ev_consumed[slot]` HIP event, issues K+V HSA async copies with an `hsa_signal_t` batch, and the consumer's `begin` host-waits on that signal before launching the FA kernel (GPU keeps executing already-queued compute while the host waits);
+- no delivery block/patch change; prototype saved as `wip/kv-window-parity/hsa-stage-scratch.patch` (scratch only — never apply to `patches/`); fork restored clean.
+
+Matched frozen-sidecar Qwen3.6 Q4_K_M + DFlash2 n7, q8_0 KV, `-ncmoe 22`, 128 tok:
+
+| depth / window | shipped direct (no HSA) | direct HSA (`LLAMA_KV_STAGE_HSA=1`) | resident `--kv-window 0` | hash (all identical) |
+|---|---:|---:|---:|---|
+| 96K / 90112 | 110.5 (earlier clean) / 113.26 HSA | **113.26** | 119.22 | `b8f6b90a9b72fff4` |
+| 96K / 16384 (same prompt, larger spill) | **80.26** | **107.31** (+34 %) | **119.22** | `b8f6b90a9b72fff4` |
+| 160K / 90112 | **73.06** (nograph) | **97.76** (+34 %) | **106.83** | `292bd77eaf8117c1` |
+| 240K / 90112 | **61.94** (this run; earlier 58.34) | **84.82** (+37 % vs 61.94; +45 % vs 58.34) | **103.90** | `742b396ae616f9dd` |
+
+The HSA path reproduces the resident greedy hash byte-for-byte at all three depths (including the matched 96K/window-16384 arm and the 240K shipped-hash control).  It closes most of the direct-copy exposure: at 240K the shipped direct arm reads ~62-58 t/s, HSA ~84.8 t/s, resident ~103.9 t/s, and kv-stream ~90.1 t/s (non-bit-exact).  At 160K HSA is ~97.8 vs resident 106.8; at 96K/w16k ~107.3 vs resident 119.2.
+
+Limits / not yet validated: prototype is single-device only (per-device engine table exists, but no `-sm layer`/`-sm tensor` arm yet), no full gate ladder/KLD/MTP protocol yet, debug fill-rate census (`ev_t0/ev_t1`) is still HIP-copy-stream-timed and needs adapting if this is promoted, and the HSA path is env-gated scratch (not in `ENVIRONMENT.md`/`DIAGNOSTIC.md` or any patch).  Next: report to maintainer, then (if approved) turn the prototype into a block-0014 amendment with the normal gates (`gate-kv-residency.sh`, `gate-kv-window-split.sh`, `gate-prefill-logits.sh`, multi-device arms, etc.).  Raw JSONL: `results/diag-dflash*-hsa.jsonl`, `diag-dflash240-w90k-shipped-hash.jsonl`; logs under `results/logs/diag-*hsa*`.

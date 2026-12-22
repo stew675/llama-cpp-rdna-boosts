@@ -1,0 +1,262 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 862416d19..99f296897 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4,6 +4,11 @@
+ #include "ggml-moe-weighted-reduction.h"
+ #include "ggml-backend-impl.h"
+ 
++#if defined(GGML_USE_HIP)
++#include <hsa/hsa.h>
++#include <hsa/hsa_ext_amd.h>
++#endif
++
+ #include "ggml-cuda/allreduce.cuh"
+ #include "ggml-cuda/allreduce-module.h"
+ #include "ggml-cuda/common-arch.cuh"
+@@ -4476,6 +4481,11 @@ struct ggml_cuda_kv_stage_ring {
+     // ordering is established by the drain in `capture_begin` instead.
+     bool        ready_in_cap   [GGML_KV_STAGE_MAX_SLOTS] = {};
+     bool        consumed_in_cap[GGML_KV_STAGE_MAX_SLOTS] = {};
++#if defined(GGML_USE_HIP)
++    hsa_signal_t hsa_sig       [GGML_KV_STAGE_MAX_SLOTS] = {};
++    bool         hsa_sig_init  [GGML_KV_STAGE_MAX_SLOTS] = {};
++    bool         hsa_valid     [GGML_KV_STAGE_MAX_SLOTS] = {};
++#endif
+ 
+     bool   disabled = false;   // a latched refusal: no VRAM, the env switch, a failed allocation
+     // census
+@@ -4599,6 +4609,126 @@ static int ggml_cuda_kv_stage_slots() {
+     return n;
+ }
+ 
++#if defined(GGML_USE_HIP)
++static bool ggml_cuda_kv_stage_hsa_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("LLAMA_KV_STAGE_HSA");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++struct ggml_cuda_kv_stage_hsa_state {
++    bool                     ready = false;
++    hsa_agent_t              gpu   = {};
++    hsa_agent_t              cpu   = {};
++    hsa_amd_sdma_engine_id_t engine = {};
++};
++
++static ggml_cuda_kv_stage_hsa_state g_kv_stage_hsa[GGML_CUDA_MAX_DEVICES];
++
++static ggml_cuda_kv_stage_hsa_state * ggml_cuda_kv_stage_hsa_get(const int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return nullptr;
++    }
++    auto & h = g_kv_stage_hsa[device];
++    if (h.ready) {
++        return &h;
++    }
++    ggml_cuda_set_device(device);
++    void * probe = nullptr;
++    if (cudaMalloc(&probe, 256) != cudaSuccess) {
++        (void) cudaGetLastError();
++        GGML_LOG_WARN("%s: HSA stage: cudaMalloc probe failed on device %d\n", __func__, device);
++        return nullptr;
++    }
++    hsa_amd_pointer_info_t info = {};
++    info.size = sizeof(info);
++    if (hsa_amd_pointer_info(probe, &info, nullptr, nullptr, nullptr) != HSA_STATUS_SUCCESS) {
++        (void) cudaFree(probe);
++        GGML_LOG_WARN("%s: HSA stage: hsa_amd_pointer_info failed on device %d\n", __func__, device);
++        return nullptr;
++    }
++    h.gpu = info.agentOwner;
++    (void) cudaFree(probe);
++    if (hsa_iterate_agents([](hsa_agent_t a, void * data) {
++            hsa_device_type_t t = {};
++            if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) {
++                return HSA_STATUS_SUCCESS;
++            }
++            auto * cpu = (hsa_agent_t *) data;
++            if (t == HSA_DEVICE_TYPE_CPU && !cpu->handle) {
++                *cpu = a;
++            }
++            return HSA_STATUS_SUCCESS;
++        }, &h.cpu) != HSA_STATUS_SUCCESS) {
++        GGML_LOG_WARN("%s: HSA stage: hsa_iterate_agents failed on device %d\n", __func__, device);
++        return nullptr;
++    }
++    uint32_t mask = 0;
++    if (hsa_amd_memory_copy_engine_status(h.gpu, h.cpu, &mask) != HSA_STATUS_SUCCESS) {
++        GGML_LOG_WARN("%s: HSA stage: hsa_amd_memory_copy_engine_status failed on device %d\n", __func__, device);
++        return nullptr;
++    }
++    if (const char * env = getenv("GGML_CUDA_COPY_ENGINE_SDMA")) {
++        mask = (uint32_t) strtoul(env, nullptr, 0);
++    }
++    if (mask == 0) {
++        GGML_LOG_WARN("%s: HSA stage: no SDMA engine for H2D on device %d\n", __func__, device);
++        return nullptr;
++    }
++    const uint32_t engine = 1u << (31 - __builtin_clz(mask));
++    h.engine = (hsa_amd_sdma_engine_id_t) engine;
++    h.ready = true;
++    GGML_LOG_INFO("%s: device %d: KV stage HSA copies on SDMA engine 0x%x (available 0x%x)\n",
++                  __func__, device, engine, mask);
++    return &h;
++}
++
++static bool ggml_cuda_kv_stage_hsa_issue(ggml_cuda_kv_stage_ring * r, const int slot, const int device,
++        void * dst, const void * src_k, const size_t sz_k, const void * src_v, const size_t sz_v, const size_t total) {
++    ggml_cuda_kv_stage_hsa_state * h = ggml_cuda_kv_stage_hsa_get(device);
++    if (h == nullptr) {
++        return false;
++    }
++    hsa_signal_t sig = r->hsa_sig[slot];
++    if (r->hsa_sig_init[slot]) {
++        (void) hsa_signal_wait_scacquire(sig, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++    } else {
++        if (hsa_signal_create(1, 0, nullptr, &sig) != HSA_STATUS_SUCCESS) {
++            GGML_LOG_WARN("%s: HSA stage: hsa_signal_create failed on device %d\n", __func__, device);
++            return false;
++        }
++        r->hsa_sig[slot] = sig;
++        r->hsa_sig_init[slot] = true;
++    }
++    hsa_signal_store_relaxed(sig, 1);
++    hsa_signal_add_relaxed(sig, 1);
++    hsa_status_t st = hsa_amd_memory_async_copy_on_engine(dst, h->gpu, src_k, h->cpu, sz_k, 0, nullptr,
++                                                          sig, h->engine, true);
++    if (st != HSA_STATUS_SUCCESS) {
++        const char * m = nullptr;
++        hsa_status_string(st, &m);
++        GGML_LOG_WARN("%s: HSA stage: async copy K failed on device %d: %s\n", __func__, device, m ? m : "?");
++        hsa_signal_store_relaxed(sig, 0);
++        return false;
++    }
++    hsa_signal_add_relaxed(sig, 1);
++    st = hsa_amd_memory_async_copy_on_engine((char *) dst + sz_k, h->gpu, src_v, h->cpu, sz_v, 0, nullptr,
++                                             sig, h->engine, true);
++    if (st != HSA_STATUS_SUCCESS) {
++        const char * m = nullptr;
++        hsa_status_string(st, &m);
++        GGML_LOG_WARN("%s: HSA stage: async copy V failed on device %d: %s\n", __func__, device, m ? m : "?");
++        hsa_signal_store_relaxed(sig, 0);
++        return false;
++    }
++    hsa_signal_subtract_screlease(sig, 1);
++    (void) total;
++    return true;
++}
++#endif
++
+ static void ggml_cuda_kv_stage_ring_free(ggml_cuda_kv_stage_ring * r) {
+     if (r == nullptr) {
+         return;
+@@ -4607,6 +4737,14 @@ static void ggml_cuda_kv_stage_ring_free(ggml_cuda_kv_stage_ring * r) {
+         if (r->ev_ready[s]    != nullptr) { (void) cudaEventDestroy(r->ev_ready[s]); }
+         if (r->ev_consumed[s] != nullptr) { (void) cudaEventDestroy(r->ev_consumed[s]); }
+     }
++#if defined(GGML_USE_HIP)
++    for (int s = 0; s < GGML_KV_STAGE_MAX_SLOTS; ++s) {
++        if (r->hsa_sig_init[s]) {
++            (void) hsa_signal_wait_scacquire(r->hsa_sig[s], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++            (void) hsa_signal_destroy(r->hsa_sig[s]);
++        }
++    }
++#endif
+     if (r->ev_join != nullptr) { (void) cudaEventDestroy(r->ev_join); }
+     if (r->ev_t0 != nullptr) { (void) cudaEventDestroy(r->ev_t0); }
+     if (r->ev_t1 != nullptr) { (void) cudaEventDestroy(r->ev_t1); }
+@@ -4782,12 +4920,18 @@ static void ggml_cuda_kv_stage_fill(ggml_backend_cuda_context & cuda_ctx,
+         return;
+     }
+ 
++    const bool hsa_mode = ggml_cuda_kv_stage_hsa_enabled() && !cuda_ctx.capturing;
+     cudaStream_t s = cuda_ctx.copy_stream();
+ 
+-    // 1. the slot's previous READER must be done before it is overwritten.  Inside a capture that is only
+-    //    expressible for a reader the capture itself recorded (`capture_begin` has already drained the rest).
+-    if (r->consumed_used[slot] && (!cuda_ctx.capturing || r->consumed_in_cap[slot])) {
+-        CUDA_CHECK(cudaStreamWaitEvent(s, r->ev_consumed[slot], 0));
++    if (!hsa_mode) {
++        // 1. the slot's previous READER must be done before it is overwritten.  Inside a capture that is only
++        //    expressible for a reader the capture itself recorded (`capture_begin` has already drained the rest).
++        if (r->consumed_used[slot] && (!cuda_ctx.capturing || r->consumed_in_cap[slot])) {
++            CUDA_CHECK(cudaStreamWaitEvent(s, r->ev_consumed[slot], 0));
++            r->waits++;
++        }
++    } else if (r->consumed_used[slot]) {
++        CUDA_CHECK(cudaEventSynchronize(r->ev_consumed[slot]));
+         r->waits++;
+     }
+     if (ggml_cuda_kv_stage_debug() && r->ev_t0 == nullptr) {
+@@ -4828,16 +4972,32 @@ static void ggml_cuda_kv_stage_fill(ggml_backend_cuda_context & cuda_ctx,
+     static const bool use_alias = getenv("LLAMA_KV_STAGE_ALIAS") != nullptr;
+     const char * src_k = use_alias ? m->seg[it_k].base_dev : m->seg[it_k].base;
+     const char * src_v = use_alias ? m->seg[it_v].base_dev : m->seg[it_v].base;
+-    CUDA_CHECK(cudaMemcpyAsync(dst, src_k, rows*tk.nb1, cudaMemcpyHostToDevice, s));
+-    CUDA_CHECK(cudaMemcpyAsync(dst + rows*tk.nb1, src_v, rows*tv.nb1, cudaMemcpyHostToDevice, s));
+-    // 3. publish it
+-    // TEST HOOK (never default): destroy the slot's bytes after the fill.  If a run's output text does NOT change,
+-    // the kernel is reading the REGION and the stage is decorative -- the only honest way to prove the stage is
+-    // actually consumed, because a byte copy makes a wrong address indistinguishable by correctness.
+-    if ([] { const char * e = getenv("LLAMA_KV_STAGE_POISON"); return e != nullptr && atoi(e) != 0; }()) {
+-        CUDA_CHECK(cudaMemsetAsync(dst, 0xFF, rows*(tk.nb1 + tv.nb1), s));
+-    }
+-    CUDA_CHECK(cudaEventRecord(r->ev_ready[slot], s));
++    if (hsa_mode) {
++#if defined(GGML_USE_HIP)
++        if (!ggml_cuda_kv_stage_hsa_issue(r, slot, bctx->device, dst, src_k, rows*tk.nb1,
++                                          src_v, rows*tv.nb1, rows*(tk.nb1 + tv.nb1))) {
++            r->faults++;
++            return;
++        }
++        r->hsa_valid[slot] = true;
++        r->ready_in_cap[slot] = false;
++#else
++        r->faults++;
++        return;
++#endif
++    } else {
++        CUDA_CHECK(cudaMemcpyAsync(dst, src_k, rows*tk.nb1, cudaMemcpyHostToDevice, s));
++        CUDA_CHECK(cudaMemcpyAsync(dst + rows*tk.nb1, src_v, rows*tv.nb1, cudaMemcpyHostToDevice, s));
++        // 3. publish it
++        // TEST HOOK (never default): destroy the slot's bytes after the fill.  If a run's output text does NOT change,
++        // the kernel is reading the REGION and the stage is decorative -- the only honest way to prove the stage is
++        // actually consumed, because a byte copy makes a wrong address indistinguishable by correctness.
++        if ([] { const char * e = getenv("LLAMA_KV_STAGE_POISON"); return e != nullptr && atoi(e) != 0; }()) {
++            CUDA_CHECK(cudaMemsetAsync(dst, 0xFF, rows*(tk.nb1 + tv.nb1), s));
++        }
++        CUDA_CHECK(cudaEventRecord(r->ev_ready[slot], s));
++        r->ready_in_cap[slot] = cuda_ctx.capturing;
++    }
+     if (samp >= 0) {
+         CUDA_CHECK(cudaEventRecord(g_kv_stage_fill_t1[dev][samp], s));
+         g_kv_stage_fill_sz[dev][samp] = rows*(tk.nb1 + tv.nb1);
+@@ -4850,7 +5010,6 @@ static void ggml_cuda_kv_stage_fill(ggml_backend_cuda_context & cuda_ctx,
+     r->ready_layer[slot] = layer;
+     r->ready_rows [slot] = rows;
+     r->ready_gen  [slot] = m->gen;
+-    r->ready_in_cap[slot] = cuda_ctx.capturing;
+     r->filled_bytes += rows*(tk.nb1 + tv.nb1);
+     g_kv_stage_staged.store(true, std::memory_order_relaxed);
+     if (ggml_cuda_kv_stage_debug()) {
+@@ -5145,7 +5304,16 @@ bool ggml_cuda_kv_stage_begin(ggml_backend_cuda_context & cuda_ctx, const void *
+         r->declines++;
+         return true;
+     }
+-    if (!cuda_ctx.capturing || r->ready_in_cap[slot]) {
++    bool hsa_waited = false;
++#if defined(GGML_USE_HIP)
++    if (ggml_cuda_kv_stage_hsa_enabled() && !cuda_ctx.capturing && r->hsa_valid[slot]) {
++        (void) hsa_signal_wait_scacquire(r->hsa_sig[slot], HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
++        r->hsa_valid[slot] = false;
++        r->waits++;
++        hsa_waited = true;
++    }
++#endif
++    if (!hsa_waited && (!cuda_ctx.capturing || r->ready_in_cap[slot])) {
+         // S3 diagnostic: how long the compute stream actually STALLS on this slot's fill.  Events around the wait,
+         // on the compute stream, so the number is the exposure itself and not a proxy.  Never on a hot path that
+         // is being timed for a rate claim unless GGML_CUDA_FA_STAGE_PROBE is set.
