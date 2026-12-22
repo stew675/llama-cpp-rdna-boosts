@@ -1,0 +1,109 @@
+From a893f005fd11bba9efaf715ee8843da6767abfc5 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 22 Dec 2026 00:03:00 +0000
+Subject: [PATCH 2/3] RDNA4: Q8_0 row concat at MTP verify width (2-4 tokens)
+
+On RDNA4 the dense row concat (several matmuls over one activation in one ksplit launch, each segment writing its own
+output) took Q6_K only at 2-4 tokens.  NemoChonk's GDN projections are Q8_0 (q / k / v, and wg / alpha / beta), so a
+verify pass ran them as separate launches.  A Q8_0 row's dot product on RDNA4 does not depend on the launch's row count
+or rows per block (nwarps from the type and K only, no small_m; rows per block 1, 2 or 4 only regroup rows),
+so the Q6_K rule carries over: every segment a multiple of 4 rows, own column stride.
+
+- mmvq.cu: the RDNA4 verify concat takes Q8_0 (GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0: Q6_K only, as before);
+  the host check accepts per-segment shapes for Q8_0.
+- mmvq-ksplit-body.inc: Q8_0 segments use their own column stride.
+
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700, -sm tensor + MTP: n-max 3 144.5 -> 148.5 t/s (+2.7 %), n-max 2 -> 148.5,
+n-max 1 -> 125.5, -ts 5,6 + MTP 118.4 -> 121.1; a ~30K-token prompt 97.2 -> 98.8.  Output unchanged: MTP texts and
+draft acceptance at n-max 1 / 2 / 3, greedy, prefill, layer split, -ts 5,6, ngram, the ~30K-token text and the top-20
+log-probabilities of every decoded position (256 tokens, two prompts) identical; decode unaffected.
+---
+ ggml/src/ggml-cuda/mmvq-ksplit-body.inc |  4 ++--
+ ggml/src/ggml-cuda/mmvq.cu              | 22 +++++++++++++---------
+ 2 files changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
+index d93fb7263f..51fea2fd8e 100644
+--- a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
++++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
+@@ -48,7 +48,7 @@
+             dst   = fusion.cat_dst[1];
+             row0 -= fusion.cat_row[1];
+             gdn_seg = 2;
+-            if constexpr (ncols_dst > 1 && type == GGML_TYPE_Q6_K) {
++            if constexpr (ncols_dst > 1 && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
+                 stride_col_dst = fusion.cat_stride_col_dst[1];
+             }
+         } else if (fusion.cat_dst[0] != nullptr && uint32_t(row0) >= fusion.cat_row[0]) {
+@@ -56,7 +56,7 @@
+             dst   = fusion.cat_dst[0];
+             row0 -= fusion.cat_row[0];
+             gdn_seg = 1;
+-            if constexpr (ncols_dst > 1 && type == GGML_TYPE_Q6_K) {
++            if constexpr (ncols_dst > 1 && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
+                 stride_col_dst = fusion.cat_stride_col_dst[0];
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index ce01290c03..a66109f585 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1395,9 +1395,9 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+     }
+ 
+     if (fusion.cat_dst[0] != nullptr) {
+-        // dense row concat at the verify width (RDNA4 Q6_K, 2..4 tokens; ggml_cuda_mul_mat_row_concat_try_fuse):
++        // dense row concat at the verify width (RDNA4 Q6_K / Q8_0, 2..4 tokens; ggml_cuda_mul_mat_row_concat_try_fuse):
+         // every segment has the launch's launch configuration, each row its own unchanged dot product
+-        if constexpr (type == GGML_TYPE_Q6_K && c_ncols_dst >= 2 && c_ncols_dst <= 4 && !small_k && !halve_iters) {
++        if constexpr ((type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K) && c_ncols_dst >= 2 && c_ncols_dst <= 4 && !small_k && !halve_iters) {
+             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0);
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+             ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m, true>, launch_params,
+@@ -2213,10 +2213,10 @@ void ggml_cuda_mul_mat_vec_q(
+             GGML_ASSERT(!ids && x->ne[0] == ne00 && (x->type != src0->type || x->nb[1] == nb01) && ggml_is_matrix(x));
+             GGML_ASSERT(fusion->cat_dst[k]->type == GGML_TYPE_F32 && fusion->cat_dst[k]->ne[0] == x->ne[1]);
+             // more than one token: every segment the launch's column count; its own column stride where the kernel reads
+-            // one (RDNA4 Q6_K: a contiguous dst), else the launch's (the verify-band GDN epilogue's segment)
++            // one (RDNA4 Q6_K / Q8_0: a contiguous dst), else the launch's (the verify-band GDN epilogue's segment)
+             GGML_ASSERT(dst->ne[1] == 1 ||
+                         (fusion->cat_dst[k]->ne[1] == dst->ne[1] && (fusion->cat_dst[k]->nb[1] == dst->nb[1] ||
+-                         (src0->type == GGML_TYPE_Q6_K && ggml_is_contiguous(fusion->cat_dst[k])))));
++                         ((src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(fusion->cat_dst[k])))));
+             fusion_local.cat_x[k]   = x->data;
+             fusion_local.cat_dst[k] = (float *) fusion->cat_dst[k]->data;
+             fusion_local.cat_row[k] = nrows_launch;
+@@ -3325,13 +3325,17 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         return 0;
+     }
+     const int cc_cat = ggml_cuda_info().devices[ctx.device].cc;
+-    // the verify width (2..4 tokens), RDNA4, Q6_K (GDN attn_qkv + attn_gate, attention q / k / v): the segments' row
+-    // counts may differ (own column strides); a row's dot product does not depend on the launch's rows per block (one
+-    // warp per row, no small_m), so every segment only has to be a multiple of the largest rows per block (4).
++    // the verify width (2..4 tokens), RDNA4, Q6_K and Q8_0 (GDN attn_qkv + attn_gate, attention q / k / v; NemoChonk GDN
++    // q / k / v and wg / alpha / beta): the segments' row counts may differ (own column strides); a row's dot product does
++    // not depend on the launch's rows per block or row count (nwarps from the type and K only, no small_m), so every
++    // segment only has to be a multiple of the largest rows per block (4).
+     // GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0: one token only, as before.
+     static const bool on_verify = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY"); return e == nullptr || atoi(e) != 0; }();
+     const int64_t T = node->ne[1];
+-    const bool verify_rdna4 = T > 1 && T <= 4 && on_verify && table_id == MMVQ_PARAMETERS_RDNA4 && node->src[0]->type == GGML_TYPE_Q6_K;
++    // Q8_0 too (NemoChonk GDN q / k / v and wg / alpha / beta): GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0: Q6_K only.
++    static const bool on_verify_q8 = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8"); return e == nullptr || atoi(e) != 0; }();
++    const bool verify_rdna4 = T > 1 && T <= 4 && on_verify && table_id == MMVQ_PARAMETERS_RDNA4 &&
++        (node->src[0]->type == GGML_TYPE_Q6_K || (on_verify_q8 && node->src[0]->type == GGML_TYPE_Q8_0));
+     if (T > 1 && !verify_rdna4) {
+         return 0;
+     }
+@@ -3428,7 +3432,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         total += mm[k]->ne[0];
+     }
+     if (verify_rdna4) {
+-        // the launcher picks 1, 2 or GGML_MMVQ_RDNA4_WEIGHT_RPB rows per block for Q6_K at 2..4 columns
++        // the launcher picks 1, 2 or GGML_MMVQ_RDNA4_WEIGHT_RPB rows per block for Q6_K and Q8_0 at 2..4 columns
+         static_assert(GGML_MMVQ_RDNA4_WEIGHT_RPB == 4, "RDNA4 verify row concat: segments must be multiples of the rows per block");
+         bool all_small = true;
+         for (int k = 0; k < n_mm; ++k) {
+-- 
+2.53.0
+
