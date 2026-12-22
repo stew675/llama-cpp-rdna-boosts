@@ -16,6 +16,31 @@ index below.  That is the whole roll-over: one move, one row.
 A reference written `WORKLOG.md` 261124.012 means entry `261124.012` — it is in this file if it is today's,
 otherwise look its day up in the index.
 
+## 261222.010 (r592) -- release actions: tag/push, GitHub Release assets, fork refresh, gates; containers owed on radiance
+
+**Release.**  `release.json` records `v20-6a72ead81-r592` (base `6a72ead81`, 20 official + 1 temporary = 21 default
+blocks, tree `95406a8cf31e0ece3912127f07a806b54a41866f`, derived tip `7ff751287`).  Release commit `2720fed1` on `main`
+tagged annotated `v20-6a72ead81-r592` (tag object `493b90e39b2940665135064ed7f53a996a058bc9`) and pushed to `origin main`
+and the tag; the tag-triggered GitHub Release published `patches.tar.gz`, `rdna-boosts-all.patch`, `release.json` and
+`SHA256SUMS` (12:36:31Z).
+
+**Fork refresh.**  `scripts/fork-refresh.sh --build --gates --push --yes`: strict 21/21 apply at base `6a72ead81`, tree
+`95406a8cf31e0ece3912127f07a806b54a41866f` match, applied tip `7ff751287` == `release.json.tip`; whole-set build rc 0;
+`check-shlib-symbols.sh` 16/16; coherence Qwen3.5-4B Q8_0 111 chars `sha=7e6229b260f6`; `gate-prefill-logits.sh` PASS
+**mean KLD 0.000017 / same-top-p 99.922 %** (build `7ff751287`), GPU journal clean.  Force-with-lease push of
+`rdna-boosts` to `git@github.com:stew675/llama.cpp.git` at `7ff7512876dd09ab26eda22c6415701aef77c8e0`; `gh api` reads the
+same; `~/llama.cpp` left clean on `rdna-boosts` @ `7ff751287`.
+
+**Containers (owed).**  `scripts/build-containers.sh --verify-only` after the tag read **3 missing, 0 stale, 0
+module-coverage, 0 unverifiable, 3/6 present** (the two r592 tags absent and the moving tags still carrying the r590
+digest `01412ee6b798`; r591 and r592 worker builds are owed).  Re-run `--verify-only` once `radiance` picks up
+`v20-6a72ead81-r592`, and confirm all 6 tags resolve and the module covers the 11 arches.  No full container build was run
+on the primary box.
+
+**Final state.**  Delivery tree clean after this record commit; `~/llama.cpp` on `rdna-boosts` @ `7ff751287` (tree
+`95406a8cf31e0ece3912127f07a806b54a41866f`); evidence ledger rows recorded for the tree (`gate-kv-residency`,
+`gate-graph-replay-width`, `check-shlib-symbols`, `check-gen-docs`, `gate-prefill-logits`, `coherence`).
+
 ## 261222.009 (r592) -- issue #603: the KV stage's first fill can no longer run inside a graph capture (block 0016)
 
 **What changed (block 0016, the rung that owns the graph-capture compatibility code; rebased onto r591's tree; no block
