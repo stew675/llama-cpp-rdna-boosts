@@ -272,3 +272,36 @@ direct-dispatch event/copy overlap.  The transfer volume is already nearly optim
 **Files:** `results/q36-fresh-96-hash.jsonl` (contains both 96K hash arms), `q36-fresh-160-stagegraph.jsonl`,
 `q36-fresh-240-stagegraph.jsonl`, `q36-resident-160-nograph.jsonl`, `q36-fresh-240-debug.jsonl`; logs under
 `results/logs/`.
+
+## Captured-graph stage: lossless fix found, but HIP graph capture lowers H2D fills to GPU copy kernels (2026-12-21, 261221.031)
+
+Follow-up to 261221.030.  The fast captured rates in 261221.030 were from the **lossy** capture path (greedy hashes changed); they are not a valid performance target.
+
+**Correctness root cause and scratch fix.**  During capture, `ggml_cuda_kv_stage_fill` skips its consumed-slot wait while `consumed_in_cap[slot]` is false, which is true at the first fill of *every capture and every chunk*.  That first fill therefore had no dependency on the compute stream: the copy stream was not forked into the capture yet, so that fill executed outside the graph / against uncaptured work.  Scratch-only fix: record a `ev_cap_start` event on the compute stream immediately after every `cudaStreamBeginCapture` (outer and chunk capture) and make a fill whose consumed wait would be skipped wait on `ev_cap_start` instead (forks the copy stream into the capture).  With this, captured greedy output matches the shipped/resident path byte-for-byte:
+
+- 96K DFlash (`Q4_K_M`, q8_0 KV, `-ncmoe 22`, `--kv-window 90112`, DFlash2 n7, 128 tok): `b8f6b90a9b72fff4`, text_len 683, draft 80/313 (`diag-dflash96-captured-fix.jsonl`) — equals shipped/resident.
+- 160K DFlash (`--kv-window 90112`): `292bd77eaf8117c1`, text_len 599, draft 80/326 — equals the resident nograph hash (`diag-dflash160-perlayer-capstart.jsonl`).
+- 240K DFlash (`--kv-window 90112`): text_len 590, draft 83/297, hash `742b396ae616f9dd` — matches the shipped path's counts (`diag-dflash240-*.jsonl`).
+- No-spec 96K: `c55486ec2e85ac8c` across resident, shipped stage, and fixed capture; `LLAMA_KV_STAGE_NO_SERVE=1` also matches (so the staged slots are what changed).
+
+Serializing the copy on the compute stream (`LLAMA_KV_STAGE_SYNC=1`, scratch) also matched resident; per-layer/per-slot event schemes and `SLOTS=4`, one graph chunk, alias/hostalloc, no-`ncmoe` all preserved the corrected hash once the cap-start fork was present.
+
+**Why the lossless captured path is still not faster on this ROCm.**  `rocprofv3 --kernel-trace` on the fixed captured path shows each `cudaMemcpyAsync(H2D)` KV fill is lowered by HIP graph capture to a **GPU copy kernel `__amd_rocclr_copyBuffer` on the compute streams** (generation: 120 on stream 2, 56 on stream 3; duration 0.604 ms each at 70k/4096), whereas direct execution issues real H2D **MEMORY_COPY** events on the copy stream.  A manual `hipGraphAddMemcpyNode1D` probe shows the same lowering (`__amd_rocclr_copyBuffer` kernel).  So a captured graph serializes the KV transfer onto the GPU's compute path instead of overlapping it on SDMA; the prior fast captured numbers were only because the lossy path skipped/mishandled the fills.
+
+Matched frozen-sidecar runs with a larger spill at the same 96K prompt (`--kv-window 16384`, 128 tok, DFlash2 n7):
+
+| arm | tg t/s | text sha | note |
+|---|---:|---|---|
+| resident `--kv-window 0` | **119.22** | `b8f6b90a9b72fff4` | no spill copy |
+| shipped window 16384 | **80.26** | `b8f6b90a9b72fff4` | direct stage |
+| fixed captured (`LLAMA_KV_STAGE_GRAPH=1`) | 74.77 | `b8f6b90a9b72fff4` | lossless, slower (graph copy kernels) |
+| fixed captured, 1 chunk | 75.34 | `b8f6b90a9b72fff4` | chunking not the cause |
+| fixed captured, slots 4 | 74.29 | `b8f6b90a9b72fff4` | pipeline depth not the cause |
+| fixed captured, hostalloc / alias | 74.76 / 75.30 | `b8f6b90a9b72fff4` | memory backing not the cause |
+| shipped `-ncmoe 0` | 70.67 | `b8f6b90a9b72fff4` | all-GPU experts |
+| fixed captured `-ncmoe 0` | 76.19 | `b8f6b90a9b72fff4` | capture helps only without host-expert traffic |
+| per-layer-events direct (no capture) | 80.87 | `b8f6b90a9b72fff4` | event reuse is not the main direct limiter |
+
+At depth 160K/`--kv-window 90112`, fixed captured read **73.61** t/s (same as direct `GGML_CUDA_DISABLE_GRAPHS=1` 73.06, resident 106.83), and at 240K fixed captured read **48.06** vs shipped direct 58.34 (copy is larger than compute there; graph copy kernels make it worse).  So capturing graphs is not the route to the overlap win on this ROCm line.
+
+**Conclusion / next:** the captured-graph correctness bug is fixed in scratch (cap-start fork) and the lossless proof is complete, but captured graphs cannot hide the copy on HIP 10.2 because H2D fills become GPU copy kernels.  The remaining path is the campaign's original fallback: fix **direct-dispatch** overlap (our stage uses HIP `copy_stream()` + cross-stream events; kv-stream uses direct ROCr/HSA async copies with host-polled ready/consumed flags + copier/publisher threads).  Scratch fork edits are reverted; no delivery patch changed.  Raw JSONL/logs: `results/diag-*.jsonl`, `results/logs/diag-*`; traces kept out of the repo.
