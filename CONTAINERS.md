@@ -24,7 +24,7 @@ the patched tree the same way the consumer workflow does:
 3. write the build-context `.dockerignore` (from `.devops/dockerignore`) and
    build with [`.devops/rdna-rocm.Dockerfile`](.devops/rdna-rocm.Dockerfile),
    an adaptation of upstream llama.cpp's `.devops/rocm.Dockerfile`
-   (adds `-DGGML_HIP_RCCL=ON`, `-DGGML_RPC=ON`, an RDNA-only `AMDGPU_TARGETS`, and a
+   (adds `-DGGML_HIP_RCCL=ON`, `-DGGML_RPC=ON`, `-DGGML_HIP_NO_VMM=OFF`, an RDNA-only `AMDGPU_TARGETS`, and a
    `ROCM_IMAGE_SUFFIX` switch for the `-complete`/`-full` base images).
    The ignore list is documented in the file itself: version control, build output, and the artifacts that would
    make the context unsendable (a 36 GB model shard, a 5 GB KLD base).  A pattern must never match a tracked source

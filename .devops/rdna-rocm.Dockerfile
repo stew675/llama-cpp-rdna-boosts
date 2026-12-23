@@ -165,6 +165,9 @@ COPY --from=web /app/ui/apps/chat/dist ui/apps/chat/dist
 
 # Build.  GGML_HIP_RCCL turns block 12's hybrid all-reduce on for non-RDNA4
 # pairs and needs librccl from the base image (find_package(rccl REQUIRED)).
+# GGML_HIP_NO_VMM=OFF is the delivery's development configuration and the one
+# BUILDING.md gives consumers: the host-expert arena and VMM-region paths need
+# VMM, and upstream's default (ON) compiles them out (issue #610).
 # The CMAKE_*_COMPILER_LAUNCHER flags mirror ~/bin/build-llama-rocm-714; the
 # /root/.ccache cache-mount keeps ccache's store across builds, so a failed or
 # partial build (or a later release whose sources mostly match) does not pay the
@@ -235,6 +238,7 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
             $GEN \
             -DGGML_HIP=ON \
             -DGGML_HIP_RCCL=ON \
+            -DGGML_HIP_NO_VMM=OFF \
             -DGGML_RPC=ON \
             -DGGML_CUDA_FA_QUANTS="$FA_QUANTS_IMAGE" \
             -DAMDGPU_TARGETS="$2" \
@@ -296,6 +300,7 @@ RUN --mount=type=cache,target=/root/.ccache,sharing=locked \
         $GEN \
         -DGGML_HIP=ON \
         -DGGML_HIP_RCCL=ON \
+        -DGGML_HIP_NO_VMM=OFF \
         -DGGML_CUDA_FA_QUANTS='q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;f8_e4m3-f8_e4m3' \
         -DAMDGPU_TARGETS="$ROCM_DOCKER_ARCH" \
         -DGGML_NATIVE=OFF \

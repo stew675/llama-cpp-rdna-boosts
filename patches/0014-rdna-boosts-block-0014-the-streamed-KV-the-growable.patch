@@ -1,4 +1,4 @@
-From dbcec43066996b984987dc97e2cb369594ef982e Mon Sep 17 00:00:00 2001
+From 6285bf2435e298310dd39e77463698cad15fd640 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:54 -0600
 Subject: [PATCH 14/20] rdna-boosts: block 0014: the streamed KV: the growable
@@ -66,6 +66,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  ggml/src/ggml-cuda/ggml-cuda.cu               | 3138 ++++++++++++++++-
  ggml/src/ggml-cuda/kv-pool.cu                 |    5 +
  .../template-instances/generate_cu_files.py   |   50 +-
+ ggml/src/ggml-hip/CMakeLists.txt              |   10 +
  ggml/src/ggml.c                               |    2 +
  src/llama-expert-gtt.cpp                      |   51 +
  src/llama-expert-tier.cpp                     |  367 ++
@@ -85,7 +86,7 @@ r572 (contributor PR #565, @zhq445078388, register in CONTRIBUTORS.md): --fit Mo
  tests/test-recurrent-state-depth.cpp          |    1 +
  tests/test-spec-type-exclusion.cpp            |   46 +
  tests/test-speculative-adaptive.cpp           |  235 ++
- 35 files changed, 7559 insertions(+), 126 deletions(-)
+ 36 files changed, 7569 insertions(+), 126 deletions(-)
 
 diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
 index 592758d21..10624bf53 100644
@@ -7169,6 +7170,24 @@ index 1de94fedd..ebd2fa63d 100755
                              continue
                          head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
                          f.write(SOURCE_FATTN_MMA_CASE.format(ncols1=ncols1, ncols2=ncols2,
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 32e1da4e0..378d69a6e 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -254,3 +254,13 @@ if (GGML_HIP_RCCL)
+ endif()
+ 
+ target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
++
++# Direct ROCr/HSA SDMA copies serve the streamed KV-stage fills (block 0014), so the HIP backend
++# depends on the HSA runtime directly.  A shared library inherits it through libamdhip64's runtime
++# dependency, but a static project-library build does not: the executable's link line must name
++# libhsa-runtime64 or the linker refuses the archive's HSA symbols (issue #610).  The HSA calls are
++# compiled only under Linux, so the dependency is declared there only.
++if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
++    find_package(hsa-runtime64 REQUIRED)
++    target_link_libraries(ggml-hip PRIVATE hsa-runtime64::hsa-runtime64)
++endif()
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
 index ad79fb44f..b798f0b2e 100644
 --- a/ggml/src/ggml.c

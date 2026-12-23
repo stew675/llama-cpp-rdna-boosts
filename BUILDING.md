@@ -54,7 +54,8 @@ RCCL ring. It sends a dense model to the copy engine (`ggml_backend_cuda_comm_se
 arm and uses the slower form.
 
 **`-DGGML_HIP_NO_VMM=OFF`** is the development configuration of the delivery. `ON` is the upstream default. Use
-`OFF` if you want the numbers of the delivery.
+`OFF` if you want the numbers of the delivery. The published container image (`.devops/rdna-rocm.Dockerfile`) passes
+the same flag (issue #610).
 
 **The ccache launchers.** The flash-attention template instances are the critical path of the build. A rebuild with
 no change drops from minutes to seconds. ccache replays the object files, so the code is the same.
