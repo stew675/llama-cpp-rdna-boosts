@@ -1,0 +1,922 @@
+From 1aca57d05f2d69d172a5c72054fc64bc55af4da1 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 09:24:41 +0800
+Subject: [PATCH] ggml-cuda: overflow-only host pool (L2) sizing with
+ water-filling
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu        | 499 +++++++++++++++++-
+ .../ggml-cuda/moe-host-pool-overflow-plan.h   | 195 +++++++
+ 2 files changed, 667 insertions(+), 27 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index c1fad6534..8f643339b 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -4,6 +4,7 @@
+ #include "moe-expert-cache.h"
+ #include "moe-expert-cache-plan.h"
+ #include "moe-split-prefill-plan.h"
++#include "moe-host-pool-overflow-plan.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
+ #include "gtt-expert-store.cuh"
+ #include "ggml-cuda-vmm.h"
+@@ -294,7 +295,8 @@ struct table_t {
+     // Session 7 identity fast path: slots == n_experts, slot == expert, the whole table was copied
+     // in at sizing time, and the consumer reads the arena with the raw routing ids (no remap, no
+     // per-token host routing readback).
+-    bool        identity    = false;
++    bool        identity          = false;
++    bool        identity_declined = false;   // P4a: slots == n_experts after alloc_table_locked with !identity
+     // TODO #335/#336: the scheduler-backed buffer this table's last take-over PROMISED to serve (the
+     // scheduler skips filling it when a hook returns true), or nullptr.  Cleared when the redirect serves the
+     // table; a table still holding a promise when the redirect declines has had its copy skipped, which is the
+@@ -800,6 +802,20 @@ std::map<const void *, int> g_pool_cov_slots;   // host tensor -> pool slots (th
+ // proportional scale over the SIZING's own plan, so it needs that plan's total as its denominator --
+ // using the uniform FRAC total instead would scale a ceiling-fitted cov plan a second time.
+ int64_t g_pool_cov_bytes = 0;
++// P4a: overflow-only host pool (L2) sizing (`MOE_HOST_POOL_OVERFLOW_ONLY=1`, default ON; 0 restores legacy
++// uniform/cov sizing across all registered host tensors).  Full-VRAM host tensors (`overflow_experts == 0`)
++// receive 0 L2 slots (0 MiB pinned RAM), and the existing WDDM-safe L2 byte budget is redistributed
++// proportionally across overflowing host tensors only (capped at `max_useful`).
++bool    g_pool_overflow_only              = true;
++bool    g_arena_sizing_done               = false;
++bool    g_pool_overflow_fit               = false;
++std::map<const void *, int> g_pool_overflow_slots;
++int64_t g_pool_overflow_bytes             = 0;
++int64_t g_pool_overflow_total_experts     = 0;
++int     g_pool_overflow_skipped_tables    = 0;
++int64_t g_pool_planned_overflow_est       = 0;
++bool    g_pool_planned_overflow_est_valid = false;
++bool    g_pool_layout_reported            = false;
+ 
+ // L1 VRAM arena per-layer marginal-mass-per-byte slot sizing (default-on; MOE_EXPERT_CACHE_SIZING=0 = uniform)
+ // and eager decode/MTP cross-token routing dedup (opt-in; MOE_EXPERT_CACHE_DEDUP=1, 0 = raw per-entry loop).
+@@ -989,6 +1005,7 @@ struct moe_report_snapshot {
+     int     dev_tables[GGML_CUDA_MAX_DEVICES] = {0};
+     int64_t arena_bytes = 0;
+     int64_t n_pools = 0, p_slots = 0, p_hits = 0, p_misses = 0, p_fills = 0, p_evict = 0, p_bytes = 0;
++    int     p_skipped_full_vram = 0;
+     // wip/apu-expert-gtt P3c: the MTP/nextn head's own accounting.  `head_evictions` MUST be 0 -- the head is read
+     // on every draft step and is pinned at full residency, so nothing may ever take a head slot away.  The pair
+     // (head_slots, head_experts) proves the residency: equal means every expert of every head table is resident.
+@@ -2253,6 +2270,7 @@ void parse_env() {
+     g_pool_cov_pct     = env_int("MOE_HOST_POOL_COV_PCT", 90);
+     if (g_pool_cov_pct < 1)   { g_pool_cov_pct = 1;  }
+     if (g_pool_cov_pct > 100) { g_pool_cov_pct = 100; }
++    g_pool_overflow_only = env_int("MOE_HOST_POOL_OVERFLOW_ONLY", 1) != 0;
+     g_pool_ram_pct     = env_int("MOE_HOST_POOL_RAM_PCT", 85);
+     if (g_pool_ram_pct < 0) {
+         g_pool_ram_pct = 0;
+@@ -3196,9 +3214,11 @@ static void pool_decide_dio_locked(int64_t host_total, int64_t planned_pool) {
+         return;
+     }
+     int64_t pool = planned_pool;
++    const bool zero_overflow_plan = g_pool_overflow_only && planned_pool == 0 &&
++                                    (g_pool_overflow_fit || g_pool_planned_overflow_est_valid);
+     if (g_pool_ram_pct > 0) {
+         const int64_t cap = (int64_t) ((double) avail * (double) g_pool_ram_pct / 100.0);
+-        if (pool <= 0 || pool > cap) {
++        if ((!zero_overflow_plan && pool <= 0) || pool > cap) {
+             pool = cap;
+         }
+     }
+@@ -3926,11 +3946,10 @@ static int pool_clamp_slots_to_ram(int slots, size_t host_bytes, int64_t planned
+ // band where the arena exchange is ENGAGED and, on a `-sm tensor` split, can never demote).  This is the
+ // authoritative line, and it is WARN because a layout decision must not be INFO-only (issue #274).
+ static void pool_report_layout_once_locked(const table_t & t, int slots, int64_t planned_pool) {
+-    static bool done = false;
+-    if (done || slots <= 0 || t.n_experts <= 0) {
++    if (g_pool_layout_reported || slots <= 0 || t.n_experts <= 0) {
+         return;
+     }
+-    done = true;
++    g_pool_layout_reported = true;
+     const double cov    = 100.0 * (double) slots / (double) t.n_experts;
+     const bool   mirror = slots >= t.n_experts;
+     const bool   near_mirror = !mirror && (int64_t) (t.n_experts - slots) * 25 < (int64_t) t.n_experts;
+@@ -4191,6 +4210,273 @@ static void pool_sink_register_table_locked(host_pool_t & p, const table_t & t);
+ static void pool_sink_sync_table_counts_locked(host_pool_t & p);
+ static void pool_sink_reap_partials_locked(host_pool_t & p);
+ static void pool_sink_free_locked(host_pool_t & p);
++static bool moe_cache_tables_complete_locked();
++
++// P4a: effective guaranteed VRAM residency for a table under overflow-only L2 sizing.
++static int table_effective_vram_slots(const table_t & t) {
++    int eff = t.slots < 0 ? 0 : (t.slots > t.n_experts ? t.n_experts : t.slots);
++    if (eff >= t.n_experts && t.identity_declined && !t.identity && !g_gtt_arena) {
++        const int seeded = (int) t.expert_slot.size();
++        eff = seeded < t.n_experts ? seeded : (t.n_experts > 0 ? t.n_experts - 1 : 0);
++    }
++    return eff;
++}
++
++// P4a: exact parity with slimmed P2a `table_pool_locked` + `pool_sink_register_table_locked` for
++// `(demote_ok, demote_split)` across all registered tables sharing `host`.  Caller holds `g_mutex`.
++static void pool_host_demote_caps_locked(const void * host, size_t host_bytes,
++                                         bool * out_demote_ok, bool * out_demote_split) {
++    *out_demote_ok    = false;
++    *out_demote_split = false;
++    if (host == nullptr || host_bytes == 0) { return; }
++    for (const table_t & tt : g_tables) {
++        if (tt.src_known && tt.host == host && !tt.host_pinned &&
++            tt.n_slices == 0 && tt.host_bytes == tt.expert_bytes) {
++            *out_demote_ok    = true;
++            *out_demote_split = false;
++            return;
++        }
++    }
++    if (!g_pool_sink || !g_pool_sink_split) { return; }
++    moe_sink_slice_meta metas[GGML_CUDA_MAX_DEVICES];
++    int    n_devs     = 0;
++    int    split_axis = -1;
++    size_t host_pitch = 0;
++    for (const table_t & tt : g_tables) {
++        if (!tt.src_known || tt.host != host || tt.host_pinned || tt.device < 0) { continue; }
++        size_t rows = 0, row_bytes = 0;
++        if (!moe_sink_slice_geom_ok_plan(tt.n_slices, host_bytes, tt.host_bytes, tt.expert_bytes,
++                                         tt.device, GGML_CUDA_MAX_DEVICES, tt.src_off, tt.split_axis,
++                                         tt.host_pitch, &rows, &row_bytes)) {
++            return;
++        }
++        bool dup = false;
++        for (int i = 0; i < n_devs; i++) {
++            if (metas[i].device == tt.device) {
++                if (metas[i].split_axis != tt.split_axis || metas[i].src_off != tt.src_off ||
++                    metas[i].expert_bytes != tt.expert_bytes || metas[i].host_pitch != tt.host_pitch ||
++                    metas[i].rows != rows || metas[i].row_bytes != row_bytes) {
++                    return;
++                }
++                dup = true;
++                break;
++            }
++        }
++        if (dup) { continue; }
++        if (n_devs == 0) {
++            split_axis = tt.split_axis;
++            host_pitch = tt.host_pitch;
++        } else if (tt.split_axis != split_axis || tt.host_pitch != host_pitch) {
++            return;
++        }
++        if (n_devs >= GGML_CUDA_MAX_DEVICES) { return; }
++        metas[n_devs++] = { tt.device, tt.split_axis, tt.src_off, tt.expert_bytes, tt.host_pitch, rows, row_bytes };
++    }
++    if (n_devs < 2) { return; }
++    const moe_sink_coverage_result_t cov = moe_sink_evaluate_coverage_plan(
++            metas, n_devs, split_axis, host_pitch, host_bytes);
++    if (cov.valid && cov.complete) {
++        *out_demote_ok    = true;
++        *out_demote_split = true;
++    }
++}
++
++static int64_t pool_registered_pageable_host_bytes_locked() {
++    int64_t total = 0;
++    std::set<const void *> hs;
++    for (const table_t & tt : g_tables) {
++        if (tt.src_known && tt.host != nullptr && !tt.host_pinned && hs.insert(tt.host).second) {
++            total += (int64_t) tt.host_bytes * (int64_t) tt.n_experts;
++        }
++    }
++    return total;
++}
++
++static int64_t pool_derived_budget_bytes_locked(int64_t reg_host_bytes) {
++    const int64_t host_total = g_preflight_host_bytes > 0 ? g_preflight_host_bytes : reg_host_bytes;
++    return g_pool_total_bytes > 0 ? (int64_t) g_pool_total_bytes : (host_total * g_pool_frac) / 100;
++}
++
++static int64_t pool_effective_budget_locked(int64_t reg_host_bytes) {
++    int64_t budget = pool_derived_budget_bytes_locked(reg_host_bytes);
++    if (!g_pool_budget_explicit) {
++        const int64_t ram_cap = pool_ram_cap_locked();
++        if (ram_cap > 0 && budget > ram_cap) { budget = ram_cap; }
++    }
++    return budget;
++}
++
++static int pool_overflow_max_useful_slots_locked(const void * host, size_t host_bytes,
++                                                 int n_experts, int overflow_experts) {
++    bool demote_ok = false, demote_split = false;
++    pool_host_demote_caps_locked(host, host_bytes, &demote_ok, &demote_split);
++    moe_pool_sink_cfg_t cfg;
++    cfg.sink_enabled     = g_pool_sink;
++    cfg.sink_spare       = g_pool_sink_spare;
++    cfg.sink_spare_pct   = g_pool_sink_spare_pct;
++    cfg.sink_spare_min   = g_pool_sink_spare_min;
++    cfg.sink_split_spare = g_pool_sink_split_spare;
++    return moe_pool_overflow_max_useful_plan(n_experts, overflow_experts, demote_ok, demote_split, cfg);
++}
++
++// P4a: pre-compute overflow-only planned pool bytes from `layer_slots[0..511]` before startup
++// bounce fills latch read transport / DIO.  Caller holds `g_mutex`.
++static void pool_estimate_overflow_bytes_from_layers_locked(const int (&layer_slots)[512]) {
++    if (!g_pool_overflow_only) { return; }
++    struct est_agg_t { int n_experts = 0; size_t host_bytes = 0; int min_planned = 0; };
++    std::map<const void *, est_agg_t> agg;
++    for (const table_t & t : g_tables) {
++        if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0) { continue; }
++        int planned = t.allocated ? table_effective_vram_slots(t)
++                                  : ((t.layer >= 0 && t.layer < 512 && layer_slots[t.layer] >= 0) ? layer_slots[t.layer] : 0);
++        planned = planned < 0 ? 0 : (planned > t.n_experts ? t.n_experts : planned);
++        auto it = agg.find(t.host);
++        if (it == agg.end()) {
++            agg.emplace(t.host, est_agg_t{ t.n_experts, t.host_bytes, planned });
++        } else if (planned < it->second.min_planned) {
++            it->second.min_planned = planned;
++        }
++    }
++    int64_t est_useful_b = 0, reg_host_b = 0;
++    for (const auto & kv : agg) {
++        const est_agg_t & e = kv.second;
++        reg_host_b += (int64_t) e.host_bytes * (int64_t) e.n_experts;
++        const int ov = e.min_planned < e.n_experts ? (e.n_experts - e.min_planned) : 0;
++        if (ov > 0) {
++            est_useful_b += (int64_t) pool_overflow_max_useful_slots_locked(kv.first, e.host_bytes, e.n_experts, ov) *
++                            (int64_t) e.host_bytes;
++        }
++    }
++    g_pool_planned_overflow_est_valid = true;
++    if (est_useful_b <= 0) {
++        g_pool_planned_overflow_est = 0;
++        return;
++    }
++    const int64_t budget = pool_effective_budget_locked(reg_host_b);
++    g_pool_planned_overflow_est = (budget > 0 && est_useful_b > budget) ? budget : est_useful_b;
++}
++
++// P4a: initialize host read transport / DIO before startup bounce fills when L2 pool creation is deferred.
++static void pool_ensure_transport_before_sizing_locked(const table_t & t) {
++    if ((g_pool_tr_mode >= 0 && g_pool_tr_applied) || (g_pool_tr_mode < 0 && g_pool_dio_decided)) { return; }
++    const int64_t host_total = g_preflight_host_bytes > 0 ? g_preflight_host_bytes
++                                                          : pool_registered_pageable_host_bytes_locked();
++    int64_t planned_pool = g_pool_total_bytes > 0 ? (int64_t) g_pool_total_bytes : (host_total * g_pool_frac) / 100;
++    if (g_pool_overflow_only) {
++        if (g_pool_overflow_fit) {
++            planned_pool = g_pool_overflow_bytes;
++        } else if (g_pool_planned_overflow_est_valid) {
++            planned_pool = g_pool_planned_overflow_est;
++        } else if (g_slots_hint > 0) {
++            int64_t est_b = 0;
++            std::set<const void *> hs;
++            for (const table_t & tt : g_tables) {
++                if (tt.src_known && tt.host != nullptr && !tt.host_pinned && tt.host_bytes > 0 &&
++                    tt.n_experts > 0 && hs.insert(tt.host).second) {
++                    const int ov = g_slots_hint < tt.n_experts ? (tt.n_experts - g_slots_hint) : 0;
++                    if (ov > 0) {
++                        est_b += (int64_t) pool_overflow_max_useful_slots_locked(tt.host, tt.host_bytes, tt.n_experts, ov) *
++                                 (int64_t) tt.host_bytes;
++                    }
++                }
++            }
++            if (est_b < planned_pool) { planned_pool = est_b; }
++        }
++    }
++    if (g_pool_tr_mode >= 0) { pool_transport_init_locked(t, planned_pool); }
++    else                     { pool_decide_dio_locked(host_total, planned_pool); }
++}
++
++// P4a: one-shot post-sizing overflow-only host pool planner (`MOE_HOST_POOL_OVERFLOW_ONLY=1`).
++static void pool_fit_overflow_locked() {
++    if (g_pool_overflow_fit) { return; }
++    g_pool_overflow_fit            = true;
++    g_pool_overflow_slots.clear();
++    g_pool_overflow_bytes          = 0;
++    g_pool_overflow_total_experts  = 0;
++    g_pool_overflow_skipped_tables = 0;
++
++    struct host_agg_t { int n_experts = 0; size_t host_bytes = 0; int min_vram_slots = 0; size_t rep_idx = 0; };
++    std::map<const void *, host_agg_t> agg;
++    std::vector<const void *> host_order;
++    for (size_t i = 0; i < g_tables.size(); i++) {
++        const table_t & t = g_tables[i];
++        if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0) { continue; }
++        const int cur_slots = table_effective_vram_slots(t);
++        auto it = agg.find(t.host);
++        if (it == agg.end()) {
++            agg.emplace(t.host, host_agg_t{ t.n_experts, t.host_bytes, cur_slots, i });
++            host_order.push_back(t.host);
++        } else if (cur_slots < it->second.min_vram_slots) {
++            it->second.min_vram_slots = cur_slots;
++        }
++    }
++
++    struct ov_meta_t { const void * host = nullptr; int overflow_experts = 0; };
++    std::vector<ov_meta_t>                meta;
++    std::vector<moe_pool_overflow_item_t> items;
++    meta.reserve(host_order.size());
++    items.reserve(host_order.size());
++    int     skipped_full_vram     = 0;
++    int64_t total_overflow_exp    = 0;
++    int64_t registered_host_total = 0;
++
++    for (const void * key : host_order) {
++        const host_agg_t & h = agg[key];
++        registered_host_total += (int64_t) h.host_bytes * (int64_t) h.n_experts;
++        const int ov = h.min_vram_slots < h.n_experts ? (h.n_experts - h.min_vram_slots) : 0;
++        if (ov <= 0) {
++            g_pool_overflow_slots[key] = 0;
++            skipped_full_vram++;
++            continue;
++        }
++        moe_pool_overflow_item_t item;
++        item.host_bytes = h.host_bytes;
++        item.max_useful = pool_overflow_max_useful_slots_locked(key, h.host_bytes, h.n_experts, ov);
++        item.weight     = (double) ov * (double) h.host_bytes;
++        if (g_pool_total_bytes <= 0 && g_pool_sizing == 1) {
++            const int ck = table_cov_slots_locked(g_tables[h.rep_idx], g_pool_cov_pct);
++            if (ck > 0) {
++                item.weight = (double) (ck > item.max_useful ? item.max_useful : ck) * (double) h.host_bytes;
++            }
++        }
++        total_overflow_exp += ov;
++        meta.push_back({ key, ov });
++        items.push_back(item);
++    }
++
++    g_pool_overflow_total_experts  = total_overflow_exp;
++    g_pool_overflow_skipped_tables = skipped_full_vram;
++    if (items.empty()) {
++        if (g_pool_enabled && skipped_full_vram > 0) {
++            GGML_LOG_INFO("%s: host pool (overflow-only): all %d host tensor(s) fit 100%% in VRAM "
++                          "(0 overflowing experts -> 0.0 MiB pinned L2; MOE_HOST_POOL_OVERFLOW_ONLY=0 restores uniform)\n",
++                          __func__, skipped_full_vram);
++        }
++        return;
++    }
++
++    const int64_t effective_budget = pool_effective_budget_locked(registered_host_total);
++    const size_t  n_ov             = items.size();
++    std::vector<int> slots(n_ov, 1);
++    moe_pool_overflow_waterfill_plan(items.data(), n_ov, effective_budget, slots.data());
++
++    int64_t kept_slots = 0, kept_bytes = 0;
++    for (size_t i = 0; i < n_ov; i++) {
++        g_pool_overflow_slots[meta[i].host] = slots[i];
++        kept_slots += slots[i];
++        kept_bytes += (int64_t) slots[i] * (int64_t) items[i].host_bytes;
++    }
++    g_pool_overflow_bytes = kept_bytes;
++    if (g_pool_enabled && skipped_full_vram > 0) {
++        GGML_LOG_INFO("%s: host pool (overflow-only): %zu overflowing tensor(s) sized to %lld slots "
++                      "(%.1f MiB within %.1f MiB budget), %d full-VRAM skipped "
++                      "(MOE_HOST_POOL_OVERFLOW_ONLY=0 restores uniform)\n",
++                      __func__, n_ov, (long long) kept_slots,
++                      (double) kept_bytes / (1024.0 * 1024.0),
++                      (double) effective_budget / (1024.0 * 1024.0), skipped_full_vram);
++    }
++}
+ 
+ static host_pool_t * table_pool_locked(table_t & t) {
+     if (!g_pool_enabled || !t.src_known || t.host == nullptr || t.host_bytes == 0 || t.n_experts <= 0) {
+@@ -4213,6 +4499,80 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         }
+         return it->second.failed ? nullptr : &it->second;
+     }
++    // P4a: under overflow-only L2 sizing, never commit a pinned host pool before VRAM arena sizing
++    // completes across all registered tables, and never allocate one for a 100% VRAM-resident host tensor.
++    int  ov_planned_slots = -1;
++    bool ov_has_plan      = false;
++    if (g_pool_overflow_only) {
++        if (t.host_pinned) {
++            return nullptr;
++        }
++        if (g_slots_hint <= 0) {
++            if (!g_arena_sizing_done) {
++                pool_ensure_transport_before_sizing_locked(t);
++                return nullptr;
++            }
++        } else if (table_effective_vram_slots(t) >= t.n_experts || !moe_cache_tables_complete_locked()) {
++            pool_ensure_transport_before_sizing_locked(t);
++            return nullptr;
++        }
++        pool_fit_overflow_locked();
++        auto oit = g_pool_overflow_slots.find(key);
++        if (oit != g_pool_overflow_slots.end() && oit->second > 0) {
++            ov_planned_slots = oit->second;
++            ov_has_plan      = true;
++        } else {
++            if (table_effective_vram_slots(t) >= t.n_experts) {
++                if (oit == g_pool_overflow_slots.end()) {
++                    g_pool_overflow_slots[key] = 0;
++                    g_pool_overflow_skipped_tables++;
++                }
++                return nullptr;
++            }
++            int cur_min_vram = t.n_experts;
++            for (const table_t & tt : g_tables) {
++                if (tt.src_known && tt.host == key && !tt.host_pinned) {
++                    const int s = table_effective_vram_slots(tt);
++                    if (s < cur_min_vram) { cur_min_vram = s; }
++                }
++            }
++            if (cur_min_vram >= t.n_experts) {
++                if (oit == g_pool_overflow_slots.end()) {
++                    g_pool_overflow_slots[key] = 0;
++                    g_pool_overflow_skipped_tables++;
++                }
++                return nullptr;
++            }
++#if defined(_WIN32)
++            if (g_pinned_off) { return nullptr; }
++#else
++            if (g_pinned_off && (pinned_latch_emulated() || pinned_tier_disabled())) { return nullptr; }
++#endif
++            const int     late_ov   = t.n_experts - cur_min_vram;
++            const int     want_sl   = pool_overflow_max_useful_slots_locked(key, t.host_bytes, t.n_experts, late_ov);
++            const int64_t reg_b     = g_preflight_host_bytes > 0 ? 0 : pool_registered_pageable_host_bytes_locked();
++            const int64_t derived_b = pool_derived_budget_bytes_locked(reg_b);
++            const int64_t ram_cap   = g_pool_budget_explicit ? -1 : pool_ram_cap_locked();
++            const int     late_slots = moe_pool_overflow_late_cap_plan(
++                want_sl, t.host_bytes, g_pool_budget_explicit, (int64_t) g_pool_total_bytes,
++                derived_b, ram_cap, g_pool_overflow_bytes, g_pool_ram_used);
++            if (late_slots <= 0) { return nullptr; }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++            if (!g_pool_budget_explicit) {
++                const size_t late_alloc_bytes = (size_t) late_slots * t.host_bytes + 2 * POOL_PLACE_ALIGN;
++                device_guard wdg(t.device);
++                if (!win32_wddm_pin_headroom_ok(late_alloc_bytes)) { return nullptr; }
++            }
++#endif
++            const bool was_skipped = (oit != g_pool_overflow_slots.end() && oit->second <= 0);
++            g_pool_overflow_slots[key] = late_slots;
++            if (was_skipped && g_pool_overflow_skipped_tables > 0) { g_pool_overflow_skipped_tables--; }
++            g_pool_overflow_bytes         += (int64_t) late_slots * (int64_t) t.host_bytes;
++            g_pool_overflow_total_experts += late_ov;
++            ov_planned_slots               = late_slots;
++            ov_has_plan                    = true;
++        }
++    }
+ #if defined(_WIN32)
+     if (g_pinned_off) {
+ #else
+@@ -4267,8 +4627,11 @@ static host_pool_t * table_pool_locked(table_t & t) {
+         }
+     }
+     int slots = 0;
+-    int64_t planned_pool = g_pool_total_bytes > 0 ? g_pool_total_bytes
++    int64_t planned_pool = g_pool_total_bytes > 0 ? (int64_t) g_pool_total_bytes
+                                                  : (host_total * g_pool_frac) / 100;
++    if (ov_has_plan && g_pool_overflow_bytes > 0) {
++        planned_pool = g_pool_overflow_bytes;
++    }
+     // TODO #87 (1): decide the fill mode before ANY read happens, from the process-wide numbers.
+     // wip/host-read-transport: `MOE_HOST_POOL_TRANSPORT` (pin or `auto`) OWNS the decision when set --
+     // `auto` measures instead of guessing; unset keeps the delivered `MemAvailable` heuristic untouched.
+@@ -4277,7 +4640,10 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     } else {
+         pool_decide_dio_locked(host_total, planned_pool);
+     }
+-    if (g_pool_total_bytes > 0) {
++    if (ov_has_plan) {
++        // P4a: per-tensor slot count already fitted to the overflow-only WDDM/RAM-safe budget.
++        slots = ov_planned_slots;
++    } else if (g_pool_total_bytes > 0) {
+         // explicit process-wide budget, split proportionally to each tensor's share of the host set
+         if (host_total > 0) {
+             slots = (int) ((int64_t) t.n_experts * g_pool_total_bytes / host_total);
+@@ -4292,7 +4658,7 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     } else {
+         slots = (int) ((int64_t) t.n_experts * g_pool_frac / 100);
+     }
+-    if (g_pool_total_bytes <= 0 && g_pool_sizing == 1 && g_pool_cov_bytes > 0) {
++    if (!ov_has_plan && g_pool_total_bytes <= 0 && g_pool_sizing == 1 && g_pool_cov_bytes > 0) {
+         // The fit is the plan that ran: the ceiling's denominator must be what it actually planned, or a
+         // ceiling-fitted `cov` plan is scaled a second time here.
+         planned_pool = g_pool_cov_bytes;
+@@ -9188,9 +9554,10 @@ static void free_table_buffers_locked(table_t & t) {
+ 
+     pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+     arena_bytes_delta(t.device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
+-    t.slots          = 0;
+-    t.allocated      = false;
+-    t.identity       = false;
++    t.slots             = 0;
++    t.allocated         = false;
++    t.identity          = false;
++    t.identity_declined = false;
+     t.remap_cap      = 0;
+     t.remap_n_used   = 0;
+     t.remap_n_tok    = 0;
+@@ -9209,7 +9576,8 @@ void alloc_table_locked(table_t & t, int slots) {
+     // `t.device`, so make it current for the whole function.  `alloc_all_locked` runs the sweep on
+     // the first table's owner device and this guard moves to each table's own device per iteration.
+     device_guard dg(t.device);
+-    t.allocated = true;
++    t.allocated         = true;
++    t.identity_declined = false;
+     if (slots > t.n_experts) {
+         slots = t.n_experts;
+     }
+@@ -9368,7 +9736,8 @@ void alloc_table_locked(table_t & t, int slots) {
+     // copy is blocking and one-time (the sizing token pays it); it is ordered before any consumer
+     // because the arena is not read until a later token.  A partial copy rolls the table back to the
+     // normal remap path.
+-    t.identity = false;
++    t.identity          = false;
++    t.identity_declined = false;
+     // wip/apu-expert-gtt P3: on the GTT arena tier the master is the PAGEABLE model mapping, so the identity
+     // fast path (mirror every expert into the arena at sizing) is `n_experts` pageable H2D copies of a whole
+     // table -- measured as the pathological arm: a 19 GiB set mirrored through the mapping for zero benefit,
+@@ -9415,6 +9784,9 @@ void alloc_table_locked(table_t & t, int slots) {
+                           __func__, t.layer, t.role.c_str());
+         }
+     }
++    if (slots == t.n_experts && !t.identity) {
++        t.identity_declined = true;
++    }
+     // Prefill seed: bulk-admit the prompt's hottest experts before the first decode token (one-shot).
+     // This sizing-time call only serves the gate-off/eager path.
+     // wip/moe-heatmap-persistence: the PERSISTED cross-run prior is applied FIRST, so on a warm start
+@@ -9517,6 +9889,34 @@ static bool moe_cache_identity_pref() {
+     return on;
+ }
+ 
++// P4a: finalize overflow-only host pool sizing after VRAM arenas have settled across all devices.
++// Caller holds `g_mutex`.
++static void pool_post_sizing_overflow_locked() {
++    if (!g_pool_overflow_only) {
++        return;
++    }
++    pool_fit_overflow_locked();
++    if (g_pool_overflow_total_experts <= 0) {
++        if (!g_tables.empty()) {
++            pool_ensure_transport_before_sizing_locked(g_tables.front());
++        }
++        return;
++    }
++    if (!g_pool_enabled) {
++        return;
++    }
++    for (table_t & t : g_tables) {
++        if (!t.src_known || t.host == nullptr || t.host_pinned || t.host_bytes == 0 || t.n_experts <= 0 || t.identity) {
++            continue;
++        }
++        const auto oit = g_pool_overflow_slots.find(t.host);
++        if (oit == g_pool_overflow_slots.end() || oit->second <= 0) {
++            continue;
++        }
++        pool_rerank_from_heat_locked(t);
++    }
++}
++
+ void alloc_all_locked() {
+     g_write_seq++;
+     if (g_sized) {
+@@ -9527,7 +9927,8 @@ void alloc_all_locked() {
+     // explicit `MOE_EXPERT_CACHE_MIB=0`): nothing to size.  See `moe_cache_disable_streaming` for why the
+     // decision has to be made that early.
+     if (!g_enabled) {
+-        g_sized = true;
++        g_sized             = true;
++        g_arena_sizing_done = true;
+         return;
+     }
+     // r507: divide a TOTAL budget now that the host-expert device set is known, before anything is sized
+@@ -10130,6 +10531,11 @@ void alloc_all_locked() {
+     for (int i = 0; i < 512; ++i) {
+         layer_plan_req[i] = layer_slots[i];
+     }
++    // P4a: pre-compute overflow-only planned pool bytes from `layer_slots` BEFORE startup
++    // identity/seed bounce fills latch the read transport / DIO decision.
++    if (g_pool_overflow_only) {
++        pool_estimate_overflow_bytes_from_layers_locked(layer_slots);
++    }
+     // WIP item 1 (TODO #42): allocate each LAYER as a unit.  gate/up/down of a layer MUST expose the
+     // same slot count (an expert resident for gate must be resident for up and down, or the shared
+     // remap points a role at the wrong expert).  `alloc_table_locked` keeps the largest count that
+@@ -10261,7 +10667,8 @@ void alloc_all_locked() {
+                 GGML_LOG_WARN("%s: layer %d is not slot-uniform (%s has %d, layer min %d); disabling the cache "
+                               "rather than risking a role mismatch\n",
+                               __func__, t.layer, t.role.c_str(), t.slots, got_min[t.layer]);
+-                g_enabled = false;
++                g_enabled           = false;
++                g_arena_sizing_done = true;
+                 return;
+             }
+         }
+@@ -10291,7 +10698,8 @@ void alloc_all_locked() {
+                            "(cap %.1f MiB = 1.25x); refusing to run a residency policy that cannot be bounded by "
+                            "the store\n", __func__, (double) g_arena_bytes / (1024 * 1024),
+                            (double) g_budget / (1024 * 1024), (double) cap / (1024 * 1024));
+-            g_enabled = false;
++            g_enabled           = false;
++            g_arena_sizing_done = true;
+             return;
+         }
+     }
+@@ -10377,6 +10785,10 @@ void alloc_all_locked() {
+                           "prior at exit, so the next run can take the band)\n", __func__);
+         }
+     }
++    // P4a: VRAM arena slot counts are now final across every device and table; compute the
++    // overflow-only L2 host-pool plan before latching `t.dr_pool_ok`.
++    g_arena_sizing_done = true;
++    pool_post_sizing_overflow_locked();
+     // TODO #269: latch each table's remap cold SOURCE while the layout is final and `g_sized` is still
+     // false, so `devremap_ok_locked` never has to ask a question whose answer could change later (a graph
+     // capture needs a per-shape constant).  A host pool that covers the tensor gives every expert a
+@@ -11277,6 +11689,7 @@ bool moe_cache_shrink_arena(size_t need_bytes) {
+         t.arena = nullptr;
+         t.slots = 0;
+         t.identity = false;
++        t.identity_declined = false;
+         t.slot_expert.clear();
+         t.slot_prov.clear();
+         t.slot_land.clear();
+@@ -11338,6 +11751,7 @@ bool moe_cache_release_arena() {
+         }
+         t.slots = 0;
+         t.identity = false;
++        t.identity_declined = false;
+         t.slot_expert.clear();
+         t.expert_slot.clear();
+         pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+@@ -11413,7 +11827,8 @@ static void report_snapshot_locked() {
+             g_report_snap.pf_reads.push_back(t.pf_read_bytes + t.pf_fallback_bytes);
+         }
+     }
+-    g_report_snap.n_pools     = (int64_t) g_host_pools.size();
++    g_report_snap.n_pools             = (int64_t) g_host_pools.size();
++    g_report_snap.p_skipped_full_vram = g_pool_overflow_only ? g_pool_overflow_skipped_tables : 0;
+     for (const auto & kv : g_host_pools) {
+         const host_pool_t & p = kv.second;
+         g_report_snap.p_slots  += p.slots;
+@@ -11586,8 +12001,27 @@ void moe_cache_forget_all(int device) {
+     g_preflight_aux  = 0;
+     // The arena was sized for the model that just went away; un-size it so the next model sizes again.
+     g_sized                = false;
++    g_arena_sizing_done    = false;
+     g_sizing_applied       = false;
+     g_sizing_identity_mode = false;
++    if (moe_pool_overflow_should_reset_global_plan(g_tables.size())) {
++        g_pool_overflow_fit                = false;
++        g_pool_overflow_slots.clear();
++        g_pool_overflow_bytes              = 0;
++        g_pool_overflow_total_experts      = 0;
++        g_pool_overflow_skipped_tables     = 0;
++        g_pool_planned_overflow_est        = 0;
++        g_pool_planned_overflow_est_valid  = false;
++        g_pool_cov_fit                     = false;
++        g_pool_cov_slots.clear();
++        g_pool_cov_bytes                   = 0;
++        g_pool_ram_cap                     = -1;
++        g_pool_ram_cap_src                 = 0;
++        g_pool_ram_cap_win32_pct           = 0;
++        g_pool_ram_used                    = 0;
++        g_pool_ram_scale                   = -1.0;
++        g_pool_layout_reported             = false;
++    }
+     g_sizing_min_s         = 0;
+     g_sizing_med_s         = 0;
+     g_sizing_max_s         = 0;
+@@ -12523,11 +12957,12 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+         arena_bytes_delta(device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
+         freed += bytes;
+ 
+-        t.arena          = nullptr;
+-        t.arena_reserved = 0;
+-        t.slots          = 0;
+-        t.identity       = false;
+-        t.remap_n_used   = 0;
++        t.arena             = nullptr;
++        t.arena_reserved    = 0;
++        t.slots             = 0;
++        t.identity          = false;
++        t.identity_declined = false;
++        t.remap_n_used      = 0;
+         t.slot_dirty     = true;
+         t.slot_expert.clear();
+         t.expert_slot.clear();
+@@ -19474,11 +19909,21 @@ static void report_locked() {
+         const int64_t ptot = p_hits + p_misses;
+         // WARN, not INFO: llama-cli's default threshold filters INFO, so the pool summary was invisible on a
+         // plain run (it needs `-lv 4`/`-v`).  The pool is a tuning surface, so its summary must be visible.
+-        GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned; h=%.4f (%lld/%lld), "
+-                      "fills=%lld evictions=%lld\n",
+-                      __func__, (size_t) g_report_snap.n_pools, (long long) p_slots, (double) p_bytes / (1024 * 1024),
+-                      ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
+-                      (long long) p_fills, (long long) p_evict);
++        if (g_report_snap.p_skipped_full_vram > 0) {
++            GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned, %d full-VRAM skipped; "
++                          "h=%.4f (%lld/%lld), fills=%lld evictions=%lld\n",
++                          __func__, (size_t) g_report_snap.n_pools, (long long) p_slots,
++                          (double) p_bytes / (1024 * 1024), g_report_snap.p_skipped_full_vram,
++                          ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
++                          (long long) p_fills, (long long) p_evict);
++        } else {
++            GGML_LOG_WARN("%s: host pool (L2): %zu tensors, %lld slots, %.1f MiB pinned; h=%.4f (%lld/%lld), "
++                          "fills=%lld evictions=%lld\n",
++                          __func__, (size_t) g_report_snap.n_pools, (long long) p_slots,
++                          (double) p_bytes / (1024 * 1024),
++                          ptot > 0 ? (double) p_hits / (double) ptot : 0.0, (long long) p_hits, (long long) ptot,
++                          (long long) p_fills, (long long) p_evict);
++        }
+     }
+     if (g_pool_sink) {
+         GGML_LOG_WARN("%s: sink (MOE_HOST_POOL_SINK): %lld demoted, %.1f MiB | declined: %lld no-free-slot, "
+diff --git a/ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h b/ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
+new file mode 100644
+index 000000000..870e7939b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-host-pool-overflow-plan.h
+@@ -0,0 +1,195 @@
++#pragma once
++
++// Pure-C++ helpers for overflow-only MoE host-pool (L2) sizing (P4a).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production math.
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct moe_pool_sink_cfg_t {
++    bool sink_enabled       = true;
++    int  sink_spare         = -1;
++    int  sink_spare_pct     = 4;
++    int  sink_spare_min     = 2;
++    int  sink_split_spare   = -1;
++};
++
++// Exact mirror of slimmed P2a `pool_sink_active()` + `pool_sink_reserve()` for `sl` slots out of
++// `n_experts`, parameterized by the pool's exact `demote_ok` and `demote_split` eligibility flags.
++static inline int moe_pool_overflow_est_reserve_plan(
++        int n_experts, int sl, bool demote_ok, bool demote_split, const moe_pool_sink_cfg_t & cfg) {
++    if (!cfg.sink_enabled || !demote_ok) { return 0; }
++    if (sl <= 0 || sl >= n_experts || (int64_t) (n_experts - sl) * 25 < (int64_t) n_experts) {
++        return 0;   // mirror or near-mirror (< 4% gap): pool_sink_active() is false
++    }
++    int k = cfg.sink_spare;
++    if (k < 0) {
++        k = (int) ((int64_t) sl * cfg.sink_spare_pct / 100);
++        if (k < cfg.sink_spare_min) { k = cfg.sink_spare_min; }
++    }
++    const bool split_override = demote_split && cfg.sink_split_spare >= 0;
++    if (split_override) { k = cfg.sink_split_spare; }
++    const int max_k = split_override ? (sl / 4) : (sl / 8);
++    if (k > max_k) { k = max_k; }
++    const int gap = n_experts - sl;
++    if (gap > 0 && k > gap) { k = gap; }
++    return k > 0 ? k : 0;
++}
++
++// Minimal `max_useful` in `[overflow_experts, n_experts]` satisfying
++// `max_useful - reserve(max_useful) >= overflow_experts`.
++// Because `f(sl) = sl - reserve(sl)` is monotonically non-decreasing in `sl` and `f(n_experts) = n_experts`,
++// binary search finds the exact minimum in O(log n_experts) for arbitrarily large `n_experts` and `split_spare`.
++static inline int moe_pool_overflow_max_useful_plan(
++        int n_experts, int overflow_experts, bool demote_ok, bool demote_split, const moe_pool_sink_cfg_t & cfg) {
++    if (overflow_experts <= 0 || n_experts <= 0) { return 0; }
++    if (overflow_experts >= n_experts) { return n_experts; }
++    if (!cfg.sink_enabled || !demote_ok) { return overflow_experts; }
++    int lo = overflow_experts;
++    int hi = n_experts;
++    while (lo < hi) {
++        const int mid = lo + (hi - lo) / 2;
++        const int cov = mid - moe_pool_overflow_est_reserve_plan(n_experts, mid, demote_ok, demote_split, cfg);
++        if (cov >= overflow_experts) {
++            hi = mid;
++        } else {
++            lo = mid + 1;
++        }
++    }
++    return lo < 1 ? 1 : lo;
++}
++
++// Strict remaining-budget cap for late lazy L2 allocation after stand-down/shrink or late registration.
++// Honors explicit byte budgets (`MOE_HOST_POOL_MIB` / `-lme N`) AND derived budgets (`min(derived, ram_cap)`).
++static inline int moe_pool_overflow_late_cap_plan(
++        int wanted_slots, size_t host_bytes,
++        bool budget_explicit, int64_t explicit_budget_bytes,
++        int64_t derived_budget_bytes, int64_t ram_cap_bytes,
++        int64_t committed_overflow_bytes, int64_t ram_used_bytes) {
++    if (wanted_slots <= 0 || host_bytes == 0) { return 0; }
++    int64_t cap_bytes = -1;
++    if (budget_explicit) {
++        if (explicit_budget_bytes <= 0) { return 0; }
++        cap_bytes = explicit_budget_bytes;
++    } else {
++        if (derived_budget_bytes > 0) { cap_bytes = derived_budget_bytes; }
++        if (ram_cap_bytes > 0 && (cap_bytes < 0 || ram_cap_bytes < cap_bytes)) {
++            cap_bytes = ram_cap_bytes;
++        }
++    }
++    int out = wanted_slots;
++    if (cap_bytes >= 0) {
++        const int64_t used  = committed_overflow_bytes > ram_used_bytes ? committed_overflow_bytes : ram_used_bytes;
++        const int64_t spare = cap_bytes - used;
++        if (spare <= 0) { return 0; }
++        const int64_t fit = spare / (int64_t) host_bytes;
++        if (fit <= 0) { return 0; }
++        if ((int64_t) out > fit) { out = (int) fit; }
++    }
++    return out;
++}
++
++struct moe_pool_overflow_item_t {
++    size_t host_bytes = 0;
++    int    max_useful = 0;
++    double weight     = 0.0;
++};
++
++// Proportional water-filling redistribution across `n_ov` overflowing host tensors
++// within `effective_budget` bytes, capped at `items[i].max_useful` with a 1-slot floor.
++static inline void moe_pool_overflow_waterfill_plan(
++        const moe_pool_overflow_item_t * items, size_t n_ov, int64_t effective_budget, int * out_slots) {
++    if (items == nullptr || out_slots == nullptr || n_ov == 0) { return; }
++    int64_t max_useful_total_b = 0;
++    int64_t floor_bytes        = 0;
++    for (size_t i = 0; i < n_ov; i++) {
++        out_slots[i]        = 1;
++        max_useful_total_b += (int64_t) items[i].max_useful * (int64_t) items[i].host_bytes;
++        floor_bytes        += (int64_t) items[i].host_bytes;
++    }
++    if (effective_budget <= 0) { return; }
++    if (max_useful_total_b <= effective_budget) {
++        for (size_t i = 0; i < n_ov; i++) { out_slots[i] = items[i].max_useful; }
++        return;
++    }
++    if (effective_budget <= floor_bytes) { return; }
++
++    std::vector<char>   capped(n_ov, 0);
++    std::vector<double> frac(n_ov, 0.0);
++    int64_t             rem_budget = effective_budget;
++
++    for (size_t iter = 0; iter <= n_ov; iter++) {
++        double w_sum = 0.0;
++        for (size_t i = 0; i < n_ov; i++) {
++            if (!capped[i]) { w_sum += items[i].weight; }
++        }
++        if (w_sum <= 0.0 || rem_budget <= 0) { break; }
++        bool any_capped = false;
++        for (size_t i = 0; i < n_ov; i++) {
++            if (capped[i]) { continue; }
++            const double share_b = (double) rem_budget * (items[i].weight / w_sum);
++            const double cap_b   = (double) items[i].max_useful * (double) items[i].host_bytes;
++            if (share_b >= cap_b) {
++                out_slots[i] = items[i].max_useful;
++                capped[i]    = 1;
++                frac[i]      = 0.0;
++                rem_budget  -= (int64_t) items[i].max_useful * (int64_t) items[i].host_bytes;
++                any_capped   = true;
++            }
++        }
++        if (!any_capped) {
++            for (size_t i = 0; i < n_ov; i++) {
++                if (capped[i]) { continue; }
++                const double exact = ((double) rem_budget * (items[i].weight / w_sum)) / (double) items[i].host_bytes;
++                int sl = (int) exact;
++                if (sl < 1) { sl = 1; }
++                if (sl > items[i].max_useful) { sl = items[i].max_useful; }
++                out_slots[i] = sl;
++                frac[i]      = exact > (double) sl ? (exact - (double) sl) : 0.0;
++            }
++            break;
++        }
++    }
++
++    int64_t used_b = 0;
++    std::vector<size_t> order(n_ov);
++    for (size_t i = 0; i < n_ov; i++) {
++        used_b  += (int64_t) out_slots[i] * (int64_t) items[i].host_bytes;
++        order[i] = i;
++    }
++    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++        if (frac[a] != frac[b]) { return frac[a] > frac[b]; }
++        if (items[a].weight != items[b].weight) { return items[a].weight > items[b].weight; }
++        return a < b;
++    });
++    bool progress = true;
++    while (progress && used_b < effective_budget) {
++        progress = false;
++        for (size_t i : order) {
++            if (out_slots[i] < items[i].max_useful && used_b + (int64_t) items[i].host_bytes <= effective_budget) {
++                out_slots[i]++;
++                used_b  += (int64_t) items[i].host_bytes;
++                progress = true;
++            }
++        }
++    }
++    if (used_b > effective_budget) {
++        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++            if (items[a].weight != items[b].weight) { return items[a].weight < items[b].weight; }
++            return a > b;
++        });
++        for (size_t i : order) {
++            while (out_slots[i] > 1 && used_b > effective_budget) {
++                out_slots[i]--;
++                used_b -= (int64_t) items[i].host_bytes;
++            }
++            if (used_b <= effective_budget) { break; }
++        }
++    }
++}
++
++static inline bool moe_pool_overflow_should_reset_global_plan(size_t kept_tables) {
++    return kept_tables == 0;
++}
+-- 
+2.55.0.windows.5
+
