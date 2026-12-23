@@ -39,7 +39,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
 | **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 
@@ -163,24 +162,6 @@ at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the sub
 campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s WIP rules keep out of the delivery.
 
 ---
-
-### 484. D407 — upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only invariant
-
-**What the row is.** Upstream `9eb67f8fe` (HOP-8, #101) optimises the sparse-tile masking kernel and adds a HIP
-sparse-tile dispatch heuristic for RDNA3/4 and CDNA1, including removing the GCN-only guard in the kernel body.
-The delivery invariant r401/D109 deliberately compiles the sparse-tile arm out of RDNA builds (GCN-only
-compile-time gates; no `..._tile_shall_use_sparse` symbol in RDNA `.so`).  HOP-8 wrapped upstream's new dispatch
-in the same `defined(GGML_USE_HIP) && defined(GCN)` guard and carried the shared mask-kernel/MMA improvements.
-
-**Evidence / status.** `INVARIANTS.md` r401/D109; `archive/work/upstream-rebase-261220/DECISIONS.md` D407 (still OPEN);
-HOP-8 outcome in `LEDGER.md`.  No maintainer decision or measurement has funded the RDNA/CDNA sparse-tile path.
-
-**Next action.** The maintainer decides whether to fund an op-level/FA-matrix measurement of upstream's
-RDNA3/4/CDNA sparse-tile path; if it wins, change the GCN-only invariant with the measurement recorded.  Until
-then the existing GCN-only invariant is the deliverable default.  **Re-entry:** a maintainer decision on D407, or
-an upstream change that alters the sparse-tile guards.
-
-**Record.** `DECISIONS.md` D407; `TODO.md` #484; r579 worklog entry (261221.001).
 
 ### 488. `gate-park-idle-slots` `E != E1` pre-existing failure on the pinned host-expert shape
 

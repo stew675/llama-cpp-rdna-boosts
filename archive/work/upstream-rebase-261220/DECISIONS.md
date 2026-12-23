@@ -159,7 +159,7 @@ in `llama-context.*` with delivery `params_mem`/`create_memory` hooks intact; `g
 
 ---
 
-## D407 — OPEN (deferred measurement/decision): upstream sparse-tile FA enablement on RDNA3/4 and CDNA1
+## D407 — RESOLVED at r608: upstream sparse-tile FA enablement on RDNA3/4 and CDNA1 ADOPTED on measurement
 
 **Context.** `9eb67f8fe` (HOP-8, #101) optimizes the sparse-tile masking kernel and tunes sparse tile FA for
 RDNA3/4 and CDNA1, including removing the GCN-only guard in the kernel body and adding a HIP sparse-tile
@@ -174,7 +174,10 @@ arm/kernel/knob removed; build/FA matrix green.
 
 **Question for the maintainer.** Whether to fund an op-level/FA-matrix measurement of upstream's RDNA3/4/CDNA
 sparse-tile path and (if it wins) change the delivery's GCN-only invariant.  Until answered, the existing
-GCN-only invariant is the deliverable default.  **Status:** OPEN — deferred; not blocking HOP-10.
+GCN-only invariant is the deliverable default.  **Status:** RESOLVED at r608 — measured and adopted; the RDNA/CDNA
+sparse-tile path is the deliverable default and the GCN-only compile-time gates are removed (HIP-only dispatch,
+F16 kernel pair only, decode/verify band uniform via decode-width evaluation).  Evidence: `benchmarks/2026-12-23-rdna-sparse-tile-fa.md`,
+`WORKLOG.md` 261223.010, `INVARIANTS.md` r608, `GREEDY-PURITY.md` §127.
 
 ---
 
@@ -217,6 +220,24 @@ fix would touch, and the maintainer's answer once given.
   read/write race; this is a correctness fix for a fusion replacing node outputs, not a policy change.
 
 ---
+
+## r608 outcome (2026-12-23, tree `071ffe97fc628b00663be7c620d7cb696eb1f8d0`, release `v20-6a72ead81-r608` prepared)
+
+- **D407 — RESOLVED by measurement: upstream `9eb67f8fe` sparse-tile FA ENABLED on RDNA3/4 (and CDNA1) with the
+  delivery GCN-only compile-time gates removed.**  Op-level `FLASH_ATTN_EXT` matrix green on gfx1201 (8024 cases,
+  0 FAIL), gfx1100 (7968, 0 FAIL) and gfx1151 (7968, 0 FAIL).  Sparse-hint perf: F16 sparse tile is flat in `n_kv`
+  and wins up to 13.8x (gfx1201), 21.2x (gfx1100) and 20.5x (gfx1151) at `kv=65536, n_kv_max=2048`; 43 matched
+  cases per box.  The upstream predicate is kept F16-only (restores `type_K == F16 && type_V == F16`; the
+  delivery's widened predicate compiled a BF16 sparse instance that hits a `static_assert` and ran quantized caches
+  through a whole-cache F16 conversion that lost 1.2-1.7x at `kv=4096/16384`; its widened V-native loader also
+  ignored `use_sparse` and the node scratch missed the forced conversion — both latent defects are unreachable under
+  the restored F16-only predicate, the V guard kept as hardening).  The decode/verify band evaluates the heuristic
+  at `n_q = 1` so a W=1 decode and its verify width take one arm (`GREEDY-PURITY.md` §127).  No model on this fleet
+  sets `n_kv_max > 0`, so all validated models are bit-identical: canonical prefill-logit **0.000000 / 100.000 %**
+  (base PPL 5.9322), coherence gfx1201/gfx1151 `111 chars sha=7e6229b260f6`, gfx1100 `116 chars sha=0fcee4c7c9cb`.
+  Amended blocks `0000` (fattn-tile.cuh) + `0016` (fattn.cu), no block added/renumbered; numeric register row
+  `r608-sparse-tile-fa`; `TODO` #484 retired.  Boundary losses recorded in the benchmark record (one 0.85x case at
+  gfx1201 hsk=576/512 kv=4096 and one 0.90x at gfx1100 hsk=256 kv=4096).
 
 ## r605 outcome (2026-12-23, tree `022b5305453e587d8095cf1bb26bfac32976ea43`, release `v20-6a72ead81-r605` prepared)
 

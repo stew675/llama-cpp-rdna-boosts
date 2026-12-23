@@ -4169,3 +4169,32 @@ predicates reject everything else.
 
 Record: `AGENTS.md` *Default-on numeric policy*; `scripts/numeric-defaults.tsv`;
 `scripts/check-numeric-policy.py`; `INVARIANTS.md` r604; `WORKLOG.md` 261222.044.
+
+
+## 127 (r608, `TODO` #484 / D407, blocks `0000` + `0016`) — the sparse-tile FA arm's sparse-vs-dense selection must be evaluated at ONE width inside the decode/verify band
+
+**Claim.**  Upstream `9eb67f8fe` enables the sparse-tile `FLASH_ATTN_EXT` arm on RDNA3/4 (and CDNA1) with a cost
+heuristic whose RDNA4 branch `2*n_kv_max <= n_kv < 4*n_kv_max → Q->ne[1]*n_kv_max <= n_kv` is **width-keyed**: at a
+2–4x `n_kv/n_kv_max` ratio a W=1/W=2 decode takes sparse (n_gather <= n_kv) while a W=4..8 verify of the same
+state takes dense (4*n_kv_max > n_kv), and `ggml_cuda_get_best_fattn_kernel`'s quantized-cache guard
+`(!quantized_kv || Q->ne[1] > 2 || ...)` is width-keyed too.  The sparse and dense tile families reduce the online
+softmax over different tile groups, so the two arms are not bit-identical; a decode/verify width split is therefore
+the invariant-1 break.
+
+**Rule.**  A sparse-tile selection decision (and its best-kernel routing) must evaluate the query width as the
+decode width (`n_q_band = Q->ne[1] <= 8 ? 1 : Q->ne[1]`) throughout the decode/verify band; prefill (`n_q > 8`)
+may keep its own width.  The sparse-tile predicate stays F16-only (upstream `9eb67f8fe`): BF16 cannot read the
+indirection loader (its `static_assert` fires) and a quantized native instantiation would pay a whole-cache F16
+conversion the dense native read avoids (measured 1.7x loss at `kv=4096`, 1.2x at `kv=16384`).  The two latent
+defects that a widened predicate reaches — the V native loader ignoring `use_sparse` and the node scratch not
+reserving the forced F16 buffer — are documented in `INVARIANTS.md` r608 and guarded.
+
+**Numbers.**  `test-backend-ops -o FLASH_ATTN_EXT` 8024/8024 (gfx1201), 7968/7968 (gfx1100), 7968/7968 (gfx1151),
+0 FAIL.  Sparse-hint perf with the band-uniform selection: F16 256/12 `kv=65536,n_kv_max=2048,nb=1` gfx1201
+323.59 → 23.50 us (13.77x), gfx1100 212.45 → 25.50 (8.33x), gfx1151 573.87 → 28.59 (20.07x); boundary losses
+recorded (gfx1201 hsk=576/512 `kv=4096` 0.85x, gfx1100 hsk=256 `kv=4096` 0.90x).  No model on this fleet sets
+`n_kv_max > 0`, so all validated models stay bit-identical: canonical prefill-logit 0.000000 / 100.000 %,
+coherence 4B `7e6229b260f6`, 9B `0fcee4c7c9cb`.
+
+Record: `WORKLOG.md` 261223.010; `benchmarks/2026-12-23-rdna-sparse-tile-fa.md`; `INVARIANTS.md` r608;
+`patches/README.md` 261223.010; `archive/work/upstream-rebase-261220/DECISIONS.md` D407.

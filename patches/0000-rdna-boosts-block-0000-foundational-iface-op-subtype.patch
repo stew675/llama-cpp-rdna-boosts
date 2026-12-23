@@ -1,4 +1,4 @@
-From 0865d4bc366ebd594b57a68c2214c7255b6724c7 Mon Sep 17 00:00:00 2001
+From 3a59eafd3c3aa77bb3ffea7b908bf3a8e1a093a3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:43 -0600
 Subject: [PATCH 00/20] rdna-boosts: block 0000: foundational iface: op/subtype
@@ -128,7 +128,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  ggml/src/ggml-cuda/fattn-rdna.cuh             |   32 +
  ggml/src/ggml-cuda/fattn-tile-gqa6-fold.cuh   |    5 +
  ggml/src/ggml-cuda/fattn-tile.cu              |    1 +
- ggml/src/ggml-cuda/fattn-tile.cuh             | 1995 +++++---
+ ggml/src/ggml-cuda/fattn-tile.cuh             | 1987 +++++---
  ggml/src/ggml-cuda/fattn-vec-quant.cuh        |   13 +
  ggml/src/ggml-cuda/fattn.cu                   |   66 +
  ggml/src/ggml-cuda/fusion.cu                  | 2847 ------------
@@ -264,7 +264,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): H2D stag
  tools/server/server-slot-sched.cpp            |  242 +-
  tools/server/server-slot-sched.h              |   16 +
  .../tests/unit/test_kv_keep_only_active.py    |   22 +
- 182 files changed, 26362 insertions(+), 5672 deletions(-)
+ 182 files changed, 26360 insertions(+), 5666 deletions(-)
  create mode 100644 ggml/include/ggml-ext.h
  create mode 100644 ggml/include/ggml-hc.h
  create mode 100644 ggml/include/ggml-meta.h
@@ -13637,7 +13637,7 @@ index b9617e983..83354e1c7 100644
  
  #ifdef GGML_USE_HIP
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
-index 4358ddc37..f1532b2f8 100644
+index 4358ddc37..a55a113e1 100644
 --- a/ggml/src/ggml-cuda/fattn-tile.cuh
 +++ b/ggml/src/ggml-cuda/fattn-tile.cuh
 @@ -4,6 +4,7 @@
@@ -14416,11 +14416,10 @@ index 4358ddc37..f1532b2f8 100644
  static __host__ int ggml_cuda_fattn_tile_get_nthreads(
          const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols, const int cc) {
      return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols, cc) >> 0) & ((1 << 10) - 1);
-@@ -431,85 +474,304 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
+@@ -431,85 +474,307 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
      return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
  }
  
--#ifdef GGML_USE_HIP
 +// V4: native quantized K/V tile load.  Same (i, j) thread mapping as the matrix's half2 loader, but
 +// each 16-byte (GGML_CUDA_FA_Q8_CHUNK element) tile chunk is dequantized from the raw q8_0/q4_0 source
 +// instead of copied (see ggml_cuda_fattn_dequantize_q8_0_chunk / _q4_0_chunk).  `el_off` is the
@@ -14568,29 +14567,30 @@ index 4358ddc37..f1532b2f8 100644
 +#define GGML_CUDA_FATTN_TILE_Q_GLOBAL 0
 +#endif // defined(GGML_USE_HIP) && defined(RDNA2)
 +
-+#if defined(GGML_USE_HIP) && defined(GCN)
+ #ifdef GGML_USE_HIP
  // The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
 -// Sparse attention is only implemented for FP16 data.
-+// Upstream's `ec3dac264`-era sparse tile arm is a **GCN-only** capability and the delivery ships it INERT
-+// on RDNA by construction: this predicate and the dispatch below it are compiled only for GCN, so an
-+// RDNA build never instantiates `flash_attn_tile<..., use_sparse = true>` at all (see also the
-+// `#ifndef GCN` NO_DEVICE_CODE guard inside the kernel, and `shall_use_sparse`'s own
-+// `GGML_CUDA_CC_IS_GCN(cc)` requirement -- three independent gates, the compile-time one being the one
-+// that makes the arm unreachable rather than merely unselected).
++// Upstream `9eb67f8fe` (#32741) enables the sparse tile arm on GCN, CDNA and RDNA1-4: the dispatch is
++// HIP-only and `ggml_cuda_flash_attn_ext_tile_shall_use_sparse` selects the family at run time.
  static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
--        const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
+         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
 -    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
 -           ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
 -           ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
-+        const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
-+    return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
++    // Sparse attention is only implemented for FP16 data (upstream `9eb67f8fe`): the sparse launch
++    // forces F16 staging and the kernel reads the staged half2 tile.  A quantized or BF16 tile
++    // instance keeps the dense path -- the BF16 loader has no indirect arm (static_assert in
++    // fattn-common.cuh) and a native quantized launch would pay a whole-cache conversion the dense
++    // native read avoids.  F8_E4M3 and BF16-without-native-MMA map to the F16 instance through
++    // ggml_cuda_fattn_tile_type, so they keep the sparse arm through this predicate.
++    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 &&
++           DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
 +           ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols2) != 0 &&
 +           ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols2) != 0;
  }
  
  bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
--#endif // GGML_USE_HIP
-+#endif // defined(GGML_USE_HIP) && defined(GCN)
+ #endif // GGML_USE_HIP
  
  // Function that performs a single iteration in for the KQ matrix multiplication:
 -template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
@@ -14676,15 +14676,15 @@ index 4358ddc37..f1532b2f8 100644
 +            const int k_KQ_1 = step*cpy_ne;
 +            __align__(16) half2 K_k[nrows][cpy_ne];
 +            __align__(16) half2 Q_k[cpw][cpy_ne];
- #pragma unroll
--    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
--        __align__(16) half2 K_k[nbatch_fa/(np*warp_size)][cpy_ne];
--        __align__(16) half2 Q_k[cpw][cpy_ne];
++#pragma unroll
 +            for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
 +                const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
 +                ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
 +            }
-+#pragma unroll
+ #pragma unroll
+-    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
+-        __align__(16) half2 K_k[nbatch_fa/(np*warp_size)][cpy_ne];
+-        __align__(16) half2 Q_k[cpw][cpy_ne];
 +            for (int jc0 = 0; jc0 < cpw; ++jc0) {
 +                ggml_cuda_memcpy_1<cpy_nb>(&Q_k[jc0], &Qg_base[(int64_t) q_row[jc0]*(DKQ/2) + k_KQ_0/2 + k_KQ_1]);
 +            }
@@ -14756,7 +14756,7 @@ index 4358ddc37..f1532b2f8 100644
          }
  
  #pragma unroll
-@@ -523,6 +785,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+@@ -523,6 +788,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
              }
          }
      }
@@ -14764,7 +14764,7 @@ index 4358ddc37..f1532b2f8 100644
  
      if (k_KQ_0 + nbatch_K < DKQ) {
          __syncthreads(); // Sync not needed on last iteration.
-@@ -531,9 +794,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
+@@ -531,9 +797,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
  
  // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
  template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
@@ -14778,7 +14778,7 @@ index 4358ddc37..f1532b2f8 100644
          const T_K * const __restrict__ K_h2,
          const T_V * const __restrict__ V_h2,
          const half  * const __restrict__ mask,
-@@ -541,19 +806,21 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -541,19 +809,21 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
          const float logit_softcap,
          const float slope,
          T_KQ      * const KQ,
@@ -14802,7 +14802,7 @@ index 4358ddc37..f1532b2f8 100644
      constexpr int cpy_ne = cpy_nb / 4;
  
      constexpr int ncols = ncols1*ncols2;
-@@ -565,8 +832,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -565,8 +835,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      // KQ_cs == KQ chunk size, number of KQ values in j direction to store as one contiguous chunk in memory.
      // KQ is originally 2D but uses a Z-shaped 3D memory pattern like KQ[ncols/KQ_cs][DVp][KQ_cs].
  #ifdef FAST_FP16_AVAILABLE
@@ -14815,7 +14815,7 @@ index 4358ddc37..f1532b2f8 100644
      constexpr int KQ_cs = cpw < 1*cpy_ne ? cpw : 1*cpy_ne;
  #endif // FAST_FP16_AVAILABLE
      static_assert(cpw % KQ_cs == 0, "bad KQ_cs");
-@@ -584,13 +855,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -584,13 +858,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      constexpr int nbatch_K_last = DKQ % nbatch_K;
  #pragma unroll
      for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
@@ -14833,7 +14833,7 @@ index 4358ddc37..f1532b2f8 100644
      }
  
      // Apply logit softcap + mask, update KQ_max:
-@@ -598,29 +869,70 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -598,29 +872,70 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      for (int jc0 = 0; jc0 < cpw; ++jc0) {
          const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
  
@@ -14886,6 +14886,12 @@ index 4358ddc37..f1532b2f8 100644
 +#pragma unroll
 +            for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
 +                const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
++
++#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
++                // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
++                // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
++                KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
++#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
  
 -            if (!oob_check || i_KQ < k_VKQ_sup) {
 -                if (bias_indexed || ncols2 > 1 || mask) {
@@ -14893,12 +14899,6 @@ index 4358ddc37..f1532b2f8 100644
 -                    __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
 -                    const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
 -                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
-+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
-+                // Without the v_dot2_f32_f16 instruction there is a higher risk of numerical overflow in the KQ calculation.
-+                // Therefore, scale down Q values and apply the inverse scale the FP32 KQ values afterwards again.
-+                KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
-+#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
-+
 +                if (use_logit_softcap) {
 +                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] = logit_softcap * tanhf(KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0]);
                  }
@@ -14918,7 +14918,7 @@ index 4358ddc37..f1532b2f8 100644
              }
          }
  
-@@ -644,10 +956,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -644,10 +959,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
  #pragma unroll
      for (int jc0 = 0; jc0 < cpw; jc0 += KQ_cs) {
  #ifdef FAST_FP16_AVAILABLE
@@ -14932,7 +14932,7 @@ index 4358ddc37..f1532b2f8 100644
  
  #pragma unroll
          for (int jc1 = 0; jc1 < KQ_cs; ++jc1) {
-@@ -666,28 +979,27 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -666,28 +982,27 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
              }
              KQ_sum[jc] = KQ_sum[jc]*KQ_max_scale + KQ_sum_add;
  
@@ -14976,7 +14976,7 @@ index 4358ddc37..f1532b2f8 100644
          }
      }
  
-@@ -697,14 +1009,97 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -697,14 +1012,102 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
      constexpr int nbatch_V = (DV % nbatch_K == 0 ? nbatch_K : nbatch_K*2/3) * nbatch_fa / DV; // Number of V columns that fit in SRAM for K.
      static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
      static_assert(nbatch_V % np == 0, "bad nbatch_V");
@@ -14985,7 +14985,12 @@ index 4358ddc37..f1532b2f8 100644
      for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
 -        flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_V, T_vec_dot>
 -            (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
-+        if constexpr (ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
++        // A sparse launch forces F16 staging for both operands: the native dequant loader has no
++        // indirect (row-list) arm, so the sparse V read must take the staged tile loader (as the K
++        // read above already does).  Unreachable while may_use_sparse admits only the F16 pair, kept
++        // so widening that predicate cannot silently dequantize the staged F16 buffer as the raw
++        // cache type (measured: q8_0 sparse decode read ERR ~0.999 with the condition missing).
++        if constexpr (!use_sparse && ggml_cuda_fattn_native_type_from_kernel<type_V>() != FATTN_KV_NATIVE_NONE && !bias_indexed) {
 +            flash_attn_tile_load_tile_native<type_V, warp_size, nwarps, nbatch_V, DV, 0, oob_check>
 +                (kv_q8.V + int64_t(k_VKQ_0 + k0)*kv_q8.stride_V, KV_tmp, kv_q8.stride_V, 0, k_VKQ_sup - k0);
 +        } else {
@@ -15077,7 +15082,7 @@ index 4358ddc37..f1532b2f8 100644
  #pragma unroll
          for (int k1 = 0; k1 < nbatch_V; k1 += np) {
              __align__(16) half2 V_k[(DVp/2)/warp_size];
-@@ -736,7 +1131,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -736,7 +1139,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                  }
              }
          }
@@ -15087,7 +15092,7 @@ index 4358ddc37..f1532b2f8 100644
  #pragma unroll
          for (int k1 = 0; k1 < nbatch_V; k1 += np) {
              __align__(16) float2 V_k[(DVp/2)/warp_size];
-@@ -764,24 +1161,32 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
+@@ -764,24 +1169,32 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                  }
              }
          }
@@ -15128,7 +15133,7 @@ index 4358ddc37..f1532b2f8 100644
          const float scale,
          const float max_bias,
          const float m0,
-@@ -795,23 +1200,42 @@ static __global__ void flash_attn_tile(
+@@ -795,19 +1208,36 @@ static __global__ void flash_attn_tile(
                              const int32_t s21,  const int32_t s22,  const int64_t s23,
                              const int32_t ne31, const int32_t ne32, const int32_t ne33,
                              const int32_t s31,  const int64_t s32,  const int64_t s33,
@@ -15176,14 +15181,7 @@ index 4358ddc37..f1532b2f8 100644
  
      // Skip unused kernel variants for faster compilation:
  
--#if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
-+    // Belt and braces for the RDNA-inert rule: the dispatch that could pass use_sparse = true is itself
-+    // compiled only for GCN (see the launcher), so on RDNA this branch is the only trace of the arm.
-+#ifndef GCN
-     if constexpr (use_sparse) {
-         NO_DEVICE_CODE;
-         return;
-@@ -821,48 +1245,18 @@ static __global__ void flash_attn_tile(
+@@ -821,48 +1251,18 @@ static __global__ void flash_attn_tile(
      static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
  
      if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
@@ -15201,16 +15199,16 @@ index 4358ddc37..f1532b2f8 100644
 +                  s21, s22, s23,
                    ne31, ne32, ne33,
 -                  s31,  s32,  s33);
--        NO_DEVICE_CODE;
--        return;
--    }
--#ifdef AMD_MFMA_AVAILABLE
--    if (ncols1 == 64 && ncols2 == 1) {
--        // The tile kernel is suffering from register spills for ncols1 == 64 && ncols2 == 1.
 +                  s31, s32, s33);
          NO_DEVICE_CODE;
          return;
      }
+-#ifdef AMD_MFMA_AVAILABLE
+-    if (ncols1 == 64 && ncols2 == 1) {
+-        // The tile kernel is suffering from register spills for ncols1 == 64 && ncols2 == 1.
+-        NO_DEVICE_CODE;
+-        return;
+-    }
 -    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed && ncols2 == 1 &&
 -            ((DKQ == 64 && ncols1 > 8) || ((DKQ == 96 || DKQ == 128) && ncols1 > 16))) {
 -        NO_DEVICE_CODE;
@@ -15238,7 +15236,7 @@ index 4358ddc37..f1532b2f8 100644
  
      static_assert(ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols1*ncols2) != 0, "kernel config not defined");
  
-@@ -886,18 +1280,44 @@ static __global__ void flash_attn_tile(
+@@ -886,18 +1286,44 @@ static __global__ void flash_attn_tile(
      const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
      const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
      const float2 * Q_f2 = Q + s03*sequence + s02* head0;
@@ -15288,7 +15286,7 @@ index 4358ddc37..f1532b2f8 100644
      constexpr int cpy_ne = cpy_nb / 4;
  
      constexpr int cpw = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp.
-@@ -914,17 +1334,37 @@ static __global__ void flash_attn_tile(
+@@ -914,17 +1340,37 @@ static __global__ void flash_attn_tile(
      // KQ == SRAM buffer to hold KQ fragments between KQ and VKQ matrix multiplications.
      // VKQ == Accumulators in registers for the final VKQ result.
  #ifdef FAST_FP16_AVAILABLE
@@ -15334,7 +15332,7 @@ index 4358ddc37..f1532b2f8 100644
      float KQ_max[cpw];
  #pragma unroll
      for (int j0 = 0; j0 < ncols; j0 += nwarps) {
-@@ -934,8 +1374,34 @@ static __global__ void flash_attn_tile(
+@@ -934,8 +1380,34 @@ static __global__ void flash_attn_tile(
  
      ggml_cuda_pdl_sync();
  
@@ -15370,7 +15368,7 @@ index 4358ddc37..f1532b2f8 100644
      for (int jc0 = 0; jc0 < cpw; ++jc0) {
          const int jc = jc0 + (threadIdx.y / np)*cpw;
  
-@@ -949,7 +1415,8 @@ static __global__ void flash_attn_tile(
+@@ -949,7 +1421,8 @@ static __global__ void flash_attn_tile(
              if (i0 + np*warp_size*cpy_ne_D <= DKQ || i0 + (threadIdx.y % np)*(warp_size*cpy_ne_D) + threadIdx.x*cpy_ne_D < DKQ) {
                  __align__(16) float tmp_f[cpy_ne_D] = {0.0f};
                  ggml_cuda_memcpy_1<sizeof(tmp_f)>
@@ -15380,7 +15378,7 @@ index 4358ddc37..f1532b2f8 100644
  
  #pragma unroll
                  for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
-@@ -957,56 +1424,103 @@ static __global__ void flash_attn_tile(
+@@ -957,56 +1430,103 @@ static __global__ void flash_attn_tile(
                  }
  
  #ifdef FAST_FP16_AVAILABLE
@@ -15511,7 +15509,7 @@ index 4358ddc37..f1532b2f8 100644
          }
      }
  
-@@ -1020,27 +1534,31 @@ static __global__ void flash_attn_tile(
+@@ -1020,27 +1540,31 @@ static __global__ void flash_attn_tile(
          static_assert(nbatch_fa*nbatch_K >= nwarps*DVp, "KV_tmp too small");
  
  #ifdef FAST_FP16_AVAILABLE
@@ -15555,7 +15553,7 @@ index 4358ddc37..f1532b2f8 100644
  
              if (threadIdx.x == 0) {
                  KQ_sum_combine[threadIdx.y] = KQ_sum[0];
-@@ -1054,28 +1572,31 @@ static __global__ void flash_attn_tile(
+@@ -1054,28 +1578,31 @@ static __global__ void flash_attn_tile(
  #pragma unroll
          for (int ip = 1; ip < np; ++ip) {
  #ifdef FAST_FP16_AVAILABLE
@@ -15602,7 +15600,7 @@ index 4358ddc37..f1532b2f8 100644
  
              KQ_sum[0] += KQ_sum_combine[threadIdx.y + ip];
          }
-@@ -1086,7 +1607,7 @@ static __global__ void flash_attn_tile(
+@@ -1086,7 +1613,7 @@ static __global__ void flash_attn_tile(
  #pragma unroll
          for (int jc0 = 0; jc0 < cpw; ++jc0) {
              const int jc = jc0 + (threadIdx.y/np)*cpw;
@@ -15611,7 +15609,7 @@ index 4358ddc37..f1532b2f8 100644
  
              float KQ_max_new_j = fmaxf(KQ_max[jc0], sink);
              const float KQ_max_scale = expf(KQ_max[jc0] - KQ_max_new_j);
-@@ -1095,19 +1616,7 @@ static __global__ void flash_attn_tile(
+@@ -1095,19 +1622,7 @@ static __global__ void flash_attn_tile(
              const float val = expf(sink - KQ_max[jc0]);
              KQ_sum[jc0] = KQ_sum[jc0]*KQ_max_scale + val;
  
@@ -15632,7 +15630,7 @@ index 4358ddc37..f1532b2f8 100644
          }
      }
  
-@@ -1128,45 +1637,47 @@ static __global__ void flash_attn_tile(
+@@ -1128,45 +1643,47 @@ static __global__ void flash_attn_tile(
          const int j_dst_unrolled = ((sequence*int(ne01.z) + col_Q_0 + j)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
  
  #ifdef FAST_FP16_AVAILABLE
@@ -15705,7 +15703,7 @@ index 4358ddc37..f1532b2f8 100644
          ne00, ne01, ne02, ne03,
                s01,  s02,  s03,
          ne10, ne11, ne12, ne13,
-@@ -1177,38 +1688,123 @@ static __global__ void flash_attn_tile(
+@@ -1177,38 +1694,121 @@ static __global__ void flash_attn_tile(
      NO_DEVICE_CODE;
  #endif // FLASH_ATTN_AVAILABLE
  }
@@ -15780,15 +15778,11 @@ index 4358ddc37..f1532b2f8 100644
 -
      constexpr size_t nbytes_shared = 0;
  
--#ifdef GGML_USE_HIP
--    if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
-+#if defined(GGML_USE_HIP) && defined(GCN)
-+    // Upstream `bb5aacd61` (#30370): the GCN sparse tile arm.  This dispatch is compiled ONLY for GCN,
-+    // so on RDNA no `flash_attn_tile<..., use_sparse = true>` instantiation exists at all and the arm
-+    // is inert by construction (see the predicate's comment for the other two gates).  Sparse takes
-+    // the indirection-capable STAGED tile pair, so it forces `need_f16_K/V` and the native-read
-+    // capability to NONE -- the kernel's native (V4) arm has no indirect form.
-+    if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
+ #ifdef GGML_USE_HIP
++    // Upstream `bb5aacd61` (#30370) + `9eb67f8fe` (#32741): the sparse tile arm runs on GCN, CDNA and
++    // RDNA1-4.  Sparse takes the indirection-capable STAGED tile pair, so it forces `need_f16_K/V` and
++    // the native-read capability to NONE -- the kernel's native (V4) arm has no indirect form.
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
          if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
 -            const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
 +            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
@@ -15803,7 +15797,7 @@ index 4358ddc37..f1532b2f8 100644
              return;
          }
      }
-+#endif // defined(GGML_USE_HIP) && defined(GCN)
++#endif // GGML_USE_HIP
 +
 +    if (Q->ne[1] <= 8) {
 +        // Speculative verify batches (n_q = n_draft+1 <= 8) must produce the same
@@ -15843,7 +15837,7 @@ index 4358ddc37..f1532b2f8 100644
      constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
      if constexpr (DKQ <= 128 && max_cols >= 64) {
          if (!(amd_mfma_available(cc) && ncols2 == 1) && Q->ne[1] > 32/ncols2) {
-@@ -1216,8 +1812,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1216,8 +1816,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
              fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
@@ -15856,7 +15850,7 @@ index 4358ddc37..f1532b2f8 100644
              return;
          }
      }
-@@ -1231,8 +1829,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1231,8 +1833,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
              fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
@@ -15869,7 +15863,7 @@ index 4358ddc37..f1532b2f8 100644
              return;
          }
      }
-@@ -1243,8 +1843,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1243,8 +1847,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
              fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
@@ -15882,7 +15876,7 @@ index 4358ddc37..f1532b2f8 100644
              return;
          }
      }
-@@ -1255,8 +1857,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1255,8 +1861,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
              fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
@@ -15895,7 +15889,7 @@ index 4358ddc37..f1532b2f8 100644
              return;
          }
      }
-@@ -1267,8 +1871,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1267,8 +1875,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
              const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
              const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
              fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
@@ -15908,7 +15902,7 @@ index 4358ddc37..f1532b2f8 100644
              return;
          }
      }
-@@ -1278,8 +1884,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+@@ -1278,8 +1888,10 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
          const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (type_K, type_V, DKQ, DV, cols_per_block, cc) / warp_size;
          const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, cols_per_block, cc);
          fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
@@ -15921,7 +15915,7 @@ index 4358ddc37..f1532b2f8 100644
          return;
      }
  
-@@ -1291,7 +1899,6 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+@@ -1291,7 +1903,6 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
      const ggml_tensor * KQV  = dst;
      const ggml_tensor * Q    = dst->src[0];
      const ggml_tensor * K    = dst->src[1];
@@ -15929,7 +15923,7 @@ index 4358ddc37..f1532b2f8 100644
  
      float max_bias = 0.0f;
      memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
-@@ -1301,10 +1908,37 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+@@ -1301,10 +1912,37 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
  
      // On NVIDIA (Pascal and older) the GQA optimizations seem to be detrimental in some cases.
      // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
@@ -15970,7 +15964,7 @@ index 4358ddc37..f1532b2f8 100644
  
      if constexpr (DKQ == 64 || DKQ == 128) {
          if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
-@@ -1386,10 +2020,8 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+@@ -1386,10 +2024,8 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
  
  template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
  void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -15982,7 +15976,7 @@ index 4358ddc37..f1532b2f8 100644
  
      if (logit_softcap == 0.0f) {
          constexpr bool use_logit_softcap = false;
-@@ -1402,43 +2034,92 @@ void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_te
+@@ -1402,43 +2038,92 @@ void ggml_cuda_flash_attn_ext_tile_case(ggml_backend_cuda_context & ctx, ggml_te
  
  void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  
