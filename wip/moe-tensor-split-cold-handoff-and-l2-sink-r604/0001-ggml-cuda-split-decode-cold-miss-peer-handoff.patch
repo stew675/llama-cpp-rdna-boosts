@@ -1,0 +1,818 @@
+From 0579e937c45cea6ae69b397a2acd56c738e903eb Mon Sep 17 00:00:00 2001
+From: rdna-verify <verify@local>
+Date: Wed, 23 Dec 2026 08:52:04 +0800
+Subject: [PATCH] ggml-cuda: split-decode cold-miss peer handoff
+
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..f0d74c86c 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -18,6 +18,7 @@
+ #include <chrono>
+ #include <cstdarg>
+ #include <cstdio>
++#include "moe-split-cold-plan.h"
+ #include <cstdlib>
+ #include <cstring>
+ #include <map>
+@@ -1661,6 +1662,15 @@ static bool moe_host_pool_on() {
+ // runtime API takes the physical ORDINAL, and r401's per-arch filter makes the two differ (issue #415: a
+ // guard handed table position 0 would have made the iGPU current while the code below allocated and launched
+ // on the card's behalf).
++// Split decode cold-miss peer handoff cache (`MOE_DEVREMAP_SPLIT_COLD_SHARE=1`, `=0` kill switch).
++bool                                g_devremap_split_cold_share   = true;
++int                                 g_devremap_split_cold_slots   = 32;
++int64_t                             g_split_cold_fills            = 0;
++int64_t                             g_split_cold_hits             = 0;
++int64_t                             g_split_cold_bypass           = 0;
++int64_t                             g_split_cold_bytes_saved      = 0;
++int64_t                             g_split_cold_live_bytes       = 0;
++
+ struct device_guard {
+     int  prev    = -1;
+     bool changed = false;
+@@ -2288,6 +2298,13 @@ void parse_env() {
+     if (g_touch < 1) {
+         g_touch = 1;
+     }
++    g_devremap_split_cold_share = env_int("MOE_DEVREMAP_SPLIT_COLD_SHARE", 1) != 0;
++    g_devremap_split_cold_slots = env_int("MOE_DEVREMAP_SPLIT_COLD_SLOTS", 32);
++    if (g_devremap_split_cold_slots < 2) {
++        g_devremap_split_cold_slots = 2;
++    } else if (g_devremap_split_cold_slots > 64) {
++        g_devremap_split_cold_slots = 64;
++    }
+     // Fail-soft / --fit: the reserve kept for the compute reserve / KV growth.
+     g_reserve_mib      = env_int("MOE_EXPERT_CACHE_RESERVE_MIB", 1024);
+     if (g_reserve_mib < 0) {
+@@ -5820,11 +5837,12 @@ static int bounce_acquire(table_t & t) {
+ // arena victim, or a retire, waits for every in-flight read) and a bounce entry stays busy until its event
+ // signals, at which point it may be reused.
+ struct expert_src_t {
+-    const char *   base      = nullptr;   // start of the WHOLE host expert; add `t.src_off` at the copy
+-    cudaMemcpyKind kind      = cudaMemcpyHostToDevice;
+-    int            pool_slot = -1;
+-    bool           pool_hit  = false;     // the slot was already resident (not newly filled from disk)
+-    int            bounce    = -1;
++    const char *   base            = nullptr;   // start of the WHOLE host expert; add `t.src_off` at the copy
++    cudaMemcpyKind kind            = cudaMemcpyHostToDevice;
++    int            pool_slot       = -1;
++    bool           pool_hit        = false;     // the slot was already resident (not newly filled from disk)
++    int            bounce          = -1;
++    int            split_cold_slot = -1;        // index into `g_split_cold` peer handoff cache
+ };
+ 
+ // Diagnostic (issue #274): emulate "a pageable master has NO resolvable source for this expert", i.e. the
+@@ -5880,11 +5898,324 @@ static bool table_slice_readable(const table_t & t) {
+            t.src_off + t.expert_bytes <= t.host_bytes;
+ }
+ 
++#ifndef MOE_CACHE_STREAM_CAPTURING_DEFINED
++#define MOE_CACHE_STREAM_CAPTURING_DEFINED
++static bool moe_stream_is_capturing(void * stream) {
++    if (stream == nullptr) {
++        return false;
++    }
++#if defined(GGML_USE_HIP)
++    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
++    if (hipStreamIsCapturing((cudaStream_t) stream, &cap) != hipSuccess) {
++        (void) hipGetLastError();
++        return true;
++    }
++    return cap != hipStreamCaptureStatusNone;
++#else
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing((cudaStream_t) stream, &cap) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return true;
++    }
++    return cap != cudaStreamCaptureStatusNone;
++#endif
++}
++#endif
++
++// Shared demand-read helper for both the per-device bounce ring and the cross-device `split_cold` handoff
++// cache: runs transport auto-probe, O_DIRECT / buffered `pread`, or mapping `memcpy` with identical accounting.
++// Caller holds `g_mutex`.
++static bool read_expert_bytes_locked(table_t & t, int32_t expert, size_t rd_off, size_t rd_len, char * rd_dst) {
++    bool filled = false;
++    if (g_pool_tr_mode == 3 && g_pool_tr_probe_every > 0 &&
++        (g_pool_tr_bounce_reads % g_pool_tr_probe_every) == 0) {
++        const int next = pool_transport_next_arm_locked();
++        if (next >= 0) {
++            const size_t off  = t.src_offs + (size_t) expert * t.host_bytes + rd_off;
++            const char * msrc = t.host != nullptr
++                                  ? (const char *) t.host + (size_t) expert * t.host_bytes + rd_off : nullptr;
++            int64_t probe_us = 0;
++            if (pool_read_via_arm_locked(t.src_path.c_str(), off, msrc, rd_len, rd_dst, next, &probe_us)) {
++                filled = true;
++                g_pool_tr_probe_calls++;
++                g_pool_tr_probe_us += probe_us;
++                if (g_pool_tr_ewma_us > 0.0) {
++                    pool_transport_probe_compare_locked(probe_us, (int64_t) g_pool_tr_ewma_us, true);
++                }
++            }
++        }
++    }
++    g_pool_tr_bounce_reads++;
++    if (!filled && (g_pool_dio || g_pool_demand_src_file) && pool_file_io_available() && t.src_known &&
++        !t.src_path.empty()) {
++        device_guard dg(t.device);
++        if (t.src_fd < 0) {
++            t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
++            if (t.src_fd >= 0) {
++                pool_fd_align(t.src_fd, &t.src_align);
++            }
++        }
++        if (t.src_fd >= 0) {
++            const size_t off = t.src_offs + (size_t) expert * t.host_bytes + rd_off;
++            const int64_t tr0 = ggml_time_us();
++            filled = g_pool_dio ? pool_dio_read(t.src_fd, rd_dst, rd_len, off, t.src_align)
++                                : (pool_pread(t.src_fd, rd_dst, rd_len, off) == (pool_ssize_t) rd_len);
++            if (filled) {
++                g_bounce_read_calls++;
++                g_bounce_read_us    += ggml_time_us() - tr0;
++                g_bounce_read_bytes += (int64_t) rd_len;
++            }
++        }
++    }
++    if (!filled && t.host != nullptr) {
++        static bool warned_map = false;
++        if (!warned_map && g_pool_dio) {
++            warned_map = true;
++            GGML_LOG_WARN("%s: the host pool's disk tier cannot serve a fill (layer=%d role=%s); staging "
++                          "expert bytes through the model mapping instead.  The bytes are identical -- only "
++                          "the page cache is populated.\n", __func__, t.layer, t.role.c_str());
++        }
++        const int64_t tm = ggml_time_us();
++        memcpy(rd_dst, (const char *) t.host + (size_t) expert * t.host_bytes + rd_off, rd_len);
++        g_bounce_map_calls++;
++        g_bounce_map_us    += ggml_time_us() - tm;
++        g_bounce_map_bytes += (int64_t) rd_len;
++        filled = true;
++        pool_transport_observe_locked((int64_t) rd_len, ggml_time_us() - tm);
++    }
++    return filled;
++}
++
++// Bounded process-wide portable+mapped pinned handoff cache for `-sm tensor` decode cold misses
++// (`MOE_DEVREMAP_SPLIT_COLD_SHARE=1`).  When the first GPU misses both L1 and L2, it reads the full expert
++// once into a portable slot so peer GPUs copy their slices from RAM instead of issuing duplicate storage
++// reads.  Strictly non-blocking under `g_mutex`; falls back cleanly to per-device `bounce_acquire`.
++struct split_cold_slot_t {
++    char *       host       = nullptr;
++    void *       dev        = nullptr;
++    size_t       cap        = 0;
++    const void * table_host = nullptr;
++    int32_t      expert     = -1;
++    size_t       host_bytes = 0;
++    uint32_t     want_mask  = 0;
++    uint32_t     done_mask  = 0;
++    uint64_t     seq        = 0;
++    cudaEvent_t  ev[GGML_CUDA_MAX_DEVICES] = {};
++};
++static std::vector<split_cold_slot_t> g_split_cold;
++static uint64_t                       g_split_cold_seq          = 0;
++static size_t                         g_split_cold_refused_min_bytes = 0;
++
++static bool split_cold_geom_ok(const table_t & t) {
++    return moe_split_cold_geom_ok_plan(t.split_axis, t.n_slices, t.host != nullptr,
++                                       t.host_bytes, t.expert_bytes, t.src_off, t.host_pitch,
++                                       t.device, GGML_CUDA_MAX_DEVICES);
++}
++
++static uint32_t split_cold_want_mask_locked(const table_t & t) {
++    uint32_t mask = (1u << t.device);
++    for (const table_t & o : g_tables) {
++        if (o.host == t.host && o.host_bytes == t.host_bytes && o.split_axis >= 0 &&
++            o.device >= 0 && o.device < 32 && o.device < GGML_CUDA_MAX_DEVICES) {
++            mask |= (1u << o.device);
++        }
++    }
++    return (mask & (mask - 1u)) != 0 ? mask : 0u;
++}
++
++static bool split_cold_slot_drained_locked(const split_cold_slot_t & s) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (s.ev[d] == nullptr) { continue; }
++#if defined(GGML_USE_HIP)
++        const bool ready = hipEventQuery((hipEvent_t) s.ev[d]) != hipErrorNotReady;
++#else
++        const bool ready = cudaEventQuery(s.ev[d]) != cudaErrorNotReady;
++#endif
++        (void) cudaGetLastError();
++        if (!ready) { return false; }
++    }
++    return true;
++}
++
++static void split_cold_release_host_locked(split_cold_slot_t & s) {
++    if (s.host == nullptr) { return; }
++    (void) cudaFreeHost(s.host);
++    (void) cudaGetLastError();
++    g_split_cold_live_bytes = g_split_cold_live_bytes >= (int64_t) s.cap ? (g_split_cold_live_bytes - (int64_t) s.cap) : 0;
++    pinned_tier_release(s.cap);
++    s.host = nullptr;
++    s.dev  = nullptr;
++    s.cap  = 0;
++}
++
++static void split_cold_free_locked(int device, const std::set<const void *> * dead_hosts, bool drop_all) {
++    for (split_cold_slot_t & s : g_split_cold) {
++        if (dead_hosts != nullptr && s.table_host != nullptr && dead_hosts->count(s.table_host) != 0) {
++            s.table_host = nullptr; s.expert = -1; s.done_mask = 0;
++        }
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            if (s.ev[d] != nullptr && (drop_all || device < 0 || d == device)) {
++                device_guard dg(d);
++                (void) cudaEventDestroy(s.ev[d]);
++                (void) cudaGetLastError();
++                s.ev[d] = nullptr;
++            }
++        }
++        if (drop_all || device < 0) { split_cold_release_host_locked(s); }
++    }
++    if (drop_all || device < 0) { g_split_cold.clear(); }
++}
++
++static bool split_cold_acquire_locked(table_t & t, int32_t expert, void * stream, expert_src_t * out) {
++    if (!g_devremap_split_cold_share || !split_cold_geom_ok(t) || moe_stream_is_capturing(stream)) {
++        return false;
++    }
++    const uint32_t want_mask = split_cold_want_mask_locked(t);
++    if (want_mask == 0) {
++        return false;
++    }
++    const int dev = t.device;
++    static const bool pool_h2d = getenv("MOE_HOST_POOL_H2D") != nullptr;
++
++    auto ensure_dev_event = [&](split_cold_slot_t & sc) -> bool {
++        if (sc.ev[dev] != nullptr) { return true; }
++        device_guard dg(dev);
++        if (cudaEventCreateWithFlags(&sc.ev[dev], cudaEventDisableTiming) != cudaSuccess) {
++            (void) cudaGetLastError();
++            sc.ev[dev] = nullptr;
++            return false;
++        }
++        return true;
++    };
++    auto bind_out = [&](const split_cold_slot_t & sc, int slot_idx) {
++        const bool use_h2d = moe_split_cold_use_h2d_plan(pool_h2d, sc.dev == nullptr);
++        out->base            = use_h2d ? (const char *) sc.host : (const char *) sc.dev;
++        out->kind            = use_h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++        out->split_cold_slot = slot_idx;
++    };
++
++    // 1. Peer hit: full expert is already staged in portable pinned RAM by a peer GPU.
++    for (int i = 0; i < (int) g_split_cold.size(); i++) {
++        split_cold_slot_t & s = g_split_cold[(size_t) i];
++        if (s.host != nullptr && s.table_host == t.host && s.expert == expert && s.host_bytes == t.host_bytes) {
++            if (!ensure_dev_event(s)) { return false; }
++            s.seq = ++g_split_cold_seq;
++            bind_out(s, i);
++            g_split_cold_hits++;
++            g_split_cold_bytes_saved += (int64_t) (table_slice_readable(t) ? t.expert_bytes : t.host_bytes);
++            return true;
++        }
++    }
++
++    // 2. Miss: pick a drained slot (priority: idle_fit -> lazy grow within budget -> live_done -> live_pending
++    // with fewest unserved peers remaining, protecting 3-GPU MTP bursts from premature eviction).
++    std::vector<moe_split_cold_slot_meta> meta(g_split_cold.size());
++    for (int i = 0; i < (int) g_split_cold.size(); i++) {
++        const split_cold_slot_t & s = g_split_cold[(size_t) i];
++        meta[(size_t) i] = {
++            split_cold_slot_drained_locked(s),
++            s.table_host != nullptr,
++            s.host != nullptr,
++            s.cap,
++            s.want_mask,
++            s.done_mask,
++            s.seq,
++        };
++    }
++    const moe_split_cold_victim_plan_t vp = moe_split_cold_pick_victim_plan(
++            meta.empty() ? nullptr : meta.data(), (int) meta.size(), t.host_bytes);
++    const int idle_small   = vp.idle_small;
++    const int live_done    = vp.live_done;
++    const int live_pending = vp.live_pending;
++
++    int idx = vp.idle_fit;
++    if (idx < 0 && !g_pinned_off && !pinned_tier_disabled() &&
++        !pinned_alloc_fault(/*grow*/ true) &&
++        (idle_small >= 0 || (int) g_split_cold.size() < g_devremap_split_cold_slots)) {
++        size_t want = t.host_bytes;
++        for (const table_t & o : g_tables) {
++            if (o.split_axis >= 0 && !o.host_pinned && o.host_bytes > want) { want = o.host_bytes; }
++        }
++        // Cross-platform pinned memory ceiling (128 MiB or pool_ram_cap/8) prevents cgroup OOM on large-expert models.
++        const size_t byte_cap    = moe_split_cold_byte_cap_plan(pool_ram_cap_locked());
++        const size_t cur_live    = g_split_cold_live_bytes > 0 ? (size_t) g_split_cold_live_bytes : 0;
++        const size_t replace_old = idle_small >= 0 ? g_split_cold[(size_t) idle_small].cap : 0;
++        bool budget_ok = moe_split_cold_can_grow_plan(want, g_split_cold_refused_min_bytes,
++                                                      cur_live, replace_old, byte_cap);
++        if (!budget_ok && want > t.host_bytes) {
++            want = t.host_bytes;
++            budget_ok = moe_split_cold_can_grow_plan(want, g_split_cold_refused_min_bytes,
++                                                     cur_live, replace_old, byte_cap);
++        }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        if (budget_ok) {
++            int64_t c = 0, hc = 0, r = 0;
++            budget_ok = win32_wddm_pin_headroom_ok(want, &c, &hc, &r);
++            if (!budget_ok && want > t.host_bytes) {
++                want = t.host_bytes;
++                budget_ok = moe_split_cold_can_grow_plan(want, g_split_cold_refused_min_bytes,
++                                                         cur_live, replace_old, byte_cap) &&
++                            win32_wddm_pin_headroom_ok(want, &c, &hc, &r);
++            }
++        }
++#endif
++        if (budget_ok) {
++            device_guard dg(dev);
++            void * mem = nullptr;
++            if (cudaHostAlloc(&mem, want, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess && mem != nullptr) {
++                void * dev_ptr = nullptr;
++                if (cudaHostGetDevicePointer(&dev_ptr, mem, 0) != cudaSuccess) {
++                    (void) cudaGetLastError();
++                    dev_ptr = nullptr;
++                }
++                if (idle_small >= 0) {
++                    split_cold_release_host_locked(g_split_cold[(size_t) idle_small]);
++                    idx = idle_small;
++                } else {
++                    g_split_cold.emplace_back();
++                    idx = (int) g_split_cold.size() - 1;
++                }
++                g_split_cold[(size_t) idx].host = (char *) mem;
++                g_split_cold[(size_t) idx].dev  = dev_ptr;
++                g_split_cold[(size_t) idx].cap  = want;
++                g_pinned_tier_bytes     += (int64_t) want;
++                g_split_cold_live_bytes += (int64_t) want;
++            } else {
++                (void) cudaGetLastError();
++                g_split_cold_refused_min_bytes = moe_split_cold_record_alloc_fail_plan(
++                        g_split_cold_refused_min_bytes, want);
++            }
++        }
++    }
++    if (idx < 0) { idx = live_done >= 0 ? live_done : live_pending; }
++    if (idx < 0) { g_split_cold_bypass++; return false; }
++
++    split_cold_slot_t & sc = g_split_cold[(size_t) idx];
++    if (!ensure_dev_event(sc)) { g_split_cold_bypass++; return false; }
++
++    sc.table_host = nullptr; sc.expert = -1; sc.done_mask = 0;
++    if (!read_expert_bytes_locked(t, expert, 0, t.host_bytes, sc.host)) {
++        g_split_cold_bypass++;
++        return false;
++    }
++    g_pool_tr_bounce_seen = true;
++    sc.table_host = t.host;
++    sc.expert     = expert;
++    sc.host_bytes = t.host_bytes;
++    sc.want_mask  = want_mask;
++    sc.done_mask  = 0;
++    sc.seq        = ++g_split_cold_seq;
++    bind_out(sc, idx);
++    g_split_cold_fills++;
++    return true;
++}
++
+ // TODO #87: `allow_empty_fill` lets the demand path take an EMPTY pool slot for a miss (and then keep it --
+ // the pool is the other tier, not a bounce buffer).  It never evicts: a full pool misses through the bounce.
+ // Caller holds `g_mutex`.
+ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, bool allow_empty_fill,
+-                            expert_src_t * out, const char ** why = nullptr, bool prefill = false) {
++                            expert_src_t * out, const char ** why = nullptr, bool prefill = false,
++                            bool decode_miss = false, void * stream = nullptr) {
+     *out = expert_src_t{};
+     if (why != nullptr) {
+         *why = nullptr;
+@@ -5943,6 +6274,14 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+         }
+         pool->misses++;
+     }
++    // On `-sm tensor` decode misses (`decode_miss` from `access_locked`) that bypass L2, share one
++    // full-expert read across peer GPUs via the portable handoff cache before falling back to the
++    // per-device bounce ring.  Startup seed fills and `moe_cache_repair_copy` keep `decode_miss=false`.
++    if (decode_miss && !prefill && g_devremap_split_cold_share && t.split_axis >= 0) {
++        if (split_cold_acquire_locked(t, expert, stream, out)) {
++            return true;
++        }
++    }
+     // Bounce: reuse an entry whose copy has drained, else grow the ring.  Copying the page-cache-backed
+     // mapping into pinned memory is a plain host memcpy, so the transfer below is a pinned H2D.
+     //
+@@ -5978,79 +6317,7 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+     const size_t rd_len = trim ? t.expert_bytes : t.host_bytes;
+     const size_t rd_off = trim ? t.src_off       : 0;
+     char * const rd_dst = buf + rd_off;
+-    bool   filled = false;
+-    // THE PROBE-FILL A/B on the demand path too: it is the dominant per-expert read on a `-sm tensor` split
+-    // (r261: 54 % of a decode step), so a cadence that only covered pool fills would never see it.
+-    if (g_pool_tr_mode == 3 && g_pool_tr_probe_every > 0 &&
+-        (g_pool_tr_bounce_reads % g_pool_tr_probe_every) == 0) {
+-        const int next = pool_transport_next_arm_locked();
+-        if (next >= 0) {
+-            const size_t off  = t.src_offs + (size_t) expert * t.host_bytes + rd_off;
+-            const char * msrc = t.host != nullptr
+-                                  ? (const char *) t.host + (size_t) expert * t.host_bytes + rd_off : nullptr;
+-            int64_t probe_us = 0;
+-            if (pool_read_via_arm_locked(t.src_path.c_str(), off, msrc, rd_len, rd_dst, next, &probe_us)) {
+-                filled = true;
+-                // Count it like the pool's probe: `probe N calls / M ms` is how a run reports what fraction of
+-                // its reads were samples (a large fraction is a misconfiguration), and the bounce path is the
+-                // dominant per-expert read on the GTT tier -- leaving it out said "probe 0 calls" on a run whose
+-                // ladder moved on probes (measured).
+-                g_pool_tr_probe_calls++;
+-                g_pool_tr_probe_us += probe_us;
+-                if (g_pool_tr_ewma_us > 0.0) {
+-                    pool_transport_probe_compare_locked(probe_us, (int64_t) g_pool_tr_ewma_us, true);
+-                }
+-            }
+-        }
+-    }
+-    g_pool_tr_bounce_reads++;
+-    // wip/host-read-transport: the file arm is reachable in BUFFERED mode too (`MOE_HOST_POOL_DEMAND_SRC=
+-    // file`) -- a buffered `pread` of the same bytes, one syscall per expert instead of a fault storm.
+-    // Inert by default: the delivered arm only takes the file when O_DIRECT is on.
+-    if (!filled && (g_pool_dio || g_pool_demand_src_file) && pool_file_io_available() && t.src_known &&
+-        !t.src_path.empty()) {
+-        // DISK TIER (`MOE_HOST_POOL_DIO=1`): read the expert with O_DIRECT so the page cache is not
+-        // populated -- the whole point of the mode, and it must hold for STAGING too (a whole-table prefill
+-        // staging copy would otherwise fault the entire expert set into the page cache).
+-        device_guard dg(t.device);
+-        if (t.src_fd < 0) {
+-            t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
+-            if (t.src_fd >= 0) {
+-                pool_fd_align(t.src_fd, &t.src_align);
+-            }
+-        }
+-        if (t.src_fd >= 0) {
+-            const size_t off = t.src_offs + (size_t) expert * t.host_bytes + rd_off;
+-            const int64_t tr0 = ggml_time_us();
+-            filled = g_pool_dio ? pool_dio_read(t.src_fd, rd_dst, rd_len, off, t.src_align)
+-                                : (pool_pread(t.src_fd, rd_dst, rd_len, off) == (pool_ssize_t) rd_len);
+-            if (filled) {
+-                g_bounce_read_calls++;
+-                g_bounce_read_us    += ggml_time_us() - tr0;
+-                g_bounce_read_bytes += (int64_t) rd_len;
+-            }
+-        }
+-    }
+-    if (!filled && t.host != nullptr) {
+-        // the mapped master: a plain memcpy out of the page cache
+-        static bool warned_map = false;
+-        if (!warned_map && g_pool_dio) {
+-            warned_map = true;
+-            GGML_LOG_WARN("%s: the host pool's disk tier cannot serve a fill (layer=%d role=%s); staging "
+-                          "expert bytes through the model mapping instead.  The bytes are identical -- only "
+-                          "the page cache is populated.\n", __func__, t.layer, t.role.c_str());
+-        }
+-        const int64_t tm = ggml_time_us();
+-        memcpy(rd_dst, (const char *) t.host + (size_t) expert * t.host_bytes + rd_off, rd_len);
+-        g_bounce_map_calls++;
+-        g_bounce_map_us    += ggml_time_us() - tm;
+-        g_bounce_map_bytes += (int64_t) rd_len;
+-        filled = true;
+-        // wip/host-read-transport: the demand read is the DOMINANT host cost on a tensor split (r261:
+-        // 54 % of a decode step), so the transport monitor has to see it, not only the pool fill.
+-        pool_transport_observe_locked((int64_t) rd_len, ggml_time_us() - tm);
+-    }
+-    if (!filled) {
++    if (!read_expert_bytes_locked(t, expert, rd_off, rd_len, rd_dst)) {
+         return false;
+     }
+     g_pool_tr_bounce_seen = true;   // the demand path is live: the ladder must hear it (see the declaration)
+@@ -6067,9 +6334,29 @@ static bool expert_host_src(table_t & t, int32_t expert, host_pool_t * pool, boo
+ // stays the arena's complement.  The demand path passes false -- there the slot is the other cache tier and
+ // is handed to the arena victim instead (see the exchange in `access_locked`).
+ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t & src, void * stream,
+-                            bool retire) {
++                            bool retire, bool split_cold_ok = true) {
+     const cudaStream_t st = (cudaStream_t) stream;
+     const int dev = t.device >= 0 ? t.device : 0;
++    if (src.split_cold_slot >= 0 && src.split_cold_slot < (int) g_split_cold.size()) {
++        split_cold_slot_t & sc = g_split_cold[(size_t) src.split_cold_slot];
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
++            device_guard dg(dev);
++            if (sc.ev[dev] != nullptr) {
++                if (cudaEventRecord(sc.ev[dev], st) != cudaSuccess) {
++                    (void) cudaStreamSynchronize(st);
++                    (void) cudaGetLastError();
++                }
++            }
++            if (split_cold_ok && dev < 32) {
++                sc.done_mask |= (1u << dev);
++                if (sc.want_mask != 0u && (sc.done_mask & sc.want_mask) == sc.want_mask) {
++                    sc.table_host = nullptr;
++                    sc.expert     = -1;
++                }
++            }
++        }
++        return;
++    }
+     if (src.pool_slot >= 0 && pool != nullptr) {
+         // Mark when this slot's copy to THIS device has drained, so a later hand-over to an arena victim
+         // can safely overwrite it (per-device: a process-wide slot may serve several devices).
+@@ -6093,8 +6380,43 @@ static void expert_src_done(table_t & t, host_pool_t * pool, const expert_src_t
+ // contiguous slice (1-D copy).
+ // wip/host-expert-master-drop (TODO #55): the bytes come from `expert_host_src` (pinned master / pinned
+ // pool slot / pinned bounce), never from the pageable mapping.
++#ifndef MOE_CACHE_MEMCPY_2D_CHUNKED_DEFINED
++#define MOE_CACHE_MEMCPY_2D_CHUNKED_DEFINED
++// AMD RDNA3/RDNA4 SDMA hardware 2D copy has a 14-bit height ceiling (16,384 rows).
++// Chunk every 2D async transfer at <= 16,384 rows per call to stay on hardware SDMA.
++static constexpr size_t MOE_MAX_SDMA_2D_HEIGHT = 16384u;
++static cudaError_t cuda_memcpy_2d_chunked_async(void * dst, size_t dpitch,
++                                                const void * src, size_t spitch,
++                                                size_t width, size_t height,
++                                                cudaMemcpyKind kind, cudaStream_t stream,
++                                                bool * out_any_queued = nullptr) {
++    if (out_any_queued != nullptr) {
++        *out_any_queued = false;
++    }
++    if (width == 0 || height == 0) {
++        return cudaSuccess;
++    }
++    for (size_t r = 0; r < height; r += MOE_MAX_SDMA_2D_HEIGHT) {
++        const size_t chunk = (height - r) < MOE_MAX_SDMA_2D_HEIGHT ? (height - r) : MOE_MAX_SDMA_2D_HEIGHT;
++        const cudaError_t err = cudaMemcpy2DAsync((char *) dst + r * dpitch, dpitch,
++                                                  (const char *) src + r * spitch, spitch,
++                                                  width, chunk, kind, stream);
++        if (err != cudaSuccess) {
++            return err;
++        }
++        if (out_any_queued != nullptr) {
++            *out_any_queued = true;
++        }
++    }
++    return cudaSuccess;
++}
++#endif
++
+ static cudaError_t copy_slot_from_src(const table_t & t, void * dst, const expert_src_t & src,
+-                                      cudaStream_t stream) {
++                                      cudaStream_t stream, bool * out_any_queued = nullptr) {
++    if (out_any_queued != nullptr) {
++        *out_any_queued = false;
++    }
+     if (t.n_slices > 0) {
+         size_t dst_o = 0;
+         for (int k = 0; k < t.n_slices; k++) {
+@@ -6103,6 +6425,9 @@ static cudaError_t copy_slot_from_src(const table_t & t, void * dst, const exper
+             if (err != cudaSuccess) {
+                 return err;
+             }
++            if (out_any_queued != nullptr) {
++                *out_any_queued = true;
++            }
+             dst_o += t.slice[k].len;
+         }
+         return cudaSuccess;
+@@ -6114,9 +6439,14 @@ static cudaError_t copy_slot_from_src(const table_t & t, void * dst, const exper
+         if (row == 0) {
+             return cudaErrorInvalidDeviceFunction;
+         }
+-        return cudaMemcpy2DAsync(dst, row, s, t.host_pitch, row, (size_t) rows, src.kind, stream);
++        return cuda_memcpy_2d_chunked_async(dst, row, s, t.host_pitch, row, (size_t) rows,
++                                            src.kind, stream, out_any_queued);
++    }
++    const cudaError_t err = cudaMemcpyAsync(dst, s, t.expert_bytes, src.kind, stream);
++    if (err == cudaSuccess && out_any_queued != nullptr) {
++        *out_any_queued = true;
+     }
+-    return cudaMemcpyAsync(dst, s, t.expert_bytes, src.kind, stream);
++    return err;
+ }
+ 
+ // The SIZING-time bulk fill (identity table, prefill/heat seed): acquire, copy the whole table in, and
+@@ -6307,7 +6637,8 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+         }
+         return k_no_host_source;
+     }
+-    const cudaError_t err = copy_slot_from_src(t, dst, src, stream);
++    bool copy_queued = false;
++    const cudaError_t err = copy_slot_from_src(t, dst, src, stream, &copy_queued);
+     // wip/host-expert-pool-region: retire the source slot ONLY when the pool is a BOUNDED complement of the
+     // arena (`slots < n_experts`), which is the case TODO #87's hand-over design was written for.  When the
+     // budget covers the whole tensor the pool is a MIRROR of it, and retiring the slot here UN-LOADS an expert
+@@ -6330,7 +6661,10 @@ static cudaError_t fill_slot_from_host(table_t & t, void * dst, size_t expert, c
+     // an expert that is resident can lose its slot (the demand path never evicts a resident and a covering
+     // pool's re-rank is a no-op), so with this condition a covering pool's layout is write-once after sizing.
+     const bool keep_all = pool != nullptr && (pool->slots >= t.n_experts || pool->slots > t.n_experts - n_arena);
+-    expert_src_done(t, pool, src, stream, /*retire*/ !keep_all);
++    if (err == cudaSuccess || copy_queued) {
++        expert_src_done(t, pool, src, stream, /*retire*/ err == cudaSuccess && !keep_all,
++                        /*split_cold_ok*/ err == cudaSuccess);
++    }
+     return err;
+ }
+ 
+@@ -6513,7 +6847,8 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                 why    = "the direct buffered read into the slot failed";
+             }
+         } else {
+-            no_src = !expert_host_src(t, expert, pool, /*allow_empty_fill*/ true, &hsrc, &why);
++            no_src = !expert_host_src(t, expert, pool, /*allow_empty_fill*/ true, &hsrc, &why,
++                                      /*prefill*/ false, /*decode_miss*/ true, stream);
+         }
+         // wip/host-expert-split W2: demote the victim BEFORE the fill overwrites it.  One D2H straight into a
+         // free pool slot -- no staging buffer, no second copy.  `dst` still holds the victim's bytes here and
+@@ -6597,7 +6932,11 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+             }
+         }
+         if (!no_src && !direct) {
+-            err = copy_slot_from_src(t, dst, hsrc, (cudaStream_t) stream);
++            bool copy_queued = false;
++            err = copy_slot_from_src(t, dst, hsrc, (cudaStream_t) stream, &copy_queued);
++            if (err != cudaSuccess && copy_queued) {
++                expert_src_done(t, pool, hsrc, stream, /*retire*/ false, /*split_cold_ok*/ false);
++            }
+         }
+         if (err == cudaSuccess && !no_src && !direct) {
+             // Keep a pool-resident source resident: the pool holds the arena's complement, and this expert
+@@ -10376,6 +10715,7 @@ void moe_cache_forget_all(int device) {
+             bounce_shared_free_locked(d);
+         }
+     }
++    split_cold_free_locked(device, &dead_hosts, device < 0 || drop.size() == g_tables.size());
+     // The host pool is keyed by the master and holds PINNED memory: it must not outlive the model either.
+     for (const void * h : dead_hosts) {
+         const auto it = g_host_pools.find(h);
+@@ -10410,6 +10750,11 @@ void moe_cache_forget_all(int device) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+         if (nid < 0) { it = g_alias_to_id.erase(it); } else { it->second = nid; ++it; }
+     }
++    if (moe_split_cold_should_reset_global_plan(g_tables.size())) {
++        g_split_cold_refused_min_bytes = 0;
++        g_split_cold_fills = g_split_cold_hits = g_split_cold_bypass = g_split_cold_bytes_saved = 0;
++        g_split_cold_seq = 0;
++    }
+     for (auto it = g_dr_key_to_id.begin(); it != g_dr_key_to_id.end(); ) {
+         const int nid = (it->second >= 0 && (size_t) it->second < new_id.size()) ? new_id[(size_t) it->second] : -1;
+         if (nid < 0) { it = g_dr_key_to_id.erase(it); } else { it->second = nid; ++it; }
+@@ -18511,6 +18856,15 @@ static void report_locked() {
+                           ? (double) g_bounce_read_bytes / 1048576.0 / ((double) g_bounce_read_us / 1e6) : 0.0,
+                       (double) g_bounce_read_bytes / 1048576.0 / (double) g_bounce_read_calls);
+     }
++    if (g_split_cold_fills > 0 || g_split_cold_hits > 0 || g_split_cold_bypass > 0) {
++        GGML_LOG_INFO("%s: split cold share (MOE_DEVREMAP_SPLIT_COLD_SHARE): %zu entries (cap=%d, %.1f MiB live) | "
++                      "fills=%lld peer_hits=%lld bypass=%lld saved=%.1f MiB\n",
++                      __func__, g_split_cold.size(), g_devremap_split_cold_slots,
++                      (double) g_split_cold_live_bytes / (1024.0 * 1024.0),
++                      (long long) g_split_cold_fills, (long long) g_split_cold_hits,
++                      (long long) g_split_cold_bypass,
++                      (double) g_split_cold_bytes_saved / (1024.0 * 1024.0));
++    }
+     if (g_bounce_map_calls > 0) {
+         // wip/host-read-transport: the same reads served by the MODEL MAPPING.  Print it beside the storage
+         // line so the two arms of an A/B are both visible (a map arm has zero storage reads and would
+diff --git a/ggml/src/ggml-cuda/moe-split-cold-plan.h b/ggml/src/ggml-cuda/moe-split-cold-plan.h
+new file mode 100644
+index 000000000..3ca1a20f8
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-split-cold-plan.h
+@@ -0,0 +1,137 @@
++#pragma once
++
++// Pure-C++ helpers for standalone split-decode cold-miss peer handoff (P2b).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production logic.
++
++#include <cstddef>
++#include <cstdint>
++
++static constexpr size_t MOE_SPLIT_COLD_MAX_BYTES = (size_t) 128u << 20;
++
++static inline int moe_split_cold_popcount32_plan(uint32_t v) {
++    int c = 0;
++    for (; v != 0u; v &= (v - 1u)) {
++        c++;
++    }
++    return c;
++}
++
++static inline bool moe_split_cold_geom_ok_plan(
++        int split_axis, int n_slices, bool has_host, size_t host_bytes,
++        size_t expert_bytes, size_t src_off, size_t host_pitch,
++        int device, int max_devices) {
++    if (split_axis < 0 || n_slices != 0 || !has_host || host_bytes == 0 ||
++        expert_bytes == 0 || expert_bytes >= host_bytes ||
++        device < 0 || device >= 32 || device >= max_devices) {
++        return false;
++    }
++    if (split_axis == 0 && host_pitch > 0) {
++        if ((host_bytes % host_pitch) != 0) {
++            return false;
++        }
++        const size_t rows = host_bytes / host_pitch;
++        if (rows == 0 || (expert_bytes % rows) != 0) {
++            return false;
++        }
++        const size_t row_bytes = expert_bytes / rows;
++        return row_bytes > 0 && src_off <= host_pitch && row_bytes <= host_pitch - src_off;
++    }
++    return src_off <= host_bytes && expert_bytes <= host_bytes - src_off;
++}
++
++static inline bool moe_split_cold_use_h2d_plan(bool pool_h2d, bool dev_ptr_is_null) {
++    return pool_h2d || dev_ptr_is_null;
++}
++
++static inline size_t moe_split_cold_byte_cap_plan(int64_t ram_cap) {
++    size_t cap = MOE_SPLIT_COLD_MAX_BYTES;
++    if (ram_cap > 0 && (size_t) (ram_cap / 8) < cap) {
++        cap = (size_t) (ram_cap / 8);
++    }
++    return cap;
++}
++
++// Size-aware growth guard: budget refusal does not poison smaller tables, and
++// an allocation failure only blocks requests >= `refused_min_bytes` (0 = none).
++static inline bool moe_split_cold_can_grow_plan(
++        size_t want, size_t refused_min_bytes, size_t cur_live,
++        size_t replace_old, size_t byte_cap) {
++    if (want == 0) {
++        return false;
++    }
++    if (refused_min_bytes > 0 && want >= refused_min_bytes) {
++        return false;
++    }
++    const size_t base_live = cur_live >= replace_old ? (cur_live - replace_old) : 0;
++    if (want > byte_cap || base_live > byte_cap - want) {
++        return false;
++    }
++    return true;
++}
++
++static inline size_t moe_split_cold_record_alloc_fail_plan(size_t prev_min, size_t failed_want) {
++    if (failed_want == 0) {
++        return prev_min;
++    }
++    return (prev_min == 0 || failed_want < prev_min) ? failed_want : prev_min;
++}
++
++struct moe_split_cold_slot_meta {
++    bool     drained   = false;
++    bool     has_table = false;
++    bool     has_host  = false;
++    size_t   cap       = 0;
++    uint32_t want_mask = 0;
++    uint32_t done_mask = 0;
++    uint64_t seq       = 0;
++};
++
++struct moe_split_cold_victim_plan_t {
++    int idle_fit     = -1;
++    int idle_small   = -1;
++    int live_done    = -1;
++    int live_pending = -1;
++};
++
++// Exact drained-slot selection priority for 2/3-GPU cold-miss handoff:
++// idle_fit -> (caller tries lazy grow if budget allows) -> live_done -> live_pending
++// (fewest unserved peers remaining, tie oldest seq).
++static inline moe_split_cold_victim_plan_t moe_split_cold_pick_victim_plan(
++        const moe_split_cold_slot_meta * slots, int n_slots, size_t need_bytes) {
++    moe_split_cold_victim_plan_t r;
++    int live_pend_rem = 33;
++    for (int i = 0; i < n_slots; i++) {
++        const moe_split_cold_slot_meta & s = slots[i];
++        if (!s.drained) {
++            continue;
++        }
++        if (!s.has_table) {
++            if (s.has_host && s.cap >= need_bytes) {
++                if (r.idle_fit < 0 || s.seq < slots[r.idle_fit].seq) {
++                    r.idle_fit = i;
++                }
++            } else if (r.idle_small < 0) {
++                r.idle_small = i;
++            }
++        } else if (s.has_host && s.cap >= need_bytes) {
++            const uint32_t unserved = s.want_mask & ~s.done_mask;
++            if (unserved == 0u) {
++                if (r.live_done < 0 || s.seq < slots[r.live_done].seq) {
++                    r.live_done = i;
++                }
++            } else {
++                const int rem = moe_split_cold_popcount32_plan(unserved);
++                if (r.live_pending < 0 || rem < live_pend_rem ||
++                    (rem == live_pend_rem && s.seq < slots[r.live_pending].seq)) {
++                    r.live_pending = i;
++                    live_pend_rem  = rem;
++                }
++            }
++        }
++    }
++    return r;
++}
++
++static inline bool moe_split_cold_should_reset_global_plan(size_t kept_tables) {
++    return kept_tables == 0;
++}
+-- 
+2.55.0.windows.5
+
