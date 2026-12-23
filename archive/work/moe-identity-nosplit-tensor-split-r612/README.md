@@ -1,7 +1,6 @@
 # moe-identity-nosplit-tensor-split — extend scheduler no-split to `-sm tensor`
 
-**Status: OPEN scoping note (seeded 2026-12-23).**  Nothing in `patches/`, no block proposed, no TODO
-handle taken.  Follow-up to contributor PR `#612` (`@zhq445078388`), which implements the scheduler
+**Status: ARCHIVED — PROMOTED in r612 (2026-12-23).**  See `RESOLUTION.md`; folded into existing blocks `0012` + `0016` + `0019`, no new block/TODO.  Follow-up to contributor PR `#612` (`@zhq445078388`), which implements the scheduler
 identity no-split elision for **`-sm layer` only** (`GGML_SCHED_MOE_IDENTITY_NOSPLIT`).
 
 ## Why this campaign exists

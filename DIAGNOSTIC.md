@@ -2933,23 +2933,28 @@ cap are the one behavioural change (NemoChonk under a tensor split).  The tuning
 | `GGML_CUDA_GDN_EPI_LOG` | unset | **census** | (pre-existing, extended) also enables the NemoChonk fold/launch census lines (`nc_gdn_front:`, `nc_gdn_tail:`, `ffn_act_q8_1:`, `row_concat_cat:`, `row_concat_verify:`, `gdn_epi: verify concat`, `hc_read_norm_q8_1:`, `hc_write_read_norm_q8_1:`) plus `qkvz_reorder:` and the `ggml_cuda_tiny_k` / `ggml_cuda_hc_write` exit counters; default runs print neither line. |
 | `GGML_CUDA_MMVF_STALL_PAD` | `8` | tuning (value) | In [`ENVIRONMENT.md`](ENVIRONMENT.md) §64 (padding block rows for `mul_mat_vec_f`; `8` default, `1` old pad, `0` off at this site). |
 
-## 65. The MoE identity no-split scheduler collapse (`GGML_SCHED_MOE_IDENTITY_NOSPLIT`, block `0012`/`0016`/`0019`, r611)
+## 65. The MoE identity no-split scheduler collapse (`GGML_SCHED_MOE_IDENTITY_NOSPLIT`, block `0012`/`0016`/`0019`, r611/r612)
 
 For a decode-band routed host-expert op (`MUL_MAT_ID`) whose per-device table is a fully-resident identity table
 in the MoE expert cache, the scheduler can omit the split input copy and the per-layer split boundary it forces:
 the op keeps the host master as `src0` and the CUDA backend serves the table from its identity arena with the raw
-routing ids.  This is the `-sm layer` arm only; the Meta backend hook is NULL, so `-sm tensor` stays on the normal
-split path (the follow-up is `wip/moe-identity-nosplit-tensor-split/`).
+routing ids.  Under `-sm tensor` the Meta backend answers all-or-nothing across its simple devices: it derives each
+device's slice geometry from the model split-state callback (cached per host master), requires every device's
+identity table to match that slice geometry, and gives the child graphs stable metadata-only per-device slice
+descriptors (no device allocation/upload).  A device that declines, a partial/failed fill, or a **fused** table
+(`n_slices > 0`) keeps the whole table on the normal split path.  A collapsed tensor-split decode graph drops from
+~49 splits to ~3; the `mm.cu` last-resort fallback stages one device's slice from the host master using the
+registered geometry, with the 512-byte zeroed quantized tail.
 
-**Default ON.**  When the backend hook answers true (an unsplit identity table, arena armed, no failed fills,
-within the decode band) the split pass skips the input; when it answers false, the normal copy and boundary are
-kept.  Before every compute of a collapsed graph the scheduler re-asks the backend; a changed answer renews the
-split graph UIDs so a cached graph does not replay an arena address it no longer owns, and the per-op fallback
-(the raw-host-lane fusion stand-down and the `mm.cu` last-resort staging with a 512-byte zeroed quantized tail)
-keeps a host pointer out of a kernel.  The `-lv 4` line is
+**Default ON.**  When the backend hook answers true (identity table, arena armed, no failed fills, within the
+decode band and — for Meta — matching slice geometry on every device) the split pass skips the input; when it
+answers false, the normal copy and boundary are kept.  Before every compute of a collapsed graph the scheduler
+re-asks the backend; a changed answer renews the split graph UIDs so a cached graph does not replay an arena
+address it no longer owns, and the per-op fallback (the raw-host-lane fusion stand-down and the `mm.cu`
+last-resort staging) keeps a host pointer out of a kernel.  The `-lv 4` line is
 `ggml_backend_sched_split_graph: MoE identity no-split: N routed host weight(s) uncopied, graph has M splits`.
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `GGML_SCHED_MOE_IDENTITY_NOSPLIT` | unset / `1` = on | **kill-switch** | `0` disables the collapse and restores the normal split input copy + per-layer split boundaries.  Any other non-zero value leaves it on.  Inert under `-sm tensor` (Meta hook NULL) and on integrated devices (they read host memory). |
+| `GGML_SCHED_MOE_IDENTITY_NOSPLIT` | unset / `1` = on | **kill-switch** | `0` disables the collapse and restores the normal split input copy + per-layer split boundaries on both `-sm layer` and `-sm tensor`.  Any other non-zero value leaves it on.  Inert on integrated devices (they read host memory), and on `-sm tensor` when any device declines, the table is fused, or the split geometry is not representable. |
 | `GGML_SCHED_MOE_NOSPLIT_FORCE_FALLBACK` | unset / `0` = off | **diagnostic** | Simulate scheduler-side fallback for the first `<count>` compute passes of a collapsed graph: marks the entries unserved and renews the graph UIDs.  Scheduler-side only — it does not re-ask the CUDA cache or exercise `mm.cu` staging.  One INFO line says so; `<= 0` / unset disables. |
