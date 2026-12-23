@@ -1,0 +1,140 @@
+From c4da3e248f5f9afe979f5cdfea2cecd6448f4ed4 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sat, 5 Dec 2026 15:24:37 -0800
+Subject: [PATCH 1/3] topk-moe: the fused router + topk launch pads past the
+ gfx1201 grid stall, and RDNA4 takes it with 256 experts
+
+The router + topk launch is n_experts blocks of 256 threads: 256 experts x 256 threads is the gfx1201
+dispatch-stall shape (a multiple of 256 blocks, 65536 work items), which the unfused mul_mat_vec_f router already
+pads (257 blocks).  The fused launch now asks ggml_cuda_grid_stall_pad as well; the padding block returns before
+its logit and the counter, and the finisher test is n_experts - 1 instead of gridDim.x - 1.  Arithmetic unchanged.
+
+The RDNA4 > 128-expert gate (one launch measured -1 % on Qwen3.6-35B-A3B, unpadded) now declines only where the
+launch would not pad (GGML_CUDA_GRID_STALL_PAD=0).  Qwen4-35B-A3B Q4_K_M, 2 x R9700 -sm tensor (256 experts per
+device, grid 257), tg128 -r 3 alternating: 124.63 / 124.95 -> 125.91 / 125.54 (+0.5..1.0 %); greedy short / long /
+MTP hashes unchanged.  Qwen3.6-35B-A3B Q4_K_M (the -1 % above), R9700 tg128 -r 3 alternating, off -> on:
+-sm tensor 157.89 / 161.18 -> 161.79 / 163.16, one GPU 160.41 / 160.89 -> 162.02 / 162.68 (+1.0..2.5 %).  GGML_CUDA_ROUTER_TOPK=0: off; =2: on regardless of the RDNA4 gate (A/B);
+GGML_CUDA_ROUTER_TOPK_LOG=1 prints one line when the fold launches (device, experts, grid, padded or not).
+---
+ ggml/src/ggml-cuda/common-context.cuh |  7 +++---
+ ggml/src/ggml-cuda/topk-moe.cu        | 36 ++++++++++++++++++++++-----
+ 2 files changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 9953b4d4da..4a644196e9 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -318,7 +318,7 @@ static inline size_t ggml_cuda_fattn_stage_max_bytes() {
+ 
+ 
+ static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & block,
+-                                            const char * site = nullptr, const int64_t pad_blocks = 1) {
++                                            const char * site = nullptr, const int64_t pad_blocks = 1, const bool quiet = false) {
+ #if defined(GGML_USE_HIP)
+     // -1 unset: RDNA4 only (the arch test is below, so only a launch that would really pad reads the device);
+     //  0: off on every arch;  otherwise: forced on every arch (an A/B or a box whose stall is not RDNA4).
+@@ -345,13 +345,13 @@ static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & bloc
+     if (nblk_pad % 256 == 0 || (nblk_pad * nthr) % 65536 == 0) {
+         // A one-step pad adds a multiple of 256 blocks (a grid.x that is itself one): this launch cannot be padded
+         // off the stall without adding a dimension, so do not spend an empty block row on it.
+-        if (debug) {
++        if (debug && !quiet) {
+             GGML_LOG_INFO("grid-stall-pad: %s grid=(%u,%u,%u) %lld blocks: NO pad possible (+%lld keeps the multiple)\n",
+                           site ? site : "?", grid.x, grid.y, grid.z, (long long) nblk, (long long) pad_blocks);
+         }
+         return false;
+     }
+-    if (debug) {
++    if (debug && !quiet) {
+         GGML_LOG_INFO("grid-stall-pad: %s grid=(%u,%u,%u) block=(%u,%u,%u): %lld -> %lld blocks\n",
+                       site ? site : "?", grid.x, grid.y, grid.z,
+                       block.x, block.y, block.z, (long long) nblk, (long long) nblk_pad);
+@@ -362,6 +362,7 @@ static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & bloc
+     GGML_UNUSED(block);
+     GGML_UNUSED(site);
+     GGML_UNUSED(pad_blocks);
++    GGML_UNUSED(quiet);
+     return false;
+ #endif // defined(GGML_USE_HIP)
+ }
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index fd094fef4f..9d6e5823cb 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -288,6 +288,9 @@ __global__ void topk_moe_cuda(const float *         logits,
+ 
+     if constexpr (router) {
+         ggml_cuda_pdl_sync();   // y is the previous kernel's output (as in mul_mat_vec_f)
++        if (blockIdx.x >= n_experts) {
++            return;   // the grid-stall padding block (ggml_cuda_op_router_topk_moe): no logit, no count
++        }
+         static_assert(TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE == 256, "the router row is mul_mat_vec_f's 256-thread block");
+         constexpr int block_size = TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE;
+         const int tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+@@ -317,7 +320,7 @@ __global__ void topk_moe_cuda(const float *         logits,
+         if (tid == 0) {
+             ((float *) logits)[blockIdx.x] = sumf;
+             __threadfence();
+-            s_last = atomicAdd(r_cnt, 1) == (int) gridDim.x - 1;
++            s_last = atomicAdd(r_cnt, 1) == n_experts - 1;
+         }
+         __syncthreads();
+         if (!s_last) {
+@@ -812,10 +815,12 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+ // mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
+ // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+ // the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
+-// GGML_CUDA_ROUTER_TOPK=0: off.
++// GGML_CUDA_ROUTER_TOPK=0: off; =2: on also where the RDNA4 gate declines (A/B).
+ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * router, const ggml_tensor * logits,
+                                   const ggml_tensor * bias, const ggml_cuda_topk_moe_args & args) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e == nullptr || atoi(e) != 0; }();
++    // GGML_CUDA_ROUTER_TOPK=2: also on RDNA4 with 256 experts (A/B of the gate below)
++    static const bool force = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK"); return e != nullptr && atoi(e) == 2; }();
+     const ggml_tensor * x = router->src[0];
+     const ggml_tensor * y = router->src[1];
+     const bool bad_padding_clear = ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+@@ -834,8 +839,13 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+         return false;
+     }
+-    // RDNA4, 256 experts: the one launch is slower than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700)
+-    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128) {
++    // RDNA4, 256 experts: the unpadded one launch (256 blocks of 256 threads, the gfx1201 grid-stall shape) was slower
++    // than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700).  Padded past the stall (ggml_cuda_op_router_topk_moe) it
++    // wins (Qwen4-35B-A3B Q4_K_M, 2 x R9700 -sm tensor, tg128 +0.5..1.0 %), so it stays off only where the launch would
++    // not pad (GGML_CUDA_GRID_STALL_PAD=0).
++    if (GGML_CUDA_CC_IS_RDNA4(dev.cc) && x->ne[1] > 128 && !force &&
++            !ggml_cuda_grid_stall_pad(dim3((unsigned) x->ne[1], 1, 1), dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1),
++                                      nullptr, 1, /*quiet =*/ true)) {
+         return false;
+     }
+     // mul_mat_vec_f's block size choice (mmvf.cu): the fewest K iterations, the smallest block on a tie
+@@ -872,8 +882,22 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+ 
+     // the last slot of the MoE reduction counters: the down + reduction fold uses at most GGML_CUDA_MOE_RED_CNT - 1
+     int * cnt = ctx.moe_red_counters() + GGML_CUDA_MOE_RED_CNT - 1;
+-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+-        dim3(n_experts, 1, 1), dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, ctx.stream());
++    // 256 experts x 256 threads is the gfx1201 dispatch-stall shape (a multiple of 256 blocks): one empty block more
++    dim3 grid(n_experts, 1, 1);
++    const dim3 block(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1);
++    if (ggml_cuda_grid_stall_pad(grid, block, "router_topk_moe")) {
++        grid.x++;   // the kernel returns at once for blockIdx.x >= n_experts
++    }
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
++    {   // GGML_CUDA_ROUTER_TOPK_LOG=1: one line per process when the fold launches
++        static const bool log = getenv("GGML_CUDA_ROUTER_TOPK_LOG") != nullptr;
++        static bool seen = false;
++        if (log && !seen) {
++            seen = true;
++            GGML_LOG_INFO("router_topk_moe: device %d n_experts %d K %lld grid %u blocks (%s)\n", ctx.device, n_experts,
++                          (long long) x->ne[0], grid.x, grid.x > (unsigned) n_experts ? "padded" : "not padded");
++        }
++    }
+     const auto launch = [&](auto ne_c) {
+         constexpr int NE = decltype(ne_c)::value;
+         ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true>, launch_params,
+-- 
+2.53.0
+

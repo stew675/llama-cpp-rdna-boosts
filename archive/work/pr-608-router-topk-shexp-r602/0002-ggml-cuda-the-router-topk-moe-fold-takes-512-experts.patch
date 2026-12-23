@@ -1,0 +1,493 @@
+From 311ca5561056833646074b760b61df521761dcf6 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Sun, 6 Dec 2026 19:37:10 +0000
+Subject: [PATCH 2/3] ggml-cuda: the router + topk-moe fold takes 512 experts,
+ BF16 router weights and the 2..4-token verify columns on RDNA4
+
+The one-launch router MUL_MAT + topk-moe fold (topk_moe_cuda<NE, false, true>) only took F32 routers with 64/128/256
+experts and one token.  Flash-Next (512 routed experts, F32 router [2560 x 512]) under MTP verify runs T = 1..4 tokens per
+step, so every MoE layer still launched mul_mat_vec_f<float, float, T, 256> and then topk_moe_cuda.  Now the fold also
+takes 512 experts, BF16 router weights and T = 2..4 token columns (y [K, T] contiguous, logits [n_experts, T]): block b
+computes logit b of every column, lanes 0..T-1 of warp 0 store their column and fence, tid 0 counts, and the last block
+runs the unchanged selection for n_rows = T (row = threadIdx.y of the 32 x 8 block, as the plain topk launch of T rows).
+
+Same bits by construction: mul_mat_vec_f's plain dot (F32 or BF16 weights, F32 src1; the HIP BF16 int-pair load and two
+scalar mads) and its multi-warp reduction (the batched cross-warp exchange for T > 1, the buf_iw butterflies for T = 1)
+move into two __forceinline__ device helpers in mmvf.cuh, ggml_cuda_mmvf_dot and ggml_cuda_mmvf_reduce, which
+mul_mat_vec_f itself now runs wherever it has no fusion (and an F32 src1 for the dot) and which the router fold calls.
+The fused arms keep their own loops.  The mmvf code objects reschedule (register order, address arithmetic); the per
+accumulator FMA chains and butterflies are the same.
+
+Gate (ggml_cuda_router_topk_moe_ok): as before (mul_mat_vec_f chosen with a 256-thread block: not MMB, not Hadamard,
+no padding clear; no bias, no delayed softmax; pad past the gfx1201 grid stall above 128 experts), plus F32 or BF16 x,
+F32 y, T <= 4.  BF16, 512 experts and T > 1 are RDNA4 only, except that RDNA3_0 also takes T = 2..4 with an F32 router of up
+to 256 experts; every other arch keeps the F32 1-token fold.  Resource use:
+the router NE = 512 instantiations take 104 VGPRs like the plain topk_moe_cuda<512>, no spills; the existing
+instantiations are unchanged.
+
+GGML_CUDA_ROUTER_TOPK=0: off (as before).  GGML_CUDA_ROUTER_TOPK_LOG=1 is now a census of the topk-moe launches (folded
+or plain, per device, expert count, token count, router type; one stderr line at each power-of-two count); never in
+llama-cli hash runs.
+
+Flash-Next UD-IQ4_XS, 2x R9700 -sm tensor, the same binary off / on: no MTP, MTP n-max 1 / 2 / 3 greedy 6ae30cb09f21,
+midpf 9ded08853810 (no MTP) / 8a998f792c20, MTP-3 pdecs 190 7cec301483e4, depth2 n60 / n650 dc296f3b69f2 / b187d7486d20,
+all unchanged.  Census (MTP-3): every MoE topk of T = 1, 3, 4 folds (F32 router, 512 experts, padded) on both devices;
+the plain topk launches are the prefill ones.  Qwen4-35B-A3B Q4_K_M short / long / MTP / long MTP unchanged.
+
+RDNA3_0 (gfx1100, Qwen4-35B-A3B MTP-2 / MTP-3 verify, F32 router, 256 experts): the one launch takes 9.1 us against
+4.7 + 5.6 us for the router GEMV and topk_moe and saves a launch per layer per verify step; logits and greedy text
+unchanged, decode +0.6..1.5 %.  GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only.
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |   4 +-
+ ggml/src/ggml-cuda/mmvf.cu               |  31 ++---
+ ggml/src/ggml-cuda/mmvf.cuh              |  96 +++++++++++++++
+ ggml/src/ggml-cuda/topk-moe.cu           | 150 +++++++++++++++--------
+ 4 files changed, 203 insertions(+), 78 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 91f203349b..58e2c2431f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -5656,11 +5656,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return n_swiglu_mmq_dense;
+     }
+ 
+-    // 1-token router MUL_MAT + topk-moe in one launch (owned by topk-moe.cu)
++    // router MUL_MAT (1..4 tokens) + topk-moe in one launch (owned by topk-moe.cu)
+     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
+         ggml_cuda_topk_moe_match m;
+         if (const int n_topk = ggml_cuda_topk_moe_match_at(cgraph, i + 1, m)) {
+-            if (ggml_cuda_router_topk_moe_ok(*cuda_ctx, node, m.logits, m.bias, m.args) && ggml_nrows(m.logits) == 1) {
++            if (ggml_cuda_router_topk_moe_ok(*cuda_ctx, node, m.logits, m.bias, m.args) && ggml_nrows(m.logits) <= 4) {
+                 ggml_cuda_op_router_topk_moe(*cuda_ctx, node, m.weights, m.ids, m.denom, m.scale, m.args);
+                 return n_topk;
+             }
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 9bad0bf816..1e987a3aab 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -198,7 +198,10 @@ static __global__ void mul_mat_vec_f(
+     }
+ 
+     if (channel_x >= 0) {
+-        if constexpr (std::is_same_v<T, float>) {
++        if constexpr (!has_fusion && std::is_same_v<T_y, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
++            // the plain dot, shared with the router + topk-moe fold (mmvf.cuh)
++            ggml_cuda_mmvf_dot<T, ncols_dst, block_size>(x, y, ncols2, stride_col_y2, tid, sumf);
++        } else if constexpr (std::is_same_v<T, float>) {
+             const float2 * y2 = (const float2 *) y;
+             const float2 * x2 = (const float2 *) x;
+             [[maybe_unused]] const float2 * gate_x2 = nullptr;
+@@ -405,28 +408,12 @@ static __global__ void mul_mat_vec_f(
+     }
+ 
+     ggml_cuda_pdl_lc();
+-    // multi-token: one cross-warp exchange for all columns instead of two barriers per column. Per column the
+-    // arithmetic is unchanged: the warp butterfly, then warp 0 butterflies the per-warp sums (0 past nwarps).
+-    constexpr bool batched_reduce = !has_fusion && ncols_dst > 1 && block_size > warp_size;
++    // no fusion, several warps: the reduction shared with the router + topk-moe fold (mmvf.cuh); multi-token, one
++    // cross-warp exchange for all columns instead of two barriers per column. Per column the arithmetic is unchanged:
++    // the warp butterfly, then warp 0 butterflies the per-warp sums (0 past nwarps).
++    constexpr bool batched_reduce = !has_fusion && block_size > warp_size;
+     if constexpr (batched_reduce) {
+-        __shared__ float buf_cols[ncols_dst][warp_size];
+-#pragma unroll
+-        for (int j = 0; j < ncols_dst; ++j) {
+-            // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
+-            // capability, applied to the delivery's batched exchange), so one write per warp
+-            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
+-            if (tid % warp_size == 0) {
+-                buf_cols[j][tid/warp_size] = sumf[j];
+-            }
+-        }
+-        __syncthreads();
+-        if (tid < warp_size) {
+-#pragma unroll
+-            for (int j = 0; j < ncols_dst; ++j) {
+-                // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
+-                sumf[j] = warp_reduce_sum<warp_size>(tid < block_size/warp_size ? buf_cols[j][tid] : 0.0f);
+-            }
+-        }
++        ggml_cuda_mmvf_reduce<ncols_dst, block_size>(sumf, buf_iw, tid);
+     }
+ #pragma unroll
+     for (int j = 0; j < (batched_reduce ? 0 : ncols_dst); ++j) {
+diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
+index 22c7fd908f..e29dc9eedc 100644
+--- a/ggml/src/ggml-cuda/mmvf.cuh
++++ b/ggml/src/ggml-cuda/mmvf.cuh
+@@ -2,6 +2,7 @@
+ 
+ #include "common-context.cuh"
+ #include "mm.cuh"
++#include "convert.cuh"
+ 
+ #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.
+ // The QSA indexer score flattens its indexer heads into the matmul's N dimension, so the
+@@ -11,6 +12,101 @@
+ // n_idx_h = 4 for qwen4exp, so the flattened band is <= 32.
+ #define MMVF_MAX_BATCH_SIZE_FLAT (MMVF_MAX_BATCH_SIZE * 4)
+ 
++// mul_mat_vec_f's plain dot (no fusion, F32 src1, F32 or BF16 weights) and its multi-warp reduction, as device helpers
++// that mul_mat_vec_f itself runs: the router + topk-moe fold (topk-moe.cu) calls the same two, so its logits are the
++// same instructions on the same values (FMA contraction and order cannot drift apart).  Thread tid of a block_size-wide
++// row; sumf starts at 0.
++template <typename T, int ncols_dst, int block_size>
++static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y,
++        const int ncols2, const int stride_col_y2, const int tid, float (&sumf)[ncols_dst]) {
++    const float2 * y2 = (const float2 *) y;
++    if constexpr (std::is_same_v<T, float>) {
++        const float2 * x2 = (const float2 *) x;
++#pragma unroll 4
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const float2 tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = y2[j*stride_col_y2 + col2];
++                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++            }
++        }
++    } else {
++        static_assert(std::is_same_v<T, nv_bfloat16>, "ggml_cuda_mmvf_dot: F32 and BF16 weights only");
++//TODO: add support for ggml_cuda_mad for hip_bfloat162
++#if defined(GGML_USE_HIP)
++        const int * x2 = (const int *) x;
++#pragma unroll 4
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const int tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
++                const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
++                ggml_cuda_mad(sumf[j], tmpx0, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx1, tmpy.y);
++            }
++        }
++#else
++        const nv_bfloat162 * x2 = (const nv_bfloat162 *) x;
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const nv_bfloat162 tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++            }
++        }
++#endif // defined(GGML_USE_HIP)
++    }
++}
++
++// The cross-warp reduction of a block_size > warp_size row without fusion: every column's warp butterfly, then warp 0
++// butterflies the per-warp sums (0 past the warps).  One column: through buf_iw (warp_size floats, zero past the warps
++// on entry), as the fused arm does it.  Several: one exchange for all columns instead of two barriers per column.
++// Afterwards lane j < warp_size holds every column's sum.
++template <int ncols_dst, int block_size>
++static __device__ __forceinline__ void ggml_cuda_mmvf_reduce(float (&sumf)[ncols_dst], float * buf_iw, const int tid) {
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    static_assert(block_size > warp_size, "a single-warp row has no cross-warp reduction");
++    if constexpr (ncols_dst > 1) {
++        GGML_UNUSED(buf_iw);
++        __shared__ float buf_cols[ncols_dst][warp_size];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
++            // capability, applied to the delivery's batched exchange), so one write per warp
++            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
++            if (tid % warp_size == 0) {
++                buf_cols[j][tid/warp_size] = sumf[j];
++            }
++        }
++        __syncthreads();
++        if (tid < warp_size) {
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
++                sumf[j] = warp_reduce_sum<warp_size>(tid < block_size/warp_size ? buf_cols[j][tid] : 0.0f);
++            }
++        }
++    } else {
++        sumf[0] = warp_reduce_sum<warp_size, true>(sumf[0]);
++        // one write per warp
++        if (tid % warp_size == 0) {
++            buf_iw[tid/warp_size] = sumf[0];
++        }
++        __syncthreads();
++        if (tid < warp_size) {
++            sumf[0] = buf_iw[tid];
++            sumf[0] = warp_reduce_sum<warp_size, true>(sumf[0]);
++        }
++        __syncthreads();
++    }
++}
++
+ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+     const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_cuda_mm_fusion_args_device * gb = nullptr);
+ 
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index 9d6e5823cb..7bf64788cd 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -6,9 +6,13 @@
+ #include "topk-moe.cuh"
+ #include "mmvf.cuh"
+ #include "mmb.cuh"
++#include "common-rdna-host.cuh"
+ 
+ #include <cmath>
+ #include <initializer_list>
++#include <map>
++#include <mutex>
++#include <tuple>
+ 
+ // Kernel config struct - passed by value to CUDA kernel
+ struct topk_moe_config {
+@@ -265,10 +269,11 @@ static __device__ __forceinline__ void topk_moe_sort_keys(uint64_t (&key)[E]) {
+ 
+     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
+ */
+-// router: block b first computes logit b of the 1-token router MUL_MAT (F32 weights r_x, input r_y) exactly as
+-// mul_mat_vec_f<float, float, 1, 256> does (same loop, same butterflies), and the block that finishes last (r_cnt,
+-// a self-resetting counter) runs the selection below on the full row, so the separate topk launch goes away.
+-template <int n_experts, bool has_bias, bool router = false>
++// router: block b first computes logit b of each of the r_ncols token columns of the router MUL_MAT (F32 or BF16
++// weights r_x, F32 input r_y, contiguous) exactly as mul_mat_vec_f<r_T, float, r_ncols, 256> does (the same dot and
++// reduction helpers, mmvf.cuh), and the block that finishes last (r_cnt, a self-resetting counter) runs the selection
++// below on the full rows (row = threadIdx.y < n_rows = r_ncols), so the separate topk launch goes away.
++template <int n_experts, bool has_bias, bool router = false, typename r_T = float, int r_ncols = 1>
+ __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+ __global__ void topk_moe_cuda(const float *         logits,
+                               float *               weights,
+@@ -279,7 +284,7 @@ __global__ void topk_moe_cuda(const float *         logits,
+                               const float           clamp_val,
+                               const float           scale_val,
+                               const topk_moe_config config,
+-                              const float *         r_x,
++                              const r_T *           r_x,
+                               const float *         r_y,
+                               const int             r_ncols2,
+                               const int64_t         r_stride_row,
+@@ -292,6 +297,7 @@ __global__ void topk_moe_cuda(const float *         logits,
+             return;   // the grid-stall padding block (ggml_cuda_op_router_topk_moe): no logit, no count
+         }
+         static_assert(TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE == 256, "the router row is mul_mat_vec_f's 256-thread block");
++        static_assert(r_ncols >= 1 && r_ncols <= TOPK_MOE_ROWS_PER_BLOCK, "one selection row per token column");
+         constexpr int block_size = TOPK_MOE_ROWS_PER_BLOCK * WARP_SIZE;
+         const int tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+         __shared__ float buf_iw[WARP_SIZE];
+@@ -300,26 +306,20 @@ __global__ void topk_moe_cuda(const float *         logits,
+             buf_iw[tid] = 0.0f;
+         }
+         __syncthreads();
+-        const float2 * x2 = (const float2 *) (r_x + (int64_t) blockIdx.x * r_stride_row);
+-        const float2 * y2 = (const float2 *) r_y;
+-        float sumf = 0.0f;
+-#pragma unroll 4
+-        for (int col2 = tid; col2 < r_ncols2; col2 += block_size) {
+-            const float2 tmpx = x2[col2];
+-            const float2 tmpy = y2[col2];
+-            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+-            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+-        }
+-        sumf = warp_reduce_sum<WARP_SIZE>(sumf);
+-        buf_iw[tid / WARP_SIZE] = sumf;
+-        __syncthreads();
+-        if (tid < WARP_SIZE) {
+-            sumf = buf_iw[tid];
+-            sumf = warp_reduce_sum<WARP_SIZE>(sumf);
++        float sumf[r_ncols] = {0.0f};
++        // y column stride = the row length (contiguous y), as mul_mat_vec_f's stride_col_y2
++        ggml_cuda_mmvf_dot<r_T, r_ncols, block_size>(r_x + (int64_t) blockIdx.x * r_stride_row, r_y, r_ncols2, r_ncols2,
++                                                     tid, sumf);
++        ggml_cuda_mmvf_reduce<r_ncols, block_size>(sumf, buf_iw, tid);
++        // lanes 0..r_ncols-1 of warp 0 store their column's logit (mul_mat_vec_f's dst[tid*stride_col_dst + row]).
++        // For r_ncols > 1 the other lanes' stores and fences precede lane 0's atomicAdd only because the wave runs in
++        // lockstep (AMD; the gate admits r_ncols > 1 on RDNA4 and RDNA3_0 only) -- an independent-thread-scheduling arch would need
++        // a __syncwarp / __syncthreads before the atomic.
++        if (tid < r_ncols) {
++            ((float *) logits)[tid * n_experts + blockIdx.x] = sumf[tid];
++            __threadfence();
+         }
+         if (tid == 0) {
+-            ((float *) logits)[blockIdx.x] = sumf;
+-            __threadfence();
+             s_last = atomicAdd(r_cnt, 1) == n_experts - 1;
+         }
+         __syncthreads();
+@@ -721,6 +721,27 @@ static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args
+     return config;
+ }
+ 
++// GGML_CUDA_ROUTER_TOPK_LOG=1: a census of the topk-moe launches, folded with the router MUL_MAT or plain, per device,
++// expert count, token count and router weight type; one plain stderr line (the server's default log level drops INFO)
++// each time a count reaches a power of two.  It counts graph builds and captures, not CUDA-graph replays.  Never set it
++// in hash runs of llama-cli (stderr mixes into the text).
++static void topk_moe_census(const int device, const bool folded, const int n_experts, const int n_rows,
++                            const ggml_type type, const bool padded) {
++    static const bool log = getenv("GGML_CUDA_ROUTER_TOPK_LOG") != nullptr;
++    if (!log) {
++        return;
++    }
++    static std::mutex mtx;
++    static std::map<std::tuple<int, bool, int, int, int>, uint64_t> counts;
++    std::lock_guard<std::mutex> lock(mtx);
++    const uint64_t n = ++counts[std::make_tuple(device, folded, n_experts, n_rows, (int) type)];
++    if ((n & (n - 1)) == 0) {
++        fprintf(stderr, "router_topk_moe census: device %d n_experts %d T %d %s: %s x %llu%s\n", device, n_experts, n_rows,
++                      folded ? ggml_type_name(type) : "-", folded ? "folded" : "plain topk", (unsigned long long) n,
++                      folded ? (padded ? " (padded)" : " (not padded)") : "");
++    }
++}
++
+ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+                            const ggml_tensor *             logits,
+                            ggml_tensor *                   weights,
+@@ -751,6 +772,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
+     const topk_moe_config config = topk_moe_make_config(args, denom, clamp_val);
+ 
+     topk_moe_trace(false, logits, denom, args);
++    topk_moe_census(ctx.device, false, n_experts, n_rows, GGML_TYPE_COUNT, false);
++
+     if (bias) {
+         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
+                              scale_val, config);
+@@ -811,8 +834,10 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
+     return true;
+ }
+ 
+-// 1-token router MUL_MAT + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused router is
+-// mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed softmax.
++// Router MUL_MAT (1..4 token columns) + topk-moe in one launch (see topk_moe_cuda's router mode): only where the unfused
++// router is mul_mat_vec_f with a 256-thread block, so every logit keeps its bits, and the topk has no bias and no delayed
++// softmax.  F32 weights with 64/128/256 experts and 1 token on every 32-wide arch, and 2..4 token columns on RDNA3_0 too;
++// BF16 weights, 512 experts and the 2..4-token verify columns (MTP) on RDNA4.
+ // The predicate re-checks the dispatcher's route in its own order (ggml_cuda_mul_mat): a Hadamard-hinted MUL_MAT takes
+ // the FWHT path there and a compute-buffer src0 with padding is cleared through cuBLAS, so neither may fold here.
+ // GGML_CUDA_ROUTER_TOPK=0: off; =2: on also where the RDNA4 gate declines (A/B).
+@@ -827,18 +852,29 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+         ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+     if (!on || router->op != GGML_OP_MUL_MAT || router != logits || bias != nullptr || args.delayed_softmax ||
+             ggml_get_op_params_i32(router, 1) == GGML_HINT_SRC0_IS_HADAMARD || bad_padding_clear ||
+-            x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 || router->type != GGML_TYPE_F32 ||
++            ggml_cuda_mm_scaled(router) ||   // its weight-scale post-pass would be lost
++            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || y->type != GGML_TYPE_F32 ||
++            router->type != GGML_TYPE_F32 ||
+             !ggml_is_contiguous(x) || !ggml_is_matrix(x) || x->ne[0] % 2 != 0 || !ggml_is_contiguous(y) ||
+-            !ggml_is_contiguous(router) || y->ne[1] != 1 || y->ne[2] != 1 || y->ne[3] != 1 ||
+-            (x->ne[1] != 64 && x->ne[1] != 128 && x->ne[1] != 256)) {
++            !ggml_is_contiguous(router) || y->ne[1] < 1 || y->ne[1] > 4 || y->ne[2] != 1 || y->ne[3] != 1 ||
++            (x->ne[1] != 64 && x->ne[1] != 128 && x->ne[1] != 256 && x->ne[1] != 512)) {
+         return false;
+     }
+     const ggml_cuda_device_info::cuda_device_info & dev = ggml_cuda_info().devices[ctx.device];
+     // the dispatcher takes MMB ahead of mul_mat_vec_f where it supports the shape
++    // (the dispatcher asks ggml_cuda_should_use_mmvf with ne11 = 1 for every column count of the decode/verify band)
+     if (dev.warp_size != 32 || ggml_cuda_mmb_supported_mm(x, y, router) ||
+             !ggml_cuda_should_use_mmvf(x, y->type, dev.cc, dev.warp_size, 1, /*mul_mat_id =*/ false)) {
+         return false;
+     }
++    // the BF16 router, 512 experts and 2..4 token columns: RDNA4, and the 2..4 token columns of an F32 router with up to
++    // 256 experts on RDNA3_0 (every other arch keeps the F32 1-token fold)
++    // GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY=0: RDNA3_0 keeps the 1-token fold only
++    static const bool rdna3_verify_on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_RDNA3_VERIFY"); return e == nullptr || atoi(e) != 0; }();
++    const bool rdna3_verify = rdna3_verify_on && GGML_CUDA_CC_IS_RDNA3_0(dev.cc) && x->type == GGML_TYPE_F32 && x->ne[1] <= 256;
++    if (!GGML_CUDA_CC_IS_RDNA4(dev.cc) && !rdna3_verify && (x->type != GGML_TYPE_F32 || x->ne[1] > 256 || y->ne[1] > 1)) {
++        return false;
++    }
+     // RDNA4, 256 experts: the unpadded one launch (256 blocks of 256 threads, the gfx1201 grid-stall shape) was slower
+     // than the two (Qwen3.6-35B-A3B tg128 about -1 % on R9700).  Padded past the stall (ggml_cuda_op_router_topk_moe) it
+     // wins (Qwen4-35B-A3B Q4_K_M, 2 x R9700 -sm tensor, tg128 +0.5..1.0 %), so it stays off only where the launch would
+@@ -848,20 +884,12 @@ bool ggml_cuda_router_topk_moe_ok(const ggml_backend_cuda_context & ctx, const g
+                                       nullptr, 1, /*quiet =*/ true)) {
+         return false;
+     }
+-    // mul_mat_vec_f's block size choice (mmvf.cu): the fewest K iterations, the smallest block on a tie
+-    const int64_t max_block_size = dev.cc > GGML_CUDA_CC_OFFSET_AMD && dev.cc < GGML_CUDA_CC_RDNA1 ? 128 : 256;
+-    int64_t block_size_best = dev.warp_size;
+-    int64_t niter_best      = (x->ne[0] + 2*dev.warp_size - 1) / (2*dev.warp_size);
+-    for (int64_t block_size = 2*dev.warp_size; block_size <= max_block_size; block_size += dev.warp_size) {
+-        const int64_t niter = (x->ne[0] + 2*block_size - 1) / (2*block_size);
+-        if (niter < niter_best) {
+-            niter_best      = niter;
+-            block_size_best = block_size;
+-        }
+-    }
+-    return block_size_best == TOPK_MOE_ROWS_PER_BLOCK * 32;
++    // mul_mat_vec_f's block size choice (mmvf.cu)
++    return ggml_cuda_mmvf_block_size(x->ne[0], dev.cc, dev.warp_size) == TOPK_MOE_ROWS_PER_BLOCK * 32;
+ }
+ 
++template <typename T> struct topk_moe_type_tag { using type = T; };   // the router weight type, as a value
++
+ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+                                   const ggml_tensor *             router,
+                                   ggml_tensor *                   weights,
+@@ -872,7 +900,9 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+     const ggml_tensor * x = router->src[0];
+     const int n_experts = x->ne[1];
++    const int n_tokens  = router->ne[1];   // token columns: logits [n_experts, n_tokens], one selection row each
+     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
++    GGML_ASSERT(n_tokens >= 1 && n_tokens <= 4 && ggml_nrows(router) == n_tokens);
+     const int n_expert_used = weights->ne[1];
+     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+     float clamp_val = -INFINITY;
+@@ -889,27 +919,39 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+         grid.x++;   // the kernel returns at once for blockIdx.x >= n_experts
+     }
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
+-    {   // GGML_CUDA_ROUTER_TOPK_LOG=1: one line per process when the fold launches
+-        static const bool log = getenv("GGML_CUDA_ROUTER_TOPK_LOG") != nullptr;
+-        static bool seen = false;
+-        if (log && !seen) {
+-            seen = true;
+-            GGML_LOG_INFO("router_topk_moe: device %d n_experts %d K %lld grid %u blocks (%s)\n", ctx.device, n_experts,
+-                          (long long) x->ne[0], grid.x, grid.x > (unsigned) n_experts ? "padded" : "not padded");
+-        }
+-    }
+-    const auto launch = [&](auto ne_c) {
++    topk_moe_census(ctx.device, true, n_experts, n_tokens, x->type, grid.x > (unsigned) n_experts);
++    const auto launch_t = [&](auto ne_c, auto x_c, auto t_c) {
+         constexpr int NE = decltype(ne_c)::value;
+-        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true>, launch_params,
+-            (const float *) router->data, (float *) weights->data, (int32_t *) ids->data, (float *) nullptr, 1,
++        constexpr int T  = decltype(t_c)::value;
++        using x_t = typename decltype(x_c)::type;
++        ggml_cuda_kernel_launch(topk_moe_cuda<NE, false, true, x_t, T>, launch_params,
++            (const float *) router->data, (float *) weights->data, (int32_t *) ids->data, (float *) nullptr, T,
+             n_expert_used, clamp_val, scale_val, config,
+-            (const float *) x->data, (const float *) router->src[1]->data, (int) (x->ne[0] / 2),
+-            (int64_t) (x->nb[1] / sizeof(float)), cnt);
++            (const x_t *) x->data, (const float *) router->src[1]->data, (int) (x->ne[0] / 2),
++            (int64_t) (x->nb[1] / sizeof(x_t)), cnt);
++    };
++    const auto launch_x = [&](auto ne_c, auto x_c) {
++        switch (n_tokens) {
++            case 1: launch_t(ne_c, x_c, std::integral_constant<int, 1>{}); break;
++            case 2: launch_t(ne_c, x_c, std::integral_constant<int, 2>{}); break;
++            case 3: launch_t(ne_c, x_c, std::integral_constant<int, 3>{}); break;
++            case 4: launch_t(ne_c, x_c, std::integral_constant<int, 4>{}); break;
++            default: GGML_ABORT("fatal error");
++        }
++    };
++    const auto launch = [&](auto ne_c) {
++        if (x->type == GGML_TYPE_BF16) {
++            launch_x(ne_c, topk_moe_type_tag<nv_bfloat16>{});
++        } else {
++            GGML_ASSERT(x->type == GGML_TYPE_F32);
++            launch_x(ne_c, topk_moe_type_tag<float>{});
++        }
+     };
+     switch (n_experts) {
+         case  64: launch(std::integral_constant<int,  64>{}); break;
+         case 128: launch(std::integral_constant<int, 128>{}); break;
+         case 256: launch(std::integral_constant<int, 256>{}); break;
++        case 512: launch(std::integral_constant<int, 512>{}); break;
+         default: GGML_ABORT("fatal error");
+     }
+ }
+-- 
+2.53.0
+

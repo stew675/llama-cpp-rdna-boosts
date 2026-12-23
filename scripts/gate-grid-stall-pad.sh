@@ -245,6 +245,11 @@ if [ "$B_ARM" -eq 1 ]; then
     fi
     if [ "$MOE_ARM" -eq 1 ]; then
         model_pair moe "$MODEL_MOE" "$GPU" "$EXTRA_MOE"
+        if grep -q 'grid-stall-pad: router_topk_moe ' "$KEEPOUT/moe_vpad.log"; then
+            note "moe probe: router_topk_moe site padded (PR #608 fold)"
+        else
+            fail "moe probe never padded the router_topk_moe site: PR #608's folded router launch is not covered"
+        fi
     fi
 fi
 

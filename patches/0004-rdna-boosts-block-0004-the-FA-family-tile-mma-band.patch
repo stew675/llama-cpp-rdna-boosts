@@ -1,4 +1,4 @@
-From 8a34875f9d49833c4316f467acd6da6a8e85daaf Mon Sep 17 00:00:00 2001
+From 4361bd2c0163b552dd4be7c057649abd65d6c589 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:46 -0600
 Subject: [PATCH 04/20] rdna-boosts: block 0004: the FA family: tile/mma/band,
@@ -37,7 +37,8 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): RDNA4 GQ
  ggml/src/ggml-cuda/fattn.cu                   |  380 +++++-
  ggml/src/ggml-cuda/fattn.cuh                  |   15 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |   11 +-
- ggml/src/ggml-cuda/mmvf.cu                    |   10 +-
+ ggml/src/ggml-cuda/mmvf.cu                    |   27 +-
+ ggml/src/ggml-cuda/mmvf.cuh                   |   97 ++
  ggml/src/ggml-cuda/mmvq-moe.cu                |    1 +
  ggml/src/ggml-cuda/rope.cu                    |    4 +
  ...f16-wide-ncols1_8-ncols2_8-dkq256-dv256.cu |    7 +
@@ -1193,7 +1194,7 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): RDNA4 GQ
  src/llama-kv-cache.h                          |   13 +
  src/llama-kv-mask.cpp                         |  265 ++++
  tests/test-backend-ops/attention.cpp          |   33 +-
- 1175 files changed, 17310 insertions(+), 470 deletions(-)
+ 1176 files changed, 17409 insertions(+), 485 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fattn-prefill-rdna4.cu
  create mode 100644 ggml/src/ggml-cuda/fattn-prefill-rdna4.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-moe.cu
@@ -2406,10 +2407,10 @@ index 00d115619..40a9a28b1 100644
      list(APPEND GGML_SOURCES_CUDA ${SRCS})
      file(GLOB   SRCS "template-instances/mmf*.cu")
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index be1b7a696..2f9a60dde 100644
+index 32011775f..4ea35da23 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
-@@ -1430,6 +1430,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
+@@ -1431,6 +1431,7 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
                                     const ggml_tensor * ffn_up_bias = nullptr,
  template<typename T>
  struct ggml_cuda_wide_scratch {
@@ -7667,35 +7668,53 @@ index f5f1891c8..0fbc62bcd 100644
              if (ggml_get_op_params_i32(op, 1) == 1) {
                  // ours: the drop form (ggml_kv_pool_drop)
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index 7dc92946a..ee54c0ac5 100644
+index 7dc92946a..c7d2c862e 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -389,9 +389,15 @@ static __global__ void mul_mat_vec_f(
+@@ -176,7 +176,10 @@ static __global__ void mul_mat_vec_f(
+     }
+ 
+     if (channel_x >= 0) {
+-        if constexpr (std::is_same_v<T, float>) {
++        if constexpr (!has_fusion && std::is_same_v<T_y, float> && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>)) {
++            // the plain dot, shared with the router + topk-moe fold (mmvf.cuh)
++            ggml_cuda_mmvf_dot<T, ncols_dst, block_size>(x, y, ncols2, stride_col_y2, tid, sumf);
++        } else if constexpr (std::is_same_v<T, float>) {
+             const float2 * y2 = (const float2 *) y;
+             const float2 * x2 = (const float2 *) x;
+             [[maybe_unused]] const float2 * gate_x2 = nullptr;
+@@ -383,24 +386,15 @@ static __global__ void mul_mat_vec_f(
+     }
+ 
+     ggml_cuda_pdl_lc();
+-    // multi-token: one cross-warp exchange for all columns instead of two barriers per column. Per column the
+-    // arithmetic is unchanged: the warp butterfly, then warp 0 butterflies the per-warp sums (0 past nwarps).
+-    constexpr bool batched_reduce = !has_fusion && ncols_dst > 1 && block_size > warp_size;
++    // no fusion, several warps: the reduction shared with the router + topk-moe fold (mmvf.cuh); multi-token, one
++    // cross-warp exchange for all columns instead of two barriers per column. Per column the arithmetic is unchanged:
++    // the warp butterfly, then warp 0 butterflies the per-warp sums (0 past nwarps).
++    constexpr bool batched_reduce = !has_fusion && block_size > warp_size;
      if constexpr (batched_reduce) {
-         __shared__ float buf_cols[ncols_dst][warp_size];
- #pragma unroll
+-        __shared__ float buf_cols[ncols_dst][warp_size];
+-#pragma unroll
 -    for (int j = 0; j < ncols_dst; ++j) {
-+        for (int j = 0; j < ncols_dst; ++j) {
-             // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
-             // capability, applied to the delivery's batched exchange), so one write per warp
-+            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
-+            if (tid % warp_size == 0) {
-+                buf_cols[j][tid/warp_size] = sumf[j];
-+            }
-+        }
-+        __syncthreads();
-         if (tid < warp_size) {
- #pragma unroll
-             for (int j = 0; j < ncols_dst; ++j) {
-@@ -401,6 +407,7 @@ static __global__ void mul_mat_vec_f(
-         }
+-            // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
+-            // capability, applied to the delivery's batched exchange), so one write per warp
+-        if (tid < warp_size) {
+-#pragma unroll
+-            for (int j = 0; j < ncols_dst; ++j) {
+-                // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
+-                sumf[j] = warp_reduce_sum<warp_size>(tid < block_size/warp_size ? buf_cols[j][tid] : 0.0f);
+-            }
+-        }
++        ggml_cuda_mmvf_reduce<ncols_dst, block_size>(sumf, buf_iw, tid);
      }
  #pragma unroll
 +    for (int j = 0; j < (batched_reduce ? 0 : ncols_dst); ++j) {
          sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
  
          if constexpr (has_fusion) {
-@@ -1649,6 +1656,7 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
+@@ -1649,6 +1643,7 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
              ggml_cuda_op_mul_mat_use_fwht(alpha_w) || ggml_cuda_op_mul_mat_use_fwht(beta_w) ||
              // D105/T-33: the beta arm reads src1 as scalar floats
              y->type != GGML_TYPE_F32 ||
@@ -7703,6 +7722,122 @@ index 7dc92946a..ee54c0ac5 100644
              !ggml_cuda_should_use_mmvf(wb, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false)) {
          return 0;
      }
+diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
+index c04936065..d13a7dbf9 100644
+--- a/ggml/src/ggml-cuda/mmvf.cuh
++++ b/ggml/src/ggml-cuda/mmvf.cuh
+@@ -1,7 +1,9 @@
+ #pragma once
+ 
+ #include "common-context.cuh"
++#include "common-reduce.cuh"
+ #include "mm.cuh"
++#include "convert.cuh"
+ 
+ #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.
+ // The QSA indexer score flattens its indexer heads into the matmul's N dimension, so the
+@@ -11,6 +13,101 @@
+ // n_idx_h = 4 for qwen4exp, so the flattened band is <= 32.
+ #define MMVF_MAX_BATCH_SIZE_FLAT (MMVF_MAX_BATCH_SIZE * 4)
+ 
++// mul_mat_vec_f's plain dot (no fusion, F32 src1, F32 or BF16 weights) and its multi-warp reduction, as device helpers
++// that mul_mat_vec_f itself runs: the router + topk-moe fold (topk-moe.cu) calls the same two, so its logits are the
++// same instructions on the same values (FMA contraction and order cannot drift apart).  Thread tid of a block_size-wide
++// row; sumf starts at 0.
++template <typename T, int ncols_dst, int block_size>
++static __device__ __forceinline__ void ggml_cuda_mmvf_dot(const T * GGML_CUDA_RESTRICT x, const float * GGML_CUDA_RESTRICT y,
++        const int ncols2, const int stride_col_y2, const int tid, float (&sumf)[ncols_dst]) {
++    const float2 * y2 = (const float2 *) y;
++    if constexpr (std::is_same_v<T, float>) {
++        const float2 * x2 = (const float2 *) x;
++#pragma unroll 4
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const float2 tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = y2[j*stride_col_y2 + col2];
++                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++            }
++        }
++    } else {
++        static_assert(std::is_same_v<T, nv_bfloat16>, "ggml_cuda_mmvf_dot: F32 and BF16 weights only");
++//TODO: add support for ggml_cuda_mad for hip_bfloat162
++#if defined(GGML_USE_HIP)
++        const int * x2 = (const int *) x;
++#pragma unroll 4
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const int tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
++                const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
++                ggml_cuda_mad(sumf[j], tmpx0, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx1, tmpy.y);
++            }
++        }
++#else
++        const nv_bfloat162 * x2 = (const nv_bfloat162 *) x;
++        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
++            const nv_bfloat162 tmpx = x2[col2];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
++                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
++                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
++            }
++        }
++#endif // defined(GGML_USE_HIP)
++    }
++}
++
++// The cross-warp reduction of a block_size > warp_size row without fusion: every column's warp butterfly, then warp 0
++// butterflies the per-warp sums (0 past the warps).  One column: through buf_iw (warp_size floats, zero past the warps
++// on entry), as the fused arm does it.  Several: one exchange for all columns instead of two barriers per column.
++// Afterwards lane j < warp_size holds every column's sum.
++template <int ncols_dst, int block_size>
++static __device__ __forceinline__ void ggml_cuda_mmvf_reduce(float (&sumf)[ncols_dst], float * buf_iw, const int tid) {
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    static_assert(block_size > warp_size, "a single-warp row has no cross-warp reduction");
++    if constexpr (ncols_dst > 1) {
++        GGML_UNUSED(buf_iw);
++        __shared__ float buf_cols[ncols_dst][warp_size];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
++            // capability, applied to the delivery's batched exchange), so one write per warp
++            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
++            if (tid % warp_size == 0) {
++                buf_cols[j][tid/warp_size] = sumf[j];
++            }
++        }
++        __syncthreads();
++        if (tid < warp_size) {
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                // ncols_dst > 1 by construction here, so every one of the first ncols_dst lanes is a consumer
++                sumf[j] = warp_reduce_sum<warp_size>(tid < block_size/warp_size ? buf_cols[j][tid] : 0.0f);
++            }
++        }
++    } else {
++        sumf[0] = warp_reduce_sum<warp_size, true>(sumf[0]);
++        // one write per warp
++        if (tid % warp_size == 0) {
++            buf_iw[tid/warp_size] = sumf[0];
++        }
++        __syncthreads();
++        if (tid < warp_size) {
++            sumf[0] = buf_iw[tid];
++            sumf[0] = warp_reduce_sum<warp_size, true>(sumf[0]);
++        }
++        __syncthreads();
++    }
++}
++
+ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+     const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const ggml_cuda_mm_fusion_args_device * gb = nullptr);
+ 
 diff --git a/ggml/src/ggml-cuda/mmvq-moe.cu b/ggml/src/ggml-cuda/mmvq-moe.cu
 new file mode 100644
 index 000000000..18a8df381

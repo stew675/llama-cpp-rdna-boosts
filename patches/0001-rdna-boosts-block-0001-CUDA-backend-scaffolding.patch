@@ -1,4 +1,4 @@
-From ffae0153e0e5718ce4c6675f4092d63b0c932cbb Mon Sep 17 00:00:00 2001
+From db54cc19170c72f99b8e553f0ba58bdacf77dfd3 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:44 -0600
 Subject: [PATCH 01/20] rdna-boosts: block 0001: CUDA backend scaffolding:
@@ -53,7 +53,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA
  ggml/src/ggml-cpu/ops.h                       |    4 +
  ggml/src/ggml-cpu/repack.cpp                  |    3 +
  ggml/src/ggml-cpu/spacemit/ime.cpp            |    1 +
- ggml/src/ggml-cuda/common-context.cuh         | 1140 ++++++++
+ ggml/src/ggml-cuda/common-context.cuh         | 1141 ++++++++
  ggml/src/ggml-cuda/common-math.cuh            |    9 +
  ggml/src/ggml-cuda/common-rdna-dev.cuh        |   13 +
  ggml/src/ggml-cuda/common-rdna-host.cuh       |  155 +
@@ -135,7 +135,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): the CUDA
  src/llama-model-loader.h                      |    3 +
  src/llama-model.h                             |    5 +
  tools/server/server-context.cpp               |   14 +-
- 96 files changed, 10694 insertions(+), 240 deletions(-)
+ 96 files changed, 10695 insertions(+), 240 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cu
  create mode 100644 ggml/src/ggml-cuda/cpy-batch.cuh
  create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cu
@@ -1743,7 +1743,7 @@ index 0d6a798fd..6b0044e3d 100644
  
  static const char * ggml_backend_cpu_riscv64_spacemit_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
-index c7f7e5abb..f9576fb4a 100644
+index c7f7e5abb..961adb399 100644
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -82,6 +82,9 @@ struct ggml_cuda_device_info {
@@ -1819,7 +1819,7 @@ index c7f7e5abb..f9576fb4a 100644
  
  // backend interface
  
-@@ -156,14 +203,155 @@ struct ggml_tensor_extra_gpu {
+@@ -156,14 +203,156 @@ struct ggml_tensor_extra_gpu {
  // defined in graph.cuh
  struct ggml_cuda_graph;
  struct ggml_cuda_stream_context;
@@ -1903,7 +1903,7 @@ index c7f7e5abb..f9576fb4a 100644
 +
 +
 +static inline bool ggml_cuda_grid_stall_pad(const dim3 & grid, const dim3 & block,
-+                                            const char * site = nullptr, const int64_t pad_blocks = 1) {
++                                            const char * site = nullptr, const int64_t pad_blocks = 1, const bool quiet = false) {
 +#if defined(GGML_USE_HIP)
 +    // -1 unset: RDNA4 only (the arch test is below, so only a launch that would really pad reads the device);
 +    //  0: off on every arch;  otherwise: forced on every arch (an A/B or a box whose stall is not RDNA4).
@@ -1930,13 +1930,13 @@ index c7f7e5abb..f9576fb4a 100644
 +    if (nblk_pad % 256 == 0 || (nblk_pad * nthr) % 65536 == 0) {
 +        // A one-step pad adds a multiple of 256 blocks (a grid.x that is itself one): this launch cannot be padded
 +        // off the stall without adding a dimension, so do not spend an empty block row on it.
-+        if (debug) {
++        if (debug && !quiet) {
 +            GGML_LOG_INFO("grid-stall-pad: %s grid=(%u,%u,%u) %lld blocks: NO pad possible (+%lld keeps the multiple)\n",
 +                          site ? site : "?", grid.x, grid.y, grid.z, (long long) nblk, (long long) pad_blocks);
 +        }
 +        return false;
 +    }
-+    if (debug) {
++    if (debug && !quiet) {
 +        GGML_LOG_INFO("grid-stall-pad: %s grid=(%u,%u,%u) block=(%u,%u,%u): %lld -> %lld blocks\n",
 +                      site ? site : "?", grid.x, grid.y, grid.z,
 +                      block.x, block.y, block.z, (long long) nblk, (long long) nblk_pad);
@@ -1947,6 +1947,7 @@ index c7f7e5abb..f9576fb4a 100644
 +    GGML_UNUSED(block);
 +    GGML_UNUSED(site);
 +    GGML_UNUSED(pad_blocks);
++    GGML_UNUSED(quiet);
 +    return false;
 +#endif // defined(GGML_USE_HIP)
 +}
@@ -1975,7 +1976,7 @@ index c7f7e5abb..f9576fb4a 100644
  
  // defined in internal-ops.cuh
  struct ggml_cuda_internal_async;
-@@ -192,6 +380,12 @@ struct ggml_backend_cuda_context {
+@@ -192,6 +381,12 @@ struct ggml_backend_cuda_context {
      std::string name;
      cudaEvent_t copy_event = nullptr;
  
@@ -1988,7 +1989,7 @@ index c7f7e5abb..f9576fb4a 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-@@ -202,6 +396,14 @@ struct ggml_backend_cuda_context {
+@@ -202,6 +397,14 @@ struct ggml_backend_cuda_context {
  
      int curr_stream_no = 0;
  
@@ -2003,7 +2004,7 @@ index c7f7e5abb..f9576fb4a 100644
  
      // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
      std::vector<ggml_tensor *> convert_written;
-@@ -226,12 +428,16 @@ struct ggml_backend_cuda_context {
+@@ -226,12 +429,16 @@ struct ggml_backend_cuda_context {
      // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
      // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
      std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
@@ -2020,7 +2021,7 @@ index c7f7e5abb..f9576fb4a 100644
  
      // Check if any CUDA graph is enabled for this context (used by kernels that need to know
      // if graphs are in use without having access to the specific graph key)
-@@ -243,12 +449,754 @@ struct ggml_backend_cuda_context {
+@@ -243,12 +450,754 @@ struct ggml_backend_cuda_context {
  
      explicit ggml_backend_cuda_context(int device);
  
@@ -2775,7 +2776,7 @@ index c7f7e5abb..f9576fb4a 100644
  
      ~ggml_backend_cuda_context();
  
-@@ -274,6 +1222,7 @@ struct ggml_backend_cuda_context {
+@@ -274,6 +1223,7 @@ struct ggml_backend_cuda_context {
              if (cublas_workspace_sizes[device] == 0) {
  #if defined(GGML_USE_HIP)
                  cublas_workspace_sizes[device] = 32 * 1024 * 1024;
@@ -2783,7 +2784,7 @@ index c7f7e5abb..f9576fb4a 100644
  #else
                  const int cc = ggml_cuda_info().devices[device].cc;
                  cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
-@@ -281,6 +1230,18 @@ struct ggml_backend_cuda_context {
+@@ -281,6 +1231,18 @@ struct ggml_backend_cuda_context {
              }
              CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
              CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
@@ -2802,7 +2803,7 @@ index c7f7e5abb..f9576fb4a 100644
  #endif
          }
          return cublas_handles[device][curr_stream_no];
-@@ -299,6 +1260,122 @@ struct ggml_backend_cuda_context {
+@@ -299,6 +1261,122 @@ struct ggml_backend_cuda_context {
      // pool
      std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
  
@@ -2925,7 +2926,7 @@ index c7f7e5abb..f9576fb4a 100644
      static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
  
      ggml_cuda_pool & pool(int device) {
-@@ -312,3 +1389,66 @@ struct ggml_backend_cuda_context {
+@@ -312,3 +1390,66 @@ struct ggml_backend_cuda_context {
          return pool(device);
      }
  };
