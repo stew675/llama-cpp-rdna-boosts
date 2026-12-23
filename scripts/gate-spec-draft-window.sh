@@ -33,6 +33,10 @@
 #   HARD  * every request answers on both arms (the #264 failure is a HTTP 500 on the second slot)
 #   HARD  * no `GGML_ASSERT` / abort in either log, and the kernel journal clean over this gate's own window
 #           (`check-gpu-faults.sh --since <the gate's start>`, issue #294; `--no-faults` skips it)
+#   HARD  * a `failed to find a memory slot` warning is only accepted when the server recovers from it in
+#           the same log (the lazy-idle-slots default saves and clears the other resident slot and retries,
+#           `making room in the KV cache` / `purging slot`); a standalone warning -- the #264/#297 failure
+#           mode, where the request itself fails -- still fails the gate
 #   HARD  * win == win0 byte for byte on every step.  The window is drafter-only: the target verifies every
 #           proposed token, so a windowed drafter can lose acceptance and can never change the text
 #   HARD  * the win arm really windowed, and windowed PER SEQUENCE: the draft reserve line must report
@@ -351,6 +355,29 @@ run_arm win0 --spec-draft-kv-window 0      || { echo "==> FAIL: the no-window ar
 
 fails=0
 
+# `failed to find a memory slot` on the TARGET is recoverable when the server immediately saves and clears
+# a resident idle slot and retries (the lazy-idle-slots default; on this gate's 2-slot 8192-cell unified
+# cache the two >4k prompts cannot both stay resident).  Accept only a warning with that recovery line in
+# the next lines; a standalone one (the #264/#297 defect) still fails.  The multimodal arms below keep the
+# strict check -- they run ONE slot, so no idle slot can explain a failure there.
+check_memory_slot_warnings() {
+    local arm="$1" log="$2"
+    local ln hits=0 bad=0
+    while read -r ln; do
+        [ -n "$ln" ] || continue
+        hits=$((hits + 1))
+        if ! sed -n "$((ln + 1)),$((ln + 20))p" "$log" |
+                grep -qE 'making room in the KV cache|purging slot'; then
+            echo "FAIL  $arm: $(sed -n "${ln}p" "$log" | sed 's/^.*\(failed to find\)/\1/') (no idle-slot clear/retry followed)"
+            bad=$((bad + 1))
+        fi
+    done < <(grep -n 'failed to find a memory slot' "$log" 2>/dev/null | cut -d: -f1)
+    if [ "$hits" -gt 0 ] && [ "$bad" -eq 0 ]; then
+        echo "INFO  $arm: $hits 'failed to find a memory slot' warning(s), each recovered by an idle-slot save-and-clear retry"
+    fi
+    [ "$bad" -eq 0 ]
+}
+
 for arm in win win0; do
     log="$KEEPOUT/$arm/log.txt"
     if grep -qE "GGML_ASSERT|terminate called|Segmentation fault" "$log"; then
@@ -358,8 +385,7 @@ for arm in win win0; do
         grep -m1 -E "GGML_ASSERT|terminate called|Segmentation fault" "$log" | sed 's/^/      /'
         fails=$((fails + 1))
     fi
-    if grep -q "failed to find a memory slot" "$log"; then
-        echo "FAIL  $arm: $(grep -m1 'failed to find a memory slot' "$log" | sed 's/^.*\(failed to find\)/\1/')"
+    if ! check_memory_slot_warnings "$arm" "$log"; then
         fails=$((fails + 1))
     fi
 done

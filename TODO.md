@@ -40,8 +40,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
-| **486** | `gate-loop-layer-split` section B positive control: `LLAMA_LAYER_WEIGHTS=0` printed no cross-device FA warning on the new base while placement bytes/`-ngl`/`-ts`/text PASS | gate policy / positive control | **OPEN** — either the fused-op probe warning path changed on `6a72ead81` or the control needs updating; placement and text assertions are green — §486 |
-| **487** | `gate-spec-draft-window` logs a benign `failed to find a memory slot for batch of size 2048` warning in both arms while all 6 text, multimodal ring and auto-policy checks PASS | gate policy / genuine investigation | **OPEN** — determine whether the warning is harmless retry noise or a scheduler regression, then narrow the hard grep oracle or fix scheduling — §487 |
 | **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
 | **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
 | **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
@@ -185,47 +183,6 @@ then the existing GCN-only invariant is the deliverable default.  **Re-entry:** 
 an upstream change that alters the sparse-tile guards.
 
 **Record.** `DECISIONS.md` D407; `TODO.md` #484; r579 worklog entry (261221.001).
-
-### 486. `gate-loop-layer-split` section B positive control has no cross-device FA warning on the new base
-
-**What the row is.** `scripts/gate-loop-layer-split.sh` on Inkling-2-Mini Q8_0 (two devices `-sm layer`) checks
-(A) every repeated-layer cache slot sits on its weights' device and the smaller card carries >= 25 % of the
-larger card's bytes, (B) the fused-op probe prints no cross-device Flash-Attention warning on the fixed arm and
-at least one warning on the `LLAMA_LAYER_WEIGHTS=0` kill-switch control, (C) `-ngl`/`-ts` count weight layers,
-(D) the two placements read one text, (E) GPU journal clean.  On final tree `075df07d` sections A (87 % vs 1 %
-bytes), C (`offloaded 13/25`, partition match), D (identical text), and E PASS; section B's fixed arm reports
-Flash Attention enabled with 0 warnings, but the kill-switch arm also reports 0 warnings, failing only the
-non-vacuity control.  The r579 release recorded it as REPORTED.
-
-**Evidence.** `WORKLOG.md` 261221.001; `/tmp/tmp.RFLFq3mQcZ` logs (gate run); `MANIFESTS.md` gate 55;
-`INVARIANTS.md` r427.
-
-**Next action.** Determine why the `LLAMA_LAYER_WEIGHTS=0` placement no longer reaches the cross-device FA probe
-warning on `6a72ead81` (compare `resolve_fused_ops`/`dev_layer` probe behavior and the warning condition in
-`src/llama-context.cpp` against r578), then either update the positive-control oracle to a reachable mechanism or
-fix the probe so the control is non-vacuous.  **Re-entry:** a change to the repeated-layer layer split, the
-fused-op probe, or the FA device resolution warning.
-
-**Record.** `TODO.md` #486; r579 gate evidence (REPORTED).
-
-### 487. `gate-spec-draft-window` logs `failed to find a memory slot for batch of size 2048` while all checks pass
-
-**What the row is.** On final tree `075df07d`, `scripts/gate-spec-draft-window.sh` PASSes all 6 `win == win0`
-text arms, the multimodal ring fallback, the auto-policy/startup arms, the per-sequence cache sizing and the GPU
-journal, but its hard log grep (`failed to find a memory slot`) fires in both `win` and `win0` target logs
-(`batch of size 2048`).  The requests all answered successfully (`steps.json` has `error: null`), so the line is
-currently either a harmless slot-placement retry warning or an unreported scheduler issue; the gate treats it as
-a hard failure, making the gate RED despite green functional checks.  The r579 release recorded it as REPORTED.
-
-**Evidence.** `WORKLOG.md` 261221.001; `/tmp/tmp.tbXQyZTm0k/{win,win0}/log.txt`; `MANIFESTS.md` gate 17;
-`INVARIANTS.md` r200/r218/r246.
-
-**Next action.** Reproduce the warning with `-lv 4`/`GGML_SCHED_DEBUG` on the 2-slot unified-cache shape, identify
-which context/slot attempt logs it and whether a fallback succeeds, then either fix the scheduler path (or
-suppress an expected retry line) or narrow the gate's hard oracle while keeping the text/ring/acceptance checks.
-**Re-entry:** any change to `gate-spec-draft-window`, `--spec-draft-kv-window`, or unified-KV slot placement.
-
-**Record.** `TODO.md` #487; r579 gate evidence (REPORTED).
 
 ### 488. `gate-park-idle-slots` `E != E1` pre-existing failure on the pinned host-expert shape
 
