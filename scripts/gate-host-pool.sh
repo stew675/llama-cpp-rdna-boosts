@@ -364,8 +364,9 @@ kld_ok()   { awk -v m="${1:-1e9}" -v t="${2:--1}" -v mm="$KLD_MEAN_MAX" -v tt="$
                  'BEGIN{exit !(m + 0 <= mm + 0 && t + 0 >= tt + 0)}'; }
 # The perplexity run must itself be a MIXTURE: the latch fired and a pre-latch pool still serves.  A
 # rolled-back fill (`FAILED fills`) is the per-table-ring shape; with the default shared per-device bounce
-# ring its pre-latch entries serve every table after the latch, so zero failed fills is legitimate as long
-# as the latch line is present and the pre-latch pool serves fills (the latch itself is the non-vacuity).
+# ring its pre-latch entries can serve every table after the latch, but on this shape that ring pre-allocates
+# in prefill and never grows, so the compare arm pins the per-table ring too and requires the latch line plus
+# a pre-latch pool fill.
 kld_mixture() {
     local p
     p="$(grep -o '[0-9][0-9]* expert fills were served from a host pool' "$KEEPOUT/kld-compare.log" | tail -1 | sed 's/ .*//')"
@@ -393,7 +394,7 @@ run_arm fail   MOE_HOST_POOL_FILL_FAULT=1 || exit 2
 run_arm late   MOE_HOST_POOL_FILL_FAULT=late || exit 2
 run_arm sink     MOE_HOST_POOL_SINK=1 || exit 2
 run_arm sinkfail MOE_HOST_POOL_SINK=1 MOE_HOST_POOL_SINK_FAULT=1 || exit 2
-run_arm pinlate MOE_HOST_POOL_PIN_FAULT=late || exit 2
+run_arm pinlate MOE_HOST_POOL_PIN_FAULT=late MOE_HOST_POOL_SHARED_BOUNCE=0 || exit 2
 run_arm pin0    MOE_HOST_POOL_PIN=0          || exit 2
 run_arm_split tsplit        MOE_HOST_POOL_SINK=1 || exit 2
 run_arm_split tsplitnosink MOE_HOST_POOL_SINK=0 || exit 2
@@ -454,7 +455,7 @@ if [ "$FAULTS" -eq 1 ]; then
         tail -5 "$KEEPOUT/kld-record.log" | sed 's/^/      /'
     fi
     hard
-    if ! kld_run compare MOE_HOST_POOL_PIN_FAULT=late; then
+    if ! kld_run compare MOE_HOST_POOL_PIN_FAULT=late MOE_HOST_POOL_SHARED_BOUNCE=0; then
         fail "the KLD mixture run failed (see $KEEPOUT/kld-compare.log)"
         tail -5 "$KEEPOUT/kld-compare.log" | sed 's/^/      /'
     else
@@ -648,6 +649,12 @@ fi
 # latch BEFORE looking for an existing pool, so one refusal made every pool the run had already built
 # unreachable and every copy after it pageable -- the pin budget was spent and could not be used.
 hard
+# NOTE (r610): BOTH pinlate text and KLD mixture arms pin MOE_HOST_POOL_SHARED_BOUNCE=0.  With the
+# default shared per-device ring this shape pre-allocates its entries during prefill (peak 6-8,
+# 0 regrows) before `g_routed_op_seen` is set, so a later bounce grow never happens and the arm is
+# vacuous (measured on r609/r606, and on the KLD compare arm in a second r610 run).  The per-table
+# ring grows on its first post-route use and reaches the latch; the shared ring's own
+# `bounce_shared_grow_locked` latch path is not reached by this shape.
 if grep -qE 'MOE_HOST_POOL_PIN_FAULT: refusing the (shared )?pinned bounce grow' "$KEEPOUT/pinlate/err.txt"; then
     ok "pinlate: the pinned tier latched off as forced (the arm is live)"
 else

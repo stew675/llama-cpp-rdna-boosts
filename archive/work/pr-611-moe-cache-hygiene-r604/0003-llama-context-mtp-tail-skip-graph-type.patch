@@ -1,0 +1,50 @@
+From 0cf0da843017e227cb3ed0e7ef9fd8a259876d41 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 08:52:00 +0800
+Subject: [PATCH 2/2] llama-context: mtp tail skip graph type
+
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e095c476a..2ee61f864 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -25,6 +25,7 @@
+ #include "ggml-qsa.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -5644,13 +5645,27 @@ llm_graph_params llama_context::graph_params(
+                        int          lane) const {
+     sched_build = lane_sched(lane);
+     const bool skip_nextn_tail =
+-        gtype == LLM_GRAPH_TYPE_DECODER &&
++        (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
+         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+         cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+         n_outputs == 0 &&
+         nextn_tail_readback_skip_enabled() &&
+         qwen4exp_mtp_skip_tail2_enabled() &&
+         ubatch_nextn_rows_unneeded(ubatch, embd_nextn_from);
++    if (skip_nextn_tail) {
++        static std::atomic<int64_t> n_nextn_tail_skipped { 0 };
++        const int64_t n_skip = n_nextn_tail_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n_skip == 1) {
++            LLAMA_LOG_INFO("%s: LLAMA_QWEN4EXP_MTP_SKIP_TAIL2 active: skipping unused full-row layer-tail export "
++                           "(n_tokens=%u, pos=[%d..%d]; LLAMA_QWEN4EXP_MTP_SKIP_TAIL2=0 disables)\n",
++                           __func__, ubatch.n_tokens, (int) ubatch.pos[0],
++                           (int) ubatch.pos[ubatch.n_tokens - 1]);
++        } else {
++            LLAMA_LOG_DEBUG("%s: nextn_tail_skip #%lld (n_tokens=%u, pos=[%d..%d])\n",
++                            __func__, (long long) n_skip, ubatch.n_tokens,
++                            (int) ubatch.pos[0], (int) ubatch.pos[ubatch.n_tokens - 1]);
++        }
++    }
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+-- 
+2.55.0.windows.5
+

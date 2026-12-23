@@ -1,0 +1,552 @@
+From 3b1380fb71da77b3e136f286a41113f76a313ad8 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 08:52:00 +0800
+Subject: [PATCH 1/2] moe-cache, qwen4exp: zero-write heatmap hygiene & win32
+ fixes (P6 1/2)
+
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..ff84869ab 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -1498,8 +1498,11 @@ bool                                g_heat_frozen     = false; // load-only: the
+ bool                                g_heat_dead       = false; // too many soft-fails: off for this session
+ int                                 g_heat_fails      = 0;
+ int                                 g_heat_max_fails  = 3;
+-int64_t                             g_heat_debounce_s = 60;
++int64_t                             g_heat_debounce_s = 600;
++bool                                g_heat_exit_only  = false; // MOE_EXPERT_HEATMAP_EXIT_ONLY=1: save only at clean exit/teardown
++int64_t                             g_heat_min_delta  = 1024;  // MOE_EXPERT_HEATMAP_MIN_DELTA: min new routed selections for mid-run save
+ bool                                g_heat_dirty      = false;
++uint64_t                            g_heat_dirty_delta = 0;    // device-side routed selections tallied since last pull/save
+ std::chrono::steady_clock::time_point g_heat_last_save{};
+ // TODO #64.2: a FULLY RESIDENT (identity) table's decode routing is never read back, so the eager host
+ // tally never sees it.  Tally it from the device entry instead, SAMPLED - one in this many decode ops -
+@@ -2355,9 +2358,12 @@ void parse_env() {
+         }
+     }
+     g_heat_max_fails  = env_int("MOE_EXPERT_HEATMAP_MAX_FAILS", 3);
+-    g_heat_debounce_s = env_int("MOE_EXPERT_HEATMAP_DEBOUNCE_S", 60);
++    g_heat_debounce_s = env_int("MOE_EXPERT_HEATMAP_DEBOUNCE_S", 600);
++    g_heat_exit_only  = env_int("MOE_EXPERT_HEATMAP_EXIT_ONLY", 0) != 0;
++    g_heat_min_delta  = env_int("MOE_EXPERT_HEATMAP_MIN_DELTA", 1024);
+     if (g_heat_max_fails < 1)  { g_heat_max_fails = 1; }
+     if (g_heat_debounce_s < 0) { g_heat_debounce_s = 0; }
++    if (g_heat_min_delta < 0)  { g_heat_min_delta = 0; }
+     // Provisional pre-fill/seed slots: a pre-filled expert the policy has never hit is treated as an
+     // empty slot for admission (the touch doorkeeper is bypassed for it) while still serving hits.  This
+     // is what makes arbitrary load-time pre-fill behave like the empty arena PLUS its bonus hits, and it
+@@ -3537,17 +3543,66 @@ static int64_t win32_extra_slab_mib() {
+     return (int64_t) ((total > max_slab ? (total - max_slab) : 0) >> 20);
+ }
+ 
++// Minimum Windows system commit headroom (MiB) kept free below CommitLimit before refusing implicit
++// pinned growth (default 4096 MiB; 0 disables).  WDDM charges ~1:1 commit for VRAM, so pushing
++// CommitTotal close to CommitLimit triggers Windows pagefile.sys swap-write storms.
++static int64_t win32_commit_headroom_mib() {
++    static const int64_t mib = [] {
++        const int v = env_int("MOE_HOST_POOL_COMMIT_HEADROOM_MIB", 4096);
++        return v > 0 ? (int64_t) v : 0;
++    }();
++    return mib;
++}
++
+ // Live WDDM headroom check before any implicit pinned growth (auto-sized pool, bounce ring, span ring).
+ // Keeps at least `cliff_reserve_mib` (12.5% of ceiling, up to 2560 MiB -- 1352 MiB / 1.32 GiB below the
+-// 22.26 GiB empirical TDR cliff on a 64 GiB host) free below AvailableForReservation so growth stops cleanly
+-// and reuses/falls back before crossing the TDR cliff.  Caller holds `g_mutex` and a `device_guard`.
+-// A short 50 ms cache applies ONLY to recent refusals so burst stalls do not hammer D3DKMT under `g_mutex`;
+-// any request that might be allowed always runs a fresh D3DKMT query.
++// 22.26 GiB empirical TDR cliff on a 64 GiB host) free below AvailableForReservation AND at least
++// `MOE_HOST_POOL_COMMIT_HEADROOM_MIB` (default 4096 MiB) of Windows commit headroom (`ullAvailPageFile`)
++// free so growth stops cleanly and reuses/falls back before crossing the TDR cliff or thrashing
++// pagefile.sys.  Non-latching, read-only query.  Caller holds `g_mutex` and a `device_guard`.
++// A short 50 ms cache applies ONLY to recent WDDM refusals so burst stalls do not hammer D3DKMT under
++// `g_mutex`; any request that might be allowed always runs a fresh D3DKMT query.
+ static bool win32_wddm_pin_headroom_ok(size_t need_bytes,
+                                        int64_t * out_ceil_mib      = nullptr,
+                                        int64_t * out_hard_ceil_mib = nullptr,
+                                        int64_t * out_res_mib       = nullptr) {
+-    if (win32_wddm_shm_pct() <= 0 || need_bytes == 0) {
++    if (need_bytes == 0) {
++        return true;
++    }
++    const int64_t commit_headroom_mib = win32_commit_headroom_mib();
++    if (commit_headroom_mib > 0) {
++        MEMORYSTATUSEX st = {};
++        st.dwLength = sizeof(st);
++        if (GlobalMemoryStatusEx(&st)) {
++            const uint64_t avail_commit_bytes    = (uint64_t) st.ullAvailPageFile;
++            const uint64_t commit_headroom_bytes = (uint64_t) commit_headroom_mib << 20;
++            const uint64_t need_u64              = (uint64_t) need_bytes;
++            const bool     commit_overflow       = need_u64 > (0xffffffffffffffffull - commit_headroom_bytes);
++            if (commit_overflow || avail_commit_bytes < need_u64 + commit_headroom_bytes) {
++                const int64_t total_commit_mib = (int64_t) ((uint64_t) st.ullTotalPageFile >> 20);
++                const int64_t avail_commit_mib = (int64_t) (avail_commit_bytes >> 20);
++                const int64_t used_commit_mib  = total_commit_mib > avail_commit_mib
++                    ? (total_commit_mib - avail_commit_mib) : 0;
++                const int64_t hard_commit_mib  = total_commit_mib > commit_headroom_mib
++                    ? (total_commit_mib - commit_headroom_mib) : 0;
++                if (out_ceil_mib      != nullptr) { *out_ceil_mib      = total_commit_mib; }
++                if (out_hard_ceil_mib != nullptr) { *out_hard_ceil_mib = hard_commit_mib; }
++                if (out_res_mib       != nullptr) { *out_res_mib       = used_commit_mib; }
++                static bool warned_commit = false;
++                if (!warned_commit) {
++                    warned_commit = true;
++                    GGML_LOG_WARN("%s: refusing pinned allocation (%.1f MiB) to preserve Windows commit "
++                                  "headroom (avail commit %lld MiB < need %.1f MiB + %lld MiB buffer of "
++                                  "%lld MiB commit limit; MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disables)\n",
++                                  __func__, (double) need_bytes / (1024.0 * 1024.0),
++                                  (long long) avail_commit_mib, (double) need_bytes / (1024.0 * 1024.0),
++                                  (long long) commit_headroom_mib, (long long) total_commit_mib);
++                }
++                return false;
++            }
++        }
++    }
++    if (win32_wddm_shm_pct() <= 0) {
+         return true;
+     }
+     const int64_t need_mib = (int64_t) ((need_bytes + (1ull << 20) - 1) >> 20);
+@@ -4276,16 +4331,16 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             if (!g_pinned_off) {
+                 g_pinned_off       = true;
+                 g_pinned_alloc_err = cudaErrorMemoryAllocation;
+-                g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
++                g_pinned_off_why   = "Windows WDDM / commit safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT / MOE_HOST_POOL_COMMIT_HEADROOM_MIB)";
+             }
+             static bool warned_wddm_pool = false;
+             if (!warned_wddm_pool) {
+                 warned_wddm_pool = true;
+                 GGML_LOG_WARN("%s: skipping pinned host pool allocation (%.1f MiB for layer=%d role=%s) to stay "
+-                              "below the Windows WDDM TDR cliff (resident %lld MiB + need %.1f MiB > hard ceiling "
+-                              "%lld MiB of %lld MiB AvailableForReservation); %.1f MiB of the pinned tier was "
+-                              "allocated before this cutoff and the pinned tier is now closed for this run "
+-                              "(MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                              "below the Windows WDDM TDR cliff / commit limit (used %lld MiB + need %.1f MiB > hard "
++                              "ceiling %lld MiB of %lld MiB); %.1f MiB of the pinned tier was allocated before this "
++                              "cutoff and the pinned tier is now closed for this run "
++                              "(MOE_HOST_POOL_WIN32_SHM_PCT=0 / MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disable)\n",
+                               __func__, (double) alloc_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
+                               (long long) wddm_res_mib, (double) alloc_bytes / (1024.0 * 1024.0),
+                               (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib,
+@@ -5427,20 +5482,22 @@ static int bounce_shared_grow_locked(table_t & t, int replace) {
+                 if (!warned_pause) {
+                     warned_pause = true;
+                     GGML_LOG_WARN("%s: pausing shared pinned bounce ring growth (%.1f MiB on device %d) at the "
+-                                  "Windows WDDM safety ceiling (resident %lld MiB, hard ceiling %lld of %lld MiB); "
+-                                  "draining and reusing existing ring entries instead (MOE_HOST_POOL_WIN32_SHM_PCT=0 "
+-                                  "disables)\n", __func__, (double) net / (1024.0 * 1024.0), dev,
++                                  "Windows WDDM / commit safety ceiling (used %lld MiB, hard ceiling %lld of %lld MiB); "
++                                  "draining and reusing existing ring entries instead "
++                                  "(MOE_HOST_POOL_WIN32_SHM_PCT=0 / MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disable)\n",
++                                  __func__, (double) net / (1024.0 * 1024.0), dev,
+                                   (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+                 }
+                 return -2;
+             }
+             g_pinned_off       = true;
+             g_pinned_alloc_err = cudaErrorMemoryAllocation;
+-            g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
++            g_pinned_off_why   = "Windows WDDM / commit safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT / MOE_HOST_POOL_COMMIT_HEADROOM_MIB)";
+             GGML_LOG_WARN("%s: refusing shared pinned bounce ring growth (%.1f MiB on device %d) to stay below the "
+-                          "Windows WDDM TDR cliff (resident %lld MiB, hard ceiling %lld of %lld MiB); the pinned host "
+-                          "tier is now OFF for this run and fills fall back to the model mapping / pageable path "
+-                          "(MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n", __func__, (double) net / (1024.0 * 1024.0),
++                          "Windows WDDM TDR cliff / commit limit (used %lld MiB, hard ceiling %lld of %lld MiB); the "
++                          "pinned host tier is now OFF for this run and fills fall back to the model mapping / "
++                          "pageable path (MOE_HOST_POOL_WIN32_SHM_PCT=0 / MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disable)\n",
++                          __func__, (double) net / (1024.0 * 1024.0),
+                           dev, (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+             return -1;
+         }
+@@ -5733,9 +5790,9 @@ static int bounce_acquire(table_t & t) {
+                 if (!warned_bounce_reuse) {
+                     warned_bounce_reuse = true;
+                     GGML_LOG_WARN("%s: pausing pinned bounce ring growth (%.1f MiB for layer=%d role=%s) at the "
+-                                  "Windows WDDM safety ceiling (resident %lld MiB, hard ceiling %lld of %lld MiB); "
+-                                  "draining and reusing existing ring entries instead (MOE_HOST_POOL_WIN32_SHM_PCT=0 "
+-                                  "disables)\n",
++                                  "Windows WDDM / commit safety ceiling (used %lld MiB, hard ceiling %lld of %lld MiB); "
++                                  "draining and reusing existing ring entries instead "
++                                  "(MOE_HOST_POOL_WIN32_SHM_PCT=0 / MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disable)\n",
+                                   __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
+                                   (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+                 }
+@@ -5743,11 +5800,11 @@ static int bounce_acquire(table_t & t) {
+             }
+             g_pinned_off       = true;
+             g_pinned_alloc_err = cudaErrorMemoryAllocation;
+-            g_pinned_off_why   = "Windows WDDM non-local safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT)";
++            g_pinned_off_why   = "Windows WDDM / commit safety ceiling (MOE_HOST_POOL_WIN32_SHM_PCT / MOE_HOST_POOL_COMMIT_HEADROOM_MIB)";
+             GGML_LOG_WARN("%s: refusing pinned bounce ring growth (%.1f MiB for layer=%d role=%s) to stay below "
+-                          "the Windows WDDM TDR cliff (resident %lld MiB, hard ceiling %lld of %lld MiB); the "
+-                          "pinned host tier is now OFF for this run and fills fall back to the model mapping / "
+-                          "pageable path (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                          "the Windows WDDM TDR cliff / commit limit (used %lld MiB, hard ceiling %lld of %lld MiB); "
++                          "the pinned host tier is now OFF for this run and fills fall back to the model mapping / "
++                          "pageable path (MOE_HOST_POOL_WIN32_SHM_PCT=0 / MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disable)\n",
+                           __func__, (double) t.host_bytes / (1024.0 * 1024.0), t.layer, t.role.c_str(),
+                           (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+             return -1;
+@@ -7120,14 +7177,13 @@ static bool heat_file_write_atomic(const std::string & path, const std::vector<u
+ #endif
+ }
+ 
+-// Atomic staged write: `<path>.tmp.<pid>` -> fsync -> rename over `<path>`.  Fail-soft; after
+-// `g_heat_max_fails` consecutive failures persistence is off for the session.  Caller holds `g_mutex`.
+-static void heat_map_save_locked() {
++// True iff the heat-map sidecar is enabled, active, configured, and writable.  Re-checks the file's
++// read-only bit so making it read-only while a server is running freezes it before the next D2H pull
++// or disk write.  Caller holds `g_mutex`.
++static bool heat_map_writable_locked() {
+     if (!g_heat_on || g_heat_dead || !g_heat_path_set || g_heat_path.empty()) {
+-        return;
++        return false;
+     }
+-    // A frozen heat map is loaded and used to seed, but never overwritten.  The file is re-checked here
+-    // too, so making it read-only while a server is running freezes it at the next flush boundary.
+     if (g_heat_frozen || !g_heat_write_ok ||
+         heat_file_readonly(g_heat_path)) {
+         g_heat_frozen = true;
+@@ -7137,6 +7193,30 @@ static void heat_map_save_locked() {
+             GGML_LOG_INFO("%s: heat map %s is read-only; seeding from it, not updating it\n",
+                           __func__, g_heat_path.c_str());
+         }
++        return false;
++    }
++    return true;
++}
++
++// Host-side + device-side new routed selections accumulated since the last save (no GPU sync or D2H).
++// Caller holds `g_mutex`.
++static uint64_t heat_pending_delta_locked() {
++    uint64_t delta = g_heat_dirty_delta;
++    for (const table_t & t : g_tables) {
++        if ((int) t.heat.size() != t.n_experts || t.n_experts <= 0) {
++            continue;
++        }
++        for (int e = 0; e < t.n_experts; e++) {
++            delta += (uint64_t) heat_delta(t, (size_t) e);
++        }
++    }
++    return delta;
++}
++
++// Atomic staged write: `<path>.tmp.<pid>` -> fsync -> rename over `<path>`.  Fail-soft; after
++// `g_heat_max_fails` consecutive failures persistence is off for the session.  Caller holds `g_mutex`.
++static void heat_map_save_locked() {
++    if (!g_heat_dirty || !heat_map_writable_locked()) {
+         return;
+     }
+     heat_merge_into_loaded_locked();
+@@ -7153,6 +7233,9 @@ static void heat_map_save_locked() {
+             hdr.n_tables++;
+         }
+     }
++    if (hdr.n_tables == 0) {
++        return;   // never overwrite a sidecar with a header-only stub
++    }
+     buf.insert(buf.end(), (const uint8_t *) &hdr, (const uint8_t *) &hdr + sizeof(hdr));
+     for (const auto & kv : g_heat_loaded) {
+         const int         layer    = std::get<0>(kv.first);
+@@ -9931,12 +10014,18 @@ bool moe_cache_get_stats(int64_t * hits, int64_t * misses, int64_t * arena_bytes
+     if (misses != nullptr)      { *misses = m; }
+     if (arena_bytes != nullptr) { *arena_bytes = a; }
+     // wip/moe-heatmap-persistence: the debounced flush.  This is the server's per-turn seam, so a long
+-    // run writes the heat map at most once per `MOE_EXPERT_HEATMAP_DEBOUNCE_S` (default 60 s); the
+-    // process-exit flush in `moe_cache_report` is the backstop.
+-    if (g_heat_on && !g_heat_dead && g_heat_dirty) {
++    // run writes the heat map at most once per `MOE_EXPERT_HEATMAP_DEBOUNCE_S` (default 600 s) when at
++    // least `MOE_EXPERT_HEATMAP_MIN_DELTA` (default 1024; bypassed when debounce == 0) new routed
++    // selections have accumulated, or skips mid-run flushes entirely when `MOE_EXPERT_HEATMAP_EXIT_ONLY=1`;
++    // the process-exit flush in `moe_cache_report` is the backstop.
++    if (!g_heat_exit_only && g_heat_dirty && heat_map_writable_locked()) {
+         const auto now = std::chrono::steady_clock::now();
+-        if (std::chrono::duration_cast<std::chrono::seconds>(now - g_heat_last_save).count() >=
+-            g_heat_debounce_s) {
++        const bool debounce_ok =
++            std::chrono::duration_cast<std::chrono::seconds>(now - g_heat_last_save).count() >=
++            g_heat_debounce_s;
++        if (debounce_ok &&
++            (g_heat_debounce_s == 0 || g_heat_min_delta <= 0 ||
++             heat_pending_delta_locked() >= (uint64_t) g_heat_min_delta)) {
+             heat_pull_locked();
+             heat_map_save_locked();
+             g_heat_dirty = false;
+@@ -10318,7 +10407,7 @@ void moe_cache_forget_all(int device) {
+     // 32-byte stub on any run short enough that the 60 s debounce never fired (measured 2026-11-06: a 57 s
+     // llama-cli run did exactly that).  The later flush finds nothing dirty and leaves the file alone.
+     // (`report_locked` above has already done this and cleared the flag, so on the normal path this is inert.)
+-    if (g_heat_on && !g_heat_dead && g_heat_dirty) {
++    if (g_heat_dirty && heat_map_writable_locked()) {
+         heat_pull_locked();
+         heat_map_save_locked();
+         g_heat_dirty = false;
+@@ -12164,6 +12253,9 @@ void moe_cache_heat_observe(const ggml_tensor * op, const ggml_tensor * src0, co
+         return;
+     }
+     const int64_t n     = (int64_t) n_used * (int64_t) n_tok;
++    if (n > 0) {
++        g_heat_dirty_delta += (uint64_t) n * (uint64_t) weight;
++    }
+     const int     threads = 128;
+     int64_t       nb    = (n + threads - 1) / threads;
+     if (nb > 4096) {
+@@ -12219,6 +12311,7 @@ static void heat_pull_locked() {
+             }
+         }
+     }
++    g_heat_dirty_delta = 0;
+ }
+ 
+ 
+@@ -12786,8 +12879,9 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align) {
+         if (!ok) {
+             g_span_off = true;
+             GGML_LOG_WARN("%s: the coalesced prefill read is OFF for this run to stay below the Windows WDDM TDR "
+-                          "cliff (need %.1f MiB more, resident %lld MiB, hard ceiling %lld of %lld MiB); the "
+-                          "per-expert read path serves it as before (MOE_HOST_POOL_WIN32_SHM_PCT=0 disables)\n",
++                          "cliff / commit limit (need %.1f MiB more, used %lld MiB, hard ceiling %lld of %lld MiB); "
++                          "the per-expert read path serves it as before "
++                          "(MOE_HOST_POOL_WIN32_SHM_PCT=0 / MOE_HOST_POOL_COMMIT_HEADROOM_MIB=0 disable)\n",
+                           __func__, (double) (net_need > 0 ? net_need : want) / (1024.0 * 1024.0),
+                           (long long) wddm_res_mib, (long long) wddm_hard_ceil_mib, (long long) wddm_ceil_mib);
+             return nullptr;
+@@ -18273,7 +18367,12 @@ static void report_locked() {
+     // report a concentration summary, so a run shows whether the tally is populated and how peaked it
+     // is (the placement/persistence consumers need a peaked prior).
+     if (g_heat_on) {
+-        heat_pull_locked();
++        // Skip both the 288 blocking D2H copies and the disk write when read-only (`=load`),
++        // disabled, or clean (`!g_heat_dirty`).
++        const bool can_save = g_heat_dirty && heat_map_writable_locked();
++        if (can_save) {
++            heat_pull_locked();
++        }
+         // TODO #61 P3 (metric parity): `h` alone cannot say how much of the routing distribution the arena
+         // actually covers, and that is the quantity every coverage question is about.  Report, on THIS
+         // SESSION's routing (`heat_delta`, i.e. `heat` minus the part already folded into the persisted
+@@ -18320,8 +18419,10 @@ static void report_locked() {
+                               (long long) n_resident, (long long) n_expert_sl);
+             }
+         }
+-        heat_map_save_locked();   // final flush at process exit (the debounce must not lose the run)
+-        g_heat_dirty = false;     // the tallies are persisted; a later teardown flush is a no-op
++        if (can_save) {
++            heat_map_save_locked();   // final flush at process exit (the debounce must not lose the run)
++            g_heat_dirty = false;     // the tallies are persisted; a later teardown flush is a no-op
++        }
+         uint64_t total   = 0;
+         int64_t  nonzero = 0, experts = 0;
+         struct heat_top_t { uint64_t v; int layer; const char * role; int e; };
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9434d31e9..e095c476a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4087,6 +4087,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+     return false; // all sequences use backend sampling
+ }
+ 
++// LLAMA_MTP_TAIL_READBACK=0: disable the prompt-tail readback skip on both halves (this ubatch's nextn copy and
++// the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).
++static bool nextn_tail_readback_skip_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_MTP_TAIL_READBACK");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++// LLAMA_QWEN4EXP_MTP_SKIP_TAIL2=1 (default ON; =0 restores legacy): skip the unused second full-row last-layer
++// tail during MTP prefill for ubatches whose every row lies strictly below its sequence's embd_nextn_from
++// threshold (so neither host readback nor h_nextn_dev is consumed by draft-mtp).
++static bool qwen4exp_mtp_skip_tail2_enabled() {
++    static const bool enabled = [] {
++        const char * e = getenv("LLAMA_QWEN4EXP_MTP_SKIP_TAIL2");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return enabled;
++}
++
++// set_embeddings_nextn_from: true when every row in an unmasked ubatch is a non-vision token strictly below its
++// sequence's threshold, so neither draft-mtp ingestion nor pending_h will ever read any h_nextn row of this
++// ubatch.  Embedding (vision) rows never qualify: under M-RoPE the text after an image resumes at a jumped
++// section-0 position, so the last image row can be the h(p - 1) of an ingested row.
++static bool ubatch_nextn_rows_unneeded(const llama_ubatch & ub, const llama_pos * embd_nextn_from) {
++    if (ub.n_tokens == 0 || ub.pos == nullptr || ub.n_seq_id == nullptr || ub.seq_id == nullptr) {
++        return false;
++    }
++    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
++        if (ub.type ? ub.type[i] != 0 : ub.token == nullptr) {
++            return false;
++        }
++        if (ub.n_seq_id[i] <= 0) {
++            return false;
++        }
++        for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
++            const llama_seq_id s = ub.seq_id[i][j];
++            if (s < 0 || s >= LLAMA_MAX_SEQ || ub.pos[i] >= embd_nextn_from[s]) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
+ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // the draft context's second scheduler is swapped into `sched` only while this call runs
+     struct sched_alt_restore {
+@@ -4340,10 +4386,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // the MTP hook's early return, which is what stops llama_get_embeddings_nextn() from draining the backends).  That
+     // is the pre-r118 behaviour with LLAMA_MTP_INGEST_TAIL still set.  Bisect/debug kill-switch; the skip is on by
+     // default, and without LLAMA_MTP_INGEST_TAIL no row's threshold is above 0, so it cannot trigger.
+-    static const bool nextn_readback_skip = [] {
+-        const char * e = getenv("LLAMA_MTP_TAIL_READBACK");
+-        return e == nullptr || atoi(e) != 0;
+-    }();
++    const bool nextn_readback_skip = nextn_tail_readback_skip_enabled();
+ 
+     // complete the async device->host readbacks issued for one ubatch
+     auto sync_readback = [&](ggml_tensor * t, ggml_backend_sched_t sched_x) {
+@@ -4564,17 +4607,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             // are extracted at all, so a decode without them (every non-MTP run) is untouched.
+             bool nextn_unneeded = false;
+             if (nextn_rows && !masked && nextn_readback_skip) {
+-                nextn_unneeded = true;
+-                for (uint32_t i = 0; i < ub.n_tokens && nextn_unneeded; ++i) {
+-                    if (ub.type ? ub.type[i] != 0 : ub.token == nullptr) {
+-                        nextn_unneeded = false;
+-                        break;
+-                    }
+-                    for (int32_t j = 0; j < ub.n_seq_id[i] && nextn_unneeded; ++j) {
+-                        const llama_seq_id s = ub.seq_id[i][j];
+-                        nextn_unneeded = s >= 0 && s < LLAMA_MAX_SEQ && ub.pos[i] < embd_nextn_from[s];
+-                    }
+-                }
++                nextn_unneeded = ubatch_nextn_rows_unneeded(ub, embd_nextn_from);
+             }
+ 
+             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+@@ -4863,17 +4896,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             // are extracted at all, so a decode without them (every non-MTP run) is untouched.
+             bool nextn_unneeded = false;
+             if (nextn_rows && !masked && nextn_readback_skip) {
+-                nextn_unneeded = true;
+-                for (uint32_t i = 0; i < ubatch.n_tokens && nextn_unneeded; ++i) {
+-                    if (ubatch.type ? ubatch.type[i] != 0 : ubatch.token == nullptr) {
+-                        nextn_unneeded = false;
+-                        break;
+-                    }
+-                    for (int32_t j = 0; j < ubatch.n_seq_id[i] && nextn_unneeded; ++j) {
+-                        const llama_seq_id s = ubatch.seq_id[i][j];
+-                        nextn_unneeded = s >= 0 && s < LLAMA_MAX_SEQ && ubatch.pos[i] < embd_nextn_from[s];
+-                    }
+-                }
++                nextn_unneeded = ubatch_nextn_rows_unneeded(ubatch, embd_nextn_from);
+             }
+ 
+             // the device buffer replaces the host extraction when it is active (build_h_nextn_dev(), #31927)
+@@ -5511,6 +5534,9 @@ ggml_cgraph * llama_context::graph_reserve(
+ 
+     auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), lane);
+ 
++    // Keep the worst-case reserve graph at the full-row nextn tail so the reserved compute buffer is unchanged.
++    gparams.nextn_tail_skip = false;
++
+     // The derived kq mask is a *per-batch* optimization, so a batch it cannot serve allocates the
+     // packed mask, n_kv*n_tokens*2 bytes - and at a deep context that is hundreds of MiB, which a
+     // reserve measured with the derived form on does not contain.  The first such batch then has to
+@@ -5617,6 +5643,14 @@ llm_graph_params llama_context::graph_params(
+                           llm_graph_type   gtype,
+                        int          lane) const {
+     sched_build = lane_sched(lane);
++    const bool skip_nextn_tail =
++        gtype == LLM_GRAPH_TYPE_DECODER &&
++        cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
++        cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
++        n_outputs == 0 &&
++        nextn_tail_readback_skip_enabled() &&
++        qwen4exp_mtp_skip_tail2_enabled() &&
++        ubatch_nextn_rows_unneeded(ubatch, embd_nextn_from);
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+@@ -5633,6 +5667,7 @@ llm_graph_params llama_context::graph_params(
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
++        /*.nextn_tail_skip =*/ skip_nextn_tail,
+         /*.w_scales    =*/ &model.w_scales,
+         /*.samplers    =*/ sampling.samplers,
+         /*.mtp_draft   =*/ mtp_draft_full ? nullptr : mtp_draft.get(),
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 71e1e48ab..56917ce06 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1967,6 +1967,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     layer_inp_src    (params.layer_inp_src),
+     h_nextn_dev      (params.h_nextn_dev),
+     h_nextn_src      (params.h_nextn_src),
++    nextn_tail_skip  (params.nextn_tail_skip),
+     w_scales         (params.w_scales),
+     samplers         (params.samplers),
+     mtp_draft        (params.mtp_draft),
+@@ -5096,7 +5097,7 @@ void llm_graph_context::build_layer_inp_dev() const {
+ 
+ void llm_graph_context::build_h_nextn_dev() const {
+     ggml_tensor * src = res->t_h_nextn;
+-    if (h_nextn_dev == nullptr || src == nullptr) {
++    if (h_nextn_dev == nullptr || src == nullptr || nextn_tail_skip) {
+         return;
+     }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4f99af95b..52db74acc 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -971,6 +971,7 @@ struct llm_graph_params {
+     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
++    bool nextn_tail_skip        = false;   // skip unmasked full-row nextn tail & device write when every row is unneeded
+     const llama_weight_scales * w_scales = nullptr;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+@@ -1076,8 +1077,9 @@ struct llm_graph_params {
+             cparams.causal_attn             == other.cparams.causal_attn             &&
+             layer_inp_dev == other.layer_inp_dev &&
+             layer_inp_src == other.layer_inp_src &&
+-            h_nextn_dev   == other.h_nextn_dev   &&
+-            h_nextn_src   == other.h_nextn_src   &&
++            h_nextn_dev     == other.h_nextn_dev     &&
++            h_nextn_src     == other.h_nextn_src     &&
++            nextn_tail_skip == other.nextn_tail_skip &&
+             model == other.model &&
+             // (`arch` is not compared any more: the model pointer above already implies it, #31733)
+             gtype == other.gtype &&
+@@ -1272,6 +1274,7 @@ struct llm_graph_context {
+     ggml_tensor * layer_inp_src;
+     ggml_tensor * h_nextn_dev;
+     ggml_tensor * h_nextn_src;
++    const bool nextn_tail_skip;
+     const llama_weight_scales * w_scales;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index ccda12282..bd7d462ea 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1465,7 +1465,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         // depends on the batch width).  A decode/verify batch drops no rows
+         // (n_outputs == n_tokens), so nothing is duplicated there.
+         const bool mtp_export_defer = il == n_layer - 1 && inp_out_ids &&
+-                cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && n_outputs < n_tokens;
++                cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
++                n_outputs < n_tokens && !params.nextn_tail_skip;
+ 
+         ggml_tensor * res_hc_full = nullptr;
+         ggml_tensor * cur_full    = nullptr;
+-- 
+2.55.0.windows.5
+

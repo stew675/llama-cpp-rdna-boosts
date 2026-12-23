@@ -1,0 +1,116 @@
+From 2c6099f35cfc2f21fe4c45fb260189858cd28378 Mon Sep 17 00:00:00 2001
+From: w3a <w3a@local>
+Date: Wed, 23 Dec 2026 08:52:40 +0800
+Subject: [PATCH] ggml-cuda: fix decode H2D MiB/token telemetry denominator
+
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..3e71b77e7 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -268,6 +268,7 @@ struct table_t {
+ 
+     int64_t     clock       = 0;        // routed ids seen by this table's accesses (every (token, slot) id)
+     int64_t     last_decay  = 0;
++    int64_t     dec_calls   = 0;        // W3-2 telemetry: decode policy calls this table actually ran
+     // MOE_EXPERT_CACHE_DECAY_PER_CALL: the decay clock, advanced once per decode policy call by n_used (one token's
+     // routed ids) whatever the call's width (decay_call_locked)
+     int64_t     dclock      = 0;
+@@ -1520,6 +1521,27 @@ std::atomic<int64_t>                g_heat_prefill_ops{0};
+ std::atomic<int64_t>                g_band_ops{0};
+ // The same census's denominator, snapshotted at sizing (see `alloc_all_locked`).
+ std::atomic<int64_t>                g_band_n_tables{0};
++// Decode-band TOKEN census (telemetry fix): `g_band_ops` is counted where the op is DISPATCHED, which a
++// replayed CUDA graph skips, so it counts graph captures rather than tokens and inflates MiB/token.  The cache's
++// host policy runs once per table per decode call (graph replay or not: driven by the scheduler's per-split
++// hooks) and knows the call's width, so `decode_tok_note_locked` sums `n_tok` per table.  Dividing by the number
++// of tables that ran the policy gives the run's token count.  Identity (fully resident) tables never run the
++// policy and are part of neither sum.
++int64_t                             g_decode_tok_sum         = 0;   // sum over (table, decode call) of the call's n_tok
++int64_t                             g_decode_call_sum        = 0;   // (table, decode call) pairs
++int64_t                             g_decode_tok_tables      = 0;   // distinct tables that ran the decode policy
++// One decode policy call of width `n_tok` ran on `t`.  Caller holds `g_mutex`.
++static inline void decode_tok_note_locked(table_t & t, int64_t n_tok) {
++    if (n_tok <= 0) {
++        return;
++    }
++    if (t.dec_calls == 0) {
++        g_decode_tok_tables++;
++    }
++    t.dec_calls++;
++    g_decode_call_sum++;
++    g_decode_tok_sum += n_tok;
++}
+ 
+ // ---------------------------------------------------------------------------------------------
+ // TODO #61 P1: the offline routing trace, `MOE_EXPERT_TRACE=<path>`.  Opt-in diagnostic (never
+@@ -16424,6 +16446,8 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     t.remap_n_tok  = n_tok;
+     g_takeover++;
+     set_taken_cpy_locked(t, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
++    // W3-2 telemetry: only a call that actually took over (no decline above) counts its width in the census.
++    decode_tok_note_locked(t, n_tok);
+     return true;
+ }
+ 
+@@ -16673,6 +16697,11 @@ static bool devremap_prep_locked(table_t & t, void * stream) {
+         if (t.fill_failed || t.arena == nullptr || t.slots <= 0) {
+             return false;
+         }
++        // W3-2 telemetry: the lag routing is token-major (`lag_nused` ids per token); count it only after the
++        // table survived the policy check above.
++        if (lag_nused > 0 && (n % lag_nused) == 0) {
++            decode_tok_note_locked(t, n / lag_nused);
++        }
+     }
+     // 2. The device map, re-uploaded only after a residency change.
+     const bool submirror = !devremap_cold_ok_locked(t);
+@@ -16935,6 +16964,8 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         device_guard dg_rep(t.device);
+         if (devremap_submirror_miss_repair_locked(t, weight_cpy, id, n_used, n_tok, stream)) {
+             g_devremap_submirror_repairs++;
++            // W3-2 telemetry: only a call this path completed (a failed one is re-run and counted then).
++            decode_tok_note_locked(t, n_tok);
+             return true;
+         }
+         g_devremap_submirror_fallbacks++;
+@@ -17095,6 +17126,8 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+     }
+     if (!job_bad[0] && devremap_submirror_miss_repair_locked(t, weight_cpy, id, n_used, n_tok, stream)) {
+         g_devremap_submirror_repairs++;
++        // W3-2 telemetry: only a call this path completed (a failed one is re-run and counted then).
++        decode_tok_note_locked(t, n_tok);
+         return true;
+     }
+     g_devremap_submirror_fallbacks++;
+@@ -18608,15 +18641,24 @@ static void report_locked() {
+         // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
+         // table set (which the model teardown has already freed by the time this report runs).
+         const int64_t n_band_tables = g_band_n_tables.load(std::memory_order_relaxed);
+-        const int64_t tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
++        const int64_t band_tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
++        // W3-2: `g_band_ops` is counted at op DISPATCH, which a replayed CUDA graph skips, so under graph replay it
++        // counts captures (measured ~20 over a whole run) and inflated MiB/token ~40x.  The decode policy's own
++        // census runs once per table per decode call whatever the graph does; prefer it whenever it saw anything.
++        const int64_t policy_tokens = g_decode_tok_tables > 0 ? g_decode_tok_sum / g_decode_tok_tables : 0;
++        const int64_t policy_calls  = g_decode_tok_tables > 0 ? g_decode_call_sum / g_decode_tok_tables : 0;
++        const int64_t tokens = policy_tokens > 0 ? policy_tokens : band_tokens;
+         GGML_LOG_INFO("%s: expert access: hits=%lld fills=%lld colds=%lld (hit=%.2f%% fill=%.2f%% cold=%.2f%%)\n",
+                       __func__, (long long) g_acc_hits, (long long) g_acc_fills, (long long) g_acc_colds,
+                       100.0 * (double) g_acc_hits / (double) acc, 100.0 * (double) g_acc_fills / (double) acc,
+                       100.0 * (double) g_acc_colds / (double) acc);
+-        GGML_LOG_INFO("%s: expert H2D traffic: fills=%.1f MiB cold-reads=%.1f MiB total=%.1f MiB over ~%lld tokens = %.2f MiB/token\n",
++        GGML_LOG_INFO("%s: expert H2D traffic: fills=%.1f MiB cold-reads=%.1f MiB total=%.1f MiB over ~%lld tokens = %.2f MiB/token"
++                      " [token source: %s; decode calls ~%lld; dispatch-census estimate ~%lld tokens]\n",
+                       __func__, (double) g_fill_bytes / (1024 * 1024), (double) g_cold_bytes / (1024 * 1024),
+                       (double) bytes / (1024 * 1024), (long long) tokens,
+-                      tokens > 0 ? (double) bytes / (1024 * 1024) / (double) tokens : 0.0);
++                      tokens > 0 ? (double) bytes / (1024 * 1024) / (double) tokens : 0.0,
++                      policy_tokens > 0 ? "decode policy" : "dispatch census", (long long) policy_calls,
++                      (long long) band_tokens);
+         if (tokens > 0) {
+             GGML_LOG_INFO("%s: expert traffic per token: %.1f MiB/token = %.0f KiB/token (fills %.0f, cold %.0f)\n",
+                           __func__, (double) bytes / 1048576.0 / (double) tokens,
+-- 
+2.55.0.windows.5
+

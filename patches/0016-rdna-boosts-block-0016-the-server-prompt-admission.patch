@@ -1,4 +1,4 @@
-From fbab6f0247141f494b84d0f95bfe6558966cad28 Mon Sep 17 00:00:00 2001
+From b4556d8560e4440daeb7403ee44c3ccc7bbf3960 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -257,7 +257,7 @@ capture/replay census (direct 68, replay 75, capture 4, properties_changed 2) an
  ggml/src/ggml-cuda/mmq.cuh                    |    1 +
  ggml/src/ggml-cuda/mmvf.cu                    |    1 +
  ggml/src/ggml-cuda/mmvq-wmma.cu               |   12 +
- ggml/src/ggml-cuda/moe-expert-cache.cu        |   57 +
+ ggml/src/ggml-cuda/moe-expert-cache.cu        |   70 +-
  ggml/src/ggml-cuda/moe-expert-cache.h         |    9 +
  ggml/src/ggml-cuda/multi-ar-dynlib.cu         |  113 +
  ggml/src/ggml-cuda/multi-ar-dynlib.h          |   36 +
@@ -286,7 +286,7 @@ capture/replay census (direct 68, replay 75, capture 4, properties_changed 2) an
  tools/server/server-slot-sched.h              |   53 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |   46 +-
- 57 files changed, 12748 insertions(+), 574 deletions(-)
+ 57 files changed, 12759 insertions(+), 576 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -13980,10 +13980,10 @@ index fd8355f77..fd9d17859 100644
          cur = nxt; s = sn;
      }
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
-index 9180f4280..ba01332fb 100644
+index 6b1919db7..565071b61 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.cu
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -357,6 +357,7 @@ struct table_t {
+@@ -358,6 +358,7 @@ struct table_t {
      bool        dr_pool_ok  = false;
      const void * dr_pool_ptr = nullptr;      // sub-mirror L2 pool pointer + generation reflected in dr_map_dev
      uint64_t     dr_pool_gen = 0;
@@ -13991,7 +13991,7 @@ index 9180f4280..ba01332fb 100644
      void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
  
      // Prefill residency snapshot (PRS): a small device copy of
-@@ -1493,6 +1494,7 @@ std::string                         g_heat_path;
+@@ -1494,6 +1495,7 @@ std::string                         g_heat_path;
  std::string                         g_heat_path_fallback;   // used when the model dir is read-only
  bool                                g_heat_path_set   = false;
  bool                                g_heat_write_ok   = false; // the chosen sidecar was probed writable
@@ -13999,7 +13999,7 @@ index 9180f4280..ba01332fb 100644
  bool                                g_heat_dead       = false; // too many soft-fails: off for this session
  int                                 g_heat_fails      = 0;
  int                                 g_heat_max_fails  = 3;
-@@ -7375,6 +7377,7 @@ static void heat_map_open_locked(const char * model_path) {
+@@ -7480,6 +7482,7 @@ static void heat_map_open_locked(const char * model_path) {
          g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
          g_heat_write_ok = access(env_dir, W_OK) == 0;
      } else if (g_heat_frozen) {
@@ -14007,7 +14007,7 @@ index 9180f4280..ba01332fb 100644
          g_heat_write_ok = false;
      } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
          // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
-@@ -9475,6 +9478,48 @@ bool moe_cache_ready() {
+@@ -9580,6 +9583,48 @@ bool moe_cache_ready() {
      return g_slots_hint > 0 || g_sized;
  }
  
@@ -14056,7 +14056,7 @@ index 9180f4280..ba01332fb 100644
  // wip/umem-arena-guard: is this device's "VRAM" the same physical pool as host RAM?
  //
  // On an integrated GPU (an APU, e.g. gfx1151 / Strix Halo) `hipDeviceProp_t::totalGlobalMem` IS the
-@@ -9797,6 +9842,8 @@ static bool residency_audit_locked(int device) {
+@@ -9902,6 +9947,8 @@ static bool residency_audit_locked(int device) {
          }
          all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
      }
@@ -14065,7 +14065,7 @@ index 9180f4280..ba01332fb 100644
      if (cov != cov_m || all != all_m) {
          GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                        "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
-@@ -9883,6 +9930,9 @@ int64_t moe_cache_resident_bytes(int device) {
+@@ -9988,6 +10035,9 @@ int64_t moe_cache_resident_bytes(int device) {
      if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
          return 0;
      }
@@ -14075,7 +14075,7 @@ index 9180f4280..ba01332fb 100644
  bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
      if (gather_read != nullptr) {
          *gather_read = moe_cache_gather_read(device);
-@@ -9896,6 +9946,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
+@@ -10001,6 +10051,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t
      // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
      // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
      // mirrors' comment.
@@ -14084,7 +14084,7 @@ index 9180f4280..ba01332fb 100644
      if (covered != nullptr) { *covered = cov; }
      if (host != nullptr)    { *host    = all; }
      return all > 0;
-@@ -14329,6 +14381,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
+@@ -14445,6 +14497,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
  // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
  static void pf_read_wait(std::atomic<int> & pending) {
      pf_pool_t * P = pf_pool();
@@ -14092,7 +14092,7 @@ index 9180f4280..ba01332fb 100644
          pf_job_t * job = nullptr;
          {
              std::lock_guard<std::mutex> lk(P->m);
-@@ -14342,6 +14395,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
+@@ -14458,6 +14511,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
              continue;
          }
          std::unique_lock<std::mutex> lk(P->m);
@@ -14100,7 +14100,7 @@ index 9180f4280..ba01332fb 100644
              P->done.wait_for(lk, std::chrono::milliseconds(1));
          }
      }
-@@ -16124,6 +16178,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+@@ -16240,6 +16294,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
      // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
      // pool so a run without `--host-experts pool` pays nothing.
      if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
@@ -14108,15 +14108,34 @@ index 9180f4280..ba01332fb 100644
          g_pool_rank_done = true;
          pool_rank_from_prefill_locked();
      }
-@@ -18594,6 +18649,8 @@ static void report_locked() {
+@@ -18728,14 +18783,25 @@ static void report_locked() {
          // One census op per (layer, role, device) table per token; integer division loses at most
          // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
          // table set (which the model teardown has already freed by the time this report runs).
 +        const int64_t n_band_tables = g_band_n_tables.load(std::memory_order_relaxed);
-+        const int64_t tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
++        const int64_t band_tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
++        // W3-2: `g_band_ops` is counted at op DISPATCH, which a replayed CUDA graph skips, so under graph replay it
++        // counts captures (measured ~20 over a whole run) and inflated MiB/token ~40x.  The decode policy's own
++        // census runs once per table per decode call whatever the graph does; prefer it whenever it saw anything.
++        const int64_t policy_tokens = g_decode_tok_tables > 0 ? g_decode_tok_sum / g_decode_tok_tables : 0;
++        const int64_t policy_calls  = g_decode_tok_tables > 0 ? g_decode_call_sum / g_decode_tok_tables : 0;
++        const int64_t tokens = policy_tokens > 0 ? policy_tokens : band_tokens;
          GGML_LOG_INFO("%s: expert access: hits=%lld fills=%lld colds=%lld (hit=%.2f%% fill=%.2f%% cold=%.2f%%)\n",
                        __func__, (long long) g_acc_hits, (long long) g_acc_fills, (long long) g_acc_colds,
                        100.0 * (double) g_acc_hits / (double) acc, 100.0 * (double) g_acc_fills / (double) acc,
+                       100.0 * (double) g_acc_colds / (double) acc);
+-        GGML_LOG_INFO("%s: expert H2D traffic: fills=%.1f MiB cold-reads=%.1f MiB total=%.1f MiB over ~%lld tokens = %.2f MiB/token\n",
++        GGML_LOG_INFO("%s: expert H2D traffic: fills=%.1f MiB cold-reads=%.1f MiB total=%.1f MiB over ~%lld tokens = %.2f MiB/token"
++                      " [token source: %s; decode calls ~%lld; dispatch-census estimate ~%lld tokens]\n",
+                       __func__, (double) g_fill_bytes / (1024 * 1024), (double) g_cold_bytes / (1024 * 1024),
+                       (double) bytes / (1024 * 1024), (long long) tokens,
+-                      tokens > 0 ? (double) bytes / (1024 * 1024) / (double) tokens : 0.0);
++                      tokens > 0 ? (double) bytes / (1024 * 1024) / (double) tokens : 0.0,
++                      policy_tokens > 0 ? "decode policy" : "dispatch census", (long long) policy_calls,
++                      (long long) band_tokens);
+         if (tokens > 0) {
+             GGML_LOG_INFO("%s: expert traffic per token: %.1f MiB/token = %.0f KiB/token (fills %.0f, cold %.0f)\n",
+                           __func__, (double) bytes / 1048576.0 / (double) tokens,
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
 index 7b7b84cc2..1a16ba14e 100644
 --- a/ggml/src/ggml-cuda/moe-expert-cache.h
@@ -15197,10 +15216,10 @@ index 3a5f7c48f..2aec838f8 100644
      // densely, so pooling it would only make its reads leave VRAM.
      bool kv_pool;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 164cfd12a..4f57ee1d5 100644
+index fda99f1d1..4c1d1cb0c 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -3310,6 +3310,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+@@ -3311,6 +3311,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
      // A batch too wide for the pool takes the cell-indexed path instead (`kv_pool_serves`).
      ggml_tensor * top_k_kv = nullptr;
      if (qsa_sparse && mctx_cur->has_kv_pool()) {
@@ -15208,7 +15227,7 @@ index 164cfd12a..4f57ee1d5 100644
          if (n_tokens <= pool_band && mctx_cur->kv_pool_serves((uint32_t) n_tokens)) {
              top_k_kv = mctx_cur->build_kv_pool_resolve(ctx0, top_k, inp->get_k_idxs(), il);
              ggml_build_forward_expand(gf, top_k_kv);
-@@ -3509,6 +3510,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -3510,6 +3511,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          // batch that can be a verify is n_rs_seq + 1 (the rollback bound = the longest
          // enabled draft + 1), so the effective band is at least that wide; it is 1 without
          // speculation, which leaves the plain QSA_DECODE_BAND in charge.
@@ -15216,7 +15235,7 @@ index 164cfd12a..4f57ee1d5 100644
          if (shortcut && n_kv <= width) {
              build_qsa_store_k(mctx_hyb, cur, il);
          } else if (qsa_dense_decode_until > 0 && n_tokens <= qsa_decode_band && n_kv < qsa_dense_decode_until &&
-@@ -4463,9 +4465,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+@@ -4464,9 +4466,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
  
      ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
  
