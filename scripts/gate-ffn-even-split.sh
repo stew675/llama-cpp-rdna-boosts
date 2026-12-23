@@ -57,9 +57,15 @@
 #   INERT_EXTRA   the 3-device arm's model args (default -ngl 99 -sm tensor -ncmoe 40)
 #   EXPECT_DEFAULT / EXPECT_TAG  the two reference hashes.  They are a PER-DEVICE-COUNT reference
 #                 (GREEDY-PURITY.md §3): recorded on 2 devices with the prose prompt, -n 128, seed 42, temp 0,
-#                 EXTRA_ARGS as above, and with the two PINS below exported (re-recorded at r485; the r338 pair
-#                 had gone stale because this gate is not in the release ladder, and an unpinned host-expert text
-#                 is not reproducible across processes -- GREEDY-PURITY.md §89).  A deliberate change to the
+#                 EXTRA_ARGS as above, and with the two PINS below exported (re-recorded at r485 and again
+#                 2026-12-23 / r605; the r338 pair had gone stale because this gate is not in the release ladder,
+#                 and an unpinned host-expert text is not reproducible across processes -- GREEDY-PURITY.md §89).
+#                 Anchor history for the 6a72ead81 line: the pre-r546 base tree (r512, base 8e821c729) reads the
+#                 r485 pair 26b5705fa653 / 499b43e3d185; the r512->r545 default path still read 26b5705fa653 while
+#                 the opt-in moved to 248118c66f6b with the default-on dense-prefill changes r514-r541; the re-base
+#                 to c4b6890f8 (r546) moved both, and r578 (c4b6890f8) and the r579 pre-fix tree 3784507d3 read the
+#                 current bb750d655dde / f9165b1a6bb7 -- so the multi-add fusion alias fix (3784507d3 -> 075df07d)
+#                 did not move this text; the move is the expected re-base re-baseline.  A deliberate change to the
 #                 2-device Flash-Next text owes a re-record here.
 #
 # PINS (both arms, every spelling).  This arm is a HOST-EXPERT text comparison across fresh processes, and two
@@ -84,8 +90,8 @@ INERT_GPU="${INERT_GPU:-0,1,2}"
 NGEN="${NGEN:-128}"
 EXTRA_ARGS="${EXTRA_ARGS:--ngl 99 -sm tensor -ncmoe 47 -lme 47 -ub 4096 --load-mode dio}"
 INERT_EXTRA="${INERT_EXTRA:--ngl 99 -sm tensor -ncmoe 40}"
-EXPECT_DEFAULT="${EXPECT_DEFAULT:-26b5705fa653}"
-EXPECT_TAG="${EXPECT_TAG:-499b43e3d185}"
+EXPECT_DEFAULT="${EXPECT_DEFAULT:-bb750d655dde}"
+EXPECT_TAG="${EXPECT_TAG:-f9165b1a6bb7}"
 TIME_LIMIT="${TIME_LIMIT:-1800}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 

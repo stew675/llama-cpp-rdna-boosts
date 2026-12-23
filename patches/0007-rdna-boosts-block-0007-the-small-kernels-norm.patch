@@ -1,4 +1,4 @@
-From 3c1431311d28a91b6053c07af5cf6a7cf775deb5 Mon Sep 17 00:00:00 2001
+From d4b3deb16b59d58cfa5d5612c5c7a101c14d57ae Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -139,12 +139,12 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  src/llama-kv-cache.h                          |  24 +
  src/llama-kv-mask.cpp                         |   6 +
  src/llama-kv-region.cpp                       |  28 +
- src/models/qwen4exp.cpp                       | 419 ++++++++-
+ src/models/qwen4exp.cpp                       | 418 ++++++++-
  tests/test-backend-ops/fusion.cpp             |   5 +
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 88 files changed, 6257 insertions(+), 926 deletions(-)
+ 88 files changed, 6256 insertions(+), 926 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -10189,7 +10189,7 @@ index ab27d7272..2d5f6c75a 100644
 +ggml_tensor * llama_kv_cache_context::build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const {
 +}
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1136c6b0e..4693d2270 100644
+index 1136c6b0e..a9c48e0f5 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -2,12 +2,57 @@
@@ -10704,15 +10704,7 @@ index 1136c6b0e..4693d2270 100644
      }
  
      // Each query head packs the query and gate together.
-@@ -1508,6 +1863,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
-         ggml_element_size(Qcur_full) * n_embd_head * 2,
-         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
-         ggml_element_size(Qcur_full) * n_embd_head);
-+    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
-     cb(gate, "gate_reshaped", il);
- 
-     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
-@@ -1515,6 +1871,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1515,6 +1870,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      // Apply IMRoPE
      Qcur = build_rope(Qcur, inp_pos, il);
      Kcur = build_rope(Kcur, inp_pos, il);
@@ -10730,7 +10722,7 @@ index 1136c6b0e..4693d2270 100644
  
      cb(Qcur, "Qcur", il);
      cb(Kcur, "Kcur", il);
-@@ -1531,10 +1898,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1531,10 +1897,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
      } else if (sel) {
          cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
@@ -10744,7 +10736,7 @@ index 1136c6b0e..4693d2270 100644
      }
      cb(cur, "attn_pregate", il);
  
-@@ -1740,6 +2110,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1740,6 +2109,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -10767,7 +10759,7 @@ index 1136c6b0e..4693d2270 100644
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1754,6 +2140,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1754,6 +2139,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              nullptr, model.layers[il].ffn_gate_up_exps);
      cb(moe_out, "ffn_moe_out", il);
  
@@ -10781,7 +10773,7 @@ index 1136c6b0e..4693d2270 100644
      // shared experts, as in the Qwen3Next reference
      if (model.layers[il].ffn_up_shexp != nullptr) {
          ggml_tensor * ffn_shexp =
-@@ -1793,24 +2186,37 @@ public:
+@@ -1793,24 +2185,37 @@ public:
      llm_graph_input_qwen4exp_ple(const llama_model & model,
                          const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
      virtual ~llm_graph_input_qwen4exp_ple() = default;
@@ -10819,7 +10811,7 @@ index 1136c6b0e..4693d2270 100644
  };
  
  void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
-@@ -1884,6 +2290,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1884,6 +2289,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
                      (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
              }
          }

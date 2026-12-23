@@ -39,9 +39,7 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **483** | D403 follow-up: op-level A/B measurement of upstream `79513e8fb` attention-output-gate strided-view hunk on qwen4exp (delivery graph kept) | measurement / correctness policy | **OPEN** — delivery graph (`ggml_cont_2d` gate + 2-D mul) remains the default per D403; the op-level A/B of the upstream hunk is still owed — §483 |
 | **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
-| **485** | `gate-ffn-even-split` 2-device Flash-Next reference anchors went stale on the `6a72ead81` base (`bb750d655dde`/`f9165b1a6bb7` vs recorded `26b5705fa653`/`499b43e3d185`) | gate policy / anchors | **OPEN** — mechanism, four spellings, inertness and refusal/discovery PASS; the two text anchors need a documented re-record (or confirmation that the move is the expected rebase re-baseline, not an arithmetic regression) — §485 |
 | **486** | `gate-loop-layer-split` section B positive control: `LLAMA_LAYER_WEIGHTS=0` printed no cross-device FA warning on the new base while placement bytes/`-ngl`/`-ts`/text PASS | gate policy / positive control | **OPEN** — either the fused-op probe warning path changed on `6a72ead81` or the control needs updating; placement and text assertions are green — §486 |
 | **487** | `gate-spec-draft-window` logs a benign `failed to find a memory slot for batch of size 2048` warning in both arms while all 6 text, multimodal ring and auto-policy checks PASS | gate policy / genuine investigation | **OPEN** — determine whether the warning is harmless retry noise or a scheduler regression, then narrow the hard grep oracle or fix scheduling — §487 |
 | **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
@@ -170,24 +168,6 @@ campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s W
 
 ---
 
-### 483. D403 follow-up — op-level A/B of upstream `79513e8fb` attention-output-gate strided-view hunk on qwen4exp
-
-**What the row is.** D403 keeps the delivery's `qwen4exp.cpp` graph as the default: the upstream `79513e8fb` /
-`b1a7b2a9a` attention-output-gate change (apply `sigmoid(gate)` to the strided view, drop the `cont`) is carried
-for upstream-owned architectures but is **not** adopted in `qwen4exp.cpp`.  The op-level A/B measurement of that
-hunk on qwen4exp was owed at HOP-9 and remained owed through HOP-11/12/13 and the r579 release.
-
-**Evidence / status.** `archive/work/upstream-rebase-261220/DECISIONS.md` D403 (HOP-9, HOP-11, HOP-12/13 outcomes);
-`archive/work/upstream-rebase-261220/LEDGER.md` HOP-9 item #116.  qwen4exp MTP target text stays `21760620d4ab`; no
-delivery arm or knob was removed.
-
-**Next action.** Build an A/B that swaps only the qwen4exp attention-output-gate hunk (strided view, no `cont`)
-against the delivery graph and measure it op-level (`test-backend-ops` / kernel census) and with the prefill-logit
-KLD point, before deciding whether to adopt.  **Re-entry:** a qwen4exp graph change that touches the attention
-output gate, or the maintainer asking for the measurement.
-
-**Record.** `DECISIONS.md` D403; `TODO.md` #483; r579 worklog entry (261221.001).
-
 ### 484. D407 — upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only invariant
 
 **What the row is.** Upstream `9eb67f8fe` (HOP-8, #101) optimises the sparse-tile masking kernel and adds a HIP
@@ -205,27 +185,6 @@ then the existing GCN-only invariant is the deliverable default.  **Re-entry:** 
 an upstream change that alters the sparse-tile guards.
 
 **Record.** `DECISIONS.md` D407; `TODO.md` #484; r579 worklog entry (261221.001).
-
-### 485. `gate-ffn-even-split` reference anchors went stale on the `6a72ead81` base
-
-**What the row is.** `scripts/gate-ffn-even-split.sh` checks the default and `-of tp-ffn-even` 2-device
-Flash-Next host-expert greedy text against recorded anchors `26b5705fa653` and `499b43e3d185` (r485).  On
-final tree `075df07d` the gate's mechanism, four switch spellings, refusal/discovery and 3-device inertness arms
-all PASS, but the default arm reads `bb750d655dde` and the opt-in arm `f9165b1a6bb7`.  The gate's own header says
-a deliberate change to the 2-device Flash-Next text owes a re-record here; the `6a72ead81` re-base moved the
-text (or the multi-add fusion alias fix changed a previously racy in-place fusion path), so the anchors are
-stale.  The r579 release recorded the gate as REPORTED rather than updating it.
-
-**Evidence.** `WORKLOG.md` 261221.001; `~/.cache/rdna-boosts/evidence/075df07d.../gate-ffn-even-split.json`;
-`scripts/gate-ffn-even-split.sh`; `MANIFESTS.md` gate 37.
-
-**Next action.** Re-derive the two hashes on the final tree with the pins (`MOE_EXPERT_HEATMAP=load`,
-`ROCBLAS_USE_HIPBLASLT=0`), confirm the move is the expected re-base re-baseline (compare against the pre-fix
-tree or confirm the alias fix path is the only change), update `EXPECT_DEFAULT` / `EXPECT_TAG` in the gate with a
-dated record, and re-run the gate.  **Re-entry:** any change to `get_split_granularity`'s FFN branch, the
-`-of` handler, or the 2-device Flash-Next text.
-
-**Record.** `TODO.md` #485; r579 gate evidence (REPORTED).
 
 ### 486. `gate-loop-layer-split` section B positive control has no cross-device FA warning on the new base
 

@@ -216,3 +216,21 @@ fix would touch, and the maintainer's answer once given.
   fusing a chain, because a source (e.g. a LoRA adapter operand) overlapping the final output buffer caused a
   read/write race; this is a correctness fix for a fusion replacing node outputs, not a policy change.
 
+---
+
+## r605 outcome (2026-12-23, tree `022b5305453e587d8095cf1bb26bfac32976ea43`, release `v20-6a72ead81-r605` prepared)
+
+- **D403 — RESOLVED by measurement: upstream `79513e8fb` attention-output-gate hunk ADOPTED on qwen4exp.**  The
+  owed op-level A/B swapped only `llama_model_qwen4exp::graph::build_layer_attn`'s gate hunk (no `CONT`;
+  `sigmoid` reads the strided gate view; `reshape_3d`/`reshape_2d` around the `mul`) against the delivery graph.
+  `GGML_CUDA_OP_TIMING=1` on Qwen4-35B-A3B Q4_K_M (`-ncmoe 44`, 5268-token prompt): delivery 10 `CONT
+  gate_reshaped` copies (0.726–0.771 ms each; gate entries 12.456 ms / 690 nodes) vs swapped 6.482 ms / 680
+  nodes (-10 launches, -5.974 ms), decode gate fused in both arms (T=1 0.071 vs 0.072 ms, 172 nodes);
+  end-to-end `llama-bench` neutral-to-small-win prefill inside noise and flat decode; same-seed greedy text
+  `254 chars sha=b1878693a1fe` identical; MTP target arm `88 chars sha=21760620d4ab` identical with/without
+  `draft-mtp`; qwen4exp prefill-logit point `-0.000000 / 100.000 %` (base PPL 5.5294, bit-identical).  Folded into
+  existing blocks `0007` (no longer adds `ggml_cont_2d`) and `0012` (no longer deletes the reshape lines); no
+  block added/renumbered/retired.  `TODO` #483 retired.  Also closed here: `TODO` #485 (`gate-ffn-even-split`
+  anchors re-recorded as the r546 re-base re-baseline; the `3784507d3 -> 075df07d` fusion alias fix was ruled
+  out by matching pre-fix/fixed texts).
+
