@@ -334,6 +334,31 @@ when the full set is ~1136 t/s, +36 %).
 - Before any benchmark, use the full feature set. If you write `FOO=1 <bench>`, ask why the default is
   not already `1`.
 
+### Default-on numeric policy (MANDATORY)
+
+Every default-on mechanism whose arithmetic moves prefill logits is classified and recorded in
+`scripts/numeric-defaults.tsv` (checked by `scripts/check-numeric-policy.py`, `validate-set.sh` check 14):
+the exact command, gate mode, base PPL, control PPL, mean KLD, same-top-p, hard-vs-reported and any
+exception decision live in that register row, never only in a prose summary.
+
+- **exact** — reproduces its chain bit for bit (0.000000 mean KLD / 100.000 % same-top-p, or the recorded
+  base-artifact floor): may be default ON with a kill-switch and the gate evidence.
+- **family-switch** — same real-number arithmetic, different reduction/kernel family: default ON only with the
+  `GREEDY-PURITY.md` §46 record (a confident point, a same-kernel ubatch control, numeric base and control PPL,
+  no PPL/top-p regression) in the register row.
+- **numeric exception** — a mechanism with its own arithmetic: it may NOT be default ON while its recorded
+  reaching point exceeds 0.005 mean KLD or falls below 98.0 % same-top-p, regardless of `--allow-control-pass`;
+  only an explicit maintainer exception named in the row's decision record can override that.
+- **opt-in** — any lossy/approximate arm over the limits, or one lossy by construction, ships default OFF behind
+  its opt-in switch with a cost-record gate (`GGML_CUDA_MMB_FP8`/`_I8` are the template).
+
+A BF16/WMMA rounding path is an approximate numeric arm on every architecture unless it is bit-identical: it is
+never default ON on one arch while opt-in on another without a recorded exception.  The r568 pinned-mode BF16
+dense default and the r557–r559 exact gfx11 dense/routed paths are bit-identical (`exact`), not exceptions; the
+r604 RDNA3/3.5 `hc_gate_mix` default is the exact `IQ4_NL`/`Q8_0` INT8-WMMA path while the BF16 weight class
+stays opt-in `LLAMA_HC_GATEMIX=2` on every arch.  An upstream-relative KLD table (e.g. discussion #600) is not a
+release gate: the gate is the recorded-base point.
+
 ## WIP and promotion rules (MANDATORY)
 
 Everything under `wip/` and `archive/work/` (including loose patches/diffs and experiment trees) is

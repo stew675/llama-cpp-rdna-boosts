@@ -202,6 +202,13 @@ A changed header also prints a predicted dirty-object sum (sum of the changed he
 bound because cones overlap) for the re-cut review; a checkout not at `../llama.cpp` needs `LLAMA_FORK`
 (e.g. `LLAMA_FORK=../llama.cpp-rdna`).
 
+**Default-on numeric policy register (r604, `TODO` #474; check 14 of `validate-set.sh`).**
+`scripts/check-numeric-policy.py` validates `scripts/numeric-defaults.tsv`: every default-on mechanism whose
+recorded reaching point exceeds 0.005 mean KLD or falls below 98.0 % same-top-p must be `class=exception` with a
+named maintainer decision; `exact` rows must be bit-identical (<= 0.000001 / >= 99.99 %); `family-switch` and
+`exception` rows must carry numeric base/control PPL and a gate mode/command.  The policy is `AGENTS.md`
+*Default-on numeric policy (MANDATORY)*; `scripts/README.md` lists the tool.
+
 `scripts/validate-set.sh` covers patch integrity only (checksums + a fresh-tarball strict apply) and runs
 in CI.  The model-level gates are manual:
 

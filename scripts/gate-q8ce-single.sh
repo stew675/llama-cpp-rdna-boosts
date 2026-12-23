@@ -32,7 +32,9 @@
 #          compared differ in the wire itself.)
 #      A NOTE ON THE BASE ARM: it is part of the POINT.  At the gate point `q8ce` vs the DEFAULT chain reads
 #      0.000583 / 98.196 % and `q8ce` vs `GGML_CUDA_ALLREDUCE=ce` reads 0.000923 / 97.294 % (the auto chain keeps
-#      the internal pipeline for decode-sized tensors), so every base file here is named for its own arm.
+#      the internal pipeline for decode-sized tensors), so every base file here is named for its own arm.  The
+#      r504 record's 98.196 -> 98.549 % pair is ABOVE the 98.0 % same-top-p floor; the vs-`ce` 97.294 % pair is
+#      the one below it (TODO #474 wording correction).
 #      A3  the census: the default `-lv 4` run must print
 #          `all-reduce: q8ce 2-rank single-exchange arm -- ONE peer transfer ...` (absent = FAIL, loudly: that
 #          line is the ONLY non-vacuity evidence a value-neutral-looking change has) plus the wire's own
@@ -53,10 +55,11 @@
 # `--record` records and STOPS -- the compare arms of a pre-patch build would read 0.000000 everywhere and the
 # census arm would fail on a form that does not exist yet, which is the correct answer and not a useful verdict.
 #
-# NOTE ON THE ABSOLUTE NUMBERS: q8ce itself sits BELOW the 98.0 % same-top-p floor on this box at the gate point
-# (0.000923 / 97.294 % on r503; the wired form reaches 0.000840 / 97.647 %).  That is expected and this gate does
-# NOT judge the wire against the floor -- the wire is a documented opt-in approximation whose reference is the
-# lossless bf16 chain.  The floor is only quoted, so a record never grows a claim it cannot support.
+# NOTE ON THE ABSOLUTE NUMBERS: q8ce vs `ce` sits BELOW the 98.0 % same-top-p floor on this box at the gate point
+# (0.000923 / 97.294 % on r503; the wired form reaches 0.000840 / 97.647 %), while the vs-default-chain pair is
+# 0.000583 / 98.196 % (above the floor).  Either way this gate does NOT judge the wire against the floor -- the
+# wire is a documented opt-in approximation whose reference is the lossless bf16 chain.  The floor is only quoted,
+# so a record never grows a claim it cannot support.
 #
 # USAGE:
 #   ./gate-q8ce-single.sh [options]

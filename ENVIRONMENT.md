@@ -438,9 +438,10 @@ tuning knobs for tile/shape selection and cache sizing.  The validated configura
 
 On RDNA3/RDNA3_5 the routed MMB path (`GGML_CUDA_MMB_ROUTED`, default on both RDNA3_0 and RDNA3_5) serves only the exact
 per-32 `Q8_1 x IQ4_NL/IQ4_XS` INT8-WMMA GEMM and fused `gate+up+SwiGLU` kernels (r558, A7); every other
-routed weight type stands down to stock MMQ, and `GGML_CUDA_MMB_ROUTED=0` restores stock routed MMQ.  The
+routed weight type stands down to stock MMQ, and `GGML_CUDA_MMB_ROUTED=0` restores stock routed MMQ.  RDNA4 has
+no routed MMB path (the old opt-in BF16 routed kernels were removed at r604, TODO #474).  The
 RDNA3/RDNA3_5 routed descriptor thresholds `GGML_CUDA_MMB_ROUTED_THRESH` / `GGML_CUDA_MMB_GLU_THRESH` default
-to `64` (RDNA4 keeps `32`); `GGML_CUDA_MMB_LOG=1` prints `MMB_ROUTED_EXACT_CENSUS` for the exact path.
+to `64`; `GGML_CUDA_MMB_LOG=1` prints `MMB_ROUTED_EXACT_CENSUS` for the exact path.
 
 The per-arch policy (defaults, weight-type sets, the dense flag) is resolved **per device** from the cc of the
 device the kernel runs on, and every accessor is per device — that is what makes a mixed-arch box behave (MMB
@@ -679,11 +680,10 @@ chain) into one kernel launch.  `LLAMA_HC_GATEMIX=0` is the kill-switch; the mod
   dense GEMM + `DSV4_HC_PRE`: measured `-0.000000 / 100.000 %` on Flash-Next IQ4_NL and
   `0.000001 / 100.000 %` on Qwen4 UD-Q4_K_XL), from `T >= min(mmb_min_t(), 256)`; this also replaces the legacy
   BF16 gate epilogue on IQ4_NL at T >= 2048 that diverged from the exact dense baseline.  On RDNA3/RDNA3.5 the
-  generalized path serves `IQ4_NL`/`Q8_0`/`BF16` at the existing `T >= mmb_min_t()` (512) with the same
-  BF16-WMMA arithmetic as the non-RDNA4 generic dense tile when it is opted in (text/KLD-neutral:
-  `0.000001 / 100.000 %` on gfx1151, `-0.000002 / 100.000 %` on gfx1100 at ctx512/chunks2-4; faster:
-  +3.5 % / +1.7 % pp2048) and leaves
-  the stock MMQ band `< 512` untouched.  On RDNA3_0 the default is now on (was off before r536).
+  generalized path now serves the exact per-32 `Q8_1 x INT8-WMMA` `IQ4_NL`/`Q8_0` path too (r604,
+  `0.000000` / `100.000 %` vs `LLAMA_HC_GATEMIX=0` on Qwen4 Q4_K_M Q8_0 hc weights, `i8_exact>0` on gfx1100 and
+  gfx1151) at the existing `T >= mmb_min_t()` (512); the BF16 weight class is opt-in `=2` on every arch, so the
+  stock MMQ band `< 512` is untouched.  On RDNA3_0 the default is now on (was off before r536).
 - `LLAMA_HC_GATEMIX=2` (**explicit opt-in**): adds the `BF16` weight class on RDNA4 and extends the generalized
   admission on every RDNA3/3.5/4 arch (`K % 64 == 0`, `E % 32 == 0`, `hc == 4`, live F32 2D/3D `xn`).  BF16 is
   not default-on: under the shipping `ROCBLAS_USE_HIPBLASLT=1` its fused WMMA re-baselines the gate GEMM
@@ -692,7 +692,7 @@ chain) into one kernel launch.  `LLAMA_HC_GATEMIX=0` is the kill-switch; the mod
 
 | variable | default | class | what it does |
 |---|---|---|---|
-| `LLAMA_HC_GATEMIX` | `1` when `mmb_cfg().gatemix` is on (RDNA3.5, RDNA4, and RDNA3_0 since r536) | kill-switch (`=0`) / opt-in (`=2`) | `=0` off; `=1` exact RDNA4 `IQ4_NL`/`Q8_0` + neutral RDNA3/3.5 generalized at `mmb_min_t()`; `=2` opt-in generalized including RDNA4 BF16 (numeric arm) |
+| `LLAMA_HC_GATEMIX` | `1` when `mmb_cfg().gatemix` is on (RDNA3.0/3.5/4) | kill-switch (`=0`) / opt-in (`=2`) | `=0` off; `=1` exact `IQ4_NL`/`Q8_0` INT8-WMMA path on RDNA4 and RDNA3/3.5 since r604, at `mmb_min_t()` on gfx11; `=2` opt-in generalized including BF16 on every arch (numeric arm) |
 
 *The teardown `hc_gate_mix:` census, debug switch (`LLAMA_HC_GATEMIX_DEBUG=1`), and long-prompt gate arm are in
 [`DIAGNOSTIC.md`](DIAGNOSTIC.md) §10.10.*
@@ -1554,7 +1554,7 @@ ON since r565 (`mmq-moe-kq-f16.cu`): same Q8_1 quantization, integer weight code
 bit-identical to the exact chain (confident Qwen4 UD-Q4_K_XL and all-Q6_K Qwen3.6-35B-A3B points: 0.000000 / 100.000 %
 vs the chain; +5.3 % / +4.9 % pp512/pp2048 over the r564 exact chain).  `GGML_CUDA_DISABLE_MOE_KQ_GEMM=1` restores
 stock routed MMQ for all k-quants.  The f16 variant that was default-on at r494 is not bit-identical, and **since r555
-it is opt-in (`GGML_CUDA_MOE_KQ_F16=1`, default off)**: its confident-point exact-fallback A/B reads mean KLD 0.007674 /
+it is opt-in (`GGML_CUDA_MOE_KQ_F16=1`, default off; **RDNA4-only reach** — the switch is inert on gfx1100/gfx1151, where non-IQ routed experts keep stock MMQ and IQ4_NL/IQ4_XS use the exact gfx11 routed path)**: its confident-point exact-fallback A/B reads mean KLD 0.007674 /
 same-top-p 97.434 % on Qwen4-35B-A3B UD-Q4_K_XL and 0.020436 / 97.886 % on the all-Q6_K Qwen3.6-35B-A3B point, over
 the 0.005 / 98.0 % limits, so a path over the limits is not a default (its product is still closer to the BF16/f32
 reference than int8 — 0.015559 vs 0.016493 KLD against a BF16 base — and the opt-in arm keeps the fused

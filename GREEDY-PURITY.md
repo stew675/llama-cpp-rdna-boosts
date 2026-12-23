@@ -793,7 +793,10 @@ throughput win and is deliberately not implemented.
 **Consequence:** **use `--no-kv-unified` when strict reproducibility is required**; never use a
 concurrent-server text hash as a purity gate or a bisection oracle.  The reporter's separate HIP-graphs
 start-to-start flip (surviving `--no-kv-unified`) is **not** this root, was not reproduced on Linux, and is
-tracked as TODO #67.  Record:
+tracked as TODO #67.  **Accepted limitation (TODO #474 decision):** the issue-#538 residual — a prefix
+computed while a neighbour was resident still carries this placement difference even after r540's solo
+compaction — is inherent to `--kv-unified` and is not a delivery defect; strict reproducibility keeps
+`--no-kv-unified`.  Record:
 `archive/work/kv-cell-offset-nondeterminism/RESOLUTION.md`.
 
 **Solo compaction and the mixed-batch fix (r540, issue #538).**  A **fresh solo** request after a concurrent
@@ -4135,3 +4138,34 @@ bidirectional); overlap campaign `wip/seqpar-gather-overlap/`.
 
 Record: `WORKLOG.md` 261219.008; `benchmarks/2026-12-19-seqpar-f32-exact.md`; `INVARIANTS.md` r569;
 `archive/work/correctness-audit-2026-12-15/RESOLUTION-A5.md`; `MANIFESTS.md` gate 12; `patches/README.md` 261219.008.
+
+
+## 126 (r604, correctness audit follow-up `TODO` #474, blocks `0006` + delivery records) — the default-on numeric policy and its register
+
+**Rule.**  A default-on path whose arithmetic moves prefill logits is classified and recorded in
+`scripts/numeric-defaults.tsv` (machine-checked by `scripts/check-numeric-policy.py`, `validate-set.sh` check 14),
+with its exact command, gate mode, base/control PPL, mean KLD, same-top-p, hard-vs-reported and decision ref:
+`exact` (bit-identical chain replay, 0.000000 / 100.000 %), `family-switch` (§46 confident point + same-kernel
+control + base/control PPL, inside the absolute limits), `exception` (own arithmetic; over 0.005 / 98.0 % is never
+default-on without an explicit maintainer decision named in the row), or `opt-in` (lossy by construction/over the
+limits).  BF16/WMMA rounding is approximate on every arch unless bit-identical; it is not default-on on one arch
+and opt-in on another without an exception.  The register's check fails any default-on row whose recorded point
+exceeds 0.005 mean KLD or falls below 98.0 % same-top-p unless its class is `exception` and its `decision` names
+the recorded maintainer decision.  An upstream-relative KLD table (discussion #600) is not a release gate; the
+recorded-base prefill-logit point is.
+
+**Resolution of the audit's record items.**  The q8ce "below the 98.0 % floor" sentence is corrected in
+`DIAGNOSTIC.md` §6 and `INVARIANTS.md` r504 (the 98.196 -> 98.549 % pair is above the floor; the r503 vs-`ce`
+measurement 0.000923 / 97.294 % is the pair below it; either way `q8ce` stays opt-in as a lossy wire).
+`GGML_CUDA_MOE_KQ_F16` now states its RDNA4-only reach beside the default in `DIAGNOSTIC.md` §53 and
+`ENVIRONMENT.md` §53.  `GGML_CUDA_MMB_TINY_BF16_XH` is stated as inert on the r568 exact default and only the
+legacy-arm selector (with `GGML_CUDA_MMB_BF16_LEGACY=1`), distinct from the always-opt-in `GGML_CUDA_MMB_HC16`.
+The r604 gatemix change makes the RDNA3/3.5 default the exact `IQ4_NL`/`Q8_0` INT8-WMMA path and keeps BF16
+opt-in `LLAMA_HC_GATEMIX=2` on every arch.  The issue-#538 `--kv-unified` prefix residual is recorded as an
+accepted limitation in §38; the r541/r542 cross-arch validation gap is closed by the r603/r604 gfx1100 and gfx1151
+builds and gate runs.  The old divergent BF16 routed MMB kernels (`mmb_routed_kernel`/`mmb_routed_glu_kernel`)
+are removed from block `0006`: the routed MMB path serves only the exact gfx11 `IQ4_NL`/`IQ4_XS` path and the
+predicates reject everything else.
+
+Record: `AGENTS.md` *Default-on numeric policy*; `scripts/numeric-defaults.tsv`;
+`scripts/check-numeric-policy.py`; `INVARIANTS.md` r604; `WORKLOG.md` 261222.044.

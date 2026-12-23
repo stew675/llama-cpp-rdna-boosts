@@ -70,6 +70,10 @@
 #      such an edit forces a full-tree rebuild for zero behaviour (issues #571/#604;
 #      scripts/check-hub-header-churn.py).  A real code change is reported, not failed;
 #      --strict fails both.
+#  14. the default-on numeric register (scripts/numeric-defaults.tsv) is valid and every
+#      default-on mechanism whose recorded reaching point exceeds 0.005 mean KLD or falls below
+#      98.0 % same-top-p names its maintainer exception (AGENTS.md default-on numeric policy;
+#      scripts/check-numeric-policy.py).
 #
 # Checks 3-5 are the ones that would have caught the 2026-09-13 CI break (a
 # stale fork point) in a minute instead of after three failed matrix jobs.
@@ -395,5 +399,12 @@ else
        Re-cut with scripts/recut-chain.py, or move the closing line into the block that opens the construct
        (TODO #422)."
 fi
+
+echo "==> checking the default-on numeric policy register (AGENTS.md, TODO #474)"
+command -v python3 >/dev/null || fail "python3 is required by scripts/check-numeric-policy.py"
+python3 "$REPO_DIR/scripts/check-numeric-policy.py" \
+  || fail "default-on numeric policy check failed (see above): an over-limit default-on row must be
+     class=exception with a recorded decision, exact rows must be bit-identical, and family-switch/
+     exception rows need numeric base/control PPL (scripts/numeric-defaults.tsv)."
 
 echo "==> OK: base $base, $n_blocks official + ${n_temporary:-0} temporary = $n_default default blocks, $n_optional optional; applied tree ${tree:-$got}"

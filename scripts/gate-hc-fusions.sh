@@ -830,9 +830,8 @@ fi
 # ---- the long-prompt hc_gate_mix prefill census (T >= 256 RDNA4 / >= 512 RDNA3) ---------------
 # The short 13-token PROMPT above never crosses the hc_gate_mix prefill threshold.
 # Drive a deterministic ~700-token prompt (-ub 512, -n 1, -lv 4) across three explicit modes:
-#   mode=1 (default) : IQ4_NL/Q8_0 hc_*_up must fire via the exact INT8 path on RDNA4 (i8_exact > 0)
-#                      and via the BF16-WMMA path on RDNA3/3.5 (i8_exact = 0); BF16 hc_*_up stays
-#                      silent (opt-in only).
+#   mode=1 (default) : IQ4_NL/Q8_0 hc_*_up must fire via the exact INT8-WMMA path on RDNA4 AND RDNA3/3.5
+#                      (`i8_exact > 0` on both, r604); BF16 hc_*_up stays silent (opt-in only).
 #   mode=2 (opt-in)  : must emit `hc_gate_mix:` for IQ4_NL/Q8_0/BF16 hc_*_up on RDNA3/3.5/4.
 #   mode=0 (off)     : must stay completely silent (zero `hc_gate_mix:` lines).
 echo
@@ -880,10 +879,8 @@ else
     if [ "$gm_arch" = 1 ] && [ "$gm_exact_type" = 1 ]; then
         if [ -z "$gm_m1_line" ]; then
             echo "FAIL: default LLAMA_HC_GATEMIX=1 logged no 'hc_gate_mix:' line on ${pipe_arch_dev} (${gm_up_type}) -- the default-on generalized path did not fire"; fails=$((fails+1))
-        elif [ "$gm_rdna4" = 1 ] && ! printf '%s' "$gm_m1_line" | grep -q 'i8_exact=[1-9]'; then
-            echo "FAIL: default LLAMA_HC_GATEMIX=1 on RDNA4 did not report i8_exact>0 ('$gm_m1_line')"; fails=$((fails+1))
-        elif [ "$gm_rdna4" = 0 ] && printf '%s' "$gm_m1_line" | grep -q 'i8_exact=[1-9]'; then
-            echo "FAIL: default LLAMA_HC_GATEMIX=1 on ${pipe_arch_dev} claimed i8_exact>0 ('$gm_m1_line') -- exact path is RDNA4-only"; fails=$((fails+1))
+        elif ! printf '%s' "$gm_m1_line" | grep -q 'i8_exact=[1-9]'; then
+            echo "FAIL: default LLAMA_HC_GATEMIX=1 on ${pipe_arch_dev} did not report i8_exact>0 ('$gm_m1_line') -- exact IQ4_NL/Q8_0 path must serve both RDNA4 and RDNA3/3.5"; fails=$((fails+1))
         else
             echo "  mode=1 (default): ok [$gm_m1_line]"
         fi
