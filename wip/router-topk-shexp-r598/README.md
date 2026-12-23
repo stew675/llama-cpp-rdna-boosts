@@ -1,8 +1,8 @@
-Thank you for the r595-r598 releases today. They made the rebase easy, since none of the files here changed.
+Thank you for the r595-r600 releases today. They made the rebase easy, since nothing here needed to change.
 
 This series is the Flash-Next half of our verify-step work. Your one-launch router MUL_MAT + topk-moe fold now also takes Flash-Next's layers (512 experts, BF16 router weights, 2-4 verify tokens). On top of that, an opt-in co-launch runs the shared expert's down projection as extra blocks of that same launch. Each change is a separate commit, so you can take, test or defer any of them on its own. All three are bit-identical with their switch on or off.
 
-Three commits on stock r598 (release `v20-6a72ead81-r598`, `rdna-boosts-all.patch` sha256 `d90a7c37` on `6a72ead81`, tree `a84b920e`; applied tree `0f0a0abc`). They apply with `git am` in order on a fresh r598 tree.
+Three commits on stock r600 (release `v20-6a72ead81-r600`, `rdna-boosts-all.patch` sha256 `86a9927d` on `6a72ead81`, tree `810f2dcd`; applied tree `5a560ebf`). They apply with `git am` in order on a fresh r600 tree.
 
 | | commit | files, +/- | switch |
 |---|---|---|---|
@@ -32,6 +32,6 @@ Each commit message gives the exact conditions and the cases it declines. The sp
 
 On Flash-Next the gain comes from the co-launch. With it off, 0001-0002 read flat there. They are what the co-launch builds on, and in our fork 0001 gave Qwen4-35B-A3B and Qwen3.6-35B-A3B tg128 +0.5-2.5 % (numbers in its message). NemoChonk is flat with the series (MTP-3 145.7-146.0 vs 145.7 / 145.9 stock).
 
-**Base.** The runs above used r594 (applied tree `262360a0`); the series is the same diff on r598. r595-r598 change `gated_delta_net.cu` and the expert cache, none of the files here, and the series builds on r598. We can rerun on r598 if you would like the numbers there.
+**Base.** The runs above used r594 (applied tree `262360a0`); the series has the same added and removed lines on r600. Of the files here, r595-r600 change only `ggml-cuda-try-fuse.cu`, in the MoE gate / up pair (the new prefill L1 hook), which the series does not touch; its hunks there only move. The series builds on r600. We can rerun on r600 if you would like the numbers there.
 
 **Not done.** gfx1100: the RDNA3_0 verify arm in 0002 (F32 router, <= 256 experts) was measured in our fork (+0.6-1.5 % on Qwen4-35B-A3B MTP-2 / MTP-3, numbers in the message), but not rerun on this base. We are happy to run it on our 7900 XTX. NVIDIA: not built or run. If you also take the NemoChonk verify concat PR, this one applies on top of it with plain `git am`. The other order needs `git am -3` (a clean 3-way merge; both orders give the same tree). Happy to rerun anything on a later release, or to reshape it to fit your block layout. No rush on our side.
