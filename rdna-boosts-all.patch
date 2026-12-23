@@ -8281,18 +8281,19 @@ index aea571fa5..8f747a5b3 100644
  
              {
 diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
-index 653a7b0dc..6ffcaac6d 100644
+index 653a7b0dc..821815597 100644
 --- a/ggml/CMakeLists.txt
 +++ b/ggml/CMakeLists.txt
-@@ -201,11 +201,25 @@ set   (GGML_CUDA_CCCL_VERSION "" CACHE STRING "ggml: CCCL git tag to fetch, empt
+@@ -201,11 +201,26 @@ set   (GGML_CUDA_CCCL_VERSION "" CACHE STRING "ggml: CCCL git tag to fetch, empt
  option(GGML_MUSA                            "ggml: use MUSA"                                  OFF)
  option(GGML_CUDA_FORCE_MMQ                  "ggml: use mmq kernels instead of cuBLAS"         OFF)
  option(GGML_CUDA_FORCE_CUBLAS               "ggml: always use cuBLAS instead of mmq kernels"  OFF)
-+# RDNA3_0 (gfx1100-1103) escapes for two default-on kernel choices that are MEASURED wins but are not
-+# bit-identical to the kernels they replaced, so they move the greedy text once on that arch.  Both are
++# RDNA3_0 (gfx1100-1103) escapes for three default-on kernel choices that are MEASURED wins but are not
++# bit-identical to the kernels they replaced, so they move the greedy text once on that arch.  All three are
 +# off by default (i.e. the fast path is on); see ENVIRONMENT.md.
 +option(GGML_HIP_RDNA3_Q5K_DENSE_VDR2   "ggml: RDNA3_0 dense Q5_K mmvq: restore the pre-r368 16-element (VDR 2) dot product (GitHub issue #403)" OFF)
 +option(GGML_HIP_FA_RDNA3_Q256_REG      "ggml: RDNA3_0 head-256 mma flash attention: restore the generic Q-in-registers prefill row (GitHub issue #401)" OFF)
++option(GGML_HIP_RDNA3_IQ4NL_SCALAR     "ggml: RDNA3_0 iq4_nl KV dequant: restore the scalar codebook loader (pre-r614 arithmetic, contributor PR #619)" OFF)
  option(GGML_CUDA_NO_PEER_COPY               "ggml: do not use peer to peer copies"            OFF)
  option(GGML_CUDA_NO_VMM                     "ggml: do not try to use CUDA VMM"                OFF)
  option(GGML_CUDA_FA                         "ggml: compile ggml FlashAttention CUDA kernels"  ON)
@@ -8311,7 +8312,7 @@ index 653a7b0dc..6ffcaac6d 100644
                                              "ggml: FlashAttention K-V type combinations to compile, \"all\" or a list such as \"q8_0-q8_0;q8_0-q4_0\"")
  option(GGML_CUDA_GRAPHS                     "ggml: use CUDA graphs (llama.cpp only)"          ${GGML_CUDA_GRAPHS_DEFAULT})
  option(GGML_CUDA_NCCL                       "ggml: use NVIDIA Collective Comm. Library"       ON)
-@@ -333,6 +347,10 @@ include(CMakePackageConfigHelpers)
+@@ -333,6 +348,10 @@ include(CMakePackageConfigHelpers)
  # all public headers
  set(GGML_PUBLIC_HEADERS
      include/ggml.h
@@ -28844,7 +28845,7 @@ index 658d2cd72..58de95516 100644
  
  void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 6c1ec0b0e..6b532c3b9 100644
+index 6c1ec0b0e..9501f0424 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -1,4 +1,5 @@
@@ -29026,7 +29027,7 @@ index 6c1ec0b0e..6b532c3b9 100644
      GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
  
      const ggml_tensor * K = dst->src[1];
-@@ -116,9 +240,325 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
+@@ -116,9 +240,354 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
          }
      }
  
@@ -29331,6 +29332,34 @@ index 6c1ec0b0e..6b532c3b9 100644
 +    const int off = el % QK4_NL;
 +    const char * bp = row + (size_t) blk*sizeof(block_iq4_nl);
 +
++#if defined(RDNA3_0) && !defined(GGML_HIP_RDNA3_IQ4NL_SCALAR)
++    // One 8-byte fetch and an in-register codebook instead of a kvalues_iq4nl load per value: v_perm_b32 looks up 4 codes
++    // at a time (entries biased by +128 to be unsigned bytes), and the bytes 0x64:u read as F16 are exactly 1024 + u.
++    // `d * k` is exact in FP32 (11 + 7 significant bits), so the F16 product here and the FP32 product below round once
++    // from the same value: every dequantized value is the same as the scalar path's.
++    // -DGGML_HIP_RDNA3_IQ4NL_SCALAR restores the scalar loader (the pre-r614 arithmetic).
++    static_assert(GGML_CUDA_FA_Q8_CHUNK == 8, "the in-register path reads 8 values");
++    typedef _Float16 h2v __attribute__((ext_vector_type(2)));
++    _Float16 d16;
++    ggml_cuda_memcpy_1<sizeof(half), 2>(&d16, bp);
++    uint32_t q4[2];
++    ggml_cuda_memcpy_1<sizeof(q4), 2>(q4, bp + sizeof(half) + (off & (QK4_NL/2 - 1)));
++    const uint32_t sh  = (off & (QK4_NL/2)) >> 2; // high nibbles hold the second half of the block
++    const h2v      d2  = {d16, d16};
++    const h2v      b2  = {(_Float16) 1152.0f, (_Float16) 1152.0f};
++#pragma unroll
++    for (int w = 0; w < 2; ++w) {
++        const uint32_t q   = q4[w] >> sh;
++        const uint32_t q7  = q & 0x07070707u;
++        const uint32_t vlo = __builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, q7);
++        const uint32_t vhi = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, q7);
++        const uint32_t u   = __builtin_amdgcn_perm(vhi, vlo, 0x03020100u | ((q & 0x08080808u) >> 1));
++        const h2v h0 = (__builtin_bit_cast(h2v, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - b2) * d2;
++        const h2v h1 = (__builtin_bit_cast(h2v, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - b2) * d2;
++        dst[2*w + 0] = __builtin_bit_cast(half2, h0);
++        dst[2*w + 1] = __builtin_bit_cast(half2, h1);
++    }
++#else
 +    half d_h;
 +    ggml_cuda_memcpy_1<sizeof(half), 2>(&d_h, bp);
 +    const float d = __half2float(d_h);
@@ -29347,12 +29376,13 @@ index 6c1ec0b0e..6b532c3b9 100644
 +        const float v1 = d * (float) kvalues_iq4nl[lo ? (b1 & 0x0F) : (b1 >> 4)];
 +        dst[l] = make_half2(__float2half(v0), __float2half(v1));
 +    }
++#endif // defined(RDNA3_0) && !defined(GGML_HIP_RDNA3_IQ4NL_SCALAR)
 +}
 +
  template <int warp_size, int nwarps, int I, int J, int stride_tile,
                bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
                typename T_src, typename T_dst>
-@@ -200,7 +640,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
+@@ -200,7 +669,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
      static __device__ __forceinline__ void load(
              const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
              const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
@@ -29364,7 +29394,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          constexpr int cpy_ne = cpy_nb / 4;
  
          static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
-@@ -234,6 +677,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
+@@ -234,6 +706,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                  }
  
                  const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
@@ -29372,7 +29402,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  #pragma unroll
                  for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                      const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
-@@ -250,7 +694,29 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
+@@ -250,7 +723,29 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                              src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
                          }
                      } else {
@@ -29402,7 +29432,7 @@ index 6c1ec0b0e..6b532c3b9 100644
                      }
  
                      half2 * dst;
-@@ -429,25 +895,28 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
+@@ -429,25 +924,28 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
      }
  }
  
@@ -29444,7 +29474,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  
          auto load_step = [&] __device__ (const int n) {
              const int stride_k = warp_size >> n;
-@@ -471,25 +940,78 @@ struct flash_attn_load_tile_dequant {
+@@ -471,25 +969,78 @@ struct flash_attn_load_tile_dequant {
                      break;
                  }
  
@@ -29534,7 +29564,7 @@ index 6c1ec0b0e..6b532c3b9 100644
                  }
              }
          };
-@@ -497,21 +1019,68 @@ struct flash_attn_load_tile_dequant {
+@@ -497,21 +1048,68 @@ struct flash_attn_load_tile_dequant {
      }
  };
  
@@ -29565,10 +29595,7 @@ index 6c1ec0b0e..6b532c3b9 100644
 -struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
 -    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
 +        const int chunks_per_row = D2 / h2_per_chunk;
- 
--template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
--struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
--    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
++
 +        auto load_step = [&] __device__ (const int n) {
 +            const int stride_k = warp_size >> n;
 +            if (stride_k == 0) {
@@ -29578,7 +29605,10 @@ index 6c1ec0b0e..6b532c3b9 100644
 +            const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
 +            const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
 +            const int stride_i = warp_size / stride_k;
-+
+ 
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
 +            if (k0_start == k0_stop) {
 +                return;
 +            }
@@ -29615,7 +29645,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  
  template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
  static __device__ __forceinline__ void flash_attn_load_tile(
-@@ -521,29 +1090,142 @@ static __device__ __forceinline__ void flash_attn_load_tile(
+@@ -521,29 +1119,142 @@ static __device__ __forceinline__ void flash_attn_load_tile(
          KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
  }
  
@@ -29771,7 +29801,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  void ggml_cuda_flash_attn_ext_compact_mask(
          const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
  
-@@ -552,6 +1234,9 @@ __launch_bounds__(D, 1)
+@@ -552,6 +1263,9 @@ __launch_bounds__(D, 1)
  static __global__ void flash_attn_stream_k_fixup_uniform(
          float * dst_ptr,
          const float2 * dst_fixup_ptr,
@@ -29781,7 +29811,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          const int ne01, const int ne02,
          const int ne12, const int nblocks_stream_k,
          const int gqa_ratio,
-@@ -565,6 +1250,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+@@ -565,6 +1279,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
      const float2 * GGML_CUDA_RESTRICT dst_fixup = dst_fixup_ptr;
  
      const int tile_idx = blockIdx.x; // One block per output tile.
@@ -29793,7 +29823,7 @@ index 6c1ec0b0e..6b532c3b9 100644
      const int j        = blockIdx.y;
      const int c        = blockIdx.z;
      const int jc       = j*ncols2 + c;
-@@ -626,7 +1316,14 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
+@@ -626,7 +1345,14 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
      }
  
      // Write back final result:
@@ -29809,7 +29839,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  }
  
  // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
-@@ -636,6 +1333,7 @@ __launch_bounds__(D, 1)
+@@ -636,6 +1362,7 @@ __launch_bounds__(D, 1)
  static __global__ void flash_attn_stream_k_fixup_general(
          float * dst_ptr,
          const float2 * dst_fixup_ptr,
@@ -29817,7 +29847,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          const int ne01, const int ne02,
          const int gqa_ratio,
          const int total_work,
-@@ -737,21 +1435,99 @@ static __global__ void flash_attn_stream_k_fixup_general(
+@@ -737,21 +1464,99 @@ static __global__ void flash_attn_stream_k_fixup_general(
      }
  
      // Write back final result:
@@ -29921,7 +29951,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  ) {
      constexpr int ncols = ncols1 * ncols2;
  
-@@ -765,14 +1541,19 @@ void launch_fattn(
+@@ -765,14 +1570,19 @@ void launch_fattn(
      const ggml_tensor * sinks   = dst->src[4];
      const ggml_tensor * kv_rows = dst->src[5];
  
@@ -29944,7 +29974,7 @@ index 6c1ec0b0e..6b532c3b9 100644
      ggml_tensor * KQV = dst;
  
      GGML_ASSERT(Q->type == GGML_TYPE_F32);
-@@ -790,12 +1571,220 @@ void launch_fattn(
+@@ -790,12 +1600,220 @@ void launch_fattn(
      const int cc  = ggml_cuda_info().devices[id].cc;
      const int nsm = ggml_cuda_info().devices[id].nsm;
  
@@ -30169,7 +30199,7 @@ index 6c1ec0b0e..6b532c3b9 100644
  
      const char * K_data = (const char *) K->data;
      size_t nb11 = K->nb[1];
-@@ -807,6 +1796,12 @@ void launch_fattn(
+@@ -807,6 +1825,12 @@ void launch_fattn(
      size_t nb22 = V->nb[2];
      size_t nb23 = V->nb[3];
  
@@ -30182,7 +30212,7 @@ index 6c1ec0b0e..6b532c3b9 100644
      // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
      int32_t n_kv_max = 0;
      size_t  n_lists  = 0;
-@@ -826,12 +1821,17 @@ void launch_fattn(
+@@ -826,12 +1850,17 @@ void launch_fattn(
      const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
      const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
  
@@ -30203,7 +30233,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          if (ggml_is_contiguously_allocated(K)) {
              // the row lists index one K/V stream: with several streams (separate slots) convert all of it
              const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-@@ -861,7 +1861,7 @@ void launch_fattn(
+@@ -861,7 +1890,7 @@ void launch_fattn(
          K_data = (char *) K_f16;
      }
  
@@ -30212,7 +30242,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          if (V_is_K_view) {
              V_data = K_data;
              nb21   = nb11;
-@@ -871,8 +1871,13 @@ void launch_fattn(
+@@ -871,8 +1900,13 @@ void launch_fattn(
              const size_t bs = ggml_blck_size(V->type);
              const size_t ts = ggml_type_size(V->type);
  
@@ -30228,7 +30258,7 @@ index 6c1ec0b0e..6b532c3b9 100644
              if (ggml_is_contiguously_allocated(V)) {
                  const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                      ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-@@ -920,7 +1925,7 @@ void launch_fattn(
+@@ -920,7 +1954,7 @@ void launch_fattn(
      // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
      //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
      // The scan reads ncols1 mask rows per tile, including the last tile.
@@ -30237,7 +30267,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
      if (scan_mask) {
          const int64_t s31 = mask->nb[1] / sizeof(half2);
-@@ -945,9 +1950,162 @@ void launch_fattn(
+@@ -945,9 +1979,162 @@ void launch_fattn(
          nb23 = 0;
      }
  
@@ -30400,7 +30430,7 @@ index 6c1ec0b0e..6b532c3b9 100644
      GGML_ASSERT(max_blocks_per_sm > 0);
      int parallel_blocks = max_blocks_per_sm;
  
-@@ -955,7 +2113,10 @@ void launch_fattn(
+@@ -955,7 +2142,10 @@ void launch_fattn(
      const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
  
      dim3 blocks_num;
@@ -30412,7 +30442,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
          const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
  
-@@ -982,7 +2143,29 @@ void launch_fattn(
+@@ -982,7 +2172,29 @@ void launch_fattn(
          blocks_num.y = 1;
          blocks_num.z = 1;
  
@@ -30443,7 +30473,7 @@ index 6c1ec0b0e..6b532c3b9 100644
              const int nblocks_stream_k_raw = std::min(max_blocks, ntiles_KV*ntiles_dst);
              // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
              // Only do this if the occupancy loss from rounding is acceptable.
-@@ -998,33 +2181,79 @@ void launch_fattn(
+@@ -998,33 +2210,79 @@ void launch_fattn(
              blocks_num.x = nblocks_stream_k;
          }
  
@@ -30540,7 +30570,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          }
  
          blocks_num.x = ntiles_x;
-@@ -1060,18 +2289,255 @@ void launch_fattn(
+@@ -1060,18 +2318,255 @@ void launch_fattn(
  
      GGML_ASSERT(block_dim.x % warp_size == 0);
  
@@ -30800,7 +30830,7 @@ index 6c1ec0b0e..6b532c3b9 100644
          int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
          K->ne[0], n_kv, K->ne[2], K->ne[3],
          int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
-@@ -1080,59 +2546,77 @@ void launch_fattn(
+@@ -1080,59 +2575,77 @@ void launch_fattn(
          mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
          mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
          mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
@@ -169464,7 +169494,7 @@ index 39d566078..afee5ba27 100644
  };
  
 diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
-index 18bba4ce6..ff21e43d0 100644
+index 18bba4ce6..0cdb2a981 100644
 --- a/ggml/src/ggml-hip/CMakeLists.txt
 +++ b/ggml/src/ggml-hip/CMakeLists.txt
 @@ -61,6 +61,10 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
@@ -169585,15 +169615,16 @@ index 18bba4ce6..ff21e43d0 100644
  if (GGML_CUDA_FORCE_MMQ)
      add_compile_definitions(GGML_CUDA_FORCE_MMQ)
  endif()
-@@ -103,6 +193,19 @@ if (GGML_HIP_NO_VMM)
+@@ -103,6 +193,24 @@ if (GGML_HIP_NO_VMM)
      add_compile_definitions(GGML_HIP_NO_VMM)
  endif()
  
-+# RDNA3_0 (gfx1100-1103) escapes for two default-on, measured kernel wins whose arithmetic is NOT
++# RDNA3_0 (gfx1100-1103) escapes for three default-on, measured kernel wins whose arithmetic is NOT
 +# bit-identical to the kernel it replaced, so each moves that arch's greedy text once: the dense Q5_K
-+# 32-element mmvq dot product (GitHub issue #403) and the head-256 upstream-#31746 flash-attention
-+# prefill row (GitHub issue #401).  Consumed by vecdotq.cuh / mmvq.cu and fattn-mma-f16.cuh.  Both
-+# default OFF, i.e. the fast path is the default; see ENVIRONMENT.md.
++# 32-element mmvq dot product (GitHub issue #403), the head-256 upstream-#31746 flash-attention
++# prefill row (GitHub issue #401), and the iq4_nl KV dequant in-register loader (PR #619).  Consumed by
++# vecdotq.cuh / mmvq.cu, fattn-mma-f16.cuh and fattn-common.cuh.  All three default OFF, i.e. the fast
++# path is the default; see ENVIRONMENT.md.
 +if (GGML_HIP_RDNA3_Q5K_DENSE_VDR2)
 +    add_compile_definitions(GGML_HIP_RDNA3_Q5K_DENSE_VDR2)
 +endif()
@@ -169602,10 +169633,14 @@ index 18bba4ce6..ff21e43d0 100644
 +    add_compile_definitions(GGML_HIP_FA_RDNA3_Q256_REG)
 +endif()
 +
++if (GGML_HIP_RDNA3_IQ4NL_SCALAR)
++    add_compile_definitions(GGML_HIP_RDNA3_IQ4NL_SCALAR)
++endif()
++
  if (NOT GGML_HIP_MMQ_MFMA)
      add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
  endif()
-@@ -115,6 +218,17 @@ if (GGML_HIP_EXPORT_METRICS)
+@@ -115,6 +223,17 @@ if (GGML_HIP_EXPORT_METRICS)
      set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
  endif()
  
@@ -169623,7 +169658,7 @@ index 18bba4ce6..ff21e43d0 100644
  if (NOT GGML_CUDA_FA)
      add_compile_definitions(GGML_CUDA_NO_FA)
  endif()
-@@ -140,3 +254,70 @@ if (GGML_HIP_RCCL)
+@@ -140,3 +259,70 @@ if (GGML_HIP_RCCL)
  endif()
  
  target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)

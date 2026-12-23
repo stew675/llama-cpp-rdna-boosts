@@ -4198,3 +4198,31 @@ coherence 4B `7e6229b260f6`, 9B `0fcee4c7c9cb`.
 
 Record: `WORKLOG.md` 261223.010; `benchmarks/2026-12-23-rdna-sparse-tile-fa.md`; `INVARIANTS.md` r608;
 `patches/README.md` 261223.010; `archive/work/upstream-rebase-261220/DECISIONS.md` D407.
+
+
+## 128 (r614, contributor PR #619, block `0000`) — the RDNA3_0 `iq4_nl` KV loader shortens the scalar codebook path but its register count changes the KV split at depth
+
+**Claim.**  On RDNA3_0 the `iq4_nl` KV dequantization can read its 8-value chunk once and look up
+`kvalues_iq4nl` in registers with `v_perm_b32` (entries biased +128) plus an exact F16 `1024+u`
+conversion; `d*k` is exact in FP32 (11+7 significant bits), so the F16 product and the scalar FP32
+product round once from the same value and the dequantized values are identical.  The new kernel uses
+fewer registers, so the attention launcher's occupancy query reads 9 instead of 10 blocks at widths 1
+and 8 on gfx1100 (7900 XTX); from depth ~8K the KV split changes, which is a different summation order.
+
+**Rule.**  Judge the loader by values and width purity, not by a short text hash: `test-backend-ops
+-o FLASH_ATTN_EXT` against the CPU backend and the prefill-logit gate (staging off, `--kv iq4_nl`)
+must be exact (0.000000 / 100.000 %); every width 1..8 must be bit-identical inside a build
+(`test-logits-width-probe KV=iq4_nl`, flat + boundary, maxdiff 0 — PASS on both stock and patched).
+The cross-build gfx1100 `iq4_nl` text movement at depth is a recorded reordering class, not a defect
+(the submission's control: stock against stock with a forced split differs at mean KLD 0.0134 /
+top-1 441/460 where patched-vs-stock reads 0.0141 / 448/460).  Consumers with recorded pre-r614 gfx1100
+`iq4_nl` answers restore the scalar loader with the build-time escape `-DGGML_HIP_RDNA3_IQ4NL_SCALAR`
+(`gate-rdna3-text-escapes.sh --arm iq4nl`).  The fast path is compiled only for `RDNA3_0`; RDNA3_5
+and RDNA4 keep the scalar path.
+
+**Numbers.**  gfx1100 Linux / ROCm 10.2, Glimmer Q4_K_XL and Qwen3.8-27B Q5_0: 7967/7967 op matrix,
+prefill KLD 0.000000 / 100.000 % (base PPL 6.3077), width purity PASS, tg128 @ d32768 +1.5 % Glimmer /
++4.9 % Qwen3.8-27B, pp32768 staging off +3.4 % / +3.9 %, Glimmer pp131072 staging off +9.0 %.
+
+Record: `WORKLOG.md` 261223.020; `benchmarks/2026-12-23-pr619-fa-rdna3-iq4nl-loader.md`;
+`INVARIANTS.md` r614; `patches/README.md` 261223.020; `ENVIRONMENT.md` §14.

@@ -54,6 +54,16 @@ tree equals `release.json.tree` on the strict path.  `beta/` is empty at r420 (t
 `archive/work/prefill-decode-arms/artifact-r382/` and is never applied — its campaign is
 `wip/prefill-decode-arms-v2/`; the Qwen4 candidate was promoted to `0301`).
 
+### 261223.020 amendment (r614, contributor PR #619, register @Radu0120): RDNA3_0 `iq4_nl` KV dequant in-register loader + build-time scalar escape (`0000` + `0001`)
+
+**What it carries.**  On `RDNA3_0` (gfx1100-1103) `ggml_cuda_fattn_dequantize_iq4_nl_chunk()` (`ggml/src/ggml-cuda/fattn-common.cuh`, block `0000`) reads the 8-value chunk with one 64-bit load and maps the 16-entry `kvalues_iq4nl` codebook in registers with three `v_perm_b32` (entries biased by +128) and an exact F16 `1024+u` conversion, replacing the per-value scalar codebook load; the product `d * k` is exact in FP32 and rounds once in F16, so every dequantized value equals the scalar path's.  All other architectures keep the scalar path.  A compile-time reproducibility escape `GGML_HIP_RDNA3_IQ4NL_SCALAR` (default OFF, fast path on) restores the scalar loader; the option is declared in `ggml/CMakeLists.txt` (`0000`) and wired in `ggml/src/ggml-hip/CMakeLists.txt` (`0001`), matching the two existing RDNA3_0 escapes.  No block added/renumbered/retired; no runtime env var or CLI option.
+
+**Placement.**  `fattn-common.cuh` is touched only by block `0000`; the CMake option/diagnostic comment lines go to `0000`, the `add_compile_definitions` wiring to `0001`.  `scripts/gate-rdna3-text-escapes.sh` gains the third arm (`iq4nl`/`all`), the `FLASH_ATTN_EXT type_K=iq4_nl` op oracle and `--kv`/`--ctx` for the deep `iq4_nl` text A/B; `ENVIRONMENT.md` §14 / `DIAGNOSTIC.md` §14 / `MANIFESTS.md` gate 50 / `AGENTS.md` / `scripts/README.md` list the third escape.
+
+**Evidence (Linux gfx1100 / ROCm 10.2, stock r612 vs patched r614; full record `benchmarks/2026-12-23-pr619-fa-rdna3-iq4nl-loader.md`).**  `test-backend-ops -o FLASH_ATTN_EXT` **7967/7967** (5-pair carrier build; filtered `type_K=iq4_nl` PASS native and `GGML_CUDA_FA_KV_NATIVE=0`); Glimmer Q4_K_XL prefill-logit gate (`--kv iq4_nl --ctx 512 --chunks 4`, `GGML_CUDA_FA_STAGE_MAX_MB=1` pin) **0.000000 / 100.000 %** (base PPL 6.3077); width purity PASS (flat + boundary, maxdiff 0) on Glimmer and Qwen3.8-27B at P=16384 for both builds; interleaved `llama-bench` Glimmer tg128 @ d32768 42.74 -> 43.40 t/s (+1.5 %), Qwen3.8-27B Q5_0 34.83 -> 36.54 (+4.9 %), pp32768 staging-off Glimmer 1011.4 -> 1045.5 (+3.4 %), Qwen 1020.5 -> 1060.5 (+3.9 %), Glimmer pp131072 staging-off 746.4 -> 813.4 (+9.0 %).  Greedy text moves on gfx1100 `iq4_nl` from ~8K tokens (register count 10 -> 9 changes the KV split; same reordering class as the submission's stock-against-stock split control, `GREEDY-PURITY.md` §128); the escape restores the pre-r614 answers.
+
+**Validation.**  See `WORKLOG.md` 261223.019 for the final tree/ladders.
+
 ### 261223.018 amendment (r613, crash fix): qwen4exp QSA derived indexer pool is sliced and watermarked per cache stream (block `0012`)
 
 **What it carries.**  `src/llama-memory-hybrid-idx.{cpp,h}` (block `0012`): the per-layer derived indexer pool is allocated with the KV cache's stream count (`n_stream_cache = 2` under `--no-kv-unified --parallel 2`), but a single-sequence decode/verify ubatch views only its own stream window (`ns = 1`, `s0 = sinfo.s0`).  `llama_memory_hybrid_idx::get_pool()` now takes `(s0, ns)` and returns a `ggml_view_3d` offset by `nb[2]*s0` (matching `get_k`/`get_v`), with `s0_ubatch`/`get_stream0()` carrying the slot info's `s0`; `qsa_derived_limits()` and `set_input_qsa()` index `pool_wm` by cache stream (`i*n_stream_cache + strm0+s`), `pool_blk_end` is keyed `(ratio, stream)`, and `pool_invalidate_from()` uses the cache-stream-sized watermark vector and only the edited sequence's stream.  Fixes the `--no-kv-unified --parallel > 1` abort in `ggml_indexer_fill` (`pool->ne[2] == k->ne[2]`), 2 vs 1; unified caches are unchanged.  No block added/renumbered, no new env var or option.
@@ -3338,10 +3348,11 @@ gradable at all once the engine above is dormant; it cannot move a token, the st
 **build-time** `GGML_CUDA_FA_QUANTS` — this block owns `ggml/CMakeLists.txt`'s default, which is the **seven
 diagonal K/V pairs** `q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3`
 (upstream's set plus `q4_0`, `q5_1` and `iq4_nl`), so a **source build reads every KV cache type a consumer
-should pass to `-ctk`/`-ctv` natively**.  This block also declares the two **RDNA3_0 reproducibility escapes**
-(`GGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `GGML_HIP_FA_RDNA3_Q256_REG`, both default OFF; `0001` turns them into compile
-definitions and `0003`/`0004` consume them) — the foundation owns the option list and the feature blocks own the
-choice, so a reader finds the switch and its `#if` one hop apart (`ENVIRONMENT.md` §14, issues #401/#403).  r401 cut this default to five for the image's size budget and
+should pass to `-ctk`/`-ctv` natively**.  This block also declares the three **RDNA3_0 reproducibility escapes**
+(`GGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `GGML_HIP_FA_RDNA3_Q256_REG`, `GGML_HIP_RDNA3_IQ4NL_SCALAR`, all default OFF;
+`0001` turns them into compile definitions and `0003`/`0004`/`0000` consume them) — the foundation owns the option
+list and the feature blocks own the choice, so a reader finds the switch and its `#if` one hop apart (`ENVIRONMENT.md`
+§14, issues #401/#403, contributor PR #619).  r401 cut this default to five for the image's size budget and
 r404 put it back: a pair that is not compiled costs the **f16-staging fallback** on every attention op, which
 measured **-22.4 % decode at d98304** with a q4_0 27B cache (and flat on f16), i.e. a depth-growing loss handed
 to a user whose only mistake was a legitimate quantised cache (issue #412, reported by
@@ -3440,8 +3451,9 @@ The 261209.009 amendment above has the mechanism and the Windows evidence.
 keys, the token cap, trace), `GGML_SCHED_STAGE_*`/`GGML_SCHED_PIPELINE_BUFS` (the staging transport's carve, probe,
 depth and keep-up), `GGML_CUDA_ALLREDUCE` (the comm arm), `GGML_CUDA_POOL_*`, `LLAMA_LAZY_SIZE_MIB` / `LLAMA_LAZY_THRESHOLD_MIB` (the unified PLE manager, block 0012/0017), and
 the **build-time** options `ggml/src/ggml-hip/CMakeLists.txt` turns into definitions (`GGML_HIP_NO_VMM`,
-`GGML_HIP_GRAPHS`, and since r405 the two RDNA3_0 escapes `GGML_HIP_RDNA3_Q5K_DENSE_VDR2` /
-`GGML_HIP_FA_RDNA3_Q256_REG`, declared by `0000` and consumed by `0003`/`0004`).
+`GGML_HIP_GRAPHS`, and since r405 the RDNA3_0 escapes `GGML_HIP_RDNA3_Q5K_DENSE_VDR2` /
+`GGML_HIP_FA_RDNA3_Q256_REG` (and since r614 `GGML_HIP_RDNA3_IQ4NL_SCALAR`), declared by `0000` and consumed by
+`0003`/`0004`/`0000`).
 
 **r414: the `bf16_src1_cache` block is dropped at the end of the `MUL_MAT_ID` fallback.**  The pool is a LIFO and
 `bf16_src1_cache_put()` reserves a GRAPH-LIVED block on the `pool_stack`, so reserving one from a scope whose

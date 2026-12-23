@@ -2088,23 +2088,25 @@ Dated validation records, the retired block-structure churn and the pre-V2.0 per
     compressed-attention path builds it at runtime -- the row that proves `require_observed` would have been a
     REGRESSION there).  Uncovered arches: `xing4-0`, `hy-v4` (no fixture, no GGUF).
 
-50. **The RDNA3_0 build-time escapes must be the arms they claim to be** (r405, GitHub issues #401/#403, blocks
-    00/01/03/04) -- `scripts/gate-rdna3-text-escapes.sh`.  Two default-on RDNA3_0 kernel choices are measured wins
-    that are **not** bit-identical to the kernel they replaced (the dense Q5_K 32-element dot product, `#403`; the
-    head-256 attention config row, `#401`), so each ships a compile-time escape
-    (`-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `-DGGML_HIP_FA_RDNA3_Q256_REG`).  A build option has no env var and no
-    census, so the two failure modes nothing else sees are a **release build carrying a cached `-D...=ON`** (cmake
-    caches options, so a build dir once configured for an A/B keeps the older arithmetic for ever and every text
-    arm is still deterministic) and a **vacuous arm** where the define never reached the compiler ("the escape
-    changed nothing" and "the escape is not there" look identical).  The gate reads the HIP backend's own
-    `flags.make`, asserts the requested `--arm default|q5k|fa|both` state, runs the two op oracles
-    (`MUL_MAT -p type_a=q5_K`, `FLASH_ATTN_EXT -p hsk=256`), and with `--ab OTHER_BUILD --model M [--anchor SHA]`
-    compares the same-seed generated text of two builds: this build must equal the anchor and the two must DIFFER.
-    `--self-test` proves the arm verdicts can fail (a fixture in each of the four states).  The text arm's prompt
-    must reach the attention row (n_q > 32/ncols2 and a KV extent that is a multiple of 256), which is why the
-    default is `prompts/code-reasoning-mixed.txt` and not a one-line prompt.  Required for any change to either
-    option, to either kernel's config/selection, and for every release (the default arm); the escape arms are run
-    once when they are cut.  Record: `archive/work/issue-401-403-rdna3-text/`, `GREEDY-PURITY.md` §111/§114.
+50. **The RDNA3_0 build-time escapes must be the arms they claim to be** (r405, GitHub issues #401/#403; PR #619 r614,
+    blocks 00/01/03/04) -- `scripts/gate-rdna3-text-escapes.sh`.  Three default-on RDNA3_0 kernel choices are measured
+    wins that are **not** bit-identical to the kernel they replaced (the dense Q5_K 32-element dot product, `#403`;
+    the head-256 attention config row, `#401`; the iq4_nl KV dequant in-register loader, PR #619), so each ships a
+    compile-time escape (`-DGGML_HIP_RDNA3_Q5K_DENSE_VDR2`, `-DGGML_HIP_FA_RDNA3_Q256_REG`,
+    `-DGGML_HIP_RDNA3_IQ4NL_SCALAR`).  A build option has no env var and no census, so the two failure modes nothing
+    else sees are a **release build carrying a cached `-D...=ON`** (cmake caches options, so a build dir once
+    configured for an A/B keeps the older arithmetic for ever and every text arm is still deterministic) and a
+    **vacuous arm** where the define never reached the compiler ("the escape changed nothing" and "the escape is not
+    there" look identical).  The gate reads the HIP backend's own `flags.make`, asserts the requested
+    `--arm default|q5k|fa|iq4nl|both|all` state, runs the op oracles (`MUL_MAT -p type_a=q5_K`,
+    `FLASH_ATTN_EXT -p hsk=256`, `FLASH_ATTN_EXT -p type_K=iq4_nl`), and with `--ab OTHER_BUILD --model M
+    [--prompt-file F] [--kv TYPE] [--ctx N] [--anchor SHA]` compares the same-seed generated text of two builds: this
+    build must equal the anchor and the two must DIFFER.  `--self-test` proves the arm verdicts can fail (a fixture
+    in each state).  The text arm's prompt must reach the kernel (the q5k/fa points need n_q > 32/ncols2 and a KV
+    extent that is a multiple of 256; the iq4_nl point needs a deep cache and `--kv iq4_nl`), which is why the default
+    is `prompts/code-reasoning-mixed.txt` and not a one-line prompt.  Required for any change to any of the three
+    options, to any of the three kernels' config/selection, and for every release (the default arm); the escape arms
+    are run once when they are cut.  Record: `archive/work/issue-401-403-rdna3-text/`, `GREEDY-PURITY.md` §111/§114/§128.
 
 51. **An optimisation that SKIPS work must not be able to skip it silently, and its allocation type is part of the
     contract** (r407, GitHub issue #398, block 0012) -- `scripts/gate-gather-mask.sh`.  The MoE gather's used-expert

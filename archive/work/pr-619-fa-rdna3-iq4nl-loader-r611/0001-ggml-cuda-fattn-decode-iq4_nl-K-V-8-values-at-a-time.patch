@@ -1,0 +1,77 @@
+From 0145ba886cbe17665e9e9086d80bc6b20e72c310 Mon Sep 17 00:00:00 2001
+From: Radu0120 <74659438+Radu0120@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:24:58 +0100
+Subject: [PATCH] ggml-cuda : fattn: decode iq4_nl K/V 8 values at a time on
+ RDNA3
+
+ggml_cuda_fattn_dequantize_iq4_nl_chunk loads kvalues_iq4nl from memory
+once per value. On RDNA3_0 this does the lookup in registers instead:
+
+- one 8-byte fetch covers the 8 values of the chunk
+- v_perm_b32 looks up 4 codes per instruction, on codebook entries
+  biased by +128 so that they are unsigned bytes
+- bytes 0x64:u read as F16 are exactly 1024 + u, so subtracting 1152
+  gives the codebook value without an int -> float conversion
+
+codebook * scale is exact in FP32 (7 + 11 significant bits), so the F16
+product here and the FP32 product of the scalar path both round once from
+the same value. The dequantized values are the same as before; all other
+architectures keep the scalar path.
+
+The kernels use a different number of registers, so the block count that
+launch_fattn gets from the occupancy query can change (10 -> 9 at decode
+width on a 7900 XTX), and with it the KV split and the summation order.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/fattn-common.cuh | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6b532c3b9..45337ec54 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -541,6 +541,33 @@ static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_iq4_nl_chunk(
+     const int off = el % QK4_NL;
+     const char * bp = row + (size_t) blk*sizeof(block_iq4_nl);
+ 
++#if defined(RDNA3_0)
++    // One 8-byte fetch and an in-register codebook instead of a kvalues_iq4nl load per value: v_perm_b32 looks up 4 codes
++    // at a time (entries biased by +128 to be unsigned bytes), and the bytes 0x64:u read as F16 are exactly 1024 + u.
++    // `d * k` is exact in FP32 (11 + 7 significant bits), so the F16 product here and the FP32 product below round once
++    // from the same value: every dequantized value is the same as the scalar path's.
++    static_assert(GGML_CUDA_FA_Q8_CHUNK == 8, "the in-register path reads 8 values");
++    typedef _Float16 h2v __attribute__((ext_vector_type(2)));
++    _Float16 d16;
++    ggml_cuda_memcpy_1<sizeof(half), 2>(&d16, bp);
++    uint32_t q4[2];
++    ggml_cuda_memcpy_1<sizeof(q4), 2>(q4, bp + sizeof(half) + (off & (QK4_NL/2 - 1)));
++    const uint32_t sh  = (off & (QK4_NL/2)) >> 2; // high nibbles hold the second half of the block
++    const h2v      d2  = {d16, d16};
++    const h2v      b2  = {(_Float16) 1152.0f, (_Float16) 1152.0f};
++#pragma unroll
++    for (int w = 0; w < 2; ++w) {
++        const uint32_t q   = q4[w] >> sh;
++        const uint32_t q7  = q & 0x07070707u;
++        const uint32_t vlo = __builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, q7);
++        const uint32_t vhi = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, q7);
++        const uint32_t u   = __builtin_amdgcn_perm(vhi, vlo, 0x03020100u | ((q & 0x08080808u) >> 1));
++        const h2v h0 = (__builtin_bit_cast(h2v, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - b2) * d2;
++        const h2v h1 = (__builtin_bit_cast(h2v, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - b2) * d2;
++        dst[2*w + 0] = __builtin_bit_cast(half2, h0);
++        dst[2*w + 1] = __builtin_bit_cast(half2, h1);
++    }
++#else
+     half d_h;
+     ggml_cuda_memcpy_1<sizeof(half), 2>(&d_h, bp);
+     const float d = __half2float(d_h);
+@@ -557,6 +584,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_dequantize_iq4_nl_chunk(
+         const float v1 = d * (float) kvalues_iq4nl[lo ? (b1 & 0x0F) : (b1 >> 4)];
+         dst[l] = make_half2(__float2half(v0), __float2half(v1));
+     }
++#endif // defined(RDNA3_0)
+ }
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile,
+-- 
+2.54.0.windows.1
+
