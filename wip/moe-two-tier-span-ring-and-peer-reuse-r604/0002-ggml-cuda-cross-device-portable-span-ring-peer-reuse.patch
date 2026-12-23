@@ -1,0 +1,1016 @@
+From 5e3b64b919eb24e171593f1be956b80f0f7695de Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Wed, 23 Dec 2026 10:10:58 +0800
+Subject: [PATCH] ggml-cuda: cross-device portable span-ring peer reuse
+
+---
+ ggml/src/ggml-cuda/moe-expert-cache.cu | 658 ++++++++++++++++++-------
+ 1 file changed, 469 insertions(+), 189 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 1261935ae..5f9517e60 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -780,6 +780,7 @@ bool    g_pool_stage_span  = true;   // MOE_HOST_POOL_STAGE_SPAN=0: kill switch
+ bool    g_pool_stage_span_parallel = true;   // MOE_HOST_POOL_STAGE_SPAN_PARALLEL=0: restore serial span reads
+ bool    g_pool_stage_span_split    = true;   // MOE_HOST_POOL_STAGE_SPAN_SPLIT=0: decline split tables in span reads
+ bool    g_pool_stage_span_two_tier = true;   // MOE_HOST_POOL_SPAN_TWO_TIER=0: restore 32-entry uniform span ring
++bool    g_pool_stage_span_peer_reuse = true; // MOE_HOST_POOL_SPAN_PEER_REUSE=0: disable cross-device span-ring peer reuse
+ int     g_pool_stage_span_n = 16;    // MOE_HOST_POOL_STAGE_SPAN_EXPERTS: experts per coalesced read
+ // The shortest run worth a span read is a CODE CONSTANT, not a knob: it is a property of the read-latency /
+ // copy-ordering geometry, it is load-bearing (measured at -lme 36: 1 -> 362 t/s, 2 -> 379, 4 -> 331), and a
+@@ -1305,6 +1306,9 @@ int64_t                             g_stage_span_wait_us  = 0;   // time waiting
+ int64_t                             g_stage_span_split_reads      = 0;   // split-table spans read (axis 0/1)
+ int64_t                             g_stage_span_split_experts    = 0;   // split-table experts scattered from spans
+ int64_t                             g_stage_span_split_pool_fills = 0;   // full experts populated into shared L2 pool from split spans
++int64_t                             g_span_peer_hits              = 0;   // split-table spans served from peer device's portable span ring
++int64_t                             g_span_peer_experts           = 0;   // split-table experts served from peer span ring (0 storage reads)
++int64_t                             g_span_peer_saved_bytes       = 0;   // full-expert storage read bytes avoided via peer span ring
+ int64_t                             g_span_ring_wait_us   = 0;   // (P5) the same, per prefill-stream call
+ // wip/apu-expert-gtt P5 (prefill streaming): the census of the tier's prefill-band fill path.  It separates the
+ // ways a used expert can be served: `arena` (a D2D from the GTT store, no storage read), `read` (a coalesced
+@@ -2309,7 +2313,8 @@ void parse_env() {
+     g_pool_stage_span  = env_int("MOE_HOST_POOL_STAGE_SPAN", 1) != 0;
+     g_pool_stage_span_parallel = env_int("MOE_HOST_POOL_STAGE_SPAN_PARALLEL", 1) != 0;
+     g_pool_stage_span_split    = env_int("MOE_HOST_POOL_STAGE_SPAN_SPLIT", 1) != 0;
+-    g_pool_stage_span_two_tier = env_int("MOE_HOST_POOL_SPAN_TWO_TIER", 1) != 0;
++    g_pool_stage_span_two_tier   = env_int("MOE_HOST_POOL_SPAN_TWO_TIER", 1) != 0;
++    g_pool_stage_span_peer_reuse = env_int("MOE_HOST_POOL_SPAN_PEER_REUSE", 1) != 0;
+     g_pool_stage_span_n = env_int("MOE_HOST_POOL_STAGE_SPAN_EXPERTS", 16);
+     if (g_pool_stage_span_n < 1) {
+         g_pool_stage_span_n = 1;
+@@ -10877,7 +10882,7 @@ int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph, void *
+ static void devremap_batch_clear_locked();   // device remap: drop the pending sibling batches (defined with g_dr_batch)
+ static void report_locked();                 // the whole exit census (defined with `moe_cache_report` below)
+ static void span_ring_layout_invalidate_locked();
+-static void span_ring_reset_tiers_locked(bool full_reset);
++static void span_ring_forget_locked(int device, const std::set<const void *> & dead_hosts, bool full_reset);
+ 
+ 
+ 
+@@ -11860,7 +11865,7 @@ void moe_cache_forget_all(int device) {
+         }
+         g_host_src.erase(h);
+     }
+-    span_ring_reset_tiers_locked(device < 0 || drop.size() == g_tables.size());
++    span_ring_forget_locked(device, dead_hosts, device < 0 || drop.size() == g_tables.size());
+ 
+     // Erase the tables, then re-point every id map (the ids are `g_tables` indices).
+     std::vector<int>     new_id(g_tables.size(), -1);
+@@ -11922,6 +11927,9 @@ void moe_cache_forget_all(int device) {
+         g_stage_span_split_experts    = 0;
+         g_stage_span_split_pool_fills = 0;
+         g_stage_used_split_calls      = 0;
++        g_span_peer_hits              = 0;
++        g_span_peer_experts           = 0;
++        g_span_peer_saved_bytes       = 0;
+     }
+     // Per-model preflight accounting (see `moe_cache_tables_complete_locked`): the expectations were the
+     // dead model's host bytes and the unregisterable set is keyed by ITS tensor data pointers, which the
+@@ -14151,11 +14159,22 @@ struct span_buf_t {
+     bool        busy      = false;     // a device copy (or pending host read) still uses `host`
+     bool        reading   = false;     // background host read in flight: `ev` is NOT recorded yet
+     bool        compact   = false;     // P3a two-tier span ring: true = compact (<= compact_alloc), false = large/uniform
+-    // MOE_HOST_POOL_SHARED_SPAN_RING: the device (runtime ordinal) `ev` belongs to, and one lazily created
+-    // event per device so a hand-over between devices never creates or destroys an event (`span_buf_bind_ev`).
+-    int         ev_device = -1;
+-    cudaEvent_t ev_dev[GGML_CUDA_MAX_DEVICES] = {};
++    // P3b: per-device reader events indexed by runtime (physical) device ordinal (`cudaGetDevice`),
++    // plus `ev_mask` tracking every device whose H2D read out of `host` has not yet been confirmed complete.
++    int          ev_device = -1;
++    cudaEvent_t  ev_dev[GGML_CUDA_MAX_DEVICES]    = {};
++    cudaStream_t ev_stream[GGML_CUDA_MAX_DEVICES] = {};
++    uint32_t     ev_mask   = 0;
++    // P3b: read-only full-expert span tag in portable pinned `host` for cross-device peer reuse.
++    const void * cache_host       = nullptr;
++    int          cache_e0         = -1;
++    int          cache_n          = 0;
++    size_t       cache_skip       = 0;
++    size_t       cache_host_bytes = 0;
++    size_t       cache_src_offs   = 0;
++    uint64_t     cache_seq        = 0;
+ };
++static_assert(GGML_CUDA_MAX_DEVICES <= 32, "span_buf_t::ev_mask requires GGML_CUDA_MAX_DEVICES <= 32");
+ // The ring is GROWN ON DEMAND (up to `SPAN_RING_MAX` uniform entries per device, or split-mode
+ // `SPAN_RING_SPLIT_LARGE` + `SPAN_RING_SPLIT_COMPACT` = 80 entries vs unsplit-mode
+ // `SPAN_RING_UNSPLIT_LARGE` + `SPAN_RING_UNSPLIT_COMPACT` = 80 entries in the same <= 32 * full_span
+@@ -14169,6 +14188,7 @@ struct span_buf_t {
+ static span_buf_t g_span_buf[GGML_CUDA_MAX_DEVICES][SPAN_RING_CAP];
+ static int        g_span_used[GGML_CUDA_MAX_DEVICES] = {};   // entries ever allocated (grows to the backlog)
+ static int        g_span_next[GGML_CUDA_MAX_DEVICES] = {};   // round-robin cursor
++static uint64_t   g_span_cache_seq = 0;                      // monotonic LRU stamp for cached split spans
+ static bool       g_span_last_two_tier   = false;
+ static bool       g_span_last_split_mode = false;
+ // A refused pinned allocation latches the coalesced path OFF for the run (the per-expert path is correct on
+@@ -14190,32 +14210,187 @@ static bool span_ring_shared() {
+     return on;
+ }
+ 
+-// Point `b.ev` at the CURRENT device's event before `b` is handed out.  An event belongs to the device it was
+-// created on, so when `b` last served another device, that device's event is first synchronized ON that device
+-// (its H2D out of `host` must be complete before the new borrower rewrites the buffer -- normally already
+-// drained by `span_buf_acquire`, so this is a no-op wait).  Caller holds `g_mutex` and has made the borrowing
+-// device current; returns false (the caller latches `g_span_off`) if the hand-over cannot be made safe.
+-static bool span_buf_bind_ev(span_buf_t & b) {
++static bool span_peer_reuse_on() {
++    return g_pool_stage_span_peer_reuse && span_ring_shared();
++}
++
++// Switch by physical/runtime device ordinal (`cudaGetDevice` / `ev_dev[]` index) without remapping through
++// `ggml_cuda_get_physical_device`, and restore the caller's runtime device on scope exit.
++struct span_raw_dev_guard {
++    int  prev    = -1;
++    bool changed = false;
++    bool ok      = true;
++    explicit span_raw_dev_guard(int phys_dev) {
++        if (phys_dev < 0 || phys_dev >= GGML_CUDA_MAX_DEVICES) { ok = false; return; }
++        if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = -1; ok = false; return; }
++        if (prev != phys_dev) {
++            if (cudaSetDevice(phys_dev) == cudaSuccess) { changed = true; }
++            else { (void) cudaGetLastError(); ok = false; }
++        }
++    }
++    ~span_raw_dev_guard() {
++        if (changed && prev >= 0 && cudaSetDevice(prev) != cudaSuccess) { (void) cudaGetLastError(); }
++    }
++};
++
++static void span_buf_invalidate_cache(span_buf_t & b) {
++    b.cache_host = nullptr; b.cache_e0 = -1; b.cache_n = 0;
++    b.cache_skip = 0; b.cache_host_bytes = 0; b.cache_src_offs = 0; b.cache_seq = 0;
++}
++
++// Record an H2D reader completion event on `b` for the current runtime device on stream `st`,
++// preserving all other devices' bits in `b.ev_mask` for concurrent read-only H2D scatters.
++static bool span_buf_record_reader(span_buf_t & b, cudaStream_t st) {
+     int cur = -1;
+     if (cudaGetDevice(&cur) != cudaSuccess || cur < 0 || cur >= GGML_CUDA_MAX_DEVICES) {
+         (void) cudaGetLastError();
+         return false;
+     }
+-    if (b.ev_device == cur && b.ev != nullptr) {
+-        return true;
+-    }
+-    if (b.ev != nullptr && b.ev_device >= 0) {
+-        const int64_t tw = ggml_time_us();
+-        const bool    ok = cudaSetDevice(b.ev_device) == cudaSuccess && cudaEventSynchronize(b.ev) == cudaSuccess;
++    if (b.ev_dev[cur] == nullptr &&
++        cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
+         (void) cudaGetLastError();
+-        const bool back = cudaSetDevice(cur) == cudaSuccess;
+-        g_span_xdev_wait_us += ggml_time_us() - tw;
+-        g_span_rebinds++;
+-        if (!ok || !back) {
++        b.ev_dev[cur] = nullptr;
++        return false;
++    }
++    const uint32_t bit = 1u << (unsigned) cur;
++    if ((b.ev_mask & bit) != 0 && b.ev_stream[cur] != st) {
++        if (cudaStreamWaitEvent(st, b.ev_dev[cur], 0) != cudaSuccess) {
+             (void) cudaGetLastError();
+-            return false;
++            if (cudaEventSynchronize(b.ev_dev[cur]) != cudaSuccess) {
++                (void) cudaGetLastError();
++                return false;
++            }
+         }
+     }
++    if (cudaEventRecord(b.ev_dev[cur], st) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    b.ev_mask       |= bit;
++    b.ev_stream[cur] = st;
++    b.ev             = b.ev_dev[cur];
++    b.ev_device      = cur;
++    b.busy           = true;
++    return true;
++}
++
++// Non-blocking poll of every active per-device reader event on `b`.
++static bool span_buf_poll_drained(span_buf_t & b) {
++    if (b.reading) { return false; }
++    if (b.ev_mask == 0) { b.busy = false; return true; }
++    uint32_t mask = b.ev_mask;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && mask != 0; d++) {
++        const uint32_t bit = 1u << (unsigned) d;
++        if ((mask & bit) == 0) { continue; }
++        mask &= ~bit;
++        cudaEvent_t ev = b.ev_dev[d];
++        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
++        span_raw_dev_guard dg(d);
++        if (!dg.ok) { return false; }
++#if defined(GGML_USE_HIP)
++        const bool ready = (hipEventQuery((hipEvent_t) ev) == hipSuccess);
++#else
++        const bool ready = (cudaEventQuery(ev) == cudaSuccess);
++#endif
++        if (ready) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
++        else       { (void) cudaGetLastError(); }
++    }
++    if (b.ev_mask == 0) { b.busy = false; return true; }
++    return false;
++}
++
++// Synchronize every active per-device reader event in `b.ev_mask` on its owning runtime device.
++static bool span_buf_drain_all_readers(span_buf_t & b, bool count_ring_wait) {
++    if (b.reading) { return false; }
++    if (b.ev_mask == 0) { b.busy = false; return true; }
++    int cur = -1;
++    if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); return false; }
++    const int64_t tw = ggml_time_us();
++    bool all_ok = true;
++    uint32_t mask = b.ev_mask;
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && mask != 0; d++) {
++        const uint32_t bit = 1u << (unsigned) d;
++        if ((mask & bit) == 0) { continue; }
++        mask &= ~bit;
++        cudaEvent_t ev = b.ev_dev[d];
++        if (ev == nullptr) { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; continue; }
++        const int64_t t_d = ggml_time_us();
++        span_raw_dev_guard dg(d);
++        const bool ok = dg.ok && (cudaEventSynchronize(ev) == cudaSuccess);
++        if (!ok) { (void) cudaGetLastError(); all_ok = false; }
++        else     { b.ev_mask &= ~bit; b.ev_stream[d] = nullptr; }
++        if (d != cur) { g_span_xdev_wait_us += ggml_time_us() - t_d; }
++    }
++    if (count_ring_wait) {
++        const int64_t dt = ggml_time_us() - tw;
++        g_stage_span_wait_us += dt;
++        g_span_ring_wait_us  += dt;
++    }
++    if (all_ok && b.ev_mask == 0) { b.busy = false; return true; }
++    return false;
++}
++
++// Teardown hook called from `moe_cache_forget_all`: invalidate dead peer-cache tags and destroy
++// per-device events on their owning devices while preserving live buffers' real allocation tier.
++static void span_ring_forget_locked(int device, const std::set<const void *> & dead_hosts, bool full_reset) {
++    span_ring_layout_invalidate_locked();
++    if (full_reset) {
++        g_span_last_two_tier   = false;
++        g_span_last_split_mode = false;
++        g_span_cache_seq       = 0;
++    }
++    const int phys = device >= 0 ? ggml_cuda_get_physical_device(device) : -1;
++    for (int r = 0; r < GGML_CUDA_MAX_DEVICES; r++) {
++        for (int i = 0; i < SPAN_RING_CAP; i++) {
++            span_buf_t & b = g_span_buf[r][i];
++            if (full_reset) {
++                span_buf_invalidate_cache(b);
++                b.busy = false; b.reading = false;
++                if (b.raw == nullptr) { b.compact = false; }
++                b.ev_mask = 0; b.ev = nullptr; b.ev_device = -1;
++                for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++                    if (b.ev_dev[d] != nullptr) {
++                        span_raw_dev_guard dg(d);
++                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[d]); }
++                        (void) cudaGetLastError();
++                        b.ev_dev[d] = nullptr;
++                    }
++                    b.ev_stream[d] = nullptr;
++                }
++            } else {
++                if (b.cache_host != nullptr && dead_hosts.find(b.cache_host) != dead_hosts.end()) {
++                    span_buf_invalidate_cache(b);
++                }
++                if (phys >= 0 && phys < GGML_CUDA_MAX_DEVICES) {
++                    if (b.ev_dev[phys] != nullptr) {
++                        span_raw_dev_guard dg(phys);
++                        if (dg.ok) { (void) cudaEventDestroy(b.ev_dev[phys]); }
++                        (void) cudaGetLastError();
++                        b.ev_dev[phys] = nullptr;
++                    }
++                    b.ev_stream[phys] = nullptr;
++                    b.ev_mask        &= ~(1u << (unsigned) phys);
++                    if (b.ev_device == phys) { b.ev = nullptr; b.ev_device = -1; }
++                    if (b.ev_mask == 0 && !b.reading) { b.busy = false; }
++                }
++            }
++        }
++    }
++}
++
++// Point `b.ev` at the CURRENT device's event before `b` is handed out for a new disk read.
++static bool span_buf_bind_ev(span_buf_t & b) {
++    int cur = -1;
++    if (cudaGetDevice(&cur) != cudaSuccess || cur < 0 || cur >= GGML_CUDA_MAX_DEVICES) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    if (b.ev_mask != 0 && !span_buf_drain_all_readers(b, /*count_ring_wait*/ false)) {
++        return false;
++    }
++    if (b.ev_device >= 0 && b.ev_device != cur) {
++        g_span_rebinds++;
++    }
+     if (b.ev_dev[cur] == nullptr && cudaEventCreateWithFlags(&b.ev_dev[cur], cudaEventDisableTiming) != cudaSuccess) {
+         (void) cudaGetLastError();
+         b.ev_dev[cur] = nullptr;
+@@ -14261,21 +14436,6 @@ static void span_ring_layout_invalidate_locked() {
+     g_span_layout_cache.valid = false;
+ }
+ 
+-static void span_ring_reset_tiers_locked(bool full_reset) {
+-    span_ring_layout_invalidate_locked();
+-    if (full_reset) {
+-        g_span_last_two_tier   = false;
+-        g_span_last_split_mode = false;
+-        for (int r = 0; r < GGML_CUDA_MAX_DEVICES; r++) {
+-            for (int i = 0; i < SPAN_RING_CAP; i++) {
+-                if (g_span_buf[r][i].raw == nullptr) {
+-                    g_span_buf[r][i].compact = false;
+-                }
+-            }
+-        }
+-    }
+-}
+-
+ static span_ring_layout_t span_ring_layout_locked(size_t align) {
+     span_ring_layout_t lo;
+     if (align == 0 || (align & (align - 1)) != 0) {
+@@ -14351,15 +14511,20 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
+         g_span_off = true;   // MOE_HOST_POOL_PIN=0: do not ask the driver for a pinned ring either
+         return nullptr;
+     }
+-    if (span_ring_shared() && !span_buf_bind_ev(b)) {
+-        g_span_off = true;   // the per-expert path serves it, as for any other refusal of this ring
+-        return nullptr;
+-    }
++    span_buf_invalidate_cache(b);
+     // One partial block ahead of the span (`skip` at the call site) plus the chunk itself; `skip` can be a
+     // whole block, hence two.  `cap` is what the caller must not overrun.
+     if (b.host != nullptr && b.align == align && b.cap >= need + align) {
++        if (!span_buf_bind_ev(b)) {
++            g_span_off = true;
++            return nullptr;
++        }
+         return &b;   // zero reallocation: preserve `b.compact` reflecting actual `b.raw_bytes`
+     }
++    if (b.ev_mask != 0 && !span_buf_drain_all_readers(b, /*count_ring_wait*/ false)) {
++        g_span_off = true;
++        return nullptr;
++    }
+     const size_t min_want = need + 2 * align;
+     size_t       want     = min_want;
+     if (is_compact) {
+@@ -14403,10 +14568,6 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
+     if (b.raw != nullptr) {
+         (void) cudaFreeHost(b.raw);
+         pinned_tier_release(b.raw_bytes);   // was left counted: the census then held every freed regrowth
+-        if (b.ev != nullptr && !span_ring_shared()) {   // a shared entry's event lives on in `ev_dev`
+-            (void) cudaEventDestroy(b.ev);
+-            b.ev = nullptr;
+-        }
+         b.raw       = nullptr;
+         b.raw_bytes = 0;
+         b.host      = nullptr;
+@@ -14422,10 +14583,9 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
+                       (double) g_pinned_tier_bytes / (1024.0 * 1024.0));
+         return nullptr;
+     }
+-    if (b.ev == nullptr && cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) != cudaSuccess) {
+-        (void) cudaGetLastError();
++    if (!span_buf_bind_ev(b)) {
+         (void) cudaFreeHost(mem);
+-        b.ev = nullptr;
++        (void) cudaGetLastError();
+         g_span_off = true;
+         return nullptr;
+     }
+@@ -14444,45 +14604,44 @@ static span_buf_t * span_buf_ensure(span_buf_t & b, size_t need, size_t align,
+ // Returns null when the path cannot run (pinned allocation refused) or when every existing entry is actively
+ // held by a background host read (`reading == true`) while ring growth is paused.  Caller holds `g_mutex` and
+ // is inside a `device_guard`.
+-static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
++static span_buf_t * span_buf_acquire(int device, size_t need, size_t align,
++                                     const void * protect_host = nullptr) {
+     if (g_span_off || device < 0 || device >= GGML_CUDA_MAX_DEVICES || need == 0) {
+         return nullptr;
+     }
+-    if (span_ring_shared()) {
++    const bool shared  = span_ring_shared();
++    const bool peer_on = span_peer_reuse_on();
++    if (shared) {
+         device = 0;   // every device borrows from the one portable ring
+-        // Hand every entry last used by ANOTHER device over to this one before anything below queries or waits
+-        // on its event: `span_buf_bind_ev` synchronizes the old event on its own device (raw `cudaSetDevice`,
+-        // `ev_device` is already a runtime ordinal) and binds this device's event.  So the readiness checks and
+-        // the drain below only ever see same-device events, whatever the HIP cross-device event semantics are.
+-        // An entry with a host read in flight (`reading`) belongs to the current call and is left alone.
+-        int cur = -1;
+-        if (cudaGetDevice(&cur) != cudaSuccess) {
+-            (void) cudaGetLastError();
+-            return nullptr;
+-        }
+-        for (int i = 0; i < g_span_used[0]; i++) {
+-            span_buf_t & c = g_span_buf[0][i];
+-            if (c.reading || c.ev_device < 0 || c.ev_device == cur) {
+-                continue;
+-            }
+-            if (!span_buf_bind_ev(c)) {
+-                g_span_off = true;   // the per-expert path serves it, as for any other refusal of this ring
+-                return nullptr;
+-            }
+-            c.busy = false;          // its copies on the previous device have drained
+-        }
+     }
+     const size_t eff_align = (align == 0 || (align & (align - 1)) != 0) ? 4096 : align;
+-    const int used = g_span_used[device];
++    const int    used      = g_span_used[device];
+     size_t total_raw_bytes = 0;
+     for (int i = 0; i < used; i++) {
+         total_raw_bytes += g_span_buf[device][i].raw_bytes;
+     }
++    bool peer_lru = peer_on && (protect_host != nullptr);
++    if (peer_on && !peer_lru && g_span_cache_seq > 0) {
++        for (int i = 0; i < used; i++) {
++            if (g_span_buf[device][i].cache_host != nullptr) { peer_lru = true; break; }
++        }
++    }
++    auto victim_tier = [&](const span_buf_t & c) -> int {
++        if (c.cache_host == nullptr) { return 0; }
++        return (protect_host != nullptr && c.cache_host == protect_host) ? 2 : 1;
++    };
++    auto better_victim = [&](int cand_idx, int best_idx) -> bool {
++        if (best_idx < 0) { return true; }
++        const span_buf_t & cand = g_span_buf[device][cand_idx];
++        const span_buf_t & best = g_span_buf[device][best_idx];
++        const int tc = victim_tier(cand), tb = victim_tier(best);
++        if (tc != tb) { return tc < tb; }
++        return tc != 0 && cand.cache_seq < best.cache_seq;
++    };
++
+     const span_ring_layout_t base_lo = span_ring_layout_locked(eff_align);
+     const size_t budget_full_alloc   = base_lo.full_alloc > 0 ? base_lo.full_alloc : (need + 2 * eff_align);
+-    const span_ring_layout_t lo      = (span_ring_shared() && g_pool_stage_span_two_tier)
+-                                     ? base_lo
+-                                     : span_ring_layout_t{};
++    const span_ring_layout_t lo      = (shared && g_pool_stage_span_two_tier) ? base_lo : span_ring_layout_t{};
+     auto want_for_tier = [&](size_t presize, bool is_compact) -> size_t {
+         const size_t min_want = need + 2 * eff_align;
+         if (is_compact) { return presize >= min_want ? presize : min_want; }
+@@ -14526,20 +14685,24 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+             return s;
+         };
+         auto find_drainable_tier = [&](bool target_compact, bool require_fit) -> int {
+-            const size_t presize  = target_compact ? lo.compact_alloc : lo.full_alloc;
+-            const size_t want_sz  = want_for_tier(presize, target_compact);
+-            int          fallback = -1;
++            const size_t presize = target_compact ? lo.compact_alloc : lo.full_alloc;
++            const size_t want_sz = want_for_tier(presize, target_compact);
++            int best_fit = -1, best_any = -1;
+             for (int i = 0; i < used; i++) {
+                 const int idx = (g_span_next[device] + i) % used;
+                 const span_buf_t & c = g_span_buf[device][idx];
+                 if (c.compact != target_compact || c.reading) { continue; }
+-                if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) { return idx; }
+-                if (!require_fit && fallback < 0 &&
+-                    moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
+-                    fallback = idx;
++                const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++                if (fits) {
++                    if (!peer_lru || c.cache_host == nullptr) { return idx; }
++                    if (better_victim(idx, best_fit)) { best_fit = idx; }
++                } else if (!require_fit &&
++                           moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                    if (!peer_lru) { if (best_any < 0) { best_any = idx; } }
++                    else if (better_victim(idx, best_any)) { best_any = idx; }
+                 }
+             }
+-            return fallback;
++            return best_fit >= 0 ? best_fit : best_any;
+         };
+         auto drain_entry_tier = [&](int idx, size_t presize, bool is_compact) -> span_buf_t * {
+             span_buf_t & b = g_span_buf[device][idx];
+@@ -14548,41 +14711,47 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+                     total_raw_bytes, b.raw_bytes, want_for_tier(presize, is_compact), budget_full_alloc)) {
+                 return nullptr;
+             }
+-            const int64_t tw = ggml_time_us();
+-            if (b.ev != nullptr) { (void) cudaEventSynchronize(b.ev); }
+-            (void) cudaGetLastError();
+-            g_stage_span_wait_us += ggml_time_us() - tw;
+-            g_span_ring_wait_us  += ggml_time_us() - tw;
+-            b.busy = false;
++            if (!span_buf_drain_all_readers(b, /*count_ring_wait*/ true)) {
++                g_span_off = true;
++                return nullptr;
++            }
+             g_span_next[device] = (idx + 1) % used;
+             return span_buf_ensure(b, need, align, presize, is_compact);
+         };
+         auto acquire_tier = [&](bool target_compact, bool allow_regrow) -> span_buf_t * {
+             const size_t presize = target_compact ? lo.compact_alloc : lo.full_alloc;
+             const size_t want_sz = want_for_tier(presize, target_compact);
+-            int first_idle_any = -1;
++            int best_idle_fit = -1, best_idle_any = -1;
+             for (int i = 0; i < used; i++) {
+                 const int idx = (g_span_next[device] + i) % used;
+                 span_buf_t & c = g_span_buf[device][idx];
+                 if (c.compact != target_compact || c.reading) { continue; }
+-                if (c.busy) {
+-                    if (g_pool_stage_span_parallel && c.ev != nullptr && cudaEventQuery(c.ev) == cudaSuccess) {
+-                        c.busy = false;
+-                    } else {
+-                        if (g_pool_stage_span_parallel) { (void) cudaGetLastError(); }
+-                        continue;
+-                    }
++                if (c.busy || c.ev_mask != 0) {
++                    if (!(g_pool_stage_span_parallel || peer_lru) || !span_buf_poll_drained(c)) { continue; }
+                 }
+-                if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
+-                    g_span_next[device] = (idx + 1) % used;
+-                    return span_buf_ensure(c, need, align, presize, target_compact);
++                const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++                if (fits) {
++                    if (!peer_lru || c.cache_host == nullptr) {
++                        g_span_next[device] = (idx + 1) % used;
++                        return span_buf_ensure(c, need, align, presize, target_compact);
++                    }
++                    if (better_victim(idx, best_idle_fit)) { best_idle_fit = idx; }
++                } else if (allow_regrow &&
++                           moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
++                    if (!peer_lru) { if (best_idle_any < 0) { best_idle_any = idx; } }
++                    else if (better_victim(idx, best_idle_any)) { best_idle_any = idx; }
+                 }
+-                if (allow_regrow && first_idle_any < 0 &&
+-                    moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
+-                    first_idle_any = idx;
++            }
++            if (best_idle_fit >= 0) {
++                if (peer_lru && protect_host != nullptr &&
++                    victim_tier(g_span_buf[device][best_idle_fit]) >= 1 && can_grow_tier(target_compact)) {
++                    span_buf_t * grown = try_grow_tier(target_compact);
++                    if (grown != nullptr || g_span_off) { return grown; }
+                 }
++                g_span_next[device] = (best_idle_fit + 1) % used;
++                return span_buf_ensure(g_span_buf[device][best_idle_fit], need, align, presize, target_compact);
+             }
+-            if (first_idle_any >= 0) {
++            if (best_idle_any >= 0) {
+                 if (can_grow_tier(target_compact)) {
+                     span_buf_t * grown = try_grow_tier(target_compact);
+                     if (grown != nullptr || g_span_off) { return grown; }
+@@ -14592,7 +14761,7 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+                     return fit_busy >= 0 ? drain_entry_tier(fit_busy, presize, target_compact) : nullptr;
+                 }
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+-                const span_buf_t & idle_b = g_span_buf[device][first_idle_any];
++                const span_buf_t & idle_b = g_span_buf[device][best_idle_any];
+                 const size_t want_bytes = need + 2 * eff_align;
+                 const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
+                 if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
+@@ -14600,8 +14769,8 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+                     if (fit_busy >= 0) { return drain_entry_tier(fit_busy, presize, target_compact); }
+                 }
+ #endif
+-                g_span_next[device] = (first_idle_any + 1) % used;
+-                return span_buf_ensure(g_span_buf[device][first_idle_any], need, align, presize, target_compact);
++                g_span_next[device] = (best_idle_any + 1) % used;
++                return span_buf_ensure(g_span_buf[device][best_idle_any], need, align, presize, target_compact);
+             }
+             if (can_grow_tier(target_compact)) {
+                 span_buf_t * s = try_grow_tier(target_compact);
+@@ -14611,14 +14780,12 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+             if (pick >= 0) {
+                 return drain_entry_tier(pick, presize, target_compact);
+             }
+-            // Reload from a smaller model that filled all `SPAN_RING_CAP` slots with compact-sized buffers:
+-            // allow promoting one idle compact entry to large iff `n_large < lo.large_cap` and `<= 32 * full_alloc`.
+             if (!target_compact && allow_regrow && used >= SPAN_RING_CAP && n_large < lo.large_cap &&
+                 !pinned_alloc_fault(/*grow*/ true)) {
+                 for (int i = 0; i < used; i++) {
+                     const int idx = (g_span_next[device] + i) % used;
+                     span_buf_t & c = g_span_buf[device][idx];
+-                    if (!c.compact || c.reading || c.busy) { continue; }
++                    if (!c.compact || c.reading || c.busy || c.ev_mask != 0) { continue; }
+                     if (!moe_span_ring_can_promote_compact_plan(
+                             n_large, lo.large_cap, total_raw_bytes, c.raw_bytes, want_sz, budget_full_alloc)) {
+                         continue;
+@@ -14645,51 +14812,70 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+         g_span_last_two_tier   = false;
+         g_span_last_split_mode = false;
+     }
++
+     const size_t legacy_want = want_for_tier(0, /*is_compact*/ false);
++    auto try_grow = [&]() -> span_buf_t * {
++        if (used >= SPAN_RING_MAX) { return nullptr; }
++        if (!moe_span_ring_budget_allows_plan(total_raw_bytes, 0, legacy_want, budget_full_alloc)) { return nullptr; }
++        if (used > 0 && pinned_alloc_fault(/*grow*/ true)) { return nullptr; }
++#if defined(_WIN32) && defined(GGML_USE_HIP)
++        if (used > 0 && !win32_wddm_pin_headroom_ok(need + 2 * eff_align)) { return nullptr; }
++#endif
++        span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align);
++        if (s != nullptr) {
++            g_span_used[device] = used + 1;
++            g_span_next[device] = 0;
++        }
++        return s;
++    };
++
+     const int legacy_used = used < SPAN_RING_MAX ? used : SPAN_RING_MAX;
+-    int first_idle = -1;
++    int best_idle_fit = -1, best_idle_any = -1;
+     for (int i = 0; i < legacy_used; i++) {
+         const int idx = (g_span_next[device] + i) % legacy_used;
+         span_buf_t & c = g_span_buf[device][idx];
+-        if (c.reading) {
+-            continue;
++        if (c.reading) { continue; }
++        if (c.busy || c.ev_mask != 0) {
++            if (!(g_pool_stage_span_parallel || peer_lru) || !span_buf_poll_drained(c)) { continue; }
+         }
+-        if (c.busy) {
+-            if (g_pool_stage_span_parallel && c.ev != nullptr && cudaEventQuery(c.ev) == cudaSuccess) {
+-                c.busy = false;
+-            } else {
+-                if (g_pool_stage_span_parallel) {
+-                    (void) cudaGetLastError();
+-                }
+-                continue;
++        const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++        if (fits) {
++            if (!peer_lru || c.cache_host == nullptr) {
++                g_span_next[device] = (idx + 1) % legacy_used;
++                return span_buf_ensure(c, need, align);
+             }
++            if (better_victim(idx, best_idle_fit)) { best_idle_fit = idx; }
++        } else if (moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
++            if (!peer_lru) { if (best_idle_any < 0) { best_idle_any = idx; } }
++            else if (better_victim(idx, best_idle_any)) { best_idle_any = idx; }
+         }
+-        if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
+-            g_span_next[device] = (idx + 1) % legacy_used;
+-            return span_buf_ensure(g_span_buf[device][idx], need, align);
+-        }
+-        if (first_idle < 0 &&
+-            moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
+-            first_idle = idx;
++    }
++    if (best_idle_fit >= 0) {
++        if (peer_lru && protect_host != nullptr &&
++            victim_tier(g_span_buf[device][best_idle_fit]) >= 1 && used < SPAN_RING_MAX) {
++            span_buf_t * grown = try_grow();
++            if (grown != nullptr || g_span_off) { return grown; }
+         }
++        g_span_next[device] = (best_idle_fit + 1) % legacy_used;
++        return span_buf_ensure(g_span_buf[device][best_idle_fit], need, align);
+     }
+     auto find_drainable = [&](bool require_fit) -> int {
+-        int fallback = -1;
++        int best_fit = -1, best_any = -1;
+         for (int i = 0; i < legacy_used; i++) {
+             const int idx = (g_span_next[device] + i) % legacy_used;
+             const span_buf_t & c = g_span_buf[device][idx];
+-            if (c.reading) {
+-                continue;   // background host read in progress: `ev` is NOT recorded for this read
+-            }
+-            if (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align) {
+-                return idx;
+-            }
+-            if (!require_fit && fallback < 0 &&
+-                moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
+-                fallback = idx;
+-            }
+-        }
+-        return fallback;
++            if (c.reading) { continue; }
++            const bool fits = (c.host != nullptr && c.align == eff_align && c.cap >= need + eff_align);
++            if (fits) {
++                if (!peer_lru || c.cache_host == nullptr) { return idx; }
++                if (better_victim(idx, best_fit)) { best_fit = idx; }
++            } else if (!require_fit &&
++                       moe_span_ring_budget_allows_plan(total_raw_bytes, c.raw_bytes, legacy_want, budget_full_alloc)) {
++                if (!peer_lru) { if (best_any < 0) { best_any = idx; } }
++                else if (better_victim(idx, best_any)) { best_any = idx; }
++            }
++        }
++        return best_fit >= 0 ? best_fit : best_any;
+     };
+     auto drain_entry = [&](int idx) -> span_buf_t * {
+         span_buf_t & b = g_span_buf[device][idx];
+@@ -14697,52 +14883,38 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+         if (!fits && !moe_span_ring_budget_allows_plan(total_raw_bytes, b.raw_bytes, legacy_want, budget_full_alloc)) {
+             return nullptr;
+         }
+-        const int64_t tw = ggml_time_us();
+-        if (b.ev != nullptr) {
+-            (void) cudaEventSynchronize(b.ev);
++        if (!span_buf_drain_all_readers(b, /*count_ring_wait*/ true)) {
++            g_span_off = true;
++            return nullptr;
+         }
+-        (void) cudaGetLastError();
+-        g_stage_span_wait_us += ggml_time_us() - tw;
+-        g_span_ring_wait_us  += ggml_time_us() - tw;
+-        b.busy = false;
+         g_span_next[device] = (idx + 1) % legacy_used;
+         return span_buf_ensure(b, need, align);
+     };
+-    if (first_idle >= 0) {
++    if (best_idle_any >= 0) {
++        if (peer_lru && protect_host != nullptr &&
++            victim_tier(g_span_buf[device][best_idle_any]) >= 1 && used < SPAN_RING_MAX) {
++            span_buf_t * grown = try_grow();
++            if (grown != nullptr || g_span_off) { return grown; }
++        }
+         if (pinned_alloc_fault(/*grow*/ true)) {
+             const int fit_busy = find_drainable(/*require_fit*/ true);
+             return fit_busy >= 0 ? drain_entry(fit_busy) : nullptr;
+         }
+ #if defined(_WIN32) && defined(GGML_USE_HIP)
+-        const span_buf_t & idle_b = g_span_buf[device][first_idle];
++        const span_buf_t & idle_b = g_span_buf[device][best_idle_any];
+         const size_t want_bytes = need + 2 * eff_align;
+         const size_t net_need   = want_bytes > idle_b.raw_bytes ? (want_bytes - idle_b.raw_bytes) : 0;
+         if (!win32_wddm_pin_headroom_ok(net_need > 0 ? net_need : 1)) {
+             const int fit_busy = find_drainable(/*require_fit*/ true);
+-            if (fit_busy >= 0) {
+-                return drain_entry(fit_busy);
+-            }
++            if (fit_busy >= 0) { return drain_entry(fit_busy); }
+         }
+ #endif
+-        g_span_next[device] = (first_idle + 1) % legacy_used;
+-        return span_buf_ensure(g_span_buf[device][first_idle], need, align);
++        g_span_next[device] = (best_idle_any + 1) % legacy_used;
++        return span_buf_ensure(g_span_buf[device][best_idle_any], need, align);
+     }
+-    if (used < SPAN_RING_MAX &&
+-        moe_span_ring_budget_allows_plan(total_raw_bytes, 0, legacy_want, budget_full_alloc)) {
+-        bool can_grow = true;
+-#if defined(_WIN32) && defined(GGML_USE_HIP)
+-        if (used > 0) {
+-            can_grow = win32_wddm_pin_headroom_ok(need + 2 * eff_align);
+-        }
+-#endif
+-        if (can_grow) {
+-            span_buf_t * s = span_buf_ensure(g_span_buf[device][used], need, align);
+-            if (s != nullptr) {
+-                g_span_used[device] = used + 1;
+-                g_span_next[device] = 0;
+-            }
+-            return s;
+-        }
++    if (used < SPAN_RING_MAX) {
++        span_buf_t * s = try_grow();
++        if (s != nullptr || g_span_off) { return s; }
+     }
+     // Full ring (or WDDM growth paused with existing entries): wait on a GPU-copying (`!reading`) entry,
+     // preferring one that already has sufficient capacity so we reuse it without needing to grow.
+@@ -14859,6 +15031,78 @@ static void stage_span_fill_pool_locked(host_pool_t * pool, const table_t & t, c
+     }
+ }
+ 
++// P3b: serve missing split-table experts in `[e_first, e_end)` already cached in the shared portable
++// span ring (`g_span_buf[0]`) from a peer device's full-expert read (0 storage reads).
++// Caller holds `g_mutex` and a `device_guard`.
++static cudaError_t stage_span_serve_peer_hits_locked(
++        const table_t & t, const moe_split_slice_geom_t & geom, host_pool_t * pool,
++        const int32_t * map, char * dst_base, cudaStream_t st,
++        std::vector<uint8_t> & served, int e_first, int e_end) {
++    if (!span_peer_reuse_on() || geom.unsplit || g_span_off ||
++        t.host == nullptr || t.host_bytes == 0 || e_first >= e_end) {
++        return cudaSuccess;
++    }
++    int peer_idx[SPAN_RING_CAP];
++    int n_peer = 0;
++    const int used = g_span_used[0] < SPAN_RING_CAP ? g_span_used[0] : SPAN_RING_CAP;
++    for (int i = 0; i < used; i++) {
++        const span_buf_t & c = g_span_buf[0][i];
++        if (!c.reading && c.raw != nullptr && c.host != nullptr &&
++            c.cache_host == t.host && c.cache_host_bytes == t.host_bytes &&
++            c.cache_src_offs == t.src_offs && c.cache_e0 >= 0 && c.cache_n > 0) {
++            peer_idx[n_peer++] = i;
++        }
++    }
++    if (n_peer == 0) { return cudaSuccess; }
++    const size_t max_size = ~((size_t) 0);
++    cudaError_t err = cudaSuccess;
++    for (int e = e_first; e < e_end && err == cudaSuccess; ) {
++        if (map[e] != -1 || served[(size_t) e] != 0) { e++; continue; }
++        int run_end = e + 1;
++        while (run_end < e_end && map[run_end] == -1 && served[(size_t) run_end] == 0) { run_end++; }
++        while (e < run_end && err == cudaSuccess) {
++            int best_idx = -1, best_len = 0;
++            for (int p = 0; p < n_peer; p++) {
++                const span_buf_t & c = g_span_buf[0][peer_idx[p]];
++                if (e < c.cache_e0 || (e - c.cache_e0) >= c.cache_n) { continue; }
++                const int avail_buf = c.cache_n - (e - c.cache_e0);
++                const int avail_run = run_end - e;
++                const int cover = avail_buf < avail_run ? avail_buf : avail_run;
++                if (cover > best_len) { best_len = cover; best_idx = peer_idx[p]; }
++            }
++            if (best_idx < 0 || best_len <= 0) { e++; continue; }
++            span_buf_t & sb = g_span_buf[0][best_idx];
++            const size_t rel_e = (size_t) (e - sb.cache_e0);
++            const size_t n_hit = (size_t) best_len;
++            if (rel_e > max_size / t.host_bytes || n_hit > max_size / t.host_bytes) { e++; continue; }
++            const size_t rel_bytes = rel_e * t.host_bytes;
++            const size_t hit_bytes = n_hit * t.host_bytes;
++            if (sb.cache_skip > sb.cap || rel_bytes > sb.cap - sb.cache_skip ||
++                hit_bytes > sb.cap - sb.cache_skip - rel_bytes) {
++                e++;
++                continue;
++            }
++            const char * src_base = sb.host + sb.cache_skip + rel_bytes;
++            bool any_queued = false;
++            err = stage_span_scatter_async(
++                t, geom, dst_base + (size_t) (e - e_first) * t.expert_bytes,
++                src_base, n_hit, e, st, served, &any_queued);
++            if (err == cudaSuccess) {
++                stage_span_fill_pool_locked(pool, t, geom, src_base, e, n_hit);
++                g_span_peer_hits++;
++                g_span_peer_experts     += (int64_t) n_hit;
++                g_span_peer_saved_bytes += (int64_t) hit_bytes;
++            }
++            if ((err == cudaSuccess || any_queued) && !span_buf_record_reader(sb, st)) {
++                (void) cudaStreamSynchronize(st);
++                (void) cudaGetLastError();
++            }
++            e += best_len;
++        }
++    }
++    return err;
++}
++
+ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_t * map, int device,
+                                    char * dst_base, void * stream, std::vector<uint8_t> & served) {
+     served.assign((size_t) t.n_experts, 0);
+@@ -14923,6 +15167,7 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+                                    : (pool_ssize_t) -1;
+             g_stage_span_read_us += ggml_time_us() - tr;
+             if (sb == nullptr || got != (pool_ssize_t) blen) {
++                if (sb != nullptr) { span_buf_invalidate_cache(*sb); }
+                 g_stage_span_fallback++;   // this chunk takes the per-expert path
+                 e += (int) n;
+                 continue;
+@@ -14969,13 +15214,13 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+                 }
+             }
+             if (err == cudaSuccess || any_queued) {
+-                if (cudaEventRecord(sb->ev, st) == cudaSuccess) {
+-                    sb->busy = true;
+-                } else {
++                if (!span_buf_record_reader(*sb, st)) {
+                     (void) cudaStreamSynchronize(st);
+                     (void) cudaGetLastError();
+-                    sb->busy = false;
++                    sb->busy = (sb->ev_mask != 0);
+                 }
++            } else {
++                span_buf_invalidate_cache(*sb);
+             }
+             e += (int) n;
+         }
+@@ -16322,6 +16567,12 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+     const size_t       align = t.src_align != 0 && (t.src_align & (t.src_align - 1)) == 0 ? t.src_align : 4096;
+     const bool         dio   = g_pool_dio;
+ 
++    cudaError_t peer_err = stage_span_serve_peer_hits_locked(
++        t, geom, pool, map, dst_base, st, served, e_first, e_end);
++    if (peer_err != cudaSuccess) {
++        return peer_err;
++    }
++
+     struct stage_span_win_t {
+         int    e;
+         size_t n;
+@@ -16329,12 +16580,12 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+     std::vector<stage_span_win_t> wins;
+     wins.reserve(64);
+     for (int e = e_first; e < e_end; ) {
+-        if (map[e] != -1) {
++        if (map[e] != -1 || served[(size_t) e] != 0) {
+             e++;
+             continue;
+         }
+         int run_end = e + 1;
+-        while (run_end < e_end && map[run_end] == -1) {
++        while (run_end < e_end && map[run_end] == -1 && served[(size_t) run_end] == 0) {
+             run_end++;
+         }
+         while (e < run_end) {
+@@ -16362,6 +16613,8 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+     std::deque<stage_span_batch_t> inflight;
+     size_t wi = 0;
+ 
++    const void * protect_host = (!geom.unsplit && span_peer_reuse_on()) ? t.host : nullptr;
++
+     auto make_batch = [&](stage_span_batch_t & b) {
+         for (int i = 0; i < readers && wi < wins.size(); i++) {
+             const stage_span_win_t & w = wins[wi];
+@@ -16370,7 +16623,7 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+             const size_t aoff = dio ? (off & ~(align - 1)) : off;
+             const size_t skip = off - aoff;
+             const size_t blen = dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
+-            span_buf_t * sb   = span_buf_acquire(device, dio ? blen : len, align);
++            span_buf_t * sb   = span_buf_acquire(device, dio ? blen : len, align, protect_host);
+             if (sb == nullptr) {
+                 if (!g_span_off && (!b.jobs.empty() || inflight.size() > 1)) {
+                     break;   // all ring slots held by in-flight host reads; drain front batch and retry `wi`
+@@ -16419,12 +16672,14 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+             span_buf_t * sb = b.bufs[i];
+             sb->reading = false;
+             if (!b.jobs[i].ok) {
++                span_buf_invalidate_cache(*sb);
+                 g_stage_span_fallback++;
+-                sb->busy = false;
++                sb->busy = (sb->ev_mask != 0);
+                 continue;
+             }
+             if (err != cudaSuccess) {
+-                sb->busy = false;
++                span_buf_invalidate_cache(*sb);
++                sb->busy = (sb->ev_mask != 0);
+                 continue;
+             }
+             const stage_span_win_t & w = wins[b.win[i]];
+@@ -16442,17 +16697,29 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+                 if (!geom.unsplit) {
+                     g_stage_span_split_reads++;
+                     g_stage_span_split_experts += (int64_t) w.n;
++                    if (span_peer_reuse_on() && t.host != nullptr && w.n > 0 &&
++                        b.skip[i] <= sb->cap && len <= sb->cap - b.skip[i]) {
++                        sb->cache_host       = t.host;
++                        sb->cache_e0         = w.e;
++                        sb->cache_n          = (int) w.n;
++                        sb->cache_skip       = b.skip[i];
++                        sb->cache_host_bytes = t.host_bytes;
++                        sb->cache_src_offs   = t.src_offs;
++                        sb->cache_seq        = ++g_span_cache_seq;
++                    }
+                 }
++            } else {
++                span_buf_invalidate_cache(*sb);
+             }
+             if (err == cudaSuccess || any_queued) {
+-                if (cudaEventRecord(sb->ev, st) != cudaSuccess) {
++                if (!span_buf_record_reader(*sb, st)) {
+                     (void) cudaStreamSynchronize(st);
+                     (void) cudaGetLastError();
+-                    sb->busy = false;
++                    sb->busy = (sb->ev_mask != 0);
+                 }
+             } else {
+                 (void) cudaGetLastError();
+-                sb->busy = false;
++                sb->busy = (sb->ev_mask != 0);
+             }
+         }
+         return err;
+@@ -16479,8 +16746,9 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+         stage_span_batch_t & rem = inflight.front();
+         pf_read_wait(rem.pending);
+         for (span_buf_t * sb : rem.bufs) {
++            span_buf_invalidate_cache(*sb);
+             sb->reading = false;
+-            sb->busy    = false;
++            sb->busy    = (sb->ev_mask != 0);
+         }
+         inflight.pop_front();
+     }
+@@ -16790,11 +17058,14 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+         }
+         for (span_buf_t * sb : b.bufs) {
+             sb->reading = false;   // host read batch already joined in `pf_read_wait` above
+-            if (err == cudaSuccess && cudaEventRecord(sb->ev, st) == cudaSuccess) {
++            if (err == cudaSuccess && span_buf_record_reader(*sb, st)) {
+                 continue;   // stays busy until the ring waits on the event
+             }
++            if (err == cudaSuccess) {
++                (void) cudaStreamSynchronize(st);
++            }
+             (void) cudaGetLastError();
+-            sb->busy = false;   // never recorded: free it so the ring cannot wedge
++            sb->busy = (sb->ev_mask != 0);   // never recorded: free it so the ring cannot wedge
+         }
+         return err;
+     };
+@@ -16836,8 +17107,9 @@ static bool pf_read_spans_locked(table_t & t, const std::vector<pf_win_t> & wins
+         pf_batch_t & rem = inflight.front();
+         pf_read_wait(rem.pending);
+         for (span_buf_t * sb : rem.bufs) {
++            span_buf_invalidate_cache(*sb);
+             sb->reading = false;
+-            sb->busy    = false;
++            sb->busy    = (sb->ev_mask != 0);
+         }
+         inflight.pop_front();
+     }
+@@ -20450,6 +20722,14 @@ static void report_locked() {
+                           (long long) g_stage_span_split_experts,
+                           (long long) g_stage_span_split_pool_fills);
+         }
++        if (g_span_peer_hits > 0) {
++            GGML_LOG_INFO("%s: coalesced span peer reuse (MOE_HOST_POOL_SPAN_PEER_REUSE=%s): "
++                          "%lld peer_span_hits, %lld experts, %.1f MiB saved\n",
++                          __func__, g_pool_stage_span_peer_reuse ? "on" : "off",
++                          (long long) g_span_peer_hits,
++                          (long long) g_span_peer_experts,
++                          (double) g_span_peer_saved_bytes / (1024.0 * 1024.0));
++        }
+     }
+     if (g_fill_direct_capture > 0) {
+         // Not an error: a capture cannot be synced, so those fills took the bounce path.  Visible because a large
