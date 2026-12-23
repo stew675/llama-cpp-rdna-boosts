@@ -1,5 +1,22 @@
 # wip/moe-static-hot-tier — a STATIC VRAM expert tier filled by heat, frozen outside the movable boundary
 
+> **2026-12-23 update — Stage 1 pinned mode built and measured on the available 1-GPU short-arena shape:
+> NEGATIVE, not promoted.**  `--pinned-vram-experts N` (top N% of unique trunk `(layer, expert)` tuples by
+> **combined** historical heat, excluded MTP/PLE, pinned to the highest slots and skipped by LFRU) was
+> implemented in `~/llama.cpp` branch `wip/pinned-vram-experts` (`d3673364b`, cut from r604) and measured on
+> Flash-Next GSQ-RCO-IQ3_S (1 × R9700, 49.8 % residency) at 0/2/5/10/20 % on a 5 246-token prompt and at
+> 0/5/10 % on the 58 742-token `long-context-70k.txt` prompt with 2 000 generated tokens.  Text is identical
+> in every arm; hit rate falls monotonically with N (94.75 % → 93.89 % → 92.89 % at 10 %/20 % on the short
+> prompt; 91.82 % → 89.83 % on the long one), H2D traffic rises, generation is 0.6-1.5 % slower, and TTFT is
+> flat (the long prompt's 2048-token ubatches route most experts, so pinned slots change *which* experts
+> zero-copy L1 skips, not *how many*: saved bytes identical to 0.1 %).  The slab boundary still stood down
+> 27/144 tables at the long prefill, losing 1 141 of 7 371 pinned slots (re-seeded on re-arm).  A static
+> cross-run pin at these rates therefore loses to the adaptive arena even at 2 % (the r74 finding reproduced
+> on r604).  **Do not promote; the campaign is held for a maintainer decision** (Stage 2 anonymous extra tier
+> only pays on a shape with genuinely spare VRAM, and the 2-GPU/3-GPU cells were unavailable on this box).
+> Full record, numbers and the portable patch: [`RESULTS-2026-12-23-1gpu-pinned.md`](RESULTS-2026-12-23-1gpu-pinned.md),
+> [`pinned-vram-experts-stage1.patch`](pinned-vram-experts-stage1.patch).
+
 **Status: OPEN — BLOCKED (2026-11-15) on the `--load-mode dio`/`mmap` rework on the second machine; resume from
 the record's §12 (handover).**  Revised 2026-11-15 after r292 and measured the same evening
 ([`RESULTS-2026-11-15-2gpu-3gpu.md`](RESULTS-2026-11-15-2gpu-3gpu.md), harness [`band-ab.sh`](band-ab.sh),

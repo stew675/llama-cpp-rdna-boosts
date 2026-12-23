@@ -1,0 +1,611 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index ed75be809..09e0f294b 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1398,6 +1398,10 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
+ // (measured on r506: `-c 64 -c 64` prints no DEPRECATED line, `-lv 2 -c 64 -c 64` does).  A notice that
+ // reinterprets the operator's own command line has to be visible without `-lv`, and this is the channel
+ // `parse_cli_args()` already uses for its "environment variable is set, but will be overwritten" warning.
++static void common_params_pinned_vram_experts(int pct) {
++    common_set_env("MOE_EXPERT_PINNED_PCT", std::to_string(pct));
++}
++
+ static void common_params_moe_cache_total(int mib) {
+     common_set_env("MOE_EXPERT_CACHE_MIB_TOTAL", std::to_string(mib));
+ 
+@@ -3176,6 +3180,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             common_params_moe_cache_total(value);
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
++    add_opt(common_arg(
++        {"--pinned-vram-experts"}, "N",
++        "pin the top N% historically hottest trunk (layer, expert) pairs in VRAM, ranked by combined\n"
++        "historical heat (excluding MTP/PLE); pinned experts are kept out of the LFRU eviction candidates\n"
++        "(default: 0, disabled).  Requires a persisted heat map (MOE_EXPERT_HEATMAP)",
++        [](common_params & /*params*/, int value) {
++            if (value < 0 || value > 100) {
++                throw std::invalid_argument("invalid value");
++            }
++            common_params_pinned_vram_experts(value);
++        }
++    ).set_env("LLAMA_ARG_PINNED_VRAM_EXPERTS"));
+     add_opt(common_arg(
+         {"--moe-cache-cpu-share"}, "F",
+         "accepted and IGNORED: upstream's share of its cache misses computed on the CPU.  This build decides\n"
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..e9fdc22b0 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -416,6 +416,12 @@ struct table_t {
+     // filled that decode has never asked for).  A landing expert decode DOES reach is promoted where it is
+     // hit (`access_locked`), and from then on it is an ordinary LFRU resident.
+     std::vector<uint8_t> slot_land;
++    // wip/moe-static-hot-tier: pinned experts (combined historical heat, top N% unique trunk pairs).
++    // `pinned` is indexed by expert id, `pinned_order` is ranked greatest combined heat first, and
++    // `pinned_resident` is the number currently placed in slots (rebuilt by `apply_pinned_seed_locked`).
++    std::vector<uint8_t> pinned;
++    std::vector<int32_t> pinned_order;
++    int                  pinned_resident = 0;
+     // True while `remap_dev`/`remap_n_used` hold a PREFILL-width remap, so `moe_cache_get_table` may serve
+     // the remap path above the band.  Cleared by every decline, by the decode band's own publish, and by
+     // anything that frees the remap.
+@@ -950,6 +956,11 @@ struct moe_report_snapshot {
+     int64_t head_slots     = 0;
+     int64_t head_experts   = 0;
+     int     head_tables    = 0;
++    // wip/moe-static-hot-tier: pinned VRAM experts census.
++    int64_t pinned_slots   = 0;
++    int64_t pinned_bytes   = 0;
++    int64_t pinned_tables  = 0;
++    int64_t pinned_evicted = 0;
+     // wip/apu-expert-gtt P5: the per-layer prefill read bytes, so the report can give the distribution the plan
+     // asks for ("the census's per-layer read bytes") after the tables are gone.
+     std::vector<int64_t> pf_reads;
+@@ -1030,6 +1041,12 @@ static inline void arena_bytes_delta(int device, int64_t slots, int64_t expert_b
+ // steady-state residency arm must show 0: a slot is reused, never returned, and a non-zero count means
+ // the table set was re-sized under a live graph (the state the tier must not reach).
+ int64_t                             g_arena_releases = 0;
++// wip/moe-static-hot-tier: pinned VRAM experts (MOE_EXPERT_PINNED_PCT / --pinned-vram-experts).
++int                                 g_pinned_pct = 0;
++bool                                g_pinned_decode_rank = false;   // diagnostic: rank by decode-band heat
++int64_t                             g_pinned_selected = 0;
++int64_t                             g_pinned_cap_clamped = 0;
++int64_t                             g_pinned_evicted = 0;
+ // OPEN 2 re-arm: the per-layer slot count `alloc_all_locked` settled on, so a later re-arm can restore
+ // it after a compute-buffer drop returned the VRAM.  -1 = the layer was not cacheable at sizing time.
+ int                                 g_rearm_slots[512];
+@@ -2368,6 +2385,13 @@ void parse_env() {
+     g_prov_evict     = env_int("MOE_EXPERT_CACHE_PROVISIONAL", 1) != 0;
+     g_prefill_seed_n = env_int("MOE_EXPERT_CACHE_PREFILL_SEED_N", 0);
+     g_size_at_prime  = env_int("MOE_EXPERT_CACHE_SIZE_AT_PRIME", 1) != 0;
++    g_pinned_pct     = env_int("MOE_EXPERT_PINNED_PCT", 0);
++    if (g_pinned_pct < 0)   { g_pinned_pct = 0; }
++    if (g_pinned_pct > 100) { g_pinned_pct = 100; }
++    {
++        const char * pr = getenv("MOE_EXPERT_PINNED_RANK");
++        g_pinned_decode_rank = pr != nullptr && (strcmp(pr, "decode") == 0 || strcmp(pr, "dec") == 0);
++    }
+     // wip/arena-steady-sizing: settle the per-layer slot count against the arena a prefill -> decode drop
+     // returns, rather than only restoring the count the sizing pass froze while the wide prefill view was
+     // live.  Kill-switch only (the default-on policy): `=0` restores the frozen behaviour for an A/B.
+@@ -6402,6 +6426,7 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+         for (int s = 0; s < t.slots; s++) {
+             const int32_t e = t.slot_expert[s];
+             if (e < 0 || is_protected(e)) { continue; }
++            if (e < (int32_t) t.pinned.size() && t.pinned[(size_t) e] != 0) { continue; }
+             if (victim < 0 || t.count[e] < t.count[victim] ||
+                 (t.count[e] == t.count[victim] && t.last[e] < t.last[victim])) {
+                 victim = e;
+@@ -6856,14 +6881,90 @@ void apply_prefill_seed_locked(table_t & t) {
+     }
+ }
+ 
++// wip/moe-static-hot-tier: place this table's pinned experts in slots at sizing, before the ordinary
++// seed and before the first request.  Pinned experts are placed top-down in decreasing combined-heat
++// order: the hottest pinned expert in the highest slot of the table's slot array.  They are NOT
++// provisional (`slot_prov = 0`): the LFRU victim scan skips them by expert id.
++static void apply_pinned_seed_locked(table_t & t) {
++    t.pinned_resident = 0;
++    if (t.pinned_order.empty() || t.slots <= 0 || t.host == nullptr) {
++        return;
++    }
++    if (t.identity) {
++        t.pinned_resident = (int) std::min<size_t>(t.pinned_order.size(), (size_t) t.n_experts);
++        return;
++    }
++    const int want_k = (int) t.pinned_order.size();
++    int k = (int) std::min<size_t>(t.pinned_order.size(), (size_t) t.slots);
++    if (k < want_k) {
++        // The layer's actual allocation came out smaller than the requested pin set: pin only what fits
++        // and keep the mask consistent (the hottest k entries, since `pinned_order` is heat-ranked).
++        t.pinned_order.resize((size_t) k);
++        t.pinned.assign((size_t) t.n_experts, 0);
++        for (int i = 0; i < k; i++) {
++            const int32_t e = t.pinned_order[(size_t) i];
++            if (e >= 0 && e < t.n_experts) {
++                t.pinned[(size_t) e] = 1;
++            }
++        }
++        static bool warned_clamp = false;
++        if (!warned_clamp) {
++            warned_clamp = true;
++            GGML_LOG_WARN("%s: layer=%d role=%s: pinned set clamped to %d of %d expert(s) (table has %d slot(s))\n",
++                          __func__, t.layer, t.role.c_str(), k, want_k, t.slots);
++        }
++    }
++    if (k <= 0) {
++        return;
++    }
++    const int64_t t_fill = ggml_time_us();
++    int  seeded = 0;
++    bool ok = true;
++    for (int i = 0; i < k; i++) {
++        const int32_t e = t.pinned_order[(size_t) i];
++        const int slot = t.slots - 1 - i;
++        if (slot < 0) {
++            break;
++        }
++        void * dst = (char *) t.arena + (size_t) slot * t.expert_bytes;
++        const cudaError_t err = fill_slot_from_host(t, dst, (size_t) e, (cudaStream_t) 0);
++        if (err != cudaSuccess) {
++            (void) cudaGetLastError();
++            ok = false;
++            break;
++        }
++        t.slot_expert[(size_t) slot] = e;
++        t.expert_slot[e] = slot;
++        t.slot_prov[(size_t) slot] = 0;
++        t.slot_land[(size_t) slot] = 0;
++        t.count[(size_t) e] = 0;
++        t.ghost[(size_t) e] = 0;
++        t.last[(size_t) e] = 0;
++        seeded++;
++    }
++    if (ok && seeded > 0 && cudaDeviceSynchronize() != cudaSuccess) {
++        (void) cudaGetLastError();
++        ok = false;
++    }
++    t.pinned_resident = seeded;
++    if (seeded > 0) {
++        t.fills += seeded;
++        t.slot_dirty = true;
++        GGML_LOG_INFO("%s: layer=%d role=%s pinned %d/%d expert(s) in slot(s) %d..%d (historical heat order), %.1f MiB in %.0f ms\n",
++                      __func__, t.layer, t.role.c_str(), seeded, k, t.slots - seeded, t.slots - 1,
++                      (double) seeded * (double) t.expert_bytes / (1024.0 * 1024.0),
++                      (ggml_time_us() - t_fill) / 1000.0);
++    }
++}
++
+ // wip/moe-heatmap-persistence: seed the arena at sizing from the PERSISTED heat map (loaded at model
+ // load), so a cold start begins with the previous run's hot set.  Same provisional bulk admission as
+ // the prefill seed, but the ranking is the cross-run prior and it is not gated on
+ // MOE_EXPERT_CACHE_PREFILL_SEED.  Call it BEFORE `apply_prefill_seed_locked` so the persisted prior
+ // wins the (empty-arena) race for slots 0...
+ void apply_heat_seed_locked(table_t & t) {
+-    if (!g_heat_on || t.identity || t.slots <= 0 || t.host == nullptr || !t.expert_slot.empty() ||
+-        !heat_seed_above_floor(t)) {
++    if (!g_heat_on || t.identity || t.slots <= 0 || t.host == nullptr ||
++        (int) t.expert_slot.size() >= t.slots || !heat_seed_above_floor(t)) {
+         return;
+     }
+     if ((int) t.heat.size() != t.n_experts || t.n_experts <= 0) {
+@@ -6908,25 +7009,69 @@ void apply_heat_seed_locked(table_t & t) {
+         }
+         return a < b;
+     });
+-    int k = t.n_experts;
+-    if (g_prefill_seed_n > 0 && g_prefill_seed_n < k) {
+-        k = g_prefill_seed_n;
++    std::vector<int> free_slots;
++    free_slots.reserve((size_t) t.slots);
++    for (int s = 0; s < t.slots; s++) {
++        if (t.slot_expert[(size_t) s] < 0) {
++            free_slots.push_back(s);
++        }
++    }
++    if (free_slots.empty()) {
++        return;
++    }
++    int k = (int) free_slots.size();
++    const int have = (int) t.expert_slot.size();
++    if (g_prefill_seed_n > 0) {
++        const int cap = g_prefill_seed_n > have ? g_prefill_seed_n - have : 0;
++        if (k > cap) {
++            k = cap;
++        }
+     }
+     if (k > t.slots) {
+         k = t.slots;
+     }
++    if (k <= 0) {
++        return;
++    }
++    std::vector<int32_t> pick_e;
++    std::vector<int>     pick_s;
++    pick_e.reserve((size_t) k);
++    pick_s.reserve((size_t) k);
++    for (int i = 0; i < t.n_experts && (int) pick_e.size() < k; i++) {
++        const int32_t e = rank[(size_t) i];
++        if (e < 0 || e >= (int32_t) t.n_experts) {
++            continue;
++        }
++        if (t.expert_slot.find(e) != t.expert_slot.end()) {
++            continue;   // pinned or otherwise already resident
++        }
++        pick_e.push_back(e);
++        pick_s.push_back(free_slots[pick_e.size() - 1]);
++    }
++    if (pick_e.empty()) {
++        return;
++    }
+     int  seeded = 0;
+     bool ok = true;
+     // rNNN: the same placement queue the prefill seed uses (see `fill_slots_read_locked`).  This is the arm a
+-    // warm start exercises, i.e. the persisted prior's bulk placement.
++    // warm start exercises, i.e. the persisted prior's bulk placement.  It writes slots 0..k-1, so it is
++    // only used when the free slots are that exact run (the ordinary no-pinned case).
+     const int64_t        t_fill = ggml_time_us();
+     std::vector<uint8_t> batch_ok;
+-    const bool           batched = fill_slots_read_locked(t, rank.data(), k, batch_ok);
+-    for (int i = 0; i < k; i++) {
+-        const int32_t e   = rank[(size_t) i];
+-        void *        dst = (char *) t.arena + (size_t) i * t.expert_bytes;
++    bool batch_layout = true;
++    for (size_t j = 0; j < pick_s.size(); j++) {
++        if (pick_s[j] != (int) j) {
++            batch_layout = false;
++            break;
++        }
++    }
++    const bool batched = batch_layout && fill_slots_read_locked(t, pick_e.data(), (int) pick_e.size(), batch_ok);
++    for (size_t i = 0; i < pick_e.size(); i++) {
++        const int32_t e = pick_e[i];
++        const int     s = pick_s[i];
++        void *      dst = (char *) t.arena + (size_t) s * t.expert_bytes;
+         if (batched) {
+-            if (!batch_ok[(size_t) i]) {
++            if (!batch_ok[i]) {
+                 ok = false;
+                 break;
+             }
+@@ -6939,12 +7084,12 @@ void apply_heat_seed_locked(table_t & t) {
+                 break;
+             }
+         }
+-        t.slot_expert[i] = e;
+-        t.expert_slot[e] = i;
+-        t.slot_prov[i]   = 1;
+-        t.count[e]       = 0;
+-        t.ghost[e]       = 0;
+-        t.last[e]        = 0;
++        t.slot_expert[(size_t) s] = e;
++        t.expert_slot[e] = s;
++        t.slot_prov[(size_t) s] = 1;
++        t.count[(size_t) e] = 0;
++        t.ghost[(size_t) e] = 0;
++        t.last[(size_t) e]  = 0;
+         seeded++;
+     }
+     if (ok && seeded > 0 && cudaDeviceSynchronize() != cudaSuccess) {
+@@ -6954,7 +7099,9 @@ void apply_heat_seed_locked(table_t & t) {
+     if (seeded > 0) {
+         t.fills     += seeded;
+         t.slot_dirty = true;
+-        pf_landing_mark(t, seeded);
++        if (t.pinned_order.empty()) {
++            pf_landing_mark(t, seeded);
++        }
+         GGML_LOG_INFO("%s: layer=%d role=%s heat-seeded %d/%d slots from the persisted map (%d experts, "
+                       "ranked by the %s band), %.1f MiB in %.0f ms (%.0f MiB/s, %s)\n", __func__, t.layer,
+                       t.role.c_str(), seeded, t.slots, t.n_experts,
+@@ -8092,6 +8239,7 @@ static void free_table_buffers_locked(table_t & t) {
+     t.slot_prov.clear();
+     t.slot_land.clear();
+     t.expert_slot.clear();
++    t.pinned_resident = 0;
+     t.remap_host.clear();
+     t.hook_experts.clear();
+ }
+@@ -8109,6 +8257,7 @@ void alloc_table_locked(table_t & t, int slots) {
+         slots = 0;
+     }
+     t.slots = slots;
++    t.pinned_resident = 0;
+     if (slots <= 0 || t.expert_bytes == 0) {
+         return;
+     }
+@@ -8308,9 +8457,9 @@ void alloc_table_locked(table_t & t, int slots) {
+     }
+     // Prefill seed: bulk-admit the prompt's hottest experts before the first decode token (one-shot).
+     // This sizing-time call only serves the gate-off/eager path.
+-    // wip/moe-heatmap-persistence: the PERSISTED cross-run prior is applied FIRST, so on a warm start
+-    // the arena begins with the hot set the previous run learned (and the in-run prefill seed, which is
+-    // inert under staging, only fills what is left).
++    // wip/moe-static-hot-tier: the pinned set goes in FIRST (before the provisional heat/prefill seeds),
++    // then the persisted cross-run prior fills the remaining empty adaptive slots.
++    apply_pinned_seed_locked(t);
+     apply_heat_seed_locked(t);
+     // TODO #64.2: pre-allocate the device routing-tally mirror here, at sizing (outside any captured
+     // graph), so the sampled decode-band tally on an identity table only ever *launches* its kernel.
+@@ -8393,6 +8542,168 @@ static bool layer_pinned_head(int layer) {
+     return g_gtt_arena && layer >= 0 && layer < 512 && g_gtt_head_layer[layer] != 0;
+ }
+ 
++// wip/moe-static-hot-tier: a table eligible for `--pinned-vram-experts` is a trunk routed expert table
++// (not the MTP/nextn head and not PLE/meta roles).  The role string is the full tensor name on this path
++// (`blk.N.ffn_...`), so the substring filters are the role-level exclusion.
++static bool table_pin_eligible(const table_t & t) {
++    if (table_pinned_head(t) || layer_pinned_head(t.layer) || t.layer < 0 || t.n_experts <= 0) {
++        return false;
++    }
++    const std::string & r = t.role;
++    if (r.find("exps") == std::string::npos) {
++        return false;
++    }
++    for (const char * bad : { "nextn", "mtp", "ple", "per_layer", "token_embd", "output" }) {
++        if (r.find(bad) != std::string::npos) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// wip/moe-static-hot-tier: pick the global top `g_pinned_pct` percent of unique trunk (layer, expert)
++// tuples by COMBINED historical heat (`t.heat`, not the decode-band vector `heat_rank_vec` picks), and
++// attach the per-layer pinned order to every eligible role table of that layer.  Capacity is the layer's
++// actual slot count: an expert cannot be pinned if its table has no slot for it.
++static void select_pinned_locked(const int layer_slots[512]) {
++    for (table_t & t : g_tables) {
++        t.pinned.clear();
++        t.pinned_order.clear();
++        t.pinned_resident = 0;
++    }
++    g_pinned_selected = 0;
++    g_pinned_cap_clamped = 0;
++    if (g_pinned_pct <= 0) {
++        return;
++    }
++    if (!g_heat_on) {
++        GGML_LOG_WARN("%s: pinned-vram-experts=%d%% requested but MOE_EXPERT_HEATMAP is off; no experts pinned\n",
++                      __func__, g_pinned_pct);
++        return;
++    }
++    std::map<int, int> layer_n;
++    std::map<int, std::vector<uint64_t>> layer_heat;
++    for (int i = 0; i < (int) g_tables.size(); i++) {
++        const table_t & t = g_tables[(size_t) i];
++        if (!table_pin_eligible(t)) {
++            continue;
++        }
++        auto it = layer_n.find(t.layer);
++        if (it == layer_n.end()) {
++            layer_n[t.layer] = t.n_experts;
++            layer_heat[t.layer] = std::vector<uint64_t>((size_t) t.n_experts, 0);
++        } else if (t.n_experts < it->second) {
++            it->second = t.n_experts;
++        }
++    }
++    if (layer_n.empty()) {
++        GGML_LOG_WARN("%s: pinned-vram-experts=%d%% requested but no eligible trunk expert tables were found\n",
++                      __func__, g_pinned_pct);
++        return;
++    }
++    // Aggregate each layer's combined historical heat.  Role tables in a layer observe the same routing;
++    // taking the max across fields/device slices avoids double-counting them while keeping the ordering.
++    for (const table_t & t : g_tables) {
++        if (!table_pin_eligible(t)) {
++            continue;
++        }
++        auto & lh = layer_heat[t.layer];
++        const int n = (int) lh.size();
++        const std::vector<uint32_t> & hv = (g_pinned_decode_rank && (int) t.heat_dec.size() == t.n_experts)
++                                               ? t.heat_dec : t.heat;
++        if ((int) hv.size() == t.n_experts) {
++            for (int e = 0; e < n && e < t.n_experts; e++) {
++                if ((uint64_t) hv[(size_t) e] > lh[(size_t) e]) {
++                    lh[(size_t) e] = (uint64_t) hv[(size_t) e];
++                }
++            }
++        }
++    }
++    struct pin_pair_t { uint64_t heat; int layer; int expert; };
++    std::vector<pin_pair_t> pairs;
++    int64_t total_pairs = 0;
++    uint64_t total_heat = 0;
++    for (const auto & kv : layer_n) {
++        const int l = kv.first;
++        const int n = kv.second;
++        total_pairs += n;
++        const auto & lh = layer_heat[l];
++        for (int e = 0; e < n; e++) {
++            const uint64_t h = e < (int) lh.size() ? lh[(size_t) e] : 0;
++            total_heat += h;
++            pairs.push_back({ h, l, e });
++        }
++    }
++    if (total_pairs <= 0 || total_heat == 0) {
++        GGML_LOG_WARN("%s: pinned-vram-experts=%d%% requested but no combined historical heat prior is loaded "
++                      "(%lld trunk pairs); no experts pinned (run once with MOE_EXPERT_HEATMAP=1 to build one)\n",
++                      __func__, g_pinned_pct, (long long) total_pairs);
++        return;
++    }
++    const int64_t target = (total_pairs * (int64_t) g_pinned_pct) / 100;
++    std::sort(pairs.begin(), pairs.end(), [](const pin_pair_t & a, const pin_pair_t & b) {
++        if (a.heat != b.heat) { return a.heat > b.heat; }
++        if (a.layer != b.layer) { return a.layer < b.layer; }
++        return a.expert < b.expert;
++    });
++    std::map<int, int> capacity;
++    for (const auto & kv : layer_n) {
++        const int l = kv.first;
++        const int n = kv.second;
++        capacity[l] = (l >= 0 && l < 512 && layer_slots[l] > 0) ? std::min(layer_slots[l], n) : 0;
++    }
++    std::map<int, std::vector<int32_t>> accepted;
++    std::map<int, int> used;
++    int64_t picked = 0;
++    for (const pin_pair_t & p : pairs) {
++        if (picked >= target) {
++            break;
++        }
++        if (used[p.layer] >= capacity[p.layer]) {
++            continue;
++        }
++        accepted[p.layer].push_back(p.expert);
++        used[p.layer]++;
++        picked++;
++    }
++    if (picked < target) {
++        g_pinned_cap_clamped = target - picked;
++        GGML_LOG_WARN("%s: pinned-vram-experts=%d%% -> %lld pair(s) requested, but per-layer slot capacity holds "
++                      "only %lld; pinning the hottest %lld\n",
++                      __func__, g_pinned_pct, (long long) target, (long long) picked, (long long) picked);
++    }
++    for (int i = 0; i < (int) g_tables.size(); i++) {
++        table_t & t = g_tables[(size_t) i];
++        if (!table_pin_eligible(t)) {
++            continue;
++        }
++        const auto it = accepted.find(t.layer);
++        if (it == accepted.end()) {
++            continue;
++        }
++        t.pinned_order = it->second;
++        t.pinned.assign((size_t) t.n_experts, 0);
++        for (int32_t e : t.pinned_order) {
++            if (e >= 0 && e < t.n_experts) {
++                t.pinned[(size_t) e] = 1;
++            }
++        }
++        t.pinned_resident = 0;
++    }
++    int64_t n_tables_pinned = 0;
++    for (const table_t & t : g_tables) {
++        if (!t.pinned_order.empty()) {
++            n_tables_pinned++;
++        }
++    }
++    g_pinned_selected = picked;
++    GGML_LOG_INFO("%s: pinned-vram-experts=%d%%: selected %lld unique trunk (layer, expert) pair(s) of %lld "
++                  "by %s historical heat (%d layer(s), %lld table(s) carry a pinned set, capacity-clamped=%lld)\n",
++                  __func__, g_pinned_pct, (long long) picked, (long long) total_pairs,
++                  g_pinned_decode_rank ? "DECODE-band" : "combined",
++                  (int) accepted.size(), (long long) n_tables_pinned, (long long) g_pinned_cap_clamped);
++}
++
+ // Deferred, budget-adaptive, UNIFORM sizing.  Every table gets the same slot count
+ // `budget / total_expert_bytes`, so an expert resident for gate is resident for up and down too and
+ // the effective (all-roles) hit rate is set by the shared slot count, not by the smallest table.
+@@ -9014,6 +9325,9 @@ void alloc_all_locked() {
+                           g_sizing_n_ident, g_sizing_uni_pct, g_sizing_plan_pct, g_sizing_plan_pct - g_sizing_uni_pct);
+         }
+     }
++    // wip/moe-static-hot-tier: choose the pinned expert set from the combined historical prior now
++    // that the layer slot counts are known (and before any table is allocated/seeded).
++    select_pinned_locked(layer_slots);
+     // Snapshot the slot target each layer actually asked for (the marginal plan when it applied,
+     // otherwise the legacy uniform count), so the initial-allocation shortfall below can clamp the
+     // shadow `SIZING=0` estimate to what really fit.
+@@ -9982,6 +10296,10 @@ static void moe_cache_sync_devices_locked() {
+ }
+ 
+ static void stand_down_table_locked(table_t & t, int idx) {
++    if (t.pinned_resident > 0) {
++        g_pinned_evicted += t.pinned_resident;
++        t.pinned_resident = 0;
++    }
+     const int    old_device   = t.device;
+     const int    old_slots    = t.slots;
+     const size_t old_reserved = t.arena_reserved;
+@@ -10064,7 +10382,7 @@ bool moe_cache_shrink_step(int device) {
+         // P3c: never the MTP/nextn head.  It is pinned at full residency and read on every draft step, so a
+         // compute allocation must take its bytes from the trunk instead (the head's tables are a whole layer, so
+         // standing one down would also break the layer's slot-uniformity invariant).
+-        if (table_pinned_head(t)) {
++        if (table_pinned_head(t) || !t.pinned_order.empty() || t.pinned_resident > 0) {
+             continue;
+         }
+         if (t.arena != nullptr && t.slots > 0) {
+@@ -10106,7 +10424,8 @@ bool moe_cache_shrink_arena(size_t need_bytes) {
+     for (int i = 0; i < (int) g_tables.size(); ++i) {
+         // P3c: a pinned MTP/nextn head table is outside every budget and must survive a pressure release; it is
+         // also a whole layer, so a partial release would leave the layer non-uniform.
+-        if (table_pinned_head(g_tables[i])) {
++        if (table_pinned_head(g_tables[i]) || !g_tables[i].pinned_order.empty() ||
++            g_tables[i].pinned_resident > 0) {
+             continue;
+         }
+         if (g_tables[i].arena != nullptr && g_tables[i].slots > 0) {
+@@ -10204,6 +10523,10 @@ bool moe_cache_release_arena() {
+             }
+             t.arena = nullptr;
+         }
++        if (t.pinned_resident > 0) {
++            g_pinned_evicted += t.pinned_resident;
++            t.pinned_resident = 0;
++        }
+         if (t.device >= 0 && t.slots > 0) {
+             arena_bytes_delta(t.device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
+         }
+@@ -10275,7 +10598,13 @@ static void report_snapshot_locked() {
+                 g_report_snap.dev_tables[t.device]++;
+             }
+         }
++        if (t.pinned_resident > 0) {
++            g_report_snap.pinned_slots  += t.pinned_resident;
++            g_report_snap.pinned_bytes  += (int64_t) t.pinned_resident * (int64_t) t.expert_bytes;
++            g_report_snap.pinned_tables += 1;
++        }
+     }
++    g_report_snap.pinned_evicted = g_pinned_evicted;
+     g_report_snap.arena_bytes = g_arena_bytes;
+     g_report_snap.pf_reads.clear();
+     for (const table_t & t : g_tables) {
+@@ -11373,6 +11702,10 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+         ggml_cuda_slab_arena_free(device, t.arena, bytes);
+         arena_bytes_delta(device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
+         freed += bytes;
++        if (t.pinned_resident > 0) {
++            g_pinned_evicted += t.pinned_resident;
++            t.pinned_resident = 0;
++        }
+ 
+         t.arena          = nullptr;
+         t.arena_reserved = 0;
+@@ -15679,7 +16012,8 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+             // landing churn a routed expert's slot was recycled mid-pass -- measured as prefill-logit KLD
+             // 0.1157 / same-top-p 87.3 % on 35B-A3B `-lme 16` (PPL 5.82 -> 6.30) while every greedy-text arm
+             // stayed identical.  That is exactly the class `gate-prefill-logits.sh` exists to catch.
+-            if (e >= 0 && t.slot_land[(size_t) s] != 0 && used[(size_t) e] == 0) {
++            if (e >= 0 && t.slot_land[(size_t) s] != 0 && used[(size_t) e] == 0 &&
++                !(e < (int32_t) t.pinned.size() && t.pinned[(size_t) e] != 0)) {
+                 pick.push_back(s);
+             }
+         }
+@@ -15692,6 +16026,9 @@ static bool pf_in_place_locked(table_t & t, int table, const ggml_tensor * weigh
+                 if (e < 0 || used[(size_t) e] != 0) {
+                     continue;   // empty (already picked) or routed by this pass (never reclaimed)
+                 }
++                if (e < (int32_t) t.pinned.size() && t.pinned[(size_t) e] != 0) {
++                    continue;   // pinned experts are never reclaimed by a prefill pass
++                }
+                 if (t.slot_land[(size_t) s] != 0) {
+                     continue;   // already picked
+                 }
+@@ -17907,6 +18244,16 @@ static void report_locked() {
+                   "resident=%.1f MiB total (budget %s MiB/device)\n",
+                   __func__, h, (long long) hits, (long long) total, (long long) fills, (long long) evictions,
+                   n_tables, n_slots, (double) arena_b / (1024 * 1024), budget_desc());
++    if (g_pinned_pct > 0) {
++        GGML_LOG_INFO("%s: pinned VRAM experts: pct=%d%% selected=%lld pair(s) (capacity-clamped=%lld), "
++                      "resident=%lld slot(s) / %.1f MiB across %lld table(s), standdown_evictions=%lld%s\n",
++                      __func__, g_pinned_pct, (long long) g_pinned_selected, (long long) g_pinned_cap_clamped,
++                      (long long) g_report_snap.pinned_slots,
++                      (double) g_report_snap.pinned_bytes / (1024.0 * 1024.0),
++                      (long long) g_report_snap.pinned_tables,
++                      (long long) g_report_snap.pinned_evicted,
++                      g_report_snap.pinned_evicted == 0 ? " (pinned set intact)" : " (re-seeded on re-arm if the table was stood down)");
++    }
+     // wip/flash-next-prefill: the field above is the RESIDENT expert bytes (`sum(slots * expert_bytes)`), not the
+     // arena's REGION.  `arena_region=` on the slab's stats line IS the region, so the two were compared to each
+     // other as if they named the same thing -- and at the wide arm they do not (23 488 MiB region against
