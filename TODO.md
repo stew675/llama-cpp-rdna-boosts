@@ -39,7 +39,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **378** | the two-arm server corrupts output under heavy concurrent load | beta candidate / correctness | **OPEN** — suspect 1 (the attendance pool's stale pages) is fixed at r363; suspect 2 (the pair itself) still needs a reproducer — §378 |
 | **441** | a `promote-patch.py` tool that executes a promotion re-cut's mechanics from a hand-written placement table | tooling / parked | **PARKED** — the placement judgement stays manual; two automation attempts failed on it — §441 |
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
-| **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
@@ -162,25 +161,6 @@ at the maintainer's instruction 2026-12-13 (`WORKLOG.md` 261213.002) — the sub
 campaign record lives in the `wip/fp8-support/` directory, which `AGENTS.md`'s WIP rules keep out of the delivery.
 
 ---
-
-### 488. `gate-park-idle-slots` `E != E1` pre-existing failure on the pinned host-expert shape
-
-**What the row is.** `scripts/gate-park-idle-slots.sh` (pinned `ROCBLAS_USE_HIPBLASLT=0`,
-`MOE_EXPERT_HEATMAP=load`) on Flash-Next 3-GPU tensor/traces 8 park/6 unpark moves, passes A–D park == lazyoff,
-and traces post-concurrency solo compaction, but fails the `E != E1` check (compaction changed the cached prefix
-continuation).  The same failure reproduces on the r578 baseline `fe15904dd` and HOP-4 with the same pin, so it
-is pre-existing on this box and not a r579 regression.  The r579 release recorded it as REPORTED.
-
-**Evidence.** `WORKLOG.md` 261221.001; `archive/work/upstream-rebase-261220/LEDGER.md` HOP-5/HOP-10 notes; `INVARIANTS.md`
-r427/park notes; `MANIFESTS.md` gate 8/57.
-
-**Next action.** Decide whether this is an accepted limitation for this box or an oracle defect: reproduce with
-the concurrent pair trace and inspect whether compaction legitimately changes the cached-prefix continuation or
-whether the reference should be `E == lazyoff` / a spread-aware basin comparison; update the gate's criterion or
-record an accepted limitation with its re-entry condition.  **Re-entry:** any change to idle-slot parking,
-solo compaction, or the unified-KV cell placement.
-
-**Record.** `TODO.md` #488; r579 gate evidence (REPORTED).
 
 ### 495. evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`mixedce`/`multi-ar`)
 

@@ -32,10 +32,12 @@
 #   HARD  * park == lazyoff, byte for byte, on every request (this is what issue #227 broke: only the
 #           attention cache was parked while the qwen4exp QSA indexer cache stayed behind, and the
 #           model aborts on the mismatch - or, on a memory type without that assert, reads wrong cells)
-#   HARD  * the post-concurrency phase (E1/E2 overlapped, then solo E reusing E1's prefix) actually
-#           compacts the park arm's solo slot (`seq_compact: seq` traced after the concurrent phase) and
-#           preserves the cached prefix: E == E1 within the park arm (compaction moves (position, value)
-#           pairs, so the continuation cannot change; a concurrent prefix is stress-only across arms, §38)
+#   HARD  * the post-concurrency phase (E1/E2 overlapped, then a fresh solo E with cache_prompt=false)
+#           actually compacts the park arm's solo slot (`seq_compact: seq` traced after the concurrent
+#           phase) and E == lazyoff E byte for byte.  E re-evaluates its prompt solo, so its layout is the
+#           clean low layout in both arms.  E == E1 is deliberately NOT an oracle: E1's prefix was
+#           computed during the concurrent pair (batch/layout-dependent arithmetic, GREEDY-PURITY.md §38),
+#           so a solo continuation from it differs even when no compaction runs at all (#488).
 #   INFO  whether parkoff differs from lazyoff (on a model/cache where it does not, the gate still
 #         passes but says the workload did not reproduce #210)
 #
@@ -224,10 +226,10 @@ t1.join()
 t2.join()
 if not out["E1"].get("tokens") or not out["E2"].get("tokens"):
     doc["dead"] = True
-# Solo follow-up on slot 0 reusing the concurrent prompt's prefix: its cells were interleaved with slot 1's
-# during the concurrent phase, so the solo launch must compact them low (and the prefix reuse is the E1 state
-# computed identically in the park and lazyoff arms).
-out["E"] = post("E", 0, e1, True)
+# Fresh solo follow-up on slot 0 (cache_prompt=false): its predecessor E1's cells were interleaved with
+# slot 1's during the concurrent phase, so the solo launch must compact them low, and the freshly evaluated
+# prompt must read the same text as the lazyoff arm's E (issue #538).
+out["E"] = post("E", 0, e1, False)
 res.update(out)
 doc["steps"] = res
 json.dump(doc, open(out_file, "w"), indent=1)
@@ -375,17 +377,19 @@ PY
 rc=$?
 [ "$rc" -ne 0 ] && fails=$((fails + 1))
 
-# Post-concurrency solo follow-up (issue #538): E reuses E1's cached prefix after E2 shared the unified cache.
-# Compaction must preserve every (position, value) pair, so the greedy continuation from that prefix is
-# byte-identical to E1's own output within the same arm; a concurrent prefix is not a cross-arm text oracle
-# (GREEDY-PURITY.md §38), only this within-arm continuation check is.
+# Post-concurrency solo follow-up (issue #538): E is a fresh solo request (cache_prompt=false) launched on
+# slot 0 after the concurrent E1/E2 pair; its predecessor's cells were interleaved, so the launch compacts
+# them low, then E re-evaluates its prompt solo.  It must therefore read the lazyoff (clean-layout) E.  E is
+# deliberately not compared with E1: E1's prefix was computed during the concurrent pair, whose batch/layout
+# dependent arithmetic makes the continuation differ even with compaction off (#488, GREEDY-PURITY.md §38).
 python3 - "$KEEPOUT" <<'PY'
 import json, sys
 root = sys.argv[1]
 try:
     steps = json.load(open("%s/park/steps.json" % root))["steps"]
+    ref   = json.load(open("%s/lazyoff/steps.json" % root))["steps"]
 except Exception as e:
-    print("FAIL  conc: no park results (%s)" % e)
+    print("FAIL  conc: no park/lazyoff results (%s)" % e)
     sys.exit(1)
 def text(s):
     return (s.get("content") or "") + "\x00" + (s.get("reasoning") or "")
@@ -393,14 +397,18 @@ fails = 0
 for name in ("E1", "E2", "E"):
     s = steps.get(name)
     if s is None or s.get("tokens") is None:
-        print("FAIL  conc: %s missing or no completion (%s)" % (name, None if s is None else s.get("error")))
+        print("FAIL  conc: park %s missing or no completion (%s)" % (name, None if s is None else s.get("error")))
         fails += 1
+r = ref.get("E")
+if r is None or r.get("tokens") is None:
+    print("FAIL  conc: lazyoff E missing or no completion (%s)" % (None if r is None else r.get("error")))
+    fails += 1
 if fails == 0:
-    if text(steps["E"]) == text(steps["E1"]):
-        print("PASS  conc: E == E1 within the park arm (%d tokens; cached prefix continuation preserved)"
+    if text(steps["E"]) == text(ref["E"]):
+        print("PASS  conc: park E == lazyoff E after post-concurrency compaction (%d tokens; fresh solo follow-up)"
               % steps["E"].get("tokens", 0))
     else:
-        print("FAIL  conc: E != E1 within the park arm - compaction changed the cached prefix continuation")
+        print("FAIL  conc: park E != lazyoff E - the post-concurrency solo follow-up did not read the clean-layout output")
         fails += 1
 sys.exit(1 if fails else 0)
 PY
