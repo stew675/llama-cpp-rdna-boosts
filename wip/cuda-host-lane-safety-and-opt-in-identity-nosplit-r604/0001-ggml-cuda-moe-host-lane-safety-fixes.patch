@@ -1,0 +1,273 @@
+From 9c7e4395f62b45e7898454d8d371571907524e11 Mon Sep 17 00:00:00 2001
+From: rdna-verify <verify@local>
+Date: Wed, 23 Dec 2026 08:52:03 +0800
+Subject: [PATCH 1/2] ggml-cuda: moe host-lane safety fixes
+
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 91f203349..f99d87810 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2025,7 +2025,31 @@ static void moe_fuse_trace(int ne2, bool blocked, const char * why) {
+     }
+ }
+ 
++// P7b (GGML_SCHED_MOE_IDENTITY_NOSPLIT): a routed op whose expert table the scheduler left out of its split reads
++// the HOST MASTER unless the cache serves it from the identity arena.  The fusions read src0 directly (or fall back
++// to it raw), so any such lane the cache does not serve -- including with the cache released -- stands the fusion
++// down and the per-op dispatch (which stages it) runs instead.  Discrete devices only: an integrated one reads host
++// memory.
++static bool ggml_cuda_moe_host_lane_unserved(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * mm) {
++    if (mm == nullptr || mm->op != GGML_OP_MUL_MAT_ID || mm->src[0] == nullptr || mm->src[0]->buffer == nullptr ||
++        !ggml_backend_buffer_is_host(mm->src[0]->buffer) || ggml_cuda_info().devices[cuda_ctx->device].integrated) {
++        return false;
++    }
++    return !moe_cache_table_serves(mm, mm->src[0], cuda_ctx->device);
++}
++
+ static bool ggml_cuda_cache_blocks_fusion(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    {
++        // The routed lanes of every matcher that starts here sit within the next two nodes: [i] and [i + 1] for the
++        // plain pair / GLU folds, [i] and [i + 2] for the biased gate+up+GLU (MUL_MAT_ID, ADD_ID, MUL_MAT_ID, ...).
++        const ggml_tensor * n0 = cgraph->nodes[i];
++        const ggml_tensor * n1 = i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1] : nullptr;
++        const ggml_tensor * n2 = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
++        if (ggml_cuda_moe_host_lane_unserved(cuda_ctx, n0) || ggml_cuda_moe_host_lane_unserved(cuda_ctx, n1) ||
++            ggml_cuda_moe_host_lane_unserved(cuda_ctx, n2)) {
++            return true;
++        }
++    }
+     if (!moe_cache_enabled()) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 287434fed..5a8443ec8 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1332,6 +1332,66 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             return folded;
+         }
+     }
++    // P7b last resort (GGML_SCHED_MOE_IDENTITY_NOSPLIT): a routed weight the scheduler left OUT of its split is the
++    // host master itself, and the cache redirect above serves it from the identity arena while the table is healthy.
++    // If the cache no longer serves it (its arena was stood down / released after the split), never let a kernel read
++    // a host pointer: stage the whole table into stream-ordered pool memory, with a zeroed 512-byte quantized tail,
++    // and re-dispatch on it.  This is a last resort -- it logs loudly so a scheduler/cache bug is not masked.
++    if (src0->buffer != nullptr && ggml_backend_buffer_is_host(src0->buffer) &&
++        !ggml_cuda_info().devices[ctx.device].integrated) {
++        // Only a contiguous whole routed-weight master may be staged this way.  Anything else is a contract
++        // violation: fail loudly instead of copying the wrong bytes (or handing a host pointer to a kernel).
++        const bool stageable = src0->view_src == nullptr && src0->data != nullptr && src0->ne[2] > 1 &&
++                               ggml_is_contiguous(src0) &&
++                               ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++        if (!stageable) {
++            GGML_ABORT("%s: %s is a host tensor on device %d the MoE cache cannot serve and cannot stage per op "
++                       "(view_src=%p ne[2]=%lld contiguous=%d usage=%d)\n", __func__, src0->name, ctx.device,
++                       (void *) src0->view_src, (long long) src0->ne[2], (int) ggml_is_contiguous(src0),
++                       (int) ggml_backend_buffer_get_usage(src0->buffer));
++        }
++#if defined(GGML_USE_HIP)
++        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
++        const bool capturing = hipStreamIsCapturing(ctx.stream(), &cap) == hipSuccess && cap != hipStreamCaptureStatusNone;
++#else
++        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++        const bool capturing = cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
++#endif
++        if (capturing) {
++            GGML_ABORT("%s: %s is a host expert table the scheduler left uncopied (identity no-split) and the MoE "
++                       "cache no longer serves it, inside a graph capture; rerun with GGML_SCHED_MOE_IDENTITY_NOSPLIT=0\n",
++                       __func__, src0->name);
++        }
++        const size_t nbytes = ggml_nbytes(src0);
++        // Cap the staged table at 4 GiB: a larger host tensor is not a routed-expert master, and silently trying to
++        // allocate it would turn a bug into an OOM.
++        if (nbytes == 0 || nbytes > ((size_t) 4 << 30)) {
++            GGML_ABORT("%s: refusing to stage %s (%.1f MiB) per op: not a routed-expert table size\n",
++                       __func__, src0->name, (double) nbytes / (1024.0 * 1024.0));
++        }
++        static int n_logged = 0;
++        if (n_logged < 4) {
++            n_logged++;
++            GGML_LOG_WARN("%s: %s (%.1f MiB) is a host expert table the MoE cache no longer serves; staging it per op "
++                          "(identity no-split last resort)\n", __func__, src0->name, (double) nbytes / (1024.0 * 1024.0));
++        }
++        // Same 512-byte zeroed tail as the arena and a device buffer's padding: quantized kernels may read past the
++        // last expert, and src0c.buffer = nullptr below turns the MMVQ padding clear off.
++        const size_t pad = ggml_is_quantized(src0->type) ? 512 : 0;
++        ggml_cuda_pool_alloc<char> wcopy(ctx.pool(), nbytes + pad);
++        CUDA_CHECK(cudaMemcpyAsync(wcopy.get(), src0->data, nbytes, cudaMemcpyHostToDevice, ctx.stream()));
++        if (pad > 0) {
++            CUDA_CHECK(cudaMemsetAsync(wcopy.get() + nbytes, 0, pad, ctx.stream()));
++        }
++        ggml_tensor src0c = *src0;
++        src0c.data   = wcopy.get();
++        src0c.buffer = nullptr;   // pool memory, not a ggml buffer (same contract as the arena redirect)
++        ggml_tensor * saved_s0 = dst->src[0];
++        dst->src[0] = &src0c;
++        const bool folded = ggml_cuda_mul_mat_id(ctx, dst);
++        dst->src[0] = saved_s0;
++        return folded;
++    }
+     // TODO #335/#336: the cache declined this table (or was disabled mid-pass by `moe_cache_release_arena`).
+     // If a take-over hook had told the scheduler to skip `input_cpy` for it, that buffer holds stale or
+     // uninitialised bytes; re-fill it from the host master.  Fast-path atomic check: zero work when no
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index c8fa10a5d..42a9aaed2 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3593,6 +3593,9 @@ int ggml_cuda_moe_down_fold_try_fuse(ggml_backend_cuda_context & ctx, const ggml
+                                                                        mm_ids, ctx.device, ctx.stream(),
+                                                                        &src0_c, &ids_c, &gate_c);
+             moe_cache_fusion_launched(serve, 5);
++            if (serve == MOE_CACHE_SERVE_MIXED) {
++                return 0;   // stand down: the lane is neither served nor a scheduler copy (P7b uncopied host master)
++            }
+             if (serve == MOE_CACHE_SERVE_IN_PLACE) {
+                 ggml_cuda_mul_mat_vec_q(ctx, &src0_c, mm_node->src[1], &ids_c, mul_node, &fusion_data);
+             } else {
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..c511bc8cd 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -17234,6 +17234,27 @@ int moe_cache_pass_view(const struct ggml_tensor * weight, const struct ggml_ten
+     return 1;
+ }
+ 
++// P7b: the table whose registration key is (w, device) when w is that table's HOST MASTER (an uncopied,
++// collapsed consumer), else -1.  Only a host-resident tensor can be a master, so a device copy never takes this path.
++static int moe_cache_host_master_id_locked(const ggml_tensor * w, int device) {
++    if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
++        return -1;
++    }
++    const auto it = g_key_to_id.find({ (const void *) w, device });
++    if (it == g_key_to_id.end() || it->second < 0 || it->second >= (int) g_tables.size() ||
++        g_tables[(size_t) it->second].host != w->data) {
++        return -1;
++    }
++    return it->second;
++}
++
++// P7b: an uncopied host master on a discrete device must never reach a kernel raw.  True when w lives in a host
++// buffer that this device cannot read in place.
++static bool moe_cache_raw_host_lane(const ggml_tensor * w, int device) {
++    return w != nullptr && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer) &&
++           device >= 0 && device < ggml_cuda_info().device_count && !ggml_cuda_info().devices[device].integrated;
++}
++
+ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor * weight_cpy, int device,
+                                        void ** arena, int64_t * n_slots,
+                                        size_t * expert_bytes, void ** remap_dev, int64_t * n_used, int64_t * n_tok,
+@@ -17276,6 +17297,11 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+         }
+     }
+     int id = alias_find_checked(weight_cpy, device, op != nullptr ? name_layer(op) : -1);
++    // P7b: a consumer the scheduler left uncopied reads the HOST MASTER, which is the table's registration key --
++    // resolve it exactly (the same key moe_cache_nosplit_ok answered from), whatever the op's own name says.
++    if (id < 0 && weight_cpy->buffer != nullptr) {
++        id = moe_cache_host_master_id_locked(weight_cpy, device);
++    }
+     // Fallback for `-sm tensor`: a meta graph rebuild can hand the op a different simple-tensor pointer
+     // than the one the hook saw, so resolve by the semantic (layer, role, device) key.  The buffer
+     // check skips our own re-dispatch copy (`src0c.buffer = nullptr` in the consumer), whose name
+@@ -17334,6 +17360,12 @@ static bool moe_cache_get_table_locked(const ggml_tensor * op, const ggml_tensor
+         !(t.remap_prefill && moe_cache_prefill_in_place_enabled())) {
+         return false;
+     }
++    // P7b: the consumer reads the HOST MASTER itself (the scheduler left it out of the split), so no hook ran for it
++    // in this pass and any remap the table holds was published for some other pass.  Only the identity branch above
++    // may serve it; decline, and the caller stages a copy.
++    if (!g_gtt_arena && weight_cpy->data != nullptr && weight_cpy->data == t.host) {
++        return false;
++    }
+     if (t.arena == nullptr || t.slots <= 0 || t.remap_dev == nullptr || t.remap_n_used <= 0) {
+         return false;
+     }
+@@ -17523,6 +17555,11 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+                 moe_cache_materialize_prefill_l1(gate->data, device, stream);
+             }
+         }
++        // P7b: "keep the graph's tensors" is only valid for tensors the scheduler copied.  An uncopied host master
++        // stands the fusion down so the per-op dispatch (which stages it) runs instead.
++        if (moe_cache_raw_host_lane(src0, device) || moe_cache_raw_host_lane(gate, device)) {
++            return MOE_CACHE_SERVE_MIXED;
++        }
+         return MOE_CACHE_SERVE_NONE;
+     }
+     // Probe each lane without consuming its `taken_cpy` promise: if lanes disagree (MIXED), the fusion
+@@ -17565,6 +17602,9 @@ moe_cache_serve_status moe_cache_fusion_serve(const ggml_tensor * op, const ggml
+                 moe_cache_materialize_prefill_l1(gate->data, device, stream);
+             }
+         }
++        if (moe_cache_raw_host_lane(src0, device) || moe_cache_raw_host_lane(gate, device)) {
++            return MOE_CACHE_SERVE_MIXED;   // P7b: an uncopied host master is never "staged" (see above)
++        }
+         return MOE_CACHE_SERVE_NONE;   // staged: the scheduler's copies are what every fused lane reads
+     }
+     if (!up_ok || !gate_ok) {
+@@ -17612,6 +17652,9 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight,
+     }
+     std::lock_guard<std::mutex> lock(g_mutex);
+     int id = alias_find_checked(weight, device, op != nullptr ? name_layer(op) : -1);
++    if (id < 0 && weight->buffer != nullptr) {
++        id = moe_cache_host_master_id_locked(weight, device);   // P7b: an uncopied host master (see get_table)
++    }
+     if (id < 0 && op != nullptr && weight->buffer != nullptr) {
+         const int layer = name_layer(op);
+         const auto sit = g_sem_to_id.find(std::make_tuple(layer, sem_role(weight), device));
+@@ -17623,7 +17666,7 @@ bool moe_cache_table_serves(const ggml_tensor * op, const ggml_tensor * weight,
+         return false;
+     }
+     const table_t & t = g_tables[id];
+-    return t.identity && t.arena != nullptr && t.slots >= t.n_experts;
++    return t.identity && !t.fill_failed && t.arena != nullptr && t.slots >= t.n_experts;
+ }
+ 
+ // Caller holds `g_mutex`.  The single identity decision shared by `moe_cache_take_over` (which acts on it)
+@@ -17660,6 +17703,26 @@ bool moe_cache_serves_in_place(const ggml_tensor * weight, int64_t n_tok, int de
+     return moe_cache_identity_locked(weight, device, nullptr);
+ }
+ 
++bool moe_cache_nosplit_ok(const ggml_tensor * weight, int64_t n_tok, int device) {
++    if (!g_enabled || g_gtt_arena || weight == nullptr || weight->ne[2] < 2 || weight->data == nullptr ||
++        n_tok <= 0 || n_tok > (int64_t) moe_cache_max_tok_dev(device) || name_layer(weight) < 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (!g_sized) {
++        return false;   // the sizing has not run: the reserve / priming graphs keep their splits
++    }
++    const auto it = g_key_to_id.find({ (const void *) weight, device });
++    if (it == g_key_to_id.end() || it->second < 0 || it->second >= (int) g_tables.size()) {
++        return false;
++    }
++    const table_t & t = g_tables[(size_t) it->second];
++    return t.identity && !t.fill_failed && t.arena != nullptr &&
++           t.slots >= t.n_experts && t.n_experts == (int) weight->ne[2] && t.device == device &&
++           t.host == weight->data && t.split_axis < 0 && t.n_slices == 0 && t.src_off == 0 &&
++           t.host_pitch == 0 && t.host_bytes == t.expert_bytes && t.expert_bytes == (size_t) weight->nb[2];
++}
++
+ bool moe_cache_take_over(const ggml_tensor * weight, const ggml_tensor * weight_cpy,
+                          int64_t n_tok, int device) {
+     g_write_seq++;
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 7b7b84cc2..acce88528 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -501,6 +501,13 @@ bool moe_cache_take_over(const struct ggml_tensor * weight, const struct ggml_te
+ // table in the pass to rebuild its two-tier map (and to order the copy stream behind the compute stream).
+ bool moe_cache_serves_in_place(const struct ggml_tensor * weight, int64_t n_tok, int device);
+ 
++// P7b (GGML_SCHED_MOE_IDENTITY_NOSPLIT): may the scheduler leave this decode-band routed weight OUT of its split
++// inputs altogether (no input_cpy, no per-layer split boundary)?  Strictly narrower than moe_cache_serves_in_place:
++// an UNSPLIT identity table (whole-expert host stride, no slice / fused / strided geometry, not the GTT tier) whose
++// arena is armed and whose fills never failed.  Side-effect free, like the query above; the scheduler re-asks it
++// before every compute and falls back to per-op staging if it turns false.
++bool moe_cache_nosplit_ok(const struct ggml_tensor * weight, int64_t n_tok, int device);
++
+ // Is the in-place prefill read armed at all (`MOE_EXPERT_PREFILL_IN_PLACE`)?  A fusion guard that stands a
+ // prefill MoE fusion down for a served-in-place table must ask this too, or the kill-switch arm would also
+ // lose its fusions and would no longer be the pre-r258 path -- every A/B of this feature, including the
+-- 
+2.55.0.windows.5
+
