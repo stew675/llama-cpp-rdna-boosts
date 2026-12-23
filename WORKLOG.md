@@ -21,6 +21,14 @@ otherwise look its day up in the index.
 
 
 
+## 261222.041 (r602) -- issue #610 published: main push, fork branch refresh, issue replied and closed; no tag or container build (configuration update only)
+
+**Published.**  Commit `b0bcb6ae` on `main` pushed to `origin main` (`8e3a2d21..b0bcb6ae`).  `scripts/fork-refresh.sh --push --yes`: strict 21/21 apply at base `6a72ead81`, tree `3f2ea0d4bb68c9b00fce2f8520193cb40271b99f` match, applied tip `6c914fab7` == `release.json.tip`, force-with-lease push to `git@github.com:stew675/llama.cpp.git` at `6c914fab70e3530a3d680348a576cb03b6b118c0` (`gh api` reads the same); `~/llama.cpp` clean on `rdna-boosts` @ `6c914fab7`.
+
+**No release tag / no image build.**  Per the maintainer's instruction this is a configuration update: no tag, no GitHub Release, no container image rebuild on the radiance worker (not waited on).  The r601 images predate the Dockerfile `-DGGML_HIP_NO_VMM=OFF` change and will pick it up on the next image build.
+
+**Issue.**  Commented on issue #610 with the reproduced cause, fix, validation and Dockerfile answer ([comment 7975353914](https://github.com/stew675/llama-cpp-rdna-boosts/issues/610#issuecomment-7975353914)) and closed the issue.
+
 ## 261222.040 (r602, untagged configuration update, issue #610, @geekyjackson) -- static HIP builds declare `hsa-runtime64`; image build enables VMM (`GGML_HIP_NO_VMM=OFF`)
 
 **Issue and reproduction.**  Issue #610 reports that a static project-library HIP build (`BUILD_SHARED_LIBS=OFF`, `GGML_BACKEND_DL=OFF`, `GGML_STATIC=OFF`, `GGML_HIP_NO_VMM=OFF`, `AMDGPU_TARGETS=gfx1100`, `GGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0"`, target `llama-server`) on `rocm/dev-ubuntu-24.04:10.2.0-full` fails at the executable link with undefined `hsa_signal_store_relaxed@@ROCR_1` / `dsO missing from command line`; it also flags that `.devops/rdna-rocm.Dockerfile` does not pass `-DGGML_HIP_NO_VMM=OFF` although `BUILDING.md` recommends it.  Reproduced here on the r601 tree (`gfx1201` / ROCm 10.2, `build-static-r601`): compile completes 409/410 and `bin/llama-server` fails on the archive's ten HSA symbols from `ggml-cuda.cu.o` in `libggml-hip.a` (the link line has `libhipblas`, `librocblas`, `libamdhip64`, no `libhsa-runtime64`).  Root cause: block `0014` (r587) added direct ROCr/HSA SDMA KV-stage calls under Linux HIP; a shared `libggml-hip.so` inherited the HSA runtime through `libamdhip64`, but a static archive does not.
