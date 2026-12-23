@@ -7,7 +7,7 @@
 > **2026-12-23 update — Stage 1 pinned mode built and measured on the available 1-GPU short-arena shape:
 > NEGATIVE, not promoted.**  `--pinned-vram-experts N` (top N% of unique trunk `(layer, expert)` tuples by
 > **combined** historical heat, excluded MTP/PLE, pinned to the highest slots and skipped by LFRU) was
-> implemented in `~/llama.cpp` branch `wip/pinned-vram-experts` (`d3673364b`, cut from r604) and measured on
+> implemented in the now-removed `~/llama.cpp` branch `wip/pinned-vram-experts` (`d3673364b`, cut from r604; portable patch preserved below) and measured on
 > Flash-Next GSQ-RCO-IQ3_S (1 × R9700, 49.8 % residency) at 0/2/5/10/20 % on a 5 246-token prompt and at
 > 0/5/10 % on the 58 742-token `long-context-70k.txt` prompt with 2 000 generated tokens.  Text is identical
 > in every arm; hit rate falls monotonically with N (94.75 % → 93.89 % → 92.89 % at 10 %/20 % on the short
