@@ -61,7 +61,9 @@
 #
 # Environment:
 #   CLI          the build under test              (default: ~/llama.cpp/build-rocm/bin/llama-cli)
-#   PREFIX_BIN   the PRE-r507 llama-cli            (default: ~/.cache/rdna-boosts/pre-fix-r506/llama-cli)
+#   PREFIX_BIN   the PRE-r507 llama-cli            (default: ~/.cache/rdna-boosts/pre-fix-r506/llama-cli;
+#                                                    provisioned at r607 by applying tag v19-8e821c729-r506's
+#                                                    patch set at base 8e821c729 and copying build/bin/)
 #   MODEL        a MoE GGUF with host-resident experts (default: Qwen3.6-35B-A3B Q4_K_M on this box)
 #   DEVICES      1-device arm's HIP_VISIBLE_DEVICES (default: 0)
 #   DEVICES_3    the 3-device arm's list           (default: 0,1,2)

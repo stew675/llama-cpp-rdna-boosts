@@ -41,8 +41,6 @@ item: it has no row and no detail section, and the number is a real handle the m
 | **472** | native FP8 E4M3 for RDNA4: an FP8 weight type (`GGML_TYPE_F8_E4M3`) plus its WMMA GEMM, the activation staging, `GET_ROWS` and the HF conversion path | parked project (feature) (`wip/fp8-support/`) | **PARKED** — builds and is RDNA4-gated, gate 2 fails (0.69x Q8_0); nothing in `patches/` — §472 |
 | **484** | D407: upstream `9eb67f8fe` sparse-tile FA enablement on RDNA3/4 and CDNA1 vs the delivery GCN-only r401/D109 invariant | upstream rebase / decision | **OPEN** — delivery keeps the GCN-only compile-time gates; op-level/FA-matrix measurement and maintainer decision on whether to change the invariant are still open — §484 |
 | **488** | `gate-park-idle-slots` `E != E1` failure (pinned `ROCBLAS_USE_HIPBLASLT=0` + `MOE_EXPERT_HEATMAP=load`) | gate policy / pre-existing failure | **OPEN** — A–D, park/unpark tracing and post-concurrency compaction PASS; the solo-prefix continuation check fails on this box and reproduces on r578; accept as a documented limitation or investigate the concurrent-prefix/solo-compaction oracle — §488 |
-| **489** | `gate-moe-promise` `fault` arm intermittent HIP capture abort (exit 134, `operation failed due to a previous error during capture`) | genuine reliability / gate policy | **OPEN** — `seq` arm PASS (`broken=0 repaired=0 stale=2304`, text identical); the `MOE_EXPERT_TAKEOVER_FAULT=1` repair fill intermittently aborts on this box (INVARIANTS r562 item 4, TODO #386 class); localise or make the fault arm robust — §489 |
-| **490** | `gate-moe-cache-cli` F control SKIP (exit 3): no pre-fix `llama-cli` binary at `~/.cache/rdna-boosts/pre-fix-r506/llama-cli` | gate prerequisite / accepted limitation | **OPEN** — A–E PASS; F cannot prove non-vacuity without the pre-fix binary; provision the control at the pinned path or record as an accepted environment limitation — §490 |
 | **495** | evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`q8ce` equivalent for the `mixedce`/`multi-ar` mixed path) or record it as an accepted limitation | feature decision / mixed-arch all-reduce | **OPEN (deferred on mixed-pair hardware)** — reporter suggested enabling q8ce on multi-arch all-reduce; the mixed domain currently runs `multi-ar` or `mixedce` with bf16 (or `GGML_CUDA_AR_MIXED_CE_WIRE=fp32`), and `GGML_CUDA_ALLREDUCE` arms are refused there; assessment 2026-12-22: mixedce fallback cannot host q8 without new generic backend ops, a module-only q8 port needs mixed-pair validation; keep exact-wire for now, and develop/validate the module-side q8 wire later when the 7900 XTX (gfx1100) is moved into the single-R9700 box for a real mixed pair (not now) — §495 |
 
 **Two allocation mistakes are on the record, and both are left in place because renumbering would break the dated
@@ -202,47 +200,6 @@ record an accepted limitation with its re-entry condition.  **Re-entry:** any ch
 solo compaction, or the unified-KV cell placement.
 
 **Record.** `TODO.md` #488; r579 gate evidence (REPORTED).
-
-### 489. `gate-moe-promise` `fault` arm intermittent HIP capture abort
-
-**What the row is.** `scripts/gate-moe-promise.sh` `seq` arm PASSes on final tree `075df07d` (`no repair line`,
-`broken=0 repaired=0 stale=2304`, S1/S2 identical), but the `fault` arm (`MOE_EXPERT_TAKEOVER_FAULT=1` on an
-identity arena, 0,1,2 `-sm layer -lme 8`) exits 134 with a HIP capture error
-(`operation failed due to a previous error during capture` / `ggml_cuda_kernel_launch`).  `INVARIANTS.md` r562
-item 4 records the same failure as pre-existing intermittency (the same command fails with the PR #543 changes
-reverted; the `seq` arm and all other release gates pass), and it belongs to the `TODO #386` class (that handle
-is closed/no longer an open TODO row).  The r579 release recorded it as REPORTED.
-
-**Evidence.** `WORKLOG.md` 261221.001; `/tmp/tmp.aRJQlur1Kv/fault/log.txt`;
-`INVARIANTS.md` r562 item 4; `MANIFESTS.md` gate 34.
-
-**Next action.** Reproduce under `GGML_CUDA_DISABLE_GRAPHS=1` and/or with the capture path simplified to
-localise whether this is a graph-capture event/lifetime bug in the fault fill or an expected unsupported capture
-sequence; make the gate's fault arm deterministic (or add a graph-off fallback if the capture shape is the flake)
-while preserving the `broken=repaired` byte-for-byte repair assertion.  **Re-entry:** any change to the MoE
-take-over promise, `moe_cache_repair_copy`, or the capture/fault hooks.
-
-**Record.** `TODO.md` #489; r579 gate evidence (REPORTED); `INVARIANTS.md` r562 item 4.
-
-### 490. `gate-moe-cache-cli` F pre-fix control SKIP (no `pre-fix-r506` binary)
-
-**What the row is.** `scripts/gate-moe-cache-cli.sh` A–E PASS on final tree `075df07d` (parse-time translation
-notices, `--moe-cache-mib` division on 1/3/2 devices, explicit env precedence, `--moe-cache-cpu-share` ignored
-with the named `GGML_OP_OFFLOAD_MIN_BATCH`, negative-id readback arms, and the fixed build's reporter shape), but
-the F arm `control-neg` SKIPs with exit 3 because the pre-fix `llama-cli` binary is absent at
-`~/.cache/rdna-boosts/pre-fix-r506/llama-cli`; the gate refuses to pass the negative control vacuously.  The
-r579 release recorded it as REPORTED.
-
-**Evidence.** `WORKLOG.md` 261221.001; `scripts/gate-moe-cache-cli.sh` F-arm; `MANIFESTS.md` gate 68;
-`INVARIANTS.md` r507.
-
-**Next action.** Provision the pinned pre-fix r506 `llama-cli` at the gate's expected path (or set `PREFIX_BIN`
-where a saved control exists) and re-run the gate so `control-neg` proves the readback assert; alternatively
-record the missing control as an accepted environment limitation with its re-entry condition.  **Re-entry:** any
-change to the MoE-cache CLI translation, or availability of a pre-r507 binary.
-
-**Record.** `TODO.md` #490; r579 gate evidence (REPORTED).
-
 
 ### 495. evaluate a lossy 8-bit wire for mixed-architecture all-reduce (`mixedce`/`multi-ar`)
 

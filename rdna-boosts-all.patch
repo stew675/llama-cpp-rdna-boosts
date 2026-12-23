@@ -64328,7 +64328,7 @@ index 000000000..534fd7ba4
 +void   ggml_cuda_slab_reserve_wide(int device, size_t bytes);
 +size_t ggml_cuda_slab_seed_floor(int device);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e57a2c3ee..5fb209b9e 100644
+index e57a2c3ee..3326a16da 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,11 +1,22 @@
@@ -75410,7 +75410,7 @@ index e57a2c3ee..5fb209b9e 100644
          case GGML_OP_RWKV_WKV7:
              ggml_cuda_op_rwkv_wkv7(ctx, dst);
              break;
-@@ -2312,731 +11496,3152 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2312,731 +11496,3153 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                  return false;
              }
              break;
@@ -77308,7 +77308,8 @@ index e57a2c3ee..5fb209b9e 100644
 +        // -- except the KV stage decline, which can flip after that first check (issue #603).
 +        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
 +        const bool graph_compatible = (graph_reused || ggml_cuda_graph_check_compability(cgraph)) &&
-+                                      !ggml_cuda_graph_kv_stage_declines(cgraph);
++                                      !ggml_cuda_graph_kv_stage_declines(cgraph) &&
++                                      moe_cache_capture_safe(cuda_ctx->device, cgraph);
 +        if (graph_compatible) {
 +            // PRE-FILL graphs use varying ubatch sizes, so each is a separate graph
 +            // key and CUDA-graph capture never amortizes: the per-call update_required
@@ -79128,7 +79129,7 @@ index e57a2c3ee..5fb209b9e 100644
      ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
      stream_context.reset();
  
-@@ -3132,6 +14737,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3132,6 +14738,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
  
              GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
@@ -79137,7 +79138,7 @@ index e57a2c3ee..5fb209b9e 100644
  
              //find the join point
              const ggml_tensor * join_node = nullptr;
-@@ -3185,11 +14792,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3185,11 +14793,33 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  concurrent_event.join_node = join_node;
  
                  for (size_t branch_idx = 0; branch_idx < nodes_per_branch.size(); branch_idx++) {
@@ -79172,7 +79173,7 @@ index e57a2c3ee..5fb209b9e 100644
                  int fork_node_idx = node_indices[root_node];
                  int join_node_idx = node_indices[join_node];
  
-@@ -3262,6 +14891,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3262,6 +14892,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -79184,7 +79185,7 @@ index e57a2c3ee..5fb209b9e 100644
  static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .get_name                = */ ggml_backend_cuda_get_name,
      /* .free                    = */ ggml_backend_cuda_free,
-@@ -3278,12 +14912,62 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+@@ -3278,12 +14913,62 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
      /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
      /* .event_record            = */ ggml_backend_cuda_event_record,
      /* .event_wait              = */ ggml_backend_cuda_event_wait,
@@ -79249,7 +79250,7 @@ index e57a2c3ee..5fb209b9e 100644
  }
  
  bool ggml_backend_is_cuda(ggml_backend_t backend) {
-@@ -3304,6 +14988,14 @@ static std::string ggml_cuda_device_description(int device) {
+@@ -3304,6 +14989,14 @@ static std::string ggml_cuda_device_description(int device) {
          description += " (dev p" + std::to_string(info.devices[device].physical_device) +
                         "/v" + std::to_string(info.devices[device].virtual_index) + ")";
      }
@@ -79264,7 +79265,7 @@ index e57a2c3ee..5fb209b9e 100644
      return description;
  }
  
-@@ -3544,11 +15236,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
+@@ -3544,11 +15237,18 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(ggml_backend_dev_t dev) {
@@ -79285,7 +79286,7 @@ index e57a2c3ee..5fb209b9e 100644
  static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
  
-@@ -3623,32 +15322,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3623,32 +15323,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                      return false; // TODO this could in principle be implemented though currently there is no use case.
                  }
@@ -79323,7 +79324,7 @@ index e57a2c3ee..5fb209b9e 100644
                          /*mul_mat_id =*/ true);
                  if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
                      return false;
-@@ -3709,6 +15402,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3709,6 +15403,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
          case GGML_OP_GET_ROWS:
              {
@@ -79333,7 +79334,7 @@ index e57a2c3ee..5fb209b9e 100644
                  switch (op->src[0]->type) {
                      case GGML_TYPE_F16:
                      case GGML_TYPE_F32:
-@@ -3737,6 +15433,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3737,6 +15434,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_IQ4_XS:
                          return true;
                      case GGML_TYPE_IQ4_NL:
@@ -79343,7 +79344,7 @@ index e57a2c3ee..5fb209b9e 100644
                      case GGML_TYPE_MXFP4:
                      case GGML_TYPE_TQ1_0:
                      case GGML_TYPE_TQ2_0:
-@@ -3838,6 +15537,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3838,6 +15538,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              }
          case GGML_OP_DUP:
                  return true;
@@ -79354,7 +79355,7 @@ index e57a2c3ee..5fb209b9e 100644
          case GGML_OP_ARGMAX:
              return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT32_MAX - 1024;
          case GGML_OP_COUNT_EQUAL:
-@@ -4074,16 +15777,61 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4074,16 +15778,61 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                  op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                  (op->src[3] == nullptr || op->src[3]->type == op->type);
@@ -79419,7 +79420,7 @@ index e57a2c3ee..5fb209b9e 100644
          case GGML_OP_TRI:
              return true;
          case GGML_OP_DIAG:
-@@ -4103,67 +15851,988 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4103,67 +15852,988 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
  #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
  
@@ -80445,7 +80446,7 @@ index e57a2c3ee..5fb209b9e 100644
  }
  
  static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
-@@ -4182,6 +16851,40 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
+@@ -4182,6 +16852,40 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
      /* .event_new               = */ ggml_backend_cuda_device_event_new,
      /* .event_free              = */ ggml_backend_cuda_device_event_free,
      /* .event_synchronize       = */ ggml_backend_cuda_device_event_synchronize,
@@ -80486,7 +80487,7 @@ index e57a2c3ee..5fb209b9e 100644
  };
  
  // backend reg
-@@ -4272,22 +16975,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4272,22 +16976,155 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -80642,7 +80643,7 @@ index e57a2c3ee..5fb209b9e 100644
      if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_register_host_buffer;
      }
-@@ -4323,11 +17159,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
+@@ -4323,11 +17160,36 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
              const bool virtual_devices = info.device_count > info.physical_device_count;
  
              for (int i = 0; i < info.device_count; i++) {
@@ -80680,7 +80681,7 @@ index e57a2c3ee..5fb209b9e 100644
                  dev_ctx->description = ggml_cuda_device_description(i);
  
                  char pci_bus_id[32] = {};
-@@ -4375,6 +17236,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4375,6 +17237,24 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
          return nullptr;
      }
  
@@ -80705,7 +80706,7 @@ index e57a2c3ee..5fb209b9e 100644
      ggml_backend_t cuda_backend = new ggml_backend {
          /* .guid    = */ ggml_backend_cuda_guid(),
          /* .iface   = */ ggml_backend_cuda_interface,
-@@ -4385,4 +17264,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -4385,4 +17265,21 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
      return cuda_backend;
  }
  
@@ -118596,10 +118597,10 @@ index 000000000..b1775bc61
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 new file mode 100644
-index 000000000..a53807cad
+index 000000000..ba01332fb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
-@@ -0,0 +1,18941 @@
+@@ -0,0 +1,18983 @@
 +#include "common-context.cuh"
 +// wip/moe-expert-cache — Phase 1a foundation.  See moe-expert-cache.h for the contract.
 +
@@ -128080,6 +128081,48 @@ index 000000000..a53807cad
 +    return g_slots_hint > 0 || g_sized;
 +}
 +
++// A captured graph replays its launches without dispatching the consumer, so a take-over promise it
++// consumes must still be servable in place at capture time; a promise already broken (the slab stood the
++// table down during staging, or the `MOE_EXPERT_TAKEOVER_FAULT` diagnostic evicted it) would need
++// `moe_cache_repair_copy` inside the capture, whose transient bounce ring and per-call host copies cannot
++// be baked into a replayed graph.  Decline capture and let this pass run directly so the repair happens
++// outside a capture.  Only promises already broken count -- a healthy promise is honoured in place.
++bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph) {
++    if (!moe_cache_has_pending_promises()) {
++        return true;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    std::unordered_set<const void *> broken;
++    for (const table_t & t : g_tables) {
++        if (t.device != device || t.taken_cpy == nullptr) {
++            continue;
++        }
++        const bool identity_ok = t.identity && t.arena != nullptr && t.slots >= t.n_experts;
++        const bool remap_ok    = t.arena != nullptr && t.slots > 0 && t.remap_dev != nullptr && t.remap_n_used > 0;
++        const bool servable    = g_enabled && !t.fill_failed && !(t.need_full && !identity_ok) &&
++                                 (identity_ok || remap_ok);
++        if (!servable) {
++            broken.insert(t.taken_cpy);
++        }
++    }
++    if (broken.empty() || cgraph == nullptr) {
++        return true;
++    }
++    for (int n = 0; n < cgraph->n_nodes; n++) {
++        const ggml_tensor * node = cgraph->nodes[n];
++        if (node == nullptr) {
++            continue;
++        }
++        for (int k = 0; k < GGML_MAX_SRC; k++) {
++            const ggml_tensor * s = node->src[k];
++            if (s != nullptr && broken.count((const void *) s) != 0) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
 +// wip/umem-arena-guard: is this device's "VRAM" the same physical pool as host RAM?
 +//
 +// On an integrated GPU (an APU, e.g. gfx1151 / Strix Halo) `hipDeviceProp_t::totalGlobalMem` IS the
@@ -137543,10 +137586,10 @@ index 000000000..a53807cad
 +}
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
 new file mode 100644
-index 000000000..7b7b84cc2
+index 000000000..1a16ba14e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/moe-expert-cache.h
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,598 @@
 +#pragma once
 +
 +// wip/moe-expert-cache — Phase 1a foundation (2026-09-28).
@@ -137757,6 +137800,15 @@ index 000000000..7b7b84cc2
 +// True once the arena sizing has run (or an explicit slot count was given).  Before this the per-op read
 +// source can still change, so CUDA graph capture must wait; after it the source is a constant per table.
 +bool moe_cache_ready();
++
++// True when this device's outstanding take-over promises are all still servable in place, so a CUDA/HIP
++// graph that consumes them can be CAPTURED: a captured graph replays its launches without dispatching the
++// consumer, so it cannot run `moe_cache_repair_copy` (whose transient bounce ring and per-call host copies
++// are not graph-stable).  When a promise was broken before the graph (e.g. the slab stood the table down
++// during staging, or the `MOE_EXPERT_TAKEOVER_FAULT` diagnostic injected a fault), capture must decline and
++// the graph run directly so the repair fills the copy on this pass.  A stale promise is not a repair (issue
++// #327: it is dropped by `moe_cache_pass_end`), so pending promises with a servable table keep capture on.
++bool moe_cache_capture_safe(int device, const struct ggml_cgraph * cgraph);
 +
 +// True only when the cache has at least one registered routed expert table (i.e. it observed
 +// host-resident expert weights and can participate in this run).  When false, the cache can never take

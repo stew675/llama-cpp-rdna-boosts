@@ -2032,7 +2032,11 @@ Dated validation records, the retired block-structure churn and the pre-V2.0 per
     pass scoping removed vacuous repairs rather than the repair.  Measured r307: `seq` 0 repairs / `stale=8178` and
     the short prompts 2176 -> 252 ms and 2070 -> 167 ms; `fault` `285/285/0`.  **Negative-tested on the r306
     build**: 3 checks fail (138 repairs, `broken=138 repaired=138`, `stale=0`) while the `fault` arm still passes.
-    Required for any change to `taken_cpy`/`moe_cache_pass_end`/`moe_cache_repair_copy`, to a promise site
+    **Capture safety (r607, `TODO` #489):** `moe_cache_capture_safe()` declines CUDA/HIP graph capture for a
+    graph whose pending promise was already broken (arena/remap no longer servable), so the repair runs on the
+    direct path; capturing a repair fill used the shared bounce ring's event query inside a capture and poisoned
+    it (`operation failed due to a previous error during capture`).  The `fault` arm is now deterministic on
+    repeated runs.  Required for any change to `taken_cpy`/`moe_cache_pass_end`/`moe_cache_repair_copy`, to a promise site
     (`moe_cache_take_over`, `moe_cache_update_host`'s prefill and eager branches, `moe_cache_remap_dev`), or to
     when the CUDA backend ends a staging pass; every release that touches block 10.
 35. **A fused-op probe cannot verify an op its probe graph never built** (r308, block 05, gfx1151 field report) --
