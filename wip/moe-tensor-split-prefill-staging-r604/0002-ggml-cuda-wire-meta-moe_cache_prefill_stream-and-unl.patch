@@ -1,0 +1,499 @@
+From 3a2e8e51f677f448369b8b2172d688d30a36f4ce Mon Sep 17 00:00:00 2001
+From: rdna-verify <verify@local>
+Date: Wed, 23 Dec 2026 08:53:09 +0800
+Subject: [PATCH 2/2] ggml-cuda: wire meta moe_cache_prefill_stream and unlock
+ split stage-used
+
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 82031c6b0..321c507e2 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -5864,6 +5864,26 @@ static void ggml_backend_meta_moe_cache_residency(ggml_backend_t backend, int64_
+     if (gather_read != nullptr) { *gather_read = rd; }
+ }
+ 
++// Invalidate any staged prefill zero-copy L1 entries on every child device for `weight_cpy`.
++// Uses the backend's `moe_cache_prefill_stream` contract (`used == nullptr` invalidates ZC-L1
++// for `simple_tensor` and declines immediately without writing device memory).
++static void ggml_backend_meta_invalidate_prefill_l1(ggml_backend_t backend, const struct ggml_tensor * weight,
++        const struct ggml_tensor * weight_cpy) {
++    if (weight_cpy == nullptr || !ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
++        return;
++    }
++    const size_t n_backends = ggml_backend_meta_n_backends(backend);
++    for (size_t j = 0; j < n_backends; j++) {
++        ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
++        ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
++        if (simple_backend != nullptr && simple_tensor != nullptr &&
++            simple_backend->iface.moe_cache_prefill_stream != nullptr) {
++            (void) simple_backend->iface.moe_cache_prefill_stream(
++                    simple_backend, weight, simple_tensor, nullptr, 0, 0);
++        }
++    }
++}
++
+ static bool ggml_backend_meta_moe_cache_gather(ggml_backend_t backend, const struct ggml_tensor * weight,
+         const struct ggml_tensor * weight_cpy, const struct ggml_tensor * ids,
+         size_t slice_off, int split_axis) {
+@@ -5890,13 +5910,15 @@ static bool ggml_backend_meta_moe_cache_gather(ggml_backend_t backend, const str
+         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+         ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
+         if (simple_tensor == nullptr || simple_backend->iface.moe_cache_gather == nullptr) {
+-            return false;
++            all = false;
++            break;
+         }
+         const ggml_tensor * ids_j = ids;
+         if (ids_meta) {
+             ggml_tensor * si = ggml_backend_meta_buffer_simple_tensor(ids, j);
+             if (si == nullptr) {
+-                return false;
++                all = false;
++                break;
+             }
+             ids_j = si;
+         }
+@@ -5904,9 +5926,54 @@ static bool ggml_backend_meta_moe_cache_gather(ggml_backend_t backend, const str
+                 simple_backend, weight, simple_tensor, ids_j, off, (int) ss.axis);
+         off += simple_tensor->nb[ss.axis + 1];
+     }
++    if (!all) {
++        ggml_backend_meta_invalidate_prefill_l1(backend, weight, weight_cpy);
++    }
+     return all;
+ }
+ 
++// Pure backend-agnostic forwarding of `moe_cache_prefill_stream` to every child device under `-sm tensor`.
++// Strictly all-or-nothing: if any child declines, ZC-L1 entries on all children for `weight_cpy` are
++// invalidated before returning false so any subsequent fallback cannot observe a stale mapping.
++static bool ggml_backend_meta_moe_cache_prefill_stream(ggml_backend_t backend, const struct ggml_tensor * weight,
++        const struct ggml_tensor * weight_cpy, const void * used, int64_t n_expert, int64_t n_tok) {
++    if (weight == nullptr || weight_cpy == nullptr || !ggml_backend_buffer_is_meta(weight_cpy->buffer)) {
++        return false;
++    }
++    if (used == nullptr || n_expert <= 0 || n_tok <= 0 || weight->ne[2] < 2) {
++        ggml_backend_meta_invalidate_prefill_l1(backend, weight, weight_cpy);
++        return false;
++    }
++    const size_t n_backends = ggml_backend_meta_n_backends(backend);
++    if (n_backends == 0) {
++        return false;
++    }
++    const ggml_backend_meta_split_state ss = ggml_backend_meta_get_split_state(weight_cpy, /*assume_sync =*/ false);
++    if (ss.n_segments != 1 || ss.nr[0] != 1 || (ss.axis != 0 && ss.axis != 1)) {
++        ggml_backend_meta_invalidate_prefill_l1(backend, weight, weight_cpy);
++        return false;
++    }
++    for (size_t j = 0; j < n_backends; j++) {
++        ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
++        ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
++        if (simple_backend == nullptr || simple_tensor == nullptr ||
++            simple_backend->iface.moe_cache_prefill_stream == nullptr) {
++            ggml_backend_meta_invalidate_prefill_l1(backend, weight, weight_cpy);
++            return false;
++        }
++    }
++    for (size_t j = 0; j < n_backends; j++) {
++        ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
++        ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(weight_cpy, j);
++        if (!simple_backend->iface.moe_cache_prefill_stream(
++                simple_backend, weight, simple_tensor, used, n_expert, n_tok)) {
++            ggml_backend_meta_invalidate_prefill_l1(backend, weight, weight_cpy);
++            return false;
++        }
++    }
++    return true;
++}
++
+ // Sync-free decode device remap (GGML_MOE_DEVREMAP, TODO #269): forward to every simple device, exactly as
+ // the gather above does.  The remap is per (table, device) BY CONSTRUCTION -- the routing ids are global
+ // expert ids, so each device maps them through its OWN expert -> slot map into its OWN `remap_dev`, and the
+@@ -6019,7 +6086,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
+     /* .moe_cache_pending      = */ ggml_backend_meta_moe_cache_pending,
+     /* .moe_cache_register     = */ ggml_backend_meta_moe_cache_register,
+     /* .moe_cache_in_place     = */ ggml_backend_meta_moe_cache_in_place,
+-    /* .moe_cache_prefill_stream = */ nullptr,
++    /* .moe_cache_prefill_stream = */ ggml_backend_meta_moe_cache_prefill_stream,
+     // wip/flash-next-prefill: the pipeline's prefill -> decode release is a BACKEND-SLOT operation; this backend
+     // stages per device through `stage_input`, so it has none (which is also why the pipeline declines on a Meta
+     // split instead of calling it).
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index efaa69de6..823869026 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -55,6 +55,7 @@
+ #include "ggml-cuda/mmf.cuh"
+ #include "ggml-cuda/mmb.cuh"
+ #include "ggml-cuda/moe-expert-cache.h"
++#include "ggml-cuda/moe-split-prefill-plan.h"
+ #include "ggml-cuda/cpy-batch.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmq-few.cuh"
+@@ -11542,6 +11543,14 @@ static void ggml_cuda_kv_pool_mirror_sync(ggml_backend_cuda_context * cuda_ctx)
+ 
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    if (moe_cache_has_prefill_l1_staged() && tensor->data != nullptr && size > 0) {
++        const uintptr_t base = (uintptr_t) tensor->data;
++        if (offset > UINTPTR_MAX - base) {
++            moe_cache_invalidate_prefill_l1(cuda_ctx->device, tensor->data, SIZE_MAX);
++        } else {
++            moe_cache_invalidate_prefill_l1(cuda_ctx->device, (const char *) tensor->data + offset, size);
++        }
++    }
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
+@@ -11657,6 +11666,17 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
+ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
+         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    if (moe_cache_has_prefill_l1_staged() && tensor->data != nullptr && n_copies > 0 && size > 0) {
++        bool overflow = false;
++        const uintptr_t base = (uintptr_t) tensor->data;
++        const size_t span_bytes = moe_set_tensor_2d_span_bytes_plan(
++                base, offset, size, n_copies, stride_tensor, &overflow);
++        if (overflow) {
++            moe_cache_invalidate_prefill_l1(cuda_ctx->device, tensor->data, SIZE_MAX);
++        } else {
++            moe_cache_invalidate_prefill_l1(cuda_ctx->device, (const char *) tensor->data + offset, span_bytes);
++        }
++    }
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     if (ggml_backend_buft_is_cuda_kv_pool_mirror(buf->buft)) {
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index 43684f9e8..d5502c9b9 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -1120,8 +1120,10 @@ bool                                g_stage_cache     = true;
+ // `=0` restores the legacy fragmented `copy_experts` loop verbatim).
+ bool                                g_prefill_stage_used     = true;
+ bool                                g_prefill_gather_stage_used = true; // MOE_PREFILL_GATHER_STAGE_USED=0: legacy gather
++bool                                g_prefill_split_stream   = true; // MOE_PREFILL_SPLIT_STREAM=0: legacy sliced decline
+ int64_t                             g_gather_delegated_stage_used = 0;
+ int64_t                             g_stage_used_calls       = 0;
++int64_t                             g_stage_used_split_calls = 0;
+ int64_t                             g_stage_used_experts     = 0;
+ int64_t                             g_stage_used_arena       = 0;
+ int64_t                             g_stage_used_l2          = 0;
+@@ -2276,6 +2278,7 @@ void parse_env() {
+     g_stage_cache = env_int("GGML_MOE_CACHE_STAGE", 1) != 0;
+     g_prefill_stage_used = env_int("MOE_PREFILL_STAGE_USED", 1) != 0;
+     g_prefill_gather_stage_used = env_int("MOE_PREFILL_GATHER_STAGE_USED", 1) != 0;
++    g_prefill_split_stream = env_int("MOE_PREFILL_SPLIT_STREAM", 1) != 0;
+     g_prefill_zero_copy_l1 = env_int("MOE_PREFILL_ZERO_COPY_L1", 1) != 0;
+     // Admission: `touch` (measured best at every arena size): a first-touch expert is served cold and
+     // only a re-touch is admitted, so one-shot experts stop churning the arena - which raises `h` as
+@@ -7612,18 +7615,22 @@ static bool prefill_l1_weight_ok(int device, const table_t & t) {
+     return ggml_is_quantized(t.wtype) && t.wtype != GGML_TYPE_TQ1_0 && t.wtype != GGML_TYPE_TQ2_0;
+ }
+ 
++static void prefill_l1_clear_device_locked(int device);
++
+ static void prefill_l1_invalidate_range_locked(int device, const void * dst, size_t bytes) {
+     if (g_prefill_l1_staged.empty() || dst == nullptr) {
+         return;
+     }
++    if (bytes == SIZE_MAX) {
++        prefill_l1_clear_device_locked(device);
++        return;
++    }
+     const uintptr_t lo = (uintptr_t) dst;
+-    const uintptr_t hi = bytes > 0 ? (lo + bytes) : (lo + 1u);
+     size_t w = 0;
+     for (size_t i = 0; i < g_prefill_l1_staged.size(); i++) {
+         const prefill_l1_entry_t & e = g_prefill_l1_staged[i];
+-        const uintptr_t elo = (uintptr_t) e.dst;
+-        const uintptr_t ehi = elo + (e.bytes > 0 ? e.bytes : 1u);
+-        const bool overlaps = (e.device == device) && (elo < hi) && (lo < ehi);
++        const bool overlaps = moe_prefill_l1_range_overlaps_plan(
++                e.device, (uintptr_t) e.dst, e.bytes, device, lo, bytes);
+         if (!overlaps) {
+             if (w != i) {
+                 g_prefill_l1_staged[w] = e;
+@@ -10473,6 +10480,7 @@ void moe_cache_forget_all(int device) {
+         g_stage_span_split_reads      = 0;
+         g_stage_span_split_experts    = 0;
+         g_stage_span_split_pool_fills = 0;
++        g_stage_used_split_calls      = 0;
+     }
+     // Per-model preflight accounting (see `moe_cache_tables_complete_locked`): the expectations were the
+     // dead model's host bytes and the unregisterable set is keyed by ITS tensor data pointers, which the
+@@ -13326,38 +13334,52 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+                         gpool = p;
+                     }
+                 }
++                const moe_split_slice_geom_t del_geom = moe_split_slice_geom(t, g_prefill_split_stream);
+                 if (!master_readable && gpool != nullptr && g_enabled && g_prefill_stage_used &&
+-                    g_prefill_gather_stage_used && !g_gtt_arena && split_axis < 0 &&
++                    g_prefill_gather_stage_used && !g_gtt_arena && del_geom.ok &&
+                     device >= 0 && device < GGML_CUDA_MAX_DEVICES &&
+                     n_tok > (int64_t) moe_cache_max_tok_dev(device) &&
+                     weight_cpy->data != nullptr && (int64_t) t.n_experts == weight_cpy->ne[2] &&
+                     weight_cpy->nb[2] > 0 && (size_t) weight_cpy->nb[2] == t.expert_bytes &&
+                     t.device == device && t.n_experts == n_experts &&
+-                    t.expert_bytes == expert_bytes && t.host_bytes == expert_bytes &&
+-                    gpool->host_bytes == t.expert_bytes &&
+-                    t.n_slices == 0 && t.host_pitch == 0 && t.src_off == 0 &&
++                    t.expert_bytes == expert_bytes && t.host_bytes == host_bytes &&
++                    gpool->host_bytes == t.host_bytes &&
++                    t.split_axis == split_axis && t.src_off == slice_off &&
++                    t.host_pitch == host_pitch &&
+                     t.host != nullptr && table_master_pageable(t)) {
+                     // Delegate prefill pool-backed gather to `moe_cache_stage_used_table` when any
+-                    // expert is disk-backed (neither L1 nor L2).  Otherwise `moe_cache_gather_host`
+-                    // blindly reads all `n_experts - L1 - L2` non-resident experts from disk even on
+-                    // sub-staging-gate chunks (e.g. 185-189 tok) that only route a fraction of them.
+-                    const bool arena_ok = t.arena != nullptr && t.slots > 0 && !t.fill_failed;
+-                    bool has_disk_expert = false;
+-                    for (int e = 0; e < n_experts; e++) {
+-                        if (arena_ok) {
+-                            const auto ait = t.expert_slot.find(e);
+-                            if (ait != t.expert_slot.end() && ait->second >= 0 && ait->second < t.slots) {
++                    // expert is disk-backed (neither L1 nor L2).  For sliced `-sm tensor` tables, check
++                    // all sibling devices sharing `t.host` under `g_mutex` so GPU 0 delegates immediately
++                    // at `j = 0` whenever any peer device has a disk expert (zero asymmetric double-work).
++                    auto table_has_disk_expert = [&](const table_t & cand) -> bool {
++                        const bool cand_arena_ok = cand.arena != nullptr && cand.slots > 0 && !cand.fill_failed;
++                        for (int e = 0; e < n_experts; e++) {
++                            if (cand_arena_ok) {
++                                const auto ait = cand.expert_slot.find(e);
++                                if (ait != cand.expert_slot.end() && ait->second >= 0 && ait->second < cand.slots) {
++                                    continue;
++                                }
++                            }
++                            const auto pit = gpool->expert_slot.find(e);
++                            if (pit != gpool->expert_slot.end() && pit->second >= 0 && pit->second < gpool->slots &&
++                                (size_t) pit->second < gpool->slot_state.size() &&
++                                gpool->slot_state[(size_t) pit->second] == 1) {
+                                 continue;
+                             }
++                            return true;
+                         }
+-                        const auto pit = gpool->expert_slot.find(e);
+-                        if (pit != gpool->expert_slot.end() && pit->second >= 0 && pit->second < gpool->slots &&
+-                            (size_t) pit->second < gpool->slot_state.size() &&
+-                            gpool->slot_state[(size_t) pit->second] == 1) {
+-                            continue;
++                        return false;
++                    };
++                    bool has_disk_expert = table_has_disk_expert(t);
++                    if (!has_disk_expert && !del_geom.unsplit) {
++                        for (const table_t & o : g_tables) {
++                            if (&o != &t && o.host == t.host && o.n_experts == t.n_experts &&
++                                o.host_bytes == t.host_bytes && o.split_axis == t.split_axis &&
++                                table_has_disk_expert(o)) {
++                                has_disk_expert = true;
++                                break;
++                            }
+                         }
+-                        has_disk_expert = true;
+-                        break;
+                     }
+                     if (has_disk_expert) {
+                         g_gather_delegated_stage_used++;
+@@ -13561,16 +13583,21 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             if (!expert_host_src(t, e, gpool, /*allow_empty_fill*/ true, &hsrc, nullptr, /*prefill*/ true)) {
+                 return false;
+             }
++            bool copy_queued = false;
+             if (t.split_axis == 0 && t.host_pitch != 0) {
+                 const int64_t rows      = (int64_t) (t.host_bytes / t.host_pitch);
+                 const int64_t row_bytes = rows > 0 ? (int64_t) (t.expert_bytes / (size_t) rows) : 0;
+-                err = cudaMemcpy2DAsync(d, (size_t) row_bytes, hsrc.base + t.src_off, t.host_pitch,
+-                                        (size_t) row_bytes, (size_t) rows, hsrc.kind, (cudaStream_t) stream);
++                err = cuda_memcpy_2d_chunked_async(d, (size_t) row_bytes, hsrc.base + t.src_off, t.host_pitch,
++                                                   (size_t) row_bytes, (size_t) rows, hsrc.kind,
++                                                   (cudaStream_t) stream, &copy_queued);
+             } else {
+                 err = cudaMemcpyAsync(d, hsrc.base + t.src_off, expert_bytes, hsrc.kind, (cudaStream_t) stream);
++                copy_queued = (err == cudaSuccess);
+             }
+-            if (err == cudaSuccess) {
++            if (err == cudaSuccess || copy_queued) {
+                 expert_src_done(t, gpool, hsrc, stream, /*retire*/ false);
++            }
++            if (err == cudaSuccess) {
+                 g_gather_fills++;
+                 g_gather_read_host += (int64_t) expert_bytes;
+             }
+@@ -13587,11 +13614,16 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             t.wtype = weight->type;
+             t.ne0   = weight->ne[0];
+         }
++        if (t.split_axis >= 0 && weight_cpy->ne[0] > 0) {
++            t.ne0 = weight_cpy->ne[0];
++        }
+         int64_t n_arena = 0;
++        const bool zc_slice_ok = (!(t.split_axis == 0 && t.host_pitch != 0) && t.src_off == 0) ||
++                                 moe_split_slice_geom(t, g_prefill_split_stream).ok;
+         const bool zc_geom = g_prefill_zero_copy_l1 && n_tok > MOE_EXPERT_CACHE_MAX_TOK &&
+                              t.arena != nullptr && t.slots > 0 &&
+                              !t.expert_slot.empty() && t.n_slices == 0 &&
+-                             !(t.split_axis == 0 && t.host_pitch != 0) && t.src_off == 0 &&
++                             zc_slice_ok &&
+                              (size_t) t.expert_bytes == expert_bytes &&
+                              prefill_l1_weight_ok(device, t);
+         if (zc_geom) {
+@@ -15125,6 +15157,14 @@ void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void
+     prefill_l1_materialize_dst_locked(weight_data, device, stream);
+ }
+ 
++void moe_cache_invalidate_prefill_l1(int device, const void * dst, size_t bytes) {
++    if (dst == nullptr || bytes == 0 || !moe_cache_has_prefill_l1_staged()) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    prefill_l1_invalidate_range_locked(device, dst, bytes);
++}
++
+ // ---------------------------------------------------------------------------------------------------------
+ // Whole-table used-expert prefill staging on the compute stream (`MOE_PREFILL_STAGE_USED=1`, default on).
+ //
+@@ -15158,10 +15198,11 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+         tp = &g_tables[(size_t) kit->second];
+     } else if (weight->data != nullptr) {
+         const size_t eb = weight_cpy->nb[2] > 0 ? (size_t) weight_cpy->nb[2] : 0;
++        const size_t hb = weight->nb[2] > 0 ? (size_t) weight->nb[2] : 0;
+         for (table_t & cand : g_tables) {
+             if (cand.host == weight->data && cand.device == device && cand.n_experts == (int) n_expert &&
+-                cand.expert_bytes == eb && cand.host_bytes == eb &&
+-                cand.n_slices == 0 && cand.host_pitch == 0 && cand.src_off == 0) {
++                cand.expert_bytes == eb && (hb == 0 || cand.host_bytes == hb) &&
++                moe_split_slice_geom(cand, g_prefill_split_stream).ok) {
+                 tp = &cand;
+                 break;
+             }
+@@ -15172,10 +15213,10 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+     }
+     table_t & t = *tp;
+     const size_t expert_bytes = weight_cpy->nb[2] > 0 ? (size_t) weight_cpy->nb[2] : 0;
++    const moe_split_slice_geom_t geom = moe_split_slice_geom(t, g_prefill_split_stream);
+     if (t.device != device || t.n_experts <= 0 || (int64_t) t.n_experts != weight_cpy->ne[2] ||
+         (int64_t) t.n_experts != n_expert || t.expert_bytes == 0 || t.host == nullptr ||
+-        expert_bytes != t.expert_bytes || t.n_slices != 0 || t.host_pitch != 0 || t.src_off != 0 ||
+-        t.host_bytes != t.expert_bytes || !table_master_pageable(t)) {
++        expert_bytes != t.expert_bytes || !geom.ok || !table_master_pageable(t)) {
+         return false;
+     }
+ 
+@@ -15211,7 +15252,7 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+     const bool    arena_ok    = t.arena != nullptr && t.slots > 0 && !t.fill_failed;
+     host_pool_t * pool        = table_pool_locked(t);
+     const bool    pool_ok     = pool != nullptr && pool->base != nullptr && !pool->failed &&
+-                                pool->host_bytes == t.expert_bytes;
++                                pool->host_bytes == t.host_bytes;
+     const bool    pool_dev_ok = pool_ok && pool->base_dev != nullptr;
+ 
+     if ((int) t.gprs_host.size() != n_experts) {
+@@ -15264,6 +15305,9 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+         t.wtype = weight->type;
+         t.ne0   = weight->ne[0];
+     }
++    if (t.split_axis >= 0 && weight_cpy->ne[0] > 0) {
++        t.ne0 = weight_cpy->ne[0];
++    }
+ 
+     device_guard dg(device);
+     char * dst = (char *) weight_cpy->data;
+@@ -15314,8 +15358,15 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+             err = k_no_host_source;
+             break;
+         }
+-        err = cudaMemcpyAsync(d, hsrc.base + t.src_off, t.expert_bytes, hsrc.kind, st);
+-        if (err == cudaSuccess) {
++        bool copy_queued = false;
++        if (geom.do2d) {
++            err = cuda_memcpy_2d_chunked_async(d, geom.row_bytes, hsrc.base + t.src_off, t.host_pitch,
++                                               geom.row_bytes, geom.rows, hsrc.kind, st, &copy_queued);
++        } else {
++            err = cudaMemcpyAsync(d, hsrc.base + t.src_off, t.expert_bytes, hsrc.kind, st);
++            copy_queued = (err == cudaSuccess);
++        }
++        if (err == cudaSuccess || copy_queued) {
+             expert_src_done(t, pool_ok ? pool : nullptr, hsrc, stream, /*retire*/ false);
+         }
+     }
+@@ -15356,8 +15407,9 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+             if (err == cudaSuccess) {
+                 moe_cache_stage_kernel<<<n_experts, 256, 0, st>>>(
+                     dst, (arena_ok && !zc_l1) ? (const char *) t.arena : nullptr, nullptr, t.gprs_dev,
+-                    arena_ok ? t.slots : 0, (int64_t) t.expert_bytes, (int64_t) t.host_bytes, 0,
+-                    0, 0, 0, 0,
++                    arena_ok ? t.slots : 0, (int64_t) t.expert_bytes, (int64_t) t.host_bytes,
++                    (int64_t) t.src_off, (int64_t) geom.rows, (int64_t) geom.row_bytes,
++                    (int64_t) t.host_pitch, geom.do2d ? 1 : 0,
+                     pool_dev_ok ? (const char *) pool->base_dev : nullptr,
+                     pool_dev_ok ? (int64_t) pool->host_bytes : 0, /*skip_miss*/ 1);
+                 err = cudaGetLastError();
+@@ -15387,9 +15439,17 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+                     }
+                 } else if (v <= -2 && pool_dev_ok) {
+                     const int ps = -v - 2;
+-                    err = cudaMemcpyAsync(d, (const char *) pool->base_dev + (size_t) ps * pool->host_bytes,
+-                                          t.expert_bytes, cudaMemcpyDeviceToDevice, st);
+-                    if (err == cudaSuccess) {
++                    const char * psrc = (const char *) pool->base_dev + (size_t) ps * pool->host_bytes + t.src_off;
++                    bool copy_queued = false;
++                    if (geom.do2d) {
++                        err = cuda_memcpy_2d_chunked_async(d, geom.row_bytes, psrc, t.host_pitch,
++                                                           geom.row_bytes, geom.rows,
++                                                           cudaMemcpyDeviceToDevice, st, &copy_queued);
++                    } else {
++                        err = cudaMemcpyAsync(d, psrc, t.expert_bytes, cudaMemcpyDeviceToDevice, st);
++                        copy_queued = (err == cudaSuccess);
++                    }
++                    if (err == cudaSuccess || copy_queued) {
+                         cudaEvent_t ev = pool_slot_event(*pool, ps, dev);
+                         if (ev != nullptr && cudaEventRecord(ev, st) != cudaSuccess) {
+                             (void) cudaGetLastError();
+@@ -15412,6 +15472,9 @@ static bool moe_cache_stage_used_table(const ggml_tensor * weight, const ggml_te
+     }
+ 
+     g_stage_used_calls++;
++    if (!geom.unsplit) {
++        g_stage_used_split_calls++;
++    }
+     g_stage_used_experts     += n_used_experts;
+     g_stage_used_arena       += n_arena;
+     g_stage_used_l2          += n_l2;
+@@ -16095,7 +16158,8 @@ int moe_cache_register_host(const ggml_tensor * weight, const ggml_tensor * weig
+         std::lock_guard<std::mutex> lock(g_mutex);
+         if (table >= 0 && table < (int) g_tables.size()) {
+             g_tables[(size_t) table].wtype = weight->type;
+-            g_tables[(size_t) table].ne0   = weight->ne[0];
++            g_tables[(size_t) table].ne0   = (split_axis >= 0 && weight_cpy != nullptr && weight_cpy->ne[0] > 0)
++                                             ? weight_cpy->ne[0] : weight->ne[0];
+         }
+     }
+     // issue #471: a table whose type the routed-expert MMVQ kernel does not serve is pinned at its FULL slot
+@@ -18551,9 +18615,10 @@ static void report_locked() {
+                       (long long) g_prs_rebuilds);
+     }
+     if (g_stage_used_calls > 0) {
+-        GGML_LOG_INFO("%s: prefill_stage_used: calls=%lld (delegated_from_gather=%lld) used_experts=%lld "
++        GGML_LOG_INFO("%s: prefill_stage_used: calls=%lld (split=%lld delegated_from_gather=%lld) used_experts=%lld "
+                       "arena=%lld l2=%lld disk=%lld unused_tail_runs=%lld time=%.1f ms\n",
+-                      __func__, (long long) g_stage_used_calls, (long long) g_gather_delegated_stage_used,
++                      __func__, (long long) g_stage_used_calls, (long long) g_stage_used_split_calls,
++                      (long long) g_gather_delegated_stage_used,
+                       (long long) g_stage_used_experts,
+                       (long long) g_stage_used_arena, (long long) g_stage_used_l2,
+                       (long long) g_stage_used_disk, (long long) g_stage_used_unused_tail_runs,
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 7b7b84cc2..3b782031f 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -419,6 +419,7 @@ bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
+                               int * prs_slots_out, size_t * expert_stride_out,
+                               bool count_hit = true);
+ void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);
++void moe_cache_invalidate_prefill_l1(int device, const void * dst, size_t bytes);
+ 
+ // wip/apu-expert-gtt P5 -- PREFILL STREAMING.  Fill the scheduler's split-input copy (`weight_cpy->data`) for a
+ // prefill-band routed op from the GTT arena (a D2D for every used expert that is RESIDENT) plus a COALESCED
+-- 
+2.55.0.windows.5
+

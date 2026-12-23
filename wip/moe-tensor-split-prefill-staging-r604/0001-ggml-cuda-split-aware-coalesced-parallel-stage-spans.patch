@@ -1,0 +1,646 @@
+From 205b1d4f9dbdf48965603926ecab3cd3eeba5e1b Mon Sep 17 00:00:00 2001
+From: rdna-verify <verify@local>
+Date: Wed, 23 Dec 2026 08:52:55 +0800
+Subject: [PATCH 1/2] ggml-cuda: split-aware coalesced parallel stage spans
+
+
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..43684f9e8 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -3,6 +3,7 @@
+ 
+ #include "moe-expert-cache.h"
+ #include "moe-expert-cache-plan.h"
++#include "moe-split-prefill-plan.h"
+ #include "ggml-cuda-moe-cache-hooks.cuh"   // wip/flash-next-prefill: ggml_cuda_device_h2d_gbps()
+ #include "gtt-expert-store.cuh"
+ #include "ggml-cuda-vmm.h"
+@@ -731,6 +732,7 @@ bool    g_pool_stage_batch = true;   // MOE_HOST_POOL_STAGE_BATCH=0: one cudaMem
+ // `MOE_HOST_POOL_STAGE_SPAN_EXPERTS` is the chunk size (16 experts ~= 10.9 MiB on the field config).
+ bool    g_pool_stage_span  = true;   // MOE_HOST_POOL_STAGE_SPAN=0: kill switch for the coalesced read
+ bool    g_pool_stage_span_parallel = true;   // MOE_HOST_POOL_STAGE_SPAN_PARALLEL=0: restore serial span reads
++bool    g_pool_stage_span_split    = true;   // MOE_HOST_POOL_STAGE_SPAN_SPLIT=0: decline split tables in span reads
+ int     g_pool_stage_span_n = 16;    // MOE_HOST_POOL_STAGE_SPAN_EXPERTS: experts per coalesced read
+ // The shortest run worth a span read is a CODE CONSTANT, not a knob: it is a property of the read-latency /
+ // copy-ordering geometry, it is load-bearing (measured at -lme 36: 1 -> 362 t/s, 2 -> 379, 4 -> 331), and a
+@@ -1251,6 +1253,9 @@ int64_t                             g_stage_span_experts  = 0;
+ int64_t                             g_stage_span_fallback = 0;
+ int64_t                             g_stage_span_read_us  = 0;   // time inside the span pread itself
+ int64_t                             g_stage_span_wait_us  = 0;   // time waiting for a ring buffer's copies
++int64_t                             g_stage_span_split_reads      = 0;   // split-table spans read (axis 0/1)
++int64_t                             g_stage_span_split_experts    = 0;   // split-table experts scattered from spans
++int64_t                             g_stage_span_split_pool_fills = 0;   // full experts populated into shared L2 pool from split spans
+ int64_t                             g_span_ring_wait_us   = 0;   // (P5) the same, per prefill-stream call
+ // wip/apu-expert-gtt P5 (prefill streaming): the census of the tier's prefill-band fill path.  It separates the
+ // ways a used expert can be served: `arena` (a D2D from the GTT store, no storage read), `read` (a coalesced
+@@ -2212,6 +2217,7 @@ void parse_env() {
+     g_pool_stage_batch = env_int("MOE_HOST_POOL_STAGE_BATCH", 1) != 0;
+     g_pool_stage_span  = env_int("MOE_HOST_POOL_STAGE_SPAN", 1) != 0;
+     g_pool_stage_span_parallel = env_int("MOE_HOST_POOL_STAGE_SPAN_PARALLEL", 1) != 0;
++    g_pool_stage_span_split    = env_int("MOE_HOST_POOL_STAGE_SPAN_SPLIT", 1) != 0;
+     g_pool_stage_span_n = env_int("MOE_HOST_POOL_STAGE_SPAN_EXPERTS", 16);
+     if (g_pool_stage_span_n < 1) {
+         g_pool_stage_span_n = 1;
+@@ -7555,6 +7561,46 @@ static inline void prefill_l1_sync_active_locked() {
+     g_prefill_l1_active.store((int) g_prefill_l1_staged.size(), std::memory_order_release);
+ }
+ 
++// Shared geometry classifier for unsplit and `-sm tensor` sliced MoE tables (`split_axis == 0/1`,
++// `n_slices == 0`), including uneven multi-GPU splits (e.g. 3-GPU 640/3 -> 256+256+128).
++// Unsplit tables (`split_axis < 0`, 1:1 layout) always pass regardless of `allow_sliced`.
++static moe_split_slice_geom_t moe_split_slice_geom(const table_t & t, bool allow_sliced) {
++    return moe_split_slice_geom_plan(t.n_slices, t.split_axis, t.host_bytes, t.expert_bytes,
++                                     t.src_off, t.host_pitch, allow_sliced);
++}
++
++#ifndef MOE_CACHE_MEMCPY_2D_CHUNKED_DEFINED
++#define MOE_CACHE_MEMCPY_2D_CHUNKED_DEFINED
++// AMD RDNA3/RDNA4 SDMA hardware 2D copy has a 14-bit height ceiling (16,384 rows).
++// Chunk every 2D async transfer at <= 16,384 rows per call to stay on hardware SDMA.
++static constexpr size_t MOE_MAX_SDMA_2D_HEIGHT = 16384u;
++static cudaError_t cuda_memcpy_2d_chunked_async(void * dst, size_t dpitch,
++                                                const void * src, size_t spitch,
++                                                size_t width, size_t height,
++                                                cudaMemcpyKind kind, cudaStream_t stream,
++                                                bool * out_any_queued = nullptr) {
++    if (out_any_queued != nullptr) {
++        *out_any_queued = false;
++    }
++    if (width == 0 || height == 0) {
++        return cudaSuccess;
++    }
++    for (size_t r = 0; r < height; r += MOE_MAX_SDMA_2D_HEIGHT) {
++        const size_t chunk = (height - r) < MOE_MAX_SDMA_2D_HEIGHT ? (height - r) : MOE_MAX_SDMA_2D_HEIGHT;
++        const cudaError_t err = cudaMemcpy2DAsync((char *) dst + r * dpitch, dpitch,
++                                                  (const char *) src + r * spitch, spitch,
++                                                  width, chunk, kind, stream);
++        if (err != cudaSuccess) {
++            return err;
++        }
++        if (out_any_queued != nullptr) {
++            *out_any_queued = true;
++        }
++    }
++    return cudaSuccess;
++}
++#endif
++
+ static bool prefill_l1_weight_ok(int device, const table_t & t) {
+     if (t.wtype == GGML_TYPE_COUNT || t.arena == nullptr || t.slots <= 0 ||
+         t.n_experts <= 0 || t.expert_bytes == 0) {
+@@ -10423,6 +10469,11 @@ void moe_cache_forget_all(int device) {
+     // new allocation can land on the same VA: a stale entry would skip the head zero (the NaN over-read the
+     // guard exists for).  Clearing it only costs one redundant memset.
+     g_heads_zeroed.clear();
++    if (moe_prefill_should_reset_global_plan(g_tables.size())) {
++        g_stage_span_split_reads      = 0;
++        g_stage_span_split_experts    = 0;
++        g_stage_span_split_pool_fills = 0;
++    }
+     // Per-model preflight accounting (see `moe_cache_tables_complete_locked`): the expectations were the
+     // dead model's host bytes and the unregisterable set is keyed by ITS tensor data pointers, which the
+     // allocator will reuse.  The next model's load preflights again and re-derives them.
+@@ -12726,14 +12777,13 @@ static size_t span_buf_presize_locked() {
+     }
+     size_t max_eb = 0;
+     for (const table_t & t : g_tables) {
+-        if (t.host_pinned || t.n_slices != 0 || t.host_pitch != 0 || t.src_off != 0 ||
+-            t.host_bytes != t.expert_bytes || t.device < 0) {
++        if (t.host_pinned || t.device < 0 || !moe_split_slice_geom(t, g_pool_stage_span_split).ok) {
+             continue;
+         }
+         if (!span_ring_shared() && ggml_cuda_get_physical_device(t.device) != cur) {
+             continue;
+         }
+-        max_eb = std::max(max_eb, t.expert_bytes);
++        max_eb = std::max(max_eb, t.host_bytes);
+     }
+     return max_eb * (size_t) g_pool_stage_span_n;
+ }
+@@ -12993,9 +13043,90 @@ static span_buf_t * span_buf_acquire(int device, size_t need, size_t align) {
+ // expert written here so the caller's loop can skip it.  Caller holds `g_mutex` and a `device_guard`, and has
+ // already established the geometry this needs: unsplit (`host_bytes == expert_bytes`, `src_off == 0`), no
+ // `do2d`, no fused slices, a registered disk source and O_DIRECT mode.
++// Scatter `n` contiguous full experts from pinned `src_base` (`n * t.host_bytes`) into GPU `dst_ptr`
++// (`n * t.expert_bytes`), marking `served[e0 + k] = 1` for each completed expert.
++// Sets `*out_any_queued = true` whenever at least one async copy was queued on `st`.
++static cudaError_t stage_span_scatter_async(const table_t & t, const moe_split_slice_geom_t & geom,
++                                            char * dst_ptr, const char * src_base, size_t n, int e0,
++                                            cudaStream_t st, std::vector<uint8_t> & served,
++                                            bool * out_any_queued) {
++    if (out_any_queued != nullptr) {
++        *out_any_queued = false;
++    }
++    cudaError_t err = cudaSuccess;
++    if (geom.unsplit) {
++        err = cudaMemcpyAsync(dst_ptr, src_base, n * t.expert_bytes, cudaMemcpyHostToDevice, st);
++        if (err == cudaSuccess) {
++            if (out_any_queued != nullptr) { *out_any_queued = true; }
++            for (size_t k = 0; k < n; k++) { served[(size_t) (e0 + (int) k)] = 1; }
++        }
++        return err;
++    }
++    if (!geom.do2d) {
++        err = cuda_memcpy_2d_chunked_async(dst_ptr, t.expert_bytes, src_base + t.src_off, t.host_bytes,
++                                           t.expert_bytes, n, cudaMemcpyHostToDevice, st, out_any_queued);
++        if (err == cudaSuccess) {
++            for (size_t k = 0; k < n; k++) { served[(size_t) (e0 + (int) k)] = 1; }
++        }
++        return err;
++    }
++    if (geom.batch_2d && geom.rows <= MOE_SPLIT_MAX_SDMA_2D_HEIGHT) {
++        const size_t step = moe_sdma_2d_batch_step_plan(geom.rows);
++        for (size_t k = 0; k < n && err == cudaSuccess; k += step) {
++            const size_t cnt = (step < (n - k)) ? step : (n - k);
++            err = cudaMemcpy2DAsync(dst_ptr + k * t.expert_bytes, geom.row_bytes,
++                                    src_base + k * t.host_bytes + t.src_off, t.host_pitch,
++                                    geom.row_bytes, cnt * geom.rows,
++                                    cudaMemcpyHostToDevice, st);
++            if (err == cudaSuccess) {
++                if (out_any_queued != nullptr) { *out_any_queued = true; }
++                for (size_t j = 0; j < cnt; j++) { served[(size_t) (e0 + (int) (k + j))] = 1; }
++            }
++        }
++        return err;
++    }
++    for (size_t k = 0; k < n && err == cudaSuccess; k++) {
++        bool chunk_queued = false;
++        err = cuda_memcpy_2d_chunked_async(dst_ptr + k * t.expert_bytes, geom.row_bytes,
++                                           src_base + k * t.host_bytes + t.src_off, t.host_pitch,
++                                           geom.row_bytes, geom.rows, cudaMemcpyHostToDevice, st,
++                                           &chunk_queued);
++        if (chunk_queued && out_any_queued != nullptr) {
++            *out_any_queued = true;
++        }
++        if (err == cudaSuccess) {
++            served[(size_t) (e0 + (int) k)] = 1;
++        }
++    }
++    return err;
++}
++
++// Opportunistically populate free/drained slots of shared `g_host_pools[t.host]` with freshly-read FULL
++// experts (`t.host_bytes` each) from a completed span buffer (never evicts live peer-read slots).
++static void stage_span_fill_pool_locked(host_pool_t * pool, const table_t & t, const moe_split_slice_geom_t & geom,
++                                        const char * src_base, int e0, size_t n) {
++    if (pool == nullptr || pool->failed || pool->base == nullptr || pool->host_bytes != t.host_bytes) {
++        return;
++    }
++    for (size_t k = 0; k < n; k++) {
++        const int ee = e0 + (int) k;
++        if (pool->expert_slot.find(ee) != pool->expert_slot.end()) { continue; }
++        const int slot = pool_free_slot_locked(*pool, 0);
++        if (slot < 0) { break; }
++        if (pool_sink_active(pool)) { g_sink_prefill_fills++; }
++        memcpy(pool->base + (size_t) slot * pool->host_bytes, src_base + k * t.host_bytes, t.host_bytes);
++        pool_slot_assign_locked(*pool, slot, ee);
++        if (!geom.unsplit) { g_stage_span_split_pool_fills++; }
++    }
++}
++
+ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_t * map, int device,
+                                    char * dst_base, void * stream, std::vector<uint8_t> & served) {
+     served.assign((size_t) t.n_experts, 0);
++    const moe_split_slice_geom_t geom = moe_split_slice_geom(t, g_pool_stage_span_split);
++    if (!geom.ok) {
++        return cudaSuccess;
++    }
+     if (t.src_fd < 0) {
+         t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
+         if (t.src_fd >= 0) {
+@@ -13037,7 +13168,7 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+                 continue;
+             }
+             const size_t off   = t.src_offs + (size_t) e * t.host_bytes;
+-            const size_t len   = n * t.expert_bytes;
++            const size_t len   = n * t.host_bytes;
+             // O_DIRECT needs an aligned offset, length AND buffer, so a direct chunk is read padded and the
+             // bytes start part-way into it.  A buffered `pread` needs none of that, and reading exactly
+             // `len` at `off` also keeps the last chunk of the last table from padding past EOF (a short read
+@@ -13046,7 +13177,7 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+             const size_t aoff  = g_pool_dio ? (off & ~(align - 1)) : off;
+             const size_t skip  = off - aoff;
+             const size_t blen  = g_pool_dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
+-            span_buf_t * sb    = span_buf_acquire(device, len, align);
++            span_buf_t * sb    = span_buf_acquire(device, g_pool_dio ? blen : len, align);
+             const int64_t tr = ggml_time_us();
+             const pool_ssize_t got = (sb != nullptr && blen <= sb->cap)
+                                    ? pool_pread(t.src_fd, sb->host, blen, aoff)
+@@ -13058,38 +13189,53 @@ static cudaError_t stage_span_fill(table_t & t, host_pool_t * pool, const int32_
+                 continue;
+             }
+             const char * base = sb->host + skip;
+-            for (size_t i = 0; i < n && err == cudaSuccess; i++) {
+-                const int    ee = e + (int) i;
+-                const char * s  = base + i * t.expert_bytes;
+-                if (pool != nullptr && !pool->failed &&
+-                    pool->expert_slot.find(ee) == pool->expert_slot.end()) {
+-                    // TODO #281: a PREFILL fill is the coverage path -- it ignores the exchange headroom
+-                    // (the decode-band reserve is what keeps a demote's landing zone).
+-                    const int slot = pool_free_slot_locked(*pool, 0);
+-                    if (slot >= 0 && pool_sink_active(pool)) {
+-                        g_sink_prefill_fills++;
++            bool any_queued   = false;
++            if (geom.unsplit) {
++                for (size_t i = 0; i < n && err == cudaSuccess; i++) {
++                    const int    ee = e + (int) i;
++                    const char * s  = base + i * t.expert_bytes;
++                    if (pool != nullptr && !pool->failed && pool->base != nullptr &&
++                        pool->host_bytes == t.host_bytes &&
++                        pool->expert_slot.find(ee) == pool->expert_slot.end()) {
++                        const int slot = pool_free_slot_locked(*pool, 0);
++                        if (slot >= 0 && pool_sink_active(pool)) {
++                            g_sink_prefill_fills++;
++                        }
++                        if (slot >= 0) {
++                            memcpy(pool->base + (size_t) slot * pool->host_bytes, s, t.expert_bytes);
++                            pool_slot_assign_locked(*pool, slot, ee);
++                        }
+                     }
+-                    if (slot >= 0) {
+-                        memcpy(pool->base + (size_t) slot * pool->host_bytes, s, t.expert_bytes);
+-                        pool_slot_assign_locked(*pool, slot, ee);
++                    err = cudaMemcpyAsync(dst_base + (size_t) ee * t.expert_bytes, s, t.expert_bytes,
++                                          cudaMemcpyHostToDevice, st);
++                    if (err == cudaSuccess) {
++                        served[(size_t) ee] = 1;
++                        any_queued = true;
+                     }
+                 }
+-                err = cudaMemcpyAsync(dst_base + (size_t) ee * t.expert_bytes, s, t.expert_bytes,
+-                                      cudaMemcpyHostToDevice, st);
++            } else {
++                err = stage_span_scatter_async(t, geom, dst_base + (size_t) e * t.expert_bytes, base, n, e, st,
++                                               served, &any_queued);
+                 if (err == cudaSuccess) {
+-                    served[(size_t) ee] = 1;
++                    stage_span_fill_pool_locked(pool, t, geom, base, e, n);
+                 }
+             }
+             if (err == cudaSuccess) {
+                 g_stage_span_reads++;
+                 g_stage_span_bytes   += (int64_t) len;
+                 g_stage_span_experts += (int64_t) n;
+-                // Hold the buffer until its copies drain; the ring is two deep, so the read of the next
+-                // chunk overlaps this one's H2Ds.
++                if (!geom.unsplit) {
++                    g_stage_span_split_reads++;
++                    g_stage_span_split_experts += (int64_t) n;
++                }
++            }
++            if (err == cudaSuccess || any_queued) {
+                 if (cudaEventRecord(sb->ev, st) == cudaSuccess) {
+                     sb->busy = true;
+                 } else {
++                    (void) cudaStreamSynchronize(st);
+                     (void) cudaGetLastError();
++                    sb->busy = false;
+                 }
+             }
+             e += (int) n;
+@@ -13385,10 +13531,10 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+         // not a fill-source change on Linux -- it only stops the read granularity from depending on it,
+         // and it gives Windows the Cache Manager's readahead instead of a fault per 4 KiB page.
+         std::vector<uint8_t> span_done;
++        const moe_split_slice_geom_t span_g = moe_split_slice_geom(t, g_pool_stage_span_split);
+         const bool span_geom = g_pool_stage_span && pool_file_io_available() &&
+-                               t.src_known && !t.src_path.empty() && t.n_slices == 0 &&
+-                               !(t.split_axis == 0 && t.host_pitch != 0) && t.src_off == 0 &&
+-                               t.host_bytes == expert_bytes && expert_bytes > 0 &&
++                               t.src_known && !t.src_path.empty() && span_g.ok &&
++                               t.expert_bytes == expert_bytes &&
+                                gpool->base != nullptr && !gpool->failed &&
+                                gpool->host_bytes == t.host_bytes;
+         cudaError_t err = cudaSuccess;
+@@ -13795,10 +13941,10 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                 if (mirror && stage_bulk == 1) {
+                     // One 2-D copy of the whole staged extent: `n_experts * ce_rows` rows of `ce_bytes` from
+                     // the pool mirror (which holds the FULL expert, so the slice's `src_off` is added).
+-                    err = cudaMemcpy2DAsync(dst, (size_t) ce_bytes,
+-                                            (const char *) pool->base_dev + t.src_off, (size_t) ce_pitch,
+-                                            (size_t) ce_bytes, (size_t) (t.n_experts * ce_rows),
+-                                            cudaMemcpyHostToDevice, (cudaStream_t) copy_stream);
++                    err = cuda_memcpy_2d_chunked_async(dst, (size_t) ce_bytes,
++                                                       (const char *) pool->base_dev + t.src_off, (size_t) ce_pitch,
++                                                       (size_t) ce_bytes, (size_t) (t.n_experts * ce_rows),
++                                                       cudaMemcpyHostToDevice, (cudaStream_t) copy_stream);
+                     if (err == cudaSuccess) {
+                         const size_t n = (size_t) t.n_experts * t.expert_bytes;
+                         g_stage_ok++;
+@@ -13861,11 +14007,11 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                         const size_t nb = (size_t) (e2 - e) * t.expert_bytes;
+                         // The run is (e2-e) experts of `ce_rows` rows each, packed at the destination and
+                         // `ce_pitch` apart in the mirror, so ONE strided copy covers all of them.
+-                        ok = cudaMemcpy2DAsync((char *) dst + (size_t) e * t.expert_bytes, (size_t) ce_bytes,
+-                                               (const char *) pool->base_dev + (size_t) e * pool->host_bytes + t.src_off,
+-                                               (size_t) ce_pitch, (size_t) ce_bytes,
+-                                               (size_t) ((e2 - e) * ce_rows),
+-                                               cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) == cudaSuccess;
++                        ok = cuda_memcpy_2d_chunked_async((char *) dst + (size_t) e * t.expert_bytes, (size_t) ce_bytes,
++                                                          (const char *) pool->base_dev + (size_t) e * pool->host_bytes + t.src_off,
++                                                          (size_t) ce_pitch, (size_t) ce_bytes,
++                                                          (size_t) ((e2 - e) * ce_rows),
++                                                          cudaMemcpyHostToDevice, (cudaStream_t) copy_stream) == cudaSuccess;
+                         if (ok) {
+                             g_stage_host_bytes += (int64_t) nb;
+                             g_stage_bulk_bytes += (int64_t) nb;
+@@ -14012,11 +14158,11 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+             std::vector<uint8_t> span_done;
+             // Issue #281: no `g_pool_dio` here either -- a buffered fill coalesces too (see the gather
+             // path's note; `stage_span_fill` reads the file with the mode's own buffered/O_DIRECT open).
++            const moe_split_slice_geom_t span_g = moe_split_slice_geom(t, g_pool_stage_span_split);
+             const bool span_geom = batch && g_pool_stage_span && pool_file_io_available() &&
+-                                   t.src_known && !t.src_path.empty() && !do2d && t.n_slices == 0 &&
+-                                   t.src_off == 0 && t.host_bytes == t.expert_bytes && t.expert_bytes > 0 &&
+-                                   pool != nullptr && pool->base != nullptr &&
+-                                   pool->host_bytes == t.expert_bytes;
++                                   t.src_known && !t.src_path.empty() && span_g.ok &&
++                                   pool != nullptr && !pool->failed && pool->base != nullptr &&
++                                   pool->host_bytes == t.host_bytes;
+             if (span_geom) {
+                 err = stage_span_fill(t, pool, t.prs_host.data(), device, (char *) dst, copy_stream, span_done);
+             }
+@@ -14054,15 +14200,17 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                     err = k_no_host_source;   // see `fill_slot_from_host`: a host-side answer, never a device error
+                     break;
+                 }
++                bool copy_queued = false;
+                 if (do2d) {
+-                    err = cudaMemcpy2DAsync(d, (size_t) row_bytes, hsrc.base + t.src_off, t.host_pitch,
+-                                            (size_t) row_bytes, (size_t) rows, hsrc.kind,
+-                                            (cudaStream_t) copy_stream);
++                    err = cuda_memcpy_2d_chunked_async(d, (size_t) row_bytes, hsrc.base + t.src_off, t.host_pitch,
++                                                       (size_t) row_bytes, (size_t) rows, hsrc.kind,
++                                                       (cudaStream_t) copy_stream, &copy_queued);
+                 } else {
+                     err = cudaMemcpyAsync(d, hsrc.base + t.src_off, t.expert_bytes, hsrc.kind,
+                                           (cudaStream_t) copy_stream);
++                    copy_queued = (err == cudaSuccess);
+                 }
+-                if (err == cudaSuccess) {
++                if (err == cudaSuccess || copy_queued) {
+                     expert_src_done(t, pool, hsrc, copy_stream, /*retire*/ false);
+                 }
+             }
+@@ -14378,6 +14526,13 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+     if (e_first >= e_end) {
+         return cudaSuccess;
+     }
++    if ((int) served.size() < t.n_experts) {
++        served.assign((size_t) t.n_experts, 0);
++    }
++    const moe_split_slice_geom_t geom = moe_split_slice_geom(t, g_pool_stage_span_split);
++    if (!geom.ok) {
++        return cudaSuccess;
++    }
+     if (t.src_fd < 0) {
+         t.src_fd = pool_open_file(t.src_path.c_str(), g_pool_dio);
+         if (t.src_fd >= 0) {
+@@ -14391,7 +14546,6 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+     const size_t       chunk = (size_t) g_pool_stage_span_n;
+     const size_t       align = t.src_align != 0 && (t.src_align & (t.src_align - 1)) == 0 ? t.src_align : 4096;
+     const bool         dio   = g_pool_dio;
+-    const bool         span_contiguous = (t.host_bytes == t.expert_bytes && t.src_off == 0 && t.n_slices == 0);
+ 
+     struct stage_span_win_t {
+         int    e;
+@@ -14437,7 +14591,7 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+         for (int i = 0; i < readers && wi < wins.size(); i++) {
+             const stage_span_win_t & w = wins[wi];
+             const size_t off  = t.src_offs + (size_t) w.e * t.host_bytes;
+-            const size_t len  = w.n * t.expert_bytes;
++            const size_t len  = w.n * t.host_bytes;
+             const size_t aoff = dio ? (off & ~(align - 1)) : off;
+             const size_t skip = off - aoff;
+             const size_t blen = dio ? ((skip + len + align - 1) & ~(align - 1)) : len;
+@@ -14499,57 +14653,31 @@ static cudaError_t stage_span_fill_parallel(table_t & t, host_pool_t * pool, con
+                 continue;
+             }
+             const stage_span_win_t & w = wins[b.win[i]];
+-            const size_t len   = w.n * t.expert_bytes;
++            const size_t len   = w.n * t.host_bytes;
+             const char * base  = sb->host + b.skip[i];
+-            if (span_contiguous) {
+-                err = cudaMemcpyAsync(dst_base + (size_t) (w.e - e_first) * t.expert_bytes, base, len,
+-                                      cudaMemcpyHostToDevice, st);
+-                if (err == cudaSuccess) {
+-                    for (size_t k = 0; k < w.n; k++) {
+-                        served[(size_t) (w.e + (int) k)] = 1;
+-                    }
+-                }
+-            } else {
+-                for (size_t k = 0; k < w.n && err == cudaSuccess; k++) {
+-                    const int ee = w.e + (int) k;
+-                    err = cudaMemcpyAsync(dst_base + (size_t) (ee - e_first) * t.expert_bytes, base + k * t.expert_bytes,
+-                                          t.expert_bytes, cudaMemcpyHostToDevice, st);
+-                    if (err == cudaSuccess) {
+-                        served[(size_t) ee] = 1;
+-                    }
+-                }
+-            }
++            bool any_queued    = false;
++            err = stage_span_scatter_async(
++                t, geom, dst_base + (size_t) (w.e - e_first) * t.expert_bytes, base, w.n, w.e, st, served,
++                &any_queued);
+             if (err == cudaSuccess) {
+-                if (pool != nullptr && !pool->failed) {
+-                    for (size_t k = 0; k < w.n; k++) {
+-                        const int ee = w.e + (int) k;
+-                        if (pool->expert_slot.find(ee) == pool->expert_slot.end()) {
+-                            const int slot = pool_free_slot_locked(*pool, 0);
+-                            if (slot >= 0 && pool_sink_active(pool)) {
+-                                g_sink_prefill_fills++;
+-                            }
+-                            if (slot >= 0) {
+-                                memcpy(pool->base + (size_t) slot * pool->host_bytes,
+-                                       base + k * t.expert_bytes, t.expert_bytes);
+-                                pool_slot_assign_locked(*pool, slot, ee);
+-                            }
+-                        }
+-                    }
+-                }
++                stage_span_fill_pool_locked(pool, t, geom, base, w.e, w.n);
+                 g_stage_span_reads++;
+                 g_stage_span_bytes   += (int64_t) len;
+                 g_stage_span_experts += (int64_t) w.n;
++                if (!geom.unsplit) {
++                    g_stage_span_split_reads++;
++                    g_stage_span_split_experts += (int64_t) w.n;
++                }
++            }
++            if (err == cudaSuccess || any_queued) {
+                 if (cudaEventRecord(sb->ev, st) != cudaSuccess) {
++                    (void) cudaStreamSynchronize(st);
+                     (void) cudaGetLastError();
+                     sb->busy = false;
+                 }
+             } else {
+-                if (!span_contiguous && cudaEventRecord(sb->ev, st) == cudaSuccess) {
+-                    // Partial per-expert H2Ds already queued on `st`; keep `busy` until drained.
+-                } else {
+-                    (void) cudaGetLastError();
+-                    sb->busy = false;
+-                }
++                (void) cudaGetLastError();
++                sb->busy = false;
+             }
+         }
+         return err;
+@@ -18473,6 +18601,14 @@ static void report_locked() {
+                           (double) g_stage_span_wait_us / 1000.0,
+                           g_pool_stage_span_parallel ? "on" : "off");
+         }
++        if (g_stage_span_split_reads > 0 || g_stage_span_split_pool_fills > 0) {
++            GGML_LOG_INFO("%s: coalesced split-table spans (MOE_HOST_POOL_STAGE_SPAN_SPLIT=%s): %lld reads, "
++                          "%lld experts, %lld full experts populated into shared L2 pool\n",
++                          __func__, g_pool_stage_span_split ? "on" : "off",
++                          (long long) g_stage_span_split_reads,
++                          (long long) g_stage_span_split_experts,
++                          (long long) g_stage_span_split_pool_fills);
++        }
+     }
+     if (g_fill_direct_capture > 0) {
+         // Not an error: a capture cannot be synced, so those fills took the bounce path.  Visible because a large
+diff --git a/ggml/src/ggml-cuda/moe-split-prefill-plan.h b/ggml/src/ggml-cuda/moe-split-prefill-plan.h
+new file mode 100644
+index 000000000..babf08944
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-split-prefill-plan.h
+@@ -0,0 +1,133 @@
++#pragma once
++
++// Pure-C++ helpers for split-aware MoE prefill staging (P1).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production logic.
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++struct moe_split_slice_geom_t {
++    bool   ok        = false;
++    bool   unsplit   = false;
++    bool   do2d      = false;
++    bool   batch_2d  = false;
++    size_t rows      = 0;
++    size_t row_bytes = 0;
++};
++
++// Unified geometry classifier for unsplit and `-sm tensor` sliced MoE tables
++// (`split_axis == 0/1`, `n_slices == 0`), including uneven multi-GPU splits.
++// Axis-0 slices require exact divisibility (`host_bytes % host_pitch == 0` and
++// `host_pitch * rows == host_bytes`), matching sink and split-cold validators.
++static inline moe_split_slice_geom_t moe_split_slice_geom_plan(
++        int n_slices, int split_axis, size_t host_bytes, size_t expert_bytes,
++        size_t src_off, size_t host_pitch, bool allow_sliced) {
++    moe_split_slice_geom_t g;
++    if (n_slices != 0 || host_bytes == 0 || expert_bytes == 0 ||
++        src_off > host_bytes || expert_bytes > host_bytes - src_off) {
++        return g;
++    }
++    if (split_axis < 0 && host_pitch == 0 && src_off == 0 && host_bytes == expert_bytes) {
++        g.ok      = true;
++        g.unsplit = true;
++        return g;
++    }
++    if (!allow_sliced || (split_axis != 0 && split_axis != 1)) {
++        return g;
++    }
++    if (split_axis == 0 && host_pitch != 0) {
++        if ((host_bytes % host_pitch) != 0) {
++            return g;
++        }
++        const size_t rows      = host_bytes / host_pitch;
++        const size_t row_bytes = rows > 0 ? (expert_bytes / rows) : 0;
++        if (rows == 0 || row_bytes == 0 ||
++            row_bytes * rows != expert_bytes ||
++            src_off > host_pitch || row_bytes > host_pitch - src_off ||
++            host_pitch * rows != host_bytes) {
++            return g;
++        }
++        g.ok        = true;
++        g.do2d      = true;
++        g.batch_2d  = true;
++        g.rows      = rows;
++        g.row_bytes = row_bytes;
++        return g;
++    }
++    if (host_pitch != 0) {
++        return g;
++    }
++    g.ok = true;
++    return g;
++}
++
++// 14-bit SDMA hardware 2D copy height ceiling.
++static constexpr size_t MOE_SPLIT_MAX_SDMA_2D_HEIGHT = 16384u;
++
++// Maximum number of whole `rows`-tall experts that fit in one hardware SDMA 2D transfer.
++static inline size_t moe_sdma_2d_batch_step_plan(
++        size_t rows, size_t max_h = MOE_SPLIT_MAX_SDMA_2D_HEIGHT) {
++    if (rows == 0 || max_h == 0 || rows > max_h) {
++        return 0;
++    }
++    return max_h / rows;
++}
++
++// Overflow-safe span computation for set_tensor_2d_async ZC-L1 invalidation.
++// When `out_overflow` is set, the caller must invalidate the entire device.
++static inline size_t moe_set_tensor_2d_span_bytes_plan(
++        uintptr_t base_addr, size_t offset, size_t size, size_t n_copies,
++        size_t stride_tensor, bool * out_overflow) {
++    if (out_overflow != nullptr) {
++        *out_overflow = false;
++    }
++    if (n_copies == 0 || size == 0) {
++        return 0;
++    }
++    const uintptr_t max_ptr = std::numeric_limits<uintptr_t>::max();
++    const size_t    max_sz  = std::numeric_limits<size_t>::max();
++    if (offset > max_ptr - base_addr) {
++        if (out_overflow != nullptr) {
++            *out_overflow = true;
++        }
++        return max_sz;
++    }
++    const size_t max_tail = max_sz - size;
++    if (n_copies > 1u && stride_tensor > max_tail / (n_copies - 1u)) {
++        if (out_overflow != nullptr) {
++            *out_overflow = true;
++        }
++        return max_sz;
++    }
++    const size_t span = (n_copies - 1u) * stride_tensor + size;
++    if (span == max_sz) {
++        if (out_overflow != nullptr) {
++            *out_overflow = true;
++        }
++    }
++    return span;
++}
++
++// Overflow-safe saturating overlap test for prefill_l1_invalidate_range_locked().
++static inline bool moe_prefill_l1_range_overlaps_plan(
++        int entry_dev, uintptr_t entry_lo, size_t entry_bytes,
++        int dev, uintptr_t lo, size_t bytes) {
++    if (entry_dev != dev) {
++        return false;
++    }
++    const uintptr_t max_ptr = std::numeric_limits<uintptr_t>::max();
++    const size_t    max_sz  = std::numeric_limits<size_t>::max();
++    if (bytes == max_sz) {
++        return true;
++    }
++    const size_t    span  = bytes > 0 ? bytes : 1u;
++    const size_t    espan = entry_bytes > 0 ? entry_bytes : 1u;
++    const uintptr_t hi    = span > max_ptr - lo ? max_ptr : lo + span;
++    const uintptr_t ehi   = espan > max_ptr - entry_lo ? max_ptr : entry_lo + espan;
++    return (entry_lo < hi) && (lo < ehi);
++}
++
++static inline bool moe_prefill_should_reset_global_plan(size_t kept_tables) {
++    return kept_tables == 0;
++}
+-- 
+2.55.0.windows.5
+
