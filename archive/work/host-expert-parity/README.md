@@ -74,7 +74,7 @@ An existing `wip/` campaign was checked for each half before opening this one:
 |---|---|---|
 | [`host-expert-coverage/`](../../../wip/host-expert-coverage/README.md) | the tier's **policy and visibility**: cgroup-aware `MemAvailable`, an authoritative `-lme`, one MIRROR/PARTIAL/NONE verdict | policy only — it explicitly leaves the transport question here.  This campaign *adds* one measured instance to it (the fill-mode decision is INFO) |
 | [`bench-56gb/`](../../../wip/bench-56gb/README.md) | the **rig**: a 56 GiB cgroup plus mlocked ballast outside it, and its measured matrix | the instrument, not the question.  This campaign uses it and fills the matrix rows it is missing |
-| [`moe-static-hot-tier/`](../../../wip/moe-static-hot-tier/README.md) | a static **VRAM** tier (heat vs layer) | a different tier (VRAM, not host) |
+| [`moe-static-hot-tier/`](../moe-static-hot-tier/README.md) | a static **VRAM** tier (heat vs layer) | a different tier (VRAM, not host) |
 | [`kv-residency-cleanup/`](../../../wip/kv-residency-cleanup/README.md) | the KV window / attendance pool | a different pool |
 | [`vram-resident-slots/`](../../../wip/vram-resident-slots/README.md), [`fp8-support/`](../../../wip/fp8-support/README.md), [`moe-cpu-overlap/`](../../../wip/moe-cpu-overlap/README.md) | parked / retained records | unrelated |
 

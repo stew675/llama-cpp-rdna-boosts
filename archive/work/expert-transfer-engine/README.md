@@ -148,7 +148,7 @@ the pinned bytes:
   index order ≈ heat order.  The r234 heat census is encouraging but not decisive: the in-run adaptive set held
   27.95 % of the routed mass while a static top-N placement of the same slots would hold **84.66 %**.
 * **Decode cost**: at equal residency a (heat-seeded) static set loses ~1.8 points of hit rate to the adaptive
-  arena (r74, `wip/moe-static-hot-tier/`), and the freeze fights the movable-boundary slab — "a frozen slot
+  arena (r74, `archive/work/moe-static-hot-tier/`), and the freeze fights the movable-boundary slab — "a frozen slot
   inside a lendable chunk is not frozen".  Both are the named hard parts of that (still unimplemented) campaign.
 
 **So the static-tier idea is a separate stage, not a transport fix**, and it is only worth building in the
@@ -191,7 +191,7 @@ At 0 % residency it degenerates to plain bulk; at ~100 % to pure D2D.  It needs 
 keeps close to a heat-optimal set while the complement stays contiguous.
 
 **What it costs, and the number to measure**: a heat-seeded *static* set already loses ~1.8 points of hit rate
-to the adaptive arena at equal residency (r74, `wip/moe-static-hot-tier/`); an index-contiguous set will lose
+to the adaptive arena at equal residency (r74, `archive/work/moe-static-hot-tier/`); an index-contiguous set will lose
 some more.  Plus that campaign's recorded hard part — a frozen slot inside the slab's lendable chunk is not
 frozen — has to be solved for the static tier to exist at all.
 
@@ -269,7 +269,7 @@ close it; until that is measured, this patch is evidence, not a delivery candida
    (prefill bytes vs decode hits) — to be decided by the maintainer per shape, not defaulted from one cell.
 6. **Separate stage — a static tier, contiguous form only** (§2g): pin experts `0..N` in VRAM outside the
    movable boundary, keep the arena for the complement, and measure (a) decode hit rate vs the adaptive arena at
-   equal bytes, (b) the prefill with the complement as one DMA.  Read `wip/moe-static-hot-tier/` first — the
+   equal bytes, (b) the prefill with the complement as one DMA.  Read `archive/work/moe-static-hot-tier/` first — the
    freeze-vs-slab problem and the r74 -1.8-point static penalty are that campaign's recorded results.
 
 

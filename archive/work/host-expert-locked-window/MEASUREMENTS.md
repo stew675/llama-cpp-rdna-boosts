@@ -193,7 +193,7 @@ for the process, so the footprint is the whole registered set.  That is `pinned`
 2. **A static, bounded registered subset is viable and is the honest pivot**: register a *fixed*,
    heat-selected set of experts once (bounded by a budget) and keep the pool for the rest.  That bounds
    memory (registered set + pool budget), removes the copy for the registered set, and needs no release.  It
-   is the host-RAM analogue of `wip/moe-static-hot-tier/` (the VRAM static tier) and it uses the existing
+   is the host-RAM analogue of `archive/work/moe-static-hot-tier/` (the VRAM static tier) and it uses the existing
    heat map.  It is a different campaign, not this one.
 3. **A re-examination note for the archive**: the withdrawn `beta/0016-host-experts-window` was withdrawn
    because a registered range faulted fatally on a set larger than RAM.  That fault did **not** reproduce

@@ -31,7 +31,7 @@ Brian's ~40 GiB host footprint and our 48.9 GiB.
   §7 has the anchors: at 86 % of the bytes the pool and whole-tensor tiers tie on decode and the pool wins
   prefill; at 100 % the pool is a mirror and carries `pinned`'s memory with a better transport.  Do not re-run
   those; extend them.
-* **The VRAM tier's content policy is a different campaign.**  `wip/moe-static-hot-tier/` owns "freeze the hot
+* **The VRAM tier's content policy is a different campaign.**  `archive/work/moe-static-hot-tier/` owns "freeze the hot
   subset outside the movable boundary" (heat-filled, static, immune to ubatch eviction).  This campaign is about
   the RAM/VRAM **split** and the **miss cost**, not about freezing slots.  Cross-reference, do not duplicate.
 * **The arena auto-sizes.**  On this model in a 32 GB card it is 19 to 20 GiB (39 to 42 % of the host set) at
@@ -80,7 +80,7 @@ of uncovered bytes cost 8.8 s).  If a miss were a single PCIe copy of one expert
 
 * The r113 refutation itself.  If step 1 reproduces "the split barely matters once the layout is right", the
   answer to Brian is that our transport is the difference, not our tier list, and this campaign closes.
-* `wip/moe-static-hot-tier/` may already own the VRAM side of the same arithmetic; if it lands a static frozen
+* `archive/work/moe-static-hot-tier/` may already own the VRAM side of the same arithmetic; if it lands a static frozen
   tier, the split question changes shape (the frozen bytes are not in the movable arena, so "arena size" stops
   being one number).  Read it before step 3.
 * A cheap miss makes a partial pool viable, which makes the *host* footprint smaller - but only if the cheap miss
@@ -97,7 +97,7 @@ of uncovered bytes cost 8.8 s).  If a miss were a single PCIe copy of one expert
 | [`archive/work/host-pool-layout/`](../../archive/work/host-pool-layout/) | the r113 layout-vs-churn result; read §on the swap before proposing one |
 | [`archive/work/host-expert-eager-push/P5-RESULTS.md`](../../archive/work/host-expert-eager-push/P5-RESULTS.md) | the tier-shape anchors (86 % tie, 100 % mirror) |
 | [`archive/work/host-pool-speed/RESOLUTION.md`](../../archive/work/host-pool-speed/RESOLUTION.md) | why the previous tier campaign closed, and what subsumed it |
-| [`wip/moe-static-hot-tier/`](../moe-static-hot-tier/README.md) | the adjacent campaign: frozen hot tier, content policy, not the split |
+| [`archive/work/moe-static-hot-tier/`](../moe-static-hot-tier/README.md) | the adjacent campaign: frozen hot tier, content policy, not the split |
 | [`bench-56gb/RESULTS.md`](../bench-56gb/RESULTS.md) | the coverage-vs-cost rows above |
 | `scripts/moe-trace-replay.py` | the replayer step 1 must use |
 | `INVARIANTS.md` | the layout rule, the r113 numbers, the "0-246 MiB across policies" spread |

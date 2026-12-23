@@ -1,5 +1,9 @@
-# wip/moe-static-hot-tier — a STATIC VRAM expert tier filled by heat, frozen outside the movable boundary
+# archive/work/moe-static-hot-tier — a STATIC VRAM expert tier filled by heat (RETIRED 2026-12-23)
 
+> **RETIRED 2026-12-23 — see [`RESOLUTION.md`](RESOLUTION.md).**  Stage 1 pinned mode was built and measured
+> on the available 1-GPU short-arena shape and was NEGATIVE; nothing is in `patches/`, no TODO handle was
+> taken, and the prototype branch in `~/llama.cpp` was removed.  Historical record follows.
+>
 > **2026-12-23 update — Stage 1 pinned mode built and measured on the available 1-GPU short-arena shape:
 > NEGATIVE, not promoted.**  `--pinned-vram-experts N` (top N% of unique trunk `(layer, expert)` tuples by
 > **combined** historical heat, excluded MTP/PLE, pinned to the highest slots and skipped by LFRU) was
