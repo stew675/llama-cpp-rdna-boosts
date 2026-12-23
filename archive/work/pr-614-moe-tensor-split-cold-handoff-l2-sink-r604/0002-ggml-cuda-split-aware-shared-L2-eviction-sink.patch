@@ -1,0 +1,1833 @@
+From 4e996a01768aac92a276f61a3dc070d089a062e4 Mon Sep 17 00:00:00 2001
+From: rdna-verify <verify@local>
+Date: Wed, 23 Dec 2026 08:52:05 +0800
+Subject: [PATCH] ggml-cuda: split-aware shared L2 eviction sink
+
+
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index d3c28f465..a6b94de9b 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -453,6 +453,8 @@ extern "C" {
+         // APPENDED at the very end, so the other backends' positional initializers stay valid (NULL).
+         int (*moe_cache_pass_view)(ggml_backend_t backend, const struct ggml_tensor * weight,
+                                    const struct ggml_tensor * weight_cpy, void * slot, size_t size);
++        // Optional full-Meta-split compute scope (enter=true before subgraphs/allreduces, enter=false after).
++        void (*moe_cache_split_scope)(ggml_backend_t backend, bool enter);
+     };
+ 
+ 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 82031c6b0..697446f05 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -5459,6 +5459,29 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     }
+     const ggml_backend_meta_stage_guard stage_guard(backend_ctx);
+ 
++    // Bracket the entire Meta split (all subgraphs, reduce-scatter, allreduce fallbacks, all-gather)
++    // so backends record post-compute epochs/events once per full split instead of per child subgraph.
++    struct ggml_backend_meta_split_scope_guard {
++        ggml_backend_t backend;
++        size_t         n_backends;
++        explicit ggml_backend_meta_split_scope_guard(ggml_backend_t b, size_t n) : backend(b), n_backends(n) {
++            for (size_t j = 0; j < n_backends; j++) {
++                ggml_backend_t sb = ggml_backend_meta_simple_backend(backend, j);
++                if (sb != nullptr && sb->iface.moe_cache_split_scope != nullptr) {
++                    sb->iface.moe_cache_split_scope(sb, /*enter=*/true);
++                }
++            }
++        }
++        ~ggml_backend_meta_split_scope_guard() {
++            for (size_t j = 0; j < n_backends; j++) {
++                ggml_backend_t sb = ggml_backend_meta_simple_backend(backend, j);
++                if (sb != nullptr && sb->iface.moe_cache_split_scope != nullptr) {
++                    sb->iface.moe_cache_split_scope(sb, /*enter=*/false);
++                }
++            }
++        }
++    } split_scope_guard(backend, n_backends);
++
+     // Mark all delayed intermediates, reduce-scatter sources, and not-yet-reduced subgraph endpoints
+     // UNREDUCED before execution; each reduce endpoint flips to REDUCED only after its AllReduce succeeds.
+     for (int idx : backend_ctx->unreduced_nodes) {
+@@ -6026,6 +6049,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
+     /* .stage_release           = */ nullptr,
+     /* .moe_cache_residency     = */ ggml_backend_meta_moe_cache_residency,
+     /* .moe_cache_pass_view     = */ nullptr,
++    /* .moe_cache_split_scope   = */ nullptr,
+ };
+ 
+ bool ggml_backend_is_meta(ggml_backend_t backend) {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 22ada5791..764db5024 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -449,6 +449,7 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
+     /* .stage_release           = */ NULL,
+     /* .moe_cache_residency     = */ NULL,
+     /* .moe_cache_pass_view     = */ NULL,
++    /* .moe_cache_split_scope   = */ NULL,
+ };
+ 
+ static ggml_guid_t ggml_backend_cpu_guid(void) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index efaa69de6..08cdbddf8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -13246,8 +13246,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     struct moe_cache_pass_guard {
+         int device;
+         const ggml_cgraph * cgraph;
+-        ~moe_cache_pass_guard() { (void) moe_cache_pass_end(device, cgraph); }
+-    } moe_cache_pass_guard_inst{cuda_ctx->device, cgraph};
++        void * stream;
++        ~moe_cache_pass_guard() { (void) moe_cache_pass_end(device, cgraph, stream); }
++    } moe_cache_pass_guard_inst{cuda_ctx->device, cgraph, (void *) cuda_ctx->stream()};
+ 
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+@@ -14847,6 +14848,11 @@ static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, cons
+ static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
+                                                  int64_t * gather_read);
+ 
++static void ggml_backend_cuda_moe_cache_split_scope(ggml_backend_t backend, bool enter) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    moe_cache_split_scope(cuda_ctx->device, (void *) cuda_ctx->stream(), enter);
++}
++
+ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .get_name                = */ ggml_backend_cuda_get_name,
+     /* .free                    = */ ggml_backend_cuda_free,
+@@ -14885,6 +14891,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .stage_release           = */ ggml_backend_cuda_stage_release,
+     /* .moe_cache_residency     = */ ggml_backend_cuda_moe_cache_residency,
+     /* .moe_cache_pass_view     = */ ggml_backend_cuda_moe_cache_pass_view,
++    /* .moe_cache_split_scope   = */ ggml_backend_cuda_moe_cache_split_scope,
+ };
+ 
+ // A per-arch VARIANT library (r401) is a different backend implementation, not another handle on one: it owns
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
+index a53807cad..332c1d687 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.cu
++++ b/ggml/src/ggml-cuda/moe-expert-cache.cu
+@@ -52,6 +52,7 @@
+ #include <deque>
+ #include <mutex>
+ #include <thread>
++#include "moe-split-sink-plan.h"
+ #include <string>
+ #include <tuple>
+ #include <unordered_map>
+@@ -529,7 +530,30 @@ static constexpr size_t POOL_MMAP_ALIGN = (size_t) 2 * 1024 * 1024;
+ static inline size_t pool_mmap_round(size_t bytes) {
+     return (bytes + POOL_MMAP_ALIGN - 1) & ~(POOL_MMAP_ALIGN - 1);
+ }
++static constexpr int POOL_SINK_PARTIAL_MAX = 24;
++
+ struct host_pool_t {
++    struct sink_slice_t {
++        int         device       = -1;
++        int         layer        = -1;
++        std::string sem;
++        int         split_axis   = -1;
++        size_t      src_off      = 0;
++        size_t      expert_bytes = 0;
++        size_t      host_pitch   = 0;
++        size_t      rows         = 0;
++        size_t      row_bytes    = 0;
++    };
++    struct sink_partial_t {
++        int         slot      = -1;    // pool slot index, -1 = inactive
++        int32_t     expert    = -1;
++        uint32_t    mask      = 0;     // bit (1u << dev) per device whose D2H slice has been queued
++        uint64_t    seq       = 0;     // creation order for oldest-first reclamation
++        uint64_t    born_call = 0;     // pool demote call counter at start (prevents same-token cannibalization)
++        bool        abandoned = false; // expert published elsewhere or invalidated while partial was in flight
++        uint32_t    wait_epoch_mask = 0; // devices that must pass moe_cache_pass_end() before state 3 -> 0
++        uint64_t    evict_epoch[GGML_CUDA_MAX_DEVICES] = {};
++    };
+     char *      base        = nullptr;   // cudaHostAlloc(portable|mapped), slots * host_bytes
+     // rNNN: the ALLOCATION start.  `base` is shifted from it by `file_offs % POOL_PLACE_ALIGN` so the pool's
+     // address is CONGRUENT to the GGUF tensor offset for every slot -- which is what lets a placement read go
+@@ -586,8 +610,28 @@ struct host_pool_t {
+     // which both reserves slots no demote can use AND (before this fix) retired every promoted expert's pool
+     // copy with nothing to refill the vacancy -- 792 321 retirements against 52 704 slots, 701 706 refills,
+     // h=0.347, and every host read turned into a page-cache/disk read.
+-    bool        demote_ok   = true;
+-    bool        failed      = false;
++    bool        demote_ok            = true;
++    // Split-aware multi-device D2H assembly into the single shared full-expert pool (`MOE_HOST_POOL_SINK_SPLIT`).
++    // Armed only once participating devices (>= 2) prove disjoint 100 % byte coverage of `host_bytes`.
++    bool        demote_split         = false;
++    bool        sink_split_invalid   = false;
++    bool        no_demote_counted    = false;
++    bool        split_tables_counted = false;
++    bool        active_pool_counted      = false;
++    int         pending_partials_counted = 0;
++    uint32_t    sink_dev_mask        = 0;
++    int         sink_split_axis      = -1;
++    size_t      sink_host_pitch      = 0;
++    uint64_t    sink_partial_seq     = 0;
++    uint64_t    sink_demote_calls    = 0;
++    std::vector<sink_slice_t>   sink_slices;
++    std::vector<sink_partial_t> sink_partials;
++    std::vector<uint32_t>       slot_retire_mask;
++    std::vector<uint64_t>       slot_retire_call;
++    cudaEvent_t cold_stream_ev[GGML_CUDA_MAX_DEVICES]    = {};
++    void *      cold_stream[GGML_CUDA_MAX_DEVICES]       = {};
++    bool        cold_stream_dirty[GGML_CUDA_MAX_DEVICES] = {};
++    bool        failed               = false;
+     // r215: nonzero = the backing is an `mmap`+`MADV_HUGEPAGE` region pinned with `cudaHostRegister`
+     // (`MOE_HOST_POOL_ALLOC=thp`, the default), released with `cudaHostUnregister`+`munmap` rather than
+     // `cudaFreeHost`.  Zero = the historical one-shot `cudaHostAlloc`/`cudaMallocHost`.
+@@ -1608,6 +1652,39 @@ int64_t                             g_sink_evicted     = 0;
+ // nothing".
+ int64_t                             g_sink_prefill_fills = 0;
+ int64_t                             g_sink_retire     = 0;
++// Split-aware shared L2 D2H eviction sink (`MOE_HOST_POOL_SINK_SPLIT=1`, `=0` kill switch).
++bool                                g_pool_sink_split             = true;
++int                                 g_pool_sink_split_spare       = -1;
++int64_t                             g_sink_split_tables           = 0;
++static std::atomic<int64_t>         g_sink_split_active_pools{0};
++static std::atomic<int64_t>         g_sink_split_pending_partials{0};
++
++struct sink_post_ev_slot_t {
++    uint64_t    epoch = 0;
++    cudaEvent_t ev    = nullptr;
++    bool        valid = false;
++};
++struct sink_dev_stream_state_t {
++    void *              stream = nullptr;
++    bool                dirty  = false;
++    sink_post_ev_slot_t ring[MOE_SINK_POST_EV_RING] = {};
++};
++struct sink_dev_split_state_t {
++    int                     meta_depth      = 0;
++    int                     stream_overflow = 0;
++    bool                    dirty           = false;
++    uint64_t                epoch           = 0;
++    int                     n_streams       = 0;
++    sink_dev_stream_state_t streams[MOE_SINK_MAX_DEV_STREAMS] = {};
++};
++static sink_dev_split_state_t g_sink_dev_state[GGML_CUDA_MAX_DEVICES];
++int64_t                             g_sink_split_started          = 0;
++int64_t                             g_sink_split_promoted         = 0;
++int64_t                             g_sink_split_reclaimed        = 0;
++int64_t                             g_sink_split_abandoned        = 0;
++int64_t                             g_sink_split_lru_evicted      = 0;
++int64_t                             g_sink_split_peer_absent      = 0;
++int64_t                             g_sink_split_lockstep_admit   = 0;
+ // (r273: `g_sink_need_slot` was declared here to make the retirement demand-driven -- "only give a duplicate
+ // up when a demote actually has a victim to park" -- but it was written and never read, which is exactly how
+ // the unconditional retirement below survived review.  Removed; the invariant is now structural:
+@@ -2278,6 +2355,8 @@ void parse_env() {
+     // ON by default (2026-11-06, maintainer's decision): safe in every cell measured -- +7.5 % single-stream,
+     // +1.8/-0.9/+0.3 % at npl 1/4/8 -- and `MOE_HOST_POOL_SINK=0` is the kill switch.
+     g_pool_sink = env_int("MOE_HOST_POOL_SINK", 1) != 0;
++    g_pool_sink_split = env_int("MOE_HOST_POOL_SINK_SPLIT", 1) != 0;
++    g_pool_sink_split_spare = env_int("MOE_HOST_POOL_SINK_SPLIT_SPARE", -1);
+     // The headroom is a FRACTION of a table's slots, not a flat count: K=16 was optimal at 512 experts/table
+     // (3.1 %) and K=32 there was already too much, so a flat 16 would silently be 6.25 % on a 256-expert
+     // table.  MOE_HOST_POOL_SINK_SPARE is the absolute override (-1 = auto).
+@@ -4099,6 +4178,11 @@ static bool pinned_tier_disabled() {
+     return off;
+ }
+ 
++static void pool_sink_register_table_locked(host_pool_t & p, const table_t & t);
++static void pool_sink_sync_table_counts_locked(host_pool_t & p);
++static void pool_sink_reap_partials_locked(host_pool_t & p);
++static void pool_sink_free_locked(host_pool_t & p);
++
+ static host_pool_t * table_pool_locked(table_t & t) {
+     if (!g_pool_enabled || !t.src_known || t.host == nullptr || t.host_bytes == 0 || t.n_experts <= 0) {
+         return nullptr;
+@@ -4115,6 +4199,9 @@ static host_pool_t * table_pool_locked(table_t & t) {
+     const void * key = t.host;
+     const auto it = g_host_pools.find(key);
+     if (it != g_host_pools.end()) {
++        if (!it->second.failed) {
++            pool_sink_register_table_locked(it->second, t);
++        }
+         return it->second.failed ? nullptr : &it->second;
+     }
+ #if defined(_WIN32)
+@@ -4333,12 +4420,6 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             p.host_bytes  = t.host_bytes;
+             p.n_experts   = t.n_experts;
+             p.demote_ok   = (t.n_slices == 0 && t.host_bytes == t.expert_bytes);
+-            // TODO #334: count the sub-mirror tables the r273 guard disengages.  A full mirror is already
+-            // counted above (nothing to exchange), and a near-mirror is disengaged by #281, so this is the
+-            // third reason the exchange can be inert -- the one a tensor split produces.
+-            if (g_pool_sink && !p.demote_ok && slots < t.n_experts) {
+-                g_sink_no_demote_tables++;
+-            }
+             p.path        = t.src_path;
+             p.file_offs   = t.src_offs;
+             p.src_host    = t.host;
+@@ -4347,6 +4428,15 @@ static host_pool_t * table_pool_locked(table_t & t) {
+             p.slot_demoted.assign((size_t) slots, 0);
+             p.last.assign((size_t) t.n_experts, 0);
+             p.slot_ev.assign((size_t) slots * GGML_CUDA_MAX_DEVICES, nullptr);   // lazily created per device
++            if (!p.demote_ok && g_pool_sink && g_pool_sink_split) {
++                for (const table_t & tt : g_tables) {
++                    if (tt.host == t.host) {
++                        pool_sink_register_table_locked(p, tt);
++                    }
++                }
++                pool_sink_register_table_locked(p, t);
++            }
++            pool_sink_sync_table_counts_locked(p);
+         } else {
+             (void) cudaGetLastError();
+             p.failed = true;
+@@ -4426,6 +4516,9 @@ static bool pool_slot_drained_locked(const host_pool_t & p, int s) {
+ // arena does NOT, so once a block has been copied into the arena its pool entry is dead weight.  Slots
+ // still in transit (state 2) are skipped; non-blocking.  Caller holds `g_mutex`.
+ static void pool_reap_locked(host_pool_t & p) {
++    if (!p.sink_partials.empty()) {
++        pool_sink_reap_partials_locked(p);
++    }
+     for (int s = 0; s < p.slots; s++) {
+         if (p.slot_state[(size_t) s] != 2) {
+             continue;
+@@ -4435,7 +4528,10 @@ static void pool_reap_locked(host_pool_t & p) {
+         }
+         const int32_t e = p.slot_expert[(size_t) s];
+         if (e >= 0) {
+-            p.expert_slot.erase(e);
++            const auto it = p.expert_slot.find(e);
++            if (it != p.expert_slot.end() && it->second == s) {
++                p.expert_slot.erase(it);
++            }
+         }
+         p.slot_expert[(size_t) s] = -1;
+         p.slot_state[(size_t) s]  = 0;
+@@ -4612,11 +4708,23 @@ static char * pool_peek_locked(host_pool_t & p, int expert, int * out_slot) {
+ // events are destroyed and the lazily opened source file is closed.  The map entry itself is erased by
+ // the caller (`g_host_pools` is the leaked container, not the entries).
+ static void pool_free_locked(host_pool_t & p) {
+-    for (cudaEvent_t ev : p.slot_ev) {
++    for (size_t idx = 0; idx < p.slot_ev.size(); idx++) {
++        cudaEvent_t ev = p.slot_ev[idx];
+         if (ev != nullptr) {
++            device_guard dg((int) (idx % GGML_CUDA_MAX_DEVICES));
+             (void) cudaEventDestroy(ev);
+         }
+     }
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++        if (p.cold_stream_ev[d] != nullptr) {
++            device_guard dg(d);
++            (void) cudaEventDestroy(p.cold_stream_ev[d]);
++            p.cold_stream_ev[d] = nullptr;
++        }
++        p.cold_stream[d]       = nullptr;
++        p.cold_stream_dirty[d] = false;
++    }
++    pool_sink_free_locked(p);
+     p.slot_ev.clear();
+     if (p.base != nullptr) {
+         // r215: an `mmap`+THP pool is released with unregister+munmap.  `cudaHostUnregister` ALONE does not
+@@ -4699,8 +4807,15 @@ static int pool_sink_reserve(const host_pool_t & p) {
+             k = g_pool_sink_spare_min;
+         }
+     }
+-    if (k > p.slots / 8) {
+-        k = p.slots / 8;
++    // Keep base static reserve (~4 %) by default so L2 capacity is not statically lost during prefill or
++    // sparse No-MTP decode; heavy split-sink bursts borrow live L2 slots on demand via drained LRU reclaim.
++    const bool split_override = p.demote_split && g_pool_sink_split_spare >= 0;
++    if (split_override) {
++        k = g_pool_sink_split_spare;
++    }
++    const int max_k = split_override ? (p.slots / 4) : (p.slots / 8);
++    if (k > max_k) {
++        k = max_k;
+     }
+     const int gap = p.n_experts - p.slots;
+     if (gap > 0 && k > gap) {
+@@ -4709,8 +4824,10 @@ static int pool_sink_reserve(const host_pool_t & p) {
+     return k;
+ }
+ 
+-static int pool_free_slot_locked(host_pool_t & p, int keep_free = 0) {
+-    pool_reap_locked(p);
++static int pool_free_slot_locked(host_pool_t & p, int keep_free = 0, bool do_reap = true) {
++    if (do_reap) {
++        pool_reap_locked(p);
++    }
+     // Fast path: no reserve asked for, so the first free slot is the answer.  This MUST stay a single scan --
+     // counting free slots first costs O(slots) twice on every fill (56 592 slots here, ~10^9 iterations over a
+     // run) and it slowed the batched arms measurably at npl 8 while changing no decision at all.
+@@ -4763,6 +4880,525 @@ static void pool_slot_assign_locked(host_pool_t & p, int slot, int32_t expert) {
+         p.slot_demoted[(size_t) slot] = 0;   // the demote path re-marks it straight after
+     }
+     p.last[(size_t) expert]      = ++p.clock;
++    if ((int) p.slot_retire_mask.size() == p.slots) {
++        p.slot_retire_mask[(size_t) slot] = 0;
++        p.slot_retire_call[(size_t) slot] = 0;
++    }
++    for (auto & pe : p.sink_partials) {
++        if (pe.slot >= 0 && pe.slot != slot && pe.expert == expert && !pe.abandoned) {
++            pe.abandoned = true;
++        }
++    }
++}
++
++#ifndef MOE_CACHE_STREAM_CAPTURING_DEFINED
++#define MOE_CACHE_STREAM_CAPTURING_DEFINED
++static bool moe_stream_is_capturing(void * stream) {
++    if (stream == nullptr) {
++        return false;
++    }
++#if defined(GGML_USE_HIP)
++    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
++    if (hipStreamIsCapturing((cudaStream_t) stream, &cap) != hipSuccess) {
++        (void) hipGetLastError();
++        return true;
++    }
++    return cap != hipStreamCaptureStatusNone;
++#else
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing((cudaStream_t) stream, &cap) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return true;
++    }
++    return cap != cudaStreamCaptureStatusNone;
++#endif
++}
++#endif
++
++static void pool_sink_clear_slot_meta(host_pool_t & p, int s, bool clear_demoted = false) {
++    if (clear_demoted && (int) p.slot_demoted.size() == p.slots) {
++        p.slot_demoted[(size_t) s] = 0;
++    }
++    if ((int) p.slot_retire_mask.size() == p.slots) {
++        p.slot_retire_mask[(size_t) s] = 0;
++        p.slot_retire_call[(size_t) s] = 0;
++    }
++}
++
++static void pool_sink_free_locked(host_pool_t & p) {
++    if (p.no_demote_counted && g_sink_no_demote_tables > 0) { g_sink_no_demote_tables--; }
++    if (p.split_tables_counted && g_sink_split_tables > 0)  { g_sink_split_tables--; }
++    if (p.active_pool_counted) { g_sink_split_active_pools.fetch_sub(1, std::memory_order_release); p.active_pool_counted = false; }
++    if (p.pending_partials_counted > 0) {
++        g_sink_split_pending_partials.fetch_sub(p.pending_partials_counted, std::memory_order_release);
++        p.pending_partials_counted = 0;
++    }
++    p.no_demote_counted = p.split_tables_counted = p.demote_split = p.sink_split_invalid = false;
++    p.sink_partials.clear(); p.sink_slices.clear(); p.slot_retire_mask.clear(); p.slot_retire_call.clear();
++    p.sink_dev_mask = 0; p.sink_split_axis = -1; p.sink_host_pitch = 0;
++    p.sink_partial_seq = 0; p.sink_demote_calls = 0;
++}
++
++static bool pool_sink_slice_geom_ok(const table_t & t, size_t pool_host_bytes,
++                                    size_t * out_rows, size_t * out_row_bytes) {
++    return moe_sink_slice_geom_ok_plan(t.n_slices, pool_host_bytes, t.host_bytes, t.expert_bytes,
++                                       t.device, GGML_CUDA_MAX_DEVICES, t.src_off, t.split_axis,
++                                       t.host_pitch, out_rows, out_row_bytes);
++}
++
++static void pool_sink_sync_table_counts_locked(host_pool_t & p) {
++    const bool want_no_demote = g_pool_sink && !p.demote_ok && p.slots < p.n_experts;
++    if (want_no_demote != p.no_demote_counted) {
++        g_sink_no_demote_tables += want_no_demote ? 1 : (g_sink_no_demote_tables > 0 ? -1 : 0);
++        p.no_demote_counted = want_no_demote;
++    }
++    const bool want_split = g_pool_sink && p.demote_split && p.slots < p.n_experts && !pool_sink_near_mirror(&p);
++    if (want_split != p.split_tables_counted) {
++        g_sink_split_tables += want_split ? 1 : (g_sink_split_tables > 0 ? -1 : 0);
++        p.split_tables_counted = want_split;
++    }
++    int n_pending = 0;
++    for (const auto & pe : p.sink_partials) {
++        if (pe.slot >= 0) { n_pending++; }
++    }
++    if (n_pending != p.pending_partials_counted) {
++        g_sink_split_pending_partials.fetch_add(n_pending - p.pending_partials_counted, std::memory_order_release);
++        p.pending_partials_counted = n_pending;
++    }
++    const bool want_active = g_pool_sink && (p.demote_split || n_pending > 0);
++    if (want_active != p.active_pool_counted) {
++        g_sink_split_active_pools.fetch_add(want_active ? 1 : -1, std::memory_order_release);
++        p.active_pool_counted = want_active;
++    }
++}
++
++static void pool_sink_invalidate_locked(host_pool_t & p) {
++    p.sink_split_invalid = true;
++    p.demote_split = p.demote_ok = false;
++    for (auto & pe : p.sink_partials) {
++        if (pe.slot >= 0) { pe.abandoned = true; }
++    }
++    pool_sink_sync_table_counts_locked(p);
++}
++
++static void pool_sink_register_table_locked(host_pool_t & p, const table_t & t) {
++    if (!g_pool_sink || !g_pool_sink_split || p.failed || p.host_bytes == 0 ||
++        (p.demote_ok && !p.demote_split) || p.sink_split_invalid || t.device < 0) {
++        return;
++    }
++    size_t rows = 0, row_bytes = 0;
++    if (!pool_sink_slice_geom_ok(t, p.host_bytes, &rows, &row_bytes)) {
++        pool_sink_invalidate_locked(p);
++        return;
++    }
++    for (const auto & s : p.sink_slices) {
++        if (s.device == t.device) {
++            if (s.split_axis != t.split_axis || s.src_off != t.src_off || s.expert_bytes != t.expert_bytes ||
++                s.host_pitch != t.host_pitch || s.rows != rows || s.row_bytes != row_bytes) {
++                pool_sink_invalidate_locked(p);
++            }
++            return;
++        }
++    }
++    if (p.sink_slices.empty()) {
++        p.sink_split_axis = t.split_axis; p.sink_host_pitch = t.host_pitch;
++    } else if (t.split_axis != p.sink_split_axis || t.host_pitch != p.sink_host_pitch) {
++        pool_sink_invalidate_locked(p);
++        return;
++    }
++    p.sink_slices.push_back({ t.device, t.layer, t.sem, t.split_axis, t.src_off, t.expert_bytes, t.host_pitch, rows, row_bytes });
++    p.sink_dev_mask |= (1u << t.device);
++
++    const int n_devs = (int) p.sink_slices.size();
++    moe_sink_slice_meta metas[GGML_CUDA_MAX_DEVICES];
++    for (int i = 0; i < n_devs; i++) {
++        const auto & s = p.sink_slices[(size_t) i];
++        metas[i] = { s.device, s.split_axis, s.src_off, s.expert_bytes, s.host_pitch, s.rows, s.row_bytes };
++    }
++    const moe_sink_coverage_result_t cov = moe_sink_evaluate_coverage_plan(
++            metas, n_devs, p.sink_split_axis, p.sink_host_pitch, p.host_bytes);
++    if (!cov.valid) { pool_sink_invalidate_locked(p); return; }
++    p.demote_split = p.demote_ok = cov.complete;
++    if (cov.complete && p.slots > 0 && (int) p.slot_retire_mask.size() != p.slots) {
++        p.slot_retire_mask.assign((size_t) p.slots, 0);
++        p.slot_retire_call.assign((size_t) p.slots, 0);
++    }
++    pool_sink_sync_table_counts_locked(p);
++}
++
++static void pool_sink_register_if_exists_locked(const table_t & t) {
++    if (t.host == nullptr) { return; }
++    const auto pit = g_host_pools.find(t.host);
++    if (pit != g_host_pools.end() && !pit->second.failed) {
++        pool_sink_register_table_locked(pit->second, t);
++    }
++}
++
++static int pool_sink_partial_cap(const host_pool_t & p) {
++    return moe_sink_partial_cap_plan(p.slots, POOL_SINK_PARTIAL_MAX);
++}
++
++static void sink_dev_register_stream_locked(int dev, void * stream) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
++    sink_dev_split_state_t & st = g_sink_dev_state[dev];
++    if (stream == nullptr) { st.dirty = true; return; }
++    for (int i = 0; i < st.n_streams; i++) {
++        if (st.streams[i].stream == stream) { return; }
++    }
++    if (st.n_streams < MOE_SINK_MAX_DEV_STREAMS) {
++        st.streams[st.n_streams].stream = stream;
++        st.streams[st.n_streams].dirty  = false;
++        st.n_streams++;
++    } else {
++        st.stream_overflow = 1;
++    }
++}
++
++static void sink_dev_clear_state_locked(int dev, bool destroy_events) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
++    sink_dev_split_state_t & st = g_sink_dev_state[dev];
++    for (int s = 0; s < st.n_streams; s++) {
++        st.streams[s].dirty = false;
++        if (destroy_events) {
++            device_guard dg(dev);
++            for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
++                if (st.streams[s].ring[k].ev != nullptr) {
++                    (void) cudaEventDestroy(st.streams[s].ring[k].ev);
++                    st.streams[s].ring[k].ev = nullptr;
++                }
++                st.streams[s].ring[k].valid = false;
++                st.streams[s].ring[k].epoch = 0;
++            }
++            (void) cudaGetLastError();
++        }
++    }
++    st.dirty           = false;
++    st.stream_overflow = 0;
++    if (destroy_events) {
++        st.n_streams  = 0;
++        st.meta_depth = 0;
++        st.epoch      = 0;
++    }
++}
++
++static void pool_record_cold_stream_locked(host_pool_t & p, int dev, void * stream) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || stream == nullptr) {
++        if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) { p.cold_stream_dirty[dev] = true; }
++        return;
++    }
++    p.cold_stream[dev] = stream;
++    sink_dev_register_stream_locked(dev, stream);
++    // R2-P2-4: never treat a capture-mode skip as clean/drained.
++    if (moe_stream_is_capturing(stream)) {
++        p.cold_stream_dirty[dev] = true;
++        return;
++    }
++    device_guard dg(dev);
++    if (p.cold_stream_ev[dev] == nullptr &&
++        cudaEventCreateWithFlags(&p.cold_stream_ev[dev], cudaEventDisableTiming) != cudaSuccess) {
++        (void) cudaGetLastError();
++        p.cold_stream_ev[dev]    = nullptr;
++        p.cold_stream_dirty[dev] = true;
++        return;
++    }
++    if (cudaEventRecord(p.cold_stream_ev[dev], (cudaStream_t) stream) != cudaSuccess) {
++        (void) cudaGetLastError();
++        p.cold_stream_dirty[dev] = true;
++        return;
++    }
++    p.cold_stream_dirty[dev] = false;
++}
++
++static bool pool_cold_streams_drained_locked(const host_pool_t & p, uint32_t dev_mask) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
++        if ((dev_mask & (1u << d)) == 0u) { continue; }
++        if (p.cold_stream_dirty[d]) { return false; }
++        if (p.cold_stream_ev[d] == nullptr) { continue; }
++#if defined(GGML_USE_HIP)
++        const bool ready = hipEventQuery((hipEvent_t) p.cold_stream_ev[d]) == hipSuccess;
++#else
++        const bool ready = cudaEventQuery(p.cold_stream_ev[d]) == cudaSuccess;
++#endif
++        (void) cudaGetLastError();
++        if (!ready) { return false; }
++    }
++    return true;
++}
++
++static bool pool_sink_partial_post_compute_drained_locked(const host_pool_t & p,
++                                                          const host_pool_t::sink_partial_t & pe) {
++    (void) p;
++    uint64_t dev_epoch[GGML_CUDA_MAX_DEVICES]       = {};
++    bool     dev_dirty[GGML_CUDA_MAX_DEVICES]       = {};
++    int      stream_overflow[GGML_CUDA_MAX_DEVICES] = {};
++    int      n_streams[GGML_CUDA_MAX_DEVICES]       = {};
++    moe_sink_dev_stream_meta metas[GGML_CUDA_MAX_DEVICES][MOE_SINK_MAX_DEV_STREAMS];
++    const moe_sink_dev_stream_meta * ptrs[GGML_CUDA_MAX_DEVICES] = {};
++
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
++        if ((pe.wait_epoch_mask & (1u << d)) == 0u) { continue; }
++        const sink_dev_split_state_t & st = g_sink_dev_state[d];
++        dev_epoch[d]       = st.epoch;
++        dev_dirty[d]       = st.dirty || p.cold_stream_dirty[d];
++        stream_overflow[d] = st.stream_overflow;
++        n_streams[d]       = st.n_streams;
++        for (int s = 0; s < st.n_streams; s++) {
++            metas[d][s].dirty = st.streams[s].dirty;
++            for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
++                const sink_post_ev_slot_t & slot = st.streams[s].ring[k];
++                bool ready = false;
++                if (slot.valid && slot.ev != nullptr) {
++#if defined(GGML_USE_HIP)
++                    ready = hipEventQuery((hipEvent_t) slot.ev) == hipSuccess;
++#else
++                    ready = cudaEventQuery(slot.ev) == cudaSuccess;
++#endif
++                    (void) cudaGetLastError();
++                }
++                metas[d][s].ring[k] = { slot.epoch, slot.valid, ready };
++            }
++        }
++        ptrs[d] = st.n_streams > 0 ? metas[d] : nullptr;
++    }
++    return moe_sink_post_compute_drained_plan(pe.wait_epoch_mask, GGML_CUDA_MAX_DEVICES,
++                                              pe.evict_epoch, dev_epoch, dev_dirty,
++                                              stream_overflow, n_streams, ptrs);
++}
++
++// Called at most once per full Meta split (or per non-Meta graph_compute) on the REAL backend stream.
++// Device-global state + event ring: 0 event records when no state-3 partial exists.
++static void sink_dev_note_split_compute_end_locked(int device, void * stream) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || device >= 32) { return; }
++    sink_dev_split_state_t & st = g_sink_dev_state[device];
++    if (stream == nullptr) {
++        st.dirty = true;
++        return;
++    }
++    sink_dev_register_stream_locked(device, stream);
++    st.epoch++;
++    if (g_sink_split_pending_partials.load(std::memory_order_acquire) <= 0) {
++        return;
++    }
++    if (st.stream_overflow != 0) {
++        return;
++    }
++    int sidx = -1;
++    for (int i = 0; i < st.n_streams; i++) {
++        if (st.streams[i].stream == stream) { sidx = i; break; }
++    }
++    if (sidx < 0) { st.dirty = true; return; }
++    sink_dev_stream_state_t & ss = st.streams[sidx];
++    if (moe_stream_is_capturing(stream)) {
++        ss.dirty = true;
++        return;
++    }
++    moe_sink_ring_entry_meta rmeta[MOE_SINK_POST_EV_RING];
++    for (int k = 0; k < MOE_SINK_POST_EV_RING; k++) {
++        bool ready = false;
++        if (ss.ring[k].valid && ss.ring[k].ev != nullptr) {
++#if defined(GGML_USE_HIP)
++            ready = hipEventQuery((hipEvent_t) ss.ring[k].ev) == hipSuccess;
++#else
++            ready = cudaEventQuery(ss.ring[k].ev) == cudaSuccess;
++#endif
++            (void) cudaGetLastError();
++        }
++        rmeta[k] = { ss.ring[k].epoch, ss.ring[k].valid, ready };
++    }
++    const int kslot = moe_sink_ring_pick_slot_plan(rmeta, MOE_SINK_POST_EV_RING);
++    if (kslot < 0) {
++        // All ring slots are still in flight; keep existing earlier events intact (no starvation).
++        return;
++    }
++    device_guard dg(device);
++    if (ss.ring[kslot].ev == nullptr &&
++        cudaEventCreateWithFlags(&ss.ring[kslot].ev, cudaEventDisableTiming) != cudaSuccess) {
++        (void) cudaGetLastError();
++        ss.ring[kslot].ev    = nullptr;
++        ss.ring[kslot].valid = false;
++        ss.dirty             = true;
++        return;
++    }
++    if (cudaEventRecord(ss.ring[kslot].ev, (cudaStream_t) stream) != cudaSuccess) {
++        (void) cudaGetLastError();
++        ss.ring[kslot].valid = false;
++        ss.dirty             = true;
++        return;
++    }
++    ss.ring[kslot].epoch = st.epoch;
++    ss.ring[kslot].valid = true;
++    ss.dirty             = false;
++    st.dirty             = false;
++}
++
++static void pool_sink_on_compute_end_if_active(int device, void * stream) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || device >= 32) { return; }
++    if (g_sink_split_active_pools.load(std::memory_order_acquire) <= 0) { return; }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    if (g_sink_dev_state[device].meta_depth > 0) {
++        // Inside a Meta split: defer until the outer ggml_backend_meta_graph_compute exits.
++        return;
++    }
++    sink_dev_note_split_compute_end_locked(device, stream);
++}
++
++// Fence peer devices' cold-UVA streams onto `slot_ev[s, d]` right when live slot `s` is evicted (`1 -> 3`
++// with `p.gen++`), so no CPU overwrite after abandonment can race an already-queued peer GPU UVA read.
++static bool pool_fence_cold_streams_on_slot_locked(host_pool_t & p, int s, int skip_dev) {
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
++        if (d != skip_dev && (p.sink_dev_mask & (1u << d)) != 0u &&
++            p.cold_stream[d] != nullptr && moe_stream_is_capturing(p.cold_stream[d])) {
++            return false;
++        }
++    }
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; d++) {
++        if (d == skip_dev || (p.sink_dev_mask & (1u << d)) == 0u || p.cold_stream[d] == nullptr) { continue; }
++        cudaEvent_t ev = pool_slot_event(p, s, d);
++        if (ev == nullptr) { return false; }
++        device_guard dg(d);
++        if (cudaEventRecord(ev, (cudaStream_t) p.cold_stream[d]) != cudaSuccess) {
++            (void) cudaGetLastError();
++            p.cold_stream_dirty[d] = true;
++            return false;
++        }
++        if (p.cold_stream_ev[d] != nullptr) {
++            if (cudaEventRecord(p.cold_stream_ev[d], (cudaStream_t) p.cold_stream[d]) != cudaSuccess) {
++                (void) cudaGetLastError();
++                p.cold_stream_dirty[d] = true;
++            } else {
++                p.cold_stream_dirty[d] = false;
++            }
++        }
++    }
++    return true;
++}
++
++static void pool_cold_touch_and_fence_locked(table_t & t, int32_t expert, int ps, void * stream = nullptr) {
++    host_pool_t * p = table_pool_peek_locked(t);
++    if (p == nullptr || ps < 0 || ps >= p->slots) { return; }
++    if (p->demote_split && expert >= 0 && (size_t) expert < p->last.size()) {
++        p->last[(size_t) expert] = ++p->clock;
++    }
++    if (stream == nullptr) { return; }
++    const int dev = t.device >= 0 ? t.device : 0;
++    if (!moe_stream_is_capturing(stream)) {
++        cudaEvent_t ev = pool_slot_event(*p, ps, dev);
++        if (ev == nullptr) {
++            p->cold_stream_dirty[dev] = true;
++            return;
++        }
++        device_guard dg(dev);
++        if (cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
++            (void) cudaGetLastError();
++            p->cold_stream_dirty[dev] = true;
++            return;
++        }
++    }
++    pool_record_cold_stream_locked(*p, dev, stream);
++}
++
++static void pool_record_prs_events_locked(host_pool_t & p, const std::vector<int32_t> & prs, int dev, void * stream) {
++    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) { return; }
++    if (stream == nullptr || moe_stream_is_capturing(stream)) {
++        p.cold_stream_dirty[dev] = true;
++        return;
++    }
++    device_guard dg(dev);
++    for (int32_t v : prs) {
++        const int ps = (v <= -2) ? (-v - 2) : -1;
++        if (ps >= 0 && ps < p.slots) {
++            cudaEvent_t ev = pool_slot_event(p, ps, dev);
++            if (ev == nullptr || cudaEventRecord(ev, (cudaStream_t) stream) != cudaSuccess) {
++                (void) cudaGetLastError();
++                p.cold_stream_dirty[dev] = true;
++            }
++        }
++    }
++}
++
++static void pool_sink_reap_partials_locked(host_pool_t & p) {
++    bool reaped = false;
++    for (auto & pe : p.sink_partials) {
++        if (pe.slot < 0 || !pe.abandoned || !pool_slot_drained_locked(p, pe.slot) ||
++            !pool_cold_streams_drained_locked(p, p.sink_dev_mask) ||
++            !pool_sink_partial_post_compute_drained_locked(p, pe)) {
++            continue;
++        }
++        const int s_free = pe.slot;
++        if (s_free >= 0 && s_free < p.slots && p.slot_state[(size_t) s_free] == 3) {
++            p.slot_expert[(size_t) s_free] = -1;
++            p.slot_state[(size_t) s_free]  = 0;
++            pool_sink_clear_slot_meta(p, s_free);
++        }
++        pe = {};
++        g_sink_split_abandoned++;
++        reaped = true;
++    }
++    if (reaped) {
++        pool_sink_sync_table_counts_locked(p);
++    }
++}
++
++// Called on L1 arena stand-down or slab eviction (`GGML_CUDA_SLAB=1`): clear this device's retire bits so
++// L2 slots are never permanently pinned, and abandon active partials awaiting its missing slice.
++static void pool_sink_on_table_standdown_locked(const table_t & t, bool synced = false) {
++    if (t.host == nullptr || t.device < 0 || t.device >= 32 || t.device >= GGML_CUDA_MAX_DEVICES) { return; }
++    const auto it = g_host_pools.find(t.host);
++    if (it == g_host_pools.end() || it->second.failed || (!it->second.demote_split && it->second.sink_partials.empty())) { return; }
++    host_pool_t & p = it->second;
++    const uint32_t dev_bit = (1u << t.device);
++    if ((p.sink_dev_mask & dev_bit) == 0u) { return; }
++    for (size_t s = 0; s < p.slot_retire_mask.size(); s++) {
++        if ((p.slot_retire_mask[s] & dev_bit) != 0u) {
++            p.slot_retire_mask[s] &= ~dev_bit;
++            if (p.slot_retire_mask[s] == 0u && s < p.slot_retire_call.size()) { p.slot_retire_call[s] = 0; }
++        }
++    }
++    for (auto & pe : p.sink_partials) {
++        if (pe.slot < 0) { continue; }
++        if (!pe.abandoned && (pe.mask & dev_bit) == 0u) { pe.abandoned = true; }
++        if (synced) {
++            pe.wait_epoch_mask &= ~dev_bit;
++        }
++    }
++    if (synced) {
++        p.cold_stream_dirty[t.device] = false;
++        sink_dev_clear_state_locked(t.device, /*destroy_events=*/false);
++    }
++}
++
++static int pool_resolve_arena_tables_locked(const host_pool_t & p,
++                                            const table_t * out_tables[GGML_CUDA_MAX_DEVICES]) {
++    const int n_devs = (int) p.sink_slices.size();
++    if (n_devs <= 0 || n_devs > GGML_CUDA_MAX_DEVICES) { return 0; }
++    for (int i = 0; i < n_devs; i++) {
++        const auto & sl = p.sink_slices[(size_t) i];
++        const table_t * found = nullptr;
++        const auto it = g_sem_to_id.find(std::make_tuple(sl.layer, sl.sem, sl.device));
++        if (it != g_sem_to_id.end() && it->second >= 0 && it->second < (int) g_tables.size()) {
++            const table_t & tt = g_tables[(size_t) it->second];
++            if (tt.host == p.src_host && tt.device == sl.device) { found = &tt; }
++        }
++        if (found == nullptr) {
++            for (const table_t & tt : g_tables) {
++                if (tt.host == p.src_host && tt.device == sl.device) { found = &tt; break; }
++            }
++        }
++        if (found == nullptr) { return 0; }
++        out_tables[i] = found;
++    }
++    return n_devs;
++}
++
++static bool pool_expert_in_all_arenas_locked(const host_pool_t & p, int32_t expert) {
++    if (expert < 0) { return false; }
++    const table_t * tbls[GGML_CUDA_MAX_DEVICES];
++    const int n_devs = pool_resolve_arena_tables_locked(p, tbls);
++    if (n_devs <= 0) { return false; }
++    for (int i = 0; i < n_devs; i++) {
++        if (tbls[i]->expert_slot.find(expert) == tbls[i]->expert_slot.end()) { return false; }
++    }
++    return true;
+ }
+ 
+ // Fill the first EMPTY slot with `expert` and return its slot base (null when the pool is full or the read
+@@ -5242,6 +5878,10 @@ static void pool_rerank_from_heat_locked(table_t & t) {
+         pool->slot_expert[(size_t) sl] = -1;
+         pool->slot_state[(size_t) sl]  = 0;
+         pool->gen++;
++        if ((int) pool->slot_retire_mask.size() == pool->slots) {
++            pool->slot_retire_mask[(size_t) sl] = 0;
++            pool->slot_retire_call[(size_t) sl] = 0;
++        }
+         freed++;
+     }
+     // 2. Fill the wanted experts that are not resident (the pool was already prewarmed from the same
+@@ -5862,6 +6502,379 @@ static bool pool_sink_fault() {
+     return on;
+ }
+ 
++#ifndef MOE_CACHE_MEMCPY_2D_CHUNKED_DEFINED
++#define MOE_CACHE_MEMCPY_2D_CHUNKED_DEFINED
++// AMD RDNA3/RDNA4 SDMA hardware 2D copy has a 14-bit height ceiling (16,384 rows).
++// Chunk every 2D async transfer at <= 16,384 rows per call to stay on hardware SDMA.
++static constexpr size_t MOE_MAX_SDMA_2D_HEIGHT = 16384u;
++static cudaError_t cuda_memcpy_2d_chunked_async(void * dst, size_t dpitch,
++                                                const void * src, size_t spitch,
++                                                size_t width, size_t height,
++                                                cudaMemcpyKind kind, cudaStream_t stream,
++                                                bool * out_any_queued = nullptr) {
++    if (out_any_queued != nullptr) {
++        *out_any_queued = false;
++    }
++    if (width == 0 || height == 0) {
++        return cudaSuccess;
++    }
++    for (size_t r = 0; r < height; r += MOE_MAX_SDMA_2D_HEIGHT) {
++        const size_t chunk = (height - r) < MOE_MAX_SDMA_2D_HEIGHT ? (height - r) : MOE_MAX_SDMA_2D_HEIGHT;
++        const cudaError_t err = cudaMemcpy2DAsync((char *) dst + r * dpitch, dpitch,
++                                                  (const char *) src + r * spitch, spitch,
++                                                  width, chunk, kind, stream);
++        if (err != cudaSuccess) {
++            return err;
++        }
++        if (out_any_queued != nullptr) {
++            *out_any_queued = true;
++        }
++    }
++    return cudaSuccess;
++}
++#endif
++
++// Split-aware non-blocking two-phase partial D2H assembly for `-sm tensor` tables sharing one full-expert
++// `host_pool_t`.  Keeps in-flight partials in `slot_state == 3` until every device in `p.sink_dev_mask` has
++// queued its slice copy and recorded its per-(slot, device) event.  Evicting a live `slot_state == 1` slot
++// requires drained `slot_ev` + `cold_stream_ev`, bumps `p.gen++`, and fences peer cold streams onto `slot_ev`
++// so no CPU overwrite can ever race an in-flight GPU UVA read.  Caller holds `g_mutex`.
++static void pool_sink_demote_split_locked(table_t & t, host_pool_t & p, int32_t victim,
++                                          const void * dst, int skip_pool_slot, void * stream,
++                                          const int32_t * protect = nullptr, int n_protect = 0) {
++    size_t rows = 0, row_bytes = 0;
++    if (p.base == nullptr || !p.demote_split || p.sink_dev_mask == 0 ||
++        !pool_sink_slice_geom_ok(t, p.host_bytes, &rows, &row_bytes)) {
++        g_sink_decl_geom++;
++        return;
++    }
++    const int dev = t.device;
++    const uint32_t my_bit = (1u << dev);
++    if ((p.sink_dev_mask & my_bit) == 0u) {
++        g_sink_decl_geom++;
++        return;
++    }
++    if (moe_stream_is_capturing(stream)) {
++        return;
++    }
++    // Check fault injection before selecting or evicting any live L2 slot (P1-1).
++    if (pool_sink_fault()) {
++        g_sink_decl_copy++;
++        return;
++    }
++
++    p.sink_demote_calls++;
++    pool_reap_locked(p);
++
++    const auto eit = p.expert_slot.find(victim);
++    if (eit != p.expert_slot.end()) {
++        const int live_s = eit->second;
++        if (live_s >= 0 && live_s < p.slots && p.slot_state[(size_t) live_s] == 1) {
++            if ((int) p.slot_retire_mask.size() == p.slots) {
++                p.slot_retire_mask[(size_t) live_s] &= ~my_bit;
++                if (p.slot_retire_mask[(size_t) live_s] == 0u) {
++                    p.slot_retire_call[(size_t) live_s] = 0;
++                }
++            }
++            for (auto & pe : p.sink_partials) {
++                if (pe.slot >= 0 && pe.expert == victim && !pe.abandoned) {
++                    pe.abandoned = true;
++                }
++            }
++            if (!p.sink_partials.empty()) {
++                pool_sink_reap_partials_locked(p);
++            }
++            return;
++        }
++    }
++
++    int pe_idx = -1;
++    int s_sink = -1;
++    for (int i = 0; i < (int) p.sink_partials.size(); i++) {
++        const auto & pe = p.sink_partials[(size_t) i];
++        if (pe.slot >= 0 && !pe.abandoned && pe.expert == victim) {
++            if ((pe.mask & my_bit) != 0u || pe.slot == skip_pool_slot) {
++                return;
++            }
++            pe_idx = i;
++            s_sink = pe.slot;
++            break;
++        }
++    }
++
++    const table_t * arena_tbls_bind[GGML_CUDA_MAX_DEVICES];
++    const int n_arena_tbls_bind = pool_resolve_arena_tables_locked(p, arena_tbls_bind);
++    auto compute_wait_epoch_mask = [&]() -> uint32_t {
++        uint32_t wm = p.sink_dev_mask;
++        if (n_arena_tbls_bind == (int) p.sink_slices.size()) {
++            for (int k = 0; k < n_arena_tbls_bind; k++) {
++                const int kd = arena_tbls_bind[k]->device;
++                if (kd >= 0 && kd < 32 && arena_tbls_bind[k]->slots <= 0 &&
++                    p.cold_stream_ev[kd] == nullptr && !p.cold_stream_dirty[kd]) {
++                    wm &= ~(1u << kd);
++                }
++            }
++        }
++        return wm;
++    };
++    auto bind_partial = [&](int idx, int slot_id) {
++        p.slot_expert[(size_t) slot_id] = victim;
++        p.slot_state[(size_t) slot_id]  = 3;
++        pool_sink_clear_slot_meta(p, slot_id, /*clear_demoted*/ true);
++        auto & pe = p.sink_partials[(size_t) idx];
++        pe.slot = slot_id; pe.expert = victim; pe.mask = 0; pe.abandoned = false;
++        pe.seq = ++p.sink_partial_seq; pe.born_call = p.sink_demote_calls;
++        pe.wait_epoch_mask = compute_wait_epoch_mask();
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            pe.evict_epoch[d] = g_sink_dev_state[d].epoch;
++        }
++        s_sink = slot_id; pe_idx = idx;
++        g_sink_split_started++;
++        pool_sink_sync_table_counts_locked(p);
++    };
++    auto reclaim_partial = [&](int idx) -> bool {
++        const auto & pe = p.sink_partials[(size_t) idx];
++        if (pe.slot < 0 || pe.slot == skip_pool_slot || !pool_slot_drained_locked(p, pe.slot) ||
++            !pool_cold_streams_drained_locked(p, p.sink_dev_mask) ||
++            !pool_sink_partial_post_compute_drained_locked(p, pe)) {
++            return false;
++        }
++        if (pe.abandoned) { g_sink_split_abandoned++; } else { g_sink_split_reclaimed++; }
++        bind_partial(idx, pe.slot);
++        return true;
++    };
++
++    if (pe_idx < 0) {
++        const table_t * arena_tbls[GGML_CUDA_MAX_DEVICES];
++        const int n_arena_tbls = pool_resolve_arena_tables_locked(p, arena_tbls);
++        // Skip dead-on-arrival partials if a peer GPU no longer holds `victim` in L1.
++        if (n_arena_tbls > 1 && n_arena_tbls == (int) p.sink_slices.size()) {
++            for (int k = 0; k < n_arena_tbls; k++) {
++                if (arena_tbls[k] != &t &&
++                    arena_tbls[k]->expert_slot.find(victim) == arena_tbls[k]->expert_slot.end()) {
++                    g_sink_split_peer_absent++;
++                    return;
++                }
++            }
++        }
++        const int cap = pool_sink_partial_cap(p);
++        if (cap <= 0) {
++            g_sink_decl_noslot++;
++            return;
++        }
++        const uint64_t stale_age = moe_sink_stale_age_plan(cap, p.sink_slices.size());
++        int active = 0, free_pe = -1, best_abandoned = -1, best_stale = -1;
++        for (int i = 0; i < (int) p.sink_partials.size(); i++) {
++            const auto & pe = p.sink_partials[(size_t) i];
++            if (pe.slot < 0) {
++                if (free_pe < 0) { free_pe = i; }
++                continue;
++            }
++            active++;
++            if (pe.slot == skip_pool_slot || !pool_slot_drained_locked(p, pe.slot)) {
++                continue;
++            }
++            if (pe.abandoned) {
++                if (best_abandoned < 0 || pe.seq < p.sink_partials[(size_t) best_abandoned].seq) {
++                    best_abandoned = i;
++                }
++            } else if (p.sink_demote_calls >= pe.born_call &&
++                       (p.sink_demote_calls - pe.born_call) >= stale_age) {
++                if (best_stale < 0 || pe.seq < p.sink_partials[(size_t) best_stale].seq) {
++                    best_stale = i;
++                }
++            }
++        }
++
++        if (active >= cap) {
++            const int ridx = best_abandoned >= 0 ? best_abandoned : best_stale;
++            if (ridx < 0 || !reclaim_partial(ridx)) {
++                g_sink_decl_noslot++;
++                return;
++            }
++        } else {
++            s_sink = pool_free_slot_locked(p, 0, /*do_reap*/ false);
++            if (s_sink < 0) {
++                const bool cold_drained = pool_cold_streams_drained_locked(p, p.sink_dev_mask);
++                const auto is_prot = [&](int32_t e2) -> bool {
++                    for (int pi = 0; pi < n_protect; pi++) {
++                        if (protect[pi] == e2) { return true; }
++                    }
++                    return false;
++                };
++                int32_t best_dup = -1, best_lru_cold = -1, best_lru_dem = -1;
++                int64_t best_dup_last = 0, best_lru_cold_last = 0, best_lru_dem_last = 0;
++                for (int s2 = 0; s2 < p.slots; s2++) {
++                    const int32_t e2 = p.slot_expert[(size_t) s2];
++                    if (e2 < 0 || e2 == victim || s2 == skip_pool_slot ||
++                        (size_t) s2 >= p.slot_state.size() || p.slot_state[(size_t) s2] != 1 ||
++                        !pool_slot_drained_locked(p, s2)) {
++                        continue;
++                    }
++                    const int64_t l2 = e2 < (int32_t) p.last.size() ? p.last[(size_t) e2] : 0;
++                    bool in_all = false;
++                    if (n_arena_tbls > 0 && t.expert_slot.find(e2) != t.expert_slot.end()) {
++                        in_all = true;
++                        for (int k = 0; k < n_arena_tbls; k++) {
++                            if (arena_tbls[k] != &t &&
++                                arena_tbls[k]->expert_slot.find(e2) == arena_tbls[k]->expert_slot.end()) {
++                                in_all = false;
++                                break;
++                            }
++                        }
++                    }
++                    if (in_all) {
++                        if (best_dup < 0 || l2 < best_dup_last) { best_dup = s2; best_dup_last = l2; }
++                        continue;
++                    }
++                    if (!cold_drained || is_prot(e2)) {
++                        continue;
++                    }
++                    // Guard mid-promotion slots only while recent AND waiting peers still hold an active arena
++                    // (prevents Linux SLAB=1 stand-down or dropped lag frames from permanently pinning slots).
++                    if ((int) p.slot_retire_mask.size() == p.slots && p.slot_retire_mask[(size_t) s2] != 0u) {
++                        const uint64_t rcall = p.slot_retire_call[(size_t) s2];
++                        bool waiting_peer_active = false;
++                        if (n_arena_tbls == (int) p.sink_slices.size()) {
++                            const uint32_t waiting = p.sink_dev_mask & ~p.slot_retire_mask[(size_t) s2];
++                            waiting_peer_active = (waiting != 0u);
++                            for (int k = 0; k < n_arena_tbls && waiting_peer_active; k++) {
++                                if ((waiting & (1u << arena_tbls[k]->device)) != 0u && arena_tbls[k]->slots <= 0) {
++                                    waiting_peer_active = false;
++                                }
++                            }
++                        }
++                        if (moe_sink_retire_blocks_lru_plan(p.slot_retire_mask[(size_t) s2], rcall,
++                                                            p.sink_demote_calls, stale_age,
++                                                            waiting_peer_active)) {
++                            continue;
++                        }
++                        p.slot_retire_mask[(size_t) s2] = 0;
++                        p.slot_retire_call[(size_t) s2] = 0;
++                    }
++                    const bool is_dem = (int) p.slot_demoted.size() == p.slots && p.slot_demoted[(size_t) s2] != 0;
++                    if (!is_dem) {
++                        if (best_lru_cold < 0 || l2 < best_lru_cold_last) { best_lru_cold = s2; best_lru_cold_last = l2; }
++                    } else {
++                        if (best_lru_dem < 0 || l2 < best_lru_dem_last) { best_lru_dem = s2; best_lru_dem_last = l2; }
++                    }
++                }
++                int32_t evict_s = best_dup;
++                bool evict_is_lru = false;
++                if (evict_s < 0 && best_abandoned >= 0 && reclaim_partial(best_abandoned)) {
++                    // Reused an abandoned partial slot at zero cost.
++                } else {
++                    if (evict_s < 0) {
++                        evict_s = best_lru_cold >= 0 ? best_lru_cold : best_lru_dem;
++                        evict_is_lru = (evict_s >= 0);
++                    }
++                    if (evict_s >= 0 && pool_fence_cold_streams_on_slot_locked(p, evict_s, dev)) {
++                        const int32_t old_e = p.slot_expert[(size_t) evict_s];
++                        if (old_e >= 0) {
++                            const auto oit = p.expert_slot.find(old_e);
++                            if (oit != p.expert_slot.end() && oit->second == evict_s) {
++                                p.expert_slot.erase(oit);
++                            }
++                        }
++                        p.gen++;
++                        s_sink = evict_s;
++                        g_sink_evicted++;
++                        if (evict_is_lru) { g_sink_split_lru_evicted++; }
++                    }
++                }
++            }
++            if (pe_idx < 0) {
++                if (s_sink < 0) {
++                    const int ridx = best_abandoned >= 0 ? best_abandoned : best_stale;
++                    if (ridx < 0 || !reclaim_partial(ridx)) {
++                        g_sink_decl_noslot++;
++                        return;
++                    }
++                } else {
++                    if (free_pe < 0) {
++                        free_pe = (int) p.sink_partials.size();
++                        p.sink_partials.emplace_back();
++                    }
++                    bind_partial(free_pe, s_sink);
++                }
++            }
++        }
++    }
++
++    auto & pe = p.sink_partials[(size_t) pe_idx];
++    const cudaStream_t st = (cudaStream_t) stream;
++    char * slot_dst = p.base + (size_t) s_sink * p.host_bytes + t.src_off;
++    bool copy_ok = false;
++    bool any_queued = false;
++    {
++        device_guard dg(dev);
++        {
++            if (t.split_axis == 0 && t.host_pitch > 0) {
++                copy_ok = cuda_memcpy_2d_chunked_async(slot_dst, t.host_pitch, dst, row_bytes,
++                                                       row_bytes, rows, cudaMemcpyDeviceToHost, st,
++                                                       &any_queued) == cudaSuccess;
++            } else {
++                copy_ok = cudaMemcpyAsync(slot_dst, dst, t.expert_bytes,
++                                          cudaMemcpyDeviceToHost, st) == cudaSuccess;
++                any_queued = copy_ok;
++            }
++            if (!copy_ok) {
++                (void) cudaGetLastError();
++            }
++        }
++    }
++    if (!copy_ok) {
++        g_sink_decl_copy++;
++        if (any_queued) {
++            cudaEvent_t ev = pool_slot_event(p, s_sink, dev);
++            device_guard dg(dev);
++            if (ev == nullptr || cudaEventRecord(ev, st) != cudaSuccess) {
++                (void) cudaStreamSynchronize(st);
++                (void) cudaGetLastError();
++            }
++            pe.abandoned = true;
++        } else if (moe_sink_can_release_on_copy_fail_plan(
++                       any_queued, pe.mask,
++                       pool_slot_drained_locked(p, s_sink),
++                       pool_cold_streams_drained_locked(p, p.sink_dev_mask),
++                       pool_sink_partial_post_compute_drained_locked(p, pe))) {
++            p.slot_expert[(size_t) s_sink] = -1;
++            p.slot_state[(size_t) s_sink]  = 0;
++            pool_sink_clear_slot_meta(p, s_sink);
++            pe = {};
++            pool_sink_sync_table_counts_locked(p);
++        } else if (pe.mask == 0) {
++            pe.abandoned = true;
++        }
++        return;
++    }
++
++    cudaEvent_t ev = pool_slot_event(p, s_sink, dev);
++    {
++        device_guard dg(dev);
++        if (ev == nullptr || cudaEventRecord(ev, st) != cudaSuccess) {
++            (void) cudaStreamSynchronize(st);
++            (void) cudaGetLastError();
++        }
++    }
++
++    const uint32_t new_mask = pe.mask | my_bit;
++    if (new_mask != p.sink_dev_mask) {
++        pe.mask = new_mask;
++        return;
++    }
++
++    pe = {};
++    pool_slot_assign_locked(p, s_sink, victim);
++    pool_sink_sync_table_counts_locked(p);
++    if ((int) p.slot_demoted.size() == p.slots) {
++        p.slot_demoted[(size_t) s_sink] = 1;
++    }
++    g_sink_copies++;
++    g_sink_bytes += (int64_t) p.host_bytes;
++    g_sink_split_promoted++;
++}
++
+ // TODO #132: on a `-sm tensor` split a device owns a SLICE of every host expert, and that slice is usually
+ // CONTIGUOUS inside the expert (`host_pitch == 0`: the split landed on a whole block axis, so this device's
+ // bytes are `src_off .. src_off + expert_bytes`).  The consumer copies exactly that run (`copy_slot_from_src`
+@@ -6384,6 +7397,9 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+ 
+     if (t.slots <= 0) {
+         if (cold_ok && out_cold != nullptr) {
++            if (t.host_dev == nullptr) {
++                pool_cold_touch_and_fence_locked(t, expert, pool_cold_slot_locked(t, expert));
++            }
+             *out_cold = true;
+             g_acc_colds++;
+             g_cold_bytes += (int64_t) t.expert_bytes;
+@@ -6426,8 +7442,25 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+                     reject = t.ghost[expert] < g_touch;
+                 }
+             }
++            // On split-sink tables, bypass cold rejection when a peer GPU already promoted `expert` from
++            // this shared L2 slot so GPUs stay in L1 lockstep and complete each other's split-sink partials.
++            if (reject && t.split_axis >= 0 && t.host_dev == nullptr && t.device >= 0 && t.device < 32) {
++                host_pool_t * cp = table_pool_peek_locked(t);
++                if (cp != nullptr && cp->demote_split) {
++                    const int cps = pool_cold_slot_locked(t, expert);
++                    const uint32_t my_bit = (1u << t.device);
++                    if (cps >= 0 && cps < (int) cp->slot_retire_mask.size() &&
++                        (cp->slot_retire_mask[(size_t) cps] & ~my_bit) != 0u) {
++                        reject = false;
++                        g_sink_split_lockstep_admit++;
++                    }
++                }
++            }
+         }
+         if (reject) {
++            if (t.host_dev == nullptr) {
++                pool_cold_touch_and_fence_locked(t, expert, pool_cold_slot_locked(t, expert));
++            }
+             g_cold_admits++;
+             g_acc_colds++;
+             g_cold_bytes += (int64_t) t.expert_bytes;
+@@ -6445,6 +7478,9 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+     }
+     if (slot < 0) {
+         if (cold_ok && out_cold != nullptr) {
++            if (t.host_dev == nullptr) {
++                pool_cold_touch_and_fence_locked(t, expert, pool_cold_slot_locked(t, expert));
++            }
+             *out_cold = true;
+             g_acc_colds++;
+             g_cold_bytes += (int64_t) t.expert_bytes;
+@@ -6520,7 +7556,9 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+         // the fill's source is a different slot, so the only ordering requirement is D2H-then-H2D on this
+         // stream.  A decline must never disturb the fill, and each decline names its CAUSE.
+         if (!direct && pool_sink_active(pool) && victim >= 0 && !no_src) {
+-            if (t.n_slices != 0 || pool->host_bytes != t.expert_bytes || pool->base == nullptr) {
++            if (pool->demote_split) {
++                pool_sink_demote_split_locked(t, *pool, victim, dst, hsrc.pool_slot, stream, protect, n_protect);
++            } else if (t.n_slices != 0 || pool->host_bytes != t.expert_bytes || pool->base == nullptr) {
+                 g_sink_decl_geom++;   // structural: this table has no single contiguous pool image
+             } else {
+                 int s_sink = pool_free_slot_locked(*pool, 0);
+@@ -6617,14 +7655,30 @@ moe_cache_alias access_locked(table_t & t, int32_t expert, void * stream,
+             // filled).  The duplicate is only worth giving up because a just-evicted expert takes the slot.
+             bool retire = false;
+             if (pool_sink_active(pool)) {
+-                // ALWAYS retire under the exchange.  Measured why: every miss needs up to TWO free slots (one
+-                // for the incoming fill, one for the demote) and a demand-driven retirement returns only one,
+-                // so the steady state was a 66 % decline rate with declined == retired to the digit (7513 vs
+-                // 7513).  The duplicate this gives up has no value while the expert is arena-resident, and the
+-                // vacancy is taken by a just-evicted expert that does (#87's objection measured retirement with
+-                // nothing to refill the slot).
+-                retire = true;
+-                g_sink_retire++;
++                if (pool->demote_split) {
++                    const int dev = t.device >= 0 ? t.device : 0;
++                    if (hsrc.pool_slot >= 0 && hsrc.pool_slot < (int) pool->slot_retire_mask.size() &&
++                        dev >= 0 && dev < 32) {
++                        pool->slot_retire_mask[(size_t) hsrc.pool_slot] |= (1u << dev);
++                        pool->slot_retire_call[(size_t) hsrc.pool_slot]  = pool->sink_demote_calls;
++                        const bool all_promoted =
++                            (pool->slot_retire_mask[(size_t) hsrc.pool_slot] & pool->sink_dev_mask) ==
++                            pool->sink_dev_mask;
++                        if (all_promoted || pool_expert_in_all_arenas_locked(*pool, expert)) {
++                            retire = true;
++                            g_sink_retire++;
++                        }
++                    }
++                } else {
++                    // ALWAYS retire under the exchange.  Measured why: every miss needs up to TWO free slots (one
++                    // for the incoming fill, one for the demote) and a demand-driven retirement returns only one,
++                    // so the steady state was a 66 % decline rate with declined == retired to the digit (7513 vs
++                    // 7513).  The duplicate this gives up has no value while the expert is arena-resident, and the
++                    // vacancy is taken by a just-evicted expert that does (#87's objection measured retirement with
++                    // nothing to refill the slot).
++                    retire = true;
++                    g_sink_retire++;
++                }
+             }
+             expert_src_done(t, pool, hsrc, stream, retire);
+         }
+@@ -8079,6 +9133,7 @@ static void free_table_buffers_locked(table_t & t) {
+     free_heat_dev_locked(t);   // folds the prefill tally into `heat` before the mirror goes away
+     (void) cudaGetLastError();   // fail soft: a bad free must not abort a run
+ 
++    pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+     arena_bytes_delta(t.device, (int64_t) t.slots, (int64_t) t.expert_bytes, -1);
+     t.slots          = 0;
+     t.allocated      = false;
+@@ -8302,6 +9357,7 @@ void alloc_table_locked(table_t & t, int slots) {
+             t.expert_slot.clear();
+             t.slot_expert.assign(slots, -1);
+             t.slot_land.assign(slots, 0);
++            pool_sink_on_table_standdown_locked(t, /*synced=*/false);
+             GGML_LOG_INFO("%s: identity fill failed for layer=%d role=%s; keeping the remap path\n",
+                           __func__, t.layer, t.role.c_str());
+         }
+@@ -9312,7 +10368,24 @@ static void residency_host_refresh_locked(int device) {
+ // DEFINED OUTSIDE the anonymous namespace above (`g_tables`/`g_mutex` live in it, the entry point does not): a
+ // definition inside would have internal linkage, shadow the header's declaration and be dropped as unused,
+ // leaving the backend's call unresolved.
+-int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph) {
++void moe_cache_split_scope(int device, void * stream, bool enter) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || device >= 32) { return; }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    sink_dev_split_state_t & st = g_sink_dev_state[device];
++    if (enter) {
++        st.meta_depth++;
++        return;
++    }
++    if (st.meta_depth > 0) {
++        st.meta_depth--;
++    }
++    if (st.meta_depth == 0 && g_sink_split_active_pools.load(std::memory_order_acquire) > 0) {
++        sink_dev_note_split_compute_end_locked(device, stream);
++    }
++}
++
++int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph, void * stream) {
++    pool_sink_on_compute_end_if_active(device, stream);
+     const bool has_promises = moe_cache_has_pending_promises();
+     const bool has_l1       = moe_cache_has_prefill_l1_staged();
+     if (!has_promises && !has_l1) {
+@@ -10009,9 +11082,11 @@ static void stand_down_table_locked(table_t & t, int idx) {
+     t.slot_dirty   = true;
+     t.slot_expert.clear();
+     t.expert_slot.clear();
++    pool_sink_on_table_standdown_locked(t);
+     arena_bytes_delta(old_device, (int64_t) old_slots, (int64_t) t.expert_bytes, -1);
+     if (old_device >= 0) {
+         moe_cache_sync_devices_locked();   // no kernel that reads this arena may still be in flight
++        pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+         if (old_arena != nullptr) {
+             prefill_l1_materialize_arena_locked(old_device, old_arena, nullptr, /*sync_after=*/true);
+         }
+@@ -10153,6 +11228,7 @@ bool moe_cache_shrink_arena(size_t need_bytes) {
+         t.slot_prov.clear();
+         t.slot_land.clear();
+         t.expert_slot.clear();
++        pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+         t.slot_dirty = true;
+         n_freed++;
+     }
+@@ -10211,6 +11287,7 @@ bool moe_cache_release_arena() {
+         t.identity = false;
+         t.slot_expert.clear();
+         t.expert_slot.clear();
++        pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+         t.slot_dirty = true;
+     }
+     g_enabled = false;
+@@ -10398,6 +11475,19 @@ void moe_cache_forget_all(int device) {
+         kept.push_back(std::move(g_tables[(size_t) i]));
+     }
+     g_tables = std::move(kept);
++    if (moe_sink_should_reset_global_plan(g_tables.size())) {
++        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
++            sink_dev_clear_state_locked(d, /*destroy_events=*/true);
++        }
++        g_sink_split_pending_partials.store(0, std::memory_order_release);
++        g_sink_split_started        = 0;
++        g_sink_split_promoted       = 0;
++        g_sink_split_reclaimed      = 0;
++        g_sink_split_abandoned      = 0;
++        g_sink_split_lru_evicted    = 0;
++        g_sink_split_peer_absent    = 0;
++        g_sink_split_lockstep_admit = 0;
++    }
+     for (auto it = g_key_to_id.begin(); it != g_key_to_id.end(); ) {
+         const int nid = new_id[(size_t) it->second];
+         if (nid < 0) { it = g_key_to_id.erase(it); } else { it->second = nid; ++it; }
+@@ -11382,6 +12472,7 @@ size_t moe_cache_evict_slab_range(int device, void * lo, void * hi) {
+         t.slot_dirty     = true;
+         t.slot_expert.clear();
+         t.expert_slot.clear();
++        pool_sink_on_table_standdown_locked(t, /*synced=*/true);
+         t.allocated      = true;   // it was decided; a re-arm can rebuild it
+         n_down++;
+         if (t.layer >= 0 && t.layer < 512) {
+@@ -11872,6 +12963,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
+         }
+         attach_host_src_locked(t, t.host);
+         bind_host_dev_locked(t);
++        pool_sink_register_if_exists_locked(t);
+         if (g_slots_hint > 0 && !t.allocated) {
+             alloc_table_locked(t, g_slots_hint);
+         }
+@@ -11942,6 +13034,7 @@ int moe_cache_table(const void * src0, int layer, const char * role, int n_exper
+     g_key_to_id.emplace(key, id);
+     g_sem_to_id.emplace(std::make_tuple(layer, sem_role((const ggml_tensor *) src0), device), id);
+     bind_host_dev_locked(g_tables[id]);
++    pool_sink_register_if_exists_locked(g_tables[id]);
+     // The host set only grows with registration, so this is where its mirror is refreshed -- O(tables) once per
+     // table at load, never on the per-drop path.
+     residency_host_refresh_locked(g_tables[id].device);
+@@ -13514,6 +14607,14 @@ bool moe_cache_gather_host(const ggml_tensor * weight, const ggml_tensor * weigh
+     }
+     gather_read_mirror_async(device, stream);
+     g_gather_calls++;
++    if (gpool != nullptr && gpool_dev != nullptr && !moe_stream_is_capturing(stream)) {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        const auto pit = g_host_pools.find(weight->data);
++        if (pit != g_host_pools.end() && !pit->second.failed) {
++            host_pool_t & gp = pit->second;
++            pool_record_cold_stream_locked(gp, device, stream);
++        }
++    }
+     return true;
+ }
+ 
+@@ -14078,7 +15179,11 @@ bool moe_cache_stage_table(int device, const void * host_src, size_t offset, siz
+                     rows, row_bytes, (int64_t) t.host_pitch, do2d ? 1 : 0,
+                     pool_dev_ok && pool != nullptr ? (const char *) pool->base_dev : nullptr,
+                     pool != nullptr ? (int64_t) pool->host_bytes : 0, /*skip_miss*/ 1);
+-                if (cudaGetLastError() != cudaSuccess) {
++                const cudaError_t kerr = cudaGetLastError();
++                if (kerr == cudaSuccess && pool_dev_ok && pool != nullptr) {
++                    pool_record_prs_events_locked(*pool, t.prs_host, device, copy_stream);
++                }
++                if (kerr != cudaSuccess) {
+                     (void) cudaGetLastError();
+                     return false;
+                 }
+@@ -16396,6 +17501,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
+             } else if (const int ps = pool_cold_slot_locked(t, e); ps >= 0) {
+                 // MOE_HOST_POOL_COLD: the expert's pinned pool slot, read in place (`moe_cache_get_cold` returns
+                 // the pool's base for this table)
++                pool_cold_touch_and_fence_locked(t, e, ps, stream);
+                 remap[(size_t) tok * n_used + j] = n_res_slots + ps;
+                 g_cold_reaches++;
+             } else {
+@@ -16828,6 +17934,7 @@ static bool devremap_submirror_miss_repair_locked(table_t & t, const ggml_tensor
+         if (it != t.expert_slot.end()) {
+             remap[(size_t) i] = it->second;
+         } else if (const int ps = pool_cold_slot_locked(t, e); ps >= 0) {
++            pool_cold_touch_and_fence_locked(t, e, ps, stream);
+             remap[(size_t) i] = n_res_slots + ps;
+             g_cold_reaches++;
+         } else {
+@@ -16899,6 +18006,11 @@ bool moe_cache_remap_dev(const ggml_tensor * weight, const ggml_tensor * weight_
+         t.dr_last_stream = stream;
+         g_takeover++;
+         set_taken_cpy_locked(t, weight_cpy);   // TODO #335/#336: the scheduler skips `input_cpy` for this pass
++        if (t.host_dev == nullptr) {
++            if (host_pool_t * cp = table_pool_peek_locked(t); cp != nullptr && !cp->failed) {
++                pool_record_cold_stream_locked(*cp, t.device, stream);
++            }
++        }
+         g_devremap_calls++;
+         return true;
+     };
+@@ -18206,6 +19318,18 @@ static void report_locked() {
+             GGML_LOG_WARN("%s: sink near-mirror tables (coverage gap < 4 %% of the set -> exchange DISENGAGED): "
+                           "%lld\n", __func__, (long long) g_sink_near_mirror_tables);
+         }
++        if (g_sink_split_tables > 0 || g_sink_split_started > 0 || g_sink_split_promoted > 0 ||
++            g_sink_split_reclaimed > 0 || g_sink_split_abandoned > 0 || g_sink_split_lru_evicted > 0 ||
++            g_sink_split_peer_absent > 0 || g_sink_split_lockstep_admit > 0) {
++            GGML_LOG_WARN("%s: sink split (MOE_HOST_POOL_SINK_SPLIT): %lld tables active | partials: "
++                          "%lld started, %lld promoted, %lld reclaimed, %lld abandoned | "
++                          "lru_evicted=%lld peer_absent=%lld lockstep_admit=%lld\n",
++                          __func__, (long long) g_sink_split_tables,
++                          (long long) g_sink_split_started, (long long) g_sink_split_promoted,
++                          (long long) g_sink_split_reclaimed, (long long) g_sink_split_abandoned,
++                          (long long) g_sink_split_lru_evicted, (long long) g_sink_split_peer_absent,
++                          (long long) g_sink_split_lockstep_admit);
++        }
+     }
+     GGML_LOG_INFO("%s: takeover=%lld decline_all=%lld get_ok=%lld cold=%s cold_reaches=%lld\n",
+                   __func__, (long long) g_takeover, (long long) g_decline_all, (long long) g_get_ok,
+diff --git a/ggml/src/ggml-cuda/moe-expert-cache.h b/ggml/src/ggml-cuda/moe-expert-cache.h
+index 7b7b84cc2..c87b54cdd 100644
+--- a/ggml/src/ggml-cuda/moe-expert-cache.h
++++ b/ggml/src/ggml-cuda/moe-expert-cache.h
+@@ -479,7 +479,8 @@ bool moe_cache_has_pending_promises();
+ // appears in `cgraph` are cleared (so Meta `-sm tensor` child subgraph 0 does not wipe promises belonging to
+ // child subgraphs `i >= 1`, while single-GPU CUDA/HIP graph replays still drop stale promises for `cgraph`).
+ // Returns the number of promises dropped, and adds it to the `stale` census counter.
+-int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph = nullptr);
++int64_t moe_cache_pass_end(int device, const struct ggml_cgraph * cgraph = nullptr, void * stream = nullptr);
++void moe_cache_split_scope(int device, void * stream, bool enter);
+ 
+ // Structural takeover for the decode/verify band: true when the table is cache-managed and the consumer
+ // can read the arena without the host routing (an identity table, served with the raw ids).  Every other
+diff --git a/ggml/src/ggml-cuda/moe-split-sink-plan.h b/ggml/src/ggml-cuda/moe-split-sink-plan.h
+new file mode 100644
+index 000000000..c46b98bd3
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-split-sink-plan.h
+@@ -0,0 +1,235 @@
++#pragma once
++
++// Pure-C++ helpers for unified split-aware shared L2 eviction sink (P2a).
++// Kept free of CUDA/HIP headers so CPU unit tests exercise the exact production logic.
++
++#include <cstddef>
++#include <cstdint>
++
++static constexpr int MOE_SINK_POST_EV_RING    = 8;
++static constexpr int MOE_SINK_MAX_DEV_STREAMS = 8;
++
++static inline bool moe_sink_slice_geom_ok_plan(
++        int n_slices, size_t pool_host_bytes, size_t host_bytes, size_t expert_bytes,
++        int device, int max_devices, size_t src_off, int split_axis, size_t host_pitch,
++        size_t * out_rows, size_t * out_row_bytes) {
++    if (out_rows != nullptr) {
++        *out_rows = 0;
++    }
++    if (out_row_bytes != nullptr) {
++        *out_row_bytes = 0;
++    }
++    if (n_slices != 0 || pool_host_bytes == 0 || host_bytes != pool_host_bytes ||
++        expert_bytes == 0 || expert_bytes >= host_bytes ||
++        device < 0 || device >= 32 || device >= max_devices ||
++        src_off > host_bytes || expert_bytes > host_bytes - src_off) {
++        return false;
++    }
++    if (split_axis == 1) {
++        return host_pitch == 0;
++    }
++    if (split_axis == 0 && host_pitch != 0 && (host_bytes % host_pitch) == 0) {
++        const size_t rows      = host_bytes / host_pitch;
++        const size_t row_bytes = rows > 0 ? (expert_bytes / rows) : 0;
++        if (rows == 0 || row_bytes == 0 || row_bytes * rows != expert_bytes ||
++            src_off > host_pitch || row_bytes > host_pitch - src_off ||
++            host_pitch * rows != host_bytes) {
++            return false;
++        }
++        if (out_rows != nullptr) {
++            *out_rows = rows;
++        }
++        if (out_row_bytes != nullptr) {
++            *out_row_bytes = row_bytes;
++        }
++        return true;
++    }
++    return false;
++}
++
++struct moe_sink_slice_meta {
++    int    device       = -1;
++    int    split_axis   = -1;
++    size_t src_off      = 0;
++    size_t expert_bytes = 0;
++    size_t host_pitch   = 0;
++    size_t rows         = 0;
++    size_t row_bytes    = 0;
++};
++
++struct moe_sink_coverage_result_t {
++    bool valid    = true;
++    bool complete = false;
++};
++
++// Verify that participating device slices are non-overlapping, share axis/pitch,
++// and cover 100% of `pool_host_bytes` contiguously (supports uneven 3-GPU splits).
++static inline moe_sink_coverage_result_t moe_sink_evaluate_coverage_plan(
++        const moe_sink_slice_meta * slices, int n_devs, int split_axis,
++        size_t host_pitch, size_t pool_host_bytes) {
++    moe_sink_coverage_result_t res;
++    if (n_devs <= 0 || n_devs > 32) {
++        res.valid = false;
++        return res;
++    }
++    struct span_t { size_t start, end; };
++    span_t spans[32];
++    size_t total_expert_bytes = 0;
++    for (int i = 0; i < n_devs; i++) {
++        const moe_sink_slice_meta & s = slices[i];
++        if (s.split_axis != split_axis || s.host_pitch != host_pitch) {
++            res.valid = false;
++            return res;
++        }
++        const size_t len = (split_axis == 0) ? s.row_bytes : s.expert_bytes;
++        spans[i].start = s.src_off;
++        spans[i].end   = s.src_off + len;
++        total_expert_bytes += s.expert_bytes;
++    }
++    for (int i = 1; i < n_devs; i++) {
++        const span_t key = spans[i];
++        int j = i - 1;
++        while (j >= 0 && spans[j].start > key.start) {
++            spans[j + 1] = spans[j];
++            j--;
++        }
++        spans[j + 1] = key;
++    }
++    size_t covered    = 0;
++    bool   contiguous = true;
++    for (int i = 0; i < n_devs; i++) {
++        if (i > 0 && spans[i].start < spans[i - 1].end) {
++            res.valid = false;
++            return res;
++        }
++        if (spans[i].start != covered) {
++            contiguous = false;
++        }
++        covered = spans[i].end;
++    }
++    const size_t target_end = (split_axis == 0) ? host_pitch : pool_host_bytes;
++    res.complete = (n_devs >= 2) && contiguous && (covered == target_end) &&
++                   (total_expert_bytes == pool_host_bytes);
++    return res;
++}
++
++static inline int moe_sink_partial_cap_plan(int slots, int max_cap) {
++    if (slots < 2 || max_cap <= 0) {
++        return 0;
++    }
++    const int q = slots / 4;
++    const int c = q > 1 ? q : 1;
++    return c < max_cap ? c : max_cap;
++}
++
++static inline uint64_t moe_sink_stale_age_plan(int cap, size_t n_slices) {
++    const uint64_t n_devs = n_slices > 2u ? (uint64_t) n_slices : 2u;
++    const uint64_t a      = (uint64_t) (cap > 0 ? cap : 0) * 2u * n_devs;
++    const uint64_t b      = 32u * n_devs;
++    return a > b ? a : b;
++}
++
++static inline bool moe_sink_retire_blocks_lru_plan(
++        uint32_t retire_mask, uint64_t rcall, uint64_t demote_calls,
++        uint64_t stale_age, bool waiting_peer_active) {
++    if (retire_mask == 0u) {
++        return false;
++    }
++    const bool fresh = (demote_calls >= rcall) && ((demote_calls - rcall) < stale_age);
++    return fresh && waiting_peer_active;
++}
++
++struct moe_sink_ring_entry_meta {
++    uint64_t epoch = 0;
++    bool     valid = false;
++    bool     ready = false;
++};
++
++struct moe_sink_dev_stream_meta {
++    bool                     dirty = false;
++    moe_sink_ring_entry_meta ring[MOE_SINK_POST_EV_RING] = {};
++};
++
++// Choose a free (invalid or already-signaled) ring slot without overwriting any
++// still-pending event, preventing host-ahead NotReady starvation.
++static inline int moe_sink_ring_pick_slot_plan(const moe_sink_ring_entry_meta * ring, int n_ring) {
++    for (int i = 0; i < n_ring; i++) {
++        if (!ring[i].valid) {
++            return i;
++        }
++    }
++    for (int i = 0; i < n_ring; i++) {
++        if (ring[i].ready) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++// A stream is post-compute drained past `evict_epoch` only when clean and at
++// least one valid ring event recorded at `epoch > evict_epoch` has signaled.
++static inline bool moe_sink_stream_ring_drained_plan(
++        uint64_t evict_epoch, const moe_sink_dev_stream_meta & ss) {
++    if (ss.dirty) {
++        return false;
++    }
++    for (int i = 0; i < MOE_SINK_POST_EV_RING; i++) {
++        if (ss.ring[i].valid && ss.ring[i].ready && ss.ring[i].epoch > evict_epoch) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Device-global full-Meta-split post-compute drain gate.
++// Never treats a null/unseen stream (`n_streams <= 0`) as ready.
++// Requires every observed stream on the device to hold a signaled event > `evict_epoch`.
++static inline bool moe_sink_dev_post_compute_drained_plan(
++        uint64_t evict_epoch, uint64_t dev_epoch, bool dev_dirty,
++        int stream_overflow, int n_streams, const moe_sink_dev_stream_meta * streams) {
++    if (dev_dirty || stream_overflow != 0 || dev_epoch <= evict_epoch) {
++        return false;
++    }
++    if (n_streams <= 0 || streams == nullptr) {
++        return false;
++    }
++    for (int s = 0; s < n_streams; s++) {
++        if (!moe_sink_stream_ring_drained_plan(evict_epoch, streams[s])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static inline bool moe_sink_post_compute_drained_plan(
++        uint32_t wait_epoch_mask, int max_devices,
++        const uint64_t * evict_epoch, const uint64_t * dev_epoch,
++        const bool * dev_dirty, const int * stream_overflow,
++        const int * n_streams, const moe_sink_dev_stream_meta * const * streams_by_dev) {
++    for (int d = 0; d < max_devices && d < 32; d++) {
++        if ((wait_epoch_mask & (1u << d)) == 0u) {
++            continue;
++        }
++        if (!moe_sink_dev_post_compute_drained_plan(
++                evict_epoch[d], dev_epoch[d], dev_dirty[d],
++                stream_overflow[d], n_streams[d], streams_by_dev[d])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// Copy-failure release gate: state 3 -> 0 may execute immediately only when
++// nothing was queued, no peer slice is attached, AND all drain checks pass.
++static inline bool moe_sink_can_release_on_copy_fail_plan(
++        bool any_queued, uint32_t pe_mask, bool slot_drained,
++        bool cold_drained, bool post_compute_drained) {
++    if (any_queued || pe_mask != 0u) {
++        return false;
++    }
++    return slot_drained && cold_drained && post_compute_drained;
++}
++
++static inline bool moe_sink_should_reset_global_plan(size_t kept_tables) {
++    return kept_tables == 0;
++}
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 47e1eb780..f014ff197 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -1456,6 +1456,7 @@ static ggml_backend_i ggml_backend_rpc_interface = {
+     /* .stage_release           = */ NULL,
+     /* .moe_cache_residency     = */ NULL,
+     /* .moe_cache_pass_view     = */ NULL,
++    /* .moe_cache_split_scope   = */ NULL,
+ };
+ 
+ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, uint32_t device) {
+-- 
+2.55.0.windows.5
+
