@@ -21,10 +21,19 @@
 #         default == all-switches-off greedy text; the default (no GDN_EPI_LOG) log has NO
 #         ggml_cuda_tiny_k:/ggml_cuda_hc_write: exit lines (the stderr-clean invariant: a log-based
 #         hash must not move with a counter).
+#   HARD (2 x gfx1201, UD-Q4_K_XL, MTP-3 -> PR #607 verify-width extensions): the default
+#         GDN_EPI_LOG=1 census must report row_concat_verify: q8_0, gdn_epi: verify concat q8_0 and
+#         row_concat_cat ... tokens 2..4; GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0 drops the Q8_0
+#         verify row concat + its epilogue/elision, GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0 keeps
+#         row_concat_verify but drops the epilogue/elision lines, and GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0
+#         drops all verify-width lines; MTP text default == all-switches-off (now includes the four).
+#   OPTIONAL (1 x gfx1201, Qwen3.8-27B Q6_K, MTP-3): qkvz_reorder: and row_concat_verify: q6_K must
+#         fire, GDN_QKVZ_REORDER=0 drops qkvz_reorder:, ROW_CONCAT_VERIFY=0 drops row_concat_verify:,
+#         and default == all-switches-off greedy text; skipped if the Q6_K file is absent.
 #   HARD: check-gpu-faults.sh clean over the gate's window (--no-faults skips).
 #
 # Usage: ./gate-nemochonk-tensor-split.sh [--no-faults]
-# Env: BUILD_DIR, LLAMA_CLI, TLA, TMP, MODEL_Q8, MTP_Q8, MODEL_Q4, MTP_Q4, GPU3, GPU2,
+# Env: BUILD_DIR, LLAMA_CLI, TLA, TMP, MODEL_Q8, MTP_Q8, MODEL_Q4, MTP_Q4, MODEL_Q6, GPU3, GPU2, GPU1,
 #      NGEN, NGEN_MTP, KEEPOUT, TIME_LIMIT
 set -uo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,23 +45,27 @@ MODEL_Q8="${MODEL_Q8:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL/NemoCho
 MTP_Q8="${MTP_Q8:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/Q8_K_XL/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}"
 MODEL_Q4="${MODEL_Q4:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
 MTP_Q4="${MTP_Q4:-/llm/models/NemoChonk/Nano-95B-A7B-Preview/UD-Q4_K_XL/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}"
+MODEL_Q6="${MODEL_Q6:-/llm/models/Qwen3.8/27B/Q6_K/Qwen3.8-27B-Q6_K.gguf}"
 GPU3="${GPU3:-0,1,2}"
 GPU2="${GPU2:-0,1}"
+GPU1="${GPU1:-0}"
 NGEN="${NGEN:-16}"
 NGEN_MTP="${NGEN_MTP:-24}"
 KEEPOUT="${KEEPOUT:-$(mktemp -d)}"
 TIME_LIMIT="${TIME_LIMIT:-600}"
 PROMPT="Write a short paragraph explaining why the sky is blue and why sunsets are red."
 PROMPT_MTP="Repeat after me: alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta."
-OFF_SW="GGML_CUDA_TINY_K_MM=0 GGML_CUDA_HC_WRITE_FUSE=0 GGML_CUDA_GDN_EPI_DIRECT=0 GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0 GGML_CUDA_NC_GDN_FRONT=0 GGML_CUDA_NC_GDN_TAIL=0 LLAMA_NC_GDN_ORDER=0 GGML_CUDA_FFN_ACT_Q8_1=0 GGML_CUDA_HC_READ_NORM=0 GGML_CUDA_MMVF_STALL_PAD=0 GGML_CUDA_HC_WRITE_READ_NORM=0 GGML_CUDA_MOE_RED_RPB=0 GGML_CUDA_NC_GDN_VERIFY=0 GGML_CUDA_FUSE_GDN_CONV_DECODE=0"
+OFF_SW="GGML_CUDA_TINY_K_MM=0 GGML_CUDA_HC_WRITE_FUSE=0 GGML_CUDA_GDN_EPI_DIRECT=0 GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0 GGML_CUDA_NC_GDN_FRONT=0 GGML_CUDA_NC_GDN_TAIL=0 LLAMA_NC_GDN_ORDER=0 GGML_CUDA_FFN_ACT_Q8_1=0 GGML_CUDA_HC_READ_NORM=0 GGML_CUDA_MMVF_STALL_PAD=0 GGML_CUDA_HC_WRITE_READ_NORM=0 GGML_CUDA_MOE_RED_RPB=0 GGML_CUDA_NC_GDN_VERIFY=0 GGML_CUDA_FUSE_GDN_CONV_DECODE=0 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0 GGML_CUDA_GDN_QKVZ_REORDER=0"
 
 FAULTS=1
 for a in "$@"; do case "$a" in --no-faults) FAULTS=0;; -h|--help) sed -n '2,/^set -uo/p' "$0" | sed 's/^# \{0,1\}//; /^set -uo/d'; exit 0;; *) echo "unknown option: $a" >&2; exit 2;; esac; done
 GATE_SINCE_TS="$(date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
 mkdir -p "$KEEPOUT"
 fails=0
+skips=0
 fail(){ echo "FAIL: $*"; fails=$((fails+1)); }
 ok(){ echo "ok    $*"; }
+skip(){ echo "SKIP  $*"; skips=$((skips+1)); }
 sha(){ python3 "$REPO_DIR/scripts/extract-generated.py" "$1" 2>/dev/null | awk '{print $3}'; }
 
 [ -x "$LLAMA_CLI" ] || { echo "ERROR: no llama-cli at $LLAMA_CLI" >&2; exit 2; }
@@ -140,6 +153,52 @@ l_mtp4off=$(run_q4 q4-mtp-alloff "$NGEN_MTP" "--spec-type draft-mtp -md $MTP_Q4 
 h_m4=$(sha "$l_mtp4"); h_m4o=$(sha "$l_mtp4off")
 if [ -n "$h_m4" ] && [ "$h_m4" = "$h_m4o" ]; then ok "2-device UD-Q4_K_XL MTP-3 default == all-off text ($h_m4)"; else fail "MTP-3 text differs default=$h_m4 off=$h_m4o"; fi
 
+echo "-- 2-device UD-Q4_K_XL verify-width row concat / GDN folds (PR #607)"
+MT4="--spec-type draft-mtp -md $MTP_Q4 -ngld 99 --spec-draft-n-max 3"
+l_vcen=$(run_q4 q4-verify-cen "$NGEN_MTP" "$MT4" GGML_CUDA_GDN_EPI_LOG=1)
+grep -q 'gdn_epi: verify concat q8_0' "$l_vcen" && ok "verify census has 'gdn_epi: verify concat q8_0'" || fail "verify census missing 'gdn_epi: verify concat q8_0' ($l_vcen)"
+grep -q 'row_concat_verify: q8_0' "$l_vcen" && ok "verify census has 'row_concat_verify: q8_0'" || fail "verify census missing 'row_concat_verify: q8_0' ($l_vcen)"
+grep -qE 'row_concat_cat: rows .* tokens [2-4]' "$l_vcen" && ok "verify census has verify-width 'row_concat_cat:' (tokens 2..4)" || fail "verify census missing verify-width row_concat_cat ($l_vcen)"
+l_vq8=$(run_q4 q4-verify-q80 "$NGEN_MTP" "$MT4" GGML_CUDA_GDN_EPI_LOG=1 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0)
+if grep -q 'gdn_epi: verify concat q8_0' "$l_vq8" || grep -q 'row_concat_verify: q8_0' "$l_vq8" || grep -qE 'row_concat_cat: rows .* tokens [2-4]' "$l_vq8"; then
+    fail "VERIFY_Q8=0 still fired a Q8_0 verify row concat / epilogue / elision ($l_vq8)"
+else ok "GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_Q8=0 stands the Q8_0 verify concat down"; fi
+l_vf0=$(run_q4 q4-verify-folds0 "$NGEN_MTP" "$MT4" GGML_CUDA_GDN_EPI_LOG=1 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0)
+grep -q 'row_concat_verify: q8_0' "$l_vf0" && ok "VERIFY_FOLDS=0 keeps the Q8_0 verify row concat" || fail "VERIFY_FOLDS=0 also dropped row_concat_verify ($l_vf0)"
+if grep -q 'gdn_epi: verify concat' "$l_vf0" || grep -qE 'row_concat_cat: rows .* tokens [2-4]' "$l_vf0"; then
+    fail "VERIFY_FOLDS=0 still fired the verify epilogue or concat elision ($l_vf0)"
+else ok "GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0 stands the epilogue and concat elision down"; fi
+l_v0b=$(run_q4 q4-verify-off "$NGEN_MTP" "$MT4" GGML_CUDA_GDN_EPI_LOG=1 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0)
+if grep -q 'row_concat_verify:' "$l_v0b" || grep -q 'gdn_epi: verify concat' "$l_v0b" || grep -qE 'row_concat_cat: rows .* tokens [2-4]' "$l_v0b"; then
+    fail "VERIFY=0 still fired verify-width row concat lines ($l_v0b)"
+else ok "GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0 stands all verify-width concat lines down"; fi
+
+if [ -f "$MODEL_Q6" ]; then
+    echo "-- Qwen3.8-27B Q6_K verify row concat + GDN qkv/z reorder (1 GPU)"
+    run_q6(){ # tag n extra-args... env...
+        local tag=$1 n=$2; shift 2
+        local extra="$1"; shift
+        # shellcheck disable=SC2086
+        HIP_VISIBLE_DEVICES="$GPU1" timeout "$TIME_LIMIT" env $PIN "$@" "$LLAMA_CLI" -m "$MODEL_Q6" -ngl 99 -sm layer -fa on -c 4096 \
+            -p "$PROMPT_MTP" -n "$n" --seed 42 --temp 0 --no-display-prompt --single-turn $extra > "$KEEPOUT/$tag.log" 2>&1
+        echo "$KEEPOUT/$tag.log"
+    }
+    Q6MTP="--spec-type draft-mtp --spec-draft-n-max 3"
+    l_q6c=$(run_q6 q6-census "$NGEN_MTP" "$Q6MTP" GGML_CUDA_GDN_EPI_LOG=1)
+    grep -q 'qkvz_reorder: attn_qkv rows' "$l_q6c" && ok "Q6_K census has 'qkvz_reorder:'" || fail "Q6_K census missing 'qkvz_reorder:' ($l_q6c)"
+    grep -q 'row_concat_verify: q6_K' "$l_q6c" && ok "Q6_K census has 'row_concat_verify: q6_K'" || fail "Q6_K census missing 'row_concat_verify: q6_K' ($l_q6c)"
+    l_q6r=$(run_q6 q6-reorder-off "$NGEN_MTP" "$Q6MTP" GGML_CUDA_GDN_EPI_LOG=1 GGML_CUDA_GDN_QKVZ_REORDER=0)
+    grep -q 'qkvz_reorder:' "$l_q6r" && fail "GDN_QKVZ_REORDER=0 still fired qkvz_reorder ($l_q6r)" || ok "GGML_CUDA_GDN_QKVZ_REORDER=0 stands the Q6_K reorder down"
+    l_q6v=$(run_q6 q6-verify-off "$NGEN_MTP" "$Q6MTP" GGML_CUDA_GDN_EPI_LOG=1 GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0)
+    grep -q 'row_concat_verify:' "$l_q6v" && fail "ROW_CONCAT_VERIFY=0 still fired a Q6_K verify row concat ($l_q6v)" || ok "GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY=0 stands the Q6_K verify row concat down"
+    l_q6d=$(run_q6 q6-default "$NGEN_MTP" "$Q6MTP")
+    l_q6o=$(run_q6 q6-alloff "$NGEN_MTP" "$Q6MTP" $OFF_SW)
+    h_q6d=$(sha "$l_q6d"); h_q6o=$(sha "$l_q6o")
+    if [ -n "$h_q6d" ] && [ "$h_q6d" = "$h_q6o" ]; then ok "1-GPU Qwen3.8 Q6_K MTP-3 default == all-off text ($h_q6d)"; else fail "Q6_K MTP-3 text differs default=$h_q6d off=$h_q6o"; fi
+else
+    skip "Qwen3.8 Q6_K arm: model not present ($MODEL_Q6)"
+fi
+
 if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
     if timeout 120 bash "$REPO_DIR/scripts/check-gpu-faults.sh" --since "$GATE_SINCE_TS" >/dev/null 2>&1; then
         ok "no GPU fault in gate window"
@@ -149,4 +208,5 @@ if [ "$FAULTS" = 1 ] && [ -x "$REPO_DIR/scripts/check-gpu-faults.sh" ]; then
 fi
 echo
 if [ "$fails" -ne 0 ]; then echo "RESULT: FAIL ($fails failure(s); logs in $KEEPOUT)"; exit 1; fi
+if [ "$skips" -ne 0 ]; then echo "RESULT: PASS (INCOMPLETE: $skips skip(s); logs in $KEEPOUT)"; exit 0; fi
 echo "RESULT: PASS (logs in $KEEPOUT)"

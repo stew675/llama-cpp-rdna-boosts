@@ -1,4 +1,4 @@
-From 7826dbf4b048889bcd36e278b77bf81b456666bd Mon Sep 17 00:00:00 2001
+From 48210df9d8d37a9c7bfd1eb559b0433e378964e0 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:48 -0600
 Subject: [PATCH 07/20] rdna-boosts: block 0007: the small kernels: norm,
@@ -97,7 +97,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  ggml/src/ggml-cuda/mmq-few.cu                 |  88 +-
  ggml/src/ggml-cuda/mmq.cuh                    |  21 +-
  ggml/src/ggml-cuda/mmvf.cu                    |   6 +
- ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 361 +++++++
+ ggml/src/ggml-cuda/mmvq-ksplit-body.inc       | 367 ++++++++
  ggml/src/ggml-cuda/mmvq-moe.cu                |  15 +
  ggml/src/ggml-cuda/mmvq-moe.cuh               |   1 +
  ggml/src/ggml-cuda/mmvq-rdna.cuh              |   1 +
@@ -141,7 +141,7 @@ r573 (contributor PR #566, @zhq445078388, register in CONTRIBUTORS.md): stage_ga
  tests/test-fusion-gate-beta-multiseq.cpp      |   2 +
  tests/test-logits-width-probe.cpp             | 238 +++++
  tests/test-recurrent-state-depth.cpp          | 325 +++++++
- 85 files changed, 5476 insertions(+), 328 deletions(-)
+ 85 files changed, 5482 insertions(+), 328 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gdn-norm-gate.cuh
  create mode 100644 ggml/src/ggml-cuda/mmvq-ksplit-body.inc
  create mode 100644 ggml/src/ggml-cuda/ssm-gate-beta-q8.cuh
@@ -3723,10 +3723,10 @@ index 2eb4699f0..744f78e2d 100644
      const ggml_tensor * x = mul->src[0] == sig ? mul->src[1] : mul->src[0];
 diff --git a/ggml/src/ggml-cuda/mmvq-ksplit-body.inc b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
 new file mode 100644
-index 000000000..83d31fab0
+index 000000000..12df6312d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-ksplit-body.inc
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,367 @@
 +// The body of mul_mat_vec_q_ksplit (mmvq.cu), also the body of mul_mat_vec_q_ksplit_body for the mixed-type row
 +// concat.  It is included into both rather than having the kernel call the device function: inlined as a function,
 +// the body compiles differently in the multi-column kernels (gfx1201: fewer VGPRs, longer code), which cost 6-7 %
@@ -3763,11 +3763,17 @@ index 000000000..83d31fab0
 +            dst   = fusion.cat_dst[1];
 +            row0 -= fusion.cat_row[1];
 +            gdn_seg = 2;
++            if constexpr (ncols_dst > 1 && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
++                stride_col_dst = fusion.cat_stride_col_dst[1];
++            }
 +        } else if (fusion.cat_dst[0] != nullptr && uint32_t(row0) >= fusion.cat_row[0]) {
 +            vx    = fusion.cat_x[0];
 +            dst   = fusion.cat_dst[0];
 +            row0 -= fusion.cat_row[0];
 +            gdn_seg = 1;
++            if constexpr (ncols_dst > 1 && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
++                stride_col_dst = fusion.cat_stride_col_dst[0];
++            }
 +        }
 +    }
 +    const     int blocks_per_row_x = ncols_x / qk;
@@ -4296,7 +4302,7 @@ index feae8b8b3..fd8355f77 100644
      }
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 86aaf614d..04bacea60 100644
+index 0b92b5939..4fd735916 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -27,6 +27,7 @@ void ggml_cuda_op_mul_mat_vec_q(

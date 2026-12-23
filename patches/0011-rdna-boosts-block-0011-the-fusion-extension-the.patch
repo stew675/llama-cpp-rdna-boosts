@@ -1,4 +1,4 @@
-From 671dd13591ef6f0f72a4a29662ec932fcc548590 Mon Sep 17 00:00:00 2001
+From 37c0bf0d571967651375793a3fa78360b2919455 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:51 -0600
 Subject: [PATCH 11/20] rdna-boosts: block 0011: the fusion extension: the
@@ -43,14 +43,14 @@ r550 (follow-up): the independent pair fusions in this block (gate+up pair, RMS_
  ggml/src/ggml-cuda/mm.cuh                 |    2 +
  ggml/src/ggml-cuda/mmid.cuh               |    9 +-
  ggml/src/ggml-cuda/mmvf.cu                |   74 +-
- ggml/src/ggml-cuda/mmvq.cu                |   74 +-
+ ggml/src/ggml-cuda/mmvq.cu                |   81 +-
  ggml/src/ggml-cuda/mmvq.cuh               |   39 +
  ggml/src/ggml-cuda/norm.cu                |  850 ++++
  ggml/src/ggml-cuda/norm.cuh               |   16 +
  ggml/src/ggml-cuda/rope.cu                |  136 +-
  ggml/src/ggml-cuda/rope.cuh               |    1 +
  tests/test-fusion-gate-beta-multiseq.cpp  |  289 ++
- 20 files changed, 6967 insertions(+), 824 deletions(-)
+ 20 files changed, 6974 insertions(+), 824 deletions(-)
  delete mode 100644 ggml/src/ggml-cuda/fusion.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
@@ -6656,7 +6656,7 @@ index 786c94ef9..b97b5777b 100644
  void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
          ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index b23e788d9..7113b4c09 100644
+index ab1f75f0a..78263be9b 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
 @@ -97,6 +97,8 @@ struct ggml_cuda_mm_fusion_args_device {
@@ -6846,14 +6846,14 @@ index ecb0a00d6..c29dcca01 100644
                  ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                  ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 2f5c690a2..c8fa10a5d 100644
+index e65c3f436..1158fd394 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -3457,8 +3457,80 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
-     if (gdn_end > 0) {
-         mmvq_gdn_epi_log("decode", mm[gm.ia], 1);
+@@ -3545,8 +3545,87 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+             fprintf(stderr, " tokens %d\n", (int) T);
+         }
      }
-+    // Concat elision (one token; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
++    // Concat elision (one token, and 2..4 tokens with verify_folds; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
 +    // CONCAT(mm0, mm1, dim 0) and CONCAT(that, mm2, dim 0), with nothing else reading the matmuls or the first concat
 +    // (NemoChonk's GDN q | k | v), writes its rows straight into the second concat's buffer at their offsets; the two
 +    // concats do not run.  Only the nodes of the group and views / no-ops lie between the launch and the second concat, so
@@ -6864,7 +6864,7 @@ index 2f5c690a2..c8fa10a5d 100644
 +    ggml_tensor out_cat[3];
 +    int cat_end = 0;
 +    int ci[2] = { -1, -1 };
-+    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && n_mm == 3 && mm_idx[2] == last) {
++    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && (T == 1 || verify_folds) && n_mm == 3 && mm_idx[2] == last) {
 +        for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
 +            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
 +                ci[c++] = j;
@@ -6885,7 +6885,7 @@ index 2f5c690a2..c8fa10a5d 100644
 +        if (c1->op == GGML_OP_CONCAT && c2->op == GGML_OP_CONCAT && ggml_get_op_params_i32(c1, 0) == 0 &&
 +                ggml_get_op_params_i32(c2, 0) == 0 && c1->src[0] == mm[0] && c1->src[1] == mm[1] && c2->src[0] == c1 &&
 +                c2->src[1] == mm[2] && f32c(mm[0]) && f32c(mm[1]) && f32c(mm[2]) && f32c(c1) && f32c(c2) &&
-+                c2->ne[1] == 1 && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
++                c2->ne[1] == T && c1->ne[1] == T && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
 +                c2->ne[0] == mm[0]->ne[0] + mm[1]->ne[0] + mm[2]->ne[0] &&
 +                (mm[0]->src[1]->type != GGML_TYPE_Q8_1 || !overlap(c2, mm[0]->src[1])) && [&] {
 +                    // the producer-written Q8_1 rows of the activation (same size formula as the launcher's)
@@ -6907,6 +6907,12 @@ index 2f5c690a2..c8fa10a5d 100644
 +                for (int k = 0; k < 3; ++k) {
 +                    out_cat[k] = *mm[k];
 +                    out_cat[k].data = (char *) c2->data + off*sizeof(float);
++                    if (T > 1) {
++                        // column t of segment k at c2 + t * c2's row length + off: the concat's column stride
++                        out_cat[k].nb[1] = c2->nb[1];
++                        out_cat[k].nb[2] = c2->nb[2];
++                        out_cat[k].nb[3] = c2->nb[3];
++                    }
 +                    off += mm[k]->ne[0];
 +                    out[k] = &out_cat[k];
 +                }
@@ -6917,10 +6923,11 @@ index 2f5c690a2..c8fa10a5d 100644
 +                }
 +                cat_end = ci[1];
 +                static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
-+                static bool seen = false;
-+                if (log && !seen) {
-+                    seen = true;
-+                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0], (int) mm[2]->ne[0]);
++                static bool seen[2] = { false, false };
++                if (log && !seen[T > 1]) {
++                    seen[T > 1] = true;
++                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat, tokens %d\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0],
++                            (int) mm[2]->ne[0], (int) T);
 +                }
 +            }
 +        }
@@ -6932,7 +6939,7 @@ index 2f5c690a2..c8fa10a5d 100644
  
  
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 04bacea60..c8275d0cc 100644
+index 4fd735916..3926f72cf 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -30,12 +30,51 @@ void ggml_cuda_op_ssm_gate_beta(

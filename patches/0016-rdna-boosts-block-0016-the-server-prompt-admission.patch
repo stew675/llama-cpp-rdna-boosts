@@ -1,4 +1,4 @@
-From d10d2eef4e62866d925b022cac306d1da44f8f42 Mon Sep 17 00:00:00 2001
+From f5eab1a442a139dec42f0e2a5571f4a74cc04935 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:55 -0600
 Subject: [PATCH 16/20] rdna-boosts: block 0016: the server: prompt admission,
@@ -249,7 +249,7 @@ capture/replay census (direct 68, replay 75, capture 4, properties_changed 2) an
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.cu    |  135 +
  ggml/src/ggml-cuda/ggml-cuda-vmm-region.h     |    6 +
  ggml/src/ggml-cuda/ggml-cuda-vmm.h            |    1 +
- ggml/src/ggml-cuda/ggml-cuda.cu               | 6774 ++++++++++++++++-
+ ggml/src/ggml-cuda/ggml-cuda.cu               | 6803 ++++++++++++++++-
  ggml/src/ggml-cuda/graph.cuh                  |    7 +-
  ggml/src/ggml-cuda/inkling2.cu                |   25 -
  ggml/src/ggml-cuda/mmb.cu                     |   30 +
@@ -285,7 +285,7 @@ capture/replay census (direct 68, replay 75, capture 4, properties_changed 2) an
  tools/server/server-slot-sched.h              |   53 +
  tools/server/server-task.h                    |    9 +-
  .../tests/unit/test_kv_keep_only_active.py    |   46 +-
- 56 files changed, 12653 insertions(+), 584 deletions(-)
+ 56 files changed, 12692 insertions(+), 574 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/allreduce-module.h
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.cu
  create mode 100644 ggml/src/ggml-cuda/multi-ar-dynlib.h
@@ -5489,7 +5489,7 @@ index 2fbb79db9..534fd7ba4 100644
  // The slab declined because `work estimate + cache floor` does not fit.  The expert cache must then stream
  // the experts from the host instead of building an arena a wide prefill would have to evict wholesale.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index ea1dacb56..3976ec78c 100644
+index ea1dacb56..189ccf66e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -10,6 +10,7 @@
@@ -8437,13 +8437,8 @@ index ea1dacb56..3976ec78c 100644
 +    // ---- 1. stage ----------------------------------------------------------------------------------
 +    for (size_t i = 0; i < n && ok; ++i) {
 +        ok = stage_rank(i);
-     }
- 
--    GGML_LOG_INFO("%s: joined NCCL communicator as rank %d/%d on device %d\n",
--                  __func__, rank, world_size, cuda_ctx->device);
--    return ret;
--}
--#endif // GGML_USE_NCCL
++    }
++
 +    // Record the exchange's own progress on every stream that issued a DMA: it is the NEXT call's cross-call
 +    // guard (a peer's send must be done before this rank overwrites its staging).
 +    auto record_xfer = [&]() -> bool {
@@ -8456,12 +8451,7 @@ index ea1dacb56..3976ec78c 100644
 +        }
 +        return true;
 +    };
- 
--// Top-level dispatch -- calls the function pointer chosen by comm_init.
--// Returns false to let the meta-backend's butterfly run.
--static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) {
--    if (comm_ctx_v == nullptr) {
--        return false;
++
 +    if (n == 2) {
 +        // ONE exchange for two ranks -- the shape `ce`'s own 2-rank arm uses (GGML_CUDA_AR_CE_SINGLE, r272,
 +        // contributor PR #304): each rank ships its whole staged partial and sums every element itself, so the
@@ -10266,12 +10256,23 @@ index ea1dacb56..3976ec78c 100644
 +        };
 +        init[device] = true;
      }
--    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
--    return comm_ctx->try_allreduce(comm_ctx, tensors);
-+
+ 
+-    GGML_LOG_INFO("%s: joined NCCL communicator as rank %d/%d on device %d\n",
+-                  __func__, rank, world_size, cuda_ctx->device);
+-    return ret;
 +    return &bufts[device];
  }
-+
+-#endif // GGML_USE_NCCL
+ 
+-// Top-level dispatch -- calls the function pointer chosen by comm_init.
+-// Returns false to let the meta-backend's butterfly run.
+-static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) {
+-    if (comm_ctx_v == nullptr) {
+-        return false;
+-    }
+-    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+-    return comm_ctx->try_allreduce(comm_ctx, tensors);
+-}
 +// reached from the KV cache by proc address (no new public symbol in the delivery library)
 +static ggml_backend_buffer_type_t ggml_backend_cuda_kv_pool_mirror_buft_for_dev(ggml_backend_dev_t dev) {
 +    for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
@@ -10758,7 +10759,7 @@ index ea1dacb56..3976ec78c 100644
 +        buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 +        return;
 +    }
-+
+ 
 +    // wip/kv-residency (TODO #118): a KV region buffer is a CUDA buffer too (`ggml_backend_buft_is_cuda`, the
 +    // same function-pointer identity the scheduler gates on), and its VA is a plain device pointer -- the
 +    // batched state save/restore copies work unchanged.  The windowed KV has to be accepted here or the
@@ -10766,7 +10767,7 @@ index ea1dacb56..3976ec78c 100644
 +    // LLAMA_KV_REGION=1, `llama_io_write_host::flush_async` -> this assert).
 +    GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
 +    ggml_cuda_async_input_drain(cuda_ctx->device);
- 
++
 +    ggml_cuda_set_device(cuda_ctx->device);
  
 +    if (g_stream_dbg_on) {
@@ -10870,7 +10871,9 @@ index ea1dacb56..3976ec78c 100644
 +        }
 +        return;
 +    }
-+
+ 
+-    CUDA_CHECK(cudaMemcpy2DAsync(
+-        data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 +    // TODO #124 / issue #313: a WINDOWED KV region's backing can be MIXED (its older cells are pinned host memory
 +    // mapped into the region's VA) and a 2-D copy on that VA is refused by the driver outright on some stacks,
 +    // so the region's 2-D directions are 1-D only and go through the BUFFER's own interface, which is where the
@@ -10890,9 +10893,7 @@ index ea1dacb56..3976ec78c 100644
 +    // LLAMA_KV_REGION=1, `llama_io_write_host::flush_async` -> this assert).
 +    GGML_ASSERT(ggml_backend_buft_is_cuda(buf->buft) && "unsupported buffer type");
 +    ggml_cuda_async_input_drain(cuda_ctx->device);
- 
--    CUDA_CHECK(cudaMemcpy2DAsync(
--        data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
++
 +    // The write twin (ggml_backend_cuda_set_tensor_2d_async) selects its device here; the copies below are issued on
 +    // this context's stream, so the current device must be this one.
 +    ggml_cuda_set_device(cuda_ctx->device);
@@ -11337,8 +11338,9 @@ index ea1dacb56..3976ec78c 100644
 +
 +    // No weight matmul found in this split: fall back to the first node's second dim.
 +    return cgraph->n_nodes > 0 ? cgraph->nodes[0]->ne[1] : 0;
-+}
-+
+ }
+ 
+-static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 +// One graph per (first node, token count): decode and each speculative verify width keep
 +// their own captured graph instead of invalidating one another's warmup.
 +//
@@ -11384,7 +11386,6 @@ index ea1dacb56..3976ec78c 100644
 +    return on;
  }
  
--static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 +// The data of the first device-resident weight any node of the subgraph reads.  Under a split mode the
 +// layers' subgraphs share their first activation buffer but never their weights.
 +static const void * ggml_cuda_graph_first_weight(const ggml_cgraph * cgraph) {
@@ -11406,8 +11407,9 @@ index ea1dacb56..3976ec78c 100644
 +    // arena that backs it).
 +    const ggml_tensor * n0 = cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
 +    return n0 != nullptr && n0->src[0] != nullptr ? n0->src[0]->data : nullptr;
- }
++}
  
+-    bool res = false;
 +// A cheap structural signature for the key, also gated by GGML_CUDA_GRAPH_KEY_WEIGHT: two subgraphs of one
 +// layer can share the first node's data AND the first weight (e.g. the two expert-width MoE splits of a
 +// host-expert layer, [384, n_used, n_tok] and [256, n_used, n_tok], both starting on the same output
@@ -11437,7 +11439,8 @@ index ea1dacb56..3976ec78c 100644
 +    return h;
 +}
  
--    bool res = false;
+-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 +static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 +    static const bool key_by_data = [] {
 +        const char * e = getenv("GGML_CUDA_GRAPH_KEY_DATA");
@@ -11452,8 +11455,13 @@ index ea1dacb56..3976ec78c 100644
 +    return ggml_cuda_graph_key { cgraph->nodes[0], ggml_cuda_graph_n_tokens(cgraph) };
 +}
  
--    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
--    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+-    if (cgraph->uid != 0 &&
+-        cgraph->uid == graph->uid) {
+-        if (ggml_cuda_graph_debug_enabled()) {
+-            GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+-        }
+-        GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
+-        return false;
 +// Whether a CUDA/HIP graph should skip the graph-capture path.  A graph whose shape never repeats
 +// (a varying PRE-FILL ubatch) would pay a capture it cannot amortise, so it is skipped; single-token
 +// decode and the repeating verify widths keep HIP graph replay.  The width BAND is
@@ -11482,14 +11490,7 @@ index ea1dacb56..3976ec78c 100644
 +    static const bool on = getenv("GGML_CUDA_GRAPH_TRACE") != nullptr;
 +    return on;
 +}
- 
--    if (cgraph->uid != 0 &&
--        cgraph->uid == graph->uid) {
--        if (ggml_cuda_graph_debug_enabled()) {
--            GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
--        }
--        GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
--        return false;
++
 +// The most tokens a graph may have and still take the graph path.  Read once: several call sites ask.
 +//
 +// CLAMPED to 1..GGML_CUDA_GRAPH_MAX_TOKENS_CAP, and the cap is load-bearing, not cosmetic: the scheduler
@@ -11584,14 +11585,10 @@ index ea1dacb56..3976ec78c 100644
 +        const void * extra_data = scratch != nullptr ? scratch->data : nullptr;
 +        if (graph.prop_extra[i] != extra_data) {
 +            return false;
-         }
- 
++        }
++
 +        uint32_t k = graph.prop_src_off[i];
-         for (int j = 0; j < GGML_MAX_SRC; ++j) {
--            if (cgraph->nodes[i]->src[j]) {
--                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
--                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
--                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
 +            const ggml_tensor * src = node->src[j];
 +            if (src == nullptr) {
 +                continue;
@@ -11604,13 +11601,13 @@ index ea1dacb56..3976ec78c 100644
 +                memcmp(p.nb, src->nb, sizeof(p.nb)) != 0) {
 +                return false;
 +            }
-+        }
+         }
 +        GGML_ASSERT(k == graph.prop_src_off[i + 1]);
 +    }
 +
 +    return true;
 +}
-+
+ 
 +// Record `cgraph` as the graph's replay identity.  Only the recapture path pays for this; the vectors keep
 +// their capacity across calls, so a churning shape does not re-allocate every step.
 +static void ggml_cuda_graph_props_store(ggml_cuda_graph & graph, const ggml_cgraph * cgraph) {
@@ -11624,7 +11621,11 @@ index ea1dacb56..3976ec78c 100644
 +        memcpy(&graph.prop_nodes[i], node, sizeof(ggml_tensor));
 +        const ggml_tensor * scratch = ggml_cuda_convert_scratch(node);
 +        graph.prop_extra[i] = scratch != nullptr ? scratch->data : nullptr;
-+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+         for (int j = 0; j < GGML_MAX_SRC; ++j) {
+-            if (cgraph->nodes[i]->src[j]) {
+-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
+-                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
+-                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
 +            const ggml_tensor * src = node->src[j];
 +            if (src == nullptr) {
 +                continue;
@@ -11639,16 +11640,16 @@ index ea1dacb56..3976ec78c 100644
 +        graph.prop_src_off[i + 1] = (uint32_t) graph.prop_srcs.size();
 +    }
 +}
- 
--        if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
--            graph->node_props[i] = prop;
--            res = true;
++
 +// `graph` is the entry `ggml_cuda_graph_get_key(cgraph)` resolves to, resolved ONCE per graph_compute by
 +// the caller: the key computation walks the subgraph (a virtual `get_usage` call per source), and it used
 +// to be repeated here and in the graph_optimize hook for the same graph.
 +static bool ggml_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph * cgraph) {
 +    bool res = false;
-+
+ 
+-        if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+-            graph->node_props[i] = prop;
+-            res = true;
 +    if (cgraph->uid != 0 &&
 +        cgraph->uid == graph->uid) {
 +        if (ggml_cuda_graph_debug_enabled()) {
@@ -12230,8 +12231,8 @@ index ea1dacb56..3976ec78c 100644
 +                    static const bool mem_gen_check = [] { const char * e = getenv("GGML_CUDA_GRAPH_MEM_GEN"); return !e || atoi(e) != 0; }();
 +                    cuda_graph_update_required = graph->instances.empty() ||
 +                        (mem_gen_check && graph->mem_gen != ggml_cuda_graph_mem_gen(cuda_ctx->device));
-                 }
-             }
++                }
++            }
 +
 +            if (use_cuda_graph && cuda_graph_update_required && band_armed) {
 +                // Defer the capture (or recapture): run directly this time.  Do NOT leave a stale instance
@@ -12239,7 +12240,7 @@ index ea1dacb56..3976ec78c 100644
 +                GGML_LOG_DEBUG("%s: capture deferred, the slab wide band is armed\n", __func__);
 +                if (ggml_cuda_graph_trace()) {
 +                    GGML_LOG_WARN("%s: device %d: capture deferred, the slab wide band is armed\n", __func__, cuda_ctx->device);
-+                }
+                 }
 +                use_cuda_graph = false;
 +                cuda_graph_update_required = false;
 +                graph->warmup_complete = false;
@@ -12252,7 +12253,7 @@ index ea1dacb56..3976ec78c 100644
 +                // warmup was already complete) and the very next run would otherwise capture immediately.
 +                graph->warmup_complete = false;
 +                graph->capture_deferred = true;
-+            }
+             }
 +            } // else: not prefill
          }
      }
@@ -12303,25 +12304,13 @@ index ea1dacb56..3976ec78c 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -8486,45 +13411,556 @@ static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_
-     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
- }
+@@ -8499,32 +13424,543 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
+             ggml_backend_event_synchronize(event);
+         };
  
--static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
--    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
-+static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
-+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
-+
-+    if (ggml_backend_is_cuda(backend)) {
-+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
-+    } else {
-+#if 0
-+        // untested
-+        auto wait_fn = [](void * user_data) {
-+            ggml_backend_event_t event = (ggml_backend_event_t)user_data;
-+            ggml_backend_event_synchronize(event);
-+        };
-+
+-        CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), wait_fn, event));
+-#endif
+-        GGML_ABORT("fatal error");
 +        CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), wait_fn, event));
 +#endif
 +        GGML_ABORT("fatal error");
@@ -12617,16 +12606,7 @@ index ea1dacb56..3976ec78c 100644
 +    if (marks_only) {
 +        return;
 +    }
- 
--    if (ggml_backend_is_cuda(backend)) {
--        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
--    } else {
--#if 0
--        // untested
--        auto wait_fn = [](void * user_data) {
--            ggml_backend_event_t event = (ggml_backend_event_t)user_data;
--            ggml_backend_event_synchronize(event);
--        };
++
 +    // The in-place residual stream (LLAMA_HC_RES16) needs the producer/consumer on different
 +    // buffers.  It is a *marking* dependency, so it must be registered by the alloc-deps pass the
 +    // meta backend runs before allocation -- the marking pass alone cannot reach the graft
@@ -12642,10 +12622,7 @@ index ea1dacb56..3976ec78c 100644
 +            }
 +        }
 +    }
- 
--        CUDA_CHECK(cudaLaunchHostFunc(cuda_ctx->stream(), wait_fn, event));
--#endif
--        GGML_ABORT("fatal error");
++
 +    // DSV4_HC_POST -> RMS_NORM -> MUL(gamma) fusion (GGML_CUDA_HC_POST_RMS, ggml-cuda-try-fuse.cu): the fused kernel
 +    // writes xn (the MUL dst) while other blocks of the same token still read x and residual, so keep the hc_post
 +    // sources alive until the MUL; otherwise the allocator hands their freed buffers to the norm/mul outputs.  The
@@ -12878,7 +12855,7 @@ index ea1dacb56..3976ec78c 100644
                  auto keep = [&](const ggml_tensor * t) {
                      if (t == nullptr) { return; }
                      params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), dst);
-@@ -8536,34 +13972,627 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8536,34 +13972,676 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  };
                  keep(cur_src);
                  keep(msg_src);
@@ -13229,6 +13206,55 @@ index ea1dacb56..3976ec78c 100644
 +                }
 +                i = pos - 1;
 +            }
++
++            // GDN attn_gate (z) and attn_qkv at the verify width (RDNA4, Q6_K, 2..4 tokens): z reads the same activation as
++            // attn_qkv but is first used by the gated norm after the GDN, so it is scheduled far behind it.  Move it
++            // directly in front of attn_qkv so the RDNA4 verify row concat runs the two as one launch.  In front, not behind:
++            // attn_qkv feeds the conv CONCAT (the ssm_conv_in fusion skips the nodes from it up to that CONCAT).  Only a
++            // node reading a weight and that activation moves earlier, and the scan stops at any node that writes into the
++            // activation: bit-identical.  GGML_CUDA_GDN_QKVZ_REORDER=0: off.
++            static const bool qkvz_reorder = [] { const char * e = getenv("GGML_CUDA_GDN_QKVZ_REORDER"); return e == nullptr || atoi(e) != 0; }();
++            if (qkvz_reorder && GGML_CUDA_CC_IS_RDNA4(cc_reorder)) {
++                const auto root = [](const ggml_tensor * t) {
++                    while (t->view_src) {
++                        t = t->view_src;
++                    }
++                    return t;
++                };
++                for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
++                    const ggml_tensor * a = n[i];
++                    if (!is_weight_mm(a) || a->src[0]->type != GGML_TYPE_Q6_K || a->ne[1] < 2 || a->ne[1] > 4 || !feeds_concat(i)) {
++                        continue;
++                    }
++                    const auto partner = [&](const ggml_tensor * b) {
++                        return is_weight_mm(b) && b->src[1] == a->src[1] && b->src[0]->type == a->src[0]->type &&
++                               b->src[0]->ne[0] == a->src[0]->ne[0] && b->src[0]->nb[1] == a->src[0]->nb[1] &&
++                               b->ne[1] == a->ne[1] && b->src[0]->ne[1] > 256;
++                    };
++                    if (i > 0 && partner(n[i - 1])) {
++                        continue;   // already in front (graph_optimize ran on this graph before)
++                    }
++                    const ggml_tensor * act = root(a->src[1]);
++                    for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 128); ++j) {
++                        const ggml_tensor * b = n[j];
++                        if (partner(b) && !feeds_concat(j)) {
++                            static const bool log_qkvz = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
++                            static bool seen_qkvz = false;
++                            if (log_qkvz && !seen_qkvz) {
++                                seen_qkvz = true;
++                                fprintf(stderr, "qkvz_reorder: attn_qkv rows %d attn_gate rows %d tokens %d\n",
++                                        (int) a->src[0]->ne[1], (int) b->src[0]->ne[1], (int) a->ne[1]);
++                            }
++                            std::rotate(n + i, n + j, n + j + 1);
++                            ++i;
++                            break;
++                        }
++                        if (b != act && root(b) == act && !ggml_cuda_is_view_or_noop(b)) {
++                            break;
++                        }
++                    }
++                }
++            }
 +        }
 +
          // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
@@ -13514,7 +13540,7 @@ index ea1dacb56..3976ec78c 100644
      ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
      stream_context.reset();
  
-@@ -8659,6 +14688,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8659,6 +14737,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
              }
  
              GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
@@ -13523,7 +13549,7 @@ index ea1dacb56..3976ec78c 100644
  
              //find the join point
              const ggml_tensor * join_node = nullptr;
-@@ -8712,11 +14743,31 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8712,11 +14792,31 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                  concurrent_event.join_node = join_node;
  
                  for (size_t branch_idx = 0; branch_idx < nodes_per_branch.size(); branch_idx++) {
@@ -13556,7 +13582,7 @@ index ea1dacb56..3976ec78c 100644
                  }
  
                  int fork_node_idx = node_indices[root_node];
-@@ -8791,6 +14842,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -8791,6 +14891,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
      }
  }
  
@@ -13564,7 +13590,7 @@ index ea1dacb56..3976ec78c 100644
  static bool ggml_backend_cuda_moe_cache_pool_backed(ggml_backend_t backend, const struct ggml_tensor * weight);
  static void ggml_backend_cuda_moe_cache_residency(ggml_backend_t backend, int64_t * covered, int64_t * host,
                                                   int64_t * gather_read);
-@@ -9231,12 +15283,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -9231,12 +15332,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32 && b->type != GGML_TYPE_BF16) {
                      return false;
                  }
@@ -13577,7 +13603,7 @@ index ea1dacb56..3976ec78c 100644
                  const bool f32_src1_ok = GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev < GGML_CUDA_CC_AMPERE;
                  const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
                  const bool fp8_id_mmvf = op->op == GGML_OP_MUL_MAT_ID &&
-@@ -9889,7 +15939,12 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
+@@ -9889,7 +15988,12 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
  
  static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
      GGML_UNUSED(dev);
@@ -13590,7 +13616,7 @@ index ea1dacb56..3976ec78c 100644
  static size_t g_h2d_stage_cap_bytes = 0;
  static size_t g_stage_max_table    = 0;
  // wip/flash-next-prefill: ONE transport buffer's bytes, published by `llama_context` (`slab_set_stage_unit`).  The
-@@ -10870,6 +16925,23 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_split_for_dev
+@@ -10870,6 +16974,23 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_kv_region_buft_split_for_dev
  // device table turns a foreign index into the wrong physical device -- measured, `invalid resource handle`.
  // This body reads the backend context directly -- the same context every arm of this library reads -- and calls
  // nothing at all.
@@ -13614,7 +13640,7 @@ index ea1dacb56..3976ec78c 100644
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
      if (strcmp(name, "ggml_backend_cuda_kv_pool_mirror_buft") == 0) {
-@@ -10925,6 +16997,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -10925,6 +17046,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      }
      // issue #453 / S2: the rank's own compute stream, so a collective served from another per-arch library is
      // ordered by stream order instead of by four driver calls per rank per collective.

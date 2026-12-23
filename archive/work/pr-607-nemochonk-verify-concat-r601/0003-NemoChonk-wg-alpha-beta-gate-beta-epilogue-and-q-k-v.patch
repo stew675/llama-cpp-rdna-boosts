@@ -1,0 +1,218 @@
+From ad62c0cb2c1733571806647f5cf7c15a9552d095 Mon Sep 17 00:00:00 2001
+From: bsp2020 <bsp2020@gmail.com>
+Date: Tue, 22 Dec 2026 07:05:39 +0000
+Subject: [PATCH 3/3] NemoChonk: wg|alpha|beta gate / beta epilogue and q|k|v
+ concat elision at MTP verify width (2-4 tokens)
+
+At one token the RDNA4 row concat runs NemoChonk's GDN wg | alpha | beta with the gate / beta epilogue (the ADD(dt) ->
+SOFTPLUS -> MUL(ssm_a) and SIGMOID chains in the launch) and writes q | k | v straight into their concat.  At the MTP
+verify width (2-4 tokens) both groups were row-concatenated (Q8_0 verify row concat) but the two chains and the two
+concats still ran: 4 launches per GDN layer, 128 per verify pass.
+
+- mmvq.cu: mmvq_gdn_epi_find takes max_cols (default 1; only the row concat passes the token count): the direct form at
+  1..max_cols columns, alpha / beta with the same column count, gate / beta shaped like them; dt / ssm_a are per head and
+  the epilogue indexes them by the row alone, so each column takes the one-token expression.  The RESHAPE form stays
+  one-token there.  The epilogue launch takes Q8_0 at 2..4 columns without small_m / long K (6 kernels), which the
+  matcher mirrors (RDNA4 verify concat, Q8_0, K < 4096).
+- mmvq.cu: the concat elision at 2..4 tokens (Q8_0, same conditions): each segment writes its rows at the concat's column
+  stride; the host check accepts a column-strided segment output.
+- GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0: both one-token only, as before.  GGML_CUDA_GDN_EPI_LOG prints one line per
+  width (the verify concat fold its own).
+- nemochonk.cpp (LLAMA_NC_GDN_ORDER): the q|k|v concats are expanded right after wv, ahead of the replay path's
+  conv-state gathers, which sat between them at decode and verify under rs_replay -- so the elision now also fires at
+  one token there.  Node order only; the GDN conv folds' census is unchanged.
+
+NemoChonk-Nano UD-Q4_K_XL, 2x R9700, -sm tensor + MTP: n-max 3 148.3-148.9 -> 151.0-151.9 t/s (+2.0 %), n-max 1 125.5
+-> 128.1, n-max 2 148.5 -> 152.0, ~30K-token prompt 99.4 -> 101.0.  Output unchanged: MTP texts and draft acceptance at
+n-max 1 / 2 / 3, greedy, prefill, layer split, -ts 5,6, rollback windows 3 / 4, MTP + ngram, the ~30K-token text and the
+top-20 log-probabilities of every decoded position (256 tokens, two prompts) identical.
+---
+ ggml/src/ggml-cuda/mmvq.cu  | 61 ++++++++++++++++++++++++++-----------
+ ggml/src/ggml-cuda/mmvq.cuh |  2 +-
+ src/models/nemochonk.cpp    |  6 ++++
+ 3 files changed, 50 insertions(+), 19 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index a66109f585..928e49dc6b 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -8,6 +8,7 @@
+ #include "mmvq-wmma.cuh"        // the verify-band WMMA iu8 family (block 07, opt-in: --wmma-verify)
+ #include "graph.cuh"            // ggml_cuda_stream_context is defined there (the concurrent-region guard)
+ #include "gdn-conv.cuh"        // the ksplit body's GDN epilogue chain (block 10)
++#include <cstring>
+ #include "mmq-few.cuh"          // ggml_cuda_should_use_mmq_few (upstream #32065's early-out)
+ #include "moe-expert-cache.h"   // Phase 1b: moe_cache_enabled/moe_cache_get_cold (the UVA cold seam)
+ #include "mmvf.cuh"
+@@ -1348,8 +1349,10 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+ 
+     const bool has_fusion = mmvq_has_fusion(fusion);
+     if (fusion.gdn_gate_seg >= 0) {
+-        // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z) and the verify band (alpha and beta)
+-        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1) && !small_k && !halve_iters &&
++        // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z), the verify band (alpha and beta) and the
++        // RDNA4 verify row concat (wg | alpha | beta at 2..4 tokens)
++        // Q8_0 at 2..4 columns: the RDNA4 verify row concat (never small_m there; long-K declined by its matcher)
++        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1 || (c_ncols_dst <= 4 && !small_m && !long_k)) && !small_k && !halve_iters &&
+                       c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+             GGML_ASSERT(!has_fusion && fusion.cat2_k < 0 && fusion.cat_dst[0] != nullptr);
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+@@ -2213,10 +2216,13 @@ void ggml_cuda_mul_mat_vec_q(
+             GGML_ASSERT(!ids && x->ne[0] == ne00 && (x->type != src0->type || x->nb[1] == nb01) && ggml_is_matrix(x));
+             GGML_ASSERT(fusion->cat_dst[k]->type == GGML_TYPE_F32 && fusion->cat_dst[k]->ne[0] == x->ne[1]);
+             // more than one token: every segment the launch's column count; its own column stride where the kernel reads
+-            // one (RDNA4 Q6_K / Q8_0: a contiguous dst), else the launch's (the verify-band GDN epilogue's segment)
++            // one (RDNA4 Q6_K / Q8_0: a contiguous or column-strided dst), else the launch's (the verify-band GDN epilogue's
++            // segment)
+             GGML_ASSERT(dst->ne[1] == 1 ||
+                         (fusion->cat_dst[k]->ne[1] == dst->ne[1] && (fusion->cat_dst[k]->nb[1] == dst->nb[1] ||
+-                         ((src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(fusion->cat_dst[k])))));
++                         ((src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0) &&
++                          (ggml_is_contiguous(fusion->cat_dst[k]) ||
++                           (fusion->cat_dst[k]->nb[0] == sizeof(float) && fusion->cat_dst[k]->nb[1] >= fusion->cat_dst[k]->ne[0]*sizeof(float)))))));
+             fusion_local.cat_x[k]   = x->data;
+             fusion_local.cat_dst[k] = (float *) fusion->cat_dst[k]->data;
+             fusion_local.cat_row[k] = nrows_launch;
+@@ -3169,7 +3175,7 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+ 
+ 
+ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
+-                             const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m) {
++                             const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m, const int max_cols) {
+     if (!ggml_cuda_gdn_epi_enabled()) {
+         return 0;
+     }
+@@ -3241,8 +3247,16 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+     const int64_t nvh = x_a->ne[0];
+     const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+     const bool direct = view_idx[m.ia] < 0 && view_idx[m.ib] < 0;
+-    if (direct && !(direct_on && x_a->ne[1] == 1 && x_b->ne[1] == 1 && x_a->ne[2] == 1 && x_b->ne[2] == 1 &&
+-                    x_a->ne[3] == 1 && x_b->ne[3] == 1 && (add->src[0] == x_a || add->src[1] == x_a) && m.beta->src[0] == x_b)) {
++    // max_cols > 1 (the RDNA4 verify row concat only): the direct form at 2..max_cols columns, each column a token; dt / ssm_a
++    // are per head (broadcast over the tokens) and the epilogue indexes them by the row alone, so every column takes the
++    // one-token expression.  The RESHAPE form stays one-token here (the verify band has ggml_cuda_gdn_epi_verify_try_fuse).
++    const int64_t ncols = x_a->ne[1];
++    if (direct && !(direct_on && ncols >= 1 && ncols <= max_cols && x_b->ne[1] == ncols && x_a->ne[2] == 1 && x_b->ne[2] == 1 &&
++                    x_a->ne[3] == 1 && x_b->ne[3] == 1 && (add->src[0] == x_a || add->src[1] == x_a) && m.beta->src[0] == x_b &&
++                    (ncols == 1 || (ggml_are_same_shape(m.gate, x_a) && ggml_are_same_shape(m.beta, x_b))))) {
++        return 0;
++    }
++    if (!direct && x_a->ne[1] != 1 && max_cols > 1) {
+         return 0;
+     }
+     if (x_a->src[0]->type != x_b->src[0]->type ||
+@@ -3296,8 +3310,8 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+ // GGML_CUDA_GDN_EPI_LOG=1: one line the first time each epilogue launch runs (proves the fusion fires).
+ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols) {
+     static const bool on = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+-    static bool seen[2] = { false, false };
+-    const int w = ncols > 1;
++    static bool seen[3] = { false, false, false };
++    const int w = ncols == 1 ? 0 : strcmp(what, "verify concat") == 0 ? 2 : 1;   // the row-concat verify fold has its own line
+     if (on && !seen[w]) {
+         seen[w] = true;
+         fprintf(stderr, "gdn_epi: %s %s rows %d K %d tokens %d\n", what, ggml_type_name(x->src[0]->type), (int) x->ne[0],
+@@ -3481,8 +3495,12 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     for (int k = 0; k < n_mm; ++k) {
+         same_type = same_type && mm[k]->src[0]->type == type;
+     }
++    // RDNA4 verify width (2..4 tokens, Q8_0, short K: the kernels the launch switch instantiates): the direct-form epilogue and
++    // the concat elision below also run at T > 1.  GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS=0: one token only, as before.
++    static const bool verify_folds_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_VERIFY_FOLDS"); return e == nullptr || atoi(e) != 0; }();
++    const bool verify_folds = T > 1 && verify_rdna4 && verify_folds_on && type == GGML_TYPE_Q8_0 && !long_k;
+     mmvq_gdn_epi_m gm;
+-    const int gdn_end = same_type && T == 1 ? mmvq_gdn_epi_find(cgraph, i, last, mm, n_mm, mm_idx, gm) : 0;
++    const int gdn_end = same_type && (T == 1 || verify_folds) ? mmvq_gdn_epi_find(cgraph, i, last, mm, n_mm, mm_idx, gm, (int) T) : 0;
+     ggml_tensor out_c[2];
+     ggml_tensor * out[3] = { mm[0], mm[1], mm[2] };
+     if (gdn_end > 0) {
+@@ -3512,9 +3530,9 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         }
+     }
+     if (gdn_end > 0) {
+-        mmvq_gdn_epi_log("decode", mm[gm.ia], 1);
++        mmvq_gdn_epi_log(T == 1 ? "decode" : "verify concat", mm[gm.ia], (int) T);
+     }
+-    // Concat elision (one token; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
++    // Concat elision (one token, and 2..4 tokens with verify_folds; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
+     // CONCAT(mm0, mm1, dim 0) and CONCAT(that, mm2, dim 0), with nothing else reading the matmuls or the first concat
+     // (NemoChonk's GDN q | k | v), writes its rows straight into the second concat's buffer at their offsets; the two
+     // concats do not run.  Only the nodes of the group and views / no-ops lie between the launch and the second concat, so
+@@ -3525,7 +3543,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+     ggml_tensor out_cat[3];
+     int cat_end = 0;
+     int ci[2] = { -1, -1 };
+-    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && n_mm == 3 && mm_idx[2] == last) {
++    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && (T == 1 || verify_folds) && n_mm == 3 && mm_idx[2] == last) {
+         for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
+             if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                 ci[c++] = j;
+@@ -3546,7 +3564,7 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+         if (c1->op == GGML_OP_CONCAT && c2->op == GGML_OP_CONCAT && ggml_get_op_params_i32(c1, 0) == 0 &&
+                 ggml_get_op_params_i32(c2, 0) == 0 && c1->src[0] == mm[0] && c1->src[1] == mm[1] && c2->src[0] == c1 &&
+                 c2->src[1] == mm[2] && f32c(mm[0]) && f32c(mm[1]) && f32c(mm[2]) && f32c(c1) && f32c(c2) &&
+-                c2->ne[1] == 1 && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
++                c2->ne[1] == T && c1->ne[1] == T && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
+                 c2->ne[0] == mm[0]->ne[0] + mm[1]->ne[0] + mm[2]->ne[0] &&
+                 (mm[0]->src[1]->type != GGML_TYPE_Q8_1 || !overlap(c2, mm[0]->src[1])) && [&] {
+                     // the producer-written Q8_1 rows of the activation (same size formula as the launcher's)
+@@ -3568,6 +3586,12 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+                 for (int k = 0; k < 3; ++k) {
+                     out_cat[k] = *mm[k];
+                     out_cat[k].data = (char *) c2->data + off*sizeof(float);
++                    if (T > 1) {
++                        // column t of segment k at c2 + t * c2's row length + off: the concat's column stride
++                        out_cat[k].nb[1] = c2->nb[1];
++                        out_cat[k].nb[2] = c2->nb[2];
++                        out_cat[k].nb[3] = c2->nb[3];
++                    }
+                     off += mm[k]->ne[0];
+                     out[k] = &out_cat[k];
+                 }
+@@ -3578,10 +3602,11 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
+                 }
+                 cat_end = ci[1];
+                 static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+-                static bool seen = false;
+-                if (log && !seen) {
+-                    seen = true;
+-                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0], (int) mm[2]->ne[0]);
++                static bool seen[2] = { false, false };
++                if (log && !seen[T > 1]) {
++                    seen[T > 1] = true;
++                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat, tokens %d\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0],
++                            (int) mm[2]->ne[0], (int) T);
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index c8275d0cc8..3926f72cf2 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -216,5 +216,5 @@ struct mmvq_gdn_epi_m {
+ };
+ 
+ int  mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
+-                       const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m);
++                       const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m, int max_cols = 1);
+ void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index edc9ec37ce..4571eb9e35 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -420,6 +420,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     }
+     auto * qkv = ggml_concat(ctx0, pq, pk, 0);
+     qkv = ggml_concat(ctx0, qkv, pv, 0);
++    if (order) {
++        // the concats right after wv, ahead of the conv-state gathers of the replay path (MTP decode and verify), so the
++        // backend can write q | k | v straight into them at every width -- one token under rs_replay included, where the
++        // gathers used to sit in between (node order only)
++        ggml_build_forward_expand(gf, qkv);
++    }
+     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
+     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+-- 
+2.53.0
+

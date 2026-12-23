@@ -1,4 +1,4 @@
-From 181b281209b12c34fae5f1f6dd90c2b43acb6d42 Mon Sep 17 00:00:00 2001
+From 6318e1bd146d5e696f99407c7fde35787a99a453 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:45 -0600
 Subject: [PATCH 03/20] rdna-boosts: block 0003: the quantize/dispatch API:
@@ -116,7 +116,7 @@ read/mix/write file passes under `=0`; coherence and the prefill-logit gate are 
  ggml/src/ggml-cuda/mmq.cuh                    | 695 +++++++++++++-----
  ggml/src/ggml-cuda/mmvf.cu                    | 561 +++++++++++++-
  ggml/src/ggml-cuda/mmvf.cuh                   |  33 +-
- ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 156 ++++
+ ggml/src/ggml-cuda/mmvq-rdna-params.cuh       | 158 ++++
  ggml/src/ggml-cuda/mmvq-rdna.cuh              | 158 ++++
  ggml/src/ggml-cuda/mmvq-vecdot.cuh            | 100 +++
  ggml/src/ggml-cuda/mmvq-wmma.cu               | 395 ++++++++++
@@ -141,7 +141,7 @@ read/mix/write file passes under `=0`; coherence and the prefill-logit gate are 
  tests/test-backend-ops/gemm.cpp               |  38 +
  tests/test-fp8.cpp                            |   5 +-
  tools/server/server-common.h                  |   5 +
- 64 files changed, 4877 insertions(+), 343 deletions(-)
+ 64 files changed, 4879 insertions(+), 343 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/fusion-predicates.cuh
  create mode 100644 ggml/src/ggml-cuda/mm-small-k.cu
  create mode 100644 ggml/src/ggml-cuda/mm-small-k.cuh
@@ -1995,10 +1995,10 @@ index 0f5abf649..6ca447d82 100644
      return false;
  }
 diff --git a/ggml/src/ggml-cuda/mm.cuh b/ggml/src/ggml-cuda/mm.cuh
-index 3c2710def..7cc002e7c 100644
+index 9ee5f2991..ea921c137 100644
 --- a/ggml/src/ggml-cuda/mm.cuh
 +++ b/ggml/src/ggml-cuda/mm.cuh
-@@ -120,6 +120,9 @@ struct ggml_cuda_mm_fusion_args_device {
+@@ -123,6 +123,9 @@ struct ggml_cuda_mm_fusion_args_device {
  
  void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
  bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
@@ -2008,7 +2008,7 @@ index 3c2710def..7cc002e7c 100644
  
  void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
  
-@@ -135,12 +138,33 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
+@@ -138,12 +141,33 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const g
          type == GGML_TYPE_NVFP4;
  }
  
@@ -2043,7 +2043,7 @@ index 3c2710def..7cc002e7c 100644
  
  // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
  // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
-@@ -151,3 +175,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
+@@ -154,3 +178,8 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
  
  // prec_requested: the src1 precision requested by the fused MUL_MATs.
  bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
@@ -5338,10 +5338,10 @@ index bad48b077..c04936065 100644
  void ggml_cuda_op_mul_mat_vec_f(
 diff --git a/ggml/src/ggml-cuda/mmvq-rdna-params.cuh b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
 new file mode 100644
-index 000000000..055b2e2d1
+index 000000000..2ae4221e6
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-rdna-params.cuh
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,158 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -5383,6 +5383,8 @@ index 000000000..055b2e2d1
 +#ifndef GGML_MMVQ_RDNA4_WEIGHT_RPB
 +#define GGML_MMVQ_RDNA4_WEIGHT_RPB 4
 +#endif
++// the RDNA4 verify-width row concat (block 0000) requires every segment to be a multiple of the rows per block
++static_assert(GGML_MMVQ_RDNA4_WEIGHT_RPB == 4, "RDNA4 verify row concat: segments must be multiples of the rows per block");
 +// Multi-row blocks only pay off while the launch still has enough blocks to fill the GPU:
 +// with fewer than this many blocks (e.g. 1024-row K/V or 48-row SSM projections at 4 rows)
 +// the one-row launch is faster.
@@ -6208,7 +6210,7 @@ index 54f2aa23f..a78472231 100644
 +// K-split kernel).  `GGML_CUDA_WMMA_MMVQ` is the contributor's environment alias and wins when it is set.
  void ggml_cuda_mmvq_wmma_set_min_cols(int n);
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 10c773c98..5a55abb3f 100644
+index 10c773c98..865d545be 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -1,7 +1,14 @@
@@ -6371,7 +6373,7 @@ index 10c773c98..5a55abb3f 100644
 +};
 +
 +int  mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
-+                       const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m);
++                       const int n_mm, const int * mm_idx, mmvq_gdn_epi_m & m, int max_cols = 1);
 +void mmvq_gdn_epi_log(const char * what, const ggml_tensor * x, const int ncols);
 diff --git a/ggml/src/ggml-cuda/moe-expert-cache.cu b/ggml/src/ggml-cuda/moe-expert-cache.cu
 index cb6923202..de9a3f300 100644

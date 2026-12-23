@@ -1,4 +1,4 @@
-From a6256c00ace1dc3d9d814d019d6c6bfded1ea34f Mon Sep 17 00:00:00 2001
+From 67c675b0162bc927e79ecd4280a866819a34cf40 Mon Sep 17 00:00:00 2001
 From: rdna-boosts recut <recut@local>
 Date: Sun, 29 Nov 2026 23:47:47 -0600
 Subject: [PATCH 05/20] rdna-boosts: block 0005: the GDN family: chunked
@@ -22,14 +22,14 @@ r553 (contributor PR #554, @katalystnord, register in CONTRIBUTORS.md): the exac
  ggml/src/ggml-cuda/ggml-cuda-gdn-arms.cuh     |    4 +
  ggml/src/ggml-cuda/ggml-cuda-try-fuse.cuh     |   11 +
  ggml/src/ggml-cuda/ggml-cuda.cu               |    3 +
- ggml/src/ggml-cuda/mmvq.cu                    |   29 +-
+ ggml/src/ggml-cuda/mmvq.cu                    |   41 +-
  ggml/src/ggml-cuda/mmvq.cuh                   |    4 +
  ggml/src/ggml-cuda/quantize.cu                |    6 +-
  ggml/src/ggml-cuda/unary.cu                   |    1 +
  src/llama-context-seams.cpp                   |    8 +
  src/llama-context.h                           |    1 +
- src/models/nemochonk.cpp                      |   41 +-
- 24 files changed, 4798 insertions(+), 16 deletions(-)
+ src/models/nemochonk.cpp                      |   47 +-
+ 24 files changed, 4815 insertions(+), 17 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cu
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked.cuh
  create mode 100644 ggml/src/ggml-cuda/gated_delta_net_chunked_bf16_gfx11.cu
@@ -5008,20 +5008,24 @@ index 0fbc62bcd..5b6c4d3bf 100644
  #include "ggml-cuda/mmf32.cuh"
  #include "ggml-cuda/norm.cuh"
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index d71b33b77..1b03c0a82 100644
+index 711155a54..ff3c5951b 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1349,7 +1349,8 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+@@ -1349,8 +1349,11 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
+ 
      const bool has_fusion = mmvq_has_fusion(fusion);
      if (fusion.gdn_gate_seg >= 0) {
-         // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z) and the verify band (alpha and beta)
+-        // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z) and the verify band (alpha and beta)
 -        if constexpr (mmvq_gdn_epi_type(type) && !small_k && !halve_iters && c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
-+        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1) && !small_k && !halve_iters &&
++        // row concat with the GDN gate / beta epilogue: decode (alpha, beta and z), the verify band (alpha and beta) and the
++        // RDNA4 verify row concat (wg | alpha | beta at 2..4 tokens)
++        // Q8_0 at 2..4 columns: the RDNA4 verify row concat (never small_m there; long-K declined by its matcher)
++        if constexpr (mmvq_gdn_epi_direct_type(type) && (type != GGML_TYPE_Q8_0 || c_ncols_dst == 1 || (c_ncols_dst <= 4 && !small_m && !long_k)) && !small_k && !halve_iters &&
 +                      c_ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
              GGML_ASSERT(!has_fusion && fusion.cat2_k < 0 && fusion.cat_dst[0] != nullptr);
              const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
              ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, false, false, rows_per_block, long_k, small_m, true, true>, launch_params,
-@@ -3138,6 +3139,10 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
+@@ -3165,6 +3168,10 @@ int ggml_cuda_mul_mat_dual_output_try_fuse(ggml_backend_cuda_context & ctx, cons
  // as the nodes directly after node `last` (any interleaving, nothing else in between) run as the epilogue of their
  // launch, which writes the MUL and SIGMOID outputs.  Returns the index of the last chain node, 0 when there is no match.
  // The ADD / MUL operand order does not matter (one IEEE add / multiply).  GGML_CUDA_FUSE_GDN_EPI=0: off.
@@ -5032,7 +5036,7 @@ index d71b33b77..1b03c0a82 100644
  
  
  int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int last, ggml_tensor * const * mm,
-@@ -3150,11 +3155,17 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+@@ -3177,11 +3184,17 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
      const ggml_tensor * add = nullptr;
      const ggml_tensor * sp  = nullptr;
      int add_idx = -1, sp_idx = -1, gate_idx = -1, beta_idx = -1;
@@ -5050,15 +5054,23 @@ index d71b33b77..1b03c0a82 100644
          }
          return -1;
      };
-@@ -3206,19 +3217,27 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
+@@ -3233,19 +3246,35 @@ int mmvq_gdn_epi_find(const ggml_cgraph * cgraph, const int first, const int las
      const ggml_tensor * x_b = mm[m.ib];
      const int64_t nvh = x_a->ne[0];
      const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
 -    if (x_a->src[0]->type != x_b->src[0]->type || !mmvq_gdn_epi_type(x_a->src[0]->type) || x_b->ne[0] != nvh ||
 -            !ggml_are_same_shape(x_a, x_b) || !f32c(x_a) || !f32c(x_b) || !f32c(add) || !f32c(sp) || !f32c(m.gate) || !f32c(m.beta) ||
 +    const bool direct = view_idx[m.ia] < 0 && view_idx[m.ib] < 0;
-+    if (direct && !(direct_on && x_a->ne[1] == 1 && x_b->ne[1] == 1 && x_a->ne[2] == 1 && x_b->ne[2] == 1 &&
-+                    x_a->ne[3] == 1 && x_b->ne[3] == 1 && (add->src[0] == x_a || add->src[1] == x_a) && m.beta->src[0] == x_b)) {
++    // max_cols > 1 (the RDNA4 verify row concat only): the direct form at 2..max_cols columns, each column a token; dt / ssm_a
++    // are per head (broadcast over the tokens) and the epilogue indexes them by the row alone, so every column takes the
++    // one-token expression.  The RESHAPE form stays one-token here (the verify band has ggml_cuda_gdn_epi_verify_try_fuse).
++    const int64_t ncols = x_a->ne[1];
++    if (direct && !(direct_on && ncols >= 1 && ncols <= max_cols && x_b->ne[1] == ncols && x_a->ne[2] == 1 && x_b->ne[2] == 1 &&
++                    x_a->ne[3] == 1 && x_b->ne[3] == 1 && (add->src[0] == x_a || add->src[1] == x_a) && m.beta->src[0] == x_b &&
++                    (ncols == 1 || (ggml_are_same_shape(m.gate, x_a) && ggml_are_same_shape(m.beta, x_b))))) {
++        return 0;
++    }
++    if (!direct && x_a->ne[1] != 1 && max_cols > 1) {
 +        return 0;
 +    }
 +    if (x_a->src[0]->type != x_b->src[0]->type ||
@@ -5083,7 +5095,7 @@ index d71b33b77..1b03c0a82 100644
      }
      // Memory: the launch reads only the weights, the activation's Q8_1 copy (quantized by an earlier launch), dt and ssm_a,
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 5a55abb3f..f1de78d8b 100644
+index 865d545be..7146f284c 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -156,6 +156,10 @@ static constexpr __host__ __device__ bool mmvq_gdn_epi_type(ggml_type type) {
@@ -5159,10 +5171,10 @@ index a8503969e..969c1bc54 100644
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index de7b9fa1d..285af99fa 100644
+index de7b9fa1d..adb8401e0 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
-@@ -385,8 +385,37 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -385,8 +385,43 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      const int64_t channels = h*(d + r*(d + v));
      GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
  
@@ -5199,10 +5211,16 @@ index de7b9fa1d..285af99fa 100644
 +    }
 +    auto * qkv = ggml_concat(ctx0, pq, pk, 0);
 +    qkv = ggml_concat(ctx0, qkv, pv, 0);
++    if (order) {
++        // the concats right after wv, ahead of the conv-state gathers of the replay path (MTP decode and verify), so the
++        // backend can write q | k | v straight into them at every width -- one token under rs_replay included, where the
++        // gathers used to sit in between (node order only)
++        ggml_build_forward_expand(gf, qkv);
++    }
      qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
      auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
      auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
-@@ -398,12 +427,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -398,12 +433,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
      auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
      auto * value = part(h*d*(1 + r), v, r);
@@ -5215,7 +5233,7 @@ index de7b9fa1d..285af99fa 100644
  
      // decay on the first update, read on the last one
      q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-@@ -421,7 +444,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -421,7 +450,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
      out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
      out = ggml_cont_2d(ctx0, out, v*h, n_tokens);

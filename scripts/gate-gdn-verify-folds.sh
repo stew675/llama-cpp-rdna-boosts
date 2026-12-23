@@ -12,9 +12,11 @@
 #
 # WHAT IT CHECKS
 #   HARD (Qwen4, draft-mtp): the -lv 4 census must report gdn_conv_row folded >0,
-#   gdn_front_gb folded >0 with gather batches copied >0, and a gdn_ng: line; each kill
-#   switch must stand its own fold down (WIN/TAIL/ROW, FRONT_Q8GB, FRONT_Q8GB_ROWS,
-#   NG_REPLAY) -- two arms that both fires are the same arm; the default and all-switches-off
+#   gdn_front_gb folded >0 with gather batches copied >0, and a verify-width
+#   (tokens > 1) gdn_ng: line; each kill switch must stand its own fold down
+#   (WIN/TAIL/ROW, FRONT_Q8GB, FRONT_Q8GB_ROWS, NG_REPLAY -- the last one only governs
+#   the verify-width replay scan, so the decode tokens 1 line legitimately remains) --
+#   two arms that both fire are the same arm; the default and all-switches-off
 #   greedy texts (no -lv on a text arm) must be one hash.
 #   HARD (Flash-Next, 2 GPUs -sm tensor, draft-mtp, optional when the model is present): the
 #   F32 arms must fire (gdn_front_gb folded/copied >0), FRONT_GB_ROWS=0 must drop the copied
@@ -67,7 +69,7 @@ cen_q4(){ # tag ENV... -> prints "<row_folded> <fgb_folded> <fgb_copied> <ng>"
     rf=$(grep 'gdn_conv_row:' "$log" | sed -n 's/.*: \([0-9][0-9]*\) folded.*/\1/p' | sort -n | tail -1); rf=${rf:-0}
     ff=$(grep 'gdn_front_gb:' "$log" | sed -n 's/.*: \([0-9][0-9]*\) folded.*/\1/p' | sort -n | tail -1); ff=${ff:-0}
     fc=$(grep 'gdn_front_gb:' "$log" | sed -n 's/.*, \([0-9][0-9]*\) gather batches copied.*/\1/p' | sort -n | tail -1); fc=${fc:-0}
-    ng=$(grep -c 'gdn_ng:' "$log")
+    ng=$(grep -cE 'gdn_ng: .* tokens ([2-9]|[1-9][0-9]+) ' "$log")
     echo "$log $rf $ff $fc $ng"
 }
 if [ ! -f "$MODEL_Q4" ]; then echo "ERROR: no Qwen4 model at $MODEL_Q4" >&2; exit 2; fi
